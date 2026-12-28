@@ -81,9 +81,20 @@ BEGIN
     ('public.calendar_subscription_refresh(bigint,bigint,jsonb)', false, true, false, false, false, NULL),
     ('public.calendar_subscription_create(bigint,bigint,text,text)', true, true, false, false, false, NULL),
     ('public.calendar_subscription_delete(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.clear_captions_if_unchanged(bigint,uuid,text)', false, true, false, false, false, NULL),
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true, false, false, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_prepare(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_source(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_version(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_version_with_manifest(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.drive_member_grant(bigint,bigint,bigint,text)', true, true, true, true, false, NULL),
+    ('public.drive_share_approval_decide(bigint,bigint,text,text)', true, true, true, true, false, NULL),
+    ('public.drive_space_worm_pending(bigint)', false, true, false, false, false, NULL),
+    ('public.drive_worm_pending(bigint)', true, true, true, true, false, NULL),
+    ('public.drive_worm_policy(text,text)', false, true, false, false, false, NULL),
     ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
     ('public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
     ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
@@ -102,6 +113,7 @@ BEGIN
     ('public.jmap_email_recover(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_email_purge(bigint,bigint[],boolean)', true, true, false, false, false, NULL),
     ('public.purge_deleted_messages()', false, true, false, false, false, NULL),
+    ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_create(bigint,jsonb)', true, true, false, false, false, NULL),
@@ -171,6 +183,8 @@ BEGIN
     ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
     ('public.startup_recovery()', false, true, false, false, false, NULL),
     ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)', true, true, false, false, false, NULL),
+    ('public.trg_drive_vc_refcount_inc_fn()', true, true, true, true, false, NULL),
+    ('public.trg_drive_worm_policy_fn()', false, true, true, true, false, NULL),
     ('public.trg_outbound_queue_status_guard()', true, true, false, false, false, NULL)
   ) AS expected(signature, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting);
 
@@ -990,6 +1004,106 @@ BEGIN
 END;
 $$;
 
+-- Source: sql/reducers/chat_message.sql
+
+CREATE OR REPLACE FUNCTION chat_messages_page(
+    p_user_id bigint, p_channel_id bigint, p_since_seq bigint,
+    p_limit bigint, p_max_bytes bigint
+) RETURNS TABLE(messages jsonb, replay_cursor bigint, has_more boolean)
+SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_actor text := NULLIF(current_setting('app.current_user_id', true), '');
+    v_floor bigint;
+    v_joined_at timestamptz;
+    v_high_water bigint;
+    v_rows refcursor;
+    v_row chat_messages;
+    v_item jsonb;
+    v_items jsonb[] := '{}';
+    v_bytes bigint := 3; -- JSON array brackets and the gateway's final newline
+BEGIN
+    -- Members can read one another's roster entries. Only the authenticated
+    -- member's own history floor and channel head can authorize replay.
+    IF p_user_id::text IS DISTINCT FROM v_actor
+       AND (v_actor IS NOT NULL OR NOT public.rls_caller_is_privileged()) THEN
+        RAISE EXCEPTION 'not a member of channel %', p_channel_id
+            USING ERRCODE='BZ163', HINT='{"type":"forbidden"}';
+    END IF;
+    SELECT m.history_floor_seq, m.joined_at, c.change_seq INTO v_floor, v_joined_at, v_high_water
+      FROM chat_channel_members m JOIN chat_channels c ON c.id = m.channel_id
+     WHERE m.channel_id = p_channel_id AND m.user_id = p_user_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'not a member of channel %', p_channel_id
+            USING ERRCODE='BZ163', HINT='{"type":"forbidden"}';
+    END IF;
+    -- Check the same snapshot as the page, after membership. Both NULL
+    -- budgets select the legacy array-only chat_messages_since reader.
+    IF (p_limit IS NOT NULL OR p_max_bytes IS NOT NULL) AND p_since_seq > v_high_water THEN
+        RAISE EXCEPTION 'Cannot calculate changes'
+            USING ERRCODE='BZ011', HINT='{"type":"cannotCalculateChanges"}';
+    END IF;
+    replay_cursor := COALESCE(p_since_seq, 0);
+    has_more := false;
+    -- NULL selects the latest top-level timeline window for a replacement snapshot.
+    -- Separate keyset scans keep both directions on the channel/seq index.
+    IF p_since_seq IS NULL THEN
+        -- Exclude replies to visible parents before applying the page limit.
+        -- A reply to a hidden parent is a standalone timeline entry.
+        OPEN v_rows FOR SELECT m.* FROM chat_messages m
+         WHERE m.channel_id = p_channel_id
+           AND m.seq > COALESCE(v_floor, 0)
+           AND (v_floor IS NULL OR m.created_at >= v_joined_at)
+           AND (m.parent_message_id IS NULL OR NOT EXISTS (
+               SELECT 1 FROM chat_messages parent
+                WHERE parent.id = m.parent_message_id AND parent.channel_id = p_channel_id
+                  AND parent.seq > COALESCE(v_floor, 0)
+                  AND (v_floor IS NULL OR parent.created_at >= v_joined_at)))
+         ORDER BY m.seq DESC LIMIT p_limit + 1;
+    ELSE
+        OPEN v_rows FOR SELECT m.* FROM chat_messages m
+         WHERE m.channel_id = p_channel_id AND m.seq > p_since_seq
+           -- GUEST_HISTORY_FLOOR: chat_messages_page
+           AND m.seq > COALESCE(v_floor, 0)
+           AND (v_floor IS NULL OR m.created_at >= v_joined_at)
+         ORDER BY m.seq LIMIT p_limit + 1;
+    END IF;
+    LOOP
+        FETCH NEXT FROM v_rows INTO v_row;
+        EXIT WHEN NOT FOUND;
+        IF cardinality(v_items) >= p_limit THEN
+            has_more := true;
+            EXIT;
+        END IF;
+        v_item := chat_message_to_json(v_row, p_user_id);
+        -- Snapshot replies are already known to have no visible parent.
+        IF v_row.parent_message_id IS NOT NULL AND (p_since_seq IS NULL OR NOT EXISTS (
+            SELECT 1 FROM chat_messages parent
+             WHERE parent.id = v_row.parent_message_id AND parent.channel_id = p_channel_id
+               AND parent.seq > COALESCE(v_floor, 0)
+               AND (v_floor IS NULL OR parent.created_at >= v_joined_at))) THEN
+            v_item := v_item || jsonb_build_object('parentMessageId', NULL, 'parentUnavailable', true);
+        END IF;
+        IF p_max_bytes IS NOT NULL THEN
+            -- jsonb::text separates array items with a comma and a space.
+            v_bytes := v_bytes + octet_length(v_item::text) +
+                       CASE WHEN cardinality(v_items) > 0 THEN 2 ELSE 0 END;
+            IF v_bytes > p_max_bytes THEN
+                has_more := true;
+                EXIT;
+            END IF;
+        END IF;
+        v_items := array_append(v_items, v_item);
+        replay_cursor := GREATEST(replay_cursor, v_row.seq);
+    END LOOP;
+    CLOSE v_rows;
+    IF NOT has_more AND p_since_seq IS NOT NULL THEN
+        replay_cursor := v_high_water;
+    END IF;
+    messages := to_jsonb(v_items);
+    RETURN NEXT;
+END;
+$$ LANGUAGE plpgsql STABLE;
+
 -- Source: sql/reducers/clear_captions_if_unchanged.sql
 
 CREATE OR REPLACE FUNCTION public.clear_captions_if_unchanged(
@@ -1050,6 +1164,243 @@ SET search_path = pg_catalog, public, pg_temp AS $$
   )
 $$;
 
+-- Source: sql/reducers/drive_branch_resolve.sql
+
+CREATE OR REPLACE FUNCTION drive_branch_resolve(
+  p_user_id BIGINT, p_branch_id BIGINT, p_verb TEXT, p_new_name TEXT DEFAULT NULL
+) RETURNS JSONB AS $$
+DECLARE
+  v_space_id BIGINT;
+  v_branch drive_file_branches%ROWTYPE;
+  v_main_head BIGINT;
+  v_holder_id BIGINT;
+  v_retention_days INT; v_new_created_at TIMESTAMPTZ;
+  v_scope_key TEXT; v_shas TEXT[];
+  v_node_parent BIGINT; v_node_name TEXT; v_node_space BIGINT;
+  v_is_admin BOOLEAN; v_has_fa BOOLEAN;
+  v_head drive_file_versions%ROWTYPE;
+  v_new_id BIGINT; v_new_node_id BIGINT; v_kept_node_id BIGINT;
+  v_ext TEXT; v_base_name TEXT; v_stem TEXT; v_candidate TEXT; v_n INT;
+BEGIN
+  IF p_verb NOT IN ('ff','adopt','keep_both','discard') THEN
+    RAISE EXCEPTION 'unknown resolve verb' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"verb must be ff|adopt|keep_both|discard"}';
+  END IF;
+
+  SELECT b.space_id INTO v_space_id FROM public.drive_file_branches b
+   WHERE b.id = p_branch_id AND public.drive_user_has_space_access(p_user_id,b.space_id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'branch not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"branch not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space_id);
+  SELECT * INTO v_branch FROM public.drive_file_branches
+   WHERE id = p_branch_id AND space_id = v_space_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'branch not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"branch not found"}';
+  END IF;
+  PERFORM public.drive_require_node_capability(
+    p_user_id,v_branch.file_node_id,'modify_content');
+  IF v_branch.status NOT IN ('open','review') THEN
+    RAISE EXCEPTION 'branch is closed' USING ERRCODE='BZ150',
+      HINT='{"type":"branchError","detail":"branch is no longer open"}';
+  END IF;
+
+  -- Authorization matrix (locked, §5.2/§5.5): manager or subtree folder-admin
+  -- may always resolve; the branch creator may resolve their OWN branch only
+  -- when no folder admin is set anywhere on the file's ancestor chain.
+  v_is_admin := public.drive_runtime_has_node_capability(
+                  p_user_id,v_branch.file_node_id,'manage_acl');
+  v_has_fa   := EXISTS (
+    SELECT 1
+      FROM drive_node_closure c
+      JOIN drive_folder_admins fa
+        ON fa.space_id = c.space_id AND fa.node_id = c.ancestor_id
+     WHERE c.space_id = v_branch.space_id
+       AND c.descendant_id = v_branch.file_node_id)
+    OR EXISTS (
+      SELECT 1
+        FROM public.drive_node_closure c
+        JOIN public.drive_acl_grants g
+          ON g.space_id=c.space_id AND g.node_id=c.ancestor_id
+       WHERE c.space_id=v_branch.space_id
+         AND c.descendant_id=v_branch.file_node_id
+         AND g.state='active' AND 'manage_acl'=ANY(g.capabilities)
+         AND (g.starts_at IS NULL OR g.starts_at<=now())
+         AND (g.expires_at IS NULL OR g.expires_at>now()));
+  IF NOT (v_is_admin OR (v_branch.created_by = p_user_id AND NOT v_has_fa)) THEN
+    RAISE EXCEPTION 'insufficient role to resolve this branch' USING ERRCODE='BZ140',
+      HINT='{"type":"forbidden","detail":"manager, subtree folder-admin, or the branch creator (when no folder admin is set) may resolve"}';
+  END IF;
+
+  SELECT f.head_version_id, CASE WHEN s.classification = 'gxp' THEN s.retention_days END
+    INTO v_main_head, v_retention_days
+    FROM public.drive_files f
+    JOIN public.drive_nodes n ON n.id = f.node_id AND n.space_id = f.space_id
+    JOIN public.drive_spaces s ON s.id = f.space_id
+   WHERE f.node_id = v_branch.file_node_id AND f.space_id = v_space_id FOR UPDATE OF f;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+
+  -- Checkout acquisition and escalation lock the file above. Read separately
+  -- under the SELECT policy because the UPDATE policy hides other holders.
+  IF p_verb IN ('ff','adopt') THEN
+    SELECT l.user_id INTO v_holder_id FROM public.drive_file_locks l
+     WHERE l.space_id = v_space_id AND l.node_id = v_branch.file_node_id
+       AND l.branch_id IS NULL AND l.mode = 'hard'
+       AND l.user_id <> p_user_id AND l.expires_at > now();
+    IF FOUND THEN
+      RAISE EXCEPTION 'file checked out by another user' USING ERRCODE='BZ149',
+        HINT=json_build_object('type','locked','detail','file is checked out',
+                               'holderId', v_holder_id)::text;
+    END IF;
+  END IF;
+
+  SELECT * INTO v_head FROM public.drive_file_versions
+   WHERE id = v_branch.head_version_id AND space_id = v_space_id
+     AND file_node_id = v_branch.file_node_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'branch head not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"branch head not found"}';
+  END IF;
+
+  CASE p_verb
+  WHEN 'ff' THEN
+    IF v_main_head IS DISTINCT FROM v_branch.forked_from_version_id THEN
+      RAISE EXCEPTION 'main moved since fork' USING ERRCODE='BZ150',
+        HINT='{"type":"branchError","detail":"fast-forward not possible: main has moved"}';
+    END IF;
+    UPDATE drive_files SET head_version_id = v_branch.head_version_id,
+           size_bytes = v_head.size_bytes, content_type = v_head.content_type
+     WHERE node_id = v_branch.file_node_id AND space_id = v_space_id;
+
+  WHEN 'adopt' THEN
+    IF NOT drive_space_quota_charge(v_branch.space_id, v_head.size_bytes) THEN
+      RAISE EXCEPTION 'space quota exceeded' USING ERRCODE='BZ148',
+        HINT='{"type":"overQuota","detail":"space quota exceeded"}';
+    END IF;
+    INSERT INTO drive_file_versions (file_node_id, space_id, parent_version_id,
+        merged_from_version_id, branch_id, content_sha256, size_bytes, chunk_size,
+        content_type, author_user_id, device_label, note)
+    VALUES (v_branch.file_node_id, v_branch.space_id, v_main_head, v_branch.head_version_id,
+        NULL, v_head.content_sha256, v_head.size_bytes, v_head.chunk_size,
+        v_head.content_type, p_user_id, 'resolve', 'merge: ' || v_branch.name)
+    RETURNING id, created_at INTO v_new_id, v_new_created_at;
+    -- Refcount triggers lock each object. Preserve ordinals but acquire
+    -- those locks in the same key order as policy upgrades across spaces.
+    INSERT INTO drive_version_chunks (version_id, stream, ordinal, scope_key, chunk_sha256)
+    SELECT v_new_id, stream, ordinal, scope_key, chunk_sha256
+      FROM drive_version_chunks WHERE version_id = v_head.id
+     ORDER BY scope_key,chunk_sha256,stream,ordinal;
+    UPDATE drive_files SET head_version_id = v_new_id, size_bytes = v_head.size_bytes,
+           content_type = v_head.content_type
+     WHERE node_id = v_branch.file_node_id AND space_id = v_space_id;
+
+  WHEN 'keep_both' THEN
+    -- The sibling inherits the original file's current parent. Re-read that
+    -- placement under the same structural lock used by move/create so a
+    -- concurrent reparent cannot leave the new node outside closure.
+    SELECT n.space_id, n.parent_id, n.name
+      INTO v_node_space, v_node_parent, v_node_name
+      FROM drive_nodes n
+     WHERE n.id = v_branch.file_node_id AND n.space_id = v_space_id
+     FOR UPDATE;
+    IF (v_node_parent IS NULL AND NOT public.drive_runtime_has_space_root_capability(
+          p_user_id,v_node_space,'create_child'))
+       OR (v_node_parent IS NOT NULL AND NOT public.drive_runtime_has_node_capability(
+          p_user_id,v_node_parent,'create_child')) THEN
+      RAISE EXCEPTION 'keep-both destination not found' USING ERRCODE='BZ139',
+        HINT='{"type":"notFound","detail":"keep-both destination not found"}';
+    END IF;
+    IF NOT drive_space_quota_charge(v_branch.space_id, v_head.size_bytes) THEN
+      RAISE EXCEPTION 'space quota exceeded' USING ERRCODE='BZ148',
+        HINT='{"type":"overQuota","detail":"space quota exceeded"}';
+    END IF;
+    v_ext := CASE WHEN position('.' IN v_node_name) > 0
+                  THEN '.' || reverse(split_part(reverse(v_node_name), '.', 1)) ELSE '' END;
+    v_base_name := CASE WHEN v_ext <> '' THEN left(v_node_name, length(v_node_name) - length(v_ext))
+                        ELSE v_node_name END;
+    v_stem := COALESCE(NULLIF(btrim(p_new_name), ''), v_base_name || ' — ' || v_branch.name);
+    v_n := 1; v_candidate := v_stem || v_ext;
+    WHILE EXISTS (SELECT 1 FROM drive_nodes n2
+                   WHERE n2.space_id = v_node_space
+                     AND n2.parent_id IS NOT DISTINCT FROM v_node_parent
+                     AND n2.deleted_at IS NULL
+                     AND lower(n2.name) = lower(v_candidate)) LOOP
+      v_n := v_n + 1;
+      v_candidate := v_stem || ' -' || v_n || v_ext;   -- G4, case-insensitive (LR-7), never BZ147
+    END LOOP;
+
+    INSERT INTO drive_nodes (space_id, parent_id, kind, name, created_by)
+    VALUES (v_node_space, v_node_parent, 'file', v_candidate, p_user_id)
+    RETURNING id INTO v_new_node_id;
+    PERFORM drive_closure_insert_node(v_node_space, v_new_node_id, v_node_parent);
+    INSERT INTO drive_files (node_id, space_id, size_bytes, content_type)
+    VALUES (v_new_node_id, v_node_space, v_head.size_bytes, v_head.content_type);
+    INSERT INTO drive_file_versions (file_node_id, space_id, parent_version_id,
+        merged_from_version_id, branch_id, content_sha256, size_bytes, chunk_size,
+        content_type, author_user_id, device_label, note)
+    VALUES (v_new_node_id, v_node_space, NULL, v_branch.head_version_id, NULL,
+        v_head.content_sha256, v_head.size_bytes, v_head.chunk_size,
+        v_head.content_type, p_user_id, 'resolve', 'kept both: ' || v_branch.name)
+    RETURNING id, created_at INTO v_new_id, v_new_created_at;
+    INSERT INTO drive_version_chunks (version_id, stream, ordinal, scope_key, chunk_sha256)
+    SELECT v_new_id, stream, ordinal, scope_key, chunk_sha256
+      FROM drive_version_chunks WHERE version_id = v_head.id
+     ORDER BY scope_key,chunk_sha256,stream,ordinal;
+    UPDATE drive_files SET head_version_id = v_new_id
+     WHERE node_id = v_new_node_id AND space_id = v_space_id;
+    v_kept_node_id := v_new_node_id;
+    PERFORM drive_notify_change(v_branch.space_id, v_new_node_id, 'create');
+
+  WHEN 'discard' THEN
+    NULL;   -- status flip below is everything
+  END CASE;
+
+  -- Adopt and keep_both start a new WORM window. Use the copied content's
+  -- actual scope since a space can be upgraded after the branch was saved.
+  IF v_new_id IS NOT NULL AND v_retention_days IS NOT NULL THEN
+    FOR v_scope_key, v_shas IN
+      SELECT vc.scope_key, array_agg(DISTINCT vc.chunk_sha256)
+        FROM public.drive_version_chunks vc
+       WHERE vc.version_id = v_new_id AND vc.stream = 'content'
+       GROUP BY vc.scope_key
+    LOOP
+      IF v_scope_key NOT IN ('g', 's' || v_space_id) THEN
+        RAISE EXCEPTION 'invalid branch chunk scope' USING ERRCODE='BZ150',
+          HINT='{"type":"branchError","detail":"content chunk belongs to another space"}';
+      END IF;
+      PERFORM public.drive_chunks_extend_retention(
+        v_scope_key, v_shas, v_new_created_at + make_interval(days => v_retention_days));
+    END LOOP;
+    IF NOT FOUND AND v_head.size_bytes > 0 THEN
+      RAISE EXCEPTION 'missing branch content' USING ERRCODE='BZ150',
+        HINT='{"type":"branchError","detail":"missing content manifest"}';
+    END IF;
+  END IF;
+
+  UPDATE drive_file_branches SET status = CASE WHEN p_verb = 'discard' THEN 'discarded' ELSE 'merged' END,
+         resolved_by = p_user_id, resolved_at = now() WHERE id = p_branch_id AND space_id = v_space_id;
+  PERFORM drive_notify_change(v_branch.space_id, v_branch.file_node_id, 'update');
+  IF p_verb = 'keep_both' THEN
+    PERFORM drive_access_audit(p_user_id, v_branch.space_id, 'node.create', 'node', v_new_node_id,
+      NULL, jsonb_build_object('name', v_candidate, 'kind', 'file', 'parentId', v_node_parent),
+      NULL, 'keep-both');
+  END IF;
+  PERFORM drive_access_audit(p_user_id, v_branch.space_id,
+          CASE WHEN p_verb = 'discard' THEN 'branch.discard' ELSE 'branch.merge' END,
+          'branch', p_branch_id, NULL, jsonb_build_object('verb', p_verb, 'name', v_branch.name), NULL, NULL);
+
+  RETURN jsonb_build_object('verb', p_verb,
+    'headVersionId', (SELECT head_version_id FROM drive_files
+                       WHERE node_id = v_branch.file_node_id AND space_id = v_space_id),
+    'newNodeId', v_kept_node_id);
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+
 -- Source: sql/reducers/drive_file_put_version.sql
 
 CREATE OR REPLACE FUNCTION public.drive_file_put_version(
@@ -1075,6 +1426,8 @@ DECLARE
   v_force_branch BOOLEAN := FALSE;
   v_auto_branch_id BIGINT;
   v_bname TEXT; v_candidate TEXT; v_bn INT;
+  v_saved_size bigint; v_saved_at timestamptz;
+  v_key record;
 BEGIN
   -- The first lookup only identifies the tree. Re-read the file and ACL
   -- generation under that reservation before locking any ref or checkout.
@@ -1173,8 +1526,9 @@ BEGIN
   -- Prefer an exact save to the requested ref. Pruning a former head
   -- clears conflict_of. The automatic branch pins its fork point, which
   -- identifies its original save even after the branch itself advances.
-  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL OR b.id IS NOT NULL
-    INTO v_vid, v_auto_branch_id, v_conflict
+  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL OR b.id IS NOT NULL,
+         v.size_bytes,v.created_at
+    INTO v_vid, v_auto_branch_id, v_conflict,v_saved_size,v_saved_at
     FROM drive_file_versions v
     LEFT JOIN drive_file_branches b
       ON b.id = v.branch_id AND b.auto_created AND b.created_by = p_user_id
@@ -1194,12 +1548,28 @@ BEGIN
    ORDER BY (v.branch_id IS NOT DISTINCT FROM p_branch_id) DESC, v.id
    LIMIT 1;
   IF FOUND THEN
+    -- A pre-upgrade receipt can still refer to global chunks. Recover an
+    -- active window from that exact version, never the retry's manifest or
+    -- the current time. Do not reopen an expired, acknowledged version.
+    IF v_class='gxp' AND v_saved_at+make_interval(days=>v_ret)>now() THEN
+      FOR v_key IN
+        SELECT vc.scope_key,array_agg(DISTINCT vc.chunk_sha256 ORDER BY vc.chunk_sha256) AS shas
+          FROM public.drive_version_chunks vc
+          JOIN public.drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+         WHERE vc.version_id=v_vid AND vc.stream='content' AND vc.scope_key IN ('g',v_scope)
+           AND (c.retain_until IS NULL OR c.retain_until<v_saved_at+make_interval(days=>v_ret))
+         GROUP BY vc.scope_key ORDER BY vc.scope_key
+      LOOP
+        PERFORM public.drive_chunks_extend_retention(
+          v_key.scope_key,v_key.shas,v_saved_at+make_interval(days=>v_ret));
+      END LOOP;
+    END IF;
     RETURN jsonb_build_object('versionId', v_vid,
       'conflict', v_conflict,
       'branchId', v_auto_branch_id,
       'headVersionId', (SELECT head_version_id FROM drive_files
                          WHERE node_id = p_file_node_id AND space_id = v_space),
-      'replayed', true, 'wormPending', false);
+      'replayed', true, 'wormPending', v_class='gxp' AND v_saved_size>0);
   END IF;
 
   -- Manifest shape (BZ141): array of {sha256,size}; Σsize = p_size; every chunk
@@ -1304,7 +1674,8 @@ BEGIN
 
   INSERT INTO public.drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
   SELECT v_vid, (m.ord - 1)::int, v_scope, m.c->>'sha256'
-    FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord);
+    FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord)
+   ORDER BY m.c->>'sha256',m.ord;
 
   IF v_conflict THEN
     -- Auto-branch (P4, §5.2/§5.4): the saver's work is NEVER lost. Forked at
@@ -1341,7 +1712,7 @@ BEGIN
      WHERE node_id = p_file_node_id;
   END IF;
 
-  IF v_class = 'gxp' THEN   -- retain_until bookkeeping now; Object-Lock call is P5 (R5)
+  IF v_class = 'gxp' THEN
     PERFORM drive_chunks_extend_retention(v_scope,
       ARRAY(SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c),
       now() + make_interval(days => v_ret));
@@ -1363,9 +1734,505 @@ BEGIN
   RETURN jsonb_build_object('versionId', v_vid, 'conflict', v_conflict,
     'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END,
     'headVersionId', (SELECT head_version_id FROM drive_files WHERE node_id = p_file_node_id),
-    'replayed', false, 'wormPending', false);
+    'replayed', false, 'wormPending', v_class='gxp' AND v_n>0);
 END;
 $$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/drive_file_restore_source.sql
+
+CREATE OR REPLACE FUNCTION public.drive_file_restore_source(
+  p_user_id bigint, p_file_node_id bigint, p_source_version_id bigint
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_space bigint;
+  v_source record;
+  v_manifest jsonb;
+  v_count bigint;
+  v_valid boolean;
+BEGIN
+  IF p_user_id IS NULL OR (NOT public.rls_caller_is_privileged()
+     AND p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint) THEN
+    RAISE EXCEPTION 'source version not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"source version not found"}';
+  END IF;
+  SELECT v.space_id INTO v_space FROM public.drive_file_versions v
+   WHERE v.id = p_source_version_id AND v.file_node_id = p_file_node_id
+     AND public.drive_runtime_has_node_capability(p_user_id,v.file_node_id,'download');
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'source version not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"source version not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  PERFORM public.drive_require_node_mutation_capability(
+    p_user_id,p_file_node_id,'modify_content');
+  SELECT v.content_sha256, v.size_bytes, v.content_type, n.deleted_at,
+         s.classification, s.acl_mode, g.epoch,
+         CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END AS scope_key
+    INTO v_source
+    FROM public.drive_file_versions v
+    JOIN public.drive_nodes n ON n.id=v.file_node_id AND n.space_id=v.space_id
+    JOIN public.drive_spaces s ON s.id=n.space_id
+    JOIN public.drive_acl_generations g ON g.space_id=s.id
+   WHERE v.id=p_source_version_id AND v.file_node_id=p_file_node_id
+     AND v.space_id=v_space AND n.kind='file' AND n.purged_at IS NULL
+     AND public.drive_runtime_has_node_capability(p_user_id,n.id,'download')
+     AND public.drive_runtime_has_node_capability(p_user_id,n.id,'modify_content');
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'source version not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"source version not found"}';
+  END IF;
+
+  -- A hidden/missing chunk, sparse ordinal, out-of-space key or mismatched
+  -- length must never turn into a shorter manifest or a lookup by hash alone.
+  v_count := CASE WHEN v_source.size_bytes=0 THEN 0
+                  ELSE 1+(v_source.size_bytes-1)/4194304 END;
+  SELECT coalesce(jsonb_agg(jsonb_build_object(
+           'scope',vc.scope_key,'sha256',vc.chunk_sha256,'size',c.size_bytes)
+           ORDER BY vc.ordinal),'[]'::jsonb),
+         count(*)=v_count AND coalesce(bool_and(
+           vc.ordinal >= 0 AND vc.ordinal < v_count
+           AND vc.scope_key IN ('g',v_source.scope_key)
+           AND c.storage_ref IS NOT DISTINCT FROM 'drive/'||vc.scope_key||'/'||vc.chunk_sha256
+           AND c.size_bytes IS NOT DISTINCT FROM
+             CASE WHEN vc.ordinal::bigint+1 < v_count THEN 4194304
+                  ELSE v_source.size_bytes - vc.ordinal::bigint*4194304 END
+         ),true)
+    INTO v_manifest,v_valid
+    FROM public.drive_version_chunks vc
+    LEFT JOIN public.drive_chunks c
+      ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+   WHERE vc.version_id=p_source_version_id AND vc.stream='content'
+     AND public.drive_runtime_has_node_capability(p_user_id,p_file_node_id,'download');
+  IF v_valid IS NOT TRUE THEN
+    RAISE EXCEPTION 'invalid source manifest' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"invalid source manifest"}';
+  END IF;
+  RETURN jsonb_build_object(
+    'spaceId',v_space,'nodeId',p_file_node_id,'sourceVersionId',p_source_version_id,
+    'classification',v_source.classification,'aclMode',v_source.acl_mode,
+    'epoch',v_source.epoch,'scope',v_source.scope_key,
+    'trashed',v_source.deleted_at IS NOT NULL,'sha256',v_source.content_sha256,
+    'size',v_source.size_bytes,'contentType',v_source.content_type,'manifest',v_manifest);
+END;
+$$;
+
+-- Source: sql/reducers/drive_file_restore_version.sql
+
+CREATE OR REPLACE FUNCTION drive_file_restore_version(
+  p_user_id          BIGINT,
+  p_file_node_id     BIGINT,
+  p_source_version_id BIGINT,
+  p_base_version_id  BIGINT DEFAULT NULL,
+  p_note             TEXT DEFAULT NULL,
+  p_device_label     TEXT DEFAULT NULL,
+  p_branch_id        BIGINT DEFAULT NULL
+) RETURNS JSONB AS $$
+DECLARE
+  v_source jsonb;
+  v_base bigint := p_base_version_id;
+  v_space bigint;
+BEGIN
+  v_source := public.drive_file_restore_source(p_user_id,p_file_node_id,p_source_version_id);
+  v_space := (v_source->>'spaceId')::bigint;
+
+  -- Time-point restore may target a tier-1 trashed file.  Reuse the canonical
+  -- collision, delete/create-child capability, audit, and journal authority.
+  IF (v_source->>'trashed')::boolean THEN
+    PERFORM drive_node_restore(p_user_id, p_file_node_id);
+  END IF;
+
+  -- A time-point restore intentionally means "make this the latest content".
+  -- Snapshot the current ref head when the caller did not supply one; the
+  -- downstream reducer locks and compares it, preserving its conflict rules
+  -- if another writer advances the ref before this transaction reaches it.
+  IF v_base IS NULL THEN
+    IF p_branch_id IS NULL THEN
+      SELECT head_version_id INTO v_base
+        FROM drive_files WHERE node_id = p_file_node_id AND space_id = v_space;
+    ELSE
+      SELECT head_version_id INTO v_base
+        FROM drive_file_branches
+       WHERE id = p_branch_id AND file_node_id = p_file_node_id AND space_id = v_space;
+    END IF;
+  END IF;
+
+  -- Scope is source provenance only. The save always derives its own scope
+  -- and requires upload or readable-chunk proof there, even on direct calls.
+  RETURN drive_file_put_version(
+    p_user_id, p_file_node_id, v_source->>'sha256', (v_source->>'size')::bigint,
+    v_source->>'contentType', v_base, v_source->'manifest', p_note, p_device_label, p_branch_id);
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
+
+CREATE OR REPLACE FUNCTION drive_file_restore_version_with_manifest(
+  p_actor   BIGINT,
+  p_node_id BIGINT,
+  p_body    JSONB
+) RETURNS JSONB LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+DECLARE
+  v_result   JSONB;
+  v_manifest JSONB;
+BEGIN
+  IF p_actor IS NULL OR p_actor IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'actor does not match authenticated context' USING ERRCODE = '42501';
+  END IF;
+  v_result := drive_file_restore_version(
+    p_actor,
+    p_node_id,
+    (p_body->>'sourceVersionId')::bigint,
+    (p_body->>'baseVersionId')::bigint,
+    p_body->>'note',
+    p_body->>'deviceLabel',
+    (p_body->>'branchId')::bigint
+  );
+  SELECT coalesce(jsonb_agg(jsonb_build_object('sha256', vc.chunk_sha256, 'size', c.size_bytes)
+      ORDER BY vc.ordinal), '[]'::jsonb) INTO v_manifest
+    FROM drive_version_chunks vc
+    JOIN drive_file_versions v ON v.id=vc.version_id AND v.file_node_id=p_node_id
+    JOIN drive_chunks c
+      ON c.scope_key = vc.scope_key AND c.sha256 = vc.chunk_sha256
+   WHERE vc.version_id = (p_body->>'sourceVersionId')::bigint
+     AND vc.stream = 'content'
+     AND public.drive_runtime_has_node_capability(p_actor,v.file_node_id,'download')
+     AND p_actor = NULLIF(current_setting('app.current_user_id', true), '')::bigint;
+  RETURN jsonb_build_object('_result', v_result, '_manifest', v_manifest);
+END;
+$$;
+
+-- Source: sql/reducers/drive_file_restore_prepare.sql
+
+CREATE OR REPLACE FUNCTION public.drive_file_restore_prepare(
+  p_actor bigint, p_node_id bigint, p_body jsonb
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_source jsonb;
+  v_sha text;
+  v_saved jsonb;
+  v_copy boolean := false;
+BEGIN
+  IF p_actor IS NULL OR p_actor IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'actor does not match authenticated context' USING ERRCODE='42501';
+  END IF;
+  v_source := public.drive_file_restore_source(
+    p_actor,p_node_id,(p_body->>'sourceVersionId')::bigint);
+  -- Bind promotion and GC on the destination only. Pin the entire set in
+  -- digest order before the manifest triggers can lock any chunk rows.
+  FOR v_sha IN SELECT DISTINCT m->>'sha256' FROM jsonb_array_elements(v_source->'manifest') m
+                WHERE m->>'scope' <> v_source->>'scope' ORDER BY 1
+  LOOP
+    v_copy := true;
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+      'drive-chunk:'||(v_source->>'scope')||':'||v_sha,0));
+  END LOOP;
+  BEGIN
+    -- The canonical save owns checkout, ref and replay decisions. Its proof
+    -- check can fail after a scope upgrade. Only that failure is recoverable.
+    v_saved := public.drive_file_restore_version_with_manifest(p_actor,p_node_id,p_body);
+  EXCEPTION WHEN SQLSTATE 'BZ144' THEN
+    IF NOT v_copy THEN RAISE; END IF;
+  END;
+  IF NOT v_copy OR (v_saved->'_result'->>'replayed')::boolean THEN
+    RETURN jsonb_build_object('saved',v_saved);
+  END IF;
+  RETURN jsonb_build_object('saved',v_saved,'source',v_source);
+END;
+$$;
+
+-- Source: sql/reducers/drive_member_grant.sql
+
+CREATE OR REPLACE FUNCTION drive_member_grant(
+  p_user_id BIGINT, p_space_id BIGINT, p_grantee BIGINT, p_role TEXT
+) RETURNS JSONB AS $$
+DECLARE
+  v_role     TEXT;
+  v_space    drive_spaces%ROWTYPE;
+  v_match    record;
+  v_resolved record;
+  v_req_id   bigint;
+  v_bump     record;
+BEGIN
+  IF NOT public.rls_caller_is_privileged()
+     AND p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'space not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"space not found"}';
+  END IF;
+  IF NOT public.drive_user_has_space_access(p_user_id,p_space_id) THEN
+    RAISE EXCEPTION 'space not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"space not found"}';
+  END IF;
+  IF NOT public.drive_runtime_has_space_root_capability(
+       p_user_id,p_space_id,'manage_acl') THEN
+    RAISE EXCEPTION 'manager role required' USING ERRCODE='BZ140',
+      HINT='{"type":"forbidden","detail":"manager role required"}';
+  END IF;
+  IF p_role NOT IN ('manager','editor','viewer') THEN
+    RAISE EXCEPTION 'invalid role' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"role must be manager|editor|viewer"}';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.users WHERE id = p_grantee) THEN
+    RAISE EXCEPTION 'grantee not found' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"grantee does not exist"}';
+  END IF;
+
+  -- Guest door (guest-accounts G0, codex C-3): no explicit Drive grant may
+  -- name a guest. Guest Drive reach is derived live from chat/meeting scope;
+  -- G4 added preview/download tiers without opening ad-hoc grants. Fires before the
+  -- approval routing; drive_share_approval_decide therefore never sees a
+  -- guest grantee (and BZ221 forbids member->guest conversion in flight, so
+  -- a pending request cannot MUTATE into one — the decide-time belt is
+  -- deliberately omitted).
+  IF public.is_guest_account(p_grantee) THEN
+    RAISE EXCEPTION 'guest accounts cannot be granted drive space membership'
+      USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"guest accounts cannot receive direct Drive grants"}';
+  END IF;
+
+  PERFORM public.drive_tree_lock(p_space_id);
+  PERFORM public.drive_require_space_root_mutation_capability(
+    p_user_id,p_space_id,'manage_acl');
+  SELECT * INTO v_space FROM public.drive_spaces WHERE id = p_space_id;
+
+  -- BZ175 belt (DES-009 D2, meeting-space parity Meet B2): chat-bound and
+  -- meeting-bound spaces derive membership from chat_channel_members /
+  -- meeting_participants; ad-hoc drive_space_members grants are blocked at
+  -- RLS (drive_space_members_write WITH CHECK, V120/V129) — this
+  -- reducer-level check is defense in depth for any caller on a connection
+  -- RLS doesn't constrain (e.g. a BYPASSRLS worker-pool connection).
+  IF v_space.chat_channel_id IS NOT NULL OR v_space.meeting_id IS NOT NULL THEN
+    RAISE EXCEPTION 'bound space rejects ad-hoc member grants' USING ERRCODE='BZ175',
+      HINT='{"type":"forbidden","detail":"space membership is derived (chat channel / meeting attendance)"}';
+  END IF;
+
+  -- G1: share blocked while the space has WORM locks pending.
+  IF public.drive_space_worm_pending(v_space.id) THEN
+    RAISE EXCEPTION 'space WORM locks pending' USING ERRCODE='BZ145',
+      HINT='{"type":"immutable","detail":"share blocked until the retention lock is applied"}';
+  END IF;
+
+  IF public.drive_policy_resolve(p_space_id)->>'share' = 'approval' THEN
+    SELECT * INTO v_match FROM public.approval_match_policies('drive.share',
+      jsonb_build_object('classification', v_space.classification, 'space_id', v_space.id));
+    IF v_match.required THEN
+      SELECT * INTO v_resolved FROM public.approval_resolve_approver(p_user_id, v_match.approver_spec);
+    ELSE
+      -- Fail-closed: no policy (or only skip policies) may NEVER share directly.
+      SELECT * INTO v_resolved FROM public.approval_resolve_approver(p_user_id, '{"kind":"manager"}'::jsonb);
+    END IF;
+    IF v_resolved.skip THEN
+      SELECT * INTO v_resolved FROM public.approval_resolve_approver(p_user_id, '{"kind":"manager"}'::jsonb);
+    END IF;
+
+    v_req_id := public.approval_request_create(
+      'drive.share', p_user_id,
+      format('Drive share: space %s -> user %s (%s)', p_space_id, p_grantee, p_role),
+      jsonb_build_object('space_id', p_space_id, 'grantee', p_grantee, 'role', p_role),
+      v_match.winner_policy_id, v_resolved.kind, v_resolved.ref,
+      coalesce((SELECT (value)::int FROM public.system_config WHERE key = 'approval.request_ttl_minutes'), 2880));
+
+  ELSE
+    INSERT INTO public.drive_space_members (space_id, user_id, role, granted_by)
+    VALUES (p_space_id, p_grantee, p_role, p_user_id)
+    ON CONFLICT (space_id, user_id) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by;
+
+    IF v_space.acl_mode='acl' THEN
+      SELECT * INTO v_bump FROM public.drive_acl_bump(
+        p_space_id,'user',p_grantee,NULL,'member_grant');
+    END IF;
+    PERFORM public.drive_notify_change(p_space_id, 0, 'member');
+    PERFORM public.drive_access_audit(p_user_id, p_space_id, 'member.grant', 'member', p_grantee, NULL,
+      jsonb_build_object('userId', p_grantee, 'role', p_role), NULL, NULL);
+    RETURN jsonb_build_object('status', 'granted');
+  END IF;
+
+  PERFORM public.drive_access_audit(p_user_id, p_space_id, 'share.requested', 'member', p_grantee, NULL,
+    jsonb_build_object('userId', p_grantee, 'role', p_role, 'requestId', v_req_id), NULL, NULL);
+  RETURN jsonb_build_object('status', 'pending', 'requestId', v_req_id);
+END;
+$$ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public;
+
+-- Source: sql/reducers/drive_share_approval_decide.sql
+
+CREATE OR REPLACE FUNCTION drive_share_approval_decide(
+  p_request_id bigint,
+  p_actor      bigint,
+  p_decision   text,
+  p_comment    text
+) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_status text;
+  v_req    record;
+  v_space_id bigint;
+  v_grantee bigint;
+  v_acl_mode text;
+  v_bump record;
+BEGIN
+  -- approval_decide takes the global audit lock. Reserve the reviewed
+  -- space first, then verify that the locked decision still names it.
+  SELECT (r.payload->>'space_id')::bigint INTO v_space_id
+    FROM public.approval_requests r
+   WHERE r.id=p_request_id AND r.consumer_type='drive.share' AND r.status='pending'
+     AND ((r.approver_kind='user' AND r.approver_ref=p_actor)
+       OR (r.approver_kind='role_group' AND EXISTS (
+         SELECT 1 FROM public.admin_role_assignments a
+          WHERE a.user_id=p_actor AND a.role_group_id=r.approver_ref)));
+  IF FOUND THEN PERFORM public.drive_tree_lock(v_space_id); END IF;
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+
+  SELECT requester_user_id, payload INTO v_req
+    FROM public.approval_requests
+   WHERE id = p_request_id AND consumer_type = 'drive.share'
+     AND (payload->>'space_id')::bigint = v_space_id
+     AND status = v_status AND decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval request does not match drive.share' USING ERRCODE = 'BZ108';
+  END IF;
+
+  IF v_status = 'approved' THEN
+    -- A new version or a stronger policy may have committed since request.
+    -- Raising also rolls the approval decision back, leaving it retryable.
+    IF public.drive_space_worm_pending(v_space_id) THEN
+      RAISE EXCEPTION 'space WORM locks pending' USING ERRCODE='BZ145',
+        HINT='{"type":"immutable","detail":"share blocked until the retention lock is applied"}';
+    END IF;
+    IF (v_req.payload->>'role') NOT IN ('manager','editor','viewer') THEN
+      RAISE EXCEPTION 'invalid role in payload' USING ERRCODE = 'BZ141',
+        HINT = '{"type":"invalidArguments","detail":"role must be manager|editor|viewer"}';
+    END IF;
+    v_grantee:=(v_req.payload->>'grantee')::bigint;
+    SELECT acl_mode INTO v_acl_mode FROM public.drive_spaces WHERE id=v_space_id;
+    INSERT INTO drive_space_members (space_id, user_id, role, granted_by)
+    VALUES (v_space_id, v_grantee,
+            v_req.payload->>'role', v_req.requester_user_id)
+    ON CONFLICT (space_id, user_id) DO UPDATE SET role = EXCLUDED.role;
+
+    IF v_acl_mode='acl' THEN
+      SELECT * INTO v_bump FROM public.drive_acl_bump(
+        v_space_id,'user',v_grantee,NULL,'member_grant');
+    END IF;
+
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'drive.share'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+    END IF;
+    PERFORM drive_notify_change(v_space_id, 0, 'member');
+    PERFORM drive_access_audit(p_actor, v_space_id, 'share.approved',
+                               'user', v_grantee,
+                               NULL, jsonb_build_object('role', v_req.payload->>'role',
+                                                        'request_id', p_request_id),
+                               NULL, p_comment);
+    RETURN 'applied';
+  END IF;
+
+  PERFORM drive_access_audit(p_actor, (v_req.payload->>'space_id')::bigint, 'share.denied',
+                             'user', (v_req.payload->>'grantee')::bigint,
+                             NULL, jsonb_build_object('request_id', p_request_id), NULL, p_comment);
+  RETURN v_status;
+END;
+$$;
+
+-- Source: sql/reducers/drive_space_worm_pending.sql
+
+CREATE OR REPLACE FUNCTION public.drive_space_worm_pending(p_space_id bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.drive_spaces s
+     WHERE s.id=p_space_id AND s.classification='gxp' AND (
+       EXISTS (SELECT 1 FROM public.drive_chunks c
+                WHERE c.scope_key='s'||s.id AND c.worm_pending)
+       OR EXISTS (
+         SELECT 1 FROM public.drive_file_versions v
+         JOIN public.drive_version_chunks vc ON vc.version_id=v.id AND vc.stream='content'
+         JOIN public.drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+         WHERE v.space_id=s.id AND vc.scope_key='g' AND c.worm_pending
+       )
+     )
+  )
+$$;
+
+-- Source: sql/reducers/drive_worm_pending.sql
+
+CREATE OR REPLACE FUNCTION drive_worm_pending(p_user_id bigint) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_out jsonb;
+BEGIN
+  IF p_user_id IS NULL OR (NOT public.rls_caller_is_privileged() AND
+     p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint)
+     OR public.drive_has_admin_perm(p_user_id, 'drive.view') IS NOT TRUE THEN
+    RAISE EXCEPTION 'drive.view required' USING ERRCODE = 'BZ140',
+      HINT = '{"type":"forbidden","detail":"drive.view required"}';
+  END IF;
+
+  -- Count an object once per affected space, including when a branch, a
+  -- sibling or repeated ordinals point to the same global digest.
+  WITH objects AS (
+    SELECT s.id AS space_id,c.scope_key,c.sha256,c.created_at
+      FROM public.drive_spaces s
+      JOIN public.drive_chunks c ON c.scope_key='s'||s.id
+     WHERE c.worm_pending
+    UNION
+    SELECT s.id,c.scope_key,c.sha256,c.created_at
+      FROM public.drive_chunks c
+      JOIN public.drive_version_chunks vc
+        ON vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256 AND vc.stream='content'
+      JOIN public.drive_file_versions v ON v.id=vc.version_id
+      JOIN public.drive_spaces s ON s.id=v.space_id AND s.classification='gxp'
+     WHERE c.scope_key='g' AND c.worm_pending
+  )
+  SELECT coalesce(jsonb_agg(jsonb_build_object(
+           'spaceId', t.space_id, 'pending', t.pending, 'oldest', t.oldest)
+           ORDER BY t.space_id), '[]'::jsonb)
+    INTO v_out
+    FROM (SELECT space_id,count(*) AS pending,min(created_at) AS oldest
+            FROM objects GROUP BY space_id) t;
+  RETURN v_out;
+END;
+$$;
+
+-- Source: sql/reducers/drive_worm_policy.sql
+
+CREATE OR REPLACE FUNCTION public.drive_worm_policy(p_scope_key text,p_sha256 text)
+RETURNS TABLE(mode text,deadline timestamptz)
+LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+  WITH refs AS (
+    SELECT v.file_node_id,s.classification,s.worm_mode,
+           CASE WHEN s.classification='gxp'
+                THEN v.created_at+make_interval(days=>s.retention_days) END AS until_at
+      FROM public.drive_version_chunks vc
+      JOIN public.drive_file_versions v ON v.id=vc.version_id
+      JOIN public.drive_spaces s ON s.id=v.space_id
+     WHERE vc.scope_key=p_scope_key AND vc.chunk_sha256=p_sha256
+       AND vc.stream='content' AND p_scope_key IN ('g','s'||s.id)
+  ), required AS (
+    SELECT max(until_at) AS until_at,
+           bool_or(worm_mode='compliance') FILTER (WHERE classification='gxp') AS strict
+      FROM refs
+  )
+  SELECT CASE WHEN r.strict OR EXISTS (
+           SELECT 1 FROM refs f
+           JOIN public.chat_message_attachments a ON a.file_node_id=f.file_node_id
+           JOIN public.chat_channels ch ON ch.id=a.channel_id
+           WHERE p_scope_key='g' AND ch.classification='gxp' AND ch.worm_mode='compliance'
+         ) THEN 'compliance'
+         WHEN p_scope_key='g' THEN 'governance'
+         ELSE coalesce(s.worm_mode,'governance') END,
+         greatest(c.retain_until,r.until_at,
+                  CASE WHEN isfinite(c.worm_applied_until) THEN c.worm_applied_until END)
+    FROM public.drive_chunks c
+    CROSS JOIN required r
+    LEFT JOIN public.drive_spaces s ON s.id=CASE
+      WHEN p_scope_key ~ '^s[1-9][0-9]{0,18}$'
+       AND pg_input_is_valid(substr(p_scope_key,2),'bigint')
+      THEN substr(p_scope_key,2)::bigint END
+   WHERE c.scope_key=p_scope_key AND c.sha256=p_sha256
+     AND ((p_scope_key='g' AND r.until_at IS NOT NULL) OR s.id IS NOT NULL)
+$$;
 
 -- Source: sql/reducers/finish_meeting_if_stale.sql
 
@@ -3893,6 +4760,87 @@ BEGIN
         ON CONFLICT DO NOTHING;
     END IF;
     RETURN v_purged;
+END;
+$$;
+
+-- Source: sql/reducers/jmap_email_set_seen.sql
+
+CREATE OR REPLACE FUNCTION public.jmap_email_set_seen(
+  p_mailbox_id BIGINT,
+  p_actor_user_id BIGINT,
+  p_operation TEXT,
+  p_message_ids BIGINT[],
+  p_seen BOOLEAN[],
+  p_if_in_state TEXT
+) RETURNS JSONB LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_actor BIGINT := NULLIF(current_setting('app.current_user_id', true), '')::bigint;
+  v_operation TEXT := current_setting('app.rust_operation_id', true);
+  v_state BIGINT;
+  v_updates JSONB;
+  v_result JSONB;
+BEGIN
+  IF v_actor IS NULL OR v_actor IS DISTINCT FROM p_actor_user_id
+      OR p_mailbox_id IS NULL
+      OR current_setting('app.current_mailbox_id', true) IS DISTINCT FROM p_mailbox_id::text
+      OR v_operation IS NULL OR v_operation IS DISTINCT FROM p_operation
+      OR v_operation !~ '^[0-9a-f]{32}$' OR v_operation = repeat('0', 32) THEN
+    RAISE EXCEPTION 'Invalid Seen scope'
+      USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+  END IF;
+
+  IF COALESCE(cardinality(p_message_ids), 0) NOT BETWEEN 1 AND 128
+      OR cardinality(p_seen) IS DISTINCT FROM cardinality(p_message_ids)
+      OR array_ndims(p_message_ids) <> 1 OR array_ndims(p_seen) <> 1 THEN
+    RAISE EXCEPTION 'Invalid Seen batch'
+      USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+  END IF;
+  IF EXISTS (SELECT 1 FROM unnest(p_message_ids, p_seen) AS u(id, flag)
+                 WHERE u.id IS NULL OR u.id <= 0 OR u.flag IS NULL)
+      OR (SELECT count(DISTINCT id) FROM unnest(p_message_ids) AS u(id)) <> cardinality(p_message_ids)
+  THEN
+    RAISE EXCEPTION 'Invalid Seen updates'
+      USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+  END IF;
+
+  -- Match the Email/set hierarchy lock order, including conditional updates.
+  PERFORM u.id FROM public.users u JOIN public.mailboxes mb ON mb.user_id = u.id
+    WHERE mb.id = p_mailbox_id FOR KEY SHARE OF u;
+  -- Grant, revoke and lifecycle transitions lock this row. Check authority in
+  -- a separate statement so a waiter sees the transaction that released it.
+  PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Account not found'
+      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+  END IF;
+  SELECT mb.jmap_email_state INTO v_state
+    FROM public.mailboxes mb
+    JOIN public.users actor ON actor.id = v_actor AND actor.enabled
+   WHERE mb.id = p_mailbox_id AND mb.enabled
+     AND public.mailbox_lifecycle_access_allowed(mb.id)
+     AND (mb.user_id = v_actor OR public.rls_mailbox_delegate_for_current_user(
+           mb.id, ARRAY['read','full_access']));
+  IF v_state IS NULL THEN
+    RAISE EXCEPTION 'Account not found'
+      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+  END IF;
+  IF p_if_in_state IS NOT NULL AND p_if_in_state COLLATE "C" <> v_state::text THEN
+    RAISE EXCEPTION 'Email state changed'
+      USING ERRCODE = 'BZ304', HINT = '{"type":"stateMismatch"}';
+  END IF;
+
+  SELECT jsonb_object_agg(u.id::text, jsonb_build_object('keywords/$seen', u.flag))
+    INTO v_updates FROM unnest(p_message_ids, p_seen) AS u(id, flag);
+  v_result := public.jmap_email_set_update(p_mailbox_id, v_updates);
+
+  INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+    VALUES (p_mailbox_id, v_actor, 'email_set', NULL, jsonb_build_object('operation', v_operation));
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Seen audit was not recorded'
+      USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+  END IF;
+  RETURN v_result;
 END;
 $$;
 
@@ -10922,6 +11870,86 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
+-- Source: sql/reducers/trg_drive_vc_refcount_inc_fn.sql
+
+CREATE OR REPLACE FUNCTION public.trg_drive_vc_refcount_inc_fn() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_mode text;
+  v_until timestamptz;
+BEGIN
+  IF TG_RELID <> 'public.drive_version_chunks'::regclass OR TG_OP <> 'INSERT' OR TG_WHEN <> 'AFTER' THEN
+    RAISE EXCEPTION 'unexpected manifest trigger binding' USING ERRCODE='42501';
+  END IF;
+  UPDATE public.drive_chunks SET ref_count=ref_count+1
+   WHERE scope_key=NEW.scope_key AND sha256=NEW.chunk_sha256;
+  IF NEW.scope_key='g' AND NEW.stream='content' THEN
+    SELECT s.worm_mode INTO v_mode
+      FROM public.drive_file_versions v
+      JOIN public.drive_spaces s ON s.id=v.space_id
+     WHERE v.id=NEW.version_id AND s.classification='gxp';
+    IF FOUND THEN
+      SELECT p.deadline INTO v_until FROM public.drive_worm_policy(
+        NEW.scope_key,NEW.chunk_sha256) p;
+      IF v_until IS NULL THEN
+        RAISE EXCEPTION 'missing global retention policy' USING ERRCODE='BZ145',
+          HINT='{"type":"immutable","detail":"retention policy unavailable"}';
+      END IF;
+      UPDATE public.drive_chunks c
+         SET retain_until=v_until,
+             worm_applied_until=CASE WHEN v_mode='compliance' THEN NULL ELSE c.worm_applied_until END
+       WHERE c.scope_key=NEW.scope_key AND c.sha256=NEW.chunk_sha256
+         AND v_until>now();
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+-- Source: sql/reducers/trg_drive_worm_policy_fn.sql
+
+CREATE OR REPLACE FUNCTION public.trg_drive_worm_policy_fn() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_chunk record;
+  v_until timestamptz;
+  v_stronger boolean;
+BEGIN
+  IF TG_RELID <> 'public.drive_spaces'::regclass OR TG_OP <> 'UPDATE' OR TG_WHEN <> 'AFTER' THEN
+    RAISE EXCEPTION 'unexpected policy trigger binding' USING ERRCODE='42501';
+  END IF;
+  v_stronger := NEW.worm_mode='compliance' AND
+    (OLD.classification<>'gxp' OR OLD.worm_mode IS DISTINCT FROM NEW.worm_mode);
+  FOR v_chunk IN
+    SELECT c.scope_key,c.sha256,c.retain_until FROM public.drive_chunks c
+    JOIN (
+      SELECT DISTINCT vc.scope_key,vc.chunk_sha256
+        FROM public.drive_file_versions v
+        JOIN public.drive_version_chunks vc ON vc.version_id=v.id AND vc.stream='content'
+       WHERE v.space_id=NEW.id AND vc.scope_key IN ('g','s'||NEW.id)
+    ) owned ON owned.scope_key=c.scope_key AND owned.chunk_sha256=c.sha256
+    ORDER BY c.scope_key,c.sha256 FOR UPDATE OF c
+  LOOP
+    -- Check retention only after locking. Another referencing space could
+    -- be establishing the first window while this policy change waits.
+    CONTINUE WHEN v_chunk.retain_until IS NULL;
+    SELECT p.deadline INTO v_until FROM public.drive_worm_policy(
+      v_chunk.scope_key,v_chunk.sha256) p;
+    IF v_until IS NULL THEN
+      RAISE EXCEPTION 'missing retention policy' USING ERRCODE='BZ145',
+        HINT='{"type":"immutable","detail":"retention policy unavailable"}';
+    END IF;
+    UPDATE public.drive_chunks c
+       SET retain_until=v_until,
+           worm_applied_until=CASE WHEN v_stronger THEN NULL ELSE c.worm_applied_until END
+     WHERE c.scope_key=v_chunk.scope_key AND c.sha256=v_chunk.sha256
+       AND c.retain_until IS NOT NULL AND v_until>now()
+       AND (v_stronger OR v_until>c.retain_until);
+  END LOOP;
+  RETURN NEW;
+END;
+$$;
+
 -- Source: sql/reducers/trg_outbound_queue_status_guard.sql
 
 CREATE OR REPLACE FUNCTION public.trg_outbound_queue_status_guard()
@@ -10975,6 +12003,14 @@ END $$;
 
 -- End V036 canonical reducers.
 
+-- Bind policy changes only after installing both worker helpers.
+CREATE OR REPLACE TRIGGER trg_drive_worm_policy
+AFTER UPDATE OF classification,retention_days,worm_mode ON public.drive_spaces
+FOR EACH ROW WHEN (
+  NEW.classification='gxp' AND (OLD.classification,OLD.retention_days,OLD.worm_mode)
+    IS DISTINCT FROM (NEW.classification,NEW.retention_days,NEW.worm_mode)
+) EXECUTE FUNCTION public.trg_drive_worm_policy_fn();
+
 -- The V001 BEFORE UPDATE trigger keeps its OID. First replace its canonical
 -- function, then cover INSERT and DELETE too. The existing DSN trigger fires
 -- only on transition to bounced. The three guards must remain enabled.
@@ -11023,6 +12059,43 @@ BEGIN
     RAISE EXCEPTION 'V036 requires persistent queues, matching defaults and an available outbound ID';
   END IF;
   -- End V036 queue defaults and sequence.
+
+  -- V036 Drive trigger bindings. Check function OIDs separately from the
+  -- deparsed event and predicate because the function prefix follows search_path.
+  IF NOT (
+    (SELECT count(*) = 4 AND bool_and(
+             c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity
+             AND NOT pg_catalog.pg_has_role('setjoin_app', c.relowner, 'MEMBER'))
+       FROM pg_catalog.pg_class c
+      WHERE c.oid IN (pg_catalog.to_regclass('public.drive_chunks'),
+                      pg_catalog.to_regclass('public.drive_file_versions'),
+                      pg_catalog.to_regclass('public.drive_version_chunks'),
+                      pg_catalog.to_regclass('public.drive_spaces')))
+    AND (SELECT count(*) = 2 AND bool_and((
+           t.tgenabled = 'O' AND NOT t.tgisinternal AND t.tgconstraint = 0 AND t.tgnargs = 0
+           AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL AND (
+             (t.tgrelid = pg_catalog.to_regclass('public.drive_version_chunks')
+              AND t.tgfoid = pg_catalog.to_regprocedure('public.trg_drive_vc_refcount_inc_fn()')
+              AND t.tgname = 'trg_drive_vc_refcount_inc' AND t.tgtype = 5
+              AND t.tgattr::text = '' AND t.tgqual IS NULL)
+             OR
+             (t.tgrelid = pg_catalog.to_regclass('public.drive_spaces')
+              AND t.tgfoid = pg_catalog.to_regprocedure('public.trg_drive_worm_policy_fn()')
+              AND t.tgname = 'trg_drive_worm_policy' AND t.tgtype = 17 AND t.tgqual IS NOT NULL
+              AND pg_catalog.split_part(pg_catalog.pg_get_triggerdef(t.oid), ' EXECUTE FUNCTION ', 1) =
+                  'CREATE TRIGGER trg_drive_worm_policy AFTER UPDATE OF classification, retention_days, worm_mode'
+                  || ' ON public.drive_spaces FOR EACH ROW WHEN (((new.classification = ''gxp''::text)'
+                  || ' AND (((old.classification IS DISTINCT FROM new.classification)'
+                  || ' OR (old.retention_days IS DISTINCT FROM new.retention_days))'
+                  || ' OR (old.worm_mode IS DISTINCT FROM new.worm_mode))))')
+           )) IS TRUE)
+       FROM pg_catalog.pg_trigger t
+      WHERE t.tgfoid IN (pg_catalog.to_regprocedure('public.trg_drive_vc_refcount_inc_fn()'),
+                         pg_catalog.to_regprocedure('public.trg_drive_worm_policy_fn()')))
+  ) THEN
+    RAISE EXCEPTION 'V036 requires isolated Drive data and exact retention triggers';
+  END IF;
+  -- End V036 Drive trigger bindings.
 
   -- V036 outbound delivery checkpoints. The owner alone controls DDL.
   -- Clear column privileges too, so a partial grant cannot expose tokens.
@@ -11170,6 +12243,96 @@ BEGIN
   -- End V036 function matrix.
 END;
 $v036_acl$;
+
+-- V036 retained Drive content. Only the migration performs this repair.
+-- The policy trigger already holds the space table against policy writers.
+-- Keep versions and manifests stable until both new trigger bodies are visible.
+LOCK TABLE public.drive_file_versions, public.drive_version_chunks IN SHARE MODE;
+CREATE TEMP TABLE v036_drive_keys (
+  scope_key text NOT NULL,
+  sha256 text NOT NULL,
+  prior_until timestamptz,
+  prior_applied timestamptz,
+  deadline timestamptz,
+  mode text,
+  PRIMARY KEY (scope_key,sha256)
+) ON COMMIT DROP;
+GRANT SELECT, INSERT, UPDATE ON TABLE pg_temp.v036_drive_keys TO setjoin_worker;
+
+SET LOCAL ROLE setjoin_worker;
+DO $drive_retention$
+DECLARE
+  v_key record;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'V036 requires READ COMMITTED for Drive policy rechecks';
+  END IF;
+  INSERT INTO pg_temp.v036_drive_keys (scope_key,sha256)
+  SELECT c.scope_key,c.sha256 FROM public.drive_chunks c
+   WHERE c.retain_until IS NOT NULL AND EXISTS (
+     SELECT FROM public.drive_version_chunks vc
+       JOIN public.drive_file_versions v ON v.id=vc.version_id
+       JOIN public.drive_spaces s ON s.id=v.space_id AND s.classification='gxp'
+      WHERE vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256
+        AND vc.stream='content' AND vc.scope_key IN ('g','s'||s.id)
+   );
+
+  -- Match the storage worker and restore writer. Reserve every distinct
+  -- physical key in order before locking any chunk row. An earlier writer
+  -- might update an acknowledgement while either lock is pending.
+  FOR v_key IN
+    SELECT scope_key,sha256 FROM pg_temp.v036_drive_keys ORDER BY scope_key,sha256
+  LOOP
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+      'drive-chunk:'||v_key.scope_key||':'||v_key.sha256,0));
+  END LOOP;
+  PERFORM 1 FROM public.drive_chunks c
+    JOIN pg_temp.v036_drive_keys k ON k.scope_key=c.scope_key AND k.sha256=c.sha256
+   ORDER BY c.scope_key,c.sha256 FOR UPDATE OF c;
+
+  -- A separate statement sees the committed state after both waits.
+  UPDATE pg_temp.v036_drive_keys k
+     SET prior_until=c.retain_until, prior_applied=c.worm_applied_until,
+         deadline=p.deadline, mode=p.mode
+    FROM public.drive_chunks c
+    LEFT JOIN LATERAL public.drive_worm_policy(c.scope_key,c.sha256) p ON true
+   WHERE c.scope_key=k.scope_key AND c.sha256=k.sha256 AND c.retain_until IS NOT NULL;
+  IF EXISTS (
+    SELECT FROM pg_temp.v036_drive_keys k
+     WHERE k.prior_until IS NOT NULL AND (
+       k.mode IS NULL OR k.mode NOT IN ('governance','compliance')
+       OR k.deadline IS NULL OR NOT isfinite(k.deadline)
+       OR k.deadline < k.prior_until
+       OR (isfinite(k.prior_applied) AND k.deadline < k.prior_applied))
+  ) THEN
+    RAISE EXCEPTION 'V036 cannot establish a finite Drive retention policy';
+  END IF;
+
+  -- Legacy receipts prove a date, never a compliance mode. Preserve their
+  -- longest finite date before discarding weaker or non-finite evidence.
+  UPDATE public.drive_chunks c
+     SET retain_until=k.deadline,
+         worm_applied_until=CASE WHEN k.mode='governance' AND isfinite(k.prior_applied)
+                                 THEN k.prior_applied END
+    FROM pg_temp.v036_drive_keys k
+   WHERE c.scope_key=k.scope_key AND c.sha256=k.sha256
+     AND c.retain_until=k.prior_until AND c.worm_applied_until IS NOT DISTINCT FROM k.prior_applied
+     AND k.deadline>now() AND (k.deadline>k.prior_until OR
+          (k.prior_applied IS NOT NULL AND (k.mode='compliance' OR NOT isfinite(k.prior_applied))));
+  IF EXISTS (
+    SELECT FROM pg_temp.v036_drive_keys k
+      LEFT JOIN public.drive_chunks c ON c.scope_key=k.scope_key AND c.sha256=k.sha256
+     WHERE k.deadline>now() AND (
+       c.retain_until IS DISTINCT FROM k.deadline OR c.worm_applied_until IS DISTINCT FROM
+         CASE WHEN k.mode='governance' AND isfinite(k.prior_applied) THEN k.prior_applied END)
+  ) THEN
+    RAISE EXCEPTION 'V036 failed to preserve Drive retention obligations';
+  END IF;
+END;
+$drive_retention$;
+SET LOCAL ROLE NONE;
+DROP TABLE pg_temp.v036_drive_keys;
+-- End V036 retained Drive content.
 
 -- This remains a direct owner session. No repair may leave cross-tenant
 -- execution active or alter the V035 evidence and mailbox isolation.

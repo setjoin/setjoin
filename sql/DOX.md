@@ -26,8 +26,10 @@ Before replacing functions or granting broad access, inspect existing grants.
 An unknown grantee, PUBLIC execution or grant option on a protected function
 blocks the transaction. The initial administrative load of an empty V035
 catalog removes first-load PUBLIC defaults. Only two historical Meet invokers
-can have that default when V036 itself runs. The eight worker-owned definers
-require a direct `setjoin_owner` grant. The app cannot call `blob_live_catalog`.
+can have that default when V036 itself runs. Every worker-owned definer
+requires a direct `setjoin_owner` grant. The app cannot call `blob_live_catalog`
+or `trg_drive_worm_policy_fn`. Preserve its existing grant on the worker-owned
+manifest refcount trigger. Only the app may invoke the scoped Seen command.
 Repair ordinary app and worker grants and restore the pinned function settings.
 The final matrix checks every direct grant and rejects extra settings.
 
@@ -37,6 +39,14 @@ run under caller privileges. Validate every proposed parent after locking
 the mailbox. For bounded calendar searches, resolve the series inside
 the owning calendar before counting and paging masters. [ContactCard/query](reducers/jmap_contact.sql)
 orders a mailbox's contacts by display name and then numeric ID before paging.
+[Chat replay](reducers/chat_message.sql) verifies the member before rejecting
+a cursor beyond the channel head.
+
+[Drive restore and retention](reducers/README.md#drive-object-retention-and-restore)
+keep the original chunk scope on historical sources and validate destination
+proof separately. Only the worker can invoke the two retention lookups.
+The migration reconciles retained GXP content once. Role repair verifies
+the exact policy and manifest trigger bindings without changing receipts.
 
 `smtp_outbound_claims` stores a worker's lease and per-recipient progress.
 The DDL owner retains this permanent table with forced RLS and zero policies.
@@ -50,7 +60,9 @@ and fresh installation with two provisioning passes. Check [reservation](tests/s
 [vacation responses](tests/vacation_delivery.pg),
 [settlement](tests/smtp_outbound_settle.pg), [recovery](tests/smtp_outbound_recover.pg),
 [durability](tests/smtp_queue_durability.pg), [direct grants](tests/rls_role_model.pg),
-[contact paging](tests/jmap_contact.pg), [COPY](tests/imap_batch_copy.pg),
+[contact paging](tests/jmap_contact.pg), [Seen](tests/jmap_email_set_seen.pg),
+[Chat cursors](tests/chat_seq_cursor.pg), [Drive retention](tests/drive_worm_global.pg),
+[restore scopes](tests/drive_restore_scopes.pg), [COPY](tests/imap_batch_copy.pg),
 [STORE](tests/imap_store_deleted.pg), [approval roots](tests/approval_mime_gc.pg),
 [mailbox hierarchy](tests/jmap_mailbox_hierarchy.pg), [calendar events](tests/jmap_calendar.pg),
 [Webcal](tests/calendar_subscription_refresh.pg), [Drive](tests/drive_bound_chunk_size_matches.pg)

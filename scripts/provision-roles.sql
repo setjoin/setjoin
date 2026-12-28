@@ -179,9 +179,20 @@ BEGIN
     ('public.calendar_subscription_refresh(bigint,bigint,jsonb)', false, true, false, false, false, NULL),
     ('public.calendar_subscription_create(bigint,bigint,text,text)', true, true, false, false, false, NULL),
     ('public.calendar_subscription_delete(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.clear_captions_if_unchanged(bigint,uuid,text)', false, true, false, false, false, NULL),
     ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true, false, false, false, NULL),
     ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_prepare(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_source(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_version(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.drive_file_restore_version_with_manifest(bigint,bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.drive_member_grant(bigint,bigint,bigint,text)', true, true, true, true, false, NULL),
+    ('public.drive_share_approval_decide(bigint,bigint,text,text)', true, true, true, true, false, NULL),
+    ('public.drive_space_worm_pending(bigint)', false, true, false, false, false, NULL),
+    ('public.drive_worm_pending(bigint)', true, true, true, true, false, NULL),
+    ('public.drive_worm_policy(text,text)', false, true, false, false, false, NULL),
     ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
     ('public.group_moderation_approval_decide(bigint,bigint,text,text)', true, true, false, false, false, 'app.smtp_moderation_replay=true'),
     ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
@@ -200,6 +211,7 @@ BEGIN
     ('public.jmap_email_recover(bigint,bigint[])', true, true, false, false, false, NULL),
     ('public.jmap_email_purge(bigint,bigint[],boolean)', true, true, false, false, false, NULL),
     ('public.purge_deleted_messages()', false, true, false, false, false, NULL),
+    ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_create(bigint,jsonb)', true, true, false, false, false, NULL),
@@ -269,6 +281,8 @@ BEGIN
     ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
     ('public.startup_recovery()', false, true, false, false, false, NULL),
     ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)', true, true, false, false, false, NULL),
+    ('public.trg_drive_vc_refcount_inc_fn()', true, true, true, true, false, NULL),
+    ('public.trg_drive_worm_policy_fn()', false, true, true, true, false, NULL),
     ('public.trg_outbound_queue_status_guard()', true, true, false, false, false, NULL)
   ) AS expected(signature, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting);
 
@@ -1726,6 +1740,43 @@ BEGIN
     RAISE EXCEPTION 'V036 requires cluster GRANT SET ON PARAMETER % TO setjoin_owner before schema apply or repair',
       v_missing_settings USING ERRCODE = '42501';
   END IF;
+  -- V036 Drive trigger bindings. Check function OIDs separately from the
+  -- deparsed event and predicate because the function prefix follows search_path.
+  IF NOT (
+    (SELECT count(*) = 4 AND bool_and(
+             c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity
+             AND NOT pg_catalog.pg_has_role('setjoin_app', c.relowner, 'MEMBER'))
+       FROM pg_catalog.pg_class c
+      WHERE c.oid IN (pg_catalog.to_regclass('public.drive_chunks'),
+                      pg_catalog.to_regclass('public.drive_file_versions'),
+                      pg_catalog.to_regclass('public.drive_version_chunks'),
+                      pg_catalog.to_regclass('public.drive_spaces')))
+    AND (SELECT count(*) = 2 AND bool_and((
+           t.tgenabled = 'O' AND NOT t.tgisinternal AND t.tgconstraint = 0 AND t.tgnargs = 0
+           AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL AND (
+             (t.tgrelid = pg_catalog.to_regclass('public.drive_version_chunks')
+              AND t.tgfoid = pg_catalog.to_regprocedure('public.trg_drive_vc_refcount_inc_fn()')
+              AND t.tgname = 'trg_drive_vc_refcount_inc' AND t.tgtype = 5
+              AND t.tgattr::text = '' AND t.tgqual IS NULL)
+             OR
+             (t.tgrelid = pg_catalog.to_regclass('public.drive_spaces')
+              AND t.tgfoid = pg_catalog.to_regprocedure('public.trg_drive_worm_policy_fn()')
+              AND t.tgname = 'trg_drive_worm_policy' AND t.tgtype = 17 AND t.tgqual IS NOT NULL
+              AND pg_catalog.split_part(pg_catalog.pg_get_triggerdef(t.oid), ' EXECUTE FUNCTION ', 1) =
+                  'CREATE TRIGGER trg_drive_worm_policy AFTER UPDATE OF classification, retention_days, worm_mode'
+                  || ' ON public.drive_spaces FOR EACH ROW WHEN (((new.classification = ''gxp''::text)'
+                  || ' AND (((old.classification IS DISTINCT FROM new.classification)'
+                  || ' OR (old.retention_days IS DISTINCT FROM new.retention_days))'
+                  || ' OR (old.worm_mode IS DISTINCT FROM new.worm_mode))))')
+           )) IS TRUE)
+       FROM pg_catalog.pg_trigger t
+      WHERE t.tgfoid IN (pg_catalog.to_regprocedure('public.trg_drive_vc_refcount_inc_fn()'),
+                         pg_catalog.to_regprocedure('public.trg_drive_worm_policy_fn()')))
+  ) THEN
+    RAISE EXCEPTION 'V036 requires isolated Drive data and exact retention triggers';
+  END IF;
+  -- End V036 Drive trigger bindings.
+
   -- V036 outbound delivery checkpoints. The owner alone controls DDL.
   -- Clear column privileges too, so a partial grant cannot expose tokens.
   REVOKE ALL ON TABLE public.smtp_outbound_claims FROM PUBLIC, setjoin_app, setjoin_worker;

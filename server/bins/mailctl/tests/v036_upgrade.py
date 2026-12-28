@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -33,6 +34,10 @@ RESERVE = "public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)"
 CONTACT = "public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)"
 LIVE = "public.blob_live_catalog()"
 LOBBY = "public.meeting_join_request_create(text,text,bigint)"
+POLICY = "public.trg_drive_worm_policy_fn()"
+REFCOUNT = "public.trg_drive_vc_refcount_inc_fn()"
+SEEN = "public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)"
+DRIVE_FAILURE = "V036 requires isolated Drive data and exact retention triggers"
 ACL_FAILURE = "V036 unexpected owner, settings or privileges"
 QUEUE_FAILURE = "V036 requires persistent queues, matching defaults and an available outbound ID"
 SEQUENCE = "public.outbound_queue_id_seq"
@@ -121,6 +126,51 @@ INSERT INTO public.contacts(id,addressbook_id,vcard_uid,display_name)
 SELECT n,73631,'card-'||n,'Same name' FROM generate_series(73703,73701,-1) n ORDER BY n DESC;
 INSERT INTO public.contacts(id,addressbook_id,vcard_uid,display_name)
 VALUES (73700,73632,'foreign','Same name'),(73704,73631,'first','A');
+
+-- Model a V035 global branch shared across two GXP spaces. The Chat
+-- attachment belongs only to its ordinary Drive satellite. Rollout stays off.
+INSERT INTO public.chat_channels
+    (id,kind,name,created_by,classification,retention_days,worm_mode,change_seq)
+OVERRIDING SYSTEM VALUE VALUES (73640,'channel','Drive satellite',73601,'gxp',90,'compliance',1);
+INSERT INTO public.chat_channel_members(channel_id,user_id,role) VALUES (73640,73601,'owner');
+INSERT INTO public.chat_messages(id,channel_id,seq,author_id,body)
+OVERRIDING SYSTEM VALUE VALUES (73649,73640,1,73601,'attachment');
+INSERT INTO public.drive_spaces
+    (id,name,owner_user_id,classification,retention_days,worm_mode,chat_channel_id)
+OVERRIDING SYSTEM VALUE VALUES
+    (73641,'Long',73601,'gxp',90,'governance',NULL),
+    (73642,'Strict',73601,'gxp',30,'compliance',NULL),
+    (73643,'Chat',73601,'regular',NULL,NULL,73640);
+INSERT INTO public.drive_nodes(id,space_id,kind,name,created_by) OVERRIDING SYSTEM VALUE
+SELECT s.id+10,s.id,'file','file.bin',s.owner_user_id FROM public.drive_spaces s
+ WHERE s.owner_user_id=73601 AND s.id IN (73641,73642,73643);
+INSERT INTO public.drive_files(node_id,space_id,size_bytes)
+SELECT n.id,n.space_id,10 FROM public.drive_nodes n
+ WHERE n.created_by=73601 AND n.space_id IN (73641,73642,73643);
+INSERT INTO public.drive_file_versions
+    (id,file_node_id,space_id,content_sha256,size_bytes,author_user_id,created_at)
+OVERRIDING SYSTEM VALUE
+SELECT v.id,v.space+10,v.space,repeat(v.digest,64),10,s.owner_user_id,now()-v.age*interval '1 day'
+  FROM (VALUES (73661,73641,'1',0),(73662,73642,'1',0),(73663,73641,'2',0),
+               (73664,73641,'3',0),(73665,73642,'4',0),(73666,73642,'5',100),
+               (73667,73643,'7',0),(73668,73642,'1',0),(73669,73641,'9',0))
+       AS v(id,space,digest,age)
+  JOIN public.drive_spaces s ON s.id=v.space AND s.owner_user_id=73601;
+INSERT INTO public.drive_chunks(scope_key,sha256,size_bytes,storage_ref,retain_until,worm_applied_until)
+SELECT scope,repeat(digest,64),10,'drive/'||scope||'/'||repeat(digest,64),
+       now()+term*interval '1 day',
+       CASE WHEN digest='9' THEN 'infinity'::timestamptz ELSE now()+proof*interval '1 day' END
+  FROM (VALUES ('g','1',40,120),('g','2',10,10),('g','3',90,90),('g','4',NULL,NULL),
+               ('g','5',-15,-15),('g','6',10,10),('g','7',45,45),('s73642','1',55,55),
+               ('g','9',95,NULL)) AS keys(scope,digest,term,proof);
+INSERT INTO public.drive_version_chunks(version_id,ordinal,scope_key,chunk_sha256)
+SELECT v.id,0,CASE WHEN v.id=73668 THEN 's73642' ELSE 'g' END,v.content_sha256
+  FROM public.drive_file_versions v
+ WHERE v.author_user_id=73601 AND v.id BETWEEN 73661 AND 73669;
+INSERT INTO public.drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256)
+VALUES (73662,'preview',0,'g',repeat('6',64));
+INSERT INTO public.chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+VALUES (73640,73649,73653,73667,'file.bin',10);
 
 INSERT INTO public.calendars(id,mailbox_id,name)
 VALUES (73621,73611,'Subscribed'),(73622,73612,'Mismatched'),(73623,73611,'Ordinary');
@@ -278,27 +328,35 @@ def check_state(dsn, worker, *, upgraded):
     """) == "t", "missing V036 stable contact paging or invoker authority"
 
 
-DEFINERS = f"""
-    SELECT count(*)=8 AND bool_and(
+DEFINERS = """
+    WITH expected(signature, app_entry) AS (VALUES
+        ('public.blob_live_catalog()', false),
+        ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
+        ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
+        ('public.drive_share_approval_decide(bigint,bigint,text,text)', true),
+        ('public.drive_worm_pending(bigint)', true),
+        ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
+        ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
+        ('public.meeting_join_request_create(text,text,bigint)', true),
+        ('public.meeting_join_request_poll(text,bigint,text)', true),
+        ('public.meeting_local_capture_lease_expire(integer)', true),
+        ('public.meeting_participant_event(uuid,text,text,timestamptz)', true),
+        ('public.trg_drive_vc_refcount_inc_fn()', true),
+        ('public.trg_drive_worm_policy_fn()', false)
+    )
+    SELECT count(*)=(SELECT count(*) FROM expected) AND bool_and(
         p.proowner='setjoin_worker'::regrole AND p.prosecdef
+        AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
         AND NOT has_function_privilege('public',p.oid,'EXECUTE')
-        AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=(r.signature<>'{LIVE}')
-        AND (SELECT count(*)=CASE WHEN r.signature='{LIVE}' THEN 2 ELSE 3 END
+        AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=r.app_entry
+        AND (SELECT count(*)=2+r.app_entry::integer
                  AND bool_and(g.grantor=p.proowner AND NOT g.is_grantable
                               AND g.privilege_type='EXECUTE')
                  AND count(*) FILTER (WHERE g.grantee='setjoin_owner'::regrole)=1
                  AND count(*) FILTER (WHERE g.grantee='setjoin_worker'::regrole)=1
-                 AND count(*) FILTER (WHERE g.grantee='setjoin_app'::regrole)
-                     =CASE WHEN r.signature='{LIVE}' THEN 0 ELSE 1 END
+                 AND count(*) FILTER (WHERE g.grantee='setjoin_app'::regrole)=r.app_entry::integer
                FROM aclexplode(p.proacl) g) IS TRUE)
-    FROM (VALUES
-        ('{LIVE}'),('{COPY}'),('{LOBBY}'),
-        ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)'),
-        ('public.guest_set_status(bigint,bigint,text,timestamptz)'),
-        ('public.meeting_join_request_poll(text,bigint,text)'),
-        ('public.meeting_local_capture_lease_expire(integer)'),
-        ('public.meeting_participant_event(uuid,text,text,timestamptz)')
-    ) r(signature) JOIN pg_proc p ON p.oid=to_regprocedure(r.signature)
+    FROM expected r JOIN pg_proc p ON p.oid=to_regprocedure(r.signature)
 """
 
 
@@ -368,6 +426,34 @@ OUTBOUND = """
 """
 
 
+def drive_state(dsn):
+    return json.loads(sql(dsn, """
+        SELECT jsonb_object_agg(c.scope_key||':'||left(c.sha256,1), to_jsonb(c))
+          FROM public.drive_chunks c WHERE EXISTS (
+            SELECT FROM public.drive_version_chunks vc
+              JOIN public.drive_file_versions v ON v.id=vc.version_id
+             WHERE v.author_user_id=73601 AND v.space_id IN (73641,73642,73643)
+               AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256
+          )
+    """))
+
+
+def check_drive_backfill(before, after):
+    assert set(before) == {"g:1", "g:2", "g:3", "g:4", "g:5", "g:6", "g:7", "s73642:1", "g:9"}
+    expected = {key: dict(row) for key, row in before.items()}
+    assert expected["g:1"]["ref_count"] == 2
+    assert all(not row["worm_pending"] for row in before.values())
+    # The shared key keeps the longest finite promise. A separate local
+    # object with the same digest retains its own, shorter deadline.
+    expected["g:1"]["retain_until"] = before["g:1"]["worm_applied_until"]
+    for key in ("g:1", "s73642:1", "g:9"):
+        expected[key].update(worm_applied_until=None, worm_pending=True)
+    expected["g:2"].update(retain_until=before["g:3"]["retain_until"], worm_pending=True)
+    # Check every field of the settled, unretained, expired, preview and
+    # Chat-only controls, including original storage keys and refcounts.
+    assert after == expected
+
+
 def refusal_state(dsn, upgraded):
     """Include all catalog grants, definitions, queue defaults and ledger stamps."""
     catalog = sql(dsn, """
@@ -386,14 +472,15 @@ def refusal_state(dsn, upgraded):
               WHERE c.relnamespace='public'::regnamespace AND a.attnum>0
                 AND (a.attacl IS NOT NULL OR d.oid IS NOT NULL)),
             (SELECT jsonb_agg(t ORDER BY t.oid) FROM pg_trigger t
-              WHERE t.tgrelid='public.outbound_queue'::regclass),
+              WHERE t.tgrelid IN ('public.outbound_queue'::regclass,
+                                  'public.drive_version_chunks'::regclass,'public.drive_spaces'::regclass)),
             (SELECT nspacl FROM pg_namespace WHERE nspname='public'),
             (SELECT jsonb_agg(a ORDER BY a.oid) FROM pg_default_acl a),
             (SELECT jsonb_build_array(last_value,is_called,log_cnt) FROM public.outbound_queue_id_seq),
             (SELECT to_jsonb(m) FROM pg_sequence m WHERE m.seqrelid='public.outbound_queue_id_seq'::regclass))
     """)
     claims = sql(dsn, "SELECT jsonb_agg(c ORDER BY queue_id) FROM public.smtp_outbound_claims c") if upgraded else None
-    return snapshot(dsn), catalog, claims
+    return snapshot(dsn), catalog, claims, drive_state(dsn)
 
 
 def inspect_target(owner, valid):
@@ -441,6 +528,77 @@ def reject_drift(dsn, owner, run, damage, repair, failure, *, upgraded, local=Tr
         inspect_target(owner, True)
 
 
+def apply_while_acknowledging(dsn, worker, run):
+    """A previous worker extends its receipt while V036 waits on the exact key."""
+    with ThreadPoolExecutor(max_workers=1) as pool, subprocess.Popen(
+        ["psql", clean_dsn(worker), "-XwqAt", "-v", "ON_ERROR_STOP=1"],
+        env=pg_env(worker), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as writer:
+        try:
+            writer.stdin.write("""
+                BEGIN;
+                SELECT pg_backend_pid() FROM pg_advisory_xact_lock(
+                    hashtextextended('drive-chunk:g:'||repeat('1',64),0));
+            """)
+            writer.stdin.flush()
+            pid = int(writer.stdout.readline())
+            result = pool.submit(run)
+            sql(dsn, f"""
+                DO $wait$
+                BEGIN
+                    FOR attempt IN 1..1000 LOOP
+                        IF EXISTS (
+                            SELECT FROM pg_locks l WHERE l.locktype='advisory' AND NOT l.granted
+                               AND {pid}=ANY(pg_blocking_pids(l.pid))
+                        ) THEN RETURN; END IF;
+                        PERFORM pg_sleep(0.01);
+                    END LOOP;
+                    RAISE EXCEPTION 'V036 did not wait for the Drive storage worker';
+                END;
+                $wait$;
+            """)
+            writer.stdin.write("""
+                UPDATE public.drive_chunks c
+                   SET worm_applied_until=c.worm_applied_until+interval '1 day'
+                 WHERE c.scope_key='g' AND c.sha256=repeat('1',64)
+                RETURNING to_jsonb(c);
+                COMMIT;
+            """)
+            writer.stdin.flush()
+            receipt = json.loads(writer.stdout.readline())
+        finally:
+            writer.stdin.close()
+            assert writer.wait(timeout=10) == 0
+        return result.result(), receipt
+
+
+def exercise_drive_drift(dsn, owner, run, *, upgraded):
+    table = "public.drive_version_chunks"
+    name = "trg_drive_vc_refcount_inc"
+    reject_drift(
+        dsn, owner, run, f"ALTER TABLE {table} DISABLE TRIGGER {name}",
+        f"ALTER TABLE {table} ENABLE TRIGGER {name}", DRIVE_FAILURE,
+        upgraded=upgraded, local=upgraded,
+    )
+    if not upgraded:
+        return
+    prefix = "CREATE OR REPLACE TRIGGER trg_drive_worm_policy"
+    source = (ROOT / "sql/reducers/trg_drive_worm_policy_fn.sql").read_text(encoding="utf-8")
+    trigger = source[source.index(prefix):]
+    for broken in (
+        trigger.replace("classification,retention_days,worm_mode ON", "classification ON"),
+        trigger.replace("NEW.classification='gxp'", "NEW.classification='regular'"),
+        trigger.replace(POLICY, REFCOUNT),
+    ):
+        assert broken != trigger
+        reject_drift(dsn, owner, run, broken, trigger, DRIVE_FAILURE, upgraded=True)
+    reject_drift(
+        dsn, owner, run,
+        f"CREATE TRIGGER duplicate_refcount AFTER INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {REFCOUNT}",
+        f"DROP TRIGGER duplicate_refcount ON {table}", DRIVE_FAILURE, upgraded=True,
+    )
+
+
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
     """Preexisting ACLs survive CREATE OR REPLACE. Never conceal a delegated right."""
     cases = [
@@ -452,10 +610,14 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (LOBBY, "setjoin_app", True),
         (LIVE, "pg_monitor", False),
         (LIVE, "setjoin_owner", True),
+        (REFCOUNT, "setjoin_app", True),
     ]
     if upgraded:
         cases.extend([
             (LIVE, "PUBLIC", False),
+            (POLICY, "PUBLIC", False),
+            (POLICY, "pg_monitor", False),
+            (SEEN, "setjoin_app", True),
             (COPY, "pg_monitor", False),
             (COPY, "setjoin_app", True),
             (RESERVE, "setjoin_owner", False),
@@ -745,6 +907,7 @@ def rehearse(binary, dsn, owner, app, worker):
     load_owned_catalog(dsn, CATALOG[:35])
     sql(dsn, SEED)
     before = snapshot(dsn)
+    before_drive = drive_state(dsn)
     assert [len(rows) for rows in json.loads(before)[:6]] == [1, 7, 3, 1, 1, 35]
     check_state(dsn, worker, upgraded=False)
 
@@ -753,6 +916,7 @@ def rehearse(binary, dsn, owner, app, worker):
     assert snapshot(dsn) == before
     check_state(dsn, worker, upgraded=False)
 
+    exercise_drive_drift(dsn, owner, run, upgraded=False)
     exercise_grant_drift(dsn, owner, run, upgraded=False)
     exercise_queue_drift(dsn, owner, run, upgraded=False)
     assert snapshot(dsn) == before
@@ -822,13 +986,27 @@ def rehearse(binary, dsn, owner, app, worker):
         DROP FUNCTION public.v036_abort();
     """)
 
-    assert f"  applied {CATALOG[35][1]}\n" in run()
+    assert drive_state(dsn) == before_drive
+    output, late = apply_while_acknowledging(dsn, worker, run)
+    assert f"  applied {CATALOG[35][1]}\n" in output
+    assert late["worm_applied_until"] > before_drive["g:1"]["worm_applied_until"]
+    before_drive["g:1"] = late
+    check_drive_backfill(before_drive, drive_state(dsn))
+    # Provisioning must never repeat the one-time invalidation after the
+    # upgraded storage worker obtains a fresh compliance acknowledgement.
+    sql(worker, """
+        UPDATE public.drive_chunks SET worm_applied_until=retain_until
+         WHERE scope_key='g' AND sha256=repeat('1',64) AND worm_pending
+    """)
+    acknowledged = drive_state(dsn)
+    assert not acknowledged["g:1"]["worm_pending"]
     installed_snapshot = snapshot(dsn)
     check_preserved(before, installed_snapshot)
     check_state(dsn, worker, upgraded=True)
     exercise_reducers(app, worker)
     inspect_target(owner, True)
     exercise_queue_drift(dsn, owner, run, upgraded=True)
+    exercise_drive_drift(dsn, owner, run, upgraded=True)
     exercise_authority_drift(dsn, owner, run)
     assert snapshot(dsn) == installed_snapshot
     exercise_checkpoint(dsn, app, worker)
@@ -838,7 +1016,7 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_grant_drift(dsn, owner, run, upgraded=True)
     assert live_claim(worker) == checkpoint
     # Effective owner access through membership must not hide missing direct grants.
-    for function in (LIVE, COPY):
+    for function in (LIVE, COPY, POLICY, REFCOUNT):
         sql(owner, f"REVOKE EXECUTE ON FUNCTION {function} FROM setjoin_owner")
         assert sql(owner, f"SELECT has_function_privilege(current_user,'{function}','EXECUTE')") == "t"
         inspect_target(owner, False)
@@ -847,7 +1025,9 @@ def rehearse(binary, dsn, owner, app, worker):
         assert sql(owner, DEFINERS) == "t"
     sql(owner, f"""
         REVOKE EXECUTE ON FUNCTION {CONTACT} FROM setjoin_app, setjoin_worker;
-        GRANT EXECUTE ON FUNCTION {LIVE} TO setjoin_app;
+        GRANT EXECUTE ON FUNCTION {LIVE}, {POLICY} TO setjoin_app;
+        GRANT EXECUTE ON FUNCTION {SEEN} TO setjoin_worker;
+        REVOKE EXECUTE ON FUNCTION {REFCOUNT} FROM setjoin_app;
         GRANT EXECUTE ON FUNCTION public.imap_store_deleted(bigint,bigint,bigint[],boolean) TO setjoin_worker;
         GRANT SELECT (token) ON public.smtp_outbound_claims TO setjoin_app;
         GRANT EXECUTE ON FUNCTION public.startup_recovery() TO setjoin_app;
@@ -866,6 +1046,7 @@ def rehearse(binary, dsn, owner, app, worker):
     assert run() == "database schema is up to date (version 36)\n"
     assert sql(dsn, stamps) == installed
     assert snapshot(dsn) == with_claim
+    assert drive_state(dsn) == acknowledged
     assert live_claim(worker) == checkpoint
     check_state(dsn, worker, upgraded=True)
     check_parameter_bootstrap(dsn, owner)

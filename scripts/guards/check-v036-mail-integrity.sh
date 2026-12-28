@@ -25,8 +25,11 @@ upgrade = "docs/guides/UPGRADE.md"
 loader = "scripts/load-test-schema.sh"
 deployment = "scripts/deploy/unified-deployment-d2.sh"
 preimage = "server/bins/mailctl/tests/schema_preimage.py"
+rehearsal = "server/bins/mailctl/tests/v036_upgrade.py"
+roles_test = "sql/tests/rls_role_model.pg"
+policy = "sql/reducers/trg_drive_worm_policy_fn.sql"
 inputs = {p: read(p) for p in (migration, provision, ownership, worker, transfer, manifest, upgrade,
-                               loader, deployment, preimage)}
+                               loader, deployment, preimage, rehearsal, roles_test, policy)}
 source = re.compile(r"^-- Source: (sql/reducers/\w+\.sql)$", re.M)
 for path in source.findall(inputs[migration]):
     inputs[path] = read(path)
@@ -153,6 +156,52 @@ def check(files):
             "public.outbound_queue_hot h JOIN public.outbound_queue q USING (id)")
     for path in (provision, ownership):
         require(queue in " ".join(files[path].split()), f"queue verification differs in {path}")
+    drive = between(ddl, "-- V036 Drive trigger bindings.", "-- End V036 Drive trigger bindings.")
+    require(drive in local, "installer Drive verification differs")
+    bindings = " ".join(between(drive, "  IF NOT (\n", "\n  ) THEN").split())
+    require(bindings in " ".join(files[ownership].split()), "operator Drive verification differs")
+    ordered(bindings, "c.relrowsecurity AND c.relforcerowsecurity",
+            "count(*) = 2 AND bool_and", "t.tgenabled = 'O'", "t.tgconstraint = 0 AND t.tgnargs = 0",
+            "public.drive_version_chunks", "public.trg_drive_vc_refcount_inc_fn()",
+            "t.tgname = 'trg_drive_vc_refcount_inc' AND t.tgtype = 5",
+            "t.tgattr::text = '' AND t.tgqual IS NULL", "public.drive_spaces",
+            "public.trg_drive_worm_policy_fn()", "t.tgname = 'trg_drive_worm_policy' AND t.tgtype = 17",
+            "pg_catalog.pg_get_triggerdef(t.oid)", "AFTER UPDATE OF classification, retention_days, worm_mode",
+            "FOR EACH ROW WHEN (((new.classification = ''gxp''::text)",
+            "old.classification IS DISTINCT FROM new.classification",
+            "old.retention_days IS DISTINCT FROM new.retention_days",
+            "old.worm_mode IS DISTINCT FROM new.worm_mode")
+    trigger = "CREATE OR REPLACE TRIGGER trg_drive_worm_policy"
+    ordered(files[policy], "DO $policy_owner$", "PERFORM public.apply_worker_ownership(",
+            "REVOKE ALL ON FUNCTION public.trg_drive_worm_policy_fn() FROM PUBLIC, setjoin_app;",
+            "$policy_owner$;", trigger)
+    require(trigger + files[policy].split(trigger,1)[1].rstrip() in ddl, "policy trigger differs from reload")
+    require("apply_worker_ownership(" not in ddl, "migration cannot run the app-granting ownership helper")
+    ordered(ddl, "CREATE OR REPLACE FUNCTION public.trg_drive_worm_policy_fn()",
+            "-- End V036 canonical reducers.", trigger, "$v036_acl$;", "-- V036 retained Drive content.",
+            "LOCK TABLE public.drive_file_versions, public.drive_version_chunks IN SHARE MODE",
+            "SET LOCAL ROLE setjoin_worker;", "DO $drive_retention$",
+            "current_setting('transaction_isolation') <> 'read committed'",
+            "c.retain_until IS NOT NULL AND EXISTS", "s.classification='gxp'",
+            "vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256",
+            "vc.stream='content' AND vc.scope_key IN ('g','s'||s.id)",
+            "FROM pg_temp.v036_drive_keys ORDER BY scope_key,sha256",
+            "pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(",
+            "'drive-chunk:'||v_key.scope_key||':'||v_key.sha256,0",
+            "ORDER BY c.scope_key,c.sha256 FOR UPDATE OF c;",
+            "prior_until=c.retain_until, prior_applied=c.worm_applied_until",
+            "LEFT JOIN LATERAL public.drive_worm_policy(c.scope_key,c.sha256)",
+            "c.retain_until IS NOT NULL", "NOT isfinite(k.deadline)",
+            "isfinite(k.prior_applied) AND k.deadline < k.prior_applied",
+            "UPDATE public.drive_chunks c", "retain_until=k.deadline",
+            "CASE WHEN k.mode='governance' AND isfinite(k.prior_applied)",
+            "c.scope_key=k.scope_key AND c.sha256=k.sha256",
+            "c.retain_until=k.prior_until AND c.worm_applied_until IS NOT DISTINCT FROM k.prior_applied",
+            "k.deadline>now()", "k.mode='compliance' OR NOT isfinite(k.prior_applied)",
+            "$drive_retention$;", "SET LOCAL ROLE NONE;", "DROP TABLE pg_temp.v036_drive_keys;",
+            "INSERT INTO public.schema_migrations (version) VALUES (36);")
+    require("v036_drive_keys" not in local and "$drive_retention$" not in local,
+            "re-provisioning must never clear a later acknowledgement")
     checkpoint = between(ddl, "-- V036 outbound delivery checkpoints.", "-- End V036 outbound delivery checkpoints.")
     require(checkpoint in files[provision], "checkpoint role repair differs from migration")
     checks = " ".join(between(checkpoint, "  IF NOT (\n", "\n  ) THEN").split())
@@ -203,11 +252,53 @@ def check(files):
     ordered(installed["jmap_contact_query"][0], "ab.mailbox_id = $1",
             "c.display_name ASC, c.id ASC", "WHERE %s ORDER BY %s LIMIT %s OFFSET %s",
             "v_where, v_order, p_limit, p_position", "USING p_mailbox_id")
-    definers = re.findall(r"'public\.(\w+)\([^']*\)', (?:true|false), true, true, true,", values)
-    require(sorted(definers) == sorted(["blob_live_catalog", "drive_bound_chunk_size_matches",
+    definers = re.findall(r"\('(public\.\w+\([^']*\))', (true|false), true, true, true,", values)
+    definer_names = {sig.split("(")[0].removeprefix("public.") for sig, _ in definers}
+    require(definer_names == {"blob_live_catalog", "drive_bound_chunk_size_matches",
+            "drive_member_grant", "drive_share_approval_decide", "drive_worm_pending",
             "guest_set_status", "imap_batch_copy", "meeting_join_request_create",
-            "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event"]),
-            "unexpected worker definer inventory")
+            "meeting_join_request_poll", "meeting_local_capture_lease_expire", "meeting_participant_event",
+            "trg_drive_vc_refcount_inc_fn", "trg_drive_worm_policy_fn"}, "unexpected worker definer inventory")
+    require({sig for sig,app in definers if app=="false"} ==
+            {"public.blob_live_catalog()", "public.trg_drive_worm_policy_fn()"},
+            "only the live catalog and the policy trigger deny app execution among V036 definers")
+    for path in (roles_test, rehearsal):
+        cases = between(files[path], "WITH expected(signature, app_entry) AS (VALUES", "SELECT ")
+        tested = re.findall(r"\('(public\.\w+\([^']*\))', (true|false)\)", cases)
+        require(Counter(tested)==Counter(definers), f"incomplete direct-grant proof in {path}")
+    for signature in ("chat_messages_page(bigint,bigint,bigint,bigint,bigint)",
+                      "drive_branch_resolve(bigint,bigint,text,text)",
+                      "drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)",
+                      "drive_file_restore_prepare(bigint,bigint,jsonb)",
+                      "drive_file_restore_source(bigint,bigint,bigint)",
+                      "drive_file_restore_version(bigint,bigint,bigint,bigint,text,text,bigint)",
+                      "drive_file_restore_version_with_manifest(bigint,bigint,jsonb)"):
+        require(f"('public.{signature}', true, true, false, false, false, NULL)" in values,
+                f"{signature} must remain an app and worker invoker")
+    for signature in ("drive_worm_policy(text,text)", "drive_space_worm_pending(bigint)"):
+        require(f"('public.{signature}', false, true, false, false, false, NULL)" in values,
+                f"{signature} must remain a worker-only invoker")
+    require("('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false, "
+            "false, false, false, NULL)" in values, "Seen must remain an app-only invoker")
+    ordered(installed["jmap_email_set_seen"][0], "v_actor IS DISTINCT FROM p_actor_user_id",
+            "p_mailbox_id FOR UPDATE", "public.rls_mailbox_delegate_for_current_user(",
+            "jsonb_build_object('keywords/$seen'", "public.jmap_email_set_update(")
+    ordered(installed["chat_messages_page"][0], "p_user_id::text IS DISTINCT FROM v_actor",
+            "m.channel_id = p_channel_id AND m.user_id = p_user_id",
+            "p_since_seq > v_high_water", "ERRCODE='BZ011'")
+    ordered(installed["drive_worm_policy"][0], "vc.stream='content'", "max(until_at)",
+            "bool_or(worm_mode='compliance')", "greatest(c.retain_until,r.until_at,",
+            "CASE WHEN isfinite(c.worm_applied_until) THEN c.worm_applied_until END")
+    ordered(installed["drive_file_put_version"][0], "v_saved_at+make_interval(days=>v_ret)>now()",
+            "vc.version_id=v_vid AND vc.stream='content'", "GROUP BY vc.scope_key ORDER BY vc.scope_key",
+            "ORDER BY m.c->>'sha256',m.ord")
+    ordered(installed["drive_file_restore_source"][0], "public.drive_tree_lock(v_space)",
+            "public.drive_require_node_mutation_capability(", "'scope',vc.scope_key",
+            "vc.scope_key IN ('g',v_source.scope_key)", "vc.version_id=p_source_version_id")
+    ordered(installed["drive_file_restore_prepare"][0], "public.drive_file_restore_source(",
+            "pg_advisory_xact_lock(hashtextextended(", "public.drive_file_restore_version_with_manifest(")
+    for name in ("drive_share_approval_decide", "drive_member_grant"):
+        require("public.drive_space_worm_pending(" in installed[name][0], f"{name} lost pending gate")
     ordered(installed["jmap_mailbox_parent_valid"][0], "STABLE SECURITY INVOKER",
             "v_max_depth CONSTANT INT := 64", "t.id <> ALL(a.visited)",
             "FROM ancestors WHERE parent_id IS NULL", "FROM subtree WHERE depth > v_max_depth")
@@ -294,6 +385,18 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (policy, "FROM PUBLIC, setjoin_app;", "FROM PUBLIC;"),
+        (migration, "NEW.classification='gxp' AND (OLD.classification,OLD.retention_days",
+                    "NEW.classification='gxp' AND (NEW.classification,OLD.retention_days"),
+        (migration, "k.deadline>now() AND (k.deadline>k.prior_until", "k.deadline>k.prior_until AND (true"),
+        (migration, "ORDER BY c.scope_key,c.sha256 FOR UPDATE OF c;",
+                    "ORDER BY c.sha256 FOR UPDATE OF c;"),
+        (ownership, "t.tgname = 'trg_drive_worm_policy' AND t.tgtype = 17", "t.tgtype = 17"),
+        (provision, "trg_drive_vc_refcount_inc_fn()', true, true", "trg_drive_vc_refcount_inc_fn()', false, true"),
+        (roles_test, "trg_drive_worm_policy_fn()', false", "trg_drive_worm_policy_fn()', true"),
+        (rehearsal, "drive_worm_pending(bigint)', true", "drive_worm_pending(bigint)', false"),
+        (ownership, "jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false",
+                    "jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, true"),
         (loader, "$PG --single-transaction -f provision-roles.sql", "$PG -f provision-roles.sql"),
         (deployment, "--single-transaction -f -", "-f -"),
         (preimage, '"--file", "-", stdin=local', "stdin=local"),

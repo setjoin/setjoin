@@ -408,7 +408,11 @@ in-flight checkpoint across repeated provisioning. Inspect the target
 without repairing it first. Exercise extra direct grants and grant options
 on invokers and definers. Compare the ledger, data, definitions, grants and
 queue state after rejected upgrades, standalone grants and operator retries.
-Run it with the candidate mailctl binary before any current reducer reload.
+The rehearsal waits for a concurrent worker acknowledgement on a shared
+Drive key and checks the restored deadline, newly pending compliance locks,
+untouched controls and rejected trigger changes. Later provisioning must
+preserve the worker's new receipt. Run it with the candidate mailctl binary
+before any current reducer reload.
 
 The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
 and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).

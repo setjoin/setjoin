@@ -581,10 +581,14 @@ First verify the [cluster parameter grants](../docs/guides/UPGRADE.md#function-s
 for `setjoin_owner`. Keep function declarations, dispatch settings and
 runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
 
-1. Pause submission, queue drains, scheduled release, Webcal fetches and
-   destructive blob cleanup. Keep approval releases paused until all referenced
-   MIME is available. Budget a maintenance window for exclusive queue locks,
-   a temporary copy of hot rows, the table and index rewrite and its WAL.
+1. Pause submission, queue drains, scheduled release, Webcal fetches,
+   Drive writes, Object Lock workers and destructive blob cleanup. Keep
+   approval releases paused until all referenced MIME is available. Budget
+   for exclusive queue locks, a temporary copy of hot rows, the table and
+   index rewrite and its WAL. Drive repair uses READ COMMITTED, shared locks
+   on versions and manifests, and one transaction advisory lock and one
+   row lock per distinct retained GXP content key. Check capacity for
+   those locks and the temporary key list before applying.
 2. Reconcile the two queues by ID and non-null deduplication key. Check
    historical delivery evidence before acting on any apparent loss. Inspect
    both owner and delegated pending or approved requests. Check canonical
@@ -606,7 +610,16 @@ runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
    next refresh gets a complete feed. Missing event ETags and affected
    master tags are repaired together. Changed calendars advance state and
    publish a resync. Mismatched owners receive no repair.
-5. Reapply role provisioning twice and verify the [permissions and checks](DOX.md#mail-integrity-and-upgrade-v036).
+5. [Drive retention](#drive-version-checkouts) repair runs once under the
+   worker role. It reserves physical keys in scope and digest order, locks
+   the matching rows, then reads current policy and acknowledgements again.
+   Retain the longest finite deadline. A legacy date alone cannot prove
+   compliance mode. Live compliance keys and keys with non-finite evidence
+   need a new acknowledgement. A valid governance receipt survives a term
+   extension and the remaining interval stays pending. Unretained history,
+   settled expired windows, previews and Chat-only keys remain untouched.
+   Resume the compatible Object Lock worker to settle pending keys.
+6. Reapply role provisioning twice and verify the [permissions and checks](DOX.md#mail-integrity-and-upgrade-v036).
    Deploy compatible SMTP, IMAP and cleanup workers together. Verify protected
    heads, durable commit settings, both persistent queue heaps, the shared
    sequence and object availability before resuming producers and delivery.

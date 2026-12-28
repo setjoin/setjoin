@@ -46,8 +46,11 @@ after the broad grants. The owner pass checks for unexpected grantees,
 grant options and PUBLIC execution before those grants. A failed repair
 rolls back the whole pass. Source inspection permits repair of ordinary
 app and worker grants. Target verification compares all direct EXECUTE
-grants, including the eight worker definers' explicit `setjoin_owner`
-grants. It checks definer ownership, search path, UTC and the function-local
+grants, including each worker definer's explicit `setjoin_owner` grant.
+The Drive check verifies forced RLS and both trigger bindings, including
+the exact policy columns and condition. Keep app execution for the existing
+refcount trigger and deny it for the policy trigger. Verification also
+checks definer ownership, search path, UTC and the function-local
 SMTP dispatch, vacation and moderation replay settings. Both queue ID
 defaults must use the same permanent, non-cycling sequence owned by the
 cold queue. The next value must exceed the highest ID in either heap.

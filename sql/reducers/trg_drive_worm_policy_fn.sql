@@ -42,7 +42,14 @@ BEGIN
 END;
 $$;
 
-SELECT public.apply_worker_ownership('public.trg_drive_worm_policy_fn()'::regprocedure);
+-- Keep the helper's broad default grant and the trigger-only restriction
+-- in one statement, including during a standalone fixed-point reload.
+DO $policy_owner$
+BEGIN
+  PERFORM public.apply_worker_ownership('public.trg_drive_worm_policy_fn()'::regprocedure);
+  REVOKE ALL ON FUNCTION public.trg_drive_worm_policy_fn() FROM PUBLIC, setjoin_app;
+END;
+$policy_owner$;
 CREATE OR REPLACE TRIGGER trg_drive_worm_policy
 AFTER UPDATE OF classification,retention_days,worm_mode ON public.drive_spaces
 FOR EACH ROW WHEN (

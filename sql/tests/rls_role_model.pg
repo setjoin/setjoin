@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(14);
+SELECT plan(16);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -102,12 +102,17 @@ SELECT is(
 WITH expected(signature, app_entry) AS (VALUES
   ('public.blob_live_catalog()', false),
   ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
+  ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
+  ('public.drive_share_approval_decide(bigint,bigint,text,text)', true),
+  ('public.drive_worm_pending(bigint)', true),
   ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
   ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
   ('public.meeting_join_request_create(text,text,bigint)', true),
   ('public.meeting_join_request_poll(text,bigint,text)', true),
   ('public.meeting_local_capture_lease_expire(integer)', true),
-  ('public.meeting_participant_event(uuid,text,text,timestamptz)', true)
+  ('public.meeting_participant_event(uuid,text,text,timestamptz)', true),
+  ('public.trg_drive_vc_refcount_inc_fn()', true),
+  ('public.trg_drive_worm_policy_fn()', false)
 )
 SELECT is(
   (SELECT count(*)
@@ -121,7 +126,8 @@ SELECT is(
                           ELSE ARRAY['setjoin_owner','setjoin_worker'] END
               AND bool_and(g.privilege_type='EXECUTE' AND NOT g.is_grantable AND g.grantor=p.proowner)
              FROM aclexplode(p.proacl) g)),
-  8::bigint, 'all worker definers have direct owner execution, no delegation and explicit callers');
+  (SELECT count(*) FROM expected),
+  'all worker definers have direct owner execution, no delegation and explicit callers');
 
 SELECT ok(
   (SELECT NOT p.prosecdef AND p.proowner=c.relowner
@@ -144,6 +150,51 @@ SELECT ok(
   AND NOT pg_has_role('setjoin_app','setjoin_owner','MEMBER')
   AND NOT pg_has_role('setjoin_worker','setjoin_owner','MEMBER'),
   'no ownership-transfer grants or reverse memberships leak to runtime roles');
+
+WITH expected(signature,app_entry,worker_entry) AS (VALUES
+  ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true),
+  ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true),
+  ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true),
+  ('public.drive_file_restore_prepare(bigint,bigint,jsonb)', true, true),
+  ('public.drive_file_restore_source(bigint,bigint,bigint)', true, true),
+  ('public.drive_file_restore_version(bigint,bigint,bigint,bigint,text,text,bigint)', true, true),
+  ('public.drive_file_restore_version_with_manifest(bigint,bigint,jsonb)', true, true),
+  ('public.drive_space_worm_pending(bigint)', false, true),
+  ('public.drive_worm_policy(text,text)', false, true),
+  ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false)
+)
+SELECT is(
+  (SELECT count(*) FROM expected e
+     JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+     JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
+    WHERE NOT p.prosecdef AND p.proowner=c.relowner
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+      AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=e.app_entry
+      AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')=e.worker_entry
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) g
+                       WHERE g.is_grantable OR g.grantor<>p.proowner
+                          OR g.grantee NOT IN (p.proowner,'setjoin_app'::regrole,'setjoin_worker'::regrole))),
+  (SELECT count(*) FROM expected),
+  'Seen stays app-only, retention helpers worker-only, and restore and Chat use caller authority');
+
+SELECT is(
+  (SELECT array_agg(split_part(pg_get_triggerdef(t.oid),' EXECUTE FUNCTION ',1) ORDER BY t.tgname)
+     FROM pg_trigger t
+    WHERE t.tgenabled='O' AND t.tgnargs=0 AND NOT t.tgisinternal
+      AND ((t.tgrelid='public.drive_spaces'::regclass
+            AND t.tgfoid='public.trg_drive_worm_policy_fn()'::regprocedure)
+        OR (t.tgrelid='public.drive_version_chunks'::regclass
+            AND t.tgfoid='public.trg_drive_vc_refcount_inc_fn()'::regprocedure))),
+  ARRAY[
+    'CREATE TRIGGER trg_drive_vc_refcount_inc AFTER INSERT ON public.drive_version_chunks FOR EACH ROW',
+    'CREATE TRIGGER trg_drive_worm_policy AFTER UPDATE OF classification, retention_days, worm_mode'
+    || ' ON public.drive_spaces FOR EACH ROW WHEN (((new.classification = ''gxp''::text)'
+    || ' AND (((old.classification IS DISTINCT FROM new.classification)'
+    || ' OR (old.retention_days IS DISTINCT FROM new.retention_days))'
+    || ' OR (old.worm_mode IS DISTINCT FROM new.worm_mode))))'
+  ],
+  'Drive retention triggers use the exact event, relation, function and policy condition');
 
 SELECT * FROM finish();
 ROLLBACK;
