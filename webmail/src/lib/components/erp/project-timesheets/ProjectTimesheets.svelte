@@ -5,49 +5,64 @@
 	import { formatNumber, locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
-		availableTasks,
+		capHundredths,
+		taskChoices,
 		validateTimesheet,
 		type TimesheetEntry,
-		type TimesheetProject
+		type TimesheetProject,
+		type TimesheetScope
 	} from './timesheet';
 
 	interface Props {
 		enabled?: boolean;
-		/** Key the host by session and active company. Supply its authorized snapshot only. */
+		/** Supply the current scope and its authorized project snapshot together. */
+		scope?: TimesheetScope | null;
 		project?: TimesheetProject | null;
 		onPreview?: (entry: TimesheetEntry) => void;
 	}
 
-	class Draft {
-		taskId = $state('');
-		workDate = $state('');
-		hours = $state('');
-		billableHours = $state('0');
-		previewed = $state(false);
+	function emptyDraft(scopeKey: string | null, lostTask = false) {
+		return {
+			scopeKey,
+			lostTask,
+			taskId: '',
+			workDate: '',
+			hours: '',
+			billableHours: '0',
+			previewed: false
+		};
 	}
 
-	let { enabled = false, project, onPreview }: Props = $props();
+	let { enabled = false, scope, project, onPreview }: Props = $props();
+	let draft = $state(emptyDraft(null));
 	const statusId = $props.id();
 	const labels = $derived(copy[$locale]);
-	// A gate or project change discards the draft. A language switch keeps it.
-	const projectId = $derived(enabled && project?.id.trim() ? project.id : null);
-	const draft = $derived(projectId ? new Draft() : null);
-	const tasks = $derived(project && draft ? availableTasks(project) : []);
+	const scopeKey = $derived.by(() => {
+		if (!enabled || !scope || !project) return null;
+		const keys = [scope.companyId, scope.identityId, scope.capabilityKey, scope.scopeKey, project.id];
+		return keys.every((key) => key?.trim()) ? JSON.stringify(keys) : null;
+	});
+	const choices = $derived(project && scopeKey ? taskChoices(project) : null);
+	const tasks = $derived(choices?.available ?? []);
 	const options = $derived([
 		{ value: '', label: labels.choose },
 		...tasks.map((task) => ({ value: task.id, label: task.title }))
 	]);
-	const result = $derived(project && draft ? validateTimesheet(draft, project) : null);
+	const result = $derived(
+		project && scopeKey && draft.scopeKey === scopeKey ? validateTimesheet(draft, project) : null
+	);
 	const error = $derived(result && !result.ok ? result.error : null);
 	const billingError = $derived(error === 'billable' || error === 'overHours' || error === 'overCap');
 	const capHint = $derived.by(() => {
 		const cap = project?.billableCap;
-		if (cap === undefined || !Number.isFinite(cap) || cap < 0) return undefined;
+		if (cap === undefined || capHundredths(cap) === null) return undefined;
 		return `${labels.cap} ${formatNumber(cap)} h`;
 	});
 	const status = $derived.by(() => {
-		if (!draft || !result) return labels.noProject;
+		if (!scopeKey) return labels.noProject;
+		if (draft.lostTask || (!tasks.length && choices?.hasRevoked)) return labels.revoked;
 		if (!tasks.length) return labels.noTasks;
+		if (!result) return labels.task;
 		if (!result.ok) return labels[result.error];
 		if (!draft.previewed) return labels.ready;
 
@@ -67,20 +82,26 @@
 	});
 
 	function edit() {
-		if (draft) draft.previewed = false;
+		draft.previewed = false;
 	}
 
-	// Removing a link also retires the selection, even if access is later restored.
+	// A refreshed snapshot in the same scope keeps the draft only while its link is valid.
 	$effect.pre(() => {
-		if (draft?.taskId && !tasks.some((task) => task.id === draft?.taskId)) {
-			draft.taskId = '';
-			draft.previewed = false;
+		if (draft.scopeKey !== scopeKey) {
+			draft = emptyDraft(scopeKey);
+		} else if (draft.taskId && !tasks.some((task) => task.id === draft.taskId)) {
+			draft = emptyDraft(scopeKey, true);
+		} else if (!tasks.length && (draft.workDate || draft.hours || draft.billableHours !== '0')) {
+			// Hours can be entered before a task is selected.
+			draft = emptyDraft(scopeKey);
+		} else if (draft.taskId && draft.lostTask) {
+			draft.lostTask = false;
 		}
 	});
 
 	function preview(event: SubmitEvent) {
 		event.preventDefault();
-		if (!enabled || !draft || !result?.ok) return;
+		if (!enabled || !result?.ok) return;
 		const entry = result.entry;
 		draft.previewed = true;
 		onPreview?.({ ...entry });
@@ -91,12 +112,15 @@
 	<section lang={$locale} aria-label={labels.title}>
 		<Card title={labels.title}>
 			<form novalidate onsubmit={preview} oninput={edit} onchange={edit}>
-				{#if project && draft}
+				{#if project && scopeKey}
 					<div>
 						<strong>{project.name}</strong>
 						<p>{labels.notice}</p>
 					</div>
 					{#if tasks.length}
+						{#if choices?.hasRevoked && !draft.lostTask}
+							<p>{labels.revoked}</p>
+						{/if}
 						<Select
 							label={labels.taskLabel}
 							{options}

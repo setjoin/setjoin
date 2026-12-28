@@ -1,3 +1,13 @@
+/** Host-supplied draft boundaries. These keys never enter the preview payload. */
+export interface TimesheetScope {
+	readonly companyId: string;
+	readonly identityId: string;
+	/** Changes whenever the effective grants change, even if the feature stays enabled. */
+	readonly capabilityKey: string;
+	/** Changes on tenant, session or other authorization scope changes. */
+	readonly scopeKey: string;
+}
+
 /** Supplied by the host from the active CompanyTx. The preview grants no access. */
 export interface TimesheetProject {
 	readonly id: string;
@@ -34,14 +44,22 @@ type Validation =
 	| { ok: true; entry: TimesheetEntry }
 	| { ok: false; error: 'task' | 'date' | 'hours' | 'billable' | 'overHours' | 'overCap' | 'invalidCap' };
 
-export function availableTasks(project: TimesheetProject): AvailableTask[] {
+export function taskChoices(project: TimesheetProject) {
 	// Ambiguous IDs cannot safely identify a task or key a Select option.
 	const tasks = new Map<string, AvailableTask | null>();
+	let hasRevoked = false;
 	for (const task of project.tasks) {
-		if (task.available !== true || task.projectId !== project.id || !task.id.trim()) continue;
+		if (task.available !== true) {
+			hasRevoked = true;
+			continue;
+		}
+		if (task.projectId !== project.id || !task.id.trim()) continue;
 		tasks.set(task.id, tasks.has(task.id) ? null : task);
 	}
-	return [...tasks.values()].filter((task): task is AvailableTask => task !== null);
+	return {
+		available: [...tasks.values()].filter((task): task is AvailableTask => task !== null),
+		hasRevoked
+	};
 }
 
 function validUtcDay(day: string): boolean {
@@ -52,28 +70,35 @@ function validUtcDay(day: string): boolean {
 }
 
 // Accept decimal keyboards in all three locales, without parsing grouping or exponents.
-function parseHours(input: string): number {
+function parseHundredths(input: string): bigint | null {
 	const value = input.trim();
-	return /^(?:\d+|\d*[.,]\d{1,2})$/.test(value) ? Number(value.replace(',', '.')) : NaN;
+	if (!/^(?:\d+|\d*[.,]\d{1,2})$/.test(value)) return null;
+	const [whole, fraction = ''] = value.split(/[.,]/);
+	return BigInt(whole + fraction.padEnd(2, '0'));
+}
+
+// An omitted limit is uncapped. Never round an invalid limit up for display or billing.
+export function capHundredths(cap: number | undefined): bigint | null | undefined {
+	if (cap === undefined) return undefined;
+	if (!Number.isFinite(cap) || cap < 0) return null;
+	return parseHundredths(String(cap));
 }
 
 /** Preview only. A future write must recheck project, task access and limits in CompanyTx. */
 export function validateTimesheet(draft: TimesheetDraft, project: TimesheetProject): Validation {
-	const task = availableTasks(project).find((item) => item.id === draft.taskId);
+	const task = taskChoices(project).available.find((item) => item.id === draft.taskId);
 	if (!project.id.trim() || !task) return { ok: false, error: 'task' };
 	if (!validUtcDay(draft.workDate)) return { ok: false, error: 'date' };
 
-	const hours = parseHours(draft.hours);
-	if (!(hours > 0 && hours <= 24)) return { ok: false, error: 'hours' };
-	const billableHours = parseHours(draft.billableHours);
-	if (!Number.isFinite(billableHours)) return { ok: false, error: 'billable' };
+	const hours = parseHundredths(draft.hours);
+	if (hours === null || hours <= 0n || hours > 2400n) return { ok: false, error: 'hours' };
+	const billableHours = parseHundredths(draft.billableHours);
+	if (billableHours === null) return { ok: false, error: 'billable' };
 	if (billableHours > hours) return { ok: false, error: 'overHours' };
 
-	const cap = project.billableCap;
-	if (cap !== undefined) {
-		if (!Number.isFinite(cap) || cap < 0) return { ok: false, error: 'invalidCap' };
-		if (billableHours > cap) return { ok: false, error: 'overCap' };
-	}
+	const cap = capHundredths(project.billableCap);
+	if (cap === null) return { ok: false, error: 'invalidCap' };
+	if (cap !== undefined && billableHours > cap) return { ok: false, error: 'overCap' };
 
 	return {
 		ok: true,
@@ -81,8 +106,8 @@ export function validateTimesheet(draft: TimesheetDraft, project: TimesheetProje
 			projectId: project.id,
 			noteSetTaskId: task.id,
 			workDate: draft.workDate,
-			hours,
-			billableHours
+			hours: Number(hours) / 100,
+			billableHours: Number(billableHours) / 100
 		}
 	};
 }

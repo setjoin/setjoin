@@ -69,6 +69,7 @@ describe('validateTimesheet', () => {
 
 	it.each([
 		{ hours: '0.01', billableHours: '0', billableCap: 0 },
+		{ hours: '.29', billableHours: '0,29', billableCap: 0.29 },
 		{ hours: '24', billableHours: '24', billableCap: 24 },
 		{ hours: '7,5', billableHours: '6.25', billableCap: 6.25 }
 	])('accepts inclusive limits for $hours hours', ({ hours, billableHours, billableCap }) => {
@@ -83,8 +84,11 @@ describe('validateTimesheet', () => {
 			.toEqual({ ok: false, error: 'overCap' });
 	});
 
-	it.each([-1, NaN, Infinity])('fails closed for an invalid project cap %s', (billableCap) => {
-		expect(validateTimesheet(draft, { ...project, billableCap }))
-			.toEqual({ ok: false, error: 'invalidCap' });
-	});
+	it.each([-1, NaN, Infinity, 6.2499, 6.251, 0.001])(
+		'fails closed for an invalid project cap %s',
+		(billableCap) => {
+			expect(validateTimesheet(draft, { ...project, billableCap }))
+				.toEqual({ ok: false, error: 'invalidCap' });
+		}
+	);
 });
