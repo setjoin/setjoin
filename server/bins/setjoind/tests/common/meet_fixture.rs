@@ -84,8 +84,23 @@ pub async fn cleanup(
         c.execute("DELETE FROM chat_channels WHERE id=$1", &[&channel])
             .await?;
     }
-    // Spaces created for the accounts (a finished recording lands in the owner's drive)
-    // reference their owner without a cascade.
+    // Recording ingest and presentation fixtures both create Drive files.
+    // The protection trigger needs the node and space to remain visible
+    // while it checks each version. Keep the ordinary manifest cascade
+    // enabled so it releases the recording's chunk references.
+    c.execute(
+        "WITH files AS (
+             UPDATE drive_files f SET head_version_id = NULL
+               FROM drive_spaces s
+              WHERE s.id = f.space_id AND s.owner_user_id = ANY($1)
+          RETURNING f.space_id, f.node_id
+         )
+         DELETE FROM drive_file_versions v USING files f
+          WHERE v.space_id = f.space_id AND v.file_node_id = f.node_id
+            AND v.author_user_id = ANY($1)",
+        &[&users],
+    )
+    .await?;
     c.execute(
         "DELETE FROM drive_nodes WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
         &[&users],

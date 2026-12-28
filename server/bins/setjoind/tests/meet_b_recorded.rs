@@ -862,7 +862,7 @@ async fn snapshot_b(
     Ok(out)
 }
 
-/// Drive objects the presentation cases seed, then the shared meet cleanup.
+/// Release presentation references before the shared Meet and Drive cleanup.
 async fn clean(
     c: &tokio_postgres::Client,
     a: &fixture::Account,
@@ -871,28 +871,6 @@ async fn clean(
     let users = vec![a.user, b.user];
     c.execute(
         "DELETE FROM meeting_presentations WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))",
-        &[&users],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_nodes WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
-        &[&users],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_audit_log WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
-        &[&users],
-    )
-    .await
-    .ok();
-    c.batch_execute(&format!(
-        "BEGIN; SET LOCAL session_replication_role=replica; \
-         DELETE FROM drive_audit_log WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id IN ({0},{1})); COMMIT;",
-        a.user, b.user
-    ))
-    .await?;
-    c.execute(
-        "DELETE FROM drive_spaces WHERE owner_user_id = ANY($1)",
         &[&users],
     )
     .await?;
