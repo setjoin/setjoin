@@ -35,9 +35,16 @@ export function inCompany(companyId: string, record: { readonly companyId: strin
 		companyId.trim() === companyId && record.companyId === companyId;
 }
 
+/** Incomplete host records cannot safely populate the bound form controls. */
+export function hasPartyFields(party: Party): boolean {
+	return typeof party.name === 'string' && typeof party.taxId === 'string' &&
+		typeof party.customer === 'boolean' && typeof party.vendor === 'boolean' &&
+		typeof party.employee === 'boolean';
+}
+
 /** Optional, jurisdiction-neutral syntax check only. */
 export function validateParty(companyId: string, party: Party): PartyError | null {
-	if (!inCompany(companyId, party)) return 'unavailable';
+	if (!inCompany(companyId, party) || !hasPartyFields(party)) return 'unavailable';
 	if (!party.name.trim()) return 'missingName';
 	if (party.customer !== true && party.vendor !== true && party.employee !== true) return 'missingRole';
 	const id = party.taxId.trim();
@@ -46,7 +53,7 @@ export function validateParty(companyId: string, party: Party): PartyError | nul
 }
 
 export function validSequence({ series, lastNumber, asOfMs }: DocumentSequence): boolean {
-	return series.length > 0 && series.trim() === series &&
+	return typeof series === 'string' && series.length > 0 && series.trim() === series &&
 		Number.isSafeInteger(lastNumber) && lastNumber >= 0 &&
 		Number.isSafeInteger(asOfMs) && Math.abs(asOfMs) <= 8_640_000_000_000_000;
 }

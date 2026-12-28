@@ -58,7 +58,11 @@ describe('PartyMaster', () => {
 		await fireEvent.click(screen.getByRole('button'));
 		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
 
-		await rerender({ ...props, membership: denied });
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 62 } });
+		await rerender({ ...props, membership: denied, sequence: { ...sequence, lastNumber: 81 } });
+		const region = screen.getByRole('region', { name: 'Business partner' });
+		expect(region).toHaveAttribute('lang', 'en');
+		expect(region.firstElementChild).toHaveClass('card');
 		expect(screen.getByRole('status')).toHaveTextContent('Partner data is unavailable for this company.');
 		expect(screen.queryByRole('textbox')).toBeNull();
 		expect(screen.queryByRole('checkbox')).toBeNull();
@@ -71,6 +75,117 @@ describe('PartyMaster', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
 		await fireEvent.click(screen.getByRole('button'));
 		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
+	});
+
+	it('discards the entire draft and preview on partner replacement without allowing rollback', async () => {
+		const { rerender } = render(PartyMaster, props);
+		await fireEvent.input(screen.getByLabelText('Tax ID (optional)'), { target: { value: '987654' } });
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Employee' }));
+		await fireEvent.click(screen.getByRole('button'));
+		const replacement = { ...props, party: { ...party, name: 'Cedar' } };
+		await rerender(replacement);
+		expect(screen.getByLabelText('Partner name')).toHaveValue('Cedar');
+		expect(screen.getByLabelText('Tax ID (optional)')).toHaveValue(party.taxId);
+		expect(screen.getByRole('checkbox', { name: 'Employee' })).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
+		await rerender({ ...replacement, sequence: { ...sequence, lastNumber: 40 } });
+		expect(screen.getByRole('status')).toHaveTextContent('The sequence has changed.');
+		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
+	it('keeps edits through a counter refresh and starts a clean preview for a different series', async () => {
+		const { container, rerender } = render(PartyMaster, props);
+		await fireEvent.input(screen.getByLabelText('Partner name'), { target: { value: 'Edited' } });
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Vendor' }));
+		await fireEvent.click(screen.getByRole('button'));
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 62 } });
+		expect(screen.getByLabelText('Partner name')).toHaveValue('Edited');
+		expect(screen.getByRole('checkbox', { name: 'Vendor' })).toBeChecked();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-63');
+
+		const orders = { ...sequence, series: 'PO', lastNumber: 5 };
+		await rerender({ ...props, sequence: orders });
+		expect(screen.getByLabelText('Partner name')).toHaveValue(party.name);
+		expect(screen.getByRole('checkbox', { name: 'Vendor' })).not.toBeChecked();
+		expect(container).not.toHaveTextContent('INV');
+		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('PO-6');
+
+		await rerender(props);
+		expect(screen.getByRole('status')).toHaveTextContent('The sequence has changed.');
+		expect(container).not.toHaveTextContent(/INV-41|PO-6|UTC/);
+		expect(screen.getByRole('button')).toBeDisabled();
+		await rerender({ ...props, sequence: { ...orders, lastNumber: 4 } });
+		expect(screen.getByRole('button')).toBeDisabled();
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 62 } });
+		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-64');
+	});
+
+	it('rejects malformed series without echoing them or losing the last valid counter', async () => {
+		const { container, rerender } = render(PartyMaster, props);
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
+		const missingSeries = { ...sequence };
+		Reflect.deleteProperty(missingSeries, 'series');
+		for (const invalid of [missingSeries, { ...sequence, series: ' Hidden ', lastNumber: 90 }]) {
+			await rerender({ ...props, sequence: invalid });
+			expect(screen.getByRole('status')).toHaveTextContent('The document sequence is invalid.');
+			expect(screen.getByRole('button')).toBeDisabled();
+			expect(container).not.toHaveTextContent(/Hidden|INV|UTC/);
+		}
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 12 } });
+		expect(screen.getByRole('status')).toHaveTextContent('The sequence has changed.');
+		expect(screen.getByRole('button')).toBeDisabled();
+		await rerender(props);
+		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-43');
+	});
+
+	it('remembers an unpreviewed counter across invalid and unrelated series', async () => {
+		const { container, rerender } = render(PartyMaster, props);
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 70 } });
+		await rerender({ ...props, sequence: { ...sequence, series: '' } });
+		await rerender({ ...props, sequence: { ...sequence, series: 'PO', lastNumber: 1 } });
+		expect(screen.getByRole('button')).toBeEnabled();
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 69 } });
+		expect(screen.getByRole('button')).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent('The sequence has changed.');
+		expect(container).not.toHaveTextContent(/INV-69|UTC/);
+	});
+
+	it('retains only authorized counters while records are missing, malformed or mismatched', async () => {
+		const { container, rerender } = render(PartyMaster, props);
+		await fireEvent.input(screen.getByLabelText('Partner name'), { target: { value: 'Edited' } });
+		await fireEvent.click(screen.getByRole('button'));
+		const incomplete = { ...party };
+		Reflect.deleteProperty(incomplete, 'name');
+		const latest = { ...sequence, lastNumber: 62 };
+		for (const patch of [
+			{ party: undefined, sequence: latest },
+			{ party: incomplete },
+			{ sequence: undefined },
+			{ sequence: { ...sequence, companyId: 'south', lastNumber: 99 } }
+		]) {
+			await rerender({ ...props, ...patch });
+			expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+			expect(screen.queryByRole('textbox')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+			expect(container.innerHTML).not.toMatch(/north|south|Linden|Edited|DE123456789|INV|UTC/);
+		}
+		await rerender(props);
+		expect(screen.getByLabelText('Partner name')).toHaveValue(party.name);
+		expect(screen.getByRole('status')).toHaveTextContent('The sequence has changed.');
+		expect(screen.getByRole('button')).toBeDisabled();
+		await rerender({ ...props, sequence: latest });
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-63');
 	});
 
 	it('resets edits and sequence history when the authorized identity changes in place', async () => {
@@ -229,6 +344,7 @@ describe('PartyMaster', () => {
 		const status = screen.getByRole('status');
 		const name = screen.getByLabelText('Partner name');
 		expect(region).toHaveAttribute('lang', 'en');
+		expect(region.firstElementChild).toHaveClass('card');
 		await fireEvent.click(screen.getByRole('button'));
 		await fireEvent.input(name, { target: { value: ' ' } });
 		expect(status).toHaveTextContent('Please enter the partner’s name.');

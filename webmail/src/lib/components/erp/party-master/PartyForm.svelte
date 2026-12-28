@@ -3,59 +3,40 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
-	import { Button, Card, Checkbox, Input } from '$lib/components/ui';
+	import { Button, Checkbox, Input } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
 		previewDocument, validSequence, type DocumentSequence, type Party, type PreviewStep
 	} from './partyMaster';
 
-	let { companyId, identityId, party, sequence }: {
+	let { companyId, identityId, party, sequence, highestIssued }: {
 		companyId: string;
 		identityId: string;
 		party: Party;
 		sequence: DocumentSequence;
+		highestIssued: number;
 	} = $props();
 
-	// Local overrides follow a replacement party without writing through to the host.
-	let name = $derived(party.name);
-	let taxId = $derived(party.taxId);
-	let customer = $derived(party.customer);
-	let vendor = $derived(party.vendor);
-	let employee = $derived(party.employee);
-	const draft = $derived({ companyId: party.companyId, name, taxId, customer, vendor, employee });
-
 	const statusId = $props.id();
-	let previous = $state<PreviewStep | null>(null);
-	const highestBySeries = new SvelteMap<string, number>();
-	const highestIssued = $derived(highestBySeries.get(sequence.series) ?? 0);
+	const series = $derived(sequence.series);
+	// Only this partner and owner can resume a series they previously previewed.
+	const session = $derived({
+		companyId, identityId, partner: { ...party }, previews: new SvelteMap<string, PreviewStep>()
+	});
+	let draft = $state(untrack(() => ({ ...session.partner })));
+	const previous = $derived(session.previews.get(series) ?? null);
+	let showPreview = $state(false);
 
-	// Access loss unmounts the form. A direct switch between authorized owners
-	// must also discard every override, even when the host retains the records.
+	// Grant loss unmounts this editor. Reset all fields together on a direct
+	// owner, partner or series switch, but keep edits through counter refreshes.
 	$effect.pre(() => {
-		void companyId;
-		void identityId;
-		untrack(() => {
-			name = party.name;
-			taxId = party.taxId;
-			customer = party.customer;
-			vendor = party.vendor;
-			employee = party.employee;
-			previous = null;
-			highestBySeries.clear();
-			if (validSequence(sequence)) highestBySeries.set(sequence.series, sequence.lastNumber);
-		});
+		void series;
+		draft = { ...session.partner };
+		showPreview = false;
 	});
 
-	// Observe snapshots independently of clicks, draft validation, and invalid series.
-	$effect.pre(() => {
-		if (validSequence(sequence)) {
-			const seen = highestBySeries.get(sequence.series) ?? 0;
-			if (sequence.lastNumber > seen) highestBySeries.set(sequence.series, sequence.lastNumber);
-		}
-	});
-
-	const next = $derived(previewDocument(companyId, draft, sequence, previous, highestIssued));
+	const next = $derived(previewDocument(session.companyId, draft, sequence, previous, highestIssued));
 	const error = $derived(next.ok ? null : next.error);
 	const text = $derived(copy[$locale]);
 	const asOf = $derived.by(() => {
@@ -68,67 +49,67 @@
 	});
 
 	function advance() {
-		if (next.ok) previous = next;
+		if (!next.ok) return;
+		session.previews.set(series, next);
+		showPreview = true;
 	}
 </script>
 
-<Card title={text.title}>
-	<div class="editor">
-		<p>{text.company} <bdi>{companyId}</bdi></p>
-		<div class="fields">
-			<Input
-				label={text.name}
-				bind:value={name}
-				required
-				autocomplete="off"
-				aria-invalid={error === 'missingName'}
-				aria-describedby={error === 'missingName' ? statusId : undefined}
-			/>
-			<Input
-				label={text.taxId}
-				bind:value={taxId}
-				mono
-				autocomplete="off"
-				hint={text.taxHint}
-				aria-invalid={error === 'invalidTaxId'}
-				aria-describedby={error === 'invalidTaxId' ? statusId : undefined}
-			/>
+<div class="editor">
+	<p>{text.company} <bdi>{companyId}</bdi></p>
+	<div class="fields">
+		<Input
+			label={text.name}
+			bind:value={draft.name}
+			required
+			autocomplete="off"
+			aria-invalid={error === 'missingName'}
+			aria-describedby={error === 'missingName' ? statusId : undefined}
+		/>
+		<Input
+			label={text.taxId}
+			bind:value={draft.taxId}
+			mono
+			autocomplete="off"
+			hint={text.taxHint}
+			aria-invalid={error === 'invalidTaxId'}
+			aria-describedby={error === 'invalidTaxId' ? statusId : undefined}
+		/>
+	</div>
+	<fieldset aria-describedby={error === 'missingRole' ? statusId : undefined}>
+		<legend>{text.roles}</legend>
+		<div class="roles">
+			<Checkbox label={text.customer} bind:checked={draft.customer} />
+			<Checkbox label={text.vendor} bind:checked={draft.vendor} />
+			<Checkbox label={text.employee} bind:checked={draft.employee} />
 		</div>
-		<fieldset aria-describedby={error === 'missingRole' ? statusId : undefined}>
-			<legend>{text.roles}</legend>
-			<div class="roles">
-				<Checkbox label={text.customer} bind:checked={customer} />
-				<Checkbox label={text.vendor} bind:checked={vendor} />
-				<Checkbox label={text.employee} bind:checked={employee} />
-			</div>
-		</fieldset>
-		<div class="sequence">
-			<h3>{text.sequence} <bdi>{sequence.series}</bdi></h3>
-			{#if asOf && sequence.lastNumber >= highestIssued && error !== 'stale'}
-				<p>
-					{#if sequence.lastNumber > 0}
-						{text.snapshot} <bdi>{sequence.series}-{sequence.lastNumber}</bdi>
-					{:else}
-						{text.none}
-					{/if}
-					<span>{text.asOf} {asOf} UTC</span>
-				</p>
-			{/if}
-			<p>{text.notice}</p>
-			<div class="actions">
-				<Button disabled={!next.ok} onclick={advance}>{text.preview}</Button>
-				<p id={statusId} role="status" aria-live="polite" aria-atomic="true">
-					{#if previous && previous.number > sequence.lastNumber && (!error || error === 'exhausted')}
-						{text.result} <bdi>{previous.documentId}</bdi>
-					{:else if !error}
-						{text.ready}
-					{/if}
-					{#if error}{text[error]}{/if}
-				</p>
-			</div>
+	</fieldset>
+	<div class="sequence">
+		<h3>{text.sequence}{#if asOf} <bdi>{series}</bdi>{/if}</h3>
+		{#if asOf && sequence.lastNumber >= highestIssued && error !== 'stale'}
+			<p>
+				{#if sequence.lastNumber > 0}
+					{text.snapshot} <bdi>{sequence.series}-{sequence.lastNumber}</bdi>
+				{:else}
+					{text.none}
+				{/if}
+				<span>{text.asOf} {asOf} UTC</span>
+			</p>
+		{/if}
+		<p>{text.notice}</p>
+		<div class="actions">
+			<Button disabled={!next.ok} onclick={advance}>{text.preview}</Button>
+			<p id={statusId} role="status" aria-live="polite" aria-atomic="true">
+				{#if showPreview && previous && previous.number > sequence.lastNumber && (!error || error === 'exhausted')}
+					{text.result} <bdi>{previous.documentId}</bdi>
+				{:else if !error}
+					{text.ready}
+				{/if}
+				{#if error}{text[error]}{/if}
+			</p>
 		</div>
 	</div>
-</Card>
+</div>
 
 <style>
 	.editor,

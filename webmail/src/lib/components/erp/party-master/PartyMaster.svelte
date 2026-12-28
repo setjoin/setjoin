@@ -1,9 +1,13 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
+	import { Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { copy } from './copy';
-	import { inCompany, type DocumentSequence, type Party } from './partyMaster';
+	import {
+		hasPartyFields, inCompany, validSequence, type DocumentSequence, type Party
+	} from './partyMaster';
 	import PartyForm from './PartyForm.svelte';
 
 	interface Props {
@@ -23,18 +27,43 @@
 
 	let { enabled = false, companyId = '', identityId = '', membership, party, sequence }: Props = $props();
 	const canAccess = $derived(
-		membership?.active === true && membership.canAccessPartyMaster === true &&
+		enabled === true && membership?.active === true && membership.canAccessPartyMaster === true &&
 		inCompany(companyId, membership) && typeof identityId === 'string' &&
 		identityId.length > 0 && identityId.trim() === identityId && membership.identityId === identityId
 	);
+
+	// Keep issued counters for this grant even while the editor has no matching records.
+	// A different owner or loss of access discards the whole history.
+	const scope = $derived(canAccess ? {
+		companyId, identityId, issued: new SvelteMap<string, number>()
+	} : null);
+	const currentParty = $derived(
+		scope && party && inCompany(scope.companyId, party) && hasPartyFields(party) ? party : null
+	);
+	const currentSequence = $derived(
+		scope && sequence && inCompany(scope.companyId, sequence) ? sequence : null
+	);
+	$effect.pre(() => {
+		if (!scope || !currentSequence || !validSequence(currentSequence)) return;
+		const { series, lastNumber } = currentSequence;
+		if (lastNumber > (scope.issued.get(series) ?? 0)) scope.issued.set(series, lastNumber);
+	});
 </script>
 
 {#if enabled === true}
 	<section lang={$locale} aria-label={copy[$locale].title}>
-		{#if canAccess && party && sequence && inCompany(companyId, party) && inCompany(companyId, sequence)}
-			<PartyForm {companyId} {identityId} {party} {sequence} />
-		{:else}
-			<p role="status" aria-live="polite">{copy[$locale].unavailable}</p>
-		{/if}
+		<Card title={copy[$locale].title}>
+			{#if scope && currentParty && currentSequence}
+				<PartyForm
+					companyId={scope.companyId}
+					identityId={scope.identityId}
+					party={currentParty}
+					sequence={currentSequence}
+					highestIssued={scope.issued.get(currentSequence.series) ?? 0}
+				/>
+			{:else}
+				<p role="status" aria-live="polite">{copy[$locale].unavailable}</p>
+			{/if}
+		</Card>
 	</section>
 {/if}
