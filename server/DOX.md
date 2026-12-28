@@ -1520,7 +1520,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 - [Complete query results](crates/pg/DOX.md#complete-query-results-760) are required before returning a successful list.
 - `crates/config-secret` — [EK01 codec](crates/config-secret/DOX.md) and [PdfSet envelope encryption](crates/config-secret/DOX.md#pdfset-envelope-encryption-1532).
-- `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
+- `crates/protocols/ldap` (`setjoin-ldap`, #342) — [inbound GAL listener](crates/protocols/ldap/DOX.md) and [address book policy adapter](crates/protocols/ldap/DOX.md#address-book-policies-ex13-18-stage-b-1566).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership. See the [contract](crates/domains/compliance/DOX.md) and [collaboration retention and case holds](crates/domains/compliance/DOX.md#collaboration-retention-and-case-holds-g21-stage-a-1153).
   - [Mail retention review](crates/domains/mail/DOX.md#mail-retention-review) (A17 Stage A, #983) compares recovery and hold evidence and checks each exported item against its grant and audit receipt in memory.

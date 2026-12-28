@@ -31,6 +31,8 @@ pub struct AddressBookPolicy {
 #[derive(Clone, Copy)]
 pub enum View {
     Gal,
+    /// Only rooms qualify. Distribution groups are outside this view, so
+    /// `memberOf` is absent for both filtering and projection.
     RoomList {
         list_id: i64,
     },
@@ -58,6 +60,8 @@ pub struct Recipient<'a> {
     pub tenant_id: i64,
     pub id: i64,
     pub abp_id: Option<i64>,
+    /// Callers must supply a canonical CN or UID leaf under a public OU,
+    /// including for referenced groups. Scope checks also admit containers.
     pub dn: &'a str,
     pub hidden: bool,
     pub kind: RecipientType,
@@ -167,15 +171,16 @@ impl<'a> AbpFilter<'a> {
         entries: &[Entry<'_>],
         limit: usize,
     ) -> Result<Vec<LdapSearchResultEntry>, AclError> {
-        let Ok(SearchTarget::Directory(window)) = self.scope.admit(Some(self.principal), request)
-        else {
-            return Ok(Vec::new());
-        };
+        // Request errors must be independent of whether the base DN is in scope.
         let viewer = Scope {
             tenant_id: self.principal.tenant_id,
             abp_segment: Some(&self.segment),
         };
         let acl = RedactionAcl::new(viewer, request)?;
+        let Ok(SearchTarget::Directory(window)) = self.scope.admit(Some(self.principal), request)
+        else {
+            return Ok(Vec::new());
+        };
         let mut cap = limit.min(MAX_PAGE_SIZE);
         if let Ok(size @ 1..) = usize::try_from(request.sizelimit) {
             cap = cap.min(size);
@@ -238,6 +243,7 @@ impl<'a> AbpFilter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gal_filter::MAX_REQUESTED_ATTRIBUTES;
     use ldap3_proto::proto::{LdapDerefAliases, LdapFilter};
     use LdapSearchScope::{Base, OneLevel, Subtree};
 
@@ -363,6 +369,38 @@ mod tests {
     }
 
     #[test]
+    fn invalid_requests_fail_regardless_of_base_dn_scope() -> Result<(), AclError> {
+        let filter = bind(EAST)?;
+        for base in [DOMAIN, "dc=foreign,dc=test"] {
+            for query in [
+                LdapSearchRequest {
+                    filter: LdapFilter::Present("objectSid".into()),
+                    ..request(base, Subtree)
+                },
+                LdapSearchRequest {
+                    sizelimit: -1,
+                    ..request(base, Subtree)
+                },
+                LdapSearchRequest {
+                    timelimit: -1,
+                    ..request(base, Subtree)
+                },
+                LdapSearchRequest {
+                    attrs: vec!["cn".into(); MAX_REQUESTED_ATTRIBUTES + 1],
+                    ..request(base, Subtree)
+                },
+            ] {
+                assert_eq!(
+                    filter.search(View::Gal, &query, &[], 1),
+                    Err(AclError::InvalidRequest),
+                    "base {base}, request {query:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_gal_still_isolates_assignments_and_search_scopes() -> Result<(), AclError> {
         let attrs = [attr("cn", "public")];
         let rows = [BOB, ADA, ROOM].map(|row| entry(row, &attrs));
@@ -431,6 +469,35 @@ mod tests {
         let rows = [equipment, ADA, ROOM].map(|row| entry(row, &attrs));
         let matches = filter.search(rooms, &request(DOMAIN, Subtree), &rows, 1)?;
         assert!(matches.iter().map(|row| row.dn.as_str()).eq([ROOM.dn]));
+        Ok(())
+    }
+
+    #[test]
+    fn room_list_omits_gal_groups_from_projection_and_matching() -> Result<(), AclError> {
+        let filter = bind(EAST)?;
+        let rooms = View::RoomList { list_id: 101 };
+        let group = Recipient {
+            id: 4,
+            dn: "cn=Staff,ou=Groups,dc=example,dc=test",
+            kind: RecipientType::DistributionGroup,
+            ..ADA
+        };
+        let attrs = [attr("cn", "A"), attr("memberOf", group.dn)];
+        let rows = [Entry {
+            member_of: &[group],
+            ..entry(ROOM, &attrs)
+        }];
+        let mut query = request(ROOM.dn, Base);
+        assert_eq!(
+            filter.lookup_dn(rooms, &query, &rows)?,
+            Some(LdapSearchResultEntry {
+                dn: ROOM.dn.into(),
+                attributes: vec![attr("cn", "A")],
+            })
+        );
+        query.filter = LdapFilter::Present("memberOf".into());
+        assert!(filter.lookup_dn(View::Gal, &query, &rows)?.is_some());
+        assert!(filter.lookup_dn(rooms, &query, &rows)?.is_none());
         Ok(())
     }
 

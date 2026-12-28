@@ -50,11 +50,18 @@ and supply its three list references, authorized directory rows and read
 grants from one snapshot. Stop on missing assignment or resolution failure.
 Populate `Membership` only from successful `filter_gal`, `filter_room_list`
 and `can_view_oab` decisions. Preserve each row's own tenant and ABP.
+Supply a canonical CN or UID leaf DN under a public OU for every `Recipient`,
+including referenced groups. The scope guard also accepts domain and OU
+bases, so the caller must exclude those containers from recipient rows.
 
 Search and base-DN lookup share the public GAL scope guard and attribute ACL.
+Validate the filter, size and time limits and attribute bounds before checking
+the base DN. Violations return `AclError::InvalidRequest` for any base.
 Every result requires the current GAL. Room lists also require a room in the
 assigned list. Offline searches check the publication tenant, policy and book.
-Only visible group links contribute to `memberOf` matching or projection.
+Only groups visible in the selected view contribute to `memberOf` matching
+or projection. Room lists exclude distribution groups, so rooms have no
+`memberOf` in that view. Never fall back to the GAL to resolve those links.
 Apply paging after filtering. The caller and LDAP size limits can lower the
 1,000-entry cap. Treat an invisible DN like an absent DN, with no matched DN,
 referral, diagnostic or unscoped retry.
