@@ -166,6 +166,13 @@ pub(super) fn chart(
     check_caches(root)?;
     let chart = child(root, "chart")?;
     let plot = child(chart, "plotArea")?;
+    if let Some(bar) = elements(plot).find(|n| n.has_tag_name((C, "barChart"))) {
+        // Category axes alone cannot preserve columns. Saving such a definition
+        // would silently replace the chart with a line chart.
+        if val(bar, "barDir")? == "col" && val(bar, "grouping")? == "clustered" {
+            return Err(Error::Unsupported("clustered column chart".into()));
+        }
+    }
     let (kind, x, y) = if let Ok(scatter) = child(plot, "scatterChart") {
         def.x_axis = AxisType::Value;
         (scatter, "xVal", "yVal")
@@ -294,4 +301,37 @@ pub(super) fn chart(
         });
     }
     check(root, &encode::chart(meta, def, &series)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clustered_column_chart_requires_preserving_the_original() -> Result<()> {
+        let xml = format!(
+            r#"<c:chartSpace xmlns:c="{C}"><c:chart><c:plotArea>
+              <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>
+                <c:ser><c:idx val="0"/><c:order val="0"/>
+                  <c:tx><c:strRef><c:f>Sheet1!$B$1</c:f></c:strRef></c:tx>
+                  <c:cat><c:strRef><c:f>Sheet1!$A$2:$A$4</c:f></c:strRef></c:cat>
+                  <c:val><c:numRef><c:f>Sheet1!$B$2:$B$4</c:f></c:numRef></c:val>
+                </c:ser>
+                <c:axId val="1"/><c:axId val="2"/>
+              </c:barChart>
+              <c:catAx><c:axId val="1"/><c:scaling/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+              <c:valAx><c:axId val="2"/><c:scaling/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+            </c:plotArea></c:chart></c:chartSpace>"#
+        );
+        let doc = parse_xml(&xml, "chart")?;
+        let mut def = ChartDefinition::new(
+            "Chart 1",
+            "Sheet1",
+            CellAddr::new(1, 4)?,
+            ChartSource::Ranges(vec![]),
+        );
+        let err = chart(doc.root_element(), &WorkbookMeta::default(), &mut def).unwrap_err();
+        assert!(err.is_unsupported());
+        Ok(())
+    }
 }
