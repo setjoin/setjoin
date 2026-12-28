@@ -26,41 +26,52 @@
 	const card = $derived(sanitizeVCard(vCardText, mimeType));
 	const map = $derived(card.kind === 'ready' && location ? reviewAddressMap(location, mapContext) : null);
 	const address = $derived(map?.copyText);
-	const selection = $derived({ card, address });
 	const scalarKeys = ['jobTitle', 'company', 'department', 'photoUrl'] as const;
 	const listKeys = ['emails', 'phones', 'urls'] as const;
-	let receipt = $state.raw<{ source: typeof selection; status: Status } | null>(null);
-	const status = $derived(receipt?.source === selection ? receipt.status : null);
+	let receipt = $state.raw<ReturnType<typeof makeReceipt> | null>(null);
+	const status = $derived(receipt?.status);
 	const busy = $derived(status === 'busy');
 	let pending = $state.raw<AddressMapReview | null>(null);
 
+	function makeReceipt(status: Status) {
+		return { vCardText, mimeType, address, status };
+	}
+
+	// A map policy refresh can rebuild the review without changing the export selection.
+	$effect.pre(() => {
+		if (!receipt) return;
+		if (receipt.vCardText !== vCardText || receipt.mimeType !== mimeType || receipt.address !== address) {
+			receipt = null;
+		}
+	});
+
 	async function exchange(action: 'copy' | 'download' | 'copyAddress') {
 		if (busy || card.kind !== 'ready') return;
-		const source = selection;
 		const value = action === 'copyAddress' ? address : card.wire;
 		if (!value) return;
-		receipt = { source, status: 'busy' };
+		const request = makeReceipt('busy');
+		receipt = request;
 		try {
 			if (action === 'copyAddress') await navigator.clipboard.writeText(value);
 			else if (action === 'copy') await onCopy(value);
 			else await onDownload(value);
 			const result = action === 'copyAddress' ? 'addressCopied' : action === 'copy' ? 'copied' : 'downloaded';
-			if (source === selection) receipt = { source, status: result };
+			if (receipt === request) receipt = { ...request, status: result };
 		} catch {
-			if (source === selection) receipt = { source, status: 'failed' };
+			if (receipt === request) receipt = { ...request, status: 'failed' };
 		}
 	}
 
 	function openMap() {
 		const review = pending;
 		pending = null;
-		if (review?.kind !== 'confirm' || review !== map || !mapContext) return;
+		if (busy || review?.kind !== 'confirm' || review !== map || !mapContext) return;
 		try {
 			const link = navigator.onLine && review.decide('open', mapContext);
 			if (link) window.open(link.href, '_blank', 'noopener,noreferrer');
-			receipt = link ? null : { source: selection, status: 'failed' };
+			receipt = link ? null : makeReceipt('failed');
 		} catch {
-			receipt = { source: selection, status: 'failed' };
+			receipt = makeReceipt('failed');
 		}
 	}
 </script>
@@ -134,7 +145,7 @@
 		</p>
 		{#snippet footer()}
 			<Button variant="secondary" onclick={() => pending = null}>{labels.cancel}</Button>
-			<Button onclick={openMap}>{labels.open}</Button>
+			<Button disabled={busy} onclick={openMap}>{labels.open}</Button>
 		{/snippet}
 	</Dialog>
 {/if}
