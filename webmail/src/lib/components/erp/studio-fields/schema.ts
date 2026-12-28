@@ -47,6 +47,10 @@ const reserved = new Set([
 	'created_at', 'updated_at', 'constructor', 'prototype'
 ]);
 
+// With the Unicode flag each dot consumes one code point, including supplementary Han characters.
+const labelLength = /^.{1,80}$/u;
+const labelSyntax = /^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u;
+
 // Keys are opaque metadata, never SQL identifiers. Labels are display text only.
 export function validateSchema(input: unknown): SchemaResult {
 	if (!Array.isArray(input) || Reflect.ownKeys(input).length !== input.length + 1) {
@@ -65,7 +69,7 @@ export function validateSchema(input: unknown): SchemaResult {
 			return { ok: false, error: 'invalidKey' };
 		}
 		if (seen.has(key)) return { ok: false, error: 'duplicateKey' };
-		if (typeof label !== 'string' || label.length > 80 || !/^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u.test(label)) {
+		if (typeof label !== 'string' || !labelLength.test(label) || !labelSyntax.test(label)) {
 			return { ok: false, error: 'invalidLabel' };
 		}
 		if (!member(fieldTypes, type) || typeof required !== 'boolean') {

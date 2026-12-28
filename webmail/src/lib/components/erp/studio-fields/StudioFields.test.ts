@@ -53,6 +53,61 @@ describe('Studio fields preview', () => {
 		expect(status()).toHaveTextContent('No fields in the preview.');
 	});
 
+	it.each(['companyId', 'identityKey', 'capabilityKey', 'scopeKey'] as const)(
+		'clears the schema, receipt and both drafts when %s changes while enabled',
+		async (key) => {
+			const initial = {
+				enabled: true, companyId: 'company-a', identityKey: 'user-a',
+				capabilityKey: 'access-a', scopeKey: 'scope-a'
+			};
+			const { rerender } = render(StudioFields, { ...initial });
+			await enterField();
+			await fireEvent.click(button('Add field'));
+			await enterField('Unfinished', 'pending');
+			await select('Workflow trigger', 'changed');
+			expect(status()).toHaveTextContent('Field added · delivery_date');
+
+			await rerender({ ...initial, [key]: 'replacement' });
+			expect(screen.queryByRole('listitem')).toBeNull();
+			expect(status()).toHaveTextContent('No fields in the preview.');
+			expect(screen.getByLabelText('Field label')).toHaveValue('');
+			expect(screen.getByLabelText('Field key')).toHaveValue('');
+			expect(screen.getByLabelText('Workflow trigger')).toHaveValue('none');
+			expect(screen.queryByLabelText('Action')).toBeNull();
+
+			await enterField('Reference', 'ref');
+			await fireEvent.click(button('Add field'));
+			await enterField('Pending', 'pending');
+			await fireEvent.click(button('Edit ref'));
+			await input('Field key', 'invalid key');
+			await fireEvent.click(button('Update field'));
+			expect(status()).toHaveTextContent('Choose a nonreserved key');
+
+			await rerender(initial);
+			expect(screen.queryByRole('listitem')).toBeNull();
+			expect(button('Add field')).toBeEnabled();
+			expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+			expect(screen.getByLabelText('Field label')).toHaveValue('');
+			expect(screen.getByLabelText('Field key')).toHaveValue('');
+			expect(status()).toHaveTextContent('No fields in the preview.');
+		}
+	);
+
+	it('accepts 80 supplementary Han characters and rejects an 81st without changing the preview', async () => {
+		render(StudioFields, { enabled: true });
+		const label = '𠀀'.repeat(80);
+		await enterField(label);
+		await fireEvent.click(button('Add field'));
+		expect(screen.getByRole('listitem')).toHaveTextContent(label);
+
+		await fireEvent.click(button('Edit delivery_date'));
+		await input('Field label', label + '𠀀');
+		await fireEvent.click(button('Update field'));
+		expect(status()).toHaveTextContent('Enter up to 80');
+		expect(screen.getByLabelText('Field label')).toHaveAttribute('aria-invalid', 'true');
+		expect(screen.getByText(label)).toBeVisible();
+	});
+
 	it('announces validation, add, edit and removal in the same live region', async () => {
 		render(StudioFields, { enabled: true });
 		const live = status();

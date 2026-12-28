@@ -36,6 +36,14 @@ describe('Studio schema validation', () => {
 		}
 	});
 
+	it('counts supplementary Han characters as single code points at the label limit', () => {
+		const row = { ...field, label: '𠀀'.repeat(80) };
+		expect(validateSchema([row])).toEqual({ ok: true, fields: [row] });
+		expect(validateSchema([{ ...row, label: row.label + '字' }])).toEqual({
+			ok: false, error: 'invalidLabel'
+		});
+	});
+
 	it.each([
 		'', '0field', 'a'.repeat(33), 'Foo', 'a.b', 'name\n', 'name; DROP TABLE items',
 		'__proto__', 'constructor', 'prototype', 'tenant_id', 'company_id', 'user_id', 'id'

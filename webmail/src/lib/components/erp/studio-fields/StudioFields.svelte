@@ -6,7 +6,16 @@
 	import { copy } from './copy';
 	import { actions, fieldTypes, triggers, validateSchema, type StudioField } from './schema';
 
-	let { enabled = false }: { enabled?: boolean } = $props();
+	interface Props {
+		enabled?: boolean;
+		// The host changes these opaque values when the preview context changes.
+		companyId?: string | null;
+		identityKey?: string | null;
+		capabilityKey?: string | null;
+		scopeKey?: string | null;
+	}
+
+	let { enabled = false, companyId, identityKey, capabilityKey, scopeKey }: Props = $props();
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
 
@@ -47,15 +56,18 @@
 		focusLabel();
 	}
 
-	// Discard the entire local draft when the host withdraws preview access.
-	$effect(() => {
-		if (enabled !== true) {
-			fields = [];
-			change = null;
-			creating = blank();
-			editing = null;
-			attempted = false;
-		}
+	// Track only access and scope so locale changes and ordinary edits preserve the draft.
+	$effect.pre(() => {
+		void enabled;
+		void companyId;
+		void identityKey;
+		void capabilityKey;
+		void scopeKey;
+		fields = [];
+		change = null;
+		creating = blank();
+		editing = null;
+		attempted = false;
 	});
 
 	function focusLabel() {
