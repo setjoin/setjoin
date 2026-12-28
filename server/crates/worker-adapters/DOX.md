@@ -131,6 +131,21 @@ later tick on the removed row cannot suppress staging cleanup. Both blob state
 and sibling checks require committed boolean results. Keep database transactions
 separate from promotion and staging I/O.
 
+## ERP period close preflight
+
+The [preflight](src/erp_period_close_worker.rs) defaults to OFF. When enabled,
+`Config::review_batch` requires a nonempty batch capped at `MAX_BATCH_ITEMS = 500`.
+Claims must match live assignments in order. Missing, revoked or incorrect authorization
+at the current tick blocks the whole batch. Fiscal closes require `ClosePeriod`
+and elimination snapshots require `ConsolidationReadOnly`.
+
+The lease must match the live lease exactly, including a nonzero token and
+nonzero fencing generation. UTC seconds must satisfy
+`0 <= enqueued <= issued <= last_observed <= now < expires` with a lease
+duration of `<= 300s`. The idempotency key must exactly match the canonical
+`Job::idempotency_key()` across retries. The host remains responsible for
+runtime dispatch, durable deduplication and accounting execution.
+
 ## Maintenance and verification
 
 The `blob_store` module re-exports [shared S3 storage](../domains/blobs/DOX.md).
