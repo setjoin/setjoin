@@ -10,8 +10,10 @@ The two role-provisioning passes come from `scripts/provision-roles.sql`.
 covering V030's three CompanyTx tables and the 30 business tables in V031 through V034.
 Unit tests compare embedded migrations with SQL files and check forced RLS,
 exact read policies, transaction binding and unconditional append-only guards
-for stock moves, seal logs and `erp_intercompany_eliminations`. Live enforcement
-and revocation tests remain in the [CompanyTx matrix](../pg/tests/rls_full_matrix.rs).
+for stock moves, seal logs and `erp_intercompany_eliminations`. The
+[CompanyTx matrix](../pg/tests/rls_full_matrix.rs) verifies company isolation
+and direct write denial. The [V034 pgTAP test](../../../sql/tests/erp_phase2_migration_consolidation.pg)
+asserts that membership revocation blocks reads and writes.
 
 `BUILD_VERSION` comes from the workspace package version. `0.0.0` denotes an
 unpublished build. `parse_calver` accepts canonical `YYYY.M.P` release strings
