@@ -88,10 +88,17 @@
 	const options = $derived([{ value: '', label: copy.all }, ...groups.map(group => group.recipient)]);
 
 	// A selection belongs to one continuous tenant/message scope, even for shared addresses.
-	const scope = $derived({ tenantId, messageId });
-	let selection = $state.raw<{ scope: typeof scope; recipient: string }>();
-	const selected = $derived(selection?.scope === scope
-		? groups.find(group => group.recipient === selection?.recipient)
+	let selection = $state('');
+	let lastScope = '';
+	$effect.pre(() => {
+		const key = JSON.stringify([tenantId, messageId]);
+		if (key !== lastScope) {
+			lastScope = key;
+			selection = '';
+		}
+	});
+	const selected = $derived(selection
+		? groups.find(group => group.recipient === selection)
 		: undefined);
 	const visible = $derived(selected ? [selected] : groups);
 	const count = $derived(visible.reduce((sum, group) => sum + group.events.length, 0));
@@ -109,7 +116,7 @@
 		{#if groups.length > 1}
 			<div class="filter">
 				<Select label={copy.recipient} {options} value={selected?.recipient ?? ''}
-					onchange={event => { selection = { scope, recipient: event.currentTarget.value }; }} />
+					onchange={event => { selection = event.currentTarget.value; }} />
 			</div>
 		{/if}
 	</header>
