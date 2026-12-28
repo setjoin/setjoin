@@ -1,7 +1,7 @@
 //! Unmounted V030 JSON handler. The host selects a contract and supplies fresh
 //! session evidence, a verified PG principal and the effective rollout gate.
-//! Both context headers confirm the session even for tenant bootstrap. Only
-//! the tenant is bound in the bootstrap transaction.
+//! Bootstrap confirms only the tenant. All other calls require an active
+//! company and both context headers.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -11,12 +11,12 @@ use crate::{
     problem::Problem,
     Body, RequestContext,
 };
-use hyper::{header, Method, Request, Response, StatusCode};
+use hyper::{header, HeaderMap, Method, Request, Response, StatusCode};
 use setjoin_contracts::{
     authority::AuthorityKey,
     command::CommandEnvelope,
     erp_contracts::CompanyTxScope,
-    ids::{Digest, OperationId},
+    ids::{ActorId, Digest, Generation, OperationId, TenantId},
 };
 use setjoin_edge_contract::erp_api_contract::{
     CompanyCreateRequest, CompanyGrantMembershipRequest, CompanyRevokeMembershipRequest,
@@ -37,10 +37,42 @@ use std::time::Instant;
 const MAX_BODY: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
-pub struct Session {
-    pub authenticated: Option<AuthenticatedSession>,
-    pub live: Option<LiveSession>,
-    pub now_utc_ms: i64,
+pub struct TenantSession {
+    pub tenant_id: TenantId,
+    pub actor: ActorId,
+    pub generation: Generation,
+    pub guest: bool,
+    pub issued_at_utc_ms: i64,
+    pub expires_at_utc_ms: i64,
+}
+
+/// Fresh tenant evidence resolved by the host independently of request headers.
+#[derive(Clone, Copy)]
+pub struct LiveTenantSession {
+    pub tenant_id: TenantId,
+    pub actor: ActorId,
+    pub generation: Generation,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Session {
+    Bootstrap {
+        authenticated: Option<TenantSession>,
+        live: Option<LiveTenantSession>,
+        now_utc_ms: i64,
+    },
+    Company {
+        authenticated: Option<AuthenticatedSession>,
+        live: Option<LiveSession>,
+        now_utc_ms: i64,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Scope {
+    Tenant(TenantId),
+    Company(CompanyTxScope),
 }
 
 /// The selected role comes from the host. A membership DTO's roleKey is
@@ -74,6 +106,7 @@ enum Failure {
     Admission(Denial),
     Method,
     Invalid,
+    MediaType,
     TooLarge,
     Unavailable,
     Unknown,
@@ -86,9 +119,10 @@ impl Failure {
             Self::Admission(denial) => denial.problem(),
             Self::Method => Problem::new(405, "method not allowed"),
             Self::Invalid => Problem::new(400, "invalid request"),
+            Self::MediaType => Problem::new(415, "expected JSON"),
             Self::TooLarge => Problem::new(413, "request too large"),
             Self::Unavailable => Problem::new(503, "service unavailable"),
-            Self::Unknown => Problem::new(500, "commit outcome unknown").retryable(false),
+            Self::Unknown => Problem::new(503, "commit outcome unknown").retryable(false),
             Self::Internal => Problem::new(500, "request failed"),
         }
     }
@@ -116,7 +150,87 @@ fn committed<T>(outcome: CommandOutcome<T, StatementFailure>) -> Result<T, Failu
     }
 }
 
+fn admit_tenant(
+    headers: &HeaderMap,
+    authenticated: Option<TenantSession>,
+    live: Option<LiveTenantSession>,
+    now_utc_ms: i64,
+    authority: AuthorityKey,
+) -> Result<TenantId, Denial> {
+    let session = authenticated.ok_or(Denial::InvalidSession)?;
+    let live = live.ok_or(Denial::InvalidSession)?;
+    if live.revoked
+        || session.guest
+        || session.issued_at_utc_ms < 0
+        || !(session.issued_at_utc_ms..session.expires_at_utc_ms).contains(&now_utc_ms)
+        || session.generation == Generation(0)
+        || session.generation != live.generation
+        || authority.generation != live.generation
+        || session.actor != live.actor
+        || authority.actor != live.actor
+    {
+        return Err(Denial::InvalidSession);
+    }
+    if session.tenant_id != live.tenant_id {
+        return Err(Denial::Forbidden);
+    }
+
+    let mut tenants = headers.get_all("x-tenant-id").iter();
+    let value = tenants.next().ok_or(Denial::InvalidHeaders)?;
+    if tenants.next().is_some()
+        || value.len() > 19
+        || !matches!(value.as_bytes(), [b'1'..=b'9', ..])
+    {
+        return Err(Denial::InvalidHeaders);
+    }
+    let tenant = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or(Denial::InvalidHeaders)?;
+    if tenant != live.tenant_id.get() {
+        return Err(Denial::Forbidden);
+    }
+    Ok(live.tenant_id)
+}
+
+fn validate_request(request: &Request<Body>) -> Result<(), Failure> {
+    if request.method() != Method::POST {
+        return Err(Failure::Method);
+    }
+    if request.uri().query().is_some() {
+        return Err(Failure::Invalid);
+    }
+    let headers = request.headers();
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let mut parts = types
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim_ascii);
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || types.next().is_some()
+        || !parts
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
+        || parts
+            .next()
+            .is_some_and(|v| !v.eq_ignore_ascii_case("charset=utf-8"))
+        || parts.next().is_some()
+    {
+        return Err(Failure::MediaType);
+    }
+    if headers.contains_key(header::CONTENT_LENGTH)
+        && headers.contains_key(header::TRANSFER_ENCODING)
+    {
+        return Err(Failure::Invalid);
+    }
+    Ok(())
+}
+
 async fn decode<R: ReducerRequest>(request: &mut Request<Body>) -> Result<R, Failure> {
+    validate_request(request)?;
     read_bounded_json::<Object<R>>(request, MAX_BODY)
         .await
         .map(|object| object.0)
@@ -132,28 +246,50 @@ async fn prepare(
     contract: ReducerContract,
     session: Session,
     authority: AuthorityKey,
-) -> Result<(CompanyTxScope, Call), Failure> {
-    // Admission checks the default-off gate before inspecting either header.
-    let scope = gate
-        .admit(
+) -> Result<(Scope, Call), Failure> {
+    if !gate.erp_enabled {
+        return Err(Failure::Admission(Denial::Disabled));
+    }
+    if contract == CompanyCreateRequest::CONTRACT {
+        let Session::Bootstrap {
+            authenticated,
+            live,
+            now_utc_ms,
+        } = session
+        else {
+            return Err(Failure::Admission(Denial::Forbidden));
+        };
+        let tenant = admit_tenant(
             request.headers(),
-            session.authenticated,
-            session.live,
-            session.now_utc_ms,
+            authenticated,
+            live,
+            now_utc_ms,
+            authority,
         )
         .map_err(Failure::Admission)?;
+        let dto = decode::<CompanyCreateRequest>(request).await?;
+        if dto.tenant_id != tenant.get() || dto.admin_user_id == authority.actor.get() {
+            return Err(Failure::Admission(Denial::Forbidden));
+        }
+        return Ok((Scope::Tenant(tenant), Call::Create(dto)));
+    }
+
+    let Session::Company {
+        authenticated,
+        live,
+        now_utc_ms,
+    } = session
+    else {
+        return Err(Failure::Admission(Denial::Forbidden));
+    };
+    let scope = gate
+        .admit(request.headers(), authenticated, live, now_utc_ms)
+        .map_err(Failure::Admission)?;
     if authority.actor != scope.actor
-        || session.live.map(|live| live.generation) != Some(authority.generation)
+        || live.map(|live| live.generation) != Some(authority.generation)
     {
         return Err(Failure::Admission(Denial::InvalidSession));
     }
-    if request.method() != Method::POST {
-        return Err(Failure::Method);
-    }
-    if request.uri().query().is_some() || request.headers().contains_key(header::CONTENT_ENCODING) {
-        return Err(Failure::Invalid);
-    }
-
     let check = |tenant: i64, company: Option<i64>| {
         if tenant != scope.tenant_id.get() || company.is_some_and(|id| id != scope.company_id.get())
         {
@@ -177,12 +313,6 @@ async fn prepare(
             check(dto.tenant_id, Some(dto.company_id))?;
             Call::Enter
         }
-        CompanyCreateRequest::CONTRACT => {
-            let dto = decode::<CompanyCreateRequest>(request).await?;
-            check(dto.tenant_id, None)?;
-            other_user(dto.admin_user_id)?;
-            Call::Create(dto)
-        }
         CompanyGrantMembershipRequest::CONTRACT => {
             let dto = decode::<CompanyGrantMembershipRequest>(request).await?;
             check(dto.tenant_id, Some(dto.company_id))?;
@@ -202,7 +332,7 @@ async fn prepare(
         }
         _ => return Err(Failure::Admission(Denial::Disabled)),
     };
-    Ok((scope, call))
+    Ok((Scope::Company(scope), call))
 }
 
 fn envelope<R: ReducerRequest, C>(
@@ -248,18 +378,24 @@ fn bootstrap(tenant_id: i64, dto: &CompanyCreateRequest) -> pg::CreateCompany<'_
 }
 
 impl Execution<'_> {
-    async fn execute(self, scope: CompanyTxScope, call: Call) -> Result<String, Failure> {
-        let tenant = scope.tenant_id.get();
-        let company = scope.company_id.get();
+    async fn execute(self, scope: Scope, call: Call) -> Result<String, Failure> {
         let pool = self.pool;
         let deadline = self.deadline;
-        match (self.principal, call) {
-            // Do not open a user transaction or enter CompanyTx for bootstrap.
-            (Principal::Bootstrap(admin), Call::Create(dto)) => {
-                let env = envelope(admin.authority(), &dto, bootstrap(tenant, &dto))?;
+        let scope = match scope {
+            Scope::Tenant(tenant) => {
+                let (Principal::Bootstrap(admin), Call::Create(dto)) = (self.principal, call)
+                else {
+                    return Err(Failure::Admission(Denial::Forbidden));
+                };
+                let env = envelope(admin.authority(), &dto, bootstrap(tenant.get(), &dto))?;
                 let id = committed(pg::erp_company_create(pool, admin, &env, deadline).await)?;
-                encode::<CompanyCreateRequest>(Id(id))
+                return encode::<CompanyCreateRequest>(Id(id));
             }
+            Scope::Company(scope) => scope,
+        };
+        let tenant = scope.tenant_id.get();
+        let company = scope.company_id.get();
+        match (self.principal, call) {
             (
                 Principal::Company {
                     user,
@@ -392,7 +528,7 @@ mod tests {
     use http_body_util::{BodyExt, Full};
     use hyper::{body::Body as _, header::HeaderValue};
     use serde_json::json;
-    use setjoin_contracts::{authority::ResourceScope, ids::Generation};
+    use setjoin_contracts::authority::ResourceScope;
     use setjoin_edge_contract::{
         erp_api_contract::ERP_API_CONTRACTS,
         erp_sidecar_gate::{CompanyScope, ErpSession},
@@ -410,7 +546,7 @@ mod tests {
     }
 
     fn authority() -> AuthorityKey {
-        let actor = scope().actor;
+        let actor = ActorId::new(33).unwrap();
         AuthorityKey {
             actor,
             scope: ResourceScope::User(actor),
@@ -419,7 +555,7 @@ mod tests {
     }
 
     fn session() -> Session {
-        Session {
+        Session::Company {
             authenticated: Some(AuthenticatedSession {
                 session: ErpSession {
                     scope: CompanyScope {
@@ -442,6 +578,30 @@ mod tests {
         }
     }
 
+    fn tenant_session() -> Session {
+        let tenant_id = TenantId::new(11).unwrap();
+        let AuthorityKey {
+            actor, generation, ..
+        } = authority();
+        Session::Bootstrap {
+            authenticated: Some(TenantSession {
+                tenant_id,
+                actor,
+                generation,
+                guest: false,
+                issued_at_utc_ms: 100,
+                expires_at_utc_ms: 200,
+            }),
+            live: Some(LiveTenantSession {
+                tenant_id,
+                actor,
+                generation,
+                revoked: false,
+            }),
+            now_utc_ms: 100,
+        }
+    }
+
     fn request(body: impl Into<Bytes>) -> Request<Body> {
         let body = Full::new(body.into())
             .map_err(|never| match never {})
@@ -455,9 +615,15 @@ mod tests {
     }
 
     async fn parse(contract: ReducerContract, body: impl Into<Bytes>) -> Result<Call, Failure> {
-        let (bound, call) =
-            prepare(&ON, &mut request(body), contract, session(), authority()).await?;
-        assert_eq!(bound, scope());
+        let mut req = request(body);
+        let (evidence, expected) = if contract == CompanyCreateRequest::CONTRACT {
+            req.headers_mut().remove("x-company-id");
+            (tenant_session(), Scope::Tenant(TenantId::new(11).unwrap()))
+        } else {
+            (session(), Scope::Company(scope()))
+        };
+        let (bound, call) = prepare(&ON, &mut req, contract, evidence, authority()).await?;
+        assert_eq!(bound, expected);
         Ok(call)
     }
 
@@ -467,7 +633,7 @@ mod tests {
         let mut req = request("malformed");
         *req.method_mut() = Method::GET;
         req.headers_mut().clear();
-        let missing = Session {
+        let missing = Session::Company {
             authenticated: None,
             live: None,
             now_utc_ms: 0,
@@ -497,7 +663,7 @@ mod tests {
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         assert_eq!(
             prepare(&ON, &mut req, contract, session(), authority()).await,
-            Err(Failure::Invalid)
+            Err(Failure::MediaType)
         );
         req.headers_mut().remove(header::CONTENT_ENCODING);
         *req.uri_mut() = hyper::Uri::from_static("/?companyId=22");
@@ -506,6 +672,59 @@ mod tests {
             Err(Failure::Invalid)
         );
         assert!(!req.body().is_end_stream());
+    }
+
+    #[tokio::test]
+    async fn json_media_type_and_framing_are_checked_before_reading() {
+        let contract = CompanyTxEnterRequest::CONTRACT;
+        let mut req = request(ENTER);
+        for types in [
+            &[][..],
+            &["text/plain"],
+            &["application/json", "application/json"],
+            &["application/json, application/json"],
+            &["application/json; charset=utf-16"],
+            &["application/json; charset=utf-8; charset=utf-8"],
+        ] {
+            req.headers_mut().remove(header::CONTENT_TYPE);
+            for &value in types {
+                req.headers_mut()
+                    .append(header::CONTENT_TYPE, HeaderValue::from_static(value));
+            }
+            let error = prepare(&ON, &mut req, contract, session(), authority())
+                .await
+                .unwrap_err();
+            assert_problem(
+                respond(Err(error), &context(), REQUEST_ID),
+                415,
+                "expected JSON",
+                "",
+                None,
+                json!({}),
+            )
+            .await;
+            assert!(!req.body().is_end_stream());
+        }
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("Application/JSON; Charset=UTF-8"),
+        );
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(ENTER.len()));
+        req.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        assert_eq!(
+            prepare(&ON, &mut req, contract, session(), authority()).await,
+            Err(Failure::Invalid)
+        );
+        assert!(!req.body().is_end_stream());
+        req.headers_mut().remove(header::TRANSFER_ENCODING);
+        assert_eq!(
+            prepare(&ON, &mut req, contract, session(), authority()).await,
+            Ok((Scope::Company(scope()), Call::Enter))
+        );
     }
 
     #[tokio::test]
@@ -580,71 +799,78 @@ mod tests {
             .insert("x-generation", HeaderValue::from_static("7"));
         req.headers_mut()
             .insert("x-actor-id", HeaderValue::from_static("33"));
-        let live = session().live.unwrap();
-        let mut guest = session();
-        guest.authenticated.as_mut().unwrap().session.guest = true;
-        let mut zero = session();
-        zero.authenticated.as_mut().unwrap().generation = Generation(0);
-        zero.live.as_mut().unwrap().generation = Generation(0);
-        let other = CompanyTxScope::new(11, 22, 34).unwrap();
+        let Session::Bootstrap {
+            authenticated: Some(auth),
+            live: Some(live),
+            now_utc_ms: now,
+        } = tenant_session()
+        else {
+            panic!("expected tenant session");
+        };
+        let other = ActorId::new(34).unwrap();
         let invalid = Err(Failure::Admission(Denial::InvalidSession));
-        for evidence in [
-            Session {
-                authenticated: None,
-                ..session()
-            },
-            Session {
-                live: None,
-                ..session()
-            },
-            Session {
-                now_utc_ms: 99,
-                ..session()
-            },
-            Session {
-                now_utc_ms: 200,
-                ..session()
-            },
-            Session {
-                live: Some(LiveSession {
-                    revoked: true,
+        let evidence = |authenticated, live, now_utc_ms| Session::Bootstrap {
+            authenticated,
+            live,
+            now_utc_ms,
+        };
+        let current = |live| evidence(Some(auth), Some(live), now);
+        let zero = Generation(0);
+        let create = CompanyCreateRequest::CONTRACT;
+        for session in [
+            evidence(None, Some(live), now),
+            evidence(Some(auth), None, now),
+            evidence(Some(auth), Some(live), 99),
+            evidence(Some(auth), Some(live), 200),
+            current(LiveTenantSession {
+                revoked: true,
+                ..live
+            }),
+            current(LiveTenantSession {
+                generation: Generation(8),
+                ..live
+            }),
+            current(LiveTenantSession {
+                actor: other,
+                ..live
+            }),
+            evidence(
+                Some(TenantSession {
+                    guest: true,
+                    ..auth
+                }),
+                Some(live),
+                now,
+            ),
+            evidence(
+                Some(TenantSession {
+                    generation: zero,
+                    ..auth
+                }),
+                Some(LiveTenantSession {
+                    generation: zero,
                     ..live
                 }),
-                ..session()
-            },
-            Session {
-                live: Some(LiveSession {
-                    generation: Generation(8),
-                    ..live
-                }),
-                ..session()
-            },
-            Session {
-                live: Some(LiveSession {
-                    scope: other,
-                    ..live
-                }),
-                ..session()
-            },
-            guest,
-            zero,
+                now,
+            ),
         ] {
             assert_eq!(
-                prepare(
-                    &ON,
-                    &mut req,
-                    CompanyCreateRequest::CONTRACT,
-                    evidence,
-                    authority()
-                )
-                .await,
+                prepare(&ON, &mut req, create, session, authority()).await,
                 invalid
             );
         }
+        let wrong_tenant = current(LiveTenantSession {
+            tenant_id: TenantId::new(12).unwrap(),
+            ..live
+        });
+        assert_eq!(
+            prepare(&ON, &mut req, create, wrong_tenant, authority()).await,
+            Err(Failure::Admission(Denial::Forbidden))
+        );
         for key in [
             AuthorityKey {
-                actor: other.actor,
-                scope: ResourceScope::User(other.actor),
+                actor: other,
+                scope: ResourceScope::User(other),
                 ..authority()
             },
             AuthorityKey {
@@ -652,34 +878,57 @@ mod tests {
                 ..authority()
             },
         ] {
-            assert_eq!(
-                prepare(
-                    &ON,
-                    &mut req,
-                    CompanyGrantMembershipRequest::CONTRACT,
-                    session(),
-                    key
-                )
-                .await,
-                invalid
-            );
+            for (contract, evidence) in [
+                (CompanyCreateRequest::CONTRACT, tenant_session()),
+                (CompanyGrantMembershipRequest::CONTRACT, session()),
+            ] {
+                assert_eq!(
+                    prepare(&ON, &mut req, contract, evidence, key).await,
+                    invalid
+                );
+            }
         }
         assert!(!req.body().is_end_stream());
     }
 
     #[tokio::test]
-    async fn bootstrap_also_requires_both_unique_matching_headers() {
-        async fn create(req: &mut Request<Body>) -> Result<(CompanyTxScope, Call), Failure> {
+    async fn first_company_needs_only_tenant_scope_and_cannot_authorize_company_calls() {
+        let mut req = request(CREATE);
+        req.headers_mut().remove("x-company-id");
+        let enter = CompanyTxEnterRequest::CONTRACT;
+        assert_eq!(
+            prepare(&ON, &mut req, enter, tenant_session(), authority()).await,
+            Err(Failure::Admission(Denial::Forbidden))
+        );
+        assert_eq!(
+            prepare(&ON, &mut req, enter, session(), authority()).await,
+            Err(Failure::Admission(Denial::InvalidHeaders))
+        );
+        assert!(!req.body().is_end_stream());
+        assert!(matches!(
             prepare(
                 &ON,
-                req,
+                &mut req,
                 CompanyCreateRequest::CONTRACT,
-                session(),
-                authority(),
+                tenant_session(),
+                authority()
             )
-            .await
-        }
-        for name in ["x-tenant-id", "x-company-id"] {
+            .await,
+            Ok((Scope::Tenant(_), Call::Create(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn required_context_headers_are_unique_and_match_live_scope() {
+        for (name, contract, evidence) in [
+            (
+                "x-tenant-id",
+                CompanyCreateRequest::CONTRACT,
+                tenant_session(),
+            ),
+            ("x-tenant-id", CompanyTxEnterRequest::CONTRACT, session()),
+            ("x-company-id", CompanyTxEnterRequest::CONTRACT, session()),
+        ] {
             for value in [
                 None,
                 Some("0"),
@@ -695,7 +944,7 @@ mod tests {
                         .insert(name, HeaderValue::from_static(value));
                 }
                 assert_eq!(
-                    create(&mut req).await,
+                    prepare(&ON, &mut req, contract, evidence, authority()).await,
                     Err(Failure::Admission(Denial::InvalidHeaders))
                 );
                 assert!(!req.body().is_end_stream());
@@ -704,13 +953,13 @@ mod tests {
             let original = req.headers()[name].clone();
             req.headers_mut().append(name, original);
             assert_eq!(
-                create(&mut req).await,
+                prepare(&ON, &mut req, contract, evidence, authority()).await,
                 Err(Failure::Admission(Denial::InvalidHeaders))
             );
             req.headers_mut()
                 .insert(name, HeaderValue::from_static("99"));
             assert_eq!(
-                create(&mut req).await,
+                prepare(&ON, &mut req, contract, evidence, authority()).await,
                 Err(Failure::Admission(Denial::Forbidden))
             );
             assert!(!req.body().is_end_stream());
@@ -728,7 +977,7 @@ mod tests {
             else {
                 panic!("expected bootstrap");
             };
-            let command = bootstrap(scope().tenant_id.get(), &dto);
+            let command = bootstrap(11, &dto);
             assert_eq!(command.tenant_id, 11);
             assert_eq!(command.code, "A");
             assert_eq!(command.name, "Alpha");
@@ -922,7 +1171,7 @@ mod tests {
                 CommandOutcome::Unknown {
                     operation: OperationId([7; 16]),
                 },
-                500,
+                503,
                 "commit outcome unknown",
                 json!({"retryable":false}),
             ),
