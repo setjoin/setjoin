@@ -57,8 +57,13 @@
 		};
 	});
 
-	function money(fen: number): string {
-		return formats.currency.format(fen / 100);
+	function money(fen: bigint): string {
+		const yuan = fen / 100n;
+		const fraction = ((fen < 0n ? -fen : fen) % 100n).toString().padStart(2, '0');
+		// Keep Intl's sign for deductions below one yuan and supply the exact fen digits.
+		return formats.currency.formatToParts(fen < 0n && yuan === 0n ? -0 : yuan)
+			.map((part) => part.type === 'fraction' ? fraction : part.value)
+			.join('');
 	}
 
 	const payments = $derived([
@@ -68,7 +73,7 @@
 			label: [
 				text.card, charge.reference,
 				formats.date.format(Date.parse(charge.transactionDate + 'T00:00:00Z')),
-				money(charge.amountFen)
+				money(BigInt(charge.amountFen))
 			].join(' · ')
 		}))
 	]);
@@ -98,7 +103,7 @@
 							label={text.rate}
 							inputmode="decimal"
 							bind:value={draft.dailyRate}
-							hint={text.cap + ' · ' + money(data.dailyLimitFen)}
+							hint={text.cap + ' · ' + money(BigInt(data.dailyLimitFen))}
 							aria-invalid={!result.ok && (result.issue === 'limit' || result.issue === 'rate')}
 						/>
 					</div>
@@ -189,7 +194,7 @@
 							<dt>{text.days}</dt><dd>{claim.days}</dd>
 							<dt>{text.allowance}</dt><dd>{money(claim.allowanceFen)}</dd>
 							<dt>{text.expenses}</dt><dd>{money(claim.expensesFen)}</dd>
-							<dt>{text.deduct}</dt><dd>{money(-claim.cardFen || 0)}</dd>
+							<dt>{text.deduct}</dt><dd>{money(-claim.cardFen)}</dd>
 							<dt><strong>{text.total}</strong></dt>
 							<dd><strong>{money(claim.reimbursementFen)}</strong></dd>
 						</dl>

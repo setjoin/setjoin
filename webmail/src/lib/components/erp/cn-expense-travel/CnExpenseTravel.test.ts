@@ -96,9 +96,9 @@ describe('CN travel expense preview', () => {
 		await fireEvent.click(preview());
 		expect(onPreview).toHaveBeenCalledTimes(1);
 		expect(onPreview).toHaveBeenCalledWith({
-			start: '2028-02-28', end: '2028-02-29', days: 2, dailyFen: 8000, allowanceFen: 16000,
-			expensesFen: 12345, cardFen: 12345, reimbursementFen: 16000,
-			lines: [{ fapiao: invoice, amountFen: 12345, chargeId: 'rail' }]
+			start: '2028-02-28', end: '2028-02-29', days: 2, dailyFen: 8000n, allowanceFen: 16000n,
+			expensesFen: 12345n, cardFen: 12345n, reimbursementFen: 16000n,
+			lines: [{ fapiao: invoice, amountFen: 12345n, chargeId: 'rail' }]
 		});
 		expect(live).toHaveTextContent('No claim was submitted');
 		expect(preview()).toBeDisabled();
@@ -113,7 +113,7 @@ describe('CN travel expense preview', () => {
 		expect(preview()).toBeDisabled();
 		await fireEvent.click(button('Paid personally'));
 		await fireEvent.click(preview());
-		expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ reimbursementFen: 28345 }));
+		expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ reimbursementFen: 28345n }));
 	});
 
 	it('requires an explicit replacement when another posted charge has the same amount', async () => {
@@ -126,7 +126,7 @@ describe('CN travel expense preview', () => {
 		await fireEvent.change(screen.getByLabelText('Payment method'), { target: { value: 'bus' } });
 		await fireEvent.click(preview());
 		expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({
-			lines: [{ fapiao: invoice, amountFen: 12345, chargeId: 'bus' }]
+			lines: [{ fapiao: invoice, amountFen: 12345n, chargeId: 'bus' }]
 		}));
 	});
 
@@ -148,7 +148,7 @@ describe('CN travel expense preview', () => {
 		expect(screen.getByLabelText('Fapiao number')).toHaveValue(other);
 		await fireEvent.click(preview());
 		expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({
-			lines: [{ fapiao: other, amountFen: 12345, chargeId: 'rail' }]
+			lines: [{ fapiao: other, amountFen: 12345n, chargeId: 'rail' }]
 		}));
 	});
 
@@ -183,6 +183,41 @@ describe('CN travel expense preview', () => {
 		await rerender(props);
 		expectBlank();
 		expect(onPreview).not.toHaveBeenCalled();
+	});
+
+	it('preserves the last fen of a large receipt in the live total, breakdown and card option', async () => {
+		const { container, onPreview, rerender } = show();
+		const charges = snapshot.charges.map((charge) => ({ ...charge, amountFen: 8_000_000_000_000_001 }));
+		await rerender({ snapshot: { ...snapshot, charges } });
+		await input('Departure date', '2028-02-29');
+		await input('Return date', '2028-02-29');
+		await input('Daily allowance (CNY)', '0');
+		await input('Receipt amount (CNY)', '80000000000000.01');
+		await input('Fapiao number', invoice);
+		await fireEvent.click(preview());
+		expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({
+			expensesFen: 8_000_000_000_000_001n, reimbursementFen: 8_000_000_000_000_001n
+		}));
+		for (const language of ['en', 'zh', 'de'] as const) {
+			setLocale(language);
+			await tick();
+			const exact = language === 'de' ? '80.000.000.000.000,01' : '80,000,000,000,000.01';
+			expect(status()).toHaveTextContent(exact);
+			expect(container.querySelector('dd strong')).toHaveTextContent(exact);
+			expect(screen.getByRole('option', { name: /Rail ticket/ })).toHaveTextContent(exact);
+		}
+	});
+
+	it('shows a negative deduction for a one-fen card charge', async () => {
+		const { rerender } = show();
+		const charges = snapshot.charges.map((charge) => ({ ...charge, amountFen: 1 }));
+		await rerender({ snapshot: { ...snapshot, charges } });
+		await fillClaim();
+		await input('Receipt amount (CNY)', '0.01');
+		await fireEvent.click(preview());
+		const deduction = new Intl.NumberFormat(localeCode(), { style: 'currency', currency: 'CNY' })
+			.format(-0.01);
+		expect(screen.getByText('Less corporate card payments').nextElementSibling?.textContent).toBe(deduction);
 	});
 
 	it('updates the section, title, live status, UTC dates and CNY amounts without clearing the claim', async () => {

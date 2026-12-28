@@ -62,12 +62,12 @@ export interface ClaimPreview {
 	start: string;
 	end: string;
 	days: number;
-	dailyFen: number;
-	allowanceFen: number;
-	expensesFen: number;
-	cardFen: number;
-	reimbursementFen: number;
-	lines: { fapiao: string; amountFen: number; chargeId: string | null }[];
+	dailyFen: bigint;
+	allowanceFen: bigint;
+	expensesFen: bigint;
+	cardFen: bigint;
+	reimbursementFen: bigint;
+	lines: { fapiao: string; amountFen: bigint; chargeId: string | null }[];
 }
 
 export type Issue =
@@ -78,11 +78,16 @@ export type Validation =
 	| { ok: false; issue: Issue; line?: number }
 	| { ok: true; preview: ClaimPreview };
 
-function parseFen(value: string): number | null {
+// Keep the snapshot's safe-integer range for individual amounts and gross totals.
+const maxFen = BigInt(Number.MAX_SAFE_INTEGER);
+
+function parseFen(value: string): bigint | null {
 	const match = /^([0-9]+)(?:[.,]([0-9]{1,2}))?$/.exec(value.trim());
 	if (!match) return null;
-	const fen = Number(match[1] + (match[2] ?? '').padEnd(2, '0'));
-	return Number.isSafeInteger(fen) ? fen : null;
+	const digits = match[1].replace(/^0+/, '') + (match[2] ?? '').padEnd(2, '0');
+	if (digits.length > maxFen.toString().length) return null;
+	const fen = BigInt(digits);
+	return fen <= maxFen ? fen : null;
 }
 
 const dayMs = 86_400_000;
@@ -121,10 +126,10 @@ export function validateTravel(draft: TravelDraft, snapshot: Snapshot | null): V
 	const days = end - start + 1;
 	const dailyFen = parseFen(draft.dailyRate);
 	if (dailyFen === null) return { ok: false, issue: 'rate' };
-	if (dailyFen > snapshot.dailyLimitFen) return { ok: false, issue: 'limit' };
-	const allowanceFen = dailyFen * days;
-	if (!Number.isSafeInteger(allowanceFen)) return { ok: false, issue: 'overflow' };
-	if (!draft.lines.length && !allowanceFen) return { ok: false, issue: 'empty' };
+	if (dailyFen > BigInt(snapshot.dailyLimitFen)) return { ok: false, issue: 'limit' };
+	const allowanceFen = dailyFen * BigInt(days);
+	if (allowanceFen > maxFen) return { ok: false, issue: 'overflow' };
+	if (!draft.lines.length && allowanceFen === 0n) return { ok: false, issue: 'empty' };
 
 	const seen = new Set<string>();
 	for (const prior of snapshot.usedFapiao) {
@@ -136,11 +141,11 @@ export function validateTravel(draft: TravelDraft, snapshot: Snapshot | null): V
 	const charges = new Map(eligibleCharges(snapshot.charges).map((charge) => [charge.id, charge]));
 	const matched = new Set<string>();
 	const lines: ClaimPreview['lines'] = [];
-	let expensesFen = 0;
-	let cardFen = 0;
+	let expensesFen = 0n;
+	let cardFen = 0n;
 	for (const [line, receipt] of draft.lines.entries()) {
 		const amountFen = parseFen(receipt.amount);
-		if (amountFen === null || amountFen === 0) return { ok: false, issue: 'amount', line };
+		if (amountFen === null || amountFen === 0n) return { ok: false, issue: 'amount', line };
 		const fapiao = fapiaoKey(receipt.fapiao);
 		if (!fapiao) return { ok: false, issue: 'fapiao', line };
 		if (seen.has(fapiao)) return { ok: false, issue: 'duplicate', line };
@@ -154,12 +159,12 @@ export function validateTravel(draft: TravelDraft, snapshot: Snapshot | null): V
 			if (charge.transactionDate < draft.start || charge.transactionDate > draft.end) {
 				return { ok: false, issue: 'outside', line };
 			}
-			if (amountFen !== charge.amountFen) return { ok: false, issue: 'mismatch', line };
+			if (amountFen !== BigInt(charge.amountFen)) return { ok: false, issue: 'mismatch', line };
 			matched.add(chargeId);
 			cardFen += amountFen;
 		}
 		expensesFen += amountFen;
-		if (!Number.isSafeInteger(expensesFen + allowanceFen)) return { ok: false, issue: 'overflow' };
+		if (expensesFen + allowanceFen > maxFen) return { ok: false, issue: 'overflow' };
 		lines.push({ fapiao, amountFen, chargeId: chargeId || null });
 	}
 

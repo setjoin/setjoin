@@ -42,11 +42,11 @@ describe('travel dates, per diem and exact CNY amounts', () => {
 		expect(validateTravel(draft, snapshot)).toEqual({
 			ok: true,
 			preview: {
-				start: draft.start, end: draft.end, days: 3, dailyFen: 8000, allowanceFen: 24000,
-				expensesFen: 1010, cardFen: 1001, reimbursementFen: 24009,
+				start: draft.start, end: draft.end, days: 3, dailyFen: 8000n, allowanceFen: 24000n,
+				expensesFen: 1010n, cardFen: 1001n, reimbursementFen: 24009n,
 				lines: [
-					{ fapiao: receipt.fapiao, amountFen: 1001, chargeId: charge.id },
-					{ fapiao: '001234567812345679', amountFen: 9, chargeId: null }
+					{ fapiao: receipt.fapiao, amountFen: 1001n, chargeId: charge.id },
+					{ fapiao: '001234567812345679', amountFen: 9n, chargeId: null }
 				]
 			}
 		});
@@ -55,7 +55,7 @@ describe('travel dates, per diem and exact CNY amounts', () => {
 	it('supports a single day without receipts and rejects an empty claim', () => {
 		const trip = { ...draft, end: draft.start, lines: [] };
 		expect(validateTravel(trip, snapshot)).toMatchObject({
-			ok: true, preview: { days: 1, reimbursementFen: 8000 }
+			ok: true, preview: { days: 1, reimbursementFen: 8000n }
 		});
 		expect(validateTravel({ ...trip, dailyRate: '0' }, snapshot)).toEqual({ ok: false, issue: 'empty' });
 	});
@@ -66,6 +66,20 @@ describe('travel dates, per diem and exact CNY amounts', () => {
 			expect(validateTravel({ ...draft, end }, snapshot)).toEqual({ ok: false, issue: 'dates' });
 		}
 	);
+
+	it('accepts the exact gross limit and blocks one more fen before card deductions', () => {
+		const trip = { ...draft, dailyRate: '0.01' };
+		const claim = (amount: string) => validateTravel({
+			...trip, lines: [receipt, { ...personal, amount }]
+		}, snapshot);
+		expect(claim('90071992547399.87')).toMatchObject({
+			ok: true, preview: {
+				allowanceFen: 3n, expensesFen: 9_007_199_254_740_988n,
+				cardFen: 1001n, reimbursementFen: 9_007_199_254_739_990n
+			}
+		});
+		expect(claim('90071992547399.88')).toEqual({ ok: false, issue: 'overflow' });
+	});
 
 	it('blocks one fen above the cap, bad policies and unsafe totals', () => {
 		expect(validateTravel({ ...draft, dailyRate: '80.01' }, snapshot)).toEqual({ ok: false, issue: 'limit' });
@@ -92,7 +106,7 @@ describe('travel dates, per diem and exact CNY amounts', () => {
 
 	it('permits zero allowance but requires a positive receipt amount', () => {
 		expect(validateTravel({ ...draft, dailyRate: '0' }, snapshot)).toMatchObject({
-			ok: true, preview: { reimbursementFen: 9 }
+			ok: true, preview: { reimbursementFen: 9n }
 		});
 		expect(validateTravel({ ...draft, lines: [{ ...personal, amount: '0' }] }, snapshot))
 			.toEqual({ ok: false, issue: 'amount', line: 0 });
