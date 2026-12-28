@@ -259,12 +259,15 @@ read-only in the PPTX slice and are supplied by the caller.
 - **Session and navigation.** `enter_fullscreen` starts at the first visible
   slide, resets the presenter timer and captures a `FocusTarget`; `exit_fullscreen`,
   `cancel` and Escape restore that capture exactly once and record the exit
-  reason. `next_slide`/`previous_slide` skip hidden slides and clamp at the
-  ends. `jump_to(index)` is bounds-checked and refuses hidden targets with
-  `SlideHidden`; `first_slide`/`last_slide` resolve visible edges. Refused
-  commands mutate nothing and emit no frames. `KeyboardCommand` and
-  `PresentationKey` map F5, Escape, arrows, Space, PageUp/PageDown, Home/End,
-  P (timer pause/resume) and R (timer reset); `JumpToSlide` is explicit.
+  reason. `next_slide` and `previous_slide` skip hidden slides. Advancing past
+  the last visible slide blanks the audience display (`EndOfShow`) without
+  restoring focus. Next then exits fullscreen and restores focus once.
+  Previous reopens the last visible slide. `jump_to(index)` checks bounds
+  and refuses hidden targets with `SlideHidden`. `first_slide` and `last_slide`
+  resolve visible edges. Refused commands mutate nothing and emit no frames.
+  `KeyboardCommand` and `PresentationKey` map F5, Escape, arrows, Space,
+  PageUp/PageDown, Home/End, P (Previous) and R (timer reset). `JumpToSlide`
+  and `ToggleTimerPause` are explicit.
 - **Presenter timer and preview.** `PresenterTimer` tracks elapsed time through
   explicit `tick` calls, `pause_timer`/`resume_timer`/`toggle_timer` and
   `reset_timer`; elapsed time saturates instead of overflowing, pauses stop
@@ -338,11 +341,17 @@ link targets. A summary projection preserves authored tile order and
 reports a typed error in place of each broken destination. Selection
 resolves the identity again against the live deck.
 
-- With `return_to_zoom`, Next returns after the destination slide or the
-  final visible member of a section. Back pops one level and exits fullscreen
-  at the root. Left/PageUp act as Back inside Zoom. Escape exits the show
-  and restores focus. A successful one-way jump or Home/End clears the
-  stack. A self-jump leaves it unchanged.
+- Next (Right, Space or PageDown) first cancels an active transition, then
+  consumes one main animation group per click, including delayed builds.
+  Only after those groups are consumed and click advance is enabled can
+  Next change slides. With `return_to_zoom`, it proceeds through the visible
+  section members and returns one level after the final member or single
+  destination. A click that stays on the slide preserves the return stack.
+- Back pops one level and exits fullscreen at the root. Left/PageUp/P act as
+  Back inside Zoom. Escape exits the show and restores focus. A successful
+  one-way jump or Home/End clears the stack. A self-jump leaves it unchanged.
+  At `EndOfShow`, Next exits with focus restored and Previous reopens the last
+  visible slide. Both discard any returns left pending by a timed advance.
 - Missing or hidden destinations and return slides, ambiguous identities,
   inconsistent partitions and stale current slides fail without changing
   the slide or stack. Limits are 32 return levels, 1,000 each of slides,
@@ -351,11 +360,12 @@ resolves the identity again against the live deck.
   The existing controller routes output. Only `audience_frames` go to
   audience displays. Speaker notes stay in the private presenter path.
 
-`tests/zoom_d11.rs` covers synthetic keyboard and explicit navigation,
-reordering, broken links, limits and display isolation. Route Next through
-`advance` or `handle_key`. The controller's independent timer and manual-click
-paths do not process Zoom returns. PPTX Zoom persistence, visual rendering,
-host wiring and native PowerPoint LTSC 2024 comparison remain unverified.
+`tests/zoom_d11.rs` and `tests/slide_d11_zoom_e2e.rs` cover keyboard and
+explicit navigation, reordering, broken links, limits and display isolation.
+Route Next through `advance` or `handle_key`. The controller's independent
+timer and manual-click paths do not process Zoom returns. PPTX Zoom
+persistence, visual rendering, host wiring and native PowerPoint LTSC 2024
+comparison remain unverified.
 
 ## Slide transitions, sound, timing and unknown preservation (#1104)
 
