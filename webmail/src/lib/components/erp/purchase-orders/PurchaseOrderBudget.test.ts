@@ -43,13 +43,15 @@ describe('purchase order budget preview', () => {
 		const { container, rerender } = render(PurchaseOrderBudget, {
 			props: { ...context, enabled: undefined, policy, initialTotal: '600' }
 		});
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender({ enabled: true });
 		expect(screen.getByRole('textbox')).toHaveValue('');
 		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '20' } });
 		expect(screen.getByRole('status')).toHaveTextContent('Morgan');
 		await rerender({ enabled: false });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender({ enabled: true });
 		expect(screen.getByRole('textbox')).toHaveValue('');
 		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
