@@ -6,6 +6,8 @@ import type { Email, Mailbox } from '$lib/types/jmap';
 
 // ── JMAP client / offline-client mocks ──
 const loadSession = vi.fn();
+const threadGet = vi.fn();
+const emailGet = vi.fn();
 const emailSubmissionCancel = vi.fn();
 const setMessageFocus = vi.fn();
 const emailSet = vi.fn();
@@ -22,6 +24,8 @@ vi.mock('$lib/offline/personalSession', () => ({
 vi.mock('$lib/jmap/client', async (original) => ({
 	...await original<typeof import('$lib/jmap/client')>(),
 	loadSession: (...a: unknown[]) => loadSession(...a),
+	threadGet: (...a: unknown[]) => threadGet(...a),
+	emailGet: (...a: unknown[]) => emailGet(...a),
 	emailSubmissionCancel: (...a: unknown[]) => emailSubmissionCancel(...a),
 	setMessageFocus: (...a: unknown[]) => setMessageFocus(...a),
 }));
@@ -46,6 +50,10 @@ function mb(id: string, overrides: Partial<Mailbox> = {}): Mailbox {
 }
 function em(id: string, overrides: Partial<Email> = {}): Email {
 	return { id, mailboxIds: {}, threadId: id, keywords: {}, ...overrides };
+}
+
+function inboxMember(id: string): Email {
+	return em(id, { threadId: 'thread', mailboxIds: { 'mb-inbox': true } });
 }
 
 const MAILBOXES: Mailbox[] = [
@@ -84,6 +92,8 @@ function makeHost(over: Partial<Record<string, unknown>> = {}) {
 
 beforeEach(() => {
 	loadSession.mockReset().mockResolvedValue(undefined);
+	threadGet.mockReset();
+	emailGet.mockReset();
 	emailSubmissionCancel.mockReset().mockResolvedValue(undefined);
 	emailSet.mockReset().mockImplementation(async (_, updates) => ({
 		kind: 'online', response: { updated: Object.fromEntries(Object.keys(updates ?? {}).map((id) => [id, null])) },
@@ -164,6 +174,136 @@ describe('EmailActionStore.dispatch — archive', () => {
 		const patch = emailSet.mock.calls[0][1] as Record<string, { mailboxIds: Record<string, boolean> }>;
 		expect(patch['e1'].mailboxIds).toEqual({ 'mb-inbox': true });
 		expect(host.loadEmails).toHaveBeenCalled();
+	});
+});
+
+describe('EmailActionStore.dispatch — archive thread', () => {
+	function conversation(count = 2) {
+		const ids = Array.from({ length: count }, (_, index) => `e${index + 1}`);
+		const email = inboxMember(ids[0]);
+		const host = makeHost({ selectedEmail: email, accountOverride: 'shared-1' });
+		host.threads.set('thread', { emails: [email] });
+		threadGet.mockResolvedValue([{ id: 'thread', emailIds: ids }]);
+		emailGet.mockImplementation(async (batch: string[]) => batch.map(inboxMember));
+		const store = new EmailActionStore(host);
+		const archive = () => store.dispatch({ type: 'archive', email, threadId: 'thread' });
+		return { host, store, email, ids, archive };
+	}
+
+	it('archives off-page Inbox members and undoes from fresh labels without changing Sent or Trash', async () => {
+		const { host, store, ids, archive } = conversation(4);
+		emailGet.mockResolvedValueOnce([
+			em('e2', { threadId: 'thread', mailboxIds: { 'mb-inbox': true, 'mb-finance': true } }),
+			em('e3', { threadId: 'thread', mailboxIds: { 'mb-sent': true } }),
+			em('e4', { threadId: 'thread', mailboxIds: { 'mb-trash': true } }),
+			em('e1', { threadId: 'thread', mailboxIds: { 'mb-inbox': true, 'mb-other': true } }),
+		]);
+		const snap = asSnap(await archive());
+		const options = { accountId: 'shared-1', errorPolicy: 'throw' };
+		expect(threadGet).toHaveBeenCalledWith(['thread'], options);
+		expect(emailGet).toHaveBeenCalledWith(ids, ['id', 'threadId', 'mailboxIds'], undefined, options);
+		expect(emailSet).toHaveBeenCalledWith(null, {
+			e1: { 'mailboxIds/mb-inbox': null }, e2: { 'mailboxIds/mb-inbox': null },
+		}, null, 'shared-1', { current: expect.any(Function) });
+		expect(host.selectedEmail).toBeNull();
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
+		expect(host.mutating.size).toBe(0);
+		await store.undo(snap!);
+		expect(emailSet).toHaveBeenLastCalledWith(null, {
+			e1: { mailboxIds: { 'mb-inbox': true, 'mb-other': true } },
+			e2: { mailboxIds: { 'mb-inbox': true, 'mb-finance': true } },
+		}, null, 'shared-1', { current: expect.any(Function) });
+	});
+
+	it('bounds reads, writes and Undo and confirms every member across batches', async () => {
+		const { store, ids, archive } = conversation(257);
+		const snap = asSnap(await archive());
+		expect(emailGet.mock.calls.map(([batch]) => batch.length)).toEqual([128, 128, 1]);
+		expect(Object.keys(snap!.threadPatch!)).toEqual(ids);
+		await store.undo(snap!);
+		const batches = emailSet.mock.calls.map(([, update]) => Object.keys(update));
+		expect(batches.map(batch => batch.length)).toEqual([128, 128, 1, 128, 128, 1]);
+		expect(batches.flat()).toEqual([...ids, ...ids]);
+	});
+
+	it.each([
+		{ id: 'other', emailIds: ['e1'] },
+		{ id: 'thread', emailIds: ['e2'] },
+		{ id: 'thread', emailIds: ['e1', 'e1'] },
+		{ id: 'thread', emailIds: ['e1', ''] },
+	])('refuses an inconsistent Thread/get result (%j)', async (thread) => {
+		const { host, archive } = conversation();
+		threadGet.mockResolvedValueOnce([thread]);
+		await expect(archive()).rejects.toMatchObject({ reason: 'unknown' });
+		expect(emailGet).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it.each([
+		{ rows: [inboxMember('e1')] },
+		{ rows: [inboxMember('e1'), inboxMember('e1')] },
+		{ rows: [inboxMember('e1'), inboxMember('unrequested')] },
+		{ rows: [inboxMember('e1'), em('e2', { threadId: 'other' })] },
+		{ rows: [inboxMember('e1'), { id: 'e2', threadId: 'thread' }] },
+		{ rows: [em('e1', { threadId: 'thread' }), inboxMember('e2')] },
+	])('rejects missing, unrelated or stale member data before writing (%j)', async ({ rows }) => {
+		const { host, email, archive } = conversation();
+		emailGet.mockResolvedValueOnce(rows);
+		await expect(archive()).rejects.toMatchObject({ reason: 'unknown' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(email);
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it('validates the final read batch before sending the first write', async () => {
+		const { ids, archive } = conversation(129);
+		emailGet.mockResolvedValueOnce(ids.slice(0, 128).map(inboxMember)).mockResolvedValueOnce([]);
+		await expect(archive()).rejects.toMatchObject({ reason: 'unknown' });
+		expect(emailSet).not.toHaveBeenCalled();
+	});
+
+	it('does not fall back to the visible page when shared thread access is denied', async () => {
+		const { host, archive } = conversation();
+		const denial = new JmapMethodError('forbidden');
+		threadGet.mockRejectedValueOnce(denial);
+		await expect(archive()).rejects.toBe(denial);
+		expect(host.accessRevoked).toBe(true);
+		expect(emailGet).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it('stops a stale read without borrowing the next account', async () => {
+		const { host, archive } = conversation(129);
+		emailGet.mockImplementationOnce(async (batch: string[]) => {
+			host.accountOverride = 'next';
+			return batch.map(inboxMember);
+		});
+		await expect(archive()).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailGet).toHaveBeenCalledTimes(1);
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it('refreshes after a later incomplete receipt and never reports thread success', async () => {
+		const { host, email, ids, archive } = conversation(130);
+		emailSet.mockResolvedValueOnce({
+			kind: 'online', response: { updated: Object.fromEntries(ids.slice(0, 128).map(id => [id, null])) },
+		}).mockResolvedValueOnce({ kind: 'online', response: { updated: { e129: null } } });
+		await expect(archive()).rejects.toMatchObject({ reason: 'unknown' });
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
+		expect(host.selectedEmail).toBe(email);
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it('returns pending without an Undo snapshot if any batch was queued', async () => {
+		const { host, email, archive } = conversation(129);
+		emailSet.mockResolvedValueOnce({ kind: 'queued', offline: true, operation: 'edit' });
+		await expect(archive()).resolves.toEqual({ pending: true });
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(host.selectedEmail).toBe(email);
+		expect(host.loadEmails).not.toHaveBeenCalled();
 	});
 });
 
@@ -285,6 +425,20 @@ describe('EmailActionStore.dispatch — trash', () => {
 });
 
 describe('EmailActionStore.dispatch — snooze', () => {
+	it.each([
+		['Inbox', { 'mb-inbox': true, 'mb-finance': true }],
+		['Sent', { 'mb-sent': true, 'mb-finance': true }],
+		['labeled archive', { 'mb-finance': true }],
+		['unlabeled archive', {}],
+	] as const)('undo restores the captured %s memberships even with Inbox available', async (_, mailboxIds) => {
+		const target = em('e1', { mailboxIds: { ...mailboxIds } });
+		const store = new EmailActionStore(makeHost({ selectedEmail: target }));
+		const snap = asSnap(await store.dispatch({ type: 'snooze', email: target, date: new Date('2030-01-01T09:00:00Z') }));
+		target.mailboxIds['mb-snoozed'] = true;
+		await store.undo(snap!);
+		expect(emailSet).toHaveBeenLastCalledWith(null, { e1: { mailboxIds } }, null, null, { current: expect.any(Function) });
+	});
+
 	it('sets snoozeUntil, clears the selection, and returns a snapshot keyed by id', async () => {
 		const when = new Date('2026-07-01T09:00:00Z');
 		const target = em('e1', { mailboxIds: { 'mb-inbox': true } });
@@ -676,9 +830,11 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		['notFound', 'notFound', false],
 		['forbidden', 'notFound', false]
 	] as const)('handles a complete thread refusal (%s, %s) under the original grant', async (first, second, revoked) => {
-		const email = em('e1', { threadId: 'thread' });
+		const email = inboxMember('e1');
 		const host = makeHost({ accountOverride: 'shared-1', selectedEmail: email });
-		host.threads.set('thread', { emails: [email, em('e2', { threadId: 'thread' })] });
+		host.threads.set('thread', { emails: [email] });
+		threadGet.mockResolvedValueOnce([{ id: 'thread', emailIds: ['e1', 'e2'] }]);
+		emailGet.mockResolvedValueOnce([email, inboxMember('e2')]);
 		emailSet.mockResolvedValueOnce({
 			kind: 'online', response: { accountId: 'shared-1', notUpdated: { e1: { type: first }, e2: { type: second } } }
 		});
@@ -744,14 +900,58 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		const host = makeHost({ accountOverride: 'shared-1' });
 		const store = new EmailActionStore(host as never);
 		host.mutating.add('busy');
-		expect(await store.dispatch({ type: 'cancelScheduled', emailId: 'busy' })).toBeNull();
+		await expect(store.dispatch({ type: 'cancelScheduled', emailId: 'busy' })).rejects.toMatchObject({ reason: 'busy' });
+		expect(emailSubmissionCancel).not.toHaveBeenCalled();
 		emailSubmissionCancel.mockRejectedValueOnce(new Error('cannot cancel'));
 		await expect(store.dispatch({ type: 'cancelScheduled', emailId: 'e1' })).rejects.toThrow('cannot cancel');
 		expect(host.mutating.has('e1')).toBe(false);
-		emailSubmissionCancel.mockResolvedValueOnce(undefined);
-		await store.dispatch({ type: 'cancelScheduled', emailId: 'e2' });
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
+		emailSubmissionCancel.mockResolvedValueOnce({ cancelled: true, messageId: 'e2' });
+		const accepted = store.dispatch({ type: 'cancelScheduled', emailId: 'e2' });
+		await expect(store.dispatch({ type: 'cancelScheduled', emailId: 'e2' })).rejects.toMatchObject({ reason: 'busy' });
+		await expect(accepted).resolves.toBeNull();
+		expect(emailSubmissionCancel).toHaveBeenCalledTimes(2);
 		expect(emailSubmissionCancel).toHaveBeenLastCalledWith('e2', 'shared-1');
-		expect(host.loadEmails).toHaveBeenCalled();
+		expect(host.loadEmails).toHaveBeenCalledTimes(2);
+		expect(host.mutating.has('e2')).toBe(false);
+	});
+
+	it.each([
+		[{ cancelled: false, messageId: 'e1' }, 'rejected'],
+		[{ cancelled: true, messageId: 'e2' }, 'unknown'],
+		[{ cancelled: true }, 'unknown'],
+		[{ cancelled: 'true', messageId: 'e1' }, 'unknown'],
+		[{ cancelled: true, messageId: 'e1', accountId: 'other' }, 'unknown'],
+		[undefined, 'unknown'],
+	] as const)('refreshes without accepting a refused or unconfirmed cancellation (%j)', async (receipt, reason) => {
+		const host = makeHost({ accountOverride: 'shared-1' });
+		emailSubmissionCancel.mockResolvedValueOnce(receipt);
+		await expect(new EmailActionStore(host).dispatch({ type: 'cancelScheduled', emailId: 'e1' }))
+			.rejects.toMatchObject({ reason });
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it('keeps an explicit cancellation refusal even if the list refresh fails', async () => {
+		const host = makeHost();
+		emailSubmissionCancel.mockResolvedValueOnce({ cancelled: false, messageId: 'e1' });
+		host.loadEmails.mockRejectedValueOnce(new Error('reload failed'));
+		await expect(new EmailActionStore(host).dispatch({ type: 'cancelScheduled', emailId: 'e1' }))
+			.rejects.toMatchObject({ reason: 'rejected' });
+		expect(host.loadEmails).toHaveBeenCalledTimes(1);
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it('does not refresh a new mailbox for an old cancellation receipt', async () => {
+		const host = makeHost();
+		emailSubmissionCancel.mockImplementationOnce(async () => {
+			host.accountOverride = 'next';
+			return { cancelled: true, messageId: 'e1' };
+		});
+		await expect(new EmailActionStore(host).dispatch({ type: 'cancelScheduled', emailId: 'e1' }))
+			.rejects.toMatchObject({ reason: 'stale' });
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		expect(host.mutating.size).toBe(0);
 	});
 });
 
