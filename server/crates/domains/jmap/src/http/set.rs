@@ -2,18 +2,19 @@
 //!
 //! [`classify_call`] accepts `Email/set` with Go struct arguments
 //! (`accountId`, `ifInState`, `create`, `update`, `destroy`, exact keys,
-//! extra keys ignored) for any combination of phases:
+//! extra keys ignored). Non-null `ifInState` is rejected until the writer
+//! can check it under the mailbox lock.
 //! - `create`: JSON object (non-objects skipped like Go `jsonIsObject`);
 //!   attachments undergo an R1-scoped `owned_blob_set` ownership gate before
 //!   the main transaction.
-//! - `update`: JSON object partitioned into `snoozeUntil` (non-null string
-//!   parsing as RFC3339Nano, run per-message via `message_snooze`) and ordinary
-//!   patches (run via `jmap_email_set_update` when non-empty).
+//! - `update`: standalone `snoozeUntil` patches run via `message_snooze`.
+//!   Other patches run via `jmap_email_set_update`. A snooze cannot be
+//!   combined with other changes to the same message.
 //! - `destroy`: non-empty string array of any length (`[]` / `null` / absent
 //!   skips `jmap_email_set_destroy`; non-empty arrays pass valid `i64`s to the
 //!   reducer and fold malformed IDs into `notDestroyed`).
-//! - zero-phase (`{accountId}` / `update: {}` / `destroy: []`): still writes
-//!   one `email_set` audit row carrying `details.operation` inside the capability transaction.
+//! - Snooze-only and empty requests use an empty update to read the locked
+//!   state and record the usual `email_set` audit row.
 use std::collections::{BTreeMap, HashSet};
 
 use crate::ports::Worker;
@@ -30,7 +31,7 @@ pub enum SetArgs {
         raw_account_id: String,
         /// Present when `create` is a JSON object (including `{}`).
         create: Option<String>,
-        /// Present when ordinary `update` has >= 1 entry (sorted JSON object).
+        /// Sorted patches, or `{}` when no other phase can return state.
         ordinary_update: Option<String>,
         /// `(message_id_str, snooze_until_rfc3339)` pairs for `message_snooze`.
         snooze_updates: Vec<(String, String)>,
@@ -56,46 +57,32 @@ fn json_is_object(raw: &str) -> bool {
         .starts_with('{')
 }
 
-/// Mirror Go's `parseSnoozeUntil` (`mail.go:53-65`): returns `Some(rfc3339)`
-/// only when `snoozeUntil` (case-folded) is a non-null string parsing as
-/// `time.RFC3339Nano`.
-fn parse_snooze_until(patch_raw: &str) -> Option<String> {
-    let Value::Object(map) = serde_json::from_str::<Value>(patch_raw).ok()? else {
-        return None;
-    };
-    let mut found: Option<&Value> = None;
-    for (k, v) in &map {
-        if k == "snoozeUntil" {
-            found = Some(v);
-        }
-    }
-    let Value::String(s) = found? else {
-        return None;
-    };
-    if s.len() < 20 || s.as_bytes().get(10) != Some(&b'T') || s.ends_with('z') {
-        return None;
-    }
-    s.parse::<jiff::Timestamp>().ok()?;
-    Some(s.clone())
-}
-
 pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
     let fields = struct_arguments(
         raw_args,
         &["accountId", "ifInState", "create", "update", "destroy"],
     )?;
+    let invalid = |detail| {
+        Some(SetRequest {
+            client_id: client_id.to_owned(),
+            args: SetArgs::Invalid(detail),
+        })
+    };
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
         Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
-            Err(detail) => {
-                return Some(SetRequest {
-                    client_id: client_id.to_owned(),
-                    args: SetArgs::Invalid(detail),
-                })
-            }
+            Err(detail) => return invalid(detail),
         },
     };
+    if let Some(raw) = fields.get("ifInState") {
+        match string_field(raw.get()) {
+            Ok(None) => {}
+            // Neither the snooze transactions nor SetBatch accepts a state token.
+            Ok(Some(_)) => return invalid("Email/set does not support ifInState".into()),
+            Err(_) => return invalid("ifInState must be a string or null".into()),
+        }
+    }
     let destroy = match fields.get("destroy") {
         None => None,
         Some(raw) => match string_array_field(raw.get()) {
@@ -111,12 +98,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
                 }
                 Some((ids, bad))
             }
-            Err(detail) => {
-                return Some(SetRequest {
-                    client_id: client_id.to_owned(),
-                    args: SetArgs::Invalid(detail),
-                })
-            }
+            Err(detail) => return invalid(detail),
         },
     };
     let create = match fields.get("create") {
@@ -125,14 +107,29 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
         Some(raw) => Some(raw.get().to_owned()),
     };
     let mut snooze_updates = Vec::new();
-    let ordinary_update = match fields.get("update") {
+    let mut ordinary_update = match fields.get("update") {
         None => None,
         Some(raw) if raw.get().trim() == "null" || !json_is_object(raw.get()) => None,
         Some(raw) => {
             let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get()).ok()?;
             let mut ordinary: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
             for (id, patch) in map {
-                if let Ok(Value::Object(fields)) = serde_json::from_str(patch.get()) {
+                if let Value::Object(fields) = serde_json::from_str(patch.get()).ok()? {
+                    if let Some(until) = fields.get("snoozeUntil").filter(|v| !v.is_null()) {
+                        if fields.len() != 1 {
+                            return invalid(
+                                "snoozeUntil cannot be combined with other properties".into(),
+                            );
+                        }
+                        let Some(until) = until
+                            .as_str()
+                            .filter(|s| setjoin_contracts::rfc3339::is_strict(s))
+                        else {
+                            return invalid("snoozeUntil must be RFC 3339".into());
+                        };
+                        snooze_updates.push((id, until.to_owned()));
+                        continue;
+                    }
                     for name in ["flagDueAt", "flagReminderAt"] {
                         if let Some(date) = fields.get(name).filter(|date| !date.is_null()) {
                             if date
@@ -140,19 +137,12 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
                                 .and_then(super::family::seam::parse_rfc3339)
                                 .is_none()
                             {
-                                return Some(SetRequest {
-                                    client_id: client_id.to_owned(),
-                                    args: SetArgs::Invalid(format!("{name} must be RFC 3339")),
-                                });
+                                return invalid(format!("{name} must be RFC 3339"));
                             }
                         }
                     }
                 }
-                if let Some(until) = parse_snooze_until(patch.get()) {
-                    snooze_updates.push((id, until));
-                } else {
-                    ordinary.insert(id, patch);
-                }
+                ordinary.insert(id, patch);
             }
             if ordinary.is_empty() {
                 None
@@ -161,6 +151,10 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
             }
         }
     };
+    // An empty patch map returns the mailbox's state without bumping it.
+    if create.is_none() && ordinary_update.is_none() && destroy.is_none() {
+        ordinary_update = Some("{}".into());
+    }
     Some(SetRequest {
         client_id: client_id.to_owned(),
         args: SetArgs::Valid {
@@ -341,11 +335,27 @@ pub(super) fn merge_response(
     snooze_updated: &[String],
     snooze_not_updated: &[(String, String)],
 ) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
     let mut root: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
     for part in parts {
-        if let Ok(obj) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(part) {
-            root.extend(obj);
+        let mut phase: BTreeMap<String, Box<RawValue>> = serde_json::from_str(part).ok()?;
+        for key in ["accountId", "oldState", "newState"] {
+            serde_json::from_str::<&str>(phase.get(key)?.get()).ok()?;
         }
+        // The locked phases form one transition from the first oldState
+        // to the last newState. Never splice unrelated results together.
+        if !root.is_empty() {
+            let account = phase.remove("accountId")?;
+            let old_state = phase.remove("oldState")?;
+            if account.get() != root.get("accountId")?.get()
+                || old_state.get() != root.get("newState")?.get()
+            {
+                return None;
+            }
+        }
+        root.extend(phase);
     }
     if !denied_created.is_empty() {
         merge_error_map(
@@ -364,6 +374,9 @@ pub(super) fn merge_response(
         )?;
     }
     if !snooze_updated.is_empty() {
+        // Snoozes commit before this batch and do not return their prior
+        // state. RFC 8620 §5.3 permits null when that state is unknown.
+        root.insert("oldState".into(), RawValue::from_string("null".into()).ok()?);
         let mut updated_map: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
         if had_ordinary_update {
             if let Some(existing) = root.get("updated") {
@@ -413,9 +426,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn widened_set_handles_empty_update_empty_destroy_if_in_state_and_over_256() {
+    fn conditional_writes_fail_closed_before_any_phase() {
+        for raw in [
+            r#"{"accountId":"12","ifInState":"1","create":{"c":{}}}"#,
+            r#"{"accountId":"12","ifInState":"1","update":{"5":{"keywords":{"$seen":true}}}}"#,
+            r#"{"accountId":"12","ifInState":"1","update":{"5":{"snoozeUntil":"2030-02-03T10:30:00Z"}}}"#,
+            r#"{"accountId":"12","ifInState":"","destroy":["5"]}"#,
+        ] {
+            // A conditional $seen patch must also bypass the mark-read shortcut.
+            assert!(matches!(
+                crate::http::claim_call("Email/set", raw, "c1"),
+                Some(crate::http::Claimed::Set(SetRequest {
+                    args: SetArgs::Invalid(detail),
+                    ..
+                })) if detail == "Email/set does not support ifInState"
+            ));
+        }
+        let bad = classify_call(r#"{"accountId":"12","ifInState":1}"#, "c1").unwrap();
+        assert_eq!(
+            bad.args,
+            SetArgs::Invalid("ifInState must be a string or null".into())
+        );
+    }
+
+    #[test]
+    fn widened_set_handles_empty_update_empty_destroy_null_if_in_state_and_over_256() {
         let r = classify_call(
-            r#"{"accountId":"0012","ifInState":"1","create":null,"update":{"+20":{"keywords":{"$seen":true}},"003":{"mailboxIds":{"9":true}}},"destroy":[],"extra":1}"#,
+            r#"{"accountId":"0012","ifInState":null,"create":null,"update":{"+20":{"keywords":{"$seen":true}},"003":{"mailboxIds":{"9":true}}},"destroy":[],"extra":1}"#,
             "c1",
         )
         .unwrap();
@@ -438,7 +475,7 @@ mod tests {
             SetArgs::Valid {
                 raw_account_id: "12".into(),
                 create: None,
-                ordinary_update: None,
+                ordinary_update: Some("{}".into()),
                 snooze_updates: Vec::new(),
                 destroy: None,
             }
@@ -473,6 +510,36 @@ mod tests {
     }
 
     #[test]
+    fn snooze_rejects_sibling_properties_before_dispatch() {
+        for mut patch in [
+            serde_json::json!({"keywords": {"$seen": true}}),
+            serde_json::json!({"mailboxIds": {"9": true}}),
+            serde_json::json!({"keywords/$flagged": null}),
+            serde_json::json!({"flagDueAt": "2030-02-04T10:30:00Z"}),
+        ] {
+            patch["snoozeUntil"] = "2030-02-03T10:30:00Z".into();
+            let raw = serde_json::json!({"accountId": "12", "update": {"5": patch}});
+            assert_eq!(
+                classify_call(&raw.to_string(), "c1").unwrap().args,
+                SetArgs::Invalid("snoozeUntil cannot be combined with other properties".into())
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_snooze_cannot_fall_through_to_ordinary_update() {
+        let request = classify_call(
+            r#"{"accountId":"12","update":{"5":{"snoozeUntil":"2030-02-03T10:30:00"}}}"#,
+            "c1",
+        )
+        .unwrap();
+        assert_eq!(
+            request.args,
+            SetArgs::Invalid("snoozeUntil must be RFC 3339".into())
+        );
+    }
+
+    #[test]
     fn wave2a_claims_create_snooze_mixed_and_zero_phase() {
         let r = classify_call(
             r#"{"accountId":"12","create":{"a":{}},"update":{"1":{"snoozeUntil":"2026-12-01T08:00:00.000Z"},"2":{"snoozeUntil":null},"3":{"keywords":{"$seen":true}}},"destroy":["4","bad"]}"#,
@@ -498,7 +565,7 @@ mod tests {
             SetArgs::Valid {
                 raw_account_id: "12".into(),
                 create: None,
-                ordinary_update: None,
+                ordinary_update: Some("{}".into()),
                 snooze_updates: Vec::new(),
                 destroy: None,
             }
@@ -512,11 +579,41 @@ mod tests {
             SetArgs::Valid {
                 raw_account_id: "12".into(),
                 create: None,
-                ordinary_update: None,
+                ordinary_update: Some("{}".into()),
                 snooze_updates: Vec::new(),
                 destroy: None,
             }
         );
+    }
+
+    #[test]
+    fn merge_preserves_first_and_last_states_across_all_phases() {
+        let parts = [
+            r#"{"accountId":"12","oldState":"1","newState":"2","created":{"c":{"id":"5"}}}"#.into(),
+            r#"{"accountId":"12","oldState":"2","newState":"3","updated":{"6":null}}"#.into(),
+            r#"{"accountId":"12","oldState":"3","newState":"4","destroyed":["7"]}"#.into(),
+        ];
+        let result = merge_response(&parts, &BTreeMap::new(), &[], true, &[], &[]).unwrap();
+        assert_eq!(
+            result,
+            r#"{"accountId":"12","created":{"c":{"id":"5"}},"destroyed":["7"],"newState":"4","oldState":"1","updated":{"6":null}}"#
+        );
+    }
+
+    #[test]
+    fn merge_rejects_missing_or_inconsistent_state() {
+        let denied = BTreeMap::new();
+        let merge = |parts: &[String]| merge_response(parts, &denied, &[], false, &[], &[]);
+        assert!(merge(&[]).is_none());
+        for bad in [
+            r#"{"accountId":"12","oldState":"2"}"#,
+            r#"{"accountId":"12","oldState":"2","newState":null}"#,
+            r#"{"accountId":"13","oldState":"2","newState":"3"}"#,
+            r#"{"accountId":"12","oldState":"9","newState":"10"}"#,
+        ] {
+            let first = r#"{"accountId":"12","oldState":"1","newState":"2"}"#;
+            assert!(merge(&[first.into(), bad.into()]).is_none());
+        }
     }
 
     #[test]
@@ -553,15 +650,38 @@ mod tests {
             .unwrap(),
             r#"{"accountId":"12","newState":"2","notUpdated":{"bad":{"description":"invalid message id","type":"invalidArguments"}},"oldState":"1","updated":{"10":null}}"#
         );
-        // 3. Pure snooze -> object map
+        // 3. Pure snooze -> empty update supplies the post-snooze state.
+        let snooze = classify_call(
+            r#"{"accountId":"12","update":{"5":{"snoozeUntil":"2030-02-03T10:30:00Z"}}}"#,
+            "c1",
+        )
+        .unwrap();
+        assert!(matches!(
+            snooze.args,
+            SetArgs::Valid {
+                ordinary_update: Some(update),
+                snooze_updates,
+                ..
+            } if update == "{}" && snooze_updates.len() == 1
+        ));
+        let snapshot =
+            r#"{"accountId":"12","oldState":"2","newState":"2","updated":{},"notUpdated":{}}"#;
         assert_eq!(
-            merge_response(&[], &BTreeMap::new(), &[], false, &["5".into()], &[]).unwrap(),
-            r#"{"updated":{"5":null}}"#
+            merge_response(
+                &[snapshot.into()],
+                &BTreeMap::new(),
+                &[],
+                true,
+                &["5".into()],
+                &[]
+            )
+            .unwrap(),
+            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":null,"updated":{"5":null}}"#
         );
         // 4. Mixed ordinary + >=1 successful snooze -> object map preserving both
         assert_eq!(
             merge_response(&[ord], &BTreeMap::new(), &[], true, &["5".into()], &[]).unwrap(),
-            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"1","updated":{"10":null,"5":null}}"#
+            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":null,"updated":{"10":null,"5":null}}"#
         );
     }
 
