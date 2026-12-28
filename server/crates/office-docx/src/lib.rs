@@ -183,6 +183,7 @@ pub mod revision_id_guard;
 mod save;
 pub mod sections_part_guard;
 pub mod settings_part_guard;
+pub mod structural_guard;
 pub mod style_cascade;
 pub mod style_cascade_guard;
 pub mod style_inheritance_cap;
