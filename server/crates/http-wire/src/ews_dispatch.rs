@@ -62,6 +62,7 @@ operations! {
     GetItem => Read,
     SyncFolderHierarchy => Read,
     SyncFolderItems => Read,
+    ResolveNames => Read,
     MoveItem => Batch,
     CopyItem => Batch,
     DeleteItem => Batch,
@@ -168,8 +169,8 @@ pub fn dispatch<'body, 'key>(
             Request::Conversation(conversation::decode_request(body).map_err(Error::Conversation)?)
         }
         CreateItem | SendItem => Request::Item(item::decode_request(body).map_err(Error::Item)?),
-        FindItem | GetItem | SyncFolderItems | MoveItem | CopyItem | DeleteItem | UpdateItem
-        | GetDelegate | AddDelegate | UpdateDelegate | RemoveDelegate | GetFolder
+        FindItem | GetItem | SyncFolderItems | ResolveNames | MoveItem | CopyItem | DeleteItem
+        | UpdateItem | GetDelegate | AddDelegate | UpdateDelegate | RemoveDelegate | GetFolder
         | UpdateFolder | GetUserOofSettings | SetUserOofSettings | Subscribe | Unsubscribe
         | GetEvents | GetStreamingEvents => {
             return Err(Error::Soap(SoapError::UnsupportedOperation))
