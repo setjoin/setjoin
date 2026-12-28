@@ -6,3 +6,11 @@ mod mimeutil_vectors;
 mod ziparchive;
 #[path = "recoverable_quotas_e2e.rs"]
 mod recoverable_quotas_e2e;
+#[path = "mail_u03_sent_copy_policy_e2e.rs"]
+mod mail_u03_sent_copy_policy_e2e;
+
+#[path = "mail_u10_account_switch_iso_e2e.rs"]
+mod mail_u10_account_switch_iso_e2e;
+
+#[path = "mail_u12_online_archive_e2e.rs"]
+mod mail_u12_online_archive_e2e;
