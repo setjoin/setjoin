@@ -127,9 +127,12 @@ BEGIN
         NULL, v_head.content_sha256, v_head.size_bytes, v_head.chunk_size,
         v_head.content_type, p_user_id, 'resolve', 'merge: ' || v_branch.name)
     RETURNING id, created_at INTO v_new_id, v_new_created_at;
+    -- Refcount triggers lock each object. Preserve ordinals but acquire
+    -- those locks in the same key order as policy upgrades across spaces.
     INSERT INTO drive_version_chunks (version_id, stream, ordinal, scope_key, chunk_sha256)
     SELECT v_new_id, stream, ordinal, scope_key, chunk_sha256
-      FROM drive_version_chunks WHERE version_id = v_head.id;
+      FROM drive_version_chunks WHERE version_id = v_head.id
+     ORDER BY scope_key,chunk_sha256,stream,ordinal;
     UPDATE drive_files SET head_version_id = v_new_id, size_bytes = v_head.size_bytes,
            content_type = v_head.content_type
      WHERE node_id = v_branch.file_node_id AND space_id = v_space_id;
@@ -184,7 +187,8 @@ BEGIN
     RETURNING id, created_at INTO v_new_id, v_new_created_at;
     INSERT INTO drive_version_chunks (version_id, stream, ordinal, scope_key, chunk_sha256)
     SELECT v_new_id, stream, ordinal, scope_key, chunk_sha256
-      FROM drive_version_chunks WHERE version_id = v_head.id;
+      FROM drive_version_chunks WHERE version_id = v_head.id
+     ORDER BY scope_key,chunk_sha256,stream,ordinal;
     UPDATE drive_files SET head_version_id = v_new_id
      WHERE node_id = v_new_node_id AND space_id = v_space_id;
     v_kept_node_id := v_new_node_id;

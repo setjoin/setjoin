@@ -123,6 +123,16 @@ fn maintenance_cases() -> Vec<Case> {
         name: name.into(),
         seed: vec![
             "INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref,ref_count,retain_until,worm_applied_until) VALUES ('s9400002','{sha:w-null}',7777,'drive/s9400002/{sha:w-null}',1,'2030-01-02 03:04:05.123456+00',NULL),('s9400002','{sha:w-stale}',7777,'drive/s9400002/{sha:w-stale}',1,'2030-01-02 03:04:05+00','2029-01-01 00:00:00+00'),('s9400002','{sha:w-applied}',7777,'drive/s9400002/{sha:w-applied}',1,'2030-01-02 03:04:05+00','2030-01-02 03:04:05+00'),('s9400002','{sha:w-rejected}',7777,'drive/s9400002/{sha:w-rejected}',1,'2100-06-07 08:09:10.5+00',NULL),('s9400003','{sha:w-default}',7777,'drive/s9400003/{sha:w-default}',1,'2101-03-04 05:06:07.000001+00',NULL),('g','{sha:w-regular}',7777,'drive/g/{sha:w-regular}',1,'2030-01-02 03:04:05+00',NULL)".into(),
+            "INSERT INTO drive_nodes(id,space_id,kind,name,created_by) OVERRIDING SYSTEM VALUE VALUES (9500091,9400002,'file','governed.bin',{u});
+             INSERT INTO drive_files(node_id,space_id) VALUES (9500091,9400002);
+             INSERT INTO drive_file_versions(id,file_node_id,space_id,content_sha256,size_bytes,author_user_id) OVERRIDING SYSTEM VALUE
+                VALUES (9600091,9500091,9400002,'{sha:w-versions}',15554,{u});
+             INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref,retain_until) VALUES
+                ('g','{sha:w-global}',7777,'drive/g/{sha:w-global}','2100-06-07 08:09:10.5+00'),
+                ('g','{sha:w-preview}',7777,'drive/g/{sha:w-preview}','2100-06-07 08:09:10.5+00');
+             INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256) VALUES
+                (9600091,'content',0,'g','{sha:w-global}'),(9600091,'content',1,'g','{sha:w-global}'),
+                (9600091,'preview',0,'g','{sha:w-preview}')".into(),
         ],
         reject_retention: vec!["drive/s9400002/{sha:w-rejected}".into()],
         no_retention,
@@ -489,6 +499,7 @@ async fn check_maintenance(
                 locks.insert(format!("drive/s9400002/{}", sha(label)), "COMPLIANCE");
             }
             locks.insert(key("drive/s9400003/{sha:w-default}"), "GOVERNANCE");
+            locks.insert(key("drive/g/{sha:w-global}"), "COMPLIANCE");
         }
         "drive-maint-no-retention" => {}
         "drive-maint-list-denied" => {

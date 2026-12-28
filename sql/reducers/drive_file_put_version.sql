@@ -1,8 +1,7 @@
 -- mailserver/sql/reducers/drive_file_put_version.sql
 -- THE core write (spec §6.2). P4 upgrade: per-ref saves (p_branch_id), same-
 -- txn lock enforcement (§5.4, I-12), conflict -> auto-branch (§5.2, I-9).
--- WORM storage wiring is P5 (Locked resolution R5): retain_until bookkeeping
--- here, wormPending always false.
+-- The receipt is conservative until the post-commit storage acknowledgement.
 CREATE OR REPLACE FUNCTION public.drive_file_put_version(
   p_user_id        BIGINT,
   p_file_node_id   BIGINT,
@@ -26,6 +25,8 @@ DECLARE
   v_force_branch BOOLEAN := FALSE;
   v_auto_branch_id BIGINT;
   v_bname TEXT; v_candidate TEXT; v_bn INT;
+  v_saved_size bigint; v_saved_at timestamptz;
+  v_key record;
 BEGIN
   -- The first lookup only identifies the tree. Re-read the file and ACL
   -- generation under that reservation before locking any ref or checkout.
@@ -124,8 +125,9 @@ BEGIN
   -- Prefer an exact save to the requested ref. Pruning a former head
   -- clears conflict_of. The automatic branch pins its fork point, which
   -- identifies its original save even after the branch itself advances.
-  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL OR b.id IS NOT NULL
-    INTO v_vid, v_auto_branch_id, v_conflict
+  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL OR b.id IS NOT NULL,
+         v.size_bytes,v.created_at
+    INTO v_vid, v_auto_branch_id, v_conflict,v_saved_size,v_saved_at
     FROM drive_file_versions v
     LEFT JOIN drive_file_branches b
       ON b.id = v.branch_id AND b.auto_created AND b.created_by = p_user_id
@@ -145,12 +147,28 @@ BEGIN
    ORDER BY (v.branch_id IS NOT DISTINCT FROM p_branch_id) DESC, v.id
    LIMIT 1;
   IF FOUND THEN
+    -- A pre-upgrade receipt can still refer to global chunks. Recover an
+    -- active window from that exact version, never the retry's manifest or
+    -- the current time. Do not reopen an expired, acknowledged version.
+    IF v_class='gxp' AND v_saved_at+make_interval(days=>v_ret)>now() THEN
+      FOR v_key IN
+        SELECT vc.scope_key,array_agg(DISTINCT vc.chunk_sha256 ORDER BY vc.chunk_sha256) AS shas
+          FROM public.drive_version_chunks vc
+          JOIN public.drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+         WHERE vc.version_id=v_vid AND vc.stream='content' AND vc.scope_key IN ('g',v_scope)
+           AND (c.retain_until IS NULL OR c.retain_until<v_saved_at+make_interval(days=>v_ret))
+         GROUP BY vc.scope_key ORDER BY vc.scope_key
+      LOOP
+        PERFORM public.drive_chunks_extend_retention(
+          v_key.scope_key,v_key.shas,v_saved_at+make_interval(days=>v_ret));
+      END LOOP;
+    END IF;
     RETURN jsonb_build_object('versionId', v_vid,
       'conflict', v_conflict,
       'branchId', v_auto_branch_id,
       'headVersionId', (SELECT head_version_id FROM drive_files
                          WHERE node_id = p_file_node_id AND space_id = v_space),
-      'replayed', true, 'wormPending', false);
+      'replayed', true, 'wormPending', v_class='gxp' AND v_saved_size>0);
   END IF;
 
   -- Manifest shape (BZ141): array of {sha256,size}; Σsize = p_size; every chunk
@@ -255,7 +273,8 @@ BEGIN
 
   INSERT INTO public.drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
   SELECT v_vid, (m.ord - 1)::int, v_scope, m.c->>'sha256'
-    FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord);
+    FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord)
+   ORDER BY m.c->>'sha256',m.ord;
 
   IF v_conflict THEN
     -- Auto-branch (P4, §5.2/§5.4): the saver's work is NEVER lost. Forked at
@@ -292,7 +311,7 @@ BEGIN
      WHERE node_id = p_file_node_id;
   END IF;
 
-  IF v_class = 'gxp' THEN   -- retain_until bookkeeping now; Object-Lock call is P5 (R5)
+  IF v_class = 'gxp' THEN
     PERFORM drive_chunks_extend_retention(v_scope,
       ARRAY(SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c),
       now() + make_interval(days => v_ret));
@@ -314,6 +333,6 @@ BEGIN
   RETURN jsonb_build_object('versionId', v_vid, 'conflict', v_conflict,
     'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END,
     'headVersionId', (SELECT head_version_id FROM drive_files WHERE node_id = p_file_node_id),
-    'replayed', false, 'wormPending', false);
+    'replayed', false, 'wormPending', v_class='gxp' AND v_n>0);
 END;
 $$ LANGUAGE plpgsql;

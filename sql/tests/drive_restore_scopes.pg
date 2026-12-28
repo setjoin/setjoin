@@ -1,0 +1,82 @@
+BEGIN;
+SELECT plan(21);
+UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.drive','feature.drive_compliance');
+SELECT mk_account('drs-owner') AS mo, mk_account('drs-viewer') AS mv,
+       repeat('f2',32) AS sha \gset
+SELECT user_id AS owner FROM mailboxes WHERE id=:mo \gset
+SELECT user_id AS viewer FROM mailboxes WHERE id=:mv \gset
+SELECT drive_space_create(:owner,'History','regular',false,30,'compliance') AS sid,
+       drive_space_create(:owner,'Other','secure') AS foreign_sid \gset
+SELECT drive_member_grant(:owner,:sid,:viewer,'viewer');
+SELECT drive_node_create(:owner,:sid,NULL,'file','history.bin') AS fid,
+       drive_node_create(:owner,:sid,NULL,'file','other.bin') AS other \gset
+SELECT drive_chunk_register(:owner,:sid,:'sha',10);
+SELECT (drive_file_put_version(:owner,:fid,:'sha',10,'application/octet-stream',NULL,
+        jsonb_build_array(jsonb_build_object('sha256',:'sha','size',10)),NULL,NULL)->>'versionId')::bigint AS original \gset
+SELECT (drive_file_put_version(:owner,:fid,repeat('d',64),0,NULL,:original,
+        '[]',NULL,NULL)->>'versionId')::bigint AS base \gset
+SELECT jsonb_build_object('sourceVersionId',:original,'baseVersionId',:base) AS body \gset
+SELECT drive_chunk_register(:owner,:foreign_sid,:'sha',10);
+INSERT INTO drive_file_versions(file_node_id,space_id,content_sha256,size_bytes,author_user_id)
+VALUES (:fid,:sid,:'sha',10,:owner) RETURNING id AS invalid \gset
+INSERT INTO drive_version_chunks(version_id,ordinal,scope_key,chunk_sha256)
+VALUES (:invalid,0,'s'||:foreign_sid,:'sha');
+SELECT drive_space_set_classification(:owner,:sid,'secure');
+SELECT set_config('app.current_user_id',:'owner',true);
+SET LOCAL ROLE setjoin_app;
+SELECT drive_file_restore_prepare(:owner,:fid,:'body') AS prepared \gset
+SELECT is(:'prepared'::jsonb->'saved','null'::jsonb,'missing secure object needs a verified promotion');
+SELECT is(:'prepared'::jsonb->'source'->'manifest',jsonb_build_array(jsonb_build_object(
+  'scope','g','sha256',:'sha','size',10)),'source scope and length survive the upgrade');
+SELECT is(:'prepared'::jsonb->'source'->>'scope','s'||:sid,'current space determines destination');
+SELECT throws_ok(format('SELECT drive_file_restore_source(%s,%s,%s)',:owner,:fid,:invalid),
+  'BZ141',NULL,'even a readable digest cannot substitute a foreign space key');
+SELECT throws_ok(format('SELECT drive_file_restore_prepare(%s,%s,%L)',:owner,:other,:'body'),
+  'BZ139',NULL,'another file cannot use this source');
+SELECT throws_ok(format('SELECT drive_file_restore_version(%s,%s,%s,%s)',:owner,:fid,:original,:base),
+  'BZ144',NULL,'direct restore cannot bypass canonical destination proof');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:fid),:base::bigint,
+  'preparation and failed proof leave the live head alone');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid),10::bigint,'no early quota charge');
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT throws_ok(format('SELECT drive_file_restore_prepare(%s,%s,%L)',:owner,:fid,:'body'),
+  '42501',NULL,'forged actor cannot prepare a restore');
+SELECT throws_ok(format('SELECT drive_file_restore_prepare(%s,%s,%L)',:viewer,:fid,:'body'),
+  'BZ140',NULL,'download alone cannot authorize a restore');
+RESET ROLE;
+SELECT set_config('app.current_user_id',:'owner',true);
+SELECT drive_space_set_classification(:owner,:sid,'gxp');
+UPDATE drive_spaces SET acl_mode='acl' WHERE id=:sid;
+SELECT drive_acl_epoch(:sid) AS epoch \gset
+SET LOCAL ROLE setjoin_app;
+SELECT drive_file_restore_prepare(:owner,:fid,:'body') AS plan \gset
+SELECT ok(:'plan'::jsonb->'source' @> jsonb_build_object(
+  'classification','gxp','aclMode','acl','epoch',:epoch,'nodeId',:fid,'sourceVersionId',:original),
+  'live ACL epoch and class accompany the pinned history');
+SELECT throws_ok(format('SELECT drive_chunk_register_bound(%s,%s,%s,%s,%L,10)',
+  :owner,:sid,:fid,:epoch+1,:'sha'),'BZ254',NULL,'a stale generation cannot register the copy');
+SELECT is(drive_chunk_register_bound(:owner,:sid,:fid,:epoch,:'sha',10),'s'||:sid,
+  'verified upload uses exactly this target and epoch');
+SELECT drive_file_restore_version_with_manifest(:owner,:fid,:'body') AS accepted \gset
+SELECT (:'accepted'::jsonb->'_result'->>'versionId')::bigint AS restored \gset
+SELECT is((SELECT scope_key FROM drive_version_chunks WHERE version_id=:original AND stream='content'),'g',
+  'the old source is never reclassified');
+SELECT is((SELECT scope_key FROM drive_version_chunks WHERE version_id=:restored AND stream='content'),'s'||:sid,
+  'the new version links to the materialized secure object');
+SELECT ok((SELECT worm_pending AND retain_until=now()+interval '30 days' AND ref_count=1
+             FROM drive_chunks WHERE scope_key='s'||:sid AND sha256=:'sha'),
+  'GXP destination becomes pending atomically');
+SELECT ok((SELECT ref_count=1 AND retain_until IS NULL FROM drive_chunks WHERE scope_key='g' AND sha256=:'sha'),
+  'source refcount and retention still belong to its original version');
+SELECT ok(NOT EXISTS (SELECT 1 FROM drive_upload_authorizations
+                       WHERE user_id=:owner AND target_node_id=:fid AND sha256=:'sha'),
+  'the save consumes the scoped authorization');
+SELECT drive_file_restore_prepare(:owner,:fid,:'body') AS replay \gset
+SELECT ok(NOT (:'replay'::jsonb ? 'source') AND :'replay'::jsonb->'saved'->'_result' @>
+  jsonb_build_object('replayed',true,'versionId',:restored),'an explicit retry needs no copy or claim');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid),20::bigint,'replay charges exactly once');
+SELECT is((SELECT count(*) FROM drive_audit_log WHERE space_id=:sid AND action='version.create'),3::bigint,
+  'only the two uploads and accepted restore emit version audit');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

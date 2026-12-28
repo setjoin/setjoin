@@ -1189,6 +1189,66 @@ async fn upload_and_office_races(a: &Client, b: &Client, owner: i64, member: i64
     );
 }
 
+async fn restore_and_worm_races(a: &Client, b: &Client, owner: i64, member: i64) {
+    let f = acl_file(a, owner).await;
+    run(
+        a,
+        (
+            "SELECT drive_member_grant($1,$2,$3,'editor')",
+            &[owner, f.space, member],
+        ),
+    )
+    .await;
+    contend_result(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (
+            "SELECT drive_member_revoke($1,$2,$3)",
+            &[owner, f.space, member],
+        ),
+        (
+            "SELECT drive_file_restore_source($1,$2,$3)",
+            &[member, f.node, f.version],
+        ),
+        Some("BZ139"),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT head_version_id FROM drive_files WHERE node_id=$1 AND space_id=$2",
+            &[f.node, f.space]
+        )
+        .await,
+        f.version
+    );
+
+    // An upgrade blocked behind a first application must not use the old
+    // pre-lock NULL retention snapshot or inherit its governance evidence.
+    contend(
+        a,b,
+        ("SELECT 1 FROM drive_chunks WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0') FOR UPDATE",&[f.node]),
+        ("UPDATE drive_chunks SET retain_until=now()+interval '90 days',worm_applied_until=now()+interval '90 days'
+          WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0')",&[f.node]),
+        ("UPDATE drive_spaces SET classification='gxp',retention_days=30,worm_mode='compliance'
+          WHERE id=$1 AND owner_user_id=$2",&[f.space,owner]),
+    ).await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_chunks c
+        CROSS JOIN LATERAL drive_worm_policy(c.scope_key,c.sha256) p
+        WHERE c.scope_key='g' AND c.sha256=lpad(to_hex($1::bigint),64,'0')
+          AND c.worm_pending AND c.worm_applied_until IS NULL
+          AND p.mode='compliance' AND p.deadline>now()+interval '89 days'",
+            &[f.node]
+        )
+        .await,
+        1
+    );
+}
+
 async fn leased_file(a: &Client, owner: i64, member: i64) -> (File, i64) {
     let f = acl_file(a, owner).await;
     let grant = id(
@@ -1355,6 +1415,7 @@ async fn exercise(config: Config) {
     preview_races(&a, &b, owner).await;
     manifest_races(&a, &b, owner).await;
     hold_races(&a, &b, owner, case_id).await;
+    restore_and_worm_races(&a, &b, owner, member).await;
 }
 
 #[tokio::test]

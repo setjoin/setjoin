@@ -72,10 +72,7 @@ BEGIN
   END IF;
 
   -- G1: share blocked while the space has WORM locks pending.
-  IF v_space.classification = 'gxp' AND EXISTS (
-       SELECT 1 FROM public.drive_chunks c
-        WHERE c.scope_key = 's' || v_space.id
-          AND c.worm_pending) THEN
+  IF public.drive_space_worm_pending(v_space.id) THEN
     RAISE EXCEPTION 'space WORM locks pending' USING ERRCODE='BZ145',
       HINT='{"type":"immutable","detail":"share blocked until the retention lock is applied"}';
   END IF;

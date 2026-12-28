@@ -806,25 +806,34 @@ async fn simple(
             Err(e) => reducer_problem(&e, path, c, id),
         }
     } else {
-        let mut outcome =
+        let mut outcome = if spec.name == "restore_version" {
+            setjoin_drive::part_b::restore_version(
+                factory,
+                user,
+                target,
+                &body,
+                operation,
+                &RestoreObjects(store.as_deref()),
+            )
+            .await
+        } else {
             setjoin_drive::part_b::simple_write(factory, user, spec.name, target, &body, operation)
-                .await;
+                .await
+        };
         if let setjoin_pg::CommandOutcome::Committed(ref mut value) = outcome {
             if matches!(spec.name, "put_version" | "restore_version") {
-                // Both 201 responses carry the reducer's replay and conflict flags unchanged.
-                let manifest = if spec.name == "restore_version" {
-                    let manifest = value["_manifest"].take();
-                    *value = value["_result"].take();
-                    manifest
-                } else {
-                    serde_json::from_str(body["manifestRaw"].as_str().unwrap_or("[]"))
-                        .unwrap_or(Value::Null)
-                };
-                if let Some(pending) =
-                    apply_worm(factory, worker, store, user, target, &manifest).await
-                {
-                    value["wormPending"] = json!(pending);
-                }
+                // On replay the request manifest may have nothing in common
+                // with the previously accepted content.
+                let pending = apply_worm(
+                    factory,
+                    worker,
+                    store.as_deref(),
+                    user,
+                    target,
+                    value["versionId"].as_i64(),
+                )
+                .await;
+                value["wormPending"] = json!(pending);
             }
         }
         if let (Some(token), setjoin_pg::CommandOutcome::Committed(ref mut v)) =
@@ -1163,62 +1172,177 @@ fn audit_csv(
     response
 }
 
+struct RestoreObjects<'a>(Option<&'a crate::blob_store::S3Store>);
+
+fn restore_storage_failure() -> StatementFailure {
+    StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "Drive restore storage unavailable".into(),
+    }
+}
+
+impl setjoin_drive::part_b::RestoreStore for RestoreObjects<'_> {
+    async fn read(&self, key: &str, size: usize) -> Result<Option<Vec<u8>>, StatementFailure> {
+        use futures_util::StreamExt;
+        let store = self.0.ok_or_else(restore_storage_failure)?;
+        let bucket = store
+            .bucket()
+            .await
+            .map_err(|_| restore_storage_failure())?;
+        let mut response = bucket
+            .get_object_stream(key)
+            .await
+            .map_err(|_| restore_storage_failure())?;
+        match response.status_code {
+            404 => return Ok(None),
+            200 => (),
+            _ => return Err(restore_storage_failure()),
+        }
+        let mut bytes = Vec::with_capacity(size);
+        while let Some(part) = response.bytes.next().await {
+            let part = part.map_err(|_| restore_storage_failure())?;
+            if part.len() > size - bytes.len() {
+                return Err(restore_storage_failure());
+            }
+            bytes.extend_from_slice(&part);
+        }
+        Ok(Some(bytes))
+    }
+
+    async fn create(&self, key: &str, bytes: &[u8]) -> Result<(), StatementFailure> {
+        let store = self.0.ok_or_else(restore_storage_failure)?;
+        let mut bucket = store
+            .bucket()
+            .await
+            .map_err(|_| restore_storage_failure())?;
+        bucket.extra_headers.insert(
+            "if-none-match",
+            "*".parse().map_err(|_| restore_storage_failure())?,
+        );
+        let response = bucket
+            .put_object_with_content_type(key, bytes, "application/octet-stream")
+            .await
+            .map_err(|_| restore_storage_failure())?;
+        if response.status_code() != 200 {
+            return Err(restore_storage_failure());
+        }
+        Ok(())
+    }
+}
+
 async fn apply_worm(
     factory: &setjoin_authz::principals::TxFactory,
     worker: &WorkerPool,
-    store: Option<Arc<crate::blob_store::S3Store>>,
+    store: Option<&crate::blob_store::S3Store>,
     user: &setjoin_authz::principals::UserPrincipal,
     node: i64,
-    manifest: &Value,
-) -> Option<bool> {
-    let chunks = manifest.as_array().filter(|a| !a.is_empty())?;
-    let config = setjoin_drive::part_b::worm_config(factory, user, node).await?;
-    let scope = config["scope"].as_str()?;
-    let mode = config["mode"].as_str()?;
-    let secs = config["days"].as_i64().unwrap_or(0).checked_mul(86_400)?;
-    let until = jiff::Timestamp::now()
-        .checked_add(jiff::SignedDuration::from_secs(secs))
-        .ok()?
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .strftime("%Y-%m-%dT%H:%M:%S%.9fZ")
-        .to_string();
-    let actor = user.user().get();
+    version: Option<i64>,
+) -> bool {
+    use setjoin_drive::part_b::{worm_config, WormConfig};
+    let Some(version) = version else { return true };
+    let chunks = match worm_config(factory, user, node, version).await {
+        Err(_) => return true,
+        Ok(WormConfig::Ordinary) => return false,
+        Ok(WormConfig::Governed(chunks)) => chunks,
+    };
+    if chunks.is_empty() {
+        return false;
+    }
+    let Some(store) = store else { return true };
     let mut pending = false;
-    for chunk in chunks {
-        let sha = chunk["sha256"].as_str().unwrap_or("");
-        let Some(store) = store.as_ref() else {
-            pending = true;
-            continue;
-        };
-        if store
-            .retain(&format!("drive/{scope}/{sha}"), mode, &until)
-            .await
-            .is_err()
+    for (scope, sha) in chunks {
+        if retain_chunk(
+            worker,
+            store,
+            [user.user().get(), node, version],
+            &scope,
+            &sha,
+        )
+        .await
+        .is_err()
         {
-            pending = true;
-            continue;
-        }
-        let recorded = match worker.begin_read_write().await {
-            Ok(mut tx) => match tx
-                .execute_contract(
-                    &setjoin_drive::sql::WORM_APPLIED,
-                    &[&actor, &node, &scope, &sha, &until],
-                )
-                .await
-            {
-                Ok(_) => tx.commit().await.is_ok(),
-                Err(_) => {
-                    let _ = tx.rollback().await;
-                    false
-                }
-            },
-            Err(_) => false,
-        };
-        if !recorded {
             pending = true;
         }
     }
-    Some(pending)
+    // Another contributor may have promoted the policy during a multi-key
+    // apply. Do not clear an uncertain acknowledgement by rereading it.
+    pending
+        || !matches!(worm_config(factory,user,node,version).await,
+        Ok(WormConfig::Governed(keys)) if keys.is_empty())
+}
+
+async fn retain_chunk(
+    worker: &WorkerPool,
+    store: &crate::blob_store::S3Store,
+    [actor, node, version]: [i64; 3],
+    scope: &str,
+    sha: &str,
+) -> Result<(), ()> {
+    use setjoin_drive::sql;
+    use std::time::Duration;
+    let mut tx = worker
+        .begin_read_committed_write_bounded_with(
+            Duration::from_secs(15),
+            Some(Duration::from_secs(8)),
+            Some(Duration::from_secs(3)),
+        )
+        .await
+        .map_err(|_| ())?;
+    let result = async {
+        tx.query_contract(&sql::WORM_KEY_LOCK, &[&scope, &sha])
+            .await
+            .map_err(|_| ())?;
+        let locked = tx
+            .query_contract(
+                &sql::WORM_CHUNK_LOCK,
+                &[&actor, &node, &version, &scope, &sha],
+            )
+            .await
+            .map_err(|_| ())?;
+        let [row] = locked.as_slice() else {
+            return Err(());
+        };
+        if !row.try_get::<_, bool>(0).map_err(|_| ())? {
+            return Ok(());
+        }
+        // New statement after the row lock, so a policy increase committed
+        // while we waited is visible under READ COMMITTED.
+        let policy = tx
+            .query_contract(&sql::WORM_POLICY, &[&scope, &sha])
+            .await
+            .map_err(|_| ())?;
+        let [row] = policy.as_slice() else {
+            return Err(());
+        };
+        let mode: &str = row.try_get(0).map_err(|_| ())?;
+        let until: &str = row.try_get(1).map_err(|_| ())?;
+        if !matches!(mode, "governance" | "compliance") || until.parse::<jiff::Timestamp>().is_err()
+        {
+            return Err(());
+        }
+        store
+            .retain(&format!("drive/{scope}/{sha}"), mode, until)
+            .await
+            .map_err(|_| ())?;
+        let rows = tx
+            .query_contract(
+                &sql::WORM_APPLIED,
+                &[&actor, &node, &version, &scope, &sha, &mode, &until],
+            )
+            .await
+            .map_err(|_| ())?;
+        match rows.as_slice() {
+            [row] if row.try_get::<_, bool>(0).ok() == Some(true) => Ok(()),
+            _ => Err(()),
+        }
+    }
+    .await;
+    if result.is_err() {
+        let _ = tx.rollback().await;
+        return Err(());
+    }
+    tx.commit().await.map_err(|_| ())
 }
 
 #[cfg(test)]

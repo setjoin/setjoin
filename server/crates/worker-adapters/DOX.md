@@ -94,6 +94,22 @@ reconcile the lock. Commit local lock metadata only when the same transaction
 completes the claimed generation. A transient heartbeat error alone does
 not establish lease loss.
 
+## Drive Object Lock
+
+[Drive maintenance](src/drive_workers.rs) reads at most 200 pending objects
+per tick and advances a cursor past failed keys. A restart resumes from the
+durable pending state. A global key needs a content reference from a GXP
+Drive space. Compute the strongest mode and latest deadline across its
+references. Preview-only and Chat-only keys supply no Drive authority.
+
+In a bounded READ COMMITTED transaction lock the key, then the chunk row.
+Read [policy](../../../sql/reducers/drive_worm_policy.sql) in a fresh
+statement. Never take a tree or space lock afterward. Record exactly one
+matching acknowledgement after a successful Object Lock response. On
+cancellation or failure retain pending state for another tick.
+Exercise the fake storage peer in `suite_serial_drain` with
+`drive_workers_recorded::drive_maintenance_seed_plus_one_tick`.
+
 ## Chat delivery
 
 The [push worker](src/push_drain.rs) checks the Chat switch, each recipient's

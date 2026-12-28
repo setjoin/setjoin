@@ -1,6 +1,9 @@
 //! User-scoped Drive reducer calls. `UserPrincipal` is the only actor source.
 use super::*;
 
+mod version_transfer;
+pub use version_transfer::{restore_version, worm_config, RestoreStore, WormConfig};
+
 fn invalid_result() -> StatementFailure {
     StatementFailure {
         sqlstate: None,
@@ -10,10 +13,10 @@ fn invalid_result() -> StatementFailure {
 }
 
 fn first_json(rows: &[setjoin_pg::Row]) -> Result<Value, StatementFailure> {
-    let raw = rows
-        .first()
-        .and_then(|r| r.try_get::<_, String>(0).ok())
-        .ok_or_else(invalid_result)?;
+    let [row] = rows else {
+        return Err(invalid_result());
+    };
+    let raw: String = row.try_get(0).map_err(|_| invalid_result())?;
     serde_json::from_str(&raw).map_err(|_| invalid_result())
 }
 
@@ -349,17 +352,6 @@ pub async fn simple_write(
             )
             .await
         }
-        "restore_version" => {
-            run_json_write(
-                factory,
-                user,
-                &sql::RESTORE_VERSION,
-                &[&actor, &target, &payload],
-                digest,
-                operation,
-            )
-            .await
-        }
         "office_launch" => {
             run_json_write(
                 factory,
@@ -463,15 +455,4 @@ pub async fn audit_view(
         operation,
     )
     .await
-}
-
-/// Best-effort post-commit retention lookup, preserving Go's failure behavior.
-pub async fn worm_config(factory: &TxFactory, user: &UserPrincipal, node: i64) -> Option<Value> {
-    let actor = user.user().get();
-    let rows = factory
-        .run_user_read_contract(user, &sql::WORM_CONFIG, &[&actor, &node])
-        .await
-        .ok()?;
-    let raw = rows.first()?.try_get::<_, String>(0).ok()?;
-    serde_json::from_str(&raw).ok()
 }

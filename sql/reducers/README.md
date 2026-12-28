@@ -36,6 +36,24 @@ and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
 The [transport worker](../../server/crates/protocols/smtp/src/outbound/DOX.md#claims-and-recovery)
 commits each checkpoint before acting on it. No database lock spans network I/O.
 
+## Drive object retention and restore
+
+See the [Drive transaction and lock order](../REFERENCE.md#drive-version-checkouts).
+
+| Reducer | Caller | Inputs | Result and effects |
+| --- | --- | --- | --- |
+| [drive_file_restore_source](drive_file_restore_source.sql) | App or worker | Actor, file, version | Lock the tree and ACL generation, check both capabilities and resolve the ordered source manifest |
+| [drive_file_restore_prepare](drive_file_restore_prepare.sql) | App or worker with authenticated scope | Actor, file, command | Reserve destination keys and return the canonical receipt or the verified source plan for the effect transaction |
+| [drive_file_restore_version](drive_file_restore_version.sql) and its manifest wrapper | App or worker | Actor, file, source and save options | Restore through the canonical save with destination proof and the original source scope |
+| [drive_file_put_version](drive_file_put_version.sql) | App or worker | Authenticated file and ref, base, bytes and manifest | Serialize chunk writes by key. Replays use the original version and creation time |
+| [drive_branch_resolve](drive_branch_resolve.sql) | App or worker | Actor, branch, verb and optional name | Copy manifests in key order and retain each actual source scope |
+| [drive_worm_policy](drive_worm_policy.sql) | Worker | Scope and digest | Resolve mode and deadline for one physical key |
+| [trg_drive_vc_refcount_inc_fn](trg_drive_vc_refcount_inc_fn.sql) | Manifest trigger | Inserted chunk | Increment refcount and refresh global GXP obligations |
+| [trg_drive_worm_policy_fn](trg_drive_worm_policy_fn.sql) | Space trigger | Policy transition | Refresh retained content and invalidate weaker evidence |
+| [drive_space_worm_pending](drive_space_worm_pending.sql) | Worker | Space | Test local and global pending keys for the membership writers |
+| [drive_worm_pending](drive_worm_pending.sql) | Authenticated administrator | Actor with `drive.view` | Count each pending key once per affected space |
+| [drive_member_grant](drive_member_grant.sql) and [drive_share_approval_decide](drive_share_approval_decide.sql) | Manager or approver | Existing grant or decision arguments | Check pending keys before requesting and applying a share |
+
 ## Meet reconciliation
 
 Follow the [meeting lock order and transition rules](../DOX.md#meet-reconciliation).

@@ -1,0 +1,111 @@
+-- One physical key can have more than one current GXP policy.
+BEGIN;
+SELECT plan(26);
+UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.drive','feature.drive_compliance');
+SELECT mk_account('dwg-owner') AS mo, mk_account('dwg-admin') AS ma,
+       mk_account('dwg-viewer') AS mv, repeat('3c',32) AS sha \gset
+SELECT user_id AS owner FROM mailboxes WHERE id=:mo \gset
+SELECT user_id AS admin FROM mailboxes WHERE id=:ma \gset
+SELECT user_id AS viewer FROM mailboxes WHERE id=:mv \gset
+UPDATE users SET manager_id=:admin WHERE id=:owner;
+INSERT INTO admin_role_assignments (user_id,role_group_id,granted_by) VALUES (:admin,1,:admin);
+SELECT drive_space_create(:owner,'Long A','regular',false,90,'governance') AS a,
+       drive_space_create(:owner,'Strict B','regular',false,30,'compliance') AS b,
+       drive_space_create(:owner,'Ordinary C','regular') AS c \gset
+SELECT drive_node_create(:owner,:a,NULL,'file','a.bin') AS fa,
+       drive_node_create(:owner,:b,NULL,'file','b.bin') AS fb,
+       drive_node_create(:owner,:c,NULL,'file','c.bin') AS fc \gset
+SELECT jsonb_build_array(jsonb_build_object('sha256',:'sha','size',10)) AS items \gset
+SELECT drive_chunk_register(:owner,:a,:'sha',10);
+SELECT (drive_file_put_version(:owner,:fa,:'sha',10,NULL,NULL,:'items',NULL,NULL)->>'versionId')::bigint AS va \gset
+SELECT (drive_file_put_version(:owner,:fb,:'sha',10,NULL,NULL,:'items',NULL,NULL)->>'versionId')::bigint AS vb \gset
+SELECT (drive_file_put_version(:owner,:fc,:'sha',10,NULL,NULL,:'items',NULL,NULL)->>'versionId')::bigint AS vc \gset
+SELECT drive_branch_create(:owner,:fa,'adopt',:va) AS ba,
+       drive_branch_create(:owner,:fb,'keep',:vb) AS bb \gset
+SELECT is((SELECT count(*) FROM drive_worm_policy('g',:'sha')),0::bigint,
+  'ordinary global references cannot authorize a retention call');
+SAVEPOINT ordering;
+SELECT drive_space_set_classification(:owner,:a,'gxp');
+SELECT is((SELECT retain_until FROM drive_chunks WHERE scope_key='g' AND sha256=:'sha'),
+  NULL::timestamptz,'an upgrade does not blanket-retain old global content');
+SELECT (drive_member_grant(:owner,:a,:viewer,'viewer')->>'requestId')::bigint AS req \gset
+SELECT drive_branch_resolve(:owner,:ba,'adopt');
+SELECT is((SELECT mode FROM drive_worm_policy('g',:'sha')),'governance','only A governs at first');
+SELECT is((SELECT deadline FROM drive_worm_policy('g',:'sha')),now()+interval '90 days',
+  'adopt establishes the full A retention window');
+SELECT throws_ok(format('SELECT drive_share_approval_decide(%s,%s,%L,%L)',:req,:admin,'approve','ok'),
+  'BZ145',NULL,'later pending retention also blocks applying a previously requested share');
+SELECT ok((SELECT status='pending' FROM approval_requests WHERE id=:req)
+          AND NOT EXISTS (SELECT 1 FROM drive_space_members WHERE space_id=:a AND user_id=:viewer),
+  'failed approval remains retryable without granting membership');
+UPDATE drive_chunks SET worm_applied_until=retain_until+interval '1 microsecond'
+ WHERE scope_key='g' AND sha256=:'sha';
+SELECT drive_space_set_classification(:owner,:b,'gxp');
+SELECT ok((SELECT worm_pending AND worm_applied_until IS NULL FROM drive_chunks
+            WHERE scope_key='g' AND sha256=:'sha'),'shorter compliance policy invalidates governance');
+SELECT is((SELECT deadline FROM drive_worm_policy('g',:'sha')),now()+interval '90 days 1 microsecond',
+  'rearming never shortens a prior finite application');
+SELECT is((SELECT mode FROM drive_worm_policy('g',:'sha')),'compliance',
+  'strictest mode applies through the maximum deadline');
+UPDATE drive_chunks SET worm_applied_until=retain_until WHERE scope_key='g' AND sha256=:'sha';
+SELECT drive_branch_resolve(:owner,:bb,'keep_both');
+SELECT ok((SELECT worm_pending FROM drive_chunks WHERE scope_key='g' AND sha256=:'sha'),
+  'new compliance content requires evidence even with a shorter window');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:'admin',true);
+SELECT is((SELECT count(*) FROM jsonb_array_elements(drive_worm_pending(:admin)) p
+            WHERE (p->>'spaceId')::bigint IN (:a,:b) AND p->>'pending'='1'),2::bigint,
+  'nonmember admin sees exactly one object in each affected space despite repeated references');
+SELECT ok(NOT EXISTS (SELECT 1 FROM jsonb_array_elements(drive_worm_pending(:admin)) p
+                       WHERE (p->>'spaceId')::bigint=:c),'ordinary space sharing the digest is not blocked');
+SELECT set_config('app.current_user_id',:'owner',true);
+SELECT throws_ok(format('SELECT drive_worm_pending(%s)',:admin),'BZ140',NULL,'cannot substitute an admin');
+SELECT throws_ok(format('SELECT drive_member_grant(%s,%s,%s,%L)',:owner,:b,:viewer,'viewer'),
+  'BZ145',NULL,'a global pending key blocks membership under the application role');
+SELECT throws_ok(format('SELECT drive_export_request(%s,%s,%L,%L)',:owner,:va,'download',repeat('d',64)),
+  'BZ145',NULL,'pending global content blocks export');
+RESET ROLE;
+UPDATE drive_chunks SET worm_applied_until=retain_until WHERE scope_key='g' AND sha256=:'sha';
+SELECT is(drive_share_approval_decide(:req,:admin,'approve','ok'),'applied',
+  'a successful acknowledgement permits the original approval');
+UPDATE drive_spaces SET worm_mode='compliance' WHERE id=:b;
+SELECT is(drive_space_worm_pending(:b),false,'repeating the same policy keeps an acknowledgement');
+UPDATE drive_spaces SET retention_days=120 WHERE id=:a;
+SELECT ok((SELECT worm_pending AND retain_until=now()+interval '120 days' FROM drive_chunks
+            WHERE scope_key='g' AND sha256=:'sha'),'a later policy deadline reopens retention');
+ROLLBACK TO ordering;
+
+-- Reverse the contributor order. The first compliance deadline is shorter.
+SELECT drive_space_set_classification(:owner,:b,'gxp');
+SELECT drive_branch_resolve(:owner,:bb,'keep_both');
+UPDATE drive_chunks SET worm_applied_until=retain_until WHERE scope_key='g' AND sha256=:'sha';
+SELECT drive_space_set_classification(:owner,:a,'gxp');
+SELECT drive_branch_resolve(:owner,:ba,'adopt');
+SELECT is((SELECT mode FROM drive_worm_policy('g',:'sha')),'compliance',
+  'a subsequent governance contributor cannot weaken the mode');
+SELECT ok((SELECT worm_pending AND retain_until=now()+interval '90 days' FROM drive_chunks
+            WHERE scope_key='g' AND sha256=:'sha'),'reverse order also extends through day 90');
+SELECT ok(NOT drive_space_worm_pending(:c),'ordinary C has no GXP share gate');
+ROLLBACK TO ordering;
+
+-- Older evidence with a fully expired window stays settled until a live
+-- extension. Preview-only and unreferenced rows remain outside the policy.
+UPDATE drive_file_versions SET created_at=now()-interval '100 days' WHERE id=:va;
+UPDATE drive_chunks SET retain_until=now()-interval '10 days',worm_applied_until=now()-interval '10 days'
+ WHERE scope_key='g' AND sha256=:'sha';
+UPDATE drive_spaces SET classification='gxp',worm_mode='compliance' WHERE id=:a;
+SELECT is(drive_space_worm_pending(:a),false,'a past compliance change does not reopen expired evidence');
+UPDATE drive_spaces SET retention_days=120 WHERE id=:a;
+SELECT is(drive_space_worm_pending(:a),true,'a live extension after expiry reopens retention');
+SELECT is((SELECT deadline FROM drive_worm_policy('g',:'sha')),now()+interval '20 days',
+  'an extension uses the original version date');
+INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref,retain_until)
+VALUES ('g',repeat('ad',32),10,'drive/g/'||repeat('ad',32),now()+interval '30 days');
+SELECT is((SELECT count(*) FROM drive_worm_policy('g',repeat('ad',32))),0::bigint,
+  'a retained global row alone has no Drive authority');
+INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256)
+VALUES (:va,'preview',0,'g',repeat('ad',32));
+SELECT is((SELECT count(*) FROM drive_worm_policy('g',repeat('ad',32))),0::bigint,
+  'a preview is not proof of a retained content reference');
+SELECT * FROM finish();
+ROLLBACK;

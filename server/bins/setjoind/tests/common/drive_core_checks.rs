@@ -96,9 +96,12 @@ impl Core<'_> {
             (_, "commit-after-state" | "commit-before-state") => {
                 bare(503, "commit outcome unknown")
             }
-            (_, "worker-query-failure-state" | "worker-row-failure-state") => {
-                bare(500, "database error")
-            }
+            (
+                _,
+                "worker-query-failure-state"
+                | "worker-row-failure-state"
+                | "worm-gxp-failure-state",
+            ) => bare(500, "database error"),
             (
                 _,
                 "query-failure-state"

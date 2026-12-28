@@ -14,36 +14,16 @@ CREATE OR REPLACE FUNCTION drive_file_restore_version(
   p_branch_id        BIGINT DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
-  v_content_sha256 TEXT;
-  v_size           BIGINT;
-  v_content_type   TEXT;
-  v_deleted_at     TIMESTAMPTZ;
-  v_purged_at      TIMESTAMPTZ;
-  v_manifest       JSONB;
-  v_base            BIGINT := p_base_version_id;
+  v_source jsonb;
+  v_base bigint := p_base_version_id;
+  v_space bigint;
 BEGIN
-  -- Same-file binding prevents this endpoint becoming a cross-file content
-  -- oracle.  Exact download authority is required even though no bytes leave
-  -- the server; callers with metadata/modify-only grants cannot republish
-  -- content they are not allowed to obtain.
-  SELECT v.content_sha256, v.size_bytes, v.content_type,
-         n.deleted_at, n.purged_at
-    INTO v_content_sha256, v_size, v_content_type,
-         v_deleted_at, v_purged_at
-    FROM drive_file_versions v
-    JOIN drive_nodes n ON n.id = v.file_node_id
-   WHERE v.id = p_source_version_id
-     AND v.file_node_id = p_file_node_id
-     AND public.drive_runtime_has_node_capability(
-           p_user_id, v.file_node_id, 'download');
-  IF NOT FOUND OR v_purged_at IS NOT NULL THEN
-    RAISE EXCEPTION 'source version not found' USING ERRCODE='BZ139',
-      HINT='{"type":"notFound","detail":"source version not found"}';
-  END IF;
+  v_source := public.drive_file_restore_source(p_user_id,p_file_node_id,p_source_version_id);
+  v_space := (v_source->>'spaceId')::bigint;
 
   -- Time-point restore may target a tier-1 trashed file.  Reuse the canonical
   -- collision, delete/create-child capability, audit, and journal authority.
-  IF v_deleted_at IS NOT NULL THEN
+  IF (v_source->>'trashed')::boolean THEN
     PERFORM drive_node_restore(p_user_id, p_file_node_id);
   END IF;
 
@@ -54,29 +34,21 @@ BEGIN
   IF v_base IS NULL THEN
     IF p_branch_id IS NULL THEN
       SELECT head_version_id INTO v_base
-        FROM drive_files WHERE node_id = p_file_node_id;
+        FROM drive_files WHERE node_id = p_file_node_id AND space_id = v_space;
     ELSE
       SELECT head_version_id INTO v_base
         FROM drive_file_branches
-       WHERE id = p_branch_id AND file_node_id = p_file_node_id;
+       WHERE id = p_branch_id AND file_node_id = p_file_node_id AND space_id = v_space;
     END IF;
   END IF;
 
-  SELECT COALESCE(jsonb_agg(
-           jsonb_build_object('sha256', vc.chunk_sha256, 'size', c.size_bytes)
-           ORDER BY vc.ordinal), '[]'::jsonb)
-    INTO v_manifest
-    FROM drive_version_chunks vc
-    JOIN drive_chunks c
-      ON c.scope_key = vc.scope_key AND c.sha256 = vc.chunk_sha256
-   WHERE vc.version_id = p_source_version_id
-     AND vc.stream = 'content';
-
+  -- Scope is source provenance only. The save always derives its own scope
+  -- and requires upload or readable-chunk proof there, even on direct calls.
   RETURN drive_file_put_version(
-    p_user_id, p_file_node_id, v_content_sha256, v_size, v_content_type,
-    v_base, v_manifest, p_note, p_device_label, p_branch_id);
+    p_user_id, p_file_node_id, v_source->>'sha256', (v_source->>'size')::bigint,
+    v_source->>'contentType', v_base, v_source->'manifest', p_note, p_device_label, p_branch_id);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 -- Canonical restore-plus-source-manifest composition (#144: consolidated from
 -- rust_drive_restore_version.sql). Executes drive_file_restore_version followed
@@ -92,7 +64,7 @@ DECLARE
   v_result   JSONB;
   v_manifest JSONB;
 BEGIN
-  IF p_actor IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+  IF p_actor IS NULL OR p_actor IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
     RAISE EXCEPTION 'actor does not match authenticated context' USING ERRCODE = '42501';
   END IF;
   v_result := drive_file_restore_version(
@@ -107,10 +79,12 @@ BEGIN
   SELECT coalesce(jsonb_agg(jsonb_build_object('sha256', vc.chunk_sha256, 'size', c.size_bytes)
       ORDER BY vc.ordinal), '[]'::jsonb) INTO v_manifest
     FROM drive_version_chunks vc
+    JOIN drive_file_versions v ON v.id=vc.version_id AND v.file_node_id=p_node_id
     JOIN drive_chunks c
       ON c.scope_key = vc.scope_key AND c.sha256 = vc.chunk_sha256
    WHERE vc.version_id = (p_body->>'sourceVersionId')::bigint
      AND vc.stream = 'content'
+     AND public.drive_runtime_has_node_capability(p_actor,v.file_node_id,'download')
      AND p_actor = NULLIF(current_setting('app.current_user_id', true), '')::bigint;
   RETURN jsonb_build_object('_result', v_result, '_manifest', v_manifest);
 END;

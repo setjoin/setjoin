@@ -46,6 +46,12 @@ BEGIN
   END IF;
 
   IF v_status = 'approved' THEN
+    -- A new version or a stronger policy may have committed since request.
+    -- Raising also rolls the approval decision back, leaving it retryable.
+    IF public.drive_space_worm_pending(v_space_id) THEN
+      RAISE EXCEPTION 'space WORM locks pending' USING ERRCODE='BZ145',
+        HINT='{"type":"immutable","detail":"share blocked until the retention lock is applied"}';
+    END IF;
     IF (v_req.payload->>'role') NOT IN ('manager','editor','viewer') THEN
       RAISE EXCEPTION 'invalid role in payload' USING ERRCODE = 'BZ141',
         HINT = '{"type":"invalidArguments","detail":"role must be manager|editor|viewer"}';

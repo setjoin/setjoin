@@ -101,6 +101,7 @@ pub struct DriveMaintenance {
     /// Go's nil-safe `SetRetention` handle: `false` leaves WORM chunks pending.
     retention: bool,
     scan_after: tokio::sync::Mutex<String>,
+    worm_after: tokio::sync::Mutex<(String, String)>,
 }
 
 struct GcRow {
@@ -118,6 +119,7 @@ impl DriveMaintenance {
             store,
             retention,
             scan_after: tokio::sync::Mutex::new(String::new()),
+            worm_after: tokio::sync::Mutex::new((String::new(), String::new())),
         }
     }
 
@@ -473,85 +475,141 @@ impl DriveMaintenance {
         }
     }
 
-    /// Re-applies Object-Lock for chunks whose apply failed (`worm_pending` is
-    /// a stored generated column, so nothing is queued and nothing is lost on
-    /// a crash). Without a retention handle every GXP chunk stays pending.
+    /// Scan eligible physical keys, not manifest rows. A failed key remains
+    /// pending, but cannot starve everything behind the first page forever.
     async fn retry_pending_worm_locks(&self) {
         if !self.retention {
             return;
         }
-        let mut tx = match self.pool.begin_repeatable_read_only().await {
-            Ok(tx) => tx,
+        let keys = match self.worm_candidates().await {
+            Ok(keys) => keys,
             Err(e) => {
-                eprintln!("drive worker: worm-pending query failed: {}", e.message);
+                eprintln!("drive worker: worm-pending query failed: {e}");
                 return;
             }
         };
-        let rows = match tx
+        for (scope, sha) in keys {
+            if let Err(e) = self.retry_worm_chunk(&scope, &sha).await {
+                eprintln!("drive worker: worm retry failed, keeping pending: {e}");
+            }
+        }
+    }
+
+    async fn worm_candidates(&self) -> Result<Vec<(String, String)>, String> {
+        let mut cursor = self.worm_after.lock().await;
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = tx.query(
+            "SELECT c.scope_key,c.sha256 FROM public.drive_chunks c
+               WHERE c.worm_pending AND c.retain_until>now()
+                 AND (c.scope_key,c.sha256)>($2,$3)
+                 AND c.storage_ref='drive/'||c.scope_key||'/'||c.sha256
+                 AND (c.scope_key ~ '^s[1-9][0-9]{0,18}$' OR (c.scope_key='g' AND EXISTS (
+                   SELECT 1 FROM public.drive_version_chunks vc
+                   JOIN public.drive_file_versions v ON v.id=vc.version_id
+                   JOIN public.drive_spaces s ON s.id=v.space_id AND s.classification='gxp'
+                   WHERE vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256 AND vc.stream='content'
+                 )))
+               ORDER BY c.scope_key,c.sha256 LIMIT $1",
+            &[(&WORM_RETRY_BATCH,Type::INT8),(&cursor.0,Type::TEXT),(&cursor.1,Type::TEXT)],
+        ).await.map_err(|e| e.message)?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope: String = row.try_get(0).map_err(|_| "invalid WORM scope")?;
+            let sha: String = row.try_get(1).map_err(|_| "invalid WORM digest")?;
+            keys.push((scope, sha));
+        }
+        tx.commit().await.map_err(|e| e.message)?;
+        *cursor = if keys.len() as i64 == WORM_RETRY_BATCH {
+            keys.last().cloned().unwrap_or_default()
+        } else {
+            (String::new(), String::new())
+        };
+        Ok(keys)
+    }
+
+    async fn retry_worm_chunk(&self, scope: &str, sha: &str) -> Result<(), String> {
+        let key = format!("drive/{scope}/{sha}");
+        if parse_canonical_chunk_key(&key) != Some((scope, sha)) {
+            return Err("invalid retention key".into());
+        }
+        let mut tx = begin_bounded_chunk_tx(&self.pool).await?;
+        let result = self.apply_locked_worm(&mut tx, scope, sha, &key).await;
+        if let Err(e) = result {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+        tx.commit().await.map_err(|e| e.message)
+    }
+
+    async fn apply_locked_worm(
+        &self,
+        tx: &mut WorkerTx,
+        scope: &str,
+        sha: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        lock_chunk(tx, scope, sha).await?;
+        let params =
+            || -> [setjoin_pg::Param<'_>; 2] { [(&scope, Type::TEXT), (&sha, Type::TEXT)] };
+        let locked = tx
             .query(
-                "SELECT c.scope_key, c.sha256,
-		        to_char(c.retain_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), s.worm_mode
-		  FROM drive_chunks c
-		  JOIN drive_spaces s ON s.id = substring(c.scope_key from 2)::bigint
-		 WHERE c.scope_key LIKE 's%' AND c.worm_pending
-		 LIMIT $1",
-                &[(&WORM_RETRY_BATCH, Type::INT8)],
+                "SELECT true FROM public.drive_chunks c WHERE c.scope_key=$1 AND c.sha256=$2
+             AND c.storage_ref='drive/'||c.scope_key||'/'||c.sha256 AND c.worm_pending
+             FOR UPDATE OF c",
+                &params(),
             )
             .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                eprintln!("drive worker: worm-pending query failed: {}", e.message);
-                return;
-            }
-        };
-        if let Err(e) = tx.commit().await {
-            eprintln!(
-                "drive worker: worm-pending query commit failed: {}",
-                e.message
-            );
-            return;
+            .map_err(|e| e.message)?;
+        if locked.is_empty() {
+            return Ok(());
         }
-        for row in &rows {
-            let scope: String = row.get(0);
-            let sha: String = row.get(1);
-            let until: String = row.get(2);
-            let mode: Option<String> = row.get(3);
-            // RFC 3339 with trimmed fractional zeros, as Go's time formatting.
-            let until = format!("{}Z", until.trim_end_matches('0').trim_end_matches('.'));
-            let mode = mode
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| "governance".into());
-            let key = format!("drive/{scope}/{sha}");
-            if let Err(e) = self.store.retain(&key, &mode, &until).await {
-                eprintln!("drive worker: worm retry apply failed, will retry next tick: {e}");
-                continue;
-            }
-            match self.pool.begin_read_write().await {
-                Ok(mut tx) => {
-                    match tx
-                        .execute(
-                            "UPDATE drive_chunks
-			   SET worm_applied_until = GREATEST(coalesce(worm_applied_until, '-infinity'), $3::text::timestamptz)
-			 WHERE scope_key = $1 AND sha256 = $2",
-                            &[(&scope, Type::TEXT), (&sha, Type::TEXT), (&until, Type::TEXT)],
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            if let Err(e) = tx.commit().await {
-                                eprintln!("drive worker: worm mark-applied commit failed: {}", e.message);
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.rollback().await;
-                            eprintln!("drive worker: worm mark-applied failed: {}", e.message);
-                        }
-                    }
-                }
-                Err(e) => eprintln!("drive worker: worm mark-applied failed: {}", e.message),
-            }
+        // Another writer may have committed a stronger mode while we waited.
+        // Take a fresh READ COMMITTED snapshot. Never lock a tree or space here.
+        let policy = tx
+            .query(
+                r#"SELECT p.mode,to_char(p.deadline AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US')
+               FROM public.drive_worm_policy($1,$2) p
+               WHERE isfinite(p.deadline) AND p.deadline>now()"#,
+                &params(),
+            )
+            .await
+            .map_err(|e| e.message)?;
+        let [row] = policy.as_slice() else {
+            return Err("missing retention policy".into());
+        };
+        let mode: &str = row.try_get(0).map_err(|_| "invalid retention mode")?;
+        let raw: &str = row.try_get(1).map_err(|_| "invalid retention deadline")?;
+        let until = format!("{}Z", raw.trim_end_matches('0').trim_end_matches('.'));
+        if !matches!(mode, "governance" | "compliance") || until.parse::<jiff::Timestamp>().is_err()
+        {
+            return Err("invalid retention policy".into());
+        }
+        self.store.retain(key, mode, &until).await?;
+        let rows = tx
+            .query(
+                "UPDATE public.drive_chunks c
+                SET retain_until=$3::text::timestamptz,worm_applied_until=$3::text::timestamptz
+              WHERE c.scope_key=$1 AND c.sha256=$2 AND c.worm_pending
+                AND c.retain_until<=$3::text::timestamptz
+                AND EXISTS (SELECT 1 FROM public.drive_worm_policy($1,$2) p
+                             WHERE p.deadline=$3::text::timestamptz AND p.mode=$4)
+              RETURNING NOT c.worm_pending AND c.worm_applied_until=$3::text::timestamptz",
+                &[
+                    (&scope, Type::TEXT),
+                    (&sha, Type::TEXT),
+                    (&until, Type::TEXT),
+                    (&mode, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|e| e.message)?;
+        match rows.as_slice() {
+            [row] if row.try_get::<_, bool>(0).ok() == Some(true) => Ok(()),
+            _ => Err("retention acknowledgement rejected".into()),
         }
     }
 }

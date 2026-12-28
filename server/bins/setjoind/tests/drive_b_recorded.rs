@@ -465,6 +465,21 @@ async fn restore_version_explicit_base_retry() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
+async fn restore_version_after_upgrade_replays_the_scoped_copy() -> Result<(), BoxError> {
+    run("restore_version", "scope_copy").await
+}
+
+#[tokio::test]
+async fn restore_version_after_upgrade_rejects_corrupt_source() -> Result<(), BoxError> {
+    run("restore_version", "scope_corrupt").await
+}
+
+#[tokio::test]
+async fn restore_version_after_upgrade_rolls_back_late_storage_failure() -> Result<(), BoxError> {
+    run("restore_version", "scope_refused").await
+}
+
+#[tokio::test]
 async fn restore_version_repeat() -> Result<(), BoxError> {
     run("restore_version", "repeat").await
 }
@@ -1030,6 +1045,21 @@ async fn put_version_worm_bookkeeping() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
+async fn put_version_worm_lookup_failure_is_pending() -> Result<(), BoxError> {
+    run("put_version", "worm_lookup").await
+}
+
+#[tokio::test]
+async fn put_version_worm_zero_row_ack_is_pending() -> Result<(), BoxError> {
+    run("put_version", "worm_zero_ack").await
+}
+
+#[tokio::test]
+async fn put_version_worm_replay_ignores_substituted_manifest() -> Result<(), BoxError> {
+    run("put_version", "worm_replay").await
+}
+
+#[tokio::test]
 async fn content_framing() -> Result<(), BoxError> {
     run("content", "framing").await
 }
@@ -1170,6 +1200,20 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let mut race_task = None;
     let mut server = None;
     let exercise = async {
+        if case.starts_with("scope_") {
+            // Use an authentic whole-file digest before the classification
+            // change. The old key remains global and the destination is new.
+            c.execute(
+                "UPDATE drive_file_versions SET content_sha256='84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882'
+                 WHERE id=$1 AND file_node_id=$2 AND author_user_id=$3",
+                &[&s.version,&s.node,&s.account.user],
+            ).await?;
+            c.execute(
+                "UPDATE drive_spaces SET classification='gxp',acl_mode='acl',retention_days=30,worm_mode='compliance'
+                 WHERE id=$1 AND owner_user_id=$2",
+                &[&s.space,&s.account.user],
+            ).await?;
+        }
         if case.starts_with("worm_") {
             c.batch_execute(
                 "UPDATE feature_toggles SET enabled=true WHERE key='feature.drive_compliance'",
@@ -1845,7 +1889,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             )
             .await?;
         }
-        if route == "restore_version" && case == "base_retry" {
+        if route == "restore_version" && (case == "base_retry" || case.starts_with("scope_")) {
             wire = json!({"baseVersionId": s.version}).to_string();
         }
         if route == "restore_version" && case == "whitespace" {
@@ -1986,8 +2030,13 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             "0123456789"
         };
         let retention_fail = case == "worm_failure";
+        let scope_copy = case.starts_with("scope_");
+        let refuse_copy = case == "scope_refused";
+        let corrupt_source = case == "scope_corrupt";
+        let copied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let endpoint = common::fake_upstream(move |mut r| {
             let observed = observed.clone();
+            let copied = copied.clone();
             async move {
                 if r.uri().query() == Some("location=") {
                     return Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"));
@@ -2024,6 +2073,25 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 if is_object && missing {
                     return Response::builder().status(404).body(common::full("missing object")).unwrap();
                 }
+                if is_object && scope_copy {
+                    use std::sync::atomic::Ordering;
+                    if path.starts_with("/mailblobs/drive/g/") {
+                        assert_eq!(method,hyper::Method::GET);
+                        if corrupt_source {
+                            return Response::new(common::full("012345678X"));
+                        }
+                    } else if method==hyper::Method::PUT {
+                        assert_eq!(r.headers()["if-none-match"],"*");
+                        assert_eq!(body.as_ref(),content_bytes.as_bytes());
+                        if refuse_copy {
+                            return Response::builder().status(403).body(common::full("refused")).unwrap();
+                        }
+                        assert!(!copied.swap(true,Ordering::SeqCst),"destination was overwritten");
+                        return Response::new(common::full(""));
+                    } else if !copied.load(Ordering::SeqCst) {
+                        return Response::builder().status(404).body(common::full("missing destination")).unwrap();
+                    }
+                }
                 if let Some(range) = range {
                     let (lo, hi) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
                     let lo: usize = lo.parse().unwrap();
@@ -2047,7 +2115,13 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         let mut request_dsn = db.app_dsn().to_owned();
         if matches!(
             case,
-            "fault" | "metadata_fault" | "audit_fault" | "worm_bookkeeping" | "revoked"
+            "fault"
+                | "metadata_fault"
+                | "audit_fault"
+                | "worm_bookkeeping"
+                | "worm_lookup"
+                | "worm_zero_ack"
+                | "revoked"
         ) {
             let (schema, dsn) =
                 plant_private(&c, &request_dsn, s.account.user, route, case).await?;
@@ -2075,7 +2149,13 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         if let Some(schema) = private_schema.as_ref() {
             if matches!(
                 case,
-                "fault" | "metadata_fault" | "audit_fault" | "worm_bookkeeping" | "revoked"
+                "fault"
+                    | "metadata_fault"
+                    | "audit_fault"
+                    | "worm_bookkeeping"
+                    | "worm_lookup"
+                    | "worm_zero_ack"
+                    | "revoked"
             ) {
                 c.batch_execute(&format!("UPDATE {schema}.control SET armed=true"))
                     .await?;
@@ -2200,7 +2280,12 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         let mut cursor = None::<String>;
         let attempts = if matches!(
             case,
-            "repeat" | "audit_repeat" | "branch_retry" | "base_retry"
+            "repeat"
+                | "audit_repeat"
+                | "branch_retry"
+                | "base_retry"
+                | "worm_replay"
+                | "scope_copy"
         ) {
             2
         } else if matches!((route, case), ("history", "page") | ("content", "framing")) {
@@ -2210,6 +2295,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         };
         let mut issued = std::collections::HashSet::<String>::new();
         for attempt in 0..attempts {
+            if case == "worm_replay" && attempt == 1 {
+                let mut request: Value = serde_json::from_str(&wire)?;
+                request["manifest"][0]["sha256"] = json!("f".repeat(64));
+                wire = request.to_string();
+            }
             let mut target = path.clone();
             let mut headers = extra_headers.clone();
             if route == "history" && attempt > 0 {
@@ -2358,7 +2448,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         &[&s.space],
     )
     .await?;
-    if case.starts_with("worm_") {
+    if case.starts_with("worm_") || case.starts_with("scope_") {
         c.batch_execute(&format!(
             "BEGIN; SET LOCAL session_replication_role=replica; UPDATE drive_spaces SET classification='regular' WHERE owner_user_id={}; COMMIT;",
             s.account.user
@@ -2477,13 +2567,14 @@ async fn plant_private(
                     END IF;
                     RETURN v_out;
                 END $$"),
-            "worm_bookkeeping" => format!("
+            "worm_bookkeeping" | "worm_zero_ack" => format!("
                 CREATE FUNCTION {schema}.fail() RETURNS trigger
                 LANGUAGE plpgsql SECURITY DEFINER AS $$
                 BEGIN
                     IF NEW.scope_key IN(SELECT 's'||id FROM public.drive_spaces WHERE owner_user_id={actor})
                        AND NEW.worm_applied_until IS DISTINCT FROM OLD.worm_applied_until
                        AND (SELECT armed FROM {schema}.control) THEN
+                        IF '{kind}'='worm_zero_ack' THEN RETURN NULL; END IF;
                         RAISE EXCEPTION 'drive3 retention bookkeeping fault';
                     END IF;
                     RETURN NEW;
@@ -2513,8 +2604,9 @@ async fn plant_private(
                     END IF;
                     RETURN public.rust_drive_content_meta($1,$2);
                 END $$"),
-            "fault" => {
+            "fault" | "worm_lookup" => {
                 let table = match route {
+                    "put_version" => Some("drive_file_versions"),
                     "content" | "consume_export" => Some("drive_file_versions"),
                     "list_branches" => Some("drive_file_branches"),
                     _ => None,

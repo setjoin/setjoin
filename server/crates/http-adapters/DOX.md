@@ -10,6 +10,12 @@ Session admission follows the EdgeContract mount. A literal root pattern such as
 
 [Drive and sharing](../domains/drive/DOX.md) return results only after the read transaction commits. A missing oversight user returns 404 and a failed lookup returns 500. Sharing defaults accept a complete document up to 1 MiB on the admin route. ACL, lock and watch commands use separate field sets with a 16 KiB bound. The [Drive version handlers](../domains/drive/DOX.md#sub-router-b-275) preserve 201 replay receipts and report missing original content as 404 with `BZ139`. A version save under another editor's hard checkout returns 423 with `holderId`.
 
+The [restore adapter](src/drive/b.rs) reads historical bytes only for
+an authorized scope change, bounds every read and conditionally creates the
+destination. The saved version's manifest determines retention on both
+creation and replay. An uncertain post-commit lookup returns the receipt
+with `wormPending` set.
+
 The Drive version protection command accepts exactly one boolean field,
 `deleteProtected`. The adapter rejects extra identity fields and duplicate
 keys before invoking the [scoped write](../domains/drive/DOX.md#sub-router-b-275).

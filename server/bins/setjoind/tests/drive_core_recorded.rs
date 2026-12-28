@@ -792,6 +792,11 @@ async fn list_spaces_worm_failure_state() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
+async fn list_spaces_worm_failure_cannot_hide_governed_counts() -> Result<(), BoxError> {
+    run("list_spaces", "worm-gxp-failure-state").await
+}
+
+#[tokio::test]
 async fn preview_query_failure_state() -> Result<(), BoxError> {
     run("preview", "query-failure-state").await
 }
@@ -1293,7 +1298,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             | "worker-query-failure-state"
             | "worker-row-failure-state"
             | "permission-failure-state"
-            | "worm-failure-state" => path.push_str("?admin=1"),
+            | "worm-failure-state" | "worm-gxp-failure-state" => path.push_str("?admin=1"),
             "range-state" | "bad-range-state" => {}
             "encoded-id-state" => path = path.replace(&node.to_string(), &format!("{node}%2Fignored")),
             "too-many-state" => path = format!("/api/drive/nodes?ids={}", vec![node.to_string(); 501].join(",")),
@@ -1321,6 +1326,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 | "worker-row-failure-state"
                 | "permission-failure-state"
                 | "worm-failure-state"
+                | "worm-gxp-failure-state"
         ) {
             let role: i64 = c
                 .query_one(
@@ -1354,9 +1360,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         if case == "audit-failure-state" {
             c.batch_execute(&format!("CREATE FUNCTION drive2_audit_{0}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'drive2-audit-fault'; END; $$; CREATE TRIGGER drive2_audit_{0} BEFORE INSERT ON drive_audit_log FOR EACH ROW WHEN (NEW.space_id={1} AND NEW.action='preview') EXECUTE FUNCTION drive2_audit_{0}()", a.user, space)).await?;
         }
+        if case == "worm-gxp-failure-state" {
+            c.execute("UPDATE drive_spaces SET classification='gxp',retention_days=30,worm_mode='compliance'
+                       WHERE id=$1 AND owner_user_id=$2", &[&space,&a.user]).await?;
+        }
         if matches!(
             case,
-            "permission-failure-state" | "worm-failure-state" | "request-failure-state"
+            "permission-failure-state"
+                | "worm-failure-state"
+                | "worm-gxp-failure-state"
+                | "request-failure-state"
         ) {
             let name = if case == "permission-failure-state" {
                 "drive_has_admin_perm(bigint,text)"
@@ -1542,7 +1555,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     }
     if matches!(
         case,
-        "permission-failure-state" | "worm-failure-state" | "request-failure-state"
+        "permission-failure-state"
+            | "worm-failure-state"
+            | "worm-gxp-failure-state"
+            | "request-failure-state"
     ) {
         let (args, name) = if case == "permission-failure-state" {
             ("bigint,text", "drive_has_admin_perm")

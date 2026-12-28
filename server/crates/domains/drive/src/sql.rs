@@ -1110,6 +1110,19 @@ pub const RESTORE_VERSION: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const RESTORE_PREPARE: SqlContract = SqlContract {
+    id: "drive.restore_prepare",
+    sql: "SELECT public.drive_file_restore_prepare($1,$2,$3::text::jsonb)::text",
+    ..RESTORE_VERSION
+};
+
+pub const RESTORE_SOURCE: SqlContract = SqlContract {
+    id: "drive.restore_source",
+    sql: "SELECT public.drive_file_restore_source($1,$2,$3)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    ..RESTORE_VERSION
+};
+
 pub const OFFICE_LAUNCH: SqlContract = SqlContract {
     id: "drive.office_launch",
     domain: "drive",
@@ -1229,20 +1242,79 @@ pub const AUDIT_VIEW: SqlContract = SqlContract {
 pub const WORM_CONFIG: SqlContract = SqlContract {
     id: "drive.worm_config",
     domain: "drive",
-    sql: "SELECT jsonb_build_object('scope','s'||s.id,'mode',coalesce(s.worm_mode,'governance'),'days',coalesce(s.retention_days,0))::text FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id WHERE n.id=$2 AND s.classification='gxp' AND drive_runtime_has_node_capability($1,n.id,'read_metadata')",
-    params: &[Type::INT8, Type::INT8],
+    sql: r#"SELECT jsonb_build_object('classification',s.classification,'spaceId',s.id,
+ 'versionId',v.id,'size',v.size_bytes,'active',v.created_at+make_interval(days=>s.retention_days)>now(),
+ 'manifest',CASE WHEN s.classification='gxp' THEN coalesce((
+ SELECT jsonb_agg(jsonb_build_object('scope',vc.scope_key,'sha256',vc.chunk_sha256,
+   'ordinal',vc.ordinal,'size',c.size_bytes,'pending',c.worm_pending,
+   'retained',c.retain_until IS NOT NULL) ORDER BY vc.ordinal)
+ FROM drive_version_chunks vc LEFT JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+ WHERE vc.version_id=v.id AND vc.stream='content'), '[]'::jsonb) END)::text
+ FROM drive_file_versions v JOIN drive_spaces s ON s.id=v.space_id
+ WHERE v.id=$3 AND v.file_node_id=$2 AND v.author_user_id=$1
+ AND drive_runtime_has_node_capability($1,v.file_node_id,'read_metadata')"#,
+    params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
 
+pub const WORM_KEY_LOCK: SqlContract = SqlContract {
+    id: "drive.worm_key_lock",
+    scope: SqlScope::WorkerBypass,
+    ..CHUNK_ADVISORY_LOCK
+};
+
+pub const WORM_CHUNK_LOCK: SqlContract = SqlContract {
+    id: "drive.worm_chunk_lock",
+    sql: r#"SELECT c.worm_pending FROM drive_chunks c
+ WHERE c.scope_key=$4 AND c.sha256=$5 AND c.retain_until IS NOT NULL
+ AND c.storage_ref='drive/'||c.scope_key||'/'||c.sha256
+ AND EXISTS (SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id
+ WHERE v.author_user_id=$1 AND v.file_node_id=$2 AND v.id=$3 AND vc.stream='content'
+ AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256)
+ FOR UPDATE OF c"#,
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::WorkerBypass,
+    ..WORM_CONFIG
+};
+
+pub const WORM_POLICY: SqlContract = SqlContract {
+    id: "drive.worm_policy",
+    sql: r#"SELECT p.mode,to_char(p.deadline AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+ FROM public.drive_worm_policy($1,$2) p WHERE isfinite(p.deadline) AND p.deadline>now()"#,
+    params: &[Type::TEXT, Type::TEXT],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::WorkerBypass,
+    ..WORM_CONFIG
+};
+
 pub const WORM_APPLIED: SqlContract = SqlContract {
     id: "drive.worm_applied",
     domain: "drive",
-    sql: "UPDATE drive_chunks c SET worm_applied_until=greatest(coalesce(c.worm_applied_until,'-infinity'),$5::text::timestamptz) WHERE c.scope_key=$3 AND c.sha256=$4 AND EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id WHERE v.file_node_id=$2 AND v.author_user_id=$1 AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256)",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
-    columns: &[],
+    sql: r#"UPDATE drive_chunks c SET retain_until=$7::text::timestamptz,worm_applied_until=$7::text::timestamptz
+ WHERE c.scope_key=$4 AND c.sha256=$5 AND c.worm_pending AND c.retain_until<=$7::text::timestamptz
+ AND EXISTS(SELECT 1 FROM public.drive_worm_policy($4,$5) p
+            WHERE p.mode=$6 AND p.deadline=$7::text::timestamptz)
+ AND EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id
+ WHERE v.author_user_id=$1 AND v.file_node_id=$2 AND v.id=$3 AND vc.stream='content'
+ AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256)
+ RETURNING NOT c.worm_pending AND c.worm_applied_until=$7::text::timestamptz"#,
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -1709,6 +1781,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     OFFICE_REVOKE,
     PUT_VERSION,
     RESTORE_VERSION,
+    RESTORE_PREPARE,
+    RESTORE_SOURCE,
     OFFICE_LAUNCH,
     REQUEST_EXPORT,
     CONSUME_EXPORT,
@@ -1718,6 +1792,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     EXPORT_NAME,
     AUDIT_VIEW,
     WORM_CONFIG,
+    WORM_KEY_LOCK,
+    WORM_CHUNK_LOCK,
+    WORM_POLICY,
     WORM_APPLIED,
     ACL_RATE,
     ACL_NODE_DETAIL,

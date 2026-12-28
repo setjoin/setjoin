@@ -763,26 +763,40 @@ pub async fn admin_spaces(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if out.iter().all(|s| s["classification"] == "regular") {
+        return Ok(Value::Array(out));
+    }
     let actor = proof.actor().get();
-    if let Ok(rows) = factory
+    let rows = factory
         .run_admin_read_contract(proof, &sql::ADMIN_WORM_PENDING, &[&actor])
-        .await
-    {
-        if let Some(row) = rows.first() {
-            if let Ok(raw) = row.try_get::<_, String>(0) {
-                if let Ok(Value::Array(pending)) = serde_json::from_str::<Value>(&raw) {
-                    for space in &mut out {
-                        if let Some(count) = pending
-                            .iter()
-                            .find(|p| p["spaceId"] == space["id"])
-                            .and_then(|p| p["pending"].as_i64())
-                            .filter(|n| *n != 0)
-                        {
-                            space["wormPending"] = count.into();
-                        }
-                    }
-                }
-            }
+        .await?;
+    let invalid = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid Drive pending retention counts".into(),
+    };
+    if rows.len() != 1 {
+        return Err(invalid());
+    }
+    let pending = decode(&rows)?;
+    let mut counts = std::collections::BTreeMap::new();
+    for row in pending.as_array().ok_or_else(invalid)? {
+        let space = row["spaceId"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let count = row["pending"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        if counts.insert(space, count).is_some() {
+            return Err(invalid());
+        }
+    }
+    for space in &mut out {
+        let id = space["id"].as_i64().ok_or_else(invalid)?;
+        if let Some(count) = counts.get(&id) {
+            space["wormPending"] = json!(count);
         }
     }
     Ok(Value::Array(out))

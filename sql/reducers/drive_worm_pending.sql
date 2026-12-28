@@ -18,20 +18,35 @@ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS
 DECLARE
   v_out jsonb;
 BEGIN
-  IF NOT drive_has_admin_perm(p_user_id, 'drive.view') THEN
+  IF p_user_id IS NULL OR (NOT public.rls_caller_is_privileged() AND
+     p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint)
+     OR public.drive_has_admin_perm(p_user_id, 'drive.view') IS NOT TRUE THEN
     RAISE EXCEPTION 'drive.view required' USING ERRCODE = 'BZ140',
       HINT = '{"type":"forbidden","detail":"drive.view required"}';
   END IF;
 
+  -- Count an object once per affected space, including when a branch, a
+  -- sibling or repeated ordinals point to the same global digest.
+  WITH objects AS (
+    SELECT s.id AS space_id,c.scope_key,c.sha256,c.created_at
+      FROM public.drive_spaces s
+      JOIN public.drive_chunks c ON c.scope_key='s'||s.id
+     WHERE c.worm_pending
+    UNION
+    SELECT s.id,c.scope_key,c.sha256,c.created_at
+      FROM public.drive_chunks c
+      JOIN public.drive_version_chunks vc
+        ON vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256 AND vc.stream='content'
+      JOIN public.drive_file_versions v ON v.id=vc.version_id
+      JOIN public.drive_spaces s ON s.id=v.space_id AND s.classification='gxp'
+     WHERE c.scope_key='g' AND c.worm_pending
+  )
   SELECT coalesce(jsonb_agg(jsonb_build_object(
-           'spaceId', t.space_id, 'pending', t.pending, 'oldest', t.oldest)), '[]'::jsonb)
+           'spaceId', t.space_id, 'pending', t.pending, 'oldest', t.oldest)
+           ORDER BY t.space_id), '[]'::jsonb)
     INTO v_out
-    FROM (SELECT substring(c.scope_key from 2)::bigint AS space_id,
-                 count(*) AS pending, min(c.created_at) AS oldest
-            FROM drive_chunks c
-           WHERE c.scope_key LIKE 's%'
-             AND c.worm_pending
-           GROUP BY 1) t;
+    FROM (SELECT space_id,count(*) AS pending,min(created_at) AS oldest
+            FROM objects GROUP BY space_id) t;
   RETURN v_out;
 END;
 $$;
