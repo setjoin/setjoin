@@ -1,60 +1,64 @@
 # Migration Guide: M365, On-Prem Exchange (EWS), IMAP, Zimbra
 
-setjoin ships three self-service/admin migration connectors — generic IMAP, on-prem
-Exchange (EWS), and Microsoft 365/Graph — plus `.ics`/`.vcf` file upload for
-calendar/contacts. All three connector types are reachable from both the admin
-console (`Admin > Migration`, bulk/org-wide jobs) and the per-user self-service
-page (`Settings > Migration`). Source: `mailserver/internal/migration/`
-(`imap_client.go`, `ews_client.go`, `m365_client.go`, `ics_import.go`,
-`vcf_import.go`), wired through `orchestrator.go` and exposed via
-`admin_api.go` (admin) and `internal/user/migration.go` (self-service).
+Choose the migration flow that matches your source and access level.
+
+- **Admin > Migration** supports IMAP, Exchange EWS and Microsoft 365 (Graph).
+  The [admin adapter](../../server/crates/admin-adapters/src/migration.rs)
+  creates one job per accepted source and target mailbox pair. Bulk starts
+  and EWS impersonation require an administrator. Admin writes require
+  the organization-wide `mail.pipeline` grant.
+- **Settings > Migration** supports personal IMAP and EWS jobs. Use your own
+  account for EWS. For IMAP, you can include calendar and contact exports.
+  The Microsoft 365 tab shows configuration status only. The
+  [self-service adapter](../../server/crates/admin-adapters/src/identity_migration.rs)
+  rejects M365 starts with HTTP 403.
 
 ## Coverage matrix
 
-Every cell below cites either a passing test (`file:TestName`) or an explicit
-lossy/non-goal note. "Wired" means the admin UI source-type union AND
-`orchestrator.go`'s dispatch both carry the source; "e2e" tests require a real
-server and are build-tag-gated (`-tags e2e`) — they compile and skip-guard
-clean in this repo but have not been run against a live box in this pass (see
-"Live-run status" below each connector's section).
+These are Rust import capabilities. See [Live-run status](#live-run-status)
+for the separate qualification requirements. **Recreate inbox rules and
+filters manually** for every source.
 
 | Source | Mail | Calendar | Contacts | Delta/incremental | Rules |
 |---|---|---|---|---|---|
-| **On-prem Exchange (EWS)** — Exchange 2013/2016/2019, `ews_client.go` | have — stable `ItemId` identity and MIME fetch | have — native EWS calendar folder | have — native EWS contacts folder | have — folder-scoped `SyncFolderItems` state is connected to the typed checkpoint rail; invalid state performs one bounded full-folder reset and never advances a partial checkpoint | non-goal — no mail-rules/filter migration for any connector (rules are not portable across mail systems; recreate manually post-migration) |
-| **Microsoft 365 / Exchange Online (Graph)** — `m365_client.go` | have — one selected Graph user per target, immutable IDs, per-folder message delta and `$value` via `/users/{id}` | have — paginated full enumeration; calendar delta is not claimed because v1 only supports bounded calendar-view delta | have — per-contact-folder delta in global cloud; China cloud uses honest full enumeration because contact delta is unavailable there | have — every `nextLink` is exhausted before the final delta link is staged; 410 performs one bounded full baseline reset | non-goal (see above) |
-| **Generic IMAP** — any IMAP-speaking source (Gmail, Zimbra, cPanel, etc.), `imap_client.go` | have — stable identity is source instance + folder + `UIDVALIDITY` + UID | **not native to IMAP** — lossy fallback: upload a `.ics` export as a separate step | **not native to IMAP** — lossy fallback: upload a `.vcf` export | have — resume cursors are bound to folder `UIDVALIDITY`; a namespace reset starts a new folder generation rather than suppressing new messages | non-goal (see above) |
-| **Zimbra** — no native connector | lossy — via the generic IMAP connector (Zimbra ships a standard IMAP server); same test coverage as IMAP row above | lossy — export Zimbra calendar as `.ics`, upload via Settings > Migration; `ics_import_test.go:TestSplitAndParseICS` | lossy — export Zimbra address book as `.vcf`, upload via Settings > Migration; `vcf_import_test.go` | n/a — one-shot export/upload, no incremental resync | non-goal (see above) |
-
-All three connector types are reachable from both the admin migration console
-(`webmail/src/routes/admin/(mail)/migration/+page.svelte:509-511`,
-tabs `IMAP` / `Exchange EWS` / `Microsoft 365`) and the self-service page
-(`webmail/src/routes/settings/migration/+page.svelte:270-293`), and
-each is dispatched by `orchestrator.go:275`
-(`job.SourceType == "imap" || "ews" || "m365"`). Zimbra has no native
-connector by design. Exactly-once source identity, source-object mapping,
-checkpoint publication and bounded thread reconciliation are enabled only by
-`feature.mail_migration_source_identity`, which remains OFF until its shadow
-readiness gate passes.
+| [On-prem Exchange (EWS)](../../server/crates/admin-adapters/src/migration_runner/ews.rs) | `ItemId` and MIME via `GetItem` | EWS calendar folders | EWS contact folders | `SyncFolderItems` with per-folder `SyncState` | Non-goal |
+| [Microsoft 365 / Exchange Online (Graph)](../../server/crates/admin-adapters/src/migration_runner/m365.rs) | One selected user per target, immutable IDs and `$value` downloads | Paginated `/events` enumeration, no calendar delta | Global cloud uses contact folders. China uses paginated `/contacts` enumeration | Per-mail-folder delta and global-cloud per-contact-folder delta only | Non-goal |
+| [Generic IMAP](../../server/crates/admin-adapters/src/migration_runner/imap.rs) | Folder, `UIDVALIDITY` and UID within the bound source | Separate `.ics` upload | Separate `.vcf` upload | Resume by folder and UID within the same `UIDVALIDITY` | Non-goal |
+| [Zimbra](#zimbra-migration) | Generic IMAP only, no native connector | Lossy `.ics` export and upload | Lossy `.vcf` export and upload | One-shot files, no Zimbra delta sync | Non-goal |
 
 ## Correctness and reset contract
 
-- One migration job binds one immutable source mailbox to one target mailbox.
-  The encrypted selector is re-resolved before enumeration; drift fails before
-  target mutation.
-- A transport cursor is never object identity. Every upsert/delete must carry a
-  non-empty connector-specific stable object ID and version.
-- The source-object ledger and target mutation commit together. A page cursor,
-  Graph delta link, EWS SyncState, or IMAP folder cursor is published only after
-  every preceding object is committed or durably classified.
-- Graph message delta is per mail folder. Contact delta is per contact folder.
-  Microsoft Graph v1 does not provide an unbounded mailbox-calendar delta, so
-  Setjoin performs paginated full calendar enumeration rather than claiming an
-  unsafe incremental cursor.
-- Graph 410 and invalid EWS SyncState reset only the affected bounded baseline.
-  IMAP `UIDVALIDITY` change creates a new folder generation. None of these reset
-  paths delete target mail merely to make counts match.
-- Thread reconciliation runs after import and is resumable. A job cannot report
-  terminal success while a reconciliation continuation remains.
+[setjoind startup](../../server/bins/setjoind/src/runtime/workers.rs) selects
+`migration-runner` through `RUST_WORKERS_ON`. Without the runner, job starts,
+controls and connection tests fail locally. The
+[mailboxes domain](../../server/crates/domains/mailboxes/src/migration.rs)
+owns job reads, source profiles and consent transactions. The
+[Rust orchestrator](../../server/crates/admin-adapters/src/migration_runner/mod.rs)
+runs the connectors and manages checkpoints.
+
+- Each job binds one source mailbox to one target. The runner rechecks the
+  source identity before enumeration and stops on a mismatch.
+- A page cursor tracks progress. The runner uses the source object ID and
+  version to identify changes. On the source identity path, the
+  [import reducers](../../server/crates/domains/mailboxes/RUNNER_EXCHANGE.md#job-runner-431)
+  commit each source mapping with its target mutation. The runner commits
+  the page checkpoint only after processing all its objects. A failed item
+  prevents the page from advancing.
+- Graph follows `@odata.nextLink` until the delta sequence returns
+  `@odata.deltaLink`. A continuation can be checkpointed between pages.
+  Calendar and China contact pages do not establish incremental sync.
+- Graph HTTP 410 and invalid or expired EWS `SyncState` stop the import.
+  Plan a fresh baseline for the affected scope. Do not assume an automatic
+  reset or delete target mail to match counts. An IMAP `UIDVALIDITY` change
+  invalidates the saved UID and starts a new folder generation.
+- The runner reconciles threads in batches before completing the connector
+  phase. A stalled reconciliation fails the job.
+
+Keep `feature.mail_migration_source_identity` OFF pending shadow readiness
+and a rollout decision. Checkpoints alone cannot establish exactly-once
+delivery. Verify source mappings, counts and duplicates during rehearsal.
+
+# Microsoft 365 / Exchange Online (Graph)
 
 ## Prerequisites
 
@@ -69,7 +73,7 @@ readiness gate passes.
 
 ## 1. App Registration in Azure
 
-Create a service principal that Prism uses for application-level (daemon) access to Exchange Online data.
+Register the application Setjoin will use to read Exchange Online data.
 
 1. Navigate to the Azure Portal: [https://portal.azure.com](https://portal.azure.com)
 2. Go to **Microsoft Entra ID** > **App registrations** > **+ New registration**
@@ -77,22 +81,28 @@ Create a service principal that Prism uses for application-level (daemon) access
 
    | Field | Value |
    |---|---|
-   | Name | `Prism Migration` (or any name your organization prefers) |
+   | Name | `Setjoin Migration` (or any name your organization prefers) |
    | Supported account types | Accounts in this organizational directory only (Single tenant) |
-   | Redirect URI | Leave blank — not needed for client credential flow |
+   | Redirect URI | For admin consent, register the public Setjoin callback `https://<public-host>/admin/migration/m365/callback` |
 
 4. Click **Register**
 5. After registration completes, note these two values from the Overview page:
    - **Application (client) ID** — identifies the app to Azure AD
    - **Directory (tenant) ID** — identifies your tenant
 
-Save both values. You will enter them into the Prism admin UI later.
+Save the client ID for the admin form. Use the tenant ID to verify the binding after consent.
 
 ---
 
 ## 2. Required Application Permissions
 
-Prism requires three Application (not Delegated) permissions. Application permissions grant the service principal access to all mailboxes in the tenant without a signed-in user.
+The admin setup guide lists four Microsoft Graph application permissions: three
+for mailbox data and one for directory lookup. Tenant-wide consent grants access
+across the organization. If access must be limited to selected mailboxes, review
+section 4 before granting consent. The
+[Graph connector](../../server/crates/admin-adapters/src/migration_runner/m365.rs)
+queries `/users?$top=1` to verify connectivity during consent and resolves the
+selected user by ID or address, so the directory permission is required.
 
 1. In the app registration page, go to **API permissions** > **+ Add a permission**
 2. Select **Microsoft Graph** > **Application permissions**
@@ -103,6 +113,7 @@ Prism requires three Application (not Delegated) permissions. Application permis
 | `Mail.Read` | Read mail in all mailboxes |
 | `Calendars.Read` | Read calendar events in all mailboxes |
 | `Contacts.Read` | Read contacts in all mailboxes |
+| `User.Read.All` | Enumerate/resolve users (`/users?$top=1` and user lookup) |
 
 4. Verify each row shows **Type: Application** (not Delegated)
 5. Click **Grant admin consent for &lt;tenant&gt;** and confirm
@@ -113,24 +124,31 @@ After consent, each permission row should show a green checkmark under **Status*
 
 ## 3. Client Secret Creation
 
-The client secret is used in the OAuth2 client credentials grant (`grant_type=client_credentials`).
+Setjoin uses the client secret to request an application token.
 
 1. In the app registration page, go to **Certificates & secrets** > **Client secrets** > **+ New client secret**
 2. Fill in:
    | Field | Value |
    |---|---|
-   | Description | `Prism Migration Secret` (or any label) |
-   | Expires | 24 months (recommended; rotate before expiry) |
+   | Description | `Setjoin Migration Secret` (or any label) |
+   | Expires | Follow your tenant policy and rotate before expiry |
 
 3. Click **Add**
 4. **Copy the secret value immediately.** It is shown only once — if you navigate away, you must create a new secret.
-5. Store the value securely (password manager, secrets vault). You will enter it into the Prism admin UI.
+5. Store the value in your approved secrets vault.
+6. In **Admin > Migration > Microsoft 365**, choose the cloud, enter the
+   client ID and secret, then select **Save**. Once the permission scope
+   is approved, select **Connect to Microsoft 365** and verify the tenant
+   shown after consent.
 
 ---
 
 ## 4. RBAC for Applications Scoping
 
-RBAC for Applications (also called Application Access Policy) lets you restrict which mailboxes the service principal can access, instead of granting blanket access to every mailbox in the tenant. Skip this section only if you intend to migrate every mailbox.
+Exchange Online RBAC for Applications can scope role assignments to a group
+of mailboxes. Application Access Policies are a separate mechanism. Scoped
+roles do not narrow existing tenant-wide grants. Review all effective grants
+and verify both allowed and denied access before starting a migration.
 
 ### 4.1 Connect to Exchange Online
 
@@ -139,6 +157,8 @@ Connect-ExchangeOnline
 ```
 
 ### 4.2 Register the Service Principal
+
+Use an authenticated Microsoft Graph PowerShell session for the lookup.
 
 ```powershell
 $appId = "your-client-id"   # replace with the Application (client) ID from step 1
@@ -186,11 +206,14 @@ New-ManagementRoleAssignment -App $appId `
 ### 4.6 Verify Access
 
 ```powershell
-Test-ServicePrincipalAuthorization -Identity "Prism Migration" `
+Test-ServicePrincipalAuthorization -Identity $sp.Id `
   -Resource "user@domain.com" | Format-Table
 ```
 
-Replace `user@domain.com` with an email address that should be in scope. A successful test shows `True` for each role. Run the same test with an address outside the scope to confirm it is denied.
+Replace `user@domain.com` with a group member's address. Check that each
+assigned role is in scope. Repeat with an address outside the group and
+confirm that the roles are out of scope. Verify actual mailbox access
+separately before cutover.
 
 ---
 
@@ -198,13 +221,13 @@ Replace `user@domain.com` with an email address that should be in scope. A succe
 
 Organizations using Microsoft 365 operated by 21Vianet in China use separate endpoints and a separate Azure portal.
 
-| Resource | Global / GCC | China (21Vianet) |
+| Resource | Global | China (21Vianet) |
 |---|---|---|
 | Azure Portal | [https://portal.azure.com](https://portal.azure.com) | [https://portal.azure.cn](https://portal.azure.cn) |
 | OAuth2 token endpoint | `https://login.microsoftonline.com` | `https://login.chinacloudapi.cn` |
 | Microsoft Graph API | `https://graph.microsoft.com` | `https://microsoftgraph.chinacloudapi.cn` |
 
-The app registration, permission consent, and client secret steps are identical. When configuring the Prism admin UI, select **China (21Vianet)** from the cloud dropdown so Prism uses the correct endpoints.
+The app registration, permission consent, and client secret steps are identical. When configuring the Setjoin admin UI, select **China (21Vianet)** from the cloud dropdown so Setjoin uses the correct endpoints.
 
 ---
 
@@ -216,20 +239,22 @@ You are signed in with an account that does not have permission to grant tenant-
 
 ### "Insufficient privileges" when testing access
 
-Verify each API permission row shows **Type: Application** (not Delegated). Delegated permissions require a signed-in user context; application permissions do not. Remove any Delegated version of the same permission and re-add as Application.
+Check the application permissions and the consent granted for the selected
+tenant. Verify that the app can both query users and read the intended
+mailbox within its approved scope.
 
-### "Tenant not found" in Prism
+### "Tenant not found" in Setjoin
 
-Verify the Directory (tenant) ID is correct. Ensure the cloud selector in the Prism admin UI matches your tenant's home cloud (Global or China/21Vianet).
+Verify the Directory (tenant) ID and select the matching cloud in **Admin > Migration > Microsoft 365**.
 
 ### "Access denied to mailbox"
 
-1. Confirm the mailbox is a member of the security group referenced in the management scope.
+1. If using scoped roles, confirm the mailbox is a member of the security group referenced in the management scope.
 2. Confirm the management role assignments were created with the correct service principal (`-App $appId`).
 3. Run `Test-ServicePrincipalAuthorization` again — scope changes can take up to 30 minutes to propagate.
-4. Verify the client secret has not expired. In the Azure portal, go to the app registration > Certificates & secrets and check the expiration date. If expired, create a new secret and update Prism.
+4. Verify the client secret has not expired. In the Azure portal, go to the app registration > Certificates & secrets and check the expiration date. If expired, create a new secret and update Setjoin.
 
-### Connection test fails in Prism
+### Connection test fails in Setjoin
 
 - Verify the client secret value was copied correctly (no extraneous whitespace).
 - Check that the client secret has not expired.
@@ -241,181 +266,136 @@ Verify the Directory (tenant) ID is correct. Ensure the cloud selector in the Pr
 
 # On-Prem Exchange (EWS) Migration
 
-Exchange Web Services (EWS) is the native protocol of on-premises Exchange
-2013/2016/2019 (Exchange Online also speaks EWS, but Microsoft Graph is the
-modern/recommended path for M365 — see above). setjoin's on-prem-Exchange
-connector (`server/crates/domains/migration`) speaks EWS directly:
-no Graph, no cloud dependency, works fully air-gapped/on-prem.
+For Exchange 2016 or 2019 (Exchange 2013 compatibility is unverified because
+the connector sends `RequestServerVersion Version="Exchange2016"`), the
+[EWS connector](../../server/crates/admin-adapters/src/migration_runner/ews.rs)
+talks directly to the on-premises server over HTTPS. It has no Graph
+dependency. Use the Graph workflow above for Exchange Online.
 
 ## Prerequisites
 
-- An on-prem Exchange 2013, 2016, or 2019 server with the EWS endpoint
-  reachable from the setjoin server (default: `https://<exchange-host>/EWS/Exchange.asmx`).
-- A service/admin account with **Application Impersonation** rights (RBAC role
-  `ApplicationImpersonation`), so a single account can pull every target
-  mailbox rather than needing each user's own credentials:
-
-  ```powershell
-  New-ManagementRoleAssignment -Name "Migration Impersonation" `
-    -Role ApplicationImpersonation -User "svc-migration@corp.local"
-  ```
-
-- TLS reachability from the setjoin host to the Exchange CAS/EWS endpoint on
-  port 443. Self-signed certs are supported (the connector's TLS client can be
-  configured to skip verification for lab/test connections — do not do this in
-  production without also pinning the cert).
+- Confirm that EWS is enabled and reachable from Setjoin on port 443.
+  Use the server's trusted HTTPS endpoint, normally
+  `https://<exchange-host>/EWS/Exchange.asmx`. Administrators control the
+  global endpoint, TLS settings and private-network exceptions. Keep
+  certificate verification enabled in production.
+- For a personal job, use the mailbox owner's account. For admin
+  impersonation, grant the service account `ApplicationImpersonation`
+  for the intended mailboxes. Rehearse access to each target scope.
 
 ## EWS endpoint and auth
 
-Configured from **Admin > Migration > Exchange EWS** tab (or **Settings >
-Migration** for a single self-service user):
+In **Admin > Migration > Exchange EWS**, enter the server URL, domain, user
+and password for the selected authentication mode. For **Settings > Migration**,
+enter your own EWS account details. Self-service jobs cannot impersonate
+another user.
 
-| Field | Value |
-|---|---|
-| Server URL | `https://mail.corp.local/EWS/Exchange.asmx` |
-| Domain\User | `CORP\svc-migration` (the impersonation service account) |
-| Password | the service account's password |
-
-`TestConnection` (the **Test Connection** button) issues a lightweight
-`GetFolder` SOAP call before any job starts, so a bad URL/credential/impersonation
-setup fails fast instead of mid-migration
-(`server/crates/domains/migration`'s `"ews"` case →
-`validateEWSServerURL` + `EWSConnector.TestConnection`).
+The admin **Test Connection** action validates the URL and calls `GetFolder`
+for the inbox. It does not test impersonation for every source mailbox.
 
 ## What transfers
 
-- **Mail** — every well-known folder (Inbox, Sent, Drafts, Deleted Items,
-  Junk Email) via `FindItem` + `GetItem` MIME fetch, preserving the original
-  RFC822 body and read/flagged state.
-- **Calendar** — native EWS calendar folder, converted to the same internal
-  event representation the M365 connector produces.
-- **Contacts** — native EWS contacts folder.
-- **Incremental awareness** — `SyncFolderItems` returns stable `ItemId` plus
-  `ChangeKey`; the orchestrator stages the folder SyncState and publishes it
-  only after the corresponding reducer applications commit. An invalid state
-  triggers one bounded full-folder reset, with the reset outcome retained in
-  migration evidence.
+- **Mail** — `FindFolder` discovers the folder hierarchy. `SyncFolderItems`
+  identifies changes and `GetItem` fetches MIME content, `ItemId`,
+  `ChangeKey`, read state and flags.
+- **Calendar and contacts** — the connector reads calendar items and
+  contacts from their EWS folders. The calendar item UID must match its
+  iCalendar master. See the [provider and import limits](../../server/crates/domains/mailboxes/MICROSOFT.md).
+- **Incremental progress** — the runner saves `SyncState` per folder after
+  applying the page. An invalid state requires a full resync.
 
 ## Known-lossy items
 
-- Mail filter/inbox rules do not transfer (no connector supports this — see
-  the coverage matrix's "Rules" column). Users recreate rules manually.
-- Public folders are not migrated (only the well-known personal mailbox
-  folders listed above).
-- Free/busy and delegate permissions are not migrated; recreate delegation in
-  setjoin after cutover if needed.
+This workflow excludes public folders, inbox rules, free/busy and delegate
+permissions. Recreate rules and delegation in Setjoin after cutover.
 
 ## Launching from the admin UI
 
-1. **Admin > Migration** — select the **Exchange EWS** tab, enter the server
-   URL and impersonation credentials, click **Save EWS Config**, then **Test
-   Connection**.
-2. Add migration targets (source email → target setjoin mailbox), either one
-   at a time or via CSV bulk upload.
-3. Click **Start Migration** — one job is created per target
-   (`POST /admin/migration/start`, `admin_api.go`), and job status/progress
-   is visible in the jobs table on the same page (list, cancel, retry, pause,
-   resume).
+1. Select **Save EWS Config**, then **Test Connection**.
+2. Add source and target mailbox pairs individually or by CSV.
+3. Select **Start Migration**. The [admin route](../../server/crates/edge-contract/src/route_catalog.rs)
+   is `POST /admin/migration/start`. Check the jobs table for each target
+   and use pause, resume, cancel or retry as the job state permits.
 
 ## Live-run status
 
-The [Rust EWS fixture checks](VERIFICATION_COMMANDS.md#focused-protocol-checks)
-exercise local HTTPS provider interactions. They cannot establish compatibility
-with a particular Exchange deployment. A real Exchange run needs a separately
-approved environment, migration rehearsal and
-[customer qualification evidence](https://github.com/setjoin/setjoin/issues/1).
-There is no equivalent live-server result in this guide.
+**Live qualification remains unverified for EX13-08 (#1556).** This guide
+reports no live Outlook, Exchange SE CU1, on-premises EWS or Microsoft 365
+(M365) pass. The historical live EWS check was **skipped** because the
+environment lacked configuration. A production cutover still needs an
+authorized rehearsal against the intended source.
 
-### Historical EWS run
+The [Rust provider fixtures](../../server/bins/setjoind/tests/migration_providers.rs)
+exercise EWS and Graph against local HTTPS peers. The
+[runner cases](../../server/bins/setjoind/tests/migration_runner.rs) cover
+job controls, provider failures, consent and uploads. See the
+[focused protocol checks](VERIFICATION_COMMANDS.md#focused-protocol-checks).
+The [PST verification worker](../../server/crates/worker-adapters/src/exchange_dpv_worker.rs)
+checks a separate PST source stream under a migration claim. It provides
+no live connector or Outlook evidence.
 
-The retired Go test covered connection setup, folder discovery, mail, calendar,
-contacts, impersonation, authentication and delta sync. Its recorded invocation
-skipped because the environment lacked credentials. Preserve that result as a
-skip and do not use the historical command on the current revision.
+The [Exchange evidence matrix](../mail-feature-matrix.html#exchange)
+separates synthetic lab observations, independently pinned Exchange SE CU1
+runs and customer acceptance for a specific tenant and candidate. Customer
+acceptance also requires an independent approval receipt.
 
-```text
-go test -tags e2e -run TestEWSRealServer ./mailserver/internal/migration/ -v
---- SKIP: TestEWSRealServer (0.00s)
-    ews_client_e2e_test.go:37: TEST_EWS_CONFIG not set
-```
+- [exchange_4client_evidence.py](../../scripts/qualify/exchange_4client_evidence.py)
+  validates an offline capture and emits a sanitized bundle. Outlook 2024
+  LTSC on Windows, Android Outlook and iOS Outlook require seven passes
+  each. The seven native iOS Mail observations are informational.
+- [exchange_feature_matrix_check.py](../../scripts/qualify/exchange_feature_matrix_check.py)
+  checks supplied client and journey claims against the independently pinned
+  bundle, including outcome, artifact digest and freshness (at most seven days).
+
+Neither script runs clients, verifies a live tenant migration or grants GA.
 
 ---
 
 # Generic IMAP Migration
 
-Any IMAP4-capable mail server (Gmail/Google Workspace, Zimbra, cPanel/Dovecot,
-legacy on-prem mail, etc.) can be migrated via the generic IMAP connector
-(`server/crates/domains/migration`). This is the lossy fallback
-for any source without a dedicated connector: **mail only** natively; calendar
-and contacts travel via separate `.ics`/`.vcf` file upload
-(`ics_import.go`/`vcf_import.go`), not automatically pulled.
+Use the [IMAP connector](../../server/crates/admin-adapters/src/migration_runner/imap.rs)
+for mail from an IMAP source such as Gmail, Zimbra or Dovecot. Select **IMAP**
+under **Admin > Migration** or **Settings > Migration**, enter the server,
+port, TLS mode and account details, then test the connection.
 
-- **Launching**: **Admin > Migration** or **Settings > Migration**, select the
-  **IMAP** tab, enter host/port/SSL + credentials, **Test Connection**, then
-  **Start Migration**.
-- **Coverage**: folder discovery (respecting IMAP `\Sent`/`\Drafts`/`\Trash`/`\Junk`
-  attributes and common non-English folder names —
-  `imap_client_test.go:TestIMAPFolderTags_NonEnglish`), full-folder UID fetch
-  with crash-resume (`imap_client_test.go:TestIMAPFetchItems`), verified
-  end-to-end against a real Dovecot container
-  (`imap_client_docker_test.go:TestIMAPDocker_FetchItems`, build tag `e2e`,
-  `deploy/docker/test-imap/docker-compose.yml`).
-- **Calendar/contacts**: not part of the IMAP protocol. From **Settings >
-  Migration**, after the IMAP mail step, upload the source's calendar/contact
-  export as `.ics`/`.vcf` files — these run through the same
-  `ics_import.go`/`vcf_import.go` import path the M365/EWS connectors' native
-  calendar/contact conversion also feeds, so the storage/dedup path is
-  identical regardless of source.
+- **Mail** — the connector discovers folders, maps special-use attributes
+  and known localized names to tags, and fetches messages in pages of up to
+  100 UIDs. The initial import reads `\Seen` and `\Flagged`. Resuming does
+  not synchronize later flag changes. The [scripted IMAP tests](../../server/bins/setjoind/tests/migration_runner_connector.rs)
+  cover paging, folder tags and `UIDVALIDITY` changes. They do not establish
+  a live Dovecot result.
+- **Calendar and contacts** — IMAP carries neither. In **Settings > Migration**,
+  select the optional `.ics` and `.vcf` exports before starting the job.
+  The [upload phases](../../server/crates/admin-adapters/src/migration_runner/auxiliary.rs)
+  import these snapshots separately. For duplicate UIDs, choose `skip`,
+  `overwrite` or `rename`. The [runner tests](../../server/bins/setjoind/tests/migration_runner.rs)
+  include `provider_upload_ics_success`, `provider_upload_vcf_success` and
+  `provider_upload_compound_success`.
 
 ---
 
 # Zimbra Migration
 
-**There is no native Zimbra connector, and none is planned for GA.** This is a
-deliberate scope decision, not an oversight (tracked as an accepted risk —
-see `docs/audit/2026-07-04-ga-gap-list.md` G0-007): Zimbra is architecturally
-just an IMAP server with a standard `.ics`/`.vcf` export, both of which
-setjoin already ingests. A bespoke Zimbra SOAP/admin-API connector would be a
-real build for capability the generic IMAP connector already covers, lossily,
-today. Build one only if a named customer's cutover proves IMAP + ICS/VCF
-insufficient.
+**There is no native Zimbra connector or preset planned for GA.** The
+[accepted scope decision](../audit/2026-07-04-ga-gap-list.md) (G0-007)
+uses generic IMAP for mail and one-shot exports for calendar and contacts.
 
 ## Runbook: migrate a Zimbra mailbox with the generic IMAP connector
 
-1. **Confirm IMAP is enabled** on the Zimbra server (Zimbra enables IMAP by
-   default on port 993/TLS; verify with your Zimbra admin if unsure —
-   `zmprov gcf zimbraImapCleartextLoginEnabled` / the COS IMAP feature flag).
-2. **Migrate mail**: in setjoin, go to **Settings > Migration** (self-service,
-   per user) or **Admin > Migration** (bulk, whole org), select the **IMAP**
-   tab, and enter:
-   - Host: the Zimbra IMAP hostname (e.g. `mail.company.com`)
-   - Port: `993`, SSL: on (Zimbra's IMAP defaults)
-   - Username/password: the Zimbra mailbox credentials (or an app-specific
-     password if 2FA is enabled on the Zimbra account)
-   Click **Test Connection**, then **Start Migration**.
-3. **Export calendar**: in Zimbra webmail, open the Calendar app, use
-   **Export** (the gear/settings menu) to download a `.ics` file for the
-   calendar(s) to migrate.
-4. **Export contacts**: in Zimbra webmail, open Contacts, use **Export** to
-   download a `.vcf` (vCard) file of the address book.
-5. **Upload calendar/contacts**: on setjoin's **Settings > Migration** page,
-   after the IMAP step completes, upload the `.ics` file (calendar) and `.vcf`
-   file (contacts) in the same migration flow — they run through
-   `ics_import.go`/`vcf_import.go`, the same import path M365/EWS use
-   internally.
+1. Confirm that the Zimbra administrator has enabled IMAP for the mailbox.
+   Verify the hostname and TLS port, typically 993.
+2. Export the calendar as `.ics` and the address book as `.vcf` from Zimbra.
+3. In **Settings > Migration**, choose **IMAP**, enter the server and
+   mailbox details and test the connection. Use an app-specific password
+   if required by the source.
+4. Select the exported files, choose a conflict strategy and start the job.
+   For bulk mail migration, use **Admin > Migration** and plan file imports
+   separately for each user. Check the imported items before cutover.
 
 ## Known-lossy items
 
-- No incremental/delta re-sync — this is a one-shot export+upload, re-run the
-  whole export if more time passes before cutover.
-- Zimbra-specific features (briefcase/files, tasks, shared folder ACLs, mail
-  filters) do not transfer. Recreate filters manually; briefcase/tasks have no
-  migration path today.
-- A UI "Zimbra" preset (a labeled shortcut that pre-selects the IMAP tab and
-  fills in Zimbra-typical defaults) was considered for this pass and deferred
-  as a low-value nicety: Zimbra installs are self-hosted with no fixed
-  hostname to prefill, so a preset would save at most the port/SSL toggle
-  (which already default to Zimbra-compatible values: 993/SSL). The admin
-  migration UI's IMAP setup guide now includes an explicit Zimbra callout
-  pointing here instead
-  (`webmail/src/routes/admin/(mail)/migration/+page.svelte`).
+- File uploads have no incremental resync. Repeat the export and upload if
+  calendar or contact data changes before cutover.
+- Zimbra briefcase files, tasks, shared folder ACLs and mail filters do
+  not transfer. Recreate filters manually. This workflow has no migration
+  path for briefcase files or tasks.
