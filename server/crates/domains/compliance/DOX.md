@@ -197,6 +197,19 @@ and measured in 24-hour days from creation. Errors and missing policy coverage
 block purge. The caller verifies grants and rechecks the snapshot at commit.
 Stage A grants no content access and changes no live routes or workers.
 
+### Case export scope (Stage B, #1153 and #1197)
+
+[`case_export_scope_guard`](src/case_export_scope_guard.rs) requires the direct
+case custodian, global `mail.export` permission and a current server grant for
+the exact selection. Bind one tenant, active case, source owner and export
+generation. Keep recordings, transcripts and compliance records in separate
+ID order, with 1–500 artifacts total. Search, retention and hold coverage
+alone confer no export rights.
+
+Compare the recomputed SHA-256 with the immutable case pin. Recheck the grant
+and pin under lock through delivery and on retry. The caller verifies content
+bytes and commits the audit. This preflight changes no live routes or holds.
+
 ## Chat compliance (#291)
 
 See [policy exposure and case holds](chat.DOX.md#policy-exposure-and-case-holds)

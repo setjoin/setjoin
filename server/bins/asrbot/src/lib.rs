@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 
 pub mod config;
+pub mod consent_gate;
 pub mod control;
 mod control_input;
 pub mod funasr;

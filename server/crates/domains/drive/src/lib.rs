@@ -1,6 +1,7 @@
 //! F14 Drive and sharing. Identity is always the sealed verified principal.
 #![forbid(unsafe_code)]
 pub mod chat_attachment_revoke;
+pub mod checkout_guard;
 pub mod collab_save_conflict;
 pub mod controlled_file_api;
 pub mod core;

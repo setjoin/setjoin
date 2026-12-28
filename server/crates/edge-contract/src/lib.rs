@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod envelope;
 pub mod generated;
 mod route_catalog;
 pub mod routes;

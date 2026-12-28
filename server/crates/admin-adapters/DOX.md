@@ -189,6 +189,14 @@ The paths below are relative to the `/api` mount.
 
 ## Authority and responses
 
+The [Stage B request guard](src/admin_request_scope.rs) checks one route-selected
+permission against a direct signed admin, fresh principals, a stored target and
+an independent approval. Bind approval to the actor, session generation, tenant,
+target, owner and target generation. Mixed roles require an unrestricted global
+grant for that exact permission within the enforced tenant. Refusals share a
+redacted 403. Writers still take `admin_authority_fence()` before row locks and
+recheck authorization and ownership in the transaction.
+
 Resolve permissions and domain scope from current governed assignments for
 signed administrators. Other tokens keep their signed claims. A failed
 authority lookup fails closed. Permission denials write `console.denied`.

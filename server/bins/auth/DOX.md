@@ -240,6 +240,12 @@ identity `SessionProof` retains access-type and positive-user checks, while
 `src/dpop.rs` enforces transport DPoP verification once per bound request (`ath`
 required everywhere except `GET/HEAD /auth/session/token`, #281).
 
+The Stage B [token fence](src/token_fence.rs) has no HTTP wiring. Compare the
+issuance record with fresh authority and retain revocations and version advances
+even on denial. Share one retry budget per tenant, owner, generation and policy
+window. Charge login and MFA separately before verification. The host owns
+window renewal, serialization and durable state.
+
 ## Factor routes
 
 The seven [TOTP registrations](../../crates/domains/identity/TOTP.md)
