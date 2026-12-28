@@ -642,19 +642,40 @@ mod tests {
     fn event_recurrence_is_a_single_ascii_content_line_starting_with_freq() {
         for raw in [
             "",
-            "COUNT=2;FREQ=DAILY",
+            "COUNT=2",
+            "COUNT=2;FREQ=DAILY;freq=WEEKLY",
+            "FREQ=HOURLY;COUNT=2",
+            "BYMINUTE=15;FREQ=DAILY",
             "FREQ=",
             "FREQ=DAILY;",
             "FREQ=DAILY;BY1=2",
             "FREQ=DAILY;COUNT=２",
+            "COUNT=2;FREQ=DAILY\r",
+            "COUNT=2;\nFREQ=DAILY",
             "FREQ=DAILY\r\nSUMMARY:injected",
         ] {
             let rendered = render(&json!({"uid": "one", "rrule": raw}), &[], &[]);
             assert!(!rendered.contains("RRULE:"), "{raw:?}");
+            assert!(!rendered.contains("SUMMARY:injected"), "{raw:?}");
         }
-        let rule = "freq=MONTHLY;BYDAY=+1MO,-2WE";
-        let event = json!({"uid": "one", "rrule": rule});
-        assert!(render(&event, &[], &[]).contains(&format!("\r\nRRULE:{rule}\r\n")));
+        for (raw, expected) in [
+            ("COUNT=2;FREQ=DAILY", "FREQ=DAILY;COUNT=2"),
+            (
+                "BYDAY=MO,WE;FREQ=WEEKLY;INTERVAL=2;COUNT=4",
+                "FREQ=WEEKLY;BYDAY=MO,WE;INTERVAL=2;COUNT=4",
+            ),
+            (
+                "freq=MONTHLY;BYDAY=+1MO,-2WE",
+                "freq=MONTHLY;BYDAY=+1MO,-2WE",
+            ),
+        ] {
+            let rendered = render(&json!({"uid": "one", "rrule": raw}), &[], &[]);
+            assert_eq!(rendered.matches("RRULE:").count(), 1, "{raw:?}");
+            assert!(
+                rendered.contains(&format!("\r\nRRULE:{expected}\r\n")),
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]

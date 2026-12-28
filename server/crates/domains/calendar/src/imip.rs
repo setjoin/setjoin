@@ -3,7 +3,7 @@
 //! filtered envelope is submitted on the request credential after upload succeeds.
 use crate::booking_mail::{self, BookingMailObjectStore, BoxFuture};
 use crate::ical_wire::{
-    clean_rrule, param_value, strip_header_ctrl, valid_tzid_syntax as valid_tzid, MailAttendee,
+    clean_rrule, named_invite_zone, param_value, strip_header_ctrl, MailAttendee,
 };
 use jiff::{
     civil::DateTime as CivilDateTime,
@@ -431,12 +431,7 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
         _ => "Notification",
     };
 
-    let zone =
-        if !p.all_day && !p.timezone.is_empty() && p.timezone != "UTC" && valid_tzid(p.timezone) {
-            TimeZone::get(p.timezone).ok().filter(|tz| !tz.is_unknown())
-        } else {
-            None
-        };
+    let zone = named_invite_zone(p.timezone, p.all_day);
     if !p.all_day {
         if zone.is_none() {
             p.timezone = "UTC";
@@ -703,9 +698,7 @@ fn build_itip_calendar(
         let _ = write!(&mut cal, "STATUS:{}\r\n", p.status.to_ascii_uppercase());
     }
     if let Some(rule) = rule {
-        cal.push_str("RRULE:");
-        cal.push_str(rule);
-        cal.push_str("\r\n");
+        push_folded(&mut cal, "RRULE:", &rule);
     }
     if let Some(rec_id) = p.recurrence_id {
         if p.all_day {
@@ -1189,12 +1182,64 @@ mod tests {
     #[test]
     fn rrule_and_param_value_reject_crafted_inputs() {
         assert_eq!(
-            clean_rrule("FREQ=DAILY;COUNT=2"),
+            clean_rrule("FREQ=DAILY;COUNT=2").as_deref(),
             Some("FREQ=DAILY;COUNT=2")
         );
-        assert_eq!(clean_rrule("COUNT=2;FREQ=DAILY"), None);
+        assert_eq!(
+            clean_rrule("COUNT=2;FREQ=DAILY").as_deref(),
+            Some("FREQ=DAILY;COUNT=2")
+        );
         assert_eq!(clean_rrule("FREQ=DAILY;BAD=a;b"), None);
         assert_eq!(param_value("a\\b;c"), "\"a\\\\b;c\"");
+    }
+
+    #[test]
+    fn invite_emits_one_freq_first_rule_only_for_supported_single_line_input() {
+        let render = |rule: &str| {
+            let event = serde_json::json!({
+                "uid":"series", "rrule":rule,
+                "start":"2026-03-02T14:00:00Z", "end":"2026-03-02T15:00:00Z",
+                "organizerEmail":"host@example.test", "attendees":[{"email":"guest@example.test"}]
+            });
+            Imip::invite(&event.to_string()).unwrap().mime
+        };
+        for (raw, expected) in [
+            ("COUNT=2;FREQ=DAILY", "FREQ=DAILY;COUNT=2"),
+            (
+                "BYDAY=MO,WE;FREQ=WEEKLY;INTERVAL=2;COUNT=4",
+                "FREQ=WEEKLY;BYDAY=MO,WE;INTERVAL=2;COUNT=4",
+            ),
+            ("rrule:COUNT=2;freq=monthly", "freq=monthly;COUNT=2"),
+        ] {
+            let mime = render(raw);
+            assert_eq!(mime.matches("RRULE:").count(), 1, "{raw:?}");
+            assert!(
+                mime.contains(&format!("\r\nRRULE:{expected}\r\n")),
+                "{raw:?}"
+            );
+        }
+        let days = "BYYEARDAY=1,10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160";
+        let mime = render(&format!("{days};FREQ=YEARLY;COUNT=20"));
+        let (_, tail) = mime.split_once("\r\nRRULE:").unwrap();
+        let (rule, _) = tail.split_once("\r\nORGANIZER:").unwrap();
+        assert!(rule.contains("\r\n "));
+        assert_eq!(
+            rule.replace("\r\n ", ""),
+            format!("FREQ=YEARLY;{days};COUNT=20")
+        );
+        for raw in [
+            "COUNT=2",
+            "FREQ=DAILY;COUNT=2;freq=DAILY",
+            "COUNT=2;FREQ=SECONDLY",
+            "FREQ=WEEKLY;BYHOUR=9",
+            "COUNT=2;FREQ=DAILY\r",
+            "COUNT=2;\nFREQ=DAILY",
+            "FREQ=DAILY\r\nSUMMARY:injected",
+        ] {
+            let mime = render(raw);
+            assert!(!mime.contains("RRULE:"), "{raw:?}");
+            assert!(!mime.contains("SUMMARY:injected"), "{raw:?}");
+        }
     }
 
     #[test]
