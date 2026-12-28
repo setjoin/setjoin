@@ -74,12 +74,11 @@
 		handoff = undefined;
 	});
 
-	// Pin the first available list and product even if prices arrive after the quote.
+	// Pin the fallback list across reorders, seeding the product only for a fresh draft.
 	$effect.pre(() => {
-		if (selectedId !== undefined || !lists.length) return;
-		const first = lists[0];
-		selectedId = first.id;
-		editedRows = [newRow(0, first.products[0].sku)];
+		if (selectedId === list?.id) return;
+		selectedId = list?.id;
+		if (list) editedRows ??= [newRow(0, list.products[0].sku)];
 	});
 
 	$effect.pre(() => {

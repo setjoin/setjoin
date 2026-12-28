@@ -154,6 +154,32 @@ describe('QuotationCalculator', () => {
 		expect(status()).toHaveTextContent('No discount approval');
 	});
 
+	it('pins the fallback list when the selection disappears and the remaining lists reorder during approval', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const promo = { ...retail, id: 'promo', name: 'Promo' };
+		const { rerender } = render(QuotationCalculator, {
+			...props, quote: { ...quote, priceLists: [standard, retail, promo] }, onRequestApproval: () => pending
+		});
+		await selectList('promo');
+		await type('Quantity', '10');
+		await type('Discount (%)', '25');
+		await rerender({ quote });
+		expect(screen.getByLabelText('Price list')).toHaveValue('standard');
+		expect(status()).toHaveTextContent('CNY 762.75');
+		await fireEvent.click(button('Request approval'));
+
+		await rerender({ quote: { ...quote, priceLists: [retail, standard] } });
+		expect(screen.getByLabelText('Price list')).toHaveValue('standard');
+		expect(status()).toHaveTextContent('CNY 762.75');
+		expect(status()).toHaveTextContent('Opening Approvals');
+		expect(button('Request approval')).toBeDisabled();
+		finish();
+		await pending;
+		await tick();
+		expect(status()).toHaveTextContent('Please check the request in Approvals');
+	});
+
 	it('ignores a late handoff even after re-entering the same terms following revocation', async () => {
 		let finish!: () => void;
 		const pending = new Promise<void>(resolve => { finish = resolve; });
