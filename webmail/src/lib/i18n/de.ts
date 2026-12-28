@@ -1587,7 +1587,7 @@ const de: Record<string, string> = {
   "notes.categories": "Kategorien (eine pro Zeile)",
   "notes.tooManyCategories": "Geben Sie bis zu 20 Kategorien ein. Doppelte Zeilen zählen einzeln.",
   "notes.categoryTooLong": "Verwenden Sie höchstens 64 Zeichen pro Kategorie.",
-  "notes.invalidCategory": "Entfernen Sie ungültige Zeichen aus der Kategorie."
+  "notes.invalidCategory": "Entfernen Sie ungültige Zeichen aus der Kategorie.",
   "notes.color": "Farbe",
   "notes.noColor": "Keine Farbe",
   "notes.color.yellow": "Gelb",
