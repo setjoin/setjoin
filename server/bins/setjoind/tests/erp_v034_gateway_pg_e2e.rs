@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use setjoin_authz::{
     policy_gate::{GateAdmission, PolicyGate},
     principals::{TxFactory, UserPrincipal},
+    session_denylist::SessionDenylist,
 };
 use setjoin_conformance::{
     check,
@@ -358,11 +359,15 @@ async fn gateway(db: &Db, host: Host) -> Result<Gateway, BoxError> {
     let app = common::patient_exec(db.app_dsn(), 2)?;
     let worker = common::patient_worker(db.worker.as_deref().ok_or("missing worker pool")?, 2)?;
     let factory = common::tx_factory(&app, Some(&worker));
+    let denylist = Arc::new(SessionDenylist::new(worker.admin_pool()));
+    denylist.refresh_once().await?;
     let gate = PolicyGate::from_tx_factory(
         factory.clone(),
         Arc::new(common::recovery_keys()),
         "mailserver",
-    );
+    )
+    .with_denylist(denylist);
+    gate.engine().initialize().await;
     let deps = RouteDeps {
         stage_b: Services::default().with_erp(ErpHttpRouter { erp_enabled: true }, host),
         configuration: Arc::new(Runtime::new_ordered(vec![], settings.clone())?),

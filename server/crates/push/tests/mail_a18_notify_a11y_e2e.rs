@@ -119,9 +119,11 @@ fn revoking_the_phone_suppresses_its_queued_change_but_preserves_the_tablet_ping
             "Binding([redacted]) Subscription([redacted]) Waiter([redacted]) Session([redacted])"
         );
         queue.arm(session, 60, 0).unwrap();
-        assert_eq!(queue.enqueue(session, 1), Ok(Enqueued::Changed));
         (binding, wait)
     });
+    for session in [PHONE, TABLET] {
+        assert_eq!(queue.enqueue(session, 1), Ok(Enqueued::Changed));
+    }
 
     guard.refresh_binding(phone, true).unwrap();
     assert!(phone_wait.revocation().has_changed().is_err());
