@@ -11,6 +11,7 @@ interface Messages {
 	unavailable: string;
 	empty: string;
 	invalidAmount: string;
+	revoked: string;
 	invalidPolicy: string;
 	selfApproval: string;
 	overBudget: (excess: string) => string;
@@ -29,6 +30,7 @@ export const messages: Record<Locale, Messages> = {
 		unavailable: 'Requester cannot approve',
 		empty: 'Please enter the order total to see who must approve it.',
 		invalidAmount: 'Please enter a positive amount with up to two decimal places and no grouping separators.',
+		revoked: 'This preview is unavailable.',
 		invalidPolicy: 'The budget or approval rules are unavailable. Please contact your administrator.',
 		selfApproval: 'The requester cannot approve this order. Please ask for an independent reviewer.',
 		overBudget: (excess) => `The order exceeds the budget cap by ${excess}. Please reduce the total.`,
@@ -45,6 +47,7 @@ export const messages: Record<Locale, Messages> = {
 		unavailable: '申请人不能自行审批',
 		empty: '请您输入订单总额以查看审批人。',
 		invalidAmount: '请您输入大于零的金额，最多保留两位小数，不要使用千位分隔符。',
+		revoked: '此预览不可用。',
 		invalidPolicy: '预算或审批规则不可用。请您联系管理员。',
 		selfApproval: '申请人不能审批自己的订单。请您联系管理员另行指定审批人。',
 		overBudget: (excess) => `订单总额超出预算上限 ${excess}。请您降低订单总额。`,
@@ -61,6 +64,7 @@ export const messages: Record<Locale, Messages> = {
 		unavailable: 'Keine Selbstgenehmigung',
 		empty: 'Geben Sie bitte die Bestellsumme ein, um die zuständige Person zu sehen.',
 		invalidAmount: 'Geben Sie bitte einen positiven Betrag mit höchstens zwei Nachkommastellen ohne Tausendertrennzeichen ein.',
+		revoked: 'Diese Vorschau ist nicht verfügbar.',
 		invalidPolicy: 'Das Budget oder die Genehmigungsregeln sind nicht verfügbar. Bitte wenden Sie sich an Ihre Administration.',
 		selfApproval: 'Die antragstellende Person darf die eigene Bestellung nicht genehmigen. Bitten Sie um eine unabhängige Prüfung.',
 		overBudget: (excess) => `Die Bestellung überschreitet das Budget um ${excess}. Bitte reduzieren Sie die Bestellsumme.`,

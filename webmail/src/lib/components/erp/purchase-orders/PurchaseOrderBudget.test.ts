@@ -5,18 +5,27 @@ import { localeCode, setLocale } from '$lib/i18n';
 import PurchaseOrderBudget from './PurchaseOrderBudget.svelte';
 import type { PurchaseOrderPolicy } from './purchaseOrder';
 
+const context = { enabled: true, activeCompanyId: 'company-a', authenticatedUserId: 7, revoked: false };
 const policy: PurchaseOrderPolicy = {
+	companyId: 'company-a',
 	requesterUserId: 7,
 	asOfMs: Date.UTC(2026, 11, 31, 23, 55),
-	budgetCapMinor: 125_000,
+	budgetCapMinor: 125_000n,
 	currency: 'EUR',
 	tiers: [
-		{ upToMinor: 50_000, approverUserId: 8, approverName: 'Morgan' },
-		{ upToMinor: 125_000, approverUserId: 9, approverName: 'Lin' }
+		{ upToMinor: 50_000n, approverUserId: 8, approverName: 'Morgan' },
+		{ upToMinor: 125_000n, approverUserId: 9, approverName: 'Lin' }
 	]
 };
 
 const network = vi.fn<typeof fetch>();
+
+function expectTombstone() {
+	expect(screen.getByRole('status').textContent).toBe('This preview is unavailable.');
+	expect(screen.queryByRole('textbox')).toBeNull();
+	expect(screen.queryByRole('list')).toBeNull();
+	expect(screen.queryByText(/Morgan|Lin|EUR|UTC|Budget cap/)).toBeNull();
+}
 
 beforeEach(() => {
 	vi.stubGlobal('fetch', network.mockClear());
@@ -31,9 +40,12 @@ afterEach(() => {
 
 describe('purchase order budget preview', () => {
 	it('renders nothing by default and discards the draft when access is withdrawn', async () => {
-		const { container, rerender } = render(PurchaseOrderBudget, { props: { policy } });
+		const { container, rerender } = render(PurchaseOrderBudget, {
+			props: { ...context, enabled: undefined, policy, initialTotal: '600' }
+		});
 		expect(container).toBeEmptyDOMElement();
 		await rerender({ enabled: true });
+		expect(screen.getByRole('textbox')).toHaveValue('');
 		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '20' } });
 		expect(screen.getByRole('status')).toHaveTextContent('Morgan');
 		await rerender({ enabled: false });
@@ -43,8 +55,82 @@ describe('purchase order budget preview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
 	});
 
+	it.each([
+		['company switch', { activeCompanyId: 'company-b' }],
+		['identity change', { authenticatedUserId: 11 }],
+		['sign out', { authenticatedUserId: null }],
+		['explicit revocation', { revoked: true }]
+	] as const)('replaces a stale policy with an opaque tombstone on %s', async (_, change) => {
+		const { rerender } = render(PurchaseOrderBudget, {
+			props: { ...context, policy, initialTotal: '600' }
+		});
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('Lin');
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '20' } });
+		expect(status).toHaveTextContent('Morgan');
+
+		await rerender(change);
+		expect(screen.getByRole('status')).toBe(status);
+		expectTombstone();
+		await rerender(context);
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		expect(status).toHaveTextContent('Please enter');
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
+	it('keeps a cached policy hidden until every live access field is resolved', async () => {
+		const { rerender } = render(PurchaseOrderBudget, { props: { enabled: true, policy } });
+		expectTombstone();
+		await rerender({ activeCompanyId: 'company-a' });
+		expectTombstone();
+		await rerender({ authenticatedUserId: 7 });
+		expectTombstone();
+		await rerender({ revoked: false });
+		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
+	it('clears edits even when a matching replacement policy arrives with the new context', async () => {
+		const { rerender } = render(PurchaseOrderBudget, {
+			props: { ...context, policy, initialTotal: '600' }
+		});
+		const nextCompany = { ...policy, companyId: 'company-b' };
+		await rerender({ activeCompanyId: 'company-b', policy: nextCompany });
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '20' } });
+		await rerender({ authenticatedUserId: 8, policy: { ...nextCompany, requesterUserId: 8 } });
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
+		expect(screen.queryByText(/Morgan/)).toBeNull();
+	});
+
+	it('formats large caps and distinguishes adjacent tier and budget boundaries to the cent', async () => {
+		const cap = 900_719_925_474_099_301n;
+		render(PurchaseOrderBudget, {
+			props: {
+				...context,
+				policy: {
+					...policy, budgetCapMinor: cap,
+					tiers: [
+						{ upToMinor: cap - 1n, approverUserId: 8, approverName: 'Morgan' },
+						{ upToMinor: cap, approverUserId: 9, approverName: 'Lin' }
+					]
+				}
+			}
+		});
+		expect(screen.getByText('EUR 9,007,199,254,740,993.01')).toBeVisible();
+		const input = screen.getByRole('textbox');
+		const status = screen.getByRole('status');
+		await fireEvent.input(input, { target: { value: '9007199254740993.00' } });
+		expect(status).toHaveTextContent(/Morgan.*EUR 0\.01/);
+		await fireEvent.input(input, { target: { value: '9007199254740993,01' } });
+		expect(status).toHaveTextContent(/Lin.*EUR 0\.00/);
+		await fireEvent.input(input, { target: { value: '9007199254740993.02' } });
+		expect(status).toHaveTextContent(/exceeds the budget cap by EUR 0\.01/);
+		expect(input).toBeInvalid();
+	});
+
 	it('announces the selected reviewer, exact cap and blocking errors in one live region', async () => {
-		render(PurchaseOrderBudget, { props: { enabled: true, policy } });
+		render(PurchaseOrderBudget, { props: { ...context, policy } });
 		const input = screen.getByRole('textbox', { name: 'Order total (EUR)' });
 		const status = screen.getByRole('status');
 		expect(status).toHaveAttribute('aria-live', 'polite');
@@ -78,7 +164,7 @@ describe('purchase order budget preview', () => {
 
 	it('excludes the requester and clears stale routes on policy withdrawal', async () => {
 		const { rerender } = render(PurchaseOrderBudget, {
-			props: { enabled: true, policy: { ...policy, requesterUserId: 9 }, initialTotal: '600' }
+			props: { ...context, authenticatedUserId: 9, policy: { ...policy, requesterUserId: 9 }, initialTotal: '600' }
 		});
 		const status = screen.getByRole('status');
 		expect(status).toHaveTextContent('The requester cannot approve this order');
@@ -96,7 +182,7 @@ describe('purchase order budget preview', () => {
 	});
 
 	it('switches copy, UTC dates and amounts in place without reinterpreting a decimal comma', async () => {
-		render(PurchaseOrderBudget, { props: { enabled: true, policy } });
+		render(PurchaseOrderBudget, { props: { ...context, policy } });
 		const region = screen.getByRole('region', { name: 'Purchase order budget' });
 		const status = screen.getByRole('status');
 		const input = screen.getByRole('textbox');

@@ -1,36 +1,66 @@
 import { describe, expect, it } from 'vitest';
 import { validatePurchaseOrder, type PurchaseOrderPolicy } from './purchaseOrder';
 
-const first = { upToMinor: 10_000, approverUserId: 21, approverName: 'Morgan' };
-const second = { upToMinor: 50_000, approverUserId: 22, approverName: 'Sam' };
-const last = { upToMinor: 90_000, approverUserId: 23, approverName: 'Lin' };
+const first = { upToMinor: 10_000n, approverUserId: 21, approverName: 'Morgan' };
+const second = { upToMinor: 50_000n, approverUserId: 22, approverName: 'Sam' };
+const last = { upToMinor: 90_000n, approverUserId: 23, approverName: 'Lin' };
+const context = { enabled: true, activeCompanyId: 'company-a', authenticatedUserId: 20, revoked: false };
 const policy: PurchaseOrderPolicy = {
+	companyId: 'company-a',
 	requesterUserId: 20,
 	currency: 'CNY',
 	asOfMs: Date.UTC(2026, 11, 1),
-	budgetCapMinor: 80_000,
+	budgetCapMinor: 80_000n,
 	tiers: [first, second, last]
 };
 
-function check(total: string, changes: Partial<PurchaseOrderPolicy> = {}) {
-	return validatePurchaseOrder({ enabled: true, policy: { ...policy, ...changes }, total });
+function check(total: string, changes: Partial<PurchaseOrderPolicy> = {}, authenticatedUserId = 20) {
+	return validatePurchaseOrder({ ...context, authenticatedUserId, policy: { ...policy, ...changes }, total });
 }
 
 describe('purchase order budget checks', () => {
 	it('requires explicit enablement before inspecting a policy', () => {
 		expect(validatePurchaseOrder({ policy, total: '1' })).toEqual({ status: 'disabled' });
 		expect(validatePurchaseOrder({ enabled: false, total: '' })).toEqual({ status: 'disabled' });
-		expect(validatePurchaseOrder({ enabled: true, total: '1' })).toEqual({ status: 'invalidPolicy' });
+		expect(validatePurchaseOrder({ ...context, total: '1' })).toEqual({ status: 'invalidPolicy' });
+	});
+
+	it('returns only a tombstone before reading protected fields without current access', () => {
+		const stale = {
+			...policy,
+			get budgetCapMinor(): bigint {
+				throw new Error('Protected budget read');
+			},
+			get tiers(): never {
+				throw new Error('Protected approvers read');
+			}
+		};
+		for (const change of [
+			{ activeCompanyId: undefined }, { activeCompanyId: null }, { activeCompanyId: 'company-b' },
+			{ authenticatedUserId: undefined }, { authenticatedUserId: null }, { authenticatedUserId: 21 },
+			{ revoked: undefined }, { revoked: true }
+		]) {
+			expect(validatePurchaseOrder({ ...context, ...change, policy: stale, total: '1' }))
+				.toEqual({ status: 'revoked' });
+		}
+		for (const companyId of ['', ' ', ' company-a']) {
+			expect(validatePurchaseOrder({
+				...context, activeCompanyId: companyId, policy: { ...policy, companyId }, total: '1'
+			})).toEqual({ status: 'revoked' });
+		}
+		for (const userId of [0, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(check('1', { requesterUserId: userId }, userId)).toEqual({ status: 'revoked' });
+		}
 	});
 
 	it.each([
-		['0.01', first, 79_999],
-		[' 0,1 ', first, 79_990],
-		['100', first, 70_000],
-		['100.01', second, 69_999],
-		['500,00', second, 30_000],
-		['500,01', last, 29_999],
-		['800.00', last, 0]
+		['0.01', first, 79_999n],
+		[' 0,1 ', first, 79_990n],
+		['100', first, 70_000n],
+		['100.01', second, 69_999n],
+		['500,00', second, 30_000n],
+		['500,01', last, 29_999n],
+		['800.00', last, 0n]
 	] as const)('routes %s to the first covering native Approvals user', (total, tier, remainingMinor) => {
 		expect(check(total)).toEqual({
 			status: 'approvals', tier, remainingMinor,
@@ -39,45 +69,45 @@ describe('purchase order budget checks', () => {
 	});
 
 	it('enforces the cap even when a higher approval tier covers the total', () => {
-		expect(check('800.01')).toEqual({ status: 'overBudget', excessMinor: 1 });
-		expect(check('0.01', { budgetCapMinor: 0 })).toEqual({ status: 'overBudget', excessMinor: 1 });
+		expect(check('800.01')).toEqual({ status: 'overBudget', excessMinor: 1n });
+		expect(check('0.01', { budgetCapMinor: 0n })).toEqual({ status: 'overBudget', excessMinor: 1n });
 	});
 
 	it.each([
 		['1', first], ['100.01', second], ['800', last]
 	] as const)('blocks self-approval at %s without falling through to another tier', (total, tier) => {
-		expect(check(total, { requesterUserId: tier.approverUserId })).toEqual({ status: 'selfApproval' });
+		expect(check(total, { requesterUserId: tier.approverUserId }, tier.approverUserId))
+			.toEqual({ status: 'selfApproval' });
 	});
 
 	it('compares user IDs only for the applicable tier', () => {
-		expect(check('101', { requesterUserId: first.approverUserId })).toMatchObject({
+		expect(check('101', { requesterUserId: first.approverUserId }, first.approverUserId)).toMatchObject({
 			status: 'approvals', target: { approverRef: second.approverUserId }
 		});
 	});
 
 	it('distinguishes an empty draft from a malformed amount', () => {
 		expect(check('  ')).toEqual({ status: 'empty' });
-		for (const total of ['0', '0.00', '-1', '1.', '1.005', '1,000', '1,2.3', '1e2', 'NaN', 'Infinity', '90071992547409.92']) {
+		for (const total of ['0', '0.00', '-1', '1.', '1.005', '1,000', '1,2.3', '1e2', 'NaN', 'Infinity']) {
 			expect(check(total)).toEqual({ status: 'invalidAmount' });
 		}
 	});
 
-	it('keeps cents exact through the safe integer boundary', () => {
-		const limit = Number.MAX_SAFE_INTEGER;
-		expect(check('90071992547409.90', {
-			budgetCapMinor: limit, tiers: [{ ...first, upToMinor: limit }]
-		})).toMatchObject({ status: 'approvals', remainingMinor: 1 });
+	it('keeps adjacent cents distinct beyond the safe integer boundary', () => {
+		const limit = 9_007_199_254_740_993n;
+		const limits = { budgetCapMinor: limit, tiers: [{ ...first, upToMinor: limit }] };
+		expect(check('90071992547409.92', limits)).toMatchObject({ status: 'approvals', remainingMinor: 1n });
+		expect(check('90071992547409.93', limits)).toMatchObject({ status: 'approvals', remainingMinor: 0n });
+		expect(check('90071992547409.94', limits)).toEqual({ status: 'overBudget', excessMinor: 1n });
 	});
 
 	it('rejects invalid identities, budgets, dates and incomplete or ambiguous matrices', () => {
 		const changes: Partial<PurchaseOrderPolicy>[] = [
-			{ requesterUserId: 0 }, { requesterUserId: 2.5 },
 			{ asOfMs: NaN }, { asOfMs: Number.MAX_SAFE_INTEGER },
-			{ budgetCapMinor: -1 }, { budgetCapMinor: 0.5 },
-			{ budgetCapMinor: Number.MAX_SAFE_INTEGER + 1 },
+			{ budgetCapMinor: -1n }, { budgetCapMinor: 80_000 as unknown as bigint },
 			{ tiers: [] }, { tiers: [first, second] }, { tiers: [first, first, last] },
-			{ tiers: [second, first, last] }, { tiers: [{ ...first, upToMinor: 0 }, last] },
-			{ tiers: [first, { ...last, upToMinor: Infinity }] },
+			{ tiers: [second, first, last] }, { tiers: [{ ...first, upToMinor: 0n }, last] },
+			{ tiers: [first, { ...last, upToMinor: 90_000 as unknown as bigint }] },
 			{ tiers: [first, { ...last, approverUserId: 0 }] },
 			{ tiers: [first, { ...last, approverName: ' ' }] }
 		];

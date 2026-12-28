@@ -1,53 +1,60 @@
 import type { ApprovalRequest } from '$lib/types/approvals';
 
 export interface ApprovalTier {
-	readonly upToMinor: number;
+	readonly upToMinor: bigint;
 	readonly approverUserId: number;
 	readonly approverName: string;
 }
 
 /** One authorized company snapshot. Monetary limits are in hundredths of the same currency. */
 export interface PurchaseOrderPolicy {
+	readonly companyId: string;
 	readonly asOfMs: number;
 	readonly currency: 'CNY' | 'EUR' | 'USD';
-	readonly budgetCapMinor: number;
+	readonly budgetCapMinor: bigint;
 	readonly requesterUserId: number;
 	readonly tiers: readonly ApprovalTier[];
 }
 
-export interface PurchaseOrderInput {
+/** Live session and entitlement values must be supplied independently of the cached policy. */
+export interface PurchaseOrderContext {
 	readonly enabled?: boolean;
+	readonly activeCompanyId?: string | null;
+	readonly authenticatedUserId?: number | null;
+	readonly revoked?: boolean;
 	readonly policy?: PurchaseOrderPolicy | null;
+}
+
+export interface PurchaseOrderInput extends PurchaseOrderContext {
 	readonly total: string;
 }
 
 type ApprovalTarget = Pick<ApprovalRequest, 'approverKind' | 'approverRef'>;
 
 export type BudgetCheck =
-	| { status: 'disabled' | 'invalidPolicy' | 'empty' | 'invalidAmount' | 'selfApproval' }
-	| { status: 'overBudget'; excessMinor: number }
+	| { status: 'disabled' | 'revoked' | 'invalidPolicy' | 'empty' | 'invalidAmount' | 'selfApproval' }
+	| { status: 'overBudget'; excessMinor: bigint }
 	| {
 			status: 'approvals';
 			tier: ApprovalTier;
-			remainingMinor: number;
+			remainingMinor: bigint;
 			target: ApprovalTarget;
 	  };
 
-function positiveInteger(value: number): boolean {
-	return Number.isSafeInteger(value) && value > 0;
+function positiveInteger(value: unknown): boolean {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
 function validPolicy(policy: PurchaseOrderPolicy): boolean {
-	if (!positiveInteger(policy.requesterUserId) ||
-		!positiveInteger(policy.asOfMs) || policy.asOfMs > 8_640_000_000_000_000 ||
+	if (!positiveInteger(policy.asOfMs) || policy.asOfMs > 8_640_000_000_000_000 ||
 		!['CNY', 'EUR', 'USD'].includes(policy.currency) ||
-		!Number.isSafeInteger(policy.budgetCapMinor) || policy.budgetCapMinor < 0 ||
+		typeof policy.budgetCapMinor !== 'bigint' || policy.budgetCapMinor < 0n ||
 		!Array.isArray(policy.tiers) || policy.tiers.length === 0) return false;
 
 	// Check the whole matrix before selecting a row. Never silently reorder a policy.
-	let previous = 0;
+	let previous = 0n;
 	for (const tier of policy.tiers) {
-		if (!tier || !positiveInteger(tier.upToMinor) || tier.upToMinor <= previous ||
+		if (!tier || typeof tier.upToMinor !== 'bigint' || tier.upToMinor <= previous ||
 			!positiveInteger(tier.approverUserId) ||
 			typeof tier.approverName !== 'string' || !tier.approverName.trim()) return false;
 		previous = tier.upToMinor;
@@ -56,18 +63,29 @@ function validPolicy(policy: PurchaseOrderPolicy): boolean {
 }
 
 // Accept either decimal mark across live locale switches, but never interpret grouping.
-function parseTotal(text: string): number | null {
-	const match = /^(\d{1,14})(?:[.,](\d{1,2}))?$/.exec(text);
+function parseTotal(text: string): bigint | null {
+	const match = /^(\d+)(?:[.,](\d{1,2}))?$/.exec(text);
 	if (!match) return null;
-	const minor = Number(match[1] + (match[2] ?? '').padEnd(2, '0'));
-	return positiveInteger(minor) ? minor : null;
+	const minor = BigInt(match[1] + (match[2] ?? '').padEnd(2, '0'));
+	return minor > 0n ? minor : null;
 }
 
 /** Preview only. CompanyTx and native Approvals must recheck authority at decision time. */
 export function validatePurchaseOrder(input: PurchaseOrderInput): BudgetCheck {
 	if (input.enabled !== true) return { status: 'disabled' };
-	const { policy, total } = input;
-	if (!policy || !validPolicy(policy)) return { status: 'invalidPolicy' };
+	// Return the same opaque tombstone for revoked, unresolved and mismatched access.
+	const { activeCompanyId, authenticatedUserId } = input;
+	if (input.revoked !== false || typeof activeCompanyId !== 'string' ||
+		!activeCompanyId || activeCompanyId.trim() !== activeCompanyId ||
+		!positiveInteger(authenticatedUserId)) return { status: 'revoked' };
+
+	const { policy } = input;
+	if (!policy) return { status: 'invalidPolicy' };
+	if (policy.companyId !== activeCompanyId || policy.requesterUserId !== authenticatedUserId) {
+		return { status: 'revoked' };
+	}
+	if (!validPolicy(policy)) return { status: 'invalidPolicy' };
+	const { total } = input;
 	if (typeof total !== 'string') return { status: 'invalidAmount' };
 	if (!total.trim()) return { status: 'empty' };
 

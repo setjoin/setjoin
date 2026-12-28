@@ -1,26 +1,37 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Card, Input } from '$lib/components/ui';
 	import { locale, localeCode, t } from '$lib/i18n';
 	import { messages } from './messages';
-	import { validatePurchaseOrder, type PurchaseOrderPolicy } from './purchaseOrder';
+	import { validatePurchaseOrder, type PurchaseOrderContext } from './purchaseOrder';
 
-	interface Props {
-		enabled?: boolean;
-		policy?: PurchaseOrderPolicy | null;
+	interface Props extends PurchaseOrderContext {
 		initialTotal?: string;
 	}
 
-	let { enabled = false, policy, initialTotal = '' }: Props = $props();
+	let {
+		enabled = false, activeCompanyId, authenticatedUserId, revoked, policy, initialTotal = ''
+	}: Props = $props();
 
-	// A new snapshot or revoked access discards edits. A locale change preserves them.
-	let total = $derived(enabled === true && policy ? initialTotal : '');
-	const check = $derived(validatePurchaseOrder({ enabled, policy, total }));
+	const context = $derived({ enabled, activeCompanyId, authenticatedUserId, revoked, policy });
+	let total = $state(untrack(() => initialTotal));
+	const check = $derived(validatePurchaseOrder({ ...context, total }));
 	const copy = $derived(messages[$locale]);
 	const statusId = $props.id();
 	const invalid = $derived(check.status === 'invalidAmount' || check.status === 'overBudget');
-	const available = $derived(check.status !== 'disabled' && check.status !== 'invalidPolicy');
+	const available = $derived(
+		check.status !== 'disabled' && check.status !== 'revoked' && check.status !== 'invalidPolicy'
+	);
+
+	// Seed only the original authorized draft. Never replay it when access returns.
+	let firstRender = true;
+	$effect.pre(() => {
+		void context;
+		if (!available || !firstRender) total = '';
+		firstRender = false;
+	});
 
 	const display = $derived.by(() => {
 		if (!policy || !available) return null;
@@ -34,10 +45,9 @@
 		});
 		return {
 			asOf: date.format(policy.asOfMs),
-			money(minor: number): string {
-				// Keep the final cent exact even at the safe integer limit.
-				const cents = minor % 100;
-				return currency.formatToParts((minor - cents) / 100)
+			money(minor: bigint): string {
+				const cents = minor % 100n;
+				return currency.formatToParts(minor / 100n)
 					.map((part) => part.type === 'fraction' ? String(cents).padStart(2, '0') : part.value)
 					.join('');
 			}
@@ -45,6 +55,7 @@
 	});
 
 	const status = $derived.by(() => {
+		if (check.status === 'revoked') return copy.revoked;
 		if (!display || check.status === 'disabled') return copy.invalidPolicy;
 		if (check.status === 'overBudget') return copy.overBudget(display.money(check.excessMinor));
 		if (check.status === 'approvals') {
