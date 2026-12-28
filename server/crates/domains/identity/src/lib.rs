@@ -67,6 +67,7 @@ pub mod oidc;
 pub mod possession;
 
 pub mod rp;
+pub use rp::oidc_revocation_guard;
 
 pub mod saml;
 pub mod saml_acs;
