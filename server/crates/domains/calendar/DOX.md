@@ -137,6 +137,23 @@ authority on each call. Only authorized same-tenant viewers receive clipped
 intervals with Free, Busy, Tentative or OOF. Missing or revoked access and
 incomplete reads return an error. Protocol handlers and storage are unchanged.
 
+### Classic delegate meeting identities (A11 and EX13-16 Stage B, #1057, #1564)
+
+The [delegate guard](src/delegate_uid_guard.rs) resolves one decoded timed
+meeting for a verified member. Supply the current tenant, owner, owner mailbox,
+calendar and generation independently of the request. Rotate the generation on
+ownership or ACL changes. Each read needs one live calendar grant for the
+viewer and their mailbox, plus one complete series. Preserve duplicate lookup
+results and property occurrences. Ambiguity, foreign rows, revoked or expired
+grants and incomplete reads all deny access. Private items anywhere in the
+series require private read permission.
+
+UID bytes stay case-sensitive. The master has no RECURRENCE-ID. Instances use
+the original UTC start under the master's DST policy, including moves and
+cancellations. The returned key grants no further access. The caller must
+protect each read against concurrent revocation. This in-memory check adds
+no protocol routes or storage changes.
+
 ## vCard exchange (U05 Stage A #1018)
 
 [Calendar’s in-memory planner](src/vcard_exchange.rs) checks one
