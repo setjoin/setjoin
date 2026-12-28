@@ -6,6 +6,7 @@
 use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, PostureContext};
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
 use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
+pub mod gated_services_boot;
 pub mod geoip;
 mod host_config;
 mod internal_path;
