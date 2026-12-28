@@ -17,6 +17,7 @@ Owns Electron desktop shell and shared client Rust crates; webmail remains the s
 - [Purpose](DOX.md#purpose)
 - [Ownership](DOX.md#ownership)
   - [Office local-open boundary (default OFF)](DOX.md#office-local-open-boundary-default-off)
+  - [Offline Office recovery](DOX.md#offline-office-recovery) stays in main. Keep verified edits across failed uploads and normal quit. Purge on confirmed revocation and require a matching operation receipt for settlement.
 - [Local Contracts](DOX.md#local-contracts)
   - [Rust workspace](DOX.md#rust-workspace)
   - [FFI contract (the shared crate ABI)](DOX.md#ffi-contract-the-shared-crate-abi)

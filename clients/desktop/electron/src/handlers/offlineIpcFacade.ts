@@ -2,7 +2,8 @@ import type { LocalOfficeAppId } from "../office/local";
 import type { HandlerMap } from "./db";
 import { createMailOutbox, type MailOutboxEvent } from "./mailOutbox";
 import type { CachedNote, NotesOfflineCache } from "./notesOfflineCache";
-import { OfficeHandoff, type OfficeHandoffDeps, type OfficeHandoffResult } from "./officeHandoff";
+import { type OfficeEditor, OfficeHandoff, type OfficeHandoffResult } from "./officeHandoff";
+import type { OfficeRecovery } from "./officeRecovery";
 import { createOfflineStatusEvents, type OfflineStatusSender } from "./offlineStatusEvents";
 import { OfflineSyncCoordinator, type OfflineSyncDependencies } from "./offlineSyncCoordinator";
 
@@ -37,7 +38,10 @@ export interface OfflineIpcDependencies extends Omit<OfflineSyncDependencies, "f
 		spaceId: number,
 		nodeId: number,
 		appId: LocalOfficeAppId,
-	): OfficeHandoffDeps;
+	): OfficeEditor & { readonly serverOrigin: string };
+	/** Fresh main-only store bound to the enrolled origin and authenticated owner.
+	 * Supply this even with editing disabled if a previous rollout left edits to purge. */
+	officeRecovery?(accountId: string): OfficeRecovery;
 	now?: () => number;
 }
 
@@ -77,13 +81,21 @@ function isEditor(value: unknown): value is LocalOfficeAppId {
 	);
 }
 
+function openRecovery(id: string, deps: OfflineIpcDependencies) {
+	const recovery = deps.officeRecovery?.(id);
+	if (deps.officeRecovery && recovery?.owner.accountId !== id) {
+		throw failure("Invalid Office owner");
+	}
+	return recovery;
+}
+
 function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void) {
+	const recovery = openRecovery(id, deps);
 	const notes = deps.notes.openAccount(Number(id));
 	const lifetime = new AbortController();
 	const events = createOfflineStatusEvents(deps.now);
 	const listeners = new Set<() => void>();
 	const handoffs = new Set<OfficeHandoff>();
-	const failedCleanup = new Set<() => Promise<void>>();
 
 	function checkActive() {
 		if (lifetime.signal.aborted) throw failure("Offline session revoked");
@@ -135,17 +147,10 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 	// A fresh coordinator starts offline with no previous account to purge.
 	void sync.switchAccount(id);
 
-	// OfficeHandoff joins its original cleanup on revoke. Retain just failed
-	// obligations for a subsequent sweep, never replay the transfer or a successful unlock.
-	function cleanup(action: () => Promise<void>) {
-		return async () => {
-			try {
-				await action();
-			} catch {
-				failedCleanup.add(action);
-				throw failure("Office cleanup failed");
-			}
-		};
+	async function retire(handoff: OfficeHandoff, mode: CloseMode) {
+		if (mode === "purge") await handoff.revoke();
+		else await handoff.dispose();
+		if (!handoff.needsCleanup) handoffs.delete(handoff);
 	}
 
 	async function openOffice(
@@ -154,13 +159,42 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 		appId: unknown,
 	): Promise<OfficeHandoffResult> {
 		checkActive();
-		if (!deps.office || !positiveId(spaceId) || !positiveId(nodeId) || !isEditor(appId)) {
+		if (
+			!deps.office ||
+			!recovery ||
+			!positiveId(spaceId) ||
+			!positiveId(nodeId) ||
+			!isEditor(appId)
+		) {
 			throw failure("Invalid offline Office request");
 		}
 		try {
+			for (const other of handoffs) {
+				if (
+					other.state === "Revoked" &&
+					other.scope.spaceId === spaceId &&
+					other.scope.nodeId === nodeId
+				) {
+					throw failure("Office cleanup pending");
+				}
+			}
 			const adapter = deps.office(id, spaceId, nodeId, appId);
 			checkActive();
 			const handoff = new OfficeHandoff({
+				scope: { serverOrigin: adapter.serverOrigin, accountId: id, spaceId, nodeId },
+				recovery,
+				onDenied() {
+					for (const other of handoffs) {
+						if (
+							other !== handoff &&
+							other.scope.spaceId === spaceId &&
+							other.scope.nodeId === nodeId
+						) {
+							// Fence siblings now. Failed cleanup stays in handoffs for the next sweep.
+							void retire(other, "purge").catch(() => {});
+						}
+					}
+				},
 				lock: (signal) => adapter.lock(signal),
 				authorized: (signal) => adapter.authorized(signal),
 				download: (version, signal) => adapter.download(version, signal),
@@ -168,8 +202,8 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 				edit: (signal) => adapter.edit(signal),
 				readTemp: (signal) => adapter.readTemp(signal),
 				upload: (version, signal) => adapter.upload(version, signal),
-				wipeTemp: cleanup(() => adapter.wipeTemp()),
-				unlock: cleanup(() => adapter.unlock()),
+				wipeTemp: () => adapter.wipeTemp(),
+				unlock: () => adapter.unlock(),
 			});
 			handoffs.add(handoff);
 			try {
@@ -179,8 +213,11 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 					events.emit({ app: "drive", status: result === "Conflict" ? "conflict" : "revoked" });
 				}
 				return result;
+			} catch (error) {
+				if (lifetime.signal.aborted && handoff.state === "Cancelled") return "Revoked";
+				throw error;
 			} finally {
-				handoffs.delete(handoff);
+				if (!handoff.needsCleanup) handoffs.delete(handoff);
 			}
 		} catch {
 			throw failure("Offline Office operation failed");
@@ -231,28 +268,50 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 
 	// A later quit must not turn a failed revocation into a successful cache-preserving close.
 	let closeMode: CloseMode | undefined;
+	let syncDisposed = false;
+	function requirePurge() {
+		if (closeMode !== "dispose") return;
+		closeMode = "purge";
+		for (const handoff of handoffs) void retire(handoff, "purge").catch(() => {});
+	}
+
 	async function close(mode: CloseMode) {
 		closeMode ??= mode;
+		const initial = closeMode;
+		if (initial === "dispose") syncDisposed = true;
 		for (const unsubscribe of listeners) unsubscribe();
 		listeners.clear();
-		const retry = [...failedCleanup];
-		failedCleanup.clear();
 		// Invoke every cancellation synchronously, even when a sibling throws.
 		const actions = [
 			() => lifetime.abort(),
-			...(closeMode === "dispose"
+			...(initial === "dispose"
 				? [() => sync.dispose()]
-				: [() => sync.purgeAccount(id), () => deps.notes.wipeAccount(Number(id))]),
-			...[...handoffs].map((handoff) => () => handoff.revoke()),
-			...retry.map(cleanup),
+				: [
+						() => (syncDisposed ? deps.purgeAccount(id) : sync.purgeAccount(id)),
+						() => deps.notes.wipeAccount(Number(id)),
+					]),
+			...[...handoffs].map((handoff) => () => retire(handoff, initial)),
 		];
 		const results = await Promise.allSettled(actions.map(async (action) => action()));
+		// A positive revoke can arrive while ordinary shutdown drains the editor.
+		if (initial === "dispose" && closeMode === "purge") {
+			const purge = [
+				() => deps.purgeAccount(id),
+				() => deps.notes.wipeAccount(Number(id)),
+				...[...handoffs].map((handoff) => () => retire(handoff, "purge")),
+			];
+			results.push(...(await Promise.allSettled(purge.map(async (action) => action()))));
+		}
+		// Drain writers first. Include completed handoffs and operations from earlier starts.
+		if (closeMode === "purge" && recovery) {
+			results.push(...(await Promise.allSettled([Promise.resolve().then(() => recovery.purge())])));
+		}
 		if (results.some((result) => result.status === "rejected")) {
 			throw failure("Offline account cleanup failed");
 		}
 	}
 
-	return { id, session, close };
+	return { id, session, close, requirePurge };
 }
 
 type Epoch = ReturnType<typeof openEpoch>;
@@ -311,8 +370,16 @@ export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 
 	async function revokeAccount(id: string): Promise<void> {
 		checkAccount(id);
+		if (retiring?.id === id) retiring.requirePurge();
 		if (active?.id === id || (transition && target.id === id)) await switchAccount(null);
 		else if (retiring?.id === id) await (transition ?? switchAccount(null));
+		else if (deps.officeRecovery) {
+			try {
+				await openRecovery(id, deps)?.purge();
+			} catch {
+				throw failure("Offline account transition failed");
+			}
+		}
 	}
 
 	/** Before quit, drain work and preserve the active cache. Prior revocations still apply. */

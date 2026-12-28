@@ -43,6 +43,35 @@ its scoped Drive bearer, then launches an allowlisted executable with
 `shell:false`. No WOPI/Drive token or renderer-controlled filesystem path is
 passed to the editor. Plain web and mobile do not advertise offline editing.
 
+#### Offline Office recovery
+
+The separate [offline facade](desktop/electron/src/handlers/offlineIpcFacade.ts)
+remains OFF without main's editor and recovery adapters. No recovery methods,
+paths, bytes or credentials belong on IPC. Main supplies the enrolled server
+origin and authenticated account. A fresh [file store](desktop/electron/src/handlers/officeRecovery.ts)
+per account lifetime requires a canonical private profile outside the mirror,
+native authenticated protection with persistent key custody and a current
+document access check. Windows also requires native ACL and reparse inspection
+through the ancestors. Keep the channel disabled without those assurances.
+
+[OfficeHandoff](desktop/electron/src/handlers/officeHandoff.ts) verifies the
+edited bytes and persists them before the final authorization check and upload.
+Recovery binds origin, account, space, node, base version and digest, edited
+digest and a fresh operation UUID. Main can list pending operations for an
+authorized document and read an exact verified snapshot after restart. Never
+resubmit an ambiguous write automatically. An acknowledged main save settles
+only its matching operation. Conflicts, lost replies, failed checks and ordinary
+quit preserve pending edits. When storage refuses a verified edit, retain the
+private workspace, unlock and retry preservation on close without uploading.
+The adapter must keep that workspace available until wipe succeeds.
+
+An explicit document denial fences sibling handoffs and purges that document.
+Account revocation or replacement drains writers and sweeps all that owner's
+records, including previous starts. Failed cleanup blocks admission until a
+successful retry. Keep supplying the recovery adapter for cleanup if editing
+is rolled back. Exercise `officeHandoff.test.ts`, `officeRecovery.test.ts` and
+`offlineIpcFacade.test.ts` with the desktop Vitest lane.
+
 This doc owns everything under `clients/`. Protocol details, auth-server contract, JMAP method semantics, and server APIs are owned by `server/AGENTS.md` and `sql/AGENTS.md`. Rust crates (`guard-core`, `offline-core`, `capability-session`, `desktop-native`, `native-shared`, `setjoin-agent`) are workspace-members of `clients/Cargo.toml` and are consumed by Electron as engine-agnostic native modules via N-API (or optional sidecar); the desktop shell has its own build at `clients/desktop/electron/`.
 
 ## Local Contracts

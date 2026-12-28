@@ -1,11 +1,14 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CachedNote, NotesOfflineCache } from "./notesOfflineCache";
-import type { OfficeHandoffDeps } from "./officeHandoff";
+import type { OfficeEditor } from "./officeHandoff";
+import type { OfficeRecovery } from "./officeRecovery";
 import { createOfflineIpcFacade, type OfflineIpcDependencies } from "./offlineIpcFacade";
 import { MAX_OFFLINE_STATUS_LISTENERS, type OfflineStatusSender } from "./offlineStatusEvents";
 
 const clientId = "abcdef01-2345-4678-9012-000000000001";
+const editedHash = "1fb9f4097256db2d7b1e13aff79cee44339891a31c556b9cf6093885773b3618";
+const serverOrigin = "https://drive.example";
 const privateText = "private subject, body and token".repeat(500);
 const note: CachedNote = {
 	id: "page",
@@ -26,9 +29,10 @@ function gate() {
 
 function editor() {
 	const editing = gate();
-	const wipeTemp = vi.fn<OfficeHandoffDeps["wipeTemp"]>().mockResolvedValue(undefined);
-	const unlock = vi.fn<OfficeHandoffDeps["unlock"]>().mockResolvedValue(undefined);
-	const deps: OfficeHandoffDeps = {
+	const wipeTemp = vi.fn<OfficeEditor["wipeTemp"]>().mockResolvedValue(undefined);
+	const unlock = vi.fn<OfficeEditor["unlock"]>().mockResolvedValue(undefined);
+	const deps: ReturnType<NonNullable<OfflineIpcDependencies["office"]>> = {
+		serverOrigin,
 		lock: async () => ({
 			status: "acquired",
 			filename: "Report.docx",
@@ -42,8 +46,13 @@ function editor() {
 			editing.release();
 			return new Promise<string>(() => {});
 		},
-		readTemp: async () => Buffer.alloc(0),
-		upload: async () => "Saved",
+		readTemp: async () => Buffer.from("edited"),
+		upload: async ({ operationId, baseVersionId, contentSha256 }) => ({
+			status: "Saved",
+			operationId,
+			baseVersionId,
+			contentSha256,
+		}),
 		wipeTemp,
 		unlock,
 	};
@@ -64,7 +73,10 @@ describe("offline IPC account lifetime", () => {
 	});
 
 	async function fixture(
-		overrides: Pick<OfflineIpcDependencies, "networkCost" | "office" | "onPurgeError"> = {},
+		overrides: Pick<
+			OfflineIpcDependencies,
+			"networkCost" | "office" | "officeRecovery" | "onPurgeError"
+		> = {},
 	) {
 		const notes = new NotesOfflineCache({
 			dbExec: (_, sql, params) =>
@@ -81,6 +93,13 @@ describe("offline IPC account lifetime", () => {
 			.fn<OfflineIpcDependencies["purgeAccount"]>()
 			.mockResolvedValue(undefined);
 		const office = vi.fn<NonNullable<OfflineIpcDependencies["office"]>>();
+		const recovery = {
+			save: vi.fn<OfficeRecovery["save"]>().mockResolvedValue(undefined),
+			purge: vi.fn<OfficeRecovery["purge"]>().mockResolvedValue(undefined),
+			settle: vi.fn<OfficeRecovery["settle"]>().mockResolvedValue(undefined),
+			pending: vi.fn<OfficeRecovery["pending"]>(),
+			read: vi.fn<OfficeRecovery["read"]>(),
+		};
 		const facade = createOfflineIpcFacade({
 			notes,
 			readMail,
@@ -89,11 +108,12 @@ describe("offline IPC account lifetime", () => {
 			networkCost: async () => "unmetered",
 			now: () => 100,
 			office,
+			officeRecovery: (accountId) => ({ ...recovery, owner: { accountId, serverOrigin } }),
 			...overrides,
 		});
 		const session = await facade.switchAccount("7");
 		if (!session) throw new Error("Expected active session");
-		return { facade, session, notes, wipe, readMail, flushOutbox, purgeAccount, office };
+		return { facade, session, notes, wipe, readMail, flushOutbox, purgeAccount, office, recovery };
 	}
 
 	it("rejects aliases and unsafe identities before touching the current epoch", async () => {
@@ -418,14 +438,157 @@ describe("offline IPC account lifetime", () => {
 		const open = disabled.session.handlers.offline_office_open;
 		await expect(open(1, 2, "libreoffice")).rejects.toThrow(/^Invalid offline Office request$/);
 		await disabled.facade.switchAccount(null);
+		const unsafe = await fixture({ officeRecovery: undefined });
+		const blocked = unsafe.session.handlers.offline_office_open(1, 2, "libreoffice");
+		await expect(blocked).rejects.toThrow(/Invalid/);
+		expect(unsafe.office).not.toHaveBeenCalled();
+		await unsafe.facade.switchAccount(null);
 		const { session, office } = await fixture();
 		const send = vi.fn<OfflineStatusSender>();
 		session.subscribe(send);
+		const foreign = editor().deps;
+		const lock = vi.spyOn(foreign, "lock");
+		office.mockReturnValueOnce({ ...foreign, serverOrigin: "https://other.example" });
+		await expect(session.handlers.offline_office_open(1, 2, "libreoffice")).rejects.toThrow(
+			/^Offline Office operation failed$/,
+		);
+		expect(lock).not.toHaveBeenCalled();
 		office.mockReturnValueOnce({ ...editor().deps, lock: async () => ({ status: "held" }) });
 		expect(await session.handlers.offline_office_open(1, 2, "libreoffice")).toBe("Conflict");
 		expect(send.mock.calls).toEqual([
 			["offline_status", { app: "drive", status: "conflict", toast: "danger" }],
 		]);
+	});
+
+	it.each(["switch", "revoke", "quit"] as const)(
+		"carries the main identity and retains a completed ambiguous edit only on quit (%s)",
+		async (action) => {
+			const { facade, session, office, recovery } = await fixture();
+			const { deps } = editor();
+			deps.edit = async () => editedHash;
+			deps.upload = async () => "Unconfirmed";
+			office.mockReturnValueOnce(deps);
+			const opening = session.handlers.offline_office_open(11, 12, "libreoffice");
+			await expect(opening).rejects.toMatchObject({
+				message: "Offline Office operation failed",
+				stack: undefined,
+			});
+			expect(recovery.save.mock.calls[0][0]).toMatchObject({
+				accountId: "7",
+				serverOrigin,
+				spaceId: 11,
+				nodeId: 12,
+				baseVersionId: 1,
+				contentSha256: editedHash,
+			});
+			expect(recovery.settle).not.toHaveBeenCalled();
+			expect(recovery.purge).not.toHaveBeenCalled();
+			if (action === "quit") await facade.dispose();
+			if (action === "switch") await facade.switchAccount("8");
+			if (action === "revoke") await facade.revokeAccount("7");
+			expect(recovery.purge.mock.calls).toEqual(action === "quit" ? [] : [[]]);
+		},
+	);
+
+	it("joins a late writer and holds admission until purge succeeds", async () => {
+		const { facade, session, office, recovery } = await fixture();
+		const { deps, unlock, wipeTemp } = editor();
+		deps.edit = async () => editedHash;
+		const upload = vi.spyOn(deps, "upload");
+		office.mockReturnValueOnce(deps);
+		const entered = gate();
+		const late = gate();
+		recovery.save.mockImplementationOnce(async () => {
+			entered.release();
+			await late.promise;
+		});
+		recovery.purge.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error(privateText));
+		const pending = session.handlers.offline_office_open(11, 12, "libreoffice");
+		await entered.promise;
+		const changed = facade.switchAccount("8");
+		expect(recovery.save.mock.calls[0][2].aborted).toBe(true);
+		expect(recovery.purge).not.toHaveBeenCalled();
+		expect(() => session.handlers.offline_mail_peek()).toThrow(/revoked/);
+		late.release();
+		expect(await pending).toBe("Revoked");
+		await expect(changed).rejects.toThrow(/^Offline account transition failed$/);
+		expect(await facade.switchAccount("8")).not.toBeNull();
+		expect(recovery.purge.mock.calls).toEqual([
+			[{ serverOrigin, accountId: "7", spaceId: 11, nodeId: 12 }],
+			[],
+			[],
+		]);
+		expect(upload).not.toHaveBeenCalled();
+		expect(wipeTemp).toHaveBeenCalledOnce();
+		expect(unlock).toHaveBeenCalledOnce();
+	});
+
+	it("fences same-document editors on a positive denial and leaves other nodes alone", async () => {
+		const { session, office, recovery } = await fixture();
+		const active = editor();
+		const sibling = editor();
+		const denied = editor();
+		denied.deps.lock = async () => ({ status: "revoked" });
+		office
+			.mockReturnValueOnce(active.deps)
+			.mockReturnValueOnce(sibling.deps)
+			.mockReturnValueOnce(denied.deps);
+		const open = session.handlers.offline_office_open;
+		const first = open(11, 12, "libreoffice");
+		const other = open(11, 13, "libreoffice");
+		await Promise.all([active.editing, sibling.editing]);
+		expect(await open(11, 12, "libreoffice")).toBe("Revoked");
+		expect(await first).toBe("Revoked");
+		expect(active.wipeTemp).toHaveBeenCalledOnce();
+		expect(sibling.wipeTemp).not.toHaveBeenCalled();
+		const scope = { accountId: "7", serverOrigin, spaceId: 11, nodeId: 12 };
+		expect(recovery.purge.mock.calls).toEqual([[scope], [scope]]);
+		office.mockReturnValueOnce(denied.deps);
+		expect(await open(11, 13, "libreoffice")).toBe("Revoked");
+		expect(await other).toBe("Revoked");
+		expect(sibling.wipeTemp).toHaveBeenCalledOnce();
+	});
+
+	it("upgrades a shutdown in progress to a purge when access is revoked", async () => {
+		const { facade, session, office, recovery } = await fixture();
+		const { deps } = editor();
+		const uploading = gate();
+		const late = gate();
+		deps.edit = async () => editedHash;
+		deps.upload = async ({ operationId, baseVersionId, contentSha256 }) => {
+			uploading.release();
+			await late.promise;
+			return { status: "Saved", operationId, baseVersionId, contentSha256 };
+		};
+		office.mockReturnValueOnce(deps);
+		const pending = session.handlers.offline_office_open(11, 12, "libreoffice");
+		await uploading.promise;
+		const quit = facade.dispose();
+		const revoked = facade.revokeAccount("7");
+		late.release();
+		await Promise.all([quit, revoked]);
+		expect(await pending).toBe("Revoked");
+		expect(recovery.settle).not.toHaveBeenCalled();
+		expect(recovery.purge).toHaveBeenLastCalledWith();
+	});
+
+	it("sweeps a completed failed preservation on switch without retrying an upload", async () => {
+		const { facade, session, office, recovery } = await fixture();
+		const { deps, wipeTemp, unlock } = editor();
+		deps.edit = async () => editedHash;
+		const upload = vi.spyOn(deps, "upload");
+		office.mockReturnValueOnce(deps);
+		recovery.save.mockRejectedValueOnce(new Error(privateText));
+		await expect(session.handlers.offline_office_open(11, 12, "libreoffice")).rejects.toThrow(
+			/^Offline Office operation failed$/,
+		);
+		expect(wipeTemp).not.toHaveBeenCalled();
+		await facade.switchAccount("8");
+		expect(recovery.save).toHaveBeenCalledOnce();
+		expect(upload).not.toHaveBeenCalled();
+		expect(wipeTemp).toHaveBeenCalledOnce();
+		expect(unlock).toHaveBeenCalledOnce();
+		expect(recovery.purge).toHaveBeenLastCalledWith();
 	});
 
 	it("rejects untrusted inputs and never forwards arbitrary adapter diagnostics", async () => {
