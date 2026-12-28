@@ -97,6 +97,7 @@ pub mod oab_handler;
 pub mod oab_manifest_adapter;
 pub mod office;
 pub mod office_provider;
+pub mod pdfset_sidecar;
 pub mod proxy;
 pub mod retention_audit;
 pub mod rtc;
