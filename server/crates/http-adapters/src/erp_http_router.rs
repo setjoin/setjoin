@@ -13,12 +13,12 @@ use crate::{
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{header, Method, Request, Response, StatusCode};
-use setjoin_contracts::{erp_contracts::CompanyTxScope, ids::OperationId};
+use setjoin_contracts::{authority::AuthorityKey, erp_contracts::CompanyTxScope, ids::OperationId};
 use setjoin_edge_contract::erp_api_contract::{
     GroupConsolidationTotalsRequest, ReducerContract, ReducerRequest, ERP_API_CONTRACTS,
 };
 use setjoin_http_wire::{input::read_body, response};
-use setjoin_pg::erp_v032_trade::TradeCommand;
+use setjoin_pg::{erp_v032_trade::TradeCommand, VerifiedUser};
 use std::future::Future;
 
 #[derive(Default)]
@@ -28,6 +28,29 @@ pub struct ErpHttpRouter {
 
 pub type TradeFactory<'a> =
     Box<dyn FnOnce(CompanyTxScope, &[u8]) -> Option<TradeCommand<'a, ()>> + Send + 'a>;
+
+/// Pre-body evidence from the host's verified user. AuthorityKey alone loses
+/// the agent grant, and V032 cannot build its command until it has the body.
+#[derive(Clone, Copy)]
+pub struct CompanyUser {
+    authority: AuthorityKey,
+    agent: bool,
+}
+
+impl From<&VerifiedUser> for CompanyUser {
+    fn from(user: &VerifiedUser) -> Self {
+        Self::project(user.authority(), user.agent_grant_id())
+    }
+}
+
+impl CompanyUser {
+    fn project(authority: AuthorityKey, agent_grant_id: Option<&str>) -> Self {
+        Self {
+            authority,
+            agent: agent_grant_id.is_some(),
+        }
+    }
+}
 
 /// Fresh host evidence for one selected contract. V030 supports bootstrap
 /// and company sessions. V031, V033 and V034 use the same company inputs.
@@ -39,6 +62,8 @@ pub enum Binding<'a> {
     /// V032 calls this factory only after admission and decoding. Bind the
     /// envelope to the selected contract and the original body bytes.
     Trade {
+        /// Supply `verified_user.map(CompanyUser::from)` from the same session.
+        user: Option<CompanyUser>,
         authenticated: Option<AuthenticatedSession>,
         live: Option<LiveSession>,
         now_utc_ms: i64,
@@ -46,6 +71,7 @@ pub enum Binding<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
 enum Handler {
     V030,
     V032,
@@ -53,6 +79,7 @@ enum Handler {
 }
 
 // These handlers share the verified user and company session binding.
+#[derive(Clone, Copy)]
 enum CompanyHandler {
     V031,
     V033,
@@ -142,6 +169,105 @@ async fn buffered(mut request: Request<Body>, limit: usize) -> Result<Request<By
     Ok(request.map(|_| Bytes::from(body)))
 }
 
+fn admit(
+    gate: &ErpCompanyContextAdapter,
+    request: &Request<Body>,
+    user: CompanyUser,
+    authenticated: Option<AuthenticatedSession>,
+    live: Option<LiveSession>,
+    now_utc_ms: i64,
+) -> Result<(), Denial> {
+    if user.agent {
+        return Err(Denial::InvalidSession);
+    }
+    let scope = gate.admit(request.headers(), authenticated, live, now_utc_ms)?;
+    if user.authority.actor != scope.actor
+        || live.map(|s| s.generation) != Some(user.authority.generation)
+    {
+        return Err(Denial::InvalidSession);
+    }
+    Ok(())
+}
+
+// The V032 factory can supply a different principal after decoding. Preserve
+// None for an unavailable command, but distinguish a rejected principal.
+fn direct_command<T>(
+    command: Option<T>,
+    grant_id: impl FnOnce(&T) -> Option<&str>,
+) -> Result<Option<T>, Denial> {
+    if command.as_ref().and_then(grant_id).is_none() {
+        Ok(command)
+    } else {
+        Err(Denial::InvalidSession)
+    }
+}
+
+enum DatabaseRequest {
+    V030(Request<Body>, Session),
+    Company {
+        handler: CompanyHandler,
+        request: Request<Bytes>,
+        authenticated: Option<AuthenticatedSession>,
+        live: Option<LiveSession>,
+        now_utc_ms: i64,
+    },
+}
+
+// None denotes a bootstrap principal. Keep this decision independent of PG
+// execution so rejected requests never need to touch the pool or the stream.
+async fn prepare_database(
+    gate: &ErpCompanyContextAdapter,
+    handler: Handler,
+    session: Session,
+    user: Option<CompanyUser>,
+    request: Request<Body>,
+) -> Result<DatabaseRequest, Problem> {
+    let handler = match handler {
+        Handler::V030 => {
+            if user.is_some_and(|u| u.agent) {
+                return Err(Denial::InvalidSession.problem());
+            }
+            return Ok(DatabaseRequest::V030(request, session));
+        }
+        Handler::V032 => return Err(Denial::Forbidden.problem()),
+        Handler::Company(handler) => handler,
+    };
+    let (
+        Session::Company {
+            authenticated,
+            live,
+            now_utc_ms,
+        },
+        Some(user),
+    ) = (session, user)
+    else {
+        return Err(Denial::Forbidden.problem());
+    };
+    let admission = admit(gate, &request, user, authenticated, live, now_utc_ms);
+    let request = match (handler, admission) {
+        (_, Ok(())) => {
+            let limit = match handler {
+                CompanyHandler::V031 => erp_v031_http::MAX_COMMAND_BYTES,
+                CompanyHandler::V033 => erp_v033_http::MAX_BODY_BYTES,
+                CompanyHandler::V034 => erp_v034_http::MAX_BODY_BYTES,
+            };
+            buffered(request, limit).await?
+        }
+        // V033 and V034 render their own authentication challenges.
+        (CompanyHandler::V034, Err(_)) | (CompanyHandler::V033, Err(Denial::InvalidSession)) => {
+            request.map(|_| Bytes::new())
+        }
+        (_, Err(denial)) => return Err(denial.problem()),
+    };
+    Ok(DatabaseRequest::Company {
+        handler,
+        request,
+        authenticated: authenticated.filter(|_| admission != Err(Denial::InvalidSession)),
+        live,
+        now_utc_ms,
+    })
+}
+
 async fn dispatch(
     handler: Handler,
     contract: ReducerContract,
@@ -152,23 +278,22 @@ async fn dispatch(
     request_id: &str,
 ) -> Result<Response<Body>, Problem> {
     let scheme = ctx.identity.proto;
-    let (company, session, execution) = match (handler, binding) {
-        (Handler::V030, Binding::Database { session, execution }) => {
-            return Ok(erp_v030_http::handle(
-                &gate, request, contract, session, execution, ctx, request_id,
-            )
-            .await);
-        }
+    let (prepared, execution) = match (handler, binding) {
         (
             Handler::V032,
             Binding::Trade {
+                user,
                 authenticated,
                 live,
                 now_utc_ms,
                 command,
             },
         ) => {
+            let user = user.ok_or_else(|| Denial::InvalidSession.problem())?;
+            admit(&gate, &request, user, authenticated, live, now_utc_ms)
+                .map_err(Denial::problem)?;
             let request = buffered(request, erp_v032_http::MAX_BODY_BYTES).await?;
+            let mut rejection = None;
             let mut reply = gate
                 .handle_v032(
                     &request,
@@ -176,41 +301,63 @@ async fn dispatch(
                     authenticated,
                     live,
                     now_utc_ms,
-                    |scope| command(scope, request.body()),
+                    |scope| {
+                        direct_command(command(scope, request.body()), |cmd| {
+                            cmd.principal.agent_grant_id()
+                        })
+                        .unwrap_or_else(|denial| {
+                            rejection = Some(denial);
+                            None
+                        })
+                    },
                 )
                 .await;
+            if let Some(denial) = rejection {
+                return Err(denial.problem());
+            }
             response::security_headers(reply.headers_mut(), scheme);
             if let Ok(id) = header::HeaderValue::from_str(request_id) {
                 reply.headers_mut().insert("x-request-id", id);
             }
             return Ok(reply.map(|bytes| Full::new(bytes).map_err(|never| match never {}).boxed()));
         }
-        (Handler::Company(company), Binding::Database { session, execution }) => {
-            (company, session, execution)
+        (handler, Binding::Database { session, execution }) => {
+            let user = match &execution.principal {
+                Principal::Bootstrap(_) => None,
+                Principal::Company { user, .. } => Some(CompanyUser::from(*user)),
+            };
+            let prepared = prepare_database(&gate, handler, session, user, request).await?;
+            (prepared, execution)
         }
         _ => return Err(Denial::Forbidden.problem()),
     };
 
-    let Execution {
-        pool,
-        principal,
-        deadline,
-    } = execution;
-    let (
-        Session::Company {
+    let (company, request, authenticated, live, now_utc_ms) = match prepared {
+        DatabaseRequest::V030(request, session) => {
+            return Ok(erp_v030_http::handle(
+                &gate, request, contract, session, execution, ctx, request_id,
+            )
+            .await);
+        }
+        DatabaseRequest::Company {
+            handler,
+            request,
             authenticated,
             live,
             now_utc_ms,
-        },
-        Principal::Company { user, .. },
-    ) = (session, principal)
+        } => (handler, request, authenticated, live, now_utc_ms),
+    };
+    let Execution {
+        pool,
+        principal: Principal::Company { user, .. },
+        deadline,
+    } = execution
     else {
         return Err(Denial::Forbidden.problem());
     };
     let operation = || response::random_operation().map(OperationId);
     Ok(match company {
         CompanyHandler::V031 => {
-            let request = buffered(request, erp_v031_http::MAX_COMMAND_BYTES).await?;
             let context = erp_v031_http::V031Context {
                 contract,
                 authenticated,
@@ -223,7 +370,6 @@ async fn dispatch(
                 .await
         }
         CompanyHandler::V033 => {
-            let request = buffered(request, erp_v033_http::MAX_BODY_BYTES).await?;
             let write = erp_v033_http::Write {
                 pool,
                 principal: user,
@@ -238,13 +384,14 @@ async fn dispatch(
             .await
         }
         CompanyHandler::V034 => {
-            let request = buffered(request, erp_v034_http::MAX_BODY_BYTES).await?;
             let call = erp_v034_http::Call {
                 reducer: contract.reducer,
                 authenticated,
                 live,
                 now_utc_ms,
-                operation: if contract == GroupConsolidationTotalsRequest::CONTRACT {
+                operation: if request.body().is_empty()
+                    || contract == GroupConsolidationTotalsRequest::CONTRACT
+                {
                     None
                 } else {
                     Some(operation().ok_or_else(unavailable)?)
@@ -265,11 +412,47 @@ mod tests {
     use http_body_util::StreamBody;
     use hyper::body::Frame;
     use serde_json::json;
-    use setjoin_contracts::ids::Generation;
+    use setjoin_contracts::{authority::ResourceScope, ids::Generation};
     use setjoin_edge_contract::erp_sidecar_gate::{CompanyScope, ErpSession};
     use std::{collections::BTreeSet, future::ready};
 
     const ON: ErpHttpRouter = ErpHttpRouter { erp_enabled: true };
+    const GATE: ErpCompanyContextAdapter = ErpCompanyContextAdapter { erp_enabled: true };
+    const AUTH: AuthenticatedSession = AuthenticatedSession {
+        session: ErpSession {
+            scope: CompanyScope {
+                tenant_id: 11,
+                company_id: 22,
+                subject_id: 33,
+            },
+            guest: false,
+            issued_at_utc_ms: 100,
+            expires_at_utc_ms: 200,
+        },
+        generation: Generation(7),
+    };
+
+    fn live() -> LiveSession {
+        LiveSession {
+            scope: CompanyTxScope::new(11, 22, 33).unwrap(),
+            generation: AUTH.generation,
+            revoked: false,
+        }
+    }
+
+    // PG principals are sealed. Exercise the same projection used before
+    // dispatch, keeping actor and generation identical for agents and users.
+    fn user(agent: bool) -> CompanyUser {
+        let actor = live().scope.actor;
+        CompanyUser::project(
+            AuthorityKey {
+                actor,
+                scope: ResourceScope::User(actor),
+                generation: AUTH.generation,
+            },
+            agent.then_some("grant-1"),
+        )
+    }
 
     fn unread(method: Method, path: &str) -> Request<Body> {
         type Item = Result<Frame<Bytes>, crate::BoxError>;
@@ -379,10 +562,176 @@ mod tests {
         assert!(body.is_empty());
     }
 
+    async fn rejected_trade(
+        request: Request<Body>,
+        user: Option<CompanyUser>,
+        authenticated: Option<AuthenticatedSession>,
+        live: LiveSession,
+    ) -> Response<Body> {
+        let binding = Binding::Trade {
+            user,
+            authenticated,
+            live: Some(live),
+            now_utc_ms: 100,
+            command: Box::new(|_, _| panic!("rejected request reached trade factory")),
+        };
+        ON.handle(request, &context(), REQUEST_ID, |_| ready(Some(binding)))
+            .await
+    }
+
+    #[tokio::test]
+    async fn mismatched_bindings_and_bootstrap_on_company_handlers_are_forbidden() {
+        let company = Session::Company {
+            authenticated: Some(AUTH),
+            live: Some(live()),
+            now_utc_ms: 100,
+        };
+        let bootstrap = Session::Bootstrap {
+            authenticated: None,
+            live: None,
+            now_utc_ms: 100,
+        };
+        for (contract, handler) in routes() {
+            let path = format!("/erp/{}", contract.reducer);
+            let request = || unread(Method::POST, &path);
+            if !matches!(handler, Handler::V032) {
+                let reply = rejected_trade(request(), Some(user(false)), Some(AUTH), live()).await;
+                assert_problem(reply, 403, "forbidden", "", None, json!({})).await;
+            }
+            let cases = match handler {
+                Handler::V030 => continue,
+                Handler::V032 => {
+                    let reply = rejected_trade(request(), None, Some(AUTH), live()).await;
+                    assert_problem(reply, 401, "unauthorized", "", None, json!({})).await;
+                    vec![(company, Some(user(false)))]
+                }
+                Handler::Company(_) => vec![
+                    (bootstrap, Some(user(false))),
+                    (company, None),
+                    (bootstrap, None),
+                ],
+            };
+            for (session, principal) in cases {
+                let error = prepare_database(&GATE, handler, session, principal, request())
+                    .await
+                    .err()
+                    .expect("mismatched database binding accepted");
+                assert_eq!(error.status(), StatusCode::FORBIDDEN, "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_and_failed_admission_never_poll_the_body() {
+        let pool = setjoin_pg::AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db", 1).unwrap();
+        let revoked = LiveSession {
+            revoked: true,
+            ..live()
+        };
+        for (contract, handler) in routes() {
+            let path = format!("/erp/{}", contract.reducer);
+            for (principal, authenticated, current, company, expected) in [
+                (user(true), Some(AUTH), live(), "22", Denial::InvalidSession),
+                (user(false), None, live(), "22", Denial::InvalidSession),
+                (
+                    user(false),
+                    Some(AUTH),
+                    revoked,
+                    "22",
+                    Denial::InvalidSession,
+                ),
+                (
+                    user(false),
+                    Some(AUTH),
+                    live(),
+                    "02",
+                    Denial::InvalidHeaders,
+                ),
+                (user(false), Some(AUTH), live(), "23", Denial::Forbidden),
+            ] {
+                if contract.migration == 30 && !principal.agent {
+                    continue; // V030 performs its own session and header checks.
+                }
+                let mut request = unread(Method::POST, &path);
+                request
+                    .headers_mut()
+                    .insert("x-tenant-id", "11".parse().unwrap());
+                request
+                    .headers_mut()
+                    .insert("x-company-id", company.parse().unwrap());
+                if matches!(handler, Handler::V032) {
+                    let reply =
+                        rejected_trade(request, Some(principal), authenticated, current).await;
+                    assert_eq!(reply.status(), expected.status(), "{path}");
+                    continue;
+                }
+                let session = Session::Company {
+                    authenticated,
+                    live: Some(current),
+                    now_utc_ms: 100,
+                };
+                let result =
+                    prepare_database(&GATE, handler, session, Some(principal), request).await;
+                if contract.migration == 34
+                    || (contract.migration == 33 && expected == Denial::InvalidSession)
+                {
+                    let Ok(DatabaseRequest::Company {
+                        request,
+                        authenticated,
+                        live,
+                        now_utc_ms,
+                        ..
+                    }) = result
+                    else {
+                        panic!("missing challenge dispatch for {path}");
+                    };
+                    assert!(request.body().is_empty());
+                    assert_eq!(
+                        GATE.admit(request.headers(), authenticated, live, now_utc_ms),
+                        Err(expected)
+                    );
+                    if contract.migration == 34 {
+                        let call = erp_v034_http::Call {
+                            reducer: contract.reducer,
+                            authenticated,
+                            live,
+                            now_utc_ms,
+                            operation: None,
+                            deadline: std::time::Instant::now(),
+                        };
+                        let reply = erp_v034_http::ErpV034Http { context: GATE }
+                            .handle(&request, &call, &pool, None, &context(), REQUEST_ID)
+                            .await;
+                        assert_eq!(reply.status(), expected.status());
+                        if expected == Denial::InvalidSession {
+                            assert_eq!(
+                                reply.headers()[header::WWW_AUTHENTICATE],
+                                "Negotiate, Bearer realm=\"mailserver\""
+                            );
+                        }
+                    }
+                } else {
+                    let error = result.err().expect("denied request admitted");
+                    assert_eq!(error.status(), expected.status(), "{path}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trade_factory_cannot_substitute_an_agent_after_admission() {
+        let check = |command: Option<Option<String>>| direct_command(command, Option::as_deref);
+        assert_eq!(check(None), Ok(None));
+        assert_eq!(check(Some(None)), Ok(Some(None)));
+        for grant in ["grant-1", ""] {
+            assert_eq!(check(Some(Some(grant.into()))), Err(Denial::InvalidSession));
+        }
+    }
+
     #[tokio::test]
     async fn trade_handler_invokes_factory_only_for_admitted_bounded_input() {
         const ORDER: &str = r#"{"tenantId":"11","companyId":"22","orderId":"44"}"#;
-        let scope = CompanyTxScope::new(11, 22, 33).unwrap();
+        let scope = live().scope;
         for (body, status, detail) in [
             (
                 Bytes::from_static(ORDER.as_bytes()),
@@ -404,24 +753,9 @@ mod tests {
                 .unwrap();
             let mut called = false;
             let binding = Binding::Trade {
-                authenticated: Some(AuthenticatedSession {
-                    session: ErpSession {
-                        scope: CompanyScope {
-                            tenant_id: 11,
-                            company_id: 22,
-                            subject_id: 33,
-                        },
-                        guest: false,
-                        issued_at_utc_ms: 100,
-                        expires_at_utc_ms: 200,
-                    },
-                    generation: Generation(7),
-                }),
-                live: Some(LiveSession {
-                    scope,
-                    generation: Generation(7),
-                    revoked: false,
-                }),
+                user: Some(user(false)),
+                authenticated: Some(AUTH),
+                live: Some(live()),
                 now_utc_ms: 100,
                 command: Box::new(|admitted, bytes| {
                     assert_eq!(admitted, scope);
