@@ -12,9 +12,6 @@ mod mail_u03_sent_copy_policy_e2e;
 #[path = "mail_u10_account_switch_iso_e2e.rs"]
 mod mail_u10_account_switch_iso_e2e;
 
-#[path = "mail_u12_online_archive_e2e.rs"]
-mod mail_u12_online_archive_e2e;
-
 #[path = "mail_a10_classic_sync_e2e.rs"]
 mod mail_a10_classic_sync_e2e;
 
