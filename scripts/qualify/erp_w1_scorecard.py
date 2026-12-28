@@ -8,7 +8,9 @@ capture authenticity, fixture coverage and the provenance attestations.
 
 The scorecard is the oracle-scorecard UI array. Each row has check, source
 and status (pending, pass or fail). Completed rows also require runId and
-checkedAt (UTC seconds or milliseconds ending in Z).
+checkedAt (UTC seconds or milliseconds ending in Z). Future evidence and
+evidence older than 7 days (604800 seconds) fail. The exact limit passes.
+Use --now with the same UTC format to override the current UTC time.
 
 Fixture file format (see sample() for a complete synthetic producer example)
   {"schema":"setjoin.erp.w1/v1","apps":["Calendar","Chat","Approvals"],
@@ -33,13 +35,14 @@ import hashlib
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = "setjoin.erp.w1/v1"
 APPS = ("Calendar", "Chat", "Approvals")
 ATTESTATIONS = {"offline", "cleanRoom", "zeroLgpl"}
 MAX_BYTES = 16 * 1024 * 1024
+MAX_AGE = timedelta(days=7)
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 EXIT = {"Pass": 0, "Fail": 1, "Pending": 2}
 
@@ -145,7 +148,21 @@ def compare_fixtures(fixtures):
     return outcome
 
 
-def index_rows(rows, *, evidence):
+def parse_utc(stamp, label="--now"):
+    require(
+        isinstance(stamp, str)
+        and re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z", stamp, re.ASCII
+        ),
+        f"{label}: invalid UTC timestamp",
+    )
+    try:
+        return datetime.fromisoformat(stamp)
+    except ValueError:
+        raise Invalid(f"{label}: invalid UTC instant") from None
+
+
+def index_rows(rows, *, evidence, now):
     require(isinstance(rows, list) and len(rows) <= len(CHECKS), "invalid row list")
     indexed = {}
     for entry in rows:
@@ -162,18 +179,9 @@ def index_rows(rows, *, evidence):
             fields.update(("runId", "checkedAt"))
             run = row.get("runId")
             require(type(run) is int and 0 < run < 2**53, f"{check}: invalid runId")
-            stamp = row.get("checkedAt")
-            require(
-                isinstance(stamp, str)
-                and re.fullmatch(
-                    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z", stamp, re.ASCII
-                ),
-                f"{check}: invalid UTC timestamp",
-            )
-            try:
-                datetime.fromisoformat(stamp)
-            except ValueError:
-                raise Invalid(f"{check}: invalid UTC instant") from None
+            checked_at = parse_utc(row.get("checkedAt"), check)
+            require(checked_at <= now, f"{check}: future evidence")
+            require(now - checked_at <= MAX_AGE, f"{check}: expired evidence")
             if evidence:
                 observed = compare_fixtures(row.pop("fixtures", None))
                 require(observed == status, f"{check}: fixture verdict mismatch")
@@ -182,13 +190,15 @@ def index_rows(rows, *, evidence):
     return indexed
 
 
-def qualify(scorecard, fixtures, pin):
+def qualify(scorecard, fixtures, pin, *, now=None):
     """Validate both snapshots before aggregating Fail > Pending > Pass."""
+    if now is None:
+        now = datetime.now(timezone.utc)
     require(sha256(fixtures) == pin, "fixture SHA-256 mismatch")
     bundle = decode(fixtures)
     validate_header(bundle)
-    results = index_rows(bundle["results"], evidence=True)
-    claims = index_rows(decode(scorecard), evidence=False)
+    results = index_rows(bundle["results"], evidence=True, now=now)
+    claims = index_rows(decode(scorecard), evidence=False, now=now)
     rows = []
     counts = dict.fromkeys(("pass", "fail", "pending"), 0)
     for check, source in CHECKS.items():
@@ -212,7 +222,7 @@ def qualify(scorecard, fixtures, pin):
     }
 
 
-def sample():
+def sample(checked_at="2024-02-29T23:59:59.999Z"):
     """Produce synthetic data in memory only for --self-test."""
     rows, results = [], []
     for run, (check, source) in enumerate(CHECKS.items(), start=1):
@@ -221,7 +231,7 @@ def sample():
             "source": source,
             "status": "pass",
             "runId": run,
-            "checkedAt": "2024-02-29T23:59:59.999Z",
+            "checkedAt": checked_at,
         }
         output = sha256(f"{check} output".encode())
         fixture = {
@@ -240,17 +250,19 @@ def sample():
 
 
 def self_test():
+    now = datetime(2024, 3, 1, tzinfo=timezone.utc)
+
     def expect(condition, label):
         if not condition:
             raise AssertionError(label)
 
     def evaluate(rows, bundle):
         data = canonical(bundle)
-        return qualify(canonical(rows), data, sha256(data))
+        return qualify(canonical(rows), data, sha256(data), now=now)
 
     def reject_raw(rows, data, pin):
         try:
-            qualify(rows, data, pin)
+            qualify(rows, data, pin, now=now)
         except Invalid:
             return
         raise AssertionError("accepted invalid evidence")
@@ -259,6 +271,12 @@ def self_test():
         # Re-pin mutations so structural tests exercise more than the pin check.
         data = canonical(bundle)
         reject_raw(canonical(rows), data, sha256(data))
+
+    # Keep claims and pinned results identical so only freshness can reject them.
+    for stamp in ("2024-02-23T00:00:00Z", "2024-03-01T00:00:00Z"):
+        expect(evaluate(*sample(stamp))["status"] == "Pass", stamp)
+    reject(*sample("2024-02-22T23:59:59Z"))  # Seven days plus one second old.
+    reject(*sample("2024-03-01T00:00:01Z"))  # One second in the future.
 
     rows, bundle = sample()
     results = bundle["results"]
@@ -319,8 +337,8 @@ def self_test():
         {"runId": 0},
         {"runId": 1.0},
         {"runId": 2**53},
-        {"checkedAt": "2026-02-29T12:00:00Z"},
-        {"checkedAt": "2026-01-01T12:00:00+00:00"},
+        {"checkedAt": "2024-02-30T12:00:00Z"},
+        {"checkedAt": "2024-02-29T12:00:00+00:00"},
         {"extra": "unexpected"},
     ):
         reject([{**rows[0], **change}], bundle)
@@ -378,7 +396,7 @@ def main():
         prog="erp_w1_scorecard.py",
         usage=(
             "%(prog)s --self-test | "
-            "--scorecard FILE --fixtures FILE --fixtures-sha256 HEX"
+            "--scorecard FILE --fixtures FILE --fixtures-sha256 HEX [--now UTC]"
         ),
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -387,10 +405,14 @@ def main():
     parser.add_argument("--scorecard", required=True, type=Path)
     parser.add_argument("--fixtures", required=True, type=Path)
     parser.add_argument("--fixtures-sha256", required=True, metavar="HEX")
+    parser.add_argument("--now", type=parse_utc, metavar="UTC")
     args = parser.parse_args()
     try:
         report = qualify(
-            read_file(args.scorecard), read_file(args.fixtures), args.fixtures_sha256
+            read_file(args.scorecard),
+            read_file(args.fixtures),
+            args.fixtures_sha256,
+            now=args.now,
         )
     except Invalid as exc:
         report = {"status": "Fail", "reason": str(exc)}
