@@ -101,11 +101,11 @@ impl EasAttachmentFetchAdapter {
                             actor,
                             message_id: issued_message(actor, reference)?,
                         };
+                        let access = current(target, reference).filter(|a| a.allows(actor))?;
                         let part = resolve(target, reference)?;
                         if part.message_id != target.message_id {
                             return None;
                         }
-                        let access = current(target, reference)?;
                         authorized = Some((target, access, part.attachment.prefix, part.read));
                         Some(ResolvedAttachment {
                             tenant_id: part.tenant_id,
@@ -504,17 +504,28 @@ mod tests {
                 revoked: false,
             }),
         };
+        let unreadable = MailboxAccess::Shared {
+            grant: Some(fetch::SharedGrant {
+                grantee: ACTOR,
+                can_read_attachments: false,
+                revoked: false,
+            }),
+        };
+        let foreign = MailboxAccess::Personal { owner_user_id: 8 };
         for (tenant_id, mailbox_id, message_id, access, size_bytes, budget, status) in [
             (3, 17, id, live, 5, 5, 404),
             (2, 18, id, live, 5, 5, 404),
             (2, 17, other, live, 5, 5, 404),
             (2, 17, id, missing, 5, 5, 404),
             (2, 17, id, wrong_user, 5, 5, 404),
+            (2, 17, id, unreadable, 5, 5, 404),
+            (2, 17, id, foreign, 5, 5, 404),
             (2, 17, id, shared(true), 5, 5, 404),
             (2, 17, id, live, 3, 5, 416),
             (2, 17, id, live, fetch::MAX_ATTACHMENT_BYTES + 1, 5, 413),
             (2, 17, id, live, 5, 2, 413),
         ] {
+            let resolved = Cell::new(false);
             let read = Cell::new(false);
             let mut context = session(&device);
             context.max_transfer_bytes = budget;
@@ -525,6 +536,7 @@ mod tests {
                     target.actor,
                     |_, _| Some(id),
                     |_, _| {
+                        resolved.set(true);
                         Some(MessageAttachment {
                             tenant_id,
                             message_id,
@@ -543,6 +555,7 @@ mod tests {
                 )
                 .await;
             check(result, status, b"").await?;
+            assert_eq!(resolved.get(), access == live);
             assert!(!read.get());
         }
         Ok(())
@@ -584,6 +597,7 @@ mod tests {
                         Some(target.message_id)
                     },
                     |bound, reference| {
+                        assert!(!revoked.get());
                         assert_eq!((bound.actor, reference), (ACTOR, "part"));
                         Some(MessageAttachment {
                             message_id: target.message_id,

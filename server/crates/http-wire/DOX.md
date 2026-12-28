@@ -145,6 +145,10 @@ MeetingResponse rejects either proposed time, including on tentative replies.
 ItemOperations and GetAttachment accept only opaque ASCII references matching
 `[A-Za-z0-9_-]+`. Once both endpoints pass validation, a span exceeding the
 wire transfer limit fails before lookup with `TransferTooLarge`.
+Use [`MailboxAccess::allows`](src/eas_attachment_fetch.rs) before resolving
+attachment metadata. `FetchRequest::plan_for` checks the same permission
+and binds the resolved tenant and mailbox. The [scoped adapter](../http-adapters/DOX.md#activesync-secondary-commands-1562)
+rechecks the live grant before publishing bytes.
 See [device admission](../domains/devices/DOX.md#activesync-attachment-admission-1562).
 
 Settings rejects controls, line and paragraph separators, U+FFFE, U+FFFF,

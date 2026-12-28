@@ -15,7 +15,7 @@ use setjoin_authz::principals::{DelegatePermission, MailboxAuthority};
 use setjoin_contracts::ids::ActorId;
 use setjoin_http_wire::{
     eas_meeting_response::{Invitation, MeetingResponse},
-    eas_oof_and_settings as settings,
+    eas_oof_and_settings::{self as settings, ExternalAudience},
     eas_policy::DeviceState,
     eas_provision as provision,
     eas_smart_reply_mime::Owner,
@@ -27,42 +27,55 @@ use std::borrow::Cow;
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const MAX_QUERY_BYTES: usize = 4096;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 /// Fresh store evidence for the authenticated user in the represented mailbox.
-/// The mailbox owner, not the delegate, owns the attendee copy.
+/// Shared mailboxes can have no owning user.
 pub struct MailboxGrant<'a> {
     pub grantee: Owner,
-    pub owner_user_id: ActorId,
+    pub owner_user_id: Option<ActorId>,
     pub authority: &'a MailboxAuthority,
     pub revoked: bool,
 }
 
+fn valid_actor(actor: Owner) -> bool {
+    actor.tenant_id > 0 && actor.mailbox_id > 0 && actor.user_id > 0
+}
+
 impl MailboxGrant<'_> {
-    fn owner_for(&self, actor: Owner, command: &Command<'_>) -> Option<Owner> {
-        if self.revoked
-            || self.grantee != actor
-            || self.authority.is_owner() != (self.owner_user_id.get() == actor.user_id)
-        {
+    fn matches(&self, actor: Owner) -> bool {
+        !self.revoked
+            && self.grantee == actor
+            && self.authority.is_owner()
+                == (self.owner_user_id.map(ActorId::get) == Some(actor.user_id))
+    }
+
+    fn executor_for(&self, actor: Owner, command: &Command<'_>) -> Option<Owner> {
+        if !self.matches(actor) {
             return None;
         }
-        let permitted = match command {
-            // Only the explicit calendar grant admits a delegate in this profile.
-            Command::MeetingResponse(_) => self.authority.has(DelegatePermission::ManageCalendar),
-            Command::SendMail { .. } => self.authority.can_send_as(),
-            _ => false,
-        };
-        permitted.then_some(Owner {
-            user_id: self.owner_user_id.get(),
-            ..actor
-        })
+        match command {
+            Command::MeetingResponse(_) => {
+                if !self.authority.has(DelegatePermission::ManageCalendar) {
+                    return None;
+                }
+                Some(Owner {
+                    user_id: self.owner_user_id?.get(),
+                    ..actor
+                })
+            }
+            Command::SendMail { .. } if self.authority.can_send_as() => Some(actor),
+            _ => None,
+        }
     }
 }
 
 /// Use inside the dispatcher's Mailbox::command callback for these two writes.
 /// Serialize lookup and execution with revocation. The writer consumes the
 /// pending invitation or records the ClientId with the send in that transaction.
-/// SendMail here submits as the mailbox, never on behalf of another sender.
+/// Execute MeetingResponse against the attendee copy's owner. SendMail
+/// submits as the represented mailbox with the authenticated actor for audit.
 pub fn execute_command<'a, 'store>(
     actor: Owner,
     command: Command<'a>,
@@ -70,21 +83,21 @@ pub fn execute_command<'a, 'store>(
     invitation: impl FnOnce(Owner, MeetingResponse<'a>) -> Option<Invitation<'store>>,
     execute: impl FnOnce(Owner, Command<'a>) -> Option<CommandReply<'store>>,
 ) -> Option<CommandReply<'store>> {
-    if actor.tenant_id <= 0 || actor.mailbox_id <= 0 || actor.user_id <= 0 {
+    if !valid_actor(actor) {
         return None;
     }
-    let owner = live(actor)?.owner_for(actor, &command)?;
+    let executor = live(actor)?.executor_for(actor, &command)?;
     if let Command::MeetingResponse(answer) = &command {
         answer.validate().ok()?;
         answer
-            .validate_for(owner, &invitation(owner, *answer)?)
+            .validate_for(executor, &invitation(executor, *answer)?)
             .ok()?;
         // The lookup may have crossed a grant change. Never switch owners.
-        if live(actor)?.owner_for(actor, &command)? != owner {
+        if live(actor)?.executor_for(actor, &command)? != executor {
             return None;
         }
     }
-    execute(owner, command)
+    execute(executor, command)
 }
 
 #[derive(Default)]
@@ -212,12 +225,21 @@ fn plain_message<'a>(
     })
 }
 
-fn validate_get(reply: &settings::GetResponse<'_>) -> Result<(), StatusCode> {
+fn validate_get(
+    reply: &settings::GetResponse<'_>,
+    max_external: ExternalAudience,
+) -> Result<(), StatusCode> {
     let (stored, html) = match reply {
         settings::GetResponse::Text(s) => (s, false),
         settings::GetResponse::SanitizedHtml(s) => (s, true),
         settings::GetResponse::UserInformation(_) => return Ok(()),
     };
+    if stored.external_audience != ExternalAudience::None
+        && max_external != ExternalAudience::All
+        && stored.external_audience != max_external
+    {
+        return Err(DENIED);
+    }
     if !valid_window(stored.duration, jiff::Timestamp::now(), false) {
         return Err(UNAVAILABLE);
     }
@@ -259,32 +281,55 @@ impl EasOofSettingsAdapter {
         let response = command::EasCommandAdapter { enabled: true }
             .handle(request, Some(session), |op| {
                 denied = true;
-                execute_command(actor, op, live, invitation, |owner, op| {
+                execute_command(actor, op, live, invitation, |executor, op| {
                     denied = false;
-                    execute(owner, op)
+                    execute(executor, op)
                 })
             })
             .await;
         if denied {
-            Self::response(Err(StatusCode::FORBIDDEN))
+            Self::response(Err(DENIED))
         } else {
             response
         }
     }
 
-    /// The host must authorize the operation, store replies as text, and report
-    /// SetCommitted only after a known commit. Apply any intervening policy
-    /// changes and refresh trusted evidence on the same session before returning.
-    pub async fn handle<'a, 's, 'p>(
+    /// Resolve the authenticated owner's grant on both sides of Settings I/O.
+    /// Serialize revocation and tenant policy changes with the operation.
+    /// Store replies as text, refresh trusted device evidence before returning
+    /// and report SetCommitted only after a known commit.
+    pub async fn handle_scoped<'a, 's, 'p, 'store>(
         &self,
         request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
         session: Option<Session<'s, 'p>>,
+        actor: Owner,
+        max_external: ExternalAudience,
+        mut live: impl FnMut(Owner) -> Option<MailboxGrant<'store>>,
         execute: impl FnOnce(settings::Operation<'_>, &mut Session<'s, 'p>) -> Option<Reply<'a>>,
     ) -> Response<Body> {
         let result = match session {
             _ if !self.enabled => Err(StatusCode::NOT_FOUND),
             None => Err(StatusCode::UNAUTHORIZED),
-            Some(mut session) => session.process(request, execute).await,
+            Some(mut session) => {
+                let mut require_owner = || {
+                    if !valid_actor(actor) {
+                        return Err(DENIED);
+                    }
+                    let grant = live(actor).ok_or(DENIED)?;
+                    if !grant.matches(actor) || !grant.authority.is_owner() {
+                        return Err(DENIED);
+                    }
+                    Ok(())
+                };
+                session
+                    .process(request, max_external, |op, session| {
+                        require_owner()?;
+                        let reply = execute(op, session);
+                        require_owner()?;
+                        reply.ok_or(UNAVAILABLE)
+                    })
+                    .await
+            }
         };
         Self::response(result)
     }
@@ -360,7 +405,8 @@ impl Session<'_, '_> {
     async fn process<'a>(
         &mut self,
         mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
-        execute: impl FnOnce(settings::Operation<'_>, &mut Self) -> Option<Reply<'a>>,
+        max_external: ExternalAudience,
+        execute: impl FnOnce(settings::Operation<'_>, &mut Self) -> Result<Reply<'a>, StatusCode>,
     ) -> Result<Vec<u8>, StatusCode> {
         check_command(&request, &["Settings"])?;
         // Zero is never issued. Even a missing or ambiguous key must let
@@ -380,10 +426,16 @@ impl Session<'_, '_> {
                 413 => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => BAD,
             })?;
-        let command = match settings::decode_request(&bytes, self.provisioner, key, &self.evidence)
-        {
+        let command = match settings::decode_request_with_policy(
+            &bytes,
+            self.provisioner,
+            key,
+            &self.evidence,
+            max_external,
+        ) {
             Ok(command) => command,
             Err(settings::Error::Provision(error)) => return self.policy_error(error),
+            Err(settings::Error::ExternalReplyDenied) => return Err(DENIED),
             Err(settings::Error::TooLarge | settings::Error::ReplyTooLarge) => {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
@@ -415,8 +467,7 @@ impl Session<'_, '_> {
                 )
             }
             other => execute(other, self),
-        }
-        .ok_or(UNAVAILABLE)?;
+        }?;
         // Both encoders consume the verified request, recheck its original
         // key and reject a mismatched operation or representation.
         let encoded = match reply {
@@ -424,7 +475,7 @@ impl Session<'_, '_> {
                 if let Err(error) = self.provisioner.verify(key, &self.evidence) {
                     return self.policy_error(error);
                 }
-                validate_get(&reply)?;
+                validate_get(&reply, max_external)?;
                 command.encode_get_response(self.provisioner, &self.evidence, reply)
             }
             Reply::SetCommitted => command.encode_set_response(self.provisioner, &self.evidence),
@@ -438,7 +489,7 @@ impl Session<'_, '_> {
 
     fn policy_error(&mut self, error: provision::Error) -> Result<Vec<u8>, StatusCode> {
         if error != provision::Error::WipePending {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(DENIED);
         }
         // Record issuance in the provisioner. Only Provision may accept an ACK.
         match self
@@ -611,10 +662,34 @@ mod tests {
     ) -> Option<MailboxGrant<'_>> {
         Some(MailboxGrant {
             grantee: actor,
-            owner_user_id: ActorId::new(OWNER.user_id).ok()?,
+            owner_user_id: Some(ActorId::new(OWNER.user_id).ok()?),
             authority,
             revoked,
         })
+    }
+
+    fn owner_grant(actor: Owner) -> Option<MailboxGrant<'static>> {
+        grant(actor, &MailboxAuthority::Owner, false)
+    }
+
+    impl EasOofSettingsAdapter {
+        // Exercise the same scoped path for the device and codec fixtures.
+        async fn handle<'a, 's, 'p>(
+            &self,
+            request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+            session: Option<Session<'s, 'p>>,
+            execute: impl FnOnce(Operation<'_>, &mut Session<'s, 'p>) -> Option<Reply<'a>>,
+        ) -> Response<Body> {
+            self.handle_scoped(
+                request,
+                session,
+                OWNER,
+                ExternalAudience::None,
+                owner_grant,
+                execute,
+            )
+            .await
+        }
     }
 
     #[test]
@@ -646,6 +721,7 @@ mod tests {
         assert!(run(DELEGATE, &calendar, false, PENDING));
         assert!(!run(DELEGATE, &calendar, true, PENDING));
         assert!(!run(DELEGATE, &MailboxAuthority::Owner, false, PENDING));
+        assert!(!run(OWNER, &calendar, false, PENDING));
         for right in [Read, SendAs, FullAccess] {
             assert!(!run(
                 DELEGATE,
@@ -680,6 +756,26 @@ mod tests {
         ] {
             assert!(!run(DELEGATE, &calendar, false, stored));
         }
+    }
+
+    #[test]
+    fn ownerless_mailbox_has_no_attendee_copy_to_resolve() {
+        let calendar = MailboxAuthority::Delegated([DelegatePermission::ManageCalendar].into());
+        let result = execute_command(
+            DELEGATE,
+            Command::MeetingResponse(ANSWER),
+            |grantee| {
+                Some(MailboxGrant {
+                    grantee,
+                    owner_user_id: None,
+                    authority: &calendar,
+                    revoked: false,
+                })
+            },
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert!(result.is_none());
     }
 
     #[tokio::test]
@@ -750,6 +846,7 @@ mod tests {
         for (right, revoked, allowed) in [
             (SendAs, false, true),
             (SendAs, true, false),
+            (DelegatePermission::FullAccess, false, false),
             (ManageCalendar, false, false),
             (SendOnBehalf, false, false),
         ] {
@@ -763,8 +860,8 @@ mod tests {
                 },
                 |actor| grant(actor, &authority, revoked),
                 |_, _| None,
-                |owner, _| {
-                    assert_eq!(owner, OWNER);
+                |actor, _| {
+                    assert_eq!(actor, DELEGATE);
                     sent.set(sent.get() + 1);
                     Some(CommandReply::Sent)
                 },
@@ -772,6 +869,69 @@ mod tests {
             assert_eq!(matches!(reply, Some(CommandReply::Sent)), allowed);
         }
         assert_eq!(sent.get(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_mail_wbxml_preserves_the_delegate_for_an_ownerless_mailbox() -> TestResult {
+        use DelegatePermission::{FullAccess, SendAs};
+        const MIME: &[u8] = b"To: a@example.org\r\n\r\nthanks";
+        let body = [
+            &b"\x03\x01\x6a\0\0\x15\x45\x51\x03send-1\0\x01"[..],
+            &[0x50, 0xc3, u8::try_from(MIME.len())?],
+            MIME,
+            b"\x01\x01",
+        ]
+        .concat();
+        let mut device = active()?;
+        for (right, revoked, status) in [
+            (SendAs, false, 200),
+            (FullAccess, false, 403),
+            (SendAs, true, 403),
+        ] {
+            let mut request = post(body.clone());
+            *request.uri_mut() = hyper::Uri::from_static("/?Cmd=SendMail&User=ignored");
+            let session = command::Session {
+                provisioner: &mut device,
+                evidence: EVIDENCE,
+                folder_key: setjoin_http_wire::eas_sync::SyncKey(7),
+                folders: &[],
+                gal_scope: None,
+            };
+            let authority = MailboxAuthority::Delegated([right].into());
+            let mut sent = false;
+            let response = ON
+                .handle_command(
+                    request,
+                    Some((DELEGATE, session)),
+                    |grantee| {
+                        assert_eq!(grantee, DELEGATE);
+                        Some(MailboxGrant {
+                            grantee,
+                            owner_user_id: None,
+                            authority: &authority,
+                            revoked,
+                        })
+                    },
+                    |_, _| unreachable!(),
+                    |actor, op| {
+                        assert_eq!(actor, DELEGATE);
+                        let Command::SendMail {
+                            client_id, mime, ..
+                        } = op
+                        else {
+                            return None;
+                        };
+                        assert_eq!((client_id.as_str(), mime), ("send-1", MIME));
+                        sent = true;
+                        Some(CommandReply::Sent)
+                    },
+                )
+                .await;
+            assert_eq!(response.status(), status);
+            assert!(response.into_body().collect().await?.to_bytes().is_empty());
+            assert_eq!(sent, status == 200);
+        }
         Ok(())
     }
 
@@ -790,6 +950,128 @@ mod tests {
         assert!(!accepts("2027-12-31T23:59:59Z", start));
         assert!(!accepts("2027-12-31T23:59:59Z", "2029-01-01T00:00:00Z"));
         assert!(!valid_window(None, now, true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_requires_a_live_matching_owner_before_execution() -> TestResult {
+        let mut device = active()?;
+        let delegated = MailboxAuthority::Delegated([DelegatePermission::FullAccess].into());
+        let called = Cell::new(false);
+        let foreign_tenant = Owner {
+            tenant_id: 8,
+            ..OWNER
+        };
+        let foreign_mailbox = Owner {
+            mailbox_id: 8,
+            ..OWNER
+        };
+        let invalid = Owner {
+            tenant_id: 0,
+            ..OWNER
+        };
+        for (actor, mut evidence) in [
+            (OWNER, None),
+            (invalid, owner_grant(invalid)),
+            (OWNER, grant(OWNER, &MailboxAuthority::Owner, true)),
+            (OWNER, owner_grant(foreign_tenant)),
+            (OWNER, owner_grant(foreign_mailbox)),
+            (DELEGATE, owner_grant(DELEGATE)),
+            (DELEGATE, grant(DELEGATE, &delegated, false)),
+        ] {
+            let response = ON
+                .handle_scoped(
+                    post(SET),
+                    Some(session(&mut device)),
+                    actor,
+                    ExternalAudience::None,
+                    |_| evidence.take(),
+                    unexpected(&called),
+                )
+                .await;
+            check(response, 403).await?;
+        }
+        assert!(!called.get());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_revocation_withholds_get_and_set_even_on_store_failure() -> TestResult {
+        let mut device = active()?;
+        for (request, result) in [
+            (GET, Some(Reply::Get(GetResponse::Text(STORED)))),
+            (SET, Some(Reply::SetCommitted)),
+            (SET, None),
+        ] {
+            let revoked = Cell::new(false);
+            let response = ON
+                .handle_scoped(
+                    post(request),
+                    Some(session(&mut device)),
+                    OWNER,
+                    ExternalAudience::None,
+                    |actor| {
+                        assert_eq!(actor, OWNER);
+                        grant(actor, &MailboxAuthority::Owner, revoked.get())
+                    },
+                    |_, _| {
+                        revoked.set(true);
+                        result
+                    },
+                )
+                .await;
+            check(response, 403).await?;
+            assert!(revoked.get());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_uses_the_tenant_external_audience_ceiling() -> TestResult {
+        const KNOWN: &[u8] = b"\x03\x01\x6a\0\0\x12\x45\x49\x48\x4a\x031\0\x01\
+            \x4d\x0e\x51\x031\0\x01\x52\x03staff\0\x01\x53\x03TEXT\0\x01\x01\
+            \x4d\x0f\x51\x031\0\x01\x52\x03away\0\x01\x53\x03TEXT\0\x01\x01\x01\x01\x01";
+        let mut device = active()?;
+        for (ceiling, status) in [
+            (ExternalAudience::None, 403),
+            (ExternalAudience::Known, 200),
+            (ExternalAudience::All, 200),
+        ] {
+            let mut committed = false;
+            let response = ON
+                .handle_scoped(
+                    post(KNOWN),
+                    Some(session(&mut device)),
+                    OWNER,
+                    ceiling,
+                    owner_grant,
+                    |op, _| {
+                        let Operation::Set(set) = op else { return None };
+                        assert_eq!(set.external_audience(), Ok(ExternalAudience::Known));
+                        committed = true;
+                        Some(Reply::SetCommitted)
+                    },
+                )
+                .await;
+            check(response, status).await?;
+            assert_eq!(committed, status == 200);
+        }
+        let stored = OofSettings {
+            external_audience: ExternalAudience::All,
+            external_reply: STORED.internal_reply,
+            ..STORED
+        };
+        let response = ON
+            .handle_scoped(
+                post(GET),
+                Some(session(&mut device)),
+                OWNER,
+                ExternalAudience::Known,
+                owner_grant,
+                |_, _| Some(Reply::Get(GetResponse::Text(stored))),
+            )
+            .await;
+        check(response, 403).await?;
         Ok(())
     }
 
