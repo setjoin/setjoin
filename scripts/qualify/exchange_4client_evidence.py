@@ -467,9 +467,7 @@ def self_test():
             cells(result["required"])
             == [(c, j) for c in required_clients for j in journeys]
         )
-        check(
-            cells(result["informational"]) == [("IosMailProbe", j) for j in journeys]
-        )
+        check(cells(result["informational"]) == [("IosMailProbe", j) for j in journeys])
         all_records = result["required"] + result["informational"]
         check(all_records == json.loads(raw)["records"])
         for other in TOPOLOGY:
