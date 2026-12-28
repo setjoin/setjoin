@@ -82,12 +82,12 @@ export type EmailAction =
  * on the toast's Undo, calls `store.undo(snapshot)`.
  *
  * - `prevMailboxIds` set → undo restores the email's prior location set.
- * - For thread archives and mutes, `threadPatch` carries the per-email inverse.
+ * - Thread archive restores only the removed location. Mute restores the prior sets.
  */
 export interface Snapshot {
 	emailId: string;
 	prevMailboxIds?: Record<string, boolean>;
-	/** Per-email inverse mailboxId patch for thread-wide actions. */
+	archived?: { location: string; ids: string[] };
 	threadPatch?: Record<string, Record<string, boolean>>;
 }
 
@@ -257,8 +257,11 @@ export class EmailActionStore {
 			this.#usedUndo.add(snap);
 			const scope = this.#undoScopes.get(snap) ?? this.capture(() => true);
 			requireCurrent(scope.current);
-			const update: Record<string, { mailboxIds: Record<string, boolean> }> = {};
-			if (snap.threadPatch) {
+			const update: Record<string, unknown> = Object.create(null);
+			if (snap.archived) {
+				const { location, ids } = snap.archived;
+				for (const id of ids) update[id] = { [`mailboxIds/${location}`]: true };
+			} else if (snap.threadPatch) {
 				for (const [id, ids] of Object.entries(snap.threadPatch)) update[id] = { mailboxIds: ids };
 			} else if (snap.prevMailboxIds) {
 				update[snap.emailId] = { mailboxIds: snap.prevMailboxIds };
@@ -332,7 +335,6 @@ export class EmailActionStore {
 		}
 
 		// Validate the whole read before any writes. Email/get can omit vanished rows.
-		const previous: Record<string, Record<string, boolean>> = Object.create(null);
 		const update: Record<string, unknown> = Object.create(null);
 		for (let i = 0; i < ids.length; i += THREAD_BATCH_SIZE) {
 			const batch = ids.slice(i, i + THREAD_BATCH_SIZE);
@@ -345,7 +347,6 @@ export class EmailActionStore {
 					typeof boxes !== 'object' || Array.isArray(boxes) ||
 					!Object.values(boxes).every(value => value === true)) throw new MailWriteIssue('unknown');
 				if (boxes[location] !== true) continue;
-				previous[row.id] = { ...boxes };
 				// Remove only this location, preserving labels added since Email/get.
 				update[row.id] = { [`mailboxIds/${location}`]: null };
 			}
@@ -357,7 +358,7 @@ export class EmailActionStore {
 		const selected = this.host.selectedEmail;
 		if (selected && Object.hasOwn(update, selected.id)) this.clearIfSelected(selected.id);
 		await this.host.loadEmails();
-		return { emailId: email.id, threadPatch: previous };
+		return { emailId: email.id, archived: { location, ids: Object.keys(update) } };
 	}
 
 	private async archive(scope: Scope, email: Email, threadId?: string): Promise<Snapshot | PendingEdit | null> {

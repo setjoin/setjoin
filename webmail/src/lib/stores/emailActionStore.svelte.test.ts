@@ -190,7 +190,7 @@ describe('EmailActionStore.dispatch — archive thread', () => {
 		return { host, store, email, ids, archive };
 	}
 
-	it('archives off-page Inbox members and undoes from fresh labels without changing Sent or Trash', async () => {
+	it('undoes only Inbox removal so later label additions and removals survive on and off page', async () => {
 		const { host, store, ids, archive } = conversation(4);
 		emailGet.mockResolvedValueOnce([
 			em('e2', { threadId: 'thread', mailboxIds: { 'mb-inbox': true, 'mb-finance': true } }),
@@ -210,16 +210,26 @@ describe('EmailActionStore.dispatch — archive thread', () => {
 		expect(host.mutating.size).toBe(0);
 		await store.undo(snap!);
 		expect(emailSet).toHaveBeenLastCalledWith(null, {
-			e1: { mailboxIds: { 'mb-inbox': true, 'mb-other': true } },
-			e2: { mailboxIds: { 'mb-inbox': true, 'mb-finance': true } },
+			e1: { 'mailboxIds/mb-inbox': true },
+			e2: { 'mailboxIds/mb-inbox': true },
 		}, null, 'shared-1', { current: expect.any(Function) });
+		await store.undo(snap!);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+	});
+
+	it('does not restore a thread in another mailbox session', async () => {
+		const { host, store, archive } = conversation(2);
+		const snap = asSnap(await archive());
+		host.accountOverride = 'next';
+		await store.undo(snap!);
+		expect(emailSet).toHaveBeenCalledTimes(1);
 	});
 
 	it('bounds reads, writes and Undo and confirms every member across batches', async () => {
 		const { store, ids, archive } = conversation(257);
 		const snap = asSnap(await archive());
 		expect(emailGet.mock.calls.map(([batch]) => batch.length)).toEqual([128, 128, 1]);
-		expect(Object.keys(snap!.threadPatch!)).toEqual(ids);
+		expect(snap!.archived).toEqual({ location: 'mb-inbox', ids });
 		await store.undo(snap!);
 		const batches = emailSet.mock.calls.map(([, update]) => Object.keys(update));
 		expect(batches.map(batch => batch.length)).toEqual([128, 128, 1, 128, 128, 1]);
