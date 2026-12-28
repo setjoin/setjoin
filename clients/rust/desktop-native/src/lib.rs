@@ -14,6 +14,8 @@
 
 use napi_derive::napi;
 
+pub mod dpv_delete_guard;
+
 /// Rust-only Office admission. No change to the exported bridge.
 pub mod native_handoff;
 
