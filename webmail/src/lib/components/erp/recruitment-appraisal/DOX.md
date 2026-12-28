@@ -1,8 +1,8 @@
-# Recruitment and appraisal preview (#1983)
+# Recruitment and performance reviews
 
-`RecruitmentAppraisal.svelte` renders only with `enabled={true}`. The host supplies
-`scope`, `records` and an optional synchronous `onPreview` callback. The preview
-has no route, storage, network calls or write authority.
+`RecruitmentAppraisal.svelte` renders the preview (#1983) only with `enabled={true}`.
+The host supplies `scope`, `records` and an optional synchronous `onPreview` callback.
+The preview has no route, storage, network calls or write authority.
 
 ## Privacy boundary
 

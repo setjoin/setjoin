@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svel
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
+import guide from './DOX.md?raw';
 import RecruitmentAppraisal from './RecruitmentAppraisal.svelte';
 import { appraisal, candidate, scope } from './review.fixtures';
 import type { ReviewIntent, ReviewScope } from './review';
@@ -44,6 +45,13 @@ async function expectFreshDraft() {
 }
 
 describe('RecruitmentAppraisal preview', () => {
+	it('uses the preview’s accessible name as the component guide heading', () => {
+		render(RecruitmentAppraisal, props);
+		const title = 'Recruitment and performance reviews';
+		expect(screen.getByRole('region')).toHaveAccessibleName(title);
+		expect(guide.split(/\r?\n/, 1)[0]).toBe(`# ${title}`);
+	});
+
 	it('renders nothing by default even with an authorized snapshot', () => {
 		const { container } = render(RecruitmentAppraisal, { scope, records: [candidate] });
 		expect(container.childElementCount).toBe(0);
