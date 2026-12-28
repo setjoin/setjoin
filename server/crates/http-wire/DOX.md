@@ -11,6 +11,11 @@ profile can authorize impersonation headers. Field decoding and target
 authorization remain with the selected codec and host.
 ## ActiveSync mail, Search and Ping
 
+[`DeviceState::sync_commands`](src/eas_sync.rs) validates live targets and Add
+receipts. The [enrolled Sync adapter](../http-adapters/DOX.md#activesync-folder-and-item-synchronization-1560)
+uses `ApplicationData::validate` for Changes against authorized tombstones
+before returning per-item status 8. Keep tombstones out of the live ID set.
+
 [ComposeMail](src/eas_meeting_response.rs) validates the complete OPAQUE
 message for SendMail, SmartReply and SmartForward. The MIME limit is 16 MiB
 within the WBXML transport limit. Allow 32 KiB of CRLF headers, 998 bytes

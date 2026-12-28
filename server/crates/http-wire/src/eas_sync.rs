@@ -209,7 +209,8 @@ fn valid_field(value: &str) -> bool {
 }
 
 impl ApplicationData<'_> {
-    fn validate(self, class: CollectionClass, adding: bool) -> Result<(), Error> {
+    /// Check class and field constraints even when a tombstone precludes a write.
+    pub fn validate(self, class: CollectionClass, adding: bool) -> Result<(), Error> {
         let valid = match (class, self) {
             (CollectionClass::Mail, Self::Mail { subject, read }) => {
                 subject.is_none_or(valid_field)

@@ -34,8 +34,8 @@ const MAX_COMMAND_BYTES: usize = 8192;
 pub const MAX_GAL_MATCHES: usize = 4096;
 type Result<T> = std::result::Result<T, StatusCode>;
 
-/// Request extension supplied by the authenticated host. Change the grant
-/// generation on revocation, including changes to item visibility.
+/// Request extension supplied by the authenticated host. Bump the grant
+/// generation on policy rotation, revocation or changes to item visibility.
 #[derive(Clone)]
 pub struct SyncContext {
     pub binding: DeviceBinding,
@@ -449,17 +449,19 @@ async fn process<'a>(
             if cmd != expected {
                 return Err(BAD);
             }
-            if req.command == folder::Command::FolderSync {
-                if let Some(context) = request.extensions().get::<SyncContext>() {
-                    let exchange = Exchange {
-                        context,
-                        previous: req.sync_key,
-                        version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
-                        policy: key,
-                        bytes: &bytes,
-                    };
-                    return folder_sync(exchange, req, session.folder_key, session.folders);
+            if let Some(context) = request.extensions().get::<SyncContext>() {
+                // The legacy callback cannot advance the enrolled hierarchy checkpoint.
+                if req.command != folder::Command::FolderSync {
+                    return Err(DENIED);
                 }
+                let exchange = Exchange {
+                    context,
+                    previous: req.sync_key,
+                    version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
+                    policy: key,
+                    bytes: &bytes,
+                };
+                return folder_sync(exchange, req, session.folder_key, session.folders);
             }
             // Checks the cursor and authoritative types 2..=11 | 18 | 19,
             // including protected descendants of a deleted user folder.

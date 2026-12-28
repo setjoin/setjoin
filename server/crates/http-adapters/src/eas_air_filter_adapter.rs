@@ -67,8 +67,9 @@ pub struct Snapshot<'a> {
 
 /// One ordered net delta from the same grant and checkpoint as collection.
 /// Include live targets and Add receipts in collection. Only authorized
-/// tombstones may reference absent IDs. For a continuation load the pending
-/// changes in order, with the original now and options.
+/// tombstones may reference absent IDs. For a continuation load only the
+/// pending changes in order, with the original now and options. These have
+/// already passed filtering and conflict resolution.
 pub struct ItemSnapshot<'a> {
     pub collection: sync::Collection<'a>,
     pub changes: Vec<ServerChange<'a>>,
@@ -553,6 +554,15 @@ fn application<'a>(
     }
 }
 
+fn command_target(command: SyncCommand<'_>) -> Option<(u8, &str)> {
+    match command {
+        SyncCommand::Change { server_id, .. } => Some((CHANGE, server_id)),
+        SyncCommand::Delete { server_id } => Some((DELETE, server_id)),
+        SyncCommand::SoftDelete { server_id } => Some((SOFT_DELETE, server_id)),
+        SyncCommand::Add { .. } => None,
+    }
+}
+
 fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Result<Vec<u8>> {
     let mut state = exchange.checkpoint()?;
     let Batch {
@@ -611,6 +621,35 @@ fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Resu
     {
         return Err(UNAVAILABLE);
     }
+    let server = snapshot.server_changes(options, continuation.is_some())?;
+    // Only an authorized tombstone proves an absent target belonged to this
+    // collection. Leave unknown IDs and Add receipts to the live-target planner.
+    let mut commands = Vec::new();
+    let mut responses = Vec::new();
+    let mut deleted = BTreeSet::new();
+    for &command in request.commands {
+        let tombstone = command_target(command)
+            .filter(|&(_, id)| server.contains_key(id) && !collection.server_ids.contains(id));
+        let Some((tag, target)) = tombstone else {
+            commands.push(command);
+            continue;
+        };
+        if !deleted.insert(target) {
+            return Err(BAD);
+        }
+        if let SyncCommand::Change { data, .. } = command {
+            data.validate(class, false).map_err(|_| BAD)?;
+        }
+        responses.push(node(
+            0,
+            tag,
+            vec![value(SERVER_ID, target), value(STATUS, "8")],
+        ));
+    }
+    let request = sync::SyncRequest {
+        commands: &commands,
+        ..request
+    };
     let plan = match state
         .device
         .sync_commands(state.private_policy, collection, request)
@@ -626,7 +665,8 @@ fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Resu
         Err(_) => return Err(BAD),
     };
     let next = plan.window.sync_key;
-    let (bytes, commit) = reconcile_page(exchange.context, &snapshot, plan, options)?;
+    let (bytes, commit) =
+        reconcile_page(exchange.context, &snapshot, plan, options, server, responses)?;
     let mut receipt = exchange.receipt(next, &bytes);
     if !commit.pending.is_empty() {
         receipt.continuation = Some((options, snapshot.now));
@@ -685,11 +725,40 @@ impl<'a> ServerChange<'a> {
     }
 }
 
+impl<'a> ItemSnapshot<'a> {
+    fn server_changes(
+        &self,
+        options: air::SyncOptions,
+        continuing: bool,
+    ) -> Result<BTreeMap<&'a str, bool>> {
+        let mut server = BTreeMap::new();
+        let cutoff = options.filter_type.cutoff(self.now);
+        for change in &self.changes {
+            let target = change.server_id;
+            let live = match change.command {
+                ServerCommand::Add(_) | ServerCommand::Change(_) => true,
+                ServerCommand::Delete | ServerCommand::SoftDelete => false,
+            };
+            if !valid_id(target) || live != self.collection.server_ids.contains(target) {
+                return Err(UNAVAILABLE);
+            }
+            // Validate pending data again, preserving eligibility for paged server wins.
+            let eligible = change.eligible(self.collection.class, self.now, cutoff)?;
+            if server.insert(target, eligible || continuing).is_some() {
+                return Err(UNAVAILABLE);
+            }
+        }
+        Ok(server)
+    }
+}
+
 fn reconcile_page<'a>(
     context: &SyncContext,
     snapshot: &ItemSnapshot<'a>,
     plan: sync::SyncPlan<'a>,
     options: air::SyncOptions,
+    mut server: BTreeMap<&'a str, bool>,
+    mut responses: Vec<Node<'a>>,
 ) -> Result<(Vec<u8>, ItemCommit<'a>)> {
     let collection = &snapshot.collection;
     let id = collection.collection_id;
@@ -700,27 +769,6 @@ fn reconcile_page<'a>(
         options,
         now: snapshot.now,
     };
-    let mut server = BTreeMap::new();
-    let cutoff = options.filter_type.cutoff(snapshot.now);
-    for change in &snapshot.changes {
-        let target = change.server_id;
-        let live = matches!(
-            change.command,
-            ServerCommand::Add(_) | ServerCommand::Change(_)
-        );
-        if !valid_id(target)
-            || live != collection.server_ids.contains(target)
-            || server
-                .insert(
-                    target,
-                    change.eligible(collection.class, snapshot.now, cutoff)?,
-                )
-                .is_some()
-        {
-            return Err(UNAVAILABLE);
-        }
-    }
-    let mut responses = Vec::new();
     let mut adds = Vec::new();
     let mut targets = BTreeSet::new();
     for action in plan.actions {
@@ -747,12 +795,7 @@ fn reconcile_page<'a>(
                 adds.push((client_id, assigned));
             }
             SyncAction::Apply(cmd) => {
-                let (tag, target) = match cmd {
-                    SyncCommand::Change { server_id, .. } => (CHANGE, server_id),
-                    SyncCommand::Delete { server_id } => (DELETE, server_id),
-                    SyncCommand::SoftDelete { server_id } => (SOFT_DELETE, server_id),
-                    SyncCommand::Add { .. } => return Err(UNAVAILABLE),
-                };
+                let (tag, target) = command_target(cmd).ok_or(UNAVAILABLE)?;
                 if !targets.insert(target.to_owned()) {
                     return Err(BAD);
                 }
@@ -762,6 +805,9 @@ fn reconcile_page<'a>(
                     server.remove(target);
                     commit.mutations.push((target.to_owned(), cmd));
                 } else {
+                    // The client needs the winning version even outside its filter.
+                    let eligible = server.get_mut(target).ok_or(UNAVAILABLE)?;
+                    *eligible = true;
                     responses.push(node(
                         0,
                         tag,
@@ -964,6 +1010,12 @@ mod tests {
             folder_type: 2,
         },
         folder::Folder {
+            server_id: "archive",
+            parent_id: "0",
+            display_name: "Archive",
+            folder_type: 12,
+        },
+        folder::Folder {
             server_id: "cal",
             parent_id: "0",
             display_name: "Calendar",
@@ -1004,6 +1056,7 @@ mod tests {
             assert_eq!(request.sync_key, state.item_key(id));
             let (collection_id, class) = match id {
                 "in" => ("in", CollectionClass::Mail),
+                "archive" => ("archive", CollectionClass::Mail),
                 "cal" => ("cal", CollectionClass::Calendar),
                 "people" => ("people", CollectionClass::Contacts),
                 _ => return None,
@@ -1014,18 +1067,29 @@ mod tests {
             }
             let mut changes = Vec::new();
             if class == CollectionClass::Mail && state.item_key(id) != SyncKey(0) {
-                if state.items.get(id).and_then(|r| r.continuation).is_none() {
-                    changes.push(ServerChange {
-                        server_id: "shared",
-                        command: ServerCommand::Change(&self.mail),
-                        filter_time: Some(self.now),
-                    });
-                }
-                changes.push(ServerChange {
+                let shared = ServerChange {
+                    server_id: "shared",
+                    command: ServerCommand::Change(&self.mail),
+                    filter_time: Some(utc("20261225T000000Z").ok()?),
+                };
+                let gone = ServerChange {
                     server_id: "gone",
-                    command: ServerCommand::Delete,
+                    command: if id == "archive" {
+                        ServerCommand::SoftDelete
+                    } else {
+                        ServerCommand::Delete
+                    },
                     filter_time: None,
-                });
+                };
+                let (first, last) = if id == "archive" {
+                    (gone, shared)
+                } else {
+                    (shared, gone)
+                };
+                if state.items.get(id).and_then(|r| r.continuation).is_none() {
+                    changes.push(first);
+                }
+                changes.push(last);
             } else if class == CollectionClass::Calendar && request.sync_key != SyncKey(0) {
                 changes.push(ServerChange {
                     server_id: "shared",
@@ -1127,14 +1191,33 @@ mod tests {
         key: SyncKey,
         folders: &[folder::Folder<'_>],
     ) -> TestResult<Bytes> {
+        folder_request(
+            ctx,
+            key,
+            folders,
+            "FolderSync",
+            folder::Command::FolderSync,
+            200,
+        )
+        .await
+    }
+
+    async fn folder_request(
+        ctx: &SyncContext,
+        key: SyncKey,
+        folders: &[folder::Folder<'_>],
+        name: &str,
+        command: folder::Command<'_>,
+        status: u16,
+    ) -> TestResult<Bytes> {
         let bytes = folder::Request {
             sync_key: key,
-            command: folder::Command::FolderSync,
+            command,
         }
         .encode()
         .map_err(diagnostic)?;
         let mut request = post(bytes)?;
-        *request.uri_mut() = "/?Cmd=FolderSync".parse().map_err(diagnostic)?;
+        *request.uri_mut() = format!("/?Cmd={name}").parse().map_err(diagnostic)?;
         request.extensions_mut().insert(ctx.clone());
         let mut device = active()?;
         let session = command::Session {
@@ -1145,9 +1228,12 @@ mod tests {
             gal_scope: None,
         };
         let reply = command::EasCommandAdapter { enabled: true }
-            .handle(request, Some(session), |_| None)
+            .handle(request, Some(session), |_| {
+                UNEXPECTED.with(|flag| flag.set(true));
+                None
+            })
             .await;
-        response(reply, 200).await
+        response(reply, status).await
     }
 
     fn batch(id: &str, key: SyncKey, extras: Vec<Node<'_>>) -> TestResult<Vec<u8>> {
@@ -1444,7 +1530,7 @@ mod tests {
         assert_eq!(hierarchy(&ctx, SyncKey(0), FOLDERS).await?, full);
         let item = initialize(&ctx, "in").await?;
         assert_eq!(item.0, first.0 + 1);
-        let rest = FOLDERS.get(1..).ok_or("missing calendar")?;
+        let rest = FOLDERS.get(1..).ok_or("missing remaining folders")?;
         let delta = hierarchy(&ctx, first, rest).await?;
         let state = checkpoint(&ctx)?;
         assert_eq!(state.item_key("in"), SyncKey(0));
@@ -1474,6 +1560,44 @@ mod tests {
         }
         run(&ctx, "in", batch("in", item, vec![])?, 403).await?;
         assert_eq!(checkpoint(&ctx)?.high_water(), state.high_water());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enrolled_folder_mutations_never_dispatch_or_advance_the_hierarchy() -> TestResult {
+        let (_, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let key = checkpoint(&ctx)?.folder_key();
+        for (name, command) in [
+            (
+                "FolderCreate",
+                folder::Command::FolderCreate {
+                    parent_id: "0",
+                    display_name: "New",
+                    folder_type: 12,
+                },
+            ),
+            (
+                "FolderUpdate",
+                folder::Command::FolderUpdate {
+                    server_id: "archive",
+                    parent_id: "0",
+                    display_name: "Renamed",
+                },
+            ),
+            (
+                "FolderDelete",
+                folder::Command::FolderDelete {
+                    server_id: "archive",
+                },
+            ),
+        ] {
+            folder_request(&ctx, key, FOLDERS, name, command, 403).await?;
+            let state = checkpoint(&ctx)?;
+            assert_eq!(state.folder_key(), key);
+            assert_eq!(state.high_water(), key);
+            assert_eq!(state.folders().count(), FOLDERS.len());
+        }
         Ok(())
     }
 
@@ -1558,21 +1682,140 @@ mod tests {
         Ok(())
     }
 
+    fn mark_read(id: &str) -> Node<'_> {
+        let read = node(2, 0x15, vec![Node::Text("1")]);
+        node(
+            0,
+            CHANGE,
+            vec![value(SERVER_ID, id), node(0, APPLICATION_DATA, vec![read])],
+        )
+    }
+
+    #[tokio::test]
+    async fn server_wins_delivers_filtered_change_even_on_a_later_page() -> TestResult {
+        for (id, tombstone) in [("in", DELETE), ("archive", SOFT_DELETE)] {
+            let (store, ctx) = fixture()?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, id).await?;
+            let options = vec![
+                value(WINDOW_SIZE, "1"),
+                node(0, OPTIONS, vec![value(0x18, "1"), value(0x1b, "1")]),
+            ];
+            let mut fields = options.clone();
+            fields.push(node(0, COMMANDS, vec![mark_read("shared")]));
+            let reply = run(&ctx, id, batch(id, key, fields)?, 200).await?;
+            let next = SyncKey(key.0 + 1);
+            let conflict = node(
+                0,
+                CHANGE,
+                vec![value(SERVER_ID, "shared"), value(STATUS, "7")],
+            );
+            let winner = node(
+                0,
+                CHANGE,
+                vec![
+                    value(SERVER_ID, "shared"),
+                    node(0, APPLICATION_DATA, store.mail.clone()),
+                ],
+            );
+            let gone = node(0, tombstone, vec![value(SERVER_ID, "gone")]);
+            let (first, last) = if id == "in" {
+                (winner, gone)
+            } else {
+                (gone, winner)
+            };
+            let extra = vec![
+                node(0, RESPONSES, vec![conflict]),
+                node(0, MORE_AVAILABLE, vec![]),
+                node(0, COMMANDS, vec![first]),
+            ];
+            assert_eq!(reply, encode(id, next, "1", extra).map_err(diagnostic)?);
+            let page = run(&ctx, id, batch(id, next, options)?, 200).await?;
+            let extra = vec![node(0, COMMANDS, vec![last])];
+            assert_eq!(
+                page,
+                encode(id, SyncKey(next.0 + 1), "1", extra).map_err(diagnostic)?
+            );
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authorized_tombstones_return_object_not_found_and_advance_sync() -> TestResult {
+        for (id, tombstone) in [("in", DELETE), ("archive", SOFT_DELETE)] {
+            for tag in [CHANGE, DELETE, SOFT_DELETE] {
+                let (store, ctx) = fixture()?;
+                hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+                let key = initialize(&ctx, id).await?;
+                let command = if tag == CHANGE {
+                    mark_read("gone")
+                } else {
+                    node(0, tag, vec![value(SERVER_ID, "gone")])
+                };
+                // Exercise both a tombstone alone and a batch with a live write.
+                let (commands, writes) = if id == "in" {
+                    (vec![command], 0)
+                } else {
+                    (vec![command, mark_read("other")], 1)
+                };
+                let fields = vec![
+                    node(0, OPTIONS, vec![value(0x18, "1"), value(0x1b, "0")]),
+                    node(0, COMMANDS, commands),
+                ];
+                let bytes = batch(id, key, fields)?;
+                let reply = run(&ctx, id, bytes.clone(), 200).await?;
+                let missing = node(0, tag, vec![value(SERVER_ID, "gone"), value(STATUS, "8")]);
+                let gone = node(0, tombstone, vec![value(SERVER_ID, "gone")]);
+                let extra = vec![
+                    node(0, RESPONSES, vec![missing]),
+                    node(0, COMMANDS, vec![gone]),
+                ];
+                let next = SyncKey(key.0 + 1);
+                assert_eq!(reply, encode(id, next, "1", extra).map_err(diagnostic)?);
+                assert_eq!(run(&ctx, id, bytes, 200).await?, reply);
+                assert_eq!(checkpoint(&ctx)?.item_key(id), next);
+                assert_eq!(store.writes.load(Ordering::SeqCst), writes);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tombstone_does_not_bypass_batch_validation() -> TestResult {
+        let (store, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let key = initialize(&ctx, "in").await?;
+        let contact = node(1, 0x1f, vec![Node::Text("Ada")]);
+        let wrong_class = node(
+            0,
+            CHANGE,
+            vec![
+                value(SERVER_ID, "gone"),
+                node(0, APPLICATION_DATA, vec![contact]),
+            ],
+        );
+        let unknown = vec![mark_read("other"), mark_read("gone"), mark_read("unknown")];
+        for (commands, status) in [
+            (unknown, 403),
+            (vec![mark_read("gone"), mark_read("gone")], 400),
+            (vec![wrong_class], 400),
+        ] {
+            let bytes = batch("in", key, vec![node(0, COMMANDS, commands)])?;
+            run(&ctx, "in", bytes, status).await?;
+            assert_eq!(checkpoint(&ctx)?.high_water(), key);
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn bidirectional_conflicts_filter_before_paging_and_keep_unsent_changes() -> TestResult {
         for (conflict, writes) in [("0", 2), ("1", 1)] {
             let (store, ctx) = fixture()?;
             hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
             let key = initialize(&ctx, "in").await?;
-            let read = node(2, 0x15, vec![Node::Text("1")]);
-            let edit = node(
-                0,
-                CHANGE,
-                vec![
-                    value(SERVER_ID, "shared"),
-                    node(0, APPLICATION_DATA, vec![read]),
-                ],
-            );
+            let edit = mark_read("shared");
             let remove = node(0, SOFT_DELETE, vec![value(SERVER_ID, "other")]);
             let bytes = batch(
                 "in",
