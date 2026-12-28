@@ -138,7 +138,7 @@
 		justify-self: center;
 		width: var(--space-8);
 		height: var(--space-10);
-		border: 1px solid currentColor;
+		border: 1px solid currentcolor;
 		border-radius: var(--radius-xs);
 	}
 

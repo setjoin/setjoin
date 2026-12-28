@@ -1,4 +1,4 @@
-//! Unmounted MS-OXCTABL adapter for a single synchronous ROP in a plain
+//! MS-OXCTABL adapter for a single synchronous ROP in a plain
 //! EMSMDB Execute block with one handle. Supports column projection, flat
 //! sorting, Exist/clear restrictions, paging, position, seeks and bookmarks.
 //! The host resolves a live table, authorizes its full schema and supplies
@@ -16,6 +16,7 @@ use setjoin_http_wire::{
     input::read_body, mapi_emsmdb_rop_table as table, mapi_http as mapi, mapi_rop,
     mapi_rop_codec as rop, mapi_session_engine::SessionScope,
 };
+use std::sync::Weak;
 
 type Result<T> = std::result::Result<T, StatusCode>;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -48,6 +49,22 @@ pub struct Admission<'a, 's> {
     pub session: &'a mut TableSession<'s>,
 }
 
+/// A GetContentsTable reservation belongs to one EMSMDB logon. The session
+/// retains the only strong reference while the returned handle is live.
+pub struct ContentsBinding<'a> {
+    pub(crate) principal: &'a MailboxPrincipal,
+    pub(crate) directory: setjoin_http_wire::mapi_nspi::SessionContext<'a>,
+    pub(crate) logon: u8,
+    pub(crate) handle: u32,
+    pub(crate) live: Weak<()>,
+}
+
+/// Row count is derived from the checked snapshot, never a client hint.
+pub struct Contents {
+    pub(crate) rows: u32,
+    pub(crate) live: Weak<()>,
+}
+
 /// The sealed read capability binds actor, mailbox, generation and agent grant.
 pub struct TableSession<'s> {
     read: ReadCapability,
@@ -56,6 +73,45 @@ pub struct TableSession<'s> {
 }
 
 impl<'s> TableSession<'s> {
+    /// Retain the session for subsequent table ROPs under the same transport
+    /// lock. Return the proof to EMSMDB only after the snapshot is ready.
+    pub fn open_contents(
+        binding: ContentsBinding<'_>,
+        scope: SessionScope<'s>,
+        schema: &'s [rop::PropertyTag],
+        rows: &'s [table::Row<'s>],
+    ) -> Result<(Self, Contents)> {
+        if binding.directory != scope.directory() || binding.live.upgrade().is_none() {
+            return Err(DENIED);
+        }
+        let mut session = Self::new(
+            binding.principal,
+            scope,
+            binding.logon,
+            binding.handle,
+            schema,
+            rows,
+        )?;
+        session.table.live = Some(binding.live.clone());
+        Ok((
+            session,
+            Contents {
+                rows: u32::try_from(rows.len()).map_err(|_| LARGE)?,
+                live: binding.live,
+            },
+        ))
+    }
+
+    pub fn handle(&self) -> u32 {
+        self.table.handle
+    }
+
+    pub fn invalidate(&mut self) {
+        self.table.live = Some(Weak::new());
+        self.table.bookmarks.clear();
+        self.table.columns.clear();
+    }
+
     pub fn new(
         principal: &MailboxPrincipal,
         scope: SessionScope<'s>,
@@ -95,7 +151,9 @@ impl MapiRopTableAdapter {
         };
         if principal.require_read().as_ref().ok() != Some(&session.read)
             || principal.impersonator() != session.impersonator
+            || session.table.view.position(current).is_err()
         {
+            session.invalidate();
             return response(Err(DENIED));
         }
         response(session.table.serve(request, current).await)
@@ -198,6 +256,7 @@ fn table_error(error: table::Error) -> StatusCode {
 }
 
 struct Table<'s> {
+    live: Option<Weak<()>>,
     logon_id: u8,
     handle: u32,
     view: table::TableView<'s>,
@@ -220,10 +279,22 @@ impl<'s> Table<'s> {
         Ok(Self {
             logon_id,
             handle,
+            live: None,
             view: table::TableView::new(scope, schema, rows).map_err(table_error)?,
             columns: Vec::new(),
             bookmarks: Vec::new(),
         })
+    }
+
+    fn check_live(&self) -> Result<()> {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.upgrade().is_none())
+        {
+            return Err(DENIED);
+        }
+        Ok(())
     }
 
     async fn serve(
@@ -231,16 +302,13 @@ impl<'s> Table<'s> {
         mut request: Request<Body>,
         current: SessionScope<'_>,
     ) -> Result<Bytes> {
+        self.check_live()?;
         self.view.position(current).map_err(table_error)?;
         if request.headers().contains_key(header::CONTENT_ENCODING) {
             return Err(MEDIA);
         }
         let path = request.uri().path();
-        if !path
-            .strip_suffix('/')
-            .unwrap_or(path)
-            .eq_ignore_ascii_case("/mapi/emsmdb")
-        {
+        if !crate::mapi_emsmdb_adapter::is_endpoint(path, "/mapi/emsmdb") {
             return Err(StatusCode::NOT_FOUND);
         }
         if request.method() != Method::POST {
@@ -254,6 +322,7 @@ impl<'s> Table<'s> {
                 BAD
             }
         })?;
+        self.check_live()?;
         if declared.is_some_and(|n| n != bytes.len()) {
             return Err(BAD);
         }
@@ -566,9 +635,9 @@ mod tests {
     const SORT: &[u8] = &[0x13, 7, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0x30, 0];
     const EXISTS: &[u8] = &[0x14, 7, 0, 0, 5, 0, 8, 3, 0, 0, 0x30];
 
-    fn scope(tenant: i64, mailbox_id: i64, session_id: u64) -> SessionScope<'static> {
+    fn scope(tenant: i64, mailbox_id: i64, session_id: u64) -> Result<SessionScope<'static>> {
         SessionScope::new(
-            SessionContext::new(tenant, "Sales", [1; 16]).unwrap(),
+            SessionContext::new(tenant, "Sales", [1; 16]).map_err(|_| BAD)?,
             Session {
                 mailbox_id,
                 session_id,
@@ -576,14 +645,14 @@ mod tests {
             "/o=Example/cn=A",
             [2; 16],
         )
-        .unwrap()
+        .map_err(|_| BAD)
     }
 
-    fn owner() -> SessionScope<'static> {
+    fn owner() -> Result<SessionScope<'static>> {
         scope(1, 2, 3)
     }
 
-    fn table() -> Table<'static> {
+    fn table() -> Result<Table<'static>> {
         static ROWS: [table::Row<'static>; 3] = [
             table::Row {
                 tenant_id: 1,
@@ -601,10 +670,10 @@ mod tests {
                 values: &[PtypInteger32(4)],
             },
         ];
-        Table::new(owner(), 7, 42, &[ID], &ROWS).unwrap()
+        Table::new(owner()?, 7, 42, &[ID], &ROWS)
     }
 
-    fn post(bytes: Vec<u8>) -> Request<Body> {
+    fn post(bytes: Vec<u8>) -> Result<Request<Body>> {
         Request::post("/mapi/emsmdb/?MailboxId=ignored")
             .header(header::CONTENT_TYPE, mapi::CONTENT_TYPE)
             .header("x-requesttype", "Execute")
@@ -616,24 +685,27 @@ mod tests {
                     .map_err(|never| match never {})
                     .boxed(),
             )
-            .unwrap()
+            .map_err(|_| BAD)
     }
 
-    fn encoded() -> Request<Body> {
-        let mut request = post(vec![1]);
+    fn encoded() -> Result<Request<Body>> {
+        let mut request = post(vec![1])?;
         request.headers_mut().insert(
             header::CONTENT_ENCODING,
             HeaderValue::from_static("identity"),
         );
         *request.body_mut() = Full::new(Bytes::from_static(b"unread"))
-            .map_frame(|_| -> hyper::body::Frame<Bytes> { panic!("body polled before admission") })
+            .map_frame(|frame| {
+                assert!(!frame.is_data(), "body polled before admission");
+                frame
+            })
             .map_err(|never| match never {})
             .boxed();
-        request
+        Ok(request)
     }
 
-    fn execute(list: &[u8], handle: u32, max_out: u32) -> Request<Body> {
-        let rop_size = u16::try_from(list.len() + 2).unwrap();
+    fn execute(list: &[u8], handle: u32, max_out: u32) -> Result<Request<Body>> {
+        let rop_size = u16::try_from(list.len() + 2).map_err(|_| BAD)?;
         let size = rop_size + 4;
         let mut bytes = Vec::new();
         bytes.extend(0u32.to_le_bytes());
@@ -648,40 +720,45 @@ mod tests {
         post(bytes)
     }
 
-    async fn run(table: &mut Table<'_>, list: &[u8], max_out: u32) -> Vec<u8> {
-        let reply = response(table.serve(execute(list, 42, max_out), owner()).await);
+    async fn run(table: &mut Table<'_>, list: &[u8], max_out: u32) -> Result<Vec<u8>> {
+        let reply = response(table.serve(execute(list, 42, max_out)?, owner()?).await);
         assert_eq!(reply.status(), StatusCode::OK);
         assert_eq!(reply.headers()[header::CONTENT_TYPE], mapi::CONTENT_TYPE);
         assert_eq!(reply.headers()["x-responsecode"], "0");
-        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        let bytes = reply
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| BAD)?
+            .to_bytes();
         let frame = mapi::parse_response(
             mapi::RequestType::Execute,
-            bytes.strip_prefix(b"DONE\r\n\r\n").unwrap(),
+            bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
         )
-        .unwrap();
+        .map_err(|_| BAD)?;
         let mapi::Response::Execute {
             error_code: 0,
             flags: 0,
             rop_buffer,
         } = frame.body
         else {
-            panic!("unexpected reply")
+            return Err(INTERNAL);
         };
         assert!(rop_buffer.len() <= max_out as usize);
         assert_eq!(&rop_buffer[..4], &[0, 0, 4, 0]);
-        let size = u16::try_from(rop_buffer.len() - 8).unwrap();
+        let size = u16::try_from(rop_buffer.len() - 8).map_err(|_| BAD)?;
         assert_eq!(&rop_buffer[4..6], &size.to_le_bytes());
         assert_eq!(&rop_buffer[6..8], &size.to_le_bytes());
         assert_eq!(&rop_buffer[8..10], &(size - 4).to_le_bytes());
         assert_eq!(&rop_buffer[10..16], &[list[0], 0, 0, 0, 0, 0]);
         rop_buffer[16..]
             .strip_suffix(&42u32.to_le_bytes())
-            .unwrap()
-            .to_vec()
+            .map(<[u8]>::to_vec)
+            .ok_or(INTERNAL)
     }
 
     #[tokio::test]
-    async fn admission_and_encoding_precede_body() {
+    async fn admission_and_encoding_precede_body() -> Result<()> {
         for (adapter, status) in [
             (MapiRopTableAdapter::default(), StatusCode::NOT_FOUND),
             (
@@ -689,7 +766,7 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
             ),
         ] {
-            let reply = adapter.handle(encoded(), None).await;
+            let reply = adapter.handle(encoded()?, None).await;
             assert_eq!(reply.status(), status);
             assert_eq!(reply.headers()[header::CACHE_CONTROL], "private, no-store");
             assert_eq!(
@@ -700,25 +777,26 @@ mod tests {
                 .into_body()
                 .collect()
                 .await
-                .unwrap()
+                .map_err(|_| BAD)?
                 .to_bytes()
                 .is_empty());
         }
-        assert_eq!(table().serve(encoded(), owner()).await, Err(MEDIA));
+        assert_eq!(table()?.serve(encoded()?, owner()?).await, Err(MEDIA));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn checks_header_and_stream_limits_and_complete_framing() {
-        let mut view = table();
-        let mut duplicate = execute(COLUMNS, 42, 21);
+    async fn checks_header_and_stream_limits_and_complete_framing() -> Result<()> {
+        let mut view = table()?;
+        let mut duplicate = execute(COLUMNS, 42, 21)?;
         duplicate
             .headers_mut()
             .append("x-requesttype", HeaderValue::from_static("Execute"));
-        let mut mismatch = execute(COLUMNS, 42, 21);
+        let mut mismatch = execute(COLUMNS, 42, 21)?;
         mismatch
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_static("1"));
-        let mut oversized = post(Vec::new());
+        let mut oversized = post(Vec::new())?;
         oversized
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from_static("999999"));
@@ -726,141 +804,177 @@ mod tests {
             (duplicate, BAD),
             (mismatch, BAD),
             (oversized, LARGE),
-            (post(vec![0; BODY_LIMIT + 1]), LARGE),
-            (post(vec![0; 15]), BAD),
-            (execute(&[COLUMNS, QUERY].concat(), 42, 99), BAD),
-            (execute(&[0x12, 7, 0, 0, 65, 0], 42, 99), LARGE),
-            (execute(&[0xff, 7, 0], 42, 99), BAD),
-            (execute(COLUMNS, 42, 20), LARGE),
+            (post(vec![0; BODY_LIMIT + 1])?, LARGE),
+            (post(vec![0; 15])?, BAD),
+            (execute(&[COLUMNS, QUERY].concat(), 42, 99)?, BAD),
+            (execute(&[0x12, 7, 0, 0, 65, 0], 42, 99)?, LARGE),
+            (execute(&[0xff, 7, 0], 42, 99)?, BAD),
+            (execute(COLUMNS, 42, 20)?, LARGE),
         ] {
-            assert_eq!(view.serve(input, owner()).await, Err(status));
+            assert_eq!(view.serve(input, owner()?).await, Err(status));
         }
-        assert_eq!(view.serve(execute(QUERY, 42, 99), owner()).await, Err(BAD));
+        assert_eq!(
+            view.serve(execute(QUERY, 42, 99)?, owner()?).await,
+            Err(BAD)
+        );
         assert!(view.columns.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn transport_failure_or_overflow_after_a_valid_frame_never_applies_it() {
+    async fn transport_failure_or_overflow_after_a_valid_frame_never_applies_it() -> Result<()> {
         use futures_util::stream;
         use http_body_util::StreamBody;
         use hyper::body::Frame;
 
-        let mut view = table();
-        let bytes = execute(COLUMNS, 42, 21)
+        let mut view = table()?;
+        let bytes = execute(COLUMNS, 42, 21)?
             .into_body()
             .collect()
             .await
-            .unwrap()
+            .map_err(|_| BAD)?
             .to_bytes();
         let excess = Bytes::from(vec![0; BODY_LIMIT + 1 - bytes.len()]);
         for (last, status) in [
             (Err(crate::BoxError::from("transport failed")), BAD),
             (Ok(Frame::data(excess)), LARGE),
         ] {
-            let mut request = post(Vec::new());
+            let mut request = post(Vec::new())?;
             let frames = [Ok(Frame::data(bytes.clone())), last];
             *request.body_mut() = StreamBody::new(stream::iter(frames)).boxed();
-            assert_eq!(view.serve(request, owner()).await, Err(status));
+            assert_eq!(view.serve(request, owner()?).await, Err(status));
             assert!(view.columns.is_empty());
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn owner_session_logon_and_handle_are_independent_checks() {
+    async fn owner_session_logon_and_handle_are_independent_checks() -> Result<()> {
         let foreign = [table::Row {
             tenant_id: 1,
             mailbox_id: 8,
             values: &[PtypInteger32(9)],
         }];
         assert!(matches!(
-            Table::new(owner(), 7, 42, &[ID], &foreign),
+            Table::new(owner()?, 7, 42, &[ID], &foreign),
             Err(DENIED)
         ));
-        let mut view = table();
-        for current in [scope(9, 2, 3), scope(1, 9, 3), scope(1, 2, 9)] {
+        let mut view = table()?;
+        for current in [scope(9, 2, 3)?, scope(1, 9, 3)?, scope(1, 2, 9)?] {
             assert_eq!(
-                view.serve(execute(COLUMNS, 42, 21), current).await,
+                view.serve(execute(COLUMNS, 42, 21)?, current).await,
                 Err(DENIED)
             );
         }
         assert_eq!(
-            view.serve(execute(COLUMNS, 43, 21), owner()).await,
+            view.serve(execute(COLUMNS, 43, 21)?, owner()?).await,
             Err(DENIED)
         );
         assert_eq!(
-            view.serve(execute(&[0x17, 8, 0], 42, 28), owner()).await,
+            view.serve(execute(&[0x17, 8, 0], 42, 28)?, owner()?).await,
             Err(DENIED)
         );
         assert_eq!(
-            view.serve(execute(&[0x17, 7, 1], 42, 28), owner()).await,
+            view.serve(execute(&[0x17, 7, 1], 42, 28)?, owner()?).await,
             Err(BAD)
         );
         assert!(view.columns.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn whole_rows_flags_and_cursor_respect_exact_max_out() {
-        let mut view = table();
-        assert_eq!(run(&mut view, COLUMNS, 21).await, [0]);
+    async fn release_during_body_read_cannot_update_projection() -> Result<()> {
+        use std::sync::Arc;
+        let mut view = table()?;
+        let mut lease = Some(Arc::new(()));
+        view.live = lease.as_ref().map(Arc::downgrade);
+        let request = execute(COLUMNS, 42, 21)?.map(|body| {
+            body.map_frame(move |frame| {
+                drop(lease.take());
+                frame
+            })
+            .boxed()
+        });
+        assert_eq!(view.serve(request, owner()?).await, Err(DENIED));
+        assert!(view.columns.is_empty());
+        assert_eq!(view.serve(encoded()?, owner()?).await, Err(DENIED));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whole_rows_flags_and_cursor_respect_exact_max_out() -> Result<()> {
+        let mut view = table()?;
+        assert_eq!(run(&mut view, COLUMNS, 21).await?, [0]);
         for (input, status) in [
-            (execute(QUERY, 42, 27), LARGE),
-            (execute(&[0x15, 7, 0, 0, 1, 1, 1], 42, 99), LARGE),
-            (execute(&[0x15, 7, 0, 2, 1, 1, 0], 42, 99), BAD),
-            (execute(&[0x18, 7, 0, 2, 0, 0, 0, 0, 1], 42, 24), LARGE),
+            (execute(QUERY, 42, 27)?, LARGE),
+            (execute(&[0x15, 7, 0, 0, 1, 1, 1], 42, 99)?, LARGE),
+            (execute(&[0x15, 7, 0, 2, 1, 1, 0], 42, 99)?, BAD),
+            (execute(&[0x18, 7, 0, 2, 0, 0, 0, 0, 1], 42, 24)?, LARGE),
         ] {
-            assert_eq!(view.serve(input, owner()).await, Err(status));
+            assert_eq!(view.serve(input, owner()?).await, Err(status));
         }
         let peek = [0x15, 7, 0, 1, 1, 3, 0];
-        assert_eq!(run(&mut view, &peek, 28).await, [1, 1, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(run(&mut view, &peek, 28).await?, [1, 1, 0, 0, 9, 0, 0, 0]);
         assert_eq!(
-            run(&mut view, &[0x17, 7, 0], 28).await,
+            run(&mut view, &[0x17, 7, 0], 28).await?,
             [0, 0, 0, 0, 3, 0, 0, 0]
         );
         assert_eq!(
-            run(&mut view, QUERY, 30).await,
+            run(&mut view, QUERY, 30).await?,
             [1, 2, 0, 0, 9, 0, 0, 0, 1, 1]
         );
-        assert_eq!(run(&mut view, QUERY, 28).await, [2, 1, 0, 0, 4, 0, 0, 0]);
+        assert_eq!(run(&mut view, QUERY, 28).await?, [2, 1, 0, 0, 4, 0, 0, 0]);
         assert_eq!(
-            run(&mut view, &[0x15, 7, 0, 0, 0, 1, 0], 28).await,
+            run(&mut view, &[0x15, 7, 0, 0, 0, 1, 0], 28).await?,
             [1, 1, 0, 0, 4, 0, 0, 0]
         );
-        assert_eq!(view.view.position(owner()), Ok((2, 3)));
+        assert_eq!(view.view.position(owner()?), Ok((2, 3)));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bookmarks_are_view_local_and_expire_on_free_sort_and_restrict() {
-        let mut view = table();
-        run(&mut view, COLUMNS, 21).await;
-        run(&mut view, QUERY, 28).await;
+    async fn bookmarks_are_view_local_and_expire_on_free_sort_and_restrict() -> Result<()> {
+        let mut view = table()?;
+        run(&mut view, COLUMNS, 21).await?;
+        run(&mut view, QUERY, 28).await?;
         let create = [0x1b, 7, 0];
-        let bookmark = run(&mut view, &create, 38).await;
+        let bookmark = run(&mut view, &create, 38).await?;
         assert_eq!(bookmark.len(), 18);
         let seek = [&[0x19, 7, 0][..], &bookmark, &[0, 0, 0, 0, 1]].concat();
         let free = [&[0x89, 7, 0][..], &bookmark].concat();
-        let mut other = table();
-        run(&mut other, &create, 38).await;
-        assert_eq!(other.serve(execute(&seek, 42, 26), owner()).await, Err(BAD));
+        let mut other = table()?;
+        run(&mut other, &create, 38).await?;
         assert_eq!(
-            run(&mut view, &[0x18, 7, 0, 1, 9, 0, 0, 0, 1], 25).await,
+            other.serve(execute(&seek, 42, 26)?, owner()?).await,
+            Err(BAD)
+        );
+        assert_eq!(
+            run(&mut view, &[0x18, 7, 0, 1, 9, 0, 0, 0, 1], 25).await?,
             [1, 2, 0, 0, 0]
         );
-        assert_eq!(run(&mut view, &seek, 26).await, [0; 6]);
-        assert_eq!(view.view.position(owner()), Ok((1, 3)));
-        assert!(run(&mut view, &free, 20).await.is_empty());
-        assert_eq!(view.serve(execute(&seek, 42, 26), owner()).await, Err(BAD));
+        assert_eq!(run(&mut view, &seek, 26).await?, [0; 6]);
+        assert_eq!(view.view.position(owner()?), Ok((1, 3)));
+        assert!(run(&mut view, &free, 20).await?.is_empty());
+        assert_eq!(
+            view.serve(execute(&seek, 42, 26)?, owner()?).await,
+            Err(BAD)
+        );
         for change in [SORT, EXISTS] {
-            let token = run(&mut view, &create, 38).await;
+            let token = run(&mut view, &create, 38).await?;
             let stale = [&[0x89, 7, 0][..], &token].concat();
-            assert_eq!(run(&mut view, change, 21).await, [0]);
-            assert_eq!(view.serve(execute(&stale, 42, 20), owner()).await, Err(BAD));
+            assert_eq!(run(&mut view, change, 21).await?, [0]);
+            assert_eq!(
+                view.serve(execute(&stale, 42, 20)?, owner()?).await,
+                Err(BAD)
+            );
             assert!(view.bookmarks.is_empty());
         }
         assert_eq!(
-            run(&mut view, QUERY, 99).await,
+            run(&mut view, QUERY, 99).await?,
             [2, 2, 0, 0, 4, 0, 0, 0, 0, 9, 0, 0, 0]
         );
-        run(&mut view, &[0x14, 7, 0, 0, 0, 0], 21).await;
-        assert_eq!(view.view.position(owner()), Ok((0, 3)));
+        run(&mut view, &[0x14, 7, 0, 0, 0, 0], 21).await?;
+        assert_eq!(view.view.position(owner()?), Ok((0, 3)));
+        Ok(())
     }
 }

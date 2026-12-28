@@ -1,6 +1,6 @@
 //! MS-OXCFXICS CnsetSeen and IdsetGiven for one authorized sync scope.
-//! The host selects the tenant, mailbox, folder and configuration, and persists
-//! the new snapshot only after successful delivery. ROP framing lives in
+//! The host selects the tenant, mailbox, folder and configuration, and owns
+//! checkpoint persistence and delivery. ROP framing lives in
 //! `mapi_rop`. Counters are ordered within a replica, never across replicas.
 //!
 //! Checkpoints are server-local. Their CRC detects storage corruption.
@@ -344,10 +344,12 @@ impl SyncState {
         })
     }
 
-    /// Allow one operation per message in a batch. Report the first conflict
-    /// in OST order and replace the snapshot only after all checks succeed.
-    pub fn advance(&mut self, next: Self, changes: &[OstChange<'_>]) -> Result<Delta, Error> {
-        let delta = self.delta_to(&next)?;
+    /// Check offline operations against the authoritative pre-upload snapshot.
+    /// It may equal the floor when the OST write will produce the first new CN.
+    pub fn validate_ost(&self, snapshot: &Self, changes: &[OstChange<'_>]) -> Result<(), Error> {
+        if self.scope != snapshot.scope {
+            return Err(Error::InvalidWatermark(WatermarkError::WrongScope));
+        }
         let mut seen = HashSet::new();
         for change in changes {
             if !seen.insert(change.item) {
@@ -356,8 +358,16 @@ impl SyncState {
                     kind: ConflictKind::DuplicateMessageId,
                 });
             }
-            change.check(&self.idset_given, &next.idset_given)?;
+            change.check(&self.idset_given, &snapshot.idset_given)?;
         }
+        Ok(())
+    }
+
+    /// Allow one operation per message in a batch. Report the first conflict
+    /// in OST order and replace the snapshot only after all checks succeed.
+    pub fn advance(&mut self, next: Self, changes: &[OstChange<'_>]) -> Result<Delta, Error> {
+        let delta = self.delta_to(&next)?;
+        self.validate_ost(&next, changes)?;
         *self = next;
         Ok(delta)
     }
@@ -392,8 +402,8 @@ impl SyncState {
         Ok(bytes)
     }
 
-    /// The request must echo the independently retained, last delivered state.
-    /// Only the host can propose a successor via `advance`.
+    /// The request must echo the independently retained checkpoint floor.
+    /// Only the host can propose a successor.
     /// Never interpret missing, damaged or legacy mailbox-only bytes as empty.
     pub fn restore(scope: SyncScope, bytes: &[u8], floor: &Self) -> Result<Self, Error> {
         if floor.scope != scope {
@@ -806,19 +816,23 @@ mod tests {
                 change(B, OstOperation::Edit),
                 change(A, operation),
             ];
-            assert_eq!(
-                live.advance(next.clone(), &changes),
-                Err(Error::ConflictDetected {
-                    item: changes[0].item,
-                    kind: ConflictKind::DuplicateMessageId,
-                })
-            );
+            let duplicate = Error::ConflictDetected {
+                item: changes[0].item,
+                kind: ConflictKind::DuplicateMessageId,
+            };
+            assert_eq!(floor.validate_ost(&floor, &changes), Err(duplicate));
+            assert_eq!(live.advance(next.clone(), &changes), Err(duplicate));
             assert_eq!(live, floor);
         }
         let distinct = [
             change(A, OstOperation::Edit),
             change(B, OstOperation::Delete),
         ];
+        floor.validate_ost(&floor, &distinct)?;
+        assert_eq!(
+            live.advance(floor.clone(), &distinct),
+            Err(Error::InvalidWatermark(WatermarkError::Replay))
+        );
         live.advance(next.clone(), &distinct)?;
         assert_eq!(live, next);
         Ok(())

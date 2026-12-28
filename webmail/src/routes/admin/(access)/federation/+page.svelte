@@ -516,6 +516,7 @@
 		color: var(--text-secondary);
 		margin: 0;
 	}
+
 	@media (max-width: 767px) {
 		.fed-table thead { position: absolute; inset-inline-start: 0; width: 1px; overflow: hidden; clip-path: inset(50%); }
 		.fed-table, .fed-table tbody { display: block; }
