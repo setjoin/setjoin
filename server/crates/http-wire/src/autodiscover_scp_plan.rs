@@ -296,11 +296,6 @@ fn visit(
             }
             visit(directories, &entry.target, hops, include, plan)?;
         } else if include {
-            increment(match entry.affinity {
-                Affinity::SameSite => &mut plan.trace.same_site,
-                Affinity::Unscoped => &mut plan.trace.unscoped,
-                Affinity::OtherSite => &mut plan.trace.other_site,
-            })?;
             plan.attempts.push(Attempt {
                 url: entry.target,
                 affinity: entry.affinity,
@@ -312,11 +307,36 @@ fn visit(
     Ok(())
 }
 
+// A later directory can offer a better site match for a shared URL. Keep
+// the winning record at its original position in the directory traversal.
+fn select_endpoints(plan: &mut Plan) -> Result<(), Error> {
+    let candidates = std::mem::take(&mut plan.attempts);
+    let mut best = BTreeMap::new();
+    for (index, attempt) in candidates.iter().enumerate() {
+        let rank = (attempt.affinity, !attempt.domain_scoped, index);
+        let current = best.entry(attempt.url.as_str()).or_insert(rank);
+        *current = rank.min(*current);
+    }
+    let selected: BTreeSet<_> = best.into_values().map(|(_, _, index)| index).collect();
+    for (index, attempt) in candidates.into_iter().enumerate() {
+        if selected.contains(&index) {
+            increment(match attempt.affinity {
+                Affinity::SameSite => &mut plan.trace.same_site,
+                Affinity::Unscoped => &mut plan.trace.unscoped,
+                Affinity::OtherSite => &mut plan.trace.other_site,
+            })?;
+            plan.attempts.push(attempt);
+        }
+    }
+    Ok(())
+}
+
 /// Plan one complete tree of SCPs. Compare names case-insensitively. Multiple
 /// sites or domains are alternatives. A domain mismatch excludes the subtree.
 /// In each directory try matching domain pointers, local URLs, then unscoped
 /// pointers. Within each group prefer same site, no site, then other sites,
 /// breaking ties by explicit domain match and finally by canonical target.
+/// Each canonical URL appears once, at its best eligible site and domain match.
 /// An empty plan means no applicable SCP. Invalid input yields no partial plan.
 pub fn plan_scp_lookup(lookup: &Lookup<'_>, records: &[Scp<'_>]) -> Result<Plan, Error> {
     if records.len() > MAX_RECORDS || lookup.allowed_hosts.len() > MAX_RECORDS {
@@ -354,11 +374,11 @@ pub fn plan_scp_lookup(lookup: &Lookup<'_>, records: &[Scp<'_>]) -> Result<Plan,
             .push(entry);
     }
     check_cycles(&directories)?;
-    let mut targets = BTreeSet::new();
+    let mut pointer_targets = BTreeSet::new();
     if directories
         .values()
         .flatten()
-        .any(|entry| !targets.insert(&entry.target))
+        .any(|entry| entry.kind != Kind::Endpoint && !pointer_targets.insert(&entry.target))
     {
         return Err(Error::Duplicate);
     }
@@ -370,6 +390,7 @@ pub fn plan_scp_lookup(lookup: &Lookup<'_>, records: &[Scp<'_>]) -> Result<Plan,
     if !directories.is_empty() {
         return Err(Error::UnreachableDirectory);
     }
+    select_endpoints(&mut plan)?;
     Ok(plan)
 }
 
@@ -499,17 +520,64 @@ mod tests {
     }
 
     #[test]
-    fn refuses_duplicate_bindings_keywords_and_ambiguous_objects() {
+    fn shared_urls_keep_the_best_eligible_site_and_domain_in_either_order() {
+        let alias = "HTTPS://A.EXAMPLE.ORG:443/AutoDiscover/AutoDiscover.XML";
+        let mut records = [
+            url(A, &["Site=East"]),
+            url(A, &["Site=West Campus"]),
+            url(alias, &["Site=West Campus", "Domain=example.org"]),
+            url(B, &["Site=West Campus", "Domain=other.org"]),
+            url(B, &["Site=East"]),
+            url(B, &[]),
+            url(C, &["Site=West Campus"]),
+        ];
+        let plan = plan_scp_lookup(&LOOKUP, &records).unwrap();
+        assert_eq!(urls(&plan), [A, C, B]);
+        assert!(plan.attempts[0].domain_scoped);
+        assert_eq!(plan.attempts[0].affinity, Affinity::SameSite);
+        assert_eq!(plan.attempts[2].affinity, Affinity::Unscoped);
+        assert_eq!(
+            plan.trace,
+            Trace {
+                records: 7,
+                excluded_by_domain: 1,
+                pointers_followed: 0,
+                same_site: 2,
+                unscoped: 1,
+                other_site: 0,
+            }
+        );
+        records.reverse();
+        assert_eq!(plan_scp_lookup(&LOOKUP, &records).unwrap(), plan);
+    }
+
+    #[test]
+    fn shared_url_uses_the_winning_directory_position_and_hop_count() {
+        let records = [
+            url(A, &["Site=East", "Domain=example.org"]),
+            url(B, &["Site=East"]),
+            pointer("forest", &["Ptr=backup"]),
+            Scp {
+                directory: "backup",
+                ..url(A, &["Site=West Campus"])
+            },
+        ];
+        let plan = plan_scp_lookup(&LOOKUP, &records).unwrap();
+        assert_eq!(urls(&plan), [B, A]);
+        assert_eq!(plan.attempts[1].affinity, Affinity::SameSite);
+        assert!(!plan.attempts[1].domain_scoped);
+        assert_eq!(plan.attempts[1].pointer_hops, 1);
+        assert_eq!(plan.trace.same_site, 1);
+        assert_eq!(plan.trace.other_site, 1);
+    }
+
+    #[test]
+    fn refuses_duplicate_hosts_keywords_and_ambiguous_objects() {
         let repeated_host = Lookup {
             allowed_hosts: &["A.example.org", "a.example.org"],
             ..LOOKUP
         };
         assert_eq!(plan_scp_lookup(&repeated_host, &[]), Err(Error::Duplicate));
-        let alias = "HTTPS://A.EXAMPLE.ORG:443/AutoDiscover/AutoDiscover.XML";
-        assert_eq!(
-            plan_scp_lookup(&LOOKUP, &[url(A, &[]), url(alias, &["Site=East"])]),
-            Err(Error::Duplicate)
-        );
         for keywords in [
             &["Site=X", "sITE=x"],
             &["Domain=EXAMPLE.ORG", "Domain=example.org"],

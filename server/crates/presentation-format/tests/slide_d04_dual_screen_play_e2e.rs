@@ -188,8 +188,21 @@ fn playback_preserves_source_positions_and_only_projects_visible_text() {
     assert_eq!(end.audience_frames.len(), 1);
     assert_dual(&end, &closing(), "Invite panel");
     assert_eq!(end.presenter_frames[0].next_slide_preview(), None);
-    assert!(show.handle_key(PresentationKey::Space).unwrap().is_empty());
-    assert_eq!(show.current_index(), Some(3));
+    let blank = show.handle_key(PresentationKey::Space).unwrap();
+    assert_eq!(blank.phase, SlideshowPhase::EndOfShow);
+    assert_eq!(blank.current_slide, None);
+    assert_eq!(show.current_index(), None);
+    assert_eq!(blank.focus_restored, None);
+    assert_blanked(&blank, &[PROJECTOR]);
+    assert_blank(
+        &blank.audience_frames[0],
+        PROJECTOR,
+        ShieldReason::EndOfShow,
+    );
+    let last = show.handle_key(PresentationKey::P).unwrap();
+    assert_eq!(last.phase, SlideshowPhase::Fullscreen);
+    assert!(last.timer.is_running());
+    assert_dual(&last, &closing(), "Invite panel");
     let back = show.handle_key(PresentationKey::PageUp).unwrap();
     assert_eq!(back.audience_frames.len(), 1);
     assert_dual(&back, &opening(), "Welcome guests");
@@ -207,12 +220,14 @@ fn presenter_clock_pauses_and_escape_restores_the_original_focus_once() {
     assert_eq!(tick.presenter_frames.len(), 1);
     assert_eq!(tick.presenter_frames[0].destination().id(), LAPTOP);
     assert_eq!(tick.presenter_frames[0].timer().elapsed(), elapsed);
-    let paused = show.handle_key(PresentationKey::P).unwrap();
+    let paused = show
+        .handle_command(KeyboardCommand::ToggleTimerPause)
+        .unwrap();
     assert!(paused.timer.is_paused());
     assert!(show.tick(Duration::from_secs(15)).is_empty());
     assert_eq!(show.timer().elapsed(), elapsed);
     assert!(show
-        .handle_key(PresentationKey::P)
+        .handle_command(KeyboardCommand::ToggleTimerPause)
         .unwrap()
         .timer
         .is_running());

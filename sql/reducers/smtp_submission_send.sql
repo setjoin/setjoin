@@ -24,9 +24,13 @@ CREATE OR REPLACE FUNCTION smtp_submission_send(
   subject_user_id bigint,
   subject_mailbox_id bigint,
   publication_enrolled boolean
-) LANGUAGE plpgsql VOLATILE AS $$
+) LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
 DECLARE
   v_message_id bigint;
+  v_to jsonb;
+  v_cc jsonb;
+  v_bcc jsonb;
   v_recipient text;
   v_ordinal bigint;
   v_publication record;
@@ -34,16 +38,47 @@ DECLARE
   v_subject_mailbox_id bigint;
   v_enrolled boolean := false;
 BEGIN
-  IF jsonb_typeof(p_envelope_rcpts)<>'array' OR jsonb_array_length(p_envelope_rcpts)=0 THEN
+  IF jsonb_typeof(p_envelope_rcpts) IS DISTINCT FROM 'array' OR p_envelope_rcpts='[]'::jsonb THEN
     RAISE EXCEPTION 'SMTP submission requires envelope recipients'
-      USING ERRCODE='BZ301';
+      USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
   END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_envelope_rcpts) AS r(addr)
+    WHERE jsonb_typeof(addr)<>'string' OR btrim(addr #>> '{}') !~ '^[^@[:space:]]+@[^@[:space:]]+$'
+  ) THEN
+    RAISE EXCEPTION 'Invalid recipients'
+      USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+  END IF;
+
+  -- Only RCPT TO authorizes delivery. Keep the first envelope spelling and
+  -- use headers for display names and visibility, preferring To over Cc.
+  WITH recipients AS (
+    SELECT DISTINCT ON (lower(btrim(addr))) btrim(addr) AS email, n AS ord
+    FROM jsonb_array_elements_text(p_envelope_rcpts) WITH ORDINALITY AS r(addr,n)
+    ORDER BY lower(btrim(addr)), n
+  ), headers AS (
+    SELECT DISTINCT ON (lower(btrim(item->>'email')))
+      lower(btrim(item->>'email')) AS email, priority, item
+    FROM (VALUES (1,p_to_addrs),(2,p_cc_addrs),(3,p_bcc_addrs)) AS h(priority,addrs)
+    CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(addrs) = 'array' THEN addrs ELSE '[]'::jsonb END
+    ) WITH ORDINALITY AS a(item,n)
+    ORDER BY lower(btrim(item->>'email')), priority, n
+  ), resolved AS (
+    SELECT r.ord, COALESCE(h.priority,3) AS priority,
+           COALESCE(h.item,'{}'::jsonb) || jsonb_build_object('email',r.email) AS recipient
+    FROM recipients r LEFT JOIN headers h ON h.email=lower(r.email)
+  )
+  SELECT COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=1),'[]'),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=2),'[]'),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=3),'[]')
+    INTO v_to,v_cc,v_bcc FROM resolved;
 
   PERFORM set_config('app.webhook_origin','smtp_submission',true);
   PERFORM set_config('app.webhook_envelope_rcpts',p_envelope_rcpts::text,true);
-  v_message_id := send(
+  v_message_id := public.send(
     p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,
-    p_to_addrs,p_cc_addrs,p_bcc_addrs,p_subject,p_in_reply_to,p_references_hdr,
+    v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references_hdr,
     p_body_text,p_body_html,p_size_bytes,p_has_attachments,p_send_at);
 
   IF v_message_id IS NULL THEN
@@ -51,12 +86,14 @@ BEGIN
     RETURN;
   END IF;
 
-  IF EXISTS (SELECT 1 FROM public.mailboxes WHERE id=p_mailbox_id AND user_id IS DISTINCT FROM p_user_id) THEN
+  SELECT s.user_id INTO STRICT v_subject_user_id
+    FROM public.account_scope(p_mailbox_id) s;
+  IF v_subject_user_id IS DISTINCT FROM p_user_id THEN
     -- The extended dispatch has already published against the submitting mailbox.
-    RETURN QUERY SELECT v_message_id,mb.user_id,mb.id,mb.user_id IS NOT NULL
-      FROM public.mailboxes mb WHERE mb.id=p_mailbox_id;
+    RETURN QUERY SELECT v_message_id,v_subject_user_id,p_mailbox_id,v_subject_user_id IS NOT NULL;
     RETURN;
   END IF;
+
   FOR v_recipient,v_ordinal IN
     SELECT value,ordinality
       FROM jsonb_array_elements_text(p_envelope_rcpts) WITH ORDINALITY

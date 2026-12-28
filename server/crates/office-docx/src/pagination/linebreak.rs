@@ -3,7 +3,8 @@
 //! Input is a sequence of measured [`Glyph`] values for one hard line. Wide CJK
 //! characters break between characters, Latin words break at spaces and after
 //! explicit hyphen/slash separators, and emergency breaks split oversized words
-//! at character boundaries. Kinsoku forbids a break before closing punctuation
+//! at character boundaries. Combining dakuten and handakuten stay with their
+//! base and add no width. Kinsoku forbids a break before closing punctuation
 //! (line-start prohibition) or after opening punctuation (line-end prohibition).
 
 /// Measured glyph used by the line breaker and paragraph layout.
@@ -129,9 +130,15 @@ fn is_ascii_opening(ch: char) -> bool {
     matches!(ch, '(' | '[' | '{')
 }
 
+// Keep East Asian font selection for these marks, but ignore the advance
+// assigned by scalar font metrics. U+309B and U+309C are spacing forms.
+fn is_combining_kana_mark(ch: char) -> bool {
+    matches!(ch, '\u{3099}' | '\u{309a}')
+}
+
 /// Whether a line may break between `left` and `right`.
 pub(crate) fn may_break_between(left: &Glyph, right: &Glyph, kinsoku: bool) -> bool {
-    if right.is_space {
+    if right.is_space || is_combining_kana_mark(right.ch) {
         return false;
     }
     if kinsoku && (kinsoku_forbids_line_start(right.ch) || kinsoku_forbids_line_end(left.ch)) {
@@ -160,6 +167,9 @@ pub(crate) fn trimmed_width(glyphs: &[Glyph], start: usize, end: usize) -> i64 {
     let mut total = 0i64;
     let mut last_non_space = 0i64;
     for glyph in glyphs.iter().take(end).skip(start) {
+        if is_combining_kana_mark(glyph.ch) {
+            continue;
+        }
         total += i64::from(glyph.advance_twips);
         if !glyph.is_space {
             last_non_space = total;
@@ -178,6 +188,13 @@ pub(crate) fn line_text(glyphs: &[Glyph], start: usize, end: usize) -> String {
 }
 
 fn boundary_is_kinsoku_safe(glyphs: &[Glyph], start: usize, end: usize, kinsoku: bool) -> bool {
+    // Emergency breaks can bypass may_break_between.
+    if glyphs
+        .get(end)
+        .is_some_and(|g| is_combining_kana_mark(g.ch))
+    {
+        return false;
+    }
     if !kinsoku {
         return true;
     }
@@ -187,11 +204,11 @@ fn boundary_is_kinsoku_safe(glyphs: &[Glyph], start: usize, end: usize, kinsoku:
     let ends_safely = glyphs[start..end]
         .iter()
         .rev()
-        .find(|glyph| !glyph.is_space)
+        .find(|glyph| !glyph.is_space && !is_combining_kana_mark(glyph.ch))
         .is_none_or(|glyph| !kinsoku_forbids_line_end(glyph.ch));
     let starts_safely = glyphs[end..]
         .iter()
-        .find(|glyph| !glyph.is_space)
+        .find(|glyph| !glyph.is_space && !is_combining_kana_mark(glyph.ch))
         .is_none_or(|glyph| !kinsoku_forbids_line_start(glyph.ch));
     ends_safely && starts_safely
 }
@@ -205,7 +222,7 @@ fn boundary_is_kinsoku_safe(glyphs: &[Glyph], start: usize, end: usize, kinsoku:
 /// extreme width leaves a single opening punctuation mark at the line end or a
 /// closing punctuation mark at the next line start, the line is allowed to
 /// overflow by the smallest number of glyphs that restores Kinsoku; if even
-/// that is impossible it advances one glyph so pagination always terminates.
+/// that is impossible it advances one base with its attached marks.
 pub(crate) fn choose_line_end(
     glyphs: &[Glyph],
     start: usize,
@@ -220,18 +237,22 @@ pub(crate) fn choose_line_end(
     let mut last_non_space = 0i64;
     let mut best_legal: Option<usize> = None;
     let mut max_fitting: usize = start;
+    let mut base = &glyphs[start];
     for end in (start + 1)..=length {
         let glyph = &glyphs[end - 1];
-        total += i64::from(glyph.advance_twips);
-        if !glyph.is_space {
-            last_non_space = total;
+        if !is_combining_kana_mark(glyph.ch) {
+            base = glyph;
+            total += i64::from(glyph.advance_twips);
+            if !glyph.is_space {
+                last_non_space = total;
+            }
         }
         if last_non_space > available_width {
             break;
         }
         max_fitting = end;
         if end == length
-            || (may_break_between(&glyphs[end - 1], &glyphs[end], kinsoku)
+            || (may_break_between(base, &glyphs[end], kinsoku)
                 && boundary_is_kinsoku_safe(glyphs, start, end, kinsoku))
         {
             best_legal = Some(end);
@@ -240,29 +261,25 @@ pub(crate) fn choose_line_end(
     if let Some(end) = best_legal {
         return end;
     }
-    let fitting_end = if max_fitting > start {
-        max_fitting
-    } else {
-        // Even the first glyph does not fit: place it alone and let the line
-        // overflow rather than looping forever on an oversized glyph.
-        start + 1
-    };
-    if !kinsoku {
-        return fitting_end;
+    // Even an oversized first glyph must advance with all its marks.
+    let mut first_end = start + 1;
+    while first_end < length && is_combining_kana_mark(glyphs[first_end].ch) {
+        first_end += 1;
     }
-    for end in ((start + 1)..=fitting_end).rev() {
-        if boundary_is_kinsoku_safe(glyphs, start, end, true) {
+    let fitting_end = max_fitting.max(first_end);
+    for end in (first_end..=fitting_end).rev() {
+        if boundary_is_kinsoku_safe(glyphs, start, end, kinsoku) {
             return end;
         }
     }
     // No fitting boundary satisfies Kinsoku. Extend past the line width by the
     // smallest number of glyphs that restores both boundary rules.
     for end in (fitting_end + 1)..=length {
-        if boundary_is_kinsoku_safe(glyphs, start, end, true) {
+        if boundary_is_kinsoku_safe(glyphs, start, end, kinsoku) {
             return end;
         }
     }
-    start + 1
+    first_end
 }
 
 #[cfg(test)]
@@ -322,6 +339,38 @@ mod tests {
         assert_eq!(
             wrapped_ranges("hello world", 500),
             vec!["hello ".to_string(), "world".to_string()]
+        );
+    }
+
+    #[test]
+    fn combining_kana_marks_share_the_base_cell_even_on_emergency_breaks() {
+        for (base, mark) in [('か', '\u{3099}'), ('ハ', '\u{309a}')] {
+            // Synthetic CJK metrics give every scalar a full em.
+            let glyphs = [glyph(base, 100), glyph(mark, 100), glyph('次', 100)];
+            for kinsoku in [true, false] {
+                assert!(!may_break_between(&glyphs[0], &glyphs[1], kinsoku));
+                for width in [50, 100] {
+                    let end = choose_line_end(&glyphs, 0, width, kinsoku);
+                    assert_eq!(end, 2);
+                    assert_eq!(line_text(&glyphs, 0, end), format!("{base}{mark}"));
+                    assert_eq!(trimmed_width(&glyphs, 0, end), 100);
+                }
+                assert_eq!(choose_line_end(&glyphs, 0, 200, kinsoku), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn kinsoku_backtracking_preserves_kana_clusters_and_spacing_marks() {
+        // Neither side of the kana is legal, so the closing mark must hang.
+        assert_eq!(wrapped_ranges("（か\u{3099}。", 200), ["（か\u{3099}。"]);
+        assert_eq!(
+            wrapped_ranges("前か\u{3099}\u{309a}次", 100),
+            ["前", "か\u{3099}\u{309a}", "次"]
+        );
+        assert_eq!(
+            wrapped_ranges("か\u{309b}\u{309c}", 100),
+            ["か", "\u{309b}", "\u{309c}"]
         );
     }
 

@@ -11,7 +11,8 @@ use crate::tests::{entries_of, sha256, stable};
 use crate::{
     open, AudienceContent, AudienceFrame, DisplayEvent, DisplayId, EditError, FocusTarget,
     ObjectId, OpenOutcome, OutputLayout, PlaceholderKind, PlaceholderRef, PresentationDocument,
-    ShieldReason, SlideId, SlideshowController, SlideshowDeck, SlideshowSlide, SlideshowTransition,
+    ShieldReason, SlideId, SlideshowController, SlideshowDeck, SlideshowPhase, SlideshowSlide,
+    SlideshowTransition,
 };
 
 const SLIDESHOW_CANARY: &str = "SECRET-CANARY-NOTES-XYZ";
@@ -866,15 +867,41 @@ proptest! {
             }
 
             if let Some(index) = controller.current_index() {
-                prop_assert!(controller.is_presenting());
+                prop_assert_eq!(controller.phase(), SlideshowPhase::Fullscreen);
+                prop_assert!(now_presenting);
                 let slide = controller
                     .deck()
                     .slide(index)
                     .ok_or_else(|| TestCaseError::fail("current slide index out of range"))?;
                 prop_assert!(!slide.hidden, "current slide must never be hidden");
+            } else if controller.phase() == SlideshowPhase::EndOfShow {
+                prop_assert!(now_presenting);
+                prop_assert!(transition.audience_frames.iter().all(AudienceFrame::is_blank));
+                prop_assert!(transition.presenter_frames.is_empty());
             } else {
-                prop_assert!(!controller.is_presenting());
+                prop_assert_eq!(controller.phase(), SlideshowPhase::Idle);
+                prop_assert!(!now_presenting);
             }
         }
+    }
+}
+
+mod fuzz_regressions {
+    use super::*;
+
+    #[test]
+    fn next_after_last_keeps_presenting_until_another_advance() {
+        let mut controller =
+            SlideshowController::new(slideshow_deck(), FocusTarget::new("proptest-launcher"));
+        controller.enter_fullscreen().unwrap();
+        controller.last_slide().unwrap();
+        controller.next_slide().unwrap();
+        assert_eq!(controller.phase(), SlideshowPhase::EndOfShow);
+        assert_eq!(controller.current_index(), None);
+        assert!(controller.is_presenting());
+
+        controller.next_slide().unwrap();
+        assert_eq!(controller.phase(), SlideshowPhase::Idle);
+        assert!(!controller.is_presenting());
     }
 }

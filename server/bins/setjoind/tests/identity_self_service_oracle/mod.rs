@@ -577,10 +577,10 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         }
         if action == "migration-delete" {
             for (job_label, status, date) in [
-                ("migration-paused", "paused", "2026-10-01T13:00:00Z"),
+                ("migration-fetching", "fetching", "2026-10-01T13:00:00Z"),
                 ("migration-cancelled", "cancelled", "2026-10-01T14:00:00Z"),
             ] {
-                if status == "paused" && label != "success" {
+                if status == "fetching" && label != "success" {
                     continue;
                 }
                 let id:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,created_at) VALUES($1,'ics',$2,$3,$4::text::timestamptz) RETURNING id",&[&a.user,&a.mailbox,&status,&date]).await?.get(0);
@@ -1063,8 +1063,8 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             if label == "success" {
                 let expected = ids
                     .iter()
-                    .find(|(_, name)| *name == "migration-paused")
-                    .ok_or("paused startup fixture")?
+                    .find(|(_, name)| *name == "migration-fetching")
+                    .ok_or("fetching startup fixture")?
                     .0;
                 let row = c
                     .query_one("SELECT migration_recover_stuck()::text", &[])
@@ -1094,20 +1094,32 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             } else {
                 "paused"
             };
-            let job:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,created_at) VALUES($1,'ics',$2,$3,'2026-10-01T13:00:00Z') RETURNING id",&[&b.user,&b.mailbox,&phase]).await?.get(0);
+            let stale_cancel = action == "migration-cancel" && label == "stale";
+            let peer_phase = if stale_cancel { "importing" } else { phase };
+            let job:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,created_at) VALUES($1,'ics',$2,$3,'2026-10-01T13:00:00Z') RETURNING id",&[&b.user,&b.mailbox,&peer_phase]).await?.get(0);
             ids.push((job, "migration-control-b"));
-            if action == "migration-cancel" && label == "stale" {
-                let row = c
-                    .query_one("SELECT migration_recover_stuck()::text", &[])
-                    .await?;
-                let recovered: Value = serde_json::from_str(&row.get::<_, String>(0))?;
-                if recovered["ids"] != json!([job]) {
-                    return Err("control startup recovery touched an unexpected job".into());
-                }
-            }
             if matches!(label, "stale" | "db-error") {
-                let job:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,created_at) VALUES($1,'ics',$2,$3,'2026-10-01T13:00:00Z') RETURNING id",&[&a.user,&a.mailbox,&phase]).await?.get(0);
-                ids.push((job, "migration-control-a"));
+                let own_job:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,created_at) VALUES($1,'ics',$2,$3,'2026-10-01T13:00:00Z') RETURNING id",&[&a.user,&a.mailbox,&phase]).await?.get(0);
+                ids.push((own_job, "migration-control-a"));
+                if stale_cancel {
+                    let row = c
+                        .query_one("SELECT migration_recover_stuck()::text", &[])
+                        .await?;
+                    let recovered: Value = serde_json::from_str(&row.get::<_, String>(0))?;
+                    if recovered["ids"] != json!([job]) {
+                        return Err("control startup recovery touched an unexpected job".into());
+                    }
+                    let status: String = c
+                        .query_one(
+                            "SELECT status FROM migration_jobs WHERE id=$1 AND user_id=$2",
+                            &[&own_job, &a.user],
+                        )
+                        .await?
+                        .get(0);
+                    if status != "paused" {
+                        return Err("startup recovery changed the paused job".into());
+                    }
+                }
             }
         }
         if action == "migration-start" && label == "cap" {
