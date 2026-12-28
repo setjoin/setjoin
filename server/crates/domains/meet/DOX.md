@@ -32,6 +32,16 @@ Lookup failure advises using the existing system. No endpoint, dialing, call
 state or device control is enabled. Numbers, E911 addresses and routing remain
 with the external systems.
 
+The [Stage B guard](src/room_telephony_guard.rs) (#1044, #1168) keeps room
+and telephony capabilities independently off by default. Emergency services
+remain unavailable. Serialize joins, controls and revocations per tenant and
+meeting. Check current grants for every operation. For apps and bots, claim
+single-use human approval for the exact operation and payload before dispatch.
+Both capabilities share a participant limit. Confirm departures against the
+original admission. Revocation blocks use immediately and calls teardown for
+each affected session before returning. Retry unconfirmed disconnections,
+which still count toward the limit. This guard enables no routes or providers.
+
 ## Route groups
 
 - `golden-routes` (#285): `GET|POST /meet`, `GET /meet/{id}`, `GET /meet/by-slug/{slug}`,
