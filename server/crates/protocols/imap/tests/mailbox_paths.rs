@@ -310,7 +310,7 @@ async fn append_quoted_destination_is_distinct_from_prefix_and_flags() {
              FROM tags t WHERE t.mailbox_id = 9345021 AND t.name = 'Project'",
             &[],
         ).await.unwrap();
-        assert_eq!(rejected.get::<_, i64>(0), 2, "prefix contents");
+        assert_eq!(rejected.get::<_, i32>(0), 2, "prefix contents");
         assert_eq!(rejected.get::<_, i64>(1), 3, "prefix UID allocation");
         assert_eq!(rejected.get::<_, i64>(2), 0, "no rejected literal was written");
 
