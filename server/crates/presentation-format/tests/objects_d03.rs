@@ -1256,7 +1256,7 @@ fn formula_text_edit_validation_and_copy_remains_editable() {
         assert_eq!(formula.text, "\\frac{1}{2}");
         assert_eq!(formula.cached_preview, None);
         assert!(formula.is_editable());
-        formula.set_syntax(FormulaSyntax::Omml);
+        assert!(formula.set_syntax(FormulaSyntax::Omml));
         formula.set_display_mode(FormulaDisplayMode::Inline);
         formula.set_cached_preview(Some("preview-2".to_owned()));
     }
@@ -1270,23 +1270,34 @@ fn formula_text_edit_validation_and_copy_remains_editable() {
     target.validate().expect("target formula valid");
     let copied_id = report.id_map[&formula_id];
     let copied = target.formula(copied_id).expect("copied formula");
-    assert_eq!(copied.text, "\\frac{1}{2}");
+    let math_ns = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+    let half_omml = format!(
+        "<m:oMath xmlns:m=\"{math_ns}\"><m:f>\
+         <m:num><m:r><m:t>1</m:t></m:r></m:num>\
+         <m:den><m:r><m:t>2</m:t></m:r></m:den>\
+         </m:f></m:oMath>"
+    );
+    assert_eq!(copied.text, half_omml);
     assert_eq!(copied.syntax, FormulaSyntax::Omml);
     assert_eq!(copied.display_mode, FormulaDisplayMode::Inline);
     assert_eq!(copied.cached_preview.as_deref(), Some("preview-2"));
     assert!(copied.is_editable());
     {
         let target_formula = target.formula_mut(copied_id).expect("target formula");
+        assert_eq!(
+            target_formula.set_text("\\sum_{i=1}^{n} i"),
+            Err(FormulaError::InvalidOmml)
+        );
+        let edited_omml =
+            format!(r#"<m:oMath xmlns:m="{math_ns}"><m:r><m:t>x</m:t></m:r></m:oMath>"#);
         target_formula
-            .set_text("\\sum_{i=1}^{n} i")
+            .set_text(&edited_omml)
             .expect("target formula edit");
+        assert_eq!(target_formula.text, edited_omml);
         assert!(target_formula.is_editable());
     }
     target.validate().expect("target formula still valid");
-    assert_eq!(
-        reg.formula(formula_id).expect("source").text,
-        "\\frac{1}{2}"
-    );
+    assert_eq!(reg.formula(formula_id).expect("source").text, half_omml);
 
     // An empty formula injected into the registry fails validation.
     let mut invalid = reg.clone();
