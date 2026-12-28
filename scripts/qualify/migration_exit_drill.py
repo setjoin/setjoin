@@ -16,8 +16,9 @@ version and needs a replacement readback. The source is observed before
 revocation. Readers include explicit denials. Cutover and rollback replay
 the same freeze. Each change sequence, including edits and deletions, needs
 a verified result and verification of every file reference on that change.
-Created, edited and moved messages must be migrated or retained with approval.
-A verified delete is a tombstone and must be absent from the live inventory.
+The highest sequence per message determines its state at freeze. A final
+create, edit or move requires migration or approved retention. A final
+delete requires absence from the live inventory.
 H14 measures recovery from the H09 rollback stop.
 
 Action approvals bind the batch. Each final review binds evidence, comparison
@@ -407,6 +408,7 @@ def check_changes(batch, results):
 
     references = batch["references"]
     checked = set()
+    latest = {}
     for change in changes:
         fields(change, identity + " file_reference_ids")
         seq = change["seq"]
@@ -424,12 +426,6 @@ def check_changes(batch, results):
             and all(row[key] == change[key] for key in identity.split()),
             "unreconciled change",
         )
-        # H14 already reconciled sources with exports and migrated or retained IDs.
-        live = change["message_id"] in batch["sources"]
-        if operation == "delete":
-            require(not live, "deleted message in source inventory")
-        else:
-            require(live, "live message missing from source inventory")
         expected = ids(change["file_reference_ids"])
         files = row["files"]
         require(
@@ -445,8 +441,19 @@ def check_changes(batch, results):
                 "unverified file reference",
             )
         checked.update(expected)
+        message_id = change["message_id"]
+        if message_id not in latest or seq > latest[message_id]["seq"]:
+            latest[message_id] = change
     require(not remaining, "unexpected change result")
     require(checked == references.keys(), "incomplete file verification")
+
+    # H14 already reconciled sources with exports and migrated or retained IDs.
+    for message_id, change in latest.items():
+        live = message_id in batch["sources"]
+        if change["operation"] == "delete":
+            require(not live, "deleted message in source inventory")
+        else:
+            require(live, "live message missing from source inventory")
 
 
 def check_readers(before, after, approved):
@@ -871,7 +878,21 @@ def self_test():
         rebind=True,
         reason="unknown change",
     )
-    # The fileless change for "removed" has a matching result and fresh approvals.
+    # The verified delete at seq 12 supersedes the create at seq 8 in either order.
+    history = example["evidence"]["batch"]["changes"]
+    create = {**history[4], "seq": 8, "operation": "create"}
+    verified = {**rows[4], "seq": 8, "operation": "create"}
+    for events in ([create, *history], [*history, create]):
+        edited({changes: events, results: [*rows, verified]}, "Pass", rebind=True)
+    edited(
+        {
+            changes: [*history, create],
+            results: [*rows, {**verified, "status": "pending"}],
+        },
+        rebind=True,
+        reason="unreconciled change",
+    )
+    # A lone create, edit or move for "removed" still requires a live source.
     change, result = changes + ".4.", results + ".4."
     for operation in ("create", "edit", "move"):
         edited(
