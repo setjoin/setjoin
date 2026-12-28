@@ -10,7 +10,7 @@ CREATE OR REPLACE FUNCTION public.smtp_outbound_settle(
   p_first_host text,
   p_error text
 ) RETURNS uuid LANGUAGE plpgsql VOLATILE SECURITY INVOKER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_queue record;
   v_operation uuid;
@@ -33,6 +33,8 @@ BEGIN
      AND q.attempt_count = p_attempt
      AND (q.status = 'sending' OR
           (q.status IN ('pending', 'deferred') AND q.next_attempt_at <= now()
+           AND coalesce(q.last_error,'') NOT IN ('reset by startup_recovery after crash','failed to mark delivered')
+           AND coalesce(q.last_error,'') NOT LIKE 'failed to mark delivered:%'
            AND q.xmin::text = p_claim AND NOT (true = ANY(p_accepted))))
    FOR UPDATE;
   IF NOT FOUND THEN RETURN NULL; END IF;
@@ -78,6 +80,7 @@ BEGIN
         v_in_flight - cardinality(array_positions(v_accepted[1:v_in_flight], true)));
   END IF;
 
+  PERFORM pg_catalog.set_config('synchronous_commit', 'on', true);
   IF v_queue.status = 'sending' THEN
     DELETE FROM public.smtp_outbound_claims c
      WHERE c.queue_id = p_queue_id AND c.mailbox_id IS NOT DISTINCT FROM p_mailbox_id

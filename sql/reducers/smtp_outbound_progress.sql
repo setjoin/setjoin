@@ -6,7 +6,7 @@ CREATE OR REPLACE FUNCTION public.smtp_outbound_progress(
   p_queue_id bigint, p_mailbox_id bigint, p_attempt integer, p_claim text,
   p_action text, p_position integer, p_host text
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_size integer;
   v_accepted boolean[];
@@ -47,6 +47,9 @@ BEGIN
     RETURN false;
   END IF;
 
+  -- A function-level SET would be restored before COMMIT. Keep the WAL
+  -- flush request through the enclosing transaction, including autocommit.
+  PERFORM pg_catalog.set_config('synchronous_commit', 'on', true);
   UPDATE public.smtp_outbound_claims c
      SET lease_until = clock_timestamp() + interval '5 minutes',
          in_flight = v_in_flight, accepted = v_accepted, first_host = v_first_host

@@ -481,7 +481,7 @@ pub async fn timeline(
         let (recipients, expired) = if latest.is_empty() && is_terminal(&overall) {
             (vec![], true)
         } else {
-            let mut list = recipients(&rcpts, latest, history, None, None);
+            let mut list = recipients(&rcpts, latest, history, None, None, &overall);
             sort_problems_first(&mut list);
             (list, false)
         };
@@ -523,6 +523,7 @@ fn recipients(
     mut history: HashMap<String, Vec<Attempt>>,
     delivered: Option<&String>,
     next: Option<&String>,
+    overall: &str,
 ) -> Vec<Recipient> {
     emails
         .iter()
@@ -549,6 +550,14 @@ fn recipients(
                 if r.status == "deferred" {
                     r.next_attempt_at = next.cloned();
                 }
+            }
+            if overall == "uncertain" {
+                // The held vector contains only unresolved positions. An
+                // older attempt for the same address may describe a different
+                // copy. Preserve its history without claiming a retry or ACK.
+                r.status = "uncertain";
+                r.delivered_at = None;
+                r.next_attempt_at = None;
             }
             r
         })
@@ -673,7 +682,14 @@ pub async fn outbound(
             // list is sorted below).
             latest.keys().cloned().collect()
         };
-        let mut list = recipients(&emails, latest, history, delivered.as_ref(), next.as_ref());
+        let mut list = recipients(
+            &emails,
+            latest,
+            history,
+            delivered.as_ref(),
+            next.as_ref(),
+            &overall,
+        );
         sort_problems_first(&mut list);
         list
     };
@@ -709,6 +725,37 @@ fn derive_overall(list: &[Recipient]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_hold_never_projects_a_retry_or_a_previous_acceptance() {
+        let email = "same@dest.test".to_owned();
+        let at = "2026-01-01T01:00:00Z".to_owned();
+        for outcome in ["accepted", "error", "deferred", "rejected"] {
+            let latest = HashMap::from([(
+                email.clone(),
+                Latest {
+                    mx_host: Some("mx.dest.test".to_owned()),
+                    code: None,
+                    text: Some("previous attempt".to_owned()),
+                    at: at.clone(),
+                    outcome: outcome.to_owned(),
+                },
+            )]);
+            let held = recipients(
+                &[email.clone(), email.clone()],
+                latest,
+                HashMap::new(),
+                Some(&at),
+                Some(&at),
+                "uncertain",
+            );
+            assert_eq!(held.len(), 2);
+            assert_eq!(held[0].text.as_deref(), Some("previous attempt"));
+            assert!(held.iter().all(|r| r.status == "uncertain"
+                && r.delivered_at.is_none()
+                && r.next_attempt_at.is_none()));
+        }
+    }
 
     #[test]
     fn page_follows_parse_limit_offset() {

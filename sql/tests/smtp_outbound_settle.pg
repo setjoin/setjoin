@@ -1,6 +1,6 @@
 -- SMTP DATA confirmations are settled by the cross-tenant worker.
 BEGIN;
-SELECT plan(45);
+SELECT plan(49);
 SELECT mk_account('smtp-settle') AS mailbox \gset
 SELECT mk_account('smtp-other') AS other \gset
 INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, mailbox_id, status)
@@ -19,7 +19,9 @@ VALUES ('<smtp-mixed@test>', 'sender@local.test', ARRAY['first@dest.test','same@
 RETURNING id AS mixed_id, xmin::text AS mixed_version \gset
 
 SET LOCAL ROLE setjoin_worker;
+SET LOCAL synchronous_commit = off;
 SELECT claim FROM smtp_outbound_claim(:queue_id, :mailbox, 0, :'version') \gset
+SELECT is(current_setting('synchronous_commit'), 'on', 'the claim requests WAL flush through COMMIT');
 SELECT claim AS refused_claim FROM smtp_outbound_claim(:refused_id, NULL, 19, :'refused_version') \gset
 SELECT claim AS mixed_claim FROM smtp_outbound_claim(:mixed_id, NULL, 19, :'mixed_version') \gset
 RESET ROLE;
@@ -56,11 +58,17 @@ SELECT throws_ok(format(
     'an indeterminate decision cannot drop a remaining recipient');
 SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
           :prior::bigint, 'rejected claims and malformed results produce no receipts');
+SET LOCAL synchronous_commit = off;
 SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,0,:'claim','begin',2,NULL), 'open second position');
+SELECT is(current_setting('synchronous_commit'), 'on', 'the pre-transfer checkpoint survives an asynchronous worker default');
+SET LOCAL synchronous_commit = off;
 SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,0,:'claim','accepted',2,'mx.dest.test'),
           'checkpoint a complete final reply');
+SELECT is(current_setting('synchronous_commit'), 'on', 'the final acceptance forces a durable COMMIT');
+SET LOCAL synchronous_commit = off;
 SELECT public.smtp_outbound_settle(:queue_id, :mailbox, 0, :'claim',
        ARRAY[false,true,false], 'mx.dest.test', 'retry') AS operation \gset
+SELECT is(current_setting('synchronous_commit'), 'on', 'settlement flushes the narrowed envelope and its receipt');
 SELECT is((SELECT status FROM outbound_queue WHERE id=:queue_id), 'deferred',
           'partial acceptance defers the failed recipients');
 SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE id=:queue_id),

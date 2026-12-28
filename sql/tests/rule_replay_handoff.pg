@@ -1,6 +1,6 @@
 -- #769. Submission history must work independently of rule attribution.
 BEGIN;
-SELECT plan(34);
+SELECT plan(36);
 SELECT mk_account('replay-handoff') AS mb \gset
 SELECT user_id AS actor FROM public.account_scope(:mb) \gset
 
@@ -387,6 +387,27 @@ SELECT public.enqueue_scheduled_action('send',now(),
 SELECT is((SELECT public.scheduled_action_send(a)->>'note' FROM public.scheduled_actions a
     WHERE a.mailbox_id=:mb AND a.id=:'duplicate_action'), 'already handed off',
     'a second action on a confirmed legacy send cannot transmit another copy');
+
+-- A crash reset can leave a pre-V323 sent copy with no incremented attempt.
+-- Its uncertain queue evidence must still prevent an automatic second send.
+RESET ROLE;
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,
+                            received_at,is_draft,scheduled_at,sent_at,submission_handed_off)
+VALUES (:mb,get_tag_id('Sent',:mb),'<unknown@old.test>','old-unknown','me@old.test','old-unknown',
+        'raw',now(),false,now()-interval '1 hour',now(),NULL) RETURNING id AS unknown_copy \gset
+INSERT INTO public.outbound_queue(mailbox_id,message_pk,message_id,from_addr,rcpt_addrs,raw_ref,status,attempt_count)
+VALUES (:mb,:unknown_copy,'<unknown@old.test>','me@old.test',ARRAY['to@shop.test'],'raw','uncertain',0);
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT public.rule_replay_eligible(:mb,m.id,m.received_at,m.is_draft,m.scheduled_at,
+                                             m.submission_handed_off,true)
+             FROM public.messages m WHERE m.mailbox_id=:mb AND m.id=:unknown_copy),
+          'a zero-attempt uncertain legacy handoff is visible to the scoped mailbox');
+SET LOCAL ROLE setjoin_worker;
+SELECT public.enqueue_scheduled_action('send',now(),
+    jsonb_build_object('message_id',:unknown_copy,'received_at',now()),:mb) AS retry_unknown \gset
+SELECT is((SELECT public.scheduled_action_send(a)->>'note' FROM public.scheduled_actions a
+    WHERE a.mailbox_id=:mb AND a.id=:'retry_unknown'), 'already handed off',
+    'an old action cannot resend an uncertain legacy transfer');
 
 -- Both rejections keep the draft and must leave the parent unprotected.
 UPDATE public.mailboxes SET sending_quota_reset_at=CURRENT_DATE,sending_sent_today=sending_quota_day

@@ -10,7 +10,7 @@
 -- statement in undo_send is owner-scoped by p_mailbox_id (the mailbox id); a
 -- foreign mailbox finds no message and raises BZ021 — kept observable by divergent ids.
 BEGIN;
-SELECT plan(17);
+SELECT plan(20);
 
 CREATE TEMP TABLE _us AS
   SELECT mk_account('usA') AS mbA, mk_account('usB') AS mbB;
@@ -190,6 +190,28 @@ SELECT drain_outbound_hot();
 SELECT is((SELECT array_agg(message_pk ORDER BY id) FROM outbound_queue
            WHERE mailbox_id=:box AND message_id='<repeat@mk.test>'),ARRAY[:immediate]::bigint[],
   'the accepted copy survives undo and drain once');
+
+-- The runtime queue guard must leave normal authenticated handoff intact.
+SELECT domain_id AS tenant FROM public.account_scope(:box) \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'box';
+SET LOCAL app.current_tenant_id = :'tenant';
+SELECT public.send(:actor,:box,'guard-normal','<guard-normal@mk.test>',:'sender',
+    '[{"email":"now@remote.test"}]','[]','[]','normal',NULL,NULL,'body',NULL,4,false,NULL) AS normal \gset
+SELECT public.send(:actor,:box,'guard-undo','<guard-undo@mk.test>',:'sender',
+    '[{"email":"later@remote.test"}]','[]','[]','later',NULL,NULL,'body',NULL,4,false,
+    now()+interval '1 hour') AS undoable \gset
+SELECT is((public.undo_send(:box,:undoable)->>'queueItemsCleared')::integer,1,
+          'application can still undo its future deferred submission');
+SET LOCAL ROLE setjoin_worker;
+SELECT public.drain_outbound_hot();
+SELECT ok(EXISTS(SELECT FROM outbound_queue WHERE mailbox_id=:box AND message_pk=:normal
+                 AND status='pending' AND attempt_count=0),
+          'an ordinary application submission drains to pending');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE mailbox_id=:box AND message_pk=:undoable),
+          0::bigint,'the undoable submission has no residual delivery');
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;

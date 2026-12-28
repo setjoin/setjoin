@@ -10,7 +10,7 @@
 --   scheduled_actions: pending|enqueued|processing -> active, failed -> failed, done -> done
 --   bulk_role_jobs:    queued|running -> active, done -> done, error -> failed
 
-CREATE OR REPLACE VIEW queue_status_normalized AS
+CREATE OR REPLACE VIEW public.queue_status_normalized AS
   SELECT
     'journal'::TEXT                         AS queue,
     jq.id::TEXT                             AS id,
@@ -28,7 +28,7 @@ CREATE OR REPLACE VIEW queue_status_normalized AS
     jq.last_error                           AS last_error,
     jq.queued_at                            AS queued_at,
     jq.message_id                           AS label
-  FROM journal_queue jq
+  FROM public.journal_queue jq
   UNION ALL
   SELECT
     'outbound'::TEXT,
@@ -48,7 +48,7 @@ CREATE OR REPLACE VIEW queue_status_normalized AS
     oq.last_error,
     oq.queued_at,
     oq.message_id
-  FROM outbound_queue oq
+  FROM public.outbound_queue oq
   UNION ALL
   SELECT
     'scheduled'::TEXT,
@@ -67,7 +67,7 @@ CREATE OR REPLACE VIEW queue_status_normalized AS
     sa.last_error,
     sa.created_at,
     sa.action_kind
-  FROM scheduled_actions sa
+  FROM public.scheduled_actions sa
   UNION ALL
   SELECT
     'bulk_role'::TEXT,
@@ -85,12 +85,13 @@ CREATE OR REPLACE VIEW queue_status_normalized AS
     brj.error,                                                       -- last_error
     brj.created_at,                                                  -- queued_at
     brj.op || ' role #' || brj.role_id || ' ×' || brj.total        -- label
-  FROM bulk_role_jobs brj;
+  FROM public.bulk_role_jobs brj;
 
 -- get_queue_summary: counts per normalized state for one queue. p_queue is one of
 -- 'journal' | 'outbound' | 'scheduled' | 'bulk_role'. An unknown queue raises BZ051.
-CREATE OR REPLACE FUNCTION get_queue_summary(p_queue TEXT)
-RETURNS TABLE(active INT, failed INT, dead INT, done INT, total INT) AS $$
+CREATE OR REPLACE FUNCTION public.get_queue_summary(p_queue TEXT)
+RETURNS TABLE(active INT, failed INT, dead INT, done INT, total INT)
+SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
   IF p_queue NOT IN ('journal', 'outbound', 'scheduled', 'bulk_role') THEN
     RAISE EXCEPTION 'get_queue_summary: unknown queue %', p_queue USING ERRCODE='BZ051';
@@ -102,7 +103,7 @@ BEGIN
       COUNT(*) FILTER (WHERE n.normalized = 'dead')::INT,
       COUNT(*) FILTER (WHERE n.normalized = 'done')::INT,
       COUNT(*)::INT
-    FROM queue_status_normalized n
+    FROM public.queue_status_normalized n
     WHERE n.queue = p_queue;
 END;
 $$ LANGUAGE plpgsql STABLE;
@@ -114,12 +115,13 @@ $$ LANGUAGE plpgsql STABLE;
 -- For 'attention' (D6) rows sort dead-before-failed then oldest queued_at first
 -- (most-stuck floats to top); every other view sorts newest queued_at first.
 -- Returns one JSONB object per row (contract columns).
-CREATE OR REPLACE FUNCTION list_queue(
+CREATE OR REPLACE FUNCTION public.list_queue(
   p_queue  TEXT,
   p_status TEXT,
   p_limit  INT DEFAULT 50,
   p_offset INT DEFAULT 0
-) RETURNS TABLE(item JSONB) AS $$
+) RETURNS TABLE(item JSONB)
+SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
   IF p_queue NOT IN ('journal', 'outbound', 'scheduled', 'bulk_role') THEN
     RAISE EXCEPTION 'list_queue: unknown queue %', p_queue USING ERRCODE='BZ051';
@@ -136,7 +138,7 @@ BEGIN
         'lastError', n.last_error,
         'queuedAt', n.queued_at
       )
-    FROM queue_status_normalized n
+    FROM public.queue_status_normalized n
     WHERE n.queue = p_queue
       AND (
         p_status IS NULL OR p_status = '' OR p_status = 'all'

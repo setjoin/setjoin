@@ -4,17 +4,24 @@
 CREATE OR REPLACE FUNCTION public.smtp_outbound_claim(
   p_queue_id bigint, p_mailbox_id bigint, p_attempt integer, p_version text
 ) RETURNS TABLE(raw_ref text, claim text)
-LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_queue record;
 BEGIN
-  UPDATE public.outbound_queue q SET status = 'sending'
+  PERFORM pg_catalog.set_config('synchronous_commit', 'on', true);
+  -- A restored legacy row can surface after the upgrade quarantine. Its
+  -- diagnostic is the remaining evidence of possible remote acceptance.
+  UPDATE public.outbound_queue q SET status = CASE
+       WHEN q.last_error IN ('reset by startup_recovery after crash','failed to mark delivered')
+         OR q.last_error LIKE 'failed to mark delivered:%' THEN 'uncertain'
+       ELSE 'sending' END
    WHERE q.id = p_queue_id AND q.mailbox_id IS NOT DISTINCT FROM p_mailbox_id
      AND q.attempt_count = p_attempt AND q.xmin::text = p_version
      AND q.status IN ('pending','deferred') AND q.next_attempt_at <= now()
    RETURNING q.raw_ref, q.mailbox_id, q.attempt_count, q.status,
              cardinality(q.rcpt_addrs) AS recipients INTO v_queue;
   IF NOT FOUND THEN RETURN; END IF;
+  IF v_queue.status = 'uncertain' THEN RETURN; END IF;
   IF v_queue.status <> 'sending' OR v_queue.attempt_count <> p_attempt OR
      v_queue.mailbox_id IS DISTINCT FROM p_mailbox_id THEN
     RAISE EXCEPTION 'Invalid SMTP claim transition'

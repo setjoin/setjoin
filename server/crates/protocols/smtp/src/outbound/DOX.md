@@ -19,6 +19,9 @@ separate logged table preserves the positional `outbound_queue_hot` drain.
 Only the winner receives the token and raw reference. A [heartbeat](lease.rs)
 renews once a minute during I/O. Every change locks queue then claim and
 checks the mailbox, attempt, token and current lease.
+Claim, checkpoint, settlement and recovery request `synchronous_commit=on`
+through transaction end, even when the worker session defaults to asynchronous
+commit. A checkpoint must reach durable storage before the next wire step.
 
 After DATA 354 or immediately before BDAT LAST, commit the recipient ordinal
 as [in flight](../../../../../../sql/reducers/smtp_outbound_progress.sql).
@@ -37,6 +40,15 @@ puts the remaining envelope in terminal `uncertain`, visible in the jobs
 attention view. Reconcile manually before any new submission. This state
 never generates a failure DSN, a delivery claim for the unknown position,
 or an automatic retry.
+
+Recovery also holds historical pending and deferred rows marked
+`reset by startup_recovery after crash` or `failed to mark delivered`
+(including a colon and diagnostic). Preserve the original evidence and
+recognize zero-attempt uncertain handoffs during scheduled replay.
+Neither runtime role can delete sending or uncertain rows. The
+[administrative queue](../../../../domains/mail-security/DOX.md#slice-queue)
+rejects attempts to bounce or retry them. Ordinary pending submissions and
+undo of a future deferred message still use their existing paths.
 
 ## Delivery
 

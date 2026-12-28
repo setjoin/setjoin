@@ -1,7 +1,8 @@
 -- startup_recovery(): called with the worker credential before accepting connections.
 -- Detects and repairs any state left in inconsistent form by a crash or power loss.
 -- Returns a JSON summary of what was fixed so the gateway can alert admins.
-CREATE OR REPLACE FUNCTION startup_recovery() RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.startup_recovery() RETURNS JSONB
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_reset_queue    INT := 0;
   v_repaired_counts INT := 0;
@@ -81,3 +82,6 @@ BEGIN
   RETURN v_summary;
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.startup_recovery() FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.startup_recovery() TO setjoin_worker;

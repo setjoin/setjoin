@@ -1,6 +1,6 @@
 -- Durable ownership, crash recovery, and negative delivery evidence.
 BEGIN;
-SELECT plan(43);
+SELECT plan(51);
 SELECT mk_account('smtp-recover') AS mailbox \gset
 SELECT mk_account('smtp-recover-other') AS other \gset
 INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id,queued_at)
@@ -82,7 +82,9 @@ SELECT ok(NOT smtp_outbound_progress(:q,:mailbox,0,:'next_claim','renew',NULL,NU
 SELECT is(smtp_outbound_settle(:q,:mailbox,0,:'next_claim',ARRAY[false,true,false],
           'mx.dest.test','retry'), NULL::uuid,'expired ownership cannot settle');
 SELECT count(*) AS receipts FROM rust_operation_receipts WHERE family='smtp' AND command='outbound' \gset
+SET LOCAL synchronous_commit = off;
 SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),1,'the periodic sweep consumes the expired claim');
+SELECT is(current_setting('synchronous_commit'), 'on', 'recovery forces a durable settlement');
 SELECT ok((SELECT status='uncertain' AND attempt_count=1 AND delivered_at IS NULL
             AND rcpt_addrs=ARRAY['a@dest.test','b@dest.test']
             AND last_error='SMTP delivery uncertain at remaining recipient 2. Manual reconciliation required.'
@@ -110,6 +112,38 @@ SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),3,'the next sweep drains th
 SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id LIKE '<legacy-%@test>'
            AND status='uncertain' AND attempt_count=0),35::bigint,
           'all missing-claim senders are held without automatic replay');
+RESET ROLE;
+
+-- An older database or a later hot drain can reintroduce these exact
+-- diagnostics. Keep the evidence, even when the row was marked due.
+INSERT INTO outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,last_error,attempt_count,next_attempt_at)
+VALUES ('<reset@test>','a@sender.test',ARRAY['a@dest.test'],'reset-ref','pending',
+          'reset by startup_recovery after crash',0,now()),
+       ('<unmarked@test>','b@sender.test',ARRAY['b@dest.test'],'ack-ref','deferred',
+          'failed to mark delivered: db error (SQLSTATE 23514)',3,now()+interval '1 hour'),
+       ('<ordinary@test>','c@sender.test',ARRAY['c@dest.test'],'retry-ref','deferred',
+          'all recipients failed: 451 retry later',1,now()+interval '1 hour');
+INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,last_error)
+VALUES ('<restored@test>','d@sender.test',ARRAY['d@dest.test'],'hot-ref','pending','failed to mark delivered');
+SELECT drain_outbound_hot() AS drained \gset
+SELECT id AS restored,xmin::text AS restored_version FROM outbound_queue WHERE message_id='<restored@test>' \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is_empty(format('SELECT * FROM smtp_outbound_claim(%s,NULL,0,%L)',:restored,:'restored_version'),
+          'a restored hot marker cannot be claimed even before the next sweep');
+SELECT is((SELECT status FROM outbound_queue WHERE id=:restored),'uncertain',
+          'an attempted legacy claim holds the row without issuing a send token');
+SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),2,
+          'bounded recovery catches legacy pending resets and deferred acknowledgement failures');
+SELECT ok((SELECT status='uncertain' AND attempt_count=0 AND raw_ref='reset-ref'
+             AND last_error='reset by startup_recovery after crash'
+             FROM outbound_queue WHERE message_id='<reset@test>'),'reset evidence survives recovery');
+SELECT ok((SELECT status='uncertain' AND attempt_count=3 AND raw_ref='ack-ref'
+             AND next_attempt_at=now()+interval '1 hour' AND rcpt_addrs=ARRAY['b@dest.test']
+             AND last_error='failed to mark delivered: db error (SQLSTATE 23514)'
+             FROM outbound_queue WHERE message_id='<unmarked@test>'),'failed local settlement retains every original field');
+SELECT is((SELECT status FROM outbound_queue WHERE message_id='<ordinary@test>'),'deferred',
+          'an ordinary explicit refusal remains eligible for its scheduled retry');
+SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),0,'legacy holds are terminal on later sweeps');
 RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;

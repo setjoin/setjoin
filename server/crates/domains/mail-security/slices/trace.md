@@ -19,6 +19,9 @@
 - Timeline: latest `outbound_queue` row per `message_id` by `queued_at`; with a `message_pk` it adds
   the cross-mailbox recipients (problems first). `recipients` is `omitempty`, so the retention-skew
   case answers only `detailExpired:true`.
+- An `uncertain` outbound envelope holds its remaining recipient positions.
+  Both timelines retain attempt history and report those positions as uncertain,
+  with no delivery or retry time inferred from an earlier copy of the address.
 - User trace (`GET /messages/{emailId}/trace`, token only): the message must sit in one of the
   user's mailboxes (`mb.user_id`; else 404). A `Sent` system tag means the per-recipient outbound view
   (queue row by `message_pk`+mailbox, attempts by mailbox); otherwise Rust fetches the header block from

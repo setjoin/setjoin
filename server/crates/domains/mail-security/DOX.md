@@ -178,7 +178,10 @@ each write.
   `mailboxId` is nullable. Summary renders `oldestMinutes` as `"%.0f min"`.
 - `rust_mailsec_queue_retry` and `rust_mailsec_queue_bounce` are
   worker operations. The same statement runs the DSN trigger and immutable
-  status guard. Bouncing a delivered item returns 500 (BZ012). A repeated
+  status guard. A `sending` or `uncertain` row rejects both commands with
+  404 and retains its delivery evidence without scheduling a DSN. The list
+  exposes the original status and diagnostic, including an explicit
+  `?status=uncertain` filter. Bouncing a delivered item returns 500 (BZ012). A repeated
   bounce returns 204. A missing or non-retriable item returns 404 and a
   non-integer ID returns 400. Neither operation emits an audit or notification.
   `tests/mailsec_oracle/queue.rs` verifies the queue and DSN rows together.

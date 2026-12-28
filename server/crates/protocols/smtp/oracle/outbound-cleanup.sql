@@ -3,6 +3,8 @@ DROP TRIGGER IF EXISTS gofree_smtp3_fault ON outbound_queue; DROP TRIGGER IF EXI
 DELETE FROM system_config WHERE key IN ('outbound_tls_global_mode','outbound_tls_enforce_domains','outbound_tls_skip_domains');
 DELETE FROM delivery_attempts WHERE mailbox_id BETWEEN 9348021 AND 9348023;
 DELETE FROM message_trace WHERE message_id LIKE '%smtp3.test%';
+DELETE FROM smtp_outbound_claims c USING outbound_queue q
+ WHERE c.queue_id=q.id AND q.message_id LIKE '%smtp3.test%';
 DELETE FROM outbound_queue WHERE message_id LIKE '%smtp3.test%';
 BEGIN;
 SET LOCAL session_replication_role='replica';
