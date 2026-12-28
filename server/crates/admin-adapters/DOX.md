@@ -35,7 +35,8 @@ and 5 MiB for personal certificates. Keep field selection in each adapter.
 
 ## PST import batches (EX13-21 Stage B, #1569)
 
-[PST import](src/pst_import.rs) exposes a library entry point. Each batch
+[PST import](src/pst_import.rs) supplies the batch entry point behind the
+[optional setjoind mount](../../bins/setjoind/DOX.md#optional-http-services). Each batch
 requires a direct signed admin, live `users.create` and mailbox reach.
 The actor and mailbox domains must match the manifest tenant. Reach uses
 the proof's enforced domain or zero for an unrestricted admin, preserving
@@ -61,11 +62,13 @@ Dry-run is the default. It previews up to 50 pending keys without delivery
 or checkpoint writes. Apply records confirmed deliveries, duplicate receipts
 and corrupt keys with reasons. The first excess corrupt item is recorded
 and stops the job, including on replay. The caller supplies decoding and
-durable storage. No HTTP route or runner is enabled.
+durable storage. The stock executable supplies neither and leaves the route OFF.
 
 ## Sidecar administration (#1536 Stage B)
 
-[SidecarAdminRoute](src/sidecar_admin.rs) is unmounted and defaults OFF.
+[SidecarAdminRoute](src/sidecar_admin.rs) defaults OFF. The
+[setjoind mount](../../bins/setjoind/DOX.md#optional-http-services) only exposes
+the API-prefixed operations when explicitly bound.
 While OFF it claims no requests or sessions. Direct calls return 404.
 When enabled, it matches every positive canonical domain ID with or without
 the `/api` prefix. Each control instance serves one configured domain.

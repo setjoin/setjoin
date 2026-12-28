@@ -1,4 +1,4 @@
-//! Unmounted PdfSet Phase A HTTP boundary (#1533). The host supplies a fresh
+//! PdfSet Phase A HTTP boundary (#1533). The host supplies a fresh
 //! Drive read grant and the isolated runner. Only Drive can publish a new copy.
 #![forbid(unsafe_code)]
 
@@ -227,6 +227,16 @@ impl PdfSetAdapter {
                 generation: user.generation(),
             });
         Self { enabled, member }
+    }
+
+    /// Check the direct, entitled member before requesting any Drive bytes.
+    pub fn tenant_id(&self) -> Result<i64, Error> {
+        if !self.enabled {
+            return Err(Error::Disabled);
+        }
+        self.member
+            .map(|member| member.tenant)
+            .ok_or(Error::Forbidden)
     }
 
     /// POST /pdfset/{space}/{node}/{version}. Retire the request on revocation.
@@ -624,6 +634,7 @@ mod tests {
     async fn off_precedes_auth_and_all_input() -> Result<(), Error> {
         let (_, doc) = fixture()?;
         let runner = Runner::default();
+        assert_eq!(PdfSetAdapter::default().tenant_id(), Err(Error::Disabled));
         let result = PdfSetAdapter::default()
             .handle(post("bad"), &doc, &runner, &CancellationToken::new())
             .await;
@@ -658,6 +669,7 @@ mod tests {
             },
         ] {
             let adapter = PdfSetAdapter::new(true, &user);
+            assert_eq!(adapter.tenant_id(), Err(Error::Forbidden));
             assert_eq!(
                 adapter
                     .handle(post(RENDER), &doc, &runner, &token)
@@ -674,6 +686,7 @@ mod tests {
     #[tokio::test]
     async fn direct_pdf_member_receives_private_nosniff_tile() -> Result<(), Error> {
         let (adapter, doc) = fixture()?;
+        assert_eq!(adapter.tenant_id(), Ok(doc.binding.scope.tenant_id));
         let runner = Runner::default();
         let token = CancellationToken::new();
         let output = adapter.handle(post(RENDER), &doc, &runner, &token).await?;

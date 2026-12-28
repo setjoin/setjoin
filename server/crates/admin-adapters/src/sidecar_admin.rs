@@ -331,6 +331,13 @@ pub struct SidecarAdminRoute<K: KeySource> {
     pub control: Arc<SidecarAdmin>,
 }
 
+/// Reject ambiguous browser identity before either gateway or console admission.
+pub fn ambiguous_origin(headers: &hyper::HeaderMap) -> bool {
+    ["host", "origin", "referer", "sec-fetch-site"]
+        .iter()
+        .any(|&name| headers.get_all(name).iter().nth(1).is_some())
+}
+
 fn target<'a>(method: &Method, path: &'a str) -> Option<(i64, Option<&'a str>)> {
     let rest = path
         .strip_prefix("/admin/domains/")
@@ -388,9 +395,7 @@ impl<K: KeySource + 'static> Intercept for SidecarAdminRoute<K> {
             };
             let write = req.method() == Method::PUT;
             if write
-                && (["host", "origin", "referer", "sec-fetch-site"]
-                    .iter()
-                    .any(|&name| req.headers().get_all(name).iter().nth(1).is_some())
+                && (ambiguous_origin(req.headers())
                     || !setjoin_authz::csrf::allows(req.headers(), c.identity.proto))
             {
                 return refuse(Error::Forbidden);
@@ -434,7 +439,11 @@ impl<K: KeySource + 'static> Intercept for SidecarAdminRoute<K> {
                 Ok(authorized) => authorized,
                 Err(Error::Forbidden) => {
                     let _ = setjoin_platform::console_denied(
-                        &factory, &user, &go_path, "apps.manage", random,
+                        &factory,
+                        &user,
+                        &go_path,
+                        "apps.manage",
+                        random,
                     )
                     .await;
                     return refuse(Error::Forbidden);
@@ -595,8 +604,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let control = SidecarAdmin::new(SidecarAdminConfig::default(), Arc::new(VALID), tx);
         assert!(matches!(control.authorize(None, 7), Err(Error::Disabled)));
-        assert!(matches!(control.catalog(local(), None), Err(Error::Disabled)));
-        assert_eq!(control.execute(local(), APP, shadow()), Err(Error::Disabled));
+        assert!(matches!(
+            control.catalog(local(), None),
+            Err(Error::Disabled)
+        ));
+        assert_eq!(
+            control.execute(local(), APP, shadow()),
+            Err(Error::Disabled)
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -620,7 +635,10 @@ mod tests {
                 Err(Error::Forbidden)
             );
         }
-        assert_eq!(entry(&control, APP).map(|e| e.config), Ok(Config::default()));
+        assert_eq!(
+            entry(&control, APP).map(|e| e.config),
+            Ok(Config::default())
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -779,6 +797,41 @@ mod tests {
     }
 
     #[test]
+    fn a_full_audit_queue_preserves_the_last_committed_revision() -> Result<(), Error> {
+        let (control, mut rx) = fixture(VALID);
+        for revision in 0..4 {
+            control.execute(
+                local(),
+                APP,
+                Update {
+                    expected_revision: revision,
+                    ..shadow()
+                },
+            )?;
+        }
+        let prior = entry(&control, APP)?.config;
+        assert_eq!(prior.revision, 4);
+        let disable = || Update {
+            expected_revision: 4,
+            state: Qualification::Disabled,
+            digest: None,
+        };
+        assert_eq!(
+            control.execute(local(), APP, disable()),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(entry(&control, APP)?.config, prior);
+        assert_eq!(rx.try_recv().map_err(|_| Error::Unavailable)?.revision, 1);
+        assert_eq!(control.execute(local(), APP, disable())?.revision, 5);
+        for revision in 2..=5 {
+            let event = rx.try_recv().map_err(|_| Error::Unavailable)?;
+            assert_eq!((event.domain_id, event.revision), (7, revision));
+        }
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn audit_unavailable_fails_closed() {
         let (control, rx) = fixture(VALID);
         drop(rx);
@@ -786,7 +839,10 @@ mod tests {
             control.execute(local(), APP, shadow()),
             Err(Error::Unavailable)
         );
-        assert_eq!(entry(&control, APP).map(|e| e.config), Ok(Config::default()));
+        assert_eq!(
+            entry(&control, APP).map(|e| e.config),
+            Ok(Config::default())
+        );
     }
 
     #[test]

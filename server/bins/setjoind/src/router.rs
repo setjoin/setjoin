@@ -537,7 +537,25 @@ async fn handle(
     let blocked_auth =
         !auth_listener && setjoin_boot::AuthPath::blocked_on_gateway(req.uri().path(), auth_target);
     let request_context = |identity| RequestContext { identity };
-    let matched = shared.routes.adapter(&req, route);
+    let stage_b = crate::stage_b::Endpoint::recognize(req.uri().path());
+    let matched = if let Some(endpoint) = stage_b {
+        // Never give a disabled operation to the generic admin adapters or SPA.
+        let Some(handler) = endpoint.handler(&shared.routes, &req, route) else {
+            return catchall::not_found(&req, &request_context(identity));
+        };
+        if matches!(endpoint, crate::stage_b::Endpoint::Pdf) {
+            req.extensions_mut().insert(http_gate::PdfSetRequest);
+        }
+        if matches!(endpoint, crate::stage_b::Endpoint::Item)
+            && req.method() == Method::PUT
+            && setjoin_admin_adapters::sidecar_admin::ambiguous_origin(req.headers())
+        {
+            return http_gate::problem(req.headers(), &identity, 403, "forbidden");
+        }
+        Some(handler)
+    } else {
+        shared.routes.adapter(&req, route)
+    };
     // Reject malformed paths before CSRF and edge rate limiting.
     if route.is_some_and(|r| r.target == Target::LocalRust) && matched.is_some() {
         if let Some(response) = rtc::bad_escape_check(&req) {
@@ -593,7 +611,12 @@ async fn handle(
             return jmap::limit::rate_limited(req.headers().get("x-request-id"));
         }
         // Unsupported report methods consume the registered GET's Admin budget.
-        let budget_method = if report { &Method::GET } else { req.method() };
+        let stage_budget = stage_b.map(|endpoint| endpoint.budget(req.method()));
+        let budget_method = if report {
+            &Method::GET
+        } else {
+            stage_budget.as_ref().unwrap_or(req.method())
+        };
         let budget_path = req.uri().path();
         if !exchange {
             // Go mailserver's global CSRF gate runs before route-specific buckets.
@@ -745,6 +768,9 @@ async fn handle(
     if blocked_auth {
         return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
     }
+    if let Some(reply) = stage_b.and_then(|endpoint| endpoint.method_error(&req, identity.proto)) {
+        return reply;
+    }
     if report {
         if req.method() != Method::GET {
             return crate::exchange_protocols_admin_http::method_not_allowed(&req, identity.proto);
@@ -882,7 +908,7 @@ async fn handle(
     }
 }
 
-fn strip_api_prefix(req: &mut Request<Body>) {
+pub(crate) fn strip_api_prefix(req: &mut Request<Body>) {
     if !req.uri().path().starts_with("/api/") {
         return;
     }
@@ -937,6 +963,10 @@ fn may_carry_guest_token(headers: &hyper::HeaderMap) -> bool {
         })
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/stage_b.rs"]
+mod stage_b_tests;
 
 #[cfg(test)]
 mod exchange_report_tests {

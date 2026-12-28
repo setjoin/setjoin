@@ -18,6 +18,7 @@ Schema-first TypeSpec definitions that compile to the committed OpenAPI 3.1 base
 - `modules/auth.tsp` — authentication, session lifecycle, MFA reauth/possession, TOTP, push status, WebAuthn/passkeys, guest invite acceptance, and impersonation (`/auth/*`).
 - `modules/drive.tsp` — Drive spaces, members, tree/nodes/changes, chunks, versions/history, Range/206 content & PDF preview (`/api/drive/versions/{id}/content`, `/api/drive/versions/{id}/preview`), branches, labels, locks, watches, activity, folder admins, ACL/governed access, Office launches, export, search, trash, audit, and as-of views (`/api/drive/*`).
 - `modules/sharing.tsp` — end-user mailbox delegation and calendar sharing defaults (`/api/me/sharing*`).
+- `modules/stage-b.tsp` — [optional PdfSet, sidecar administration and PST import operations](../../server/bins/setjoind/DOX.md#optional-http-services). All default OFF.
 - `openapi/edge.v1.yaml` — committed OpenAPI 3.1.0 baseline emitted by `@typespec/openapi3`.
 - `scripts/gen-rust-dtos.mjs` — deterministic OpenAPI 3.1 → plain `serde` Rust DTO generator.
 - `approved-breaking.json` — explicit sunset waiver ledger for planned breaking changes.

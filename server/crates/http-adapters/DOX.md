@@ -425,13 +425,14 @@ representation and evaluates its validators before using the
 
 ## PdfSet Phase A (#1533)
 
-[`PdfSetAdapter`](src/pdfset_sidecar.rs) is unmounted and defaults to
-`Disabled` (503). Require a verified member with the `pdf` entitlement and a
+[`PdfSetAdapter`](src/pdfset_sidecar.rs) defaults to `Disabled` (503 on direct
+calls). The [optional gateway mount](../../bins/setjoind/DOX.md#optional-http-services)
+returns 404 while OFF. Require a verified member with the `pdf` entitlement and a
 fresh Drive read grant. Reject guests, agent grants and impersonated sessions.
 The tenant, actor, generation, space, node, version and source SHA-256 must
 match. Cancel on revocation or disconnect.
 
-Before mounting, add `pdf` to the allowed apps in
+Before rollout, admit `pdf` in both `check_user_app_entitlement` and
 `user_app_entitlements_app_check` and implement the HTTP operations for page
 rotation, reordering and combining PDFs.
 
