@@ -36,6 +36,7 @@ use setjoin_platform::{
     http::BoxError,
 };
 use setjoin_schema::feature_registry;
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
     net::Ipv4Addr,
@@ -47,7 +48,11 @@ const HOST: &str = "peer.example.test";
 
 async fn serve_dns(socket: UdpSocket) -> Result<(), BoxError> {
     let mut buf = [0; 4096];
-    let peer = Name::from_ascii("peer.example.test.")?;
+    let peer = Name::from_ascii(format!("{HOST}."))?;
+    // Derive a stable DNS answer locally. Discovery checks it before mapping HOST to loopback.
+    let octets: [u8; 4] = Sha256::digest(HOST)[..4].try_into()?;
+    let peer_ip = Ipv4Addr::from(octets);
+    assert!(!setjoin_authz::ssrf::blocked(peer_ip.into()));
     loop {
         let (len, sender) = socket.recv_from(&mut buf).await?;
         let request = Message::from_vec(&buf[..len])?;
@@ -65,10 +70,7 @@ async fn serve_dns(socket: UdpSocket) -> Result<(), BoxError> {
                 ("beta.example.test.", RecordType::MX) => {
                     Some(RData::MX(MX::new(10, peer.clone())))
                 }
-                // The public address passes policy before Discovery maps HOST to our listener.
-                ("peer.example.test.", RecordType::A) => {
-                    Some(RData::A(A(Ipv4Addr::new(93, 184, 216, 34))))
-                }
+                (_, RecordType::A) if query.name() == &peer => Some(RData::A(A(peer_ip))),
                 _ => None,
             };
             if let Some(data) = data {
