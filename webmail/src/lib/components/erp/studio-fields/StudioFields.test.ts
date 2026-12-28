@@ -1,0 +1,155 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { locale, localeCode } from '$lib/i18n';
+import StudioFields from './StudioFields.svelte';
+
+const network = vi.fn();
+const button = (name: string) => screen.getByRole('button', { name });
+const status = () => screen.getByRole('status');
+const input = (name: string, value: string) =>
+	fireEvent.input(screen.getByLabelText(name), { target: { value } });
+const select = (name: string, value: string) =>
+	fireEvent.change(screen.getByLabelText(name), { target: { value } });
+
+async function enterField(label = 'Delivery date', key = 'delivery_date') {
+	await input('Field label', label);
+	await input('Field key', key);
+}
+
+beforeEach(() => {
+	locale.set('en');
+	vi.stubGlobal('fetch', network.mockReset());
+});
+
+afterEach(() => {
+	try {
+		cleanup();
+		expect(network).not.toHaveBeenCalled();
+	} finally {
+		locale.set('en');
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	}
+});
+
+describe('Studio fields preview', () => {
+	it('is off by default and drops both the schema and unfinished changes on disable', async () => {
+		const { rerender } = render(StudioFields);
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByRole('status')).toBeNull();
+
+		await rerender({ enabled: true });
+		await enterField();
+		await fireEvent.click(button('Add field'));
+		expect(screen.getByRole('listitem')).toHaveTextContent('Delivery date');
+		await fireEvent.click(button('Edit delivery_date'));
+		await input('Field label', 'Unfinished');
+		await rerender({ enabled: false });
+		expect(screen.queryByRole('region')).toBeNull();
+		await rerender({ enabled: true });
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(screen.getByLabelText('Field label')).toHaveValue('');
+		expect(status()).toHaveTextContent('No fields in the preview.');
+	});
+
+	it('announces validation, add, edit and removal in the same live region', async () => {
+		render(StudioFields, { enabled: true });
+		const live = status();
+		expect(live).toHaveAttribute('aria-live', 'polite');
+		expect(live).toHaveTextContent('No fields in the preview.');
+		await enterField('Delivery date', 'name; SELECT 1');
+		await fireEvent.click(button('Add field'));
+		expect(live).toHaveTextContent('Choose a nonreserved key');
+		expect(screen.getByLabelText('Field key')).toHaveAttribute('aria-invalid', 'true');
+		expect(screen.getByLabelText('Field key')).toHaveFocus();
+		expect(screen.queryByRole('listitem')).toBeNull();
+
+		await input('Field key', 'delivery_date');
+		await select('Field type', 'date');
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Required' }));
+		expect(screen.queryByLabelText('Action')).toBeNull();
+		await select('Workflow trigger', 'changed');
+		await select('Action', 'requestApproval');
+		await fireEvent.click(button('Add field'));
+		expect(live).toHaveTextContent('Field added · delivery_date');
+		expect(screen.getByRole('listitem')).toHaveTextContent('Date · Required');
+		expect(screen.getByRole('listitem')).toHaveTextContent('When the value changes · Request approval');
+		expect(screen.getByLabelText('Field key')).toHaveValue('');
+
+		await fireEvent.click(button('Edit delivery_date'));
+		expect(screen.getByLabelText('Action')).toHaveValue('requestApproval');
+		await select('Workflow trigger', 'none');
+		await input('Field key', 'arrival');
+		await fireEvent.click(button('Update field'));
+		expect(live).toHaveTextContent('Field updated · arrival');
+		expect(screen.getByRole('listitem')).not.toHaveTextContent('Request approval');
+		await fireEvent.click(button('Remove arrival'));
+		expect(live).toHaveTextContent('Field removed · arrival');
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(status()).toBe(live);
+	});
+
+	it('keeps both original rows when a conflicting edit is cancelled', async () => {
+		render(StudioFields, { enabled: true });
+		await enterField();
+		await fireEvent.click(button('Add field'));
+		await enterField('Reference', 'ref');
+		await fireEvent.click(button('Add field'));
+		await enterField('Unfinished', 'pending');
+		await fireEvent.click(button('Edit ref'));
+		await enterField('Conflict', 'delivery_date');
+		await fireEvent.click(button('Update field'));
+		expect(status()).toHaveTextContent('This key is already in use');
+		expect(screen.getAllByRole('listitem')).toHaveLength(2);
+		expect(button('Remove ref')).toBeDisabled();
+		await fireEvent.click(button('Cancel'));
+		expect(screen.getByText('Reference')).toBeVisible();
+		expect(screen.getByText('Delivery date')).toBeVisible();
+		expect(screen.getByLabelText('Field label')).toHaveValue('Unfinished');
+		expect(screen.getByLabelText('Field key')).toHaveValue('pending');
+	});
+
+	it('rejects an unlisted action even if an option is inserted into the DOM', async () => {
+		render(StudioFields, { enabled: true });
+		await enterField();
+		await select('Workflow trigger', 'filled');
+		const control = screen.getByLabelText('Action');
+		const option = document.createElement('option');
+		option.value = 'executeSql';
+		control.append(option);
+		await select('Action', 'executeSql');
+		await fireEvent.click(button('Add field'));
+		expect(status()).toHaveTextContent('Scripts and SQL are blocked.');
+		expect(screen.queryByRole('listitem')).toBeNull();
+	});
+
+	it('relocalizes the named section, rule and UTC receipt without losing the draft', async () => {
+		const instant = Date.parse('2026-12-31T23:58:00Z');
+		vi.spyOn(Date, 'now').mockReturnValue(instant);
+		render(StudioFields, { enabled: true });
+		await enterField();
+		await select('Workflow trigger', 'filled');
+		await fireEvent.click(button('Add field'));
+		await input('Field label', 'Next');
+		const live = status();
+
+		for (const [language, title, added, action, label] of [
+			['en', 'Custom fields', 'Field added', 'Notify the record owner', 'Field label'],
+			['zh', '自定义字段', '已添加字段', '通知记录负责人', '字段名称'],
+			['de', 'Benutzerdefinierte Felder', 'Feld hinzugefügt', 'Zuständige Person benachrichtigen', 'Feldbezeichnung']
+		] as const) {
+			locale.set(language);
+			await tick();
+			const section = screen.getByRole('region', { name: title });
+			expect(section).toHaveAttribute('lang', language);
+			expect(section).toContainElement(screen.getByRole('heading', { name: title }));
+			expect(screen.getByLabelText(label)).toHaveValue('Next');
+			expect(screen.getByRole('listitem')).toHaveTextContent(action);
+			const time = new Intl.DateTimeFormat(localeCode(), {
+				timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
+			}).format(instant);
+			expect(live.textContent?.trim()).toBe([added, 'delivery_date', time + ' UTC'].join(' · '));
+		}
+	});
+});
