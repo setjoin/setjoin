@@ -1661,6 +1661,28 @@
       "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
+    "erp_companies": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_company_memberships": {
+      "owner": "foundation",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_tenant_settings": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "event_attendees": {
       "owner": "calendar",
       "security_class": "mailbox_scoped",

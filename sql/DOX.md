@@ -5,6 +5,10 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## ERP CompanyTx V030
+
+[ERP reducers](reducers/README.md#erp-companytx-v030) require domain opt-in and live membership. FORCE RLS limits reads to the active company and the caller's own roles.
+
 ## Exchange retention, quotas and PST import V029
 
 [V029](dbschema/V029__ex13_20_21_recoverable_quotas_pst.sql) takes the shared

@@ -636,6 +636,29 @@ BEGIN
     REVOKE ALL ON FUNCTION public.eas_mailbox_owner_guard() FROM PUBLIC, setjoin_app;
     REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) FROM PUBLIC, setjoin_app;
   END IF;
+  IF to_regclass('public.erp_tenant_settings') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.erp_tenant_settings, public.erp_companies, public.erp_company_memberships
+      FROM PUBLIC, setjoin_app, setjoin_worker;
+    REVOKE ALL ON SEQUENCE public.erp_companies_company_id_seq FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT ON TABLE public.erp_tenant_settings, public.erp_companies, public.erp_company_memberships TO setjoin_app;
+    GRANT SELECT, INSERT, UPDATE (erp_enabled) ON TABLE public.erp_tenant_settings TO setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE (is_active) ON TABLE public.erp_companies TO setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE (revoked_at, granted_by, created_at) ON TABLE public.erp_company_memberships TO setjoin_worker;
+    GRANT USAGE ON SEQUENCE public.erp_companies_company_id_seq TO setjoin_worker;
+    REVOKE ALL ON FUNCTION public.erp_current_company_roles() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.erp_company_tx_enter(bigint,bigint) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.erp_company_create(bigint,text,text,text,bigint,text) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.erp_change_membership(bigint,bigint,bigint,text,boolean) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.erp_company_grant_membership(bigint,bigint,bigint,text) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.erp_company_revoke_membership(bigint,bigint,bigint,text) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.erp_group_consolidation_assert_readonly(bigint) FROM PUBLIC, setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.erp_current_company_roles() TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.erp_company_tx_enter(bigint,bigint) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.erp_company_create(bigint,text,text,text,bigint,text) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.erp_company_grant_membership(bigint,bigint,bigint,text) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.erp_company_revoke_membership(bigint,bigint,bigint,text) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.erp_group_consolidation_assert_readonly(bigint) TO setjoin_app;
+  END IF;
   IF to_regclass('public.pst_import_batches') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.recoverable_item_versions, public.tenant_quota_defaults,
       public.mailbox_quota_overrides, public.message_tracking_events, public.pst_import_batches,

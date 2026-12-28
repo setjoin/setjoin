@@ -4,6 +4,22 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## ERP CompanyTx V030
+
+[ERP M0](erp_m0_company_tx.sql) defaults OFF. Only approved provisioning enables
+`erp_tenant_settings` for a domain. Bind `app.current_user_id` from authentication.
+Before entry, a tenant admin with unrestricted `domains.write` and bound
+`app.current_tenant_id` can call `erp_company_create` with tenant, code, name,
+currency, another active user's ID as admin and optional jurisdiction (CN).
+
+`erp_company_tx_enter(tenant, company)` returns live roles and pins one company
+per transaction. Leave `app.erp_company_tx` to the reducer. Start a new
+transaction to switch. Only a company admin can
+call `erp_company_grant_membership` or `erp_company_revoke_membership` with tenant,
+company, another user's ID and role. Writes audit and notify atomically.
+`erp_group_consolidation_assert_readonly(tenant)` requires the read role in
+every active company and leaves scope unchanged.
+
 ## Exchange retention, quotas and PST import V029
 
 [Scope and thresholds](../DOX.md#exchange-retention-quotas-and-pst-import-v029)
