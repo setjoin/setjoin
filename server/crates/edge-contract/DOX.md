@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (authored in TypeSpec under `contracts/edge/`). `routes` also owns the native HTTP registrations, segment and method matching, public mount selection, and gateway middleware metadata. Each limited registration selects a member of the closed `RouteLimit` enum. The gateway exhaustively maps these values to budgets. The gateway verifies all archived registration and middleware rows against the compiled catalog, including listener ownership, nested muxes, session requirements and explicit routes with no limiter.
+The crate owns plain `serde` DTOs for the [ERP reducers](#erp-reducer-contracts) and DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (authored in TypeSpec under `contracts/edge/`). `routes` also owns the native HTTP registrations, segment and method matching, public mount selection, and gateway middleware metadata. Each limited registration selects a member of the closed `RouteLimit` enum. The gateway exhaustively maps these values to budgets. The gateway verifies all archived registration and middleware rows against the compiled catalog, including listener ownership, nested muxes, session requirements and explicit routes with no limiter.
 
 ## Local contracts
 
@@ -32,6 +32,22 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 
 - Named unions of schema references, reference arrays and scalar primitives generate untagged Rust enums. Floating-point variants suppress transitive Eq derivation. Family 9 uses the recursive condition program union and rejects extra keys on leaf and group objects. Optional non-null fields in its write DTOs reject JSON null while preserving omission.
 - Family 9 dispatch uses the native rule registrations, including the personal rule preview and both admin policy replay operations. A unit test verifies all 24 method and path pairs against the generated catalog.
+
+## ERP reducer contracts
+
+[`src/erp_api_contract.rs`](src/erp_api_contract.rs) defines the canonical
+`serde` request and response DTOs for the [V030–V034 SQL reducers](../../../sql/erp.DOX.md)
+granted to `setjoin_app`. Each of the 44 reducers has exactly one entry in
+`ERP_API_CONTRACTS`. Request fields mirror all 222 SQL parameters in order,
+dropping the `p_` prefix. Each `ReducerRequest` binds its response type to
+the SQL result. Every entry defaults to OFF (`default_enabled: false`).
+The module defines no HTTP endpoints and performs no dispatch.
+
+`decimal_id`, `optional_id` and `Id` encode and decode PostgreSQL `bigint` IDs
+as canonical decimal strings in the positive signed `i64` range
+(`1` through `9223372036854775807`). They reject JSON numbers, signs,
+leading zeros, zero and overflow. The host binds the actor, checks tenant
+and company against authenticated scope and enters `CompanyTx`.
 
 ## Stage B envelope
 
