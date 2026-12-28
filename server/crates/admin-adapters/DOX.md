@@ -26,6 +26,27 @@ field selection. Apply the existing caps of 10 MiB for user CSV, 50 MiB
 for mailbox import, 64 MiB for migration, 2 MiB for recipient certificates
 and 5 MiB for personal certificates. Keep field selection in each adapter.
 
+## PST import batches (EX13-21 Stage B, #1569)
+
+[PST import](src/pst_import.rs) exposes a library entry point. Each batch
+requires a direct signed admin, live `users.create` and mailbox reach.
+The actor and mailbox domains must match the manifest tenant. Supply a fresh
+[decoded inventory](../domains/mailboxes/src/pst_import_manifest.rs) with
+independently measured archive identity on every call.
+
+Provision `Checkpoint::initial` once per tenant, mailbox and job. Protect the
+original SHA-256, BadItemLimit (default zero) and latest checkpoint head in
+trusted storage. The backend must serialize writers, recheck authority,
+deduplicate delivery by scoped content digest and compare the head on save.
+Include committed receipts even after a lost reply. Never recreate a missing
+job on resume.
+
+Dry-run is the default. It previews up to 50 pending keys without delivery
+or checkpoint writes. Apply records confirmed deliveries, duplicate receipts
+and corrupt keys with reasons. The first excess corrupt item is recorded
+and stops the job, including on replay. The caller supplies decoding and
+durable storage. No HTTP route or runner is enabled.
+
 ## Approval routes
 
 [Approval governance](../domains/approvals/DOX.md) owns the personal queue,
