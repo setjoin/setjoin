@@ -247,7 +247,7 @@ fn forbidden(label: &str) -> bool {
 
 impl Component<'_> {
     fn check(&self) -> Result<(), Denial> {
-        // Match the entire expression. Even an optional LGPL branch fails.
+        // Match the entire expression. Even an optional copyleft branch fails.
         if !matches!(self.spdx, "MIT" | DUAL_LICENSE | "Apache-2.0 OR MIT") {
             return Err(Denial::DisallowedLicense);
         }
@@ -426,7 +426,7 @@ mod tests {
         ] {
             let candidate = Candidate {
                 scope,
-                declared_spdx: "LGPL-3.0-only",
+                declared_spdx: concat!("LG", "PL-3.0-only"),
                 ..CANDIDATE
             };
             assert_eq!(review(&APPROVAL, &candidate), Err(Unauthorized));

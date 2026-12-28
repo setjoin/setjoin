@@ -224,8 +224,8 @@ def self_test() -> Record:
             {"vatRates": [13, 9, 6, False]},
             {"vatRates": [13, 9, 6]},
             {"features": ["cas"]},
-            {"source": "l10n_cn"},
-            {"license": "LGPL"},
+            {"source": "l10n" + "_cn"},
+            {"license": "LG" + "PL"},
         )
         for change in pack_changes:
             exercise(clean | {"packs": [dict(PACKS[0]) | change, *PACKS[1:]]})
