@@ -1,0 +1,154 @@
+-- Two bound uploads share one global claim. Losing access to the first save
+-- must not invalidate the other file's authorization or reveal the chunk.
+BEGIN;
+SELECT plan(37);
+SELECT 'public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)'::regprocedure::oid AS fn \gset
+SELECT ok((SELECT prosecdef AND provolatile = 's' AND proowner = 'setjoin_worker'::regrole
+              AND proconfig = ARRAY['search_path=pg_catalog, public, pg_temp']
+             FROM pg_proc WHERE oid = :fn),
+  'the length check is stable, worker-owned and search-path pinned');
+SELECT is((SELECT array_agg(a.grantee::regrole::text ORDER BY a.grantee::regrole::text)
+             FROM pg_proc p, aclexplode(p.proacl) a
+            WHERE p.oid = :fn AND a.privilege_type = 'EXECUTE'),
+  ARRAY['setjoin_app','setjoin_owner','setjoin_worker'],
+  'only the three provisioned roles can execute the helper');
+
+SELECT mk_account('bound-owner') AS om, mk_account('bound-editor') AS em,
+       repeat('e7', 32) AS sha \gset
+SELECT user_id AS manager FROM mailboxes WHERE id = :om \gset
+SELECT user_id AS editor FROM mailboxes WHERE id = :em \gset
+SELECT drive_space_create(:manager, 'A', 'regular') AS a \gset
+-- Seed B with exactly one chunk of quota. Neither user needs drive.manage.
+INSERT INTO drive_spaces(name, classification, owner_user_id, quota_bytes)
+VALUES ('B', 'regular', :manager, 4194304) RETURNING id AS b \gset
+INSERT INTO drive_space_members(space_id, user_id, role, granted_by)
+VALUES (:b, :manager, 'manager', :manager);
+SELECT drive_member_grant(:manager, :a, :editor, 'editor');
+SELECT drive_member_grant(:manager, :b, :editor, 'editor');
+SELECT drive_node_create(:manager, :a, NULL, 'file', 'a.bin') AS fa \gset
+SELECT drive_node_create(:manager, :b, NULL, 'file', 'b.bin') AS fb \gset
+SELECT drive_node_create(:manager, :b, NULL, 'file', 'other.bin') AS other \gset
+UPDATE drive_spaces SET acl_mode = 'acl' WHERE id IN (:a, :b) AND owner_user_id = :manager;
+SELECT drive_acl_epoch(:a) AS ea, drive_acl_epoch(:b) AS eb,
+       jsonb_build_array(jsonb_build_object('sha256', :'sha', 'size', 4194304)) AS full_chunk,
+       jsonb_build_array(jsonb_build_object('sha256', :'sha', 'size', 100)) AS short_chunk \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'editor', true);
+SELECT is(drive_chunk_register_bound(:editor, :a, :fa, :ea, :'sha', 4194304), 'g',
+  'editor registers A in global scope');
+SELECT is(drive_chunk_register_bound(:editor, :b, :fb, :eb, :'sha', 4194304), 'g',
+  'editor registers the same digest for B');
+SELECT (drive_file_put_version(:editor, :fa, :'sha', 4194304, NULL, NULL,
+  :'full_chunk', NULL, 'test')->>'versionId')::bigint AS va \gset
+SELECT is((SELECT count(*) FROM drive_upload_claims
+            WHERE user_id = :editor AND scope_key = 'g' AND sha256 = :'sha'), 0::bigint,
+  'saving A consumed the shared claim');
+SELECT is((SELECT size_bytes FROM drive_chunks WHERE scope_key = 'g' AND sha256 = :'sha'),
+  4194304, 'the saved version in A still exposes the chunk');
+
+SELECT set_config('app.current_user_id', :'manager', true);
+SELECT drive_member_revoke(:manager, :a, :editor);
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', 4194304),
+  false, 'a different authenticated user cannot submit the uploader identity');
+SELECT is(drive_bound_chunk_size_matches(:manager, :b, :fb, :eb, 'g', :'sha', 4194304),
+  false, 'a manager with no upload authorization cannot check lengths');
+SELECT set_config('app.current_user_id', '', true);
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', 4194304),
+  false, 'missing authenticated identity fails closed');
+
+SELECT set_config('app.current_user_id', :'editor', true);
+SELECT is((SELECT count(*) FROM drive_file_versions WHERE space_id = :a AND id = :va),
+  0::bigint, 'the editor lost access to the version in A');
+SELECT is((SELECT count(*) FROM drive_chunks WHERE scope_key = 'g' AND sha256 = :'sha'),
+  0::bigint, 'B authorization alone does not make the chunk visible under FORCE RLS');
+SELECT is((SELECT count(*) FROM drive_upload_authorizations
+            WHERE user_id = :editor AND space_id = :b AND target_node_id = :fb
+              AND acl_epoch = :eb AND scope_key = 'g' AND sha256 = :'sha' AND expires_at > now()),
+  1::bigint, 'the exact authorization for B is still live');
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', 4194304),
+  true, 'only the exact bound length matches');
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', 100),
+  false, 'wrong length fails');
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :other, :eb, 'g', :'sha', 4194304),
+  false, 'a different editable file in B cannot use this upload');
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 's' || :b, :'sha', 4194304),
+  false, 'a different storage scope cannot use this upload');
+SELECT is(drive_bound_chunk_size_matches(:editor, :a, :fb, :eb, 'g', :'sha', 4194304),
+  false, 'the space must match the target file');
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb + 1, 'g', :'sha', 4194304),
+  false, 'a caller cannot substitute a different epoch');
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', NULL),
+  false, 'a null length never matches');
+SELECT throws_ok(format('SELECT drive_file_put_version(%s,%s,%L,100,NULL,NULL,%L,NULL,NULL)',
+  :editor, :other, :'sha', :'short_chunk'), 'BZ144', NULL,
+  'wrong target fails possession proof before length validation');
+
+-- Keep the upload and generation intact while changing one fact at a time.
+-- Every check and every version save uses the unmodified application role.
+SAVEPOINT binding;
+RESET ROLE;
+UPDATE drive_space_members SET role = 'viewer' WHERE space_id = :b AND user_id = :editor;
+SET LOCAL ROLE setjoin_app;
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', 4194304),
+  false, 'a live upload cannot substitute for current modify_content');
+ROLLBACK TO binding;
+
+RESET ROLE;
+UPDATE drive_upload_authorizations SET created_at = now() - interval '1 hour', expires_at = now()
+ WHERE user_id = :editor AND space_id = :b AND target_node_id = :fb
+   AND scope_key = 'g' AND sha256 = :'sha';
+SET LOCAL ROLE setjoin_app;
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', 4194304),
+  false, 'expiration is exclusive');
+SELECT throws_ok(format('SELECT drive_file_put_version(%s,%s,%L,100,NULL,NULL,%L,NULL,NULL)',
+  :editor, :fb, :'sha', :'short_chunk'), 'BZ144', NULL,
+  'expired binding fails before consulting the registered length');
+ROLLBACK TO binding;
+
+SELECT set_config('app.current_user_id', :'manager', true);
+SELECT drive_member_grant(:manager, :b, :editor, 'editor');
+SELECT set_config('app.current_user_id', :'editor', true);
+SELECT is(drive_bound_chunk_size_matches(:editor, :b, :fb, :eb, 'g', :'sha', 4194304),
+  false, 'a new ACL generation invalidates even an otherwise matching binding');
+SELECT throws_ok(format('SELECT drive_file_put_version(%s,%s,%L,100,NULL,NULL,%L,NULL,NULL)',
+  :editor, :fb, :'sha', :'short_chunk'), 'BZ144', NULL,
+  'stale binding fails possession proof even when modify_content remains');
+ROLLBACK TO binding;
+RELEASE SAVEPOINT binding;
+
+SELECT change_seq AS seq FROM drive_spaces WHERE id = :b \gset
+SELECT throws_ok(format('SELECT drive_file_put_version(%s,%s,%L,100,NULL,NULL,%L,NULL,NULL)',
+  :editor, :fb, :'sha', :'short_chunk'), 'BZ141', NULL,
+  'an authorized hidden digest still requires its registered length');
+SELECT throws_ok(format('SELECT drive_file_put_version(%s,%s,%L,4194404,NULL,NULL,%L,NULL,NULL)',
+  :editor, :fb, :'sha', :'full_chunk'::jsonb || :'short_chunk'::jsonb), 'BZ141', NULL,
+  'the second occurrence cannot be shortened and fails before quota');
+SELECT throws_ok(format('SELECT drive_file_put_version(%s,%s,%L,8388608,NULL,NULL,%L,NULL,NULL)',
+  :editor, :fb, :'sha', :'full_chunk'::jsonb || :'full_chunk'::jsonb), 'BZ148', NULL,
+  'two matching occurrences count twice against quota');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id = :b), 0::bigint,
+  'failed saves have charged nothing');
+SELECT is((SELECT count(*) FROM drive_file_versions WHERE space_id = :b AND file_node_id = :fb),
+  0::bigint, 'failed saves create no versions');
+SELECT is((SELECT change_seq FROM drive_spaces WHERE id = :b), :seq::bigint,
+  'failed saves emit no change');
+
+SELECT drive_file_put_version(:editor, :fb, :'sha', 4194304, NULL, NULL,
+  :'full_chunk', NULL, 'test') AS receipt \gset
+SELECT is((SELECT head_version_id FROM drive_files WHERE space_id = :b AND node_id = :fb),
+  (:'receipt'::jsonb->>'versionId')::bigint, 'B accepts its still-authorized upload');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id = :b), 4194304::bigint,
+  'B charges the correct logical size');
+SELECT is(drive_file_put_version(:editor, :fb, :'sha', 4194304, NULL, NULL,
+  :'full_chunk', NULL, 'test'), :'receipt'::jsonb || '{"replayed":true}'::jsonb,
+  'a retry at the quota limit returns the original version');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id = :b), 4194304::bigint,
+  'replay does not double charge');
+SELECT is((SELECT ref_count FROM drive_chunks WHERE scope_key = 'g' AND sha256 = :'sha'),
+  2::bigint, 'the two versions retain exactly two references after replay');
+SELECT is((SELECT change_seq FROM drive_spaces WHERE id = :b), :seq::bigint + 1,
+  'only the first successful save in B publishes a change');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

@@ -14,12 +14,12 @@ CREATE OR REPLACE FUNCTION public.drive_file_put_version(
   p_note           TEXT,
   p_device_label   TEXT,
   p_branch_id      BIGINT DEFAULT NULL
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_space  BIGINT; v_class TEXT; v_ret INT; v_acl_mode TEXT; v_acl_epoch BIGINT;
   v_scope  TEXT;   v_policy JSONB;
   v_vid    BIGINT; v_conflict BOOLEAN := FALSE;
-  v_n      INT;    v_sum BIGINT;
+  v_n      INT;
   v_branch drive_file_branches%ROWTYPE;
   v_ref_head BIGINT;
   v_lock_mode TEXT; v_holder_id BIGINT;
@@ -64,7 +64,7 @@ BEGIN
     RAISE EXCEPTION 'immutable record via Drive' USING ERRCODE='BZ175',
       HINT='{"type":"forbidden","detail":"chat attachments and meeting recordings are immutable point-in-time records"}';
   END IF;
-  IF p_content_sha256 !~ '^[0-9a-f]{64}$' OR p_size IS NULL OR p_size < 0 THEN
+  IF (p_content_sha256 ~ '^[0-9a-f]{64}$') IS NOT TRUE OR p_size IS NULL OR p_size < 0 THEN
     RAISE EXCEPTION 'invalid version arguments' USING ERRCODE='BZ141',
       HINT='{"type":"invalidArguments","detail":"bad content_sha256 or size"}';
   END IF;
@@ -160,15 +160,17 @@ BEGIN
       HINT='{"type":"invalidArguments","detail":"manifest must be an array"}';
   END IF;
   v_n := jsonb_array_length(p_manifest);
-  SELECT COALESCE(SUM((c->>'size')::bigint), 0) INTO v_sum FROM jsonb_array_elements(p_manifest) c;
-  IF v_sum <> p_size OR (p_size = 0 AND v_n <> 0) THEN
+  -- The file size fixes the count and the last chunk's length. Reject an
+  -- impossible count before expanding the array, then validate before casting.
+  IF v_n <> (CASE WHEN p_size = 0 THEN 0 ELSE 1 + (p_size - 1) / 4194304 END) THEN
     RAISE EXCEPTION 'manifest sizes disagree with size' USING ERRCODE='BZ141',
       HINT='{"type":"invalidArguments","detail":"manifest chunk sizes must sum to size"}';
   END IF;
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord)
-              WHERE (c->>'sha256') !~ '^[0-9a-f]{64}$'
-                 OR (ord < v_n AND (c->>'size')::bigint <> 4194304)
-                 OR (c->>'size')::bigint NOT BETWEEN 1 AND 4194304) THEN
+              WHERE (c->>'sha256' ~ '^[0-9a-f]{64}$') IS NOT TRUE
+                 OR CASE WHEN pg_input_is_valid(c->>'size', 'bigint')
+                         THEN (c->>'size')::bigint END IS DISTINCT FROM
+                    CASE WHEN ord < v_n THEN 4194304 ELSE p_size - (ord - 1) * 4194304 END) THEN
     RAISE EXCEPTION 'bad manifest chunk' USING ERRCODE='BZ141',
       HINT='{"type":"invalidArguments","detail":"every chunk must be 4 MiB except the last"}';
   END IF;
@@ -200,14 +202,18 @@ BEGIN
   END IF;
 
   -- Check every occurrence after proof so an unproven digest cannot be
-  -- used to probe registered lengths. Leave chunk locking to the trigger.
+  -- used to probe registered lengths. If RLS hides the chunk after another
+  -- space consumes the claim, recheck the exact ACL upload binding. A
+  -- visible mismatch is final. Leave chunk locking to the trigger.
   IF EXISTS (
     SELECT 1 FROM jsonb_array_elements(p_manifest) AS m(c)
-     WHERE NOT EXISTS (
-       SELECT 1 FROM public.drive_chunks ch
-        WHERE ch.scope_key = v_scope AND ch.sha256 = m.c->>'sha256'
-          AND ch.size_bytes = (m.c->>'size')::bigint
-     )
+     WHERE COALESCE(
+       (SELECT ch.size_bytes = (m.c->>'size')::bigint FROM public.drive_chunks ch
+         WHERE ch.scope_key = v_scope AND ch.sha256 = m.c->>'sha256'),
+       v_acl_mode = 'acl' AND public.drive_bound_chunk_size_matches(
+         p_user_id, v_space, p_file_node_id, v_acl_epoch,
+         v_scope, m.c->>'sha256', (m.c->>'size')::bigint)
+     ) IS NOT TRUE
   ) THEN
     RAISE EXCEPTION 'manifest chunk size mismatch' USING ERRCODE='BZ141',
       HINT='{"type":"invalidArguments","detail":"chunk size must match the registered length"}';

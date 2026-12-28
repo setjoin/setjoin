@@ -1,6 +1,6 @@
 -- Drive version saves, scoped manifest lengths, ancestry and conflict replay.
 BEGIN;
-SELECT plan(36);
+SELECT plan(40);
 SELECT set_config('app.capture_notify', 'on', true);
 SELECT mk_account('dpv') AS mb \gset
 SELECT user_id AS u FROM mailboxes WHERE id = :mb \gset
@@ -19,6 +19,18 @@ SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 4194304, NU
   '[{"sha256":"%s","size":4194304},{"sha256":"%s"}]', NULL, 'test') $$,
   :u, :nid, repeat('f',64), repeat('1',64), repeat('2',64)),
   'BZ141', NULL, 'a missing final length cannot be hidden by the manifest sum');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 100, NULL, NULL,
+  '[{"sha256":"%s","size":null}]', NULL, 'test') $$, :u, :nid, repeat('f',64), repeat('2',64)),
+  'BZ141', NULL, 'a null length fails even when the chunk count is correct');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 100, NULL, NULL,
+  '[{"sha256":"%s","size":9223372036854775808}]', NULL, 'test') $$, :u, :nid, repeat('f',64), repeat('2',64)),
+  'BZ141', NULL, 'oversized chunk lengths return a manifest error');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 100, NULL, NULL,
+  '[{"sha256":null,"size":100}]', NULL, 'test') $$, :u, :nid, repeat('f',64)),
+  'BZ141', NULL, 'a null digest is a malformed chunk');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, NULL, 0, NULL, NULL,
+  '[]', NULL, 'test') $$, :u, :nid),
+  'BZ141', NULL, 'a null content digest fails before version creation');
 SELECT is((SELECT count(*) FROM drive_upload_claims WHERE user_id=:u AND scope_key='g'),
   2::bigint, 'length mismatch preserves claims');
 SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), 0::bigint,
