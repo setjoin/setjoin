@@ -22,6 +22,33 @@ the [one-tick checks](../../bins/setjoind/tests/cron_catalog_recorded.rs)
 for no duplicate audit or notification. Only GC removes objects after
 checking live roots, queues and storage protections.
 
+## Journal delivery (#1567)
+
+The [Stage B worker](src/journaling_worker.rs) processes one rule-selected
+copy under an exclusive `JournalClaim`. Supply live principals, verified
+tenant settings and the immutable transport snapshot. Keep the transport
+ID separate from the Internet Message-ID. Preserve the P1 sender, original
+timestamp, ordered To/Cc/Bcc deliveries, list membership and exact P2 bytes.
+Rebuilding the report on replay must reproduce the pinned SHA-256.
+
+Read the latest record by tenant and selected copy independently of the
+candidate digest. Check the receipt by tenant, journal mailbox and report
+digest. Commit journal delivery and its receipt together. Follow the
+[compliance replay policy](../domains/compliance/DOX.md#journal-delivery-failures)
+for due attempts and quarantine. Never discard a quarantined report.
+
+`Settings::new` defaults to `DeadLetterWithAlert`. Before acknowledging
+primary delivery on failure, atomically pin the report, append the record
+and enqueue only the redacted alert. Set `delivery.mode` to
+`FailClosedReject` to reject on failure. Switching to strict mode leaves
+existing unresolved dead letters pinned and blocks their replay until
+the policy permits it. A matching delivery receipt still prevents duplicates.
+Missing settings, invalid evidence, lease loss or uncertain commits block
+acknowledgement in either mode.
+The legacy SQL drain has no complete transport snapshot or receipt store
+and remains separate. The host must provide the durable claim implementation
+before enabling this path.
+
 ## WORM lease loss
 
 The [arming consumer](src/supervisor/worm.rs) cancels a pending retention

@@ -333,11 +333,13 @@
 	.error {
 		color: var(--danger-fg);
 	}
+
 	@media (max-width: 540px) {
 		.feedback:not(:empty) {
 			flex-basis: 100%;
 		}
 	}
+
 	@container (max-width: 460px) {
 		form {
 			grid-template-columns: minmax(0, 1fr);
