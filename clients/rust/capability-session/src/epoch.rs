@@ -69,7 +69,7 @@ impl CapabilitySession {
         })
     }
 
-    fn install(
+    pub(super) fn install(
         &mut self,
         scope: SessionScope,
         expires_at_ms: i64,
@@ -120,17 +120,36 @@ impl CapabilitySession {
         if let Some(ms) = now {
             self.fence.last_seen_ms = ms;
         }
+        self.check_lease(now);
+        now
+    }
+
+    fn check_lease(&mut self, now: Option<i64>) {
         if self.fence.active.as_ref().is_some_and(|lease| {
             now.is_none_or(|ms| ms >= lease.expires_at_ms)
                 || self.guard.as_ref().is_none_or(|guard| guard.is_wiped())
         }) {
             self.retire();
         }
-        now
     }
 
     fn authorize(&mut self, scope: SessionScope) -> Result<(), SessionError> {
-        self.expire_if_needed();
+        self.observe_time(now_ms()).ok_or(SessionError::Locked)?;
+        self.require_scope(scope)
+    }
+
+    // The owning company fence enforces its own monotonic UTC samples. Check
+    // the same lease without reading or advancing the keystore wall clock.
+    pub(super) fn authorize_at(
+        &mut self,
+        scope: SessionScope,
+        now_utc_ms: i64,
+    ) -> Result<(), SessionError> {
+        self.check_lease(Some(now_utc_ms));
+        self.require_scope(scope)
+    }
+
+    fn require_scope(&self, scope: SessionScope) -> Result<(), SessionError> {
         if self
             .fence
             .active

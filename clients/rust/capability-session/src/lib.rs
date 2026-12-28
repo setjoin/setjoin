@@ -4,10 +4,13 @@
 //! Runtime adapters supply paths and marshal errors; keys never cross this API.
 //! Token-bound callers use [`CapabilitySession::open_scoped_keystore`] and
 //! present the original [`SessionScope`] on each borrow.
+//! [`revocation_company_fence`] binds an owned scoped session to a verified
+//! ERP grant and checks live authority before each operation.
 
 #![forbid(unsafe_code)]
 
 mod epoch;
+pub mod revocation_company_fence;
 
 pub use epoch::SessionScope;
 
