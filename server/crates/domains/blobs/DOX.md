@@ -6,6 +6,25 @@ cleanup policy in `src/gc.rs`. [Deferred promotion](#deferred-promotion) runs in
 `src/promotion.rs`. The gateway binds verified principals and
 credentials to the database interfaces. PL/pgSQL remains authoritative.
 
+## Office handoff and version restore
+
+The Stage B [blob guard](src/office_handoff.rs) checks a pinned Drive head
+against a fresh write grant for the authenticated actor. Resolve the tenant,
+owner, space, file, document generation, grant generation, filename and MIME
+from trusted state. Pass `None` on denial, deletion or uncertainty.
+
+For P09–P11 (#1066–#1068), pass `handoff` the producer's lowercase SHA-256,
+length, scoped reference with a newer Drive version ID and received bytes.
+The guard checks the final extension and exact MIME. It accepts nonempty
+DOCX up to 20 MiB, XLSX up to 4 MiB and PPTX up to 32 MiB. The manifest
+preserves order and repeated 4 MiB chunks, with a possibly shorter last chunk.
+
+For P03 (#1061), pin a readable older revision from trusted history. Pass
+`validate_restore` that pin independently of the fetched manifest and bytes.
+It checks the complete reference, whole digest, lengths and every chunk.
+The guard performs no I/O. Office still owns package admission. Drive must
+recheck authority, protections and head atomically before appending a version.
+
 ## File cutover recovery
 
 H10 Stage A (#1169) uses [FileCutover](src/file_cutover_revoke.rs) in memory.
