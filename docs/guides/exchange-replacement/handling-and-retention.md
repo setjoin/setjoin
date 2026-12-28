@@ -23,7 +23,7 @@ than message content or raw mailbox identities. The output can still contain
 organization labels, build/topology metadata, and sensitive operational facts.
 Apply the organization's approved local access, media, backup, and deletion rules.
 
-The Go implementation requests restrictive file modes and refuses to overwrite
+The Rust `mailctl exchange-a0` command requests restrictive file modes and refuses to overwrite
 existing outputs. On Windows, POSIX mode bits are not an NTFS ACL policy: use a
 directory whose NTFS ACL was restricted before running the tool. This documentation
 does not claim that a Windows ACL or live execution test has been verified.

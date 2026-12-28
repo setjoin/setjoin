@@ -40,10 +40,16 @@ pub mod platform_terms;
 pub mod platform_updates;
 pub mod platform_webhooks;
 mod problems;
+pub mod pst_import;
 pub mod rules;
 pub mod scim;
+pub mod sidecar_admin;
 pub mod smime_trust;
 pub mod user_settings;
+
+// #1536 P2-1. Keep the crate-root import for the shared Stage A source
+// until the adapter can depend on setjoin-office directly (see DOX.md).
+use sidecar_admin::craft_sidecar_catalog;
 
 use setjoin_http_adapters::{
     admin_identity_input, blob_retention, catchall, compliance, configuration, contacts_vcard,

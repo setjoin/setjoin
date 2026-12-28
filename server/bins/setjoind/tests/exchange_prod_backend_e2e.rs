@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{net::SocketAddr, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use common::BoxError;
 use futures_util::FutureExt;
@@ -20,22 +20,26 @@ use setjoin_conformance::{
     harness::Db,
 };
 use setjoin_http_adapters::{http_gate::PolicyGateHttpAdapter, TrustedProxies};
-use setjoin_http_wire::mapi_http;
+use setjoin_http_wire::{autodiscover, mapi_http};
 use setjoind::{
     activation::{Activated, SdNotify},
     exchange_runtime_boot::ExchangeRuntimeBoot,
     runtime::RuntimeOptions,
-    Config, Gateway, RouteTable,
+    AuthAuthorityProtocolHost, Config, Gateway, RouteTable,
 };
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
 use tokio_postgres::Client as Pg;
+use tokio_rustls::{rustls, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
 async fn email(owner: &Pg, account: &Account) -> Result<String, BoxError> {
     Ok(owner
         .query_one(
-            "SELECT email FROM mailboxes WHERE id = $1 AND user_id = $2",
-            &[&account.mailbox, &account.user],
+            "SELECT email FROM mailboxes WHERE id = $1 AND user_id = $2 AND domain_id = $3",
+            &[&account.mailbox, &account.user, &account.domain],
         )
         .await?
         .try_get(0)?)
@@ -44,19 +48,100 @@ async fn email(owner: &Pg, account: &Account) -> Result<String, BoxError> {
 async fn denied(request: RequestBuilder, status: StatusCode) -> Result<(), BoxError> {
     let reply = request.send().await?;
     assert_eq!(reply.status(), status);
+    let path = reply.url().path();
     if status == StatusCode::UNAUTHORIZED {
-        assert_eq!(
-            reply.headers()["www-authenticate"],
+        let challenge = if path == "/Microsoft-Server-ActiveSync" {
+            "Bearer realm=\"mailserver\""
+        } else {
             "Negotiate, Bearer realm=\"mailserver\""
-        );
+        };
+        assert_eq!(reply.headers()["www-authenticate"], challenge);
+    } else {
+        assert!(!reply.headers().contains_key("www-authenticate"));
+    }
+    if path.to_ascii_lowercase().starts_with("/mapi/") {
+        assert_eq!(reply.headers()["x-responsecode"], "1");
     }
     assert!(reply.bytes().await?.is_empty());
+    Ok(())
+}
+
+async fn denied_session(client: &Client, base: &str, token: &str) -> Result<(), BoxError> {
+    for path in [
+        "/autodiscover/autodiscover.xml",
+        "/EWS/Exchange.asmx",
+        "/mapi/emsmdb/",
+        "/mapi/nspi/",
+        "/Microsoft-Server-ActiveSync",
+        "/OAB/oab.xml",
+    ] {
+        let request = client.post(format!("{base}{path}")).bearer_auth(token);
+        denied(request, StatusCode::UNAUTHORIZED).await?;
+    }
+    Ok(())
+}
+
+// Hyper sends 100 Continue when the handler starts reading the entity. With
+// no device proof headers this is after the directory snapshot, so no sleeps
+// or scheduling assumptions are needed to revoke between lookup and reply.
+async fn revoke_during_discovery(
+    addr: SocketAddr,
+    cert: &rustls::pki_types::CertificateDer<'static>,
+    token: &str,
+    xml: &str,
+    owner: &Pg,
+    user: i64,
+    family: &str,
+) -> Result<(), BoxError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone())?;
+    let mut config = rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into()?, TcpStream::connect(addr).await?)
+        .await?;
+    let mut stream = BufReader::new(tls);
+    let headers = format!(
+        "POST /autodiscover/autodiscover.svc HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: text/xml\r\n\
+         Expect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        xml.len()
+    );
+    stream.get_mut().write_all(headers.as_bytes()).await?;
+    stream.get_mut().flush().await?;
+    let mut line = String::new();
+    stream.read_line(&mut line).await?;
+    assert!(line.starts_with("HTTP/1.1 100 "));
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await?, 0);
+    }
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE oauth_tokens SET revoked_at = now()
+                  WHERE user_id = $1 AND family_id = $2::text::uuid AND rotated_at IS NULL",
+                &[&user, &family],
+            )
+            .await?,
+        1
+    );
+    stream.get_mut().write_all(xml.as_bytes()).await?;
+    stream.get_mut().flush().await?;
+    line.clear();
+    stream.read_line(&mut line).await?;
+    assert!(line.starts_with("HTTP/1.1 401 "));
     Ok(())
 }
 
 async fn exercise(
     client: &Client,
     base: &str,
+    addr: SocketAddr,
+    cert: &rustls::pki_types::CertificateDer<'static>,
     owner: &Pg,
     own: &Account,
     foreign: &Account,
@@ -104,9 +189,22 @@ async fn exercise(
         StatusCode::UNAUTHORIZED,
     )
     .await?;
+    denied(authorized().bearer_auth(&token), StatusCode::UNAUTHORIZED).await?;
+    denied(
+        discover(&address).header("authorization", "Bearer malformed"),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await?;
     let same_domain = format!("different-{local}@{domain}");
     for target in [&other[..], &same_domain, "absent@unknown.test"] {
         denied(discover(target).bearer_auth(&token), StatusCode::NOT_FOUND).await?;
+        denied(
+            client
+                .post(format!("{base}/Microsoft-Server-ActiveSync?User={target}"))
+                .bearer_auth(&token),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
         denied(
             client
                 .post(format!("{base}/mapi/emsmdb/?MailboxId={target}"))
@@ -123,10 +221,20 @@ async fn exercise(
         )
         .await?;
     }
+    denied_session(client, base, &issue(foreign.user, &other, &jti)).await?;
+    let mut stale = jti.clone();
+    stale.replace_range(..1, if jti.starts_with('0') { "1" } else { "0" });
     for invalid in [
         issue(own.user, &other, &jti),
         issue(foreign.user, &other, &jti),
+        issue(foreign.user, &address, &jti),
+        issue(own.user, &address, &stale),
         issue(own.user, &address, "stale"),
+        common::recovery_token_with(own.user, json!({"email":address, "fam":"", "jti":jti})),
+        common::recovery_token_with(
+            own.user,
+            json!({"email":address, "fam":family, "jti":jti, "exp":1}),
+        ),
         common::recovery_token_with(
             own.user,
             json!({
@@ -152,7 +260,7 @@ async fn exercise(
                 .request(method.clone(), format!("{base}{path}"))
                 .header("x-request-id", "qualification")
         };
-        assert_eq!(request().send().await?.status(), StatusCode::UNAUTHORIZED);
+        denied(request(), StatusCode::UNAUTHORIZED).await?;
         denied(
             request()
                 .bearer_auth(&token)
@@ -225,12 +333,35 @@ async fn exercise(
     // Full request dispatch preserves the adapter's DN denial.
     denied(connect(foreign), StatusCode::FORBIDDEN).await?;
 
+    // A matching JTI cannot select one of two active refresh rows. Once the
+    // other generation rotates away, the very same bearer works again.
+    let duplicate: i64 = owner
+        .query_one(
+            "INSERT INTO oauth_tokens (user_id, token_type, token_hash, family_id, expires_at)
+             VALUES ($1, 'refresh', sha256(uuid_send(gen_random_uuid())), $2::text::uuid,
+                     now() + interval '1 hour') RETURNING id",
+            &[&own.user, &family],
+        )
+        .await?
+        .try_get(0)?;
+    denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE oauth_tokens SET rotated_at = now() WHERE id = $1 AND user_id = $2",
+                &[&duplicate, &own.user],
+            )
+            .await?,
+        1
+    );
+    assert_eq!(authorized().send().await?.status(), StatusCode::OK);
+
     for enabled in [false, true] {
         assert_eq!(
             owner
                 .execute(
-                    "UPDATE users SET enabled = $2 WHERE id = $1",
-                    &[&own.user, &enabled]
+                    "UPDATE users SET enabled = $2 WHERE id = $1 AND domain_id = $3",
+                    &[&own.user, &enabled, &own.domain]
                 )
                 .await?,
             1
@@ -239,6 +370,7 @@ async fn exercise(
             assert_eq!(authorized().send().await?.status(), StatusCode::OK);
         } else {
             denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+            denied_session(client, base, &token).await?;
         }
     }
     for enabled in [false, true] {
@@ -255,6 +387,7 @@ async fn exercise(
             assert_eq!(authorized().send().await?.status(), StatusCode::OK);
         } else {
             denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+            denied(connect(own), StatusCode::UNAUTHORIZED).await?;
         }
     }
     owner
@@ -272,27 +405,50 @@ async fn exercise(
         )
         .await?;
     assert_eq!(authorized().send().await?.status(), StatusCode::OK);
-    owner
-        .execute(
-            "INSERT INTO session_revocations(user_id, scope, jti, reason, expires_at)
-         VALUES ($1, 'jti', $2, 'exchange integration', now()+interval '1 hour')",
-            &[&own.user, &jti],
-        )
+    for scope in ["jti", "family", "all"] {
+        let id: i64 = owner
+            .query_one(
+                "INSERT INTO session_revocations(user_id, scope, jti, family_id, reason, expires_at)
+                 VALUES ($1, $2, CASE WHEN $2 = 'jti' THEN $3::text END,
+                         CASE WHEN $2 = 'family' THEN $4::text END,
+                         'exchange integration', now() + interval '1 hour') RETURNING id",
+                &[&own.user, &scope, &jti, &family],
+            )
+            .await?
+            .try_get(0)?;
+        denied(authorized(), StatusCode::UNAUTHORIZED).await?;
+        assert_eq!(
+            owner
+                .execute(
+                    "DELETE FROM session_revocations WHERE user_id = $1 AND id = $2",
+                    &[&own.user, &id],
+                )
+                .await?,
+            1
+        );
+        assert_eq!(authorized().send().await?.status(), StatusCode::OK);
+    }
+    let xml = autodiscover::build_get_user_settings_request(
+        &address,
+        "https://mail.exchange.test/autodiscover/autodiscover.svc",
+    )
+    .unwrap();
+    let soap = client
+        .post(format!("{base}/autodiscover/autodiscover.svc"))
+        .bearer_auth(&token)
+        .header("content-type", "text/xml")
+        .body(xml.clone())
+        .send()
         .await?;
-    denied(authorized(), StatusCode::UNAUTHORIZED).await?;
-    owner
-        .execute(
-            "DELETE FROM session_revocations WHERE user_id = $1 AND jti = $2",
-            &[&own.user, &jti],
-        )
-        .await?;
-    assert_eq!(authorized().send().await?.status(), StatusCode::OK);
-    assert_eq!(owner.execute(
-        "UPDATE oauth_tokens SET revoked_at = now() WHERE user_id = $1 AND family_id = $2::text::uuid",
-        &[&own.user, &family],
-    ).await?, 1);
+    assert_eq!(soap.status(), StatusCode::OK);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        revoke_during_discovery(addr, cert, &token, &xml, owner, own.user, &family),
+    )
+    .await??;
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
     denied(connect(own), StatusCode::UNAUTHORIZED).await?;
+    denied_session(client, base, &token).await?;
     Ok(())
 }
 
@@ -311,12 +467,24 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     std::env::set_var("SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_OAB", "1");
     let owner = db.connect().await?;
     let pool = common::patient_exec(db.app_dsn(), 4)?;
-    let role = pool.run_public_read_pipelined(
-        "SELECT current_user::text, rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-        &[],
-    ).await.map_err(|e| e.message)?;
-    assert_eq!(role[0].try_get::<_, &str>(0)?, "setjoin_app");
-    assert!(!role[0].try_get::<_, bool>(1)?);
+    let roles = pool
+        .run_public_read_pipelined(
+            "SELECT session_user::text, current_user::text, rolsuper OR rolbypassrls,
+                    row_security_active('public.users') AND row_security_active('public.mailboxes')
+                    AND row_security_active('public.oauth_tokens')
+                    AND row_security_active('public.session_revocations')
+               FROM pg_catalog.pg_roles WHERE rolname = current_user",
+            &[],
+        )
+        .await
+        .map_err(|e| e.message)?;
+    let [role] = roles.as_slice() else {
+        return Err("missing or ambiguous Exchange request role".into());
+    };
+    assert_eq!(role.try_get::<_, &str>(0)?, "setjoin_app");
+    assert_eq!(role.try_get::<_, &str>(1)?, "setjoin_app");
+    assert!(!role.try_get::<_, bool>(2)?);
+    assert!(role.try_get::<_, bool>(3)?);
     let factory = TxFactory::new(pool);
     let keys = common::fake_upstream(|request| async move {
         assert_eq!(request.uri().path(), "/.well-known/jwks.json");
@@ -361,7 +529,7 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
         _ => None,
     })?
     .ok_or("missing frontend")?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     let client = Client::builder()
         .no_proxy()
@@ -380,8 +548,25 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
         stop.clone(),
         Arc::new(BootPosture::bare()),
     );
+    // Missing dependencies and provider-only stubs must fail before the
+    // activated listener is consumed. Exercise the same selection as below.
+    assert!(matches!(
+        ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None),
+        Err(reason) if reason.contains("auth authority")
+    ));
     options.auth_authority = Some(authority);
+    assert!(matches!(
+        ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None),
+        Err(reason) if reason.contains("service backend")
+    ));
     options.tx_factory = Some(factory);
+    options.exchange_host_provider = Some(Arc::new(AuthAuthorityProtocolHost::new(None)));
+    assert!(matches!(
+        ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None),
+        Err(reason) if reason.contains("production Exchange backend")
+    ));
+    options.exchange_host_provider = None;
+    assert_eq!(options.activated.https.as_ref().unwrap().local_addr()?, addr);
     assert!(options.exchange_backend.is_none() && options.exchange_host_provider.is_none());
     let boot = ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None)?
         .ok_or("production Exchange boot disabled")?;
@@ -390,9 +575,17 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     let own = fixture::account(&owner, "exchange-owner").await?;
     let foreign = fixture::account(&owner, "exchange-foreign").await?;
     let base = format!("https://localhost:{}", addr.port());
-    let result = AssertUnwindSafe(exercise(&client, &base, &owner, &own, &foreign))
-        .catch_unwind()
-        .await;
+    let result = AssertUnwindSafe(exercise(
+        &client,
+        &base,
+        addr,
+        pair.cert.der(),
+        &owner,
+        &own,
+        &foreign,
+    ))
+    .catch_unwind()
+    .await;
     drop(client);
     stop.cancel();
     task.await?;
