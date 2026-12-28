@@ -391,7 +391,10 @@ mod tests {
             stage_batch(&mut ledger, [0; 16], &[record("a")]),
             Err(Error::InvalidPackage)
         ));
-        assert!(matches!(stage(&mut ledger, &[]), Err(Error::InvalidPackage)));
+        assert!(matches!(
+            stage(&mut ledger, &[]),
+            Err(Error::InvalidPackage)
+        ));
         let mut rows = vec![Value::Null; 499];
         rows.push(record("a"));
         let plan = stage(&mut ledger, &rows)?.plan(&owner)?;
@@ -432,7 +435,12 @@ mod tests {
         let done = run.plan(&owner)?;
         assert_eq!(
             statuses(&done),
-            [Imported(PAGE), Duplicate, Duplicate, Failed(Failure::Conflict)]
+            [
+                Imported(PAGE),
+                Duplicate,
+                Duplicate,
+                Failed(Failure::Conflict)
+            ]
         );
         assert_eq!(done.resume_cursor(), None);
         assert_eq!(run.begin(&owner, first), Err(Error::NotPending));
@@ -484,7 +492,11 @@ mod tests {
         }
         assert_eq!(
             statuses(&failed),
-            [Failed(Failure::Write(error)), Imported([8; 16]), WaitingFor(1)]
+            [
+                Failed(Failure::Write(error)),
+                Imported([8; 16]),
+                WaitingFor(1)
+            ]
         );
         let retry = failed.resume_cursor().ok_or(Error::NotPending)?;
         assert_eq!(retry.ordinal, 1);
