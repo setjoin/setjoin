@@ -73,6 +73,7 @@ pub mod hold_quota_guard;
 pub mod hold_scope_resolver;
 pub mod interop_evidence_guard;
 pub mod journal_delivery_policy;
+pub mod journal_envelope_guard;
 pub mod journal_recipient_cap_guard;
 pub mod journal_rule;
 pub mod journal_rule_scope_guard;
