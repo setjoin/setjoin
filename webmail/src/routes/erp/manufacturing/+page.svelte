@@ -9,8 +9,10 @@
 	import { Button, Card, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 
+	type BomGrant = Exclude<ComponentProps<typeof MrpBom>['access'], 'revoked' | undefined>;
 	type Snapshot = Pick<ComponentProps<typeof MrpBom>, 'workOrder'>
-		& Pick<ComponentProps<typeof MrpConsumption>, 'order'>;
+		& Pick<ComponentProps<typeof MrpConsumption>, 'order'>
+		& { scope?: BomGrant & { readonly tenantId?: number } };
 	type ManufacturingData = Snapshot & Pick<ComponentProps<typeof MrpBom>, 'access'>
 		& Pick<ComponentProps<typeof MrpConsumption>, 'identityKey' | 'hasPreviewCapability' | 'activeCompany'>
 		& {
@@ -19,28 +21,92 @@
 			liveClient?: Pick<ReturnType<typeof createV033OpsCnClient>, 'bomEdgeAdd'>;
 		};
 
-	let { data = { enabled: false } }: { data?: ManufacturingData } = $props();
-	const client = $derived(data?.enabled === true ? data.liveClient : undefined);
-	const scope = $derived.by(() => {
-		const { access, activeCompany, identityKey, hasPreviewCapability } = data;
-		if (!activeCompany || !access || access === 'revoked' || hasPreviewCapability !== true ||
-			!identityKey?.trim() || access.identityKey !== identityKey ||
-			!access.capabilityKey?.trim() || !access.scopeKey?.trim()) return null;
-		const { tenantId, companyId } = activeCompany;
-		if (!Number.isSafeInteger(tenantId) || tenantId <= 0 || !Number.isSafeInteger(companyId) ||
-			companyId <= 0 || access.companyId !== String(companyId)) return null;
-		return JSON.stringify([tenantId, companyId, identityKey, access.capabilityKey, access.scopeKey]);
-	});
+	function dataProperty(source: unknown, key: PropertyKey) {
+		if (!source || typeof source !== 'object') return undefined;
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		return desc && 'value' in desc ? desc : undefined;
+	}
 
-	// Work orders lack a company ID. Capture the grant only when each record is replaced.
-	const snapshot = $derived(data.snapshot === undefined ? data : data.snapshot);
-	const workOrder = $derived(snapshot?.workOrder);
-	const order = $derived(snapshot?.order);
-	const bom = $derived({ workOrder, scope: untrack(() => scope) });
-	const consumption = $derived({ order, scope: untrack(() => scope) });
+	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
+		return dataProperty(source, key)?.value;
+	}
+
+	// The preview components read these fields directly. Reject accessor-backed
+	// records and sparse arrays before passing them through, preserving draft identity.
+	function ownFields(record: unknown, keys: string[]) {
+		return keys.every(key => dataProperty(record, key) !== undefined);
+	}
+
+	function ownRows(rows: unknown, keys: string[]) {
+		if (!Array.isArray(rows) || Object.getPrototypeOf(rows) !== Array.prototype) return false;
+		for (let i = 0; i < rows.length; i++) {
+			if (!ownFields(own(rows, i), keys)) return false;
+		}
+		return true;
+	}
+
+	function bomKey(grant: BomGrant | undefined, tenantId?: number) {
+		if (tenantId !== undefined && (!Number.isSafeInteger(tenantId) || tenantId <= 0)) return null;
+		const keys = [own(grant, 'companyId'), own(grant, 'identityKey'),
+			own(grant, 'capabilityKey'), own(grant, 'scopeKey')];
+		return keys.every(key => typeof key === 'string' && key.trim())
+			? JSON.stringify([tenantId, ...keys]) : null;
+	}
+
+	let { data }: { data?: ManufacturingData } = $props();
+	const host = $derived(own(data, 'enabled') === true ? data : undefined);
+	const client = $derived(own(host, 'liveClient'));
+	const bomEdgeAdd = $derived(own(client, 'bomEdgeAdd'));
+	const access = $derived(own(host, 'access'));
+	const identityKey = $derived(own(host, 'identityKey'));
+	const activeCompany = $derived(own(host, 'activeCompany'));
+	const tenantId = $derived(own(activeCompany, 'tenantId'));
+	const companyId = $derived(own(activeCompany, 'companyId'));
+	const validCompany = $derived(tenantId !== undefined && Number.isSafeInteger(tenantId) && tenantId > 0 &&
+		companyId !== undefined && Number.isSafeInteger(companyId) && companyId > 0);
+	const bomScope = $derived.by(() => {
+		if (!access || access === 'revoked') return null;
+		if (activeCompany !== undefined && (!validCompany || own(access, 'companyId') !== String(companyId))) return null;
+		if (identityKey !== undefined && own(access, 'identityKey') !== identityKey) return null;
+		return bomKey(access, tenantId);
+	});
+	const consumptionScope = $derived(validCompany && own(host, 'hasPreviewCapability') === true &&
+		typeof identityKey === 'string' && identityKey.trim()
+		? JSON.stringify([tenantId, companyId, identityKey]) : null);
+
+	const nested = $derived(own(host, 'snapshot'));
+	const snapshot = $derived(nested === undefined ? host : nested);
+	// Legacy work orders have no company ID. Once the initial grant changes, even
+	// a replacement record needs the grant and tenant captured with the snapshot.
+	let legacyBomScope = $state(untrack(() => bomScope));
+	$effect.pre(() => {
+		if (legacyBomScope !== bomScope) legacyBomScope = null;
+	});
+	const workOrder = $derived.by(() => {
+		if (!snapshot || typeof snapshot !== 'object' || !bomScope) return undefined;
+		const scope = own(snapshot, 'scope');
+		const origin = 'scope' in snapshot ? bomKey(scope, own(scope, 'tenantId')) : legacyBomScope;
+		if (origin !== bomScope) return undefined;
+		const record = own(snapshot, 'workOrder');
+		if (!record || !ownFields(record, ['reference', 'productId', 'quantity']) ||
+			('dueAt' in record && !dataProperty(record, 'dueAt')) ||
+			!ownRows(own(record, 'edges'), ['parentId', 'componentId', 'quantity'])) return undefined;
+		return record;
+	});
+	// Consumption orders carry their own tenant and company, checked by MrpConsumption.
+	const order = $derived.by(() => {
+		const record = own(snapshot, 'order');
+		if (!ownFields(record, ['tenantId', 'companyId', 'orderId', 'state', 'asOf', 'currency']) ||
+			!ownRows(own(record, 'materials'), ['tenantId', 'companyId', 'materialId', 'unit',
+				'available', 'unitCostMinor', 'currency'])) return null;
+		return record;
+	});
+	const consumption = $derived({ order, scope: untrack(() => consumptionScope) });
 
 	// A new grant gets a new lifetime even when switching back to the same company.
-	const live = $derived(client && scope ? { client, scope, controller: new AbortController() } : null);
+	const live = $derived(client && typeof bomEdgeAdd === 'function' && bomScope && consumptionScope
+		? { client, bomEdgeAdd, controller: new AbortController() } : null);
+	const stale = $derived(client && !live);
 	let phase = $state<'idle' | 'pending' | 'saved' | 'failed' | 'invalid'>('idle');
 	let parent = $state('');
 	let component = $state('');
@@ -60,21 +126,20 @@
 	async function addComponent(event: SubmitEvent) {
 		event.preventDefault();
 		const current = live;
-		const company = data.activeCompany;
-		if (!current || !company || busy || phase === 'saved') return;
+		if (!current || busy || phase === 'saved') return;
 		if (![parent, component, quantity].every(positiveInteger) || parent === component) {
 			phase = 'invalid';
 			return;
 		}
 		const request: BomEdgeAddRequest = {
-			tenantId: String(company.tenantId), companyId: String(company.companyId),
+			tenantId: String(tenantId), companyId: String(companyId),
 			parentProductId: parent, componentProductId: component, qtyMilli: BigInt(quantity)
 		};
 		const { signal } = current.controller;
 		const stillCurrent = () => !signal.aborted && current === live;
 		phase = 'pending';
 		try {
-			const result = await current.client.bomEdgeAdd(request, { enabled: true, signal, stillCurrent });
+			const result = await current.bomEdgeAdd.call(current.client, request, { enabled: true, signal, stillCurrent });
 			if (stillCurrent()) phase = result === null ? 'saved' : 'failed';
 		} catch {
 			if (stillCurrent()) phase = 'failed';
@@ -107,7 +172,7 @@
 	}[$locale]);
 </script>
 
-{#if data?.enabled === true}
+{#if host}
 	<div class="manufacturing" lang={$locale}>
 		<h1>{copy[$locale].modules.manufacturing[0]}</h1>
 		{#if client}
@@ -131,15 +196,15 @@
 		{/if}
 		<MrpBom
 			enabled
-			access={client && !scope ? 'revoked' : data.access}
-			workOrder={bom.scope === scope ? bom.workOrder : undefined}
+			access={stale || !bomScope ? 'revoked' : access}
+			{workOrder}
 		/>
 		<MrpConsumption
 			enabled
-			identityKey={data.identityKey}
-			hasPreviewCapability={client && !scope ? false : data.hasPreviewCapability}
-			activeCompany={data.activeCompany}
-			order={consumption.scope === scope ? consumption.order : null}
+			{identityKey}
+			hasPreviewCapability={!stale && !!consumptionScope}
+			activeCompany={validCompany ? activeCompany : null}
+			order={consumptionScope && consumption.scope === consumptionScope ? consumption.order : null}
 		/>
 	</div>
 {/if}

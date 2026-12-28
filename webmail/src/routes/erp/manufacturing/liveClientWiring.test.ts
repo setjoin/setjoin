@@ -24,6 +24,12 @@ const bomEdgeAdd = vi.fn<ReturnType<typeof createV033OpsCnClient>['bomEdgeAdd']>
 const data = { ...context, liveClient: { bomEdgeAdd } };
 const save = () => screen.getByRole('button', { name: 'Save component' });
 
+function withInheritedGetter<T extends object>(value: T, key: string, get: () => unknown) {
+	Reflect.deleteProperty(value, key);
+	Object.setPrototypeOf(value, Object.defineProperty({}, key, { get }));
+	return value;
+}
+
 async function submit() {
 	await fireEvent.input(screen.getByLabelText('Parent product ID'), { target: { value: request.parentProductId } });
 	await fireEvent.input(screen.getByLabelText('Component product ID'), { target: { value: request.componentProductId } });
@@ -53,6 +59,59 @@ describe('manufacturing live client', () => {
 			expect(container.childElementCount).toBe(0);
 			expect(container.textContent).toBe('');
 		}
+		expect(bomEdgeAdd).not.toHaveBeenCalled();
+	});
+
+	it('never evaluates inherited or own accessors to opt in', async () => {
+		const inherited = vi.fn(() => true);
+		const throwing = vi.fn(() => { throw new Error('unexpected access'); });
+		const fields = { ...data, snapshot };
+		const { container, rerender } = render(Page, {
+			props: { data: withInheritedGetter({ ...fields }, 'enabled', inherited) }
+		});
+		expect(inherited).not.toHaveBeenCalled();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+		for (const input of [
+			withInheritedGetter({ ...fields }, 'enabled', throwing),
+			Object.defineProperty({ ...fields }, 'enabled', { get: throwing }),
+			withInheritedGetter({ enabled: false }, 'liveClient', throwing)
+		]) {
+			await rerender({ data });
+			expect(save()).toBeEnabled();
+			await rerender({ data: input });
+			expect(throwing).not.toHaveBeenCalled();
+			expect(container.childElementCount).toBe(0);
+			expect(container.textContent).toBe('');
+			expect(bomEdgeAdd).not.toHaveBeenCalled();
+		}
+	});
+
+	it('ignores inherited client, grant and snapshot fields even while enabled', async () => {
+		const throwing = vi.fn(() => { throw new Error('unexpected access'); });
+		const { container, rerender } = render(Page, { props: {
+			data: withInheritedGetter({ ...context, snapshot }, 'liveClient', throwing)
+		} });
+		expect(screen.getByText('WO-17')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Save component' })).toBeNull();
+		await rerender({ data: withInheritedGetter({ ...context }, 'snapshot', throwing) });
+		expect(container).not.toHaveTextContent(/WO-17|MO-17/);
+		await rerender({ data: { ...context, snapshot: withInheritedGetter({ ...snapshot }, 'scope', throwing) } });
+		expect(container).not.toHaveTextContent('WO-17');
+		expect(screen.getByText('MO-17')).toBeVisible();
+		const workOrder = withInheritedGetter({ ...snapshot.workOrder }, 'reference', throwing);
+		const material = withInheritedGetter({ ...snapshot.order.materials[0] }, 'companyId', throwing);
+		const order = { ...snapshot.order, materials: [material] };
+		await rerender({ data: { ...context, snapshot: { workOrder, order } } });
+		expect(container).not.toHaveTextContent(/WO-17|MO-17/);
+		const liveClient = withInheritedGetter({ ...data.liveClient }, 'bomEdgeAdd', throwing);
+		await rerender({ data: { ...context, liveClient } });
+		expect(screen.queryByRole('button', { name: 'Save component' })).toBeNull();
+		const grant = withInheritedGetter({ ...access }, 'scopeKey', throwing);
+		await rerender({ data: { ...data, access: grant, snapshot } });
+		expect(screen.getByText(/Check the active company and your access/)).toBeVisible();
+		expect(container).not.toHaveTextContent(/WO-17|MO-17/);
+		expect(throwing).not.toHaveBeenCalled();
 		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
 
@@ -89,7 +148,10 @@ describe('manufacturing live client', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(container).not.toHaveTextContent(/WO-17|MO-17/);
 		expect(screen.getByLabelText('Parent product ID')).toHaveValue('');
-		await rerender({ data: { ...next, workOrder: { ...snapshot.workOrder, reference: 'WO-18' } } });
+		await rerender({ data: {
+			...next, scope: { ...next.access, tenantId: next.activeCompany.tenantId },
+			workOrder: { ...snapshot.workOrder, reference: 'WO-18' }
+		} });
 		expect(screen.getByText('WO-18')).toBeVisible();
 		expect(bomEdgeAdd).toHaveBeenCalledTimes(1);
 	});
@@ -132,6 +194,68 @@ describe('manufacturing live client', () => {
 		await act(() => pending.reject(new Error('obsolete')));
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(save()).toBeEnabled();
+	});
+
+	it('rejects cloned work orders on a company switch until the snapshot carries the new grant', async () => {
+		const { container, rerender } = render(Page, { props: { data: { ...data, snapshot } } });
+		expect(screen.getByText('WO-17')).toBeVisible();
+		const next = { ...data, activeCompany: { tenantId: 1, companyId: 3 }, access: { ...access, companyId: '3' } };
+		const clone = { ...snapshot, workOrder: { ...snapshot.workOrder } };
+		await rerender({ data: { ...next, snapshot: clone } });
+		expect(save()).toBeEnabled();
+		expect(container).not.toHaveTextContent(/WO-17|MO-17/);
+		await rerender({ data: { ...next, workOrder: { ...clone.workOrder } } });
+		expect(container).not.toHaveTextContent('WO-17');
+		for (const scope of [{ ...access, tenantId: 1 }, { ...next.access, tenantId: 2 }]) {
+			await rerender({ data: { ...next, snapshot: { ...clone, scope } } });
+			expect(container).not.toHaveTextContent('WO-17');
+		}
+		const fresh = { scope: { ...next.access, tenantId: 1 }, workOrder: { ...clone.workOrder, reference: 'WO-19' } };
+		await rerender({ data: { ...next, snapshot: fresh } });
+		expect(screen.getByText('WO-19')).toBeVisible();
+		await rerender({ data: { ...data, snapshot: clone } });
+		expect(container).not.toHaveTextContent('WO-17');
+		expect(bomEdgeAdd).not.toHaveBeenCalled();
+	});
+
+	it('fences retained and cloned BOM-only records without a live client or consumption grant', async () => {
+		const initial = { enabled: true, access, workOrder: snapshot.workOrder };
+		const { container, rerender } = render(Page, { props: { data: initial } });
+		expect(screen.getByText('WO-17')).toBeVisible();
+		const next = { ...initial, access: { ...access, companyId: '3' } };
+		await rerender({ data: next });
+		expect(container).not.toHaveTextContent('WO-17');
+		await rerender({ data: { ...next, workOrder: { ...initial.workOrder } } });
+		expect(container).not.toHaveTextContent('WO-17');
+		await rerender({ data: {
+			...next, scope: next.access, workOrder: { ...initial.workOrder, reference: 'WO-20' }
+		} });
+		expect(screen.getByText('WO-20')).toBeVisible();
+		expect(bomEdgeAdd).not.toHaveBeenCalled();
+	});
+
+	it('preserves the authorized preview and its edits when the other grant changes', async () => {
+		const both = { ...context, snapshot: { ...snapshot, scope: { ...access, tenantId: 1 } } };
+		const consumptionOnly = { ...both, access: undefined };
+		const { container, rerender } = render(Page, { props: { data: consumptionOnly } });
+		expect(screen.getByText('MO-17')).toBeVisible();
+		expect(container).not.toHaveTextContent('WO-17');
+		await fireEvent.input(screen.getByLabelText('Consumed'), { target: { value: '4' } });
+		await rerender({ data: both });
+		expect(screen.getByText('WO-17')).toBeVisible();
+		expect(screen.getByText('MO-17')).toBeVisible();
+		expect(screen.getByLabelText('Consumed')).toHaveValue('4');
+		await fireEvent.input(screen.getByLabelText('Component ID'), { target: { value: 'Wheel' } });
+		await rerender({ data: { ...both, hasPreviewCapability: false } });
+		expect(container).not.toHaveTextContent('MO-17');
+		expect(screen.getByText('WO-17')).toBeVisible();
+		expect(screen.getByLabelText('Component ID')).toHaveValue('Wheel');
+		await rerender({ data: both });
+		expect(screen.getByLabelText('Component ID')).toHaveValue('Wheel');
+		await rerender({ data: consumptionOnly });
+		expect(container).not.toHaveTextContent('WO-17');
+		expect(screen.getByText('MO-17')).toBeVisible();
+		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
 
 	it('keeps both snapshot previews local and requires independent grants', async () => {
