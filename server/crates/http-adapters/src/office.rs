@@ -450,24 +450,46 @@ async fn put_file(
         operation,
     )
     .await;
-    match command_result(result, &path, c.identity.proto, &request_id) {
-        Ok(value) => {
-            let mut reply = crate::jmap::reply::response(
-                setjoin_http_wire::json_line(&value),
-                c.identity.proto,
-                request_id.clone(),
-            );
-            if let Some(v) = value
-                .get("versionId")
-                .and_then(|v| v.to_string().parse().ok())
-            {
-                reply.headers_mut().insert("x-wopi-itemversion", v);
-            }
-            reply
-        }
-        Err(reply) => *reply,
-    }
+    let value = match command_result(result, &path, c.identity.proto, &request_id) {
+        Ok(value) => value,
+        Err(reply) => return *reply,
+    };
+    put_file_response(&value, c.identity.proto, &request_id)
+        .unwrap_or_else(|| problem(500, "Office save result invalid", &c, request_id))
 }
+
+fn put_file_response(
+    receipt: &serde_json::Value,
+    scheme: &str,
+    request_id: &str,
+) -> Option<Response<Body>> {
+    let version = receipt["versionId"].as_i64().filter(|id| *id > 0)?;
+    let conflict = receipt["conflict"].as_bool()?;
+    let replayed = receipt["replayed"].as_bool()?;
+    // Replays omit responseClass, but always carry the original conflict flag.
+    let class = if conflict { "branched" } else { "accepted" };
+    if (!replayed || receipt.get("responseClass").is_some()) && receipt["responseClass"] != class {
+        return None;
+    }
+    let body = setjoin_http_wire::json_line(receipt);
+    if conflict {
+        // The cohort stays on its base. Keep the recovery receipt, but never
+        // advertise the diverted version as the item returned by GetFile.
+        receipt["branchId"].as_i64().filter(|id| *id > 0)?;
+        return Some(setjoin_http_wire::response::json_response(
+            body,
+            hyper::StatusCode::CONFLICT,
+            scheme,
+            request_id,
+        ));
+    }
+    let mut reply = crate::jmap::reply::response(body, scheme, request_id.to_owned());
+    reply
+        .headers_mut()
+        .insert("x-wopi-itemversion", version.to_string().parse().ok()?);
+    Some(reply)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stage_chunk(
     factory: &setjoin_authz::principals::TxFactory,
@@ -1009,4 +1031,54 @@ fn decoded_path(raw: &str) -> String {
 }
 fn provider_id(raw: &str) -> String {
     raw.split('/').nth(5).map(decoded_path).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::put_file_response;
+    use http_body_util::BodyExt;
+    use hyper::StatusCode;
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn branched_save_and_replay_keep_the_receipt_without_advertising_a_version() {
+        for receipt in [
+            json!({"versionId": 12, "branchId": 3, "conflict": true, "replayed": false,
+                   "responseClass": "branched", "headVersionId": 11, "wormPending": false}),
+            json!({"versionId": 12, "branchId": 3, "conflict": true, "replayed": true}),
+        ] {
+            let reply = put_file_response(&receipt, "https", "save").expect("branch receipt");
+            assert_eq!(reply.status(), StatusCode::CONFLICT);
+            assert!(!reply.headers().contains_key("x-wopi-itemversion"));
+            assert_eq!(reply.headers()["x-request-id"], "save");
+            let bytes = reply.into_body().collect().await.expect("body").to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+            assert_eq!(body, receipt);
+        }
+    }
+
+    #[test]
+    fn accepted_save_and_replay_advertise_the_saved_version() {
+        for receipt in [
+            json!({"versionId": 12, "branchId": null, "conflict": false, "replayed": false,
+                   "responseClass": "accepted", "headVersionId": 12, "wormPending": false}),
+            json!({"versionId": 12, "branchId": null, "conflict": false, "replayed": true}),
+        ] {
+            let reply = put_file_response(&receipt, "https", "save").expect("accepted receipt");
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()["x-wopi-itemversion"], "12");
+        }
+    }
+
+    #[test]
+    fn invalid_save_receipts_cannot_advertise_a_version() {
+        for receipt in [
+            json!({"versionId": 12, "replayed": true}),
+            json!({"versionId": null, "conflict": false, "replayed": true}),
+            json!({"versionId": 12, "conflict": false, "replayed": false,
+                   "responseClass": "branched"}),
+        ] {
+            assert!(put_file_response(&receipt, "https", "save").is_none());
+        }
+    }
 }
