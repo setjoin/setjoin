@@ -3453,6 +3453,32 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     "[{}] (USER_A, MAILBOX_A) must see Tenant A row",
                     probe.table
                 );
+                if probe.table == "mailbox_proxy_addresses" {
+                    let ctx = "proxy address owner";
+                    assert_update_denied(app, probe, ctx).await;
+                    assert_delete_denied(app, probe, ctx).await;
+                    assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, ctx).await;
+                    let privs = app
+                        .query_one(
+                            "SELECT has_table_privilege('setjoin_app', \
+                                        'public.mailbox_proxy_addresses', 'SELECT'), \
+                                    has_table_privilege('setjoin_app', \
+                                        'public.mailbox_proxy_addresses', 'INSERT,UPDATE,DELETE,TRUNCATE'), \
+                                    has_sequence_privilege('setjoin_app', \
+                                        'public.mailbox_proxy_addresses_id_seq', 'USAGE,SELECT,UPDATE')",
+                            &[],
+                        )
+                        .await
+                        .expect("inspect proxy address grants");
+                    assert!(
+                        privs.get::<_, bool>(0) && !privs.get::<_, bool>(1),
+                        "setjoin_app must have SELECT only on mailbox_proxy_addresses"
+                    );
+                    assert!(
+                        !privs.get::<_, bool>(2),
+                        "setjoin_app must have no access to mailbox_proxy_addresses_id_seq"
+                    );
+                }
                 rollback_tx(app).await;
             }
             GucMode::MailboxOrOwnerUser => {

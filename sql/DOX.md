@@ -618,12 +618,21 @@ the [directory codec](../server/crates/domains/directory-sync/src/proxy_addresse
 before calling SQL. Its routing domain never selects a tenant.
 
 The [reducers](reducers/mailbox_proxy_addresses.sql) require both transaction
-settings. FORCE RLS gives the enabled owner SELECT on the selected active
-mailbox. The worker-owned writer also accepts an active `users.create`
-assignment covering the target domain without an object restriction.
-Direct application writes stay denied after role provisioning. Mutations
-advance the bound owner's Identity timestamp, record a mailbox audit event
-and enqueue an identity notification in the same transaction.
+settings. FORCE RLS limits application SELECT to the enabled owner of the
+selected active mailbox. The `SECURITY INVOKER` helpers
+`mailbox_proxy_address_list` and `mailbox_proxy_address_resolve` serve only
+the bound personal mailbox owner. For shared and resource mailboxes,
+`setjoin_worker` queries `mailbox_proxy_addresses` directly.
+
+Every `mailbox_proxy_address_set` caller, including the mailbox owner, needs
+an active `users.create` assignment covering the target domain without an
+object restriction. Ownership and delegation alone grant no write access.
+The worker-owned writer locks role groups and assignments before users,
+then locks the mailbox and rechecks its domain and owner. Direct application
+writes stay denied after role provisioning. Changes advance the bound owner's
+Identity timestamp, record a mailbox audit event and enqueue an identity
+notification in the same transaction. Removing an absent key returns NULL
+without any of these effects.
 
 Only `SMTP` denotes primary SMTP. Each scheme permits at most one primary.
 Setting a new LegacyExchangeDN preserves its predecessor as an X500 alias.

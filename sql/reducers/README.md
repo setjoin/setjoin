@@ -15,6 +15,12 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 The [proxy address family](mailbox_proxy_addresses.sql) shares the
 [V026 scope and lookup rules](../DOX.md#exchange-proxy-addresses-v026).
 Pass a decoded DN for IMCEAEX. The caller cannot supply a tenant ID.
+Every writer, including the owner, needs an active `users.create` assignment
+covering the mailbox domain without an object restriction.
+`mailbox_proxy_address_list` and `mailbox_proxy_address_resolve` are
+`SECURITY INVOKER` helpers available only to the bound personal mailbox owner.
+For shared and resource mailboxes, `setjoin_worker` queries
+`mailbox_proxy_addresses` directly.
 
 | Function | File | Purpose | Key parameters | Effects |
 | --- | --- | --- | --- | --- |
