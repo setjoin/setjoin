@@ -29,6 +29,7 @@ describe('Automatic forwarding', () => {
 		expect(status).toHaveAttribute('aria-atomic', 'true');
 		expect(status).toHaveTextContent('External forwarding is limited to approved domains.');
 		expect(status.querySelector('dl')).toBeNull();
+		expect(within(region).getByText('Loops blocked')).toHaveClass('badge');
 		const alert = within(region).getByRole('alert');
 		expect(status).not.toContainElement(alert);
 		expect(alert).toHaveTextContent('Admin policy took precedence over user forwarding rules.');
@@ -39,6 +40,44 @@ describe('Automatic forwarding', () => {
 		expect(screen.getAllByRole('definition').map(dd => dd.querySelector('bdi[dir="auto"]')?.textContent))
 			.toEqual(['5', '1,234', '7', '3', '2']);
 		expect(container.innerHTML).not.toMatch(/@|private|example\.invalid/);
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('requires a fresh confirmation after an uncertain save and hides failure details', async () => {
+		const check = { hops: 1, external: false, loopDetected: false };
+		const onSave = vi.fn<() => Promise<boolean>>()
+			.mockRejectedValueOnce(new Error('private failure')).mockResolvedValueOnce(false);
+		const { container } = render(Panel, { props: { report, check, onSave } });
+		const consent = screen.getByRole('checkbox', { name: /within my organization/ });
+		const save = screen.getByRole('button', { name: 'Save' });
+		for (const attempts of [1, 2]) {
+			await fireEvent.click(consent);
+			await fireEvent.click(save);
+			await tick();
+			expect(screen.getByText(/Save could not be confirmed/)).toBeVisible();
+			expect(container).not.toHaveTextContent('private failure');
+			expect(consent).not.toBeChecked();
+			expect(save).toHaveAttribute('aria-disabled', 'true');
+			await fireEvent.click(save);
+			expect(onSave).toHaveBeenCalledTimes(attempts);
+		}
+	});
+
+	it('revokes confirmation on policy or callback replacement and returns focus on withdrawal', async () => {
+		const check = { hops: 2, external: false, loopDetected: false };
+		const onSave = vi.fn<() => Promise<boolean>>();
+		const { rerender } = render(Panel, { props: { report, check, onSave } });
+		const consent = screen.getByRole('checkbox');
+		await fireEvent.click(consent);
+		await rerender({ report: { ...report } });
+		expect(consent).not.toBeChecked();
+		await fireEvent.click(consent);
+		await rerender({ onSave: vi.fn<() => Promise<boolean>>() });
+		expect(consent).not.toBeChecked();
+		consent.focus();
+		await rerender({ report: null });
+		expect(screen.getByRole('heading')).toHaveFocus();
+		expect(screen.queryByRole('checkbox')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
