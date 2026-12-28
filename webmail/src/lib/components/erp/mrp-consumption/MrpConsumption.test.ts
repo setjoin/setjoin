@@ -14,7 +14,8 @@ const order: ManufacturingOrder = {
 		{ ...activeCompany, materialId: 'Sleeve', available: 4n, unit: 'pc', unitCostMinor: 75n, currency: 'USD' }
 	]
 };
-const props = { enabled: true, activeCompany, order };
+const access = { identityKey: 'operator-a', hasPreviewCapability: true };
+const props = { enabled: true, ...access, activeCompany, order };
 const en = copy.en;
 const status = () => screen.getByRole('status');
 const button = (name: string) => screen.getByRole('button', { name });
@@ -42,7 +43,7 @@ afterEach(() => {
 describe('raw material consumption preview', () => {
 	it('renders nothing by default and hides the entire snapshot if one scope is wrong', async () => {
 		const onPreview = vi.fn<(preview: ConsumptionPreview) => void>();
-		const { container, rerender } = render(MrpConsumption, { activeCompany, order, onPreview });
+		const { container, rerender } = render(MrpConsumption, { ...access, activeCompany, order, onPreview });
 		expect(container.childElementCount).toBe(0);
 		await rerender({ enabled: true, activeCompany: { ...activeCompany, companyId: 22 } });
 		expect(status()).toHaveTextContent(en.unavailable);
@@ -57,6 +58,20 @@ describe('raw material consumption preview', () => {
 		expect(screen.queryByRole('textbox')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(onPreview).not.toHaveBeenCalled();
+	});
+
+	it('requires both an effective identity and an explicit preview capability', async () => {
+		const { container, rerender } = render(MrpConsumption, {
+			enabled: true, identityKey: access.identityKey, activeCompany, order
+		});
+		expect(status()).toHaveTextContent(en.unavailable);
+		expect(container).not.toHaveTextContent(order.orderId);
+		for (const identityKey of [null, '  ']) {
+			await rerender({ identityKey, hasPreviewCapability: true });
+			expect(status()).toHaveTextContent(en.unavailable);
+			expect(container).not.toHaveTextContent(order.orderId);
+			expect(screen.queryByRole('textbox')).toBeNull();
+		}
 	});
 
 	it('announces errors and reconciled costs in one live region and passes the reviewed values once', async () => {
@@ -131,6 +146,65 @@ describe('raw material consumption preview', () => {
 			expect(button(text.reset)).toBeEnabled();
 		}
 	});
+
+	it.each(['identity change', 'capability withdrawal'] as const)(
+		'clears drafts on same-company %s and isolates the next pending review', async (change) => {
+			const previous = Promise.withResolvers<void>();
+			const current = Promise.withResolvers<void>();
+			const onPreview = vi.fn<(preview: ConsumptionPreview) => Promise<void>>()
+				.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+			const { container, rerender } = render(MrpConsumption, { ...props, onPreview });
+			await enter(en.consumed, '3');
+			await enter(en.scrap, '1');
+			await enter(en.reason, 'Cut ends');
+			await enter(en.consumed, '2', 'Sleeve');
+			await fireEvent.click(button(en.review));
+			expect(status()).toHaveTextContent(en.pending);
+
+			if (change === 'identity change') {
+				await rerender({ identityKey: 'operator-b' });
+			} else {
+				await rerender({ hasPreviewCapability: false });
+				expect(status()).toHaveTextContent(en.unavailable);
+				expect(container).not.toHaveTextContent(order.orderId);
+				expect(container).not.toHaveTextContent('Copper');
+				expect(container).not.toHaveTextContent('Sleeve');
+				expect(status()).not.toHaveTextContent(en.pending);
+				expect(screen.queryByRole('textbox')).toBeNull();
+				expect(screen.queryByRole('button')).toBeNull();
+				await rerender({ hasPreviewCapability: true });
+			}
+
+			expect(status()).toHaveTextContent(en.empty);
+			expect(field(en.consumed)).toBeEnabled();
+			expect(field(en.consumed)).toHaveValue('0');
+			expect(field(en.consumed, 'Sleeve')).toHaveValue('0');
+			expect(field(en.scrap)).toHaveValue('0');
+			expect(screen.queryByLabelText(en.reason)).toBeNull();
+			expect(button(en.review)).toBeDisabled();
+			await enter(en.consumed, '3');
+			await enter(en.scrap, '1');
+			expect(field(en.reason)).toHaveValue('');
+			// Even identical values in the new context must get an independent review.
+			await enter(en.reason, 'Cut ends');
+			await enter(en.consumed, '2', 'Sleeve');
+			await fireEvent.click(button(en.review));
+			expect(onPreview).toHaveBeenCalledTimes(2);
+			expect(status()).toHaveTextContent(en.pending);
+
+			if (change === 'identity change') await act(previous.resolve);
+			else await act(() => previous.reject(new Error('obsolete review')));
+			expect(status()).toHaveTextContent(en.pending);
+			expect(status()).not.toHaveTextContent(en.reviewed);
+			expect(status()).not.toHaveTextContent(en.failed);
+			expect(button(en.review)).toBeDisabled();
+			expect(field(en.reason)).toBeDisabled();
+			expect(field(en.reason)).toHaveValue('Cut ends');
+			await act(current.resolve);
+			expect(status()).toHaveTextContent(en.reviewed);
+			expect(field(en.consumed)).toBeEnabled();
+		}
+	);
 
 	it('allows retry after a failed review and ignores late replies after access changes', async () => {
 		const pending = Promise.withResolvers<void>();

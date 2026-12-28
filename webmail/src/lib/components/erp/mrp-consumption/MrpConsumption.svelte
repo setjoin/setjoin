@@ -11,6 +11,9 @@
 
 	interface Props {
 		enabled?: boolean;
+		/** Opaque host key that changes with the effective identity or session. */
+		identityKey?: string | null;
+		hasPreviewCapability?: boolean;
 		/** The host must withdraw this context on revocation and replace snapshots on refresh. */
 		activeCompany?: CompanyScope | null;
 		order?: ManufacturingOrder | null;
@@ -18,7 +21,10 @@
 		onPreview?: (preview: ConsumptionPreview) => void | Promise<void>;
 	}
 
-	let { enabled = false, activeCompany = null, order = null, onPreview }: Props = $props();
+	let {
+		enabled = false, identityKey = null, hasPreviewCapability = false,
+		activeCompany = null, order = null, onPreview
+	}: Props = $props();
 	const { text, numbers, dates } = $derived({
 		text: copy[$locale],
 		numbers: new Intl.NumberFormat(localeCode()),
@@ -27,13 +33,16 @@
 
 	// A fresh snapshot or permission change invalidates edits and outstanding reviews.
 	const source = $derived.by(() => {
-		if (enabled !== true || !canPreview(activeCompany, order)) return null;
+		if (enabled !== true || hasPreviewCapability !== true ||
+			typeof identityKey !== 'string' || !identityKey.trim() ||
+			!canPreview(activeCompany, order)) return null;
 		const initial = order.materials.map(({ materialId }) => ({
 			materialId, consumed: '0', scrap: '0', reason: ''
 		}));
 		return { order, initial };
 	});
-	let drafts: ConsumptionDraft[] = $derived(source?.initial ?? []);
+	let edits = $state.raw<ConsumptionDraft[] | null>(null);
+	const drafts = $derived(edits ?? source?.initial ?? []);
 	const result = $derived(source && validateConsumption(activeCompany, source.order, drafts));
 	const preview = $derived(result?.ok ? result.preview : null);
 	const issue = $derived(result && !result.ok && 'index' in result ? result : null);
@@ -43,9 +52,19 @@
 	const phase = $derived(review?.preview === preview ? review?.phase : undefined);
 	const busy = $derived(phase === 'pending');
 
+	function reset() {
+		edits = null;
+		review = null;
+	}
+
+	$effect.pre(() => {
+		void source;
+		reset();
+	});
+
 	function edit(index: number, field: 'consumed' | 'scrap' | 'reason', value: string) {
 		if (busy) return;
-		drafts = drafts.map((draft, i) => {
+		edits = drafts.map((draft, i) => {
 			if (i !== index) return draft;
 			const next = { ...draft, [field]: value };
 			if (field === 'scrap' && value === '0') next.reason = '';
@@ -129,7 +148,7 @@
 			</div>
 			{#if source}
 				<div class="actions">
-					<Button variant="secondary" disabled={busy} onclick={() => { drafts = source?.initial ?? []; }}>
+					<Button variant="secondary" disabled={busy} onclick={reset}>
 						{text.reset}
 					</Button>
 					{#if onPreview}
