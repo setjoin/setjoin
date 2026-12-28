@@ -41,6 +41,24 @@ optional primary MailboxPrincipal via `authorize_basic_member` and TxFactory.
   the limit. The listener does not implement continuation cookies. Truncation
   returns SizeLimitExceeded and no paging response control.
 
+## Address book policies (EX13-18 Stage B, #1566)
+
+[`AbpFilter`](src/abp_filter.rs) is an in-memory LDAP adapter. The listener
+does not invoke it yet. For each operation the host must resolve the bound
+user's current [Stage A segment](../../domains/directory-sync/DOX.md#address-book-segmentation)
+and supply its three list references, authorized directory rows and read
+grants from one snapshot. Stop on missing assignment or resolution failure.
+Populate `Membership` only from successful `filter_gal`, `filter_room_list`
+and `can_view_oab` decisions. Preserve each row's own tenant and ABP.
+
+Search and base-DN lookup share the public GAL scope guard and attribute ACL.
+Every result requires the current GAL. Room lists also require a room in the
+assigned list. Offline searches check the publication tenant, policy and book.
+Only visible group links contribute to `memberOf` matching or projection.
+Apply paging after filtering. The caller and LDAP size limits can lower the
+1,000-entry cap. Treat an invisible DN like an absent DN, with no matched DN,
+referral, diagnostic or unscoped retry.
+
 ## Admission and cleanup
 
 `ThreatPolicy::Disabled` is the unwired default and `serve` refuses it before
