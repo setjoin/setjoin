@@ -12,6 +12,9 @@ const thirdParty = [
 	'loopcraft', 'stencilcraft', 'fontcraft',
 ];
 const ids = [...core, ...thirdParty, 'boxcraft'];
+const forbiddenDepClasses = [
+	'egui', 'eframe', 'winit', 'artcraft-account', 'suite-account', 'cloud', 'http-server',
+];
 const digest = 'sha256:' + '0123456789abcdef'.repeat(4);
 const other = 'sha256:' + 'b'.repeat(64);
 const receipt = { state: 'enabled', digest, revision: 1 };
@@ -25,7 +28,7 @@ function rows(patch: Record<string, unknown> = {}, target = 'pdfcraft') {
 		tier: core.includes(app) ? 'core_office_engine'
 			: thirdParty.includes(app) ? 'third_party_sidecar' : 'operator_desktop_only',
 		server_eligible: app !== 'boxcraft',
-		forbidden_dep_classes: ['egui', 'eframe', 'winit', 'artcraft-account', 'suite-account', 'cloud', 'http-server'],
+		forbidden_dep_classes: [...forbiddenDepClasses],
 		qualification_status: 'unqualified',
 		state: 'disabled',
 		digest: null,
@@ -47,8 +50,23 @@ describe('sidecar catalog admission', () => {
 		for (const app of defaults) {
 			expect(app).toMatchObject({ state: 'disabled', digest: null, qualified: false, revision: 0 });
 		}
-		expect(readCatalog('7', rows())).toStrictEqual({ domain: '7', apps: defaults });
+		expect(readCatalog('7', rows())).toStrictEqual({ domain: '7', apps: defaults, forbiddenDepClasses });
 		expect(prepareChange(null, 'pdfcraft', digest, '')).toBeNull();
+	});
+
+	it('requires the exact ordered forbidden dependency classes on every app', () => {
+		const missing = rows();
+		Reflect.deleteProperty(missing[0], 'forbidden_dep_classes');
+		expect(readCatalog('7', missing)).toBeNull();
+
+		const rest = forbiddenDepClasses.slice(1);
+		for (const classes of [
+			null, forbiddenDepClasses.join(','), [], rest, [...forbiddenDepClasses, 'extra'],
+			[...forbiddenDepClasses].reverse(), ['eframe', ...rest], ['unexpected', ...rest],
+			['', ...rest], ['egui ', ...rest], [42, ...rest], [['egui'], ...rest],
+		]) {
+			expect(readCatalog('7', rows({ forbidden_dep_classes: classes }, 'boxcraft'))).toBeNull();
+		}
 	});
 
 	it.each([
@@ -166,4 +184,6 @@ it('keeps all three local catalogs complete and uses formal address', () => {
 	}
 	expect(copy.zh.check).toContain('您');
 	expect(copy.de.check).toContain('Sie');
+	expect(copy.zh.dependencyCheck).toContain('您');
+	expect(copy.de.dependencyCheck).toContain('Sie');
 });

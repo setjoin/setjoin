@@ -27,9 +27,15 @@ export interface App {
 export interface Catalog {
 	readonly domain: string;
 	readonly apps: readonly App[];
+	readonly forbiddenDepClasses: readonly string[];
 }
 
 const policy = defaultSidecarPolicy().entries;
+
+// craft_sidecar_catalog::FORBIDDEN_DEP_CLASSES is identical and ordered across all tiers.
+const forbiddenDepClasses = Object.freeze([
+	'egui', 'eframe', 'winit', 'artcraft-account', 'suite-account', 'cloud', 'http-server',
+]);
 
 export const defaults: readonly App[] = policy.map(({ appId, tier }) => ({
 	id: appId, tier, state: 'disabled', digest: null, revision: 0, qualified: false,
@@ -65,6 +71,10 @@ export function readCatalog(domain: string, data: unknown): Catalog | null {
 			row.license !== SIDECAR_LICENSE || row.tier !== wireTier[expected.tier] ||
 			row.server_eligible !== expected.serverEligible) return null;
 
+		const classes = row.forbidden_dep_classes;
+		if (!Array.isArray(classes) || classes.length !== forbiddenDepClasses.length ||
+			!forbiddenDepClasses.every((name, i) => classes[i] === name)) return null;
+
 		const { state, digest, revision, qualification_status: status } = row;
 		if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 ||
 			(status !== 'qualified' && status !== 'unqualified')) return null;
@@ -82,7 +92,7 @@ export function readCatalog(domain: string, data: unknown): Catalog | null {
 			qualified: status === 'qualified',
 		});
 	}
-	return { domain, apps };
+	return { domain, apps, forbiddenDepClasses };
 }
 
 export interface Review {

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { adminFetch } from '$lib/admin/client';
 import { defaultSidecarPolicy } from '$lib/admin/sidecarPolicy';
+import { setLocale } from '$lib/i18n';
 import { jmapSession } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { copy } from './copy';
@@ -15,8 +16,11 @@ const path = '/admin/domains/7/sidecars';
 const pin = 'sha256:' + 'a1'.repeat(32);
 const receipt = { state: 'enabled', digest: pin, revision: 1 };
 const c = copy.en;
+const forbiddenDepClasses = [
+	'egui', 'eframe', 'winit', 'artcraft-account', 'suite-account', 'cloud', 'http-server',
+];
 
-function snapshot(enabled = false) {
+function snapshot(enabled = false, classes = forbiddenDepClasses) {
 	const tiers = {
 		CoreOfficeEngine: 'core_office_engine',
 		ThirdPartySidecar: 'third_party_sidecar',
@@ -28,6 +32,7 @@ function snapshot(enabled = false) {
 		tier: tiers[app.tier],
 		server_eligible: app.serverEligible,
 		license: app.license,
+		forbidden_dep_classes: classes,
 		...(enabled && app.appId === 'pdfcraft'
 			? { ...receipt, qualification_status: 'qualified' }
 			: { state: 'disabled', digest: null, revision: 0, qualification_status: 'unqualified' }),
@@ -80,10 +85,45 @@ describe('sidecar admin route', () => {
 	it('shows only read-only defaults before a valid domain is loaded', async () => {
 		await mount();
 		expect(screen.getAllByText(c.disabled)).toHaveLength(20);
+		expect(screen.queryByText(c.dependencyCheck)).toBeNull();
 		expect(screen.queryByRole('button', { name: /^Enable / })).toBeNull();
 		await fireEvent.input(screen.getByLabelText(c.domain), { target: { value: '07' } });
 		expect(button(c.load)).toBeDisabled();
 		expect(api).not.toHaveBeenCalled();
+	});
+
+	it('shows the verified dependency policy once in the active language', async () => {
+		api.mockResolvedValueOnce(snapshot());
+		await mount();
+		await fireEvent.input(screen.getByLabelText(c.domain), { target: { value: '7' } });
+		await fireEvent.click(button(c.load));
+		try {
+			for (const language of ['en', 'zh', 'de'] as const) {
+				setLocale(language);
+				const check = await screen.findByText(copy[language].dependencyCheck);
+				expect(check).toHaveTextContent(forbiddenDepClasses.join(', '));
+				expect(check.closest('div[lang]')).toHaveAttribute('lang', language);
+			}
+		} finally {
+			setLocale('en');
+		}
+		expect(api).toHaveBeenCalledTimes(1);
+	});
+
+	it('withdraws controls and the previous policy when a refresh changes a class', async () => {
+		api.mockResolvedValueOnce(snapshot())
+			.mockResolvedValueOnce(snapshot(false, ['unexpected', ...forbiddenDepClasses.slice(1)]));
+		await mount();
+		await fireEvent.input(screen.getByLabelText(c.domain), { target: { value: '7' } });
+		await fireEvent.click(button(c.load));
+		expect(await screen.findByRole('button', { name: 'Enable pdfcraft' })).toBeEnabled();
+		await fireEvent.click(button(c.refresh));
+		const error = await screen.findByRole('alert');
+		expect(error).toHaveTextContent(c.failed);
+		expect(error).toHaveClass('sj-alert-danger');
+		expect(screen.queryByText(c.dependencyCheck)).toBeNull();
+		expect(screen.queryByRole('button', { name: /^Enable / })).toBeNull();
+		expect(api).toHaveBeenCalledTimes(2);
 	});
 
 	it('resets consent on edit and cancels without a write', async () => {

@@ -136,7 +136,7 @@
 	<title>{c.title}</title>
 </svelte:head>
 
-<div class="catalog">
+<div class="catalog" lang={$locale}>
 	<header>
 		<h1>{c.title}</h1>
 		<p>{c.intro}</p>
@@ -161,7 +161,7 @@
 			<AdminUnavailableState error={unavailable} onRetry={() => void syncCatalog()} />
 		{/if}
 		{#if failure}
-			<p class="sj-alert sj-alert--danger" role="alert">{c[failure]}</p>
+			<p class="sj-alert-danger" role="alert">{c[failure]}</p>
 		{/if}
 		{#if busy && !selected}
 			<ListSkeleton label={c.loading} rows={6} />
@@ -170,6 +170,9 @@
 				{#if saved}{c.saved} <strong>{saved}</strong> · {/if}
 				{#if catalog}{c.live} <strong>{catalog.domain}</strong>{:else}{c.preview}{/if}
 			</p>
+			{#if catalog}
+				<p>{c.dependencyCheck} <code>{catalog.forbiddenDepClasses.join(', ')}</code></p>
+			{/if}
 
 			{#each tiers as tier (tier)}
 				{@const group = apps.filter(app => app.tier === tier)}
@@ -248,7 +251,6 @@
 <style>
 	.catalog {
 		container-type: inline-size;
-		max-width: 60rem;
 	}
 
 	.catalog,
