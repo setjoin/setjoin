@@ -1,0 +1,87 @@
+import type { Locale } from '$lib/i18n';
+import type { BookingError } from './schedule';
+
+const en = {
+	title: 'Fleet maintenance and asset rentals',
+	unavailable: 'This schedule is unavailable.',
+	empty: 'No assets are available.',
+	noBookings: 'There are no scheduled bookings.',
+	readOnly: 'You have read-only access to this schedule.',
+	hint: 'Enter times in UTC. Your changes stay in this preview.',
+	asset: 'Asset',
+	choose: 'Select an asset',
+	kind: 'Booking type',
+	maintenance: 'Maintenance',
+	rental: 'Rental',
+	start: 'Start (UTC)',
+	end: 'End (UTC)',
+	add: 'Add to preview',
+	clear: 'Clear preview',
+	preview: 'Preview',
+	schedule: 'Schedule (UTC)',
+	assetRequired: 'Please select an available asset.',
+	invalidKind: 'Please select a booking type.',
+	invalidTime: 'Please enter a valid UTC start and end time.',
+	invalidOrder: 'The end must be later than the start.',
+	overlap: 'This asset is already booked. Please choose another time or asset.',
+	added: 'Booking added to the preview.',
+	cleared: 'Preview cleared.'
+};
+
+type Copy = Record<keyof typeof en | BookingError, string>;
+
+export const copy: Record<Locale, Copy> = {
+	en,
+	zh: {
+		title: '车队维护与资产租赁',
+		unavailable: '此日程不可用。',
+		empty: '暂无可用资产。',
+		noBookings: '暂无预约。',
+		readOnly: '您只能查看此日程。',
+		hint: '请使用协调世界时（UTC）输入时间。您的更改仅在本次预览中有效。',
+		asset: '资产',
+		choose: '请选择资产',
+		kind: '预约类型',
+		maintenance: '维护',
+		rental: '租赁',
+		start: '开始时间（UTC）',
+		end: '结束时间（UTC）',
+		add: '添加到预览',
+		clear: '清空预览',
+		preview: '预览',
+		schedule: '日程（UTC）',
+		assetRequired: '请选择可用资产。',
+		invalidKind: '请选择预约类型。',
+		invalidTime: '请输入有效的 UTC 开始和结束时间。',
+		invalidOrder: '结束时间必须晚于开始时间。',
+		overlap: '该资产在此时段已有预约。请您选择其他时段或资产。',
+		added: '预约已添加到预览。',
+		cleared: '预览已清空。'
+	},
+	de: {
+		title: 'Fuhrparkwartung und Vermietung',
+		unavailable: 'Dieser Zeitplan ist nicht verfügbar.',
+		empty: 'Es sind keine Objekte verfügbar.',
+		noBookings: 'Es liegen keine Buchungen vor.',
+		readOnly: 'Sie können diesen Zeitplan nur einsehen.',
+		hint: 'Geben Sie die Zeiten in UTC ein. Ihre Änderungen gelten nur für diese Vorschau.',
+		asset: 'Objekt',
+		choose: 'Objekt auswählen',
+		kind: 'Buchungsart',
+		maintenance: 'Wartung',
+		rental: 'Vermietung',
+		start: 'Beginn (UTC)',
+		end: 'Ende (UTC)',
+		add: 'Zur Vorschau hinzufügen',
+		clear: 'Vorschau leeren',
+		preview: 'Vorschau',
+		schedule: 'Zeitplan (UTC)',
+		assetRequired: 'Bitte wählen Sie ein verfügbares Objekt aus.',
+		invalidKind: 'Bitte wählen Sie eine Buchungsart aus.',
+		invalidTime: 'Bitte geben Sie gültige Zeiten für Beginn und Ende in UTC ein.',
+		invalidOrder: 'Das Ende muss nach dem Beginn liegen.',
+		overlap: 'Dieses Objekt ist bereits gebucht. Bitte wählen Sie einen anderen Zeitraum oder ein anderes Objekt.',
+		added: 'Die Buchung wurde zur Vorschau hinzugefügt.',
+		cleared: 'Die Vorschau wurde geleert.'
+	}
+};
