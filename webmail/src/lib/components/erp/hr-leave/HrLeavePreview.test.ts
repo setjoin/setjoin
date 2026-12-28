@@ -60,12 +60,14 @@ afterEach(() => {
 describe('HR leave preview', () => {
 	it('stays off by default and drops the draft when re-enabled in the same scope', async () => {
 		const { container, rerender } = render(HrLeavePreview, { props: { snapshot } });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender({ enabled: true });
 		await selectEmployee();
 		await enterDates('2028-03-03', '2028-03-06');
 		await rerender({ enabled: false });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender({ enabled: true });
 		await expectDraftCleared();
 	});
