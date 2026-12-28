@@ -51,17 +51,47 @@ Verify listener behavior through `setjoind` integration suites, including `suite
 
 ## MAPI ICS admission
 
-The unmounted [ICS adapter](src/mapi_ics_sync_adapter.rs) (#1557) defaults
-off. The host authorizes the tenant and folder, supplies a sealed mailbox
-principal and serializes each [checkpoint](../http-wire/DOX.md#mapi-ics-checkpoints)
-through delivery. An empty OST batch requires `require_read()`. Any edit or
-delete requires `require_mutate()` (owner or `full_access`). Read-only and
-send-only delegates receive 403 before the adapter reads the request body
-when they submit changes. Keep the original OST payloads and supply the offline
-base key plus independent saved and current item keys. The first conflict
-in batch order returns 409 with a local `ConflictDetected` error identifying
-the item and reason. Retain both versions for resolution. Reset and watermark
-errors also withhold `PendingSync`. Persist a successor only after delivery.
+[`MapiDispatchService::dispatch_ics`](src/mapi_dispatch.rs) (#1557) handles a
+server-local [checkpoint](../http-wire/DOX.md#mapi-ics-checkpoints) POST.
+It is unmounted and defaults off. The host authenticates a single credential
+and supplies the transport session, sealed mailbox principal and `SyncBatch`
+(authorized folder, configuration, page limit and offline changes). The
+[ICS adapter](src/mapi_ics_sync_adapter.rs) binds the tenant, mailbox, folder
+and configuration to the actor, generation, impersonator and grant in
+`SyncStream`. A zero generation or `Refusal::Revoked` revokes the session,
+evicts its handles and returns 403.
+
+`IcsHost` serializes each stream across transports through commit and delivery.
+Load the independent durable floor and fresh authority, check the submitted
+checkpoint against that floor and supply a bounded page with the latest
+pre-upload state of every OST target. Recheck live access at delivery.
+
+- Downloads require `require_read()`. Deliver the delta before saving the
+  checkpoint. An unchanged final page needs neither step. Downloads never push.
+- Edits and deletes require `require_mutate()` (owner or `full_access`) before
+  reading the body. `OstUpload` carries that capability and the changes. Keep
+  the original payloads. Compare offline base keys with independent saved and
+  current keys even when the remote page is unchanged. The first conflict in
+  batch order returns 409 with a local `ConflictDetected` item and reason.
+  Retain both versions for resolution.
+- In `IcsHost::compare_and_swap`, recheck authority, the full floor and item
+  keys in the write transaction. Apply the batch and call `SyncCommit::prepare`
+  before saving the resulting checkpoint in that transaction. Reserve page
+  capacity for the upload. Deleted IDs must leave IdsetGiven and enter the
+  retired set. Return the committed `PendingSync` with the entire delta from
+  the floor. Only committed mutations wake live registrations with
+  `ObjectModified` and `Properties::TooMany`. Then deliver the committed delta.
+  If delivery fails, retain the committed result for recovery without
+  reapplying the upload.
+
+Success returns 204 with a local `SyncReceipt` containing checkpoint bytes and
+the `more` flag. Failures withhold the receipt. `HostError::Revoked` maps to
+`Refusal::Revoked`, `HostError::Unavailable` (including an unknown commit
+outcome) to 503 and `HostError::Sync` to the typed checkpoint or conflict
+error. The standalone `MapiIcsSyncAdapter::handle` only previews a transition
+and returns `PendingSync` locally on success. Verify download ordering in the
+adapter tests and upload ordering and revocation in
+[`mapi_http_e2e`](tests/mapi_http_e2e.rs).
 
 ## Exchange requests
 
@@ -69,13 +99,39 @@ Both EWS entry points use the [wire operation table](../http-wire/DOX.md#ews-soa
 The [dispatcher](src/ews_dispatch.rs) checks the live actor, mailbox and
 generation and the host's trusted tenant and mailbox binding before and after
 reading the entity. Supply `EwsHost::mailbox_scope` independently of SOAP.
-Recheck targets and grants in the owning transaction. Only the notification
-adapter can return a live stream. Other HTTP 200 replies require a bounded
-SOAP response for the requested operation with an EWS response code.
+Both gateways require mutation authority for item batches and saved drafts.
+`SendItem` and both sending modes of `CreateItem` require owner or explicit
+`send_as` authority under V025. The dispatcher passes the decoded item or
+availability request to `EwsHost::oof`. Both gateways require mailbox ownership
+for all delegate operations, `UpdateFolder`, `SetUserOofSettings`, `Subscribe`,
+`Unsubscribe` and `GetStreamingEvents`. `GetEvents` requires read access and
+the host must verify the subscription belongs to the principal. The folder
+adapter also checks target permissions.
+
+Host reads allow 256 XML elements, 100 IDs, pages of up to 100 entries and
+up to 512 changes per item sync. `ResolveNames` accepts one nonblank
+`UnresolvedEntry` of up to 256 UTF-8 bytes including the full spelling of
+predefined and numeric XML references. Check for nonblank text after resolving
+references. Apply the tenant's live address book
+visibility rules in `EwsHost::read`. Validate read fields and signed cursors
+against the bound account. Recheck targets and grants in the owning transaction.
+Only the notification adapter can return a live stream. Other HTTP 200 replies
+require a bounded SOAP response for the requested operation with an EWS response code.
 Unsupported or malformed operations, access denials and missing or invalid
 results produce SOAP faults. Missing or revoked credentials retain the HTTP
 401 challenge. Verify the operation manifest and refusals in `ews_dispatch`
 and `ews_handler` and the host boundary in `ews_dispatch_e2e`.
+
+The [EX13-20 mailbox adapter](src/exchange_deletion.rs) (#1568) takes the
+authorized `MailboxScope` separately from live mailbox and message rows.
+Any legal, litigation, In-Place or version protection blocks a purge,
+including a move into Purges. Incomplete protection evidence also blocks it.
+`QuotaSnapshot` checks projected bytes against inclusive IssueWarningQuota,
+ProhibitSendQuota and ProhibitSendReceiveQuota limits. An admitted submission
+tracks one attempt per envelope ordinal. Recheck authority and live state in
+the owning transaction. These in-memory checks run independently of the
+[assessment artifact worker](../domains/mailboxes/RUNNER_EXCHANGE.md#exchange-replacement-294).
+Verify with `exchange_deletion::mailbox_tests`.
 
 [setjoind](../../bins/setjoind/DOX.md#exchange-http) selects exact raw paths
 for the optional Exchange and Drive Git router. The request host supplies a
@@ -123,6 +179,42 @@ session lookup and EWS search and fetch fields, passes iTIP attachments to
 calendar reducers, and simulates a client restart. The LDAP disable reducer
 revokes the session before replay on six gateway routes. Real Windows and
 mobile client runs, AD integration and migration evidence remain separate.
+
+### Autodiscover and OAB v4 (#1558)
+
+[AutodiscoverOabService](src/autodiscover_oab_dispatch.rs) checks mailbox
+read access and a nonzero generation before resolving settings for discovery,
+SCP, SRV, mobile profiles, manifest verification and downloads. Any supplied
+`AuthorityKey` must match the actor, mailbox and generation. Resolve the
+tenant and address book policy (ABP) from the mailbox on every request.
+Attach `LiveDirectory` when the grant can change during a request. Its callback
+can only narrow access. The service rechecks the grant after preparing a GET
+or reading the XML body of `POST /OAB/manifest/verify`.
+
+The service accepts the legacy `/OAB/{filename}` and the NSPI path
+`/OAB/{tenant}/{abp}/{filename}`. Scoped GETs require canonical positive
+decimal IDs matching the grant, an exact published basename and no query.
+**Router follow-up** — [`ExchangeProtocolRouter::recognize`](src/exchange_protocol_router.rs)
+currently rejects an empty tail or any further slash after `/OAB/`. Routing
+scoped downloads and manifest verification through that router still requires
+explicit recognition and dispatch for those paths.
+
+[`PublishedBook::with_diff_expiry`](src/autodiscover_oab_dispatch.rs) retires
+all patches at one deadline. The [handler](src/oab_handler.rs) then serves a
+Full-only manifest and the same Full file. A broken chain or a Diff that
+exceeds the wire expansion limit also falls back to a separately validated
+Full. Patch URLs return 404 in either case. A supplied publication pin must
+match the exact XML being served, including the Full-only XML after expiry.
+
+[`Publication::verify_or_full`](src/oab_manifest_adapter.rs) authenticates
+the scoped XML against its pinned SHA-256. Supply a `DeltaChain` with the
+previously verified cache, staged patches and their shared deadline.
+The method rechecks the live grant before returning any `VerifiedUpdate`.
+`Current` keeps the cache without requiring Full bytes, even after patch
+expiry. `Incremental` returns the revision and decoded bytes only after every
+patch verifies. `Full` returns the verified 3.1 wire envelope when the planner
+chooses Full or the chain is unavailable, expired or corrupt. Scope changes
+and sequence rollbacks fail without fallback.
 
 ### Exchange GA-2 Stage A
 
@@ -177,6 +269,40 @@ acknowledgement must carry the temporary key. A [pending wipe](../http-wire/DOX.
 blocks Ping and Sync with HTTP 403. Provision delivers the directive and
 accepts a successful acknowledgement only after committed delivery.
 
+### ActiveSync secondary commands (#1562)
+
+The [Settings and command adapter](src/eas_oof_settings_adapter.rs) binds
+`MailboxGrant` to the authenticated tenant, user and represented mailbox.
+Resolve the grant from live server state. Reject revoked grants and require
+owner authority exactly when the stored owner ID matches the actor.
+An ownerless shared mailbox has `owner_user_id: None`.
+
+The [dispatcher](src/eas_dispatch.rs) calls
+`EasOofSettingsAdapter::handle_scoped` for Settings. Supply the tenant's
+`Mailbox::max_external` ceiling. The adapter calls `Mailbox::settings_grant`
+before and after execution. The defaults deny access and disable external
+replies. Both OOF Get and Set enforce the ceiling. Grant or audience denial
+returns an empty 403. Missing or invalid store results under a valid grant
+return 503. Serialize policy changes and revocation with the operation and
+publish Set success only after a known commit.
+
+Use `execute_command` inside the host's `Mailbox::command` callback for
+MeetingResponse and SendMail. For direct WBXML requests, `handle_command`
+checks device policy, decodes the command and returns 403 on authorization
+failure. MeetingResponse requires an owning user. Only that owner or a
+delegate with explicit `ManageCalendar` authority can respond.
+Resolve the exact pending attendee copy and
+recheck the grant and owner before consuming it. SendMail requires owner
+or `SendAs` authority even on retries. V025 excludes `FullAccess` alone.
+Pass the authenticated actor unchanged to the sender and commit the exact
+ClientId receipt with the submission.
+
+For each chunk and retry, [`EasAttachmentFetchAdapter::handle_scoped`](src/eas_attachment_fetch_adapter.rs)
+binds the issued reference to a message, checks current read access before
+resolving metadata and verifies the same grant after the read. Missing or
+revoked access returns an empty 404. Keep the host's revocation lock through
+publication. See the [wire limits](../http-wire/DOX.md#activesync-secondary-commands-1562).
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the
@@ -192,6 +318,45 @@ broken Drive chunk returns 500 and an oversized chunk returns 413.
 The [static file responder](src/catchall/static_file.rs) selects the
 representation and evaluates its validators before using the
 [shared range parser](../http-wire/DOX.md#responses).
+
+## PdfSet Phase A (#1533)
+
+[`PdfSetAdapter`](src/pdfset_sidecar.rs) is unmounted and defaults to
+`Disabled` (503). Require a verified member with the `pdf` entitlement and a
+fresh Drive read grant. Reject guests, agent grants and impersonated sessions.
+The tenant, actor, generation, space, node, version and source SHA-256 must
+match. Cancel on revocation or disconnect.
+
+Before mounting, add `pdf` to the allowed apps in
+`user_app_entitlements_app_check` and implement the HTTP operations for page
+rotation, reordering and combining PDFs.
+
+The contract accepts `POST /pdfset/{space}/{node}/{version}` with a single
+JSON object up to 4 KiB. After authorization and path checks, other methods
+return 405 Method Not Allowed with `Allow: POST`. Use `Error::into_response`
+to preserve this header. The host supplies the PDFs (up to 64 MiB each).
+Apply [P01](../mime/DOX.md#pdfset-admission-p01) to both source and candidate.
+Rejected inputs cannot reach the engine. Signed PDFs, including plaintext
+opened by the [Drive envelope slot](../domains/drive/DOX.md#pdfset-envelopes-1532),
+stay read-only even when the byte scan finds no signature marker.
+
+- `op=render` requires a one-based `page` within the document and at most
+  10,000, `dpi` from 36 through 600 and `width` and `height` from 1 through
+  4,096. Return exactly that many RGBA8 pixels as `application/octet-stream`
+  with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
+- `op=save_redacted_copy` requires a copy grant, editable inputs and the
+  lowercase hex `copy_sha256` of the server-staged candidate. Require a
+  successful `audit` of those exact bytes with a matching digest, true burn,
+  zero faux redactions and zero recoverable text. The current
+  [CLI count alone](../domains/office/DOX.md#pdfset-sidecar-p01) cannot pass.
+  Recheck the grant, binding and protections at publication. The adapter
+  only releases a candidate for creation and never replaces or deletes a version.
+
+The host supplies the isolated runner with a pinned executable, cleared
+environment, private workspace and no network. Use the supplied argument
+vector directly. Bound output during capture, enforce the shared five-second
+deadline and kill and reap on future drop. Module tests use a fake runner.
+No live CLI, route or durable write is installed here.
 
 ## JMAP calendar delivery
 

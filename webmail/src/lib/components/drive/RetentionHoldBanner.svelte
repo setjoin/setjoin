@@ -207,6 +207,7 @@
 	}
 	.locked::before { background: var(--info-solid); }
 	.pending::before { background: var(--warning-solid); }
+
 	@media (forced-colors: active) {
 		.banner { border-color: ButtonBorder; }
 		.worm::before { border: 1px solid CanvasText; }

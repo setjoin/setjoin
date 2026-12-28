@@ -1734,6 +1734,7 @@
 		max-width: 320px;
 	}
 	.sj-cell-label { display: none; }
+
 	@media (max-width: 767px) {
 		.sj-accounts :global(thead) {
 			position: absolute;
