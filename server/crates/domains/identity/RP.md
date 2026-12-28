@@ -131,3 +131,16 @@ for these cases.
   redirects. State, nonce and PKCE bind the callback. Flow-cookie clears
   also use Lax. The session `access_token` stays Strict. Check `rp_oidclax`
   and `rp_secfix13` in `suite_serial_auth_3`.
+
+## Stage B directory access and revocation (#1552, #1530)
+
+At the verified callback, [`oidc_revocation_guard`](src/rp/oidc_revocation_guard.rs)
+pins the existing link's exact `(iss, sub)`, tenant, owner, audience and
+authorization generation for the session. The binding is immutable.
+
+For each directory use, including after wake, the host must call
+`check_directory` with fresh authority data under the identity fence.
+The direct user must match the binding and be an enabled, directory-visible
+formal member. A primary mailbox is optional. The check grants no mailbox access.
+An advance in the owner's generation or a `revoked_through` cutoff at or above
+the bound generation permanently revokes that guard.
