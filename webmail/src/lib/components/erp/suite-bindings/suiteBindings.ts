@@ -1,5 +1,5 @@
 // ERP-02 (#1936). These are presentation inputs from the host, never grants issued by the UI.
-export const suiteApps = ['MailSet', 'DriveSet', 'CalendarSet', 'PdfSet', 'Approvals', 'ChatSet'] as const;
+export const suiteApps = ['MailSet', 'DriveSet', 'Calendar', 'PdfSet', 'Approvals', 'Chat'] as const;
 export type SuiteApp = (typeof suiteApps)[number];
 
 interface RecordScope {
