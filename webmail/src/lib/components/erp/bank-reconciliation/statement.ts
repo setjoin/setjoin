@@ -1,0 +1,256 @@
+export type StatementFormat = 'CSV' | 'OFX' | 'CAMT';
+export type StatementError = 'empty' | 'limit' | 'structure' | 'date' | 'amount' | 'currency' | 'duplicate';
+
+export interface StatementLine {
+	id: string;
+	date: string;
+	amountMinor: bigint;
+	currency: string;
+	reference: string;
+	description: string;
+}
+
+export type StatementResult =
+	| { ok: true; lines: StatementLine[]; accountId: string }
+	| { ok: false; error: StatementError; row?: number };
+
+const maxRows = 250;
+const currencies = new Set(Intl.supportedValuesOf('currency'));
+
+export function fractionDigits(currency: string): number {
+	return new Intl.NumberFormat(undefined, { style: 'currency', currency })
+		.resolvedOptions().maximumFractionDigits ?? 2;
+}
+
+export function validDate(date: string): boolean {
+	if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
+	const day = Date.parse(date);
+	return Number.isFinite(day) && new Date(day).toISOString().slice(0, 10) === date;
+}
+
+export function validId(id: string): boolean {
+	return typeof id === 'string' && !!id && id.length <= 128 && id === id.trim()
+		&& !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(id);
+}
+
+class InvalidStatement extends Error {
+	readonly code: StatementError;
+	readonly row?: number;
+
+	constructor(code: StatementError, row?: number) {
+		super(code);
+		this.code = code;
+		this.row = row;
+	}
+}
+
+// Convert decimal text directly to minor units. Never round a bank amount.
+function amountMinor(text: string, currency: string, row: number): bigint {
+	const parts = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(text);
+	if (!parts) throw new InvalidStatement('amount', row);
+	const digits = fractionDigits(currency);
+	const fraction = parts[3] ?? '';
+	// Keep the 15-digit import bound before constructing a potentially large BigInt.
+	const units = (parts[2] + fraction.slice(0, digits).padEnd(digits, '0')).replace(/^0+/, '');
+	if (/[1-9]/.test(fraction.slice(digits)) || !units || units.length > 15) {
+		throw new InvalidStatement('amount', row);
+	}
+	const magnitude = BigInt(units);
+	return parts[1] === '-' ? -magnitude : magnitude;
+}
+
+interface RawLine {
+	id: string;
+	date: string;
+	amount: string;
+	currency: string;
+	reference: string;
+	description: string;
+}
+
+function csvRows(source: string): string[][] {
+	const rows: string[][] = [];
+	let row: string[] = [];
+	let field = '';
+	let quoted = false;
+	let closed = false;
+	for (let i = 0; i <= source.length; i++) {
+		const char = source[i] ?? '\n';
+		if (quoted) {
+			if (char !== '"') field += char;
+			else if (source[i + 1] === '"') {
+				field += '"';
+				i++;
+			} else {
+				quoted = false;
+				closed = true;
+			}
+		} else if (char === ',' || char === '\n' || char === '\r') {
+			row.push(field.trim());
+			field = '';
+			closed = false;
+			if (char === ',') continue;
+			if (row.length > 1 || row[0]) rows.push(row);
+			if (rows.length > maxRows + 1) throw new InvalidStatement('limit');
+			row = [];
+			if (char === '\r' && source[i + 1] === '\n') i++;
+		} else if (closed || (char === '"' && field)) {
+			throw new InvalidStatement('structure', rows.length);
+		} else if (char === '"') quoted = true;
+		else field += char;
+	}
+	if (quoted) throw new InvalidStatement('structure', rows.length);
+	return rows;
+}
+
+function csv(source: string) {
+	const [header, ...records] = csvRows(source);
+	if (!header) throw new InvalidStatement('structure');
+	const names = header.map(name => name.toLowerCase());
+	const required = ['id', 'date', 'amount', 'currency'];
+	if (new Set(names).size !== names.length || required.some(key => !names.includes(key))
+		|| names.some(name => ![...required, 'reference', 'description'].includes(name))) {
+		throw new InvalidStatement('structure');
+	}
+	const rows = records.map((fields, index) => {
+		if (fields.length !== names.length) throw new InvalidStatement('structure', index + 1);
+		const get = (name: string) => fields[names.indexOf(name)] ?? '';
+		return {
+			id: get('id'), date: get('date'), amount: get('amount'), currency: get('currency'),
+			reference: get('reference'), description: get('description')
+		};
+	});
+	return { rows, accountId: '' };
+}
+
+// Parse into a detached XML document only. Never load a DTD or expand declared entities.
+function xml(source: string, root: string): Element {
+	if (/<!DOCTYPE|<!ENTITY/i.test(source)) throw new InvalidStatement('structure');
+	const doc = new DOMParser().parseFromString(source, 'application/xml');
+	if (doc.documentElement.localName !== root || doc.getElementsByTagNameNS('*', 'parsererror').length) {
+		throw new InvalidStatement('structure');
+	}
+	return doc.documentElement;
+}
+
+function children(parent: Element, name: string): Element[] {
+	return Array.from(parent.children).filter(el =>
+		el.localName === name && el.namespaceURI === parent.namespaceURI);
+}
+
+function child(parent: Element, name: string): Element | undefined {
+	const found = children(parent, name);
+	if (found.length > 1) throw new InvalidStatement('structure');
+	return found[0];
+}
+
+function value(parent: Element | undefined, name: string): string {
+	const node = parent && child(parent, name);
+	if (node?.childElementCount) throw new InvalidStatement('structure');
+	return node?.textContent?.trim() ?? '';
+}
+
+function ofx(source: string) {
+	// OFX 1.x uses SGML headers and omits end tags for leaf values.
+	const start = source.search(/<OFX>/i);
+	if (start >= 0 && (/^OFXHEADER:/i.test(source) || !/<\/TRNAMT>/i.test(source))) {
+		if (start && !/^OFXHEADER:/i.test(source)) throw new InvalidStatement('structure');
+		source = source.slice(start).replace(/<(\/?[\w.]+)>/g, tag => tag.toUpperCase());
+		source = source.replace(/<([\w.]+)>([^<]+)/g,
+			(whole: string, tag: string, text: string, offset: number) => {
+				if (!text.trim() || source.startsWith('</' + tag + '>', offset + whole.length)) return whole;
+				return whole + '</' + tag + '>';
+			});
+	}
+	const root = xml(source, 'OFX');
+	const statements = root.getElementsByTagNameNS(root.namespaceURI, 'STMTRS');
+	if (statements.length !== 1) throw new InvalidStatement('structure');
+	const statement = statements[0];
+	const currency = value(statement, 'CURDEF');
+	const list = child(statement, 'BANKTRANLIST');
+	if (!list) throw new InvalidStatement('structure');
+	const transactions = children(list, 'STMTTRN');
+	if (transactions.length > maxRows) throw new InvalidStatement('limit');
+	const rows = transactions.map((transaction, index) => {
+		const posted = value(transaction, 'DTPOSTED');
+		const date = /^(\d{4})(\d{2})(\d{2})(?:(?:[01]\d|2[0-3])[0-5]\d[0-5]\d(?:\.\d+)?(?:\[[^\]]+\])?)?$/.exec(posted);
+		if (!date) throw new InvalidStatement('date', index + 1);
+		if (child(transaction, 'CURRENCY')) throw new InvalidStatement('currency', index + 1);
+		return {
+			id: value(transaction, 'FITID'), date: date.slice(1, 4).join('-'),
+			amount: value(transaction, 'TRNAMT'), currency,
+			reference: value(transaction, 'REFNUM') || value(transaction, 'CHECKNUM'),
+			description: [value(transaction, 'NAME'), value(transaction, 'MEMO')].filter(Boolean).join(' · ')
+		};
+	});
+	return { rows, accountId: value(child(statement, 'BANKACCTFROM'), 'ACCTID') };
+}
+
+function camt(source: string) {
+	const root = xml(source, 'Document');
+	const report = child(root, 'BkToCstmrStmt');
+	const statement = report && child(report, 'Stmt');
+	if (!statement) throw new InvalidStatement('structure');
+	const account = child(statement, 'Acct');
+	const identifier = account && child(account, 'Id');
+	const accountId = value(identifier, 'IBAN') || value(identifier && child(identifier, 'Othr'), 'Id');
+	const entries = children(statement, 'Ntry');
+	if (entries.length > maxRows) throw new InvalidStatement('limit');
+	const rows = entries.map((entry, index) => {
+		const amount = child(entry, 'Amt');
+		const direction = value(entry, 'CdtDbtInd');
+		const booking = child(entry, 'BookgDt');
+		const dateTime = value(booking, 'DtTm');
+		const date = value(booking, 'Dt');
+		if (dateTime && (date || !dateTime.includes('T') || !Number.isFinite(Date.parse(dateTime)))) {
+			throw new InvalidStatement('date', index + 1);
+		}
+		const status = child(entry, 'Sts');
+		const code = status?.childElementCount ? value(status, 'Cd') : value(entry, 'Sts');
+		if (code !== 'BOOK') throw new InvalidStatement('structure', index + 1);
+		const text = value(entry, 'Amt');
+		if (!/^(CRDT|DBIT)$/.test(direction) || !/^\d/.test(text)) {
+			throw new InvalidStatement('amount', index + 1);
+		}
+		// One entry is one bank movement. Do not attribute a batch to its first transaction.
+		const details = children(entry, 'NtryDtls').flatMap(detail => children(detail, 'TxDtls'));
+		const tx = details.length === 1 ? details[0] : undefined;
+		const refs = tx && child(tx, 'Refs');
+		const reference = value(refs, 'EndToEndId');
+		return {
+			id: value(entry, 'NtryRef') || value(entry, 'AcctSvcrRef') || value(refs, 'AcctSvcrRef'),
+			date: date || dateTime.split('T')[0],
+			currency: amount?.getAttribute('Ccy') ?? '', amount: (direction === 'DBIT' ? '-' : '') + text,
+			reference: reference === 'NOTPROVIDED' ? '' : reference,
+			description: value(entry, 'AddtlNtryInf') || value(tx && child(tx, 'RmtInf'), 'Ustrd')
+		};
+	});
+	return { rows, accountId };
+}
+
+/** All-or-nothing preview. Row numbers count bank movements, excluding CSV headers. */
+export function parseStatement(format: StatementFormat, input: string): StatementResult {
+	if (input.length > 256_000) return { ok: false, error: 'limit' };
+	const source = input.trim();
+	if (!source) return { ok: false, error: 'empty' };
+	try {
+		const { rows, accountId } = { CSV: csv, CAMT: camt, OFX: ofx }[format](source);
+		if (!rows.length) throw new InvalidStatement('empty');
+		const ids = new Set<string>();
+		const lines = rows.map(({ amount, ...line }, index) => {
+			const row = index + 1;
+			if (!validId(line.id) || line.reference.length > 256 || line.description.length > 1024) {
+				throw new InvalidStatement('structure', row);
+			}
+			if (ids.has(line.id)) throw new InvalidStatement('duplicate', row);
+			ids.add(line.id);
+			if (!validDate(line.date)) throw new InvalidStatement('date', row);
+			if (!currencies.has(line.currency)) throw new InvalidStatement('currency', row);
+			return { ...line, amountMinor: amountMinor(amount, line.currency, row) };
+		});
+		return { ok: true, lines, accountId };
+	} catch (error) {
+		if (!(error instanceof InvalidStatement)) throw error;
+		return { ok: false, error: error.code, row: error.row };
+	}
+}
