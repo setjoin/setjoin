@@ -756,32 +756,8 @@ fn parse_inline_string(node: Node<'_, '_>, context: &str) -> Result<String> {
 
 fn validate_merge_cells(node: Node<'_, '_>, styles: &StyleTable, context: &str) -> Result<()> {
     let _ = styles;
-    for child in element_children(node) {
-        require_main_element(child, context)?;
-        if child.tag_name().name() != "mergeCell" {
-            return Err(Error::Unsupported(format!(
-                "{context}: mergeCells child <{}> is not supported",
-                child.tag_name().name()
-            )));
-        }
-        let reference = attr_value(child, "ref")
-            .ok_or_else(|| Error::Invalid(format!("{context}: mergeCell without ref")))?;
-        let Some((start, end)) = reference.split_once(':') else {
-            return Err(Error::Invalid(format!(
-                "{context}: mergeCell ref {reference:?} is not a range"
-            )));
-        };
-        let start = CellAddr::from_a1(start).map_err(|_| {
-            Error::Invalid(format!("{context}: invalid mergeCell ref {reference:?}"))
-        })?;
-        let end = CellAddr::from_a1(end).map_err(|_| {
-            Error::Invalid(format!("{context}: invalid mergeCell ref {reference:?}"))
-        })?;
-        if start.row() > end.row() || start.column() > end.column() {
-            return Err(Error::Invalid(format!(
-                "{context}: mergeCell ref {reference:?} is reversed"
-            )));
-        }
+    for child in node.children().filter(Node::is_element) {
+        crate::grid::merge_cell_range(child, context)?;
     }
     Ok(())
 }
@@ -2606,9 +2582,16 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         });
     }
     validate_tables(&tables, sheets.len())?;
-    // Validate that every sheet-scoped defined name references an existing sheet.
+    // Use the same parsed scope and Unicode key as public lookup and recalculation.
     if let Some(raw_names) = meta.defined_names.as_deref() {
+        let mut seen_names = BTreeSet::new();
         for entry in crate::names::parse_defined_names(Some(raw_names))? {
+            if !seen_names.insert((entry.local_sheet_id, entry.name.to_lowercase())) {
+                return Err(Error::Invalid(format!(
+                    "{WORKBOOK_PART}: duplicate definedName {:?} in the same scope",
+                    entry.name
+                )));
+            }
             if let Some(scope) = entry.local_sheet_id {
                 if scope >= sheets.len() {
                     return Err(Error::Invalid(format!(

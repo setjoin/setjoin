@@ -1805,6 +1805,72 @@ fn percent_text_coercion_and_concatenation_text_limit_return_value_errors() {
 }
 
 #[test]
+fn implicit_intersection_follows_moved_callers() -> setjoin_spreadsheet::Result<()> {
+    let mut book = Workbook::with_sheet_name("Answers")?;
+    book.add_sheet("Source")?;
+    for (address, value) in [
+        ("A2", 2.),
+        ("A3", 3.),
+        ("A8", 10.),
+        ("B8", 20.),
+        ("C8", 30.),
+    ] {
+        book.set_cell_value(1, a1(address), CellValue::Number(value))?;
+    }
+    // Only the caller changes. The source range, formula and names stay put.
+    book.set_formula(0, a1("B2"), "@Source!$A$2:$A$3")?;
+    book.set_defined_name("At_0", "@Source!$A$2:$A$3")?;
+    // The same named ranges can be collected once even though the value at
+    // each caller is distinct. Re-expanding both sides would exceed the cap.
+    for level in 1..=24 {
+        let prev = format!("At_{}", level - 1);
+        book.set_defined_name(&format!("At_{level}"), &format!("{prev}+{prev}"))?;
+    }
+    book.set_formula(0, a1("C2"), "At_24")?;
+    book.set_formula(0, a1("C3"), "At_24")?;
+    book.set_scoped_defined_name("Horizontal", "@Source!$A$8:$C$8", Some(0))?;
+    book.set_formula(0, a1("B6"), "Horizontal")?;
+    book.set_formula(0, a1("A1"), "5+6")?;
+    book.recalculate()?;
+    let factor = f64::from(1u32 << 24);
+    cached_number(&book, 0, "B2", 2.);
+    cached_number(&book, 0, "C2", 2. * factor);
+    cached_number(&book, 0, "C3", 3. * factor);
+    cached_number(&book, 0, "B6", 20.);
+
+    let compare = |book: &mut Workbook| -> setjoin_spreadsheet::Result<()> {
+        let mut full = book.clone();
+        full.recalculate()?;
+        assert!(!book.is_stale(0, a1("A1")));
+        assert_eq!(book.recalculate_incremental()?.recalculated, 4);
+        assert_cells_equal(book, &full, "incremental");
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        reopened.recalculate()?;
+        assert_cells_equal(book, &reopened, "reopened");
+        Ok(())
+    };
+    book.insert_rows(0, 2, 1)?;
+    assert!(book.is_stale(0, a1("B3")));
+    assert!(book.is_stale(0, a1("C3")));
+    compare(&mut book)?;
+    cached_number(&book, 0, "B3", 3.);
+    cached_number(&book, 0, "C3", 3. * factor);
+    cached_error(&book, 0, "C4", "#VALUE!");
+    book.delete_rows(0, 2, 1)?;
+    compare(&mut book)?;
+    cached_number(&book, 0, "B2", 2.);
+    cached_number(&book, 0, "C3", 3. * factor);
+    book.insert_columns(0, 2, 1)?;
+    compare(&mut book)?;
+    cached_number(&book, 0, "C6", 30.);
+    book.delete_columns(0, 2, 1)?;
+    compare(&mut book)?;
+    cached_number(&book, 0, "B6", 20.);
+    assert_eq!(book.recalculate_incremental()?.recalculated, 0);
+    Ok(())
+}
+
+#[test]
 fn exponential_defined_name_dags_finish_within_budget_for_eval_recalc_and_grid_edits() {
     let mut workbook = Workbook::with_sheet_name("Dag").expect("workbook");
     workbook.set_defined_name("DAG_0", "1").expect("DAG_0");

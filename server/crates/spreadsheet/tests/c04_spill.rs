@@ -514,6 +514,110 @@ fn merged_cell_collision_reports_merged_spill_error_and_preserves_merge() {
 }
 
 #[test]
+fn inherited_merge_prefixes_follow_grid_edits() -> setjoin_spreadsheet::Result<()> {
+    use setjoin_spreadsheet::{
+        spill_dependency_guard::{analyze_spill, SpillAnalysis},
+        CellLocation,
+    };
+
+    let mut source = Workbook::new();
+    source.set_array_formula(0, a1("A1"), "{1,2;3,4}")?;
+    source.set_formula(0, a1("E1"), "SUM(A1#)")?;
+    let bytes = source.to_bytes()?;
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let sheet = sheet_xml(&bytes, 1).replace(
+        "<worksheet ",
+        &format!(r#"<worksheet xmlns:m="{main}" xmlns:other="urn:x&amp;y" "#),
+    );
+    let package = |fragment: &str| {
+        let xml = sheet.replace("</worksheet>", &format!("{fragment}</worksheet>"));
+        replace_zip_entry(&bytes, "xl/worksheets/sheet1.xml", xml.as_bytes())
+    };
+    let anchor = CellLocation {
+        sheet_index: 0,
+        address: a1("A1"),
+    };
+    let check = |book: &Workbook| -> setjoin_spreadsheet::Result<()> {
+        let diagnostic = book
+            .spill_diagnostic(0, anchor.address)
+            .expect("merged blocker");
+        assert_eq!(diagnostic.kind, SpillBlockerKind::Merged);
+        assert_eq!(diagnostic.blockers, [a1("B2")]);
+        assert_eq!(
+            analyze_spill(book, anchor, 2, 2)?,
+            SpillAnalysis::Blocked(diagnostic.clone())
+        );
+        assert!(book.spill_range(0, anchor.address).is_none());
+        assert!(book.spilled_value(0, a1("B2")).is_none());
+        for address in ["A1", "E1"] {
+            assert_eq!(
+                book.effective_value(0, a1(address)),
+                Some(&CellValue::Error("#SPILL!".into()))
+            );
+        }
+        Ok(())
+    };
+    for fragment in [
+        r#"<m:mergeCells count="1"><m:mergeCell ref="B2:C3"/></m:mergeCells>"#,
+        r#"<mergeCells><m:mergeCell ref="B2:C3"/></mergeCells>"#,
+        r#"<m:mergeCells><mergeCell ref="B2:C3"/></m:mergeCells>"#,
+    ] {
+        let mut book = Workbook::from_bytes(&package(fragment))?;
+        book.recalculate_incremental()?;
+        check(&book)?;
+        let saved = book.to_bytes()?;
+        assert!(sheet_xml(&saved, 1).contains(fragment));
+        let mut reopened = Workbook::from_bytes(&saved)?;
+        reopened.recalculate()?;
+        check(&reopened)?;
+
+        // Inserting between the anchor and the merge frees the whole spill.
+        reopened.insert_rows(0, 2, 1)?;
+        reopened.recalculate_incremental()?;
+        assert_eq!(
+            reopened.spilled_value(0, a1("B2")),
+            Some(&CellValue::Number(4.))
+        );
+        assert_eq!(
+            reopened.effective_value(0, a1("E1")),
+            Some(&CellValue::Number(10.))
+        );
+        let shifted = reopened.to_bytes()?;
+        assert!(sheet_xml(&shifted, 1).contains(r#"<mergeCell ref="B3:C4"/>"#));
+        let mut moved = Workbook::from_bytes(&shifted)?;
+        moved.recalculate()?;
+        assert_eq!(
+            moved.spilled_value(0, a1("B2")),
+            Some(&CellValue::Number(4.))
+        );
+        moved.delete_rows(0, 2, 1)?;
+        moved.recalculate_incremental()?;
+        check(&moved)?;
+    }
+    for fragment in [
+        r#"<m:mergeCells><m:mergeCell ref="C3:B2"/></m:mergeCells>"#,
+        r#"<m:mergeCells><m:mergeCell ref="B2:??"/></m:mergeCells>"#,
+        r#"<m:mergeCells><m:mergeCell/></m:mergeCells>"#,
+        r#"<m:mergeCells><unknown:mergeCell ref="B2:C3"/></m:mergeCells>"#,
+    ] {
+        assert!(
+            matches!(
+                Workbook::from_bytes(&package(fragment)),
+                Err(Error::Invalid(_))
+            ),
+            "{fragment}"
+        );
+    }
+    assert!(matches!(
+        Workbook::from_bytes(&package(
+            r#"<m:mergeCells><other:mergeCell ref="B2:C3"/></m:mergeCells>"#
+        )),
+        Err(Error::Unsupported(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn clearing_blocker_shrink_expand_and_cross_sheet_dependencies_recover_atomically() {
     let mut wb = Workbook::with_sheet_name("Main").expect("wb");
     wb.add_sheet("Other").expect("add Other");

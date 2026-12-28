@@ -54,12 +54,14 @@ pub(crate) fn canonical(name: &str) -> &str {
 
 pub(super) fn bind_call(name: String, args: Vec<Expr>) -> Expr {
     // A literal A1 target is known to the graph even before evaluation.
-    // This preserves dependency order and C04 ghost/anchor edges.
-    if name.eq_ignore_ascii_case("INDIRECT") {
+    // Preserve dependency order and C04 ghost/anchor edges, and remember
+    // that the target text cannot be translated by a structural edit.
+    if name.eq_ignore_ascii_case("INDIRECT") || name.eq_ignore_ascii_case("_xlfn.INDIRECT") {
         if let [Expr::Text(text)] | [Expr::Text(text), Expr::Bool(true) | Expr::Missing] =
             args.as_slice()
         {
-            if let Ok(Some(r)) = indirect_ref(text, None) {
+            if let Ok(Some(mut r)) = indirect_ref(text, None) {
+                r.literal_indirect = true;
                 return Expr::Reference(r);
             }
         }
@@ -217,6 +219,7 @@ impl Grid {
     fn value(mut self, ctx: &mut EvalContext<'_>) -> Value {
         if let Some(o) = self.origin {
             let reference = Reference {
+                literal_indirect: false,
                 sheet: None,
                 shape: RefShape::Cells {
                     start_row: o.row_start,
@@ -667,7 +670,11 @@ fn indirect_ref(text: &str, base: Option<CellAddr>) -> Outcome<Option<Reference>
     }
     if let Some(caller) = base {
         let shape = r1c1(&text[pos..], caller).ok_or(ERR_REF)?;
-        return Ok(Some(Reference { sheet, shape }));
+        return Ok(Some(Reference {
+            sheet,
+            shape,
+            literal_indirect: false,
+        }));
     }
     let mut parser = Parser {
         bind_calls: true,

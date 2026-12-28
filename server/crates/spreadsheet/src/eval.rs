@@ -136,6 +136,8 @@ pub(crate) enum RefShape {
 pub(crate) struct Reference {
     pub(crate) sheet: Option<String>,
     pub(crate) shape: RefShape,
+    /// The grid editor leaves a quoted INDIRECT address at its original coordinates.
+    pub(crate) literal_indirect: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -489,6 +491,7 @@ impl<'a> Parser<'a> {
                     if let Some(range) = parse_whole_row_range(self.formula, self.pos) {
                         self.pos = range.end;
                         return Ok(Expr::Reference(Reference {
+                            literal_indirect: false,
                             sheet: None,
                             shape: RefShape::WholeRows {
                                 start: range.start_value,
@@ -663,6 +666,7 @@ impl<'a> Parser<'a> {
         if let Some(range) = parse_whole_row_range(self.formula, start) {
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet: None,
                 shape: RefShape::WholeRows {
                     start: range.start_value,
@@ -673,6 +677,7 @@ impl<'a> Parser<'a> {
         if let Some(range) = parse_whole_column_range(self.formula, start) {
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet: None,
                 shape: RefShape::WholeColumns {
                     start: range.start_value,
@@ -788,6 +793,7 @@ impl<'a> Parser<'a> {
             }
             self.pos = next;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet,
                 shape: RefShape::Cells {
                     start_row: first.row,
@@ -803,6 +809,7 @@ impl<'a> Parser<'a> {
             }
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet,
                 shape: RefShape::WholeRows {
                     start: range.start_value,
@@ -818,6 +825,7 @@ impl<'a> Parser<'a> {
             }
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet,
                 shape: RefShape::WholeColumns {
                     start: range.start_value,
@@ -1684,6 +1692,7 @@ fn evaluate_structured_ref(
             Err(literal) => return Value::error(literal),
         };
     let reference = Reference {
+        literal_indirect: false,
         sheet: None,
         shape: RefShape::Cells {
             start_row: start.row(),

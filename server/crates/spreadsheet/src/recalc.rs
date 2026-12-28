@@ -425,13 +425,14 @@ const MAX_SPILL_WAVES: usize = 32;
 const RECALC_CACHE_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Strongest recalculation requirement of a formula and its expanded names.
-/// Pivot refresh can occur without cell edits. Computed addresses additionally
-/// need the results of formulas with no statically known consumers.
+/// A pivot refresh or literal INDIRECT can change the result without a dirty
+/// source cell. Computed addresses additionally need the results of formulas
+/// with no statically known consumers.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum RuntimeDependency {
     #[default]
     Static,
-    Pivot,
+    Recheck,
     DynamicTarget,
 }
 
@@ -444,6 +445,7 @@ struct NameExpansion {
     used_tables: BTreeSet<String>,
     volatile: bool,
     uses_caller_cell: bool,
+    caller_specific_regions: bool,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
     max_depth: usize,
@@ -462,6 +464,7 @@ struct Collected {
     used_tables: BTreeSet<String>,
     volatile: bool,
     uses_caller_cell: bool,
+    caller_specific_regions: bool,
     max_depth: usize,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
@@ -766,6 +769,11 @@ impl ExpansionContext<'_> {
         output.max_depth = output.max_depth.max(depth);
         match expression {
             Expr::Reference(reference) => {
+                if reference.literal_indirect {
+                    // The graph knows this target, so retain its edges without
+                    // keeping the entire workbook alive for a dynamic lookup.
+                    output.runtime = output.runtime.max(RuntimeDependency::Recheck);
+                }
                 let workbook = self.workbook;
                 if let Some(region) = resolve_reference_region(reference, context_sheet, workbook) {
                     self.collector.charge(1)?;
@@ -810,6 +818,7 @@ impl ExpansionContext<'_> {
                     || sref.specifier == crate::table::StructuredRefSpecifier::ThisRow
                 {
                     output.uses_caller_cell = true;
+                    output.caller_specific_regions = true;
                 }
                 if let Some(table_name) = &sref.table_name {
                     output.used_tables.insert(table_name.to_lowercase());
@@ -839,9 +848,11 @@ impl ExpansionContext<'_> {
                 }
                 Ok(())
             }
-            Expr::Unary { operand, .. }
-            | Expr::Percent(operand)
-            | Expr::ImplicitIntersect(operand) => {
+            Expr::ImplicitIntersect(operand) => {
+                output.uses_caller_cell = true;
+                self.collect_expression(operand, context_sheet, depth + 1, output)
+            }
+            Expr::Unary { operand, .. } | Expr::Percent(operand) => {
                 self.collect_expression(operand, context_sheet, depth + 1, output)
             }
             Expr::Binary { left, right, .. } => {
@@ -915,12 +926,16 @@ impl ExpansionContext<'_> {
         let name = functions_x06::canonical(&upper);
         match name {
             "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
-            "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Pivot),
+            "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Recheck),
             "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" if args.len() == 1 => {
                 // Direct areas contribute coordinates only. Leave the
                 // expressions intact so evaluation checks sheet names.
                 for area in functions_x06::areas(&args[0]) {
-                    if !matches!(area, Expr::Reference(_)) {
+                    if let Expr::Reference(reference) = area {
+                        // A previously missing sheet in quoted text can be added.
+                        output.uses_sheet_layout |=
+                            reference.literal_indirect && reference.sheet.is_some();
+                    } else {
                         self.collect_expression(area, context_sheet, depth + 1, output)?;
                     }
                 }
@@ -1091,18 +1106,19 @@ impl ExpansionContext<'_> {
                 used_tables: collected.used_tables,
                 volatile: collected.volatile,
                 uses_caller_cell: collected.uses_caller_cell,
+                caller_specific_regions: collected.caller_specific_regions,
                 name_cycle: collected.name_cycle,
                 min_cycle_stack,
                 max_depth: relative_max_depth,
                 depth_exceeded: combined_depth_exceeded,
             });
-            // Depth-truncated expansions and caller-cell-dependent (`[@Col]`)
-            // expansions can differ across callers, so never memoize them.
+            // @ and ROW() change the value at the caller, but their collected
+            // regions remain reusable. [@Col] can select different edges.
             // Self-contained expansions go into the global cache;
             // caller-tainted cyclic expansions go into the local per-root
             // memo keyed by their exact active stack dependencies so diamond
             // cycles stay linear instead of re-expanding exponentially.
-            if !combined_depth_exceeded && !expansion.uses_caller_cell {
+            if !combined_depth_exceeded && !expansion.caller_specific_regions {
                 if caller_stack_tainted {
                     self.collector.charge(self.name_stack.len().max(1))?;
                     let stack_deps = self
@@ -1140,6 +1156,7 @@ impl ExpansionContext<'_> {
         output.runtime = output.runtime.max(expansion.runtime);
         output.uses_sheet_layout |= expansion.uses_sheet_layout;
         output.uses_caller_cell |= expansion.uses_caller_cell;
+        output.caller_specific_regions |= expansion.caller_specific_regions;
         output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
             .regions
@@ -1639,7 +1656,11 @@ impl DependencyGraph {
         let end = edit.end();
         let mut affected = BTreeSet::new();
         for (id, node) in self.nodes.iter().enumerate() {
-            if node.uses_caller_cell && node.key.0 == edited_sheet {
+            // Also mark the workbook dirty for manual views when the only
+            // change was moving data underneath an unchanged quoted address.
+            if node.runtime != RuntimeDependency::Static
+                || (node.uses_caller_cell && node.key.0 == edited_sheet)
+            {
                 affected.insert(id);
             }
         }
@@ -2067,8 +2088,11 @@ fn calculate(
         .any(|node| node.volatile)
         .then(|| workbook.clock_sample());
     let total_formulas = graph.nodes.len();
-    let merges_by_sheet: Vec<Vec<(CellAddr, CellAddr)>> =
-        workbook.sheets.iter().map(parse_merge_ranges).collect();
+    let merges_by_sheet = workbook
+        .sheets
+        .iter()
+        .map(parse_merge_ranges)
+        .collect::<Result<Vec<_>>>()?;
 
     let mut base_dirty = match graph.dirty_nodes(&workbook.calc, full) {
         DirtyNodes::Selected(dirty) => dirty,

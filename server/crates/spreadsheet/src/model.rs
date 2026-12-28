@@ -1384,9 +1384,10 @@ impl Workbook {
                 .position(|(name, _)| name == "mergeCells")
             {
                 let raw = sheet.layout.after_data[position].1.clone();
-                let rewritten = grid::rewrite_merge_cells(&raw, edit).map_err(|error| {
-                    with_context(error, &format!("sheet {edited_name:?} merged cells"))
-                })?;
+                let rewritten = grid::rewrite_merge_cells(&raw, &sheet.layout.root_attrs, edit)
+                    .map_err(|error| {
+                        with_context(error, &format!("sheet {edited_name:?} merged cells"))
+                    })?;
                 match rewritten {
                     FragmentRewrite::Unchanged => {}
                     FragmentRewrite::Removed => {
@@ -3213,7 +3214,7 @@ impl Workbook {
                 let upper = formula.to_ascii_uppercase();
                 (self.calc.format_changed && upper.contains("CELL("))
                     || (self.calc.sheet_layout_changed
-                        && ["SHEET(", "SHEETS(", "INFO("]
+                        && ["SHEET(", "SHEETS(", "INFO(", "INDIRECT("]
                             .iter()
                             .any(|name| upper.contains(name)))
             };

@@ -2,9 +2,9 @@
 mod support;
 use setjoin_spreadsheet::{
     pivot::{PivotDefinition, PivotSource},
-    CellAddr,
+    CalcMode, CancelReason, CancelToken, CellAddr,
     CellValue::{self, *},
-    Result,
+    LimitProfile, RecalcError, RecalcMode, Result,
     TotalsRowFunction::Sum,
     Workbook,
 };
@@ -656,6 +656,142 @@ fn structured_references_names_and_failed_incremental_are_bounded() -> Result<()
     b.set_cell_value(1, a1("B1"), num(7))?;
     b.recalculate_incremental()?;
     assert_eq!(b.effective_value(0, a1("A5")), Some(&num(7)));
+    Ok(())
+}
+
+#[test]
+fn literal_indirect_tracks_grid_changes_outside_the_edit_band() -> Result<()> {
+    let mut book = Workbook::with_sheet_name("Report")?;
+    book.add_sheet("Été d'Ouest!")?;
+    for (address, value) in [("D3", 43), ("D4", 44), ("D5", 45), ("C4", 34), ("E4", 54)] {
+        book.set_cell_value(1, a1(address), num(value))?;
+    }
+    let direct = r#"INDIRECT("'été d''ouest!'!$D$4")"#;
+    let named = r#"iNdIrEcT("'Été d''Ouest!'!D4",TRUE)"#;
+    book.set_defined_name("Résumé", named)?;
+    book.set_scoped_defined_name("Amount", "RÉSUMÉ", Some(0))?;
+    book.set_formula(0, a1("A1"), direct)?;
+    book.set_formula(0, a1("A2"), "Amount")?;
+    book.set_formula(0, a1("A3"), "A1+A2")?;
+    book.set_formula(0, a1("A4"), "4+5")?;
+    book.set_calc_mode(CalcMode::Manual)?;
+    book.recalculate()?;
+    assert_eq!(book.effective_value(0, a1("A3")), Some(&num(88)));
+
+    // The quoted coordinate stays D4. Every insertion or deletion below
+    // changes its contents without rewriting the formula or its name.
+    for (index, expected) in [43, 44, 45, 44, 34, 44, 54, 44].into_iter().enumerate() {
+        match index {
+            0 | 3 => book.insert_rows(1, 2, 1)?,
+            1 | 2 => book.delete_rows(1, 2, 1)?,
+            4 | 7 => book.insert_columns(1, 2, 1)?,
+            _ => book.delete_columns(1, 2, 1)?,
+        }
+        let dirty = book.dirty_cells()?;
+        assert_eq!(dirty.len(), 3);
+        assert!(book.is_stale(0, a1("A3")));
+        assert!(!book.is_stale(0, a1("A4")));
+        if index == 0 {
+            let before = book.to_bytes()?;
+            let token = CancelToken::new();
+            let run = book.recalculate_with_progress(
+                RecalcMode::Incremental,
+                &LimitProfile::default(),
+                &token,
+                |progress| {
+                    if progress.evaluations == 2 {
+                        token.cancel();
+                    }
+                },
+            );
+            assert_eq!(
+                run.result,
+                Err(RecalcError::Cancelled(CancelReason::Requested))
+            );
+            assert_eq!(book.dirty_cells()?, dirty);
+            assert_eq!(book.to_bytes()?, before);
+            assert_eq!(book.effective_value(0, a1("A1")), Some(&num(44)));
+        }
+        let mut full = book.clone();
+        full.recalculate()?;
+        assert_eq!(book.recalculate_incremental()?.recalculated, 3);
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        reopened.recalculate_incremental()?;
+        for candidate in [&book, &full, &reopened] {
+            assert_eq!(
+                candidate
+                    .cell(0, a1("A1"))
+                    .and_then(|c| c.formula.as_deref()),
+                Some(direct)
+            );
+            assert_eq!(candidate.defined_name("résumé")?.as_deref(), Some(named));
+            for (address, value) in [
+                ("A1", expected),
+                ("A2", expected),
+                ("A3", 2 * expected),
+                ("A4", 9),
+            ] {
+                assert_eq!(
+                    candidate.effective_value(0, a1(address)),
+                    Some(&num(value)),
+                    "edit {index}, {address}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn adding_a_missing_sheet_drops_stale_indirect_caches_on_batch_save() -> Result<()> {
+    let mut book = Workbook::new();
+    book.set_defined_name("Incoming", r#"iNdIrEcT("'New Data'!D2")"#)?;
+    book.set_formula(0, a1("A1"), "IFERROR(Incoming,99)")?;
+    book.set_formula(0, a1("A2"), "A1+1")?;
+    book.recalculate()?;
+    assert_eq!(book.effective_value(0, a1("A2")), Some(&num(100)));
+    book.insert_sheet(0, "New Data")?;
+    let mut pending = Workbook::from_bytes(&book.to_bytes()?)?;
+    for address in ["A1", "A2"] {
+        assert!(pending
+            .cell(1, a1(address))
+            .expect("formula")
+            .cached
+            .is_none());
+    }
+    pending.recalculate_incremental()?;
+    assert_eq!(pending.effective_value(1, a1("A1")), Some(&num(0)));
+    assert_eq!(pending.effective_value(1, a1("A2")), Some(&num(1)));
+    Ok(())
+}
+
+#[test]
+fn literal_indirect_preserves_ghost_edges_and_resolves_new_sheet_names() -> Result<()> {
+    let mut book = Workbook::new();
+    book.set_formula(0, a1("A1"), r#"INDIRECT("B4",)"#)?;
+    book.set_formula(0, a1("A2"), r#"ROWS(INDIRECT("'Missing Data'!A1:A2"))"#)?;
+    book.set_formula(0, a1("A3"), r#"INDIRECT("'Missing Data'!D2")"#)?;
+    book.set_formula(0, a1("B3"), "{7;8}")?;
+    book.recalculate()?;
+    assert_eq!(book.effective_value(0, a1("A1")), Some(&num(8)));
+    for address in ["A2", "A3"] {
+        assert_eq!(book.effective_value(0, a1(address)), Some(&err("#REF!")));
+    }
+    book.insert_sheet(0, "Missing Data")?;
+    book.recalculate_incremental()?;
+    assert_eq!(book.effective_value(1, a1("A2")), Some(&num(2)));
+    assert_eq!(book.effective_value(1, a1("A3")), Some(&num(0)));
+    book.set_cell_value(0, a1("D2"), num(42))?;
+    book.set_formula(1, a1("B3"), "{7;12}")?;
+    book.move_sheet(0, 1)?;
+    book.recalculate_incremental()?;
+    let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+    reopened.recalculate()?;
+    for candidate in [&book, &reopened] {
+        assert_eq!(candidate.effective_value(0, a1("A1")), Some(&num(12)));
+        assert_eq!(candidate.effective_value(0, a1("A3")), Some(&num(42)));
+        assert_eq!(candidate.spill_anchor_of(0, a1("B4")), Some(a1("B3")));
+    }
     Ok(())
 }
 

@@ -175,6 +175,61 @@ fn crc_mismatch_is_rejected_before_any_edit() {
 }
 
 #[test]
+fn imported_names_are_unique_within_each_unicode_folded_scope() -> setjoin_spreadsheet::Result<()> {
+    let mut book = Workbook::new();
+    book.add_sheet("Second")?;
+    book.add_sheet("Third")?;
+    book.set_defined_name("Résumé", "7")?;
+    book.set_scoped_defined_name("RÉSUMÉ", "11", Some(0))?;
+    book.set_scoped_defined_name("résumé", "13", Some(1))?;
+    for sheet in 0..3 {
+        book.set_formula(sheet, a1("A1"), "Résumé")?;
+    }
+    let bytes = book.to_bytes()?;
+    for duplicate in [
+        r#"<definedName name="Résumé">19</definedName>"#,
+        r#"<definedName name="rÉsumÉ">19</definedName>"#,
+        r#"<definedName localSheetId="00" name="résumé">19</definedName>"#,
+        r#"<definedName name="R&#xC9;SUM&#201;" localSheetId=" 1 ">19</definedName>"#,
+    ] {
+        let bad = replace_part_text(&bytes, "xl/workbook.xml", |xml| {
+            xml.replace("</definedNames>", &format!("{duplicate}</definedNames>"))
+        });
+        assert_invalid(&bad, "duplicate defined name in one scope");
+        assert!(matches!(Workbook::from_bytes(&bad),
+            Err(Error::Invalid(message)) if message.contains("duplicate definedName")));
+    }
+    let mut imported = Workbook::from_bytes(&bytes)?;
+    imported.recalculate_incremental()?;
+    for (sheet, expected) in [(0, 11.), (1, 13.), (2, 7.)] {
+        let resolved = imported
+            .resolve_defined_name("RÉSUMÉ", sheet)?
+            .expect("definition");
+        assert_eq!(resolved.formula, expected.to_string());
+        assert_eq!(
+            imported.effective_value(sheet, a1("A1")),
+            Some(&CellValue::Number(expected))
+        );
+    }
+    imported.move_sheet(1, 0)?;
+    imported.set_scoped_defined_name("Résumé", "17", Some(0))?;
+    imported.recalculate_incremental()?;
+    let mut reopened = Workbook::from_bytes(&imported.to_bytes()?)?;
+    reopened.recalculate()?;
+    for candidate in [&imported, &reopened] {
+        assert_eq!(candidate.all_defined_names()?.len(), 3);
+        assert_eq!(candidate.defined_name("résumé")?.as_deref(), Some("7"));
+        for (sheet, expected) in [(0, 17.), (1, 11.), (2, 7.)] {
+            assert_eq!(
+                candidate.effective_value(sheet, a1("A1")),
+                Some(&CellValue::Number(expected))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn reversed_column_merge_cell_ref_is_invalid() {
     let base = handcrafted();
     let reversed = replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {

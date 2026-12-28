@@ -381,20 +381,96 @@ pub(crate) fn rewrite_defined_names(
     Ok(FragmentRewrite::Replaced(output))
 }
 
+/// A merge fragment can depend on namespace declarations found only on the
+/// worksheet. Charge those inputs each time a placement check reparses it.
+pub(crate) fn merge_input_bytes(raw: &str, root_attrs: &[(String, String)]) -> usize {
+    root_attrs
+        .iter()
+        .filter(|(name, _)| name.starts_with("xmlns:"))
+        .fold(raw.len(), |bytes, (name, uri)| {
+            bytes
+                .saturating_add(name.len())
+                .saturating_add(uri.len())
+                .saturating_add(4)
+        })
+}
+
+/// Recreate the original namespace context without modifying the raw XML
+/// retained for unchanged saves. Local declarations still shadow the root.
+pub(crate) fn with_merge_fragment<T>(
+    raw: &str,
+    root_attrs: &[(String, String)],
+    read: impl FnOnce(Node<'_, '_>) -> Result<T>,
+) -> Result<T> {
+    let mut wrapped = format!(r#"<setjoin-root xmlns="{MAIN_NS}""#);
+    for (name, uri) in root_attrs {
+        if name.starts_with("xmlns:") {
+            wrapped.push(' ');
+            wrapped.push_str(name);
+            wrapped.push_str("=\"");
+            wrapped.push_str(&escape_attr(uri));
+            wrapped.push('"');
+        }
+    }
+    wrapped.push('>');
+    wrapped.push_str(raw);
+    wrapped.push_str(FRAGMENT_CLOSE);
+    let document = parse_xml(&wrapped, "worksheet mergeCells fragment")?;
+    let container = single_fragment_child(&document, "mergeCells", "merged cells")?;
+    if container.tag_name().namespace() != Some(MAIN_NS) {
+        return Err(Error::Unsupported(
+            "unsupported mergeCells namespace".into(),
+        ));
+    }
+    read(container)
+}
+
+/// The reader, grid editor and spill checks must interpret the same rectangle.
+pub(crate) fn merge_cell_range<'a>(
+    entry: Node<'a, '_>,
+    context: &str,
+) -> Result<(&'a str, CellAddr, CellAddr)> {
+    if !entry.has_tag_name((MAIN_NS, "mergeCell")) {
+        return Err(Error::Unsupported(format!(
+            "{context}: mergeCells child <{}> is not supported",
+            entry.tag_name().name()
+        )));
+    }
+    let reference = entry
+        .attribute("ref")
+        .ok_or_else(|| Error::Invalid(format!("{context}: mergeCell without ref")))?;
+    let Some((start, end)) = reference.split_once(':') else {
+        return Err(Error::Invalid(format!(
+            "{context}: mergeCell ref {reference:?} is not a range"
+        )));
+    };
+    let invalid = |_| Error::Invalid(format!("{context}: invalid mergeCell ref {reference:?}"));
+    let start = CellAddr::from_a1(start).map_err(invalid)?;
+    let end = CellAddr::from_a1(end).map_err(invalid)?;
+    if start.row() > end.row() || start.column() > end.column() {
+        return Err(Error::Invalid(format!(
+            "{context}: mergeCell ref {reference:?} is reversed"
+        )));
+    }
+    Ok((reference, start, end))
+}
+
 /// Rewrite a `<mergeCells>` fragment for a grid edit.
 ///
 /// Merged ranges follow the same range rules as formulas (insertion inside
 /// grows them, deletion shrinks or removes them). A merge that collapses to a
 /// single cell is dropped because a one-cell merge has no effect.
-pub(crate) fn rewrite_merge_cells(raw: &str, edit: GridEdit) -> Result<FragmentRewrite> {
-    let wrapped = wrap_fragment(raw);
-    let document = parse_xml(&wrapped, "worksheet mergeCells fragment").map_err(|error| {
-        with_context(
-            error,
-            "merged cells cannot be parsed for row/column rewriting",
-        )
-    })?;
-    let container = single_fragment_child(&document, "mergeCells", "merged cells")?;
+pub(crate) fn rewrite_merge_cells(
+    raw: &str,
+    root_attrs: &[(String, String)],
+    edit: GridEdit,
+) -> Result<FragmentRewrite> {
+    with_merge_fragment(raw, root_attrs, |container| {
+        translate_merges(container, edit)
+    })
+}
+
+fn translate_merges(container: Node<'_, '_>, edit: GridEdit) -> Result<FragmentRewrite> {
     for attribute in container.attributes() {
         if attribute.namespace().is_some() || attribute.name() != "count" {
             return Err(Error::Unsupported(format!(
@@ -406,12 +482,7 @@ pub(crate) fn rewrite_merge_cells(raw: &str, edit: GridEdit) -> Result<FragmentR
     let mut translated: Vec<String> = Vec::new();
     let mut changed = false;
     for entry in container.children().filter(Node::is_element) {
-        if entry.tag_name().name() != "mergeCell" {
-            return Err(Error::Unsupported(format!(
-                "mergeCells child <{}> is outside the supported profile for row/column edits",
-                entry.tag_name().name()
-            )));
-        }
+        let (reference, start, end) = merge_cell_range(entry, "merged cells")?;
         if !element_has_only_text(entry) {
             return Err(Error::Unsupported(
                 "a mergeCell contains nested elements; row/column edits are refused".to_owned(),
@@ -424,23 +495,6 @@ pub(crate) fn rewrite_merge_cells(raw: &str, edit: GridEdit) -> Result<FragmentR
                     attribute.name()
                 )));
             }
-        }
-        let reference = entry.attribute("ref").ok_or_else(|| {
-            Error::Invalid("mergeCell without a ref attribute in preserved fragment".to_owned())
-        })?;
-        let Some((start_text, end_text)) = reference.split_once(':') else {
-            return Err(Error::Invalid(format!(
-                "mergeCell ref {reference:?} is not a range"
-            )));
-        };
-        let start = CellAddr::from_a1(start_text)
-            .map_err(|_| Error::Invalid(format!("invalid mergeCell ref {reference:?}")))?;
-        let end = CellAddr::from_a1(end_text)
-            .map_err(|_| Error::Invalid(format!("invalid mergeCell ref {reference:?}")))?;
-        if start.row() > end.row() || start.column() > end.column() {
-            return Err(Error::Invalid(format!(
-                "mergeCell ref {reference:?} is reversed"
-            )));
         }
         let mut start_row = start.row();
         let mut end_row = end.row();
@@ -825,11 +879,13 @@ mod tests {
     fn merge_cells_rewrite_shrinks_drops_and_normalises_count() {
         let raw = "<mergeCells count=\"3\"><mergeCell ref=\"F2:G2\"/><mergeCell ref=\"B10:C11\"/><mergeCell ref=\"B12:C12\"/></mergeCells>";
         assert_eq!(
-            rewrite_merge_cells(raw, GridEdit::InsertColumns { at: 9, count: 1 }).expect("insert"),
+            rewrite_merge_cells(raw, &[], GridEdit::InsertColumns { at: 9, count: 1 })
+                .expect("insert"),
             FragmentRewrite::Unchanged
         );
         let FragmentRewrite::Replaced(text) =
-            rewrite_merge_cells(raw, GridEdit::DeleteColumns { at: 3, count: 1 }).expect("delete")
+            rewrite_merge_cells(raw, &[], GridEdit::DeleteColumns { at: 3, count: 1 })
+                .expect("delete")
         else {
             panic!("expected replacement");
         };
@@ -838,7 +894,7 @@ mod tests {
             "<mergeCells count=\"2\"><mergeCell ref=\"E2:F2\"/><mergeCell ref=\"B10:B11\"/></mergeCells>"
         );
         let FragmentRewrite::Replaced(text) =
-            rewrite_merge_cells(raw, GridEdit::DeleteRows { at: 10, count: 2 })
+            rewrite_merge_cells(raw, &[], GridEdit::DeleteRows { at: 10, count: 2 })
                 .expect("delete rows")
         else {
             panic!("expected replacement");
@@ -851,11 +907,13 @@ mod tests {
         // Absorbing every merge removes the fragment.
         let single = "<mergeCells count=\"1\"><mergeCell ref=\"A2:B2\"/></mergeCells>";
         assert_eq!(
-            rewrite_merge_cells(single, GridEdit::DeleteRows { at: 2, count: 1 }).expect("delete"),
+            rewrite_merge_cells(single, &[], GridEdit::DeleteRows { at: 2, count: 1 })
+                .expect("delete"),
             FragmentRewrite::Removed
         );
         assert!(rewrite_merge_cells(
             "<mergeCells count=\"1\"><mergeCell ref=\"A2:B2\" extra=\"1\"/></mergeCells>",
+            &[],
             GridEdit::InsertRows { at: 1, count: 1 }
         )
         .is_err());
@@ -864,7 +922,7 @@ mod tests {
     #[test]
     fn reversed_merge_cells_are_rejected_without_underflow() {
         let reversed = "<mergeCells count=\"1\"><mergeCell ref=\"F1:B5\"/></mergeCells>";
-        let error = rewrite_merge_cells(reversed, GridEdit::DeleteColumns { at: 2, count: 4 })
+        let error = rewrite_merge_cells(reversed, &[], GridEdit::DeleteColumns { at: 2, count: 4 })
             .expect_err("reversed mergeCell must be rejected");
         assert!(error.is_invalid(), "expected Invalid, got {error:?}");
         assert_eq!(shift_range_for_delete(6, 2, 2, 4), None);

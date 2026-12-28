@@ -448,7 +448,10 @@ fn check_target(
             }
             seen = true;
             *merge_bytes = merge_bytes
-                .checked_sub(raw.len())
+                .checked_sub(crate::grid::merge_input_bytes(
+                    raw,
+                    &sheet.layout.root_attrs,
+                ))
                 .ok_or(Refusal::SpillLimit)?;
         }
     }
@@ -855,6 +858,27 @@ mod tests {
             );
         }
         assert_eq!(before, format!("{book:?}"));
+    }
+
+    #[test]
+    fn inherited_merge_namespaces_consume_the_repeated_scan_budget() {
+        let mut book = Workbook::new();
+        book.set_formula(0, at("B2"), "SEQUENCE(2,2)").unwrap();
+        let raw = r#"<m:mergeCells><m:mergeCell ref="G2:G3"/></m:mergeCells>"#;
+        let layout = &mut book.sheets[0].layout;
+        layout
+            .root_attrs
+            .push(("xmlns:m".into(), crate::xml::MAIN_NS.into()));
+        layout.after_data.push(("mergeCells".into(), raw.into()));
+        let bytes = raw.len() + r#" xmlns:m="""#.len() + crate::xml::MAIN_NS.len();
+        let mut remaining = bytes * 2 - 1;
+        let proposal = target("B2", 2, 2);
+        assert!(check_target(&book, 0, &proposal, &mut remaining).is_ok());
+        assert_eq!(remaining, bytes - 1);
+        assert_eq!(
+            check_target(&book, 0, &proposal, &mut remaining),
+            Err(SpillLimit)
+        );
     }
 
     #[test]
