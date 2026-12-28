@@ -4,6 +4,27 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## ERP accounting V031
+
+Each [accounting reducer](erp_m0_accounting_fiscal_parties.sql) takes tenant and company
+as the first two arguments. Enter [CompanyTx](#erp-companytx-v030) first. The actor
+needs a live `accountant` or `company_admin` role. Scope or authority failures
+return `42501` with `ERP access denied`. Successful writes audit and notify.
+
+| Reducer | Remaining arguments | Result |
+| --- | --- | --- |
+| `erp_account_create` | code, name, account type | Account ID |
+| `erp_journal_create` | code, name, journal kind | Journal ID |
+| `erp_party_create` | code, legal name, nullable tax ID, customer flag, vendor flag, currency code | Party ID |
+| `erp_sequence_next` | series key | Formatted number as text |
+| `erp_fiscal_period_transition` | period ID, next state, optional reason | Void. Reopening requires company admin and a nonblank reason. |
+| `erp_journal_entry_post` | journal ID, period ID, posting date, currency code, JSONB lines | Posted entry ID |
+| `erp_journal_entry_reverse` | original entry ID, target period ID, posting date | Posted reversal ID |
+
+Pass a JSON array of objects with `account_id`, optional `party_id`, and one
+positive `debit_minor` or `credit_minor`. Preserve integer precision across
+serialization. See [ledger rules and setup](../erp.DOX.md#erp-accounting-v031).
+
 ## ERP CompanyTx V030
 
 [ERP M0](erp_m0_company_tx.sql) defaults OFF. Only approved provisioning enables

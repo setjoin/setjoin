@@ -443,3 +443,10 @@ pst_import_items	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant can
 erp_tenant_settings	COVERED	erp_m0_company_tx_rls.pg	foreign tenant hides settings	V030 denies settings outside CompanyTx.
 erp_companies	COVERED	erp_m0_company_tx_rls.pg	foreign tenant hides companies	V030 denies company reads after a tenant mismatch.
 erp_company_memberships	COVERED	erp_m0_company_tx_rls.pg	foreign tenant hides memberships	V030 denies membership reads after a tenant mismatch.
+erp_accounts	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_accounts	V031 denies reads on tenant mismatch.
+erp_journals	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_journals	V031 denies reads on tenant mismatch.
+erp_fiscal_periods	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_fiscal_periods	V031 denies reads on tenant mismatch.
+erp_parties	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_parties	V031 denies reads on tenant mismatch.
+erp_sequences	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_sequences	V031 denies reads on tenant mismatch.
+erp_journal_entries	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_journal_entries	V031 denies reads on tenant mismatch.
+erp_journal_lines	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_journal_lines	V031 denies reads on tenant mismatch.

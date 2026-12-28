@@ -4,6 +4,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 
 ## DOX sections
 
+- [ERP accounting V031](erp.DOX.md#erp-accounting-v031) covers posting, reversal, fiscal periods, parties and numbering. Run [pgTAP](tests/erp_m0_accounting_fiscal_parties.pg) after provisioning and [the guard](../scripts/guards/check-erp-m0-accounting-sql.sh) with `--self-test`.
 - [ERP CompanyTx V030](DOX.md#erp-companytx-v030) covers default-OFF tenant settings, company isolation and revocation. Run [pgTAP](tests/erp_m0_company_tx_rls.pg) after provisioning and [the guard](../scripts/guards/check-erp-company-tx-sql.sh) with `--self-test`.
 - [Exchange retention, quotas and PST import V029](DOX.md#exchange-retention-quotas-and-pst-import-v029) covers holds, mailbox quotas and import checkpoints.
 - [Exchange policies V028](DOX.md#exchange-routing-address-books-and-journaling-v028) covers accepted domains, address book assignments and journal failure evidence.

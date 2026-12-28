@@ -777,8 +777,26 @@ const PROBES: &[TableProbe] = &[
               VALUES (900001,9300301,'matrix-a','Matrix A','CNY'),
                      (900001,9300302,'matrix-b','Matrix B','CNY');
             INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
-              VALUES (900001,9300301,910001,'viewer',910002),
-                     (900001,9300302,910001,'sales',910002);
+              VALUES (900001,9300301,910001,'accountant',910002),
+                     (900001,9300302,910001,'accountant',910002);
+            INSERT INTO erp_accounts (tenant_id,company_id,account_id,code,name,account_type)
+              VALUES (900001,9300301,1,'100','Bank','asset'), (900001,9300302,1,'100','Bank','asset');
+            INSERT INTO erp_journals (tenant_id,company_id,journal_id,code,name,journal_kind)
+              VALUES (900001,9300301,1,'GL','Ledger','general'), (900001,9300302,1,'GL','Ledger','general');
+            INSERT INTO erp_fiscal_periods (tenant_id,company_id,period_id,code,start_date,end_date)
+              VALUES (900001,9300301,1,'FY','2026-01-01','2026-12-31'),
+                     (900001,9300302,1,'FY','2026-01-01','2026-12-31');
+            INSERT INTO erp_parties (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
+              VALUES (900001,9300301,1,'P','Party A',true,false,'CNY'),
+                     (900001,9300302,1,'P','Party B',true,false,'CNY');
+            INSERT INTO erp_sequences (tenant_id,company_id,series_key)
+              VALUES (900001,9300301,'journal'), (900001,9300302,'journal');
+            INSERT INTO erp_journal_entries
+              (tenant_id,company_id,entry_id,journal_id,period_id,entry_number,posting_date,currency_code,created_by)
+              VALUES (900001,9300301,1,1,1,'draft','2026-01-01','CNY',910001),
+                     (900001,9300302,1,1,1,'draft','2026-01-01','CNY',910001);
+            INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,party_id,debit_minor)
+              VALUES (900001,9300301,1,1,1,100), (900001,9300302,1,1,1,100);
         "#,
         where_a: "tenant_id=900001 AND company_id=9300301 AND user_id=910001",
         update_set: "role_key='company_admin'",
@@ -2961,6 +2979,12 @@ async fn cleanup_fixtures(owner: &Client) {
             panic!("cleanup failed on [{}]: {e:?}\nSQL: {stmt}", probe.table);
         }
     }
+    for table in ERP_COMPANY_TABLES.into_iter().rev() {
+        let stmt = format!(
+            "DELETE FROM public.{table} WHERE tenant_id=900001 AND company_id IN (9300301,9300302)"
+        );
+        owner.execute(&stmt, &[]).await.expect("clean ERP fixtures");
+    }
     for stmt in [
         "DELETE FROM public.erp_company_memberships WHERE tenant_id=900001 AND company_id=9300302 AND user_id=910001",
         "DELETE FROM public.erp_companies WHERE tenant_id=900001 AND company_id IN (9300301,9300302)",
@@ -3089,7 +3113,10 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
             _ => {}
         }
     }
-    for table in ["erp_tenant_settings", "erp_companies"] {
+    for table in ["erp_tenant_settings", "erp_companies"]
+        .into_iter()
+        .chain(ERP_COMPANY_TABLES)
+    {
         let spec = tables_obj[table].as_obj().expect("ERP table");
         assert_eq!(spec["security_class"].as_str(), Some("org_global"));
         assert_eq!(spec["rls_posture"].as_str(), Some("enforced"));
@@ -3405,6 +3432,17 @@ async fn check_private_exchange_tables(owner: &Client, app: &Client) {
     }
 }
 
+// Organization tables share the membership probe's CompanyTx. Keep parents first.
+const ERP_COMPANY_TABLES: [&str; 7] = [
+    "erp_accounts",
+    "erp_journals",
+    "erp_fiscal_periods",
+    "erp_parties",
+    "erp_sequences",
+    "erp_journal_entries",
+    "erp_journal_lines",
+];
+
 async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client) {
     // Seed non-scoped parent rows before users.
     owner
@@ -3470,8 +3508,10 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
         match probe.guc_mode {
             GucMode::CompanyTx => {
                 set_scope(app, Some(USER_A), Some(MAILBOX_B)).await;
-                let tables = ["erp_tenant_settings", "erp_companies", probe.table];
-                for table in tables {
+                let tables = ["erp_tenant_settings", "erp_companies", probe.table]
+                    .into_iter()
+                    .chain(ERP_COMPANY_TABLES);
+                for table in tables.clone() {
                     assert_eq!(select_count_in_tx(app, table, "tenant_id=900001").await, 0);
                 }
                 app.batch_execute("SELECT erp_company_tx_enter(900001,9300301)")
@@ -3481,6 +3521,24 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     assert_eq!(select_count_in_tx(app, table, "tenant_id=900001").await, 1);
                 }
                 assert_eq!(select_count_in_tx(app, probe.table, probe.where_a).await, 1);
+                for table in ERP_COMPANY_TABLES {
+                    for stmt in [
+                        format!("INSERT INTO public.{table} DEFAULT VALUES"),
+                        format!(
+                            "UPDATE public.{table} SET tenant_id=900002 WHERE company_id=9300301"
+                        ),
+                        format!("DELETE FROM public.{table} WHERE company_id=9300301"),
+                    ] {
+                        app.batch_execute("SAVEPOINT erp_denial")
+                            .await
+                            .expect("savepoint");
+                        let err = app.execute(&stmt, &[]).await.expect_err("direct ERP write");
+                        assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{stmt}");
+                        app.batch_execute("ROLLBACK TO erp_denial; RELEASE erp_denial")
+                            .await
+                            .expect("rollback ERP denial");
+                    }
+                }
                 assert_update_denied(app, probe, "ERP member").await;
                 assert_delete_denied(app, probe, "ERP member").await;
                 assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, "ERP member")
@@ -3490,7 +3548,10 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                 app.batch_execute("SELECT erp_company_tx_enter(900001,9300302)")
                     .await
                     .expect("enter ERP company B");
-                for table in ["erp_companies", probe.table] {
+                for table in ["erp_companies", probe.table]
+                    .into_iter()
+                    .chain(ERP_COMPANY_TABLES)
+                {
                     assert_eq!(
                         select_count_in_tx(app, table, "company_id=9300301").await,
                         0

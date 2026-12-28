@@ -7,7 +7,7 @@ links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 
 ## ERP CompanyTx V030
 
-[ERP reducers](reducers/README.md#erp-companytx-v030) require domain opt-in and live membership. FORCE RLS limits reads to the active company and the caller's own roles.
+[CompanyTx V030 and accounting V031](erp.DOX.md) cover opt-in, roles and ledger integrity.
 
 ## Exchange retention, quotas and PST import V029
 
