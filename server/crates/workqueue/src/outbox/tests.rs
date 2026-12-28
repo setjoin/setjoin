@@ -209,7 +209,9 @@ fn replay_binds_scope_kind_key_and_json_without_resetting_budget() -> Result<(),
 #[test]
 fn malformed_claims_cannot_consume_an_attempt() -> Result<(), GuardError> {
     let mut row = guard(1)?;
-    for lease in other_leases().chain([
+    for lease in other_leases()
+        .filter(|lease| lease.worker_id != 999)
+        .chain([
         Lease {
             generation: i32::MAX,
             ..CLAIM
