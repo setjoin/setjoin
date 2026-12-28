@@ -6,8 +6,8 @@ use crate::{
     autodiscover_handler::AutodiscoverHandler,
     autodiscover_mobileconfig_adapter::AutodiscoverMobileConfigAdapter,
     autodiscover_scp_adapter as scp, autodiscover_srv_adapter as srv,
-    oab_handler::OabHandler,
-    oab_manifest_adapter::{OabManifestAdapter, Publication},
+    oab_handler::{self, OabHandler},
+    oab_manifest_adapter::{directory_grant, OabManifestAdapter, Publication},
     Body, RequestContext,
 };
 use bytes::Bytes;
@@ -16,42 +16,119 @@ use hyper::{
     Method, Request, Response, StatusCode,
 };
 use setjoin_authz::principals::MailboxPrincipal;
-use setjoin_contracts::ids::MailboxId;
+use setjoin_contracts::{
+    authority::{AuthorityKey, ResourceScope},
+    ids::MailboxId,
+};
 use setjoin_http_wire::{
     autodiscover, autodiscover_conformance::is_v2_path, autodiscover_mobile_config as profile,
-    oab_binpatch::Scope, response,
+    mapi_nspi::DirectoryPrincipal, oab_binpatch::Scope, response,
 };
 use setjoin_mailboxes::oab_v4::AddressList;
+use std::time::SystemTime;
 
 /// Construct once per trusted publication. The tenant comes from the
 /// publishing store, independently of the requesting mailbox's membership.
 pub struct PublishedBook<'a> {
-    scope: Scope,
     handler: OabHandler<'a>,
 }
 
 impl<'a> PublishedBook<'a> {
     pub fn new(tenant_id: i64, list: &'a AddressList<'a>) -> Self {
+        Self::publish(tenant_id, list, None)
+    }
+
+    /// Retire all deltas together. After the deadline the same Full remains
+    /// available and the manifest no longer advertises any patches.
+    pub fn with_diff_expiry(
+        tenant_id: i64,
+        list: &'a AddressList<'a>,
+        expires: SystemTime,
+    ) -> Self {
+        Self::publish(tenant_id, list, Some(expires))
+    }
+
+    fn publish(tenant_id: i64, list: &'a AddressList<'a>, expires: Option<SystemTime>) -> Self {
+        let scope = Scope {
+            tenant_id,
+            abp_id: list.abp_id,
+        };
         Self {
-            scope: Scope {
-                tenant_id,
-                abp_id: list.abp_id,
-            },
-            handler: OabHandler::new(tenant_id > 0, list),
+            handler: OabHandler::scoped(scope, list, expires),
         }
     }
 
-    fn download(&self, authorized: Scope, filename: &str) -> Response<Body> {
-        let abp =
-            (authorized == self.scope && authorized.tenant_id > 0).then_some(authorized.abp_id);
-        // Exact lookup against validated basenames only. Never decode or join paths.
-        self.handler.get(abp, filename)
+    fn download<B>(
+        &self,
+        request: &Request<B>,
+        authorized: Scope,
+        pin: Option<&Publication>,
+        artifact: Artifact<'_>,
+    ) -> Response<Body> {
+        if artifact
+            .scope
+            .is_some_and(|id| id != authorized || request.uri().query().is_some())
+        {
+            return oab_handler::not_found();
+        }
+        let live = || directory_grant(request, DirectoryPrincipal::Active(authorized));
+        if request.method() != Method::GET {
+            if !self.handler.admits_scope(live(), pin) {
+                return oab_handler::not_found();
+            }
+            let mut reply = oab_handler::not_found();
+            *reply.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+            reply
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET"));
+            return reply;
+        }
+        self.handler.get_live(live, pin, artifact.name)
+    }
+}
+
+/// Legacy Autodiscover URLs are relative to /OAB/. NSPI patch URLs carry
+/// canonical numeric IDs. These are constraints on the grant, never selectors.
+#[derive(Clone, Copy)]
+struct Artifact<'a> {
+    scope: Option<Scope>,
+    name: &'a str,
+}
+
+impl<'a> Artifact<'a> {
+    fn parse(leaf: &'a str) -> Option<Self> {
+        fn id(value: &str) -> Option<i64> {
+            if value.len() > 19
+                || value.starts_with('0')
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            value.parse().ok()
+        }
+        let (scope, name) = match leaf.split_once('/') {
+            None => (None, leaf),
+            Some((tenant, rest)) => {
+                let (policy, name) = rest.split_once('/')?;
+                (
+                    Some(Scope {
+                        tenant_id: id(tenant)?,
+                        abp_id: id(policy)?,
+                    }),
+                    name,
+                )
+            }
+        };
+        oab_handler::basename(name).then_some(Self { scope, name })
     }
 }
 
 /// One host-resolved mailbox. Optional services fail closed when absent.
 /// Supply only static directory/DNS snapshots and an independently pinned
-/// manifest for verification. The ABP is the mailbox's current grant.
+/// manifest for verification. A supplied pin also binds all GETs to the
+/// exact current scoped XML, including the Full-only version after expiry.
+/// Resolve the ABP on every request and attach LiveDirectory when the grant
+/// can change while the response is being prepared.
 pub struct MailboxSettings<'a> {
     pub scope: scp::Scope<'a>,
     pub discovery: autodiscover::Settings<'a>,
@@ -86,7 +163,7 @@ enum Route<'a> {
     Srv,
     Mobile,
     Verify,
-    Download(&'a str),
+    Download(Artifact<'a>),
 }
 
 impl<'a> Route<'a> {
@@ -111,9 +188,7 @@ impl<'a> Route<'a> {
         }
         match leaf {
             "manifest/verify" => Some(Self::Verify),
-            "" | "." => None,
-            name if name.contains(['/', '\\', '%']) || name.contains("..") => None,
-            name => Some(Self::Download(name)),
+            _ => Artifact::parse(leaf).map(Self::Download),
         }
     }
 }
@@ -194,6 +269,18 @@ impl AutodiscoverOabService {
                     .await
             }
             Route::Verify | Route::Download(_) => {
+                let current = AuthorityKey {
+                    actor: principal.actor(),
+                    scope: ResourceScope::Mailbox(read.mailbox()),
+                    generation: principal.generation(),
+                };
+                if request
+                    .extensions()
+                    .get::<AuthorityKey>()
+                    .is_some_and(|key| key.check_current(current).is_err())
+                {
+                    return hidden();
+                }
                 let Some(abp_id) = settings.abp_id.filter(|id| *id > 0) else {
                     return hidden();
                 };
@@ -201,17 +288,11 @@ impl AutodiscoverOabService {
                     tenant_id: scope.tenant_id,
                     abp_id,
                 };
-                if let Route::Download(name) = route {
-                    if request.method() != Method::GET {
-                        let mut reply = reject(StatusCode::METHOD_NOT_ALLOWED);
-                        reply
-                            .headers_mut()
-                            .insert(header::ALLOW, HeaderValue::from_static("GET"));
-                        return reply;
-                    }
-                    return settings
-                        .book
-                        .map_or_else(hidden, |book| book.download(authorized, name));
+                if let Route::Download(artifact) = route {
+                    let Some(book) = settings.book else {
+                        return hidden();
+                    };
+                    return book.download(&request, authorized, settings.manifest, artifact);
                 }
                 let Some(publication) = settings.manifest else {
                     return hidden();
@@ -227,12 +308,19 @@ impl AutodiscoverOabService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oab_manifest_adapter::LiveDirectory;
     use crate::response_projection::{context, REQUEST_ID};
     use http_body_util::{BodyExt, Full};
+    use setjoin_http_wire::{oab_manifest_verifier::verify_manifest, response::BoxError};
     use setjoin_mailboxes::oab_v4::Download;
+    use sha2::{Digest, Sha256};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     #[tokio::test]
-    async fn challenges_before_method_body_or_resolution() {
+    async fn challenges_before_method_body_or_resolution() -> Result<(), BoxError> {
         let service = AutodiscoverOabService { enabled: true };
         for (path, scheme) in [
             ("/Autodiscover/Autodiscover.xml", "Basic"),
@@ -247,6 +335,7 @@ mod tests {
             ("/Autodiscover/mobileconfig", "Negotiate"),
             ("/OAB/manifest/verify", "Negotiate"),
             ("/OAB/oab.xml", "NTLM"),
+            ("/OAB/2/7/oab.xml", "NTLM"),
             ("/OAB/3.binpatch", "NTLM"),
         ] {
             for method in [Method::GET, Method::POST, Method::DELETE] {
@@ -254,30 +343,28 @@ mod tests {
                     .method(method)
                     .uri(path)
                     .header(header::HOST, "untrusted.example.org")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap();
+                    .body(Full::new(Bytes::new()))?;
+                let resolved = std::cell::Cell::new(false);
                 let reply = service
-                    .handle(request, None, &context(), REQUEST_ID, |_| unreachable!())
+                    .handle(request, None, &context(), REQUEST_ID, |_| {
+                        resolved.set(true);
+                        None
+                    })
                     .await;
+                assert!(!resolved.get());
                 assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
                 assert!(reply.headers()[header::WWW_AUTHENTICATE]
-                    .to_str()
-                    .unwrap()
+                    .to_str()?
                     .starts_with(scheme));
                 assert!(!reply.headers().contains_key(header::ALLOW));
-                assert!(reply
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .is_empty());
+                assert!(reply.into_body().collect().await?.to_bytes().is_empty());
             }
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn disabled_and_unowned_routes_stay_hidden() {
+    async fn disabled_and_unowned_routes_stay_hidden() -> Result<(), BoxError> {
         for (enabled, path) in [
             (false, "/OAB/oab.xml"),
             (false, "/autodiscover/autodiscover.json"),
@@ -285,18 +372,24 @@ mod tests {
             (true, "/EWS/Exchange.asmx"),
             (true, "/Autodiscover/unknown"),
         ] {
+            let resolved = std::cell::Cell::new(false);
             let reply = AutodiscoverOabService { enabled }
                 .handle(
-                    Request::get(path).body(Full::new(Bytes::new())).unwrap(),
+                    Request::get(path).body(Full::new(Bytes::new()))?,
                     None,
                     &context(),
                     REQUEST_ID,
-                    |_| unreachable!(),
+                    |_| {
+                        resolved.set(true);
+                        None
+                    },
                 )
                 .await;
             assert_eq!(reply.status(), StatusCode::NOT_FOUND);
             assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+            assert!(!resolved.get());
         }
+        Ok(())
     }
 
     #[test]
@@ -314,13 +407,21 @@ mod tests {
             "a%5Cb",
             "a..b",
             "oab%2exml",
+            "2/7/../full.lzx",
+            "2/7/%252e%252e",
+            "2/7/a%5Cb",
+            "2/7//oab.xml",
+            "2/07/oab.xml",
+            "+2/7/oab.xml",
+            "0/7/oab.xml",
+            "2/9223372036854775808/oab.xml",
         ] {
             assert!(Route::parse(&format!("/OAB/{leaf}")).is_none(), "{leaf}");
         }
     }
 
     #[tokio::test]
-    async fn manifest_full_and_diff_require_both_tenant_and_policy() {
+    async fn manifest_full_and_diff_require_both_tenant_and_policy() -> Result<(), BoxError> {
         fn words(values: &[u32]) -> Vec<u8> {
             values.iter().flat_map(|v| v.to_le_bytes()).collect()
         }
@@ -346,40 +447,99 @@ mod tests {
             diffs: &diffs,
         };
         let book = PublishedBook::new(2, &list);
-        let xml = setjoin_mailboxes::oab_v4::build_manifest(7, &list).unwrap();
-        for (name, expected) in [
-            ("oab.xml", xml.as_bytes()),
-            ("full.lzx", &bytes[..]),
-            ("3.binpatch", &patch[..]),
-        ] {
-            for (tenant_id, abp_id) in [(1, 7), (2, 8), (0, 7), (2, 0)] {
-                let reply = book.download(Scope { tenant_id, abp_id }, name);
-                assert_eq!(reply.status(), StatusCode::NOT_FOUND);
-                assert!(!reply.headers().contains_key(header::ETAG));
-                assert!(reply
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .is_empty());
-            }
-            let reply = book.download(
-                Scope {
-                    tenant_id: 2,
-                    abp_id: 7,
-                },
-                name,
-            );
-            assert_eq!(reply.status(), StatusCode::OK);
-            assert_eq!(
-                reply.into_body().collect().await.unwrap().to_bytes(),
-                expected
-            );
+        let scope = Scope {
+            tenant_id: 2,
+            abp_id: 7,
+        };
+        let active = DirectoryPrincipal::Active(scope);
+        let request = Request::new(());
+        let manifest = Artifact::parse("2/7/oab.xml").ok_or("manifest route")?;
+        let reply = book.download(&request, scope, None, manifest);
+        assert_eq!(reply.status(), StatusCode::OK);
+        let xml = reply.into_body().collect().await?.to_bytes();
+        assert!(verify_manifest(&xml, scope, active).is_ok());
+        let text = std::str::from_utf8(&xml)?;
+        for file in [list.full, diffs[0]] {
+            assert!(text.contains(&format!(
+                "SHA=\"{:x}\">{}<",
+                Sha256::digest(file.bytes),
+                file.filename
+            )));
         }
+        let pin = Publication {
+            scope,
+            sha256: Sha256::digest(&xml).into(),
+        };
+        let retired = PublishedBook::with_diff_expiry(2, &list, SystemTime::UNIX_EPOCH);
+        hidden(retired.download(&request, scope, Some(&pin), manifest)).await?;
+        let retired_xml = retired.download(&request, scope, None, manifest);
+        assert_eq!(retired_xml.status(), StatusCode::OK);
+        let retired_xml = retired_xml.into_body().collect().await?.to_bytes();
+        assert!(!std::str::from_utf8(&retired_xml)?.contains("<Diff"));
+        let invalid = Publication {
+            scope,
+            sha256: [0; 32],
+        };
+        for (name, expected) in [
+            ("oab.xml", xml.as_ref()),
+            ("full.lzx", bytes.as_slice()),
+            ("3.binpatch", patch.as_slice()),
+        ] {
+            let bare = Artifact::parse(name).ok_or("bare artifact")?;
+            for (tenant_id, abp_id) in [(1, 7), (2, 8), (0, 7), (2, 0)] {
+                let reply = book.download(&request, Scope { tenant_id, abp_id }, None, bare);
+                hidden(reply).await?;
+            }
+            for prefix in ["1/7", "2/8"] {
+                let leaf = format!("{prefix}/{name}");
+                let other = Artifact::parse(&leaf).ok_or("foreign artifact")?;
+                hidden(book.download(&request, scope, None, other)).await?;
+            }
+            let leaf = format!("2/7/{name}");
+            let scoped = Artifact::parse(&leaf).ok_or("scoped artifact")?;
+            for artifact in [bare, scoped] {
+                let reply = book.download(&request, scope, Some(&pin), artifact);
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert_eq!(reply.into_body().collect().await?.to_bytes(), expected);
+                hidden(book.download(&request, scope, Some(&invalid), artifact)).await?;
+            }
+            for denied in [
+                DirectoryPrincipal::Disabled,
+                DirectoryPrincipal::Revoked,
+                DirectoryPrincipal::Active(Scope { abp_id: 8, ..scope }),
+                DirectoryPrincipal::Active(Scope {
+                    tenant_id: 3,
+                    ..scope
+                }),
+            ] {
+                let mut revoked = Request::new(());
+                revoked.extensions_mut().insert(denied);
+                hidden(book.download(&revoked, scope, None, scoped)).await?;
+            }
+            let mut changing = Request::new(());
+            let checked = AtomicBool::new(false);
+            changing
+                .extensions_mut()
+                .insert(LiveDirectory(Arc::new(move || {
+                    if checked.swap(true, Ordering::SeqCst) {
+                        DirectoryPrincipal::Revoked
+                    } else {
+                        active
+                    }
+                })));
+            hidden(book.download(&changing, scope, None, bare)).await?;
+        }
+        Ok(())
     }
 
-    fn settings() -> MailboxSettings<'static> {
+    async fn hidden(reply: Response<Body>) -> Result<(), BoxError> {
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        assert!(!reply.headers().contains_key(header::ETAG));
+        assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+        Ok(())
+    }
+
+    fn settings() -> Result<MailboxSettings<'static>, &'static str> {
         let endpoints = autodiscover::Endpoints {
             server: "mail.example.org",
             ews_url: "https://mail.example.org/EWS/Exchange.asmx",
@@ -388,9 +548,9 @@ mod tests {
             mapi_address_book_url: "https://mail.example.org/mapi/nspi/",
         };
         let email = "sam@example.org";
-        MailboxSettings {
+        Ok(MailboxSettings {
             scope: scp::Scope {
-                mailbox: MailboxId::new(4).unwrap(),
+                mailbox: MailboxId::new(4).map_err(|_| "mailbox")?,
                 tenant_id: 2,
                 email,
                 site: None,
@@ -415,16 +575,17 @@ mod tests {
             abp_id: None,
             book: None,
             manifest: None,
-        }
+        })
     }
 
     #[test]
-    fn pox_and_soap_share_only_the_bound_mailbox_settings() {
-        let mut data = settings();
+    fn pox_and_soap_share_only_the_bound_mailbox_settings() -> Result<(), &'static str> {
+        let mut data = settings()?;
         assert!(data.matches(data.scope.mailbox));
-        assert!(!data.matches(MailboxId::new(5).unwrap()));
-        let pox = autodiscover::build_pox_response(&data.discovery).unwrap();
-        let soap = autodiscover::build_get_user_settings_response(&data.discovery).unwrap();
+        assert!(!data.matches(MailboxId::new(5).map_err(|_| "mailbox")?));
+        let pox = autodiscover::build_pox_response(&data.discovery).map_err(|_| "discovery")?;
+        let soap = autodiscover::build_get_user_settings_response(&data.discovery)
+            .map_err(|_| "discovery")?;
         assert!(pox.contains("<AccountType>email</AccountType>"));
         assert!(soap.contains("<GetUserSettingsResponseMessage>"));
         for xml in [pox, soap] {
@@ -432,16 +593,20 @@ mod tests {
         }
         data.scope.email = "sam@untrusted.example.org";
         assert!(!data.matches(data.scope.mailbox));
+        Ok(())
     }
 
     #[test]
-    fn mobileconfig_requires_the_same_address_and_uses_configured_host() {
-        let mut data = settings();
-        let xml = profile::build_mobile_config(data.profile().unwrap()).unwrap();
+    fn mobileconfig_requires_the_same_address_and_uses_configured_host() -> Result<(), &'static str>
+    {
+        let mut data = settings()?;
+        let xml = profile::build_mobile_config(data.profile().ok_or("profile")?)
+            .map_err(|_| "mobile config")?;
         assert!(xml.contains("com.apple.eas.account"));
         assert!(xml.contains("<key>Host</key><string>mail.example.org</string>"));
         assert!(xml.contains("Sam &amp; Co"));
-        data.mobile.as_mut().unwrap().email = "other@example.org";
+        data.mobile.as_mut().ok_or("mobile")?.email = "other@example.org";
         assert!(data.profile().is_none());
+        Ok(())
     }
 }
