@@ -14,7 +14,11 @@ const api = vi.hoisted(() => ({
 	loadSession: vi.fn(), taskQuery: vi.fn(), taskGet: vi.fn(), taskListGet: vi.fn(),
 	taskSet: vi.fn(), taskActivityList: vi.fn(), resetJmapAuthContext: vi.fn(),
 }));
-vi.mock('$lib/jmap/client', () => api);
+vi.mock('$lib/jmap/client', async (importOriginal) => ({
+	...api,
+	jmapCall: vi.fn(),
+	JmapMethodError: (await importOriginal<typeof import('$lib/jmap/client')>()).JmapMethodError,
+}));
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$lib/offline/store', () => ({
 	isOfflineAvailable: () => true, getStore: () => null, MAIL_APP_KEY: 'mail',

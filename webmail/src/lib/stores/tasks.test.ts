@@ -2,12 +2,16 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 
 const loadSession = vi.fn<() => Promise<Record<string, unknown>>>(async () => ({}));
+const jmapCall = vi.fn();
 const taskQuery = vi.fn();
 const taskGet = vi.fn();
 const taskSet = vi.fn();
 
-vi.mock('$lib/jmap/client', () => ({
+vi.mock('$lib/jmap/client', async (importOriginal) => ({
+	JmapMethodError: (await importOriginal<typeof import('$lib/jmap/client')>()).JmapMethodError,
+	jmapCall: (...a: unknown[]) => jmapCall(...a),
 	loadSession: () => loadSession(),
+	resetJmapAuthContext: vi.fn(),
 	taskQuery: (...a: unknown[]) => taskQuery(...a),
 	taskGet: (...a: unknown[]) => taskGet(...a),
 	taskSet: (...a: unknown[]) => taskSet(...a),
@@ -48,6 +52,7 @@ describe('fetchTasks and loadTasks isolation', () => {
 	beforeEach(() => {
 		reset();
 		loadSession.mockReset().mockResolvedValue({});
+		jmapCall.mockReset();
 		taskQuery.mockReset().mockResolvedValue([]);
 		taskGet.mockReset().mockResolvedValue([]);
 		taskSet.mockReset().mockResolvedValue({});
@@ -56,6 +61,49 @@ describe('fetchTasks and loadTasks isolation', () => {
 	it('refuses an unexpected discovery scope before querying after unlock', async () => {
 		await expect(loadTasks({}, { acceptSession: () => false })).rejects.toMatchObject({ name: 'AbortError' });
 		expect(taskQuery).not.toHaveBeenCalled();
+	});
+
+	describe('board pagination', () => {
+		const first = Array.from({ length: 256 }, (_, i) => String(i + 1));
+		const page = { accountId: '71', position: 256, total: 257, ids: ['257'] };
+
+		beforeEach(() => {
+			loadSession.mockResolvedValueOnce({
+				primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' },
+				accounts: { '71': { isPersonal: true } },
+			});
+			taskQuery.mockResolvedValueOnce(first);
+		});
+
+		it('continues the filtered query and fetches verified batches of at most 256 IDs', async () => {
+			const filter = { text: 'board' };
+			jmapCall.mockResolvedValueOnce({ methodResponses: [['Task/query', page, '0']] });
+			taskGet.mockImplementation(async (ids: string[]) => ids.map(mkTask));
+
+			await expect(loadTasks(filter)).resolves.toBe(true);
+			expect(taskQuery).toHaveBeenCalledWith(filter, 256, { verify: true });
+			expect(jmapCall).toHaveBeenCalledWith(
+				[['Task/query', { accountId: '71', filter, position: 256, limit: 256 }, '0']],
+				undefined, expect.any(AbortSignal), expect.any(Function)
+			);
+			expect(taskGet.mock.calls).toEqual([[first, { verify: true }], [page.ids, { verify: true }]]);
+			expect(get(tasks)).toEqual([...first, ...page.ids].map(mkTask));
+		});
+
+		it('rejects a continuation for another account before fetching any rows', async () => {
+			jmapCall.mockResolvedValueOnce({ methodResponses: [['Task/query', { ...page, accountId: '72' }, '0']] });
+			await expect(loadTasks()).rejects.toThrow('Invalid task page');
+			expect(taskGet).not.toHaveBeenCalled();
+			expect(get(tasks)).toEqual([]);
+		});
+
+		it('withdraws visible rows when a continuation denies access', async () => {
+			tasks.set([mkTask('visible')]);
+			jmapCall.mockResolvedValueOnce({ methodResponses: [['error', { type: 'forbidden' }, '0']] });
+			await expect(loadTasks()).rejects.toMatchObject({ jmapType: 'forbidden' });
+			expect(taskGet).not.toHaveBeenCalled();
+			expect(get(tasks)).toEqual([]);
+		});
 	});
 
 	it('retires pending personal writes, including restore, during discovery on reset', async () => {

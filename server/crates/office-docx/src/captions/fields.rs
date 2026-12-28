@@ -183,46 +183,113 @@ fn read_caption(p: Node<'_, '_>, xml: &str, block: usize) -> Result<Caption> {
     Ok(caption)
 }
 
+#[derive(Default, Clone, Copy)]
+struct Heading {
+    occurrence: u32,
+    chapter: u32,
+}
+
 #[derive(Default)]
 struct Numbering {
-    headings: [u32; 9],
+    lists: Option<NumberingListPlan>,
+    headings: [Heading; 9],
     // Word shares one SEQ counter per identifier. Mixing restart rules or
     // labels differing only by case would produce ambiguous native updates.
     labels: BTreeMap<String, (String, Option<u8>, Option<u32>, u32)>,
 }
 
+fn children<'a, 'i>(node: Node<'a, 'i>, name: &'static str) -> impl Iterator<Item = Node<'a, 'i>> {
+    node.children().filter(move |n| n.has_tag_name((W, name)))
+}
+
+fn property<'a, 'i>(p: Node<'a, 'i>, name: &'static str) -> Result<Option<Node<'a, 'i>>> {
+    let mut nodes = children(p, name);
+    let first = nodes.next();
+    if nodes.next().is_some() {
+        return Err(Invalid("duplicate numbering property"));
+    }
+    Ok(first)
+}
+
+fn list_number<T: std::str::FromStr>(node: Node<'_, '_>) -> Result<T> {
+    node.attribute((W, "val"))
+        .and_then(|s| s.parse().ok())
+        .ok_or(Invalid("invalid numbering property"))
+}
+
 impl Numbering {
-    fn heading(&mut self, p: Node<'_, '_>) {
-        let level = p
-            .children()
-            .find(|n| n.has_tag_name((W, "pPr")))
-            .and_then(|n| n.children().find(|n| n.has_tag_name((W, "pStyle"))))
+    fn advance(&mut self, props: Node<'_, '_>) -> Result<Option<u32>> {
+        let Some(lists) = &mut self.lists else {
+            return Ok(None);
+        };
+        let Some(binding) = property(props, "numPr")? else {
+            return Ok(None);
+        };
+        let id = list_number(property(binding, "numId")?.ok_or(Invalid("missing numId"))?)?;
+        let level = property(binding, "ilvl")?
+            .map(list_number)
+            .transpose()?
+            .unwrap_or(0);
+        if id == 0 {
+            return Ok(None);
+        }
+        let label = lists.advance(id, level).map_err(numbering_error)?;
+        Ok(Some(label.value))
+    }
+
+    // Cell paragraphs consume list numbers but cannot establish a body chapter.
+    fn table(&mut self, table: Node<'_, '_>) -> Result<()> {
+        for props in children(table, "tr")
+            .flat_map(|row| children(row, "tc"))
+            .flat_map(|cell| children(cell, "p"))
+            .flat_map(|p| children(p, "pPr"))
+        {
+            self.advance(props)?;
+        }
+        Ok(())
+    }
+
+    fn paragraph(&mut self, p: Node<'_, '_>) -> Result<()> {
+        let Some(props) = property(p, "pPr")? else {
+            return Ok(());
+        };
+        // Advance even ordinary list items before checking the heading style.
+        let value = self.advance(props)?;
+        let level = children(props, "pStyle")
+            .next()
             .and_then(|n| n.attribute((W, "val")))
             .and_then(|s| s.strip_prefix("Heading"))
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| (1..=9).contains(n));
         if let Some(level) = level {
-            self.headings[level - 1] += 1;
+            let heading = &mut self.headings[level - 1];
+            heading.occurrence += 1;
+            heading.chapter = value.unwrap_or(heading.occurrence);
         }
+        Ok(())
     }
 
     fn assign(&mut self, c: &mut Caption) -> Result<()> {
-        if let Some(level) = c.heading_level {
-            let chapter = self.headings[usize::from(level) - 1];
-            if chapter == 0 {
+        // Two distinct headings can display the same number after a list restart.
+        let occurrence = if let Some(level) = c.heading_level {
+            let heading = self.headings[usize::from(level) - 1];
+            if heading.occurrence == 0 {
                 return Err(Invalid("missing preceding chapter heading"));
             }
-            c.chapter = Some(chapter);
-        }
-        let (label, level, chapter, count) = self
+            c.chapter = Some(heading.chapter);
+            Some(heading.occurrence)
+        } else {
+            None
+        };
+        let (label, level, last_heading, count) = self
             .labels
             .entry(c.label.to_lowercase())
             .or_insert_with(|| (c.label.clone(), c.heading_level, None, 0));
         if *label != c.label || *level != c.heading_level {
             return Err(Invalid("inconsistent SEQ label or restart"));
         }
-        if *chapter != c.chapter {
-            *chapter = c.chapter;
+        if *last_heading != occurrence {
+            *last_heading = occurrence;
             *count = 0;
         }
         *count += 1;
@@ -351,7 +418,11 @@ impl Scan {
         Ok((bookmarks, fields))
     }
 
-    pub fn parse(xml: &str, pages: Option<&Pages>) -> Result<Self> {
+    pub fn parse(
+        xml: &str,
+        pages: Option<&Pages>,
+        lists: Option<NumberingListPlan>,
+    ) -> Result<Self> {
         if xml.len() > MAX_XML {
             return Err(Limit("XML bytes"));
         }
@@ -370,7 +441,10 @@ impl Scan {
                     .ok_or(Invalid("self-closing body"))?,
             ..Self::default()
         };
-        let mut numbering = Numbering::default();
+        let mut numbering = Numbering {
+            lists,
+            ..Numbering::default()
+        };
         let mut other = Bookmarks::default();
         for n in body.children().filter(Node::is_element) {
             if n.has_tag_name((W, "sectPr")) {
@@ -380,6 +454,9 @@ impl Scan {
             let block = scan.blocks.len();
             scan.blocks.push(n.range());
             if !n.has_tag_name((W, "p")) {
+                if numbering.lists.is_some() && n.has_tag_name((W, "tbl")) {
+                    numbering.table(n)?;
+                }
                 continue;
             }
             if n.children().any(|child| {
@@ -400,7 +477,7 @@ impl Scan {
                 scan.captions.push(c);
                 continue;
             }
-            numbering.heading(n);
+            numbering.paragraph(n)?;
             scan.paragraph(n, xml, block, &mut other, pages.is_none())?;
         }
         other.check(&scan)?;

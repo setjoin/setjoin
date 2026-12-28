@@ -201,12 +201,11 @@ pub(super) async fn dispatch(
     ctx: &RequestContext,
 ) -> Response<Body> {
     let uri = req.uri().clone();
-    dispatch_with(
+    dispatch_with_policy(
         router,
         uri.path(),
         req,
         ctx,
-        false,
         |endpoint, mut req, id| async move {
             let legacy = if ctx.identity.proto == "https"
                 && !matches!(endpoint, Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_))
@@ -234,7 +233,8 @@ pub(super) async fn dispatch(
                 return Err(ExchangeDenial::Forbidden);
             }
             req.extensions_mut().insert(session.authenticated);
-            Ok(router.dispatch(req, ctx, &id, session.host.as_mut()).await)
+            let reply = router.dispatch(req, ctx, &id, session.host.as_mut()).await;
+            Ok((reply, legacy.filter(|_| endpoint == Endpoint::Ews)))
         },
     )
     .await
@@ -245,13 +245,30 @@ pub(super) async fn dispatch(
 pub(super) async fn dispatch_with<'a, F>(
     router: &ExchangeProtocolRouter,
     path: &'a str,
-    mut req: Request<Body>,
+    req: Request<Body>,
     ctx: &RequestContext,
     _mailbox_backend: bool,
     dispatch: impl FnOnce(Endpoint<'a>, Request<Body>, String) -> F + Send,
 ) -> Response<Body>
 where
     F: Future<Output = Result<Response<Body>, ExchangeDenial>> + Send,
+{
+    // Backend selection alone says nothing about legacy authentication.
+    dispatch_with_policy(router, path, req, ctx, |endpoint, req, id| async move {
+        dispatch(endpoint, req, id).await.map(|reply| (reply, None))
+    })
+    .await
+}
+
+async fn dispatch_with_policy<'a, F>(
+    router: &ExchangeProtocolRouter,
+    path: &'a str,
+    mut req: Request<Body>,
+    ctx: &RequestContext,
+    dispatch: impl FnOnce(Endpoint<'a>, Request<Body>, String) -> F + Send,
+) -> Response<Body>
+where
+    F: Future<Output = Result<(Response<Body>, Option<AuthMechanism>), ExchangeDenial>> + Send,
 {
     let Some(id) = dispatch_id(req.headers(), jmap::random()) else {
         let mut reply = empty_response(StatusCode::SERVICE_UNAVAILABLE, ctx.identity.proto, "");
@@ -270,22 +287,24 @@ where
     let Some(endpoint) = ExchangeProtocolRouter::recognize(path) else {
         return reject(StatusCode::NOT_FOUND);
     };
-    // Backend selection alone says nothing about legacy authentication.
-    // Keep service-supplied challenges (including handshake continuations).
     let https = ctx.identity.proto == "https";
     let (mut reply, legacy) = match dispatch(endpoint, req, id.clone()).await {
-        Ok(reply) => (reply, None),
+        Ok(result) => result,
         Err(ExchangeDenial::Unauthorized) => (reject(StatusCode::UNAUTHORIZED), None),
         Err(ExchangeDenial::UnauthorizedWithLegacyAuth(mechanism)) => {
-            (reject(StatusCode::UNAUTHORIZED), https.then_some(mechanism))
+            (reject(StatusCode::UNAUTHORIZED), Some(mechanism))
         }
         Err(ExchangeDenial::Forbidden) => (reject(StatusCode::FORBIDDEN), None),
     };
-    if reply.status() == StatusCode::UNAUTHORIZED {
+    // EWS must advertise the same verifiers after live-session denial as on
+    // anonymous requests. Preserve handshake continuations on other routes.
+    if reply.status() == StatusCode::UNAUTHORIZED
+        && (endpoint == Endpoint::Ews || !reply.headers().contains_key(WWW_AUTHENTICATE))
+    {
+        let legacy = legacy.filter(|_| https);
         reply
             .headers_mut()
-            .entry(WWW_AUTHENTICATE)
-            .or_insert_with(|| challenge(endpoint, legacy));
+            .insert(WWW_AUTHENTICATE, challenge(endpoint, legacy));
     }
     if endpoint == Endpoint::Autodiscover
         && https
@@ -408,6 +427,42 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn ews_service_denials_replace_all_challenges_with_the_route_policy() {
+        const BASIC_AND_BEARER: &str = r#"Basic realm="mailserver", Bearer realm="mailserver""#;
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+        let path = "/EWS/Exchange.asmx";
+        let basic = Some(AuthMechanism::BasicOverTls);
+        for (proto, legacy, expected) in [
+            ("https", None, BEARER),
+            ("http", basic, BEARER),
+            ("https", basic, BASIC_AND_BEARER),
+        ] {
+            let req = Request::post(path)
+                .header("x-request-id", "ews-revoked")
+                .body(Body::default())
+                .unwrap();
+            let reply = dispatch_with_policy(&router, path, req, &context(proto), |_, _, _| {
+                let reply = Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(WWW_AUTHENTICATE, "Negotiate")
+                    .header(WWW_AUTHENTICATE, BEARER)
+                    .header("x-request-id", "adapter-id")
+                    .header("x-correlation-id", "service-trace")
+                    .body(Body::default())
+                    .unwrap();
+                std::future::ready(Ok((reply, legacy)))
+            })
+            .await;
+            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+            let headers = reply.headers();
+            assert_eq!(headers.get_all(WWW_AUTHENTICATE).iter().count(), 1);
+            assert_eq!(headers[WWW_AUTHENTICATE], expected);
+            assert_eq!(headers["x-request-id"], "ews-revoked");
+            assert_eq!(headers["x-correlation-id"], "service-trace");
         }
     }
 
