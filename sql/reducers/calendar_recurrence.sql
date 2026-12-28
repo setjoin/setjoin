@@ -19,7 +19,8 @@
 --                           but creates no tail master, and drops any detached
 --                           occurrences/exdates at or after the cut (they no longer
 --                           belong to any recurrence).
---   p_scope = 'series'    → patch the master row in place. {"excluded":true} destroys
+--   p_scope = 'series'    → revise the master in place and return one REQUEST
+--                           with its RRULE for invitees. {"excluded":true} destroys
 --                           the whole series (master + all override siblings) and
 --                           returns an organizer CANCEL without RECURRENCE-ID
 --                           when there are attendees to notify.
@@ -36,7 +37,7 @@ CREATE OR REPLACE FUNCTION jmap_calendar_event_set_occurrence(
   p_actor_user_id  BIGINT DEFAULT NULL,
   p_explicit_sequence INT DEFAULT NULL,
   p_suppress_invite BOOLEAN DEFAULT FALSE
-) RETURNS JSONB SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+) RETURNS JSONB SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_master      public.calendar_events%ROWTYPE;
   v_override    public.calendar_events%ROWTYPE;
@@ -45,6 +46,7 @@ DECLARE
   v_owner_mbox  bigint;
   v_actor       bigint := nullif(current_setting('app.current_user_id', true), '')::bigint;
   v_sent_by     text;
+  v_delegation  jsonb;
   v_next_seq    integer;
   v_cancelled   boolean;
   v_cancel_seq  integer;
@@ -406,25 +408,74 @@ BEGIN
         END IF;
       END IF;
 
+      -- Detached revisions are independent. A retry of the same patch must
+      -- neither consume a master sequence nor send another invitation.
+      v_next := v_master;
+      v_next.title := COALESCE(p_patch->>'title', v_master.title);
+      v_next.description := COALESCE(p_patch->>'description', v_master.description);
+      v_next.location := COALESCE(p_patch->>'location', v_master.location);
+      v_next.start_at := COALESCE((p_patch->>'start')::TIMESTAMPTZ, v_master.start_at);
+      v_next.end_at := COALESCE((p_patch->>'end')::TIMESTAMPTZ, v_master.end_at);
+      v_next.all_day := COALESCE((p_patch->>'isAllDay')::BOOL, v_master.all_day);
+      v_next.timezone := COALESCE(p_patch->>'timeZone', v_master.timezone);
+      v_next.status := COALESCE(p_patch->>'status', v_master.status);
+      v_next.rrule := COALESCE(p_patch->>'recurrenceRule', v_master.rrule);
+      IF v_next IS NOT DISTINCT FROM v_master THEN
+        RETURN jsonb_build_object('ok', true, 'scope', p_scope, 'eventId', p_master_id::text,
+          'newState', (SELECT jmap_state::text FROM public.calendars
+                        WHERE id = v_calendar_id AND mailbox_id = v_owner_mbox), 'invitePayload', NULL);
+      END IF;
+      IF (v_next.end_at > v_next.start_at) IS NOT TRUE OR v_master.sequence >= 2147483647 THEN
+        RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid series timing or sequence');
+      END IF;
+
+      -- A delegate may have created this master on their own calendar.
+      -- Only that creation record can distinguish it from an attendee copy.
+      IF v_actor IS NOT NULL AND NOT p_suppress_invite AND v_master.is_meeting
+         AND NOT EXISTS (SELECT 1 FROM public.mailboxes m WHERE m.id = v_owner_mbox
+                          AND m.user_id = v_actor AND lower(m.email) = lower(v_master.organizer_email)) THEN
+        SELECT l.details INTO v_delegation FROM public.mailbox_audit_log l
+         WHERE l.mailbox_id = v_owner_mbox AND l.actor_user_id = v_actor
+           AND l.occurred_at >= v_master.created_at AND l.action = 'calendar_delegated_create'
+           AND l.details @> jsonb_build_object('calendarId', v_calendar_id, 'eventId', p_master_id,
+                                              'organizerEmail', v_master.organizer_email)
+         ORDER BY l.occurred_at DESC, l.id DESC LIMIT 1;
+        IF FOUND THEN
+          SELECT d.sent_by INTO v_sent_by FROM public.calendar_delegate_invitation(
+            v_owner_mbox, v_calendar_id, v_actor, v_master.organizer_email, v_delegation->>'mode') d
+           WHERE d.grant_instance::text = v_delegation->>'grantInstance';
+          IF NOT FOUND OR v_master.classification <> 'PUBLIC' THEN
+            RAISE EXCEPTION 'Calendar delegation unavailable' USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
+          END IF;
+        ELSIF NOT EXISTS (SELECT 1 FROM public.mailboxes m
+                          WHERE m.id = v_owner_mbox AND m.user_id = v_actor) THEN
+          RAISE EXCEPTION 'Calendar edit denied' USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
+        END IF;
+      END IF;
+
       UPDATE public.calendar_events ce SET
-        title       = COALESCE(p_patch->>'title', ce.title),
-        description = COALESCE(p_patch->>'description', ce.description),
-        location    = COALESCE(p_patch->>'location', ce.location),
-        start_at    = COALESCE((p_patch->>'start')::TIMESTAMPTZ, ce.start_at),
-        end_at      = COALESCE((p_patch->>'end')::TIMESTAMPTZ, ce.end_at),
-        all_day     = COALESCE((p_patch->>'isAllDay')::BOOL, ce.all_day),
-        timezone    = COALESCE(p_patch->>'timeZone', ce.timezone),
-        status      = COALESCE(p_patch->>'status', ce.status),
-        rrule       = COALESCE(p_patch->>'recurrenceRule', ce.rrule),
+        title       = v_next.title,
+        description = v_next.description,
+        location    = v_next.location,
+        start_at    = v_next.start_at,
+        end_at      = v_next.end_at,
+        all_day     = v_next.all_day,
+        timezone    = v_next.timezone,
+        status      = v_next.status,
+        rrule       = v_next.rrule,
+        sequence    = ce.sequence + 1,
+        jmap_state  = ce.jmap_state + 1,
         updated_at  = now(),
         etag        = generate_etag()
-      WHERE ce.id = p_master_id AND ce.calendar_id = v_calendar_id;
-      v_new_id := p_master_id;
+      WHERE ce.id = p_master_id AND ce.calendar_id = v_calendar_id AND ce.recurrence_override IS NULL
+      RETURNING ce.* INTO STRICT v_next;
+      v_new_id := v_next.id;
+      v_next_seq := v_next.sequence;
     END IF;
   END IF;
 
-  -- Normal JMAP creation may store a roster without is_meeting or organizer.
-  IF NOT p_suppress_invite AND (p_scope = 'this' OR (p_scope = 'series' AND v_excluded)) THEN
+  -- Legacy JMAP meetings can have a roster but no stored organizer.
+  IF NOT p_suppress_invite AND p_scope IN ('this','series') THEN
     IF v_master.organizer_email IS NULL THEN
       SELECT email, display_name INTO v_master.organizer_email, v_master.organizer_name
       FROM public.mailboxes WHERE id = v_owner_mbox;
@@ -432,17 +483,17 @@ BEGIN
     SELECT jsonb_agg(jsonb_build_object(
       'email', ea.email, 'name', ea.name, 'role', ea.role,
       'participationStatus', ea.status, 'expectReply', ea.rsvp
-    )) INTO v_attendees
+    ) ORDER BY ea.id) INTO v_attendees
     FROM public.event_attendees ea
     WHERE ea.event_id = v_master.id AND ea.role != 'resource'
       AND lower(ea.email) <> lower(v_master.organizer_email)
-      -- Removing an attendee's local copy must never cancel the meeting.
-      AND (p_scope = 'this' OR EXISTS (
+      -- Editing or removing an attendee's copy cannot revise the meeting.
+      AND (p_scope = 'this' OR v_delegation IS NOT NULL OR EXISTS (
         SELECT 1 FROM public.resolve_identity(v_master.organizer_email) ri
          WHERE ri.primary_mailbox = v_owner_mbox));
 
     IF v_attendees IS NOT NULL AND jsonb_array_length(v_attendees) > 0 THEN
-      IF p_scope = 'series' THEN
+      IF p_scope = 'series' AND v_excluded THEN
         -- Cancelled instances can outlive their event rows in the audit log.
         SELECT greatest(max(ce.sequence), (
           SELECT max((a.details->>'sequence')::integer)
@@ -474,7 +525,7 @@ BEGIN
         'timezone', v_next.timezone,
         'status', CASE WHEN v_excluded THEN 'cancelled' ELSE v_next.status END,
         'sequence', v_next_seq,
-        'rrule', NULL,
+        'rrule', CASE WHEN p_scope = 'series' AND NOT v_excluded THEN v_next.rrule END,
         'attendees', v_attendees,
         'method', CASE WHEN v_excluded THEN 'CANCEL' ELSE 'REQUEST' END
       );
@@ -490,7 +541,7 @@ BEGIN
     DELETE FROM public.calendar_events WHERE calendar_id = v_calendar_id AND uid = v_master.uid;
   END IF;
 
-  IF v_sent_by IS NOT NULL AND NOT v_excluded THEN
+  IF p_scope = 'this' AND v_sent_by IS NOT NULL AND NOT v_excluded THEN
     INSERT INTO public.mailbox_audit_log(mailbox_id, actor_user_id, action, details)
     VALUES (v_owner_mbox, v_actor, 'calendar_shared_occurrence',
       jsonb_build_object('calendarId', v_calendar_id, 'masterId', p_master_id,

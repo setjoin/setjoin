@@ -19,7 +19,7 @@ CREATE OR REPLACE FUNCTION jmap_mailbox_get(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[] DEFAULT NULL,
   p_properties TEXT[]   DEFAULT NULL
-) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_actor     BIGINT := NULLIF(current_setting('app.current_user_id',true),'')::bigint;
   v_owner     BIGINT;
@@ -29,12 +29,13 @@ DECLARE
   v_state     BIGINT;
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
-  -- Only legacy mailbox-only calls derive the actor from the selected account.
+  -- Only trusted legacy mailbox-only calls can infer an owner. A selected
+  -- mailbox alone never establishes an application caller's identity.
   SELECT user_id INTO v_owner FROM account_scope(p_mailbox_id);
   SELECT mb.jmap_mailbox_state INTO v_state
   FROM public.mailboxes mb
   WHERE mb.id=p_mailbox_id AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
-    AND ((v_actor IS NULL AND mb.user_id IS NOT NULL)
+    AND ((v_actor IS NULL AND public.rls_caller_is_privileged() AND mb.user_id IS NOT NULL)
       OR (EXISTS (SELECT 1 FROM public.users u WHERE u.id=v_actor AND u.enabled)
         AND (mb.user_id=v_actor OR EXISTS (
           SELECT 1 FROM public.mailbox_delegates d WHERE d.mailbox_id=mb.id AND d.user_id=v_actor
@@ -47,14 +48,14 @@ BEGIN
 
   FOR v_row IN
     SELECT t.*,
+      (mb.user_id IS NOT DISTINCT FROM v_actor OR COALESCE(md.can_read,false)) AS can_read,
       (mb.user_id IS NOT DISTINCT FROM v_actor OR COALESCE(md.full_access,false)) AS can_manage,
-      (mb.user_id IS NOT DISTINCT FROM v_actor OR COALESCE(md.can_submit,false)) AS can_submit,
-      COALESCE(md.send_as,false) AS send_as
-    FROM tags t
-    JOIN mailboxes mb ON mb.id = t.mailbox_id
+      (mb.user_id IS NOT DISTINCT FROM v_actor OR COALESCE(md.can_submit,false)) AS can_submit
+    FROM public.tags t
+    JOIN public.mailboxes mb ON mb.id = t.mailbox_id
     LEFT JOIN (
       SELECT mailbox_id, bool_or(permission='full_access') AS full_access,
-        bool_or(permission='send_as') AS send_as,
+        bool_or(permission IN ('read','full_access')) AS can_read,
         bool_or(permission IN ('send_as','send_on_behalf')) AS can_submit
       FROM public.mailbox_delegates
       WHERE user_id=v_actor AND permission IN ('read','full_access','send_as','send_on_behalf')
@@ -84,16 +85,12 @@ BEGIN
         ELSE NULL
       END,
       'sortOrder', v_row.sort_order,
-      'totalEmails', v_row.total_count,
-      'unreadEmails', v_row.unread_count,
-      'totalThreads', v_row.total_count,
-      'unreadThreads', v_row.unread_count,
       'myRights', jsonb_build_object(
-        'mayReadItems', true,
-        'mayAddItems', v_row.can_manage OR v_row.can_submit,
+        'mayReadItems', v_row.can_read,
+        'mayAddItems', v_row.can_manage,
         'mayRemoveItems', v_row.can_manage,
-        'maySetSeen', true,
-        'maySetKeywords', v_row.can_manage OR v_row.send_as,
+        'maySetSeen', v_row.can_manage,
+        'maySetKeywords', v_row.can_manage,
         'mayCreateChild', v_row.can_manage,
         'mayRename', v_row.can_manage AND v_row.tag_type = 'user',
         'mayDelete', v_row.can_manage AND v_row.tag_type = 'user',
@@ -101,6 +98,15 @@ BEGIN
       ),
       'isSubscribed', v_row.imap_expose
     );
+    -- Suppress counts before projection, including explicit property requests.
+    IF v_row.can_read THEN
+      v_obj := v_obj || jsonb_build_object(
+        'totalEmails', v_row.total_count,
+        'unreadEmails', v_row.unread_count,
+        'totalThreads', v_row.total_count,
+        'unreadThreads', v_row.unread_count
+      );
+    END IF;
     -- Property projection (RFC 8620 §5.1, #261): when p_properties is given,
     -- retain only requested keys plus id.
     IF p_properties IS NOT NULL THEN

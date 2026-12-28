@@ -48,6 +48,74 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- A delegate may read their grants under RLS but cannot lock another
+-- owner's grant rows as the application role. Lock only the authenticated
+-- actor's grants, after the caller has locked the calendar. The detached
+-- queue transaction must repeat this check with the selected mode.
+CREATE OR REPLACE FUNCTION public.calendar_delegate_invitation(
+  p_mailbox_id bigint, p_calendar_id bigint, p_actor_user_id bigint,
+  p_organizer text, p_mode text
+) RETURNS TABLE (organizer_name text, sent_by text, permission text, grant_instance uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_actor public.mailboxes%ROWTYPE;
+  v_owner bigint;
+  v_name text;
+BEGIN
+  IF p_actor_user_id IS NULL OR (NOT public.rls_caller_is_privileged() AND
+     p_actor_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint) THEN
+    RETURN;
+  END IF;
+  SELECT m.* INTO v_actor FROM public.mailboxes m
+   WHERE m.user_id = p_actor_user_id AND m.is_primary AND m.enabled
+     AND public.mailbox_lifecycle_access_allowed(m.id)
+     AND EXISTS (SELECT 1 FROM public.resolve_identity(m.email) ri
+                  WHERE ri.user_id = p_actor_user_id AND ri.primary_mailbox = m.id);
+  IF NOT FOUND THEN RETURN; END IF;
+
+  SELECT m.id, COALESCE(u.display_name, m.display_name) INTO v_owner, v_name
+    FROM public.resolve_identity(p_organizer) ri
+    JOIN public.mailboxes m ON m.id = ri.primary_mailbox AND m.user_id = ri.user_id
+    JOIN public.users u ON u.id = ri.user_id AND u.enabled
+   WHERE ri.user_id <> p_actor_user_id AND m.enabled AND m.is_primary
+     AND public.mailbox_lifecycle_access_allowed(m.id)
+     AND p_mailbox_id IN (m.id, v_actor.id)
+     AND EXISTS (SELECT 1 FROM public.calendars c
+                  WHERE c.id = p_calendar_id AND c.mailbox_id = p_mailbox_id);
+  IF NOT FOUND THEN RETURN; END IF;
+
+  -- A calendar-specific grant applies only to that organizer's calendar.
+  -- A delegate keeping the event on their own calendar needs mailbox-wide
+  -- calendar authority on the organizer as well as a sending grant.
+  PERFORM 1 FROM public.calendar_acls a
+   WHERE p_mailbox_id = v_owner AND a.calendar_id = p_calendar_id
+     AND a.user_id = p_actor_user_id AND a.permission IN ('write','admin')
+   FOR SHARE;
+  IF NOT FOUND THEN
+    PERFORM 1 FROM public.mailbox_delegates d
+     WHERE d.mailbox_id = v_owner AND d.user_id = p_actor_user_id
+       AND d.permission IN ('manage_calendar','full_access')
+     ORDER BY d.permission FOR SHARE;
+    IF NOT FOUND THEN RETURN; END IF;
+  END IF;
+
+  RETURN QUERY
+    SELECT v_name, CASE WHEN d.permission = 'send_on_behalf' THEN v_actor.email END,
+           d.permission, d.grant_instance
+      FROM public.mailbox_delegates d
+     WHERE d.mailbox_id = v_owner AND d.user_id = p_actor_user_id
+       AND d.permission IN ('send_as','send_on_behalf')
+       AND (p_mode IS NULL OR d.permission = p_mode)
+       AND d.grant_instance IS NOT NULL
+     ORDER BY CASE d.permission WHEN 'send_as' THEN 0 ELSE 1 END
+     LIMIT 1 FOR SHARE;
+END;
+$$;
+
+ALTER FUNCTION public.calendar_delegate_invitation(bigint,bigint,bigint,text,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.calendar_delegate_invitation(bigint,bigint,bigint,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_delegate_invitation(bigint,bigint,bigint,text,text) TO setjoin_app, setjoin_worker;
+
 -- jmap_calendar_event_set_create_with_replace: shared invoker core for event
 -- creation with an optional server-generated replacement plan (no defaults).
 -- When p_replace_map is NULL or '{}', ordinary create and worker callers retain
@@ -64,7 +132,7 @@ CREATE OR REPLACE FUNCTION jmap_calendar_event_set_create_with_replace(
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY INVOKER
-SET search_path = pg_catalog, public, pg_temp
+SET search_path = pg_catalog, public
 SET timezone = 'UTC'
 AS $$
 DECLARE
@@ -79,9 +147,11 @@ DECLARE
   v_new_state       BIGINT;
   v_attendee        JSONB;
   v_delegated_from  TEXT;
-  v_delegator_mbox  BIGINT;
-  v_delegator_user  BIGINT;
-  v_delegator_name  TEXT;
+  v_target          public.mailboxes%ROWTYPE;
+  v_invited         BOOLEAN;
+  v_organizer       TEXT;
+  v_organizer_name  TEXT;
+  v_delegate        RECORD;
   v_rrule_err       TEXT;
   v_has_replace_map BOOLEAN := FALSE;
   v_replace_cal_id  BIGINT;
@@ -113,7 +183,7 @@ BEGIN
         USING ERRCODE = 'BZ113', HINT = '{"type":"forbidden"}';
     END IF;
 
-    PERFORM 1 FROM mailboxes
+    PERFORM 1 FROM public.mailboxes
     WHERE id = p_mailbox_id
       AND user_id = p_actor_id
       AND type = 'personal';
@@ -136,7 +206,7 @@ BEGIN
     v_replace_cal_id := (p_replace_map->>'calendarId')::BIGINT;
     v_replace_by_uid := p_replace_map->'byUid';
 
-    PERFORM 1 FROM calendars
+    PERFORM 1 FROM public.calendars
     WHERE id = v_replace_cal_id
       AND mailbox_id = p_mailbox_id;
     IF NOT FOUND THEN
@@ -164,8 +234,18 @@ BEGIN
     v_has_replace_map := TRUE;
   END IF;
 
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
-  PERFORM 1 FROM calendars
+  IF NOT public.rls_caller_is_privileged() AND
+     (p_actor_id IS NULL OR p_actor_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint
+      OR public.rls_mailbox_in_scope(p_mailbox_id) IS NOT TRUE) THEN
+    RAISE EXCEPTION 'Invalid calendar actor' USING ERRCODE = '42501';
+  END IF;
+  SELECT m.* INTO v_target FROM public.mailboxes m
+   WHERE m.id = p_mailbox_id AND m.enabled AND public.mailbox_lifecycle_access_allowed(m.id)
+   FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Calendar mailbox unavailable' USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+  END IF;
+  PERFORM 1 FROM public.calendars
   WHERE mailbox_id = p_mailbox_id
     AND (
       (v_has_replace_map AND id = v_replace_cal_id)
@@ -191,7 +271,7 @@ BEGIN
     v_did_replace := FALSE;
     BEGIN
       v_calendar_id := COALESCE((v_obj->>'calendarId')::BIGINT,
-        (SELECT id FROM calendars WHERE mailbox_id = p_mailbox_id AND is_default = TRUE LIMIT 1));
+        (SELECT id FROM public.calendars WHERE mailbox_id = p_mailbox_id AND is_default = TRUE LIMIT 1));
 
       IF v_calendar_id IS NULL THEN
         v_notCreated := v_notCreated || jsonb_build_object(v_key,
@@ -200,40 +280,40 @@ BEGIN
       END IF;
 
       -- Verify calendar belongs to this account and lock before inserting event
-      PERFORM 1 FROM calendars WHERE id = v_calendar_id AND mailbox_id = p_mailbox_id FOR NO KEY UPDATE;
+      PERFORM 1 FROM public.calendars WHERE id = v_calendar_id AND mailbox_id = p_mailbox_id FOR NO KEY UPDATE;
       IF NOT FOUND THEN
         v_notCreated := v_notCreated || jsonb_build_object(v_key,
           jsonb_build_object('type', 'invalidArguments', 'description', 'Calendar not found'));
         CONTINUE;
       END IF;
 
-      -- Check calendar delegation when delegatedFrom is set
-      v_delegated_from := v_obj->>'delegatedFrom';
-      IF v_delegated_from IS NOT NULL AND v_delegated_from != '' THEN
-        -- Resolve the delegator by ANY of their addresses (primary ∪ alias ∪ UPN)
-        -- through the one address-aware seam (ADR-004) — a delegator addressed by
-        -- an alias or UPN previously failed as "Delegator not found". The resolved
-        -- person also supplies organizer_name below (no second email-only lookup).
-        SELECT ri.primary_mailbox, ri.user_id INTO v_delegator_mbox, v_delegator_user
-        FROM resolve_identity(v_delegated_from) ri;
-
-        IF v_delegator_mbox IS NULL THEN
+      -- Resolve the organizer independently for each invitation in a batch.
+      v_invited := CASE WHEN jsonb_typeof(v_obj->'attendees') = 'array'
+        THEN jsonb_array_length(v_obj->'attendees') > 0 ELSE false END;
+      v_delegated_from := NULLIF(v_obj->>'delegatedFrom', '');
+      v_organizer := NULLIF(v_obj#>>'{organizer,email}', '');
+      v_organizer_name := NULLIF(v_obj#>>'{organizer,name}', '');
+      IF v_delegated_from IS NOT NULL THEN
+        SELECT * INTO v_delegate FROM public.calendar_delegate_invitation(
+          p_mailbox_id, v_calendar_id, p_actor_id, v_delegated_from, v_obj->>'delegateMode');
+        IF NOT FOUND OR v_obj->>'privacy' IN ('private','secret') THEN
           v_notCreated := v_notCreated || jsonb_build_object(v_key,
-            jsonb_build_object('type', 'invalidArguments', 'description', 'Delegator not found'));
+            jsonb_build_object('type', 'forbidden', 'description', 'Calendar delegation unavailable'));
           CONTINUE;
         END IF;
-
-        SELECT display_name INTO v_delegator_name FROM users WHERE id = v_delegator_user;
-
-        -- Acting as the organizer requires an explicit Send As grant.
-        IF NOT EXISTS (
-          SELECT 1 FROM mailbox_delegates
-          WHERE mailbox_id = v_delegator_mbox
-            AND user_id = p_actor_id
-            AND permission = 'send_as'
-        ) THEN
-          v_notCreated := v_notCreated || jsonb_build_object(v_key,
-            jsonb_build_object('type', 'forbidden', 'description', 'Not authorized to send on behalf of ' || v_delegated_from));
+        v_organizer := v_delegated_from;
+        v_organizer_name := v_delegate.organizer_name;
+      ELSIF v_target.user_id IS DISTINCT FROM p_actor_id OR v_obj->>'delegateMode' IS NOT NULL THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key, jsonb_build_object('type','forbidden'));
+        CONTINUE;
+      ELSIF v_invited THEN
+        SELECT m.email, COALESCE(u.display_name,m.display_name) INTO v_organizer, v_organizer_name
+          FROM public.mailboxes m JOIN public.users u ON u.id = m.user_id AND u.enabled
+         WHERE m.id = p_mailbox_id AND m.user_id = p_actor_id AND m.enabled
+           AND EXISTS (SELECT 1 FROM public.resolve_identity(m.email) ri
+                        WHERE ri.user_id = p_actor_id AND ri.primary_mailbox = m.id);
+        IF NOT FOUND THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_key, jsonb_build_object('type','forbidden'));
           CONTINUE;
         END IF;
       END IF;
@@ -263,8 +343,8 @@ BEGIN
           FROM jsonb_array_elements(v_replace_by_uid->v_uid) AS e(val)
         );
         v_in_delete_phase := TRUE;
-        DELETE FROM calendar_events ce
-        USING calendars c
+        DELETE FROM public.calendar_events ce
+        USING public.calendars c
         WHERE ce.calendar_id = c.id
           AND c.id = v_replace_cal_id
           AND c.mailbox_id = p_mailbox_id
@@ -274,10 +354,10 @@ BEGIN
         v_did_replace := TRUE;
       END IF;
 
-      INSERT INTO calendar_events (
+      INSERT INTO public.calendar_events (
         calendar_id, uid, title, description, location, color,
         start_at, end_at, all_day, timezone, status, transp, classification,
-        valarm, rrule, organizer_email, organizer_name, sequence, etag, jmap_state
+        valarm, rrule, is_meeting, organizer_email, organizer_name, sequence, etag, jmap_state
       ) VALUES (
         v_calendar_id,
         v_uid,
@@ -299,12 +379,7 @@ BEGIN
         -- trigger has passed. Stored verbatim as jsonb (NULL when absent).
         v_obj->'valarm',
         v_obj->>'recurrenceRule',
-        CASE WHEN v_delegated_from IS NOT NULL AND v_delegated_from != '' THEN v_delegated_from
-             ELSE NULLIF(v_obj->'organizer'->>'email', '') END,
-        -- organizer_name from the address-aware-resolved delegator (set above),
-        -- not a second users.email-only lookup that would miss an alias/UPN.
-        CASE WHEN v_delegated_from IS NOT NULL AND v_delegated_from != '' THEN v_delegator_name
-             ELSE NULLIF(v_obj->'organizer'->>'name', '') END,
+        v_invited, v_organizer, v_organizer_name,
         COALESCE((v_obj->>'sequence')::INT, 0),
         generate_etag(),
         -- Per-row jmap_state must be monotonic within the mailbox: a literal 1 does
@@ -312,17 +387,25 @@ BEGIN
         -- past state 1 (event_query/itip read that MAX), so a state-polling reader
         -- would miss the create. Stamp MAX+1 (mirrors the jmap_task create fix).
         (SELECT COALESCE(MAX(ce2.jmap_state), 0) + 1
-           FROM calendar_events ce2
-           JOIN calendars c2 ON c2.id = ce2.calendar_id
+           FROM public.calendar_events ce2
+           JOIN public.calendars c2 ON c2.id = ce2.calendar_id
           WHERE c2.mailbox_id = p_mailbox_id)
       )
       RETURNING id INTO v_event_id;
+
+      IF v_delegated_from IS NOT NULL THEN
+        INSERT INTO public.mailbox_audit_log(mailbox_id, actor_user_id, action, details)
+        VALUES (p_mailbox_id, p_actor_id, 'calendar_delegated_create', jsonb_build_object(
+          'calendarId', v_calendar_id, 'eventId', v_event_id, 'organizerEmail', v_organizer,
+          'mode', v_delegate.permission, 'grantInstance', v_delegate.grant_instance,
+          'sentBy', v_delegate.sent_by));
+      END IF;
 
       -- Insert attendees if provided
       IF jsonb_typeof(v_obj->'attendees') = 'array' THEN
         FOR v_attendee IN SELECT * FROM jsonb_array_elements(v_obj->'attendees')
         LOOP
-          INSERT INTO event_attendees (event_id, email, name, role, status, rsvp)
+          INSERT INTO public.event_attendees (event_id, email, name, role, status, rsvp)
           VALUES (
             v_event_id,
             v_attendee->>'email',
@@ -370,6 +453,206 @@ $$;
 
 REVOKE ALL ON FUNCTION public.jmap_calendar_event_set_create_with_replace(bigint, bigint, text, jsonb, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.jmap_calendar_event_set_create_with_replace(bigint, bigint, text, jsonb, jsonb) TO setjoin_app, setjoin_worker;
+
+-- V035 replacements for the JMAP invitation path. Install these together
+-- with the create reducer so the queue sees the same delegation evidence.
+-- Finalize each creation from its own stored organizer and delegate evidence.
+-- The two organizer parameters remain for callers using the original signature.
+CREATE OR REPLACE FUNCTION public.calendar_finalize_create_invites(
+  p_mailbox_id bigint, p_created_event_ids bigint[],
+  p_organizer_email text, p_organizer_name text DEFAULT ''
+) RETURNS SETOF jsonb LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
+  SELECT jsonb_build_object(
+    'eventId', e.id::text, 'calendarId', c.id::text, 'uid', e.uid,
+    'title', e.title, 'description', e.description, 'location', e.location,
+    'start', to_char(e.start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'end', to_char(e.end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'allDay', e.all_day, 'timezone', e.timezone, 'status', e.status,
+    'sequence', e.sequence, 'rrule', e.rrule, 'method', 'REQUEST',
+    'organizerEmail', e.organizer_email, 'organizerName', COALESCE(e.organizer_name,''),
+    'sentBy', delegation.details->>'sentBy', 'attendees', roster.attendees)
+  FROM unnest(p_created_event_ids) WITH ORDINALITY AS created(id, ord)
+  JOIN public.calendar_events e ON e.id = created.id
+  JOIN public.calendars c ON c.id = e.calendar_id AND c.mailbox_id = p_mailbox_id
+  JOIN public.mailboxes m ON m.id = c.mailbox_id AND m.enabled
+  LEFT JOIN LATERAL (
+    SELECT l.details FROM public.mailbox_audit_log l
+     WHERE l.mailbox_id = p_mailbox_id AND l.occurred_at >= e.created_at
+       AND l.action = 'calendar_delegated_create'
+       AND (l.actor_user_id = NULLIF(current_setting('app.current_user_id',true),'')::bigint
+            OR (public.rls_caller_is_privileged() AND NULLIF(current_setting('app.current_user_id',true),'') IS NULL))
+       AND l.details @> jsonb_build_object('calendarId', c.id, 'eventId', e.id,
+                                         'organizerEmail', e.organizer_email)
+     ORDER BY l.occurred_at DESC, l.id DESC LIMIT 1
+  ) delegation ON true
+  CROSS JOIN LATERAL (
+    SELECT jsonb_agg(jsonb_build_object(
+      'email', a.email, 'name', a.name, 'role', a.role,
+      'participationStatus', a.status, 'expectReply', a.rsvp
+    ) ORDER BY a.id) AS attendees
+    FROM public.event_attendees a WHERE a.event_id = e.id
+    HAVING bool_or(lower(a.email) <> lower(e.organizer_email))
+  ) roster
+  WHERE e.is_meeting AND e.recurrence_override IS NULL
+    AND (delegation.details IS NOT NULL OR (
+      lower(e.organizer_email) = lower(m.email)
+      AND (m.user_id = NULLIF(current_setting('app.current_user_id',true),'')::bigint
+           OR public.rls_caller_is_privileged())))
+  ORDER BY created.ord;
+$$;
+
+REVOKE ALL ON FUNCTION public.calendar_finalize_create_invites(bigint,bigint[],text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_finalize_create_invites(bigint,bigint[],text,text) TO setjoin_app, setjoin_worker;
+
+-- JMAP only. The request actor is bound again in the detached transaction.
+-- Lock the live grant until the queue insert commits. A booking page never
+-- calls this function and retains its own message and queue identity.
+CREATE OR REPLACE FUNCTION public.calendar_enqueue_imip(
+  p_actor_user_id bigint, p_uid text, p_from text, p_recipients text[],
+  p_raw_ref text, p_context jsonb
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
+DECLARE
+  v_calendar_id bigint := (p_context->>'calendarId')::bigint;
+  v_event_id bigint := (p_context->>'eventId')::bigint;
+  v_method text := p_context->>'method';
+  v_sequence integer := coalesce((p_context->>'sequence')::integer, 0);
+  v_recurrence timestamptz := (p_context->>'recurrenceId')::timestamptz;
+  v_dedup_key text;
+  v_actor_mbox bigint;
+  v_organizer text := p_context->>'organizerEmail';
+  v_organizer_mbox bigint;
+  v_calendar_mbox bigint;
+  v_sender bigint;
+  v_mode text;
+  v_delegate record;
+BEGIN
+  IF p_actor_user_id IS NULL OR p_actor_user_id IS DISTINCT FROM
+       nullif(current_setting('app.current_user_id', true), '')::bigint
+     OR v_method IS NULL OR v_method NOT IN ('REQUEST','CANCEL','COUNTER')
+     OR coalesce(cardinality(p_recipients), 0) = 0
+     OR p_raw_ref IS NULL OR p_raw_ref !~ '^imip/[0-9a-f]{64}[.]eml$' THEN
+    RAISE EXCEPTION 'Invalid invitation scope' USING ERRCODE = '42501';
+  END IF;
+  SELECT ri.user_id INTO v_sender FROM public.resolve_identity(p_from) ri;
+  IF v_sender IS NULL OR (v_method = 'COUNTER' AND
+      (v_sender <> p_actor_user_id OR p_context->>'sentBy' IS NOT NULL)) THEN
+    RAISE EXCEPTION 'Sender no longer authorized' USING ERRCODE = '42501';
+  END IF;
+  IF p_context->>'sentBy' IS NOT NULL THEN
+    v_mode := 'send_on_behalf';
+  ELSIF v_sender <> p_actor_user_id THEN
+    v_mode := 'send_as';
+  ELSIF v_method <> 'COUNTER' AND lower(v_organizer) <> lower(p_from) THEN
+    RAISE EXCEPTION 'Organizer does not match sender' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_mode IS NOT NULL THEN
+    SELECT ri.primary_mailbox INTO v_organizer_mbox FROM public.resolve_identity(v_organizer) ri
+     WHERE ri.user_id <> p_actor_user_id
+       AND EXISTS (SELECT 1 FROM public.mailbox_delegates d
+                    WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = p_actor_user_id
+                      AND d.permission = v_mode);
+    IF NOT FOUND OR v_calendar_id IS NULL OR v_event_id IS NULL
+       OR (v_mode = 'send_as' AND lower(p_from) IS DISTINCT FROM lower(v_organizer))
+       OR (v_mode = 'send_on_behalf' AND (v_sender <> p_actor_user_id
+           OR lower(p_from) IS DISTINCT FROM lower(p_context->>'sentBy'))) THEN
+      RAISE EXCEPTION 'Invalid delegated invitation' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  PERFORM 1 FROM public.mailboxes m
+   WHERE (m.user_id = p_actor_user_id AND m.is_primary) OR m.id = v_organizer_mbox
+   ORDER BY m.id FOR SHARE;
+  SELECT m.id INTO v_actor_mbox FROM public.mailboxes m
+   WHERE m.user_id = p_actor_user_id AND m.is_primary AND m.enabled
+     AND public.mailbox_lifecycle_access_allowed(m.id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Sender no longer authorized' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_mode IS NOT NULL THEN
+    SELECT c.mailbox_id INTO v_calendar_mbox FROM public.calendars c
+     WHERE c.id = v_calendar_id AND c.mailbox_id IN (v_actor_mbox, v_organizer_mbox)
+     FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Calendar unavailable' USING ERRCODE = '42501';
+    END IF;
+    -- A shared occurrence still requires its original calendar-specific
+    -- write grant even if a broader mailbox grant has since been added.
+    IF v_recurrence IS NOT NULL THEN
+      PERFORM 1 FROM public.calendar_acls a
+       WHERE v_calendar_mbox = v_organizer_mbox AND a.calendar_id = v_calendar_id
+         AND a.user_id = p_actor_user_id AND a.permission IN ('write','admin')
+       FOR SHARE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Calendar grant changed' USING ERRCODE = '42501';
+      END IF;
+    END IF;
+    SELECT * INTO v_delegate FROM public.calendar_delegate_invitation(
+      v_calendar_mbox, v_calendar_id, p_actor_user_id, v_organizer, v_mode);
+    IF NOT FOUND OR lower(v_delegate.sent_by) IS DISTINCT FROM lower(p_context->>'sentBy') THEN
+      RAISE EXCEPTION 'Calendar delegation unavailable' USING ERRCODE = '42501';
+    END IF;
+
+    -- Recheck the exact master or detached revision and its recipients.
+    -- A deleted occurrence is represented by the master's cancellation log.
+    PERFORM 1 FROM public.calendar_events e
+      JOIN public.calendars c ON c.id = e.calendar_id AND c.mailbox_id = v_calendar_mbox
+      JOIN public.mailboxes m ON m.id = c.mailbox_id
+     WHERE c.id = v_calendar_id AND e.id = v_event_id AND e.uid = p_uid
+       AND e.classification = 'PUBLIC'
+       AND lower(coalesce(e.organizer_email, m.email)) = lower(v_organizer)
+       AND ((v_method = 'REQUEST' AND e.sequence = v_sequence
+             AND e.recurrence_override IS NOT DISTINCT FROM v_recurrence
+             AND (v_recurrence IS NOT NULL OR (e.is_meeting AND EXISTS (
+               SELECT 1 FROM public.mailbox_audit_log l
+                WHERE l.mailbox_id = v_calendar_mbox AND l.actor_user_id = p_actor_user_id
+                  AND l.occurred_at >= e.created_at AND l.action = 'calendar_delegated_create'
+                  AND l.details @> jsonb_build_object('calendarId', c.id, 'eventId', e.id,
+                    'organizerEmail', e.organizer_email, 'mode', v_mode,
+                    'grantInstance', v_delegate.grant_instance)))))
+         OR (v_method = 'CANCEL' AND e.recurrence_override IS NULL
+             AND v_sequence = (
+               SELECT max((log.details->>'sequence')::integer) FROM public.mailbox_audit_log log
+                WHERE log.mailbox_id = m.id AND log.action = 'calendar_occurrence_cancelled'
+                  AND log.details @> jsonb_build_object('calendarId', c.id, 'masterId', e.id,
+                                                        'originalEpoch', extract(epoch FROM v_recurrence)))
+             AND v_recurrence = ANY(e.exdate) AND NOT EXISTS (
+               SELECT 1 FROM public.calendar_events o WHERE o.calendar_id = c.id
+                 AND o.uid = e.uid AND o.recurrence_override = v_recurrence)))
+       AND NOT EXISTS (
+         SELECT 1 FROM unnest(p_recipients) r(email) WHERE NOT EXISTS (
+           SELECT 1 FROM public.event_attendees ea WHERE ea.event_id = e.id
+             AND lower(ea.email) = lower(r.email) AND (v_recurrence IS NULL OR ea.role <> 'resource')))
+     FOR SHARE OF e;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Calendar grant or occurrence changed' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  -- One revision per event, method and original instant. COUNTER proposals
+  -- may change times without advancing the organizer's sequence.
+  v_dedup_key := 'imip:' || encode(sha256(convert_to(jsonb_build_array(
+    lower(p_from), p_uid, v_calendar_id, v_event_id, v_method, v_sequence,
+    extract(epoch FROM v_recurrence), p_context->'proposal'
+  )::text, 'UTF8')), 'hex');
+  -- Bound the unindexed dedup_key probe by outbound_queue_mailbox_idx.
+  -- Queue attribution comes from the authenticated actor, including SENT-BY.
+  PERFORM pg_advisory_xact_lock(hashtextextended(v_dedup_key, 0));
+  IF NOT EXISTS (SELECT 1 FROM public.outbound_queue
+                  WHERE mailbox_id = v_actor_mbox AND dedup_key = v_dedup_key) THEN
+    INSERT INTO public.outbound_queue(mailbox_id, message_id, from_addr, rcpt_addrs, raw_ref, status, dedup_key)
+    VALUES (v_actor_mbox, p_uid, p_from, p_recipients, p_raw_ref, 'pending', v_dedup_key);
+    RETURN true;
+  END IF;
+  RETURN false;
+END;
+$$;
+
+ALTER FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) TO setjoin_app, setjoin_worker;
 
 -- jmap_calendar_event_set_create: insert new events (thin wrapper with no replacement plan).
 CREATE OR REPLACE FUNCTION jmap_calendar_event_set_create(
@@ -883,14 +1166,8 @@ BEGIN
             -- edit (a start-time change must move the reminder), so an event edit always resends
             -- valarm; an unrelated patch (no 'valarm' key) keeps the existing reminder.
             valarm = CASE WHEN v_patch ? 'valarm' THEN v_patch->'valarm' ELSE ce.valarm END,
-            -- Meet B1 Task 16 calendar hook: the ONLY client-reachable write to
-            -- is_meeting/meeting_url is a {"isMeeting":false} patch, clearing
-            -- both — design #15's "unchecking the toggle clears the event's
-            -- is_meeting/meeting_url only; the meeting row survives (no delete
-            -- route exists)". The client never sends isMeeting:true — that flag
-            -- is set exclusively by meeting_create.sql's own stamp, never by
-            -- this generic patch route, so a client can't spoof is_meeting=true
-            -- for an event with no backing meeting.
+            -- Invitations and meeting_create can set the meeting flag.
+            -- A generic patch can only clear it and the associated URL.
             is_meeting = CASE WHEN v_patch ? 'isMeeting' AND NOT (v_patch->>'isMeeting')::bool
               THEN false ELSE ce.is_meeting END,
             meeting_url = CASE WHEN v_patch ? 'isMeeting' AND NOT (v_patch->>'isMeeting')::bool
