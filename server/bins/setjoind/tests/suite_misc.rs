@@ -297,3 +297,5 @@ mod ex13_gateway_dispatch_bounds_e2e;
 mod ex13_runtime_boot_failclosed_e2e;
 #[path = "stage_b_mounts_failclosed_e2e.rs"]
 mod stage_b_mounts_failclosed_e2e;
+#[path = "ex13_07_mapi_store_pg_e2e.rs"]
+mod ex13_07_mapi_store_pg_e2e;

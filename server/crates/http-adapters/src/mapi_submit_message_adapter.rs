@@ -201,17 +201,16 @@ impl MapiSubmitMessageAdapter {
     /// Resolve the exact folder and MID from the session under the live grant.
     /// The reducer must recheck both, the immutable stage key and the granted
     /// mode in its transaction. Only a confirmed commit may return success.
-    pub async fn submit_store<'a>(
+    pub async fn submit_store<'a, Fut>(
         &self,
         principal: &MailboxPrincipal,
         target: SubmitTarget,
         snapshot: StoreMessage<'a>,
-        commit: impl AsyncFnOnce(
-            SendCapabilities,
-            ResolvedMessage<'a>,
-            SubmitPlan,
-        ) -> Result<(), DispatchError>,
-    ) -> Result<Confirmed, StatusCode> {
+        commit: impl FnOnce(SendCapabilities, ResolvedMessage<'a>, SubmitPlan) -> Fut,
+    ) -> Result<Confirmed, StatusCode>
+    where
+        Fut: std::future::Future<Output = Result<(), DispatchError>>,
+    {
         if !self.enabled {
             return Err(StatusCode::NOT_FOUND);
         }
@@ -231,25 +230,24 @@ impl MapiSubmitMessageAdapter {
             &self.receipts,
             Some((target.folder_id, target.message_id)),
             resolved,
-            async move |message, plan| commit(caps, message, plan).await,
+            move |message, plan| commit(caps, message, plan),
         )
         .await?;
         Ok(Confirmed(target))
     }
 
     /// Without a commit callback never acknowledge preflight as delivery.
-    pub async fn handle<'a>(
+    pub async fn handle<'a, 'p, ResolveFut>(
         &self,
         request: Request<Body>,
-        admission: Option<Admission<'_>>,
-        resolve: impl AsyncFnOnce(
-            &MailboxPrincipal,
-            u8,
-            u8,
-        ) -> Result<ResolvedMessage<'a>, DispatchError>,
-    ) -> Response<Body> {
-        self.handle_with_submit(request, admission, resolve, async |_, resolved, plan| {
-            unmounted_sql(resolved, plan).await
+        admission: Option<Admission<'p>>,
+        resolve: impl FnOnce(&'p MailboxPrincipal, u8, u8) -> ResolveFut,
+    ) -> Response<Body>
+    where
+        ResolveFut: std::future::Future<Output = Result<ResolvedMessage<'a>, DispatchError>>,
+    {
+        self.handle_with_submit(request, admission, resolve, |_, resolved, plan| {
+            unmounted_sql(resolved, plan)
         })
         .await
     }
@@ -259,21 +257,17 @@ impl MapiSubmitMessageAdapter {
     /// must atomically claim the scoped key and recheck authority at commit
     /// and on later delivery. Unavailable includes unknown commit outcomes.
     /// Only a confirmed reducer commit may return Ok(()).
-    pub async fn handle_with_submit<'a>(
+    pub async fn handle_with_submit<'a, 'p, ResolveFut, Fut>(
         &self,
         request: Request<Body>,
-        admission: Option<Admission<'_>>,
-        resolve: impl AsyncFnOnce(
-            &MailboxPrincipal,
-            u8,
-            u8,
-        ) -> Result<ResolvedMessage<'a>, DispatchError>,
-        submit: impl AsyncFnOnce(
-            &MailboxPrincipal,
-            ResolvedMessage<'a>,
-            SubmitPlan,
-        ) -> Result<(), DispatchError>,
-    ) -> Response<Body> {
+        admission: Option<Admission<'p>>,
+        resolve: impl FnOnce(&'p MailboxPrincipal, u8, u8) -> ResolveFut,
+        submit: impl FnOnce(&'p MailboxPrincipal, ResolvedMessage<'a>, SubmitPlan) -> Fut,
+    ) -> Response<Body>
+    where
+        ResolveFut: std::future::Future<Output = Result<ResolvedMessage<'a>, DispatchError>>,
+        Fut: std::future::Future<Output = Result<(), DispatchError>>,
+    {
         if !self.enabled {
             return response(Err(StatusCode::NOT_FOUND));
         }
@@ -296,13 +290,13 @@ impl MapiSubmitMessageAdapter {
             },
             principal.authority(),
             &self.receipts,
-            async move |logon, index| {
+            move |logon, index| async move {
                 let resolved = resolve(principal, logon, index).await?;
                 SendCapabilities::checked(principal, resolved.message.mode)
                     .map_err(|_| DispatchError::Forbidden)?;
                 Ok(resolved)
             },
-            async move |resolved, plan| submit(principal, resolved, plan).await,
+            move |resolved, plan| submit(principal, resolved, plan),
         )
         .await;
         response(result)
@@ -324,13 +318,16 @@ struct Receipt {
 struct Receipts(Mutex<HashMap<[u8; 16], Receipt>>);
 
 impl Receipts {
-    async fn dispatch<'a>(
+    async fn dispatch<'a, Fut>(
         &self,
         draft: Option<(u64, u64)>,
         resolved: ResolvedMessage<'a>,
         plan: SubmitPlan,
-        submit: impl AsyncFnOnce(ResolvedMessage<'a>, SubmitPlan) -> Result<(), DispatchError>,
-    ) -> Result<(), StatusCode> {
+        submit: impl FnOnce(ResolvedMessage<'a>, SubmitPlan) -> Fut,
+    ) -> Result<(), StatusCode>
+    where
+        Fut: std::future::Future<Output = Result<(), DispatchError>>,
+    {
         let key = resolved.key;
         let fingerprint = verify_stage(&resolved.message, &plan).map_err(refusal)?;
         {
@@ -456,14 +453,18 @@ fn check_headers(headers: &HeaderMap) -> Result<(), StatusCode> {
     Ok(())
 }
 
-async fn authenticated<'a>(
+async fn authenticated<'a, ResolveFut, Fut>(
     mut request: Request<Body>,
     scope: SubmissionScope,
     authority: &MailboxAuthority,
     receipts: &Receipts,
-    resolve: impl AsyncFnOnce(u8, u8) -> Result<ResolvedMessage<'a>, DispatchError>,
-    submit: impl AsyncFnOnce(ResolvedMessage<'a>, SubmitPlan) -> Result<(), DispatchError>,
-) -> Result<u8, StatusCode> {
+    resolve: impl FnOnce(u8, u8) -> ResolveFut,
+    submit: impl FnOnce(ResolvedMessage<'a>, SubmitPlan) -> Fut,
+) -> Result<u8, StatusCode>
+where
+    ResolveFut: std::future::Future<Output = Result<ResolvedMessage<'a>, DispatchError>>,
+    Fut: std::future::Future<Output = Result<(), DispatchError>>,
+{
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -486,15 +487,18 @@ async fn authenticated<'a>(
     Ok(index)
 }
 
-async fn submit_resolved<'a>(
+async fn submit_resolved<'a, Fut>(
     bytes: &[u8],
     scope: SubmissionScope,
     authority: &MailboxAuthority,
     receipts: &Receipts,
     draft: Option<(u64, u64)>,
     mut resolved: ResolvedMessage<'a>,
-    submit: impl AsyncFnOnce(ResolvedMessage<'a>, SubmitPlan) -> Result<(), DispatchError>,
-) -> Result<(), StatusCode> {
+    submit: impl FnOnce(ResolvedMessage<'a>, SubmitPlan) -> Fut,
+) -> Result<(), StatusCode>
+where
+    Fut: std::future::Future<Output = Result<(), DispatchError>>,
+{
     let context = &mut resolved.context;
     if scope.tenant_id <= 0
         || scope.actor_id <= 0
@@ -717,7 +721,7 @@ mod tests {
                 .headers_mut()
                 .insert("x-user-id", HeaderValue::from_static("22"));
             let reply = adapter
-                .handle(request, None, async |_, _, _| {
+                .handle(request, None, |_, _, _| async move {
                     Err(DispatchError::SqlNotMounted)
                 })
                 .await;
@@ -731,8 +735,8 @@ mod tests {
             SCOPE,
             &MailboxAuthority::Owner,
             &Receipts::default(),
-            async |_, _| Err(DispatchError::SqlNotMounted),
-            async |_, _| Err(DispatchError::SqlNotMounted),
+            |_, _| async move { Err(DispatchError::SqlNotMounted) },
+            |_, _| async move { Err(DispatchError::SqlNotMounted) },
         )
         .await;
         let reply = response(result);
@@ -808,8 +812,8 @@ mod tests {
             SCOPE,
             &authority,
             &Receipts::default(),
-            async move |_, _| Ok(resolved),
-            async |_, _| Err(DispatchError::SqlNotMounted),
+            |_, _| async move { Ok(resolved) },
+            |_, _| async move { Err(DispatchError::SqlNotMounted) },
         )
         .await;
         refused(response(result), status).await;
@@ -823,8 +827,8 @@ mod tests {
                 SCOPE,
                 &MailboxAuthority::Delegated([permission].into()),
                 &Receipts::default(),
-                async |_, _| Err(DispatchError::SqlNotMounted),
-                async |_, _| Err(DispatchError::SqlNotMounted),
+                |_, _| async move { Err(DispatchError::SqlNotMounted) },
+                |_, _| async move { Err(DispatchError::SqlNotMounted) },
             )
             .await;
             refused(response(result), 403).await;
@@ -898,18 +902,21 @@ mod tests {
         reject_snapshot(owner, MailboxAuthority::Owner, 403).await;
     }
 
-    async fn dispatch<'a>(
+    async fn dispatch<'a, Fut>(
         receipts: &Receipts,
         scope: SubmissionScope,
         resolved: ResolvedMessage<'a>,
-        submit: impl AsyncFnOnce(ResolvedMessage<'a>, SubmitPlan) -> Result<(), DispatchError>,
-    ) -> Result<u8, StatusCode> {
+        submit: impl FnOnce(ResolvedMessage<'a>, SubmitPlan) -> Fut,
+    ) -> Result<u8, StatusCode>
+    where
+        Fut: std::future::Future<Output = Result<(), DispatchError>>,
+    {
         authenticated(
             post(ROP),
             scope,
             &MailboxAuthority::Delegated([SendAs].into()),
             receipts,
-            async move |_, _| Ok(resolved),
+            |_, _| async move { Ok(resolved) },
             submit,
         )
         .await
@@ -993,7 +1000,7 @@ mod tests {
         let files = [file, file];
         let mut good = snapshot(SendMode::SendAs);
         good.message.attachments = &files;
-        let result = dispatch(&receipts, SCOPE, good, async |resolved, _| {
+        let result = dispatch(&receipts, SCOPE, good, |resolved, _| async move {
             assert_eq!(resolved.message.attachments.len(), 2);
             Ok(())
         })
@@ -1041,7 +1048,7 @@ mod tests {
             &receipts,
             Some((8, 9)),
             snapshot(SendMode::SendAs),
-            async |_, _| Ok(()),
+            |_, _| async move { Ok(()) },
         )
         .await;
         assert_eq!(result, Ok(()));
@@ -1075,7 +1082,7 @@ mod tests {
     async fn confirmed_retries_require_identical_scope_content_and_live_authority() {
         let receipts = Receipts::default();
         let message = || snapshot(SendMode::SendAs);
-        let first = dispatch(&receipts, SCOPE, message(), async |_, _| Ok(())).await;
+        let first = dispatch(&receipts, SCOPE, message(), |_, _| async move { Ok(()) }).await;
         assert_eq!(first, Ok(2));
         assert_eq!(
             dispatch(&receipts, SCOPE, message(), unexpected_submit).await,
@@ -1107,16 +1114,16 @@ mod tests {
 
     #[tokio::test]
     async fn in_flight_and_unknown_commit_retries_cannot_submit_twice() {
-        let receipts = Receipts::default();
+        let receipts = &Receipts::default();
         let message = || snapshot(SendMode::SendAs);
-        let first = dispatch(&receipts, SCOPE, message(), async |_, _| {
-            let retry = dispatch(&receipts, SCOPE, message(), unexpected_submit).await;
+        let first = dispatch(receipts, SCOPE, message(), |_, _| async move {
+            let retry = dispatch(receipts, SCOPE, message(), unexpected_submit).await;
             refused(response(retry), 503).await;
             Err(DispatchError::Unavailable)
         })
         .await;
         refused(response(first), 503).await;
-        let retry = dispatch(&receipts, SCOPE, message(), unexpected_submit).await;
+        let retry = dispatch(receipts, SCOPE, message(), unexpected_submit).await;
         refused(response(retry), 503).await;
     }
 
@@ -1148,13 +1155,13 @@ mod tests {
                 SCOPE,
                 &authority,
                 &Receipts::default(),
-                async |logon, index| {
+                |logon, index| async move {
                     assert_eq!((logon, index), (7, 2));
                     let mut resolved = snapshot(mode);
                     resolved.context.rights.full_access = false;
                     Ok(resolved)
                 },
-                async |_, plan| {
+                |_, plan| async move {
                     assert_eq!(plan.mode, mode);
                     assert_eq!(plan.recipient_count, 1);
                     assert_eq!(
@@ -1188,8 +1195,8 @@ mod tests {
             SCOPE,
             &MailboxAuthority::Delegated([SendAs].into()),
             &Receipts::default(),
-            async |_, _| Ok(snapshot(SendMode::SendAs)),
-            async |_, _| Err(DispatchError::Unavailable),
+            |_, _| async move { Ok(snapshot(SendMode::SendAs)) },
+            |_, _| async move { Err(DispatchError::Unavailable) },
         )
         .await;
         refused(response(result), 503).await;
