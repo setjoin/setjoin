@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 use jiff::{civil::Date, tz::Offset, Timestamp};
 
+pub mod recurrence_guard;
+
 const ZERO_UNIX: i64 = -62_135_596_800;
 
 #[derive(Default, Clone, Debug)]
@@ -273,7 +275,10 @@ fn component_line(ev: &mut Event, line: &str) {
                     }
                 }
             }
-            ev.attendees.push(serde_json::json!({"email":email,"name":cn,"role":role,"participationStatus":status,"expectReply":rsvp}));
+            ev.attendees.push(serde_json::json!({
+                "email": email, "name": cn, "role": role,
+                "participationStatus": status, "expectReply": rsvp
+            }));
         }
     } else if is("ORGANIZER:") || is("ORGANIZER;") {
         if let Some((name, value)) = line.split_once(unquoted(':')) {
@@ -835,7 +840,8 @@ pub fn validate_rrule(raw: &str) -> Result<(), String> {
             }
             "BYHOUR" | "BYMINUTE" | "BYSECOND" | "BYEASTER" => {
                 return Err(format!(
-                    "Unsupported RRULE part: {key} (only DAILY, WEEKLY, MONTHLY, YEARLY date-level rules are supported)"
+                    "Unsupported RRULE part: {key} (only DAILY, WEEKLY, MONTHLY, YEARLY \
+                     date-level rules are supported)"
                 ));
             }
             _ => {}
