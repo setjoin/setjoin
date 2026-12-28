@@ -132,7 +132,7 @@ fn is_ascii_opening(ch: char) -> bool {
 
 // Keep East Asian font selection for these marks, but ignore the advance
 // assigned by scalar font metrics. U+309B and U+309C are spacing forms.
-fn is_combining_kana_mark(ch: char) -> bool {
+pub(crate) fn is_combining_kana_mark(ch: char) -> bool {
     matches!(ch, '\u{3099}' | '\u{309a}')
 }
 

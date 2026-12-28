@@ -293,13 +293,28 @@ fn diagnose(
     }
 }
 
-fn leading_break<'a, 'i>(p: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
-    p.descendants()
-        .take_while(|n| {
-            !n.has_tag_name((WML_NS, "t")) || n.text().is_none_or(|s| s.trim().is_empty())
-        })
-        .filter(|n| n.has_tag_name((WML_NS, "br")) && attr(*n, "type") == Some("page"))
-        .last()
+fn leading_break<'a, 'i>(p: Node<'a, 'i>, hidden: &source::HiddenRuns) -> Option<Node<'a, 'i>> {
+    // Match source::layout's first non-empty visible segment.
+    let mut last = None;
+    for run in p
+        .descendants()
+        .filter(|n| n.has_tag_name((WML_NS, "r")) && !hidden.contains(&n.range().start))
+    {
+        for n in run.children().filter(Node::is_element) {
+            if n.has_tag_name((WML_NS, "t"))
+                && n.children()
+                    .filter(Node::is_text)
+                    .any(|t| t.text().is_some_and(|s| !s.trim().is_empty()))
+            {
+                return last;
+            }
+            if n.has_tag_name((WML_NS, "br")) && matches!(attr(n, "type"), Some("page" | "column"))
+            {
+                last = Some(n);
+            }
+        }
+    }
+    last
 }
 
 // A default namespace alone cannot qualify WordprocessingML attributes. Share
@@ -325,6 +340,7 @@ fn wml_prefix<'a>(scope: Node<'a, '_>, bind_fallback: &mut bool) -> Option<&'a s
 fn bookmark_xml(
     xml: &str,
     p: Node<'_, '_>,
+    boundary: Option<Node<'_, '_>>,
     id: u32,
     name: &str,
     prefix: Option<&str>,
@@ -342,7 +358,7 @@ fn bookmark_xml(
     let mut open_run = String::new();
     // The jump must land on the same page as the first title text. If the
     // break shares its run, split it and retain the exact run formatting.
-    if let Some(br) = leading_break(p) {
+    if let Some(br) = boundary {
         let run = br
             .parent()
             .filter(|r| r.parent() == Some(p) && r.has_tag_name((WML_NS, "r")))
@@ -480,11 +496,15 @@ pub(super) fn build(
             return Err(Error::Limit("headings"));
         }
         let page = &layout.pages[layout.paragraphs[placements[paragraph]].first_page_index];
-        let mut bookmark = books.existing(p, leading_break(p).map_or(0, |br| br.range().end));
+        let boundary = leading_break(p, hidden);
+        let mut bookmark = books.existing(p, boundary.map_or(0, |br| br.range().end));
         if write && bookmark.is_none() && content_lock(paragraph).is_none() {
             let (id, name) = books.allocate();
             let prefix = wml_prefix(p, &mut bind_fallback);
-            changes.replace(p.range(), bookmark_xml(&input.xml, p, id, &name, prefix)?)?;
+            changes.replace(
+                p.range(),
+                bookmark_xml(&input.xml, p, boundary, id, &name, prefix)?,
+            )?;
             bookmark = Some(name);
         }
         headings.push(Heading {
@@ -617,6 +637,68 @@ mod tests {
             doc.xml = next;
         }
         Err(Error::DidNotConverge)
+    }
+
+    #[test]
+    fn heading_target_follows_the_last_visible_leading_break_and_keeps_run_style() -> Result<()> {
+        let engine = Engine::default();
+        let hidden = "<w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t><w:br w:type='page'/></w:r>";
+        let old = "<w:bookmarkStart w:id='7' w:name='_Toc7'/><w:bookmarkEnd w:id='7'/>";
+        let style = "<w:rPr><w:b/><w:sz w:val='30'/></w:rPr>";
+        let columns = "<w:sectPr><w:cols w:num='2'/></w:sectPr>";
+        for (before, kind, page) in [
+            ("", "page", 2),
+            ("", "column", 1),
+            ("<w:r><w:br w:type='page'/><w:tab/></w:r>", "column", 2),
+        ] {
+            for between in ["", "</w:r><w:r>"] {
+                let body = format!(
+                    "{TOC}<w:p><w:pPr><w:pStyle w:val='Heading1'/></w:pPr>{hidden}{before}{old}\
+                     <w:r>{style}<w:br w:type='{kind}'/>{between}<w:t>Title</w:t></w:r></w:p>{columns}"
+                );
+                let mut doc = input(&body);
+                let (before, original) = engine.pass(&doc, false)?;
+                assert_eq!(original, doc.xml);
+                assert_eq!(before.headings[0].bookmark, None);
+                doc.xml = engine.pass(&doc, true)?.1;
+                assert!(doc
+                    .xml
+                    .contains(&format!("<w:br w:type='{kind}'/></w:r><w:bookmarkStart ")));
+                assert!(doc.xml.contains(hidden) && doc.xml.contains(old));
+                assert_eq!(
+                    doc.xml.matches(style).count(),
+                    if between.is_empty() { 2 } else { 1 }
+                );
+                let (report, stable) = engine.pass(&doc, true)?;
+                assert_eq!(stable, doc.xml);
+                assert_eq!(report.headings[0].bookmark.as_deref(), Some("_Toc1"));
+                assert_eq!(report.headings[0].page_number, page);
+                let entry = &report.fields[0].entries[0];
+                assert_eq!(entry.text, "Title");
+                assert_eq!(entry.page_ref, report.headings[0].bookmark);
+                assert_eq!(entry.page_number, Some(page));
+                assert!(report.diagnostics.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn heading_reuses_bookmark_after_column_break_and_ignores_later_breaks() -> Result<()> {
+        let engine = Engine::default();
+        let heading = "<w:p><w:pPr><w:pStyle w:val='Heading1'/></w:pPr>\
+            <w:r><w:br w:type='column'/></w:r>\
+            <w:bookmarkStart w:id='9' w:name='_TocExisting'/>\
+            <w:r><w:t>Title</w:t><w:br w:type='page'/><w:t>Suffix</w:t></w:r>\
+            <w:bookmarkEnd w:id='9'/></w:p>";
+        let mut doc = input(&format!("{TOC}{heading}"));
+        doc.xml = engine.pass(&doc, true)?.1;
+        assert!(doc.xml.contains(heading));
+        let (report, stable) = engine.pass(&doc, true)?;
+        assert_eq!(stable, doc.xml);
+        assert_eq!(report.headings[0].bookmark.as_deref(), Some("_TocExisting"));
+        assert_eq!(report.fields[0].entries[0].page_number, Some(2));
+        Ok(())
     }
 
     #[test]

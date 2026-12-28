@@ -36,7 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::package::{parse_xml, WML_NS};
-use crate::pagination::engine::ResolutionContext;
+use crate::pagination::engine::{advance_glyph, ResolutionContext};
+use crate::pagination::linebreak::is_combining_kana_mark;
 use crate::pagination::{
     FontMetricsTable, Layout, LayoutConfig, LayoutDiagnostic, LayoutDocument, LayoutError,
     LayoutParagraph, PageLayout, PlacedLine, Section,
@@ -619,14 +620,8 @@ fn raw_to_accepted_char_offset(raw_offset: usize, removed_flags: &[bool]) -> usi
 fn build_removed_char_flags(review: &ReviewDocument) -> Result<Vec<Vec<bool>>, PdfExportError> {
     let mut flags: Vec<Vec<bool>> = Vec::with_capacity(review.paragraph_count());
     for idx in 0..review.paragraph_count() {
-        // B02 consumes '\n' as a hard-line break and omits it from PlacedLine.text,
-        // so mark newlines removed to keep accepted char offsets aligned.
-        let para_flags = review
-            .raw_paragraph_text(idx)?
-            .chars()
-            .map(|ch| ch == '\n')
-            .collect();
-        flags.push(para_flags);
+        // Keep hard breaks in accepted offsets unless the revision removes them.
+        flags.push(vec![false; review.raw_paragraph_text(idx)?.chars().count()]);
     }
     for rev in review.revisions() {
         match rev.kind() {
@@ -764,8 +759,7 @@ fn collect_markup_entries(
     }
 
     // Acceptance relocates thread roots (including their replies) on moves.
-    // These offsets already account for deletions. Only hard breaks are
-    // missing from the concatenated PlacedLine text.
+    // These offsets already account for deletions and include hard breaks.
     for comment in accepted.comments() {
         if !options
             .comments
@@ -778,15 +772,9 @@ fn collect_markup_entries(
             Some(parent_id) => MarkupKind::Reply { parent_id },
             None => MarkupKind::Comment,
         };
-        let accepted_offset = accepted
-            .raw_paragraph_text(anchor.paragraph)?
-            .chars()
-            .take(anchor.start)
-            .filter(|&ch| ch != '\n')
-            .count();
         entries.push(MarkupEntry {
             paragraph_index: anchor.paragraph,
-            char_offset: accepted_offset,
+            char_offset: anchor.start,
             id: comment.id(),
             kind,
             author: comment.author().as_str().to_string(),
@@ -806,7 +794,6 @@ struct PlacedLineAnchor {
     line_index_on_page: usize,
     byte_start: usize,
     char_start: usize,
-    char_end: usize,
     y_twips: i32,
     height_twips: i32,
 }
@@ -819,42 +806,55 @@ struct AnchoredMarkup<'a> {
     anchor_height_twips: Option<i32>,
 }
 
-fn build_paragraph_line_spans(layout: &Layout) -> BTreeMap<usize, Vec<PlacedLineAnchor>> {
-    let mut spans: BTreeMap<usize, Vec<PlacedLineAnchor>> = BTreeMap::new();
-    let mut cursor_by_para: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    for page in &layout.pages {
-        for (line_idx_on_page, line) in page.lines.iter().enumerate() {
-            let cursor = cursor_by_para.entry(line.paragraph_index).or_default();
-            let (byte_start, char_start) = *cursor;
-            let char_end = char_start + line.text.chars().count();
-            *cursor = (byte_start + line.text.len(), char_end);
-            spans
-                .entry(line.paragraph_index)
-                .or_default()
-                .push(PlacedLineAnchor {
-                    page_index: page.index,
-                    line_index_on_page: line_idx_on_page,
-                    byte_start,
-                    char_start,
-                    char_end,
-                    y_twips: line.y_twips,
-                    height_twips: line.height_twips,
-                });
+fn build_paragraph_line_spans(doc: &LayoutDocument, layout: &Layout) -> Vec<Vec<PlacedLineAnchor>> {
+    let mut spans = Vec::with_capacity(doc.paragraphs().len());
+    let mut placed = layout
+        .pages
+        .iter()
+        .flat_map(|page| page.lines.iter().enumerate());
+    for (paragraph, placement) in doc.paragraphs().iter().zip(&layout.paragraphs) {
+        // Placed text omits hard breaks. Consume one only at its actual
+        // source position, never at a soft wrap or a page boundary alone.
+        let mut breaks = paragraph
+            .runs
+            .iter()
+            .flat_map(|run| run.text.bytes())
+            .enumerate()
+            .filter_map(|(i, byte)| (byte == b'\n').then_some(i))
+            .peekable();
+        let mut lines = Vec::with_capacity(placement.line_count);
+        let (mut byte_start, mut char_start) = (0, 0);
+        for (line_index_on_page, line) in placed.by_ref().take(placement.line_count) {
+            lines.push(PlacedLineAnchor {
+                page_index: line.page_index,
+                line_index_on_page,
+                byte_start,
+                char_start,
+                y_twips: line.y_twips,
+                height_twips: line.height_twips,
+            });
+            byte_start += line.text.len();
+            char_start += line.text.chars().count();
+            if breaks.next_if_eq(&byte_start).is_some() {
+                byte_start += 1;
+                char_start += 1;
+            }
         }
+        spans.push(lines);
     }
     spans
 }
 
 fn resolve_markup_anchor<'a>(
     entry: &'a MarkupEntry,
-    line_spans: &BTreeMap<usize, Vec<PlacedLineAnchor>>,
+    line_spans: &[Vec<PlacedLineAnchor>],
 ) -> (usize, AnchoredMarkup<'a>) {
-    if let Some(lines) = line_spans.get(&entry.paragraph_index) {
-        if let Some(matched) = lines
-            .iter()
-            .find(|l| entry.char_offset >= l.char_start && entry.char_offset < l.char_end)
-            .or_else(|| lines.last())
-        {
+    if let Some(lines) = line_spans.get(entry.paragraph_index) {
+        // Each hard break belongs to the line it terminates. A collapsed
+        // anchor at an empty line's start (even at paragraph end) owns that
+        // line, while a soft-wrap boundary belongs to the following line.
+        let end = lines.partition_point(|line| line.char_start <= entry.char_offset);
+        if let Some(matched) = lines[..end].last() {
             return (
                 matched.page_index,
                 AnchoredMarkup {
@@ -878,8 +878,8 @@ fn resolve_markup_anchor<'a>(
 }
 
 struct BodyLayout<'a> {
-    lines: BTreeMap<usize, Vec<PlacedLineAnchor>>,
-    // Exclusive run ends in the same newline-free scalar coordinates as lines.
+    lines: Vec<Vec<PlacedLineAnchor>>,
+    // Exclusive run ends in the same source scalar coordinates as lines.
     runs: Vec<Vec<(usize, &'a RunStyle)>>,
     metrics: ResolutionContext<'a>,
     config: &'a LayoutConfig,
@@ -896,14 +896,14 @@ impl<'a> BodyLayout<'a> {
                     .runs
                     .iter()
                     .map(|run| {
-                        end += run.text.chars().filter(|&ch| ch != '\n').count();
+                        end += run.text.chars().count();
                         (end, &run.style)
                     })
                     .collect()
             })
             .collect();
         Self {
-            lines: build_paragraph_line_spans(layout),
+            lines: build_paragraph_line_spans(doc, layout),
             runs,
             metrics: ResolutionContext::new(&options.metrics, &options.layout_config),
             config: &options.layout_config,
@@ -912,12 +912,12 @@ impl<'a> BodyLayout<'a> {
 
     fn position_line(&mut self, line: &PlacedLine) -> Vec<TextSpan> {
         // Seek by the full layout so page selection never restarts a paragraph.
-        let start = self.lines[&line.paragraph_index][line.line_index].char_start;
+        let start = self.lines[line.paragraph_index][line.line_index].char_start;
         let runs = &self.runs[line.paragraph_index];
         let mut index = runs.partition_point(|&(end, _)| end <= start);
         let x = f64::from(line.x_twips) / TWIPS_PER_POINT;
-        let tab = f64::from(self.config.default_tab_stop_twips) / TWIPS_PER_POINT;
-        position_text(&line.text, x, tab, |offset, ch| {
+        let mut advance_twips = 0;
+        position_text(&line.text, x, |offset, ch, _| {
             while runs[index].0 <= start + offset {
                 index += 1;
             }
@@ -931,7 +931,12 @@ impl<'a> BodyLayout<'a> {
                 bold: style.bold,
                 italic: style.italic,
             };
-            let glyph = self.metrics.measure(line.paragraph_index, index, ch, style);
+            let mut glyph = self.metrics.measure(line.paragraph_index, index, ch, style);
+            advance_twips = advance_glyph(
+                &mut glyph,
+                advance_twips,
+                self.config.default_tab_stop_twips,
+            );
             (font, f64::from(glyph.advance_twips) / TWIPS_PER_POINT)
         })
     }
@@ -1185,7 +1190,7 @@ fn render_page(
         }
 
         // Intersect logical links with this line, even on a partial page selection.
-        let start = body.lines[&line.paragraph_index][line.line_index].byte_start;
+        let start = body.lines[line.paragraph_index][line.line_index].byte_start;
         let paragraph_links = &links[line.paragraph_index];
         let first = paragraph_links.partition_point(|link| link.end <= start);
         for link in paragraph_links[first..]
@@ -1520,7 +1525,7 @@ fn rfc3339_to_pdf_date(ts: &str) -> String {
     }
 }
 
-// Sorted, disjoint UTF-8 byte ranges in the concatenated placed lines.
+// Sorted, disjoint UTF-8 byte ranges in the source paragraph.
 struct ParagraphLink {
     start: usize,
     end: usize,
@@ -1538,8 +1543,7 @@ fn collect_paragraph_links(
     }
     let text: String = paragraph.runs.iter().map(|run| run.text.as_str()).collect();
     let mut offset = 0;
-    // B02 omits hard breaks from placed text. Keep them as match boundaries
-    // while counting only the bytes that appear on visual lines.
+    // A hard break ends a match and occupies one source byte.
     for hard_line in text.split('\n') {
         let mut labels = BTreeMap::new();
         for (label, uri) in explicit {
@@ -1571,7 +1575,7 @@ fn collect_paragraph_links(
                 uri: uri.to_owned(),
             });
         }
-        offset += hard_line.len();
+        offset += hard_line.len() + 1;
     }
     if !explicit.is_empty() {
         links.sort_unstable_by_key(|link| link.start);
@@ -1617,6 +1621,8 @@ fn detect_safe_uris(text: &str) -> Vec<(usize, usize, String)> {
                     .is_some_and(|c| c.is_ascii_alphanumeric());
             if at_boundary {
                 let mut end = i + plen;
+                let mut trimmed_end = end;
+                let mut open_parens = 0usize;
                 while end < bytes.len() {
                     let ch = text[end..].chars().next().unwrap_or(' ');
                     if ch.is_whitespace()
@@ -1650,16 +1656,15 @@ fn detect_safe_uris(text: &str) -> Vec<(usize, usize, String)> {
                         break;
                     }
                     end += ch.len_utf8();
-                }
-                // Strip trailing ASCII sentence punctuation.
-                let mut trimmed_end = end;
-                while trimmed_end > i + plen {
-                    let last = bytes[trimmed_end - 1];
-                    if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']') {
-                        trimmed_end -= 1;
-                    } else {
-                        break;
+                    // Track the last non-prose boundary as we scan. Only
+                    // openings inside this URI can pair with a final ')'.
+                    match ch {
+                        '(' => open_parens += 1,
+                        ')' if open_parens > 0 => open_parens -= 1,
+                        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' => continue,
+                        _ => {}
                     }
+                    trimmed_end = end;
                 }
                 if trimmed_end > i + plen {
                     results.push((i, trimmed_end, text[i..trimmed_end].to_string()));
@@ -1714,6 +1719,9 @@ impl TextFont {
     }
 
     fn width(self, ch: char) -> f64 {
+        if is_combining_kana_mark(ch) {
+            return 0.0;
+        }
         let units = winansi_byte(ch).map_or(1000, |b| helvetica_width_units(b, self.bold));
         f64::from(units) * self.pt / 1000.0
     }
@@ -1738,13 +1746,20 @@ struct TextSpan {
     x_pt: f64,
     width_pt: f64,
     natural_pt: f64,
+    // A leading mark may follow a base in a differently sized span.
+    previous_cell_pt: f64,
 }
 
 impl TextSpan {
     // Fit the PDF font's explicit widths to the advance measured by B02
     // without changing the point size or moving the shared baseline.
     fn scale(&self) -> f64 {
-        self.width_pt / self.natural_pt
+        // A style change can put only non-advancing marks in this span.
+        if self.natural_pt == 0.0 {
+            1.0
+        } else {
+            self.width_pt / self.natural_pt
+        }
     }
 
     fn x_at(&self, text: &str, byte: usize) -> f64 {
@@ -1780,43 +1795,79 @@ impl TextSpan {
         push_num(out, self.x_pt);
         out.push(b' ');
         push_num(out, baseline);
-        if self.unicode {
+        if self.unicode && text.contains(is_combining_kana_mark) {
+            glyphs.extend(text.chars());
+            self.emit_kana_marks(out, text);
+        } else if self.unicode {
             out.extend_from_slice(b" Tm <");
             glyphs.extend(text.chars());
             for unit in text.encode_utf16() {
                 out.extend_from_slice(format!("{unit:04X}").as_bytes());
             }
-            out.push(b'>');
+            out.extend_from_slice(b"> Tj\n");
         } else {
             out.extend_from_slice(b" Tm (");
             let bytes: Vec<_> = text.chars().filter_map(winansi_byte).collect();
             push_pdf_literal(out, &bytes);
-            out.push(b')');
+            out.extend_from_slice(b") Tj\n");
         }
-        out.extend_from_slice(b" Tj\nET\n");
+        out.extend_from_slice(b"ET\n");
         if stroke {
             out.extend_from_slice(b"Q\n");
         }
+    }
+
+    fn emit_kana_marks(&self, out: &mut Vec<u8>, text: &str) {
+        // F5's /DW is 1000 even for marks. Back up to the base cell, draw
+        // the mark, then cancel the balance of its advance. TJ adjustments
+        // are in thousandths of this span's scaled em.
+        let cell_pt = self.font.pt * self.scale();
+        let mut back = if cell_pt > 0.0 {
+            1000.0 * self.previous_cell_pt / cell_pt
+        } else {
+            0.0
+        };
+        out.extend_from_slice(b" Tm [<");
+        for ch in text.chars() {
+            let mark = is_combining_kana_mark(ch);
+            if mark && back != 0.0 {
+                out.extend_from_slice(b"> ");
+                push_num(out, back);
+                out.extend_from_slice(b" <");
+            }
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                out.extend_from_slice(format!("{unit:04X}").as_bytes());
+            }
+            if !mark {
+                back = 1000.0;
+            } else if back != 1000.0 {
+                out.extend_from_slice(b"> ");
+                push_num(out, 1000.0 - back);
+                out.extend_from_slice(b" <");
+            }
+        }
+        out.extend_from_slice(b">] TJ\n");
     }
 }
 
 fn position_text(
     text: &str,
     x_pt: f64,
-    tab_stop_pt: f64,
-    mut measure: impl FnMut(usize, char) -> (TextFont, f64),
+    mut measure: impl FnMut(usize, char, f64) -> (TextFont, f64),
 ) -> Vec<TextSpan> {
     let mut spans: Vec<TextSpan> = Vec::new();
     let mut advance = 0.0;
+    let mut previous_cell_pt = 0.0;
     for (offset, (start, ch)) in text.char_indices().enumerate() {
+        if (ch < ' ' && ch != '\t') || ch == '\x7F' {
+            continue;
+        }
+        let (font, width) = measure(offset, ch, advance);
         if ch == '\t' {
-            advance = ((advance / tab_stop_pt).floor() + 1.0) * tab_stop_pt;
+            previous_cell_pt = 0.0;
+            advance += width;
             continue;
         }
-        if ch < ' ' || ch == '\x7F' {
-            continue;
-        }
-        let (font, width) = measure(offset, ch);
         let unicode = winansi_byte(ch).is_none();
         let end = start + ch.len_utf8();
         if let Some(span) = spans
@@ -1835,7 +1886,11 @@ fn position_text(
                 x_pt: x_pt + advance,
                 width_pt: width,
                 natural_pt: font.width(ch),
+                previous_cell_pt,
             });
+        }
+        if !is_combining_kana_mark(ch) {
+            previous_cell_pt = width;
         }
         advance += width;
     }
@@ -1853,7 +1908,14 @@ fn emit_mixed_text_run(
     unicode_glyphs: &mut BTreeSet<char>,
 ) {
     let font = TextFont::regular(font_pt);
-    for span in position_text(text, x_pt, tab_stop_pt, |_, ch| (font, font.width(ch))) {
+    for span in position_text(text, x_pt, |_, ch, advance| {
+        let width = if ch == '\t' {
+            ((advance / tab_stop_pt).floor() + 1.0) * tab_stop_pt - advance
+        } else {
+            font.width(ch)
+        };
+        (font, width)
+    }) {
         span.emit(out, text, baseline_pt, unicode_glyphs);
     }
 }
@@ -2288,6 +2350,141 @@ mod tests {
     }
 
     #[test]
+    fn kana_cells_match_pdf_text_and_link_positions_across_runs_and_tabs() {
+        for (base, mark, composed, spacing) in [
+            ('か', '\u{3099}', 'が', '\u{309b}'),
+            ('ハ', '\u{309a}', 'パ', '\u{309c}'),
+        ] {
+            for (prefix, split, cells) in [
+                (format!("{base}{mark}"), false, 1),
+                (format!("{base}{mark}"), true, 1),
+                (composed.to_string(), false, 1),
+                (format!("{base}{spacing}"), false, 2),
+                (format!("{base}{spacing}"), true, 2),
+            ] {
+                let mut doc = LayoutDocument::new(Section::letter());
+                let mut runs = Vec::new();
+                if split {
+                    let mut accent = if cells == 1 {
+                        LayoutRun::plain(mark.to_string()).with_size_half_points(10)
+                    } else {
+                        LayoutRun::plain(spacing.to_string())
+                    };
+                    accent.style.bold = true;
+                    runs.push(LayoutRun::plain(base.to_string()));
+                    runs.push(accent);
+                } else {
+                    runs.push(LayoutRun::plain(&prefix));
+                }
+                runs.push(LayoutRun::plain("次\t終"));
+                doc.append_paragraph(LayoutParagraph::new(runs));
+                let options = PdfExportOptions {
+                    layout_config: LayoutConfig::default()
+                        .with_default_font_size_half_points(20)
+                        .with_default_tab_stop_twips(600),
+                    hyperlinks: vec![PdfHyperlink {
+                        paragraph_index: 0,
+                        text: "次".into(),
+                        uri: "https://example.org/next".into(),
+                    }],
+                    ..PdfExportOptions::default()
+                };
+                let layout = doc
+                    .layout(&options.metrics, &options.layout_config)
+                    .expect("layout");
+                let line = &layout.pages[0].lines[0];
+                let tab = if cells == 1 { 30 } else { 60 };
+                assert_eq!(line.width_twips, (tab + 10) * 20);
+                let mut body = BodyLayout::new(&doc, &layout, &options);
+                let spans = body.position_line(line);
+                if !split {
+                    assert_eq!(spans.len(), 2);
+                    assert_eq!(
+                        spans[0].x_at(&line.text, prefix.len()),
+                        f64::from(72 + cells * 10)
+                    );
+                }
+                let result = export_layout_pdf(&doc, &options).expect("kana PDF");
+                let pdf = String::from_utf8_lossy(&result.bytes);
+                assert_eq!(result.hyperlink_count, 1);
+                assert!(pdf.contains(&format!("{}.000 711.200 Tm <7D42> Tj", 72 + tab)));
+                let x = 72 + cells * 10;
+                assert!(pdf.contains(&format!(
+                    "/Subtype /Link /Rect [{x}.000 708.700 {}.000 720.200]",
+                    x + 10
+                )));
+                if prefix.ends_with(mark) {
+                    let code = mark as u32;
+                    assert!(pdf.contains(&format!("<{code:04X}> <{code:04X}>")));
+                    let draw = if split {
+                        format!("82.000 711.200 Tm [<> 2000.000 <{code:04X}> -1000.000 <>] TJ")
+                    } else {
+                        format!(
+                            "72.000 711.200 Tm [<{:04X}> 1000.000 <{code:04X}6B21>] TJ",
+                            base as u32
+                        )
+                    };
+                    assert!(pdf.contains(&draw));
+                } else {
+                    assert!(!pdf.contains("] TJ"));
+                }
+                assert!(!pdf.contains("NaN"));
+            }
+        }
+    }
+
+    #[test]
+    fn kana_at_an_exact_fractional_point_tab_stop_advance_to_the_next_stop() {
+        use crate::pagination::{synthetic_cjk_metrics, SYNTHETIC_CJK_FONT};
+
+        let mut doc = LayoutDocument::new(Section::letter());
+        doc.append_paragraph(LayoutParagraph::text("かかか\u{3099}\t終"));
+        let mut options = PdfExportOptions {
+            layout_config: LayoutConfig::default()
+                .with_default_font_size_half_points(20)
+                .with_default_tab_stop_twips(612),
+            ..PdfExportOptions::default()
+        };
+        // 3 * 204 twips is exactly one stop, while 3 * 10.2 pt can round down.
+        options.metrics.insert(
+            SYNTHETIC_CJK_FONT,
+            synthetic_cjk_metrics().with_glyph('か', 1020),
+        );
+        let layout = doc
+            .layout(&options.metrics, &options.layout_config)
+            .expect("layout");
+        assert_eq!(layout.pages[0].lines[0].width_twips, 1424);
+        let result = export_layout_pdf(&doc, &options).expect("PDF");
+        assert!(String::from_utf8_lossy(&result.bytes).contains("133.200 711.200 Tm <7D42> Tj"));
+    }
+
+    #[test]
+    fn auto_link_keeps_nested_parentheses_but_excludes_prose_from_the_rectangle() {
+        let mut doc = LayoutDocument::new(Section::letter());
+        doc.append_paragraph(LayoutParagraph::new(vec![
+            LayoutRun::plain("参https://e.org/x("),
+            LayoutRun::plain("y(z))"),
+            LayoutRun::plain(")).,?!").with_size_half_points(18),
+        ]));
+        let options = PdfExportOptions {
+            layout_config: LayoutConfig::default().with_default_font_size_half_points(20),
+            ..PdfExportOptions::default()
+        };
+        let result = export_layout_pdf(&doc, &options).expect("auto link");
+        let pdf = String::from_utf8_lossy(&result.bytes);
+        assert_eq!(result.hyperlink_count, 1);
+        // 10 pt for the leading CJK cell, then 19 regular and two narrow
+        // Latin characters. The smaller punctuation run starts at 182 pt.
+        assert!(pdf.contains("/Subtype /Link /Rect [82.000 708.700 182.000 720.200]"));
+        assert!(pdf.contains(r"/URI (https://e.org/x\(y\(z\)\))"));
+        assert!(pdf.contains(r"182.000 711.200 Tm (\)\).,?!) Tj"));
+        assert_eq!(
+            result.bytes,
+            export_layout_pdf(&doc, &options).expect("repeat").bytes
+        );
+    }
+
+    #[test]
     fn wrapped_url_uses_the_complete_target_on_each_selected_page() {
         // A 100 by 15 pt body fits the host and slash, then the path on page 2.
         let section = Section::letter().with_margins(Margins::new(7770, 5120, 7770, 5120));
@@ -2463,6 +2660,95 @@ mod tests {
         assert!(pdf.contains("(bodybody) Tj"));
         assert!(!pdf.contains("24.000 Tf"));
         assert!(!page.used_unicode_font);
+    }
+
+    #[test]
+    fn collapsed_review_anchors_distinguish_empty_lines_after_multibyte_wraps() {
+        // Two 10 pt CJK cells per line, two lines per page. Accepting the
+        // three deletions leaves page 2 empty and the final line empty.
+        let mut review = ReviewDocument::from_text("前𠀀甲乙\nx\ny\n末尾\nz").expect("review");
+        for (id, offset, body) in [
+            (1, 2, "wrapped"),
+            (2, 4, "terminator"),
+            (3, 5, "first empty"),
+            (4, 7, "second empty"),
+            (5, 9, "following"),
+            (6, 12, "trailing"),
+        ] {
+            review
+                .add_comment(reviewer(id), body, 0, offset, offset + 1)
+                .expect("comment");
+        }
+        for (id, offset) in [(7, 5), (8, 7), (9, 12)] {
+            review
+                .track_deletion(0, offset, offset + 1, reviewer(id))
+                .expect("delete");
+        }
+        let before = review.clone();
+        let mut options = PdfExportOptions {
+            section: Section::letter().with_margins(Margins::new(7720, 5920, 7720, 5920)),
+            layout_config: LayoutConfig::default().with_default_font_size_half_points(20),
+            ..PdfExportOptions::default()
+        };
+        let clean = export_review_pdf(&review, &options).expect("clean");
+        assert_eq!(clean.total_pages, 3);
+        assert_eq!(clean.markup_annotation_count, 0);
+        assert!(!String::from_utf8_lossy(&clean.bytes).contains("Reviewer"));
+        options.markup_mode = PdfMarkupMode::WithMarkup(MarkupOptions::all());
+        let all = export_review_pdf(&review, &options).expect("all markup");
+        assert_eq!(all.total_pages, clean.total_pages);
+        assert_eq!(all.markup_annotation_count, 9);
+
+        let top = "/Rect [318.000 392.000 332.000 406.000]";
+        let bottom = "/Rect [318.000 382.000 332.000 396.000]";
+        for (page, expected) in [
+            (
+                1,
+                vec![
+                    (bottom, "[CMT #1] wrapped"),
+                    (bottom, "[CMT #2] terminator"),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    (top, "[CMT #3] first empty"),
+                    (top, "[DEL #7] x"),
+                    (bottom, "[CMT #4] second empty"),
+                    (bottom, "[DEL #8] y"),
+                ],
+            ),
+            (
+                3,
+                vec![
+                    (top, "[CMT #5] following"),
+                    (bottom, "[CMT #6] trailing"),
+                    (bottom, "[DEL #9] z"),
+                ],
+            ),
+        ] {
+            options.page_selection = PdfPageSelection::Ranges(vec![PageRange::single(page)]);
+            let result = export_review_pdf(&review, &options).expect("selected page");
+            assert_eq!(result.markup_annotation_count, expected.len());
+            let pdf = String::from_utf8_lossy(&result.bytes);
+            let notes: Vec<_> = pdf
+                .lines()
+                .filter(|line| line.contains("/Subtype /Text "))
+                .collect();
+            assert_eq!(notes.len(), expected.len());
+            for (note, (rect, label)) in notes.into_iter().zip(expected) {
+                assert!(note.contains(rect) && note.contains(label), "{note}");
+            }
+            if page == 2 {
+                assert!(!result.used_unicode_font);
+                assert!(!pdf.contains("wrapped") && !pdf.contains("following"));
+                assert_eq!(
+                    result.bytes,
+                    export_review_pdf(&review, &options).expect("repeat").bytes
+                );
+            }
+        }
+        assert_eq!(review, before);
     }
 
     #[test]
@@ -2642,6 +2928,26 @@ mod tests {
         assert!(cmap.contains("<4E2D> <4E2D>"));
         assert!(cmap.contains("<6587> <6587>"));
         assert!(cmap.contains("<D840DC00> <D840DC00>"));
+    }
+
+    #[test]
+    fn uri_trimming_counts_only_literal_openings_inside_the_candidate() {
+        for (input, target) in [
+            ("(https://e.org/wiki/A_(B)).", "https://e.org/wiki/A_(B)"),
+            ("https://e.org/a(b(c)))!?", "https://e.org/a(b(c))"),
+            ("https://e.org/名(前)。", "https://e.org/名(前)"),
+            ("http://e.org/x(a)/b()]", "http://e.org/x(a)/b()"),
+            ("(http://e.org/%28)),", "http://e.org/%28"),
+            ("mailto:hi@example.org).", "mailto:hi@example.org"),
+            ("https://e.org/a)?b=(x).", "https://e.org/a)?b=(x)"),
+        ] {
+            let found = detect_safe_uris(input);
+            assert_eq!(found.len(), 1, "{input}");
+            let (start, end, uri) = &found[0];
+            assert_eq!(&input[*start..*end], target);
+            assert_eq!(uri, target);
+        }
+        assert!(detect_safe_uris("https://)).").is_empty());
     }
 
     #[test]

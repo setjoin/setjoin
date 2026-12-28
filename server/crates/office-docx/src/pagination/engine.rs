@@ -17,7 +17,7 @@ use crate::pagination::diagnostics::{LayoutDiagnostic, MissingFont};
 use crate::pagination::document::{Alignment, LayoutDocument, LayoutParagraph, LineSpacing};
 use crate::pagination::font::{FontMetricsTable, FontSlot, BUILTIN_FALLBACK_LABEL};
 use crate::pagination::linebreak::{
-    choose_line_end, is_east_asian_wide, line_text, trimmed_width, Glyph,
+    choose_line_end, is_combining_kana_mark, is_east_asian_wide, line_text, trimmed_width, Glyph,
 };
 use crate::pagination::section::{
     HeaderFooterBinding, HeaderFooterContent, HeaderFooterVariant, Margins, Orientation,
@@ -417,6 +417,10 @@ impl<'a> ResolutionContext<'a> {
             // The interval is also the maximum advance. The actual advance
             // depends on where the visual line starts after wrapping.
             self.config.default_tab_stop_twips
+        } else if is_combining_kana_mark(character) {
+            // Retain the run's vertical metrics, but share the base cell in
+            // every consumer, including tab resolution and PDF placement.
+            0
         } else {
             scale_units(
                 metrics.glyph_advance(character),
@@ -604,6 +608,14 @@ pub(crate) fn compute_line_x(
     clamp_i32(left + offset)
 }
 
+// Body text and PDF placement must resolve tab stops in integer twips.
+pub(crate) fn advance_glyph(glyph: &mut Glyph, x: i64, interval: i32) -> i64 {
+    if glyph.ch == '\t' {
+        glyph.advance_twips = interval - (x % i64::from(interval)) as i32;
+    }
+    x.saturating_add(i64::from(glyph.advance_twips))
+}
+
 fn choose_visual_line_end(
     glyphs: &mut [Glyph],
     available: i64,
@@ -615,18 +627,15 @@ fn choose_visual_line_end(
     };
     let mut x = 0i64;
     let mut advance = |glyph: &mut Glyph| {
-        if glyph.ch == '\t' {
-            glyph.advance_twips = interval - (x % i64::from(interval)) as i32;
-        }
-        x = x.saturating_add(i64::from(glyph.advance_twips));
+        x = advance_glyph(glyph, x, interval);
         x
     };
 
     // Resolve only the prefix the breaker measures. Tabs beyond the chosen
     // break will be measured again from the next visual line's origin.
-    let overflow = glyphs
-        .iter_mut()
-        .position(|glyph| advance(glyph) > available && !glyph.is_space);
+    let overflow = glyphs.iter_mut().position(|glyph| {
+        advance(glyph) > available && !glyph.is_space && !is_combining_kana_mark(glyph.ch)
+    });
     let end = choose_line_end(glyphs, 0, available, kinsoku);
     // Kinsoku can extend past the first overflowing glyph.
     if let Some(index) = overflow {
@@ -1479,6 +1488,39 @@ mod tests {
         assert_eq!(lines[3].width_twips, 1050);
         assert_eq!(lines[4].width_twips, 1050);
         assert_eq!(lines[5].width_twips, 210);
+    }
+
+    #[test]
+    fn combining_kana_share_the_base_cell_before_tabs_across_runs() {
+        use crate::pagination::LayoutRun;
+
+        let config = LayoutConfig::default();
+        let metrics = FontMetricsTable::synthetic();
+        for (base, mark, composed) in [('か', '\u{3099}', "が"), ('ハ', '\u{309a}', "パ")] {
+            let mut doc = LayoutDocument::new(portrait_page(630, 1800));
+            doc.append_paragraph(LayoutParagraph::new(vec![
+                LayoutRun::plain(base.to_string()),
+                LayoutRun::plain(mark.to_string()).with_size_half_points(32),
+                LayoutRun::plain(format!("\t次\n{base}{mark}\t次\n{composed}\t次")),
+            ]));
+            let layout = doc.layout(&metrics, &config).expect("kana layout");
+            let lines = &layout.pages[0].lines;
+            assert_eq!(lines.len(), 3);
+            assert!(lines.iter().all(|line| line.width_twips == 630));
+            assert_eq!(lines[0].text, format!("{base}{mark}\t次"));
+            assert_eq!(lines[0].text, lines[1].text);
+            assert!(lines[0].height_twips > lines[1].height_twips);
+            assert_eq!(layout, doc.layout(&metrics, &config).expect("repeat"));
+        }
+
+        let mut doc = LayoutDocument::new(portrait_page(1050, 1800));
+        doc.append_paragraph(LayoutParagraph::text("か\u{309b}\t次\nハ\u{309c}\t次"));
+        let layout = doc.layout(&metrics, &config).expect("spacing marks");
+        assert_eq!(layout.pages[0].lines.len(), 2);
+        assert!(layout.pages[0]
+            .lines
+            .iter()
+            .all(|line| line.width_twips == 1050));
     }
 
     #[test]
