@@ -108,13 +108,100 @@ fn expect_deletes(s3: &DriveS3, mut expected: Vec<String>) {
     assert_eq!(actual, expected);
 }
 
+async fn approval_orphans(
+    owner: &mut Client,
+    user: i64,
+    worker: &BlobCleanup,
+    s3: &DriveS3,
+) -> Result<(), BoxError> {
+    let mut retained = Vec::new();
+    let mut deleted = Vec::new();
+    let tx = owner.transaction().await?;
+    let insert = "INSERT INTO public.approval_requests
+                  (consumer_type, requester_user_id, subject, payload, status,
+                   approver_kind, approver_ref, expires_at)
+                  VALUES ($1, $2, 'gc-orphan', jsonb_build_object('p_raw_ref', $3::text) ||
+                          CASE WHEN $4 THEN '{\"evidence\":{}}'::jsonb ELSE '{}'::jsonb END,
+                          $5, 'user', $2, now() + interval '1 day')";
+    let external = "mail.external_send";
+    for (status, live) in [
+        ("pending", true),
+        ("approved", true),
+        ("applied", false),
+        ("denied", false),
+        ("expired", false),
+        ("apply_failed", false),
+        ("cancelled", false),
+        ("skipped", false),
+    ] {
+        for delegated in [false, true] {
+            for prefix in ["", "blobs/"] {
+                let digest = sha(&format!("approval-{status}-{delegated}-{prefix}"));
+                let key = format!("{prefix}{digest}");
+                tx.execute(insert, &[&external, &user, &key, &delegated, &status])
+                    .await?;
+                if live {
+                    retained.push(key);
+                    // An approval for one spelling cannot protect the other object.
+                    deleted.push(if prefix.is_empty() {
+                        format!("blobs/{digest}")
+                    } else {
+                        digest
+                    });
+                } else {
+                    deleted.push(key);
+                }
+            }
+        }
+    }
+    // A terminal duplicate cannot release a live key. An unrelated consumer cannot pin one.
+    let unrelated = format!("blobs/{}", sha("approval-other-consumer"));
+    let shared = retained
+        .iter()
+        .find(|key| key.starts_with("blobs/"))
+        .ok_or("missing prefixed approval fixture")?;
+    tx.execute(insert, &[&external, &user, shared, &false, &"denied"])
+        .await?;
+    tx.execute(
+        insert,
+        &[&"mail.group_moderation", &user, &unrelated, &false, &"pending"],
+    )
+    .await?;
+    deleted.push(unrelated);
+    tx.execute(
+        "INSERT INTO public.orphaned_message_blobs(raw_ref)
+         SELECT unnest($1::text[] || $2::text[])",
+        &[&retained, &deleted],
+    )
+    .await?;
+    tx.commit().await?;
+    for key in retained.iter().chain(&deleted) {
+        s3.put(key, b"mime", HOUR);
+    }
+    worker.tick().await;
+    owner
+        .execute(
+            "DELETE FROM public.approval_requests
+              WHERE requester_user_id = $1 AND subject = 'gc-orphan'",
+            &[&user],
+        )
+        .await?;
+    expect_deletes(s3, deleted);
+    retained.sort();
+    assert_eq!(s3.keys(), retained);
+    assert!(column(owner, "SELECT raw_ref FROM orphaned_message_blobs")
+        .await?
+        .is_empty());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blob_cleanup_seed_plus_one_tick() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("blob-cleanup-tick") else {
         return Ok(());
     };
-    let owner = db.connect().await?;
+    let mut owner = db.connect().await?;
     let s3 = DriveS3::start().await;
     let fx = fixture(&owner).await?;
     let store = Arc::new(S3Store::new(
@@ -136,6 +223,9 @@ async fn blob_cleanup_seed_plus_one_tick() -> Result<(), BoxError> {
         assert!(column(&owner,blobs).await?.is_empty());
         assert!(s3.keys().is_empty());
         expect_deletes(&s3, vec![]);
+
+        approval_orphans(&mut owner, fx.user, &worker, &s3).await?;
+        s3.reset();
 
         // The first pass should try every unreferenced object, including
         // a missing key. Inline messages and referenced objects must never

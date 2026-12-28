@@ -29,8 +29,8 @@
     {
       "table": "approval_requests",
       "column": "payload",
-      "predicate": "ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence' AND ar.payload->>'p_raw_ref' = p_sha256",
-      "notes": "Prepared wire for a pending delegated submission. The editable source remains independently live."
+      "predicate": "ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload->>'p_raw_ref' = p_sha256",
+      "notes": "Pending and approved external sends retain the MIME for both owner and delegated submissions, with or without evidence."
     },
     {
       "table": "message_attachments",

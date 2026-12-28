@@ -243,6 +243,16 @@ fn manifest_protects_downloadable_references_but_not_accounting_or_gc_state() {
 fn raw_message_roots_require_bare_keys_and_inline_mail_never_qualifies() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let roots = manifest["live_roots"].as_array().unwrap();
+    let mut approvals = roots
+        .iter()
+        .filter(|r| r["table"] == "approval_requests" && r["column"] == "payload");
+    assert_eq!(
+        approvals.next().and_then(|r| r["predicate"].as_str()),
+        Some(
+            "ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload->>'p_raw_ref' = p_sha256"
+        )
+    );
+    assert!(approvals.next().is_none());
     for table in [
         "messages",
         "outbound_queue",
@@ -398,6 +408,8 @@ async fn gc_keeps_only_exact_bare_raw_references() {
     let unrelated = seed_blob(&tx).await;
     let inline = format!("Subject: {key}\r\n\r\nabc");
     let prefixed = format!("mailblobs/{key}");
+    let smtp = format!("blobs/{key}");
+    let uppercase = KEY.to_ascii_uppercase();
     let held = tx.query_one(
         "WITH grp AS (INSERT INTO distribution_groups (mailbox_id) VALUES ($1) RETURNING id),
          req AS (INSERT INTO approval_requests (consumer_type, requester_user_id, subject, payload,
@@ -408,10 +420,19 @@ async fn gc_keeps_only_exact_bare_raw_references() {
     ).await.unwrap();
     let request: i64 = held.get(0);
     let group: i64 = held.get(1);
-    for (raw, expected) in [(&inline, false), (&prefixed, false), (&key, true)] {
+    for (raw, expected) in [
+        (&inline, false),
+        (&prefixed, false),
+        (&smtp, false),
+        (&uppercase, false),
+        (&key, true),
+    ] {
         type Params<'a> = &'a [&'a (dyn tokio_postgres::types::ToSql + Sync)];
-        let cases: [(&str, &str, Params<'_>); 5] = [
+        let cases: [(&str, &str, Params<'_>); 6] = [
             ("messages", INSERT_MESSAGE, &[raw, &mailbox]),
+            ("approval_requests", "INSERT INTO approval_requests (consumer_type, requester_user_id, subject,
+              payload, approver_kind, approver_ref, expires_at) VALUES ('mail.external_send', $2, 'gc',
+              jsonb_build_object('p_raw_ref', $1::text), 'user', $2, now() + interval '1 day')", &[raw, &owner]),
             ("outbound_queue", "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref)
               VALUES ('<gc@blob-gc.test>', 'a@blob-gc.test', ARRAY['b@blob-gc.test'], $1)", &[raw]),
             ("outbound_queue_hot", "INSERT INTO outbound_queue_hot (message_id, from_addr, rcpt_addrs, raw_ref)

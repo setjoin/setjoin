@@ -1494,6 +1494,92 @@ async fn stress_c_codex5_attachment_commits_while_tx2b_blocked_on_for_update(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_cleanup_rechecks_owner_approval_after_smtp_publication() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("blob-gc-approval") else {
+        return Ok(());
+    };
+    let mut owner = db.connect().await?;
+    let account = fixture::account(&owner, "blob-gc-approval").await?;
+    let key = format!("blobs/{}", sha(&format!("approval-{}", account.user)));
+    let store = ControlledStore::new();
+    store.seed(&key, b"held MIME");
+    let gc = BlobGcWorker::new(WorkerPool::from_dsn(db.worker_dsn(), 2)?, store.clone());
+    owner
+        .execute(
+            "INSERT INTO public.orphaned_message_blobs(raw_ref) VALUES ($1)",
+            &[&key],
+        )
+        .await?;
+
+    // SMTP publishes under a shared transaction lock on the full object key.
+    let publisher = owner.transaction().await?;
+    publisher
+        .query_one(
+            "SELECT pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
+            &[&key],
+        )
+        .await?;
+    let publish = async {
+        // Prove the cleaner requested the conflicting lock before the hold was visible.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = publisher
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks
+                          WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND NOT granted
+                            AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if waiting {
+                    return Ok::<_, BoxError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        publisher
+            .execute(
+                "INSERT INTO public.approval_requests
+                 (consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+                 VALUES ('mail.external_send', $1, 'gc-race', jsonb_build_object('p_raw_ref', $2::text),
+                         'user', $1, now() + interval '1 day')",
+                &[&account.user, &key],
+            )
+            .await?;
+        publisher.commit().await?;
+        Ok::<_, BoxError>(())
+    };
+    let (published, swept) = tokio::join!(
+        publish,
+        gc.sweep_orphaned_message_blobs(0, std::time::Instant::now())
+    );
+    let remaining = owner
+        .execute(
+            "DELETE FROM public.orphaned_message_blobs WHERE raw_ref = $1",
+            &[&key],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM public.approval_requests
+              WHERE requester_user_id = $1 AND payload->>'p_raw_ref' = $2",
+            &[&account.user, &key],
+        )
+        .await?;
+    common::remove_blob_account(&owner, &account).await?;
+    published?;
+    let sweep = swept?;
+    assert_eq!(sweep.deferred, 0);
+    assert_eq!(remaining, 0, "the cleaner must finish the locked recheck");
+    assert!(!store.delete_calls().contains(&key));
+    assert!(store.contains(&key));
+    Ok(())
+}
+
 /// Wave 2.4 Stress D: Versioned fake S3 with a DeleteMarker hiding a
 /// WORM-retained version across paginated `ListObjectVersions` (`IsTruncated=true`).
 /// `S3Store::delete_blob_checked` must follow pagination, detect WORM 403 via
