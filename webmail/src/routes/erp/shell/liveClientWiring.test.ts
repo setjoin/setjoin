@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { V030RequestError, type v030CompanyTx } from '$lib/api/erp/v030CompanyTx';
+import { V030RequestError, v030CompanyTx } from '$lib/api/erp/v030CompanyTx';
 import type { ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
+import * as http from '$lib/http';
 import { setLocale } from '$lib/i18n';
 import Page from './+page.svelte';
 
@@ -10,9 +11,15 @@ type Client = ReturnType<typeof v030CompanyTx>;
 
 function client() {
 	return {
+		signal: new AbortController().signal,
 		companyTxEnter: vi.fn<Client['companyTxEnter']>(),
 		currentCompanyRoles: vi.fn<Client['currentCompanyRoles']>()
 	};
+}
+
+function inheritGetter(target: object, key: string, get: () => unknown) {
+	Reflect.deleteProperty(target, key);
+	Object.setPrototypeOf(target, Object.defineProperty({}, key, { get }));
 }
 
 const tenantId = '9007199254740993';
@@ -38,6 +45,7 @@ afterEach(() => {
 	cleanup();
 	vi.unstubAllGlobals();
 	expect(network).not.toHaveBeenCalled();
+	vi.restoreAllMocks();
 });
 
 describe('/erp/shell live access', () => {
@@ -51,6 +59,94 @@ describe('/erp/shell live access', () => {
 			expect(container.childElementCount).toBe(0);
 			expect(container.textContent).toBe('');
 		}
+		expect(liveClient.companyTxEnter).not.toHaveBeenCalled();
+		expect(liveClient.currentCompanyRoles).not.toHaveBeenCalled();
+	});
+
+	it('ignores an inherited true flag with an otherwise valid live preview', async () => {
+		const liveClient = client();
+		const enabled = vi.fn(() => true);
+		const data = { liveClient, snapshot: north };
+		inheritGetter(data, 'enabled', enabled);
+		const { container } = render(Page, { props: { data } });
+		await tick();
+		expect(enabled).not.toHaveBeenCalled();
+		expect(liveClient.companyTxEnter).not.toHaveBeenCalled();
+		expect(liveClient.currentCompanyRoles).not.toHaveBeenCalled();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+	});
+
+	it.each(['enabled', 'liveClient', 'snapshot'])('never evaluates a throwing %s getter', async key => {
+		const liveClient = client();
+		const get = vi.fn(() => { throw new Error('Unexpected getter'); });
+		const data = { enabled: true, liveClient, snapshot: north };
+		inheritGetter(data, key, get);
+		const { container, rerender } = render(Page, { props: { data } });
+		await tick();
+		expect(get).not.toHaveBeenCalled();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+
+		const accessor = Object.defineProperty({ enabled: true, liveClient, snapshot: north }, key, { get });
+		await rerender({ data: accessor });
+		expect(get).not.toHaveBeenCalled();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+		expect(liveClient.companyTxEnter).not.toHaveBeenCalled();
+		expect(liveClient.currentCompanyRoles).not.toHaveBeenCalled();
+	});
+
+	it('ignores inherited company IDs and roles on discarded bindings', async () => {
+		const liveClient = client();
+		liveClient.companyTxEnter.mockResolvedValue(['sales']);
+		const get = vi.fn(() => { throw new Error('Unexpected scope getter'); });
+		const session = { ...north.session };
+		inheritGetter(session, 'companyId', get);
+		const data = { enabled: true, liveClient, snapshot: { ...north, session } };
+		const { container, rerender } = render(Page, { props: { data } });
+		await tick();
+		expect(get).not.toHaveBeenCalled();
+		expect(liveClient.companyTxEnter).not.toHaveBeenCalled();
+		expect(liveClient.currentCompanyRoles).not.toHaveBeenCalled();
+		expect(container).not.toHaveTextContent(/North|Sales/);
+
+		const discarded = { ...north.bindings[0] };
+		inheritGetter(discarded, 'role', get);
+		const snapshot = { ...north, bindings: [discarded, ...north.bindings] };
+		await rerender({ data: { ...data, snapshot } });
+		expect(await screen.findByRole('button', { name: 'Sales' })).toBeVisible();
+		expect(liveClient.companyTxEnter).toHaveBeenCalledOnce();
+		expect(get).not.toHaveBeenCalled();
+	});
+
+	it.each(['signal', 'stillCurrent', 'companyTxEnter'])('rejects inherited client field %s', async key => {
+		const methods = client();
+		const liveClient = { ...methods };
+		const get = vi.fn(() => { throw new Error('Unexpected client getter'); });
+		inheritGetter(liveClient, key, get);
+		const data = { enabled: true, liveClient, snapshot: north };
+		render(Page, { props: { data } });
+		expect(await screen.findByText(/Please check your session/)).toBeVisible();
+		expect(get).not.toHaveBeenCalled();
+		expect(methods.companyTxEnter).not.toHaveBeenCalled();
+		expect(methods.currentCompanyRoles).not.toHaveBeenCalled();
+	});
+
+	it('rejects clients without a usable session signal, even with a current grant', async () => {
+		const liveClient = client();
+		Reflect.deleteProperty(liveClient, 'signal');
+		liveClient.companyTxEnter.mockResolvedValue(['sales']);
+		const data = { enabled: true, liveClient, snapshot: north };
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('status')).toHaveAttribute('data-state', 'stale');
+		await rerender({ data: { ...data, liveClient: { ...liveClient, stillCurrent: () => true } } });
+		expect(screen.getByRole('status')).toHaveAttribute('data-state', 'stale');
+		const controller = new AbortController();
+		controller.abort();
+		await rerender({ data: { ...data, liveClient: { ...liveClient, signal: controller.signal } } });
+		expect(screen.getByRole('status')).toHaveAttribute('data-state', 'stale');
+		expect(container).not.toHaveTextContent(/North|Sales/);
 		expect(liveClient.companyTxEnter).not.toHaveBeenCalled();
 		expect(liveClient.currentCompanyRoles).not.toHaveBeenCalled();
 	});
@@ -159,17 +255,35 @@ describe('/erp/shell live access', () => {
 		expect(screen.queryByRole('navigation')).toBeNull();
 	});
 
-	it('withdraws a loaded preview immediately when the session aborts', async () => {
+	it('withdraws an open module on V030 session abort without new props', async () => {
 		const controller = new AbortController();
-		const liveClient = { ...client(), signal: controller.signal };
-		liveClient.companyTxEnter.mockResolvedValueOnce(['sales']);
+		const session = {
+			enabled: true, tenantId, companyId: north.session.companyId,
+			signal: controller.signal, stillCurrent: () => !controller.signal.aborted
+		};
+		const api = v030CompanyTx({
+			erp_current_company_roles: '/api/fixtures/roles',
+			erp_company_tx_enter: '/api/fixtures/enter',
+			erp_company_create: '/api/fixtures/create',
+			erp_company_grant_membership: '/api/fixtures/grant',
+			erp_company_revoke_membership: '/api/fixtures/revoke',
+			erp_group_consolidation_assert_readonly: '/api/fixtures/consolidation'
+		}, session);
+		const request = vi.spyOn(http, 'httpRequest').mockResolvedValueOnce(Response.json(['sales']));
+		const liveClient = { ...api, signal: session.signal };
 		const data = { enabled: true, liveClient, snapshot: north };
 		const { container } = render(Page, { props: { data } });
 		expect(await screen.findByText('North')).toBeVisible();
+		expect(request).toHaveBeenCalledOnce();
+		expect(request.mock.calls[0][1]?.signal).toBe(session.signal);
+		await fireEvent.click(screen.getByRole('button', { name: 'Sales' }));
+		expect(container).toHaveTextContent('Quotations');
 		controller.abort();
 		await tick();
 		expect(screen.getByRole('status')).toHaveTextContent('Please check your session');
-		expect(container).not.toHaveTextContent(/North|Sales/);
+		expect(screen.queryByRole('navigation')).toBeNull();
+		expect(container).not.toHaveTextContent(/North|Sales|Quotations/);
+		expect(request).toHaveBeenCalledOnce();
 	});
 
 	it.each([new DOMException('Expired', 'AbortError'), new V030RequestError({ status: 403 })])(

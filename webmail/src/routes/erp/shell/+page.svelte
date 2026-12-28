@@ -8,10 +8,11 @@
 	import { Button } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 
-	// Replace the bound client on session changes. Forward its session signal
-	// to withdraw a displayed preview without waiting for new props.
+	// Forward the originating V030 session's signal and abort it on revocation.
+	// The reducer methods alone cannot withdraw an already displayed preview.
 	type LiveClient = Pick<ReturnType<typeof v030CompanyTx>, 'companyTxEnter' | 'currentCompanyRoles'>
-		& Partial<Pick<V030Session, 'signal' | 'stillCurrent'>>;
+		& Required<Pick<V030Session, 'signal'>>
+		& Partial<Pick<V030Session, 'stillCurrent'>>;
 
 	type LiveState =
 		| { status: 'loading' | 'error' | 'stale' | 'denied' }
@@ -26,7 +27,49 @@
 		};
 	}
 
-	let { data = { enabled: false } }: Props = $props();
+	function ownData<T extends object, K extends keyof T>(source: T, key: K): T[K] | undefined {
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		return desc && Object.hasOwn(desc, 'value') ? desc.value : undefined;
+	}
+
+	// Copy only the fields used by the gate so a later role check cannot invoke a getter.
+	function ownFields<T extends object, K extends keyof T>(source: T | undefined, ...keys: K[]) {
+		if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+		const fields: Pick<T, K> = Object.create(null);
+		for (const key of keys) {
+			const value = ownData(source, key);
+			if (value === undefined) return null;
+			fields[key] = value;
+		}
+		return fields;
+	}
+
+	function ownSnapshot(snapshot: ErpShellSnapshot): ErpShellSnapshot | null {
+		if (ownData(snapshot, 'enabled') !== true) return null;
+		const scope = ['tenantId', 'companyId', 'subjectId'] as const;
+		const session = ownFields(ownData(snapshot, 'session'), ...scope, 'companyName', 'guest');
+		const asOf = ownData(snapshot, 'asOf');
+		const rows = ownData(snapshot, 'bindings');
+		if (!session || asOf === undefined || !Array.isArray(rows)) return null;
+		type Binding = ErpShellSnapshot['bindings'][number];
+		const bindings: Binding[] = [];
+		for (let i = 0; i < rows.length; i++) {
+			const binding: Binding | undefined = ownData(rows, i);
+			const row = ownFields(binding, ...scope, 'role', 'active');
+			if (row) bindings.push(row);
+		}
+		return { enabled: true, session, asOf, bindings };
+	}
+
+	let { data }: Props = $props();
+	const input = $derived.by(() => {
+		if (!data || ownData(data, 'enabled') !== true) return null;
+		const client = ownData(data, 'liveClient');
+		const snapshot = ownData(data, 'snapshot');
+		// An inherited field or accessor must not select a different preview mode.
+		if (('liveClient' in data && !client) || ('snapshot' in data && snapshot === undefined)) return null;
+		return { client, snapshot: snapshot == null ? snapshot : ownSnapshot(snapshot) };
+	});
 	let live = $state.raw<LiveState>({ status: 'loading' });
 	let retry = $state(0);
 	const noPreview = {
@@ -41,13 +84,17 @@
 		}
 		try {
 			if (!snapshot) {
-				const roles = await client.currentCompanyRoles({});
+				const currentCompanyRoles = ownData(client, 'currentCompanyRoles');
+				if (typeof currentCompanyRoles !== 'function') return { status: 'stale' };
+				const roles = await currentCompanyRoles({});
 				return roles?.length ? { status: 'ready' } : { status: 'denied' };
 			}
 			// Entry checks the exact IDs against the bound session. Live roles
 			// can only narrow the host's grants for the current subject.
+			const companyTxEnter = ownData(client, 'companyTxEnter');
+			if (typeof companyTxEnter !== 'function') return { status: 'stale' };
 			const { tenantId, companyId } = snapshot.session;
-			const roles = await client.companyTxEnter({ tenantId, companyId });
+			const roles = await companyTxEnter({ tenantId, companyId });
 			const bindings = snapshot.bindings.filter(binding => roles.includes(binding.role));
 			return { status: 'ready', snapshot: { ...snapshot, bindings } };
 		} catch (error) {
@@ -59,9 +106,15 @@
 
 	$effect.pre(() => {
 		live = { status: 'loading' };
-		if (data?.enabled !== true || !data.liveClient) return;
-		const { liveClient: client, snapshot } = data;
-		const { signal, stillCurrent } = client;
+		if (!input?.client) return;
+		const { client, snapshot } = input;
+		const signal = ownData(client, 'signal');
+		const stillCurrent = ownData(client, 'stillCurrent');
+		if (!(signal instanceof AbortSignal) || signal.aborted
+			|| ('stillCurrent' in client && typeof stillCurrent !== 'function')) {
+			live = { status: 'stale' };
+			return;
+		}
 		void retry;
 
 		// Each run owns its own guard, including a switch back to the same company.
@@ -70,32 +123,32 @@
 			active = false;
 			live = { status: 'stale' };
 		}
-		function current() {
+		const current = () => {
 			if (!active) return false;
 			try {
-				if (!signal?.aborted && (!stillCurrent || stillCurrent() === true)) return true;
+				if ((!stillCurrent || stillCurrent() === true) && !signal.aborted) return true;
 			} catch {
 				// An unavailable grant check cannot confirm access.
 			}
 			expire();
 			return false;
-		}
+		};
 
 		if (!current()) return;
-		signal?.addEventListener('abort', expire, { once: true });
+		signal.addEventListener('abort', expire, { once: true });
 		void load(client, snapshot).then(result => {
 			if (current()) live = result;
 		});
 		return () => {
 			active = false;
-			signal?.removeEventListener('abort', expire);
+			signal.removeEventListener('abort', expire);
 		};
 	});
 </script>
 
-{#if data?.enabled === true}
-	{#if !data.liveClient}
-		<ErpShellGate snapshot={data.snapshot} />
+{#if input}
+	{#if !input.client}
+		<ErpShellGate snapshot={input.snapshot} />
 	{:else if live.status === 'ready' && live.snapshot}
 		<ErpShellGate snapshot={live.snapshot} />
 	{:else if live.status === 'error'}
