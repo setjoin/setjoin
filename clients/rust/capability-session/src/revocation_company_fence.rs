@@ -5,7 +5,10 @@
 //! facts independently of the request and classifies writes by their effects.
 //! CompanyTx and the audited consolidation reducer remain authoritative.
 
-use crate::{CapabilitySession, SessionError, SessionScope};
+use crate::{CapabilitySession, GuardCore, OfflineCore, SessionError, SessionScope};
+
+/// Maximum number of companies in a consolidation grant or request.
+pub const MAX_CONSOLIDATION_COMPANIES: usize = 256;
 
 /// Mirrors the server's effective grant. Consolidation requires a verified
 /// read role in every active company, even for a tenant with just one company.
@@ -53,7 +56,7 @@ impl CompanyScope {
         match self {
             Self::ReadOnly(id) | Self::ReadWrite(id) => *id > 0,
             Self::GroupConsolidationReadOnly(ids) => {
-                !ids.is_empty()
+                (1..=MAX_CONSOLIDATION_COMPANIES).contains(&ids.len())
                     && ids.iter().all(|&id| id > 0)
                     && ids.windows(2).all(|pair| pair[0] < pair[1])
             }
@@ -68,9 +71,25 @@ impl CompanyScope {
                 Self::GroupConsolidationReadOnly(ids),
                 Target::GroupConsolidation(requested),
                 Operation::Read,
-            ) => ids.as_slice() == requested,
+            ) => requested.len() <= MAX_CONSOLIDATION_COMPANIES && ids.as_slice() == requested,
             _ => false,
         }
+    }
+}
+
+/// One synchronous operation. Keep the session private even during the callback
+/// so callers cannot take or replace it, or retain an owned core handle.
+pub struct AuthorizedSession<'a> {
+    session: &'a mut CapabilitySession,
+}
+
+impl AuthorizedSession<'_> {
+    pub fn guard(&self) -> Result<&GuardCore, SessionError> {
+        self.session.guard.as_deref().ok_or(SessionError::Locked)
+    }
+
+    pub fn offline(&mut self) -> Result<&OfflineCore, SessionError> {
+        self.session.cached_offline().map(|core| core.as_ref())
     }
 }
 
@@ -81,17 +100,20 @@ pub struct RevocationCompanyFence {
     session: CapabilitySession,
     grant: CompanyGrant,
     highest_epoch: i64,
+    last_now_utc_ms: i64,
 }
 
 impl RevocationCompanyFence {
     /// Consume the session even on failure. Both grant and session deadlines
     /// are exclusive. Absolute timestamps avoid TTL arithmetic or narrowing.
+    /// This first trusted UTC sample starts the fence's clock independently of
+    /// the wall time sampled by `open_scoped_keystore`. Supply nondecreasing
+    /// samples from the same source for all later notifications and operations.
     pub fn bind(
         mut session: CapabilitySession,
         grant: CompanyGrant,
         now_utc_ms: i64,
     ) -> Result<Self, SessionError> {
-        session.authorize_at(grant.session, Some(now_utc_ms))?;
         if grant.revocation_epoch <= 0
             || grant.issued_at_utc_ms <= 0
             || !(grant.issued_at_utc_ms..grant.expires_at_utc_ms).contains(&now_utc_ms)
@@ -99,10 +121,12 @@ impl RevocationCompanyFence {
         {
             return Err(SessionError::Locked);
         }
+        session.authorize_at(grant.session, now_utc_ms)?;
         Ok(Self {
             session,
             highest_epoch: grant.revocation_epoch,
             grant,
+            last_now_utc_ms: now_utc_ms,
         })
     }
 
@@ -135,15 +159,17 @@ impl RevocationCompanyFence {
         }
         // Even a misrouted event must observe expiry and clock rollback.
         // The underlying lease is pinned to grant.session at bind time.
-        if now_utc_ms >= self.grant.expires_at_utc_ms {
+        if now_utc_ms < self.last_now_utc_ms || now_utc_ms >= self.grant.expires_at_utc_ms {
             self.session.retire();
             return Err(SessionError::Locked);
         }
-        self.session.authorize_at(live.session, Some(now_utc_ms))
+        self.last_now_utc_ms = now_utc_ms;
+        self.session.authorize_at(live.session, now_utc_ms)
     }
 
     /// Recheck the original operation's identity and exact target at point of use.
-    /// A bad request cannot mask a revocation or promote a read-only grant.
+    /// A bad request cannot mask a revocation. A write under a consolidation
+    /// grant retires the bound session even if the target is also invalid.
     pub fn authorize(
         &mut self,
         session: SessionScope,
@@ -153,10 +179,38 @@ impl RevocationCompanyFence {
         now_utc_ms: i64,
     ) -> Result<(), SessionError> {
         self.observe_live(live, now_utc_ms)?;
-        if session != self.grant.session || !self.grant.scope.permits(target, operation) {
+        if session != self.grant.session {
+            return Err(SessionError::Locked);
+        }
+        if matches!(
+            self.grant.scope,
+            CompanyScope::GroupConsolidationReadOnly(_)
+        ) && matches!(operation, Operation::Write)
+        {
+            self.session.retire();
+            return Err(SessionError::Locked);
+        }
+        if !self.grant.scope.permits(target, operation) {
             return Err(SessionError::Locked);
         }
         Ok(())
+    }
+
+    /// Revalidate at point of use and lend the cores only for this call.
+    /// After an await, request fresh authority and call this method again.
+    pub fn with_authorized<R>(
+        &mut self,
+        session: SessionScope,
+        target: Target<'_>,
+        operation: Operation,
+        live: Option<LiveAuthority>,
+        now_utc_ms: i64,
+        f: impl FnOnce(AuthorizedSession<'_>) -> R,
+    ) -> Result<R, SessionError> {
+        self.authorize(session, target, operation, live, now_utc_ms)?;
+        Ok(f(AuthorizedSession {
+            session: &mut self.session,
+        }))
     }
 }
 
