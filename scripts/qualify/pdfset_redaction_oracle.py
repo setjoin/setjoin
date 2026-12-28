@@ -32,15 +32,23 @@ MIB = 1024 * 1024
 CRITICAL = "FailCriticalFauxRedaction"
 STATUS = ("Pass", "Pending", "Fail", CRITICAL)
 HEX_STRING = rb"<([0-9a-fA-F\s\x00]++)>"
-COMMENT_OR_IMAGE = rb"%[^\r\n]*|(?<![A-Za-z0-9/])BI(?=$|[\s/\[(<])"
+# ISO 32000-1 §7.2.2. Consume names before matching operators after '/'.
+WS = rb"\x00\t\n\x0c\r "
+DELIM = rb"()<>\[\]{}/%"
+WHITESPACE = rb"[" + WS + rb"]"
+REGULAR = rb"[^" + WS + DELIM + rb"]"
+TOKEN_START = rb"(?<!" + REGULAR + rb")"
+TOKEN_END = rb"(?=$|[" + WS + DELIM + rb"])"
+COMMENT_OR_NAME = rb"%[^\r\n]*|/" + REGULAR + rb"*"
+COMMENT_OR_IMAGE = COMMENT_OR_NAME + rb"|" + TOKEN_START + rb"BI" + TOKEN_END
 STRING_START_RAW = re.compile(HEX_STRING + rb"|\(")
 STRING_START_COMMENT = re.compile(STRING_START_RAW.pattern + b"|" + COMMENT_OR_IMAGE)
 FLAT_START_RAW = re.compile(HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
 FLAT_START_COMMENT = re.compile(FLAT_START_RAW.pattern + b"|" + COMMENT_OR_IMAGE, re.S)
 INLINE_DICT_TOKEN = re.compile(
-    rb"<<|<[^>]*+>|\(|%[^\r\n]*|(?<![A-Za-z0-9/])ID[\s\x00]"
+    rb"<<|<[^>]*+>|\(|" + COMMENT_OR_NAME + rb"|" + TOKEN_START + rb"ID" + WHITESPACE
 )
-INLINE_END = re.compile(rb"(?<=[\s\x00])EI(?=$|[\s\x00()<>\[\]{}/%])")
+INLINE_END = re.compile(rb"(?<=" + WHITESPACE + rb")EI" + TOKEN_END)
 LITERAL_MARK = re.compile(rb"\\([0-7]{1,3}|\r\n?|.)|[()]", re.S)
 Observation = tuple[list[list[int]], str, bytes]
 
@@ -157,7 +165,7 @@ def leaks_in_strings(
         pos: int | None = 0
         while pos is not None and (match := pattern.search(data, pos)):
             pos = match.end()
-            if data[match.start()] == ord("%"):
+            if data[match.start()] in b"%/":
                 continue
             if data[match.start()] == ord("B"):
                 pos = skip_inline_image(data, pos) or pos
@@ -475,11 +483,16 @@ def self_test() -> int:
             rb"BI /W 1 /H 1 /CS /G /BPC 8 ID % EI BT /F1 10 Tf [(t\141r) -20 (get)] TJ ET",
             CRITICAL,
         )
+        split = b"BT /F1 10 Tf [(t\\141r) % (X)\n-20 (get)] TJ ET"
+        probe(objects, b"BI /W 1 /H 1 /CS /G /BPC 8 ID % EI " + split, CRITICAL)
         probe(
             objects,
-            rb"BI /W 1 /H 1 /CS /G /BPC 8 ID % EI BT /F1 10 Tf [(t\141r) % (X)"
-            + b"\n"
-            + rb"-20 (get)] TJ ET",
+            b"/Section-BI BMC " + split + b" EMC BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI",
+            CRITICAL,
+        )
+        probe(
+            objects,
+            b"BI%comment\n/W 1 /H 1 /CS /G /BPC 8 ID % EI " + split,
             CRITICAL,
         )
         probe(objects, rb"BI /W 1 ID (target) Tj", CRITICAL)
