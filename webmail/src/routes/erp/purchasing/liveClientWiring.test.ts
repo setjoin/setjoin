@@ -8,6 +8,8 @@ import { companyId, documents } from '$lib/components/erp/three-way-match/fixtur
 import { setLocale } from '$lib/i18n';
 import Page from './+page.svelte';
 
+// Plain .ts tests cannot use runes. Use the proxy Svelte generates for $state objects.
+const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
 const network = vi.fn<typeof fetch>();
 const request = {
 	tenantId: '7', companyId: '21', poId: '9007199254740993'
@@ -195,6 +197,30 @@ describe('Purchasing live approval', () => {
 		expect(send).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		{ enabled: false }, { tenantId: '8' }, { activeCompanyId: '22' }, { revoked: true }
+	])('withdraws a pending order on an in-place scope change %j', async (change) => {
+		const data = proxy(purchasing());
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
+		const { container } = render(Page, { props: { data } });
+		await fireEvent.click(approve());
+		expect(screen.getByText(request.poId)).toBeVisible();
+		expect(screen.getByRole('status')).toHaveTextContent('Approving…');
+		const [, options] = send.mock.calls[0];
+		expect(options.signal?.aborted).toBe(false);
+
+		Object.assign(data, change);
+		await tick();
+		if ('enabled' in change) expect(container.childElementCount).toBe(0);
+		else expectStale();
+		expect(options.signal?.aborted).toBe(true);
+		expect(options.stillCurrent()).toBe(false);
+		pending.resolve();
+		await tick();
+		expect(screen.queryByText('Approved')).toBeNull();
+	});
+
 	it.each(['missing', 'inherited'])('withholds callback-only approvals with a %s signal', (kind) => {
 		const data = purchasing();
 		const signal = vi.fn(() => { throw new Error('unexpected signal read'); });
@@ -266,6 +292,19 @@ describe('Purchasing live approval', () => {
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
 	});
 
+	it('withdraws a legacy preview when company scope is added and then removed in place', async () => {
+		const match = documents();
+		const data = proxy({ enabled: true, threeWayMatch: { activeCompanyId: companyId, match } });
+		render(Page, { props: { data } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		Object.assign(data, { activeCompanyId: companyId });
+		await tick();
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		Reflect.deleteProperty(data, 'activeCompanyId');
+		await tick();
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+	});
+
 	it.each(['nested', 'inline'])('withdraws retained %s documents when route scope is removed', async (shape) => {
 		const match = documents();
 		const snapshot = { threeWayMatch: { activeCompanyId: companyId, match } };
@@ -296,6 +335,11 @@ describe('Purchasing live approval', () => {
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
 		await rerender({ data: { ...next, snapshot: { threeWayMatch: { ...threeWayMatch } } } });
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+		const copied = { ...threeWayMatch, match: { ...match } };
+		await rerender({ data: { ...next, snapshot: { threeWayMatch: copied } } });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+		expect(screen.queryByText(match.receipt.id)).toBeNull();
+		expect(screen.queryByText(match.vendorBill.id)).toBeNull();
 		const fresh = documents();
 		fresh.purchaseOrder.id = 'PO-105';
 		fresh.receipt.orderId = fresh.purchaseOrder.id;
@@ -304,4 +348,20 @@ describe('Purchasing live approval', () => {
 		expect(screen.getByText(fresh.purchaseOrder.id)).toBeVisible();
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
 	});
+
+	it.each(['purchaseOrder', 'receipt', 'vendorBill'] as const)(
+		'rejects a match retaining only the %s from the previous tenant', async (key) => {
+			const match = documents();
+			const threeWayMatch = { activeCompanyId: companyId, match };
+			const data = { enabled: true, tenantId: '7', activeCompanyId: companyId, threeWayMatch };
+			const { rerender } = render(Page, { props: { data } });
+			expect(screen.getByText(match[key].id)).toBeVisible();
+			const next = { ...data, tenantId: '8' };
+			const mixed = { ...documents(), [key]: match[key] };
+			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: mixed } } });
+			expect(screen.queryByText(match[key].id)).toBeNull();
+			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: documents() } } });
+			expect(screen.getByText(match[key].id)).toBeVisible();
+		}
+	);
 });

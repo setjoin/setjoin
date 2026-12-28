@@ -39,8 +39,10 @@
 	}
 
 	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		const desc = source && Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? desc.value : undefined;
+		if (!source || typeof source !== 'object' || !(key in source)) return;
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		// Only read verified data properties through the proxy so $state tracks changes.
+		return desc && 'value' in desc ? source[key] : undefined;
 	}
 
 	let { data = { enabled: false } }: { data?: PurchasingData } = $props();
@@ -124,7 +126,7 @@
 		if (proto !== null && proto !== (Array.isArray(value) ? Array.prototype : Object.prototype)) return false;
 		return Object.getOwnPropertyNames(value).every(key => {
 			const desc = Object.getOwnPropertyDescriptor(value, key);
-			return desc && 'value' in desc && plainData(desc.value, seen);
+			return desc && 'value' in desc && plainData(Reflect.get(value, key), seen);
 		});
 	}
 
@@ -132,6 +134,11 @@
 	const rfq = $derived(own(panels, 'rfq'));
 	const purchaseOrder = $derived(own(panels, 'purchaseOrder'));
 	const threeWayMatch = $derived(own(panels, 'threeWayMatch'));
+	const matchRecords = $derived.by(() => {
+		const match = own(threeWayMatch, 'match');
+		if (!match || typeof match !== 'object' || !('purchaseOrder' in match)) return [match];
+		return [match, own(match, 'purchaseOrder'), own(match, 'receipt'), own(match, 'vendorBill')];
+	});
 	const vendorBills = $derived(own(panels, 'vendorBills'));
 	const vendorPayments = $derived(own(panels, 'vendorPayments'));
 
@@ -142,11 +149,11 @@
 	const documentTenants = new WeakMap<object, string>();
 	$effect.pre(() => {
 		if (!enabled) return;
-		if (Object.hasOwn(data, 'activeCompanyId')) companyRequired = true;
+		if (activeCompanyId !== undefined || Object.hasOwn(data, 'activeCompanyId')) companyRequired = true;
 		if (Object.hasOwn(data, 'tenantId')) tenantRequired = true;
 		if (!tenantId) return;
 		for (const record of [
-			own(purchaseOrder, 'policy'), own(threeWayMatch, 'match'),
+			own(purchaseOrder, 'policy'), ...matchRecords,
 			own(vendorBills, 'context'), own(vendorPayments, 'run')
 		]) {
 			if (record && typeof record === 'object' && !documentTenants.has(record)) {
@@ -157,9 +164,12 @@
 
 	const snapshot = $derived.by((): PurchasingSnapshot => {
 		if ((companyRequired && !activeCompanyId) || (tenantRequired && !tenantId)) return {};
-		function visible<T>(panel: T, company?: string | null, record?: object | null) {
+		function visible<T>(panel: T, company?: string | null, ...records: (object | null | undefined)[]) {
 			if (activeCompanyId !== undefined && (!company || company !== activeCompanyId)) return;
-			if (record && documentTenants.has(record) && documentTenants.get(record) !== tenantId) return;
+			for (const record of records) {
+				const owner = record && documentTenants.get(record);
+				if (owner && owner !== tenantId) return;
+			}
 			return plainData(panel) ? panel : undefined;
 		}
 		const scope = own(rfq, 'scope');
@@ -167,7 +177,7 @@
 			rfq: tenantId === undefined || tenantId === own(scope, 'tenantId')
 				? visible(rfq, own(scope, 'companyId')) : undefined,
 			purchaseOrder: visible(purchaseOrder, own(purchaseOrder, 'activeCompanyId'), own(purchaseOrder, 'policy')),
-			threeWayMatch: visible(threeWayMatch, own(threeWayMatch, 'activeCompanyId'), own(threeWayMatch, 'match')),
+			threeWayMatch: visible(threeWayMatch, own(threeWayMatch, 'activeCompanyId'), ...matchRecords),
 			vendorBills: visible(vendorBills, own(own(vendorBills, 'access'), 'activeCompanyId'), own(vendorBills, 'context')),
 			vendorPayments: visible(vendorPayments, own(own(vendorPayments, 'access'), 'activeCompanyId'), own(vendorPayments, 'run'))
 		};
