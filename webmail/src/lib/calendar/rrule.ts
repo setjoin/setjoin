@@ -24,7 +24,7 @@ function formatUntil(isoDate: string): string {
 	return `${compact}T000000Z`;
 }
 
-// Parse an RFC 5545 DATE (YYYYMMDD) or UTC date-time (YYYYMMDDTHHMMSS[Z]) back to YYYY-MM-DD.
+// Date-only projection for the editor. parseEditableRrule checks for lost precision.
 function parseUntil(value: string): string {
 	const m = /^(\d{4})(\d{2})(\d{2})(?:T|$)/.exec(value);
 	if (!m) return value;
@@ -131,6 +131,24 @@ export function parseRrule(rrule: string | null | undefined): RecurrenceParts | 
 	}
 
 	return parts;
+}
+
+// The server accepts more rules than the controls can express. Only offer
+// editing when the controls can reproduce every clause, including UNTIL.
+export function parseEditableRrule(rule: string | null | undefined): RecurrenceParts | null {
+	if (!rule) return null;
+	const source = stripRrulePrefix(rule.trim()).toUpperCase();
+	const parts = parseRrule(source);
+	if (!parts) return null;
+	if (parts.byDay) {
+		if (parts.freq !== 'WEEKLY') return null;
+		if (!parts.byDay.every((day) => WEEKDAYS.some(({ token }) => token === day))) return null;
+	}
+
+	const clauses = source.split(';').map((part) => part.trim());
+	const rebuilt = buildRrule(parts).split(';');
+	if (parts.interval === 1 && clauses.includes('INTERVAL=1')) rebuilt.push('INTERVAL=1');
+	return clauses.sort().join(';') === rebuilt.sort().join(';') ? parts : null;
 }
 
 // Weekday tokens in RFC 5545 order (Sunday-first to match the calendar grid).
