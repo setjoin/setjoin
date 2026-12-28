@@ -1,6 +1,7 @@
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
+use crate::recurrence_guard::{validate_recurrence, SeriesScope};
 use crate::{
     events_to_json, load_location, parse_component, parse_itip, parse_objects, split_and_parse,
     split_components, validate_rrule,
@@ -32,6 +33,18 @@ proptest! {
         let _ = parse_itip(&text);
         let _ = validate_rrule(&text);
         let _ = load_location(&tz);
+        let scope = SeriesScope {
+            tenant_id: 1,
+            owner_mailbox_id: 2,
+            calendar_id: 3,
+            generation: 4,
+            uid: "series",
+        };
+        let _ = validate_recurrence(Some(scope), scope, &raw);
+        let series = format!(
+            "BEGIN:VEVENT\nUID:series\nDTSTART:20260302T090000Z\nRRULE:{text}\nEND:VEVENT\n"
+        );
+        let _ = validate_recurrence(Some(scope), scope, series.as_bytes());
     }
 
     #[test]
@@ -41,7 +54,9 @@ proptest! {
         with_prefix in any::<bool>(),
         interval in 1u16..=365,
         count in 1u16..=999,
-        bad_part in prop_oneof![Just("BYHOUR=1"), Just("BYMINUTE=30"), Just("BYSECOND=0"), Just("BYEASTER=0")],
+        bad_part in prop_oneof![
+            Just("BYHOUR=1"), Just("BYMINUTE=30"), Just("BYSECOND=0"), Just("BYEASTER=0")
+        ],
     ) {
         let f = if lower_freq { freq.to_ascii_lowercase() } else { freq.to_owned() };
         let prefix = if with_prefix { "RRULE:" } else { "" };
@@ -70,7 +85,9 @@ proptest! {
         seq in 0i32..=100,
     ) {
         let ics = format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{summary}\r\nDTSTART:20260501T120000Z\r\nSEQUENCE:{seq}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             SUMMARY:{summary}\r\nDTSTART:20260501T120000Z\r\nSEQUENCE:{seq}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         let ev = parse_component(&ics).expect("valid VEVENT parses");
         prop_assert_eq!(ev.uid.as_str(), uid.as_str());
@@ -88,7 +105,8 @@ proptest! {
         uid in "[a-zA-Z0-9_-]{1,24}",
     ) {
         let ics = format!(
-            "BEGIN:VCALENDAR\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:20260501T120000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            "BEGIN:VCALENDAR\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTART:20260501T120000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         let (parsed_method, ev) = parse_itip(&ics).expect("valid iTIP parses");
         prop_assert_eq!(parsed_method, method);
@@ -110,7 +128,8 @@ mod fuzz_regressions {
 
 #[test]
 fn invalid_feed_encoding_rejects_the_entire_update() {
-    let event = "BEGIN:VEVENT\r\nUID:ok\r\nSUMMARY:tea & <cake>\r\nDTSTART:20260501T120000Z\r\nEND:VEVENT\r\n";
+    let event = "BEGIN:VEVENT\r\nUID:ok\r\nSUMMARY:tea & <cake>\r\n\
+                 DTSTART:20260501T120000Z\r\nEND:VEVENT\r\n";
     let (events, errors) = split_and_parse(event.as_bytes());
     assert_eq!(errors, 0);
     assert_eq!(events.len(), 1);
@@ -126,7 +145,10 @@ fn invalid_feed_encoding_rejects_the_entire_update() {
     );
 
     let mut malformed = event.as_bytes().to_vec();
-    malformed.extend_from_slice(b"BEGIN:VEVENT\r\nUID:bad\r\nSUMMARY:\xe2\x82\r\nDTSTART:20260501T120000Z\r\nEND:VEVENT\r\n");
+    malformed.extend_from_slice(
+        b"BEGIN:VEVENT\r\nUID:bad\r\nSUMMARY:\xe2\x82\r\n\
+          DTSTART:20260501T120000Z\r\nEND:VEVENT\r\n",
+    );
     let (events, errors) = split_and_parse(&malformed);
     assert!(events.is_empty());
     assert_eq!(errors, 1);
