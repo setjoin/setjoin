@@ -40,8 +40,12 @@ value for status 5. A second live wait for a device cannot extend the first.
 Use the waiter's deadline and pass its revocation receiver to the
 [Ping adapter](../http-adapters/DOX.md#activesync-mail-ping-and-search-1561).
 Feed committed changes to `refresh`, `revoke` or `refresh_binding` immediately.
-Owner revocation, missing generation or generation advance closes all wait
-channels synchronously. Device revocation or reenrollment closes only that
+Reject nonpositive device IDs and zero enrollment generations before applying
+owner authority. Reject stale owner revocations. A revocation at the current
+or a newer generation closes all wait channels synchronously and blocks access
+through the revoked generation. A missing or zero authorization generation
+revokes the current generation. A refresh with a newer generation also closes
+all prior waits. Device revocation or reenrollment closes only that
 device's wait. Only a newer enrollment can clear a device revocation.
 Call `finish` with fresh evidence before delivery. Discard denied results
 and report only timeout at or after the deadline. Drop all receivers on

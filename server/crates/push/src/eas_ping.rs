@@ -159,12 +159,13 @@ impl Guard {
         Ok(())
     }
 
-    /// A stale generation cannot close a newer wait. Missing authority fails closed.
+    /// Revoke the current or a newer generation. Missing authority fails closed.
     pub fn revoke(&mut self, access: Access) -> Result<(), Denial> {
         self.check_scope(access)?;
-        if access != self.access {
+        if access.auth_generation < self.access.auth_generation {
             return Err(Denial::Unauthorized);
         }
+        self.access = access;
         self.revoked = true;
         self.evict_waiters();
         Ok(())
@@ -186,10 +187,10 @@ impl Guard {
     }
 
     fn check_binding(&mut self, live: Binding, revoking: bool) -> Result<(), Denial> {
-        self.refresh(live.access)?;
         if live.device_id <= 0 || live.enrollment_generation == 0 {
             return Err(Denial::Unauthorized);
         }
+        self.refresh(live.access)?;
         if let Some(device) = self.devices.get_mut(&live.device_id) {
             if live.enrollment_generation < device.generation {
                 return Err(Denial::Unauthorized);
@@ -405,6 +406,49 @@ mod tests {
             );
         }
         assert!(guard.devices.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_bindings_cannot_change_owner_authority_or_evict_siblings() -> Result<(), Denial> {
+        let now = Instant::now();
+        let access = Access {
+            auth_generation: Some(405),
+            ..OWNER
+        };
+        for invalid in [
+            Binding {
+                access,
+                device_id: 0,
+                ..LIVE
+            },
+            Binding {
+                access,
+                enrollment_generation: 0,
+                ..LIVE
+            },
+        ] {
+            let mut guard = Guard::new(OWNER)?;
+            let sibling = start(&mut guard, OTHER, now)?;
+            assert_eq!(
+                start(&mut guard, invalid, now).err(),
+                Some(Denial::Unauthorized)
+            );
+            assert_eq!(guard.access, OWNER);
+            assert!(sibling.revocation().has_changed().is_ok());
+            assert_eq!(
+                guard.finish(&sibling, OTHER, now),
+                Ok(Completion::BeforeDeadline)
+            );
+
+            guard.revoke(OWNER)?;
+            assert_eq!(
+                guard.refresh_binding(invalid, false),
+                Err(Denial::Unauthorized)
+            );
+            assert_eq!(guard.access, OWNER);
+            assert!(guard.revoked);
+        }
         Ok(())
     }
 
@@ -646,6 +690,46 @@ mod tests {
         assert_eq!(
             start(&mut guard, OTHER, now).err(),
             Some(Denial::Unauthorized)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn newer_revocation_closes_all_waits_and_blocks_delayed_authority() -> Result<(), Denial> {
+        let now = Instant::now();
+        let mut guard = Guard::new(OWNER)?;
+        let first = start(&mut guard, LIVE, now)?;
+        let sibling = start(&mut guard, OTHER, now)?;
+        let revoked = Access {
+            auth_generation: Some(405),
+            ..OWNER
+        };
+        guard.revoke(revoked)?;
+        assert!(first.revocation().has_changed().is_err());
+        assert!(sibling.revocation().has_changed().is_err());
+
+        for access in [OWNER, revoked] {
+            assert_eq!(guard.refresh(access), Err(Denial::Unauthorized));
+            let live = Binding { access, ..LIVE };
+            assert_eq!(
+                start(&mut guard, live, now).err(),
+                Some(Denial::Unauthorized)
+            );
+        }
+        let renewed = Access {
+            auth_generation: Some(406),
+            ..OWNER
+        };
+        guard.refresh(renewed)?;
+        let live = Binding {
+            access: renewed,
+            ..LIVE
+        };
+        let wait = start(&mut guard, live, now)?;
+        assert_eq!(guard.revoke(revoked), Err(Denial::Unauthorized));
+        assert_eq!(
+            guard.finish(&wait, live, now),
+            Ok(Completion::BeforeDeadline)
         );
         Ok(())
     }
