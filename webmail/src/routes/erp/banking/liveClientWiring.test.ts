@@ -53,6 +53,76 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 	});
 
+	it('ignores an inherited true flag even with an own client, scope and snapshot', () => {
+		const readEnabled = vi.fn(() => true);
+		const host = Object.create({ get enabled() { return readEnabled(); } });
+		Object.assign(host, { liveClient: data.liveClient, scope, snapshot });
+
+		const { container } = render(Page, { props: { data: host } });
+		expect(readEnabled).not.toHaveBeenCalled();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
+	it.each(['inherited', 'own'])('stays off without invoking %s throwing getters', async kind => {
+		const read = vi.fn(() => { throw new Error('Unexpected host getter'); });
+		const fields = Object.defineProperties({}, {
+			enabled: { get: read }, liveClient: { get: read }, scope: { get: read },
+			snapshot: { get: read }, ledger: { get: read }
+		});
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(createButton()).toBeVisible();
+		await rerender({ data: kind === 'inherited' ? Object.create(fields) : fields });
+		expect(read).not.toHaveBeenCalled();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
+	it('ignores inherited client, scope and preview fields even when explicitly enabled', async () => {
+		const read = vi.fn(() => { throw new Error('Unexpected inherited getter'); });
+		const prototype = Object.defineProperties({}, {
+			liveClient: { get: read }, scope: { get: read }, snapshot: { get: read }, ledger: { get: read }
+		});
+		const host = Object.create(prototype, { enabled: { value: true }, scope: { value: scope } });
+		const { rerender } = render(Page, { props: { data: host } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Create bank journal' })).toBeNull();
+
+		await rerender({ data: Object.create(prototype, {
+			enabled: { value: true }, liveClient: { value: data.liveClient }, snapshot: { value: snapshot }
+		}) });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+
+		await rerender({ data: { enabled: true, snapshot: Object.create(prototype) } });
+		expect(screen.getByRole('region')).toBeVisible();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
+	it('requires own scope identifiers and an own journal command for live access', async () => {
+		const read = vi.fn(() => { throw new Error('Unexpected nested getter'); });
+		const liveClient = Object.create({ get journalCreate() { return read(); } });
+		const { rerender } = render(Page, { props: { data: { ...data, liveClient } } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Create bank journal' })).toBeNull();
+
+		const inheritedCompany = Object.create({ get companyId() { return read(); } });
+		const { tenantId, identityId, capabilityKey, accountId } = scope;
+		Object.assign(inheritedCompany, { tenantId, identityId, capabilityKey, accountId });
+		const inheritedRevocation = Object.assign(Object.create({ get revoked() { return read(); } }), scope);
+		for (const invalid of [inheritedCompany, inheritedRevocation]) {
+			await rerender({ data: { ...data, scope: invalid, snapshot } });
+			expect(screen.queryByRole('textbox')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		expect(read).not.toHaveBeenCalled();
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
 	it('keeps the snapshot review local and requires current access for live commands', async () => {
 		const { rerender } = render(Page, { props: { data: { enabled: true, snapshot } } });
 		const csv = 'id,date,amount,currency,reference\nS1,2026-01-01,-12.50,USD,R8';

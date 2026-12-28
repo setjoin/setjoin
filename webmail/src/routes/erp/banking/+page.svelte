@@ -17,17 +17,35 @@
 
 	let { data = { enabled: false } }: { data?: BankingData } = $props();
 
+	function ownValue<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
+		if (source == null) return undefined;
+		const desc = Object.getOwnPropertyDescriptor(source, key);
+		return desc && Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : undefined;
+	}
+
+	const enabled = $derived(ownValue(data, 'enabled') === true);
+	const client = $derived(enabled ? ownValue(data, 'liveClient') : undefined);
+	const snapshot = $derived(enabled ? ownValue(data, 'snapshot') : undefined);
+	const ledger = $derived(enabled ? ownValue(data, 'ledger') ?? ownValue(snapshot, 'ledger') : undefined);
+
 	// A retained preview cannot grant live access or override a withdrawn scope.
-	const client = $derived(data?.enabled === true ? data.liveClient : undefined);
+	const scopeFields = ['tenantId', 'companyId', 'identityId', 'capabilityKey', 'accountId'] as const;
 	const scope = $derived.by(() => {
-		if (data?.enabled !== true) return null;
-		if (client || 'scope' in data) return data.scope ?? null;
-		return data.snapshot?.scope ?? null;
+		if (!enabled) return null;
+		const source = client || Object.prototype.hasOwnProperty.call(data, 'scope') ? data : snapshot;
+		const candidate = ownValue(source, 'scope');
+		if (!candidate || typeof candidate !== 'object') return null;
+		// hasScope and the panel read these fields directly.
+		if ('revoked' in candidate && ownValue(candidate, 'revoked') === undefined) return null;
+		if (candidate.revoked) return candidate;
+		return scopeFields.every(key => ownValue(candidate, key) !== undefined) ? candidate : null;
 	});
-	const scopeKey = $derived(hasScope(scope) ? JSON.stringify([
-		scope.tenantId, scope.companyId, scope.identityId, scope.capabilityKey, scope.accountId
-	]) : null);
-	const live = $derived(client && scopeKey ? { client, scopeKey } : null);
+	const scopeKey = $derived(hasScope(scope) ? JSON.stringify(scopeFields.map(key => scope[key])) : null);
+	const live = $derived.by(() => {
+		if (!client || !scopeKey) return null;
+		const journalCreate = ownValue(client, 'journalCreate');
+		return typeof journalCreate === 'function' ? { journalCreate: journalCreate.bind(client), scopeKey } : null;
+	});
 
 	const copy = $derived({
 		en: {
@@ -77,7 +95,7 @@
 		const stillCurrent = () => !signal.aborted && pending === controller && current === live;
 		phase = 'pending';
 		try {
-			const id = await current.client.journalCreate(request, { enabled: true, signal, stillCurrent });
+			const id = await current.journalCreate(request, { enabled: true, signal, stillCurrent });
 			if (!stillCurrent()) return;
 			journalId = id;
 			code = name = '';
@@ -90,9 +108,9 @@
 	}
 </script>
 
-{#if data?.enabled === true}
+{#if enabled}
 	<div class="page">
-		<BankReconciliationPanel enabled {scope} ledger={data.ledger ?? data.snapshot?.ledger} />
+		<BankReconciliationPanel enabled {scope} {ledger} />
 		{#if live}
 			<Card title={copy.title}>
 				<div class="journal" lang={$locale}>
