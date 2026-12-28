@@ -1,11 +1,11 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Badge, Button } from '$lib/components/ui';
-	import { locale, localeCode, type Locale } from '$lib/i18n';
+	import { Badge, Button, Card } from '$lib/components/ui';
+	import { locale, localeCode, t, type Locale } from '$lib/i18n';
 	import {
 		validateSuiteBindings,
-		type BindingChange, type ErpRecord, type SuiteReference, type VisibleReference,
+		type BindingChange, type ErpRecord, type SuiteApp, type SuiteReference, type VisibleReference,
 	} from './suiteBindings';
 
 	let {
@@ -39,9 +39,16 @@
 		},
 	} satisfies Record<Locale, Record<string, string>>;
 
-	const headingId = $props.id();
 	const copy = $derived({
 		...labels[$locale],
+		apps: {
+			MailSet: t('app.mail'),
+			DriveSet: t('app.drive'),
+			CalendarSet: t('app.calendar'),
+			PdfSet: t('suite.app.pdf.short'),
+			Approvals: t('app.approvals'),
+			ChatSet: t('app.chat'),
+		} satisfies Record<SuiteApp, string>,
 		number: new Intl.NumberFormat(localeCode()),
 		date: new Intl.DateTimeFormat(localeCode(), {
 			timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23',
@@ -49,6 +56,18 @@
 	});
 	const view = $derived(validateSuiteBindings(enabled, record, references));
 	const editable = $derived(view.kind === 'ready' && view.canManage && typeof onChange === 'function');
+	const editScope = $derived(editable && record?.access === 'granted'
+		? JSON.stringify([record.tenantId, record.companyId, record.recordId])
+		: null);
+	let panel: HTMLElement;
+
+	// The host owns edits. Only a focused action can carry over to a reused row.
+	$effect.pre(() => {
+		void editScope;
+		const focused = document.activeElement;
+		if (focused instanceof HTMLButtonElement && panel?.contains(focused)) panel.focus();
+	});
+
 	const status = $derived.by(() => {
 		if (view.kind !== 'ready') return copy.denied;
 		if (!view.rows.length) return copy.empty;
@@ -76,63 +95,59 @@
 </script>
 
 {#if view.kind !== 'off'}
-	<section lang={$locale} aria-labelledby={headingId}>
-		<h2 id={headingId}>{copy.title}</h2>
-		<p role="status" aria-live="polite" aria-atomic="true">{status}</p>
-		{#if view.kind === 'ready' && view.rows.length}
-			<ul>
-				{#each view.rows as row, index (row.kind === 'visible' ? `${row.app}:${row.itemId}` : index)}
-					<li>
-						{#if row.kind === 'tombstone'}
-							<span class="unavailable">{copy.hidden}</span>
-						{:else}
-							<div class="details">
-								<bdi>{row.label}</bdi>
-								<div class="metadata">
-									<span>{row.app}</span>
-									<span>{copy.updated} <time datetime={row.updatedAt}>{copy.date.format(Date.parse(row.updatedAt))} UTC</time></span>
+	<section lang={$locale} aria-label={copy.title} bind:this={panel} tabindex="-1">
+		<Card title={copy.title}>
+			<p role="status" aria-live="polite" aria-atomic="true">{status}</p>
+			{#if view.kind === 'ready' && view.rows.length}
+				<ul>
+					{#each view.rows as row, index (row.kind === 'visible' ? `${row.app}:${row.itemId}` : index)}
+						<li>
+							{#if row.kind === 'tombstone'}
+								<span class="unavailable">{copy.hidden}</span>
+							{:else}
+								{@const appLabel = copy.apps[row.app]}
+								<div class="details">
+									<bdi>{row.label}</bdi>
+									<div class="metadata">
+										<span>{appLabel}</span>
+										<span>{copy.updated} <time datetime={row.updatedAt}>{copy.date.format(Date.parse(row.updatedAt))} UTC</time></span>
+									</div>
 								</div>
-							</div>
-							<div class="actions">
-								{#if row.linked}
-									<Badge variant="success" dot label={copy.linked} />
-								{:else if !editable}
-									<span>{copy.available}</span>
-								{/if}
-								{#if editable}
-									{@const action = row.linked ? copy.unlink : copy.link}
-									<Button
-										variant={row.linked ? 'ghost' : 'secondary'}
-										aria-label={`${action} · ${row.app} · ${row.label}`}
-										onclick={() => requestChange(row)}
-									>{action}</Button>
-								{/if}
-							</div>
-						{/if}
-					</li>
-				{/each}
-			</ul>
-		{/if}
+								<div class="actions">
+									{#if row.linked}
+										<Badge variant="success" dot label={copy.linked} />
+									{:else if !editable}
+										<span>{copy.available}</span>
+									{/if}
+									{#if editable}
+										{@const action = row.linked ? copy.unlink : copy.link}
+										<Button
+											variant={row.linked ? 'ghost' : 'secondary'}
+											aria-label={`${action} · ${appLabel} · ${row.label}`}
+											onclick={() => requestChange(row)}
+										>{action}</Button>
+									{/if}
+								</div>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</Card>
 	</section>
 {/if}
 
 <style>
 	section {
-		background: var(--surface-card);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
 		line-height: var(--leading-normal);
 		overflow-wrap: anywhere;
 	}
-	h2, p, ul {
+	p, ul {
 		margin: 0;
 	}
-	h2 {
-		font-size: var(--text-lg);
-		font-weight: var(--weight-semibold);
-	}
 	p {
-		margin-block-start: var(--space-1);
 		font-variant-numeric: tabular-nums;
 	}
 	p, .metadata, .unavailable {

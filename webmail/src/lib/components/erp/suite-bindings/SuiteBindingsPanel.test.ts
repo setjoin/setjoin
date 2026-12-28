@@ -1,9 +1,9 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { localeCode, setLocale } from '$lib/i18n';
+import { localeCode, setLocale, type Locale } from '$lib/i18n';
 import SuiteBindingsPanel from './SuiteBindingsPanel.svelte';
-import type { BindingChange, ErpRecord, SuiteReference } from './suiteBindings';
+import { suiteApps, type BindingChange, type ErpRecord, type SuiteApp, type SuiteReference } from './suiteBindings';
 
 const record = {
 	tenantId: 'tenant-a', companyId: 'company-a', recordId: 'purchase-24',
@@ -17,6 +17,15 @@ const drive = {
 	...mail, app: 'DriveSet', itemId: 'file-8', label: 'Supplier terms.pdf',
 	updatedAt: '2026-12-27T22:45:00Z',
 } as const satisfies SuiteReference;
+
+const appNames = {
+	MailSet: { en: 'Mail', zh: '邮件', de: 'E-Mail' },
+	DriveSet: { en: 'Drive', zh: '云盘', de: 'Drive' },
+	CalendarSet: { en: 'Calendar', zh: '日历', de: 'Kalender' },
+	PdfSet: { en: 'PDF', zh: 'PDF', de: 'PDF' },
+	Approvals: { en: 'Approvals', zh: '流程', de: 'Genehmigungen' },
+	ChatSet: { en: 'Chat', zh: '聊天', de: 'Chat' },
+} satisfies Record<SuiteApp, Record<Locale, string>>;
 
 const request = vi.fn<typeof fetch>();
 
@@ -52,26 +61,75 @@ describe('SuiteBindingsPanel', () => {
 		expect(status).toHaveAttribute('aria-atomic', 'true');
 		expect(status).toHaveTextContent('No items are linked');
 
-		const apps = ['MailSet', 'DriveSet', 'CalendarSet', 'PdfSet', 'Approvals', 'ChatSet'] as const;
-		const references = apps.map(app => ({ ...mail, app, label: `Entry from ${app}`, linked: false }));
-		await rerender({ ...props, references });
-		expect(status).toHaveTextContent('Linked (0) · Available (6)');
-		for (const [index, row] of screen.getAllByRole('listitem').entries()) {
-			const app = apps[index];
-			expect(within(row).getByText(app)).toBeVisible();
-			await fireEvent.click(within(row).getByRole('button', { name: `Link · ${app} · Entry from ${app}` }));
-			expect(onChange).toHaveBeenNthCalledWith(index + 1, {
-				action: 'link', app, itemId: mail.itemId, recordId: record.recordId,
-			});
-		}
-		expect(onChange).toHaveBeenCalledTimes(6);
-		expect(status).toHaveTextContent('Linked (0)');
+		await rerender({ ...props, references: [{ ...mail, linked: false }] });
+		await fireEvent.click(screen.getByRole('button', { name: 'Link · Mail · Budget proposal' }));
+		expect(onChange).toHaveBeenCalledWith({
+			action: 'link', app: 'MailSet', itemId: mail.itemId, recordId: record.recordId,
+		});
+		expect(status).toHaveTextContent('Linked (0) · Available (1)');
 		await rerender({ ...props, references: [mail] });
 		expect(status).toHaveTextContent('Linked (1) · Available (0)');
-		await fireEvent.click(screen.getByRole('button', { name: 'Unlink · MailSet · Budget proposal' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Unlink · Mail · Budget proposal' }));
+		expect(onChange).toHaveBeenCalledTimes(2);
 		expect(onChange).toHaveBeenLastCalledWith({
 			action: 'unlink', app: 'MailSet', itemId: mail.itemId, recordId: record.recordId,
 		});
+	});
+
+	it.each([false, true])('localizes app and action names and preserves callback IDs (linked=%s)', async linked => {
+		const onChange = vi.fn<(change: BindingChange) => void>();
+		const references = suiteApps.map((app, index) => ({ ...mail, app, linked, label: `Entry ${index + 1}` }));
+		render(SuiteBindingsPanel, { enabled: true, record, references, onChange });
+		const rows = screen.getAllByRole('listitem');
+		expect(rows).toHaveLength(suiteApps.length);
+		expect(screen.getByRole('status')).toHaveTextContent(
+			linked ? 'Linked (6) · Available (0)' : 'Linked (0) · Available (6)',
+		);
+		const firstAction = within(rows[0]).getByRole('button');
+
+		for (const [language, link, unlink] of [
+			['en', 'Link', 'Unlink'],
+			['zh', '关联', '取消关联'],
+			['de', 'Verknüpfen', 'Verknüpfung lösen'],
+		] as const) {
+			firstAction.focus();
+			setLocale(language);
+			await tick();
+			expect(firstAction).toHaveFocus();
+			expect(onChange).not.toHaveBeenCalled();
+			const action = linked ? unlink : link;
+			for (const [index, row] of rows.entries()) {
+				const { app, label, itemId } = references[index];
+				const name = appNames[app][language];
+				expect(within(row).getByText(name)).toBeVisible();
+				if (name !== app) expect(row).not.toHaveTextContent(app);
+				const button = within(row).getByRole('button', { name: `${action} · ${name} · ${label}` });
+				expect(button.textContent?.trim()).toBe(action);
+				await fireEvent.click(button);
+				expect(onChange).toHaveBeenNthCalledWith(index + 1, {
+					action: linked ? 'unlink' : 'link', app, itemId, recordId: record.recordId,
+				});
+			}
+			expect(onChange).toHaveBeenCalledTimes(suiteApps.length);
+			onChange.mockClear();
+		}
+	});
+
+	it('returns focus to the panel when a reused item changes scope or loses edit rights', async () => {
+		const props = { enabled: true, onChange: vi.fn() };
+		const { rerender } = render(SuiteBindingsPanel, { ...props, record, references: [mail] });
+		const panel = screen.getByRole('region');
+		for (const next of [
+			{ ...record, companyId: 'company-b' },
+			{ ...record, companyId: 'company-b', recordId: 'purchase-25' },
+			{ ...record, companyId: 'company-b', recordId: 'purchase-25', canManage: false },
+		]) {
+			screen.getByRole('button').focus();
+			await rerender({ ...props, record: next, references: [{ ...mail, ...next }] });
+			expect(panel).toHaveFocus();
+		}
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(props.onChange).not.toHaveBeenCalled();
 	});
 
 	it('replaces stale subjects, filenames, accessible names and timestamps with identical tombstones', async () => {
@@ -90,6 +148,7 @@ describe('SuiteBindingsPanel', () => {
 		expect(status).toHaveTextContent('Linked (1) · Available (0) · Unavailable (1)');
 		expect(container.innerHTML).not.toContain(mail.label);
 		expect(container.innerHTML).not.toContain(mail.app);
+		expect(screen.queryByText(appNames.MailSet.en)).toBeNull();
 		expect(container.innerHTML).not.toContain(mail.updatedAt);
 		expect(screen.getByText(drive.label)).toBeVisible();
 
@@ -98,10 +157,10 @@ describe('SuiteBindingsPanel', () => {
 		expect(screen.getAllByText('Item unavailable')).toHaveLength(2);
 		const [first, second] = screen.getAllByRole('listitem');
 		expect(first.innerHTML).toBe(second.innerHTML);
-		expect(container.querySelector('button, a, time, [aria-label], [title]')).toBeNull();
+		expect(screen.getByRole('list').querySelector('button, a, time, [aria-label], [title]')).toBeNull();
 		for (const value of [
 			record.tenantId, record.companyId, record.recordId, 'Old subject', 'Old filename',
-			'Private author', 'Hidden preview', '00:05', '22:45',
+			'Private author', 'Hidden preview', '00:05', '22:45', appNames.MailSet.en, appNames.DriveSet.en,
 			...revoked.flatMap(item => [item.label, item.app, item.itemId, item.updatedAt]),
 		]) expect(container.innerHTML).not.toContain(value);
 		expect(onChange).not.toHaveBeenCalled();
@@ -140,6 +199,8 @@ describe('SuiteBindingsPanel', () => {
 			await tick();
 			expect(panel).toHaveAttribute('lang', language);
 			expect(panel).toHaveAccessibleName(heading);
+			expect(within(panel).getByRole('heading', { name: heading, level: 2 })).toBeVisible();
+			expect(within(panel).getByText(appNames.MailSet[language])).toBeVisible();
 			expect(status).toHaveTextContent(count);
 			expect(screen.getByText(hidden)).toBeVisible();
 			const expected = new Intl.DateTimeFormat(localeCode(), {
