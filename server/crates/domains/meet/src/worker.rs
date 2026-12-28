@@ -1,6 +1,5 @@
-//! `meet-reconcile` (#410): the Meet reconcile sweep, mirroring frozen Go's
-//! `meet.Worker` (`mailserver/internal/meet/worker*.go`) leg for leg on the
-//! worker credential. Every tick runs, in Go's order:
+//! `meet-reconcile` (#410) runs the Meet sweep on the worker credential.
+//! Each tick follows the original worker order:
 //!
 //! 1. the unconditional drain legs (never gated on a feature flag): recording
 //!    reconcile (DB-only legs, then the ListEgress legs when Egress is
@@ -12,8 +11,8 @@
 //!    `DeleteRoom` retries, breakout presence healing, the lost-webhook GC and
 //!    the captions healer.
 //!
-//! Writes are the same single statements or reducer calls Go issues; the one
-//! multi-statement transaction (recording ingest) is Go's own. The semantic
+//! Stale meetings and crashed caption sessions require conditional reducers.
+//! A store without these operations leaves the candidates for retry. The semantic
 //! export composer is nil in production Go, so a claimed export always
 //! completes failed with Go's fixed reason. The grace map of breakout absences
 //! is process-local. The host supplies typed worker and object storage operations.
@@ -256,9 +255,33 @@ pub trait MeetWorkerStore: Send + Sync {
         &self,
         stale_window_secs: i32,
     ) -> BoxFuture<'_, Result<Vec<StaleLiveMeeting>, String>>;
+    /// In one reducer, serialize with joins and recheck the meeting ID, room,
+    /// live state, absence of active participants and inactivity since the
+    /// latest creation, join or departure. Return false without terminal
+    /// effects if any check fails. A synthetic webhook cannot provide this.
+    fn finish_meeting_if_stale<'a>(
+        &'a self,
+        _observed: &'a StaleLiveMeeting,
+        _stale_window_secs: i32,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Err("atomic stale meeting cleanup unavailable".into()) })
+    }
+
+    /// Retained for older adapters only. Never use for reconciliation.
     fn emit_room_finished<'a>(&'a self, room: &'a str) -> BoxFuture<'a, Result<(), String>>;
     fn list_meetings_with_captions_on(&self)
         -> BoxFuture<'_, Result<Vec<CaptionsMeeting>, String>>;
+    /// One reducer must match the meeting, captionsOn and observed captionsSince
+    /// (including NULL), then clear and notify in the same transaction. A
+    /// mismatch returns false without changing the flag or emitting a push.
+    fn clear_captions_if_unchanged<'a>(
+        &'a self,
+        _observed: &'a CaptionsMeeting,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Err("atomic caption cleanup unavailable".into()) })
+    }
+
+    /// Retained for older adapters only. Never split the clear and push.
     fn clear_captions_flag(&self, meeting_id: i64) -> BoxFuture<'_, Result<(), String>>;
     fn notify_captions_off<'a>(
         &'a self,
@@ -897,25 +920,25 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 
     async fn gc_lost_webhooks(&self, live: &HashSet<String>) {
-        let rows = match self
-            .db
-            .list_stale_live_meetings(STALE_WINDOW_SECS as i32)
-            .await
-        {
+        let window = STALE_WINDOW_SECS as i32;
+        let rows = match self.db.list_stale_live_meetings(window).await {
             Ok(r) => r,
             Err(e) => return warn("lost-webhook query failed", e),
         };
-        for row in rows {
-            if live.contains(&row.room_name) {
-                continue;
-            }
-            if let Err(e) = self.db.emit_room_finished(&row.room_name).await {
-                warn("room_finished ingest failed", e);
-            }
-        }
+        finish_missing_meetings(&rows, live, window, |row, age| {
+            self.db.finish_meeting_if_stale(row, age)
+        })
+        .await;
     }
 
     async fn reconcile_captions(&self) {
+        // Observe the generation before polling ASR. A restart during or after
+        // that poll must never be mistaken for the session we saw missing.
+        let rows = match self.db.list_meetings_with_captions_on().await {
+            Ok(r) => r,
+            Err(e) => return warn("captions crashed-session query failed", e),
+        };
+        let now = now_secs();
         let sessions = if self.livekit.captions_configured() {
             match self.livekit.captions_status().await {
                 Ok(s) => s,
@@ -924,29 +947,10 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         } else {
             Vec::new()
         };
-        let live: HashSet<&String> = sessions.iter().collect();
-        let rows = match self.db.list_meetings_with_captions_on().await {
-            Ok(r) => r,
-            Err(e) => return warn("captions crashed-session query failed", e),
-        };
-        let now = now_secs();
-        let mut stale = Vec::new();
-        for row in &rows {
-            if !live.contains(&row.room_name) && row.since.is_none_or(|s| now - s > CAPTIONS_GRACE)
-            {
-                stale.push(row.id);
-            }
-        }
-        for id in stale {
-            if let Err(e) = self.db.clear_captions_flag(id).await {
-                warn("captions crashed-session flag-off failed", e);
-                continue;
-            }
-            let bot = format!("cc:{id}");
-            if let Err(e) = self.db.notify_captions_off(id, &bot).await {
-                warn("captions crashed-session push failed", e);
-            }
-        }
+        clear_missing_captions(&rows, &sessions, now, |row| {
+            self.db.clear_captions_if_unchanged(row)
+        })
+        .await;
         if sessions.is_empty() {
             return;
         }
@@ -971,6 +975,42 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 }
 
+async fn finish_missing_meetings<'a>(
+    rows: &'a [StaleLiveMeeting],
+    live: &HashSet<String>,
+    window: i32,
+    mut finish: impl FnMut(&'a StaleLiveMeeting, i32) -> BoxFuture<'a, Result<bool, String>>,
+) {
+    for row in rows {
+        if live.contains(&row.room_name) {
+            continue;
+        }
+        if let Err(e) = finish(row, window).await {
+            warn("conditional stale meeting cleanup failed", e);
+        }
+    }
+}
+
+async fn clear_missing_captions<'a>(
+    rows: &'a [CaptionsMeeting],
+    sessions: &[String],
+    now: f64,
+    mut clear: impl FnMut(&'a CaptionsMeeting) -> BoxFuture<'a, Result<bool, String>>,
+) {
+    let live: HashSet<_> = sessions.iter().collect();
+    for row in rows {
+        let overdue = row
+            .since
+            .is_none_or(|s| s.is_finite() && now - s > CAPTIONS_GRACE);
+        if !overdue || live.contains(&row.room_name) {
+            continue;
+        }
+        if let Err(e) = clear(row).await {
+            warn("conditional caption cleanup failed", e);
+        }
+    }
+}
+
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -984,6 +1024,66 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_meetings_keep_the_room_and_window_for_the_final_recheck() {
+        let meeting = |id, room: &str| StaleLiveMeeting {
+            id,
+            room_name: room.into(),
+        };
+        let rows = [
+            meeting(1, "live"),
+            meeting(2, "rejoined"),
+            meeting(3, "unavailable"),
+            meeting(4, "idle"),
+        ];
+        let live = HashSet::from(["live".to_owned()]);
+        let mut calls = Vec::new();
+        finish_missing_meetings(&rows, &live, 600, |row, window| {
+            calls.push((row.id, row.room_name.as_str(), window));
+            Box::pin(async move {
+                match row.id {
+                    2 => Ok(false), // Rejoined since selection.
+                    3 => Err("retry".into()),
+                    _ => Ok(true),
+                }
+            })
+        })
+        .await;
+        assert_eq!(
+            calls,
+            [
+                (2, "rejoined", 600),
+                (3, "unavailable", 600),
+                (4, "idle", 600)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn caption_cleanup_preserves_the_observed_generation_even_on_a_restart() {
+        let caption = |id, room: &str, since| CaptionsMeeting {
+            id,
+            room_name: room.into(),
+            since,
+        };
+        let rows = [
+            caption(1, "live", Some(1.0)),
+            caption(2, "starting", Some(40.0)),
+            caption(3, "restarted", Some(12.125)),
+            caption(4, "legacy", None),
+            caption(5, "invalid", Some(f64::NEG_INFINITY)),
+        ];
+        let mut calls = Vec::new();
+        clear_missing_captions(&rows, &["live".into()], 100.0, |row| {
+            calls.push((row.id, row.since));
+            // The restarted session has a different generation at write time.
+            let current = if row.id == 3 { Some(99.0) } else { None };
+            Box::pin(async move { Ok(row.since == current) })
+        })
+        .await;
+        assert_eq!(calls, [(3, Some(12.125)), (4, None)]);
+    }
 
     #[test]
     fn recording_filename_replaces_slashes_and_preserves_valid_titles() {

@@ -32,7 +32,7 @@ pub struct LiveKit {
     asr_url: String,
     asr_token: String,
     s3: EgressS3,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
 }
 
 /// Go's `meet.EgressS3`: the staging sink the recording start embeds
@@ -87,8 +87,9 @@ impl EgressS3 {
             value("S3_SECURE", "MINIO_SECURE", "false").as_str(),
             "true" | "True" | "TRUE" | "1" | "t" | "T"
         );
+        let local = format!("{}:9000", std::net::Ipv4Addr::LOCALHOST);
         Self::from_values(
-            &value("S3_ENDPOINT", "MINIO_ENDPOINT", "127.0.0.1:9000"),
+            &value("S3_ENDPOINT", "MINIO_ENDPOINT", &local),
             secure,
             &value("S3_ACCESS_KEY", "MINIO_ACCESS_KEY", ""),
             &value("S3_SECRET_KEY", "MINIO_SECRET_KEY", ""),
@@ -126,7 +127,7 @@ impl LiveKit {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
-                .expect("static HTTP client"),
+                .ok(),
         }
     }
 
@@ -168,9 +169,12 @@ impl LiveKit {
         Self::new("", "", "", false, false)
     }
 
-    /// Go's `Config.Configured()`: all three LIVEKIT_* values are set.
+    /// All three LIVEKIT_* values are set and the HTTP client is available.
     pub fn configured(&self) -> bool {
-        !self.key.is_empty() && !self.secret.is_empty() && !self.url.is_empty()
+        self.client.is_some()
+            && !self.key.is_empty()
+            && !self.secret.is_empty()
+            && !self.url.is_empty()
     }
 
     /// Go builds an `EgressController` only when configured and enabled.
@@ -191,6 +195,10 @@ impl LiveKit {
         } else {
             self.url.clone()
         }
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, ()> {
+        self.client.as_ref().ok_or(())
     }
 
     fn sign(&self, claims: &Value) -> Result<String, ()> {
@@ -298,7 +306,8 @@ impl LiveKit {
             .sign(&Value::Object(claims))
             .map_err(|()| PeripheralError::Failed)?;
         let response = self
-            .client
+            .client()
+            .map_err(|()| PeripheralError::Failed)?
             .post(format!(
                 "{}/twirp/livekit.{service}/{method}",
                 self.http_url().trim_end_matches('/')
@@ -319,6 +328,9 @@ impl LiveKit {
             .bytes()
             .await
             .map_err(|_| PeripheralError::Failed)?;
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(PeripheralError::Failed);
+        }
         if status.is_success() {
             return Ok(bytes);
         }
@@ -355,16 +367,14 @@ impl LiveKit {
                 }),
             )
             .await?;
-        Ok(out
-            .get("egressId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned())
+        egress_id(&out)
+            .map(str::to_owned)
+            .map_err(|()| PeripheralError::Failed)
     }
 
     async fn asr(&self, path: &str, body: Value) -> Result<u16, ()> {
         let mut request = self
-            .client
+            .client()?
             .post(format!("{}{path}", self.asr_url))
             .header("content-type", "application/json")
             .body(body.to_string());
@@ -449,7 +459,7 @@ impl LiveKit {
             )
             .await
             .map_err(|_| ())?;
-        Ok(names(&out, "rooms", "name"))
+        names(&out, "rooms", "name")
     }
 
     /// Go's `ListParticipants`: identities connected to one room.
@@ -463,7 +473,7 @@ impl LiveKit {
             )
             .await
             .map_err(|_| ())?;
-        Ok(names(&out, "participants", "identity"))
+        names(&out, "participants", "identity")
     }
 
     /// Go's `ListEgress` projection: `(egress id, active, start unix ns)`. The
@@ -478,20 +488,13 @@ impl LiveKit {
             )
             .await
             .map_err(|_| ())?;
-        // ProtoJSON can omit an empty repeated field. Any incomplete list
-        // could otherwise make the worker declare a live recording vanished.
-        let root = out.as_object().ok_or(())?;
-        if root.is_empty() {
-            return Ok(Vec::new());
-        }
-        let items = root.get("items").and_then(Value::as_array).ok_or(())?;
-        items.iter().map(egress_entry).collect()
+        proto_list(&out, "items")?.iter().map(egress_entry).collect()
     }
 
     /// The bot probes its own configured FunASR endpoint with the recognition dialer.
     pub async fn captions_ready(&self) -> Result<(), ()> {
         let response = self
-            .client
+            .client()?
             .get(format!("{}/readyz", self.asr_url))
             .bearer_auth(&self.asr_token)
             .send()
@@ -502,7 +505,7 @@ impl LiveKit {
 
     /// Go's `httpCaptionsClient.Status`: rooms the bot is captioning.
     pub async fn captions_status(&self) -> Result<Vec<String>, ()> {
-        let mut request = self.client.get(format!("{}/status", self.asr_url));
+        let mut request = self.client()?.get(format!("{}/status", self.asr_url));
         if !self.asr_token.is_empty() {
             request = request.bearer_auth(&self.asr_token);
         }
@@ -511,15 +514,7 @@ impl LiveKit {
             return Err(());
         }
         let bytes = response.bytes().await.map_err(|_| ())?;
-        let v: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        Ok(v.get("rooms")
-            .and_then(Value::as_array)
-            .map(|r| {
-                r.iter()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default())
+        caption_rooms(&bytes)
     }
 
     /// Go's `webhook.Receive`: HS256 token from the configured key pair
@@ -802,12 +797,12 @@ const STATUS: [&str; 7] = [
     "EGRESS_LIMIT_REACHED",
 ];
 
+fn egress_id(item: &Value) -> Result<&str, ()> {
+    identifier(item.get("egressId").ok_or(())?)
+}
+
 fn egress_entry(item: &Value) -> Result<(String, bool, i64), ()> {
-    let id = item
-        .get("egressId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty() && id.trim() == *id)
-        .ok_or(())?;
+    let id = egress_id(item)?;
     let status = match item.get("status") {
         None => 0, // ProtoJSON omits EGRESS_STARTING.
         Some(Value::String(name)) => STATUS.iter().position(|s| *s == name).ok_or(())?,
@@ -898,33 +893,162 @@ fn egress_info(pairs: &Pairs) -> Result<EgressInfo, ()> {
 
 pub use setjoin_contracts::ids::parse_uuid;
 
-fn names(v: &Value, list: &str, field: &str) -> Vec<String> {
-    v.get(list)
+// Identifiers must match subsequent lookups exactly. Never normalize a bad
+// identifier into a different room, participant or recording.
+fn identifier(value: &Value) -> Result<&str, ()> {
+    value
+        .as_str()
+        .filter(|id| !id.is_empty() && id.trim() == *id && !id.chars().any(char::is_control))
+        .ok_or(())
+}
+
+// LiveKit can omit the sole repeated field in an empty ProtoJSON response.
+// A different envelope or one malformed entry invalidates the entire snapshot.
+fn proto_list<'a>(v: &'a Value, list: &str) -> Result<&'a [Value], ()> {
+    let root = v.as_object().ok_or(())?;
+    match root.get(list) {
+        Some(Value::Array(items)) if root.len() == 1 => Ok(items),
+        None if root.is_empty() => Ok(&[]),
+        _ => Err(()),
+    }
+}
+
+fn names(v: &Value, list: &str, field: &str) -> Result<Vec<String>, ()> {
+    proto_list(v, list)?
+        .iter()
+        .map(|item| identifier(item.get(field).ok_or(())?).map(str::to_owned))
+        .collect()
+}
+
+fn caption_rooms(bytes: &[u8]) -> Result<Vec<String>, ()> {
+    // ASR always sends an explicit rooms array, including when idle.
+    let v: Value = setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())?;
+    v.as_object()
+        .filter(|root| root.len() == 1)
+        .and_then(|root| root.get("rooms"))
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .map(|x| {
-                    x.get(field)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned()
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        .ok_or(())?
+        .iter()
+        .map(|room| identifier(room).map(str::to_owned))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn list_egress_rejects_incomplete_snapshots_and_accepts_the_next_lookup() {
+    async fn twirp_responses(
+        path: &'static str,
+        replies: impl Iterator<Item = &'static str> + Send + 'static,
+    ) -> (LiveKit, tokio::task::JoinHandle<()>) {
         use http_body_util::{BodyExt, Full};
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
         use std::{convert::Infallible, net::Ipv4Addr};
 
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            for body in replies {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| async move {
+                        assert_eq!(req.uri().path(), path);
+                        req.into_body().collect().await.unwrap();
+                        Ok::<_, Infallible>(hyper::Response::new(Full::new(
+                            bytes::Bytes::from_static(body.as_bytes()),
+                        )))
+                    },
+                );
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        (LiveKit::new("k", "s", &url, true, false), peer)
+    }
+
+    #[tokio::test]
+    async fn recording_start_requires_a_usable_egress_id() {
+        let invalid = [
+            "{}",
+            r#"{"egressId":null}"#,
+            r#"{"egressId":42}"#,
+            r#"{"egressId":""}"#,
+            r#"{"egressId":" \t"}"#,
+            r#"{"egressId":" EG_live"}"#,
+            r#"{"egressId":"EG_one","egressId":"EG_two"}"#,
+        ];
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/StartRoomCompositeEgress",
+            invalid.into_iter().chain([r#"{"egressId":"EG_live"}"#]),
+        )
+        .await;
+        for body in invalid {
+            assert_eq!(
+                client.start_room_composite("main", "file.mp4").await,
+                Err(PeripheralError::Failed),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            client.start_room_composite("main", "file.mp4").await,
+            Ok("EG_live".into())
+        );
+        peer.await.unwrap();
+    }
+
+    #[test]
+    fn livekit_lists_distinguish_empty_from_incomplete_snapshots() {
+        for (list, field) in [("rooms", "name"), ("participants", "identity")] {
+            let read = |v: Value| names(&v, list, field);
+            assert_eq!(read(json!({})), Ok(vec![]));
+            assert_eq!(read(json!({(list): []})), Ok(vec![]));
+            assert!(read(json!({(list): [], "error": "partial"})).is_err());
+            let valid = json!({(field): "main"});
+            assert_eq!(read(json!({(list): [valid]})), Ok(vec!["main".into()]));
+            for bad in [json!(null), json!([]), json!({"error": "unavailable"})] {
+                assert!(read(bad).is_err());
+            }
+            for bad in [json!(null), json!({}), json!("main")] {
+                assert!(read(json!({(list): bad})).is_err());
+                assert!(read(json!({(list): [valid, bad]})).is_err());
+            }
+            for id in [json!(null), json!(7), json!(""), json!(" "), json!(" main")] {
+                assert!(read(json!({(list): [valid, {(field): id}]})).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn captions_require_an_explicit_complete_room_list() {
+        for bad in [
+            "{}",
+            "null",
+            r#"{"rooms":null}"#,
+            r#"{"rooms":{}}"#,
+            r#"{"rooms":[],"error":"partial"}"#,
+            r#"{"rooms":["main",null]}"#,
+            r#"{"rooms":["main",42]}"#,
+            r#"{"rooms":["main",""]}"#,
+            r#"{"rooms":["main"," \t"]}"#,
+            r#"{"rooms":["main"],"rooms":[]}"#,
+        ] {
+            assert!(caption_rooms(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(caption_rooms(br#"{"rooms":[]}"#), Ok(vec![]));
+        assert_eq!(
+            caption_rooms(br#"{"rooms":["main","child"]}"#),
+            Ok(vec!["main".into(), "child".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn list_egress_rejects_incomplete_snapshots_and_accepts_the_next_lookup() {
         let invalid = [
             r#"{"items":[{"egressId":"EG_live""#,
             "null",
@@ -944,30 +1068,11 @@ mod tests {
             {"egressId":"EG_starting","updatedAt":42},
             {"egressId":"EG_done","status":3}
         ]}"#;
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let peer = tokio::spawn(async move {
-            for body in invalid.into_iter().chain([valid, "{}", r#"{"items":[]}"#]) {
-                let (socket, _) = listener.accept().await.unwrap();
-                let service = service_fn(
-                    move |req: hyper::Request<hyper::body::Incoming>| async move {
-                        assert_eq!(req.uri().path(), "/twirp/livekit.Egress/ListEgress");
-                        req.into_body().collect().await.unwrap();
-                        Ok::<_, Infallible>(hyper::Response::new(Full::new(
-                            bytes::Bytes::from_static(body.as_bytes()),
-                        )))
-                    },
-                );
-                hyper::server::conn::http1::Builder::new()
-                    .keep_alive(false)
-                    .serve_connection(TokioIo::new(socket), service)
-                    .await
-                    .unwrap();
-            }
-        });
-        let client = LiveKit::new("k", "s", &url, true, false);
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/ListEgress",
+            invalid.into_iter().chain([valid, "{}", r#"{"items":[]}"#]),
+        )
+        .await;
         for body in invalid {
             assert!(client.list_egress().await.is_err(), "{body}");
         }
@@ -986,17 +1091,17 @@ mod tests {
 
     #[test]
     fn egress_s3_does_not_double_prepend_scheme() {
-        let http = EgressS3::from_values("http://127.0.0.1:9000", false, "a", "b", "c");
-        assert_eq!(http.endpoint, "http://127.0.0.1:9000");
+        let http = EgressS3::from_values("http://s3.example.com:9000", false, "a", "b", "c");
+        assert_eq!(http.endpoint, "http://s3.example.com:9000");
 
         let https = EgressS3::from_values("https://s3.example.com:9000", false, "a", "b", "c");
         assert_eq!(https.endpoint, "https://s3.example.com:9000");
 
-        let upper = EgressS3::from_values("HTTP://127.0.0.1:9000", true, "a", "b", "c");
-        assert_eq!(upper.endpoint, "HTTP://127.0.0.1:9000");
+        let upper = EgressS3::from_values("HTTP://s3.example.com:9000", true, "a", "b", "c");
+        assert_eq!(upper.endpoint, "HTTP://s3.example.com:9000");
 
-        let bare_insecure = EgressS3::from_values("127.0.0.1:9000", false, "a", "b", "c");
-        assert_eq!(bare_insecure.endpoint, "http://127.0.0.1:9000");
+        let bare_insecure = EgressS3::from_values("s3.example.com:9000", false, "a", "b", "c");
+        assert_eq!(bare_insecure.endpoint, "http://s3.example.com:9000");
 
         let bare_secure = EgressS3::from_values("s3.example.com:9000", true, "a", "b", "c");
         assert_eq!(bare_secure.endpoint, "https://s3.example.com:9000");
@@ -1005,7 +1110,9 @@ mod tests {
     #[tokio::test]
     async fn captions_ready_probes_readyz_status() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             for code in ["200 OK", "500 Internal Server Error"] {
@@ -1017,8 +1124,7 @@ mod tests {
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         });
-        let lk = LiveKit::new("k", "s", "http://127.0.0.1:1", false, true)
-            .with_asr(&format!("http://{addr}"), "asr-tok");
+        let lk = LiveKit::unconfigured().with_asr(&format!("http://{addr}"), "asr-tok");
         assert!(lk.captions_ready().await.is_ok());
         assert!(lk.captions_ready().await.is_err());
         let _ = srv.await;
