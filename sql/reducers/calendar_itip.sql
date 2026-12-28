@@ -186,21 +186,24 @@ CREATE OR REPLACE FUNCTION calendar_process_itip_reply(
   p_sequence        INT DEFAULT 0,
   p_mailbox_id      BIGINT DEFAULT NULL,
   p_recurrence_id   TIMESTAMPTZ DEFAULT NULL
-) RETURNS JSONB AS $$
+) RETURNS JSONB SET search_path = pg_catalog, public AS $$
 DECLARE
-  v_sequence    integer;
-  v_exdate      timestamptz[];
-  v_event_id    BIGINT;
-  v_calendar_id BIGINT;
-  v_account_id  BIGINT;
+  v_master            public.calendar_events%ROWTYPE;
+  v_override_sequence integer;
+  v_override_status   text;
+  v_occ_end           timestamptz;
+  v_attendee_id       bigint;
+  v_event_id          BIGINT;
+  v_calendar_id       BIGINT;
+  v_account_id        BIGINT;
 BEGIN
   IF p_mailbox_id IS NOT NULL THEN
-    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+    PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
     -- p_mailbox_id (when a JMAP caller ever supplies it) is a mailbox id, so scope by
     -- mb.id, consistent with the c.mailbox_id = p_mailbox_id filter used just below.
-    PERFORM 1 FROM calendar_events ce
-    JOIN calendars c ON c.id = ce.calendar_id
-    JOIN mailboxes mb ON mb.id = c.mailbox_id
+    PERFORM 1 FROM public.calendar_events ce
+    JOIN public.calendars c ON c.id = ce.calendar_id
+    JOIN public.mailboxes mb ON mb.id = c.mailbox_id
     WHERE ce.uid = p_uid AND mb.id = p_mailbox_id;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'Event not found' USING ERRCODE = 'BZ001';
@@ -208,12 +211,12 @@ BEGIN
   END IF;
 
   SELECT ce.id, c.id, c.mailbox_id INTO v_event_id, v_calendar_id, v_account_id
-  FROM calendars c
-  JOIN calendar_events ce ON ce.calendar_id = c.id
+  FROM public.calendars c
+  JOIN public.calendar_events ce ON ce.calendar_id = c.id
   WHERE ce.uid = p_uid
     AND ce.recurrence_override IS NULL
     AND (ce.is_meeting OR EXISTS (
-      SELECT 1 FROM event_attendees ea WHERE ea.event_id = ce.id
+      SELECT 1 FROM public.event_attendees ea WHERE ea.event_id = ce.id
         AND lower(ea.email) = lower(p_attendee_email)))
     AND (p_mailbox_id IS NULL OR c.mailbox_id = p_mailbox_id)
   ORDER BY
@@ -231,11 +234,11 @@ BEGIN
     RETURN jsonb_build_object('type', 'notFound', 'description', 'No matching event for UID');
   END IF;
 
-  PERFORM 1 FROM mailboxes WHERE id = v_account_id FOR KEY SHARE;
-  PERFORM 1 FROM calendars WHERE id = v_calendar_id AND mailbox_id = v_account_id FOR SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id = v_account_id FOR KEY SHARE;
+  PERFORM 1 FROM public.calendars WHERE id = v_calendar_id AND mailbox_id = v_account_id FOR SHARE;
 
   IF FOUND THEN
-    SELECT sequence, exdate INTO v_sequence, v_exdate FROM calendar_events
+    SELECT * INTO v_master FROM public.calendar_events
     WHERE id = v_event_id AND calendar_id = v_calendar_id AND uid = p_uid
       AND recurrence_override IS NULL
     FOR NO KEY UPDATE;
@@ -264,22 +267,85 @@ BEGIN
   IF p_recurrence_id IS NOT NULL THEN
     -- Both edits and cancellations add EXDATE. A surviving exact override
     -- takes precedence. Never apply an occurrence reply to the entire series.
-    SELECT id, sequence INTO v_event_id, v_sequence FROM calendar_events
+    SELECT id, sequence, status INTO v_event_id, v_override_sequence, v_override_status
+      FROM public.calendar_events
      WHERE calendar_id = v_calendar_id AND uid = p_uid
-       AND recurrence_override = p_recurrence_id AND status <> 'cancelled'
+       AND recurrence_override = p_recurrence_id
      FOR NO KEY UPDATE;
-    IF NOT FOUND THEN
-      RETURN jsonb_build_object('ignored', true, 'reason',
-        CASE WHEN p_recurrence_id = ANY(coalesce(v_exdate, '{}')) THEN 'cancelled_occurrence'
-             ELSE 'unknown_occurrence' END);
+    IF v_master.status = 'cancelled' OR v_override_status = 'cancelled'
+       OR (v_event_id IS NULL AND p_recurrence_id = ANY(v_master.exdate)) THEN
+      RETURN jsonb_build_object('ignored', true, 'reason', 'cancelled_occurrence');
     END IF;
   END IF;
-  IF coalesce(p_sequence, 0) < v_sequence THEN
+  IF coalesce(p_sequence, 0) < coalesce(v_override_sequence, v_master.sequence) THEN
     RETURN jsonb_build_object('ignored', true, 'reason', 'stale_sequence');
   END IF;
 
-  IF p_status IN ('accepted', 'tentative', 'declined') THEN
-    UPDATE event_attendees SET
+  IF p_status IS NULL OR p_status NOT IN ('accepted', 'tentative', 'declined') THEN
+    -- Preserve the existing no-op response for an already stored event.
+    IF v_event_id IS NOT NULL THEN
+      RETURN jsonb_build_object('eventId', v_event_id::TEXT, 'processed', TRUE);
+    END IF;
+    RETURN jsonb_build_object('ignored', true, 'reason', 'unknown_occurrence');
+  END IF;
+
+  IF p_recurrence_id IS NOT NULL AND v_event_id IS NULL THEN
+    -- The locked master serializes first replies with edits and cancellations.
+    -- Verify the responder and the exact scheduled instant before detaching it.
+    SELECT id INTO v_attendee_id FROM public.event_attendees
+     WHERE event_id = v_master.id AND lower(email) = lower(p_attendee_email)
+     FOR SHARE;
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('ignored', true, 'reason', 'unknown_attendee');
+    END IF;
+
+    IF v_master.component_type <> 'VEVENT' OR NOT isfinite(p_recurrence_id)
+       OR (nullif(btrim(v_master.rrule), '') IS NULL AND coalesce(cardinality(v_master.rdate), 0) = 0) THEN
+      RETURN jsonb_build_object('ignored', true, 'reason', 'unknown_occurrence');
+    END IF;
+    BEGIN
+      SELECT occ_end INTO v_occ_end
+        FROM public.expand_recurrence_tz(v_master.start_at, v_master.end_at, v_master.rrule,
+          p_recurrence_id, p_recurrence_id + interval '1 second', v_master.timezone,
+          v_master.rdate, v_master.exdate)
+       WHERE occ_start = p_recurrence_id;
+    EXCEPTION WHEN data_exception THEN
+      -- Invalid stored timing or an instant beyond the expansion bound.
+      RETURN jsonb_build_object('ignored', true, 'reason', 'unknown_occurrence');
+    END;
+    IF v_occ_end IS NULL THEN
+      RETURN jsonb_build_object('ignored', true, 'reason', 'unknown_occurrence');
+    END IF;
+
+    -- A REPLY changes tracking only. Keep the organizer's revision and
+    -- replace the generated slot with a single instance at the same time.
+    UPDATE public.calendar_events SET
+      exdate = array_append(exdate, p_recurrence_id),
+      jmap_state = jmap_state + 1, updated_at = now(), etag = generate_etag()
+    WHERE id = v_master.id AND calendar_id = v_calendar_id;
+
+    INSERT INTO public.calendar_events (
+      calendar_id, uid, component_type, title, description, location, url,
+      start_at, end_at, all_day, timezone, status, transp, priority,
+      is_meeting, meeting_url, organizer_email, organizer_name, color, classification, valarm,
+      recurrence_override, parent_event_uid, etag, jmap_state, sequence
+    ) VALUES (
+      v_calendar_id, v_master.uid, v_master.component_type, v_master.title,
+      v_master.description, v_master.location, v_master.url,
+      p_recurrence_id, v_occ_end, v_master.all_day, v_master.timezone,
+      v_master.status, v_master.transp, v_master.priority,
+      v_master.is_meeting, v_master.meeting_url, v_master.organizer_email, v_master.organizer_name,
+      v_master.color, v_master.classification, v_master.valarm,
+      p_recurrence_id, v_master.uid, generate_etag(), 1, v_master.sequence
+    ) RETURNING id INTO v_event_id;
+
+    INSERT INTO public.event_attendees (event_id, email, name, role, status, rsvp)
+    SELECT v_event_id, ea.email,
+           CASE WHEN ea.id = v_attendee_id THEN coalesce(p_attendee_name, ea.name) ELSE ea.name END,
+           ea.role, CASE WHEN ea.id = v_attendee_id THEN p_status ELSE ea.status END, ea.rsvp
+      FROM public.event_attendees ea WHERE ea.event_id = v_master.id;
+  ELSE
+    UPDATE public.event_attendees SET
       status = p_status,
       name = COALESCE(p_attendee_name, name)
     WHERE event_id = v_event_id AND lower(email) = lower(p_attendee_email);
@@ -288,22 +354,22 @@ BEGIN
       RETURN jsonb_build_object('ignored', true, 'reason', 'unknown_attendee');
     END IF;
 
-    UPDATE calendar_events SET
+    UPDATE public.calendar_events SET
       jmap_state = jmap_state + 1,
       updated_at = now(),
       etag = generate_etag()
     WHERE id = v_event_id AND calendar_id = v_calendar_id;
-
-    PERFORM app_notify(
-      'calendar:' || v_account_id,
-      json_build_object(
-        'event', 'itip_reply',
-        'event_id', v_event_id,
-        'attendee', p_attendee_email,
-        'status', p_status
-      )::text
-    );
   END IF;
+
+  PERFORM app_notify(
+    'calendar:' || v_account_id,
+    json_build_object(
+      'event', 'itip_reply',
+      'event_id', v_event_id,
+      'attendee', p_attendee_email,
+      'status', p_status
+    )::text
+  );
 
   RETURN jsonb_build_object('eventId', v_event_id::TEXT, 'processed', TRUE);
 END;

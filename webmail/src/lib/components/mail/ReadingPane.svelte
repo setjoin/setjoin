@@ -2,6 +2,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { composeStore } from '$lib/stores/compose';
 	import { beginSend, sendBlocked, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import {
 		IconButton,
@@ -497,8 +498,15 @@
 
 	function handleScheduleReply() {
 		if (composeDisabled || replyBusy) return;
+		const text = replyText.trim();
+		const existingIds = $composeStore.sessions.map((session) => session.id);
+		onScheduleReply(text);
+		// The callback returns void. Only a newly opened composer confirms the handoff.
+		const opened = $composeStore.sessions.some(({ id, opts }) =>
+			!existingIds.includes(id) && opts.replyTo === email.id && opts.body === text
+		);
+		if (!opened) return;
 		replySuggestions = [];
-		onScheduleReply(replyText.trim());
 		replyText = '';
 	}
 </script>

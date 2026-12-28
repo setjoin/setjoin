@@ -10,7 +10,8 @@
 //! recomputed result. Defined-name expansions are memoized per caller sheet
 //! and bounded by a hard work budget; circular dependencies are tracked
 //! internally and reported through `RecalcReport::cycle_cells`. With iteration
-//! disabled, they cache the native Excel error `#VALUE!`.
+//! disabled, ordinary self-references confined to IF results block only when
+//! read. Actual cycles cache the native Excel error `#VALUE!`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -85,6 +86,9 @@ pub(crate) struct CalcState {
     /// workbook opened from XLSX starts false, so stale `<v>` caches can never
     /// satisfy an incremental calculation on their own.
     pub(crate) has_calculated: bool,
+    /// Active IF self-reads from the last calculation of each cell. A clean
+    /// cycle must still block dirty consumers, even through IFERROR.
+    pub(crate) conditional_cycles: BTreeSet<(usize, CellAddr)>,
     /// Cells changed since the last calculation whose dependents may be dirty.
     pub(crate) dirty_cells: BTreeSet<(usize, CellAddr)>,
     /// Case-folded defined names changed since the last calculation.
@@ -105,6 +109,10 @@ pub(crate) struct CalcState {
 }
 
 impl CalcState {
+    fn invalidate_conditional_cycles(&mut self) {
+        self.dirty_cells.append(&mut self.conditional_cycles);
+    }
+
     pub(crate) fn is_clean(&self) -> bool {
         self.has_calculated
             && self.dirty_cells.is_empty()
@@ -131,6 +139,7 @@ impl CalcState {
 /// Shift pending dirty cell sheet indices after inserting a worksheet at
 /// `inserted_at`.
 pub(crate) fn shift_dirty_sheet_indices(state: &mut CalcState, inserted_at: usize) {
+    state.invalidate_conditional_cycles();
     state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
@@ -152,6 +161,7 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
     if from == to {
         return;
     }
+    state.invalidate_conditional_cycles();
     state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
@@ -174,6 +184,7 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
 
 /// Remove pending dirty state for `deleted_sheet` and decrement higher sheet indices.
 pub(crate) fn remove_dirty_sheet_index(state: &mut CalcState, deleted_sheet: usize) {
+    state.conditional_cycles.clear(); // Sheet deletion forces a full calculation.
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
     for (sheet_index, address) in old {
@@ -248,6 +259,7 @@ pub(crate) fn transform_dirty_for_grid_edit(
     sheet_index: usize,
     edit: GridEdit,
 ) {
+    state.invalidate_conditional_cycles();
     // Shift explicit array-anchor metadata with the grid edit and clear
     // runtime spill coordinates (which must be recomputed after grid moves).
     let old_anchors = std::mem::take(&mut state.array_anchors);
@@ -440,6 +452,9 @@ struct NameExpansion {
 
 #[derive(Default)]
 struct Collected {
+    caller: Option<(usize, CellAddr)>,
+    in_if_result: bool,
+    requires_self: bool,
     runtime: RuntimeDependency,
     uses_sheet_layout: bool,
     regions: BTreeSet<Region>,
@@ -493,6 +508,13 @@ impl NameInterner {
 }
 
 impl Collected {
+    fn record_region(&mut self, region: Region) {
+        if let Some((sheet, address)) = self.caller {
+            self.requires_self |= region.sheet == sheet && region.contains(address);
+        }
+        self.regions.insert(region);
+    }
+
     fn merge_cycle(&mut self, index: Option<usize>) {
         let Some(index) = index else {
             return;
@@ -652,6 +674,7 @@ fn charge_reverse_entry(entries: &mut usize, collector: &mut Collector) -> Resul
 }
 
 struct GraphNode {
+    conditional_self: bool,
     runtime: RuntimeDependency,
     uses_sheet_layout: bool,
     uses_caller_cell: bool,
@@ -746,7 +769,13 @@ impl ExpansionContext<'_> {
                 let workbook = self.workbook;
                 if let Some(region) = resolve_reference_region(reference, context_sheet, workbook) {
                     self.collector.charge(1)?;
-                    output.regions.insert(region);
+                    // Ordinary references use the evaluator's pending-target
+                    // hook. Keep every region for invalidation and accounting.
+                    if output.in_if_result {
+                        output.regions.insert(region);
+                    } else {
+                        output.record_region(region);
+                    }
                 }
                 Ok(())
             }
@@ -758,7 +787,7 @@ impl ExpansionContext<'_> {
                 if let (Some(target_sheet), Ok(addr)) = (target_sheet, CellAddr::new(*row, *column))
                 {
                     self.collector.charge(1)?;
-                    output.regions.insert(Region {
+                    output.record_region(Region {
                         sheet: target_sheet,
                         row_start: addr.row(),
                         row_end: addr.row(),
@@ -800,7 +829,7 @@ impl ExpansionContext<'_> {
                     context_sheet,
                     self.caller_cell,
                 ) {
-                    output.regions.insert(Region {
+                    output.record_region(Region {
                         sheet: target_sheet,
                         row_start: start.row(),
                         row_end: end.row(),
@@ -870,6 +899,16 @@ impl ExpansionContext<'_> {
         output: &mut Collected,
     ) -> Result<()> {
         let upper = name.to_ascii_uppercase();
+        if upper == "IF" && matches!(args.len(), 2 | 3) {
+            self.collect_expression(&args[0], context_sheet, depth + 1, output)?;
+            let outer = output.in_if_result;
+            output.in_if_result = true;
+            for branch in &args[1..] {
+                self.collect_expression(branch, context_sheet, depth + 1, output)?;
+            }
+            output.in_if_result = outer;
+            return Ok(());
+        }
         if !crate::eval::is_builtin(&upper) {
             self.collect_name(name, context_sheet, depth, output)?;
         }
@@ -918,6 +957,7 @@ impl ExpansionContext<'_> {
                     |cost| self.collector.charge(cost),
                     &mut output.used_tables,
                 )? {
+                    output.requires_self |= output.caller == Some((region.sheet, addr));
                     regions.insert(Region {
                         sheet: region.sheet,
                         row_start: addr.row(),
@@ -1108,7 +1148,9 @@ impl ExpansionContext<'_> {
             .saturating_add(expansion.used_tables.len())
             .saturating_mul(2);
         self.collector.charge(merge_cost.max(1))?;
-        output.regions.extend(expansion.regions.iter().copied());
+        for &region in &expansion.regions {
+            output.record_region(region);
+        }
         output
             .used_names
             .extend(expansion.used_names.iter().copied());
@@ -1162,6 +1204,7 @@ impl DependencyGraph {
                 collector.charge(1)?;
                 let id = nodes.len();
                 nodes.push(GraphNode {
+                    conditional_self: false,
                     runtime: RuntimeDependency::Static,
                     uses_sheet_layout: false,
                     uses_caller_cell: false,
@@ -1212,7 +1255,10 @@ impl DependencyGraph {
             };
             for (node_id, node) in nodes.iter_mut().enumerate() {
                 let key = node.key;
-                let mut collected = Collected::default();
+                let mut collected = Collected {
+                    caller: Some(key),
+                    ..Collected::default()
+                };
                 if let Some(text) = workbook
                     .cell(key.0, key.1)
                     .and_then(|cell| cell.formula.as_deref())
@@ -1233,6 +1279,7 @@ impl DependencyGraph {
                 node.uses_caller_cell = collected.uses_caller_cell;
                 node.invalid = collected.depth_exceeded;
                 let Collected {
+                    requires_self,
                     regions,
                     used_names,
                     used_tables,
@@ -1333,6 +1380,15 @@ impl DependencyGraph {
                             }
                         }
                     }
+                }
+                // Only defer a self-edge if every occurrence is guarded by
+                // a valid IF. Keep other edges and iterative SCCs intact.
+                if !requires_self
+                    && !workbook.iteration_settings().iterate
+                    && forward_sets[node_id].remove(&node_id)
+                {
+                    dependent_sets[node_id].remove(&node_id);
+                    node.conditional_self = true;
                 }
                 for name_id in used_names {
                     charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
@@ -1498,6 +1554,7 @@ impl DependencyGraph {
         &self,
         dyn_forward: &[BTreeSet<usize>],
         dyn_dependents: &[BTreeSet<usize>],
+        clean_cycles: &BTreeSet<(usize, CellAddr)>,
     ) -> BTreeSet<usize> {
         let count = self.nodes.len();
         let mut indegree: Vec<usize> = self
@@ -1552,6 +1609,11 @@ impl DependencyGraph {
         let mut blocked: BTreeSet<usize> = (0..count)
             .filter(|id| !processed[*id] || self.nodes[*id].name_cycle)
             .collect();
+        blocked.extend(
+            clean_cycles
+                .iter()
+                .filter_map(|key| self.node_by_cell.get(key)),
+        );
         let mut queue: VecDeque<usize> = blocked.iter().copied().collect();
         while let Some(id) = queue.pop_front() {
             if let Some(consumers) = self.dependents.get(id) {
@@ -2044,14 +2106,29 @@ fn calculate(
     let mut iteration_budget = calc_mode::MAX_ITERATION_EVALUATIONS;
     let mut final_iterations = Vec::new();
     let mut final_cycle_cells: Vec<CellLocation> = Vec::new();
+    let mut conditional_cycles = BTreeSet::new();
     let mut final_dirty_count = 0usize;
     let mut final_spill = SpillState::default();
     let mut converged = false;
 
     for _wave in 0..max_waves {
         run.poll()?;
-        let blocked = graph.cycle_blocked_nodes(&dyn_forward, &dyn_dependents);
         let dirty = base_dirty.clone();
+        // A dirty selector can make a previous self-read unreachable. Replay
+        // those decisions from scratch on every spill wave.
+        conditional_cycles.clear();
+        if dirty.len() < total_formulas {
+            for key in &workbook.calc.conditional_cycles {
+                if graph
+                    .node_by_cell
+                    .get(key)
+                    .is_some_and(|id| !dirty.contains(id))
+                {
+                    conditional_cycles.insert(*key);
+                }
+            }
+        }
+        let blocked = graph.cycle_blocked_nodes(&dyn_forward, &dyn_dependents, &conditional_cycles);
         let active_dirty: BTreeSet<usize> = dirty
             .iter()
             .copied()
@@ -2197,6 +2274,9 @@ fn calculate(
             .collect();
         let mut evaluated: BTreeSet<usize> = BTreeSet::new();
         let mut dynamic_depths = BTreeMap::new();
+        // Enable pending-target tracking for IF self-reads without counting
+        // a static consumer as another computed-address hop.
+        let no_dynamic_inputs = BTreeMap::new();
         let mut waiting: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut suspended = BTreeMap::new();
 
@@ -2385,12 +2465,22 @@ fn calculate(
                     run,
                     total_cache_bytes,
                     suspended.remove(&id),
-                    dynamic(id).then_some(&dynamic_depths),
+                    if dynamic(id) {
+                        Some(&dynamic_depths)
+                    } else {
+                        node.conditional_self.then_some(&no_dynamic_inputs)
+                    },
                 )?;
                 // Wait on at most one unresolved producer per consumer. Retry
                 // work is charged above. Cycles never become ready and follow
                 // the same path as statically blocked nodes below.
                 if let Some(target) = node_budget.pending_target.take() {
+                    if node.conditional_self && target == node.key {
+                        // The selected branch read its own unpublished value.
+                        // Leave it and its waiting consumers unresolved.
+                        conditional_cycles.insert(target);
+                        continue;
+                    }
                     if let Some(&producer) = graph.node_by_cell.get(&target) {
                         if consumers_needed.contains(&producer) && !evaluated.contains(&producer) {
                             waiting.entry(producer).or_default().push(id);
@@ -2857,6 +2947,7 @@ fn calculate(
     }
 
     workbook.calc.spill = final_spill;
+    workbook.calc.conditional_cycles = conditional_cycles;
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
     workbook.calc.dirty_names.clear();
@@ -2959,6 +3050,92 @@ mod tests {
             }],
         };
         assert!(cyclic.has_cycles());
+    }
+
+    #[test]
+    fn inactive_if_self_references_do_not_block_recalculation() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "=IF(FALSE,A1,42)")?;
+        book.set_formula(0, addr("B1"), "=IF(TRUE,A1+1,B1)")?;
+        book.set_formula(0, addr("C1"), "=IF(FALSE,C1)")?;
+        book.set_formula(0, addr("D1"), "=IF(TRUE,IF(FALSE,SUM(D1:D2),B1),D1)")?;
+
+        let report = book.recalculate()?;
+        assert!(!report.has_cycles());
+        for (cell, expected) in [
+            ("A1", CellValue::Number(42.0)),
+            ("B1", CellValue::Number(43.0)),
+            ("C1", CellValue::Boolean(false)),
+            ("D1", CellValue::Number(43.0)),
+        ] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&expected),
+                "{cell}"
+            );
+        }
+        assert_eq!(book.recalculate_incremental()?.recalculated, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn if_self_cycle_follows_the_calculated_condition_across_edits() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "=IF(B1,A1+1,42)")?;
+        book.set_formula(0, addr("B1"), "=C1>0")?;
+        book.set_cell_value(0, addr("C1"), CellValue::Number(0.0))?;
+        book.set_formula(0, addr("D1"), "=IFERROR(A1,E1)")?;
+        assert!(!book.recalculate()?.has_cycles());
+
+        let [a, d] = ["A1", "D1"].map(|cell| CellLocation {
+            sheet_index: 0,
+            address: addr(cell),
+        });
+        book.set_cell_value(0, addr("C1"), CellValue::Number(1.0))?;
+        let strict = book.recalculate_with_limits(
+            RecalcMode::Incremental,
+            &crate::LimitProfile::EXCEL_LTSC_2024,
+            &crate::CancelToken::new(),
+        );
+        assert!(matches!(strict.result, Err(RecalcError::Cycle(cells)) if cells == [a, d]));
+        assert!(book.calc.conditional_cycles.is_empty());
+        assert_eq!(
+            book.effective_value(0, a.address),
+            Some(&CellValue::Number(42.0))
+        );
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [a, d]);
+        let error = CellValue::Error("#VALUE!".into());
+        assert_eq!(book.effective_value(0, a.address), Some(&error));
+
+        // Only the handler is dirty. The clean cycle is still uncatchable.
+        book.set_cell_value(0, addr("E1"), CellValue::Number(99.0))?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [d]);
+        assert_eq!(book.effective_value(0, d.address), Some(&error));
+
+        book.set_cell_value(0, addr("C1"), CellValue::Number(0.0))?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, d.address),
+            Some(&CellValue::Number(42.0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selected_and_unconditional_if_self_reads_still_report_cycles() -> Result<()> {
+        for formula in [
+            "=IF(TRUE,A1,42)",
+            "=IF(TRUE,SUM(A1:A2),42)",
+            "=IF(FALSE,42,A1)",
+            "=IF(A1,1,2)",
+            "=IF(FALSE,A1,42)+A1",
+            "=IF(FALSE,A1,42,0)",
+        ] {
+            let mut book = Workbook::new();
+            book.set_formula(0, addr("A1"), formula)?;
+            assert!(book.recalculate()?.has_cycles(), "{formula}");
+        }
+        Ok(())
     }
 
     #[test]

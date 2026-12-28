@@ -4,11 +4,13 @@ CREATE OR REPLACE FUNCTION migration_aux_object_begin(
   p_source_object_id text,p_source_version text,p_source_folder_id text,
   p_source_change text,p_content_hash text
 ) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_instance_id uuid;
   v_existing public.migration_source_objects%ROWTYPE;
   v_operation public.migration_object_operations%ROWTYPE;
+  v_same_version boolean;
+  v_contact_folder_changed boolean;
 BEGIN
   IF p_object_type NOT IN ('calendar','contact') OR p_source_object_id IS NULL
      OR p_source_object_id='' OR p_source_change NOT IN ('upsert','move','delete') THEN
@@ -31,10 +33,12 @@ BEGIN
     p_content_hash,'accepted')
   ON CONFLICT(operation_id) DO NOTHING;
   SELECT * INTO v_operation FROM public.migration_object_operations
-   WHERE operation_id=p_operation_id FOR UPDATE;
-  IF v_operation.job_id<>p_job_id OR v_operation.object_type<>p_object_type
+   WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id
+   FOR UPDATE;
+  IF NOT FOUND OR v_operation.object_type<>p_object_type
      OR v_operation.source_object_id<>p_source_object_id
      OR v_operation.source_version<>COALESCE(p_source_version,'')
+     OR (p_object_type='contact' AND v_operation.source_folder_id<>COALESCE(p_source_folder_id,''))
      OR v_operation.source_change<>p_source_change
      OR v_operation.content_hash IS DISTINCT FROM p_content_hash THEN
     RAISE EXCEPTION 'Migration operation replay conflict' USING ERRCODE='BZ266';
@@ -47,12 +51,24 @@ BEGIN
   SELECT * INTO v_existing FROM public.migration_source_objects
    WHERE source_instance_id=v_instance_id AND object_type=p_object_type
      AND source_object_id=p_source_object_id FOR UPDATE;
-  IF FOUND AND v_existing.source_version=COALESCE(p_source_version,'')
-     AND ((p_source_change='delete' AND v_existing.projection_state='tombstoned')
-       OR (p_source_change<>'delete' AND v_existing.projection_state='applied')) THEN
+
+  -- Graph contact deltas are per folder. A destination upsert must record
+  -- the new folder even at the same version. A later removal from the old
+  -- folder only completes its receipt, regardless of the removal version.
+  v_same_version := v_existing.source_version=v_operation.source_version;
+  v_contact_folder_changed := p_object_type='contact'
+    AND v_existing.source_folder_id<>v_operation.source_folder_id;
+  IF FOUND AND (
+       (p_source_change='delete' AND v_existing.projection_state='applied'
+        AND v_contact_folder_changed
+        AND v_existing.source_folder_id<>'' AND v_operation.source_folder_id<>'')
+    OR (v_same_version AND p_source_change='delete' AND v_existing.projection_state='tombstoned')
+    OR (v_same_version AND p_source_change<>'delete' AND v_existing.projection_state='applied'
+        AND NOT v_contact_folder_changed)
+  ) THEN
     UPDATE public.migration_object_operations SET state='completed',
       target_kind=v_existing.target_kind,target_id=v_existing.target_id,completed_at=now()
-     WHERE operation_id=p_operation_id;
+     WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id;
     RETURN jsonb_build_object('action','unchanged','targetKind',v_existing.target_kind,
       'targetId',v_existing.target_id);
   END IF;

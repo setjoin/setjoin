@@ -288,16 +288,45 @@ fn response(status: StatusCode, bytes: Bytes) -> Response<Body> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixture {
     use super::*;
-    use crate::BoxError;
+    use setjoin_http_wire::oab_manifest_verifier::CachedBook;
 
-    fn words(values: &[u32]) -> Vec<u8> {
+    pub(crate) const SCOPE: Scope = Scope {
+        tenant_id: 2,
+        abp_id: 7,
+    };
+
+    pub(super) fn words(values: &[u32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
+    pub(crate) fn files() -> (Vec<u8>, Vec<u8>) {
+        revision(3, &words(&[32, 6, 0]), &words(&[32, 7, 1, 4]))
+    }
+
+    pub(super) fn revision(seq: u32, source: &[u8], target: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let active = DirectoryPrincipal::Active(SCOPE);
+        let parent = oab_v4::generate_revision(active, "team", seq - 1, source, None).unwrap();
+        let base = CachedBook {
+            scope: SCOPE,
+            oal_id: "team",
+            revision: parent.revision,
+            bytes: source,
+        };
+        let next = oab_v4::generate_revision(active, "team", seq, target, Some(base)).unwrap();
+        (next.full, next.diff.unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::{files, revision, words, SCOPE};
+    use super::*;
+    use crate::BoxError;
+
     fn full() -> Vec<u8> {
-        words(&[3, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4])
+        words(&[3, 1, 32, 16, 0, 16, 16, 0x332b_b191, 32, 7, 1, 4])
     }
 
     fn download<'a>(filename: &'a str, bytes: &'a [u8]) -> Download<'a> {
@@ -338,8 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn serves_manifest_full_and_diff_with_strong_wire_etags() -> Result<(), BoxError> {
-        let bytes = full();
-        let patch = words(&[3, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]);
+        let (bytes, patch) = files();
         let diffs = [download("3.binpatch", &patch)];
         let list = list(&bytes, &diffs);
         let xml = oab_v4::build_manifest(7, &list).map_err(|_| "invalid fixture")?;
@@ -363,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn scoped_book_rejects_policy_only_and_corrupt_bytes() -> Result<(), &'static str> {
         let bytes = full();
-        let changed = words(&[3, 1, 32, 16, 0, 16, 16, 0, 32, 8, 1, 4]);
+        let changed = words(&[3, 1, 32, 16, 0, 16, 16, 0x41bf_2ee0, 32, 8, 1, 4]);
         let list = list(&bytes, &[]);
         let scope = Scope {
             tenant_id: 2,
@@ -396,12 +424,11 @@ mod tests {
 
     #[tokio::test]
     async fn overexpanding_diff_retires_the_chain_but_keeps_full() -> Result<(), BoxError> {
-        let bytes = full();
-        // The first 48-byte patch expands to 8192 bytes. The second returns
-        // to the Full size with a matching source size and CRC.
-        let first = words(&[3, 2, 8192, 12, 8192, 11, 22, 4, 8192, 12, 0, 42]);
-        let last = words(&[3, 2, 8192, 8192, 16, 22, 33, 4, 16, 8192, 0, 43]);
-        let diffs = [
+        let mut intermediate = words(&[32, 6, 0]);
+        intermediate.resize(8192, 0);
+        let (_, first) = revision(2, &words(&[32, 5, 0]), &intermediate);
+        let (bytes, last) = revision(3, &intermediate, &words(&[32, 7, 1, 4]));
+        let mut diffs = [
             Download {
                 seq: 2,
                 ..download("2.binpatch", &first)
@@ -409,12 +436,22 @@ mod tests {
             download("3.binpatch", &last),
         ];
         let book = list(&bytes, &diffs);
-        let scope = Scope {
-            tenant_id: 2,
-            abp_id: 7,
-        };
+        let scope = SCOPE;
         let xml = oab_v4::build_manifest(7, &book).map_err(|_| "invalid fixture")?;
-        assert!(prepare(xml, Some(scope)).is_none());
+        assert!(prepare(xml.clone(), Some(scope)).is_some());
+        // Check the wire ratio independently. Replay already rejects a 48-byte
+        // patch claiming an 8192-byte target before it can produce such XML.
+        let excessive = xml.replace(&format!("size=\"{}\"", first.len()), "size=\"48\"");
+        assert!(prepare(excessive, Some(scope)).is_none());
+        let mut short = first[..48].to_vec();
+        short[28..32].copy_from_slice(&4_u32.to_le_bytes());
+        assert!(oab_v4::parse_diff_header(&short).is_ok());
+        diffs[0].bytes = &short;
+        let book = list(&bytes, &diffs);
+        assert_eq!(
+            oab_v4::build_manifest(7, &book),
+            Err(oab_v4::Error::BrokenChain)
+        );
 
         let handler = OabHandler::scoped(scope, &book, None);
         let active = || DirectoryPrincipal::Active(scope);
@@ -435,8 +472,7 @@ mod tests {
 
     #[tokio::test]
     async fn broken_or_expired_chains_publish_only_full() -> Result<(), BoxError> {
-        let bytes = full();
-        let patch = words(&[3, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]);
+        let (bytes, patch) = files();
         let diff = download("3.binpatch", &patch);
         let valid = [diff];
         let gap = [Download { seq: 2, ..diff }];
@@ -497,8 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_policies_or_invalid_envelopes_hide_the_entire_book() {
-        let bytes = full();
-        let patch = words(&[3, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42]);
+        let (bytes, patch) = files();
         let diffs = [download("3.binpatch", &patch)];
         let foreign = [Download {
             abp_id: 8,

@@ -2,11 +2,15 @@
 //! download envelopes have different versions. Sequence numbers live in
 //! oab.xml, independently of the decoded header's serial.
 //!
-//! The envelope checks cover framing only. They neither run LZX nor apply
-//! patches or verify decompressed CRCs. Check the decoded file separately
-//! with `parse_full_header`.
+//! Header parsers check framing. Publication also replays the bounded subset
+//! emitted here (stored Full blocks and literal or reference LZXD frames).
+//! A chain requiring an unavailable reference must fall back to Full.
 #![forbid(unsafe_code)]
 
+use flate2::Crc;
+use setjoin_http_wire::{
+    mapi_nspi::DirectoryPrincipal, oab_binpatch::Revision, oab_manifest_verifier::CachedBook,
+};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
@@ -18,6 +22,9 @@ const MAX_BLOCK_BYTES: u32 = 32 << 20;
 const MAX_BLOCKS: usize = 65_536;
 const MAX_DOWNLOAD_BYTES: usize = 256 << 20;
 const FULL_HEADER_BYTES: u32 = 12;
+const FRAME_BYTES: usize = 32 * 1024;
+// Room for a literal frame including its chunk length and repeated offsets.
+const BLOCK_MAX: u32 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -104,10 +111,17 @@ fn envelope(input: &mut &[u8], minor: u32) -> Result<u32, Error> {
 }
 
 /// Validate the full 3.1 LZX download, including stored and compressed blocks.
-pub fn parse_lzx_header(mut bytes: &[u8]) -> Result<LzxHeader, Error> {
+pub fn parse_lzx_header(bytes: &[u8]) -> Result<LzxHeader, Error> {
+    read_full(bytes, |_| Ok(()))
+}
+
+fn read_full(
+    mut bytes: &[u8],
+    visit: impl FnMut(Block<'_>) -> Result<(), Error>,
+) -> Result<LzxHeader, Error> {
     let block_max = envelope(&mut bytes, 1)?;
     let target_size = word(&mut bytes)?;
-    validate_blocks(bytes, block_max, target_size, None)?;
+    validate_blocks(bytes, block_max, target_size, None, visit)?;
     Ok(LzxHeader {
         block_max,
         target_size,
@@ -115,7 +129,14 @@ pub fn parse_lzx_header(mut bytes: &[u8]) -> Result<LzxHeader, Error> {
 }
 
 /// Validate a complete 3.2 binary patch against its declared source and target sizes.
-pub fn parse_diff_header(mut bytes: &[u8]) -> Result<DiffHeader, Error> {
+pub fn parse_diff_header(bytes: &[u8]) -> Result<DiffHeader, Error> {
+    read_diff(bytes, |_| Ok(()))
+}
+
+fn read_diff(
+    mut bytes: &[u8],
+    visit: impl FnMut(Block<'_>) -> Result<(), Error>,
+) -> Result<DiffHeader, Error> {
     let header = DiffHeader {
         block_max: envelope(&mut bytes, 2)?,
         source_size: word(&mut bytes)?,
@@ -129,8 +150,17 @@ pub fn parse_diff_header(mut bytes: &[u8]) -> Result<DiffHeader, Error> {
         header.block_max,
         header.target_size,
         Some(header.source_size),
+        visit,
     )?;
     Ok(header)
+}
+
+struct Block<'a> {
+    stored: bool,
+    source: u32,
+    decoded: u32,
+    crc: u32,
+    payload: &'a [u8],
 }
 
 fn validate_blocks(
@@ -138,11 +168,12 @@ fn validate_blocks(
     block_max: u32,
     target_size: u32,
     mut source_left: Option<u32>,
+    mut visit: impl FnMut(Block<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut remaining = file_size(target_size as usize)?;
     let mut prefix = Vec::new();
     for _ in 0..MAX_BLOCKS {
-        let (stored, encoded, decoded) = if let Some(left) = &mut source_left {
+        let (stored, encoded, decoded, source) = if let Some(left) = &mut source_left {
             let patch = word(&mut input)?;
             let target = word(&mut input)?;
             let source = word(&mut input)?;
@@ -150,15 +181,15 @@ fn validate_blocks(
                 return Err(Error::InvalidBlock);
             }
             *left = left.checked_sub(source).ok_or(Error::InvalidSize)?;
-            (false, patch, target)
+            (false, patch, target, source)
         } else {
             let flags = word(&mut input)?;
             if flags > 1 {
                 return Err(Error::InvalidBlock);
             }
-            (flags == 0, word(&mut input)?, word(&mut input)?)
+            (flags == 0, word(&mut input)?, word(&mut input)?, 0)
         };
-        let _crc = word(&mut input)?;
+        let crc = word(&mut input)?;
         if !(1..=MAX_BLOCK_BYTES).contains(&encoded)
             || !(1..=block_max).contains(&decoded)
             || (stored && encoded != decoded)
@@ -178,6 +209,13 @@ fn validate_blocks(
                 decoded_header(&prefix, target_size)?;
             }
         }
+        visit(Block {
+            stored,
+            source,
+            decoded,
+            crc,
+            payload,
+        })?;
         input = rest;
         if remaining == 0 {
             return if input.is_empty() {
@@ -188,6 +226,260 @@ fn validate_blocks(
         }
     }
     Err(Error::LimitExceeded)
+}
+
+// OAB carries the running CRC-32 register, before the final complement.
+fn crc(bytes: &[u8]) -> u32 {
+    let mut checksum = Crc::new();
+    checksum.update(bytes);
+    !checksum.sum()
+}
+
+fn put_words(out: &mut Vec<u8>, words: &[u32]) {
+    out.extend(words.iter().flat_map(|value| value.to_le_bytes()));
+}
+
+fn wire_buffer(size: usize) -> Result<Vec<u8>, Error> {
+    file_size(size)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| Error::LimitExceeded)?;
+    Ok(bytes)
+}
+
+// MS-PATCH LZX DELTA. Each envelope block starts a fresh window and has
+// exactly one chunk. Literal blocks carry an aligned type-3 block, R0..R2
+// initialized to one, and a pad byte for an odd number of literals.
+fn literal_header(size: usize) -> [u8; 18] {
+    let mut header = [0; 18];
+    let chunk = 16 + size.next_multiple_of(2);
+    header[..2].copy_from_slice(&(chunk as u16).to_le_bytes());
+    let bits = 0x3000_0000 | ((size as u32) << 4);
+    header[2..4].copy_from_slice(&((bits >> 16) as u16).to_le_bytes());
+    header[4..6].copy_from_slice(&(bits as u16).to_le_bytes());
+    for offset in header[6..].chunks_exact_mut(4) {
+        offset[0] = 1;
+    }
+    header
+}
+
+// One verbatim block reproducing an unchanged 32 KiB reference frame.
+// Its bitstream is independent of the reference bytes. Keeping a single
+// canonical stream also lets the decoder reject unsupported Huffman tables.
+static COPY_FRAME: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let mut frame = vec![0, 0];
+    let mut pending = 0_u16;
+    let mut used = 0;
+    let mut write = |value: usize, count: usize| {
+        for shift in (0..count).rev() {
+            pending = (pending << 1) | ((value >> shift) & 1) as u16;
+            used += 1;
+            if used == 16 {
+                frame.extend(pending.to_le_bytes());
+                used = 0;
+            }
+        }
+    };
+    write(0, 1); // no E8 translation
+    write(1, 3); // verbatim
+    write(FRAME_BYTES, 24);
+    // The 17-bit delta window has 34 position slots. Only two main
+    // symbols have length one: length 8 with R0, and length 8 with slot 30.
+    // Each pretree encodes zero (unchanged) and 16 (0 - 16 mod 17 = 1).
+    for (count, matches) in [(256, false), (34 * 8, true), (249, false)] {
+        for symbol in 0..20 {
+            write(usize::from(matches!(symbol, 0 | 16)), 4);
+        }
+        for symbol in 0..count {
+            write(usize::from(matches && matches!(symbol, 6 | 246)), 1);
+        }
+    }
+    write(1, 1);
+    write(2, 14); // slot 30 base + 2 - 2 = 32768
+    for _ in 1..FRAME_BYTES / 8 {
+        write(0, 1); // repeat at the same offset
+    }
+    if used != 0 {
+        frame.extend((pending << (16 - used)).to_le_bytes());
+    }
+    let size = (frame.len() - 2) as u16;
+    frame[..2].copy_from_slice(&size.to_le_bytes());
+    frame
+});
+
+/// Wire files for a single revision. The caller retains the decoded OAL
+/// under the same tenant, policy, list ID and sequence for the next update.
+pub struct GeneratedRevision {
+    pub revision: Revision,
+    pub full: Vec<u8>,
+    pub diff: Option<Vec<u8>>,
+}
+
+fn check_base(
+    principal: DirectoryPrincipal,
+    id: &str,
+    seq: u32,
+    base: CachedBook<'_>,
+) -> Result<(), Error> {
+    if principal.scope() != Some(base.scope) || base.oal_id != id {
+        return Err(Error::WrongPolicy);
+    }
+    if base.revision.seq == 0 || base.revision.seq.checked_add(1) != Some(seq) {
+        return Err(Error::InvalidSequence);
+    }
+    parse_full_header(base.bytes)?;
+    if base.revision.size as usize != base.bytes.len() || base.revision.crc != crc(base.bytes) {
+        return Err(Error::BrokenChain);
+    }
+    Ok(())
+}
+
+/// Encode an already filtered, decoded OAL from the live directory snapshot.
+/// The first publication has no parent. A retained parent must be the
+/// immediate predecessor in the same authenticated OAL.
+pub fn generate_revision(
+    principal: DirectoryPrincipal,
+    id: &str,
+    seq: u32,
+    decoded: &[u8],
+    base: Option<CachedBook<'_>>,
+) -> Result<GeneratedRevision, Error> {
+    principal.scope().ok_or(Error::WrongPolicy)?;
+    if let Some(parent) = base {
+        check_base(principal, id, seq, parent)?;
+    }
+    if seq == 0 {
+        return Err(Error::InvalidSequence);
+    }
+    escape(id)?;
+    parse_full_header(decoded)?;
+    let size = decoded.len() as u32;
+    let revision = Revision {
+        seq,
+        size,
+        crc: crc(decoded),
+    };
+    // Preflight both wire sizes, including overhead, before allocating either
+    // file. The decoded file limit bounds this to at most 4096 frames.
+    let source = base.map_or(&[][..], |parent| parent.bytes);
+    let frames: Vec<_> = decoded
+        .chunks(FRAME_BYTES)
+        .zip(source.chunks(FRAME_BYTES).chain(std::iter::repeat(&[][..])))
+        .map(|(target, reference)| {
+            let copy = target.len() == FRAME_BYTES && target == reference;
+            let encoded = if copy {
+                COPY_FRAME.len()
+            } else {
+                18 + target.len().next_multiple_of(2)
+            };
+            (target, reference.len() as u32, copy, encoded)
+        })
+        .collect();
+    let patch_size = 28
+        + frames
+            .iter()
+            .map(|(_, _, _, encoded)| 16 + encoded)
+            .sum::<usize>();
+    if base.is_some() {
+        file_size(patch_size)?;
+    }
+    let mut full = wire_buffer(16 + 16 * frames.len() + decoded.len())?;
+    put_words(&mut full, &[3, 1, BLOCK_MAX, size]);
+    let mut diff = if let Some(parent) = base {
+        let mut patch = wire_buffer(patch_size)?;
+        put_words(
+            &mut patch,
+            &[
+                3,
+                2,
+                BLOCK_MAX,
+                parent.revision.size,
+                size,
+                parent.revision.crc,
+                revision.crc,
+            ],
+        );
+        Some(patch)
+    } else {
+        None
+    };
+    for (target, consumed, copy, encoded) in frames {
+        let length = target.len() as u32;
+        let checksum = crc(target);
+        put_words(&mut full, &[0, length, length, checksum]);
+        full.extend_from_slice(target);
+        if let Some(patch) = &mut diff {
+            put_words(patch, &[encoded as u32, length, consumed, checksum]);
+            if copy {
+                patch.extend_from_slice(&COPY_FRAME);
+            } else {
+                patch.extend(literal_header(target.len()));
+                patch.extend_from_slice(target);
+                if !target.len().is_multiple_of(2) {
+                    patch.push(0);
+                }
+            }
+        }
+    }
+    Ok(GeneratedRevision {
+        revision,
+        full,
+        diff,
+    })
+}
+
+fn replay(source: Option<&[u8]>, patch: &[u8], output: &mut [u8]) -> Result<u32, Error> {
+    let mut consumed = 0;
+    let mut written = 0;
+    let header = read_diff(patch, |block| {
+        let size = block.decoded as usize;
+        let next = consumed + block.source as usize;
+        let bytes = if size == FRAME_BYTES && block.payload == COPY_FRAME.as_slice() {
+            source
+                .and_then(|data| data.get(consumed..next))
+                .ok_or(Error::BrokenChain)?
+        } else {
+            if size > FRAME_BYTES || !block.payload.starts_with(&literal_header(size)) {
+                return Err(Error::BrokenChain);
+            }
+            let (data, padding) = block.payload[18..]
+                .split_at_checked(size)
+                .ok_or(Error::BrokenChain)?;
+            if padding != &[0_u8][..size % 2] {
+                return Err(Error::BrokenChain);
+            }
+            data
+        };
+        if bytes.len() != size || crc(bytes) != block.crc {
+            return Err(Error::BrokenChain);
+        }
+        output
+            .get_mut(written..written + size)
+            .ok_or(Error::InvalidSize)?
+            .copy_from_slice(bytes);
+        written += size;
+        consumed = next;
+        Ok(())
+    })?;
+    if written != output.len()
+        || source.is_some_and(|data| {
+            data.len() != header.source_size as usize || crc(data) != header.source_crc
+        })
+        || crc(output) != header.target_crc
+    {
+        return Err(Error::BrokenChain);
+    }
+    parse_full_header(output)?;
+    Ok(header.target_crc)
+}
+
+/// Decoder for VerifiedManifest::verify_incremental. As with that API,
+/// discard the entire staging buffer on failure.
+pub fn apply_diff(source: &[u8], patch: &[u8], output: &mut [u8]) -> Option<(usize, u32)> {
+    parse_full_header(source).ok()?;
+    let checksum = replay(Some(source), patch, output).ok()?;
+    Some((output.len(), checksum))
 }
 
 /// A download and its trusted address book policy binding. For a diff,
@@ -253,6 +545,25 @@ fn append_download(
 /// context. Reject mixed scopes before inspecting any payload. The SHA
 /// attribute is the SHA-256 of the exact downloadable bytes.
 pub fn build_manifest(authorized_abp: i64, list: &AddressList<'_>) -> Result<String, Error> {
+    manifest(authorized_abp, list, None)
+}
+
+/// Bind the first patch to the retained source. Required when it contains
+/// any reference copies. The caller selects the list from the same tenant.
+pub fn build_manifest_from(
+    principal: DirectoryPrincipal,
+    list: &AddressList<'_>,
+    base: CachedBook<'_>,
+) -> Result<String, Error> {
+    let scope = principal.scope().ok_or(Error::WrongPolicy)?;
+    manifest(scope.abp_id, list, Some((principal, base)))
+}
+
+fn manifest(
+    authorized_abp: i64,
+    list: &AddressList<'_>,
+    retained: Option<(DirectoryPrincipal, CachedBook<'_>)>,
+) -> Result<String, Error> {
     if list.diffs.len() > MAX_DIFFS {
         return Err(Error::LimitExceeded);
     }
@@ -292,38 +603,132 @@ pub fn build_manifest(authorized_abp: i64, list: &AddressList<'_>) -> Result<Str
     if expected == 0 {
         return Err(Error::InvalidSequence);
     }
+    if let Some((principal, base)) = retained {
+        let first = list.diffs.first().ok_or(Error::InvalidSequence)?;
+        check_base(principal, list.id, first.seq, base)?;
+    }
     let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<OAB>\n  <OAL id=\"{}\" dn=\"{}\" name=\"{}\">\n",
         escape(list.id)?, escape(list.dn)?, escape(list.name)?
     );
     let full = parse_lzx_header(list.full.bytes)?;
+    let sizes = verify_chain(list, full, retained.map(|(_, base)| base))?;
     append_download(&mut xml, "Full", &list.full, full.target_size)?;
-    let mut previous = None;
+    for (diff, size) in list.diffs.iter().zip(sizes) {
+        append_download(&mut xml, "Diff", diff, size)?;
+    }
+    xml.push_str("  </OAL>\n</OAB>\n");
+    Ok(xml)
+}
+
+fn verify_chain(
+    list: &AddressList<'_>,
+    full: LzxHeader,
+    retained: Option<CachedBook<'_>>,
+) -> Result<Vec<u32>, Error> {
+    if list.diffs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut previous = retained.map(|base| (base.revision.size, base.revision.crc));
+    let mut sizes = Vec::with_capacity(list.diffs.len());
+    let mut remaining = MAX_FILE_BYTES;
     for diff in list.diffs {
-        let patch = parse_diff_header(diff.bytes)?;
+        let patch = read_diff(diff.bytes, |block| {
+            // Reject impossible frame sizes before reserving the target.
+            let size = block.decoded as usize;
+            let literal =
+                size <= FRAME_BYTES && block.payload.len() == 18 + size.next_multiple_of(2);
+            let copy = previous.is_some()
+                && size == FRAME_BYTES
+                && block.source as usize == FRAME_BYTES
+                && block.payload == COPY_FRAME.as_slice();
+            if !literal && !copy {
+                return Err(Error::BrokenChain);
+            }
+            Ok(())
+        })?;
         if previous.is_some_and(|end| end != (patch.source_size, patch.source_crc)) {
             return Err(Error::BrokenChain);
         }
         previous = Some((patch.target_size, patch.target_crc));
-        append_download(&mut xml, "Diff", diff, patch.target_size)?;
+        remaining = remaining
+            .checked_sub(patch.target_size)
+            .ok_or(Error::BrokenChain)?;
+        sizes.push(patch.target_size);
     }
-    if previous.is_some_and(|(size, _)| size != full.target_size) {
+    if sizes.last() != Some(&full.target_size) {
         return Err(Error::BrokenChain);
     }
-    xml.push_str("  </OAL>\n</OAB>\n");
-    Ok(xml)
+    // All envelopes and the aggregate replay budget are checked before
+    // allocation. Without a retained base only a literal first patch
+    // can determine the first target unambiguously.
+    let mut staged: Option<Vec<u8>> = None;
+    for (diff, &size) in list.diffs.iter().zip(&sizes) {
+        let size = size as usize;
+        let source = staged
+            .as_deref()
+            .or_else(|| retained.map(|base| base.bytes));
+        let mut output = wire_buffer(size)?;
+        output.resize(size, 0);
+        replay(source, diff.bytes, &mut output).map_err(|_| Error::BrokenChain)?;
+        staged = Some(output);
+    }
+    let mut target = staged.as_deref().ok_or(Error::BrokenChain)?;
+    read_full(list.full.bytes, |block| {
+        if !block.stored || crc(block.payload) != block.crc {
+            return Err(Error::BrokenChain);
+        }
+        target = target
+            .strip_prefix(block.payload)
+            .ok_or(Error::BrokenChain)?;
+        Ok(())
+    })?;
+    if !target.is_empty() {
+        return Err(Error::BrokenChain);
+    }
+    Ok(sizes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Independent little-endian fixtures. Block contents and CRCs are opaque.
-    const FULL: [u32; 12] = [3, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4];
+    use setjoin_http_wire::oab_binpatch::Scope;
+
+    const SCOPE: Scope = Scope {
+        tenant_id: 5,
+        abp_id: 7,
+    };
+    const ACTIVE: DirectoryPrincipal = DirectoryPrincipal::Active(SCOPE);
+    const FULL: [u32; 12] = [3, 1, 32, 16, 0, 16, 16, 858501521, 32, 7, 1, 4];
+    // Deliberately opaque payload for envelope-only checks.
     const DIFF: [u32; 12] = [3, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42];
 
     fn words(values: &[u32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn cached(seq: u32, bytes: &[u8]) -> CachedBook<'_> {
+        CachedBook {
+            scope: SCOPE,
+            oal_id: "abc",
+            revision: Revision {
+                seq,
+                size: bytes.len() as u32,
+                crc: crc(bytes),
+            },
+            bytes,
+        }
+    }
+
+    fn literal_diff() -> Vec<u8> {
+        // [32, 6, 0] -> [32, 7, 1, 4], independent of the encoder.
+        let mut result = words(&[
+            3, 2, 64, 12, 16, 1517612015, 858501521, 34, 16, 12, 858501521,
+        ]);
+        result.extend([32, 0, 0, 48, 0, 1]);
+        result.extend(words(&[1, 1, 1, 32, 7, 1, 4]));
+        result
     }
 
     fn download<'a>(filename: &'a str, bytes: &'a [u8]) -> Download<'a> {
@@ -373,16 +778,16 @@ mod tests {
     #[test]
     fn manifest_escapes_attributes_and_text_and_hashes_wire_bytes() {
         let full = words(&FULL);
-        let diff = words(&DIFF);
+        let diff = literal_diff();
         let files = [download("a&b.binpatch", &diff)];
         let xml = build_manifest(7, &list(&full, &files)).unwrap();
         assert_eq!(xml, concat!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<OAB>\n",
             "  <OAL id=\"abc\" dn=\"/o=A&amp;B\" name=\"Team &lt;&apos;&quot;研发&quot;&gt;&#x9;&#xA;&#xD;\">\n",
             "    <Full seq=\"3\" ver=\"32\" size=\"48\" uncompressedsize=\"16\" ",
-            "SHA=\"8C3C74C335BE3F1DC4638BF9234F6FF58E96BBCD98D3157854A5DF42BBC981E3\">full.lzx</Full>\n",
-            "    <Diff seq=\"3\" ver=\"32\" size=\"48\" uncompressedsize=\"16\" ",
-            "SHA=\"A54CBCFE9EFB7832AA9BF78378951E1D6FEAE890BA1F14CF7502BCFD691B1545\">a&amp;b.binpatch</Diff>\n",
+            "SHA=\"2E988BF067EADB09027517702BE897DCC54932937C1AA0A2805441593E30B863\">full.lzx</Full>\n",
+            "    <Diff seq=\"3\" ver=\"32\" size=\"78\" uncompressedsize=\"16\" ",
+            "SHA=\"05BD52B68F9BEFAE49B98F981E7CD0B194898937A9C3E1F667265FCE8308DABE\">a&amp;b.binpatch</Diff>\n",
             "  </OAL>\n</OAB>\n"
         ));
     }
@@ -530,10 +935,146 @@ mod tests {
     }
 
     #[test]
+    fn generation_binds_the_retained_revision_and_scope() {
+        let parent = words(&[32, 6, 0]);
+        let target = words(&[32, 7, 1, 4]);
+        let initial = generate_revision(ACTIVE, "abc", 2, &parent, None).unwrap();
+        let base = cached(2, &parent);
+        assert_eq!(initial.revision, base.revision);
+        assert!(initial.diff.is_none());
+        let next = generate_revision(ACTIVE, "abc", 3, &target, Some(base)).unwrap();
+        assert_eq!(&next.full[12..], &words(&FULL)[12..]);
+        assert_eq!(&next.diff.unwrap()[12..], &literal_diff()[12..]);
+        for principal in [
+            DirectoryPrincipal::Revoked,
+            DirectoryPrincipal::Disabled,
+            DirectoryPrincipal::Active(Scope {
+                tenant_id: 8,
+                ..SCOPE
+            }),
+            DirectoryPrincipal::Active(Scope { abp_id: 8, ..SCOPE }),
+        ] {
+            assert_eq!(
+                generate_revision(principal, "abc", 3, &[], Some(base)).err(),
+                Some(Error::WrongPolicy)
+            );
+        }
+        assert_eq!(
+            generate_revision(ACTIVE, "other", 3, &[], Some(base)).err(),
+            Some(Error::WrongPolicy)
+        );
+        assert_eq!(
+            generate_revision(ACTIVE, "abc", 4, &target, Some(base)).err(),
+            Some(Error::InvalidSequence)
+        );
+        let stale = CachedBook {
+            bytes: &target,
+            ..base
+        };
+        assert_eq!(
+            generate_revision(ACTIVE, "abc", 3, &target, Some(stale)).err(),
+            Some(Error::BrokenChain)
+        );
+    }
+
+    #[test]
+    fn reference_frame_requires_the_real_parent_and_replays_with_an_odd_tail() {
+        // Pin the bitstream separately from replay's canonical-frame check.
+        assert_eq!(
+            format!("{:X}", Sha256::digest(COPY_FRAME.as_slice())),
+            "3578435450A7B9F8F2C497AF4DB3A1EDD6B8605DDB4D64508315805F38255A87"
+        );
+        let mut parent = words(&[32, 6, 0]);
+        parent.resize(2 * FRAME_BYTES, 17);
+        let mut target = parent.clone();
+        target[4] = 7;
+        target.push(31);
+        let base = cached(2, &parent);
+        let next = generate_revision(ACTIVE, "abc", 3, &target, Some(base)).unwrap();
+        let patch = next.diff.unwrap();
+        assert!(patch.len() < next.full.len());
+        let mut decoded = vec![0; target.len()];
+        assert_eq!(
+            apply_diff(&parent, &patch, &mut decoded),
+            Some((target.len(), next.revision.crc))
+        );
+        assert_eq!(decoded, target);
+        let files = [download("3.binpatch", &patch)];
+        let book = list(&next.full, &files);
+        assert_eq!(build_manifest(7, &book), Err(Error::BrokenChain));
+        assert!(build_manifest_from(ACTIVE, &book, base).is_ok());
+        let mut wrong = parent.clone();
+        wrong[FRAME_BYTES] ^= 1;
+        assert_eq!(apply_diff(&wrong, &patch, &mut decoded), None);
+        assert_eq!(
+            build_manifest_from(ACTIVE, &book, cached(2, &wrong)),
+            Err(Error::BrokenChain)
+        );
+        assert_eq!(apply_diff(&parent, &patch, &mut decoded[1..]), None);
+    }
+
+    #[test]
+    fn manifest_rejects_a_different_same_size_target_and_damaged_frames() {
+        let full = words(&FULL);
+        let other = generate_revision(ACTIVE, "abc", 3, &words(&[32, 8, 1, 4]), None).unwrap();
+        let patch = literal_diff();
+        let files = [download("3.binpatch", &patch)];
+        assert_eq!(
+            build_manifest(7, &list(&other.full, &files)),
+            Err(Error::BrokenChain)
+        );
+        for offset in [24, 40, 44, 66] {
+            let mut corrupt = patch.clone();
+            corrupt[offset] ^= 1;
+            assert!(parse_diff_header(&corrupt).is_ok());
+            let files = [download("3.binpatch", &corrupt)];
+            assert_eq!(
+                build_manifest(7, &list(&full, &files)),
+                Err(Error::BrokenChain)
+            );
+        }
+        let mut split = words(&[
+            3,
+            1,
+            12,
+            16,
+            0,
+            4,
+            4,
+            crc(&full[32..36]),
+            32,
+            0,
+            12,
+            12,
+            crc(&full[36..]),
+            7,
+            1,
+            4,
+        ]);
+        assert!(build_manifest(7, &list(&split, &files)).is_ok());
+        split[36] = 1;
+        assert!(parse_lzx_header(&split).is_ok());
+        assert_eq!(
+            build_manifest(7, &list(&split, &files)),
+            Err(Error::BrokenChain)
+        );
+    }
+
+    #[test]
     fn diffs_must_form_one_contiguous_chain_to_current_full() {
         let full = words(&FULL);
-        let first = words(&[3, 2, 32, 12, 12, 0, 11, 4, 12, 12, 0, 41]);
-        let last = words(&DIFF);
+        let parent = words(&[32, 5, 0]);
+        let first = generate_revision(
+            ACTIVE,
+            "abc",
+            2,
+            &words(&[32, 6, 0]),
+            Some(cached(1, &parent)),
+        )
+        .unwrap()
+        .diff
+        .unwrap();
+        let last = literal_diff();
         let mut a = download("a", &first);
         let b = download("b", &last);
         a.seq = 2;
@@ -555,9 +1096,8 @@ mod tests {
         oal.full.seq = u32::MAX;
         assert!(build_manifest(7, &oal).is_ok());
 
-        let mut bad = DIFF;
-        bad[5] = 99;
-        let mismatch = words(&bad);
+        let mut mismatch = last.clone();
+        mismatch[20] ^= 1;
         let wrong = download("b", &mismatch);
         assert_eq!(
             build_manifest(7, &list(&full, &[a, wrong])),

@@ -1,6 +1,6 @@
 //! Drive's two process workers (#409), mirroring frozen Go's
 //! `drive.Worker` (`drive-maintenance`, 5 min) and `drive.PreviewWorker`
-//! (`drive-preview`, 15 s) statement for statement.
+//! (`drive-preview`, 15 s) schedules.
 //!
 //! Both run on the worker credential: the sweep, the zero-ref chunk queue and
 //! the render queue are cross-tenant by design. Both have shared effects (row
@@ -21,6 +21,19 @@ pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(300);
 pub const PREVIEW_INTERVAL: Duration = Duration::from_secs(15);
 
 const GC_BATCH: i64 = 200;
+// The zero-ref trigger can enqueue a chunk after registration. Match the
+// sweep's inclusive claim window across all uploaders. A target authorization
+// can outlive the shared claim when the same user saves another target.
+const GC_DELETE_CHUNK: &str = "DELETE FROM drive_chunks c
+    WHERE c.scope_key=$1 AND c.sha256=$2 AND c.ref_count=0
+      AND EXISTS (SELECT 1 FROM drive_chunk_gc_queue q
+                   WHERE q.scope_key=c.scope_key AND q.sha256=c.sha256)
+      AND NOT EXISTS (SELECT 1 FROM drive_upload_claims cl
+                       WHERE cl.scope_key=c.scope_key AND cl.sha256=c.sha256
+                         AND cl.claimed_at >= now() - interval '7 days')
+      AND NOT EXISTS (SELECT 1 FROM drive_upload_authorizations a
+                       WHERE a.scope_key=c.scope_key AND a.sha256=c.sha256
+                         AND a.expires_at > now())";
 const WORM_RETRY_BATCH: i64 = 200;
 const CANONICAL_BATCH: usize = 200;
 const PREVIEW_BATCH: i64 = 5;
@@ -72,7 +85,8 @@ async fn lock_chunk(tx: &mut WorkerTx, scope: &str, sha: &str) -> Result<(), Str
 }
 
 async fn begin_bounded_chunk_tx(pool: &WorkerPool) -> Result<WorkerTx, String> {
-    pool.begin_read_write_bounded_with(
+    // Statements after lock_chunk must see uploads committed while waiting.
+    pool.begin_read_committed_write_bounded_with(
         Duration::from_secs(15),
         Some(Duration::from_secs(8)),
         Some(Duration::from_secs(3)),
@@ -240,9 +254,8 @@ impl DriveMaintenance {
         Ok(())
     }
 
-    /// The row goes first (re-checking `ref_count=0` and the queue verdict in
-    /// the DELETE), the storage object second, under the per-key advisory lock
-    /// that every producer takes (see Go's `gcDeleteOne`).
+    /// Recheck references, queue membership and upload proofs in the locked
+    /// DELETE. Only a committed row deletion permits removing the object.
     async fn gc_delete_one(&self, r: &GcRow) {
         let (scope, sha) = (&r.scope, &r.sha);
         let params = || -> [setjoin_pg::Param<'_>; 2] { [(scope, Type::TEXT), (sha, Type::TEXT)] };
@@ -258,16 +271,7 @@ impl DriveMaintenance {
             let _ = tx.rollback().await;
             return;
         }
-        let deleted = match tx
-            .execute(
-                "DELETE FROM drive_chunks c
-		 WHERE c.scope_key=$1 AND c.sha256=$2 AND c.ref_count=0
-		   AND EXISTS (SELECT 1 FROM drive_chunk_gc_queue q
-		                WHERE q.scope_key=c.scope_key AND q.sha256=c.sha256)",
-                &params(),
-            )
-            .await
-        {
+        let deleted = match tx.execute(GC_DELETE_CHUNK, &params()).await {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("drive worker: gc chunk delete failed: {}", e.message);
@@ -275,6 +279,8 @@ impl DriveMaintenance {
                 return;
             }
         };
+        // Discard stale queue entries as registration does. The sweep queues
+        // unreferenced chunks again once their upload proofs expire.
         if let Err(e) = tx
             .execute(
                 "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
@@ -291,7 +297,7 @@ impl DriveMaintenance {
             return;
         }
         if deleted == 0 {
-            return; // re-referenced since the batch read; the object stays live
+            return;
         }
         let mut tx = match begin_bounded_chunk_tx(&self.pool).await {
             Ok(tx) => tx,
@@ -874,6 +880,51 @@ fn find_produced_pdf(out: &std::path::Path) -> Result<std::path::PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_zero_ref_chunk_survives_live_upload_proofs() {
+        let Some(dsn) = std::env::var("DB_WORKER_DSN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            assert!(
+                std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
+                "Drive GC test requires DB_WORKER_DSN"
+            );
+            eprintln!("SETJOIN-PG-DB-SKIP (reason=no-dsn) test=drive_chunk_gc");
+            return;
+        };
+        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
+        let mut tx = begin_bounded_chunk_tx(&pool).await.unwrap();
+        // Shadow the worker tables for this transaction only. Model a claim
+        // made before the last manifest release queues the shared chunk.
+        for sql in [
+            "CREATE TEMP TABLE drive_chunks ON COMMIT DROP AS
+             SELECT 'g'::text AS scope_key, sha256, 1::bigint AS ref_count
+               FROM (VALUES ('fresh'), ('boundary'), ('bound'), ('expired')) v(sha256)",
+            "CREATE TEMP TABLE drive_upload_claims ON COMMIT DROP AS
+             SELECT * FROM (VALUES ('g','fresh',now()),
+                                   ('g','boundary',now() - interval '7 days'),
+                                   ('g','expired',now() - interval '8 days'),
+                                   ('s1','expired',now())) v(scope_key,sha256,claimed_at)",
+            "CREATE TEMP TABLE drive_upload_authorizations ON COMMIT DROP AS
+             SELECT * FROM (VALUES ('g','bound',now() + interval '1 hour'),
+                                   ('g','expired',now())) v(scope_key,sha256,expires_at)",
+            "UPDATE pg_temp.drive_chunks SET ref_count=0",
+            "CREATE TEMP TABLE drive_chunk_gc_queue ON COMMIT DROP AS
+             SELECT scope_key, sha256 FROM pg_temp.drive_chunks",
+        ] {
+            tx.execute(sql, &[]).await.unwrap();
+        }
+        for (sha, expected) in [("fresh", 0), ("boundary", 0), ("bound", 0), ("expired", 1)] {
+            let deleted = tx
+                .execute(GC_DELETE_CHUNK, &[(&"g", Type::TEXT), (&sha, Type::TEXT)])
+                .await
+                .unwrap();
+            assert_eq!(deleted, expected, "{sha}");
+        }
+        tx.rollback().await.unwrap();
+    }
 
     #[tokio::test]
     async fn preview_cmd_and_pdf_lookup_cover_success_and_failures() {

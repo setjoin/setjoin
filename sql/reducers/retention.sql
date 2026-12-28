@@ -45,9 +45,10 @@ $$ LANGUAGE plpgsql;
 -- expires_at is in the past. Only the 'delete' action is processed; 'hold'
 -- is a no-op (leave the message in place).
 --
--- Messages under litigation_hold fail the DELETE trigger — we catch the
--- exception per row so one held message doesn't stop the batch.
-CREATE OR REPLACE FUNCTION enforce_retention(p_batch_size INT DEFAULT 1000) RETURNS INT AS $$
+-- Exclude item and mailbox holds before both limits so expired held tags
+-- cannot fill every batch. The DELETE triggers still catch concurrent holds.
+CREATE OR REPLACE FUNCTION enforce_retention(p_batch_size INT DEFAULT 1000) RETURNS INT
+SET search_path = pg_catalog, public AS $$
 DECLARE
   v_row             RECORD;
   v_new_email_state BIGINT;
@@ -58,18 +59,18 @@ BEGIN
   PERFORM 1
     FROM mailboxes
    WHERE id IN (
-     SELECT DISTINCT m.mailbox_id
-       FROM (
-         SELECT t.message_id, t.received_at
-           FROM message_retention_tags t
-           JOIN retention_policies p ON p.id = t.policy_id
-          WHERE t.expires_at IS NOT NULL
-            AND t.expires_at <= now()
-            AND p.action = 'delete'
-          ORDER BY t.expires_at
-          LIMIT p_batch_size
-       ) due
-       JOIN messages m ON m.id = due.message_id AND m.received_at = due.received_at
+     SELECT m.mailbox_id
+       FROM message_retention_tags t
+       JOIN retention_policies p ON p.id = t.policy_id
+       JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
+       JOIN mailboxes mb ON mb.id = m.mailbox_id
+      WHERE t.expires_at IS NOT NULL
+        AND t.expires_at <= now()
+        AND p.action = 'delete'
+        AND NOT m.held
+        AND NOT mb.litigation_hold
+      ORDER BY t.expires_at, t.message_id, t.received_at
+      LIMIT p_batch_size
    )
    ORDER BY id
    FOR UPDATE;
@@ -85,13 +86,16 @@ BEGIN
       FROM message_retention_tags t
       JOIN retention_policies p ON p.id = t.policy_id
       JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
+      JOIN mailboxes mb ON mb.id = m.mailbox_id
       WHERE t.expires_at IS NOT NULL
         AND t.expires_at <= now()
         AND p.action = 'delete'
-      ORDER BY t.expires_at
+        AND NOT m.held
+        AND NOT mb.litigation_hold
+      ORDER BY t.expires_at, t.message_id, t.received_at
       LIMIT p_batch_size
     ) batch
-    ORDER BY batch.mailbox_id, batch.message_id
+    ORDER BY batch.mailbox_id, batch.message_id, batch.received_at
   LOOP
     BEGIN
       PERFORM 1 FROM mailboxes WHERE id = v_row.mailbox_id FOR UPDATE;

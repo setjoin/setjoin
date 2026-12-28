@@ -19,9 +19,11 @@ use setjoin_http_adapters::{
 use setjoin_http_wire::{
     autodiscover::{build_get_user_settings_request, Endpoints, Settings, MAX_BODY_BYTES},
     autodiscover_scp_plan::Scp,
-    oab_binpatch::Digest,
+    mapi_nspi::DirectoryPrincipal,
+    oab_binpatch::{Digest, Scope as OabScope},
+    oab_manifest_verifier::CachedBook,
 };
-use setjoin_mailboxes::oab_v4::{AddressList, Download};
+use setjoin_mailboxes::oab_v4::{generate_revision, AddressList, Download};
 use sha2::{Digest as _, Sha256};
 
 const IP: &str = "192.0.2.12";
@@ -425,8 +427,22 @@ struct Entry {
 async fn oab_manifest_full_and_diff_require_both_tenant_and_current_policy() {
     with_mailbox("book", async |user| {
         // Stored full block (3.1) and a single differential block (3.2).
-        let full = [3_u32, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4].map(u32::to_le_bytes);
-        let diff = [3_u32, 2, 32, 12, 16, 11, 22, 4, 16, 12, 0, 42].map(u32::to_le_bytes);
+        let scope = OabScope {
+            tenant_id: user.tenant,
+            abp_id: ABP,
+        };
+        let active = DirectoryPrincipal::Active(scope);
+        let source = [32_u32, 6, 0].map(u32::to_le_bytes);
+        let target = [32_u32, 7, 1, 4].map(u32::to_le_bytes);
+        let parent = generate_revision(active, "staff", 2, source.as_flattened(), None).unwrap();
+        let base = CachedBook {
+            scope,
+            oal_id: "staff",
+            revision: parent.revision,
+            bytes: source.as_flattened(),
+        };
+        let next =
+            generate_revision(active, "staff", 3, target.as_flattened(), Some(base)).unwrap();
         let list = AddressList {
             abp_id: ABP,
             id: "staff",
@@ -436,13 +452,13 @@ async fn oab_manifest_full_and_diff_require_both_tenant_and_current_policy() {
                 abp_id: ABP,
                 seq: 3,
                 filename: "full.lzx",
-                bytes: full.as_flattened(),
+                bytes: &next.full,
             },
             diffs: &[Download {
                 abp_id: ABP,
                 seq: 3,
                 filename: "3.binpatch",
-                bytes: diff.as_flattened(),
+                bytes: next.diff.as_deref().unwrap(),
             }],
         };
         let book = PublishedBook::new(user.tenant, &list);

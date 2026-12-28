@@ -70,8 +70,16 @@ pub enum Grouping {
 }
 
 /// Typed item identity keeps text "1", numeric 1 and errors distinct.
+/// Data model keys require exact text. Worksheet pivots match the folded
+/// part of the key and retain the first source spelling for display.
 #[derive(Clone, Debug)]
-pub struct Item(Arc<CellValue>);
+pub struct Item(Arc<ItemValue>);
+
+#[derive(Debug)]
+struct ItemValue {
+    value: CellValue,
+    folded: Option<Box<str>>,
+}
 
 impl Item {
     pub fn new(value: CellValue) -> Result<Self> {
@@ -84,17 +92,35 @@ impl Item {
 
     fn raw(value: CellValue) -> Self {
         // total_cmp distinguishes signed zeros. Normalize dictionary and axis keys alike.
-        Self(Arc::new(match value {
+        let value = match value {
             CellValue::Number(0.0) => CellValue::Number(0.0),
             CellValue::Date(d) if d.serial() == 0.0 => {
                 CellValue::Date(ExcelDate::from_serial(0.0).unwrap_or(d))
             }
             other => other,
-        }))
+        };
+        let folded = match &value {
+            CellValue::Text(s) => Some(s.to_lowercase().into_boxed_str()),
+            _ => None,
+        };
+        Self(Arc::new(ItemValue { value, folded }))
     }
 
     pub fn value(&self) -> &CellValue {
-        &self.0
+        &self.0.value
+    }
+
+    fn pivot_match<'a>(&self, set: &'a BTreeSet<Self>) -> Option<&'a Self> {
+        let Some(folded) = &self.0.folded else {
+            return set.get(self);
+        };
+        // The exact spelling breaks ties only within a folded text run.
+        // If that run exists, it touches at least one side of the search key.
+        let matches = |item: &&Self| item.0.folded.as_ref() == Some(folded);
+        set.range(self..)
+            .next()
+            .filter(matches)
+            .or_else(|| set.range(..self).next_back().filter(matches))
     }
 
     pub fn caption(&self) -> String {
@@ -124,7 +150,8 @@ impl Ord for Item {
         match (self.value(), other.value()) {
             (Number(a), Number(b)) => a.total_cmp(b),
             (Date(a), Date(b)) => a.serial().total_cmp(&b.serial()),
-            (Text(a), Text(b)) | (Error(a), Error(b)) => a.cmp(b),
+            (Text(a), Text(b)) => self.0.folded.cmp(&other.0.folded).then_with(|| a.cmp(b)),
+            (Error(a), Error(b)) => a.cmp(b),
             (Boolean(a), Boolean(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
@@ -150,8 +177,8 @@ pub enum Selection {
 impl Selection {
     fn allows(&self, item: &Item) -> bool {
         match self {
-            Self::Include(set) => set.contains(item),
-            Self::Exclude(set) => !set.contains(item),
+            Self::Include(set) => item.pivot_match(set).is_some(),
+            Self::Exclude(set) => item.pivot_match(set).is_none(),
         }
     }
 }
@@ -627,7 +654,17 @@ impl Workbook {
         for field in &fields {
             fingerprint.add(field.as_bytes());
         }
+        bound(def.dimensions().count(), 16, "axis fields")?;
+        let mut categories = vec![None; width];
+        for field in def.dimensions() {
+            let i = fields
+                .iter()
+                .position(|name| name == field)
+                .ok_or_else(|| invalid("missing field"))?;
+            categories[i] = Some(BTreeSet::new());
+        }
         let mut distinct = vec![BTreeSet::new(); width];
+        let mut source_spellings = Vec::new();
         for row in first..=last {
             let mut record = Vec::with_capacity(width);
             for col in start.column()..=end.column() {
@@ -639,19 +676,47 @@ impl Workbook {
                     bytes += s.len();
                     bound(bytes, MAX_XML_BYTES, "source text")?;
                 }
-                let set = &mut distinct[record.len()];
-                set.insert(Item::raw(v.clone()));
-                bound(set.len(), MAX_ITEMS, "field items")?;
+                let i = record.len();
+                let item = Item::raw(v.clone());
+                // The physical cache still stores exact source values.
+                distinct[i].insert(item.clone());
+                bound(distinct[i].len(), MAX_ITEMS, "field items")?;
                 if let Some(formula) = self.cell(sheet, addr).and_then(|c| c.formula.as_ref()) {
                     fingerprint.add(formula.as_bytes());
                 } else {
                     fingerprint.add(&[]);
                 }
                 fingerprint.value(v);
+                // Feed one spelling per field to both the rollup and calculated
+                // item formulas, which reference the displayed name exactly.
+                if let (Some(set), CellValue::Text(_)) = (&mut categories[i], v) {
+                    if let Some(caption) = item.pivot_match(set) {
+                        if caption.value() != v {
+                            source_spellings.push((records.len(), i, v));
+                        }
+                        record.push(caption.value().clone());
+                        continue;
+                    }
+                    set.insert(item);
+                }
                 record.push(v.clone());
             }
             records.push(record);
         }
+        // A calculated member must not shadow a source or another calculation.
+        bound(def.calculated_items.len(), 32, "calculated items")?;
+        for calc in &def.calculated_items {
+            if let Some(i) = fields.iter().position(|f| f == &calc.field) {
+                label(&calc.name)?;
+                let item = Item::new(CellValue::Text(calc.name.clone()))?;
+                if item.pivot_match(&distinct[i]).is_some() {
+                    return Err(invalid("ambiguous calculated item"));
+                }
+                distinct[i].insert(item);
+            }
+        }
+        drop(distinct);
+        drop(categories);
         let mut result = PivotSnapshot {
             definition: def.clone(),
             version,
@@ -665,6 +730,10 @@ impl Workbook {
             end: def.anchor,
         };
         aggregate::populate(self, def, &mut result)?;
+        // Source stability checks compare records exactly across recalculations.
+        for (row, col, original) in source_spellings {
+            result.records[row][col] = original.clone();
+        }
         display::render(self, index, &mut result)?;
         bound(
             retained + width * count + result.display.len(),
@@ -775,5 +844,105 @@ impl Fingerprint {
         for byte in (value.len() as u64).to_le_bytes().iter().chain(value) {
             self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CellValue::{Number, Text};
+
+    fn current(book: &Workbook) -> Result<&PivotSnapshot> {
+        book.pivot("Sales")
+            .and_then(PivotTable::current)
+            .ok_or_else(|| invalid("missing sales snapshot"))
+    }
+
+    fn sales() -> Result<(Workbook, PivotDefinition)> {
+        let mut book = Workbook::with_sheet_name("Data")?;
+        book.add_sheet("Report")?;
+        for (row, region, amount) in [
+            (1, "Region", Text("Amount".into())),
+            (2, "East", Number(10.0)),
+            (3, "EAST", Number(20.0)),
+        ] {
+            book.set_cell_value(0, CellAddr::new(row, 1)?, Text(region.into()))?;
+            book.set_cell_value(0, CellAddr::new(row, 2)?, amount)?;
+        }
+        let source = PivotSource::Range {
+            sheet: "Data".into(),
+            start: CellAddr::new(1, 1)?,
+            end: CellAddr::new(3, 2)?,
+        };
+        let mut def = PivotDefinition::new("Sales", source, "Report", CellAddr::new(1, 1)?);
+        def.rows.push("Region".into());
+        def.values.push(("Amount".into(), TotalsRowFunction::Sum));
+        Ok((book, def))
+    }
+
+    #[test]
+    fn case_variants_share_one_category_and_selection_after_reopen() -> Result<()> {
+        let (mut book, mut def) = sales()?;
+        let east = Item::new(Text("East".into()))?;
+        let lower = Item::new(Text("east".into()))?;
+        book.add_pivot(def.clone())?;
+        book.refresh_pivot("Sales")?;
+        let snapshot = current(&book)?;
+        assert_eq!(snapshot.items["Region"], [east.clone()].into());
+        assert_eq!(snapshot.available["Region"], snapshot.items["Region"]);
+        assert_eq!(snapshot.grid.len(), 2);
+        assert_eq!(snapshot.grid[&(vec![east.clone()], vec![])], [Number(30.0)]);
+        assert_eq!(snapshot.display[&CellAddr::new(2, 1)?], Text("East".into()));
+        assert_eq!(snapshot.records[1][0], Text("EAST".into()));
+
+        def.filters
+            .insert("Region".into(), Selection::Include([lower].into()));
+        book.update_pivot(def.clone())?;
+        book.refresh_pivot("Sales")?;
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        reopened.refresh_pivot("Sales")?;
+        let snapshot = current(&reopened)?;
+        assert_eq!(snapshot.grid[&(vec![east], vec![])], [Number(30.0)]);
+        def.slicers.insert(
+            "Region".into(),
+            Selection::Exclude([Item::new(Text("EAST".into()))?].into()),
+        );
+        reopened.update_pivot(def)?;
+        reopened.refresh_pivot("Sales")?;
+        let snapshot = current(&reopened)?;
+        assert_eq!(snapshot.grid.len(), 1);
+        assert_eq!(snapshot.grid[&(vec![], vec![])], [Number(0.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn calculated_members_use_all_variants_and_cannot_shadow_them() -> Result<()> {
+        let (mut book, mut def) = sales()?;
+        def.calculated_items.push(CalculatedItem {
+            field: "Region".into(),
+            name: "Double".into(),
+            formula: "East*2".into(),
+        });
+        book.add_pivot(def.clone())?;
+        book.refresh_pivot("Sales")?;
+        let snapshot = current(&book)?;
+        let double = Item::new(Text("Double".into()))?;
+        assert_eq!(snapshot.grid[&(vec![double], vec![])], [Number(60.0)]);
+        def.calculated_items[0].name = "east".into();
+        book.update_pivot(def)?;
+        assert!(book.refresh_pivot("Sales").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pivot_selection_folds_unicode_but_model_keys_stay_exact() -> Result<()> {
+        let upper = Item::new(Text("ÉTÉ".into()))?;
+        let lower = Item::new(Text("été".into()))?;
+        assert_ne!(upper, lower);
+        let selection = Selection::Include([upper].into());
+        assert!(selection.allows(&lower));
+        assert!(!selection.allows(&Item::new(Text("été ".into()))?));
+        assert!(!selection.allows(&Item::new(Text("ete".into()))?));
+        Ok(())
     }
 }

@@ -62,10 +62,12 @@ gateway target for both scheduled refresh and immediate refresh.
   an empty recipient set. Only the content-addressed upload can retry.
   JMAP enqueues once per revision after storage and rechecks shared writes.
   The writer sends as themselves with the owner as ORGANIZER and the writer
-  in SENT-BY. Timed invitations render both instants in the named Jiff zone
-  for human text and TZID fields. Unrecognized and empty zones display
-  UTC instants. RECURRENCE-ID remains UTC. A writer who is an attendee
-  remains in the envelope and To header.
+  in SENT-BY. A writer who is an attendee remains in the envelope and To header.
+  Timed invitations use the named Jiff zone for human text and TZID fields
+  and emit a matching `VTIMEZONE` before `VEVENT`. UTC, unrecognized and
+  empty zones use UTC instants without `VTIMEZONE`. Timed `RECURRENCE-ID`
+  values use UTC. All-day invitations omit `VTIMEZONE` and preserve the
+  original civil date in `RECURRENCE-ID;VALUE=DATE`.
 - `src/ical_wire.rs` renders organizer and attendee lines for booking and
   iMIP. It strips ASCII controls from parameters and quotes empty values
   and delimiters. A delegated organizer's `SENT-BY` always quotes the

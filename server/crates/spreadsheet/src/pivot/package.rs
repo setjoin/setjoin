@@ -1,4 +1,5 @@
-//! OPC graph. Each report owns exactly one internal cache and records part.
+//! OPC graph. Reports can share an internal cache on import. Each refreshed
+//! report writes its own cache and records so layouts can evolve independently.
 mod decode;
 mod encode;
 use super::*;
@@ -18,6 +19,7 @@ const STATE: &str = "urn:setjoin:spreadsheet:pivot:1";
 const TABLE: &str = "pivotTable";
 const CACHE: &str = "pivotCacheDefinition";
 const RECORDS: &str = "pivotCacheRecords";
+const MAX_PACKAGE_XML_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Preserved {
@@ -191,7 +193,7 @@ pub(crate) fn write(book: &Workbook, entries: &mut Vec<(String, Vec<u8>)>) -> Re
         for (kind, xml) in parts {
             bound(xml.len(), MAX_XML_BYTES, "XML bytes")?;
             total += xml.len();
-            bound(total, 64 * 1024 * 1024, "package XML")?;
+            bound(total, MAX_PACKAGE_XML_BYTES, "package XML")?;
             entries.push((path(kind, id), xml.into_bytes()));
         }
         for (kind, target, ty) in [(TABLE, CACHE, CACHE_REL), (CACHE, RECORDS, RECORD_REL)] {
@@ -255,11 +257,29 @@ fn target(
     let (dir, _) = part
         .rsplit_once('/')
         .ok_or_else(|| invalid("relationship path"))?;
-    expected.insert(file);
+    if !expected.insert(file) {
+        return Err(invalid("duplicate relationship part"));
+    }
     Ok((
         attr(node, "Id")?.to_owned(),
         resolve_target(dir, attr(node, "Target")?)?,
     ))
+}
+
+fn claim_part<'a>(
+    entries: &'a Entries,
+    expected: &mut BTreeSet<String>,
+    overrides: &mut BTreeMap<&str, &str>,
+    part: &str,
+    kind: &str,
+) -> Result<roxmltree::Document<'a>> {
+    if !canonical(part, kind)
+        || !expected.insert(part.to_owned())
+        || overrides.remove(part.trim_start_matches("xl/pivot")) != Some(mime(kind).as_str())
+    {
+        return Err(invalid("part name, ownership or content type"));
+    }
+    xml(entries, part)
 }
 
 pub(crate) fn read(
@@ -276,6 +296,7 @@ pub(crate) fn read(
         .children()
         .filter(|n| n.has_tag_name((MAIN_NS, "pivotCaches")));
     let mut links = BTreeMap::new();
+    let mut cache_ids = BTreeSet::new();
     if let Some(list) = lists.next() {
         if lists.next().is_some() {
             return Err(invalid("duplicate cache list"));
@@ -285,19 +306,38 @@ pub(crate) fn read(
                 .attribute((OFFICE_REL_NS, "id"))
                 .ok_or_else(|| invalid("cache relationship"))?;
             let file = caches.get(id).ok_or_else(|| invalid("missing cache"))?;
+            let cache_id = index(n, "cacheId")?;
             if n.children().any(|c| c.is_element())
                 || !n.has_tag_name((MAIN_NS, "pivotCache"))
-                || links.insert(index(n, "cacheId")?, file).is_some()
+                || !cache_ids.insert(cache_id)
+                || links
+                    .insert(file.as_str(), (cache_id, Vec::new()))
+                    .is_some()
             {
                 return Err(invalid("cache list"));
             }
             bound(links.len(), MAX_PIVOTS, "count")?;
         }
     }
-    if links.len() != caches.len() || reports.len() != links.len() {
-        return Err(invalid("unlinked or shared cache"));
+    if links.len() != caches.len() {
+        return Err(invalid("unlinked cache relationship"));
     }
-    if reports.is_empty() {
+    // Group by the relationship target so each cache and its records are
+    // claimed and parsed once. Keep worksheet order across cache groups.
+    for (position, (sheet, table)) in reports.into_iter().enumerate() {
+        let (cache_link, cache) = target(entries, expected, &table, CACHE_REL)?;
+        if cache_link.is_empty() || !canonical(&cache, CACHE) {
+            return Err(invalid("cache target"));
+        }
+        let (_, tables) = links
+            .get_mut(cache.as_str())
+            .ok_or_else(|| invalid("cache reference mismatch"))?;
+        tables.push((position, sheet, table));
+    }
+    if links.values().any(|(_, tables)| tables.is_empty()) {
+        return Err(invalid("unlinked cache"));
+    }
+    if links.is_empty() {
         return Ok(vec![]);
     }
     let types = xml(entries, CONTENT_TYPES_PART)?;
@@ -312,45 +352,149 @@ pub(crate) fn read(
             }
         }
     }
-    let mut result = vec![];
+    let mut result = BTreeMap::new();
     let mut names = BTreeSet::new();
-    for (sheet, table) in reports {
-        let (cache_link, cache) = target(entries, expected, &table, CACHE_REL)?;
-        if cache_link.is_empty() || !canonical(&cache, CACHE) {
-            return Err(invalid("cache target"));
-        }
-        let (rid, records) = target(entries, expected, &cache, RECORD_REL)?;
-        for (part, kind) in [(&table, TABLE), (&cache, CACHE), (&records, RECORDS)] {
-            if !canonical(part, kind)
-                || !expected.insert(part.clone())
-                || overrides.remove(part.trim_start_matches("xl/pivot"))
-                    != Some(mime(kind).as_str())
-            {
-                return Err(invalid("part name, ownership or content type"));
-            }
-        }
-        let t = xml(entries, &table)?;
-        let c = xml(entries, &cache)?;
-        let r = xml(entries, &records)?;
-        if links.remove(&index(t.root_element(), "cacheId")?) != Some(&cache)
-            || c.root_element().attribute((OFFICE_REL_NS, "id")) != Some(&rid)
-        {
+    let mut extra_bytes = 0;
+    for (cache, (cache_id, tables)) in links {
+        let (rid, records) = target(entries, expected, cache, RECORD_REL)?;
+        let c = claim_part(entries, expected, &mut overrides, cache, CACHE)?;
+        let r = claim_part(entries, expected, &mut overrides, &records, RECORDS)?;
+        if c.root_element().attribute((OFFICE_REL_NS, "id")) != Some(&rid) {
             return Err(invalid("cache reference mismatch"));
         }
-        let p = decode::parse(
-            sheet,
-            alternate,
-            t.root_element(),
-            c.root_element(),
-            r.root_element(),
-        )?;
-        if !names.insert(p.definition.name.to_lowercase()) {
-            return Err(invalid("duplicate report name"));
+        // Each additional layout decodes the same fields and records and
+        // retains its own extension payloads. Bound that extra work and data.
+        extra_bytes += (tables.len() - 1) * (c.input_text().len() + r.input_text().len());
+        bound(extra_bytes, MAX_PACKAGE_XML_BYTES, "shared cache expansion")?;
+        for (position, sheet, table) in tables {
+            let t = claim_part(entries, expected, &mut overrides, &table, TABLE)?;
+            if index(t.root_element(), "cacheId")? != cache_id {
+                return Err(invalid("cache reference mismatch"));
+            }
+            let p = decode::parse(
+                sheet,
+                alternate,
+                t.root_element(),
+                c.root_element(),
+                r.root_element(),
+            )?;
+            if !names.insert(p.definition.name.to_lowercase()) {
+                return Err(invalid("duplicate report name"));
+            }
+            result.insert(position, p);
         }
-        result.push(p);
     }
     if !overrides.is_empty() {
         return Err(invalid("orphan pivot content type"));
     }
-    Ok(result)
+    Ok(result.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read, Write};
+    use zip::write::SimpleFileOptions;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    // Add a second report to an actual single-cache workbook without creating
+    // another workbook relationship, cache definition or records part.
+    fn copied_report(cache_id: usize) -> TestResult<Vec<u8>> {
+        let mut book = Workbook::with_sheet_name("Data")?;
+        for (cell, text) in [
+            ("A1", "Region"),
+            ("B1", "Dept"),
+            ("C1", "Amount"),
+            ("A2", "West"),
+            ("B2", "Sales"),
+        ] {
+            book.set_cell_value(0, CellAddr::from_a1(cell)?, CellValue::Text(text.into()))?;
+        }
+        book.set_cell_value(0, CellAddr::from_a1("C2")?, CellValue::Number(42.0))?;
+        let source = PivotSource::Range {
+            sheet: "Data".into(),
+            start: CellAddr::from_a1("A1")?,
+            end: CellAddr::from_a1("C2")?,
+        };
+        let mut def = PivotDefinition::new("Regions", source, "Data", CellAddr::from_a1("E1")?);
+        def.rows.push("Region".into());
+        def.values.push(("Amount".into(), TotalsRowFunction::Sum));
+        book.add_pivot(def)?;
+        book.refresh_pivot("Regions")?;
+
+        let table = path(TABLE, 2);
+        let mut input = zip::ZipArchive::new(Cursor::new(book.to_bytes()?))?;
+        let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..input.len() {
+            let mut part = input.by_index(i)?;
+            let name = part.name()?.into_owned();
+            let (end, addition) = match name.as_str() {
+                CONTENT_TYPES_PART => (
+                    "</Types>",
+                    format!(
+                        r#"<Override PartName="/{table}" ContentType="{}"/>"#,
+                        mime(TABLE)
+                    ),
+                ),
+                "xl/worksheets/_rels/sheet1.xml.rels" => {
+                    ("</Relationships>", link("rPivotTable2", TABLE_REL, &table))
+                }
+                _ => {
+                    output.raw_copy_file(part)?;
+                    continue;
+                }
+            };
+            let mut xml = String::new();
+            part.read_to_string(&mut xml)?;
+            output.start_file(name.as_str(), SimpleFileOptions::DEFAULT)?;
+            output.write_all(xml.replace(end, &format!("{addition}{end}")).as_bytes())?;
+        }
+        output.start_file(table.as_str(), SimpleFileOptions::DEFAULT)?;
+        write!(
+            output,
+            r#"<pivotTableDefinition xmlns="{MAIN_NS}" name="Departments" cacheId="{cache_id}">
+            <location ref="J1:K3"/>
+            <pivotFields><pivotField/><pivotField axis="axisRow"/><pivotField dataField="1"/></pivotFields>
+            <rowFields><field x="1"/></rowFields>
+            <dataFields><dataField fld="2" subtotal="sum"/></dataFields>
+            </pivotTableDefinition>"#
+        )?;
+        output.start_file(rels(&table)?.as_str(), SimpleFileOptions::DEFAULT)?;
+        write!(
+            output,
+            r#"<Relationships xmlns="{REL_NS}">{}</Relationships>"#,
+            link("rId1", CACHE_REL, &path(CACHE, 1))
+        )?;
+        Ok(output.finish()?.into_inner())
+    }
+
+    #[test]
+    fn shared_cache_keeps_independent_layouts() -> TestResult {
+        let mut book = Workbook::from_bytes(&copied_report(1)?)?;
+        let reports = book.pivot_tables();
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(PivotTable::stale));
+        assert_eq!(reports[0].definition.source, reports[1].definition.source);
+        assert_eq!(reports[0].definition.rows, ["Region"]);
+        assert_eq!(reports[1].definition.rows, ["Dept"]);
+        book.refresh_pivot("Regions")?;
+        assert!(book.pivot_tables()[1].stale());
+        book.refresh_pivot("Departments")?;
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(reopened.pivot_tables().len(), 2);
+        for (before, after) in book.pivot_tables().iter().zip(reopened.pivot_tables()) {
+            assert_eq!(before.definition(), after.definition());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copied_report_must_match_cache_id() -> TestResult {
+        assert!(matches!(
+            Workbook::from_bytes(&copied_report(2)?),
+            Err(Error::Invalid(reason)) if reason == "pivot: cache reference mismatch"
+        ));
+        Ok(())
+    }
 }
