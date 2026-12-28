@@ -18,10 +18,29 @@ operation-ID generation fails, before starting a command.
 ## Contract
 
 A subscription refresh replaces the last imported snapshot only for a complete
-UTF-8 calendar with balanced component boundaries. A valid empty calendar clears
-previous events. Malformed bytes, an HTML response and truncated components
-preserve existing rows and record a failed attempt. See the `subscription_sync`
-gateway target for both scheduled refresh and immediate refresh.
+UTF-8 calendar with balanced component boundaries and a complete parse. A valid
+empty calendar clears previous events. A partial parse, missing exception,
+malformed exclusion, HTML response or truncated component leaves the previous
+events and HTTP validators intact and records a failed attempt.
+
+The worker resolves the subscription, URL, owner, calendar and mailbox before
+fetching. Each claim advances the subscription's `updated_at` timestamp. The
+last claim wins. Only its matching row may commit a failure, a conditional
+304 result or a full replacement. A superseded or deleted claim cannot update
+events, status or validators. An immediate kick ignores old validators and
+keeps the creation-time `last_fetch_at`.
+
+[`calendar_subscription_refresh`](../../../../sql/reducers/calendar_subscription_refresh.sql)
+requires the worker credential. It locks mailbox, calendar and subscription
+in order. A UID has one master and its live moves share that UID, keyed by
+original recurrence instant. Each moved or cancelled slot joins the explicit
+EXDATEs. A cancellation has no live detached row. Removed exceptions disappear
+on the next full feed. An override-only edit rotates the master ETag. Identical
+replays preserve event IDs, tags, timestamps, calendar state and journal.
+A changed snapshot advances calendar state and emits one `events_synced`
+notification and one CalendarEvent resync marker. The worker commits the
+HTTP validators in the same transaction. See the `subscription_sync` gateway
+target and [pgTAP](../../../../sql/tests/calendar_subscription_refresh.pg).
 
 - Authenticated routes act for the verified token's user and primary mailbox only;
   request fields name targets (`id`, calendar ids) and never grant authority.

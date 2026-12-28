@@ -26,6 +26,13 @@ fn read_failed(r: &Request<Body>, c: &RequestContext<'_>, id: String) -> Respons
     crate::http::problem_reply(500, "request failed", r.uri().path(), Some("en"), c, &id)
 }
 
+// Legacy rows may lack validators. Never advertise a shared empty tag.
+fn resource_etag(event: &serde_json::Value) -> Option<String> {
+    let tag = event["etag"].as_str()?;
+    (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+        .then(|| format!("\"{tag}\""))
+}
+
 pub async fn handle(
     tx: &TxFactory,
     auth: &Authorized,
@@ -85,7 +92,7 @@ pub async fn handle(
             c.scheme,
             id,
         );
-        if let Ok(etag) = format!("\"{}\"", ical::text(&event, "etag")).parse() {
+        if let Some(etag) = resource_etag(&event).and_then(|tag| tag.parse().ok()) {
             response.headers_mut().insert("etag", etag);
         }
         return response;
@@ -317,7 +324,7 @@ async fn event_props(
                 }
                 xml::text("displayname", name)
             }
-            "getetag" => xml::text(name, format!("\"{}\"", ical::text(event, "etag"))),
+            "getetag" => xml::text(name, resource_etag(event)?),
             "getcontenttype" => {
                 let kind = ical::text(event, "component_type");
                 let kind = if kind.is_empty() { "VEVENT" } else { kind };

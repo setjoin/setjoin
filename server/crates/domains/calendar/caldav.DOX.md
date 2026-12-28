@@ -25,6 +25,17 @@ targets return an empty multistatus for free/busy. An explicit unknown
 availability result also withholds the CalDAV response element. Only
 known coverage can produce VFREEBUSY. Empty PUT time zones persist as UTC.
 
+A calendar-query without a time-range lists masters. A bounded query matches
+effective occurrences, including moves, and returns the master URI once.
+Supply one increasing pair of UTC `YYYYMMDDTHHMMSSZ` bounds. A single bound or
+multiple ranges return 403 with `CALDAV:supported-filter`. An empty, malformed,
+equal or reversed pair returns 400. Free/busy also rejects invalid bounds.
+GET and DAV properties use the stored master ETag. A missing legacy tag is
+omitted from GET and unavailable as a property. [Webcal refresh](DOX.md#contract)
+updates the resource tag when an occurrence changes. The gateway test
+`webcal_resource_tags_and_report_ranges` checks the resource, stale conditional
+deletion and the original, moved and excluded ranges.
+
 GET, PROPFIND and REPORT require complete results. A failed calendar,
 event, attendee, detached occurrence, timezone or free/busy read returns
 a 500 Problem with the request ID and no event, multistatus or sync token.

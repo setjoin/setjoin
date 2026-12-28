@@ -499,8 +499,10 @@ pub const DAV_EVENTS: SqlContract = SqlContract {
           SELECT to_jsonb(ce)::text \
             FROM owned c JOIN calendar_events ce ON ce.calendar_id = c.id \
            WHERE ce.recurrence_override IS NULL \
-             AND CASE WHEN c.range_start IS NOT NULL AND c.range_end IS NOT NULL \
-                       AND ce.component_type = 'VEVENT' \
+             AND CASE WHEN c.range_start IS NULL AND c.range_end IS NULL THEN TRUE \
+                      WHEN c.range_start IS NULL OR c.range_end IS NULL \
+                        OR c.range_start >= c.range_end THEN FALSE \
+                      WHEN ce.component_type = 'VEVENT' \
                        AND (ce.rrule IS NOT NULL OR ce.rdate IS NOT NULL OR ce.exdate IS NOT NULL) \
                  THEN ce.uid IN ( \
                      SELECT COALESCE(e.parent_event_uid, e.uid) \
@@ -509,8 +511,7 @@ pub const DAV_EVENTS: SqlContract = SqlContract {
                            cal.id, cal.range_start, cal.range_end) o \
                        JOIN calendar_events e ON e.calendar_id = cal.id AND e.id = o.event_id \
                  ) \
-                 ELSE (c.range_start IS NULL OR ce.end_at > c.range_start) \
-                  AND (c.range_end IS NULL OR ce.start_at < c.range_end) \
+                 ELSE ce.end_at > c.range_start AND ce.start_at < c.range_end \
                  END \
            ORDER BY ce.start_at LIMIT $5",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
@@ -1345,6 +1346,10 @@ mod tests {
             (user, "2027-01-04T00:00Z", "2027-01-05T00:00Z", 0),
             (user, "2026-12-07T00:00Z", "2027-01-01T00:00Z", 1),
             (user + 1, "2026-12-21T00:00Z", "2026-12-22T00:00Z", 0),
+            (user, "2026-12-06T00:00Z", "", 0),
+            (user, "", "2026-12-08T00:00Z", 0),
+            (user, "2026-12-07T09:30Z", "2026-12-07T09:30Z", 0),
+            (user, "2026-12-07T09:40Z", "2026-12-07T09:30Z", 0),
             (user, "", "", 1),
         ] {
             let rows = tx

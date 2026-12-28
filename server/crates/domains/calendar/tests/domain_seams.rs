@@ -9,7 +9,9 @@ use setjoin_calendar::http::calendar::{action as calendar_action, normalize_webc
 use setjoin_calendar::http::contacts::matches as contacts_matches;
 use setjoin_calendar::http::contacts_csv::{detect_mapping, record_text, Reader as CsvReader};
 use setjoin_calendar::http::contacts_vcard::{parse as parse_vcard, render as render_vcard};
-use setjoin_calendar::worker::subscription_sync::{SubscriptionSyncRunner, SubscriptionSyncStore};
+use setjoin_calendar::worker::subscription_sync::{
+    DueSubscription, SubscriptionSyncRunner, SubscriptionSyncStore,
+};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -267,22 +269,29 @@ impl SubscriptionSyncStore for MockSyncStore {
         *self.0.lock().unwrap() += 1;
         Box::pin(async { Ok(Vec::new()) })
     }
-    #[allow(clippy::too_many_arguments)]
-    fn apply_refresh<'a>(
+    fn claim_now<'a>(
         &'a self,
         _sub_id: i64,
         _calendar_id: i64,
         _url: &'a str,
-        _etag: &'a str,
+    ) -> setjoin_calendar::worker::subscription_sync::BoxFuture<
+        'a,
+        Result<Option<DueSubscription>, String>,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+    fn apply_refresh<'a>(
+        &'a self,
+        _sub: &'a DueSubscription,
         _events_json: &'a str,
-        _op: &'a [u8],
-        _digest: &'a [u8],
+        _etag: &'a [u8],
+        _last_modified: &'a [u8],
     ) -> setjoin_calendar::worker::subscription_sync::BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
     fn record_status<'a>(
         &'a self,
-        _sub_id: i64,
+        _sub: &'a DueSubscription,
         _status: &'a str,
         _err: &'a str,
     ) -> setjoin_calendar::worker::subscription_sync::BoxFuture<'a, Result<(), String>> {

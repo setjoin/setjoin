@@ -108,10 +108,22 @@ fn route(path: &str, port: u16) -> Reply {
             200,
             wrap("BEGIN:VEVENT\r\nUID:u-keep\r\nSUMMARY:New title\r\nDTSTART:20400501T090000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:u-new\r\nSUMMARY:Brand new\r\nEND:VEVENT\r\n"),
         )),
-        "/partial" => reply(
+        "/partial" => validators(reply(
             200,
             wrap("BEGIN:VEVENT\r\nSUMMARY:no uid\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:p-good\r\nSUMMARY:Good\r\nEND:VEVENT\r\n"),
-        ),
+        )),
+        "/bad-exdate" => validators(reply(200, wrap(
+            "BEGIN:VEVENT\r\nUID:bad\r\nDTSTART:20400101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEXDATE:20400102T090000Z,broken\r\nEND:VEVENT\r\n",
+        ))),
+        "/orphan" => validators(reply(200, wrap(
+            "BEGIN:VEVENT\r\nUID:absent\r\nRECURRENCE-ID:20400102T090000Z\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n",
+        ))),
+        "/wrapped-garbage" => validators(reply(200, wrap("<html>no calendar</html>\r\n"))),
+        "/bad-move" => validators(reply(200, wrap(concat!(
+            "BEGIN:VEVENT\r\nUID:aaa\r\nSUMMARY:must roll back\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:series\r\nDTSTART:20400101T090000Z\r\nDTEND:20400101T100000Z\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20400102T090000Z\r\nDTSTART:20400105T110000Z\r\nDTEND:20400105T100000Z\r\nEND:VEVENT\r\n"
+        )))),
         "/allbad" => reply(
             200,
             wrap("BEGIN:VEVENT\r\nSUMMARY:a\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:b\r\nEND:VEVENT\r\n"),
@@ -339,7 +351,7 @@ async fn seed_tick(owner: &tokio_postgres::Client, p: u16) -> Result<World, BoxE
     // due-poll order does not depend on heap order; the first is never fetched (NULL).
     let scenarios: &[(&str, bool, SeedEvents<'_>)] = &[
         ("/ok", false, &[]),
-        ("/partial", false, &[]),
+        ("/partial", true, &[("prior", "Partial must preserve")]),
         ("/allbad", false, &[("ab-1", "Untouched")]),
         ("/garbage", false, &[("g-1", "One"), ("g-2", "Two")]),
         ("/gone", false, &[("gone-1", "Untouched")]),
@@ -570,11 +582,6 @@ fn check_imports(path: &str, events: &Events) {
     match path {
         "/ok" => check_calendar(events),
         "/empty" => assert!(events.is_empty(), "empty import removes obsolete events"),
-        "/partial" => {
-            assert_eq!(events.len(), 1);
-            imported(&events["p-good"], "Good");
-            times(&events["p-good"], None, None);
-        }
         "/update" => {
             assert_eq!(events.len(), 2);
             imported(&events["u-new"], "Brand new");
@@ -611,7 +618,7 @@ async fn original_events(
 ) -> Result<Vec<String>, BoxError> {
     Ok(owner
         .query(
-            "SELECT to_jsonb(e)::text FROM calendar_events e WHERE calendar_id=$1 ORDER BY uid",
+            "SELECT to_jsonb(e)::text FROM calendar_events e WHERE calendar_id=$1 ORDER BY uid, recurrence_override",
             &[&cal],
         )
         .await?
@@ -678,12 +685,18 @@ async fn check_sync(
                 seed.validators && scenario != Scenario::Kick,
             ));
             match path {
-                "/invalid-utf8" | "/garbage" | "/truncated" | "/incomplete-event" => {
+                "/invalid-utf8" | "/garbage" | "/truncated" | "/incomplete-event"
+                | "/bad-exdate" | "/orphan" | "/wrapped-garbage" => {
                     ("error", Some("no events could be parsed (1 errors)"))
                 }
                 "/allbad" => ("error", Some("no events could be parsed (2 errors)")),
-                "/partial" => ("partial", Some("1 of 2 events synced")),
-                "/nul" | "/bad-etag" => ("error", Some("sync failed — will retry next cycle")),
+                "/partial" => (
+                    "error",
+                    Some("incomplete calendar — previous snapshot kept"),
+                ),
+                "/nul" | "/bad-etag" | "/bad-move" => {
+                    ("error", Some("sync failed — will retry next cycle"))
+                }
                 "/redir-loop" => {
                     calls.extend((0..5).map(|_| expect_get(path, false)));
                     ("error", unreachable)
@@ -715,6 +728,9 @@ async fn check_sync(
         let (etag, modified) = match (status, path) {
             ("ok", "/ok" | "/update") => (Some("\"v-ok\""), Some("Wed, 01 Jan 2040 00:00:00 GMT")),
             ("ok", "/nm") => (Some("\"v-old\""), Some("Tue, 31 Dec 2039 00:00:00 GMT")),
+            ("error", _) if seed.validators => {
+                (Some("\"v-old\""), Some("Tue, 31 Dec 2039 00:00:00 GMT"))
+            }
             _ => (None, None),
         };
         assert_eq!(subscription.get::<_, Option<&str>>(2), etag);
@@ -745,6 +761,175 @@ async fn fixture_server() -> Result<(u16, Log, tokio::task::JoinHandle<()>), Box
     let log: Log = Arc::default();
     let task = tokio::spawn(serve(listener, log.clone()));
     Ok((port, log, task))
+}
+
+// Do not use a sleep to order competing claims. Seeing a complete HTTP
+// request proves the corresponding short claim transaction committed.
+async fn hold_fetch(
+    listener: &TcpListener,
+    sync: &Arc<SubscriptionSync>,
+    seed: &Seed,
+) -> Result<(tokio::net::TcpStream, tokio::task::JoinHandle<()>), BoxError> {
+    let (sync, id, cal, url) = (sync.clone(), seed.sub, seed.cal, seed.url.clone());
+    let task = tokio::spawn(async move { sync.refresh_now(id, cal, url).await });
+    let socket = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (mut socket, _) = listener.accept().await?;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await?);
+        }
+        Ok::<_, std::io::Error>(socket)
+    })
+    .await??;
+    Ok((socket, task))
+}
+
+async fn release_fetch(
+    pending: (tokio::net::TcpStream, tokio::task::JoinHandle<()>),
+    etag: &str,
+    body: &[u8],
+) -> Result<(), BoxError> {
+    let (mut socket, task) = pending;
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{etag}\"\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(headers.as_bytes()).await?;
+    socket.write_all(body).await?;
+    socket.shutdown().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_sync_claims_preserve_series_across_replay_stale_fetch_and_delete(
+) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("subscription-sync") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let account = fixture::account(&owner, "sync-race").await?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let seed = seed_sub(
+        &owner,
+        &account,
+        "series",
+        &format!("http://{}/series", listener.local_addr()?),
+        Poll::every_fifteen(Some(0)),
+        false,
+        &[],
+    )
+    .await?;
+    let sync = Arc::new(SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(
+        db.worker_dsn(),
+        2,
+    )?));
+    let stale = hold_fetch(&listener, &sync, &seed).await?;
+    let current = hold_fetch(&listener, &sync, &seed).await?;
+    let series = wrap(concat!(
+        "BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20400102T090000Z\r\nDTSTART:20400106T110000Z\r\nDTEND:20400106T120000Z\r\nSUMMARY:Moved\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:series\r\nDTSTART:20400101T090000Z\r\nDTEND:20400101T100000Z\r\nSUMMARY:Master\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEXDATE:20400104T090000Z\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20400103T090000Z\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n"
+    ));
+    release_fetch(current, "current", &series).await?;
+    let rows = owner.query(
+        "SELECT title,etag,exdate=ARRAY['2040-01-02 09:00Z','2040-01-03 09:00Z','2040-01-04 09:00Z']::timestamptz[],
+                recurrence_override='2040-01-02 09:00Z' AND start_at='2040-01-06 11:00Z'
+           FROM calendar_events WHERE calendar_id=$1 AND uid='series' ORDER BY recurrence_override NULLS FIRST",
+        &[&seed.cal],
+    ).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<_, &str>(0), "Master");
+    assert!(rows[0].get::<_, bool>(2));
+    assert_eq!(rows[1].get::<_, &str>(0), "Moved");
+    assert!(rows[1].get::<_, bool>(3));
+    assert!(rows.iter().all(|r| !r.get::<_, &str>(1).is_empty()));
+    let saved = original_events(&owner, seed.cal).await?;
+    let state =
+        "SELECT c.jmap_state,s.etag,s.last_status,s.last_error FROM calendar_subscriptions s
+                 JOIN calendars c ON c.id=s.calendar_id WHERE s.id=$1";
+    let first = owner.query_one(state, &[&seed.sub]).await?;
+    assert_eq!(first.get::<_, &str>(1), "\"current\"");
+    release_fetch(stale, "stale", &wrap("")).await?;
+    let after = owner.query_one(state, &[&seed.sub]).await?;
+    assert_eq!(after.get::<_, &str>(1), "\"current\"");
+    assert_eq!(after.get::<_, &str>(2), "ok");
+    assert_eq!(after.get::<_, Option<&str>>(3), None);
+    assert_eq!(original_events(&owner, seed.cal).await?, saved);
+    let replay = hold_fetch(&listener, &sync, &seed).await?;
+    release_fetch(replay, "replayed", &series).await?;
+    let repeated = owner.query_one(state, &[&seed.sub]).await?;
+    assert_eq!(repeated.get::<_, &str>(1), "\"replayed\"");
+    assert_eq!(repeated.get::<_, i64>(0), first.get::<_, i64>(0));
+    assert_eq!(original_events(&owner, seed.cal).await?, saved);
+
+    let deleted = hold_fetch(&listener, &sync, &seed).await?;
+    let affected: i64 = owner
+        .query_one(
+            "SELECT calendar_subscription_delete($1,$2,$3)",
+            &[&account.mailbox, &account.user, &seed.sub],
+        )
+        .await?
+        .get(0);
+    assert_eq!(affected, 1);
+    release_fetch(deleted, "deleted", &series).await?;
+    assert!(owner.query(state, &[&seed.sub]).await?.is_empty());
+    assert!(original_events(&owner, seed.cal).await?.is_empty());
+    common::remove_blob_account(&owner, &account).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_sync_skips_invalid_owner_pairs_and_kick_targets() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("subscription-sync") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    clean(&owner).await?;
+    let account = fixture::account(&owner, "sync-local").await?;
+    let other = fixture::account(&owner, "sync-foreign").await?;
+    let (port, log, server) = fixture_server().await?;
+    let url = format!("http://localhost:{port}/empty");
+    let seed = seed_sub(
+        &owner,
+        &account,
+        "foreign",
+        &url,
+        Poll::every_fifteen(None),
+        true,
+        &[("kept", "Kept")],
+    )
+    .await?;
+    let sync = SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?);
+    sync.refresh_now(seed.sub, seed.cal + 1, url.clone()).await;
+    sync.refresh_now(seed.sub, seed.cal, format!("{url}?changed"))
+        .await;
+    owner
+        .execute(
+            "UPDATE calendar_subscriptions SET user_id=$1 WHERE id=$2",
+            &[&other.user, &seed.sub],
+        )
+        .await?;
+    let snapshot = "SELECT to_jsonb(s)::text FROM calendar_subscriptions s WHERE id=$1";
+    let before: String = owner.query_one(snapshot, &[&seed.sub]).await?.get(0);
+    sync.refresh_now(seed.sub, seed.cal, url).await;
+    sync.tick().await;
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(
+        owner
+            .query_one(snapshot, &[&seed.sub])
+            .await?
+            .get::<_, String>(0),
+        before
+    );
+    assert_eq!(original_events(&owner, seed.cal).await?, seed.existing);
+    server.abort();
+    clean(&owner).await?;
+    common::remove_blob_account(&owner, &account).await?;
+    common::remove_blob_account(&owner, &other).await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -779,9 +964,19 @@ async fn subscription_empty_calendar_clears_only_with_a_complete_valid_feed() ->
     clean(&owner).await?;
     let account = fixture::account(&owner, "gofree-sync").await?;
     let mut subs = Vec::new();
-    for (index, path) in ["empty", "invalid-utf8", "truncated", "incomplete-event"]
-        .into_iter()
-        .enumerate()
+    for (index, path) in [
+        "empty",
+        "invalid-utf8",
+        "truncated",
+        "incomplete-event",
+        "bad-exdate",
+        "wrapped-garbage",
+        "orphan",
+        "partial",
+        "bad-move",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let sub = seed_sub(
             &owner,
@@ -789,7 +984,7 @@ async fn subscription_empty_calendar_clears_only_with_a_complete_valid_feed() ->
             path,
             &format!("http://localhost:{p}/{path}"),
             Poll::every_fifteen(Some(100 + index as i32)),
-            false,
+            true,
             &[("prior", "Existing")],
         )
         .await?;

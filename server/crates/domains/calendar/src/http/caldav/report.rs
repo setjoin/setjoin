@@ -8,12 +8,57 @@ use setjoin_contracts::ids::MailboxId;
 use setjoin_pg::StatementFailure;
 use std::collections::HashSet;
 
-fn instant(value: &str) -> String {
-    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", value)
-        .ok()
-        .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
-        .map(|ts| ts.to_string())
-        .unwrap_or_default()
+#[derive(Debug, PartialEq)]
+enum FilterError {
+    Invalid,
+    Unsupported,
+}
+
+#[derive(Default)]
+struct QueryFilters {
+    after: String,
+    before: String,
+    components: Vec<String>,
+}
+
+fn bounds(range: &xml::Input) -> Result<(String, String), FilterError> {
+    let bound = |key: &str| {
+        let mut attrs = range.attrs.iter().filter(|(name, _)| name == key);
+        let Some((_, value)) = attrs.next() else {
+            return Ok(None);
+        };
+        const FORMAT: &str = "%Y%m%dT%H%M%SZ";
+        let dt =
+            jiff::civil::DateTime::strptime(FORMAT, value).map_err(|_| FilterError::Invalid)?;
+        if attrs.next().is_some() || dt.year() <= 0 || dt.strftime(FORMAT).to_string() != *value {
+            return Err(FilterError::Invalid);
+        }
+        jiff::tz::Offset::UTC
+            .to_timestamp(dt)
+            .map(Some)
+            .map_err(|_| FilterError::Invalid)
+    };
+    match (bound("start")?, bound("end")?) {
+        (Some(start), Some(end)) if start < end => Ok((start.to_string(), end.to_string())),
+        (None, Some(_)) | (Some(_), None) => Err(FilterError::Unsupported),
+        _ => Err(FilterError::Invalid),
+    }
+}
+
+fn query_filters(root: &xml::Input) -> Result<QueryFilters, FilterError> {
+    let mut range = None;
+    let mut filters = QueryFilters::default();
+    for filter in root
+        .children
+        .iter()
+        .filter(|n| n.name == "filter" && n.ns == xml::CAL)
+    {
+        extract_query_filters(filter, &mut range, &mut filters.components)?;
+    }
+    if let Some(range) = range {
+        (filters.after, filters.before) = bounds(range)?;
+    }
+    Ok(filters)
 }
 
 fn valid_token(value: &str) -> Option<String> {
@@ -39,28 +84,31 @@ fn invalid_token(c: &RequestContext<'_>, id: String) -> Response<Body> {
     )
 }
 
-/// Recursively extract the first `<C:time-range>` inside nested `<C:comp-filter>`
+/// Recursively extract one `<C:time-range>` inside nested `<C:comp-filter>`
 /// elements (e.g. `<filter><comp-filter name="VCALENDAR"><comp-filter name="VEVENT"><time-range .../>`)
 /// plus any non-VCALENDAR component filter names (#302).
 fn extract_query_filters<'a>(
     node: &'a xml::Input,
     time_range: &mut Option<&'a xml::Input>,
     comp_types: &mut Vec<String>,
-) {
+) -> Result<(), FilterError> {
     for child in &node.children {
         if child.ns != xml::CAL {
             continue;
         }
-        if child.name == "time-range" && time_range.is_none() {
-            *time_range = Some(child);
+        if child.name == "time-range" {
+            if time_range.replace(child).is_some() {
+                return Err(FilterError::Unsupported);
+            }
         } else if child.name == "comp-filter" {
             let comp = child.attr("name").trim().to_ascii_uppercase();
             if !comp.is_empty() && comp != "VCALENDAR" && !comp_types.contains(&comp) {
                 comp_types.push(comp);
             }
-            extract_query_filters(child, time_range, comp_types);
+            extract_query_filters(child, time_range, comp_types)?;
         }
     }
+    Ok(())
 }
 
 /// Parse a CalDAV resource href (mounted `/caldav/{cal}/{uid}.ics` or unmounted
@@ -181,8 +229,36 @@ pub(super) async fn handle(
         );
     }
     let responses = if freebusy {
-        free_busy(tx, auth, user, &client_ip, calendar, &root).await
+        let range = root
+            .children
+            .iter()
+            .find(|n| n.name == "time-range" && n.ns == xml::CAL);
+        let Ok(range) = range.map(bounds).transpose() else {
+            return reply(400, String::new(), None, c.scheme, id);
+        };
+        free_busy(tx, auth, user, &client_ip, calendar, range).await
     } else {
+        let filters = if query {
+            match query_filters(&root) {
+                Ok(filters) => filters,
+                Err(FilterError::Invalid) => return reply(400, String::new(), None, c.scheme, id),
+                Err(FilterError::Unsupported) => {
+                    return reply(
+                        403,
+                        format!(
+                            r#"{}<D:error xmlns:D="DAV:" xmlns:C="{}"><C:supported-filter/><D:responsedescription>Use one time-range with both start and end.</D:responsedescription></D:error>"#,
+                            xml::HEADER,
+                            xml::CAL
+                        ),
+                        Some("application/xml; charset=utf-8"),
+                        c.scheme,
+                        id,
+                    );
+                }
+            }
+        } else {
+            QueryFilters::default()
+        };
         let target = if calendar > 0 {
             match crate::dav::calendar(tx, user, calendar).await {
                 Ok(Some(cal)) => Some(cal),
@@ -195,7 +271,7 @@ pub(super) async fn handle(
         if multiget {
             multiget_events(tx, user, calendar, &root).await
         } else {
-            query_events(tx, user, target, &root).await
+            query_events(tx, user, target, &root, filters).await
         }
     };
     let Ok(responses) = responses else {
@@ -216,20 +292,11 @@ async fn free_busy(
     user: &UserPrincipal,
     client_ip: &str,
     calendar: i64,
-    root: &xml::Input,
+    range: Option<(String, String)>,
 ) -> Result<Vec<xml::Element>, StatementFailure> {
-    let Some(range) = root
-        .children
-        .iter()
-        .find(|n| n.name == "time-range" && n.ns == xml::CAL)
-    else {
+    let Some((start, end)) = range else {
         return Ok(vec![]);
     };
-    let start = instant(range.attr("start"));
-    let end = instant(range.attr("end"));
-    if start.is_empty() || end.is_empty() {
-        return Ok(vec![]);
-    }
     let Some(cal) = crate::dav::calendar(tx, user, calendar).await? else {
         return Ok(vec![]);
     };
@@ -348,15 +415,14 @@ async fn query_events(
     user: &UserPrincipal,
     target: Option<crate::dav::Calendar>,
     root: &xml::Input,
+    filters: QueryFilters,
 ) -> Result<Vec<xml::Element>, StatementFailure> {
     let req = xml::requested(Some(root));
-    let mut range = None;
-    let mut comp_types = Vec::new();
-    if let Some(filter) = root.child("filter") {
-        extract_query_filters(filter, &mut range, &mut comp_types);
-    }
-    let after = range.map_or_else(String::new, |r| instant(r.attr("start")));
-    let before = range.map_or_else(String::new, |r| instant(r.attr("end")));
+    let QueryFilters {
+        after,
+        before,
+        components: comp_types,
+    } = filters;
     let calendars = match target {
         Some(cal) => vec![cal],
         None => crate::dav::calendars(tx, user).await?,
@@ -413,11 +479,47 @@ mod tests {
         .unwrap();
         let mut range = None;
         let mut comps = Vec::new();
-        extract_query_filters(doc.child("filter").unwrap(), &mut range, &mut comps);
+        extract_query_filters(doc.child("filter").unwrap(), &mut range, &mut comps).unwrap();
         let range = range.expect("nested time-range must be found");
         assert_eq!(range.attr("start"), "20261201T000000Z");
         assert_eq!(range.attr("end"), "20261202T000000Z");
         assert_eq!(comps, vec!["VEVENT"]);
+    }
+
+    #[test]
+    fn query_ranges_are_optional_but_never_partially_applied() {
+        let parse = |ranges: &str| {
+            let doc = format!(
+                r#"<calendar-query xmlns="urn:ietf:params:xml:ns:caldav">
+                <filter><comp-filter name="VEVENT">{ranges}</comp-filter></filter>
+                </calendar-query>"#
+            );
+            query_filters(&xml::parse(doc.as_bytes()).unwrap())
+                .map(|filters| (filters.after, filters.before))
+        };
+        assert_eq!(parse(""), Ok((String::new(), String::new())));
+        let range = r#"<time-range start="20261201T000000Z" end="20261202T000000Z"/>"#;
+        assert_eq!(
+            parse(range),
+            Ok(("2026-12-01T00:00:00Z".into(), "2026-12-02T00:00:00Z".into()))
+        );
+        for unsupported in [
+            r#"<time-range start="20261201T000000Z"/>"#,
+            r#"<time-range end="20261202T000000Z"/>"#,
+            &range.repeat(2),
+        ] {
+            assert_eq!(parse(unsupported), Err(FilterError::Unsupported));
+        }
+        for invalid in [
+            "<time-range/>",
+            r#"<time-range start="20261201T000000Z" end=""/>"#,
+            r#"<time-range start="20261201T000000Z" end="20261201T000000Z"/>"#,
+            r#"<time-range start="20261202T000000Z" end="20261201T000000Z"/>"#,
+            r#"<time-range start="20261201T000000" end="20261202T000000Z"/>"#,
+            r#"<time-range start="20260229T000000Z" end="20261202T000000Z"/>"#,
+        ] {
+            assert_eq!(parse(invalid), Err(FilterError::Invalid));
+        }
     }
 
     #[test]
@@ -443,7 +545,7 @@ mod tests {
         .unwrap();
         let mut components = Vec::new();
         let mut range = None;
-        extract_query_filters(&doc, &mut range, &mut components);
+        extract_query_filters(&doc, &mut range, &mut components).unwrap();
         assert_eq!(components, ["VTODO"]);
         assert!(range.is_none());
     }

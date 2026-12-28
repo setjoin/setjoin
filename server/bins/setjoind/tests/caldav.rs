@@ -1232,6 +1232,102 @@ mod basic_tests {
         .await
     }
 
+    #[tokio::test]
+    async fn webcal_resource_tags_and_report_ranges() -> Result<(), BoxError> {
+        with_fixture(|db, owner, exec, keys, a, _| async move {
+            let route = fixture_route(&db, exec, keys, DavBasicAuth::default()).await?;
+            let (addr, server) = spawn_gateway(None, route).await?;
+            let bearer = format!("Bearer {}", common::recovery_token(a.user));
+            let call = |method: &'static str, uri: String, body: String, tag: Option<String>| {
+                let bearer = bearer.clone();
+                async move {
+                    let mut request = Request::builder().method(method).uri(uri)
+                        .header("host", "mail.test").header("origin", "http://mail.test")
+                        .header("authorization", bearer);
+                    if let Some(tag) = tag {
+                        request = request.header("if-match", tag);
+                    }
+                    let reply = common::send(addr, request.body(common::full(body))?).await;
+                    let status = reply.status().as_u16();
+                    let headers = reply.headers().clone();
+                    let data = String::from_utf8(common::body_bytes(reply).await.to_vec())?;
+                    Ok::<_, BoxError>((status, headers, data))
+                }
+            };
+            let created = owner.query_one(
+                "SELECT sub_id,calendar_id FROM calendar_subscription_create($1,$2,'Feed','https://feed.test/x.ics')",
+                &[&a.mailbox, &a.user],
+            ).await?;
+            let (sub, cal) = (created.get::<_,i64>(0), created.get::<_,i64>(1));
+            let href = format!("/caldav/{cal}/weekly.ics");
+            let series = r#"[{
+                "uid":"weekly","title":"Master","timeZone":"UTC","recurrenceRule":"FREQ=WEEKLY;COUNT=4",
+                "start":"2026-12-07T09:00:00Z","end":"2026-12-07T10:00:00Z",
+                "exdates":["2026-12-28T09:00:00Z"],
+                "detached":[{"uid":"weekly","title":"Moved","timeZone":"UTC","recurrenceId":"2026-12-14T09:00:00Z",
+                             "start":"2026-12-23T09:00:00Z","end":"2026-12-23T10:00:00Z"},
+                            {"uid":"weekly","recurrenceId":"2026-12-21T09:00:00Z","status":"cancelled"}]
+            }]"#;
+            let refresh = "SELECT calendar_subscription_refresh($1,$2,$3::text::jsonb)";
+            owner.query_one(refresh, &[&sub, &cal, &series]).await?;
+            let (status, headers, data) = call("GET", href.clone(), String::new(), None).await?;
+            assert_eq!(status, 200);
+            let original = headers["etag"].to_str()?.to_owned();
+            assert!(original.len() > 2 && original.starts_with('"') && original.ends_with('"'));
+            assert_eq!(data.matches("BEGIN:VEVENT").count(), 2);
+            assert!(data.contains("RECURRENCE-ID:20261214T090000Z"));
+            assert!(data.contains("DTSTART:20261223T090000Z"));
+            assert!(data.contains("EXDATE:20261221T090000Z"));
+            assert!(data.contains("EXDATE:20261228T090000Z"));
+
+            let changed = series.replace("Moved", "Changed");
+            owner.query_one(refresh, &[&sub, &cal, &changed]).await?;
+            let (status, headers, data) = call("GET", href.clone(), String::new(), None).await?;
+            assert_eq!(status, 200);
+            let updated = headers["etag"].to_str()?.to_owned();
+            assert_ne!(updated, original);
+            assert!(data.contains("SUMMARY:Changed"));
+            let (status, _, _) = call("DELETE", href.clone(), String::new(), Some(original)).await?;
+            assert_eq!(status, 412, "stale conditional delete");
+            let report = |attrs: &str| {
+                let body = format!(r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+                    <d:prop><d:getetag/><c:calendar-data/></d:prop>
+                    <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">
+                    <c:time-range {attrs}/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#);
+                call("REPORT", format!("/caldav/{cal}/"), body, None)
+            };
+            for (attrs, want) in [
+                (r#"start="20261208T000000Z""#,403),
+                (r#"end="20261230T000000Z""#,403),
+                (r#"start="" end="20261230T000000Z""#,400),
+                (r#"start="20261301T000000Z" end="20261230T000000Z""#,400),
+                (r#"start="20261230T000000Z" end="20261230T000000Z""#,400),
+                (r#"start="20261230T000000Z" end="20261201T000000Z""#,400),
+                ("",400),
+            ] {
+                let (status, _, body) = report(attrs).await?;
+                assert_eq!(status, want, "{attrs}");
+                assert!(!body.contains("weekly.ics") && !body.contains("multistatus"));
+                if want == 403 {
+                    assert!(body.contains("supported-filter"));
+                }
+            }
+            for day in [14,21,23,28] {
+                let attrs = format!(r#"start="202612{day}T000000Z" end="202612{day}T235959Z""#);
+                let (status, _, body) = report(&attrs).await?;
+                assert_eq!(status, 207, "{body}");
+                assert_eq!(body.matches("weekly.ics").count(), usize::from(day == 23), "{body}");
+                if day == 23 {
+                    assert!(body.contains(updated.trim_matches('"')) && body.contains("SUMMARY:Changed"));
+                }
+            }
+            server.abort();
+            let _ = server.await;
+            owner.execute("DELETE FROM calendars WHERE mailbox_id=$1", &[&a.mailbox]).await?;
+            Ok(())
+        }).await
+    }
+
     /// End-to-end DB-backed regression tests for #302 (CalDAV fixes).
     #[tokio::test]
     async fn wave5c_caldav_fixes() -> Result<(), BoxError> {

@@ -27,6 +27,10 @@ pub trait SubscriptionKick: Send + Sync + 'static {
 pub struct DueSubscription {
     pub id: i64,
     pub calendar: i64,
+    pub owner: i64,
+    pub mailbox: i64,
+    /// Opaque claim stamp. A later kick or scheduled poll supersedes it.
+    pub claimed_at: String,
     pub url: String,
     pub etag: String,
     pub last_modified: String,
@@ -35,21 +39,24 @@ pub struct DueSubscription {
 pub trait SubscriptionSyncStore: Send + Sync {
     fn claim_due(&self, batch: i32) -> BoxFuture<'_, Result<Vec<DueSubscription>, String>>;
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_refresh<'a>(
+    fn claim_now<'a>(
         &'a self,
         id: i64,
         calendar: i64,
+        url: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DueSubscription>, String>>;
+
+    fn apply_refresh<'a>(
+        &'a self,
+        sub: &'a DueSubscription,
         events_json: &'a str,
-        status: &'a str,
-        message: &'a str,
         etag: &'a [u8],
         last_modified: &'a [u8],
     ) -> BoxFuture<'a, Result<(), String>>;
 
     fn record_status<'a>(
         &'a self,
-        id: i64,
+        sub: &'a DueSubscription,
         status: &'a str,
         message: &'a str,
     ) -> BoxFuture<'a, Result<(), String>>;
@@ -76,7 +83,6 @@ enum Fetched {
     NotModified,
     Feed {
         events: Vec<ics::Event>,
-        parse_errors: usize,
         etag: Option<Vec<u8>>,
         last_modified: Option<Vec<u8>>,
     },
@@ -85,6 +91,7 @@ enum Fetched {
 enum FetchError {
     CouldNotReach,
     NoEvents(usize),
+    Incomplete,
 }
 
 impl FetchError {
@@ -92,6 +99,7 @@ impl FetchError {
         match self {
             Self::CouldNotReach => COULD_NOT_REACH.into(),
             Self::NoEvents(n) => format!("no events could be parsed ({n} errors)"),
+            Self::Incomplete => "incomplete calendar — previous snapshot kept".into(),
         }
     }
 }
@@ -149,14 +157,11 @@ impl SubscriptionSyncRunner {
     }
 
     pub async fn refresh_now(&self, subscription: i64, calendar: i64, url: String) {
-        self.refresh_one(DueSubscription {
-            id: subscription,
-            calendar,
-            url,
-            etag: String::new(),
-            last_modified: String::new(),
-        })
-        .await;
+        match self.store.claim_now(subscription, calendar, &url).await {
+            Ok(Some(sub)) => self.refresh_one(sub).await,
+            Ok(None) => {}
+            Err(e) => eprintln!("calendarsync: immediate claim failed: {e}"),
+        }
     }
 
     async fn refresh_one(&self, sub: DueSubscription) {
@@ -172,43 +177,27 @@ impl SubscriptionSyncRunner {
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err(e) => {
-                self.record_status_logged(sub.id, "error", &e.text()).await;
+                self.record_status_logged(&sub, "error", &e.text()).await;
                 return;
             }
         };
-        let (events, parse_errors, etag, last_modified) = match fetched {
+        let (events, etag, last_modified) = match fetched {
             Fetched::NotModified => {
-                self.record_status_logged(sub.id, "ok", "").await;
+                self.record_status_logged(&sub, "ok", "").await;
                 return;
             }
             Fetched::Feed {
                 events,
-                parse_errors,
                 etag,
                 last_modified,
-            } => (events, parse_errors, etag, last_modified),
+            } => (events, etag, last_modified),
         };
         let json = ics::events_to_json(&events);
-        let (status, message) = if parse_errors > 0 {
-            (
-                "partial",
-                format!(
-                    "{} of {} events synced",
-                    events.len(),
-                    events.len() + parse_errors
-                ),
-            )
-        } else {
-            ("ok", String::new())
-        };
         if let Err(e) = self
             .store
             .apply_refresh(
-                sub.id,
-                sub.calendar,
+                &sub,
                 &json,
-                status,
-                &message,
                 etag.as_deref().unwrap_or(&[]),
                 last_modified.as_deref().unwrap_or(&[]),
             )
@@ -218,18 +207,17 @@ impl SubscriptionSyncRunner {
                 "calendarsync: refresh reducer failed subscription_id={} error={e}",
                 sub.id
             );
-            self.record_status_logged(
-                sub.id,
-                "error",
-                "sync failed \u{2014} will retry next cycle",
-            )
-            .await;
+            self.record_status_logged(&sub, "error", "sync failed \u{2014} will retry next cycle")
+                .await;
         }
     }
 
-    async fn record_status_logged(&self, id: i64, status: &str, message: &str) {
-        if let Err(e) = self.store.record_status(id, status, message).await {
-            eprintln!("calendarsync: status bookkeeping failed subscription_id={id}: {e}");
+    async fn record_status_logged(&self, sub: &DueSubscription, status: &str, message: &str) {
+        if let Err(e) = self.store.record_status(sub, status, message).await {
+            eprintln!(
+                "calendarsync: status bookkeeping failed subscription_id={}: {e}",
+                sub.id
+            );
         }
     }
 
@@ -273,7 +261,10 @@ impl SubscriptionSyncRunner {
                 .map_err(|_| FetchError::CouldNotReach)?;
             let status = response.status().as_u16();
             match status {
-                304 => return Ok(Fetched::NotModified),
+                304 if hop == 0 && (!etag.is_empty() || !last_modified.is_empty()) => {
+                    return Ok(Fetched::NotModified)
+                }
+                304 => return Err(FetchError::CouldNotReach),
                 300..=399 => {
                     let location = response
                         .headers()
@@ -303,16 +294,12 @@ impl SubscriptionSyncRunner {
                         .await
                         .map_err(|_| FetchError::CouldNotReach)?
                     {
-                        body.extend_from_slice(&chunk);
-                        if body.len() > MAX_FETCH_BYTES {
+                        if chunk.len() > MAX_FETCH_BYTES - body.len() {
                             return Err(FetchError::CouldNotReach);
                         }
+                        body.extend_from_slice(&chunk);
                     }
-                    let calendar = complete_feed(&body).ok_or(FetchError::NoEvents(1))?;
-                    let (events, parse_errors) = ics::split_and_parse(calendar.as_bytes());
-                    if events.is_empty() && parse_errors > 0 {
-                        return Err(FetchError::NoEvents(parse_errors));
-                    }
+                    let events = parse_feed(&body)?;
                     let validator = |name: &str| {
                         response
                             .headers()
@@ -323,7 +310,6 @@ impl SubscriptionSyncRunner {
                     };
                     return Ok(Fetched::Feed {
                         events,
-                        parse_errors,
                         etag: validator("etag"),
                         last_modified: validator("last-modified"),
                     });
@@ -350,32 +336,110 @@ fn rand_jitter() -> Duration {
     Duration::from_nanos(u64::from_le_bytes(b) % JITTER_MAX.as_nanos() as u64)
 }
 
-/// Refresh replaces the previous snapshot, so an empty event list is meaningful
-/// only inside a complete calendar. A partial document may contain valid events.
-fn complete_feed(body: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(body).ok()?;
+/// The shared importer tolerates individual component failures. A snapshot
+/// cannot: a lost component or EXDATE would delete a resource or undo a move.
+fn parse_feed(body: &[u8]) -> Result<Vec<ics::Event>, FetchError> {
+    let invalid = || FetchError::NoEvents(1);
+    let text = std::str::from_utf8(body).map_err(|_| invalid())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut stack = Vec::new();
-    let mut found = false;
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        if stack.is_empty() {
-            if line != "BEGIN:VCALENDAR" {
-                return None;
+    let mut stack = Vec::<String>::new();
+    let (mut started, mut components, mut exclusions) = (false, 0, 0);
+    let (mut uid, mut rule) = (false, false);
+    let mut lines = text.lines().peekable();
+    while let Some(raw) = lines.next() {
+        if raw.is_empty() {
+            continue;
+        }
+        let mut line = std::borrow::Cow::Borrowed(raw);
+        while let Some(continuation) = lines.next_if(|line| line.starts_with([' ', '\t'])) {
+            line.to_mut()
+                .push_str(continuation.trim_start_matches([' ', '\t']));
+        }
+        let (head, value) = line.split_once(':').ok_or_else(invalid)?;
+        let name = head.split(';').next().ok_or_else(invalid)?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(invalid());
+        }
+        let parent = stack.last().map(String::as_str);
+        match head {
+            "BEGIN" => {
+                match (parent, value) {
+                    (None, "VCALENDAR") if !started => started = true,
+                    (Some("VCALENDAR"), "VEVENT" | "VTODO" | "VJOURNAL") => {
+                        components += 1;
+                        uid = false;
+                        rule = false;
+                    }
+                    (Some("VCALENDAR"), "VTIMEZONE")
+                    | (Some("VTIMEZONE"), "STANDARD" | "DAYLIGHT")
+                    | (Some("VEVENT" | "VTODO"), "VALARM") => {}
+                    _ => return Err(invalid()),
+                }
+                stack.push(value.to_owned());
             }
-            found = true;
-            stack.push("VCALENDAR");
-        } else if let Some(kind) = line.strip_prefix("BEGIN:") {
-            if kind.is_empty() || kind == "VCALENDAR" {
-                return None;
+            "END" => {
+                if stack.pop().as_deref() != Some(value) {
+                    return Err(invalid());
+                }
             }
-            stack.push(kind);
-        } else if let Some(kind) = line.strip_prefix("END:") {
-            if stack.pop() != Some(kind) {
-                return None;
+            _ if parent.is_none()
+                || name.eq_ignore_ascii_case("begin")
+                || name.eq_ignore_ascii_case("end") =>
+            {
+                return Err(invalid())
             }
+            _ if parent == Some("VCALENDAR") => {
+                // A dropped component marker must not turn its body into
+                // calendar metadata and an apparently empty replacement.
+                if (name.eq_ignore_ascii_case("VERSION") && value != "2.0")
+                    || ["DTSTART", "DTEND", "RRULE", "EXDATE", "RECURRENCE-ID"]
+                        .iter()
+                        .any(|key| name.eq_ignore_ascii_case(key))
+                {
+                    return Err(invalid());
+                }
+            }
+            _ if matches!(parent, Some("VEVENT" | "VTODO" | "VJOURNAL")) => {
+                if name.eq_ignore_ascii_case("UID") {
+                    if uid {
+                        return Err(invalid());
+                    }
+                    uid = true;
+                } else if name.eq_ignore_ascii_case("RRULE") {
+                    if rule || value.trim().is_empty() {
+                        return Err(invalid());
+                    }
+                    rule = true;
+                } else if name.eq_ignore_ascii_case("EXDATE") {
+                    exclusions += value.split(',').count();
+                }
+            }
+            _ => {}
         }
     }
-    (found && stack.is_empty()).then_some(text)
+    if !started || !stack.is_empty() {
+        return Err(invalid());
+    }
+    let (events, errors) = ics::split_and_parse(text.as_bytes());
+    if errors != 0 {
+        return Err(if events.is_empty() {
+            FetchError::NoEvents(errors)
+        } else {
+            FetchError::Incomplete
+        });
+    }
+    let mut parsed_components = events.len();
+    let mut parsed_exclusions = 0;
+    for event in &events {
+        if let Some(detached) = &event.detached {
+            parsed_components += detached.len();
+            parsed_exclusions += event.exdates.len();
+        }
+    }
+    if components != parsed_components || exclusions != parsed_exclusions {
+        return Err(invalid());
+    }
+    Ok(events)
 }
 
 pub fn valid_validator(value: &[u8]) -> bool {
@@ -391,5 +455,31 @@ pub fn normalize_webcal(raw: &str) -> String {
         format!("https://{rest}")
     } else {
         raw.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_snapshots_can_replace_a_calendar() {
+        let wrap =
+            |body: &str| format!("\u{feff}BEGIN:VCALENDAR\nVERSION:2.0\n{body}END:VCALENDAR\n");
+        assert!(parse_feed(wrap("").as_bytes()).is_ok_and(|rows| rows.is_empty()));
+        for broken in [
+            "BEGIN:VEVENT\nUID:unfinished\n",
+            "BEGIN:VEVENT\nUID:one\nUID:two\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:one\nBEGIN:VEVENT\nUID:two\nEND:VEVENT\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:one\nEND:VEVENT\nBEGIN:VEVENT\nSUMMARY:no uid\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:one\nRRULE:FREQ=DAILY\nEXDATE:20260701T090000Z,\n broken\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20260701T090000Z\nEND:VEVENT\n",
+            "DTSTART:20260701T090000Z\n",
+            "BEGIN:VEEVENT\nUID:typo\nEND:VEEVENT\n",
+            "END:VCALENDAR\nBEGIN:VCALENDAR\n",
+            "<html>not an empty calendar</html>\n",
+        ] {
+            assert!(parse_feed(wrap(broken).as_bytes()).is_err(), "{broken:?}");
+        }
     }
 }
