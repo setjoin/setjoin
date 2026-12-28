@@ -86,11 +86,29 @@ pub(super) fn authorize_operation(
     operation: Operation,
     body: &[u8],
 ) -> Result<Target, StatusCode> {
-    if !authority.can_read() || (operation.route() == Route::Batch && !authority.can_mutate()) {
+    let allowed = match operation {
+        _ if operation.route() == Route::Delegate => authority.is_owner(),
+        _ if operation.route() == Route::Batch => authority.can_mutate(),
+        Operation::UpdateFolder
+        | Operation::SetUserOofSettings
+        | Operation::Subscribe
+        | Operation::Unsubscribe
+        | Operation::GetStreamingEvents => authority.is_owner(),
+        Operation::SendItem => authority.can_send_as(),
+        // Polling still requires the host to verify the subscription binding.
+        Operation::GetEvents
+        | Operation::GetFolder
+        | Operation::GetUserOofSettings
+        | Operation::FindConversation
+        | Operation::GetConversationItems
+        | Operation::GetUserAvailability
+        | Operation::CreateItem => authority.can_read(),
+        _ => operation.route() == Route::Read && authority.can_read(),
+    };
+    if !allowed {
         return Err(StatusCode::FORBIDDEN);
     }
     match operation {
-        Operation::SendItem if !authority.can_send_as() => Err(StatusCode::FORBIDDEN),
         Operation::CreateItem | Operation::SendItem => {
             let request = item::decode_request(body).map_err(|_| BAD)?;
             // Only the item codec interprets MessageDisposition. A draft
@@ -131,6 +149,35 @@ fn bounded_count(raw: &[u8], limit: u32) -> Result<(), StatusCode> {
     (1..=limit).contains(&count).then_some(()).ok_or(BAD)
 }
 
+fn check_unresolved_entry(xml: &mut NsReader<&[u8]>) -> Result<(), StatusCode> {
+    const MAX_NAME_BYTES: usize = 256;
+    let mut remaining = MAX_NAME_BYTES;
+    let mut nonblank = false;
+    loop {
+        match xml.read_event().map_err(|_| BAD)? {
+            Event::Text(text) => {
+                remaining = remaining.checked_sub(text.len()).ok_or(BAD)?;
+                nonblank |= !text.trim_ascii().is_empty();
+            }
+            Event::GeneralRef(reference) => {
+                // Count '&' and ';' too. Each allowed reference decodes to a
+                // single character whose UTF-8 length fits its raw spelling.
+                remaining = remaining.checked_sub(reference.len() + 2).ok_or(BAD)?;
+                nonblank |= match reference.resolve_char_ref().map_err(|_| BAD)? {
+                    Some(ch) => !ch.is_ascii_whitespace(),
+                    None => {
+                        let name = reference.decode().map_err(|_| BAD)?;
+                        let value = quick_xml::escape::resolve_xml_entity(&name).ok_or(BAD)?;
+                        !value.trim_ascii().is_empty()
+                    }
+                };
+            }
+            Event::End(_) if nonblank => return Ok(()),
+            _ => return Err(BAD),
+        }
+    }
+}
+
 /// Host reads have no intervening adapter. Bound their work before handing
 /// over the original bytes. The host still validates shapes, cursors and IDs.
 fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode> {
@@ -139,7 +186,6 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
     const TYPES: &[u8] = b"http://schemas.microsoft.com/exchange/services/2006/types";
     const MAX_ELEMENTS: usize = 256;
     const MAX_CHANGES: u32 = 512;
-    const MAX_NAME_BYTES: usize = 256;
 
     let mut xml = NsReader::from_reader(body);
     xml.config_mut().expand_empty_elements = true;
@@ -212,24 +258,22 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
                     if depth != 4 || ns != ResolveResult::Bound(Namespace(MESSAGES)) {
                         return Err(BAD);
                     }
-                    let Event::Text(value) = xml.read_event().map_err(|_| BAD)? else {
-                        return Err(BAD);
-                    };
                     match (operation, name) {
                         (Operation::ResolveNames, b"UnresolvedEntry") if !has_name => {
-                            if value.len() > MAX_NAME_BYTES || value.trim_ascii().is_empty() {
-                                return Err(BAD);
-                            }
+                            check_unresolved_entry(&mut xml)?;
                             has_name = true;
                         }
                         (Operation::SyncFolderItems, b"MaxChangesReturned") if !has_changes => {
+                            let Event::Text(value) = xml.read_event().map_err(|_| BAD)? else {
+                                return Err(BAD);
+                            };
                             bounded_count(&value, MAX_CHANGES)?;
+                            if !matches!(xml.read_event(), Ok(Event::End(_))) {
+                                return Err(BAD);
+                            }
                             has_changes = true;
                         }
                         _ => return Err(BAD),
-                    }
-                    if !matches!(xml.read_event(), Ok(Event::End(_))) {
-                        return Err(BAD);
                     }
                     depth -= 1;
                 }
@@ -637,16 +681,48 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn draft_and_batch_grants_do_not_authorize_submission() -> Result<(), BoxError> {
-        use setjoin_authz::principals::DelegatePermission::{FullAccess, Read, SendAs};
+    async fn delegate_grants_are_checked_before_dispatch() -> Result<(), BoxError> {
+        use setjoin_authz::principals::DelegatePermission::{
+            FullAccess, ManageCalendar, Read, SendAs,
+        };
         use std::cell::Cell;
 
-        for (grant, xml, allowed) in [
+        let owner_only = [
+            "GetDelegate",
+            "AddDelegate",
+            "UpdateDelegate",
+            "RemoveDelegate",
+            "UpdateFolder",
+            "SetUserOofSettings",
+            "SetUserOofSettingsRequest",
+            "Subscribe",
+            "Unsubscribe",
+            "GetStreamingEvents",
+        ];
+        let cases = [
+            (Read, sample("GetFolder"), true),
+            (Read, sample("GetUserOofSettings"), true),
+            (Read, sample("GetEvents"), true),
+            (ManageCalendar, sample("GetEvents"), false),
             (FullAccess, sample("CreateItem"), true),
             (FullAccess, sample("UpdateItem"), true),
             (FullAccess, sample("DeleteItem"), true),
+            (Read, sample("CreateItem"), false),
+            (Read, sample("SendItem"), false),
+            (Read, sample("MoveItem"), false),
+            (Read, sample("CopyItem"), false),
             (Read, sample("UpdateItem"), false),
             (Read, sample("DeleteItem"), false),
+            (
+                Read,
+                sample("CreateItem").replace("SaveOnly", "SendOnly"),
+                false,
+            ),
+            (
+                Read,
+                sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
+                false,
+            ),
             (SendAs, sample("CreateItem"), false),
             (
                 SendAs,
@@ -660,10 +736,14 @@ pub(super) mod tests {
             ),
             (FullAccess, sample("SendItem"), false),
             (SendAs, sample("SendItem"), true),
-        ] {
+        ];
+        let denied = owner_only
+            .into_iter()
+            .flat_map(|name| [(Read, sample(name), false), (FullAccess, sample(name), false)]);
+        for (grant, xml, allowed) in cases.into_iter().chain(denied) {
             let called = Cell::new(false);
             let reply = handle_authenticated(
-                post(xml),
+                post(xml.clone()),
                 &MailboxAuthority::Delegated([grant].into()),
                 MAILBOX_ID,
                 &context(),
@@ -674,13 +754,43 @@ pub(super) mod tests {
                 },
             )
             .await;
-            assert_eq!(called.get(), allowed);
+            assert_eq!(called.get(), allowed, "{grant:?} for {xml}");
             if allowed {
                 assert_status(&reply, StatusCode::OK);
             } else {
                 assert_status(&reply, StatusCode::FORBIDDEN);
                 assert_fault(reply, "ErrorAccessDenied").await?;
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_names_bounds_text_and_references_as_one_entry() -> Result<(), BoxError> {
+        let resolve = |name: &str| sample("ResolveNames").replace("Alice", name);
+        for name in [
+            "O&apos;Brien",
+            "AT&amp;T",
+            "&quot;Alice&quot;&#64;example.org",
+            "&#x40;",
+            "&lt;&gt;",
+            &format!("{}&amp;y", "x".repeat(250)),
+        ] {
+            let xml = resolve(name);
+            assert_eq!(
+                read_operation(&mut post(xml.clone())).await,
+                Ok((Operation::ResolveNames, xml.into_bytes()))
+            );
+        }
+        for name in [
+            "",
+            " &#32;&#x9; ",
+            "&unknown;",
+            "a<t:Name/>b",
+            &format!("{}&amp;y", "x".repeat(251)),
+            &"&#64;".repeat(52),
+        ] {
+            assert_fault(refused(post(resolve(name)), BAD).await, "ErrorUnsupported").await?;
         }
         Ok(())
     }
