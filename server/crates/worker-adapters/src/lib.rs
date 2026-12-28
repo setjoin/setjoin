@@ -13,6 +13,7 @@ pub mod cron_catalog;
 pub mod directory_sync_workers;
 pub mod dmarc_report;
 pub mod drive_workers;
+pub mod exchange_dpv_worker;
 pub mod guest_mail;
 pub mod guest_worker;
 pub mod health_alerts;
