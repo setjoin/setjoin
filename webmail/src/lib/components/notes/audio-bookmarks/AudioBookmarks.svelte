@@ -51,9 +51,14 @@
 			index.playback, index.canRecover, ...anchors].join('|');
 	});
 
+	let lastScope: string | null | undefined;
+	let lastOnRequest: typeof onRequest | undefined;
 	$effect.pre(() => {
-		void scope;
-		void onRequest;
+		const nextScope = scope;
+		const nextHandler = onRequest;
+		if (nextScope === lastScope && nextHandler === lastOnRequest) return;
+		lastScope = nextScope;
+		lastOnRequest = nextHandler;
 		pending = null;
 		result = null;
 		if (panel?.contains(document.activeElement)) heading.focus();
