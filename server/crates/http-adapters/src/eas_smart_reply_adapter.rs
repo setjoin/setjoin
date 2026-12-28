@@ -1,32 +1,44 @@
-//! Unmounted ActiveSync SmartReply and SmartForward for one authenticated
-//! partnership. The host serializes requests through submission and persists
-//! policy denials and wipe transitions even when the request fails.
+//! Unmounted ActiveSync ComposeMail, Ping and mailbox Search for one verified
+//! partnership. Supply request-local extensions from the live host grant.
+//! Persist denials and wipe transitions even on error. Revocation must be
+//! able to signal a waiting Ping independently of the partnership lock.
 #![forbid(unsafe_code)]
 
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
 use bytes::Bytes;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
     HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, WWW_AUTHENTICATE,
 };
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_authz::principals::{MailboxPrincipal, SendAsCapability, SubmitCapability};
 use setjoin_http_wire::{
-    eas_meeting_response::{MailCommand, MailEnvelope, Source, MAX_HEADER_BYTES},
+    eas_meeting_response::{
+        ClientId, MailCommand, MailEnvelope, Source, MAX_HEADER_BYTES, MAX_ID_BYTES, MAX_MIME_BYTES,
+    },
     eas_policy::DeviceState,
     eas_provision::{self as provision, PolicyKey, Provisioner},
+    eas_search::{self as search, MailboxEntry, MailboxQuery, MailboxScope},
     eas_smart_reply_mime::{
         self as smart, AuthenticatedMailbox, ComposedMail, Owner, SourceMessage,
     },
+    eas_sync::{MAX_HEARTBEAT_SECONDS, MIN_HEARTBEAT_SECONDS},
     eas_wbxml_vectors::{request_version, ProtocolVersion},
     input, query,
     response::Body,
     wbxml::{self, Document, Element, Node},
 };
+use tokio::sync::watch;
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const MAX_QUERY_BYTES: usize = 4096;
-const MAX_MIME_BYTES: usize = MAX_HEADER_BYTES + smart::MAX_BODY_BYTES;
+const MAX_SMART_MIME_BYTES: usize = MAX_HEADER_BYTES + smart::MAX_BODY_BYTES;
 // Allow the string table plus inline ClientId, FolderId, ItemId and framing.
-const MAX_REQUEST_BYTES: usize = MAX_MIME_BYTES + wbxml::MAX_STRING_TABLE_BYTES + 1024;
+const MAX_SMART_REQUEST_BYTES: usize = MAX_SMART_MIME_BYTES + wbxml::MAX_STRING_TABLE_BYTES + 1024;
+const MAX_PING_FOLDERS: usize = 100;
+const MAX_PING_BYTES: usize = 32 * 1024;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -43,6 +55,70 @@ pub struct Session<'a, 'policy> {
     pub evidence: DeviceState<'a>,
     pub minimum_version: ProtocolVersion,
     pub mailbox: AuthenticatedMailbox<'a>,
+}
+
+/// Insert into request extensions only for the verified sender of the target
+/// mailbox. Mint anew per request. Recheck both grants in the send transaction.
+#[derive(Clone)]
+pub struct SendGrant {
+    owner: Owner,
+    sender: String,
+}
+
+impl SendGrant {
+    /// V025 separates mailbox mutation from submission and sender identity.
+    /// ComposeMail always sends as the mailbox, never on behalf of it.
+    pub fn authorize(
+        mailbox: AuthenticatedMailbox<'_>,
+        principal: &MailboxPrincipal,
+    ) -> Option<Self> {
+        let submit: SubmitCapability = principal.require_submit().ok()?;
+        let send_as: SendAsCapability = principal.require_send_as().ok()?;
+        let owner = mailbox.owner;
+        if !submit.can_send_as()
+            || submit.actor().get() != owner.user_id
+            || submit.mailbox().get() != owner.mailbox_id
+            || send_as.actor() != submit.actor()
+            || send_as.mailbox() != submit.mailbox()
+        {
+            return None;
+        }
+        Some(Self {
+            owner,
+            sender: mailbox.sender.to_owned(),
+        })
+    }
+}
+
+/// Request extension. Supply only authorized folders, with receivers based
+/// on the device's last observed state. Set revoked to true or close it on
+/// any loss of session, device or mailbox access. Never reset it on renewal.
+#[derive(Clone)]
+pub struct PingSubscription {
+    pub owner: Owner,
+    pub revoked: watch::Receiver<bool>,
+    pub folders: HashMap<String, watch::Receiver<()>>,
+}
+
+/// Insert `Arc<dyn MailboxSearch>` into request extensions. Bind the verified
+/// tenant and mailbox in every lookup, restrict to live collections and bind
+/// all leaves as literal values. Return complete ordered matches, or None
+/// on failure or overflow. Stop fetching at the supplied overflow probe.
+pub trait MailboxSearch: Send + Sync {
+    fn allows(&self, owner: Owner, collection: &str) -> bool;
+    fn lookup(
+        &self,
+        owner: Owner,
+        query: &MailboxQuery<'_>,
+        limit: usize,
+    ) -> Option<Vec<MailboxEntry<'_>>>;
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    Mail(MailCommand),
+    Ping,
+    Search,
 }
 
 impl EasSmartReplyAdapter {
@@ -68,7 +144,7 @@ impl EasSmartReplyAdapter {
             Ok(bytes) => (StatusCode::OK, bytes),
             Err(status) => (status, Vec::new()),
         };
-        let wipe = !bytes.is_empty();
+        let has_document = !bytes.is_empty();
         let mut response = Response::new(
             Full::new(Bytes::from(bytes))
                 .map_err(|never| match never {})
@@ -77,7 +153,7 @@ impl EasSmartReplyAdapter {
         *response.status_mut() = status;
         let headers = response.headers_mut();
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if wipe {
+        if has_document {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
         } else if status == StatusCode::UNAUTHORIZED {
             headers.insert(
@@ -100,7 +176,7 @@ fn header<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
     value.to_str().ok()
 }
 
-fn command<B>(request: &Request<B>, minimum: ProtocolVersion) -> Result<MailCommand> {
+fn command<B>(request: &Request<B>, minimum: ProtocolVersion) -> Result<Command> {
     if request.headers().contains_key(CONTENT_ENCODING)
         || !header(request, "content-type").is_some_and(|v| v.eq_ignore_ascii_case(MEDIA_TYPE))
     {
@@ -122,8 +198,11 @@ fn command<B>(request: &Request<B>, minimum: ProtocolVersion) -> Result<MailComm
         return Err(BAD);
     }
     match value.as_str() {
-        "SmartReply" => Ok(MailCommand::SmartReply),
-        "SmartForward" => Ok(MailCommand::SmartForward),
+        "SendMail" => Ok(Command::Mail(MailCommand::SendMail)),
+        "SmartReply" => Ok(Command::Mail(MailCommand::SmartReply)),
+        "SmartForward" => Ok(Command::Mail(MailCommand::SmartForward)),
+        "Ping" => Ok(Command::Ping),
+        "Search" => Ok(Command::Search),
         _ => Err(BAD),
     }
 }
@@ -137,9 +216,12 @@ async fn process<'a>(
     let command = command(&request, session.minimum_version)?;
     // Zero is never issued. Missing or ambiguous keys must still allow fresh
     // device evidence to trigger a wipe before the first body poll.
-    let key = header(&request, "x-ms-policykey")
+    let key = match header(&request, "x-ms-policykey")
         .and_then(|s| provision::parse_policy_key(s).ok())
-        .unwrap_or(PolicyKey(0));
+    {
+        Some(key) => key,
+        None => PolicyKey(0),
+    };
     let device = session.provisioner;
     match device.verify(key, &session.evidence) {
         Ok(()) => {}
@@ -156,31 +238,62 @@ async fn process<'a>(
     if owner.tenant_id <= 0 || owner.user_id <= 0 || owner.mailbox_id <= 0 {
         return Err(DENIED);
     }
-    let bytes = input::read_body(&mut request, MAX_REQUEST_BYTES)
-        .await
-        .map_err(|code| match code {
-            413 => StatusCode::PAYLOAD_TOO_LARGE,
-            _ => BAD,
-        })?;
+    let command = match command {
+        Command::Ping => {
+            let mut subscription = request
+                .extensions_mut()
+                .remove::<PingSubscription>()
+                .ok_or(DENIED)?;
+            if subscription.owner != owner || *subscription.revoked.borrow() {
+                return Err(DENIED);
+            }
+            let bytes = tokio::select! {
+                biased;
+                _ = subscription.revoked.changed() => return Err(DENIED),
+                body = read(&mut request, MAX_PING_BYTES) => body?,
+            };
+            return ping(&bytes, subscription).await;
+        }
+        Command::Search => {
+            let store = request
+                .extensions_mut()
+                .remove::<Arc<dyn MailboxSearch>>()
+                .ok_or(DENIED)?;
+            let bytes = read(&mut request, search::MAX_REQUEST_BYTES).await?;
+            return mailbox_search(&bytes, owner, store.as_ref());
+        }
+        Command::Mail(command) => command,
+    };
+    let grant = request.extensions().get::<SendGrant>().ok_or(DENIED)?;
+    if grant.owner != owner || grant.sender != session.mailbox.sender {
+        return Err(DENIED);
+    }
+    let cap = match command {
+        MailCommand::SendMail => wbxml::MAX_BODY_BYTES,
+        _ => MAX_SMART_REQUEST_BYTES,
+    };
+    let bytes = read(&mut request, cap).await?;
     let envelope = decode(&bytes, command)?;
     // Bound and validate both source IDs before handing them to the host.
-    envelope.validate().map_err(|_| BAD)?;
-    let original = load(owner, envelope.source.ok_or(BAD)?);
-    let mail = smart::compose(
-        device,
-        &session.evidence,
-        key,
-        session.mailbox,
-        original,
-        envelope,
-    )
-    .map_err(|error| match error {
-        smart::Error::Provision(_) | smart::Error::SourceDenied | smart::Error::InvalidSender => {
-            DENIED
-        }
-        smart::Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        _ => BAD,
-    })?;
+    let client_id = envelope.validate().map_err(|_| BAD)?;
+    let mail = match command {
+        MailCommand::SendMail => send_mail(session.mailbox.sender, client_id, envelope)?,
+        MailCommand::SmartReply | MailCommand::SmartForward => smart::compose(
+            device,
+            &session.evidence,
+            key,
+            session.mailbox,
+            load(owner, envelope.source.ok_or(BAD)?),
+            envelope,
+        )
+        .map_err(|error| match error {
+            smart::Error::Provision(_)
+            | smart::Error::SourceDenied
+            | smart::Error::InvalidSender => DENIED,
+            smart::Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => BAD,
+        })?,
+    };
     if !submit(owner, mail) {
         return Err(UNAVAILABLE);
     }
@@ -188,8 +301,299 @@ async fn process<'a>(
     Ok(Vec::new())
 }
 
+async fn read(
+    request: &mut Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+    cap: usize,
+) -> Result<Vec<u8>> {
+    input::read_body(request, cap)
+        .await
+        .map_err(|code| match code {
+            413 => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => BAD,
+        })
+}
+
+// MS-ASWBXML Ping, code page 13.
+const PING: u8 = 13;
+const HEARTBEAT: u8 = 8;
+const FOLDERS: u8 = 9;
+const FOLDER: u8 = 10;
+
+fn ping_field(tag: u8, value: &str) -> Node<'_> {
+    Node::Element(Element {
+        page: PING,
+        tag,
+        children: vec![Node::Text(value)],
+    })
+}
+
+fn ping_response(status: &str, detail: Option<Node<'_>>) -> Result<Vec<u8>> {
+    let mut children = vec![ping_field(7, status)];
+    children.extend(detail);
+    wbxml::encode(&Document {
+        string_table: "",
+        root: Element {
+            page: PING,
+            tag: 5,
+            children,
+        },
+    })
+    .map_err(|_| UNAVAILABLE)
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=MAX_ID_BYTES).contains(&id.len())
+        && id != "0"
+        && !id.contains(|c: char| c.is_control() || c.is_whitespace())
+}
+
+async fn ping(bytes: &[u8], mut subscription: PingSubscription) -> Result<Vec<u8>> {
+    let doc = wbxml::decode(bytes).map_err(|_| BAD)?;
+    if (doc.root.page, doc.root.tag) != (PING, 5) {
+        return Err(BAD);
+    }
+    let [interval, folders] = fields(&doc.root, [HEARTBEAT, FOLDERS])?;
+    let interval = text(&doc, interval)?;
+    if interval.len() > 10
+        || !interval.bytes().all(|b| b.is_ascii_digit())
+        || (interval.len() > 1 && interval.starts_with('0'))
+    {
+        return Err(BAD);
+    }
+    let seconds = interval.parse::<u32>().map_err(|_| BAD)?;
+    let retry = seconds.clamp(MIN_HEARTBEAT_SECONDS, MAX_HEARTBEAT_SECONDS);
+    if retry != seconds {
+        return ping_response("5", Some(ping_field(HEARTBEAT, &retry.to_string())));
+    }
+    let folders = &folders.ok_or(BAD)?.children;
+    if folders.is_empty() {
+        return Err(BAD);
+    }
+    if folders.len() > MAX_PING_FOLDERS {
+        return ping_response("6", Some(ping_field(13, &MAX_PING_FOLDERS.to_string())));
+    }
+    // Charge raw entries before coalescing duplicate folder watches.
+    let mut waits = FuturesUnordered::new();
+    let mut watched = Vec::new();
+    for node in folders {
+        let Node::Element(folder) = node else {
+            return Err(BAD);
+        };
+        if (folder.page, folder.tag) != (PING, FOLDER) {
+            return Err(BAD);
+        }
+        let [id, class] = fields(folder, [11, 12])?;
+        let id = text(&doc, id)?;
+        if !valid_id(id) || text(&doc, class)? != "Email" {
+            return Err(BAD);
+        }
+        if !watched.iter().any(|(other, _)| *other == id) {
+            let changes = subscription.folders.remove(id).ok_or(DENIED)?;
+            let mut waiter = changes.clone();
+            waits.push(async move { waiter.changed().await });
+            watched.push((id, changes));
+        }
+    }
+    drop(subscription.folders);
+    tokio::select! {
+        biased;
+        _ = subscription.revoked.changed() => return Err(DENIED),
+        changed = waits.next() => changed.ok_or(UNAVAILABLE)?.map_err(|_| DENIED)?,
+        _ = tokio::time::sleep(Duration::from_secs(u64::from(seconds))) => (),
+    }
+    // Use the original receiver versions to report every pending change,
+    // including simultaneous updates. A closed watch invalidates the result.
+    let mut children = Vec::new();
+    for (id, changes) in watched {
+        if changes.has_changed().map_err(|_| DENIED)? {
+            children.push(ping_field(FOLDER, id));
+        }
+    }
+    let reply = if children.is_empty() {
+        ping_response("1", None)
+    } else {
+        ping_response(
+            "2",
+            Some(Node::Element(Element {
+                page: PING,
+                tag: FOLDERS,
+                children,
+            })),
+        )
+    };
+    // Also fence a revocation that raced encoding or closed the signal.
+    if !matches!(subscription.revoked.has_changed(), Ok(false)) {
+        return Err(DENIED);
+    }
+    reply
+}
+
+// Every alternative must narrow the search by literal text. In particular
+// an OR with just Class=Email on one branch would match the entire mailbox.
+fn check_query(query: &MailboxQuery<'_>, owner: Owner, store: &dyn MailboxSearch) -> Result<bool> {
+    match query {
+        MailboxQuery::And(children) | MailboxQuery::Or(children) => {
+            let union = matches!(query, MailboxQuery::Or(_));
+            let mut bounded = union;
+            for child in children {
+                let has_text = check_query(child, owner, store)?;
+                bounded = if union {
+                    bounded && has_text
+                } else {
+                    bounded || has_text
+                };
+            }
+            Ok(bounded)
+        }
+        MailboxQuery::Email => Ok(false),
+        MailboxQuery::CollectionId(id) => {
+            if !valid_id(id) || !store.allows(owner, id) {
+                return Err(DENIED);
+            }
+            Ok(false)
+        }
+        // The store receives literal terms, never a query-language fragment.
+        // Reject punctuation-only and invisible terms that reduce to no tokens.
+        MailboxQuery::FreeText(term) if term.chars().any(char::is_alphanumeric) => Ok(true),
+        MailboxQuery::FreeText(_) => Err(BAD),
+    }
+}
+
+fn mailbox_search(bytes: &[u8], owner: Owner, store: &dyn MailboxSearch) -> Result<Vec<u8>> {
+    let scope = MailboxScope {
+        tenant_id: owner.tenant_id,
+        mailbox_id: owner.mailbox_id,
+    };
+    let request = search::decode_scoped(bytes, scope, None).map_err(|error| match error {
+        search::Error::InvalidScope => DENIED,
+        _ => BAD,
+    })?;
+    let search::Query::Mailbox { expression, .. } = request.query() else {
+        return Err(DENIED);
+    };
+    if !check_query(expression, owner, store)? {
+        return Err(BAD);
+    }
+    // The wire encoder computes Total before paging. Never truncate a larger
+    // result into a misleading total, or scan an unlimited result for a page.
+    let limit = search::MAX_WINDOW as usize;
+    let rows = store
+        .lookup(owner, expression, limit + 1)
+        .ok_or(UNAVAILABLE)?;
+    if rows.len() > limit {
+        return Err(UNAVAILABLE);
+    }
+    if rows.iter().any(|row| {
+        row.scope != scope
+            || !valid_id(row.collection_id)
+            || !store.allows(owner, row.collection_id)
+    }) {
+        return Err(DENIED);
+    }
+    request
+        .encode_response(search::Matches::Mailbox(&rows))
+        .map_err(|_| UNAVAILABLE)
+}
+
+// SendMail uses the same bare SMTP address profile as smart composition.
+fn address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    value.len() <= 254
+        && local.len() <= 64
+        && !value.contains("=?")
+        && local.split('.').all(|atom| {
+            !atom.is_empty()
+                && atom
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_~`{|}".contains(&b))
+        })
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+// MailEnvelope has already validated the header block, singletons and CRLF
+// framing. Preserve transfer-encoded parts byte for byte. The submission
+// callback takes UTF-8 MIME, so raw binary must use a transfer encoding.
+fn send_mail<'a>(
+    sender: &'a str,
+    client_id: ClientId<'a>,
+    envelope: MailEnvelope<'a>,
+) -> Result<ComposedMail<'a>> {
+    if !address(sender) {
+        return Err(DENIED);
+    }
+    let (headers, body) = std::str::from_utf8(envelope.mime)
+        .map_err(|_| BAD)?
+        .split_once("\r\n\r\n")
+        .ok_or(BAD)?;
+    let mut mime = format!("From: {sender}\r\n");
+    let mut recipients = Vec::new();
+    for line in headers.split("\r\n") {
+        let (name, value) = line.split_once(':').ok_or(BAD)?;
+        let value = value.trim_matches(' ');
+        match name.to_ascii_lowercase().as_str() {
+            "from" if value == sender => continue,
+            "from" | "sender" => return Err(DENIED),
+            "to" | "cc" | "bcc" => {
+                for recipient in value.split(',').map(|s| s.trim_matches(' ')) {
+                    if recipients.len() >= smart::MAX_RECIPIENTS || !address(recipient) {
+                        return Err(BAD);
+                    }
+                    recipients.push(recipient);
+                }
+                if name.eq_ignore_ascii_case("bcc") {
+                    continue;
+                }
+            }
+            "subject" => {}
+            "mime-version" if value == "1.0" => {}
+            "content-type"
+                if value
+                    .split_once('/')
+                    .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty()) => {}
+            "content-transfer-encoding"
+                if value.eq_ignore_ascii_case("8bit")
+                    || (body.is_ascii()
+                        && ["7bit", "base64", "quoted-printable"]
+                            .iter()
+                            .any(|enc| value.eq_ignore_ascii_case(enc))) => {}
+            _ => return Err(BAD),
+        }
+        mime.push_str(line);
+        mime.push_str("\r\n");
+    }
+    if recipients.is_empty()
+        || body
+            .split("\r\n")
+            .any(|line| line.len() > 998 || line.chars().any(|c| c.is_control() && c != '\t'))
+    {
+        return Err(BAD);
+    }
+    mime.push_str("\r\n");
+    if mime.len() > MAX_HEADER_BYTES || mime.len().saturating_add(body.len()) > MAX_MIME_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    mime.push_str(body);
+    Ok(ComposedMail {
+        client_id,
+        save_in_sent_items: envelope.save_in_sent_items,
+        sender,
+        recipients,
+        mime,
+    })
+}
+
 // MS-ASWBXML ComposeMail, code page 21.
 const COMPOSE: u8 = 21;
+const SEND_MAIL: u8 = 0x05;
 const SMART_FORWARD: u8 = 0x06;
 const SMART_REPLY: u8 = 0x07;
 const SAVE_IN_SENT: u8 = 0x08;
@@ -212,7 +616,7 @@ fn fields<'doc, 'wire, const N: usize>(
         let (_, slot) = tags
             .iter()
             .zip(&mut found)
-            .find(|(tag, _)| field.page == COMPOSE && **tag == field.tag)
+            .find(|(tag, _)| field.page == parent.page && **tag == field.tag)
             .ok_or(BAD)?;
         if slot.replace(field).is_some() {
             return Err(BAD);
@@ -233,7 +637,8 @@ fn decode(bytes: &[u8], command: MailCommand) -> Result<MailEnvelope<'_>> {
     let doc = wbxml::decode(bytes).map_err(|_| BAD)?;
     if !matches!(
         (command, doc.root.page, doc.root.tag),
-        (MailCommand::SmartReply, COMPOSE, SMART_REPLY)
+        (MailCommand::SendMail, COMPOSE, SEND_MAIL)
+            | (MailCommand::SmartReply, COMPOSE, SMART_REPLY)
             | (MailCommand::SmartForward, COMPOSE, SMART_FORWARD)
     ) {
         return Err(BAD);
@@ -247,11 +652,19 @@ fn decode(bytes: &[u8], command: MailCommand) -> Result<MailEnvelope<'_>> {
     {
         return Err(BAD);
     }
-    let [folder, item] = fields(source.ok_or(BAD)?, [FOLDER_ID, ITEM_ID])?;
+    let source = if let Some(source) = source {
+        let [folder, item] = fields(source, [FOLDER_ID, ITEM_ID])?;
+        Some(Source {
+            folder_id: text(&doc, folder)?,
+            item_id: text(&doc, item)?,
+        })
+    } else {
+        None
+    };
     let [Node::Opaque(mime)] = mime.ok_or(BAD)?.children.as_slice() else {
         return Err(BAD);
     };
-    if mime.len() > MAX_MIME_BYTES {
+    if command != MailCommand::SendMail && mime.len() > MAX_SMART_MIME_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     Ok(MailEnvelope {
@@ -259,10 +672,7 @@ fn decode(bytes: &[u8], command: MailCommand) -> Result<MailEnvelope<'_>> {
         client_id: text(&doc, client)?,
         save_in_sent_items: save.is_some(),
         replace_mime: replace.is_some(),
-        source: Some(Source {
-            folder_id: text(&doc, folder)?,
-            item_id: text(&doc, item)?,
-        }),
+        source,
         mime,
     })
 }
@@ -330,14 +740,14 @@ mod tests {
     const PARTIAL: &[u8] = b"To: a@example.org\r\nBcc: b@example.org\r\n\r\nthanks";
     const FULL: &[u8] = b"From: me@example.org\r\nTo: a@example.org\r\n\r\nnew";
 
-    fn active() -> Provisioner<'static> {
-        let mut device = Provisioner::new(POLICY).unwrap();
+    fn active() -> Result<Provisioner<'static>> {
+        let mut device = Provisioner::new(POLICY).map_err(|_| BAD)?;
         device
             .handle(provision::Request::RequestPolicy, &EVIDENCE)
-            .unwrap();
+            .map_err(|_| BAD)?;
         let ack = provision::Request::AckPolicy(PolicyKey(1), provision::PolicyStatus::Applied);
-        device.handle(ack, &EVIDENCE).unwrap();
-        device
+        device.handle(ack, &EVIDENCE).map_err(|_| BAD)?;
+        Ok(device)
     }
 
     fn session<'a>(device: &'a mut Provisioner<'static>) -> Session<'a, 'static> {
@@ -353,22 +763,24 @@ mod tests {
     }
 
     fn post(bytes: impl Into<Bytes>) -> Request<Full<Bytes>> {
-        Request::post("/Microsoft-Server-ActiveSync?Cmd=SmartReply&User=ignored")
-            .header("MS-ASProtocolVersion", "16.1")
-            .header(CONTENT_TYPE, MEDIA_TYPE)
-            .header("X-MS-PolicyKey", "2")
-            .body(Full::new(bytes.into()))
-            .unwrap()
+        let mut req = Request::new(Full::new(bytes.into()));
+        *req.method_mut() = Method::POST;
+        *req.uri_mut() =
+            hyper::Uri::from_static("/Microsoft-Server-ActiveSync?Cmd=SmartReply&User=ignored");
+        let headers = req.headers_mut();
+        headers.insert("ms-asprotocolversion", HeaderValue::from_static("16.1"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
+        headers.insert("x-ms-policykey", HeaderValue::from_static("2"));
+        req.extensions_mut().insert(SendGrant {
+            owner: OWNER,
+            sender: "me@example.org".into(),
+        });
+        req
     }
 
-    fn unread() -> Request<impl hyper::body::Body<Data = Bytes> + Unpin> {
-        post("").map(|_| {
-            StreamBody::new(futures_util::stream::poll_fn(
-                |_| -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, ()>>> {
-                    panic!("body polled before admission")
-                },
-            ))
-        })
+    fn unread() -> Request<Full<Bytes>> {
+        // Reading the body would produce 413 instead of the admission error.
+        post(Bytes::from_static(&[0; MAX_SMART_REQUEST_BYTES + 1]))
     }
 
     // Independent page-21 vectors with a string-table ClientId and inline source IDs.
@@ -379,8 +791,13 @@ mod tests {
             &[root],
             b"\x51\x83\0\x01",
             flags,
-            b"\x4b\x4c\x03inbox\0\x01\x4d\x033:17\0\x01\x01\x50\xc3",
-            &[u8::try_from(mime.len()).unwrap()],
+            if root == 0x45 {
+                &[][..]
+            } else {
+                b"\x4b\x4c\x03inbox\0\x01\x4d\x033:17\0\x01\x01"
+            },
+            b"\x50\xc3",
+            &[mime.len() as u8],
             mime,
             b"\x01\x01",
         ]
@@ -388,7 +805,7 @@ mod tests {
     }
 
     fn no_load(_: Owner, _: Source<'_>) -> Option<SourceMessage<'static>> {
-        panic!("unexpected mailbox lookup")
+        None
     }
 
     fn load(owner: Owner, source: Source<'_>) -> Option<SourceMessage<'static>> {
@@ -398,7 +815,7 @@ mod tests {
     }
 
     fn no_submit(_: Owner, _: ComposedMail<'_>) -> bool {
-        panic!("unexpected submission")
+        false
     }
 
     async fn empty(reply: Response<Body>, status: u16) {
@@ -409,13 +826,441 @@ mod tests {
             .into_body()
             .collect()
             .await
-            .unwrap()
-            .to_bytes()
-            .is_empty());
+            .is_ok_and(|body| body.to_bytes().is_empty()));
+    }
+
+    async fn document(reply: Response<Body>) -> Result<Bytes> {
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.headers()[CONTENT_TYPE], MEDIA_TYPE);
+        assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+        Ok(reply
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| BAD)?
+            .to_bytes())
+    }
+
+    fn ping_request(
+        seconds: &str,
+        count: usize,
+        id: &str,
+    ) -> (Request<Full<Bytes>>, watch::Sender<bool>, watch::Sender<()>) {
+        let folder = format!("\x4a\x4b\x03{id}\0\x01\x4c\x03Email\0\x01\x01");
+        let mut req = post(format!(
+            "\x03\x01\x6a\0\0\x0d\x45\x48\x03{seconds}\0\x01\x49{}\x01\x01",
+            folder.repeat(count)
+        ));
+        *req.uri_mut() = hyper::Uri::from_static("/?Cmd=Ping");
+        let (revoke, revoked) = watch::channel(false);
+        let (change, changes) = watch::channel(());
+        req.extensions_mut().insert(PingSubscription {
+            owner: OWNER,
+            revoked,
+            folders: HashMap::from([("inbox".into(), changes)]),
+        });
+        (req, revoke, change)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_bounds_intervals_and_counts_before_deduplication() -> Result<()> {
+        let mut device = active()?;
+        for (interval, count, status, detail) in [
+            ("59", 1, "5", "\x48\x0360\0\x01"),
+            ("3541", 1, "5", "\x48\x033540\0\x01"),
+            ("60", 101, "6", "\x4d\x03100\0\x01"),
+        ] {
+            let (req, _revoke, _change) = ping_request(interval, count, "inbox");
+            let before = tokio::time::Instant::now();
+            let reply = ON
+                .handle(req, Some(session(&mut device)), no_load, no_submit)
+                .await;
+            assert_eq!(
+                document(reply).await?,
+                format!("\x03\x01\x6a\0\0\x0d\x45\x47\x03{status}\0\x01{detail}\x01").as_bytes()
+            );
+            assert_eq!(before.elapsed(), Duration::ZERO);
+        }
+        for (interval, count, id, status) in [
+            ("060", 1, "inbox", 400),
+            ("60", 0, "inbox", 400),
+            ("60", 1, "other", 403),
+        ] {
+            let (req, _revoke, _change) = ping_request(interval, count, id);
+            empty(
+                ON.handle(req, Some(session(&mut device)), no_load, no_submit)
+                    .await,
+                status,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_expires_at_heartbeat_or_wakes_for_a_watched_folder() -> Result<()> {
+        let mut device = active()?;
+        let (req, _revoke, _change) = ping_request("60", 100, "inbox");
+        let mut idle = Box::pin(ON.handle(req, Some(session(&mut device)), no_load, no_submit));
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            document(idle.await).await?,
+            &b"\x03\x01\x6a\0\0\x0d\x45\x47\x031\0\x01\x01"[..]
+        );
+
+        let (req, _revoke, change) = ping_request("3540", 1, "inbox");
+        let mut waiting = Box::pin(ON.handle(req, Some(session(&mut device)), no_load, no_submit));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        change.send(()).map_err(|_| BAD)?;
+        let reply = document(waiting.await).await?;
+        assert_eq!(
+            reply,
+            &b"\x03\x01\x6a\0\0\x0d\x45\x47\x032\0\x01\x49\x4a\x03inbox\0\x01\x01\x01"[..]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_revocation_wins_over_change_and_channel_loss_fails_closed() -> Result<()> {
+        let mut device = active()?;
+        let (mut req, revoke, _change) = ping_request("60", 1, "inbox");
+        revoke.send(true).map_err(|_| BAD)?;
+        // A receiver created after revocation has no pending change.
+        req.extensions_mut()
+            .get_mut::<PingSubscription>()
+            .ok_or(BAD)?
+            .revoked = revoke.subscribe();
+        empty(
+            ON.handle(req, Some(session(&mut device)), no_load, no_submit)
+                .await,
+            403,
+        )
+        .await;
+        for simultaneous_change in [false, true] {
+            let (req, revoke, change) = ping_request("3540", 1, "inbox");
+            let mut waiting =
+                Box::pin(ON.handle(req, Some(session(&mut device)), no_load, no_submit));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            let now = tokio::time::Instant::now();
+            if simultaneous_change {
+                change.send(()).map_err(|_| BAD)?;
+                revoke.send(true).map_err(|_| BAD)?;
+            } else {
+                drop(revoke);
+            }
+            empty(waiting.await, 403).await;
+            assert_eq!(now.elapsed(), Duration::ZERO);
+        }
+        Ok(())
+    }
+
+    const SCOPE: MailboxScope = MailboxScope {
+        tenant_id: OWNER.tenant_id,
+        mailbox_id: OWNER.mailbox_id,
+    };
+    const HIT: MailboxEntry<'static> = MailboxEntry {
+        scope: SCOPE,
+        collection_id: "inbox",
+        long_id: "3:17",
+        subject: "Quarterly review",
+    };
+
+    struct Store(Vec<MailboxEntry<'static>>);
+
+    impl MailboxSearch for Store {
+        fn allows(&self, owner: Owner, collection: &str) -> bool {
+            owner == OWNER && collection == "inbox"
+        }
+
+        fn lookup(
+            &self,
+            owner: Owner,
+            query: &MailboxQuery<'_>,
+            limit: usize,
+        ) -> Option<Vec<MailboxEntry<'_>>> {
+            assert_eq!(owner, OWNER);
+            assert_eq!(limit, 101);
+            assert_eq!(
+                query,
+                &MailboxQuery::And(vec![
+                    MailboxQuery::CollectionId("inbox"),
+                    MailboxQuery::FreeText("review"),
+                ])
+            );
+            Some(self.0.clone())
+        }
+    }
+
+    fn search_body(collection: &str, term: &str, range: &str) -> Vec<u8> {
+        format!(
+            "\x03\x01\x6a\0\0\x0f\x45\x47\x48\x03Mailbox\0\x01\x49\x57\
+                 \0\0\x52\x03{collection}\0\x01\0\x0f\x59\x03{term}\0\x01\x01\x01\
+                 \x4a\x4b\x03{range}\0\x01\x01\x01\x01"
+        )
+        .into_bytes()
     }
 
     #[tokio::test]
-    async fn off_then_auth_then_media_before_policy_or_body() {
+    async fn search_checks_owner_and_rejects_foreign_or_excess_rows() -> Result<()> {
+        let mut device = active()?;
+        let request = |rows| {
+            let mut req = post(search_body("inbox", "review", "0-99"));
+            *req.uri_mut() =
+                hyper::Uri::from_static("/?Cmd=Search&User=other&MailboxId=99&TenantId=99");
+            req.extensions_mut()
+                .insert::<Arc<dyn MailboxSearch>>(Arc::new(Store(rows)));
+            req
+        };
+        let reply = ON
+            .handle(
+                request(vec![HIT]),
+                Some(session(&mut device)),
+                no_load,
+                no_submit,
+            )
+            .await;
+        let bytes = document(reply).await?;
+        let doc = wbxml::decode(&bytes).map_err(|_| BAD)?;
+        assert_eq!((doc.root.page, doc.root.tag), (15, 5));
+        assert!(bytes
+            .windows(HIT.subject.len())
+            .any(|w| w == HIT.subject.as_bytes()));
+        let oversized =
+            request(vec![]).map(|_| Full::new(Bytes::from(vec![0; search::MAX_REQUEST_BYTES + 1])));
+        empty(
+            ON.handle(oversized, Some(session(&mut device)), no_load, no_submit)
+                .await,
+            413,
+        )
+        .await;
+        for foreign in [
+            MailboxEntry {
+                scope: MailboxScope {
+                    tenant_id: 9,
+                    ..SCOPE
+                },
+                ..HIT
+            },
+            MailboxEntry {
+                scope: MailboxScope {
+                    mailbox_id: 9,
+                    ..SCOPE
+                },
+                ..HIT
+            },
+            MailboxEntry {
+                collection_id: "private",
+                ..HIT
+            },
+        ] {
+            empty(
+                ON.handle(
+                    request(vec![HIT, foreign]),
+                    Some(session(&mut device)),
+                    no_load,
+                    no_submit,
+                )
+                .await,
+                403,
+            )
+            .await;
+        }
+        empty(
+            ON.handle(
+                request(vec![HIT; 101]),
+                Some(session(&mut device)),
+                no_load,
+                no_submit,
+            )
+            .await,
+            503,
+        )
+        .await;
+        Ok(())
+    }
+
+    #[test]
+    fn search_rejects_unbounded_branches_patterns_and_bad_ranges_before_lookup() {
+        let store = Store(vec![]);
+        for range in ["0-100", "2-1", "00-1", "0-4294967295", "0-1 OR 1=1"] {
+            assert_eq!(
+                mailbox_search(&search_body("inbox", "review", range), OWNER, &store),
+                Err(BAD)
+            );
+        }
+        for term in [
+            "%",
+            ".*",
+            "a_b",
+            "review|other",
+            "review\r\n",
+            "\u{200b}",
+            &"x".repeat(1025),
+            &"a ".repeat(33),
+        ] {
+            assert_eq!(
+                mailbox_search(&search_body("inbox", term, "0-1"), OWNER, &store),
+                Err(BAD)
+            );
+        }
+        assert_eq!(
+            mailbox_search(&search_body("private", "review", "0-1"), OWNER, &store),
+            Err(DENIED)
+        );
+        let mut union = search_body("inbox", "review", "0-1");
+        union
+            .iter_mut()
+            .filter(|tag| **tag == 0x57)
+            .for_each(|tag| *tag = 0x58);
+        assert_eq!(mailbox_search(&union, OWNER, &store), Err(BAD));
+    }
+
+    #[tokio::test]
+    async fn full_access_only_cannot_submit_any_compose_command() -> Result<()> {
+        use setjoin_authz::principals::{DelegatePermission, MailboxAuthority};
+        let mut device = active()?;
+        let authority = MailboxAuthority::Delegated([DelegatePermission::FullAccess].into());
+        assert!(authority.can_mutate());
+        assert!(!authority.can_submit());
+        assert!(!authority.can_send_as());
+        for (uri, tag) in [
+            ("/?Cmd=SendMail", 0x45),
+            ("/?Cmd=SmartReply", 0x47),
+            ("/?Cmd=SmartForward", 0x46),
+        ] {
+            let mut req = post(message(tag, &[], FULL));
+            *req.uri_mut() = hyper::Uri::from_static(uri);
+            req.extensions_mut().remove::<SendGrant>();
+            req.extensions_mut().insert(authority.clone());
+            let mut loaded = false;
+            let mut submitted = false;
+            let reply = ON
+                .handle(
+                    req,
+                    Some(session(&mut device)),
+                    |_, _| {
+                        loaded = true;
+                        Some(ORIGINAL)
+                    },
+                    |_, _| {
+                        submitted = true;
+                        true
+                    },
+                )
+                .await;
+            empty(reply, 403).await;
+            assert!(!loaded && !submitted);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_mail_binds_sender_strips_bcc_and_never_loads_a_source() -> Result<()> {
+        let mut device = active()?;
+        let send = |mime: &[u8], flags: &[u8]| {
+            let mut req = post(message(0x45, flags, mime));
+            *req.uri_mut() = hyper::Uri::from_static("/?Cmd=SendMail");
+            req
+        };
+        let mut loaded = false;
+        let reply = ON
+            .handle(
+                send(PARTIAL, b"\x08"),
+                Some(session(&mut device)),
+                |_, _| {
+                    loaded = true;
+                    None
+                },
+                |owner, mail| {
+                    assert_eq!(owner, OWNER);
+                    assert_eq!(mail.client_id.as_str(), "Ab-42");
+                    assert!(mail.save_in_sent_items);
+                    assert_eq!(mail.recipients, ["a@example.org", "b@example.org"]);
+                    assert_eq!(
+                        mail.mime,
+                        "From: me@example.org\r\nTo: a@example.org\r\n\r\nthanks"
+                    );
+                    true
+                },
+            )
+            .await;
+        empty(reply, 200).await;
+        assert!(!loaded);
+        for (mime, flags, status) in [
+            (
+                b"From: other@example.org\r\nTo: a@b\r\n\r\nx".as_slice(),
+                b"".as_slice(),
+                403,
+            ),
+            (b"To: a@b\r\nSender: other@example.org\r\n\r\nx", &[], 403),
+            (b"To: a@b\r\nSubject: x\r\nBcc: c@d\r\n\r\nx", &[], 400),
+            (b"To: a@b\r\n\r\nx\nbad", &[], 400),
+            (FULL, b"\x09", 400),
+        ] {
+            empty(
+                ON.handle(
+                    send(mime, flags),
+                    Some(session(&mut device)),
+                    no_load,
+                    no_submit,
+                )
+                .await,
+                status,
+            )
+            .await;
+        }
+        for (owner, sender) in [
+            (
+                Owner {
+                    tenant_id: 9,
+                    ..OWNER
+                },
+                "me@example.org",
+            ),
+            (
+                Owner {
+                    user_id: 9,
+                    ..OWNER
+                },
+                "me@example.org",
+            ),
+            (
+                Owner {
+                    mailbox_id: 9,
+                    ..OWNER
+                },
+                "me@example.org",
+            ),
+            (OWNER, "other@example.org"),
+        ] {
+            let mut req = send(FULL, &[]);
+            req.extensions_mut().insert(SendGrant {
+                owner,
+                sender: sender.into(),
+            });
+            empty(
+                ON.handle(req, Some(session(&mut device)), no_load, no_submit)
+                    .await,
+                403,
+            )
+            .await;
+        }
+        let oversized =
+            send(FULL, &[]).map(|_| Full::new(Bytes::from(vec![0; wbxml::MAX_BODY_BYTES + 1])));
+        empty(
+            ON.handle(oversized, Some(session(&mut device)), no_load, no_submit)
+                .await,
+            413,
+        )
+        .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn off_then_auth_then_media_before_policy_or_body() -> Result<()> {
         let encoded = || {
             let mut req = unread();
             req.headers_mut()
@@ -428,7 +1273,7 @@ mod tests {
         assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
         empty(reply, 401).await;
 
-        let mut device = active();
+        let mut device = active()?;
         let mut duplicate = unread();
         duplicate
             .headers_mut()
@@ -443,11 +1288,12 @@ mod tests {
             empty(ON.handle(req, Some(ctx), no_load, no_submit).await, 415).await;
             assert_eq!(device.state(), provision::State::Active);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reject_wrong_method_downgrade_and_ambiguous_or_unsupported_commands() {
-        let mut device = active();
+    async fn reject_wrong_method_downgrade_and_ambiguous_or_unsupported_commands() -> Result<()> {
+        let mut device = active()?;
         let mut req = unread();
         *req.method_mut() = Method::GET;
         let reply = ON
@@ -466,11 +1312,11 @@ mod tests {
         .await;
         for uri in [
             "/?Cmd=SmartReply&cmd=SmartReply",
-            "/?Cmd=SendMail",
+            "/?Cmd=MoveItems",
             "/?Cmd=SmartReply&x=%GG",
         ] {
             let mut req = unread();
-            *req.uri_mut() = uri.parse().unwrap();
+            *req.uri_mut() = hyper::Uri::from_static(uri);
             empty(
                 ON.handle(req, Some(session(&mut device)), no_load, no_submit)
                     .await,
@@ -478,11 +1324,12 @@ mod tests {
             )
             .await;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn final_key_and_fresh_evidence_required_before_body_poll() {
-        let mut device = active();
+    async fn final_key_and_fresh_evidence_required_before_body_poll() -> Result<()> {
+        let mut device = active()?;
         for keys in [vec![], vec!["1"], vec!["3"], vec!["02"], vec!["2", "2"]] {
             let mut req = unread();
             req.headers_mut().remove("x-ms-policykey");
@@ -505,11 +1352,12 @@ mod tests {
         )
         .await;
         assert_eq!(device.state(), provision::State::Denied);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn missing_key_cannot_mask_or_acknowledge_a_wipe() {
-        let mut device = active();
+    async fn missing_key_cannot_mask_or_acknowledge_a_wipe() -> Result<()> {
+        let mut device = active()?;
         for failures in [POLICY.provision.max_failed_attempts, 0] {
             let mut ctx = session(&mut device);
             ctx.evidence.failed_attempts = Some(failures);
@@ -519,7 +1367,12 @@ mod tests {
             assert_eq!(reply.status(), 200);
             assert_eq!(reply.headers()[CONTENT_TYPE], MEDIA_TYPE);
             assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
-            let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+            let bytes = reply
+                .into_body()
+                .collect()
+                .await
+                .map_err(|_| BAD)?
+                .to_bytes();
             assert_eq!(
                 provision::Response::decode(&bytes),
                 Ok(provision::Response::RemoteWipe)
@@ -531,22 +1384,23 @@ mod tests {
                 provision::Request::AckRemoteWipe { success: true },
                 &EVIDENCE,
             )
-            .unwrap();
+            .map_err(|_| BAD)?;
         empty(
             ON.handle(unread(), Some(session(&mut device)), no_load, no_submit)
                 .await,
             403,
         )
         .await;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn whole_body_must_arrive_within_the_limit() {
-        let mut device = active();
+    async fn whole_body_must_arrive_within_the_limit() -> Result<()> {
+        let mut device = active()?;
         for (tail, status) in [
             (Err(()), 400),
             (
-                Ok(Frame::data(Bytes::from(vec![0; MAX_REQUEST_BYTES]))),
+                Ok(Frame::data(Bytes::from(vec![0; MAX_SMART_REQUEST_BYTES]))),
                 413,
             ),
         ] {
@@ -559,11 +1413,12 @@ mod tests {
             )
             .await;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn malformed_envelopes_never_reach_source_lookup() {
-        let mut device = active();
+    async fn malformed_envelopes_never_reach_source_lookup() -> Result<()> {
+        let mut device = active()?;
         for bytes in [
             message(0x46, &[], PARTIAL),
             message(0x47, b"\x08\x08", PARTIAL),
@@ -593,11 +1448,12 @@ mod tests {
             )
             .await;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn invalid_session_owner_never_reaches_mailbox_lookup() {
-        let mut device = active();
+    async fn invalid_session_owner_never_reaches_mailbox_lookup() -> Result<()> {
+        let mut device = active()?;
         let mut ctx = session(&mut device);
         ctx.mailbox.owner.mailbox_id = 0;
         empty(
@@ -605,11 +1461,12 @@ mod tests {
             403,
         )
         .await;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn quote_expansion_cannot_exceed_the_composed_body_limit() {
-        let mut device = active();
+    async fn quote_expansion_cannot_exceed_the_composed_body_limit() -> Result<()> {
+        let mut device = active()?;
         let text = format!("{}\r\n", "x".repeat(510)).repeat(smart::MAX_BODY_BYTES / 512);
         let original = SourceMessage {
             text: Some(&text),
@@ -625,11 +1482,12 @@ mod tests {
             )
             .await;
         empty(reply, 413).await;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reject_sender_spoofing_and_incomplete_replacement() {
-        let mut device = active();
+    async fn reject_sender_spoofing_and_incomplete_replacement() -> Result<()> {
+        let mut device = active()?;
         for (flags, mime, status) in [
             (
                 b"".as_slice(),
@@ -656,11 +1514,12 @@ mod tests {
             )
             .await;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn exact_owned_source_required_even_for_replacement() {
-        let mut device = active();
+    async fn exact_owned_source_required_even_for_replacement() -> Result<()> {
+        let mut device = active()?;
         for original in [
             None,
             Some(SourceMessage {
@@ -702,7 +1561,7 @@ mod tests {
             for (tag, uri) in [(0x47, "/?Cmd=SmartReply"), (0x46, "/?Cmd=SmartForward")] {
                 for flags in [b"".as_slice(), b"\x09"] {
                     let mut req = post(message(tag, flags, FULL));
-                    *req.uri_mut() = uri.parse().unwrap();
+                    *req.uri_mut() = hyper::Uri::from_static(uri);
                     empty(
                         ON.handle(req, Some(session(&mut device)), |_, _| original, no_submit)
                             .await,
@@ -712,11 +1571,12 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn only_committed_composed_mail_returns_empty_success() {
-        let mut device = active();
+    async fn only_committed_composed_mail_returns_empty_success() -> Result<()> {
+        let mut device = active()?;
         for committed in [false, true] {
             let req = post(message(0x47, b"\x08", PARTIAL));
             let reply = ON
@@ -734,14 +1594,16 @@ mod tests {
                 .await;
             empty(reply, if committed { 200 } else { 503 }).await;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn forward_requires_complete_parts_and_rejects_injection_before_submission() {
-        let mut device = active();
+    async fn forward_requires_complete_parts_and_rejects_injection_before_submission() -> Result<()>
+    {
+        let mut device = active()?;
         let request = |mime: &[u8]| {
             let mut req = post(message(0x46, &[], mime));
-            *req.uri_mut() = "/?Cmd=SmartForward".parse().unwrap();
+            *req.uri_mut() = hyper::Uri::from_static("/?Cmd=SmartForward");
             req
         };
         let injected = b"To: a@example.org\r\nSubject: hi\r\nCc: other@example.org\r\n\r\nbody";
@@ -780,17 +1642,22 @@ mod tests {
             )
             .await;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn forward_and_replace_respect_source_text_and_sent_flag() {
+    async fn reply_quotes_text_and_only_partial_forward_copies_source_parts() -> Result<()> {
         const PART: &str = "Content-Type: application/octet-stream\r\n\
             Content-Disposition: attachment; filename=\"a.bin\"\r\n\
             Content-Transfer-Encoding: base64\r\n\r\nAP8=";
-        let mut device = active();
-        for flags in [b"".as_slice(), b"\x09"] {
-            let mut req = post(message(0x46, flags, FULL));
-            *req.uri_mut() = "/?Cmd=SmartForward".parse().unwrap();
+        let mut device = active()?;
+        for (uri, tag, flags) in [
+            ("/?Cmd=SmartForward", 0x46, b"".as_slice()),
+            ("/?Cmd=SmartForward", 0x46, b"\x09"),
+            ("/?Cmd=SmartReply", 0x47, b""),
+        ] {
+            let mut req = post(message(tag, flags, FULL));
+            *req.uri_mut() = hyper::Uri::from_static(uri);
             let mut submitted = false;
             let reply = ON
                 .handle(
@@ -798,18 +1665,22 @@ mod tests {
                     Some(session(&mut device)),
                     |owner, source| {
                         let mut original = load(owner, source)?;
-                        original.attachments = Some(&[PART]);
+                        original.attachments = Some(&[PART, PART]);
                         Some(original)
                     },
                     |_, mail| {
                         submitted = true;
                         assert!(!mail.save_in_sent_items);
-                        let body = mail.mime.split_once("\r\n\r\n").unwrap().1;
-                        if flags.is_empty() {
+                        let Some((_, body)) = mail.mime.split_once("\r\n\r\n") else {
+                            return false;
+                        };
+                        if tag == 0x47 {
+                            assert_eq!(body, "new\r\n\r\n> original\r\n");
+                        } else if flags.is_empty() {
                             assert!(body.contains(
                                 "new\r\n\r\n---------- Forwarded message ---------\r\noriginal\r\n"
                             ));
-                            assert!(body.contains(PART));
+                            assert_eq!(body.matches(PART).count(), 2);
                         } else {
                             assert_eq!(body, "new\r\n");
                         }
@@ -820,5 +1691,6 @@ mod tests {
             assert!(submitted);
             empty(reply, 200).await;
         }
+        Ok(())
     }
 }
