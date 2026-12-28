@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 const DISCOVERY: &str = "/autodiscover/autodiscover.svc";
 const EWS: &str = "/EWS/Exchange.asmx";
 const STORE: &str = "/mapi/emsmdb/";
+const NSPI: &str = "/mapi/nspi/";
 
 // A denial from a fallback could look identical to a production denial.
 // Count calls outside the server task so even a swallowed error fails the test.
@@ -172,15 +173,23 @@ impl Exchange {
             auxiliary: vec![],
         })
         .unwrap();
-        self.post(STORE)
+        self.mapi(session, STORE, "Connect").body(frame)
+    }
+
+    fn nspi_bind(&self, session: &Session) -> RequestBuilder {
+        // Zero flags, absent STAT, zero auxiliary bytes.
+        self.mapi(session, NSPI, "Bind").body(vec![0; 9])
+    }
+
+    fn mapi(&self, session: &Session, path: &str, verb: &str) -> RequestBuilder {
+        self.post(path)
             .bearer_auth(&session.token)
             .header("x-anchormailbox", &session.email)
             .header("content-type", mapi_http::CONTENT_TYPE)
-            .header("x-requesttype", "Connect")
+            .header("x-requesttype", verb)
             .header("x-clientinfo", "{00112233-4455-6677-8899-aabbccddeeff}:1")
             .header("x-requestid", "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23")
             .header("x-clientapplication", "Outlook/16.0.1234.5678")
-            .body(frame)
     }
 }
 
@@ -299,7 +308,7 @@ async fn revoked(api: &Exchange, own: &Account, session: &Session) -> Result<(),
         api.discover(&session.email).bearer_auth(&session.token),
         api.folders(session),
         api.connect(session, own.domain, own.mailbox),
-        api.post("/mapi/nspi/").bearer_auth(&session.token),
+        api.nspi_bind(session),
     ] {
         denied(request, StatusCode::UNAUTHORIZED).await?;
     }
@@ -318,8 +327,16 @@ async fn session_denials(
     let peer = Session::issue(pg, other).await?;
     for session in [&first, &second, &third, &peer] {
         api.bound(session, "ex13").await?;
+        // An admitted Bind reaches MAPI_E_NO_SUPPORT with no auxiliary data.
+        let reply = api.nspi_bind(session).send().await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["x-responsecode"], "0");
+        assert_eq!(
+            reply.bytes().await?.as_ref(),
+            b"DONE\r\n\r\n\x02\x01\x04\x80\0\0\0\0"
+        );
     }
-    for path in [DISCOVERY, EWS, STORE, "/mapi/nspi/"] {
+    for path in [DISCOVERY, EWS, STORE, NSPI] {
         denied(api.post(path), StatusCode::UNAUTHORIZED).await?;
         denied(
             api.post(path)
@@ -422,6 +439,21 @@ fn isolated_db(case: &str) -> Result<Option<Db>, BoxError> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(None)
+}
+
+async fn remove_revocation_audit(pg: &mut Pg, own: &Account) -> Result<(), BoxError> {
+    let tx = pg.transaction().await?;
+    tx.batch_execute("SET LOCAL session_replication_role = replica")
+        .await?;
+    tx.execute(
+        "DELETE FROM admin_audit_log
+          WHERE action = 'revoke_user_sessions' AND target_type = 'user'
+            AND target_id = $1 AND user_id IS NULL AND after_state->>'scope' IN ('jti', 'family')",
+        &[&own.user],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn exercise(
@@ -536,7 +568,7 @@ async fn exercise(
         base: format!("https://localhost:{}", addr.port()),
     };
 
-    let pg = db.connect().await?;
+    let mut pg = db.connect().await?;
     let own = fixture::account(&pg, "ex13").await?;
     let other = match fixture::account(&pg, "ex13").await {
         Ok(account) => account,
@@ -552,9 +584,11 @@ async fn exercise(
     drop(api);
     stop.cancel();
     let stopped = server.await;
+    let audit = remove_revocation_audit(&mut pg, &own).await;
     let removed = fixture::remove(&pg, &other).await;
     fixture::remove(&pg, &own).await?;
     removed?;
+    audit?;
     stopped?;
     assert_eq!(
         stub.0.load(Ordering::SeqCst),
