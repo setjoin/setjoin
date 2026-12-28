@@ -148,7 +148,7 @@ impl Bound {
         let root = NEXT
             .as_ref()
             .ok_or(UNAVAILABLE)?
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |base| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |base| {
                 base.checked_add(MAX_HANDLES as u32)
             })
             .map_err(|_| UNAVAILABLE)?;
