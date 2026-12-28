@@ -931,7 +931,7 @@
 		let newEnd: Date;
 		if (d.mode === 'resize') {
 			newStart = d.evStart;
-			const dayBase = new Date(`${d.colEl.dataset.day}T00:00`);
+			const dayBase = new SvelteDate(`${d.colEl.dataset.day}T00:00`);
 			newEnd = snap15(dayBase.setMinutes(Math.round(pointerMinute)));
 			const minEnd = d.evStart.getTime() + 15 * 60000;   // duration floor: 15 min
 			if (newEnd.getTime() < minEnd) newEnd = new Date(minEnd);
