@@ -957,6 +957,8 @@ BEGIN
     WITH scoped AS MATERIALIZED (
       SELECT c.id FROM public.calendars c
        WHERE c.mailbox_id = $1 AND ($2 IS NULL OR c.id = $2)
+         -- Calendar RLS also permits shared reads. This is the personal query.
+         AND (public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope($1))
     ), hits AS (
       -- A detached instance may have its own UID. Resolve its series only
       -- within this calendar, after applying moves, cancellations and EXDATE.

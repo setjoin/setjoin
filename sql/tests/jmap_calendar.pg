@@ -5,7 +5,7 @@
 -- both bump calendar jmap_state scoped by the account; coincident ids would mask the bug where
 -- that bump (or the destroy itself) was scoped by user_id instead of mailbox_id.
 BEGIN;
-SELECT plan(115);
+SELECT plan(117);
 
 INSERT INTO domains (name, is_local) VALUES ('cal2.test', TRUE), ('cal2-sister.test', TRUE);
 -- ADR-004: the owner carries a sister-domain alias + a UPN; a delegate naming the
@@ -737,7 +737,7 @@ SELECT ok((SELECT is_meeting AND meeting_url = '/meet/join/dav'
 -- role can also read the shared calendar, which must stay out of personal results.
 SELECT mk_account('query-owner') AS query_mb, mk_account('query-peer') AS peer_mb \gset
 SELECT user_id AS query_user FROM mailboxes WHERE id = :query_mb \gset
-SELECT user_id AS peer_user FROM mailboxes WHERE id = :peer_mb \gset
+SELECT user_id AS peer_user, email AS peer_email FROM mailboxes WHERE id = :peer_mb \gset
 INSERT INTO calendars (id, mailbox_id, name) VALUES
   (59300, :query_mb, 'Series'), (59301, :query_mb, 'Moves'), (59302, :peer_mb, 'Shared');
 INSERT INTO calendar_acls (calendar_id, user_id, permission) VALUES (59302, :query_user, 'read');
@@ -843,6 +843,11 @@ SELECT ok(EXISTS (SELECT 1 FROM calendar_events WHERE id = 59330 AND calendar_id
   'the shared event is visible under the read grant');
 SELECT is(jmap_calendar_event_query(:query_mb, :'day_filter'::jsonb || '{"inCalendar":"59302"}'::jsonb)->>'total',
   '0', 'inCalendar cannot turn a shared read grant into personal query access');
+SELECT is(jmap_calendar_event_query(:peer_mb, :'day_filter')->'ids',
+  '[]'::jsonb, 'a shared read grant cannot substitute the peer mailbox for the authenticated account');
+SELECT is(jmap_calendar_event_get_shared(:query_user, :'peer_email',
+  '2026-03-09 00:00Z', '2026-03-10 00:00Z') #>> '{list,0,title}',
+  'Peer event', 'the viewer can still read the granted event through CalendarEvent/getShared');
 SELECT is(jmap_calendar_event_set_update(:query_mb, '{"59330":{"color":"#123456"}}') #>> '{notUpdated,59330,type}',
   'notFound', 'a shared calendar cannot be recolored through the personal event update');
 SELECT set_config('app.current_user_id', :'peer_user', true);
