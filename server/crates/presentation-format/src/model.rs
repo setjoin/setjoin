@@ -541,7 +541,7 @@ pub(crate) struct Relationship {
 pub(crate) struct SlideState {
     pub animations: crate::AnimationTimeline,
     pub id: SlideId,
-    /// One-based position in this revision's p:sldIdLst, including hidden slides.
+    /// firstSlideNum (default 1) plus the slide's zero-based position, including hidden slides.
     pub display_number: usize,
     pub rid: String,
     pub part: String,
@@ -941,12 +941,12 @@ fn parse_relationship_part_by_name(
     parse_relationship_part(rels_part, text, &source)
 }
 
-fn validate_part_root(
-    entries: &Entries,
+fn validate_part_root<'a>(
+    entries: &'a Entries,
     part: &str,
     namespace: &str,
     local: &str,
-) -> Result<(), ReadOnlyReason> {
+) -> Result<roxmltree::Document<'a>, ReadOnlyReason> {
     let text = part_text(entries, part)?;
     let doc = parse_xml(part, text)?;
     let root = doc.root_element();
@@ -958,6 +958,59 @@ fn validate_part_root(
                 element_label(root)
             ),
         ));
+    }
+    Ok(doc)
+}
+
+fn validate_master_layouts(
+    part: &str,
+    root: Node<'_, '_>,
+    layout_rels: &BTreeMap<&str, &str>,
+) -> Result<(), ReadOnlyReason> {
+    let lists = children_named(root, PM_NS, "sldLayoutIdLst");
+    let Some(&list) = lists.first() else {
+        return Ok(());
+    };
+    if lists.len() != 1 || has_non_whitespace_text(list) {
+        return Err(ro(
+            ReadOnlyCode::UnsupportedPresentation,
+            format!("{part}: duplicate or malformed p:sldLayoutIdLst"),
+        ));
+    }
+
+    let mut seen = BTreeSet::new();
+    for entry in element_children(list) {
+        if !is_el(entry, PM_NS, "sldLayoutId") || has_non_whitespace_text(entry) {
+            return Err(ro(
+                ReadOnlyCode::UnsupportedPresentation,
+                format!(
+                    "{part}: invalid p:sldLayoutIdLst child {}",
+                    element_label(entry)
+                ),
+            ));
+        }
+        let rid = entry
+            .attribute((R_NS, "id"))
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                ro(
+                    ReadOnlyCode::UnsupportedPresentation,
+                    format!("{part}: p:sldLayoutId has no r:id"),
+                )
+            })?;
+        let &target = layout_rels.get(rid).ok_or_else(|| {
+            ro(
+                ReadOnlyCode::InconsistentPresentation,
+                format!("{part}: p:sldLayoutId r:id {rid} has no slideLayout relationship"),
+            )
+        })?;
+        // Also reject distinct relationship IDs that alias the same layout.
+        if !seen.insert(target) {
+            return Err(ro(
+                ReadOnlyCode::InconsistentPresentation,
+                format!("{part}: p:sldLayoutId r:id {rid} repeats layout {target}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -1294,6 +1347,19 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
         ));
     }
 
+    // firstSlideNum is an OOXML xsd:int. This slice supports nonnegative numbers.
+    let first_slide_number = root
+        .attribute("firstSlideNum")
+        .unwrap_or("1")
+        .parse::<i32>()
+        .ok()
+        .and_then(|number| usize::try_from(number).ok())
+        .ok_or_else(|| {
+            ro(
+                ReadOnlyCode::UnsupportedPresentation,
+                "p:presentation/@firstSlideNum must be a nonnegative 32-bit signed integer",
+            )
+        })?;
     let presentation_rels = parse_relationship_part_by_name(entries, presentation_rels_part)?;
     for rel in &presentation_rels {
         if !entries.contains_key(&rel.resolved) {
@@ -1662,7 +1728,15 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             ));
         }
         let text = part_text(entries, &part)?;
-        let display_number = index + 1;
+        let display_number = first_slide_number
+            .checked_add(index)
+            .filter(|&number| i32::try_from(number).is_ok())
+            .ok_or_else(|| {
+                ro(
+                    ReadOnlyCode::UnsupportedPresentation,
+                    "p:presentation/@firstSlideNum plus slide position exceeds the supported range",
+                )
+            })?;
         let parsed = slide::parse_slide_with_number(&part, text, Some(display_number))?;
         if first_layout_part.is_none() {
             first_layout_part = Some(layout_rel.resolved.clone());
@@ -1771,7 +1845,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
 
     let mut referenced_themes: BTreeSet<String> = BTreeSet::new();
     for master_part in &master_parts_on_disk {
-        validate_part_root(entries, master_part, PM_NS, "sldMaster")?;
+        let master_doc = validate_part_root(entries, master_part, PM_NS, "sldMaster")?;
         let rels_part = rels_part_for(master_part).ok_or_else(|| {
             ro(
                 ReadOnlyCode::InconsistentPresentation,
@@ -1780,7 +1854,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
         })?;
         let rels = parse_relationship_part_by_name(entries, &rels_part)?;
         let mut theme_rel: Option<&Relationship> = None;
-        let mut layout_count = 0usize;
+        let mut layout_rels = BTreeMap::new();
         for rel in &rels {
             if !entries.contains_key(&rel.resolved) {
                 return Err(ro(
@@ -1799,7 +1873,6 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                     ));
                 }
             } else if rel.kind == RT_SLIDE_LAYOUT {
-                layout_count += 1;
                 if !layout_parts.contains(&rel.resolved) {
                     return Err(ro(
                         ReadOnlyCode::InconsistentPresentation,
@@ -1809,6 +1882,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                         ),
                     ));
                 }
+                layout_rels.insert(rel.id.as_str(), rel.resolved.as_str());
             } else {
                 return Err(ro(
                     ReadOnlyCode::UnsupportedRelationship,
@@ -1835,12 +1909,13 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             ));
         }
         referenced_themes.insert(theme_rel.resolved.clone());
-        if layout_count == 0 {
+        if layout_rels.is_empty() {
             return Err(ro(
                 ReadOnlyCode::InconsistentPresentation,
                 format!("{rels_part}: slide master has no slideLayout relationship"),
             ));
         }
+        validate_master_layouts(master_part, master_doc.root_element(), &layout_rels)?;
     }
     if referenced_themes.is_empty() {
         return Err(ro(
@@ -2029,7 +2104,8 @@ pub(crate) fn section_id_list_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{editable, fixture::Fixture, unzip};
+    use crate::tests::fixture::{Fixture, MASTER_PART, PRESENTATION_PART};
+    use crate::tests::{editable, unzip};
     use crate::{
         AnimationEffect, AnimationStartMode, AnimationStep, AnimationTimeline, FocusTarget,
         SlideshowController,
@@ -2062,6 +2138,63 @@ mod tests {
         let bytes = deck.to_bytes().expect("save reordered deck");
         assert_eq!(unzip(&bytes)[part], fixture.entries[part]);
         check(editable(bytes).snapshot(), 0, "1");
+    }
+
+    fn numbered_fixture(start: &str) -> Fixture {
+        let mut fixture = Fixture::placeholders();
+        fixture.replace(
+            PRESENTATION_PART,
+            "<p:presentation ",
+            &format!(r#"<p:presentation firstSlideNum="{start}" "#),
+        );
+        fixture
+    }
+
+    #[test]
+    fn first_slide_number_applies_across_hidden_slides_and_reordering() {
+        for (start, third) in [("0", "2"), ("10", "12"), ("2147483645", "2147483647")] {
+            let mut deck = editable(numbered_fixture(start).bytes());
+            let before = deck.snapshot();
+            assert_eq!(before.slides[2].shapes[1].paragraphs[2].text, third);
+            deck.move_slide(2, 0).expect("move numbered slide to first");
+            let after = editable(deck.to_bytes().expect("save reordered deck")).snapshot();
+            assert_eq!(after.slides[0].shapes[1].paragraphs[2].text, start);
+        }
+    }
+
+    #[test]
+    fn invalid_first_slide_number_or_display_overflow_is_read_only() {
+        for start in ["", "ten", "-1", "2147483648", "2147483646"] {
+            let bytes = numbered_fixture(start).bytes();
+            let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+            assert!(
+                refused.has_code(ReadOnlyCode::UnsupportedPresentation),
+                "{start}"
+            );
+            assert_eq!(refused.original_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn master_layout_entries_require_distinct_layout_relationships() {
+        // The master already lists rId1 (layout). Its rId2 targets the theme.
+        for (attribute, code) in [
+            ("", ReadOnlyCode::UnsupportedPresentation),
+            (r#"r:id="missing""#, ReadOnlyCode::InconsistentPresentation),
+            (r#"r:id="rId1""#, ReadOnlyCode::InconsistentPresentation),
+            (r#"r:id="rId2""#, ReadOnlyCode::InconsistentPresentation),
+        ] {
+            let mut fixture = Fixture::standard();
+            fixture.replace(
+                MASTER_PART,
+                "</p:sldLayoutIdLst>",
+                &format!(r#"<p:sldLayoutId id="2147483650" {attribute}/></p:sldLayoutIdLst>"#),
+            );
+            let bytes = fixture.bytes();
+            let refused = crate::open(bytes.clone()).into_read_only().unwrap();
+            assert!(refused.has_code(code), "{attribute}");
+            assert_eq!(refused.original_bytes(), bytes);
+        }
     }
 
     fn show_fixture(properties: &str) -> Fixture {

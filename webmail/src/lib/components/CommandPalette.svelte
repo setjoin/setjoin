@@ -1,14 +1,17 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { getAbortSignal } from 'svelte';
 	import { migrationAccess } from '../../routes/settings/migration/migrationAccess';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { t } from '$lib/i18n';
+	import { getDelegatedAccounts } from '$lib/jmap/client';
 	import { requestTour } from '$lib/onboarding/tour.svelte';
 	import { focusTrap } from '$lib/actions/focusTrap';
 	import { adminConsoles as adminConsolesStore, adminPermissions, user } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
-	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
+	import { composeStore, MAX_COMPOSE_SESSIONS, type ComposeOpts } from '$lib/stores/compose';
 	import { showToast } from '$lib/components/ui';
 	import { adminNavigation } from '$lib/admin/guard';
 	import { GUEST_APPS, RAIL_APPS, type AdminConsoleId } from '$lib/nav/navConfig';
@@ -86,12 +89,46 @@
 		guestSession ? [] : (adminConsoles ?? ($user?.isAdmin ? $adminConsolesStore : []))
 	);
 
-	function openComposeFromPalette() {
-		const id = composeStore.open();
-		if (id === null) {
-			showToast(t('compose.cap_reached', { n: String(MAX_COMPOSE_SESSIONS) }));
-		}
+	function activeMailboxId() {
+		return /^\/inbox\/?$/.test(page.url.pathname) ? page.url.searchParams.get('mbx') : null;
 	}
+
+	// Only an unscoped workspace can open a personal composer. Resolve shared
+	// identities from the same discovery and grants as the inbox.
+	let composeAction = $state<(() => void) | null>(null);
+	$effect(() => {
+		composeAction = null;
+		if (!open || actions || guestSession || !resolvedEnabledApps.includes('mail')) return;
+		const session = $jmapSession;
+		const mailboxId = activeMailboxId();
+		const signal = getAbortSignal();
+
+		function offerCompose(opts: ComposeOpts) {
+			if (signal.aborted) return;
+			composeAction = () => {
+				// A previous option can still receive a click before the next render.
+				if (signal.aborted || session !== $jmapSession || mailboxId !== activeMailboxId()) return;
+				if (composeStore.open(opts) === null) {
+					showToast(t('compose.cap_reached', { n: String(MAX_COMPOSE_SESSIONS) }));
+				}
+			};
+		}
+
+		if (mailboxId === null) {
+			offerCompose({});
+			return;
+		}
+		if (!mailboxId || !session) return;
+		void getDelegatedAccounts(session).catch(() => []).then((accounts) => {
+			const account = accounts.find((a) => a.id === mailboxId);
+			if (!account || typeof account.name !== 'string' || !account.name.trim()) return;
+			// Full access permits drafts. A send-only delegate can still compose.
+			const { grants } = account;
+			if (grants.includes('full_access') || grants.includes('send_as') || grants.includes('send_on_behalf')) {
+				offerCompose({ accountId: account.id, from: account.name });
+			}
+		});
+	});
 
 	function focusMailSearch() {
 		const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');
@@ -132,16 +169,19 @@
 		const list: CommandAction[] = [];
 		const hasMail = resolvedEnabledApps.includes('mail');
 
+		if (hasMail && composeAction) {
+			list.push({
+				label: t('inbox.compose'),
+				icon: 'Pencil',
+				shortcut: formatShortcutById('mail.compose', apple),
+				category: 'compose',
+				keywords: ['compose', 'new email', 'write', 'draft', '写邮件', '新建邮件', 'verfassen', 'neue nachricht'],
+				action: composeAction,
+			});
+		}
+
 		if (hasMail) {
 			list.push(
-				{
-					label: t('inbox.compose'),
-					icon: 'Pencil',
-					shortcut: formatShortcutById('mail.compose', apple),
-					category: 'compose',
-					keywords: ['compose', 'new email', 'write', 'draft', '写邮件', '新建邮件', 'verfassen', 'neue nachricht'],
-					action: openComposeFromPalette,
-				},
 				{
 					label: t('tags.Inbox'),
 					icon: 'Inbox',
@@ -340,9 +380,12 @@
 	});
 
 	function handleKeydown(e: KeyboardEvent) {
-		if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+		const toggle = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
+		// Keep even ignored toggles away from the layout's document listener.
+		if (toggle) e.stopPropagation();
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (toggle) {
 			e.preventDefault();
-			e.stopPropagation();
 			onclose?.();
 			return;
 		}
@@ -357,7 +400,6 @@
 			return;
 		}
 		if (e.key === 'Enter' && e.target === inputEl && filtered[selectedIndex]) {
-			if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 			e.preventDefault();
 			selectAction(filtered[selectedIndex]);
 		}

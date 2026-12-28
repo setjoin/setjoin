@@ -202,6 +202,9 @@ fn single_entry(data: &[u8]) -> Result<Atom<'_>> {
 
 fn mp4(data: &[u8], video: bool) -> Result<(Codec, SourceDuration)> {
     let top = boxes(data)?;
+    if top.iter().any(|a| &a.tag == b"moof") {
+        return Err(Unplayable);
+    }
     let brands = one(&top, b"ftyp")?;
     if brands.len() < 8
         || !brands.len().is_multiple_of(4)
@@ -218,12 +221,19 @@ fn mp4(data: &[u8], video: bool) -> Result<(Codec, SourceDuration)> {
         .ok_or(Unplayable)?
         .offset;
     let movie = boxes(one(&top, b"moov")?)?;
-    let header = one(&movie, b"mvhd")?;
-    let duration = movie_duration(header)?;
+    if movie.iter().any(|a| &a.tag == b"mvex") {
+        return Err(Unplayable);
+    }
+    let duration = header_duration(one(&movie, b"mvhd")?)?;
     let mut has_video = false;
     let mut has_audio = false;
     for track in movie.iter().filter(|a| &a.tag == b"trak") {
-        let media = boxes(one(&boxes(track.body)?, b"mdia")?)?;
+        let track = boxes(track.body)?;
+        if track.iter().any(|a| &a.tag == b"edts") {
+            return Err(Unplayable);
+        }
+        let media = boxes(one(&track, b"mdia")?)?;
+        let media_duration = header_duration(one(&media, b"mdhd")?)?;
         let handler = field::<4>(one(&media, b"hdlr")?, 8)?;
         let info = boxes(one(&media, b"minf")?)?;
         let refs = boxes(one(&info, b"dinf")?)?;
@@ -254,7 +264,8 @@ fn mp4(data: &[u8], video: bool) -> Result<(Codec, SourceDuration)> {
             }
             _ => return Err(UnknownCodec),
         }
-        check_samples(&table, offset, mdat.len())?;
+        check_samples(&table, offset, mdat.len(), media_duration.ticks)?;
+        check_track_duration(&track, media_duration, duration)?;
     }
     let codec = match (video, has_video, has_audio) {
         (true, true, aac_lc_audio) => Codec::H264 { aac_lc_audio },
@@ -264,15 +275,15 @@ fn mp4(data: &[u8], video: bool) -> Result<(Codec, SourceDuration)> {
     Ok((codec, duration))
 }
 
-fn movie_duration(header: &[u8]) -> Result<SourceDuration> {
-    // All-ones mvhd durations mean unknown in either version.
-    let (ticks, scale, unknown) = match header.first() {
-        Some(0) => (
+fn header_duration(header: &[u8]) -> Result<SourceDuration> {
+    // mvhd and mdhd share the same clock fields. All-ones means unknown.
+    let (ticks, scale, unknown) = match be32(header, 0)? {
+        0 => (
             u64::from(be32(header, 16)?),
             be32(header, 12)?,
             u64::from(u32::MAX),
         ),
-        Some(1) => (
+        0x0100_0000 => (
             u64::from_be_bytes(field(header, 24)?),
             be32(header, 20)?,
             u64::MAX,
@@ -285,6 +296,38 @@ fn movie_duration(header: &[u8]) -> Result<SourceDuration> {
     SourceDuration::new(ticks, scale)
 }
 
+fn check_track_duration(
+    track: &[Atom<'_>],
+    media: SourceDuration,
+    movie: SourceDuration,
+) -> Result<()> {
+    // Only admit tracks spanning the entire unedited movie. Compare exact
+    // fractions so rounding to milliseconds cannot hide a short track.
+    if u128::from(media.ticks) * u128::from(movie.timescale)
+        != u128::from(movie.ticks) * u128::from(media.timescale)
+    {
+        // Preserve the over-limit window diagnostic for an invalid movie.
+        // Consistent long sources can still be trimmed per clip.
+        if movie.units() > movie.ms_units(super::MAX_TRIM_MS) {
+            return Err(MediaError::InvalidTrim);
+        }
+        return Err(Unplayable);
+    }
+    // When present, tkhd expresses the track duration in movie ticks.
+    if track.iter().any(|a| &a.tag == b"tkhd") {
+        let header = one(track, b"tkhd")?;
+        let (ticks, unknown) = match header.first() {
+            Some(0) => (u64::from(be32(header, 20)?), u64::from(u32::MAX)),
+            Some(1) => (u64::from_be_bytes(field(header, 28)?), u64::MAX),
+            _ => return Err(Unplayable),
+        };
+        if ticks == unknown || ticks != movie.ticks {
+            return Err(Unplayable);
+        }
+    }
+    Ok(())
+}
+
 fn rows<const N: usize>(data: &[u8], limit: usize) -> Result<&[[u8; N]]> {
     let count = be32(data, 4)? as usize;
     if count == 0 || count > limit || data.len() != 8 + N * count {
@@ -295,7 +338,7 @@ fn rows<const N: usize>(data: &[u8], limit: usize) -> Result<&[[u8; N]]> {
 
 // Cross-check the time, size and chunk maps. Each chunk must fit completely
 // in the local mdat, including its last sample.
-fn check_samples(table: &[Atom<'_>], offset: usize, len: usize) -> Result<()> {
+fn check_samples(table: &[Atom<'_>], offset: usize, len: usize, ticks: u64) -> Result<()> {
     let sizes = one(table, b"stsz")?;
     let fixed = be32(sizes, 4)? as usize;
     let count = be32(sizes, 8)? as usize;
@@ -306,15 +349,24 @@ fn check_samples(table: &[Atom<'_>], offset: usize, len: usize) -> Result<()> {
     {
         return Err(Unplayable);
     }
-    let mut timed = 0u64;
-    for run in rows::<8>(one(table, b"stts")?, count)? {
-        let samples = be32(run, 0)?;
-        if samples == 0 || be32(run, 4)? == 0 {
+    // Without composition offsets the decode timeline is the presentation timeline.
+    let stts = one(table, b"stts")?;
+    if be32(stts, 0)? != 0 || table.iter().any(|a| matches!(&a.tag, b"ctts" | b"cslg")) {
+        return Err(Unplayable);
+    }
+    let mut remaining = count;
+    let mut elapsed = 0u64;
+    for run in rows::<8>(stts, count)? {
+        let samples = be32(run, 0)? as usize;
+        let delta = be32(run, 4)?;
+        if samples == 0 || samples > remaining || delta == 0 {
             return Err(Unplayable);
         }
-        timed += u64::from(samples);
+        remaining -= samples;
+        // At most one million samples, each with a u32 delta.
+        elapsed += samples as u64 * u64::from(delta);
     }
-    if timed != count as u64 {
+    if remaining != 0 || elapsed != ticks {
         return Err(Unplayable);
     }
     let chunks = rows::<4>(one(table, b"stco")?, count)?;
@@ -503,20 +555,128 @@ mod tests {
         let mut header = [0u8; 32];
         header[12..16].copy_from_slice(&3u32.to_be_bytes());
         header[16..20].copy_from_slice(&1u32.to_be_bytes());
-        assert_eq!(movie_duration(&header), SourceDuration::new(1, 3));
+        assert_eq!(header_duration(&header), SourceDuration::new(1, 3));
         header[16..20].fill(0xff);
-        assert_eq!(movie_duration(&header), Err(Unplayable));
+        assert_eq!(header_duration(&header), Err(Unplayable));
 
         header[0] = 1;
         header[20..24].copy_from_slice(&1000u32.to_be_bytes());
         header[24..].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
-        assert_eq!(movie_duration(&header).unwrap().ceil_ms(), u64::MAX - 1);
+        assert_eq!(header_duration(&header).unwrap().ceil_ms(), u64::MAX - 1);
         header[20..24].copy_from_slice(&1u32.to_be_bytes());
-        assert_eq!(movie_duration(&header), Err(Unplayable));
+        assert_eq!(header_duration(&header), Err(Unplayable));
         header[24..].fill(0xff);
         header[20..24].fill(0xff);
-        assert_eq!(movie_duration(&header), Err(Unplayable));
+        assert_eq!(header_duration(&header), Err(Unplayable));
         assert_eq!(SourceDuration::new(0, 1), Err(Unplayable));
         assert_eq!(SourceDuration::new(1, 0), Err(Unplayable));
+    }
+
+    fn atom(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = (8 + body.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(tag);
+        bytes.extend(body);
+        bytes
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    // Three samples in one chunk. Fragment names in the payload are inert.
+    fn timed_mp4() -> Vec<u8> {
+        let mut file = atom(b"ftyp", b"isom\0\0\0\0");
+        let offset = file.len() as u32 + 8;
+        file.extend(atom(b"mdat", b"moofmvexdata"));
+        let mut avc = vec![0; 78];
+        avc[7] = 1;
+        avc[24..28].copy_from_slice(&[0, 16, 0, 16]);
+        avc.extend(atom(
+            b"avcC",
+            &[1, 66, 0, 10, 255, 225, 0, 2, 103, 0, 1, 0, 2, 104, 0],
+        ));
+        let table = [
+            atom(b"stsd", &[words(&[0, 1]), atom(b"avc1", &avc)].concat()),
+            atom(b"stsz", &words(&[0, 4, 3])),
+            atom(b"stco", &words(&[0, 1, offset])),
+            atom(b"stsc", &words(&[0, 1, 1, 3, 1])),
+            atom(b"stts", &words(&[0, 2, 2, 12_000, 1, 24_000])),
+            atom(b"skip", &[]),
+        ]
+        .concat();
+        let refs = atom(
+            b"dref",
+            &[words(&[0, 1]), atom(b"url ", &words(&[1]))].concat(),
+        );
+        let info = [atom(b"dinf", &refs), atom(b"stbl", &table)].concat();
+        let mut media = atom(
+            b"mdhd",
+            &words(&[0x0100_0000, 0, 0, 0, 0, 48_000, 0, 48_000, 0]),
+        );
+        media.extend(atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide"));
+        media.extend(atom(b"minf", &info));
+        let mut track = atom(b"tkhd", &words(&[3, 0, 0, 1, 0, 1000]));
+        track.extend(atom(b"mdia", &media));
+        let mut movie = atom(b"mvhd", &words(&[0, 0, 0, 1000, 1000]));
+        movie.extend(atom(b"trak", &track));
+        movie.extend(atom(b"free", &[]));
+        file.extend(atom(b"moov", &movie));
+        file
+    }
+
+    fn replace_word(file: &mut [u8], tag: &[u8; 4], offset: usize, value: [u8; 4]) {
+        let pos = file.windows(4).position(|w| w == tag).unwrap() + offset;
+        file[pos..pos + 4].copy_from_slice(&value);
+    }
+
+    #[test]
+    fn mp4_reconciles_sample_runs_and_exact_track_clocks() {
+        let file = timed_mp4();
+        let (_, duration) = probe("video/mp4", &file).unwrap();
+        assert_eq!(duration, SourceDuration::new(1000, 1000).unwrap());
+
+        let mut inflated = file.clone();
+        replace_word(&mut inflated, b"mvhd", 20, 10_000u32.to_be_bytes());
+        replace_word(&mut inflated, b"tkhd", 24, 10_000u32.to_be_bytes());
+        assert_eq!(probe("video/mp4", &inflated), Err(Unplayable));
+
+        for (tag, offset, value) in [
+            (b"mdhd", 0, u32::from_be_bytes(*b"free")),
+            (b"mdhd", 4, 0x0200_0000),
+            (b"mdhd", 24, 0),
+            (b"mdhd", 24, 48_001), // still rounds up to 1000 ms
+            (b"mdhd", 32, 47_999),
+            (b"tkhd", 24, 999),
+            (b"stts", 4, 0x0100_0000),
+            (b"stts", 12, u32::MAX),
+            (b"stts", 16, 0),
+            (b"stts", 16, 12_001),
+            (b"stts", 24, 23_999),
+        ] {
+            let mut invalid = file.clone();
+            replace_word(&mut invalid, tag, offset, value.to_be_bytes());
+            let result = probe("video/mp4", &invalid);
+            assert_eq!(result, Err(Unplayable), "{tag:?} at {offset}");
+        }
+    }
+
+    #[test]
+    fn mp4_rejects_edits_and_composition_offsets() {
+        for (tag, replacement) in [(b"tkhd", b"edts"), (b"skip", b"ctts"), (b"skip", b"cslg")] {
+            let mut file = timed_mp4();
+            replace_word(&mut file, tag, 0, *replacement);
+            assert_eq!(probe("video/mp4", &file), Err(Unplayable));
+        }
+    }
+
+    #[test]
+    fn mp4_rejects_fragment_markers_alongside_complete_sample_tables() {
+        let mut file = timed_mp4();
+        file.extend(atom(b"moof", &[]));
+        assert_eq!(probe("video/mp4", &file), Err(Unplayable));
+
+        let mut file = timed_mp4();
+        replace_word(&mut file, b"free", 0, *b"mvex");
+        assert_eq!(probe("video/mp4", &file), Err(Unplayable));
     }
 }

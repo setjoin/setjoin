@@ -12,6 +12,8 @@
 //!   margins, percent or fit-to-pages scaling, manual row/column page breaks,
 //!   repeated header rows/columns, custom header/footer templates and page
 //!   numbering. Hidden rows and columns preserved from XLSX input are skipped.
+//!   Fresh dynamic arrays include their spill followers in result view.
+//!   PivotTable values use explicit report number formats when available.
 //! - The PDF writer is pure Rust with no new dependencies. It emits a
 //!   `%PDF-1.4` document with an exact cross-reference table, standard-14
 //!   Helvetica family text and embedded width metrics. Text that does not fit
@@ -1628,7 +1630,7 @@ pub struct PrintSettings {
     /// Page margins and header/footer baselines in PDF points.
     pub margins: Margins,
     /// Overrides the sheet-local `_xlnm.Print_Area`. Without either, the
-    /// used range includes current PivotTable reports.
+    /// used range includes current PivotTable reports and visible spill results.
     pub area: Option<CellRange>,
     /// Scaling mode.
     pub scaling: Scaling,
@@ -2044,128 +2046,86 @@ fn validate_settings(settings: &PrintSettings) -> Result<(), PrintPdfError> {
     Ok(())
 }
 
-fn is_xlsx_true(value: &str) -> bool {
-    value == "1" || value.eq_ignore_ascii_case("true")
+fn layout_xml(sheet: &Sheet, fragment: &str) -> String {
+    // Preserved fragments may use prefixes declared only on the worksheet.
+    let mut xml = String::from("<worksheet");
+    for (name, uri) in &sheet.layout.root_attrs {
+        if name == "xmlns" || name.starts_with("xmlns:") {
+            xml.push_str(&format!(r#" {name}="{}""#, crate::xml::escape_attr(uri)));
+        }
+    }
+    xml.push('>');
+    xml.push_str(fragment);
+    xml.push_str("</worksheet>");
+    xml
 }
 
-fn raw_attribute(tag: &str, name: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    if bytes.first() != Some(&b'<') {
-        return None;
-    }
-    let mut index = 1usize;
-    while index < bytes.len()
-        && !bytes[index].is_ascii_whitespace()
-        && bytes[index] != b'>'
-        && bytes[index] != b'/'
-    {
-        index += 1;
-    }
-    loop {
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if index >= bytes.len() || bytes[index] == b'>' {
-            return None;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'>') {
-            return None;
-        }
-        let name_start = index;
-        while index < bytes.len()
-            && !bytes[index].is_ascii_whitespace()
-            && bytes[index] != b'='
-            && bytes[index] != b'>'
-            && bytes[index] != b'/'
-        {
-            index += 1;
-        }
-        let attribute_name = tag.get(name_start..index)?;
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if bytes.get(index) != Some(&b'=') {
-            return None;
-        }
-        index += 1;
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        let quote = *bytes.get(index)?;
-        if quote != b'"' && quote != b'\'' {
-            return None;
-        }
-        index += 1;
-        let value_start = index;
-        while index < bytes.len() && bytes[index] != quote {
-            index += 1;
-        }
-        if index >= bytes.len() {
-            return None;
-        }
-        let value = tag.get(value_start..index)?;
-        index += 1;
-        if attribute_name == name {
-            return Some(value.to_owned());
-        }
+fn layout_flag(value: Option<&str>) -> Result<bool, PrintPdfError> {
+    match value.unwrap_or("0").trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Ok(true),
+        "0" | "false" | "off" => Ok(false),
+        _ => Err(PrintPdfError::Invalid(
+            "invalid worksheet visibility".into(),
+        )),
     }
 }
 
 fn sheet_hidden_rows(sheet: &Sheet) -> BTreeSet<u32> {
-    let mut hidden = BTreeSet::new();
-    for (&row_index, row) in &sheet.rows {
-        if raw_attribute(&row.open, "hidden")
-            .as_deref()
-            .is_some_and(is_xlsx_true)
-        {
-            hidden.insert(row_index);
-        }
-    }
-    hidden
+    sheet
+        .rows
+        .iter()
+        .filter_map(|(&index, row)| row.hidden.then_some(index))
+        .collect()
 }
 
-fn sheet_hidden_columns(sheet: &Sheet) -> BTreeSet<u32> {
-    let mut hidden = BTreeSet::new();
-    for (name, xml) in &sheet.layout.before_data {
-        if name != "cols" {
+fn sheet_hidden_columns(sheet: &Sheet) -> Result<BTreeSet<u32>, PrintPdfError> {
+    let layout = &sheet.layout;
+    let Some((_, raw)) = layout.before_data.iter().find(|(name, _)| name == "cols") else {
+        return Ok(BTreeSet::new());
+    };
+    let xml = layout_xml(sheet, raw);
+    let doc = crate::xml::parse_xml(&xml, "print columns")?;
+    let cols = doc
+        .root_element()
+        .first_element_child()
+        .filter(|n| n.has_tag_name((crate::xml::MAIN_NS, "cols")))
+        .ok_or_else(|| PrintPdfError::Invalid("invalid column definitions".into()))?;
+
+    // As in chart projection, count boundaries so overlapping spans cost
+    // linear work in the number of definitions plus the worksheet width.
+    let mut changes = vec![0i32; CellAddr::MAX_COLUMN as usize + 2];
+    for col in cols.children().filter(|n| n.is_element()) {
+        if !col.has_tag_name((crate::xml::MAIN_NS, "col")) {
+            return Err(PrintPdfError::Invalid("invalid column definition".into()));
+        }
+        if !layout_flag(col.attribute("hidden"))? {
             continue;
         }
-        let bytes = xml.as_bytes();
-        let mut index = 0usize;
-        while index < bytes.len() {
-            if bytes[index] == b'<'
-                && bytes
-                    .get(index + 1..)
-                    .is_some_and(|rest| rest.starts_with(b"col"))
-                && bytes
-                    .get(index + 4)
-                    .is_some_and(|next| matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'))
-            {
-                let Some(tag) = crate::xml::start_tag_slice(xml, index) else {
-                    index += 1;
-                    continue;
-                };
-                if raw_attribute(tag, "hidden")
-                    .as_deref()
-                    .is_some_and(is_xlsx_true)
-                {
-                    let min = raw_attribute(tag, "min").and_then(|value| value.parse::<u32>().ok());
-                    let max = raw_attribute(tag, "max").and_then(|value| value.parse::<u32>().ok());
-                    if let (Some(min), Some(max)) = (min, max) {
-                        let low = min.clamp(1, CellAddr::MAX_COLUMN);
-                        let high = max.max(low).min(CellAddr::MAX_COLUMN);
-                        for column in low..=high {
-                            hidden.insert(column);
-                        }
-                    }
-                }
-                index += tag.len();
-                continue;
-            }
-            index += 1;
+        let endpoint = |name: &str| {
+            col.attribute(name)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|v| (1..=CellAddr::MAX_COLUMN).contains(v))
+                .ok_or_else(|| PrintPdfError::Invalid("invalid hidden column range".into()))
+        };
+        let first = endpoint("min")?;
+        let last = endpoint("max")?;
+        if first > last {
+            return Err(PrintPdfError::Invalid(
+                "reversed hidden column range".into(),
+            ));
         }
+        changes[first as usize] += 1;
+        changes[last as usize + 1] -= 1;
     }
-    hidden
+    let mut active = 0;
+    Ok(changes
+        .into_iter()
+        .enumerate()
+        .filter_map(|(column, delta)| {
+            active += delta;
+            (active > 0).then_some(column as u32)
+        })
+        .collect())
 }
 
 fn count_visible(low: u32, high: u32, hidden: &BTreeSet<u32>) -> usize {
@@ -2929,10 +2889,11 @@ fn hash_cell_format(hasher: &mut CanonicalHasher, format: Option<crate::format::
     }
 }
 
-/// Borrow current report displays without cloning the workbook or inserting
-/// their cells into the calculation graph. Monthly reports already have a
-/// staged copy, so a matching literal must be counted only once.
+/// Borrow fresh spill results and current report displays without cloning the
+/// workbook. Monthly reports already have a staged copy, so a matching literal
+/// must be counted only once.
 struct PrintProjection<'a> {
+    workbook: &'a Workbook,
     sheet_index: usize,
     pivots: Vec<(CellRange, &'a PivotSnapshot)>,
     // None means formula sources only. Compute dependency freshness once per export.
@@ -2965,6 +2926,7 @@ impl<'a> PrintProjection<'a> {
             None
         };
         Ok(Self {
+            workbook,
             sheet_index,
             pivots,
             stale,
@@ -2979,16 +2941,54 @@ impl<'a> PrintProjection<'a> {
                 .is_some_and(|dirty| !dirty.contains(&location))
     }
 
-    fn pivot_value(&self, address: CellAddr) -> Option<&CellValue> {
-        self.pivots
+    fn pivot_cell(&self, address: CellAddr) -> Option<(&CellValue, Option<&str>)> {
+        let (_, snapshot) = self
+            .pivots
             .iter()
-            .find(|(area, _)| area.contains(address))
-            .and_then(|(_, snapshot)| snapshot.display.get(&address))
+            .find(|(area, _)| area.contains(address))?;
+        Some((
+            snapshot.display.get(&address)?,
+            snapshot.display_number_format(address),
+        ))
+    }
+
+    fn fresh_anchor(&self, address: CellAddr) -> bool {
+        // Manual calculation can retain the old footprint even after removal.
+        self.use_result(CellLocation {
+            sheet_index: self.sheet_index,
+            address,
+        }) && self
+            .workbook
+            .cell(self.sheet_index, address)
+            .is_some_and(|cell| cell.is_formula() && cell.cached.is_some())
+    }
+
+    fn fresh_follower(&self, address: CellAddr) -> bool {
+        self.workbook
+            .spill_anchor_of(self.sheet_index, address)
+            .is_some_and(|anchor| self.fresh_anchor(anchor))
+    }
+
+    fn spill_followers(&self) -> impl Iterator<Item = (CellAddr, &'a CellValue)> + '_ {
+        self.workbook.calc.spill.ghost_values.iter().filter_map(
+            move |(&(index, address), value)| {
+                (index == self.sheet_index && self.fresh_follower(address))
+                    .then_some((address, value))
+            },
+        )
     }
 
     fn used_range(&self, sheet: &Sheet) -> Result<CellRange, PrintPdfError> {
         let mut bounds = sheet.used_range();
-        for (area, _) in &self.pivots {
+        let spills = self
+            .workbook
+            .calc
+            .spill
+            .ranges
+            .values()
+            .filter(|r| r.sheet_index == self.sheet_index && self.fresh_anchor(r.anchor))
+            .map(|r| CellRange::new(r.anchor, r.end));
+        for area in self.pivots.iter().map(|(area, _)| *area).chain(spills) {
             let (first, last) = bounds.unwrap_or((area.start(), area.end()));
             bounds = Some((
                 CellRange::new(first, area.start()).start(),
@@ -3005,13 +3005,14 @@ impl<'a> PrintProjection<'a> {
 fn show_formulas(sheet: &Sheet) -> Result<bool, PrintPdfError> {
     for (name, xml) in &sheet.layout.before_data {
         if name == "sheetViews" && xml.contains("showFormulas") {
-            let views = crate::xml::parse_xml(xml, "sheetViews")?;
+            let xml = layout_xml(sheet, xml);
+            let views = crate::xml::parse_xml(&xml, "sheetViews")?;
             if let Some(view) = views
                 .root_element()
-                .children()
-                .find(|n| n.has_tag_name("sheetView"))
+                .descendants()
+                .find(|n| n.has_tag_name((crate::xml::MAIN_NS, "sheetView")))
             {
-                return Ok(view.attribute("showFormulas").is_some_and(is_xlsx_true));
+                return layout_flag(view.attribute("showFormulas"));
             }
         }
     }
@@ -3019,7 +3020,6 @@ fn show_formulas(sheet: &Sheet) -> Result<bool, PrintPdfError> {
 }
 
 struct SourceDigestInput<'a> {
-    workbook: &'a Workbook,
     projection: &'a PrintProjection<'a>,
     sheet_name: &'a str,
     settings: &'a PrintSettings,
@@ -3105,7 +3105,6 @@ pub(crate) fn hash_layout<'a>(
 
 fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
     let SourceDigestInput {
-        workbook,
         projection,
         sheet_name,
         settings,
@@ -3115,6 +3114,7 @@ fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
         row_breaks,
         column_breaks,
     } = input;
+    let workbook = projection.workbook;
     let mut hasher = CanonicalHasher::new();
     hash_layout(
         &mut hasher,
@@ -3159,12 +3159,20 @@ fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
         }
     }
     for (_, snapshot) in &projection.pivots {
+        hasher.tag(1);
         hasher.u64(snapshot.display.len() as u64);
         for (address, value) in &snapshot.display {
             hasher.u32(address.row());
             hasher.u32(address.column());
             hash_cell_value(&mut hasher, value);
+            hasher.opt_string(snapshot.display_number_format(*address));
         }
+    }
+    for (address, value) in projection.spill_followers() {
+        hasher.tag(2);
+        hasher.u32(address.row());
+        hasher.u32(address.column());
+        hash_cell_value(&mut hasher, value);
     }
     hasher.finish()
 }
@@ -3294,7 +3302,6 @@ fn build_pdf(
 }
 
 struct LayoutContext<'a> {
-    workbook: &'a Workbook,
     projection: &'a PrintProjection<'a>,
     sheet: &'a Sheet,
     settings: &'a PrintSettings,
@@ -3339,6 +3346,7 @@ impl LayoutContext<'_> {
             self.draw_grid(&mut content, columns.len(), rows.len());
         }
 
+        let workbook = self.projection.workbook;
         let line_height = self.font_size * 1.2;
         for (row_position, &row_number) in rows.iter().enumerate() {
             let cell_top = self.content_top - row_position as f64 * self.row_height;
@@ -3348,29 +3356,36 @@ impl LayoutContext<'_> {
                 let cell_right = cell_left + self.col_width;
                 let address = CellAddr::new(row_number, column_number)?;
                 let cell = self.sheet.cell(address);
-                let pivot = self.projection.pivot_value(address);
-                let Some(value) = pivot.or_else(|| cell.map(|c| &c.value)) else {
-                    continue;
-                };
-                if pivot.is_some()
-                    && cell.is_some_and(|c| {
-                        c.is_formula() || (!c.value.is_empty() && &c.value != value)
-                    })
-                {
-                    return Err(PrintPdfError::Conflict(
-                        "occupied PivotTable location".into(),
-                    ));
-                }
+                let pivot = self.projection.pivot_cell(address);
                 let location = CellLocation {
                     sheet_index: self.projection.sheet_index,
                     address,
                 };
-                let format = self.workbook.cell_format(location.sheet_index, address);
+                let value = if let Some((value, _)) = pivot {
+                    if cell.is_some_and(|c| {
+                        c.is_formula() || (!c.value.is_empty() && &c.value != value)
+                    }) {
+                        return Err(PrintPdfError::Conflict(
+                            "occupied PivotTable location".into(),
+                        ));
+                    }
+                    value
+                } else if let Some(c) = cell.filter(|c| c.is_formula() || !c.value.is_empty()) {
+                    &c.value
+                } else if self.projection.fresh_follower(address) {
+                    workbook
+                        .spilled_value(location.sheet_index, address)
+                        .ok_or_else(|| PrintPdfError::Conflict("missing spill value".into()))?
+                } else {
+                    continue;
+                };
+                let format = workbook.cell_format(location.sheet_index, address);
                 let number_text = |number| {
-                    let code = format
-                        .as_ref()
-                        .map_or("General", |f| f.number_format.as_str());
-                    formatted_number(self.workbook, location, number, code)
+                    let code = pivot
+                        .and_then(|(_, code)| code)
+                        .or_else(|| format.as_ref().map(|f| f.number_format.as_str()))
+                        .unwrap_or("General");
+                    formatted_number(workbook, location, number, code)
                 };
                 let formula = cell.and_then(|c| c.formula.as_deref());
                 let display = if let Some(source) = formula {
@@ -3798,7 +3813,7 @@ pub fn export_workbook_pdf(
     validate_settings(settings)?;
     let (sheet_index, sheet) = resolve_sheet(workbook, settings)?;
     let hidden_rows = sheet_hidden_rows(sheet);
-    let hidden_columns = sheet_hidden_columns(sheet);
+    let hidden_columns = sheet_hidden_columns(sheet)?;
 
     let projection = PrintProjection::new(workbook, sheet_index, sheet)?;
     let print_area = match settings.area {
@@ -4028,7 +4043,6 @@ pub fn export_workbook_pdf(
     } = pagination_input.paginate(scale)?;
 
     let context = LayoutContext {
-        workbook,
         projection: &projection,
         sheet,
         settings,
@@ -4097,16 +4111,19 @@ pub fn export_workbook_pdf(
             excluded_cells += 1;
         }
     }
-    for (_, snapshot) in &projection.pivots {
-        for (&address, value) in &snapshot.display {
-            if !value.is_empty()
-                && excluded(address)
-                && sheet
-                    .cell(address)
-                    .is_none_or(|cell| cell.value.is_empty() && !cell.is_formula())
-            {
-                excluded_cells += 1;
-            }
+    let pivot_cells = projection
+        .pivots
+        .iter()
+        .flat_map(|(_, snapshot)| &snapshot.display)
+        .map(|(&address, value)| (address, value));
+    for (address, value) in pivot_cells.chain(projection.spill_followers()) {
+        if !value.is_empty()
+            && excluded(address)
+            && sheet
+                .cell(address)
+                .is_none_or(|cell| cell.value.is_empty() && !cell.is_formula())
+        {
+            excluded_cells += 1;
         }
     }
 
@@ -4139,7 +4156,6 @@ pub fn export_workbook_pdf(
             label: None,
             revision: None,
             sha256: compute_source_digest(SourceDigestInput {
-                workbook,
                 projection: &projection,
                 sheet_name: sheet.name(),
                 settings,
@@ -4212,9 +4228,9 @@ mod coverage_tests {
     use crate::date::ExcelDate;
     use crate::error::Error as SpreadsheetError;
     use crate::format::{CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
-    use crate::model::{Sheet, SheetLayout, Workbook};
+    use crate::model::Workbook;
     use crate::value::CellValue;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::error::Error as _;
 
     fn a1(text: &str) -> CellAddr {
@@ -4242,22 +4258,6 @@ mod coverage_tests {
             && haystack
                 .windows(needle.len())
                 .any(|window| window == needle)
-    }
-
-    fn sheet_with_cols(cols_xml: &str) -> Sheet {
-        let mut layout = SheetLayout::default();
-        layout
-            .before_data
-            .push(("cols".to_owned(), cols_xml.to_owned()));
-        Sheet {
-            annotations: Default::default(),
-            name: "Sheet1".to_owned(),
-            sheet_id: 1,
-            rel_id: "rId1".to_owned(),
-            part: "xl/worksheets/sheet1.xml".to_owned(),
-            rows: BTreeMap::new(),
-            layout,
-        }
     }
 
     fn pagination<'a>(
@@ -4744,45 +4744,57 @@ mod coverage_tests {
     }
 
     #[test]
-    fn raw_attribute_rejects_malformed_tags_and_parses_whitespace() {
-        assert_eq!(raw_attribute("row hidden=\"1\"", "hidden"), None);
-        assert_eq!(raw_attribute("<row/>", "hidden"), None);
-        assert_eq!(raw_attribute("<row r=\"1\">", "hidden"), None);
-        assert_eq!(
-            raw_attribute("<row hidden = \"1\">", "hidden").as_deref(),
-            Some("1")
-        );
-        assert_eq!(raw_attribute("<row hidden>", "hidden"), None);
-        assert_eq!(
-            raw_attribute("<row hidden= \"1\">", "hidden").as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            raw_attribute("<row hidden='1'>", "hidden").as_deref(),
-            Some("1")
-        );
-        assert_eq!(raw_attribute("<row hidden=1>", "hidden"), None);
-        assert_eq!(raw_attribute("<row hidden=\"1>", "hidden"), None);
+    fn pdf_omits_imported_hidden_rows_and_prefixed_columns() -> Result<(), PrintPdfError> {
+        let mut book = workbook();
+        for (addr, text) in [
+            ("A1", "Visible"),
+            ("B1", "HiddenLeft"),
+            ("D1", "HiddenRight"),
+            ("A2", "HiddenRow"),
+        ] {
+            book.set_cell_value(0, a1(addr), CellValue::Text(text.into()))?;
+        }
+        let sheet = &mut book.sheets[0];
+        sheet.rows.entry(2).or_default().open = "<row hidden='on'>".into();
+        sheet
+            .layout
+            .root_attrs
+            .push(("xmlns:x".into(), crate::xml::MAIN_NS.into()));
+        sheet.layout.before_data.push((
+            "cols".into(),
+            "<x:cols><x:col min='1' max='1' hidden='off'/>\
+             <x:col min='2' max='3' hidden=' ON '/>\
+             <x:col min='3' max='4' hidden='true'/></x:cols>"
+                .into(),
+        ));
+        let imported = Workbook::from_bytes(&book.to_bytes()?)?;
+        let pdf = exported(&imported, &settings());
+        assert_eq!(pdf.diagnostics.hidden_rows, [2]);
+        assert_eq!(pdf.diagnostics.hidden_columns, [2, 3, 4]);
+        assert_eq!(pdf.diagnostics.printed_cells, 1);
+        assert_eq!(pdf.diagnostics.excluded_cells, 3);
+        assert!(contains(&pdf.bytes, b"(Visible) Tj"));
+        assert!(!contains(&pdf.bytes, b"Hidden"));
+        Ok(())
     }
 
     #[test]
-    fn hidden_column_layout_scan_handles_malformed_and_false_entries() {
-        let malformed = sheet_with_cols("<cols><col hidden=\"1\" min=\"1\" max=\"1\"");
-        assert!(sheet_hidden_columns(&malformed).is_empty());
-
-        let mixed = sheet_with_cols(
-            "<cols>\
-             <col min=\"1\" max=\"1\" hidden=\"0\"/>\
-             <col min=\"2\" max=\"3\" hidden=\"true\"/>\
-             <col hidden=\"1\" min=\"4\"/>\
-             <col min=\"20000\" max=\"20000\" hidden=\"1\"/>\
-             <col min=\"0\" max=\"0\" hidden=\"1\"/>\
-             </cols>",
-        );
-        assert_eq!(
-            sheet_hidden_columns(&mixed),
-            BTreeSet::from([1u32, 2, 3, 16_384])
-        );
+    fn pdf_rejects_malformed_column_visibility() {
+        for xml in [
+            "<cols><col hidden='1' min='1' max='1'",
+            "<cols><col hidden='maybe' min='1' max='1'/></cols>",
+            "<cols><col hidden='1' min='4'/></cols>",
+            "<cols><col hidden='1' min='1' max='16385'/></cols>",
+            "<cols><col hidden='1' min='0' max='1'/></cols>",
+            "<cols><col hidden='1' min='4' max='2'/></cols>",
+        ] {
+            let mut book = workbook();
+            book.sheets[0]
+                .layout
+                .before_data
+                .push(("cols".into(), xml.into()));
+            assert!(export_workbook_pdf(&book, &settings()).is_err(), "{xml}");
+        }
     }
 
     #[test]
@@ -4994,6 +5006,73 @@ mod coverage_tests {
     }
 
     #[test]
+    fn pdf_projects_fresh_spills_into_bounds_text_and_binding() -> Result<(), PrintPdfError> {
+        let mut book = workbook();
+        book.set_formula(0, a1("A1"), "SEQUENCE(2,3)")?;
+        book.set_number_format(0, a1("B1"), "0.00")?;
+        book.recalculate()?;
+        let full = CellRange::parse("A1:C2")?;
+        let pdf = exported(&book, &settings());
+        assert_eq!(pdf.diagnostics.print_area, full);
+        assert_eq!(pdf.diagnostics.printed_cells, 6);
+        assert_eq!(pdf.diagnostics.excluded_cells, 0);
+        assert_eq!(pdf.diagnostics.formula_cells, [a1("A1")]);
+        for text in ["1", "2.00", "3", "4", "5", "6"] {
+            assert!(contains(&pdf.bytes, format!("({text}) Tj").as_bytes()));
+        }
+        let mut print = PrintSettings {
+            area: Some(full),
+            ..settings()
+        };
+        assert_eq!(exported(&book, &print).bytes, pdf.bytes);
+        print.area = Some(CellRange::parse("C2")?);
+        let last = exported(&book, &print);
+        assert_eq!(last.diagnostics.printed_cells, 1);
+        assert_eq!(last.diagnostics.excluded_cells, 5);
+        assert!(contains(&last.bytes, b"(6) Tj"));
+
+        // Isolate a follower change with identical formula, anchor cache and area.
+        book.calc
+            .spill
+            .ghost_values
+            .insert((0, a1("C2")), CellValue::Number(7.0));
+        let changed = exported(&book, &print);
+        assert_ne!(last.source_binding, changed.source_binding);
+        assert!(contains(&changed.bytes, b"(7) Tj"));
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_hides_spill_followers_in_formula_and_stale_views() -> Result<(), PrintPdfError> {
+        let mut book = workbook();
+        book.set_calc_mode(crate::CalcMode::Manual)?;
+        book.set_formula(0, a1("A1"), "SEQUENCE(2,3)")?;
+        book.recalculate()?;
+        book.sheets[0].layout.before_data.push((
+            "sheetViews".into(),
+            "<sheetViews><sheetView workbookViewId='0' showFormulas='on'/></sheetViews>".into(),
+        ));
+        let sources = exported(&book, &settings());
+        assert_eq!(sources.diagnostics.print_area, CellRange::parse("A1")?);
+        assert_eq!(sources.diagnostics.excluded_cells, 0);
+        assert!(contains(&sources.bytes, b"=SEQUENCE"));
+        book.sheets[0].layout.before_data.pop();
+
+        book.set_cell_value(0, a1("B1"), CellValue::Number(99.0))?;
+        assert!(book.is_stale(0, a1("A1")));
+        let print = PrintSettings {
+            area: Some(CellRange::parse("A1:C2")?),
+            ..settings()
+        };
+        let stale = exported(&book, &print);
+        assert_eq!(stale.diagnostics.printed_cells, 2);
+        assert!(contains(&stale.bytes, b"=SEQUENCE"));
+        assert!(contains(&stale.bytes, b"(99) Tj"));
+        assert!(!contains(&stale.bytes, b"(6) Tj"));
+        Ok(())
+    }
+
+    #[test]
     fn pdf_honors_local_print_area_and_explicit_override() -> Result<(), PrintPdfError> {
         let mut book = Workbook::with_sheet_name("Q1's Data")?;
         book.add_sheet("Other")?;
@@ -5081,6 +5160,54 @@ mod coverage_tests {
             export_workbook_pdf(&book, &print),
             Err(PrintPdfError::Conflict(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_prefers_pivot_measure_format_before_and_after_staging() -> Result<(), PrintPdfError> {
+        use crate::pivot::{PivotDefinition, PivotFieldFormat, PivotSource};
+        let mut book = workbook();
+        book.add_sheet("Report")?;
+        book.set_cell_value(0, a1("A1"), CellValue::Text("Team".into()))?;
+        book.set_cell_value(0, a1("B1"), CellValue::Text("Share".into()))?;
+        book.set_cell_value(0, a1("A2"), CellValue::Text("East".into()))?;
+        book.set_cell_value(0, a1("B2"), CellValue::Number(0.125))?;
+        book.set_number_format(1, a1("B2"), "0.0000")?;
+        let source = PivotSource::Range {
+            sheet: "Sheet1".into(),
+            start: a1("A1"),
+            end: a1("B2"),
+        };
+        let mut def = PivotDefinition::new("Summary", source, "Report", a1("A1"));
+        def.rows.push("Team".into());
+        def.values
+            .push(("Share".into(), crate::TotalsRowFunction::Sum));
+        book.add_pivot(def.clone())?;
+        book.refresh_pivot("Summary")?;
+        let print = PrintSettings {
+            sheet_name: Some("Report".into()),
+            area: Some(CellRange::parse("B2:B3")?),
+            ..settings()
+        };
+        let fallback = exported(&book, &print);
+        assert!(contains(&fallback.bytes, b"(0.1250) Tj"));
+
+        def.data_fields.insert(
+            0,
+            PivotFieldFormat {
+                caption: None,
+                num_fmt_id: Some(10),
+            },
+        );
+        book.update_pivot(def)?;
+        book.refresh_pivot("Summary")?;
+        let direct = exported(&book, &print);
+        assert_ne!(direct.source_binding, fallback.source_binding);
+        let staged = exported(&crate::pivot::display::stage(&book)?, &print);
+        for pdf in [direct, staged] {
+            let text = String::from_utf8_lossy(&pdf.bytes);
+            assert_eq!(text.matches("(12.50%) Tj").count(), 2);
+        }
         Ok(())
     }
 

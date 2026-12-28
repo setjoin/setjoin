@@ -51,7 +51,7 @@ use crate::address::CellAddr;
 use crate::entity_fields::{resolve_field_ref, EntityAccessPolicy, EntityFieldValue, EntityValue};
 use crate::formula::{
     is_unquoted_sheet_char, match_error_literal, parse_cell_ref_at, parse_qualifier_after_colon,
-    parse_quoted_qualifier, parse_whole_column_range, parse_whole_row_range,
+    parse_quoted_qualifier, parse_whole_column_range, parse_whole_row_range, sheet_names_equal,
 };
 use crate::model::Workbook;
 use crate::recalc::CellLocation;
@@ -392,14 +392,10 @@ impl<'a> Parser<'a> {
                 self.parse_unary()
                     .map(|operand| Expr::ImplicitIntersect(Box::new(operand)))
             }
-            Some('+') => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some('-') => {
+            Some(sign @ ('+' | '-')) => {
                 self.pos += 1;
                 self.parse_unary().map(|operand| Expr::Unary {
-                    negate: true,
+                    negate: sign == '-',
                     operand: Box::new(operand),
                 })
             }
@@ -778,7 +774,7 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(second_sheet) = second_sheet {
                     let same = match &sheet {
-                        Some(first_sheet) => first_sheet.eq_ignore_ascii_case(&second_sheet),
+                        Some(first_sheet) => sheet_names_equal(first_sheet, &second_sheet),
                         None => false,
                     };
                     if !same {
@@ -4007,6 +4003,48 @@ mod tests {
         for (formula, expected) in cases {
             assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
         }
+    }
+
+    #[test]
+    fn qualified_range_endpoints_use_unicode_sheet_name_comparison() -> crate::Result<()> {
+        let mut book = workbook();
+        let sheet = book.add_sheet("Été")?;
+        book.set_cell_value(sheet, addr("A1"), CellValue::Number(2.0))?;
+        book.set_cell_value(sheet, addr("A2"), CellValue::Number(3.0))?;
+        assert_eq!(
+            eval(&book, 0, "SUM('ÉTÉ'!A1:'été'!A2)"),
+            CellValue::Number(5.0)
+        );
+        assert_eq!(
+            eval(&book, 0, "SUM('ÉTÉ'!A1:Sheet1!A2)"),
+            CellValue::Error(ERR_REF.into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unary_plus_coerces_scalars_and_array_elements() {
+        let book = workbook();
+        assert_eq!(eval(&book, 0, "+TRUE"), CellValue::Number(1.0));
+        assert_eq!(eval(&book, 0, r#"+"42""#), CellValue::Number(42.0));
+        assert_eq!(
+            eval(&book, 0, r#"+"text""#),
+            CellValue::Error(ERR_VALUE.into())
+        );
+
+        let (result, _) = eval_spill(r#"+{FALSE,"2","text"}"#, "A1");
+        assert_eq!(
+            result,
+            EvalOutput::Array {
+                rows: 1,
+                cols: 3,
+                values: vec![
+                    CellValue::Number(0.0),
+                    CellValue::Number(2.0),
+                    CellValue::Error(ERR_VALUE.into()),
+                ],
+            }
+        );
     }
 
     #[test]

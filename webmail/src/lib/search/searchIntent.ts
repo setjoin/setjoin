@@ -30,6 +30,9 @@ export class SearchIntentError extends Error {
 
 const MAX_QUERY_BYTES = 4096;
 const MAX_FILTERS = 32;
+const SIZE_MULTIPLIERS: Partial<Record<string, number>> = {
+	'': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4,
+};
 const encoder = new TextEncoder();
 const keywordValues = new Set(['unread', 'read', 'starred', 'draft', 'answered']);
 
@@ -123,7 +126,9 @@ function resolveMailbox(label: string, mailboxes: Mailbox[]): SearchIntentFilter
 
 function parseSize(value: string, unit: string | undefined): number {
 	const number = Number(value);
-	const multiplier = ({ k: 1024, kb: 1024, m: 1024 ** 2, mb: 1024 ** 2, g: 1024 ** 3, gb: 1024 ** 3 } as Record<string, number>)[unit?.toLowerCase() ?? ''] ?? 1;
+	const prefix = (unit ?? '').toLowerCase().replace(/b$/, '');
+	const multiplier = SIZE_MULTIPLIERS[prefix];
+	if (multiplier === undefined) throw new SearchIntentError('invalid');
 	const bytes = Math.round(number * multiplier);
 	if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 1024 ** 4) throw new SearchIntentError('invalid');
 	return bytes;
@@ -149,6 +154,8 @@ export function intentFromTypedSearch(raw: string, mailboxes: Mailbox[]): Search
 			filters.push(resolveMailbox(value, mailboxes));
 		} else if (key === 'has' && value.toLowerCase() === 'attachment') {
 			filters.push({ kind: 'attachment', value: true });
+		} else if (key === 'is' && value.toLowerCase() === 'flagged') {
+			filters.push({ kind: 'keyword', value: 'starred' });
 		} else if (key === 'is' && keywordValues.has(value.toLowerCase())) {
 			filters.push({ kind: 'keyword', value: value.toLowerCase() as Extract<SearchIntentFilter, { kind: 'keyword' }>['value'] });
 		} else if (['before', 'after'].includes(key)) {
