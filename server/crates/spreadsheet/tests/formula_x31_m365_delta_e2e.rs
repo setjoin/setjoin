@@ -56,7 +56,11 @@ fn reopen(book: &Workbook) -> Workbook {
         if cell.is_formula() {
             let saved = opened.cell(0, addr).expect("saved formula cell");
             assert_eq!(saved.formula, cell.formula, "{addr}");
-            assert_eq!(saved.cached, cell.cached, "saved cache at {addr}");
+            if matches!(cell.cached.as_ref(), Some(CellValue::Error(e)) if e == "#BLOCKED!") {
+                assert_eq!(saved.cached, None, "saved cache at {addr}");
+            } else {
+                assert_eq!(saved.cached, cell.cached, "saved cache at {addr}");
+            }
         }
     }
     assert!(!opened.recalculate().expect("rebuild spills").has_cycles());
