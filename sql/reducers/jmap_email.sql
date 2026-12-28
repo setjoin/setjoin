@@ -1152,11 +1152,11 @@ BEGIN
       WHERE id = v_id AND received_at = v_received_at
         AND mailbox_id = p_mailbox_id;
 
-      -- Move back to Inbox through the single location seam. Batch loop with ONE
-      -- batch-collapsed bump + precise journal rows after the loop.
+      -- IMAP marks retain their Inbox membership. Replacing it would
+      -- retire a still-visible UID and allocate a different one on restore.
       v_had_inbox := public.rule_message_in_inbox(p_mailbox_id, v_id, v_received_at);
-      PERFORM transition_message_location(v_id, v_received_at, 'Inbox', p_mailbox_id, 'user', FALSE);
       IF NOT v_had_inbox THEN
+        PERFORM transition_message_location(v_id, v_received_at, 'Inbox', p_mailbox_id, 'user', FALSE);
         PERFORM public.rule_rescue(p_mailbox_id, v_id, v_received_at, 'inbox');
       END IF;
 
@@ -1198,13 +1198,8 @@ $$ LANGUAGE plpgsql;
 -- CREATE OR REPLACE would otherwise leave both overloads and make a 2-arg call
 -- ambiguous ("function is not unique"). No-op on a fresh baseline load.
 DROP FUNCTION IF EXISTS jmap_email_purge(BIGINT, BIGINT[]);
--- p_notify (DEFAULT TRUE): the JMAP purge path pushes a resync so connected
--- clients drop the ids. IMAP EXPUNGE/CLOSE pass FALSE — the message was already
--- soft-deleted (is_deleted) via a path that already emitted its 'destroyed' delta,
--- so a second resync-forcing notify here would needlessly invalidate every
--- client's Email/changes cursor. The blob-dedup + hard-delete still run; only the
--- push is suppressed (arch A8 — routing IMAP expunge through this reducer instead
--- of a raw DELETE that leaked the raw_ref blob).
+-- IMAP EXPUNGE/CLOSE pass TRUE: only physical removal retires the membership
+-- UID for QRESYNC. FALSE suppresses the batch journal and push.
 CREATE OR REPLACE FUNCTION jmap_email_purge(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[],
@@ -1223,18 +1218,26 @@ DECLARE
   v_purged_ids  BIGINT[] := '{}'::BIGINT[];
   v_purged_tags BIGINT[] := '{}'::BIGINT[];
   v_purged_uids BIGINT[] := '{}'::BIGINT[];
+  v_hint        TEXT;
   v_idx         INT;
 BEGIN
-  -- Canonical #481 lock order (mailboxes -> messages).
+  -- Canonical #481 lock order (mailboxes -> messages -> message_tags).
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
   LOOP
     BEGIN
-      SELECT received_at, raw_ref, imap_uid, folder_id
+      -- An ID alone must identify one message in this mailbox across partitions.
+      SELECT m.received_at, m.raw_ref, m.imap_uid, m.folder_id
         INTO v_received_at, v_raw_ref, v_imap_uid, v_folder_id
-      FROM messages
-      WHERE id = v_id AND mailbox_id = p_mailbox_id AND is_deleted;
+      FROM messages m
+      WHERE m.id = v_id AND m.mailbox_id = p_mailbox_id AND m.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM messages other
+          WHERE other.mailbox_id = p_mailbox_id AND other.id = v_id
+            AND other.received_at <> m.received_at
+        )
+      FOR UPDATE;
 
       IF NOT FOUND THEN
         v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
@@ -1242,12 +1245,17 @@ BEGIN
         CONTINUE;
       END IF;
 
-      SELECT mt.tag_id INTO v_primary_tag
-      FROM message_tags mt
-      WHERE mt.message_id = v_id
-        AND mt.received_at = v_received_at
-        AND mt.is_primary = TRUE
-      LIMIT 1;
+      -- The membership trigger needs the parent's read flag and size. Remove
+      -- all labels here so the parent size trigger has nothing left to debit.
+      -- A hold or failed DELETE rolls back this entire item's subtransaction.
+      WITH removed AS (
+        DELETE FROM message_tags mt USING tags t
+        WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+          AND mt.tag_id = t.id AND t.mailbox_id = p_mailbox_id
+        RETURNING mt.tag_id, mt.is_primary
+      )
+      SELECT tag_id INTO v_primary_tag FROM removed WHERE is_primary
+      ORDER BY (tag_id = v_folder_id) DESC, tag_id LIMIT 1;
 
       -- Inline MIME has no object to collect and can exceed the hint index key limit.
       -- Check sharing only in this mailbox (#470). The worker rechecks globally.
@@ -1261,23 +1269,40 @@ BEGIN
         ON CONFLICT DO NOTHING;
       END IF;
 
-      -- Hard-delete the message row
-      DELETE FROM messages WHERE id = v_id AND received_at = v_received_at
-        AND mailbox_id = p_mailbox_id;
+      -- Never fall back to a cascade on a skipped or out-of-scope label.
+      -- A BEFORE DELETE trigger can also silently suppress the parent delete.
+      DELETE FROM messages m
+      WHERE m.id = v_id AND m.received_at = v_received_at
+        AND m.mailbox_id = p_mailbox_id AND m.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM message_tags mt
+          WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+        );
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Message purge refused'
+          USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
+      END IF;
 
       v_purged_ids  := array_append(v_purged_ids,  v_id);
       v_purged_tags := array_append(v_purged_tags, COALESCE(v_primary_tag, v_folder_id));
       v_purged_uids := array_append(v_purged_uids, v_imap_uid);
       v_purged := v_purged || to_jsonb(v_id::TEXT);
-    EXCEPTION WHEN OTHERS THEN
+    EXCEPTION WHEN SQLSTATE 'BZ015' THEN
+      GET STACKED DIAGNOSTICS v_hint = PG_EXCEPTION_HINT;
+      IF (CASE WHEN v_hint IS JSON OBJECT THEN v_hint::jsonb->>'type' END)
+           IS DISTINCT FROM 'litigation_hold' THEN
+        RAISE;
+      END IF;
+      v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
+        jsonb_build_object('type', 'litigation_hold'));
+    WHEN OTHERS THEN
       v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
         jsonb_build_object('type', 'invalidArguments', 'description', 'Purge failed'));
     END;
   END LOOP;
 
   -- Batch-collapse (#554): ONE bump + N precise 'destroyed' journal rows (with
-  -- pre-delete folder_id + imap_uid for QRESYNC VANISHED) + ONE push — unless
-  -- the caller (IMAP expunge) already notified the soft-delete.
+  -- pre-delete folder_id + imap_uid for QRESYNC VANISHED) + ONE push.
   IF p_notify AND array_length(v_purged_ids, 1) IS NOT NULL THEN
     v_new_state := bump_email_state(p_mailbox_id);
     FOR v_idx IN 1..array_length(v_purged_ids, 1) LOOP

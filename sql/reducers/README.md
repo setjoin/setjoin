@@ -15,7 +15,7 @@ and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
 | [smtp_submission_reserve](smtp_submission_reserve.sql) | Worker | Plan inputs and exact MIME reference | Locks publication, cutover, authority and routing. Revalidates the plan and binds it to this transaction |
 | [smtp_submission_assert_target](smtp_submission_reserve.sql) | Worker | Tenant and mailbox | Rejects an unreserved destination |
 | [imap_batch_copy](imap_batch_copy.sql) | App or worker with authenticated scope | Mailbox, source and destination tags, aligned IDs, timestamps and UIDs | Returns one ordered UID mapping per fresh message, charges quota and publishes created changes |
-| [imap_store_deleted](imap_store_deleted.sql) | App | Selected mailbox and tag, message IDs, deletion flag | Changes visibility, usage and journal state. Retains memberships until EXPUNGE |
+| [imap_store_deleted](imap_store_deleted.sql) | App | Selected mailbox and tag, message IDs, deletion flag | Changes JMAP visibility, usage and journal state. [Memberships and counters](CONTRACTS.md#mail-integrity-v036) survive restart until physical purge |
 | [drive_bound_chunk_size_matches](drive_bound_chunk_size_matches.sql) | App or worker | Bound actor, space, file, ACL epoch, scope key, digest, length | Compares the authorized chunk length without exposing other chunk data |
 | [jmap_email_read_state](jmap_email.sql) | App or worker | Mailbox | Reads state under item-read authority |
 | [jmap_email_set_snooze](jmap_email.sql) | App or worker | Mailbox, message and deadline | Converts recognized item errors to JSON, aborts on other failures |

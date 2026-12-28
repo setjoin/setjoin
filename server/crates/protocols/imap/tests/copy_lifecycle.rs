@@ -153,6 +153,28 @@ async fn repeated_location_copies_survive_independent_store_and_purge() {
             .expect("source", "* 1 FETCH (UID 5 FLAGS (\\Flagged))")
             .await;
         client.expect("source flags", "i OK FETCH completed").await;
+        // The source also had a secondary label. Each surviving membership
+        // contributes exactly its own read state and size after both purges.
+        let rows = owner
+            .query(
+                "SELECT name, total_count, unread_count, size_bytes FROM tags \
+                 WHERE mailbox_id = 9345021 AND name IN ('Inbox', 'Label', 'Sent') ORDER BY name",
+                &[],
+            )
+            .await
+            .unwrap();
+        let counters: Vec<(&str, i32, i32, i64)> = rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        assert_eq!(
+            counters,
+            [
+                ("Inbox", 4, 3, 2500 + 77 + 4096 + 10),
+                ("Label", 1, 1, 4096),
+                ("Sent", 2, 0, 2400),
+            ]
+        );
     })
     .await;
 }

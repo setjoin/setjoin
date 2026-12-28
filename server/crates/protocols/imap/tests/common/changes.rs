@@ -181,9 +181,9 @@ impl Mailbox {
                 for m in self.memberships.iter().filter(|m| m.message_id == row.id) {
                     let f = self.folders.get_mut(&m.tag_id).unwrap();
                     f.total_count -= 1;
-                    // The cascading FK delete happens after the message row has
-                    // disappeared. V182 decrements with a floor of zero.
-                    f.unread_count = (f.unread_count - 1).max(0);
+                    if !letter.flags.is_read {
+                        f.unread_count -= 1;
+                    }
                     f.jmap_state += 1;
                 }
                 self.memberships.retain(|m| m.message_id != row.id);

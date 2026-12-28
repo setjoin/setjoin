@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(38);
+SELECT plan(46);
 SELECT mk_account('imap-store') AS mb, mk_account('imap-other') AS other \gset
 SELECT user_id AS owner_id, domain_id AS tenant FROM mailboxes WHERE id=:mb \gset
 SELECT user_id AS delegate_id FROM mailboxes WHERE id=:other \gset
@@ -7,8 +7,8 @@ SELECT get_tag_id('Inbox', :mb) AS inbox, get_tag_id('Trash', :mb) AS trash,
        get_tag_id('Inbox', :other) AS foreign_tag \gset
 INSERT INTO tags(mailbox_id, name) VALUES (:mb, 'second') RETURNING id AS label \gset
 INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
-                     size_bytes, imap_uid)
-VALUES (:mb, :inbox, '<ordinary@test>', 'from@test', 'ordinary', 'ordinary', 60, 41)
+                     size_bytes, imap_uid, is_read)
+VALUES (:mb, :inbox, '<ordinary@test>', 'from@test', 'ordinary', 'ordinary', 60, 41, true)
 RETURNING id AS ordinary, received_at AS ordinary_at \gset
 INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
                      size_bytes, imap_uid, held)
@@ -86,6 +86,16 @@ INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref
                      size_bytes,is_deleted,deleted_at)
 VALUES (:mb,:trash,'<expired@test>','from@test','expired','imap-expired',5,true,now()-interval '3 days')
 RETURNING id AS expired \gset
+UPDATE tags SET total_count=0, unread_count=0, size_bytes=0
+ WHERE mailbox_id=:mb AND id IN (:inbox,:label);
+SELECT startup_recovery();
+SELECT is((SELECT count(*) FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:label)
+           AND total_count=2 AND unread_count=1 AND size_bytes=150),2::bigint,
+          'restart reconstructs read and unread IMAP marks on primary and secondary labels');
+SELECT ok((SELECT used_bytes=0 FROM mailboxes WHERE id=:mb)
+          AND (SELECT total_count=0 AND unread_count=0 AND size_bytes=0 FROM tags
+               WHERE mailbox_id=:mb AND id=:trash),
+          'neither marked mail nor the detached JMAP tombstone consumes live quota or populates Trash');
 SET LOCAL ROLE setjoin_worker;
 SELECT is(purge_deleted_messages(),1,'only the dated JMAP tombstone reaches retention expiry');
 RESET ROLE;
@@ -149,16 +159,26 @@ UPDATE mailboxes SET litigation_hold=true WHERE id=:mb;
 SET LOCAL ROLE setjoin_app;
 SELECT is((SELECT used_after FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],true)),
           90::bigint, 'litigation hold does not change the live quota model');
-SELECT is(jmap_email_purge(:mb,ARRAY[:ordinary],true)->'purged','[]'::jsonb,
+SELECT jmap_email_purge(:mb,ARRAY[:ordinary],true) AS veto \gset
+SELECT is(:'veto'::jsonb->'purged','[]'::jsonb,
           'litigation hold vetoes physical purge');
+SELECT is(:'veto'::jsonb->'notPurged',jsonb_build_object(:ordinary::text,
+          jsonb_build_object('type','litigation_hold')), 'the hold has an explicit per-item result');
 RESET ROLE;
 SELECT startup_recovery();
 SELECT is((SELECT used_bytes FROM mailboxes WHERE id=:mb),90::bigint,
           'recount after a held delete leaves only the surviving message charged');
+SELECT is((SELECT count(*) FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:label)
+           AND total_count=2 AND unread_count=1 AND size_bytes=150),2::bigint,
+          'a held read message and live unread sibling both count on both labels after restart');
 UPDATE mailboxes SET litigation_hold=false WHERE id=:mb;
 SET LOCAL ROLE setjoin_app;
 SELECT is(jmap_email_recover(:mb,ARRAY[:ordinary])->'recovered',jsonb_build_array(:ordinary::text),
           'JMAP can recover a message marked by IMAP after hold release');
+SELECT is((SELECT mt.imap_uid FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
+           WHERE t.mailbox_id=:mb AND mt.message_id=:ordinary AND mt.received_at=:'ordinary_at'
+             AND mt.tag_id=:inbox AND mt.is_primary),
+          :original_uid::bigint, 'JMAP restore keeps the unexpunged Inbox UID');
 SELECT is((SELECT ARRAY[changed_count,charged_bytes,used_after]
            FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],false)),ARRAY[0,0,150]::bigint[],
           'IMAP restore retry after JMAP recovery cannot double charge');
@@ -170,12 +190,22 @@ SELECT is((SELECT used_bytes FROM mailboxes WHERE id=:mb),150::bigint,
 SET LOCAL ROLE setjoin_app;
 SELECT is((SELECT used_after FROM imap_store_deleted(:mb,:inbox,ARRAY[:ordinary],true)),
           90::bigint, 'STORE releases only the expunged message charge');
+SELECT imap_mailbox_highestmodseq(:mb) AS before_purge \gset
 SELECT is(jmap_email_purge(:mb,ARRAY[:ordinary],true)->'purged',jsonb_build_array(:ordinary::text),
           'EXPUNGE purges the selected message');
+SELECT is(imap_vanished_uids_since(:mb,:inbox,:before_purge,true,NULL)->'vanished',
+          jsonb_build_array(:original_uid::bigint), 'only physical purge retires the original membership UID');
+SELECT is(imap_vanished_uids_since(:mb,:inbox,:before_purge,false,NULL)->'vanished',
+          '[41]'::jsonb, 'the purge journal preserves the original message UID for legacy clients');
 SELECT is((SELECT count(*) FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:label)
            AND total_count=1 AND unread_count=1 AND size_bytes=90),2::bigint,
           'EXPUNGE subtracts once from both labels and keeps the unread survivor');
 SELECT is((SELECT used_bytes FROM mailboxes WHERE id=:mb),90::bigint,
           'EXPUNGE does not release the same bytes twice');
+RESET ROLE;
+SELECT startup_recovery();
+SELECT is((SELECT count(*) FROM tags WHERE mailbox_id=:mb AND id IN (:inbox,:label)
+           AND total_count=1 AND unread_count=1 AND size_bytes=90),2::bigint,
+          'restart after EXPUNGE retains both labels and the exact unread survivor');
 SELECT * FROM finish();
 ROLLBACK;

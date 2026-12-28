@@ -159,6 +159,132 @@ async fn retry_close(owner: &Client, client: &mut peer::Peer) {
     assert_close_effects(owner, true, 1).await;
 }
 
+async fn mark_read_sibling(client: &mut peer::Peer) {
+    select_inbox(client).await;
+    // UID 3 is read and has a secondary label. It sorts before the seeded
+    // deleted UID 12 in the reducer, so an error at 12 tests batch rollback.
+    client
+        .send("m UID STORE 3 +FLAGS.SILENT (\\Deleted)\r\n")
+        .await;
+    client.expect("mark sibling", "m OK STORE completed").await;
+}
+
+async fn assert_deleted_uids(client: &mut peer::Peer, uids: &str) {
+    client.send("f UID SEARCH DELETED\r\n").await;
+    client
+        .expect(
+            "selection",
+            &format!("* ESEARCH (TAG \"f\") UID ALL {uids}"),
+        )
+        .await;
+    client.expect("selection", "f OK SEARCH completed").await;
+}
+
+#[tokio::test]
+async fn close_and_expunge_roll_back_the_batch_on_immediate_or_silent_delete_refusal() {
+    exercise("imap-purge-refused", None, async |owner, client| {
+        mark_read_sibling(client).await;
+        owner.batch_execute(
+            "CREATE FUNCTION imap_purge_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF OLD.is_flagged THEN RETURN NULL; END IF;
+               -- A hold-shaped hint alone is not a BZ015 hold.
+               RAISE EXCEPTION 'injected immediate purge refusal'
+                 USING HINT = '{\"type\":\"litigation_hold\"}';
+             END; $$;
+             CREATE TRIGGER imap_purge_refuse BEFORE DELETE ON messages
+               FOR EACH ROW WHEN (OLD.mailbox_id = 9345021 AND OLD.id = 9345106)
+               EXECUTE FUNCTION imap_purge_refuse()",
+        ).await.unwrap();
+        let result = AssertUnwindSafe(async {
+            for suppress in [false, true] {
+                assert_eq!(owner.execute(
+                    "UPDATE messages SET is_flagged = $1 WHERE mailbox_id = 9345021 AND id = 9345106",
+                    &[&suppress],
+                ).await.unwrap(), 1);
+                for verb in ["CLOSE", "EXPUNGE"] {
+                    client.send(format!("p {verb}\r\n")).await;
+                    client.expect("no partial announcement or success", "p NO Server error").await;
+                    assert_deleted_uids(client, "3,12").await;
+                    assert_close_effects(owner, false, 0).await;
+                    let row = owner.query_one(
+                        "SELECT mb.jmap_email_state,
+                            (SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = mb.id AND datatype = 'email'),
+                            (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id = mb.id AND action = 'imap_expunge'),
+                            (SELECT count(*) FROM orphaned_message_blobs WHERE raw_ref IN ('imap3/1','imap3/6')),
+                            (SELECT count(*) FROM imap_membership_uid_ledger l JOIN tags t ON t.id = l.tag_id
+                              WHERE t.mailbox_id = mb.id AND l.message_id IN (9345101,9345106) AND l.active),
+                            (SELECT count(*) FROM tags WHERE mailbox_id = mb.id AND
+                              (name,total_count,unread_count,size_bytes) IN (('Inbox',6,4,8783),('Label',2,1,5296)))
+                         FROM mailboxes mb WHERE mb.id = 9345021",
+                        &[],
+                    ).await.unwrap();
+                    let actual: Vec<i64> = (0..6).map(|i| row.get(i)).collect();
+                    assert_eq!(actual, [1, 1, 0, 0, 3, 2], "{verb}, suppress={suppress}");
+                }
+            }
+        }).catch_unwind().await;
+        owner.batch_execute(
+            "DROP TRIGGER imap_purge_refuse ON messages;
+             DROP FUNCTION imap_purge_refuse()",
+        ).await.unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+        retry_close(owner, client).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn stale_folder_visibility_blocks_purge_before_any_writes() {
+    exercise("imap-purge-stale", None, async |owner, client| {
+        select_inbox(client).await;
+        let expose =
+            "UPDATE tags SET imap_expose = $1 WHERE mailbox_id = 9345021 AND name = 'Inbox'";
+        assert_eq!(owner.execute(expose, &[&false]).await.unwrap(), 1);
+        for verb in ["EXPUNGE", "CLOSE"] {
+            client.send(format!("s {verb}\r\n")).await;
+            client.expect("hidden folder", "s NO Server error").await;
+            assert_close_effects(owner, false, 0).await;
+        }
+        assert_eq!(owner.execute(expose, &[&true]).await.unwrap(), 1);
+        assert_deleted_uids(client, "12").await;
+        retry_close(owner, client).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mixed_hold_expunge_announces_only_the_removed_uid_and_keeps_the_unread_sibling() {
+    exercise("imap-purge-mixed", None, async |owner, client| {
+        mark_read_sibling(client).await;
+        assert_eq!(owner.execute(
+            "UPDATE messages SET held = TRUE WHERE mailbox_id = 9345021 AND id = 9345106", &[],
+        ).await.unwrap(), 1);
+        client.send("q ENABLE QRESYNC\r\n").await;
+        client.expect("enable", "* ENABLED QRESYNC CONDSTORE").await;
+        client.expect("enable", "q OK ENABLE completed").await;
+        client.send("p EXPUNGE\r\n").await;
+        client.expect("only UID 3", "* VANISHED 3").await;
+        client.expect("committed", "p OK [HIGHESTMODSEQ 3] EXPUNGE completed").await;
+        assert_deleted_uids(client, "12").await;
+        assert_close_effects(owner, false, 0).await;
+        let row = owner.query_one(
+            "SELECT (SELECT count(*) FROM tags WHERE mailbox_id = 9345021 AND
+                       (name,total_count,unread_count,size_bytes) IN (('Inbox',5,4,7583),('Label',1,1,4096))),
+                    (SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = 9345021
+                       AND datatype = 'email' AND entity_id = 9345101 AND state_seq = 2 AND op = 'destroyed'),
+                    (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id = 9345021 AND action = 'imap_expunge'),
+                    (SELECT count(*) FROM orphaned_message_blobs WHERE raw_ref = 'imap3/6')",
+            &[],
+        ).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 2, "only the read message left the labels");
+        assert_eq!(row.get::<_, i64>(1), 1, "purge journal");
+        assert_eq!(row.get::<_, i64>(2), 1, "one committed EXPUNGE audit");
+        assert_eq!(row.get::<_, i64>(3), 0, "no orphan hint for the held item");
+    }).await;
+}
+
 #[tokio::test]
 async fn close_commit_refusal_preserves_selection_for_retry() {
     exercise("imap-close-refused", None, async |owner, client| {

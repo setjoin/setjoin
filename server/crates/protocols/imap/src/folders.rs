@@ -1,9 +1,10 @@
 //! Folder hierarchy and status, mutable folder operations and the
 //! selected mailbox's purge and close behavior (#345).
+use crate::messages::failure;
 use crate::session::{split_args, Session};
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, Rejection, StatementFailure, Type};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -440,12 +441,27 @@ impl Session {
                             &[(&mailbox, Type::INT8)],
                         )
                         .await?;
-                    let before_modseq = mb_rows
-                        .first()
-                        .and_then(|r| r.try_get::<_, i64>(0).ok())
-                        .unwrap_or(1)
-                        .max(1);
-                    let mut highest_modseq = before_modseq;
+                    let [mb] = mb_rows.as_slice() else {
+                        return Err(failure("missing purge mailbox"));
+                    };
+                    let before_modseq = mb.try_get::<_, i64>(0)
+                        .map_err(|_| failure("invalid purge MODSEQ"))?;
+                    // Recheck the selected folder and actor after obtaining the
+                    // mailbox lock, even if no marked messages remain.
+                    let actor = tx.actor().get();
+                    let selected = tx.query(
+                        "SELECT t.id FROM tags t \
+                         JOIN mailboxes mb ON mb.id = t.mailbox_id AND mb.enabled \
+                         JOIN users u ON u.id = $3 AND u.enabled \
+                         WHERE t.id = $1 AND t.mailbox_id = $2 AND t.imap_expose \
+                           AND mailbox_lifecycle_access_allowed(mb.id) \
+                           AND (mb.user_id = u.id OR rls_mailbox_delegate_for_current_user( \
+                                 mb.id, ARRAY['full_access']))",
+                        &[(&tag_id, Type::INT8), (&mailbox, Type::INT8), (&actor, Type::INT8)],
+                    ).await?;
+                    if selected.len() != 1 {
+                        return Err(failure("selected purge folder unavailable"));
+                    }
                     let order = if all_rows {
                         format!("ORDER BY {uid}")
                     } else {
@@ -462,58 +478,38 @@ impl Session {
                             &[(&tag_id, Type::INT8), (&mailbox, Type::INT8)],
                         )
                         .await?;
-                    let mut entries = Vec::<(i64, bool, i64)>::with_capacity(rows.len());
+                    let mut entries = Vec::<(i64, i64)>::with_capacity(rows.len());
                     let mut candidate_ids = Vec::<i64>::new();
                     for row in &rows {
-                        let (Ok(id), Ok(deleted)) =
-                            (row.try_get::<_, i64>(0), row.try_get::<_, bool>(1))
-                        else {
-                            continue;
-                        };
-                        let row_uid = row.try_get::<_, Option<i64>>(2).ok().flatten().unwrap_or(0);
+                        let bad = |_| failure("invalid purge candidate");
+                        let id = row.try_get(0).map_err(bad)?;
+                        let deleted: bool = row.try_get(1).map_err(bad)?;
+                        let row_uid = row.try_get::<_, Option<i64>>(2).map_err(bad)?.unwrap_or(0);
                         if deleted {
                             candidate_ids.push(id);
                         }
-                        entries.push((id, deleted, row_uid));
+                        entries.push((id, row_uid));
                     }
-                    let mut purged_set = std::collections::HashSet::<i64>::new();
-                    if !candidate_ids.is_empty() {
+                    let (purged_set, highest_modseq) = if candidate_ids.is_empty() {
+                        (HashSet::new(), before_modseq)
+                    } else {
                         let purge_rows = tx
                             .query(
                                 "SELECT jmap_email_purge($1, $2::bigint[], TRUE)::text",
                                 &[(&mailbox, Type::INT8), (&candidate_ids, Type::INT8_ARRAY)],
                             )
                             .await?;
-                        let text = purge_rows
-                            .first()
-                            .and_then(|r| r.try_get::<_, String>(0).ok())
-                            .ok_or_else(|| crate::messages::failure("jmap_email_purge returned no payload"))?;
-                        let payload: serde_json::Value = serde_json::from_str(&text)
-                            .map_err(|_| crate::messages::failure("invalid jmap_email_purge JSON"))?;
-                        if let Some(arr) = payload.get("purged").and_then(serde_json::Value::as_array)
-                        {
-                            for item in arr {
-                                if let Some(id) = item
-                                    .as_str()
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                    .or_else(|| item.as_i64())
-                                {
-                                    purged_set.insert(id);
-                                }
-                            }
-                        }
-                        if let Some(st) = payload
-                            .get("newState")
-                            .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
-                        {
-                            highest_modseq = st.max(0) + 1;
-                        }
-                    }
+                        let [row] = purge_rows.as_slice() else {
+                            return Err(failure("missing purge result"));
+                        };
+                        let text: &str = row.try_get(0).map_err(|_| failure("invalid purge result"))?;
+                        validate_purge_result(mailbox, before_modseq, &candidate_ids, text)?
+                    };
                     let mut announced = Vec::new();
                     let mut vanished_uids = Vec::new();
                     if all_rows && !purged_set.is_empty() {
                         let (mut current, mut gone) = (0i64, 0i64);
-                        for (id, _deleted, row_uid) in entries {
+                        for (id, row_uid) in entries {
                             current += 1;
                             if purged_set.contains(&id) {
                                 announced.push((current - gone).max(1));
@@ -615,4 +611,88 @@ struct PurgeOutcome {
     vanished_uids: Vec<i64>,
     before_modseq: i64,
     highest_modseq: i64,
+}
+
+/// Every candidate must be accounted for exactly once before commit. A
+/// non-hold refusal rolls back even the successful items in this IMAP batch.
+fn validate_purge_result(
+    mailbox: i64,
+    before_modseq: i64,
+    candidates: &[i64],
+    text: &str,
+) -> Result<(HashSet<i64>, i64), StatementFailure> {
+    let invalid = || failure("purge refused or incomplete");
+    let result: serde_json::Value =
+        setjoin_contracts::json::parse_json(text.as_bytes()).map_err(|_| invalid())?;
+    let removed = result["purged"].as_array().ok_or_else(invalid)?;
+    let refused = result["notPurged"].as_object().ok_or_else(invalid)?;
+    let mut pending: HashMap<_, _> = candidates.iter().map(|&id| (id.to_string(), id)).collect();
+    if pending.len() != candidates.len() || result["accountId"] != mailbox.to_string() {
+        return Err(invalid());
+    }
+    let mut purged = HashSet::with_capacity(removed.len());
+    for item in removed {
+        let id = item.as_str().ok_or_else(invalid)?;
+        purged.insert(pending.remove(id).ok_or_else(invalid)?);
+    }
+    for (id, error) in refused {
+        if error["type"] != "litigation_hold" || pending.remove(id).is_none() {
+            return Err(invalid());
+        }
+    }
+    // The reducer bumps email state once iff a message was removed.
+    let highest_modseq = before_modseq
+        .checked_add(i64::from(!purged.is_empty()))
+        .ok_or_else(invalid)?;
+    if !pending.is_empty()
+        || before_modseq < 1
+        || result["newState"] != (highest_modseq - 1).to_string()
+    {
+        return Err(invalid());
+    }
+    Ok((purged, highest_modseq))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn purge_requires_exact_disjoint_results_and_the_committed_state() {
+        let held = json!({"type": "litigation_hold"});
+        let mixed = json!({
+            "accountId": "7", "newState": "12", "purged": ["2"], "notPurged": {"1": held}
+        });
+        let validate = |payload: &serde_json::Value| {
+            validate_purge_result(7, 12, &[1, 2], &payload.to_string())
+        };
+        assert_eq!(validate(&mixed).unwrap(), (HashSet::from([2]), 13));
+        let all_held = json!({
+            "accountId": "7", "newState": "11", "purged": [], "notPurged": {"1": held, "2": held}
+        });
+        assert_eq!(validate(&all_held).unwrap(), (HashSet::new(), 12));
+        for (field, value) in [
+            ("newState", json!("11")),
+            ("accountId", json!("8")),
+            ("purged", json!(null)),
+            ("purged", json!([])),
+            ("purged", json!(["2", "2"])),
+            ("purged", json!(["1", "2"])),
+            ("purged", json!(["3"])),
+            ("purged", json!(["02"])),
+            ("notPurged", json!(null)),
+            ("notPurged", json!({})),
+            ("notPurged", json!({"2":held})),
+            ("notPurged", json!({"3":held})),
+            ("notPurged", json!({"1":{"type":"notFound"}})),
+            ("notPurged", json!({"1":{"type":"invalidArguments"}})),
+        ] {
+            let mut bad = mixed.clone();
+            bad[field] = value;
+            assert!(validate(&bad).is_err(), "accepted {bad}");
+        }
+        assert!(validate_purge_result(7, 12, &[1, 2, 2], &mixed.to_string()).is_err());
+        assert!(validate_purge_result(7, i64::MAX, &[1, 2], &mixed.to_string()).is_err());
+    }
 }

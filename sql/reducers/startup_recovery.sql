@@ -18,23 +18,26 @@ BEGIN
   -- 3. (folder counter recompute removed in V077 — folders.*_count are dropped;
   --    the live counters are the tag counters repaired in step 3b below.)
 
-  -- 3b. Repair tag counters from message_tags junction.
+  -- 3b. Each retained membership counts, including secondary labels and
+  --     IMAP \Deleted marks. JMAP tombstones have no memberships. Quota
+  --     below counts only live messages, regardless of their labels.
   WITH tag_recount AS (
-    SELECT t0.id AS tag_id,
-           COUNT(m.id) FILTER (WHERE NOT m.is_deleted) AS total,
-           COUNT(m.id) FILTER (WHERE NOT m.is_deleted AND NOT m.is_read) AS unread,
-           COALESCE(SUM(m.size_bytes) FILTER (WHERE NOT m.is_deleted), 0) AS sz
+    SELECT t0.id AS tag_id, t0.mailbox_id,
+           COUNT(m.id) AS total,
+           COUNT(m.id) FILTER (WHERE NOT m.is_read) AS unread,
+           COALESCE(SUM(m.size_bytes), 0) AS sz
     FROM tags t0
     LEFT JOIN message_tags mt ON mt.tag_id = t0.id
-    LEFT JOIN messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
-    GROUP BY t0.id
+    LEFT JOIN messages m ON m.mailbox_id = t0.mailbox_id
+      AND m.id = mt.message_id AND m.received_at = mt.received_at
+    GROUP BY t0.id, t0.mailbox_id
   )
   UPDATE tags t
   SET total_count  = r.total,
       unread_count = r.unread,
       size_bytes   = r.sz
   FROM tag_recount r
-  WHERE t.id = r.tag_id
+  WHERE t.id = r.tag_id AND t.mailbox_id = r.mailbox_id
     AND (t.total_count != r.total OR t.unread_count != r.unread OR t.size_bytes != r.sz);
   GET DIAGNOSTICS v_row_count = ROW_COUNT;
   v_repaired_counts := v_row_count;

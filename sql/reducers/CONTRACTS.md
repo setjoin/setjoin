@@ -28,6 +28,16 @@ shared. Check quota for the batch and publish one created change per copy.
 Repeated and same-folder COPY consume additional quota. A failed batch
 leaves no new rows, audit or notifications.
 
+IMAP STORE retains memberships and UIDs while removing marked messages
+from live quota. Startup recovery counts each retained label, including
+secondary labels, using the exact mailbox, message ID and receipt time.
+JMAP tombstones have no memberships. Email/recover keeps an existing
+Inbox UID. Email/purge removes the labels while the message still supplies
+size and read state. A refused parent delete rolls back the item's labels,
+UID retirements and orphan hint. Only BZ015 with the registered hold hint
+returns `notPurged[id].type = litigation_hold`. [IMAP](../../server/crates/protocols/imap/DOX.md#messages-and-folders)
+rejects a partial batch on any other refusal. See [STORE lifecycle](../tests/imap_store_deleted.pg).
+
 The three [GC readers](blob_gc.sql) count exact canonical references in
 pending and approved external sends, including owner requests without
 delegation evidence. The [orphan worker](../../server/crates/worker-adapters/src/blob_gc.rs)
