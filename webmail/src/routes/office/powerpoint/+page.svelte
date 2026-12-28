@@ -182,7 +182,14 @@
 	let deck = $state.raw<Deck>();
 	let errorKey = $state('');
 	let detailId = $derived(deck?.slides[0]?.id ?? '');
-	let previewTarget = $state<HTMLElement>();
+	let previewTarget: HTMLElement | undefined;
+
+	function registerPreview(node: HTMLElement) {
+		previewTarget = node;
+		return () => {
+			if (previewTarget === node) previewTarget = undefined;
+		};
+	}
 
 	function focusPreview(source: Deck, baseVersionId: number) {
 		if (source !== deck || source.signal.aborted || baseVersionId !== source.pin.versionId) return;
@@ -302,7 +309,7 @@
 			</div>
 			{#if slides.length}
 				{@const item = slides.find(slide => slide.id === detailId)}
-				<div class="preview" bind:this={previewTarget}>
+				<div class="preview" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}>
 					<PptxSlideWorkspace title={t('compose.plainTextOnly')} initialSlides={slides} readOnly />
 					<details>
 						<summary>{t('drive.history.tab.details')}</summary>
@@ -331,7 +338,7 @@
 					</details>
 				</div>
 			{:else}
-				<p class="notice" role="status" bind:this={previewTarget}
+				<p class="notice" role="status" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}
 					tabindex={editEntryA11yEnabled === true ? -1 : undefined}>{t('drive.viewer.previewUnsupported')}</p>
 			{/if}
 		{/snippet}

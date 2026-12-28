@@ -5,6 +5,7 @@ import { t } from '$lib/i18n';
 import { openOfficeDocument } from '$lib/office/nativeOfficeApi';
 import { driveVersion, officeZip } from '../compatibility.fixtures';
 import PowerPoint from './+page.svelte';
+import source from './+page.svelte?raw';
 
 vi.mock('$app/state', () => ({
 	page: { url: new URL('https://example.test/office/powerpoint?fileId=17&versionId=31') }
@@ -61,6 +62,13 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('PowerPoint edit entry', () => {
+	it('registers neither preview reference without explicit opt-in', () => {
+		// A disabled bind:this still writes the reference without changing the rendered DOM.
+		expect(source).not.toMatch(/bind:this\s*=\s*\{\s*previewTarget\s*\}/);
+		const gated = /\{@attach\s+editEntryA11yEnabled\s*===\s*true\s*\?\s*registerPreview\s*:\s*undefined\s*\}/g;
+		expect(source.match(gated)).toHaveLength(2);
+	});
+
 	it('keeps the existing preview alone unless the flag is boolean true', async () => {
 		const { rerender } = render(PowerPoint);
 		const slides = await screen.findByRole('tablist', { name: 'Slides' });
@@ -71,6 +79,9 @@ describe('PowerPoint edit entry', () => {
 			expect(screen.getByRole('toolbar', { name: 'Document actions' })).toBeVisible();
 			expect(slides).toBeVisible();
 		}
+		await rerender({ editEntryA11yEnabled: true });
+		await fireEvent.click(screen.getByRole('button', { name: `View · ${name}` }));
+		expect(within(slides).getByRole('tab', { selected: true })).toHaveFocus();
 		expect(openOfficeDocument).toHaveBeenCalledOnce();
 	});
 
@@ -100,6 +111,11 @@ describe('PowerPoint edit entry', () => {
 		const { rerender } = render(PowerPoint, { editEntryA11yEnabled: false });
 		const notice = await screen.findByText(t('drive.viewer.previewUnsupported'));
 		expect(notice).not.toHaveAttribute('tabindex');
+		await rerender({ editEntryA11yEnabled: true });
+		expect(notice).toHaveAttribute('tabindex', '-1');
+		await rerender({ editEntryA11yEnabled: 'true' as unknown as boolean });
+		expect(notice).not.toHaveAttribute('tabindex');
+		expect(screen.queryByRole('region', { name })).toBeNull();
 		await rerender({ editEntryA11yEnabled: true });
 		await fireEvent.click(screen.getByRole('button', { name: `View · ${name}` }));
 		expect(notice).toHaveFocus();
