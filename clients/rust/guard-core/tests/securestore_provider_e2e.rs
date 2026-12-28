@@ -1,0 +1,258 @@
+use guard_core::securestore::platform_secure_store;
+use guard_core::{GuardCore, GuardError, KeyTier, MamPolicy, SecureStore, SecureStoreError};
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use tempfile::TempDir;
+use zeroize::Zeroizing;
+
+// One vault per fixture. Only the alias and tier travel through SQLite.
+// Keep the root in memory and reject any unexpected re-provisioning.
+#[derive(Default)]
+struct TestStore {
+    root: OnceLock<Zeroizing<[u8; 32]>>,
+    attempts: Mutex<Vec<KeyTier>>,
+    next_error: Mutex<Option<SecureStoreError>>,
+}
+
+impl TestStore {
+    fn take_attempts(&self) -> Vec<KeyTier> {
+        std::mem::take(&mut *self.attempts.lock().unwrap())
+    }
+
+    fn fail_next(&self, error: SecureStoreError) {
+        *self.next_error.lock().unwrap() = Some(error);
+    }
+}
+
+impl SecureStore for TestStore {
+    fn wrap(
+        &self,
+        alias: &str,
+        key: &[u8; 32],
+        tier: KeyTier,
+    ) -> Result<Vec<u8>, SecureStoreError> {
+        let root = self.root.get_or_init(|| Zeroizing::new(*key));
+        assert!(**root == *key, "vault root was replaced");
+        Ok(format!("{alias}:{}", tier.as_tag()).into_bytes())
+    }
+
+    fn unwrap(
+        &self,
+        alias: &str,
+        blob: &[u8],
+        tier: KeyTier,
+        _reason: &str,
+    ) -> Result<[u8; 32], SecureStoreError> {
+        self.attempts.lock().unwrap().push(tier);
+        assert!(blob == format!("{alias}:{}", tier.as_tag()).as_bytes());
+        if let Some(error) = self.next_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(**self.root.get().expect("vault was provisioned"))
+    }
+
+    fn clear(&self, _alias: &str) -> Result<(), SecureStoreError> {
+        panic!("opening a vault must never clear its provider")
+    }
+
+    fn available(&self, _tier: KeyTier) -> bool {
+        true
+    }
+}
+
+fn provision(dir: &TempDir, store: &TestStore) -> (String, Arc<GuardCore>) {
+    let db = dir.path().join("vault.db").to_str().unwrap().to_owned();
+    let vault = GuardCore::new_with_keystore(db.clone(), store, "create").unwrap();
+    vault.meta_set("probe".into(), "original".into()).unwrap();
+    (db, vault)
+}
+
+fn assert_probe(vault: &GuardCore) {
+    assert_eq!(
+        vault.meta_get("probe".into()).unwrap().as_deref(),
+        Some("original")
+    );
+}
+
+fn metadata(db: &str) -> BTreeMap<String, String> {
+    let conn = Connection::open(db).unwrap();
+    let mut stmt = conn.prepare("SELECT key, value FROM meta").unwrap();
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn refused_open(db: &str, store: &dyn SecureStore) -> GuardError {
+    let before = metadata(db);
+    let error = GuardCore::new_with_keystore(db.into(), store, "reopen")
+        .err()
+        .expect("vault must stay closed");
+    assert!(metadata(db) == before, "failed open changed vault metadata");
+    error
+}
+
+#[test]
+fn biometric_invalidation_recovers_once_and_policy_stays_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    assert_eq!(metadata(&db)["kek_tier"], "device");
+    vault.store_mam_policy(MamPolicy {
+        policy_version: 7,
+        ..MamPolicy::default()
+    });
+    assert_eq!(vault.get_mam_policy().unwrap().policy_version, 7);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    drop(vault);
+
+    store.fail_next(SecureStoreError::Invalidated);
+    let recovered = GuardCore::new_with_keystore(db.clone(), &store, "recover").unwrap();
+    assert_eq!(
+        store.take_attempts(),
+        [KeyTier::Biometric, KeyTier::DeviceUnlock]
+    );
+    assert!(recovered.took_device_fallback());
+    assert!(recovered.get_mam_policy().is_none());
+    assert_probe(&recovered);
+    drop(recovered);
+
+    let rows = metadata(&db);
+    assert_eq!(rows["kek_tier"], "device");
+    assert!(!rows.contains_key("kek_bio_wrapped"));
+    let reopened = GuardCore::new_with_keystore(db, &store, "reopen").unwrap();
+    assert_eq!(store.take_attempts(), [KeyTier::DeviceUnlock]);
+    assert!(!reopened.took_device_fallback());
+    assert_probe(&reopened);
+}
+
+#[test]
+fn domain_vault_refuses_unsupported_platform_provider_without_device_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    vault.set_unlock_tier(&store, KeyTier::DomainSso).unwrap();
+    drop(vault);
+
+    let rows = metadata(&db);
+    assert_eq!(rows["kek_tier"], "domain");
+    assert!(rows.contains_key("kek_domain_wrapped"));
+    assert!(!rows.contains_key("kek_wrapped"));
+    assert!(!rows.contains_key("kek_bio_wrapped"));
+
+    // All current desktop backends reject this tier before any OS key access.
+    assert!(!platform_secure_store().available(KeyTier::DomainSso));
+    assert!(matches!(
+        GuardCore::open_keystore(db.clone(), "reopen"),
+        Err(GuardError::SecureStoreUnavailable)
+    ));
+    assert!(metadata(&db) == rows);
+
+    store.fail_next(SecureStoreError::Unavailable);
+    assert!(matches!(
+        refused_open(&db, &store),
+        GuardError::SecureStoreUnavailable
+    ));
+    assert_eq!(store.take_attempts(), [KeyTier::DomainSso]);
+    let reopened = GuardCore::new_with_keystore(db, &store, "reopen").unwrap();
+    assert_eq!(store.take_attempts(), [KeyTier::DomainSso]);
+    assert!(!reopened.took_device_fallback());
+    assert_probe(&reopened);
+}
+
+#[test]
+fn malformed_tier_and_wrap_are_refused_before_provider_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    drop(vault);
+
+    let original = metadata(&db);
+    let conn = Connection::open(&db).unwrap();
+    let truncated = "abc";
+    let decode_error = hex::decode(truncated).unwrap_err().to_string();
+    for (slot, value, expected) in [
+        ("kek_tier", "unknown", "bad kek_tier"),
+        ("kek_tier", "domain", "domain tier without domain wrap"),
+        ("kek_wrapped", truncated, decode_error.as_str()),
+    ] {
+        let update = "UPDATE meta SET value = ?1 WHERE key = ?2";
+        assert_eq!(conn.execute(update, [value, slot]).unwrap(), 1);
+        assert!(matches!(
+            refused_open(&db, &store),
+            GuardError::Crypto(message) if message == expected
+        ));
+        assert!(store.take_attempts().is_empty());
+        assert_eq!(
+            conn.execute(update, [original[slot].as_str(), slot])
+                .unwrap(),
+            1
+        );
+    }
+    drop(conn);
+    let reopened = GuardCore::new_with_keystore(db, &store, "reopen").unwrap();
+    assert_probe(&reopened);
+}
+
+#[test]
+fn missing_or_corrupt_sentinel_blocks_persistent_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    drop(vault);
+
+    let conn = Connection::open(&db).unwrap();
+    for mutation in [
+        // Valid ciphertext under the right key, but the wrong plaintext.
+        "UPDATE meta SET value = (SELECT value FROM meta WHERE key = 'ss:probe')
+         WHERE key = 'kek_check'",
+        "UPDATE meta SET value = 'broken!' WHERE key = 'kek_check'",
+        "DELETE FROM meta WHERE key = 'kek_check'",
+    ] {
+        assert_eq!(conn.execute(mutation, []).unwrap(), 1);
+        store.fail_next(SecureStoreError::Unavailable);
+        assert!(matches!(
+            refused_open(&db, &store),
+            GuardError::Crypto(message) if message == "keystore key mismatch"
+        ));
+        assert_eq!(
+            store.take_attempts(),
+            [KeyTier::Biometric, KeyTier::DeviceUnlock]
+        );
+    }
+}
+
+#[test]
+fn cancellation_and_backend_failure_never_downgrade_or_expose_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    drop(vault);
+
+    store.fail_next(SecureStoreError::Cancelled);
+    assert!(matches!(
+        refused_open(&db, &store),
+        GuardError::BiometricCancelled
+    ));
+    assert_eq!(store.take_attempts(), [KeyTier::Biometric]);
+
+    let failure = SecureStoreError::Failed("fixture diagnostic marker".into());
+    assert!(failure.to_string() == "secure store backend error");
+    assert!(format!("{failure:?}") == "secure store backend error");
+    store.fail_next(failure);
+    let error = refused_open(&db, &store);
+    assert_eq!(store.take_attempts(), [KeyTier::Biometric]);
+    assert!(
+        matches!(&error, GuardError::Crypto(message) if message == "secure store backend error")
+    );
+    assert!(error.to_string() == "crypto: secure store backend error");
+    assert!(format!("{error:?}") == r#"Crypto("secure store backend error")"#);
+
+    let reopened = GuardCore::new_with_keystore(db, &store, "retry").unwrap();
+    assert_eq!(store.take_attempts(), [KeyTier::Biometric]);
+    assert_probe(&reopened);
+}
