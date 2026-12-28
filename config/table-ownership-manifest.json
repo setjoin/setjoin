@@ -1586,6 +1586,14 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "eas_device_partnerships": {
+      "owner": "devices",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "ediscovery_cases": {
       "owner": "compliance",
       "security_class": "org_global",
@@ -2666,6 +2674,22 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
+    "mapi_ics_conflicts": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "mapi_ics_watermarks": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
       "read_contracts": []
     },
     "mdm_device_state": {
