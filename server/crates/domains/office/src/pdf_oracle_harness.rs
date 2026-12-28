@@ -141,7 +141,8 @@ fn complete(category: FixtureCategory<'_>, output: OracleOutput<'_>) -> bool {
 }
 
 /// Grade one fixture against all three references, independent of entry order.
-/// A known pdfcraft leak takes precedence over incomplete or conflicting evidence.
+/// A known leak overrides incomplete evidence. A pdfcraft leak takes precedence
+/// over a reference failure, independent of which observation arrived first.
 #[must_use]
 pub fn evaluate(
     fixture: &[u8],
@@ -149,11 +150,17 @@ pub fn evaluate(
     entries: &[OracleEntry<'_>],
 ) -> Verdict {
     if let FixtureCategory::TrueRedaction { tokens } = category {
-        if entries.iter().any(|entry| {
-            entry.engine == OracleEngine::Pdfcraft
-                && entry.output.is_some_and(|output| leaks(output, tokens))
-        }) {
-            return Verdict::FailCriticalFauxRedaction;
+        let mut reference_leak = false;
+        for entry in entries {
+            if entry.output.is_some_and(|output| leaks(output, tokens)) {
+                if entry.engine == OracleEngine::Pdfcraft {
+                    return Verdict::FailCriticalFauxRedaction;
+                }
+                reference_leak = true;
+            }
+        }
+        if reference_leak {
+            return Verdict::Fail;
         }
         if tokens.is_empty() || tokens.iter().any(|token| token.is_empty()) {
             return Verdict::Incomplete;
@@ -196,9 +203,8 @@ pub fn evaluate(
                 .into_iter()
                 .all(|other| geometry_matches(pages, other, tolerance_millipoints))
         }
-        FixtureCategory::TrueRedaction { tokens } => {
-            !references.into_iter().any(|output| leaks(output, tokens))
-        }
+        // Every supplied channel was checked before requiring complete captures.
+        FixtureCategory::TrueRedaction { .. } => true,
         FixtureCategory::SignedBytePreservation | FixtureCategory::EncryptionEnvelope => {
             [pdfcraft, pdf24, stirling, acrobat]
                 .into_iter()
@@ -344,6 +350,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_leaking_reference_overrides_missing_evidence_but_never_a_pdfcraft_leak() {
+        for index in 1..ENGINES.len() {
+            for output in [
+                OracleOutput::TrueRedaction {
+                    extracted_text: Some("private text"),
+                    object_stream_bytes: None,
+                },
+                OracleOutput::TrueRedaction {
+                    extracted_text: None,
+                    object_stream_bytes: Some(b"\xfffirst\0"),
+                },
+                OracleOutput::TextExtraction("private"),
+            ] {
+                let mut entries = runs(CLEAN);
+                entries[index].output = Some(output);
+                assert_eq!(evaluate(INPUT, REDACTION, &entries), Verdict::Fail);
+                assert_eq!(evaluate(INPUT, REDACTION, &entries[index..]), Verdict::Fail);
+                entries[0].output = Some(output);
+                entries.reverse();
+                assert_eq!(
+                    evaluate(INPUT, REDACTION, &entries),
+                    Verdict::FailCriticalFauxRedaction
+                );
+            }
+        }
+
+        let mut entries = runs(CLEAN);
+        entries[1].output = Some(OracleOutput::TrueRedaction {
+            extracted_text: None,
+            object_stream_bytes: Some(b"public"),
+        });
+        assert_eq!(evaluate(INPUT, REDACTION, &entries), Verdict::Incomplete);
     }
 
     #[test]

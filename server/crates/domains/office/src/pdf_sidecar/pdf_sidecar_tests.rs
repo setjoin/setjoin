@@ -6,6 +6,7 @@ use PdfSidecarError::*;
 const SAFE: &str = "source file.pdf";
 const OTHER: &str = "other.pdf";
 const SAFE_PDF: &[u8] = b"%PDF-1.7\n%%EOF";
+const RASTER: &[u8] = b"P6\n# one pixel\n1 1\n255\n\x01\x02\x03";
 const RISKY: &str = "risky.pdf";
 const INVALID: &str = "invalid.pdf";
 
@@ -72,10 +73,22 @@ fn combine(names: &[&str]) -> PdfCombineRequest {
     }
 }
 
-#[derive(Default)]
-struct Spy(Cell<usize>);
+struct Spy(Cell<usize>, fn(&PdfRenderRequest) -> PdfResult<PathBuf>);
+
+impl Default for Spy {
+    fn default() -> Self {
+        Self::rendering(|req| {
+            fs::write(&req.out, RASTER)?;
+            Ok(req.out.clone())
+        })
+    }
+}
 
 impl Spy {
+    fn rendering(render: fn(&PdfRenderRequest) -> PdfResult<PathBuf>) -> Self {
+        Self(Cell::new(0), render)
+    }
+
     fn record<T>(&self, response: T) -> PdfResult<T> {
         self.0.set(self.0.get() + 1);
         Ok(response)
@@ -89,7 +102,7 @@ impl PdfEngineSidecar for Spy {
 
     fn render_page(&self, req: &Admitted<PdfRenderRequest>) -> PdfResult<PdfOutput> {
         self.record(PdfOutput {
-            path: req.request().out.clone(),
+            path: (self.1)(req.request())?,
         })
     }
 
@@ -150,7 +163,9 @@ fn read_only_allows_inspection_but_blocks_every_write() -> PdfResult<()> {
     assert_eq!(service.engine.0.get(), 0);
     for input in [SAFE, RISKY] {
         assert_eq!(service.info(file(input))?.page_count, 2);
-        service.render_page(render(input))?;
+        let image = service.render_page(render(input))?;
+        assert_eq!(fs::read(&image.path)?, RASTER);
+        fs::remove_file(image.path)?;
         assert_eq!(
             service.audit_redactions(file(input))?.faux_redaction_count,
             3
@@ -159,6 +174,91 @@ fn read_only_allows_inspection_but_blocks_every_write() -> PdfResult<()> {
     service.edit_pages(edit(SAFE, "copy.pdf"))?;
     service.combine(combine(&[SAFE, SAFE]))?;
     assert_eq!(service.engine.0.get(), 8);
+    Ok(())
+}
+
+#[test]
+fn generic_render_requires_a_nonempty_regular_file_at_the_admitted_path() -> PdfResult<()> {
+    for (engine, expected) in [
+        (Spy::rendering(|req| Ok(req.out.clone())), MalformedOutput),
+        (
+            Spy::rendering(|req| {
+                fs::write(&req.out, [])?;
+                Ok(req.out.clone())
+            }),
+            MalformedOutput,
+        ),
+        (
+            Spy::rendering(|req| {
+                fs::create_dir(&req.out)?;
+                Ok(req.out.clone())
+            }),
+            MalformedOutput,
+        ),
+        (
+            Spy::rendering(|req| {
+                fs::write(&req.out, RASTER)?;
+                Ok(req.file.clone())
+            }),
+            PathOutsideRoot,
+        ),
+        (
+            Spy::rendering(|req| {
+                fs::write(&req.out, RASTER)?;
+                Err(Timeout)
+            }),
+            Timeout,
+        ),
+    ] {
+        let workspace = Workspace::new()?;
+        let service = workspace.service(engine)?;
+        assert_eq!(service.render_page(render(SAFE)), Err(expected));
+        assert_eq!(fs::read(workspace.0.join(SAFE))?, SAFE_PDF);
+    }
+    Ok(())
+}
+
+#[test]
+fn render_limit_is_inclusive_and_a_retry_cannot_reuse_a_stale_file() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let mut service = workspace.service(Spy::default())?;
+    service.limits.max_bytes = RASTER.len() - 1;
+    assert_eq!(service.render_page(render(SAFE)), Err(OutputLimitExceeded));
+    service.limits.max_bytes = RASTER.len();
+    assert_eq!(service.render_page(render(SAFE)), Err(PathOutsideRoot));
+    assert_eq!(service.engine.0.get(), 1);
+    let expected = service.work_root.join("page.png");
+    fs::remove_file(&expected)?;
+    let output = service.render_page(render(SAFE))?;
+    assert_eq!(output.path, expected);
+    assert_eq!(fs::read(output.path)?, RASTER);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn generic_render_rechecks_the_leaf_and_parent_after_dispatch() -> PdfResult<()> {
+    use std::os::unix::fs::symlink;
+    let workspace = Workspace::new()?;
+    let service = workspace.service(Spy::rendering(|req| {
+        symlink(&req.file, &req.out)?;
+        Ok(req.out.clone())
+    }))?;
+    assert_eq!(service.render_page(render(SAFE)), Err(PathOutsideRoot));
+
+    let outside = Workspace::new()?;
+    fs::create_dir(workspace.0.join("pages"))?;
+    symlink(&outside.0, workspace.0.join("redirect"))?;
+    let service = workspace.service(Spy::rendering(|req| {
+        let root = req.file.parent().ok_or(PathOutsideRoot)?;
+        fs::rename(root.join("pages"), root.join("old-pages"))?;
+        fs::rename(root.join("redirect"), root.join("pages"))?;
+        Ok(req.out.clone())
+    }))?;
+    let mut request = render(SAFE);
+    request.out = Path::new("pages").join(SAFE);
+    assert_eq!(service.render_page(request), Err(PathOutsideRoot));
+    assert_eq!(fs::read(outside.0.join(SAFE))?, SAFE_PDF);
     Ok(())
 }
 

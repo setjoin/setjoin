@@ -11,10 +11,12 @@ use setjoin_authz::{
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId};
 use setjoin_mime::pdf::{inspect_pdf_package, PdfAdmissionLimits, PdfAdmissionOutcome};
 use sha2::{Digest as _, Sha256};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 const MAX_TARGETS: usize = 4096;
 const MAX_PROBE_BYTES: usize = 4096;
+const MAX_LENGTHS: usize = 65_536;
 const ENDSTREAM: &[u8] = b"endstream";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,10 +275,10 @@ fn check_names(bytes: &[u8]) -> Option<()> {
         }
     }
 
-    // Length objects may follow their streams. Only index standalone integers
-    // seen outside streams, strings and comments, and bound auxiliary memory.
-    const MAX_LENGTHS: usize = 65_536;
+    // Only standalone integers seen by this structural pass can confirm
+    // lengths. A forward lookup supplies a tentative extent, never proof.
     let mut integers = BTreeMap::new();
+    let forward = OnceCell::new();
     let mut pending = Vec::new();
     let mut length = Length::Missing;
     loop {
@@ -294,14 +296,21 @@ fn check_names(bytes: &[u8]) -> Option<()> {
                 continue;
             }
             b"stream" => {
-                let payload = scan_stream(&mut bytes)?;
-                match length {
-                    Length::Direct(size) => check_extent(payload, size)?,
+                let size = match length {
+                    Length::Direct(size) => size,
                     Length::Indirect(id) if pending.len() < MAX_LENGTHS => {
-                        pending.push((id, payload));
+                        let size = *integers.get(&id).or_else(|| {
+                            forward
+                                .get_or_init(|| length_candidates(bytes))
+                                .as_ref()?
+                                .get(&id)
+                        })?;
+                        pending.push((id, size));
+                        size
                     }
                     _ => return None,
-                }
+                };
+                scan_stream(&mut bytes, size)?;
             }
             b"[" => scan_value(&mut bytes, token, 0)?,
             // A stray /Prev has no dictionary context to establish its meaning.
@@ -316,8 +325,10 @@ fn check_names(bytes: &[u8]) -> Option<()> {
         }
         length = Length::Missing;
     }
-    for (id, payload) in pending {
-        check_extent(payload, *integers.get(&id)?)?;
+    for (id, size) in pending {
+        if integers.get(&id) != Some(&size) {
+            return None;
+        }
     }
     Some(())
 }
@@ -341,6 +352,34 @@ fn integer_object(first: &[u8], mut rest: &[u8]) -> Option<(ObjectId, usize)> {
     }
     let size = integer(next_token(&mut rest)?)?;
     (next_token(&mut rest)? == b"endobj").then_some((id, size))
+}
+
+// Scan the remaining bytes at most once, even if thousands of streams share
+// a forward reference. This deliberately does not interpret binary payloads
+// as PDF syntax. A candidate in a string or stream cannot confirm itself.
+fn length_candidates(bytes: &[u8]) -> Option<BTreeMap<ObjectId, usize>> {
+    let mut candidates = BTreeMap::new();
+    let mut words = [b"".as_slice(); 5];
+    for line in bytes.split(|&b| matches!(b, b'\r' | b'\n')) {
+        let content = line.split(|&b| b == b'%').next()?;
+        for word in content.split(|&b| delimiter(b)).filter(|w| !w.is_empty()) {
+            words.rotate_left(1);
+            words[4] = word;
+            let [object, generation, b"obj", size, b"endobj"] = words else {
+                continue;
+            };
+            let (Some(object), Some(generation), Some(size)) =
+                (integer(object), integer(generation), integer(size))
+            else {
+                continue;
+            };
+            if candidates.len() >= MAX_LENGTHS {
+                return None;
+            }
+            candidates.insert((object, generation), size);
+        }
+    }
+    Some(candidates)
 }
 
 // In a dictionary a second integer can only start the rest of an indirect
@@ -415,32 +454,42 @@ fn scan_value(bytes: &mut &[u8], token: &[u8], depth: usize) -> Option<()> {
     Some(())
 }
 
-fn find_endstream(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .windows(ENDSTREAM.len())
-        .position(|part| part == ENDSTREAM)
-}
-
-// The first marker and the declared length must agree. Never skip a second
-// possible boundary on the strength of an untrusted length alone.
-fn scan_stream<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+// Payloads (including XMP and compressed bytes) are opaque to the name
+// scanner. Both raw and decoded bytes remain subject to the removal audit.
+fn scan_stream(bytes: &mut &[u8], size: usize) -> Option<()> {
     let start = *bytes;
     let data = start
         .strip_prefix(b"\r\n")
         .or_else(|| start.strip_prefix(b"\n"))?;
-    let end = find_endstream(data)?;
-    let rest = &data[end + ENDSTREAM.len()..];
+    let (payload, tail) = data.split_at_checked(size)?;
+    // The separator may already be included in /Length.
+    let rest = tail
+        .strip_prefix(b"\r\n")
+        .or_else(|| tail.strip_prefix(b"\r"))
+        .or_else(|| tail.strip_prefix(b"\n"))
+        .unwrap_or(tail)
+        .strip_prefix(ENDSTREAM)?;
     if rest.first().is_some_and(|&b| !delimiter(b)) {
         return None;
     }
+    // Check a possible earlier closing line only after the declared extent
+    // is valid. A multiline text literal can contain the entire line.
+    if payload.split(|&b| matches!(b, b'\r' | b'\n')).any(|line| {
+        line.trim_ascii_start()
+            .strip_prefix(ENDSTREAM)
+            .is_some_and(|suffix| suffix.first().is_none_or(|&b| delimiter(b)))
+    }) {
+        let mut content = payload;
+        while !content.is_empty() {
+            let next = scan_token(content)?;
+            if &content[..content.len() - next.len()] == ENDSTREAM {
+                return None;
+            }
+            content = next;
+        }
+    }
     *bytes = rest;
-    Some(&data[..end])
-}
-
-// Stream bytes (including XMP and compressed data) are not PDF names. Both
-// the raw copy and decoded objects remain subject to the removal audit.
-fn check_extent(payload: &[u8], size: usize) -> Option<()> {
-    matches!(payload.get(size..)?, b"" | b"\n" | b"\r" | b"\r\n").then_some(())
+    Some(())
 }
 
 fn delimiter(byte: u8) -> bool {
@@ -452,10 +501,17 @@ fn next_token<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
     while let Some(&byte) = bytes.first() {
         let start = *bytes;
         *bytes = scan_token(start)?;
+        let token = &start[..start.len() - bytes.len()];
+        // Outside a checked stream, never let a comment or string swallow
+        // a possible second boundary, even after a literal escape.
+        if matches!(byte, b'%' | b'(')
+            && token.windows(ENDSTREAM.len()).any(|part| part == ENDSTREAM)
+        {
+            return None;
+        }
         if byte == b'%' || byte.is_ascii_whitespace() || byte == 0 {
             continue;
         }
-        let token = &start[..start.len() - bytes.len()];
         return match token.strip_prefix(b"/") {
             Some(name) => checked_name(name),
             None => Some(token),
@@ -469,8 +525,7 @@ fn scan_token(bytes: &[u8]) -> Option<&[u8]> {
     match byte {
         b'%' => {
             let end = rest.iter().position(|&b| matches!(b, b'\r' | b'\n'));
-            let (comment, tail) = rest.split_at(end.unwrap_or(rest.len()));
-            find_endstream(comment).is_none().then_some(tail)
+            Some(&rest[end.unwrap_or(rest.len())..])
         }
         b'(' => scan_literal(rest),
         b')' => None,
@@ -499,8 +554,6 @@ fn scan_literal(bytes: &[u8]) -> Option<&[u8]> {
     let mut escaped = false;
     for (index, &byte) in bytes.iter().enumerate() {
         match byte {
-            // A possible stream boundary is ambiguous even after an escape.
-            b'e' if bytes[index..].starts_with(ENDSTREAM) => return None,
             _ if escaped => escaped = false,
             b'\\' => escaped = true,
             b'(' => depth += 1,
@@ -855,6 +908,95 @@ mod tests {
         assert!(editable(include_bytes!(
             "../../../../../docs/verification/meet-m0-corpus/m0corpus-pdf-lo-xlsx3.pdf"
         )));
+    }
+
+    #[test]
+    fn endstream_text_is_payload_at_direct_and_indirect_byte_extents() {
+        let text = "BT (endstream) Tj (the word\nendstream\nappears twice) Tj ET";
+        let size = text.len();
+        for (before, length, after) in [
+            (String::new(), size.to_string(), String::new()),
+            (
+                format!("7 2 obj {size} endobj\n"),
+                "7 2 R".into(),
+                String::new(),
+            ),
+            (
+                String::new(),
+                "7 2 R".into(),
+                format!("7 2 obj % bytes\n{size} endobj\n"),
+            ),
+        ] {
+            let copy = format!(
+                "%PDF-1.7\n{before}4 0 obj <</L#65ngth {length}>>\nstream\r\n\
+                 {text}\r\nendstream\nendobj\n{after}%%EOF"
+            );
+            let copy = copy.as_bytes();
+            let mut a = audit();
+            a.report.copy_sha256 = sha256(copy);
+            a.extracted_text = "endstream the word endstream appears twice";
+            a.decoded_objects = text.as_bytes();
+            assert_eq!(
+                access(grant()).verify_redacted_copy(SOURCE, TARGETS, copy, Some(&a)),
+                Ok(copy)
+            );
+        }
+
+        // A real leak after the embedded word must still block approval.
+        let payload = b"\xff\0(endstream) alpha";
+        let mut copy = format!("%PDF-1.7\n<</Length {}>>\nstream\n", payload.len()).into_bytes();
+        copy.extend_from_slice(payload);
+        copy.extend_from_slice(b"\nendstream\n%%EOF");
+        assert!(editable(&copy));
+        let mut a = audit();
+        a.report.copy_sha256 = sha256(&copy);
+        assert_eq!(
+            access(grant()).verify_redacted_copy(SOURCE, TARGETS, &copy, Some(&a)),
+            Err(Error::UnverifiedCopy)
+        );
+    }
+
+    #[test]
+    fn stream_extent_requires_an_exact_terminator_and_a_real_length_object() {
+        let data = "BT (endstream) Tj ET";
+        let size = data.len();
+        for declared in [0, size - 1, size + 2, usize::MAX] {
+            let copy =
+                format!("%PDF-1.7\n<</Length {declared}>>\nstream\n{data}\nendstream\n%%EOF");
+            assert!(!editable(copy.as_bytes()));
+        }
+        for close in ["", "endstrea", "endstreamX", "\nendstream", " endstream"] {
+            let copy = format!("%PDF-1.7\n<</Length {size}>>\nstream\n{data}\n{close}\n%%EOF");
+            assert!(!editable(copy.as_bytes()));
+        }
+        for object in [
+            String::new(),
+            format!("7 1 obj {size} endobj"),
+            format!("7 0 obj {size} endobj\n7 0 obj {size} endobj"),
+            format!("(7 0 obj {size} endobj)"),
+            format!("% 7 0 obj {size} endobj"),
+            format!("7 0 obj {} endobj", size - 1),
+        ] {
+            let copy =
+                format!("%PDF-1.7\n<</Length 7 0 R>>\nstream\n{data}\nendstream\n{object}\n%%EOF");
+            assert!(!editable(copy.as_bytes()));
+        }
+        let fake = format!("7 0 obj {size} endobj");
+        let copy = format!(
+            "%PDF-1.7\n<</Length 7 0 R>>\nstream\n{data}\nendstream\n\
+             <</Length {}>>\nstream\n{fake}\nendstream\n%%EOF",
+            fake.len()
+        );
+        assert!(!editable(copy.as_bytes()));
+    }
+
+    #[test]
+    fn repeated_forward_lengths_have_a_fixed_reference_budget() {
+        let stream = "<</Length 7 0 R>>\nstream\nx\nendstream\n";
+        for (count, accepted) in [(MAX_LENGTHS, true), (MAX_LENGTHS + 1, false)] {
+            let copy = format!("%PDF-1.7\n{}7 0 obj 1 endobj\n%%EOF", stream.repeat(count));
+            assert_eq!(editable(copy.as_bytes()), accepted);
+        }
     }
 
     #[test]
