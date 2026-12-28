@@ -4,7 +4,7 @@ use super::{
     materialize_value_to_array, EvalContext, Value, ERR_CALC, ERR_NA, ERR_NAME, ERR_VALUE,
     MAX_SPILL_CELLS, MAX_TEXT_UNITS,
 };
-use crate::ExcelDate;
+use crate::{date::parse_iso_date, ExcelDate};
 
 type Eval<T> = Result<T, Value>;
 type Args = std::vec::IntoIter<Value>;
@@ -144,7 +144,7 @@ fn dispatch(name: &str, mut args: Args, ctx: &mut EvalContext<'_>) -> Eval<Value
             let group = separator(args.next())?.or(decimal.is_none().then_some(','));
             return parse_decimal(&source, decimal.unwrap_or('.'), group, true).map(Value::Number);
         }
-        "VALUE" => return parse_value(first).map(Value::Number),
+        "VALUE" => return parse_value(first, ctx.workbook.date_1904()).map(Value::Number),
         "BAHTTEXT" => baht(number(first)?)?,
         "FIXED" | "DOLLAR" => {
             let n = number(first)?;
@@ -161,6 +161,7 @@ fn dispatch(name: &str, mut args: Args, ctx: &mut EvalContext<'_>) -> Eval<Value
         "TEXT" => format_text(
             first.scalar().map_err(Value::Error)?,
             &text(next(&mut args)?)?,
+            ctx.workbook.date_1904(),
         )?,
         _ => return Err(invalid()),
     };
@@ -608,9 +609,9 @@ fn parse_decimal(source: &str, decimal: char, group: Option<char>, localized: bo
     Ok(n)
 }
 
-fn parse_value(value: Value) -> Eval<f64> {
+fn parse_value(value: Value, date1904: bool) -> Eval<f64> {
     match value.scalar().map_err(Value::Error)? {
-        Value::Text(s) => parse_value_text(&s),
+        Value::Text(s) => parse_value_text(&s, date1904),
         Value::Bool(_) => Err(invalid()),
         other => number(other),
     }
@@ -623,19 +624,19 @@ fn date_component<T: std::str::FromStr>(field: &str) -> Option<T> {
     field.parse().ok()
 }
 
-fn parse_value_text(source: &str) -> Eval<f64> {
+fn parse_value_text(source: &str, date1904: bool) -> Eval<f64> {
     let s = source.trim();
     if s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
-        let mut parts = s.split('-');
-        let year = parts.next().and_then(date_component).ok_or_else(invalid)?;
-        let month = parts.next().and_then(date_component).ok_or_else(invalid)?;
-        let day = parts.next().and_then(date_component).ok_or_else(invalid)?;
-        if s.len() != 10 || parts.next().is_some() {
+        if !date1904 && s == "1900-02-29" {
+            return Ok(60.0);
+        }
+        if s.len() != 10 {
             return Err(invalid());
         }
-        return ExcelDate::from_ymd(year, month, day)
-            .map(|date| date.serial())
-            .map_err(|_| invalid());
+        return parse_iso_date(s)
+            .map(|date| date.in_system(date1904).serial())
+            .filter(|&serial| serial >= 0.0)
+            .ok_or_else(invalid);
     }
     if s.contains(':') {
         let mut parts = s.split(':');
@@ -839,14 +840,14 @@ fn sections(pattern: &str) -> Eval<Vec<Vec<Token>>> {
     Ok(sections)
 }
 
-fn format_text(value: Value, pattern: &str) -> Eval<String> {
+fn format_text(value: Value, pattern: &str, date1904: bool) -> Eval<String> {
     if pattern.eq_ignore_ascii_case("general") {
         return text(value);
     }
     let parts = sections(pattern)?;
     let n = match value {
         Value::Text(s) => {
-            if let Ok(n) = parse_value_text(&s) {
+            if let Ok(n) = parse_value_text(&s, date1904) {
                 n
             } else {
                 let tokens = parts.get(3).or_else(|| parts.first()).ok_or_else(invalid)?;
@@ -880,7 +881,7 @@ fn format_text(value: Value, pattern: &str) -> Eval<String> {
         .iter()
         .any(|t| matches!(t, Token::Code('y' | 'm' | 'd' | 'h' | 's')))
     {
-        return date_text(n, tokens);
+        return date_text(n, tokens, date1904);
     }
     let mut result = Output::default();
     let mut mask = String::new();
@@ -939,7 +940,7 @@ fn format_text(value: Value, pattern: &str) -> Eval<String> {
     Ok(result.data)
 }
 
-fn date_text(n: f64, mut tokens: &[Token]) -> Eval<String> {
+fn date_text(n: f64, mut tokens: &[Token], date1904: bool) -> Eval<String> {
     use Token::Code;
     const MERIDIEM: [Token; 5] = [Code('a'), Code('m'), Code('/'), Code('p'), Code('m')];
     const MONTHS: [&str; 12] = [
@@ -969,17 +970,17 @@ fn date_text(n: f64, mut tokens: &[Token]) -> Eval<String> {
         return Err(invalid());
     }
     let rounded = (n.fract() * 86_400.0).round() as u32;
-    let serial = n.floor() as usize + (rounded / 86_400) as usize;
-    if serial >= 2_958_466 {
-        return Err(invalid());
-    }
+    // Round in the workbook epoch, then use the 1900 sequence for weekdays
+    // and the two day numbers that have no Gregorian representation.
+    let day = n.floor() + f64::from(rounded / 86_400);
+    let date = ExcelDate::from_workbook_serial(day, date1904)
+        .map_err(|_| invalid())?
+        .in_system(false);
+    let serial = date.serial() as usize;
     let (year, month, day) = match serial {
         0 => (1900, 1, 0),
         60 => (1900, 2, 29),
-        _ => ExcelDate::from_serial(serial as f64)
-            .ok()
-            .and_then(|d| d.to_ymd())
-            .ok_or_else(invalid)?,
+        _ => date.to_ymd().ok_or_else(invalid)?,
     };
     let seconds = rounded % 86_400;
     let hour = seconds / 3600;
@@ -1040,4 +1041,72 @@ fn date_text(n: f64, mut tokens: &[Token]) -> Eval<String> {
         result.push_str(&field);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::CellValue::{Error, Number, Text};
+    use crate::{CellAddr, CellValue, DateSystem, Result, Workbook};
+
+    fn check(system: DateSystem, cases: &[(&str, CellValue)]) -> Result<()> {
+        let mut book = Workbook::with_date_system(system);
+        let addr = CellAddr::from_a1("A1")?;
+        for (formula, expected) in cases {
+            book.set_formula(0, addr, formula)?;
+            assert_eq!(
+                &book.evaluate_cell(0, addr)?,
+                expected,
+                "{system:?} {formula}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_uses_the_workbook_calendar_after_rounding() -> Result<()> {
+        check(
+            DateSystem::Excel1900,
+            &[
+                (r#"TEXT(0,"yyyy-mm-dd")"#, Text("1900-01-00".into())),
+                (r#"TEXT(60,"yyyy-mm-dd")"#, Text("1900-02-29".into())),
+            ],
+        )?;
+        check(
+            DateSystem::Excel1904,
+            &[
+                (r#"TEXT(0,"ddd yyyy-mm-dd")"#, Text("Fri 1904-01-01".into())),
+                (r#"TEXT(59,"yyyy-mm-dd")"#, Text("1904-02-29".into())),
+                (r#"TEXT(60,"yyyy-mm-dd")"#, Text("1904-03-01".into())),
+                (
+                    r#"TEXT(59.999999,"dddd yyyy-mm-dd hh:mm:ss")"#,
+                    Text("Tuesday 1904-03-01 00:00:00".into()),
+                ),
+                (r#"TEXT(2957003,"yyyy-mm-dd")"#, Text("9999-12-31".into())),
+                (r#"TEXT(2957003.999999,"yyyy")"#, Error("#VALUE!".into())),
+            ],
+        )
+    }
+
+    #[test]
+    fn value_and_text_coerce_iso_dates_in_the_workbook_epoch() -> Result<()> {
+        check(
+            DateSystem::Excel1900,
+            &[
+                (r#"VALUE("1900-02-29")"#, Number(60.0)),
+                (r#"VALUE("1904-01-01")"#, Number(1462.0)),
+            ],
+        )?;
+        check(
+            DateSystem::Excel1904,
+            &[
+                (r#"VALUE("1904-01-01")"#, Number(0.0)),
+                (r#"DATEVALUE("1904-01-01")"#, Number(0.0)),
+                (r#"VALUE("1904-02-29")"#, Number(59.0)),
+                (r#"TEXT("1904-03-01","0")"#, Text("60".into())),
+                (r#"VALUE("1900-02-29")"#, Error("#VALUE!".into())),
+                (r#"VALUE("1903-12-31")"#, Error("#VALUE!".into())),
+                (r#"VALUE("12:00")"#, Number(0.5)),
+            ],
+        )
+    }
 }

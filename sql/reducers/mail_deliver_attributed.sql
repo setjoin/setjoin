@@ -118,11 +118,8 @@ BEGIN
     FOR v_member IN
       SELECT m.mailbox_id AS id FROM expand_group(v_group_id) m ORDER BY m.mailbox_id
     LOOP
-      -- Per-member subtransaction: one member's over-quota (BZ001) / no-mailbox (BZ007)
-      -- must NOT roll back delivery to the whole list (a 300-10,000-user static list
-      -- almost always has one over-quota or disabled member). Skip + WARN the failing
-      -- member; the rest still receive. expand_group already filters disabled/receive-
-      -- disabled members, so the common residual failure here is over-quota.
+      -- Skip only a missing or over-quota mailbox. Journal failures and other
+      -- unexpected errors must roll back the entire group delivery.
       BEGIN
         -- Deliver individually to each member's primary email
         v_member_copy := public.mail_deliver_attributed(
@@ -151,7 +148,7 @@ BEGIN
         IF v_member_copy IS NOT NULL THEN
           v_delivered_id := v_member_copy;
         END IF;
-      EXCEPTION WHEN OTHERS THEN
+      EXCEPTION WHEN SQLSTATE 'BZ001' OR SQLSTATE 'BZ007' THEN
         RAISE WARNING 'distribution group % fan-out: delivery to member % skipped: %',
           v_group_id, v_member.id, SQLERRM;
       END;
@@ -341,12 +338,12 @@ BEGIN
       USING ERRCODE = 'BZ001', HINT = jsonb_build_object('type', 'over_quota', 'mailbox_id', v_mailbox.id)::TEXT;
   END IF;
 
-  -- 7c. Domain-level quota enforcement
+  -- 7c. The domain sum already includes the charge from step 7b.
   DECLARE
     v_domain_quota BIGINT;
     v_domain_used  BIGINT;
   BEGIN
-    SELECT d.quota_bytes, COALESCE(SUM(mb.used_bytes), 0) + p_size_bytes
+    SELECT d.quota_bytes, COALESCE(SUM(mb.used_bytes), 0)
     INTO v_domain_quota, v_domain_used
     FROM domains d
     LEFT JOIN mailboxes mb ON mb.domain_id = d.id
@@ -366,8 +363,8 @@ BEGIN
     PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, v_mailbox.id, 'server');
   END IF;
 
-  -- 10. Retention + journal (best-effort: journal failure must not abort delivery;
-  --     skip tag_retention if a delivery rule 'discard'ed the message at step 8).
+  -- 10. Skip retention tagging for discarded mail. Journal the envelope
+  -- even on discard and let enqueue failures abort the transaction.
   IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true'
      AND EXISTS (
        SELECT 1 FROM messages
@@ -376,15 +373,10 @@ BEGIN
     PERFORM tag_retention(v_message_id, v_received_at, v_mailbox.id);
   END IF;
   IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
-    BEGIN
-      PERFORM journal_if_policy_matches(
-        p_message_id, p_from_addr, p_rcpt_addr, p_raw_ref,
-        v_mailbox.domain_id, 'inbound'
-      );
-    EXCEPTION WHEN OTHERS THEN
-      -- Journal enqueue failure is logged but does not block delivery.
-      NULL;
-    END;
+    PERFORM public.journal_if_policy_matches(
+      p_message_id, p_from_addr, p_rcpt_addr, p_raw_ref,
+      v_mailbox.domain_id, 'inbound'
+    );
   END IF;
 
   -- 11. Vacation auto-reply (test-isolation GUC only; feature.vacation retired in V311)

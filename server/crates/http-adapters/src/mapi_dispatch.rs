@@ -23,8 +23,8 @@ pub struct MapiDispatchService {
 }
 
 /// The backend retains the session for this authenticated transport only.
-/// Invalidate it on revocation and disconnect. Client correlation IDs are
-/// never session identifiers.
+/// Invalidate it on revocation or transport loss. EMSMDB Disconnect leaves
+/// NSPI bound. Client correlation IDs are never session identifiers.
 pub struct MapiBinding<'a> {
     pub mailbox_dn: &'a str,
     pub scope: Scope<'a>,
@@ -122,18 +122,19 @@ impl<'s> Session<'s> {
                 authority: authority(principal),
                 grant: principal.agent_grant_id().map(str::to_owned),
                 handles: Some(emsmdb::Session::new(principal, scope)?),
+                mailbox_closed: false,
             },
         })
     }
 
-    /// Also called by the host when a live transport loses its grant.
+    /// Evict both endpoints when a live transport loses its grant.
     pub fn revoke(&mut self) {
         self.owner.handles = None;
     }
 }
 
 impl Admission<'_, '_> {
-    fn validate(&mut self) -> bool {
+    fn validate(&mut self, endpoint: Endpoint) -> bool {
         if self.principal.generation() == Generation(0)
             || self.current.generation == Generation(0)
             || self.mailbox_dn.is_empty()
@@ -148,6 +149,7 @@ impl Admission<'_, '_> {
             authority(self.principal),
             self.principal.agent_grant_id(),
             self.current,
+            endpoint,
         )
     }
 }
@@ -164,6 +166,7 @@ struct HandleOwner<T> {
     authority: AuthorityKey,
     grant: Option<String>,
     handles: Option<T>,
+    mailbox_closed: bool,
 }
 
 impl<T> HandleOwner<T> {
@@ -172,6 +175,7 @@ impl<T> HandleOwner<T> {
         principal: AuthorityKey,
         grant: Option<&str>,
         current: AuthorityKey,
+        endpoint: Endpoint,
     ) -> bool {
         if self.authority != principal
             || self.grant.as_deref() != grant
@@ -179,7 +183,15 @@ impl<T> HandleOwner<T> {
         {
             self.handles = None;
         }
-        self.handles.is_some()
+        self.handles.is_some() && (!self.mailbox_closed || endpoint == Endpoint::Directory)
+    }
+
+    fn finish_dispatch(&mut self, disconnected: bool, status: StatusCode) {
+        // EMSMDB has already retired the store and its objects. Keep refusing
+        // mailbox and ICS requests before body reads without evicting NSPI.
+        if disconnected && status.is_success() {
+            self.mailbox_closed = true;
+        }
     }
 }
 
@@ -210,7 +222,7 @@ impl MapiDispatchService {
         let Some((mut admission, batch)) = authenticate(value).await else {
             return refusal(StatusCode::UNAUTHORIZED);
         };
-        if !admission.validate() {
+        if !admission.validate(Endpoint::Mailbox) {
             return refusal(StatusCode::FORBIDDEN);
         }
         let principal = admission.principal;
@@ -268,7 +280,7 @@ impl MapiDispatchService {
         let Some(mut admission) = authenticate(value).await else {
             return refusal(StatusCode::UNAUTHORIZED);
         };
-        if !admission.validate() {
+        if !admission.validate(endpoint) {
             return refusal(StatusCode::FORBIDDEN);
         }
         let Admission {
@@ -296,17 +308,19 @@ impl MapiDispatchService {
                 if !endpoint.permits(&operation, mailbox_dn) {
                     return Err(DispatchError::Forbidden);
                 }
+                let disconnect = matches!(operation, Operation::Disconnect);
                 let reply = execute(principal, scope, operation).await?;
-                disconnected = matches!(
-                    reply,
-                    Reply::Mailbox(mapi::Response::Disconnect { error_code: 0 })
-                );
+                disconnected = disconnect
+                    && matches!(
+                        reply,
+                        Reply::Mailbox(mapi::Response::Disconnect { error_code: 0 })
+                    );
                 Ok(reply)
             })
             .await;
-        if disconnected && response.status().is_success() {
-            session.revoke();
-        }
+        session
+            .owner
+            .finish_dispatch(disconnected, response.status());
         response
     }
 }
@@ -508,22 +522,27 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn revocation_permanently_evicts_handles() -> Result<(), InvalidId> {
-        let owner = AuthorityKey {
+    fn owner_key() -> Result<AuthorityKey, InvalidId> {
+        Ok(AuthorityKey {
             actor: ActorId::new(7)?,
             scope: ResourceScope::Mailbox(MailboxId::new(9)?),
             generation: Generation(5),
-        };
+        })
+    }
+
+    #[tokio::test]
+    async fn revocation_permanently_evicts_handles() -> Result<(), InvalidId> {
+        let owner = owner_key()?;
         let open = || HandleOwner {
             authority: owner,
             grant: Some("grant-a".into()),
             handles: Some(42),
+            mailbox_closed: false,
         };
         let grant = Some("grant-a");
-        assert!(open().admit(owner, grant, owner));
-        assert!(!open().admit(owner, None, owner));
-        assert!(!open().admit(owner, Some("grant-b"), owner));
+        assert!(open().admit(owner, grant, owner, Endpoint::Mailbox));
+        assert!(!open().admit(owner, None, owner, Endpoint::Mailbox));
+        assert!(!open().admit(owner, Some("grant-b"), owner, Endpoint::Mailbox));
         for current in [
             AuthorityKey {
                 scope: ResourceScope::Mailbox(MailboxId::new(10)?),
@@ -544,13 +563,70 @@ mod tests {
         ] {
             // Both a fresh principal reusing a foreign handle and a
             // stale principal paired with a newer live lookup must fail.
-            assert!(!open().admit(current, grant, current));
+            assert!(!open().admit(current, grant, current, Endpoint::Mailbox));
             let mut handle = open();
-            assert!(!handle.admit(owner, grant, current));
+            assert!(!handle.admit(owner, grant, current, Endpoint::Mailbox));
             assert!(handle.handles.is_none());
-            assert!(!handle.admit(owner, grant, owner));
+            assert!(!handle.admit(owner, grant, owner, Endpoint::Mailbox));
+
+            let mut handle = open();
+            handle.finish_dispatch(true, StatusCode::OK);
+            assert!(!handle.admit(owner, grant, current, Endpoint::Directory));
+            assert!(handle.handles.is_none());
+            assert!(!handle.admit(owner, grant, owner, Endpoint::Directory));
         }
         assert_refusal(refusal(StatusCode::FORBIDDEN), StatusCode::FORBIDDEN).await;
+        Ok(())
+    }
+
+    #[test]
+    fn mailbox_disconnect_preserves_bound_nspi_until_unbind() -> Result<(), nspi::Error> {
+        let key = owner_key().map_err(|_| nspi::Error::InvalidScope)?;
+        let context = nspi::SessionContext::new(1, "staff", [1; 16])?;
+        let mut directory = nspi::SessionHandle::new(context);
+        let frame = |body| mapi::Frame {
+            body,
+            auxiliary: vec![],
+        };
+        directory.parse_request(context, nspi::RequestType::Bind, &[0; 9])?;
+        directory.encode_response(
+            context,
+            &frame(nspi::Response::Bind {
+                error_code: 0,
+                server_guid: [7; 16],
+            }),
+        )?;
+        let mut owner = HandleOwner {
+            authority: key,
+            grant: None,
+            handles: Some(directory),
+            mailbox_closed: false,
+        };
+        owner.finish_dispatch(false, StatusCode::OK);
+        owner.finish_dispatch(true, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(owner.admit(key, None, key, Endpoint::Mailbox));
+        owner.finish_dispatch(true, StatusCode::OK);
+        assert!(!owner.admit(key, None, key, Endpoint::Mailbox));
+        assert!(owner.admit(key, None, key, Endpoint::Directory));
+
+        let directory = owner.handles.as_mut().ok_or(nspi::Error::InvalidSession)?;
+        let mut query = [0; 15];
+        query[6] = 1; // One row, no explicit table or columns.
+        directory.parse_request(context, nspi::RequestType::QueryRows, &query)?;
+        directory.encode_response(
+            context,
+            &frame(nspi::Response::QueryRows {
+                error_code: 0,
+                state: None,
+                rows: None,
+            }),
+        )?;
+        directory.parse_request(context, nspi::RequestType::Unbind, &[0; 8])?;
+        directory.encode_response(context, &frame(nspi::Response::Unbind { error_code: 1 }))?;
+        assert!(matches!(
+            directory.parse_request(context, nspi::RequestType::QueryRows, &query),
+            Err(nspi::Error::InvalidSession)
+        ));
         Ok(())
     }
 

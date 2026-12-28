@@ -12,7 +12,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::Value;
 use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
-use setjoin_contracts::ids::Generation;
+use setjoin_contracts::ids::{parse_nonzero_uuid, Generation};
 use setjoin_http_wire::{
     autodiscover::Settings, autodiscover_conformance::is_v2_path, eas_sync::DeviceState,
     ews_soap::Operation, input::read_body, mapi_http, mapi_nspi, response::empty_response,
@@ -31,7 +31,7 @@ use crate::eas_handler::{EasHandler, MailboxCommand};
 use crate::ews_handler::EwsHandler;
 use crate::mapi_dispatch as mapi;
 use crate::mapi_http_handler::{refusal, MapiHttpHandler, ValidatedRequest};
-use crate::oab_handler::OabHandler;
+use crate::oab_handler::{basename, OabHandler};
 use crate::{Body, RequestContext};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,9 +240,35 @@ pub enum Endpoint<'a> {
     Ews,
     Eas,
     Mapi,
+    /// Complete raw tail, including any book GUID or tenant/policy prefix.
     Oab(&'a str),
     InfoRefs(&'a str),
     LfsBatch(&'a str),
+}
+
+fn is_discovery_helper(path: &str) -> bool {
+    matches!(path.rsplit_once('/'), Some((mount, "scp" | "srv"))
+        if mount.eq_ignore_ascii_case("/autodiscover"))
+}
+
+// Validate syntax only. The service must compare the original scope with
+// the independently selected publication before serving any artifact.
+fn is_oab_artifact(tail: &str) -> bool {
+    fn valid_id(value: &str) -> bool {
+        value.len() <= 19
+            && !value.starts_with('0')
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && value.parse::<i64>().is_ok()
+    }
+
+    let Some((scope, name)) = tail.rsplit_once('/') else {
+        return basename(tail);
+    };
+    basename(name)
+        && match scope.split_once('/') {
+            Some((tenant, policy)) => valid_id(tenant) && valid_id(policy),
+            None => scope.len() == 36 && parse_nonzero_uuid(scope).is_some(),
+        }
 }
 
 impl ExchangeProtocolRouter {
@@ -285,7 +311,8 @@ impl ExchangeProtocolRouter {
         let (surface, tail) = raw.split_once('/')?;
         if surface.eq_ignore_ascii_case("autodiscover")
             && (tail.eq_ignore_ascii_case("autodiscover.xml")
-                || tail.eq_ignore_ascii_case("autodiscover.svc"))
+                || tail.eq_ignore_ascii_case("autodiscover.svc")
+                || is_discovery_helper(path))
         {
             return Some(Endpoint::Autodiscover);
         }
@@ -295,7 +322,7 @@ impl ExchangeProtocolRouter {
         if mapi::Endpoint::from_path(path).is_some() {
             return Some(Endpoint::Mapi);
         }
-        if surface.eq_ignore_ascii_case("oab") && !tail.is_empty() && !tail.contains('/') {
+        if surface.eq_ignore_ascii_case("oab") && is_oab_artifact(tail) {
             return Some(Endpoint::Oab(tail));
         }
         if surface == "git"
@@ -363,6 +390,13 @@ impl ExchangeProtocolRouter {
                 Ok(binding) => binding,
                 Err(status) => return deny(status),
             };
+            // Only full-request service dispatch has directory snapshots and
+            // scoped publications. Never fall back to XML or a bare filename.
+            if (endpoint == Endpoint::Autodiscover && is_discovery_helper(request.uri().path()))
+                || matches!(endpoint, Endpoint::Oab(tail) if tail.contains('/'))
+            {
+                return reject(StatusCode::NOT_FOUND);
+            }
             if !matches!(endpoint, Endpoint::Eas | Endpoint::Oab(_)) {
                 let Some(principal) = host.mailbox() else {
                     return deny(StatusCode::UNAUTHORIZED);
@@ -535,6 +569,8 @@ mod tests {
     const MAPI: &str = "/mapi/emsmdb/?MailboxId=a%40example.org";
     const NSPI: &str = "/mapi/nspi/";
     const OAB: &str = "/OAB/oab.xml";
+    const BOOK: &str = "/OAB/12345678-9aBc-4def-8123-456789abcdef/oab.xml";
+    const PATCH: &str = "/OAB/12/7/3.binpatch";
     const REFS: &str = "/git/team/App.git/info/refs?service=git-upload-pack";
     const BATCH: &str = "/git/team/App.git/info/lfs/objects/batch";
 
@@ -653,13 +689,17 @@ mod tests {
         request(method, uri, "").map(|_| http_body_util::StreamBody::new(frames).boxed())
     }
 
-    const EXCHANGE: [(&str, ExchangeProtocol); 6] = [
+    const EXCHANGE: [(&str, ExchangeProtocol); 10] = [
         (DISCOVERY, ExchangeProtocol::Autodiscover),
+        ("/Autodiscover/scp", ExchangeProtocol::Autodiscover),
+        ("/Autodiscover/srv", ExchangeProtocol::Autodiscover),
         (EWS, ExchangeProtocol::Ews),
         (EAS, ExchangeProtocol::Eas),
         (MAPI, ExchangeProtocol::MapiHttp),
         (NSPI, ExchangeProtocol::Nspi),
         (OAB, ExchangeProtocol::Oab),
+        (BOOK, ExchangeProtocol::Oab),
+        (PATCH, ExchangeProtocol::Oab),
     ];
 
     struct Probe {
@@ -745,13 +785,25 @@ mod tests {
         let mut http = context();
         http.identity.proto = "http";
         for (uri, protocol) in EXCHANGE {
-            let req = || unread(Method::POST, uri);
+            let method = if protocol == ExchangeProtocol::Oab {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            let req = || unread(method.clone(), uri);
             let anonymous = || ExchangeAuth {
                 session: None,
                 live: None,
                 ..exchange_auth::bearer(protocol, 1, key(), "session")
             };
-            denied(protocol, req(), anonymous(), StatusCode::UNAUTHORIZED, false).await;
+            denied(
+                protocol,
+                req(),
+                anonymous(),
+                StatusCode::UNAUTHORIZED,
+                false,
+            )
+            .await;
             denied_in(
                 &http,
                 protocol,
@@ -1001,6 +1053,33 @@ mod tests {
     }
 
     #[test]
+    fn discovery_helpers_and_scoped_downloads_keep_their_surface_and_raw_path() {
+        let discovery = ExchangeProtocolRouter::new(ProtocolSurfaceFlags {
+            autodiscover: true,
+            ..Default::default()
+        });
+        let oab = ExchangeProtocolRouter::new(ProtocolSurfaceFlags {
+            oab: true,
+            ..Default::default()
+        });
+        for path in ["/Autodiscover/scp", "/AUTODISCOVER/srv"] {
+            assert_eq!(discovery.endpoint(path), Some(Endpoint::Autodiscover));
+            assert!(!oab.matches(path));
+        }
+        for path in [
+            BOOK,
+            PATCH,
+            "/oab/12345678-9aBc-4def-8123-456789abcdef/Full.lzx",
+            "/OAB/12/7/oab.xml",
+            "/OAB/9223372036854775807/7/Full.lzx",
+        ] {
+            let tail = &path["/OAB/".len()..];
+            assert_eq!(oab.endpoint(path), Some(Endpoint::Oab(tail)));
+            assert!(!discovery.matches(path));
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_paths_and_unsupported_neighbors() {
         let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags {
             autodiscover: true,
@@ -1015,6 +1094,10 @@ mod tests {
             "/autodiscover/autodiscover.json/v1.0/a%2fb%40example.org",
             "/autodiscover/autodiscover.json/v1.0/a%2540example.org",
             "/autodiscover/autodiscover.json/v1.0/a@example.org/extra",
+            "/Autodiscover/SCP",
+            "/Autodiscover/scp/",
+            "/Autodiscover/srv/extra",
+            "/Autodiscover/%73rv",
             "/ews/other",
             "/ewsx/exchange.asmx",
             "/microsoft-server-activesync/",
@@ -1022,6 +1105,22 @@ mod tests {
             "/mapi/nspi/extra",
             "/mapi/%6espi/",
             "/oab/dir/oab.xml",
+            "/OAB/123456789abc4def8123456789abcdef/oab.xml",
+            "/OAB/12345678-9abc-4def-8123-456789abcdeg/oab.xml",
+            "/OAB/00000000-0000-0000-0000-000000000000/oab.xml",
+            "/OAB/12345678-9abc-4def-8123-456789abcdef/",
+            "/OAB/12/oab.xml",
+            "/OAB/0/7/oab.xml",
+            "/OAB/+12/7/oab.xml",
+            "/OAB/12/07/oab.xml",
+            "/OAB/12/9223372036854775808/oab.xml",
+            "/OAB/12/7/",
+            "/OAB/12/7/sub/oab.xml",
+            "/OAB/12/7/../oab.xml",
+            "/OAB/12//7/oab.xml",
+            "/OAB/12/7/a..b",
+            "/OAB/12/7/a%2fb",
+            r"/OAB/12/7/a\b",
             "/oab/..",
             "/oab/%6fab.xml",
             "//git/app/info/refs",
@@ -1103,6 +1202,19 @@ mod tests {
         let mapi = send(flags, request(Method::POST, MAPI, "")).await;
         assert_eq!(mapi.status(), 401);
         assert_eq!(mapi.headers()["x-responsecode"], "1");
+    }
+
+    #[tokio::test]
+    async fn legacy_settings_cannot_answer_directory_helpers() {
+        let flags = ProtocolSurfaceFlags {
+            autodiscover: true,
+            ..Default::default()
+        };
+        for uri in ["/Autodiscover/scp", "/Autodiscover/srv"] {
+            let reply = send(flags, authenticated(unread(Method::POST, uri))).await;
+            assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+            assert!(!reply.headers().contains_key(ALLOW));
+        }
     }
 
     #[tokio::test]
@@ -1228,7 +1340,13 @@ mod tests {
             assert_eq!(reply.status(), 404);
             assert!(!reply.headers().contains_key(ALLOW));
         }
-        for (uri, status) in [(OAB, 200), ("/oab/Full.lzx", 200), ("/oab/full.lzx", 404)] {
+        for (uri, status) in [
+            (OAB, 200),
+            ("/oab/Full.lzx", 200),
+            ("/oab/full.lzx", 404),
+            (BOOK, 404),
+            ("/OAB/12/7/Full.lzx", 404),
+        ] {
             let reply = router
                 .dispatch(
                     authenticated(request(Method::GET, uri, "")),
