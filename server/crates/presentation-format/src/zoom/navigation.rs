@@ -1,4 +1,7 @@
-use crate::{KeyboardCommand, PresentationKey, SlideshowController, SlideshowTransition};
+use crate::{
+    KeyboardCommand, PresentationKey, SlideshowController, SlideshowPhase, SlideshowTransition,
+    TransitionPlaybackStatus,
+};
 
 use super::{
     Index, SectionSnapshot, SlideId, SlideshowError, SummaryZoom, ZoomError, ZoomLink, ZoomTarget,
@@ -95,25 +98,48 @@ impl ZoomNavigator {
         Ok(output)
     }
 
-    /// Next traverses visible section members, then pops exactly one level.
-    /// A single-slide or summary destination completes on its first Next.
+    /// Next finishes transitions and plays builds before traversing visible
+    /// section members or returning one level, subject to slide click settings.
     pub fn advance(
         &mut self,
         show: &mut SlideshowController,
         sections: &[SectionSnapshot],
     ) -> Result<SlideshowTransition, ZoomError> {
+        // The black screen has no current slide, even if a timed advance
+        // ended the show while a Zoom return was still pending.
+        if show.phase() == SlideshowPhase::EndOfShow {
+            let output = show.next_slide()?;
+            self.clear();
+            return Ok(output);
+        }
         let current = self.current(show)?;
         let Some(frame) = self.stack.last_mut() else {
-            return Ok(show.next_slide()?);
+            return Ok(show.handle_command(KeyboardCommand::NextSlide)?);
         };
         let index = Index::new(show.deck(), sections)?;
-        if let Some(next) = index.next(&frame.target, current)? {
-            let output = show.jump_to(index.visible(next)?)?;
+        let next = index.next(&frame.target, current)?;
+        let position = index.visible(next.unwrap_or(frame.source))?;
+
+        // Only let the controller handle clicks that stay on this slide.
+        // Probe the player copy because delayed builds can be consumed
+        // before they appear in starts(). Timelines are shared.
+        let transition = show.transition_state();
+        let animations = show.animations();
+        if matches!(transition.status, TransitionPlaybackStatus::Active { .. })
+            || !transition.advance_on_click
+            || animations.current_index().is_none()
+            || animations.is_paused()
+            || animations.clone().advance_click()
+        {
+            return Ok(show.manual_click()?);
+        }
+
+        if let Some(next) = next {
+            let output = show.jump_to(position)?;
             frame.current = next;
             return Ok(output);
         }
-        let source = frame.source;
-        self.pop(show, index.visible(source)?)
+        self.pop(show, position)
     }
 
     fn pop(
@@ -164,6 +190,138 @@ impl ZoomNavigator {
                 }
                 Ok(output)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PresentationKey::{ArrowRight, PageDown, Space};
+    use crate::{
+        AnimationEffect, AnimationStartMode, AnimationStep, AnimationTimeline, AudienceContent,
+        DisplayEvent, DisplayId, ExitReason, FocusTarget, ObjectId, ShieldReason, SlideTransition,
+        SlideshowDeck, SlideshowSlide, TransitionCancelReason, TransitionEffect, TransitionEvent,
+    };
+    use std::time::Duration;
+
+    const HUB: SlideId = SlideId(256);
+    const TARGET: SlideId = SlideId(257);
+    const AFTER: SlideId = SlideId(258);
+    const LINK: ZoomLink = ZoomLink {
+        target: ZoomTarget::Slide(TARGET),
+        return_to_zoom: true,
+    };
+
+    fn slide(id: SlideId) -> SlideshowSlide {
+        SlideshowSlide::new(id, false, vec![id.to_string()], "")
+    }
+
+    fn start(slides: Vec<SlideshowSlide>) -> SlideshowController {
+        let deck = SlideshowDeck::new(slides);
+        let mut show = SlideshowController::new(deck, FocusTarget::new("deck"));
+        show.handle_display_event(DisplayEvent::DisplayAttached {
+            display: DisplayId(1),
+            primary: true,
+        });
+        show.enter_fullscreen().unwrap();
+        show
+    }
+
+    #[test]
+    fn next_finishes_transition_and_build_before_linear_advance_or_zoom_return() {
+        for zoomed in [false, true] {
+            let mut target = slide(TARGET).with_transition(
+                SlideTransition::new(TransitionEffect::Dissolve).with_duration_ms(500),
+            );
+            target.animations = AnimationTimeline::new(vec![AnimationStep {
+                target: ObjectId(2),
+                effect: AnimationEffect::Appear,
+                start: AnimationStartMode::OnClick,
+                delay_ms: 0,
+                duration_ms: 1,
+                repeat_count: 1,
+            }])
+            .unwrap();
+            let mut show = start(vec![slide(HUB), target, slide(AFTER)]);
+            let mut nav = ZoomNavigator::default();
+            if zoomed {
+                nav.follow(&mut show, &[], &LINK).unwrap();
+            } else {
+                show.jump_to(1).unwrap();
+            }
+            let before = nav.clone();
+            let cancel = nav.handle_key(&mut show, &[], Space).unwrap();
+            let expected = TransitionEvent::TransitionCancelled {
+                slide_id: TARGET,
+                reason: TransitionCancelReason::ManualClick,
+            };
+            assert!(cancel.transition_events.contains(&expected));
+            assert!(show.animations().starts().is_empty());
+            assert_eq!(show.current_slide_id(), Some(TARGET));
+            assert_eq!(nav, before);
+
+            nav.handle_key(&mut show, &[], PageDown).unwrap();
+            assert_eq!(show.animations().starts().len(), 1);
+            show.pause_animations();
+            nav.advance(&mut show, &[]).unwrap();
+            assert_eq!(show.current_slide_id(), Some(TARGET));
+            assert_eq!(nav, before);
+            show.resume_animations();
+            nav.handle_key(&mut show, &[], ArrowRight).unwrap();
+            let destination = if zoomed { HUB } else { AFTER };
+            assert_eq!(show.current_slide_id(), Some(destination));
+            assert!(nav.return_stack().is_empty());
+        }
+    }
+
+    #[test]
+    fn disabled_click_blocks_both_root_advance_and_zoom_return() {
+        let locked = SlideTransition::none().with_advance_on_click(false);
+        let mut show = start(vec![
+            slide(HUB).with_transition(locked.clone()),
+            slide(TARGET).with_transition(locked),
+        ]);
+        let mut nav = ZoomNavigator::default();
+        nav.handle_key(&mut show, &[], ArrowRight).unwrap();
+        assert_eq!(show.current_slide_id(), Some(HUB));
+        nav.follow(&mut show, &[], &LINK).unwrap();
+        let before = nav.clone();
+        nav.handle_key(&mut show, &[], Space).unwrap();
+        assert_eq!(show.current_slide_id(), Some(TARGET));
+        assert_eq!(nav, before);
+    }
+
+    #[test]
+    fn next_exits_black_screen_once_even_after_timed_end_inside_zoom() {
+        for timed in [false, true] {
+            let timer = SlideTransition::none().with_advance_after_ms(1);
+            let target = slide(TARGET).with_transition(timer);
+            let mut show = start(vec![slide(HUB), target]);
+            let mut nav = ZoomNavigator::default();
+            let end = if timed {
+                nav.follow(&mut show, &[], &LINK).unwrap();
+                show.tick(Duration::from_millis(1))
+            } else {
+                show.last_slide().unwrap();
+                nav.advance(&mut show, &[]).unwrap()
+            };
+            assert_eq!(end.phase, SlideshowPhase::EndOfShow);
+            assert_eq!(show.current_slide_id(), None);
+            assert_eq!(
+                end.audience_frames[0].content(),
+                &AudienceContent::Blank(ShieldReason::EndOfShow)
+            );
+            assert_eq!(end.focus_restored, None);
+            let exit = nav.handle_key(&mut show, &[], PageDown).unwrap();
+            assert_eq!(exit.phase, SlideshowPhase::Idle);
+            assert_eq!(exit.exit_reason, Some(ExitReason::ExitRequested));
+            assert_eq!(exit.focus_restored, Some(FocusTarget::new("deck")));
+            assert!(nav.return_stack().is_empty());
+            assert_eq!(
+                nav.advance(&mut show, &[]),
+                Err(ZoomError::Slideshow(SlideshowError::NotPresenting))
+            );
         }
     }
 }
