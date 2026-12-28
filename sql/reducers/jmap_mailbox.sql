@@ -468,11 +468,13 @@ DECLARE
   v_old_state   BIGINT;
   v_new_state   BIGINT;
   v_new_parent  BIGINT;
+  v_parent_patch BOOLEAN := FALSE;
 BEGIN
   SELECT jmap_mailbox_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
   LOOP
+    v_parent_patch := v_parent_patch OR (v_patch ? 'parentId');
     BEGIN
       -- Prevent rename/reparent/recolor of system tags (Inbox/Sent/… carry product
       -- semantics + render with icons, not user hues — recolor is meaningless there).
@@ -520,10 +522,10 @@ BEGIN
     END;
   END LOOP;
 
-  -- Like create and destroy, publish exactly once for a successful phase.
   -- A rejected move must leave the locked state and tag channel untouched.
+  -- Preserve the existing phase bump for batches without hierarchy edits.
   v_new_state := v_old_state;
-  IF jsonb_array_length(v_updated) > 0 THEN
+  IF NOT v_parent_patch OR jsonb_array_length(v_updated) > 0 THEN
     v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
   END IF;
 
