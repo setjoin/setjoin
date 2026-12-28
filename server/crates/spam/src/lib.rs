@@ -5,6 +5,7 @@ pub mod arc_dmarc_override_guard;
 pub mod auth_results_spoof_guard;
 pub mod bayes_poison_rate_guard;
 pub mod bayes_token_budget_guard;
+pub mod coexistence_trust;
 pub mod dkim_align_score_guard;
 pub mod dnsbl_query_budget_guard;
 pub mod header_forge_detect_guard;
