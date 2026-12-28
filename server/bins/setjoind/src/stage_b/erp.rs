@@ -18,11 +18,16 @@ pub(super) const PREFIX: &str = "/erp/erp_";
 /// Resolve fresh session evidence and a verified principal for this admission.
 /// Return None if the same user's live binding cannot be established.
 pub trait ErpHost: Send + Sync + 'static {
+    /// Owned evidence kept alive until the router finishes this request.
+    type Lease: Send;
+
+    /// Insert fresh state into the empty slot and borrow it for the binding.
     fn resolve<'a>(
         &'a self,
         factory: &'a TxFactory,
         admission: &'a GateAdmission,
         contract: ReducerContract,
+        lease: &'a mut Option<Self::Lease>,
     ) -> impl Future<Output = Option<Binding<'a>>> + Send;
 }
 
@@ -34,7 +39,11 @@ pub(super) fn bind(factory: TxFactory, router: ErpHttpRouter, host: impl ErpHost
 
 impl<H: ErpHost> Intercept for ErpRoute<H> {
     fn matches(&self, req: &Request<Body>) -> bool {
-        req.uri().path().starts_with(PREFIX)
+        // Reject malformed segments before the gateway requests a session.
+        req.uri()
+            .path()
+            .strip_prefix(PREFIX)
+            .is_some_and(|name| !name.contains(['/', '%']))
     }
 
     fn requires_session(&self, req: &Request<Body>) -> bool {
@@ -57,8 +66,10 @@ impl<H: ErpHost> Intercept for ErpRoute<H> {
                 }
             }
             let (host, factory, admission) = (host.as_ref(), &factory, admission.as_ref());
-            dispatch(&router, req, &ctx, |contract| async move {
-                host.resolve(factory, admission?, contract).await
+            let mut lease = None;
+            dispatch(&router, req, &ctx, |contract| {
+                let lease = &mut lease;
+                async move { host.resolve(factory, admission?, contract, lease).await }
             })
             .await
         })
@@ -87,23 +98,131 @@ mod tests {
     };
     use http_body_util::BodyExt;
     use hyper::{header, StatusCode};
-    use setjoin_edge_contract::erp_api_contract::ERP_API_CONTRACTS;
-    use setjoin_http_adapters::ClientIdentity;
-    use std::{future::ready, net::Ipv4Addr};
+    use setjoin_contracts::ids::ActorId;
+    use setjoin_edge_contract::erp_api_contract::{
+        CurrentCompanyRolesRequest, ReducerRequest, ERP_API_CONTRACTS,
+    };
+    use setjoin_http_adapters::{
+        erp_v030_http::{Execution, Principal, Session},
+        ClientIdentity,
+    };
+    use setjoin_pg::VerifiedUser;
+    use std::{
+        future::ready,
+        net::Ipv4Addr,
+        time::{Duration, Instant},
+    };
 
     const ON: ErpHttpRouter = ErpHttpRouter { erp_enabled: true };
 
     struct NoLookup;
 
     impl ErpHost for NoLookup {
+        type Lease = ();
+
         async fn resolve<'a>(
             &'a self,
             _: &'a TxFactory,
             _: &'a GateAdmission,
             _: ReducerContract,
+            _: &'a mut Option<Self::Lease>,
         ) -> Option<Binding<'a>> {
             panic!("unadmitted request reached ERP host")
         }
+    }
+
+    struct CompanyLease<P> {
+        user: P,
+        selected_role: String,
+    }
+
+    struct CompanyHost<A, P> {
+        lookup: fn(&A, ReducerContract) -> Option<(Session, P, String)>,
+    }
+
+    impl<A, P> CompanyHost<A, P> {
+        async fn resolve_company<'a>(
+            &self,
+            admission: &A,
+            contract: ReducerContract,
+            lease: &'a mut Option<CompanyLease<P>>,
+        ) -> Option<(Session, &'a P, &'a str)> {
+            let (session, user, selected_role) = (self.lookup)(admission, contract)?;
+            let state = lease.insert(CompanyLease {
+                user,
+                selected_role,
+            });
+            tokio::task::yield_now().await;
+            Some((session, &state.user, &state.selected_role))
+        }
+    }
+
+    impl ErpHost for CompanyHost<GateAdmission, VerifiedUser> {
+        type Lease = CompanyLease<VerifiedUser>;
+
+        async fn resolve<'a>(
+            &'a self,
+            factory: &'a TxFactory,
+            admission: &'a GateAdmission,
+            contract: ReducerContract,
+            lease: &'a mut Option<Self::Lease>,
+        ) -> Option<Binding<'a>> {
+            let (session, user, selected_role) =
+                self.resolve_company(admission, contract, lease).await?;
+            if user.actor() != admission.actor() || user.agent_grant_id().is_some() {
+                return None;
+            }
+            Some(Binding::Database {
+                session,
+                execution: Execution {
+                    pool: factory.app_pool(),
+                    principal: Principal::Company {
+                        user,
+                        selected_role,
+                    },
+                    deadline: Instant::now() + Duration::from_secs(1),
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn company_bindings_borrow_independent_request_leases() {
+        // Only authz can issue GateAdmission and VerifiedUser. Exercise the
+        // same lookup and borrowing code with actor IDs as fixture principals.
+        let host = CompanyHost {
+            lookup: |actor: &ActorId, contract| {
+                assert_eq!(contract, CurrentCompanyRolesRequest::CONTRACT);
+                Some((
+                    Session::Company {
+                        authenticated: None,
+                        live: None,
+                        now_utc_ms: 0,
+                    },
+                    Arc::new(*actor),
+                    format!("role-{}", actor.get()),
+                ))
+            },
+        };
+        let contract = CurrentCompanyRolesRequest::CONTRACT;
+        let mut first = None;
+        let mut second = None;
+        let (_, user, role) = host
+            .resolve_company(&ActorId::new(1).unwrap(), contract, &mut first)
+            .await
+            .unwrap();
+        let (_, other_user, other_role) = host
+            .resolve_company(&ActorId::new(2).unwrap(), contract, &mut second)
+            .await
+            .unwrap();
+        let first_user = Arc::downgrade(user);
+        let second_user = Arc::downgrade(other_user);
+        assert_eq!((other_user.get(), other_role), (2, "role-2"));
+        drop(second);
+        assert!(second_user.upgrade().is_none());
+        assert_eq!((user.get(), role), (1, "role-1"));
+        drop(first);
+        assert!(first_user.upgrade().is_none());
     }
 
     async fn assert_empty(reply: Response<Body>) {
@@ -153,6 +272,42 @@ mod tests {
                 .with_erp(off, NoLookup),
         )
         .await;
+    }
+
+    async fn assert_malformed_paths_closed(paths: &[&str]) {
+        for erp_enabled in [false, true] {
+            let router = ErpHttpRouter { erp_enabled };
+            let mut table = bound(Services::default().with_erp(router, NoLookup));
+            table.policy_gate = Some(Arc::new(Stub));
+            let gateway = gateway(table);
+            for &path in paths {
+                let reply = send(&gateway, request(Method::POST, path)).await;
+                assert_eq!(
+                    reply.status(),
+                    StatusCode::NOT_FOUND,
+                    "{erp_enabled} {path}"
+                );
+                assert!(!reply.headers().contains_key(header::LOCATION));
+                assert!(!reply.headers().contains_key(header::ALLOW));
+                assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_reducer_paths_fail_closed_before_body_reads() {
+        assert_malformed_paths_closed(&[
+            "/erp/erp_company_create/",
+            "/%65rp/erp_company_create",
+            "/erp/%65rp_company_create",
+            "/erp/erp_%63ompany_create",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn double_slash_does_not_redirect_to_a_reducer() {
+        assert_malformed_paths_closed(&["/erp//erp_company_create"]).await;
     }
 
     #[tokio::test]
