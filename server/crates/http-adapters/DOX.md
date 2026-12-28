@@ -208,6 +208,40 @@ with no stale session leak. An explicit `client_observed: false`
 counts as a failed journey. Stage A performs no live probes and grants no
 release approval. The seven-journey release gate still applies.
 
+### ActiveSync secondary commands (#1562)
+
+The [Settings and command adapter](src/eas_oof_settings_adapter.rs) binds
+`MailboxGrant` to the authenticated tenant, user and represented mailbox.
+Resolve the grant from live server state. Reject revoked grants and require
+owner authority exactly when the stored owner ID matches the actor.
+An ownerless shared mailbox has `owner_user_id: None`.
+
+The [dispatcher](src/eas_dispatch.rs) calls
+`EasOofSettingsAdapter::handle_scoped` for Settings. Supply the tenant's
+`Mailbox::max_external` ceiling. The adapter calls `Mailbox::settings_grant`
+before and after execution. The defaults deny access and disable external
+replies. Both OOF Get and Set enforce the ceiling. Grant or audience denial
+returns an empty 403. Missing or invalid store results under a valid grant
+return 503. Serialize policy changes and revocation with the operation and
+publish Set success only after a known commit.
+
+Use `execute_command` inside the host's `Mailbox::command` callback for
+MeetingResponse and SendMail. For direct WBXML requests, `handle_command`
+checks device policy, decodes the command and returns 403 on authorization
+failure. MeetingResponse requires an owning user. Only that owner or a
+delegate with explicit `ManageCalendar` authority can respond.
+Resolve the exact pending attendee copy and
+recheck the grant and owner before consuming it. SendMail requires owner
+or `SendAs` authority even on retries. V025 excludes `FullAccess` alone.
+Pass the authenticated actor unchanged to the sender and commit the exact
+ClientId receipt with the submission.
+
+For each chunk and retry, [`EasAttachmentFetchAdapter::handle_scoped`](src/eas_attachment_fetch_adapter.rs)
+binds the issued reference to a message, checks current read access before
+resolving metadata and verifies the same grant after the read. Missing or
+revoked access returns an empty 404. Keep the host's revocation lock through
+publication. See the [wire limits](../http-wire/DOX.md#activesync-secondary-commands-1562).
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the
