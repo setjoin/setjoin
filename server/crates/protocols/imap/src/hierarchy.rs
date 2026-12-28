@@ -1,5 +1,5 @@
-//! A folder name is a wire address. Resolve it to a live, owned tag and
-//! retain that identity across capability rebinding and transaction waits.
+//! Resolve wire names only in owned mailboxes. Revalidate an existing
+//! read selection by ID with the current actor's grants and subscriptions.
 use crate::{
     list_status_guard::{MAX_DEPTH, MAX_VISIBLE_FOLDERS},
     messages::failure,
@@ -9,12 +9,13 @@ use crate::{
 use setjoin_pg::{MailboxTx, ReadOnly, ReadWrite, Row, StatementFailure, Type};
 use std::collections::{HashMap, HashSet};
 
-// The settings row and all parents must come from the same snapshot. A NULL
-// mailbox is used only with a verified UserPrincipal (owned mailboxes). Once
-// rebound, repeat the ownership predicate in the selected mailbox's RLS scope.
-// Keep hidden IDs in this private inventory so a missing parent never becomes
-// a root and a known, withheld transfer destination is not an unknown no-op.
-const TREE_SQL: &str = "\
+// Both scopes use the transaction actor's settings, including after a
+// transfer of ownership. Build two static statements so the permission for
+// an existing selection cannot be supplied by a client or a name lookup.
+macro_rules! tree_query {
+    ($scope:literal) => {
+        concat!(
+            "\
     SELECT t.id, t.mailbox_id, t.parent_id, mb.is_primary, t.tag_type = 'system', \
            t.exclusive_group, t.imap_uid_validity, \
            CASE WHEN octet_length(t.name) <= $3 THEN t.name ELSE '' END, \
@@ -24,11 +25,23 @@ const TREE_SQL: &str = "\
            t.imap_expose AND (s.user_id IS NULL OR s.expose_all OR NOT s.show_subscribed_only \
                              OR COALESCE(t.id = ANY(s.exposed_tag_ids), FALSE)) \
       FROM tags t JOIN mailboxes mb ON mb.id = t.mailbox_id AND mb.enabled \
-      JOIN users u ON u.id = mb.user_id AND u.enabled \
+      JOIN users u ON u.id = $1 AND u.enabled \
       LEFT JOIN user_imap_settings s ON s.user_id = u.id \
-     WHERE mb.user_id = $1 AND ($2::bigint IS NULL OR t.mailbox_id = $2) \
+     WHERE ",
+            $scope,
+            " \
        AND COALESCE(s.imap_enabled, TRUE) AND mailbox_lifecycle_access_allowed(mb.id) \
-     ORDER BY t.sort_order, t.name, t.id LIMIT $4";
+     ORDER BY t.sort_order, t.name, t.id LIMIT $4"
+        )
+    };
+}
+
+// A NULL mailbox is used only with a verified UserPrincipal for discovery.
+const TREE_SQL: &str = tree_query!("mb.user_id = $1 AND ($2::bigint IS NULL OR t.mailbox_id = $2)");
+const SELECTED_READ_SQL: &str = tree_query!(
+    "t.mailbox_id = $2 AND (mb.user_id = $1 OR public.rls_mailbox_delegate_for_current_user( \
+         mb.id, ARRAY['read','full_access']))"
+);
 
 /// The same composite message join and primary predicate as FETCH/SEARCH.
 /// Deleted marks stay in sequence space until their memberships are purged.
@@ -151,6 +164,28 @@ impl Session {
 }
 
 impl Tree {
+    /// Recheck the bound tag, never resolve a name or expose a delegate's
+    /// inventory to SELECT, STATUS, LIST, APPEND or a mutation.
+    pub async fn require_selected_read(
+        tx: &mut MailboxTx<ReadOnly>,
+        tag: i64,
+    ) -> Result<(), StatementFailure> {
+        let (actor, mailbox) = (tx.actor().get(), tx.mailbox().get());
+        let rows = tx
+            .query(
+                SELECTED_READ_SQL,
+                &[
+                    (&actor, Type::INT8),
+                    (&mailbox, Type::INT8),
+                    (&NAME_LIMIT, Type::INT4),
+                    (&ROW_LIMIT, Type::INT8),
+                ],
+            )
+            .await?;
+        Self::decode(rows)?.selected(tag)?;
+        Ok(())
+    }
+
     pub async fn read(tx: &mut MailboxTx<ReadOnly>) -> Result<Self, StatementFailure> {
         let (actor, mailbox) = (tx.actor().get(), tx.mailbox().get());
         Self::decode(
@@ -428,7 +463,7 @@ mod tests {
         for raw in [r#""bad\q""#, r#""open\""#, r#""short"tail"#, "\"x\ry\""] {
             assert_eq!(mailbox_name(raw), None);
         }
-        for sql in [TREE_SQL, COUNTS_SQL] {
+        for sql in [TREE_SQL, SELECTED_READ_SQL, COUNTS_SQL] {
             assert_eq!(setjoin_pg::statement::admit_select(sql), Ok(()));
         }
     }

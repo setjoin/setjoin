@@ -1725,29 +1725,7 @@ pub(crate) async fn require_live_folder(
     tx: &mut MailboxTx<ReadOnly>,
     tag: i64,
 ) -> Result<(), StatementFailure> {
-    let mailbox = tx.mailbox().get();
-    let actor = tx.actor().get();
-    let rows = tx
-        .query(
-            "SELECT t.id FROM tags t \
-             JOIN mailboxes mb ON mb.id = t.mailbox_id AND mb.enabled \
-             JOIN users u ON u.id = $3 AND u.enabled \
-             WHERE t.id = $1 AND t.mailbox_id = $2 AND t.imap_expose \
-               AND mailbox_lifecycle_access_allowed(mb.id) \
-               AND (mb.user_id = u.id OR rls_mailbox_delegate_for_current_user( \
-                     mb.id, ARRAY['read','full_access']))",
-            &[
-                (&tag, Type::INT8),
-                (&mailbox, Type::INT8),
-                (&actor, Type::INT8),
-            ],
-        )
-        .await?;
-    if rows.len() != 1 {
-        return Err(failure("selected folder unavailable"));
-    }
-    crate::hierarchy::Tree::read(tx).await?.selected(tag)?;
-    Ok(())
+    crate::hierarchy::Tree::require_selected_read(tx, tag).await
 }
 
 // Number the complete folder (including unexpunged marks) and resolve both

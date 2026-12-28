@@ -325,6 +325,14 @@ impl setjoin_worker_adapters::blob_store::ObjectStore for FetchStore {
     }
 }
 
+async fn assert_selected_read_denied(peer: &mut TcpStream, store: &FetchStore, phase: &str) {
+    let denied = say(peer, "x FETCH 1 (BODY.PEEK[] ENVELOPE)\r\n", "x ").await;
+    assert_eq!(denied, "x NO Server error\r\n", "{phase}");
+    let search = say(peer, "y UID SEARCH ALL\r\n", "y ").await;
+    assert_eq!(search, "y NO Server error\r\n", "{phase}");
+    assert!(store.reads.lock().unwrap().is_empty(), "{phase}");
+}
+
 #[tokio::test]
 async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atomically() {
     use sha2::{Digest as _, Sha256};
@@ -586,33 +594,97 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
         reply.contains("\\Seen") && reply.ends_with("w OK FETCH completed\r\n"),
         "{reply}"
     );
-    // Keep the selected capability open while its owner changes. Either send
-    // grant alone must fail before body I/O, even with a valid login.
-    owner
-        .batch_execute(
-            "UPDATE mailboxes SET is_primary=false,user_id=9345012 WHERE id=9345021;
-         INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
-         VALUES (9345021,9345011,'send_as',9345012),(9345021,9345011,'send_on_behalf',9345012)",
-        )
-        .await
-        .unwrap();
-    store.reads.lock().unwrap().clear();
-    let denied = say(&mut peer, "x FETCH 1 (BODY.PEEK[] ENVELOPE)\r\n", "x ").await;
-    assert_eq!(denied, "x NO Server error\r\n");
-    let search = say(&mut peer, "y UID SEARCH ALL\r\n", "y ").await;
-    assert_eq!(search, "y NO Server error\r\n");
-    assert!(store.reads.lock().unwrap().is_empty());
-    owner
-        .batch_execute(
+    let checks = AssertUnwindSafe(async {
+        // The preceding non-PEEK FETCH set Seen. Reset it to make an
+        // accidental write by a delegate observable on this same selection.
+        assert_eq!(owner.execute(
+            "UPDATE messages SET is_read=false
+             WHERE mailbox_id=9345021 AND id=$1 AND is_read AND NOT is_deleted", &[&draft]
+        ).await.unwrap(), 1);
+        owner.batch_execute(
+            "UPDATE mailboxes SET is_primary=false,user_id=9345012 WHERE id=9345021 AND user_id=9345011;
+             INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+             VALUES (9345021,9345011,'send_as',9345012),(9345021,9345011,'send_on_behalf',9345012),
+                    (9345022,9345011,'read',9345012)"
+        ).await.unwrap();
+        let before = owner.query_one(
+            "SELECT jmap_email_state,jmap_tag_state,used_bytes FROM mailboxes
+             WHERE id=9345021 AND user_id=9345012", &[]
+        ).await.unwrap();
+        store.reads.lock().unwrap().clear();
+        assert_selected_read_denied(&mut peer, &store, "send grants and read on a different mailbox").await;
+
+        owner.execute(
             "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
-         VALUES (9345021,9345011,'read',9345012)",
-        )
-        .await
-        .unwrap();
-    let allowed = say(&mut peer, "r FETCH 1 BODY.PEEK[2]\r\n", "r ").await;
-    assert!(allowed.contains("BODY[2] {4}\r\nb25l"), "{allowed}");
-    let refused = say(&mut peer, "n STORE 1 +FLAGS (\\Deleted)\r\n", "n ").await;
-    assert_eq!(refused, "n NO Store failed\r\n");
+             VALUES (9345021,9345011,'read',9345012)", &[]
+        ).await.unwrap();
+        let allowed = say(&mut peer, "r FETCH 1 BODY.PEEK[2]\r\n", "r ").await;
+        assert!(allowed.contains("BODY[2] {4}\r\nb25l") && allowed.ends_with("r OK FETCH completed\r\n"), "{allowed}");
+        assert_eq!(std::mem::take(&mut *store.reads.lock().unwrap()), [first.clone(), last.clone()]);
+        // The original draft received message UID 1 and membership UID 2.
+        let search = say(&mut peer, "u UID SEARCH UNSEEN\r\n", "u ").await;
+        assert_eq!(search, "* SEARCH 2\r\nu OK SEARCH completed\r\n");
+        let refused = say(&mut peer, "n STORE 1 +FLAGS (\\Deleted)\r\n", "n ").await;
+        assert_eq!(refused, "n NO Store failed\r\n");
+
+        // A grant for an already bound selection cannot authorize discovery
+        // or target APPEND, even while the attachment remains readable.
+        assert_eq!(say(&mut peer, "l LIST \"\" \"*\"\r\n", "l ").await, "l OK LIST completed\r\n");
+        assert_eq!(say(&mut peer, "t STATUS Empty (MESSAGES)\r\n", "t ").await, "t NO No such mailbox\r\n");
+        assert_eq!(say(&mut peer, "a APPEND Empty {4}\r\n", "+ ").await, "+ Ready for literal data\r\n");
+        assert_eq!(say(&mut peer, "test\r\n", "a ").await, "a NO No such mailbox\r\n");
+
+        owner.batch_execute(
+            "UPDATE tags SET parent_id=get_tag_id('Project',9345021)
+              WHERE mailbox_id=9345021 AND name='Empty';
+             UPDATE tags SET imap_expose=false WHERE mailbox_id=9345021 AND name='Project'"
+        ).await.unwrap();
+        assert_selected_read_denied(&mut peer, &store, "hidden ancestor").await;
+        owner.batch_execute(
+            "UPDATE tags SET imap_expose=true WHERE mailbox_id=9345021 AND name='Project';
+             INSERT INTO user_imap_settings(user_id,exposed_tag_ids)
+             VALUES (9345011,ARRAY[get_tag_id('Empty',9345021)])"
+        ).await.unwrap();
+        assert_selected_read_denied(&mut peer, &store, "actor did not subscribe to parent").await;
+        owner.batch_execute(
+            "UPDATE user_imap_settings SET exposed_tag_ids=ARRAY(
+                 SELECT id FROM tags WHERE mailbox_id=9345021 AND name IN ('Project','Empty','Dup'))
+              WHERE user_id=9345011;
+             UPDATE tags SET imap_name='Project' WHERE mailbox_id=9345021 AND name='Dup'"
+        ).await.unwrap();
+        assert_selected_read_denied(&mut peer, &store, "ambiguous ancestor").await;
+        owner.execute(
+            "UPDATE tags SET imap_name=NULL WHERE mailbox_id=9345021 AND name='Dup'", &[]
+        ).await.unwrap();
+        assert_eq!(say(&mut peer, "u UID SEARCH ALL\r\n", "u ").await,
+                   "* SEARCH 2\r\nu OK SEARCH completed\r\n");
+        assert_eq!(owner.execute(
+            "DELETE FROM mailbox_delegates WHERE mailbox_id=9345021 AND user_id=9345011 AND permission='read'", &[]
+        ).await.unwrap(), 1);
+        assert_selected_read_denied(&mut peer, &store, "revoked read on the bound mailbox").await;
+
+        owner.execute(
+            "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+             VALUES (9345021,9345011,'full_access',9345012)", &[]
+        ).await.unwrap();
+        assert_eq!(say(&mut peer, "u UID SEARCH UNSEEN\r\n", "u ").await,
+                   "* SEARCH 2\r\nu OK SEARCH completed\r\n");
+        assert_eq!(say(&mut peer, "s SELECT Project/Empty\r\n", "s ").await,
+                   "* OK [CLOSED] Previous mailbox closed\r\ns NO No such mailbox\r\n");
+        assert_eq!(say(&mut peer, "f FETCH 1 BODY.PEEK[2]\r\n", "f ").await,
+                   "f NO No mailbox selected\r\n");
+        assert!(store.reads.lock().unwrap().is_empty());
+        let after = owner.query_one(
+            "SELECT mb.jmap_email_state,mb.jmap_tag_state,mb.used_bytes,
+                    NOT m.is_read AND NOT m.is_deleted AND m.deleted_at IS NULL
+               FROM mailboxes mb JOIN messages m ON m.mailbox_id=mb.id
+              WHERE mb.id=9345021 AND mb.user_id=9345012 AND m.id=$1", &[&draft]
+        ).await.unwrap();
+        for field in 0..3 {
+            assert_eq!(before.get::<_, i64>(field), after.get::<_, i64>(field));
+        }
+        assert!(after.get::<_, bool>(3), "delegate PEEK and refused STORE changed flags");
+    }).catch_unwind().await;
     drop(peer);
     stop.send(true).unwrap();
     task.await.unwrap();
@@ -627,6 +699,9 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
         )
         .await
         .unwrap();
+    if let Err(error) = checks {
+        std::panic::resume_unwind(error);
+    }
 }
 
 // Prefix rows have no per-message side effects. The final UID uses the real
