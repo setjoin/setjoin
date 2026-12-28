@@ -1,15 +1,214 @@
-// store.svelte.test.ts — MeetStore structural pins (arch review #A12). These
-// three pins used to live in MeetApp.test.ts (raw-source-scanning
-// `MeetApp.svelte`) — they moved here verbatim (regex updated for class-
-// method syntax: `async openMeeting(...)` not `async function openMeeting`,
-// `this.foo` not bare `foo`) because the functions themselves moved into
-// MeetStore. The full behavioral suite (WS push reconciliation, view-FSM
-// transitions, the F1/F2a/F3/F5/D-1..D10/B3 scenarios) stays in
-// MeetApp.test.ts unchanged — it already exercises store.applyEvent and every
-// store method end-to-end through the rendered component (all 342 of those
-// tests kept passing, unmodified, across this refactor — the behavioral
-// lock this refactor's "byte-identical" requirement rests on).
-import { describe, it, expect } from 'vitest';
+// MeetStore admission races, LiveKit capture and structural pins (arch review #A12).
+import { mount, tick, unmount } from 'svelte';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import * as api from './api';
+import { MeetStore, type PreJoinChoice } from './store.svelte';
+
+// Exercise the real MeetRoom, including its fresh LiveKit Room on moveTo.
+const media = vi.hoisted(() => {
+	const connect = vi.fn<() => Promise<void>>();
+	const select = vi.fn<() => Promise<boolean>>();
+	const rooms: Room[] = [];
+	class Room {
+		constructor() { rooms.push(this); }
+		on() { return this; }
+		removeAllListeners() {}
+		switchActiveDevice = vi.fn(() => select());
+		connect = vi.fn(() => connect());
+		disconnect = vi.fn(async () => undefined);
+		localParticipant = {
+			setMicrophoneEnabled: vi.fn(async () => undefined),
+			setCameraEnabled: vi.fn(async () => undefined),
+			publishData: vi.fn(async () => undefined),
+		};
+	}
+	return { Room, rooms, connect, select };
+});
+
+vi.mock('livekit-client', async (importOriginal) => ({
+	...await importOriginal<typeof import('livekit-client')>(),
+	Room: media.Room,
+}));
+vi.mock('$lib/jmap/websocket', () => ({ subscribeEvent: () => () => {} }));
+vi.mock('$lib/components/meet/WhiteboardPanel.svelte', () => ({ default: () => null }));
+
+const choice: PreJoinChoice = {
+	micOn: true, camOn: true, codec: 'vp8', blurEnabled: false,
+	audioDeviceId: 'studio-mic', videoDeviceId: 'desk-camera',
+};
+const admission = { token: 'admission', wsPath: '/rtc', expiresAt: 'later' };
+
+function meeting(meetingId: number): api.Meeting {
+	return {
+		meetingId, slug: `review-${meetingId}`, title: 'Review', roomName: 'review', state: 'live',
+		locked: false, guestAllowed: false, scheduledStart: null, scheduledEnd: null,
+		chatChannelId: null, calendarEventId: null, ownerUserId: 1, createdAt: '', endedAt: null,
+		myRole: 'member', pendingJoinRequests: [], attendance: [], banned: [],
+		recordingEnabled: false, recordingActive: false, recordings: [],
+		breakoutsEnabled: false, breakouts: [], myBreakoutId: null, captionsEnabled: false, captionsOn: false,
+	};
+}
+
+function prejoin() {
+	const store = new MeetStore();
+	store.meeting = meeting(1);
+	store.view = 'prejoin';
+	return store;
+}
+
+describe('MeetStore admission and capture', () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		media.rooms.length = 0;
+		media.connect.mockReset();
+		media.select.mockReset();
+	});
+
+	it('ignores a duplicate submission and a late grant after component destruction', async () => {
+		const { default: MeetApp } = await import('$lib/components/meet/MeetApp.svelte');
+		const pending = Promise.withResolvers<api.JoinResult>();
+		const join = vi.spyOn(api, 'join').mockReturnValue(pending.promise);
+		let store!: MeetStore;
+		vi.spyOn(MeetStore.prototype, 'loadMeetings').mockImplementation(async function (this: MeetStore) {
+			store = this;
+		});
+		const owner = mount(MeetApp, { target: document.createElement('div') });
+		await tick();
+		store.meeting = meeting(1);
+		store.view = 'prejoin';
+		const first = store.handlePreJoin(choice);
+		const second = store.handlePreJoin({ ...choice, micOn: false });
+		await unmount(owner);
+		pending.resolve({ ...admission, meeting: meeting(1), recordingActive: true });
+		await Promise.all([first, second]);
+		expect(join).toHaveBeenCalledTimes(1);
+		expect(media.rooms).toHaveLength(0);
+		expect(store.meeting).toBeNull();
+		expect(store.savedChoice).toBeNull();
+		expect(store.recordingActive).toBe(false);
+	});
+
+	it('drops a stale locked response even after reopening the same meeting', async () => {
+		const store = prejoin();
+		const pending = Promise.withResolvers<api.JoinResult>();
+		vi.spyOn(api, 'join').mockReturnValue(pending.promise);
+		const knock = vi.spyOn(api, 'knock').mockRejectedValue(new Error('Unexpected knock'));
+		vi.spyOn(api, 'getMeeting').mockResolvedValue(meeting(1));
+		const first = store.handlePreJoin(choice);
+		await store.openMeeting(1);
+		pending.reject(new api.MeetError({ status: 403, code: 'BZ187', detail: 'Locked' }));
+		await first;
+		expect(knock).not.toHaveBeenCalled();
+		expect(store.view).toBe('prejoin');
+		expect(store.savedChoice).toBeNull();
+	});
+
+	it.each([true, false])('ignores a stale knock completion (success = %s)', async (success) => {
+		const store = prejoin();
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.knock>>>();
+		vi.spyOn(api, 'join').mockRejectedValue(new api.MeetError({ status: 403, code: 'BZ215', detail: 'Locked' }));
+		const knock = vi.spyOn(api, 'knock').mockReturnValue(pending.promise);
+		vi.spyOn(api, 'resolveSlug').mockResolvedValue(meeting(2));
+		const first = store.handlePreJoin(choice, true);
+		await vi.waitFor(() => expect(knock).toHaveBeenCalledWith(1, 'review-1'));
+		await store.openBySlug('review-2');
+		if (success) pending.resolve({ requestId: 1, secret: '' });
+		else pending.reject(new Error('Offline'));
+		await first;
+		expect(store.knockCreds).toBeNull();
+		expect(store.view).toBe('prejoin');
+		expect(store.meeting?.meetingId).toBe(2);
+	});
+
+	it('disconnects a pending room immediately and again if its handshake outlives the replacement', async () => {
+		const store = prejoin();
+		const pending = Promise.withResolvers<void>();
+		media.select.mockResolvedValue(true);
+		media.connect.mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
+		vi.spyOn(api, 'join').mockImplementation(async (id) => ({ ...admission, meeting: meeting(id), recordingActive: id === 1 }));
+		vi.spyOn(api, 'getMeeting').mockResolvedValue(meeting(2));
+		const first = store.handlePreJoin(choice);
+		await vi.waitFor(() => expect(media.connect).toHaveBeenCalledOnce());
+		const old = media.rooms[0];
+		await store.openMeeting(2);
+		expect(old.disconnect).toHaveBeenCalledOnce();
+		await store.handlePreJoin(choice);
+		const replacement = store.room;
+		expect(replacement?.room).toBe(media.rooms[1]);
+		pending.resolve();
+		await first;
+		expect(old.disconnect).toHaveBeenCalledTimes(2);
+		expect(old.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(true);
+		expect(old.localParticipant.setCameraEnabled).not.toHaveBeenCalledWith(true);
+		expect(store.room).toBe(replacement);
+		expect(store.meeting?.meetingId).toBe(2);
+		expect(store.recordingActive).toBe(false);
+		expect(store.view).toBe('in-room');
+	});
+
+	it('uses exact preview devices before capture on admission and on a breakout reconnect', async () => {
+		const store = prejoin();
+		media.select.mockResolvedValue(true);
+		media.connect.mockResolvedValue(undefined);
+		vi.spyOn(api, 'join').mockRejectedValue(new api.MeetError({ status: 403, code: 'BZ187', detail: 'Locked' }));
+		vi.spyOn(api, 'knock').mockResolvedValue({ requestId: 1, secret: '' });
+		await store.handlePreJoin(choice);
+		store.handleKnockAdmitted(admission, true, false, 'cc:1');
+		expect(media.rooms).toHaveLength(0);
+		store.confirmPendingAdmission();
+		await vi.waitFor(() => expect(store.view).toBe('in-room'));
+		await store.room?.moveTo('breakout', '/rtc');
+		expect(media.rooms).toHaveLength(2);
+		for (const room of media.rooms) {
+			expect(room.switchActiveDevice.mock.calls).toEqual([
+				['audioinput', choice.audioDeviceId, true], ['videoinput', choice.videoDeviceId, true],
+			]);
+			expect(room.switchActiveDevice.mock.invocationCallOrder[1]).toBeLessThan(room.connect.mock.invocationCallOrder[0]);
+			expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(true);
+			expect(room.localParticipant.setCameraEnabled).toHaveBeenCalledWith(true);
+		}
+	});
+
+	it('stops before connecting if the meeting ends during device selection', async () => {
+		const store = prejoin();
+		const pending = Promise.withResolvers<boolean>();
+		media.select.mockReturnValueOnce(pending.promise);
+		vi.spyOn(api, 'join').mockResolvedValue({ ...admission, meeting: meeting(1), recordingActive: false });
+		vi.spyOn(api, 'getMeeting').mockResolvedValue({ ...meeting(1), state: 'ended' });
+		const first = store.handlePreJoin(choice);
+		await vi.waitFor(() => expect(media.select).toHaveBeenCalledOnce());
+		store.applyEvent({ event: 'meeting_state', meetingId: 1, payload: { state: 'ended' } });
+		pending.resolve(true);
+		await first;
+		expect(media.select).toHaveBeenCalledOnce();
+		expect(media.connect).not.toHaveBeenCalled();
+		expect(media.rooms[0].disconnect).toHaveBeenCalledOnce();
+		expect(store.room).toBeNull();
+		expect(store.view).toBe('ended');
+	});
+
+	it('keeps receive-only capture off and leaves unselected devices at their defaults', async () => {
+		const store = prejoin();
+		media.connect.mockResolvedValue(undefined);
+		vi.spyOn(api, 'join').mockResolvedValue({ ...admission, meeting: meeting(1), recordingActive: false });
+		await store.handlePreJoin({ ...choice, micOn: false, camOn: false, audioDeviceId: null, videoDeviceId: null });
+		expect(store.view).toBe('in-room');
+		expect(media.select).not.toHaveBeenCalled();
+		expect(media.rooms[0].localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
+		expect(media.rooms[0].localParticipant.setCameraEnabled).toHaveBeenCalledWith(false);
+	});
+
+	it('fails closed if the selected device cannot be configured', async () => {
+		const store = prejoin();
+		media.select.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+		vi.spyOn(api, 'join').mockResolvedValue({ ...admission, meeting: meeting(1), recordingActive: false });
+		await store.handlePreJoin(choice);
+		expect(store.view).toBe('error');
+		expect(store.room).toBeNull();
+		expect(media.connect).not.toHaveBeenCalled();
+		expect(media.rooms[0].disconnect).toHaveBeenCalledOnce();
+	});
+});
 
 describe('MeetStore — structural pins', () => {
 	// F3 (structural, moved from MeetApp.test.ts): a meeting switch mid-room
