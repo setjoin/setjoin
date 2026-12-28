@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import SidecarControlPanel from '$lib/components/admin/sidecar-control/SidecarControlPanel.svelte';
 	import { Badge, Button, Dialog, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { authGeneration } from '$lib/stores/auth';
@@ -8,6 +9,8 @@
 	import {
 		extension, macroAudit, policies, reviewPin, reviewStatus, revokeApproval, type Approval
 	} from './governance';
+
+	let { sidecarControlEnabled = false }: { sidecarControlEnabled?: boolean } = $props();
 
 	const uid = $props.id();
 	const c = $derived(copy[$locale]);
@@ -158,6 +161,10 @@
 		</div>
 		<p>{c.boundary}</p>
 	</section>
+
+	{#if sidecarControlEnabled === true}
+		<SidecarControlPanel />
+	{/if}
 
 	<Dialog open={dialog !== null} title={dialog === 'approve' ? c.approve : c.question}
 		onClose={closeDialog} focusableBody={dialog !== 'approve'}>
