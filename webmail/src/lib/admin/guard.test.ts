@@ -52,8 +52,9 @@ describe('consoleForPath', () => {
 		expect(consoleForPath('/admin/xyz')).toBeNull();
 	});
 
-	it('returns null for non-admin path', () => {
-		expect(consoleForPath('/inbox')).toBeNull();
+	it.each(['/inbox', '/notes/canvas', '/settings/sessions'])('keeps %s outside admin navigation', (path) => {
+		expect(consoleForPath(path)).toBeNull();
+		expect(adminNavigation(['access'], ['roles.manage']).allowedPath(path)).toBe(false);
 	});
 
 	it('maps the read-only server version page through the client-updates prefix', () => {
@@ -93,8 +94,28 @@ describe('adminNavigation', () => {
 		['/admin/directory/address-book-policies', 'auth', 'identity.write', 'users.read'],
 		['/admin/compliance/journaling', 'mail', 'compliance.write', 'mail.pipeline'],
 		['/admin/compliance/recoverable-quotas', 'mail', 'compliance.write', 'compliance.read'],
-		['/admin/system/sidecars', 'system', 'apps.manage', 'apps.view']
-	] as const)('requires the console and page grant for %s', (path, id, grant, other) => {
+		['/admin/system/sidecars', 'system', 'apps.manage', 'apps.view'],
+		['/admin/migration/preflight', 'mail', 'mail.pipeline', 'exchange.assessment.read'],
+		['/admin/extensions/governance', 'system', 'apps.manage', 'apps.view'],
+		['/admin/system/recovery-status', 'system', 'backup.read', 'system.config'],
+		['/admin/system/workloads', 'system', 'system.config', 'apps.manage'],
+		['/admin/security/auth-profiles', 'auth', 'identity.write', 'users.read'],
+		['/admin/security/certificates', 'mail', 'mail.security', 'mail.pipeline'],
+		['/admin/compliance/dlp-policies', 'mail', 'compliance.write', 'mail.security'],
+		['/admin/directory/guests', 'access', 'guests.view', 'users.read'],
+		['/admin/directory/guests', 'access', 'guests.manage', 'roles.manage'],
+		['/admin/chat/federation-allowlist', 'access', 'federation.manage', 'chat.compliance_view'],
+		['/admin/security/agent-grants', 'access', 'roles.manage', 'audit.read'],
+		['/admin/security/agent-grants', 'access', 'access.policy_read', 'access.policy_write'],
+		['/admin/security/agent-grants', 'access', 'users.read', 'users.suspend'],
+		['/admin/system/release-lineage', 'system', 'system.config', 'office.view'],
+		['/admin/system/release-lineage', 'system', 'system.upgrade', 'apps.manage'],
+		['/admin/system/release-lineage', 'system', 'backup.read', 'backup.write'],
+		['/admin/system/release-lineage', 'system', 'mail.offline_policy', 'office.manage'],
+		['/admin/security/audit-log', 'logs', 'audit.read', 'audit.export']
+	] as const)('allows %s with %s and %s', (path, id, grant, other) => {
+		expect(consoleForPath(path)).toBe(id);
+		expect(adminNavigation([id], []).allowedPath(path)).toBe(false);
 		expect(adminNavigation([], [grant]).allowedPath(path)).toBe(false);
 		expect(adminNavigation([id], [other]).allowedPath(path)).toBe(false);
 		const nav = adminNavigation([id], [grant]);
