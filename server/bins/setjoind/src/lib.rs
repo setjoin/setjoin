@@ -34,6 +34,9 @@
 //! ```
 
 mod exchange_backend;
+#[cfg(feature = "route-tests")]
+#[doc(hidden)]
+pub use exchange_backend::mapi_store::{RetainedMapiStore, RetainedMapiTransport};
 mod exchange_protocols;
 pub use exchange_protocols::{
     parse_exchange_protocols, AuthAuthorityProtocolHost, ExchangeDenial, ExchangeHostProvider,

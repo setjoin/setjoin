@@ -2,6 +2,9 @@
 // The test host supplies Connect/Logon, a one-file stage and PostgreSQL
 // bindings. The adapters own ROP execution, handles and submission receipts.
 
+#[path = "ex13_07_mapi_store_pg_e2e/retained.rs"]
+mod retained;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, FutureExt};

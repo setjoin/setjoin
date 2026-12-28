@@ -372,6 +372,11 @@ macro_rules! live_account_sql {
     };
 }
 
+// The retained transport is a library fixture only. Stock HTTPS continues
+// to create an unbound, request-local transport in resolve().
+#[cfg(feature = "route-tests")]
+pub(crate) mod mapi_store;
+
 macro_rules! owner_write {
     ($tail:literal) => {
         concat!("WITH candidates AS MATERIALIZED (", live_account_sql!(),
