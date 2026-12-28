@@ -6,7 +6,7 @@
 -- reducers take the MAILBOX id as the account slot. A foreign mailbox is used to
 -- prove R3 scoping (a foreign tag id is notFound, never destroyed cross-tenant).
 BEGIN;
-SELECT plan(22);
+SELECT plan(28);
 
 SELECT mk_account('mbset')    AS mb  \gset
 SELECT mk_account('mbsetfgn') AS fmb \gset
@@ -115,15 +115,22 @@ SELECT is(
   'destroy: a system mailbox (Inbox) is notDestroyed (forbidden)'
 );
 
--- Test 13: a parent with a child cannot be destroyed (mailboxHasChild).
+-- Test 13a-b: if create wins, destroy must preserve the new child.
 INSERT INTO tags (mailbox_id, name, tag_type) VALUES (:mb, 'Parent', 'user');
 SELECT id AS parent_id FROM tags WHERE mailbox_id = :mb AND name = 'Parent' \gset
-INSERT INTO tags (mailbox_id, name, tag_type, parent_id) VALUES (:mb, 'Child', 'user', :parent_id);
+SELECT jmap_mailbox_set_create(:mb, jsonb_build_object('c',
+  jsonb_build_object('name', 'Child', 'parentId', :'parent_id')))
+  -> 'created' -> 'c' ->> 'id' AS child_id \gset
 SELECT is(
   (jmap_mailbox_set_destroy(:mb, ARRAY[:parent_id]::BIGINT[])
      -> 'notDestroyed' -> (:parent_id)::TEXT ->> 'type'),
   'mailboxHasChild',
   'destroy: a mailbox with a child is notDestroyed (mailboxHasChild)'
+);
+SELECT is(
+  (SELECT parent_id FROM tags WHERE mailbox_id = :mb AND id = :child_id),
+  :parent_id::BIGINT,
+  'destroy: the newly created child remains attached to its parent'
 );
 
 -- ── R3 SCOPING (divergent ids) ──────────────────────────────────────────────────
@@ -169,7 +176,6 @@ SELECT is(
   'update: self-parent is notUpdated (invalidProperties)');
 
 -- Test 19: set_update rejects a cycle (reparent a tag under its own descendant).
-SELECT id AS child_id FROM tags WHERE mailbox_id = :mb AND name = 'Child' \gset
 SELECT is(
   (jmap_mailbox_set_update(:mb, ('{"' || :parent_id || '":{"parentId":"' || :child_id || '"}}')::JSONB)
      -> 'notUpdated' -> (:parent_id)::TEXT ->> 'type'),
@@ -193,6 +199,44 @@ SELECT is(last_notify_event('tag:' || :pmb), 'mailbox_created',
 SELECT jmap_mailbox_set_update(:mb, ('{"' || :child_id || '":{"parentId":null}}')::JSONB);
 SELECT is((SELECT parent_id FROM tags WHERE id = :child_id), NULL,
   'update: parentId:null un-parents the folder to root');
+
+-- Test 23: if destroy wins (test 8), create must reject the missing parent.
+SELECT is(
+  (jmap_mailbox_set_create(:mb, jsonb_build_object('late',
+     jsonb_build_object('name', 'Late', 'parentId', :'empty_id')))
+     -> 'notCreated' -> 'late' ->> 'type'),
+  'invalidProperties',
+  'destroy first: a child cannot be created under the deleted tag'
+);
+
+-- Tests 24-27: pin the lock order in the loaded reducers. Sequential calls
+-- alone would also pass with compatible mailbox locks or an unlocked probe.
+WITH writers(fn) AS (
+  VALUES ('jmap_mailbox_set_create(bigint,jsonb)'::regprocedure),
+         ('jmap_mailbox_set_update(bigint,jsonb)'::regprocedure),
+         ('jmap_mailbox_set_destroy(bigint,bigint[])'::regprocedure)
+), defs AS (
+  SELECT fn, pg_get_functiondef(fn) AS body FROM writers
+)
+SELECT ok(
+  position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN body) > 0
+  AND position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN body)
+      < position('FROM tags' IN body),
+  fn::text || ' serializes the mailbox before inspecting tags'
+) FROM defs;
+
+WITH destroy AS (
+  SELECT pg_get_functiondef('jmap_mailbox_set_destroy(bigint,bigint[])'::regprocedure) AS body
+), locks AS (
+  SELECT body, position('FROM tags WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE' IN body) AS tag_lock
+  FROM destroy
+)
+SELECT ok(
+  tag_lock > 0
+  AND tag_lock < position('FROM message_tags' IN body)
+  AND tag_lock < position('FROM tags WHERE parent_id' IN body),
+  'destroy locks the scoped tag before checking membership and children'
+) FROM locks;
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -188,6 +188,10 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- All Mailbox/set phases lock the mailbox FOR UPDATE before touching tags
+-- (#481). This serializes parent validation, reparenting and destruction
+-- without upgrading a shared mailbox lock after taking tag locks.
+
 -- jmap_mailbox_set_create: create new user mailboxes (tags). A "mailbox" in this
 -- system is a TAG (a folder is a tag); creating one inserts a user tag
 -- (tag_type='user', imap_expose=TRUE) so it surfaces over IMAP + JMAP. System
@@ -211,7 +215,7 @@ DECLARE
   v_changed     BOOLEAN := FALSE;
   v_new_state   BIGINT;
 BEGIN
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Account not found'
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
@@ -320,7 +324,7 @@ DECLARE
   v_changed     BOOLEAN := FALSE;
   v_new_state   BIGINT;
 BEGIN
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Account not found'
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
@@ -329,8 +333,10 @@ BEGIN
   FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
   LOOP
     BEGIN
+      -- Block FK KEY SHARE from new children and message labels. Keep both
+      -- probes in later statements so they see writers we waited for.
       SELECT tag_type INTO v_tag_type
-      FROM tags WHERE id = v_id AND mailbox_id = p_mailbox_id;
+      FROM tags WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE;
 
       IF v_tag_type IS NULL THEN
         v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
@@ -406,7 +412,7 @@ DECLARE
   v_new_state   BIGINT;
   v_new_parent  BIGINT;
 BEGIN
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
   LOOP

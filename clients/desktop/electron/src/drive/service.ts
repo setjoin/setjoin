@@ -4,6 +4,7 @@
 // the auth story (C3/C14/C15 — see native/types.ts's DriveMirrorBridge doc):
 // The SPA or the packaged Windows session mints a Drive-scoped bearer.
 // Main renews it via POST /api/drive/native-token.
+import { randomUUID } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { DriveApiError, DriveHttp } from '../../../../../webmail/src/lib/drive/sync/protocol.js';
@@ -23,7 +24,9 @@ import {
 } from '../../../../../webmail/src/lib/sync/core/validate.js';
 import type { NativeBinding } from '../native.js';
 import { appKeyDbFile } from '../handlers/db.js';
-import type { PlannedDownload } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
+import {
+	createRootMarker, ROOT_MARKER_FILE_NAME, rootDirectoryName, serializeRootMarker, type PlannedDownload,
+} from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
 import type { RootSession, WindowsRoots } from './windowsRoot.js';
 import { FolderMirror, type FolderMirrorDeps } from './mirror.js';
 import type { HandlerMap } from '../handlers/db.js';
@@ -167,21 +170,27 @@ function nativeDbLike(native: NativeBinding): DbLike {
 	};
 }
 
-/** Legacy folder layout for non-Windows shells. Windows always uses an
- * explicitly chosen root, independent of the remote display name. */
-function sanitizeFolderName(name: string): string {
-	const cleaned = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-	return cleaned || 'space';
+// Match officeFamily in office/local.ts. Auto-checkout has a separate policy.
+const LOCAL_OFFICE_EXTENSIONS = new Set([
+	'.doc', '.docx', '.odt', '.rtf', '.xls', '.xlsx', '.ods', '.csv', '.ppt', '.pptx', '.odp',
+]);
+
+async function hasLegacyIndex(db: DbLike): Promise<boolean> {
+	for (const table of ['dc_meta', 'dc_nodes', 'dc_mirror', 'dc_outbound', 'dc_pending_revocations']) {
+		if ((await db.query(`SELECT 1 FROM ${table} LIMIT 1`)).length) return true;
+	}
+	return false;
 }
 
 export class MirrorService {
 	private index: SqlMirrorIndex | null = null;
 	private vaultLocked = false;
 	private token: string | null = null;
-	private accountId: number | null = null;
+	private accountId: number | string | null = null;
 	private tokenExpiresAt: number | null = null;
 	private serverOrigin: string;
 	private pendingSpaces: MirrorSpaceConfig[] = [];
+	private rootQueue = Promise.resolve();
 	private spaces = new Map<number, SpaceRuntime>();
 	private blockedSpaces = new Map<number, BlockedSpace>();
 	private paused = false;
@@ -218,7 +227,7 @@ export class MirrorService {
 	// ── bridge-facing API ──────────────────────────────────────────────────
 
 	async configure(cfg: { serverOrigin: string; spaces: MirrorSpaceConfig[] }): Promise<void> {
-		if (this.deps.windowsRoots && this.serverOrigin && this.serverOrigin !== cfg.serverOrigin) {
+		if (this.serverOrigin && this.serverOrigin !== cfg.serverOrigin) {
 			throw new Error('Drive origin changed');
 		}
 		this.serverOrigin = cfg.serverOrigin;
@@ -256,8 +265,14 @@ export class MirrorService {
 	}
 
 	private checkAccount(token: string): void {
-		if (!this.deps.windowsRoots) return;
 		const id = this.selfUserId(token);
+		// An opaque bearer has no reusable account identity. Isolate it to
+		// this one authenticated session and never persist the credential.
+		if (!this.deps.windowsRoots && token && !token.includes('.') &&
+			(this.accountId === null || (typeof this.accountId === 'string' && token === this.token))) {
+			this.accountId ??= randomUUID();
+			return;
+		}
 		if (!id || !Number.isSafeInteger(id) || id < 1 || (this.accountId !== null && id !== this.accountId)) {
 			this.token = null;
 			throw new Error('Drive account changed or unavailable');
@@ -316,7 +331,8 @@ export class MirrorService {
 			}
 		};
 		const mirror = await this.index.getMirror(nodeId);
-		if (!mirror || mirror.spaceId !== spaceId || mirror.materializedOfVersion !== null || !isOfficeEditPath(mirror.relPath)) {
+		if (!mirror || mirror.spaceId !== spaceId || mirror.materializedOfVersion !== null ||
+			!LOCAL_OFFICE_EXTENSIONS.has(path.extname(mirror.relPath).toLowerCase())) {
 			throw new Error('office-local: file is not an editable mirrored Office file');
 		}
 		const absolute = path.resolve(rt.root, mirror.relPath);
@@ -752,8 +768,79 @@ export class MirrorService {
 		}
 	}
 
-	private async reconcileSpaces(): Promise<void> {
-		if (!this.index) return;
+	// The shared node index can belong to only one server/account. Keep its
+	// owner and the selected paths in SQLCipher, and require the matching
+	// marker on disk even after deselection or a remote rename.
+	private async bindMirrorRoot(serverOrigin: string, spaceId: number, admitted: boolean): Promise<string> {
+		if (!this.index || this.accountId === null || !Number.isSafeInteger(spaceId) || spaceId < 1) {
+			throw new Error('Invalid Drive root identity');
+		}
+		const accountId = String(this.accountId);
+		const db = nativeDbLike(this.deps.native);
+		await fsp.mkdir(this.deps.mirrorBase, { recursive: true });
+		if (!(await fsp.lstat(this.deps.mirrorBase)).isDirectory()) throw new Error('Invalid Drive base');
+		const base = await fsp.realpath(this.deps.mirrorBase);
+		const [saved] = await db.query<{ v: string }>("SELECT v FROM dc_meta WHERE k = 'mirror-owner'");
+		if (!saved && await hasLegacyIndex(db)) throw new Error('Unattributed Drive index');
+		const owner: { serverOrigin: string; accountId: string; base: string; managerId: string } =
+			saved ? JSON.parse(saved.v) : { serverOrigin, accountId, base, managerId: randomUUID() };
+		if (owner.serverOrigin !== serverOrigin || owner.accountId !== accountId || owner.base !== base) {
+			throw new Error('Drive owner or base changed');
+		}
+		const id = String(spaceId);
+		const marker = createRootMarker({
+			serverOrigin, accountId, spaceId: id, rootObject: { kind: 'space', id },
+		}, owner.managerId);
+		if (!marker || marker.binding.serverOrigin !== serverOrigin) throw new Error('Invalid Drive binding');
+		const root = path.join(base, rootDirectoryName(marker.binding));
+		const markerPath = path.join(root, ROOT_MARKER_FILE_NAME);
+		const key = `mirror-root:${id}`;
+		const [known] = await db.query<{ v: string }>('SELECT v FROM dc_meta WHERE k = ?', [key]);
+		if (known && known.v !== root) throw new Error('Drive root changed');
+		if (!known && !admitted) throw new Error('Drive membership unavailable');
+
+		// Exclusive creation refuses unbound folders, including legacy data.
+		if (!known) await fsp.mkdir(root, { mode: 0o700 });
+		const directory = await fsp.lstat(root, { bigint: true });
+		if (!directory.isDirectory() || await fsp.realpath(root) !== root) throw new Error('Invalid Drive root');
+
+		// Distinct canonical direct children cannot nest. Check directory
+		// identity too, since bind mounts need not share a realpath.
+		for (const active of this.activeRoots()) {
+			const other = await fsp.realpath(active);
+			const sibling = await fsp.lstat(active, { bigint: true });
+			if (!sibling.isDirectory() || other !== active || other === root || path.dirname(other) !== base ||
+				(sibling.dev === directory.dev && sibling.ino === directory.ino)) {
+				throw new Error('Overlapping Drive roots');
+			}
+		}
+		const contents = serializeRootMarker(marker);
+		if (!known) {
+			await fsp.writeFile(markerPath, contents, { flag: 'wx', mode: 0o600 });
+			await this.index.transaction(async () => {
+				if (!saved) await db.exec("INSERT INTO dc_meta (k, v) VALUES ('mirror-owner', ?)", [JSON.stringify(owner)]);
+				await db.exec('INSERT INTO dc_meta (k, v) VALUES (?, ?)', [key, root]);
+			});
+		}
+		const stat = await fsp.lstat(markerPath);
+		if (!stat.isFile() || stat.nlink !== 1 || stat.size !== Buffer.byteLength(contents) ||
+			await fsp.readFile(markerPath, 'utf8') !== contents) throw new Error('Drive root marker changed');
+		const current = await fsp.lstat(root, { bigint: true });
+		if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino ||
+			await fsp.realpath(root) !== root) throw new Error('Drive root changed');
+		return root;
+	}
+
+	private reconcileSpaces(): Promise<void> {
+		if (this.deps.windowsRoots) return this.applySpaces();
+		// Concurrent configure/token handoffs must not race binding and watcher registration.
+		const pending = this.rootQueue.then(() => this.applySpaces());
+		this.rootQueue = pending.catch(() => {});
+		return pending;
+	}
+
+	private async applySpaces(): Promise<void> {
+		if (!this.index || this.shutdown.signal.aborted) return;
 		const wanted = new Set(this.pendingSpaces.map((s) => s.spaceId));
 		for (const [id, rt] of this.spaces) {
 			if (!wanted.has(id)) {
@@ -845,13 +932,7 @@ export class MirrorService {
 					current: () => !this.shutdown.signal.aborted && this.serverOrigin === checkedOrigin &&
 						this.selfUserId() === userId && this.pendingSpaces.some((s) =>
 							s.spaceId === cfg.spaceId && s.acceptUnmanagedAclRisk === true),
-				}, async () => {
-					const db = nativeDbLike(this.deps.native);
-					for (const table of ['dc_meta', 'dc_nodes', 'dc_mirror', 'dc_outbound', 'dc_pending_revocations']) {
-						if ((await db.query(`SELECT 1 FROM ${table} LIMIT 1`)).length) return true;
-					}
-					return false;
-				});
+				}, () => hasLegacyIndex(nativeDbLike(this.deps.native)));
 				if (!selected) {
 					cfg.acceptUnmanagedAclRisk = false;
 					this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name });
@@ -859,10 +940,21 @@ export class MirrorService {
 				}
 				selection = selected;
 			}
-			const root = selection?.root ?? path.join(this.deps.mirrorBase, sanitizeFolderName(name));
-			if (!selection) await fsp.mkdir(root, { recursive: true });
+			const root = selection ? selection.root
+				: await this.bindMirrorRoot(checkedOrigin, cfg.spaceId, !!remoteSpace).catch(() => null);
+			const current = () => !this.shutdown.signal.aborted && this.token === checkedToken &&
+				this.serverOrigin === checkedOrigin && this.pendingSpaces.includes(cfg);
+			if (!current()) return;
+			if (!root) {
+				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name });
+				continue;
+			}
 			const mirror = new FolderMirror({ root, selection, spaceId: cfg.spaceId, http, index: this.index, readdirFn: this.deps.mirrorReaddirFn });
 			await mirror.start();
+			if (!current()) {
+				await mirror.stop();
+				return;
+			}
 			const excludes = cfg.excludes;
 			const engine = new SyncEngine({
 				http,
@@ -1267,11 +1359,8 @@ export class MirrorService {
 		return scope && scope.serverOrigin === this.serverOrigin && scope.userId === this.selfUserId() ? scope : null;
 	}
 
-	/** Decodes the `uid` claim off the current bearer JWT for chmod
-	 *  self-exclusion and the local recovery namespace. The authenticated server enforces the lock
-	 *  regardless (LR-6), so a malformed/foreign token just means every hard
-	 *  lock chmods (the safe default: never silently skip a real foreign
-	 *  lock because self-identity was unknown). */
+	/** Decode the bearer uid for local binding, recovery and lock self-exclusion.
+	 *  The server authenticates the bearer on the membership request. */
 	private selfUserId(token = this.token): number | null {
 		if (!token) return null;
 		try {

@@ -1,25 +1,31 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, rename, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '../../../../../webmail/src/lib/drive/sync/types.js';
+import { ROOT_MARKER_FILE_NAME } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
 import type { NativeBinding } from '../native.js';
 import { MirrorService, TRAY_STRINGS, makeDriveMirrorHandlers, normalizeLocale } from './service.js';
 import { WindowsRoots } from './windowsRoot.js';
+import { FolderMirror } from './mirror.js';
 import { FakeDriveServer } from './testing/fakeDriveServer.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
-/** An unsigned JWT-shaped string carrying only the `uid` claim (self.ts
- *  decodes it for chmod self-exclusion — no signature verification needed
- *  for that informational read). */
+/** The fake server accepts this JWT-shaped bearer with a stable account ID. */
 function fakeJwt(uid: number): string {
 	const payload = Buffer.from(JSON.stringify({ uid })).toString('base64url');
 	return `h.${payload}.s`;
+}
+
+function rootOf(service: MirrorService, spaceId = 1): string {
+	const root = service.activeRoot(spaceId);
+	if (!root) throw new Error(`Missing mirror for space ${spaceId}`);
+	return root;
 }
 
 function fakeFetch(spaces: Array<{
@@ -280,7 +286,7 @@ describe('MirrorService', () => {
 			aclMode: 'acl',
 			unmanagedAclRiskAccepted: false,
 		})]);
-		await expect(stat(path.join(mirrorBase, 'Restricted'))).rejects.toThrow();
+		expect(await readdir(mirrorBase)).toEqual([]);
 
 		await svc.configure({
 			serverOrigin: 'http://gw',
@@ -292,7 +298,7 @@ describe('MirrorService', () => {
 			state: 'idle',
 			unmanagedAclRiskAccepted: true,
 		})]);
-		await expect(stat(path.join(mirrorBase, 'Restricted'))).resolves.toBeTruthy();
+		expect((await stat(rootOf(svc))).isDirectory()).toBe(true);
 	});
 
 	it('vault-locked: native.dbOpen throwing degrades every space to vault-locked, never throws itself', async () => {
@@ -362,7 +368,7 @@ describe('MirrorService', () => {
 		await svc.refreshToken('tok-1', new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 		await svc.openRoot(1);
-		expect(openPath).toHaveBeenCalledWith(path.join(mirrorBase, 'Team Space'));
+		expect(openPath).toHaveBeenCalledWith(rootOf(svc));
 	});
 
 	it('removing a space from configure() stops it but leaves its files on disk', async () => {
@@ -381,10 +387,11 @@ describe('MirrorService', () => {
 		await flush();
 		expect((await svc.status()).perSpace).toHaveLength(1);
 
+		const root = rootOf(svc);
 		await svc.configure({ serverOrigin: 'http://gw', spaces: [] });
 		expect((await svc.status()).perSpace).toHaveLength(0);
 		const { existsSync } = await import('node:fs');
-		expect(existsSync(path.join(mirrorBase, 'Team Space'))).toBe(true); // un-mirroring never deletes
+		expect(existsSync(root)).toBe(true); // un-mirroring never deletes
 	});
 });
 
@@ -418,6 +425,104 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		return svc;
 	}
 
+	it('does not adopt an unattributed index or its display-name folder', async () => {
+		const native = sqliteBackedNative();
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+			fetchFn: fakeFetch([{ id: 1, name: 'Legacy' }]),
+		});
+		try {
+			await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+			await mkdir(path.join(mirrorBase, 'Legacy'));
+			native.db.prepare("INSERT INTO dc_mirror(node_id,space_id,rel_path) VALUES(7,1,'old.txt')").run();
+			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			expect(svc.activeRoots()).toEqual([]);
+			expect((await svc.status()).perSpace[0].state).toBe('policy-blocked');
+			expect(await readdir(mirrorBase)).toEqual(['Legacy']);
+			expect(native.db.prepare('SELECT rel_path FROM dc_mirror').all()).toEqual([{ rel_path: 'old.txt' }]);
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
+	it('isolates colliding display names and uploads a local creation only to its own space', async () => {
+		const native = sqliteBackedNative();
+		const server = new FakeDriveServer();
+		const names = ['A/B', 'A:B', 'A/B', '.', '..'];
+		const spaces = names.map((name, i) => {
+			server.addSpace(i + 1, name);
+			return { spaceId: i + 1, excludes: [], acceptUnmanagedAclRisk: true };
+		});
+		const created: number[] = [];
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+			fetchFn: wrapFakeDriveForService(server, async (body, _init, forward) => {
+				created.push(body.spaceId);
+				return forward();
+			}),
+		});
+		const serverOrigin = 'http://gw';
+		const expires = new Date(Date.now() + 3_600_000).toISOString();
+		try {
+			await mkdir(path.join(mirrorBase, 'A_B'));
+			await svc.configure({ serverOrigin, spaces });
+			await Promise.all([svc.refreshToken(fakeJwt(1), expires), svc.refreshToken(fakeJwt(1), expires)]);
+			const roots = spaces.map(({ spaceId }) => rootOf(svc, spaceId));
+			const base = await realpath(mirrorBase);
+			expect(new Set(roots).size).toBe(spaces.length);
+			expect(roots).not.toContain(path.join(base, 'A_B'));
+			for (const root of roots) {
+				expect(await realpath(root)).toBe(root);
+				expect(path.dirname(root)).toBe(base);
+			}
+			await svc.resync();
+			await writeFile(path.join(roots[0], 'private.txt'), 'only space 1');
+			await expect.poll(async () => {
+				await svc.resync();
+				return created;
+			}, { timeout: 4500 }).toEqual([1]);
+			await svc.resync();
+			expect(created).toEqual([1]);
+			await expect(svc.configure({ serverOrigin: 'http://other', spaces })).rejects.toThrow('origin');
+			await expect(svc.refreshToken(fakeJwt(2), expires)).rejects.toThrow('account');
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
+	it.each(['same', 'nested', 'foreign marker'])('refuses a %s root before starting another watcher', async (scenario) => {
+		const native = sqliteBackedNative();
+		const svc = await bootSpace(native, fakeFetch([{ id: 1, name: 'One' }, { id: 2, name: 'Two' }]));
+		const spaces = [1, 2].map((spaceId) => ({ spaceId, excludes: [], acceptUnmanagedAclRisk: true }));
+		const serverOrigin = 'http://gw';
+		const start = vi.spyOn(FolderMirror.prototype, 'start');
+		try {
+			await svc.configure({ serverOrigin, spaces });
+			const first = rootOf(svc);
+			const second = rootOf(svc, 2);
+			await svc.configure({ serverOrigin, spaces: [spaces[0]] });
+			if (scenario === 'foreign marker') {
+				await writeFile(path.join(second, ROOT_MARKER_FILE_NAME), await readFile(path.join(first, ROOT_MARKER_FILE_NAME)));
+			} else {
+				// Preserve the second space's valid marker in the nested target.
+				const saved = scenario === 'nested' ? path.join(first, 'nested') : second + '-saved';
+				await rename(second, saved);
+				await symlink(scenario === 'same' ? first : saved, second, 'dir');
+			}
+			start.mockClear();
+			await svc.configure({ serverOrigin, spaces });
+			expect(start).not.toHaveBeenCalled();
+			expect(svc.activeRoots()).toEqual([first]);
+			expect((await svc.status()).perSpace).toContainEqual(expect.objectContaining({ spaceId: 2, state: 'policy-blocked' }));
+		} finally {
+			start.mockRestore();
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
 	it.each([false, true])('recovers an observed copy after restart and discards it on confirmed revocation (%s)', async confirmedRevocation => {
 		const native = sqliteBackedNative();
 		const created: string[] = [];
@@ -430,8 +535,9 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			}
 			return fakeFetchWithLocks(admitted ? [{ id: 1, name: spaceName }] : [], { locks: [] }, [])(input, init);
 		};
-		const root = path.join(mirrorBase, 'Team Space');
-		await mkdir(root, { recursive: true });
+		const initial = await bootSpace(native, fetch);
+		const root = rootOf(initial);
+		await initial.stop();
 		await writeFile(path.join(root, 'untouched.txt'), 'equal content');
 		await writeFile(path.join(root, 'source.txt'), 'equal content');
 		const first = await bootSpace(native, fetch);
@@ -450,23 +556,26 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		} finally {
 			await first.stop();
 		}
-		// A reconfigured root may contain an unrelated file with exactly the
-		// journaled relative name. Its contents were never observed.
+		// A rename must never redirect replay to an unrelated display-name folder.
 		spaceName = 'Renamed Space';
 		await mkdir(path.join(mirrorBase, spaceName));
 		await writeFile(path.join(mirrorBase, spaceName, 'copy.txt'), 'other root');
+		await rename(root, root + '-saved');
+		await mkdir(root);
+		await writeFile(path.join(root, 'copy.txt'), 'unbound replacement');
 		const relocated = await bootSpace(native, fetch);
 		try {
-			await relocated.resync(1);
+			expect(relocated.activeRoots()).toEqual([]);
 			expect(created).toEqual([]);
 		} finally {
 			await relocated.stop();
 		}
-		spaceName = 'Team Space';
+		await rename(root, root + '-unbound');
+		await rename(root + '-saved', root);
 		for (const [uid, origin] of [[2, 'http://gw'], [1, 'http://other']] as const) {
 			const foreign = await bootSpace(native, fetch, uid, origin);
 			try {
-				await foreign.resync(1);
+				expect(foreign.activeRoots()).toEqual([]);
 				expect(created).toEqual([]);
 			} finally {
 				await foreign.stop();
@@ -486,6 +595,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		admitted = true;
 		const resumed = await bootSpace(native, fetch);
 		try {
+			expect(rootOf(resumed)).toBe(root);
 			await resumed.resync(1);
 			expect(created).toEqual(confirmedRevocation ? [] : ['copy.txt']);
 			const copy = native.db.prepare("SELECT node_id FROM dc_mirror WHERE rel_path='copy.txt'").get();
@@ -498,9 +608,6 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 
 	it('keeps the remote node ID for an observed atomic rename across quit inside the pairing window', async () => {
 		const native = sqliteBackedNative();
-		const root = path.join(mirrorBase, 'Team Space');
-		await mkdir(root);
-		await writeFile(path.join(root, 'before'), 'content');
 		const requests: string[] = [];
 		const base = fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], { locks: [] }, []);
 		const fetch: FetchLike = (input, init) => {
@@ -508,6 +615,10 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			if (url.pathname.endsWith('/nodes') && init?.method === 'POST') requests.push('create');
 			return base(input, init);
 		};
+		const initial = await bootSpace(native, fetch);
+		const root = rootOf(initial);
+		await initial.stop();
+		await writeFile(path.join(root, 'before'), 'content');
 		const first = await bootSpace(native, fetch);
 		await first.setPaused(true);
 		try {
@@ -548,7 +659,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			}
 			return base(input, init);
 		});
-		const root = path.join(mirrorBase, 'Team Space');
+		const root = rootOf(first);
 		await writeFile(path.join(root, 'retry.txt'), 'pending');
 		await symlink(path.join(root, 'retry.txt'), path.join(root, 'observed-link'));
 		await expect.poll(() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link'").get(),
@@ -761,7 +872,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		});
 
 		const first = await bootSpace(native, firstFetch);
-		const root = path.join(mirrorBase, 'Team Space');
+		const root = rootOf(first);
 		await writeFile(path.join(root, 'retry.txt'), 'pending local bytes');
 		await symlink(path.join(root, 'retry.txt'), path.join(root, 'observed-link-1'));
 		await expect.poll(
@@ -850,7 +961,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		});
 
 		const first = await bootSpace(native, firstFetch);
-		const root = path.join(mirrorBase, 'Team Space');
+		const root = rootOf(first);
 		await writeFile(path.join(root, 'shared.txt'), 'local writer bytes');
 		await symlink(path.join(root, 'shared.txt'), path.join(root, 'observed-link-1'));
 		await expect.poll(
@@ -954,7 +1065,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		});
 
 		const first = await bootSpace(native, firstFetch);
-		const root = path.join(mirrorBase, 'Team Space');
+		const root = rootOf(first);
 		await writeFile(path.join(root, 'slow.txt'), 'local slow bytes');
 		await symlink(path.join(root, 'slow.txt'), path.join(root, 'observed-link-1'));
 		await expect.poll(
@@ -1028,7 +1139,6 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const native = sqliteBackedNative();
 		const server = new FakeDriveServer();
 		server.addSpace(1, 'Team Space');
-		const root = path.join(mirrorBase, 'Team Space');
 
 		// Pre-create locked.xlsx on the server so local create hits BZ260.
 		await server.fetch('/nodes', {
@@ -1038,7 +1148,6 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		});
 
 		// Simulate an OS-locked local file (e.g. held open in Excel) during conflict move.
-		const { FolderMirror } = await import('./mirror.js');
 		const origMove = FolderMirror.prototype.moveLocalExclusive;
 		const spy = vi.spyOn(FolderMirror.prototype, 'moveLocalExclusive').mockImplementation(async function (this: InstanceType<typeof FolderMirror>, oldRel, newRel) {
 			if (oldRel === 'locked.xlsx') {
@@ -1050,6 +1159,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		});
 
 		const svc = await bootSpace(native, wrapFakeDriveForService(server));
+		const root = rootOf(svc);
 		try {
 			await writeFile(path.join(root, 'locked.xlsx'), 'open in excel');
 			await writeFile(path.join(root, 'other.txt'), 'unlocked sibling');
@@ -1077,7 +1187,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const state = { locks: [] as LockRowFixture[] };
 		const svc = await bootSpace(native, fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], state, []));
 
-		const filePath = path.join(mirrorBase, 'Team Space', 'readme.txt');
+		const filePath = path.join(rootOf(svc), 'readme.txt');
 		await writeFile(filePath, 'hello');
 		native.db
 			.prepare(
@@ -1112,7 +1222,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const state = { locks: [] as LockRowFixture[] };
 		const svc = await bootSpace(native, fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], state, []));
 
-		const filePath = path.join(mirrorBase, 'Team Space', 'plan.txt');
+		const filePath = path.join(rootOf(svc), 'plan.txt');
 		await writeFile(filePath, 'hi');
 		native.db
 			.prepare(
@@ -1201,7 +1311,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const state = { locks: [] as LockRowFixture[] };
 		const svc = await bootSpace(native, fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], state, []));
 
-		const filePath = path.join(mirrorBase, 'Team Space', 'readme.txt');
+		const filePath = path.join(rootOf(svc), 'readme.txt');
 		await writeFile(filePath, 'hello');
 		native.db
 			.prepare(
@@ -1261,7 +1371,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 
-		const filePath = path.join(mirrorBase, 'Team Space', 'report.xlsx');
+		const filePath = path.join(rootOf(svc), 'report.xlsx');
 		native.db
 			.prepare(
 				`INSERT INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
@@ -1287,7 +1397,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		now.mockRestore();
 	});
 
-	it('a non-office extension never fires a soft lock', async () => {
+	it.each(['notes.txt', 'report.CSV', 'letter.rtf'])('never requests a soft lock for edits to %s', async (file) => {
 		const native = sqliteBackedNative();
 		const state = { locks: [] as LockRowFixture[] };
 		const lockPutCalls: Array<{ nodeId: number; body: unknown }> = [];
@@ -1305,38 +1415,47 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 
-		const filePath = path.join(mirrorBase, 'Team Space', 'notes.txt');
-		native.db
-			.prepare(
+		try {
+			const filePath = path.join(rootOf(svc), file);
+			native.db.prepare(
 				`INSERT INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
-				 VALUES (23, 1, 'notes.txt', 'initial-sha', 0, 0, 1, NULL)`
-			)
-			.run();
-		await writeFile(filePath, 'v1');
-		await svc.resync(1);
-		expect(lockPutCalls).toEqual([]);
+				 VALUES (23, 1, ?, 'initial-sha', 0, 0, 1, NULL)`,
+			).run(file);
+			await writeFile(filePath, 'v1');
+			await svc.resync(1);
+			expect(lockPutCalls).toEqual([]);
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
 	});
 
 	it.each([
-		{
-			name: 'opens an Office file only after server policy authorization and never accepts a renderer path',
+		...['report.docx', 'report.CSV', 'letter.rtf'].map((file) => ({
+			name: `opens ${file} only after server authorization using the indexed path`, file,
 			localBytes: 'x', baseVersionId: 1, error: null,
+		})),
+		{
+			name: 'rejects checkout-only extensions before requesting local authorization', file: 'drawing.dwg',
+			localBytes: 'x', baseVersionId: 1, error: 'not an editable mirrored Office file',
 		},
 		{
-			name: 'refuses to open an Office file with a same-size local edit',
+			name: 'refuses to open an Office file with a same-size local edit', file: 'report.docx',
 			localBytes: 'y', baseVersionId: 1, error: 'local content differs from the synced version',
 		},
 		{
-			name: 'refuses to open an Office file when the mirrored base version is stale',
+			name: 'refuses to open an Office file when the mirrored base version is stale', file: 'report.docx',
 			localBytes: 'x', baseVersionId: 2, error: 'mirrored version is stale',
 		},
-	])('$name', async ({ localBytes, baseVersionId, error }) => {
+	])('$name', async ({ file, localBytes, baseVersionId, error }) => {
 		const native = sqliteBackedNative();
 		const opened: Array<{ appId: string; filePath: string }> = [];
+		let authorizations = 0;
 		const baseFetch = fakeFetch([{ id: 1, name: 'Team Space' }]);
 		const fetchFn: FetchLike = async (input, init) => {
 			const url = new URL(input);
 			if (url.pathname.endsWith('/files/23/office/local-open')) {
+				authorizations++;
 				expect(init?.headers).toEqual({ Authorization: expect.stringContaining('h.'), 'Content-Type': 'application/json' });
 				expect(JSON.parse(String(init?.body))).toEqual({ appId: 'libreoffice', deviceId: 'd' });
 				return jsonResponse({ accepted: true, baseVersionId });
@@ -1364,9 +1483,9 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			const syncedSha = createHash('sha256').update('x').digest('hex');
 			native.db.prepare(
 				`INSERT INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
-				 VALUES (23, 1, 'report.docx', ?, 1, 0, 1, NULL)`,
-			).run(syncedSha);
-			const expected = path.join(mirrorBase, 'Team Space', 'report.docx');
+				 VALUES (23, 1, ?, ?, 1, 0, 1, NULL)`,
+			).run(file, syncedSha);
+			const expected = path.join(rootOf(svc), file);
 			await writeFile(expected, localBytes);
 
 			const open = svc.openLocalOffice(1, 23, 'libreoffice');
@@ -1378,6 +1497,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 				expect(opened).toEqual([]);
 				expect(await readFile(expected, 'utf8')).toBe(localBytes);
 			}
+			expect(authorizations).toBe(file === 'drawing.dwg' ? 0 : 1);
 		} finally {
 			await svc.stop();
 			native.db.close();
@@ -1386,8 +1506,6 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 
 	it('runPass preserves replayStoppedChanges until scanLocal commits an unresolved inbound move and retires its stopped-watch row', async () => {
 		const native = sqliteBackedNative();
-		const spaceDir = path.join(mirrorBase, 'Team Space');
-		await mkdir(spaceDir, { recursive: true });
 		const sibBytes = Buffer.from('captured sib');
 		const sibSha = createHash('sha256').update(sibBytes).digest('hex');
 		const afterBytes = Buffer.from('after recover');
@@ -1422,6 +1540,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		await svcBoot.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svcBoot.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await svcBoot.resync(1);
+		const spaceDir = rootOf(svcBoot);
 		await svcBoot.stop();
 
 		const idCommitFail = '94949494-9494-4949-8949-949494949494';
@@ -1485,8 +1604,6 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 
 	it('runPass refuses syncOnce outbound uploads while unresolved inbound moves leave dc_mirror pointing at oldRelPath', async () => {
 		const native = sqliteBackedNative();
-		const spaceDir = path.join(mirrorBase, 'Team Space');
-		await mkdir(spaceDir, { recursive: true });
 		const sibBytes = Buffer.from('captured sib');
 		const sibSha = createHash('sha256').update(sibBytes).digest('hex');
 		const versionBodies: Array<{ nodeId: number; contentSha256: string }> = [];
@@ -1516,6 +1633,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		await svcBoot.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svcBoot.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await svcBoot.resync(1);
+		const spaceDir = rootOf(svcBoot);
 		await svcBoot.stop();
 
 		const idHold = '9c9c9c9c-9c9c-49c9-89c9-9c9c9c9c9c9c';
@@ -1581,7 +1699,6 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 
 	it('runPass does not wedge syncOnce when a descendant directory raises persistent readdir EACCES', async () => {
 		const native = sqliteBackedNative();
-		const spaceDir = path.join(mirrorBase, 'Team Space');
 		const createdNames: string[] = [];
 		const trashedNodeIds: number[] = [];
 		const baseFetch = fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], { locks: [] }, []);
@@ -1617,6 +1734,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		await svcBoot.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svcBoot.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await svcBoot.resync(1);
+		const spaceDir = rootOf(svcBoot);
 		await svcBoot.stop();
 
 		await mkdir(path.join(spaceDir, 'restricted'), { recursive: true });

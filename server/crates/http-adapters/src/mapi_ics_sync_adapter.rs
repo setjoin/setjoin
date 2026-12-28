@@ -54,6 +54,13 @@ pub struct PendingSync {
     pub delta: Delta,
 }
 
+impl PendingSync {
+    fn download(floor: &SyncState, state: SyncState, limit: usize) -> Result<Self, Error> {
+        let delta = floor.download_delta_to(&state, limit)?;
+        Ok(Self { state, delta })
+    }
+}
+
 /// Selected by the host for this transport. A configuration identifies one
 /// replica and synchronization filter across reconnects.
 pub struct SyncBatch<'a> {
@@ -80,15 +87,6 @@ pub struct SyncStream<'a> {
 pub struct OstUpload<'a> {
     pub capability: MutateCapability,
     pub changes: &'a [OstChange<'a>],
-}
-
-impl OstUpload<'_> {
-    fn has_mutations(&self) -> bool {
-        // A matching offline delete of an already removed target is a no-op.
-        self.changes
-            .iter()
-            .any(|change| change.current_key.is_some())
-    }
 }
 
 /// Durable checkpoint and independently refreshed authority for this read.
@@ -140,29 +138,16 @@ impl SyncCommit<'_> {
     /// Validate the proposed transaction result before saving it. A real
     /// mutation must extend the remote page, including any sparse CN holes.
     pub fn prepare(&self, successor: SyncState) -> Result<PendingSync, HostError> {
-        if self.upload.as_ref().is_some_and(OstUpload::has_mutations) {
-            self.snapshot
-                .delta_to(&successor)
-                .map_err(HostError::Sync)?;
-        } else if &successor != self.snapshot {
-            return Err(HostError::Sync(Error::InvalidWatermark(
-                WatermarkError::FloorMismatch,
-            )));
-        }
-        if let Some(upload) = &self.upload {
-            for change in upload.changes {
-                let item = change.item;
-                let expected = match change.operation {
-                    OstOperation::Edit => successor.idset_given(),
-                    OstOperation::Delete => successor.retired_ids(),
-                };
-                if !expected.contains(item.replica, item.counter) {
-                    return Err(HostError::Sync(Error::InvalidWatermark(
-                        WatermarkError::IdRegression,
-                    )));
-                }
+        let Some(upload) = &self.upload else {
+            if &successor != self.snapshot {
+                return Err(HostError::Sync(Error::InvalidWatermark(
+                    WatermarkError::FloorMismatch,
+                )));
             }
-        }
+            return PendingSync::download(self.floor, successor, self.limit)
+                .map_err(HostError::Sync);
+        };
+        validate_upload_result(self.snapshot, &successor, upload.changes).map_err(HostError::Sync)?;
         // The keys describe the pre-write snapshot, never the new versions.
         let delta = self.floor.delta_to(&successor).map_err(HostError::Sync)?;
         check_limit(&delta, self.limit).map_err(HostError::Sync)?;
@@ -171,6 +156,31 @@ impl SyncCommit<'_> {
             delta,
         })
     }
+}
+
+fn validate_upload_result(
+    snapshot: &SyncState,
+    successor: &SyncState,
+    changes: &[OstChange<'_>],
+) -> Result<(), Error> {
+    // A matching offline delete of an already removed target is a no-op.
+    if changes.iter().any(|change| change.current_key.is_some()) {
+        snapshot.delta_to(successor)?;
+    } else if successor != snapshot {
+        return Err(Error::InvalidWatermark(WatermarkError::FloorMismatch));
+    }
+    for change in changes {
+        let item = change.item;
+        let expected = match change.operation {
+            OstOperation::Edit => successor.idset_given(),
+            // Retirement also covers moves and filter exclusions.
+            OstOperation::Delete => successor.deleted_ids(),
+        };
+        if !expected.contains(item.replica, item.counter) {
+            return Err(Error::InvalidWatermark(WatermarkError::IdRegression));
+        }
+    }
+    Ok(())
 }
 
 /// Serialize one stream through delivery, including across transports. Check
@@ -413,6 +423,9 @@ fn prepare(
     changes: &[OstChange<'_>],
     limit: usize,
 ) -> Result<PendingSync, Error> {
+    if changes.is_empty() {
+        return PendingSync::download(&state, next, limit);
+    }
     if changes.len() > limit {
         return Err(Error::TooManyIds);
     }
@@ -702,6 +715,7 @@ mod tests {
     struct Store {
         saved: Watermark,
         page: Page,
+        delivered: Option<Delta>,
         delivery_error: Option<HostError>,
         commit_error: Option<HostError>,
         calls: Vec<&'static str>,
@@ -716,6 +730,7 @@ mod tests {
                     current: stream()?.authority,
                 },
                 page: Page { next, more: false },
+                delivered: None,
                 delivery_error: None,
                 commit_error: None,
                 calls: Vec::new(),
@@ -759,7 +774,9 @@ mod tests {
         ) -> Result<(), HostError> {
             assert_eq!(pending.state, self.page.next);
             self.calls.push("deliver");
-            self.delivery_error.take().map_or(Ok(()), Err)
+            self.delivery_error.take().map_or(Ok(()), Err)?;
+            self.delivered = Some(pending.delta.clone());
+            Ok(())
         }
 
         async fn compare_and_swap(
@@ -926,6 +943,78 @@ mod tests {
             refused(reply, status).await;
             assert!(!looked_up && store.calls.is_empty());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloads_budget_read_and_unread_ids_alongside_content() -> Result<(), Refusal> {
+        let floor = SyncState::new(SCOPE, &[range(1, 1)], &[range(1, 2)], &[])?
+            .with_read_state(7, &[range(1, 1)])?;
+        for (cn, last, limit) in [(1, 2, 2), (2, 3, 3)] {
+            let next = SyncState::new(SCOPE, &[range(1, cn)], &[range(1, last)], &[])?
+                .with_read_state(8, &[range(2, 2)])?;
+            let mut store = Store::new(floor.clone(), next.clone())?;
+            let result = synchronize(
+                post(floor.checkpoint()?),
+                stream()?,
+                limit - 1,
+                None,
+                &mut store,
+            )
+            .await;
+            assert_eq!(result, Err(Refusal::Sync(Error::TooManyIds)));
+            assert_eq!(store.calls, ["load", "page"]);
+            assert_eq!(store.saved.floor, floor);
+
+            store.calls.clear();
+            let receipt =
+                synchronize(post(floor.checkpoint()?), stream()?, limit, None, &mut store).await?;
+            assert_eq!(store.calls, ["load", "page", "deliver", "commit"]);
+            assert_eq!(receipt.checkpoint, next.checkpoint()?);
+            assert_eq!(store.saved.floor, next);
+            let delta = store.delivered.ok_or(Error::ResetRequired)?;
+            assert_eq!(delta.read_ids.ranges(), &[range(2, 2)]);
+            assert_eq!(delta.unread_ids.ranges(), &[range(1, 1)]);
+            assert_eq!(delta.added_ids.contains([1; 16], 3), last == 3);
+            assert_eq!(delta.unseen_changes.contains([1; 16], 2), cn == 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upload_requires_content_progress_and_confirmed_deletion() -> Result<(), Error> {
+        let snapshot = SyncState::new(SCOPE, &[range(1, 1)], &[range(1, 1)], &[])?;
+        let mut change = OstChange {
+            item: MessageId {
+                replica: [1; 16],
+                counter: 1,
+            },
+            operation: OstOperation::Edit,
+            base_key: &[1; 22],
+            floor_key: &[1; 22],
+            current_key: Some(&[1; 22]),
+        };
+        let read = snapshot.clone().with_read_state(1, &[range(1, 1)])?;
+        assert_eq!(
+            validate_upload_result(&snapshot, &read, std::slice::from_ref(&change)),
+            Err(Error::InvalidWatermark(
+                WatermarkError::ReadProgressRequiresDownload
+            ))
+        );
+
+        change.operation = OstOperation::Delete;
+        let changes = [change];
+        let removed = SyncState::new(SCOPE, &[range(1, 2)], &[], &[range(1, 1)])?;
+        assert_eq!(
+            validate_upload_result(&snapshot, &removed, &changes),
+            Err(Error::InvalidWatermark(WatermarkError::IdRegression))
+        );
+        let deleted = removed.with_confirmed_deletions(&[range(1, 1)])?;
+        validate_upload_result(&snapshot, &deleted, &changes)?;
+        assert_eq!(
+            snapshot.delta_to(&deleted)?.deleted_ids.ranges(),
+            &[range(1, 1)]
+        );
         Ok(())
     }
 

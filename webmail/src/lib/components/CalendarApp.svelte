@@ -15,7 +15,7 @@
 	import RoomFinder from '$lib/components/calendar/RoomFinder.svelte';
 	import ShareCalendarDialog from '$lib/components/calendar/ShareCalendarDialog.svelte';
 	import AvailabilityResults from '$lib/components/calendar/AvailabilityResults.svelte';
-	import { buildRrule, parseRrule, type RecurrenceParts } from '$lib/calendar/rrule';
+	import { buildRrule, parseEditableRrule, type RecurrenceParts } from '$lib/calendar/rrule';
 	import { safeColor, localDayKey, localMinute, readLocalMinute } from '$lib/calendar/format';
 	import { printAgenda } from '$lib/calendar/printAgenda';
 	import { t, locale, localeCode } from '$lib/i18n';
@@ -58,6 +58,16 @@
 		if (reminder === 'none') return [];
 		const trigger = new Date(start.getTime() - Number(reminder) * 60000);
 		return [{ trigger: trigger.toISOString(), action: 'DISPLAY' }];
+	}
+	// Move absolute triggers together, retaining custom offsets and alarm metadata.
+	function shiftedAlarms(alarms: CalendarEvent['valarm'], delta: number) {
+		if (!delta || !Array.isArray(alarms) || !alarms.length) return;
+		return alarms.map((alarm) => {
+			if (typeof alarm?.trigger !== 'string') return alarm;
+			const shifted = new Date(Date.parse(alarm.trigger) + delta);
+			if (!Number.isFinite(shifted.getTime())) return alarm;
+			return { ...alarm, trigger: shifted.toISOString() };
+		});
 	}
 	// Reverse a stored valarm back to the nearest preset for the edit modal.
 	function reminderFromValarm(event: CalendarEvent): string {
@@ -120,7 +130,6 @@
 		allDay: false,
 		location: '',
 		description: '',
-		recurrence: 'none',
 		attendees: '',
 		optionalAttendees: '',
 		delegatedFrom: '',
@@ -131,8 +140,11 @@
 		addMeet: false // Meet B1 Task 16: "Add setjoin Meet" toggle (spec §3.2 calendar hook)
 	});
 
-	// Recurrence editor state (composed → form.recurrence on change).
+	// Compare the editable projections so an unchanged rule never enters a patch.
+	const originalRecurrence = $derived(parseEditableRrule(editingEvent?.recurrenceRule));
 	let recurrenceParts = $state<RecurrenceParts | null>(null);
+	const canSetTentative = $derived(!editingEvent?.status ||
+		editingEvent.status === 'confirmed' || editingEvent.status === 'tentative');
 
 	// Resource (room) attendees appended via the RoomFinder, kept apart from the
 	// comma-separated people field so they round-trip with role:'resource'.
@@ -223,6 +235,13 @@
 	// action's intent (defaults to 'edit' so a stale read before scopePending is
 	// set never renders the destructive delete copy).
 	let scopeIntent = $derived(actionStore.scopePending?.intent ?? 'edit');
+	let scopedEdit = $state.raw<{ data: Partial<CalendarEvent>; attach: boolean | null } | null>(null);
+	// Occurrence patches inherit the master's rule, transparency and Meet link.
+	// A split also creates a tail master without copying or applying alarms.
+	const seriesOnly = $derived(!!scopedEdit && (scopedEdit.attach !== null ||
+		'recurrenceRule' in scopedEdit.data || 'freeBusyStatus' in scopedEdit.data));
+	const disableFollowing = $derived(seriesOnly || (scopeIntent === 'edit' &&
+		!!(actionStore.scopePending?.event.valarm?.length || scopedEdit?.data.valarm?.length)));
 
 	// Drag-to-reschedule + resize-to-change-duration (timed events, week/day views).
 	type DragState = {
@@ -546,21 +565,13 @@
 			for (let day = 0; day < 7; day++) {
 				const date = new Date(start);
 				date.setDate(start.getDate() + week * 7 + day);
-				const dayEvents = eventsStore.events.filter((ev) => {
-					if (!$visibleCalendarIds.includes(ev.calendarId)) return false;
-					const evStart = new Date(ev.start);
-					const evEnd = new Date(ev.end || ev.start);
-					const dayStart = new Date(date); dayStart.setHours(0,0,0,0);
-					const dayEnd = new Date(date); dayEnd.setHours(23,59,59,999);
-					return evStart <= dayEnd && evEnd >= dayStart;
-				});
 				const dayKey = localDayKey(date);
 				cells.push({
 					date,
 					dayNum: date.getDate(),
 					isCurrentMonth: date.getMonth() === month,
 					isToday: date.toDateString() === today.toDateString(),
-					events: dayEvents,
+					events: getEventsForDay(date),
 					tasks: tasksByDay.get(dayKey) || []
 				});
 			}
@@ -580,34 +591,14 @@
 		for (let i = 0; i < count; i++) {
 			const date = new Date(start);
 			date.setDate(start.getDate() + i);
-			const dayEvents = eventsStore.events.filter((ev) => {
-				if (!$visibleCalendarIds.includes(ev.calendarId)) return false;
-				const evStart = new Date(ev.start);
-				const evEnd = new Date(ev.end || ev.start);
-				const dayStart = new Date(date); dayStart.setHours(0,0,0,0);
-				const dayEnd = new Date(date); dayEnd.setHours(23,59,59,999);
-				return evStart <= dayEnd && evEnd >= dayStart;
-			});
 			days.push({
 				date,
 				isToday: date.toDateString() === today.toDateString(),
-				events: dayEvents
+				events: getEventsForDay(date)
 			});
 		}
 		return days;
 	}
-
-	const eventMap = $derived.by(() => {
-		const map = new Map<string, any[]>();
-		for (const evt of eventsStore.events) {
-			if (!evt.start) continue;
-			const day = localDayKey(new Date(evt.start));
-			const list = map.get(day) || [];
-			list.push(evt);
-			map.set(day, list);
-		}
-		return map;
-	});
 
 	// QoL #16 — tasks bucketed by due-date day. Done/cancelled tasks are hidden
 	// from the grid (matches Outlook/To-Do: completed items don't clutter the calendar).
@@ -624,19 +615,34 @@
 	});
 
 	function getEventsForDay(date: Date) {
-		const dateStr = localDayKey(date);
-		return (eventMap.get(dateStr) || []).filter((ev) => $visibleCalendarIds.includes(ev.calendarId));
+		const from = new Date(date).setHours(0, 0, 0, 0);
+		const to = new Date(date).setHours(24, 0, 0, 0);
+		return eventsStore.events.filter((ev) => {
+			if (!$visibleCalendarIds.includes(ev.calendarId)) return false;
+			const start = Date.parse(ev.start);
+			const end = ev.end ? Date.parse(ev.end) : start;
+			// Point events belong only to their start day. Intervals are half-open.
+			return start < to && (end === start ? start >= from : end > from);
+		});
 	}
 
-	function eventTopMinutes(iso: string) {
-		const d = new Date(iso);
-		return d.getHours() * 60 + d.getMinutes();
+	function clockMinutes(date: Date) {
+		return date.getHours() * 60 + date.getMinutes() + date.getSeconds() / 60 + date.getMilliseconds() / 60000;
 	}
 
-	function eventDuration(startIso: string, endIso: string | undefined) {
-		const s = new Date(startIso);
-		const e = new Date(endIso || startIso);
-		return Math.max(30, (e.getTime() - s.getTime()) / 60000);
+	// Clip the paint only. Editing and dragging still use the original event.
+	function daySlice(ev: CalendarEvent, date: Date) {
+		const from = new Date(date).setHours(0, 0, 0, 0);
+		const to = new Date(date).setHours(24, 0, 0, 0);
+		const end = Date.parse(ev.end || ev.start);
+		const start = new Date(Math.max(from, Date.parse(ev.start)));
+		const stop = new Date(Math.min(to, end));
+		// The grid uses wall-clock minutes even on a 23- or 25-hour local day.
+		const top = clockMinutes(start);
+		const bottom = end >= to ? 1440 : clockMinutes(stop);
+		const elapsed = (stop.getTime() - start.getTime()) / 60000;
+		const duration = bottom > top ? bottom - top : Math.min(elapsed || 30, 1440 - top);
+		return { start: start.toISOString(), end: stop.toISOString(), top, duration, endsHere: end <= to };
 	}
 
 	function getCalendarColor(calendarId: string) {
@@ -738,7 +744,6 @@
 			allDay: false,
 			location: '',
 			description: '',
-			recurrence: 'none',
 			attendees: '',
 			optionalAttendees: '',
 			delegatedFrom: '',
@@ -768,17 +773,16 @@
 			allDay: event.isAllDay || false,
 			location: event.location || '',
 			description: event.description || '',
-			recurrence: event.recurrenceRule || 'none',
 			attendees: event.attendees?.filter((a) => a.role !== 'resource' && a.role !== 'optional').map((a) => a.email).join(', ') || '',
 			optionalAttendees: event.attendees?.filter((a) => a.role === 'optional').map((a) => a.email).join(', ') || '',
 			delegatedFrom: '',
 			color: event.color || '',
-			freeBusyStatus: event.freeBusyStatus || 'busy',
+			freeBusyStatus: availabilityOf(event),
 			privacy: event.privacy || 'public',
 			reminder: reminderFromValarm(event),
 			addMeet: event.isMeeting ?? false
 		};
-		recurrenceParts = parseRrule(event.recurrenceRule);
+		recurrenceParts = originalRecurrence;
 		resourceAttendees = (event.attendees || []).filter((a) => a.role === 'resource');
 		beginEditor();
 	}
@@ -927,8 +931,8 @@
 		let newEnd: Date;
 		if (d.mode === 'resize') {
 			newStart = d.evStart;
-			const dayBase = new Date(d.evStart); dayBase.setHours(0, 0, 0, 0);
-			newEnd = snap15(dayBase.getTime() + pointerMinute * 60000);
+			const dayBase = new Date(`${d.colEl.dataset.day}T00:00`);
+			newEnd = snap15(dayBase.setMinutes(Math.round(pointerMinute)));
 			const minEnd = d.evStart.getTime() + 15 * 60000;   // duration floor: 15 min
 			if (newEnd.getTime() < minEnd) newEnd = new Date(minEnd);
 		} else {
@@ -937,9 +941,11 @@
 			const overCol = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)
 				?.closest('.day-column[data-day]') as HTMLElement | null;
 			const key = overCol?.dataset.day;
-			if (key) {
-				const [y, mo, da] = key.split('-').map(Number);
-				newStart = new Date(y, mo - 1, da, newStart.getHours(), newStart.getMinutes(), 0, 0);
+			const grabbedDay = d.colEl.dataset.day;
+			if (key && grabbedDay && key !== grabbedDay) {
+				// Move by calendar days, even when grabbing an overnight continuation.
+				const days = (Date.parse(key) - Date.parse(grabbedDay)) / 86400000;
+				newStart.setDate(newStart.getDate() + days);
 			}
 			newEnd = new Date(newStart.getTime() + (d.evEnd.getTime() - d.evStart.getTime()));
 		}
@@ -987,7 +993,10 @@
 			expectedVersion: d.baseVersion,
 			occurrenceToken: d.occurrenceToken
 		};
-		commitDragPatch(ev, { start: ev.start, end: ev.end }, snapshot);
+		const patch: Partial<CalendarEvent> = { start: ev.start, end: ev.end };
+		const alarms = shiftedAlarms(ev.valarm, Date.parse(ev.start) - d.evStart.getTime());
+		if (alarms) patch.valarm = alarms;
+		commitDragPatch(ev, patch, snapshot);
 	}
 
 	// Commit a finished drag through the action store. A recurring event is routed
@@ -1009,6 +1018,11 @@
 	) {
 		try {
 			const res = await actionStore.dispatch({ type: 'dragCommit', event: ev, patch, snapshot });
+			// Only times are optimistic. Keep the original alarms on rollback, and
+			// update the exact preview after success for subsequent moves without a reload.
+			if (!ev.recurrenceRule && patch.valarm && eventsStore.events.includes(ev)) {
+				ev.valarm = patch.valarm;
+			}
 			if (alive && res && typeof res === 'object' && res.scopeRequired) showScopePrompt = true;
 		} catch (e) {
 			if (alive) error = parseError(e).message;
@@ -1022,6 +1036,7 @@
 
 	function cancelScope() {
 		showScopePrompt = false;
+		scopedEdit = null;
 		// Cancelling a recurring drag rolls the optimistic change back to the
 		// pre-drag times (rollback owned by the action store).
 		void actionStore.dispatch({ type: 'cancelScope' });
@@ -1030,6 +1045,10 @@
 	function invalid(field: keyof typeof form, key: string): never {
 		invalidField = field;
 		throw new Error(t(key));
+	}
+
+	function availabilityOf(event: CalendarEvent) {
+		return event.status === 'tentative' ? 'tentative' : event.freeBusyStatus || 'busy';
 	}
 
 	function buildEventData(): Partial<CalendarEvent> {
@@ -1044,27 +1063,42 @@
 		if (end < start) {
 			invalid(form.endDate < form.startDate ? 'endDate' : 'endTime', 'calendar.editor.end_before_start');
 		}
-		if (!writableCalendars.some((cal) => cal.id === (form.calendarId || writableCalendars[0]?.id))) {
+		const calendarId = editingEvent?.calendarId ?? (form.calendarId || writableCalendars[0]?.id);
+		if (!writableCalendars.some((cal) => cal.id === calendarId)) {
 			invalid('calendarId', 'calendar.editor.no_calendar');
 		}
 		const eventData: Partial<CalendarEvent> = {
-			// The editor can open before $calendars loads, leaving the select empty —
-			// an empty calendarId is server-rejected (notCreated: invalidArguments).
-			calendarId: form.calendarId || writableCalendars[0]?.id || '',
 			title: form.title,
 			start: start.toISOString(),
 			end: end.toISOString(),
 			isAllDay: form.allDay,
 			location: form.location,
 			description: form.description,
-			recurrenceRule: recurrenceParts ? buildRrule(recurrenceParts) : null,
 			color: form.color || null, // '' → null clears it, inheriting the calendar color
-			freeBusyStatus: form.freeBusyStatus,
-			privacy: form.privacy as CalendarEvent['privacy'], // form field widens to string; narrow back to the union
-			// Recompute the absolute trigger from the (possibly edited) start every save, so a
-			// start-time change moves the reminder. Empty array clears it in the update path.
-			valarm: buildValarm(start, form.reminder)
+			privacy: form.privacy as CalendarEvent['privacy']
 		};
+		const rule = recurrenceParts ? buildRrule(recurrenceParts) : null;
+		if (!editingEvent || rule !== (originalRecurrence ? buildRrule(originalRecurrence) : null)) {
+			eventData.recurrenceRule = rule;
+			// Existing zones are preserved by omission, including when editing abroad.
+			if (rule && !editingEvent?.timeZone) eventData.timeZone = localZone;
+		}
+		if (!editingEvent || form.freeBusyStatus !== availabilityOf(editingEvent)) {
+			eventData.freeBusyStatus = form.freeBusyStatus;
+			if (canSetTentative) {
+				if (form.freeBusyStatus === 'tentative') eventData.status = 'tentative';
+				else if (!editingEvent || availabilityOf(editingEvent) === 'tentative') eventData.status = 'confirmed';
+			}
+		}
+		if (!editingEvent || form.reminder !== reminderFromValarm(editingEvent)) {
+			eventData.valarm = buildValarm(start, form.reminder);
+		} else {
+			const alarms = shiftedAlarms(editingEvent.valarm, start.getTime() - Date.parse(editingEvent.start));
+			if (alarms) eventData.valarm = alarms;
+		}
+		// Calendar assignment and participant reconciliation are create-only.
+		if (editingEvent) return eventData;
+		eventData.calendarId = calendarId;
 		const people: EventAttendee[] = form.attendees
 			? form.attendees.split(',').map((e) => ({ email: e.trim(), participationStatus: 'needs-action' }))
 			: [];
@@ -1122,50 +1156,63 @@
 		await refreshEvents();
 	}
 
+	async function finishEventSave(id: string, data: Partial<CalendarEvent>, attach: boolean | null) {
+		if (attach === null) {
+			closeModal();
+			return;
+		}
+		savedChange = { id, attach, title: data.title ?? '', start: data.start, end: data.end };
+		if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+			savedChange.id = '';
+			await showDialogError(t('calendar.meet.missing_event'));
+			return;
+		}
+		if (!$effectiveCaps.enabledApps.includes('meet')) {
+			await showDialogError(t('calendar.meet.unconfirmed'));
+			return;
+		}
+		await finishMeeting(savedChange);
+	}
+
 	async function saveEvent() {
 		if (writeBusy || savedChange || showScopePrompt || discardOpen) return;
 		dialogError = '';
 		invalidField = null;
 		try {
 			const eventData = buildEventData();
-			if (modalMode === 'edit' && editingEvent?.recurrenceRule) {
-				actionStore.requestScope(editingEvent);
+			const original = editingEvent;
+			const attach = form.addMeet !== !!original?.isMeeting ? form.addMeet : null;
+			if (original?.recurrenceRule) {
+				scopedEdit = { data: eventData, attach };
+				actionStore.requestScope(original);
 				showScopePrompt = true;
 				return;
 			}
-			const original = editingEvent;
-			const attach = form.addMeet;
 			const result = await actionStore.dispatch(original
 				? { type: 'update', id: original.id, eventData }
 				: { type: 'create', eventData });
 			if (!alive) return;
-			if (attach !== !!original?.isMeeting && $effectiveCaps.enabledApps.includes('meet')) {
-				const id = original?.id ?? (typeof result === 'string' ? result : '');
-				savedChange = { id, attach, title: eventData.title ?? '', start: eventData.start, end: eventData.end };
-				if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
-					savedChange.id = '';
-					await showDialogError(t('calendar.meet.missing_event'));
-					return;
-				}
-				await finishMeeting(savedChange);
-				return;
-			}
-			closeModal();
+			const id = original?.id ?? (typeof result === 'string' ? result : '');
+			await finishEventSave(id, eventData, attach);
 		} catch (e) {
 			if (alive) await showDialogError(parseError(e).message, invalidField);
 		}
 	}
 
 	async function applyScope(scope: 'this' | 'following' | 'series') {
-		if (!actionStore.scopePending || actionStore.saving) return;
+		const pending = actionStore.scopePending;
+		if (!pending || writeBusy || !showScopePrompt) return;
+		if ((scope === 'this' && seriesOnly) || (scope === 'following' && disableFollowing)) return;
+		const edit = scopedEdit;
+		scopedEdit = null;
 		error = '';
 		showScopePrompt = false;
 		try {
-			// The store resolves `dragPatch ?? eventData()`: a drag's stashed patch wins
-			// and its recurrence-id is the PRE-drag start; the form builder only runs on
-			// the edit-form entry path (invariants b + c live in CalendarActionStore).
-			await actionStore.dispatch({ type: 'applyScope', scope, eventData: buildEventData });
-			if (alive) closeModal();
+			// The store uses its own snapshot for drags and never reads the form on delete.
+			await actionStore.dispatch({ type: 'applyScope', scope, eventData: () => edit?.data ?? buildEventData() });
+			if (!alive) return;
+			if (edit) await finishEventSave(pending.event.id, edit.data, edit.attach);
+			else closeModal();
 		} catch (e) {
 			if (alive) await showDialogError(parseError(e).message);
 		}
@@ -2404,17 +2451,18 @@
 							{/each}
 							{#each day.events as ev, i (`${ev.id}-${i}`)}
 								{#if !ev.isAllDay}
+									{@const slice = daySlice(ev, day.date)}
 									<button
 										type="button"
 										class="timed-event"
 										class:draggable={!isEventReadOnly(ev)}
 										class:dragging={drag?.id === ev.id && drag?.moved}
-										style="top:{eventTopMinutes(ev.start) / 1440 * 100}%;height:{eventDuration(ev.start, ev.end) / 1440 * 100}%;background:{eventColor(ev)};color:{contrastColor(eventColor(ev))}"
+										style="top:{slice.top / 1440 * 100}%;height:{slice.duration / 1440 * 100}%;background:{eventColor(ev)};color:{contrastColor(eventColor(ev))}"
 										onpointerdown={(e) => startDrag(e, ev, 'move')}
 										onclick={(e) => { e.stopPropagation(); onEventClick(ev); }}
 									>
-										<span class="ev-time">{formatTime(ev.start)}</span> {ev.title}
-										{#if !isEventReadOnly(ev)}
+										<span class="ev-time">{formatTime(slice.start)}</span> {ev.title}
+										{#if slice.endsHere && !isEventReadOnly(ev)}
 											<div
 												class="resize-handle"
 												role="button"
@@ -2464,19 +2512,20 @@
 						{/each}
 						{#each getEventsForDay($selectedDate) as ev, i (`${ev.id}-${i}`)}
 							{#if !ev.isAllDay}
+								{@const slice = daySlice(ev, $selectedDate)}
 								<button
 									type="button"
 									class="timed-event"
 									class:draggable={!isEventReadOnly(ev)}
 									class:dragging={drag?.id === ev.id && drag?.moved}
-									style="top:{eventTopMinutes(ev.start) / 1440 * 100}%;height:{eventDuration(ev.start, ev.end) / 1440 * 100}%;background:{eventColor(ev)};color:{contrastColor(eventColor(ev))}"
+									style="top:{slice.top / 1440 * 100}%;height:{slice.duration / 1440 * 100}%;background:{eventColor(ev)};color:{contrastColor(eventColor(ev))}"
 									onpointerdown={(e) => startDrag(e, ev, 'move')}
 									onclick={(e) => { e.stopPropagation(); onEventClick(ev); }}
 								>
 									<div class="ev-title">{ev.title}</div>
-									<div class="ev-time">{formatTime(ev.start)} – {formatTime(ev.end)}</div>
+									<div class="ev-time">{formatTime(slice.start)} – {formatTime(slice.end)}</div>
 									{#if ev.location}<div class="ev-loc">{ev.location}</div>{/if}
-									{#if !isEventReadOnly(ev)}
+									{#if slice.endsHere && !isEventReadOnly(ev)}
 										<div
 											class="resize-handle"
 											role="button"
@@ -2603,7 +2652,7 @@
 				<Input label={t('calendar.event_title')} bind:value={form.title} error={invalidField === 'title' ? dialogError : undefined} placeholder={t('calendar.event_title_placeholder')} required />
 			</div>
 			<div class="form-group">
-				<Select label={t('calendar.calendar')} bind:value={form.calendarId} options={writableCalendars.map((cal) => ({ value: cal.id, label: cal.name }))} />
+				<Select label={t('calendar.calendar')} disabled={!!editingEvent} bind:value={form.calendarId} options={writableCalendars.map((cal) => ({ value: cal.id, label: cal.name }))} />
 			</div>
 			<div class="form-row">
 				<div class="form-group">
@@ -2655,7 +2704,7 @@
 				<Select label={t('calendar.show_as')} bind:value={form.freeBusyStatus} options={[
 					{ value: 'free', label: t('calendar.show_as_free') },
 					{ value: 'busy', label: t('calendar.show_as_busy') },
-					{ value: 'tentative', label: t('calendar.show_as_tentative') }
+					...(canSetTentative ? [{ value: 'tentative', label: t('calendar.show_as_tentative') }] : [])
 				]} />
 			</div>
 			<div class="form-group">
@@ -2670,7 +2719,11 @@
 				/>
 			</div>
 			<div class="form-group">
-				<RecurrenceEditor value={recurrenceParts} onChange={(p) => (recurrenceParts = p)} />
+				{#if editingEvent?.recurrenceRule && !originalRecurrence}
+					<Input label={t('calendar.recurrence.repeat')} readonly value={editingEvent.recurrenceRule} />
+				{:else}
+					<RecurrenceEditor value={recurrenceParts} onChange={(p) => (recurrenceParts = p)} />
+				{/if}
 			</div>
 			{#if $effectiveCaps.enabledApps.includes('meet')}
 				<div class="form-group">
@@ -2678,13 +2731,13 @@
 				</div>
 			{/if}
 			<div class="form-group">
-				<Input label={t('calendar.attendees')} bind:value={form.attendees} placeholder={t('calendar.attendees_placeholder')} />
+				<Input label={t('calendar.attendees')} readonly={!!editingEvent} bind:value={form.attendees} placeholder={t('calendar.attendees_placeholder')} />
 			</div>
 			<div class="form-group">
-				<Input label={t('calendar.optional_attendees')} bind:value={form.optionalAttendees} placeholder={t('calendar.attendees_placeholder')} />
+				<Input label={t('calendar.optional_attendees')} readonly={!!editingEvent} bind:value={form.optionalAttendees} placeholder={t('calendar.attendees_placeholder')} />
 			</div>
 			<div class="form-group editor-actions">
-				<Button type="button" variant="secondary" size="sm" onclick={() => (showRoomFinder = true)}>{t('calendar.rooms.add')}</Button>
+				<Button type="button" variant="secondary" size="sm" disabled={!!editingEvent} onclick={() => (showRoomFinder = true)}>{t('calendar.rooms.add')}</Button>
 				<Button type="button" variant="secondary" size="sm" onclick={openSchedulingFromEditor}>{t('calendar.scheduling.add')}</Button>
 			</div>
 			{#if resourceAttendees.length > 0}
@@ -2695,14 +2748,14 @@
 							<li class="resource-chip">
 								<Icon name="DoorOpen" size={14} />
 								<span>{room.name || room.email}</span>
-								<button type="button" class="chip-remove" aria-label={t('calendar.share.revoke')}
+								<button type="button" class="chip-remove" disabled={!!editingEvent} aria-label={t('calendar.share.revoke')}
 									onclick={() => (resourceAttendees = resourceAttendees.filter((r) => r.email !== room.email))}>×</button>
 							</li>
 						{/each}
 					</ul>
 				</div>
 			{/if}
-			{#if $identities.length > 0}
+			{#if !editingEvent && $identities.length > 0}
 				<div class="form-group">
 					<Select label={t('calendar.send_on_behalf')} bind:value={form.delegatedFrom} options={[
 						{ value: '', label: t('calendar.send_on_behalf_default') },
@@ -3164,12 +3217,14 @@
 			type="button"
 			variant={scopeIntent === 'delete' ? 'danger' : 'primary'}
 			size="md"
+			disabled={seriesOnly}
 			onclick={() => applyScope('this')}
 		>{t('calendar.scope.this')}</Button>
 		<Button
 			type="button"
 			variant={scopeIntent === 'delete' ? 'danger' : 'secondary'}
 			size="md"
+			disabled={disableFollowing}
 			onclick={() => applyScope('following')}
 		>{t('calendar.scope.following')}</Button>
 		<Button
@@ -3582,13 +3637,20 @@
 	.day-column {
 		flex: 1;
 		position: relative;
+		height: calc(24 * var(--space-10));
 		border-right: 1px solid var(--border-default);
 		min-width: calc(var(--space-12) * 2 + var(--space-1));
 	}
 	.day-column.today {
 		background: var(--surface-selected);
 	}
+	.week-grid .day-column {
+		margin-top: var(--space-10);
+	}
 	.day-column-header {
+		position: absolute;
+		bottom: 100%;
+		width: 100%;
 		height: var(--space-10);
 		display: flex;
 		flex-direction: column;

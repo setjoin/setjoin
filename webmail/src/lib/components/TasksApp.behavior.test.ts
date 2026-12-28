@@ -144,6 +144,25 @@ describe('TasksApp behavior', () => {
 		})));
 	});
 
+	it('omits categories on shared-list reorder and sends an empty array when the last category is removed', async () => {
+		h.taskLists.set([{ id: 'team', name: 'Team', role: 'owner', members: [] }]);
+		h.activeView.set({ kind: 'list', listId: 'team' });
+		h.listTasks.set([{ ...parent, id: '10', title: 'Review plan', sortOrder: 5 }, parent]);
+		h.refreshListTaskTarget.mockResolvedValue(true);
+		render(TasksApp);
+
+		const edit = await screen.findByRole('button', { name: 'Edit task — Prepare launch' });
+		await fireEvent.dragStart(edit.closest('tr')!);
+		await fireEvent.drop(screen.getByRole('button', { name: 'Edit task — Review plan' }).closest('tr')!);
+		await vi.waitFor(() => expect(h.updateListTask).toHaveBeenCalledWith('team', '11', { sortOrder: expect.any(Number) }, false));
+
+		await vi.waitFor(() => expect(edit).toBeEnabled());
+		await fireEvent.click(edit);
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove category' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.updateListTask).toHaveBeenLastCalledWith('team', '11', expect.objectContaining({ categories: [] }), false));
+	});
+
 	it('withdraws an open mail link when primary access is revoked', async () => {
 		render(TasksApp);
 		await fireEvent.click(await screen.findByRole('button', { name: 'View task — Prepare launch' }));
@@ -168,7 +187,7 @@ describe('TasksApp behavior', () => {
 		await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Prepare release' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Remove category' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ title: 'Prepare release', categories: undefined })));
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ title: 'Prepare release', categories: [] })));
 		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit task' })).toBeNull());
 
 		const deleteButton = screen.getByRole('button', { name: 'Delete task — Prepare launch' });

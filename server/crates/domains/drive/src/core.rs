@@ -491,6 +491,44 @@ pub async fn upload_authority(
     }
 }
 
+async fn locked_upload_binding<R>(
+    mut query: impl AsyncFnMut(&'static SqlContract) -> Result<Vec<R>, StatementFailure>,
+) -> Result<Vec<R>, StatementFailure> {
+    let conflict = || StatementFailure {
+        sqlstate: Some("BZ254".into()),
+        hint: None,
+        message: "ACL upload binding is stale or forbidden".into(),
+    };
+    if query(&sql::CHUNK_BOUND_TREE_LOCK).await?.len() != 1 {
+        return Err(conflict());
+    }
+    // A classification or ACL change may have committed while we waited.
+    let rows = query(&sql::CHUNK_BOUND_UPLOAD).await?;
+    if rows.len() != 1 {
+        return Err(conflict());
+    }
+    Ok(rows)
+}
+
+fn chunk_scope(rows: &[Row]) -> Option<&str> {
+    let [row] = rows else { return None };
+    row.try_get(0).ok()
+}
+
+fn verify_registered_scope(
+    promoted: &str,
+    registered: Option<&str>,
+) -> Result<(), StatementFailure> {
+    if registered != Some(promoted) {
+        return Err(StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "Drive chunk registration scope mismatch".into(),
+        });
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_chunk<F, Fut>(
     factory: &TxFactory,
@@ -511,37 +549,30 @@ where
     let env = user_envelope(user.user(), user.generation(), operation, sha.as_bytes());
     factory
         .run_user_effect_write(user, &env, deadline(), async move |tx| {
-            let scope: String = if let (Some(target), Some(epoch)) = (target, epoch) {
-                let rows = tx
-                    .query_contract(&sql::CHUNK_BOUND_UPLOAD, &[&actor, &space, &target, &epoch])
-                    .await?;
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(|| StatementFailure {
-                        sqlstate: None,
-                        hint: None,
-                        message: "no rows in result set".into(),
-                    })?
+            let rows = if let (Some(target), Some(epoch)) = (target, epoch) {
+                let binding: &[&(dyn ToSql + Sync)] = &[&actor, &space, &target, &epoch];
+                locked_upload_binding(async |contract| tx.query_contract(contract, binding).await)
+                    .await?
             } else {
                 tx.query_contract(&sql::CHUNK_UPLOAD_REQUIRE, &[&actor, &space])
                     .await?
-                    .first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(|| StatementFailure {
-                        sqlstate: None,
-                        hint: None,
-                        message: "no rows in result set".into(),
-                    })?
             };
+            let scope = chunk_scope(&rows).ok_or_else(|| StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "invalid Drive chunk scope".into(),
+            })?;
             tx.query_contract(&sql::CHUNK_ADVISORY_LOCK, &[&scope, &sha])
                 .await?;
             promote(format!("drive/{scope}/{sha}")).await?;
             if let (Some(target), Some(epoch)) = (target, epoch) {
-                tx.query_contract(
-                    &sql::CHUNK_REGISTER_BOUND,
-                    &[&actor, &space, &target, &epoch, &sha, &size],
-                )
-                .await?;
+                let registered = tx
+                    .query_contract(
+                        &sql::CHUNK_REGISTER_BOUND,
+                        &[&actor, &space, &target, &epoch, &sha, &size],
+                    )
+                    .await?;
+                verify_registered_scope(scope, chunk_scope(&registered))?;
             } else {
                 tx.query_contract(&sql::CHUNK_REGISTER, &[&actor, &space, &sha, &size])
                     .await?;
@@ -748,4 +779,56 @@ pub async fn preview_manifest(
         .run_user_read_contract(user, &sql::PREVIEW_MANIFEST, &[&version, &actor])
         .await?;
     decode(&rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bound_upload_uses_classification_committed_during_tree_lock_wait() {
+        let mut scope = "g";
+        let rows = locked_upload_binding(async |contract| {
+            if contract.id == sql::CHUNK_BOUND_TREE_LOCK.id {
+                assert!(contract.sql.contains("drive_tree_lock(s.id)"));
+                assert!(!contract.sql.contains("classification"));
+                // The competing classifier commits before releasing the tree lock.
+                scope = "s42";
+                return Ok(vec![""]);
+            }
+            assert_eq!(contract.id, sql::CHUNK_BOUND_UPLOAD.id);
+            assert!(!contract.sql.contains("drive_tree_lock"));
+            assert!(contract.sql.contains("s.classification"));
+            assert!(contract.sql.contains("g.epoch=$4"));
+            assert!(contract.sql.contains("drive_runtime_has_node_capability($1,n.id"));
+            Ok(vec![scope])
+        })
+        .await;
+        assert_eq!(rows, Ok(vec!["s42"]));
+    }
+
+    #[tokio::test]
+    async fn bound_upload_rejects_missing_lock_or_revoked_binding() {
+        for missing in [sql::CHUNK_BOUND_TREE_LOCK.id, sql::CHUNK_BOUND_UPLOAD.id] {
+            let result = locked_upload_binding(async |contract| {
+                if contract.id == missing {
+                    return Ok(vec![]);
+                }
+                assert_eq!(contract.id, sql::CHUNK_BOUND_TREE_LOCK.id);
+                Ok(vec![()])
+            })
+            .await;
+            assert_eq!(result.unwrap_err().sqlstate.as_deref(), Some("BZ254"));
+        }
+    }
+
+    #[test]
+    fn registration_must_confirm_the_promoted_scope() {
+        assert!(verify_registered_scope("g", Some("g")).is_ok());
+        assert!(verify_registered_scope("s42", Some("s42")).is_ok());
+        assert!(verify_registered_scope("g", Some("s42")).is_err());
+        assert!(verify_registered_scope("s42", Some("g")).is_err());
+        assert!(verify_registered_scope("s42", Some("s43")).is_err());
+        assert!(verify_registered_scope("s42", chunk_scope(&[])).is_err());
+    }
 }

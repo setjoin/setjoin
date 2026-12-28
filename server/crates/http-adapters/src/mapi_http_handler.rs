@@ -8,7 +8,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_http_wire::{
-    input::read_body, mapi_freebusy as fb, mapi_http, mapi_rop, mapi_rop_codec as rop,
+    input::read_body, mapi_emsmdb_rop_table as table, mapi_freebusy as fb, mapi_http,
+    mapi_notification as notify, mapi_rop, mapi_rop_codec as rop,
     mapi_submit_message::ROP_SUBMIT_MESSAGE,
 };
 
@@ -21,8 +22,8 @@ pub struct MapiHttpHandler {
 pub struct ValidatedRequest<'a> {
     pub headers: mapi_http::Headers<'a>,
     pub frame: mapi_http::Frame<'a, mapi_http::Request<'a>>,
-    /// Decoded core ROPs. Property batches and isolated message writes are
-    /// validated separately and dispatched via the original Execute frame.
+    /// Decoded core ROPs. Other mailbox operations are validated separately
+    /// and dispatched via the original Execute frame.
     pub rops: Option<mapi_rop::RopBuffer<mapi_rop::RopRequest<'a>>>,
 }
 
@@ -89,6 +90,9 @@ async fn authenticated(
         Err(status) => return refusal(status),
     };
     let kind = headers.request_type;
+    let Ok(request_id) = HeaderValue::from_str(headers.request_id) else {
+        return refusal(StatusCode::BAD_REQUEST);
+    };
     let bytes = match read_body(&mut request, mapi_http::MAX_FRAME_BYTES).await {
         Ok(bytes) => bytes,
         Err(413) => return refusal(StatusCode::PAYLOAD_TOO_LARGE),
@@ -109,7 +113,12 @@ async fn authenticated(
             match mapi_rop::decode_rgb_in(rop_buffer) {
                 Ok(rops) => (Some(rops), None, max_out),
                 Err(mapi_rop::RopError::UnknownOpcode(
-                    rop::ROP_GET_PROPERTIES_SPECIFIC | CREATE_MESSAGE | ROP_SUBMIT_MESSAGE,
+                    rop::ROP_GET_PROPERTIES_SPECIFIC
+                    | CREATE_MESSAGE
+                    | ROP_SUBMIT_MESSAGE
+                    | SET_COLUMNS
+                    | QUERY_ROWS
+                    | notify::ROP_REGISTER_NOTIFICATION,
                 )) => {
                     let Some(batch) = MailboxBatch::decode(rop_buffer, flags) else {
                         return refusal(StatusCode::BAD_REQUEST);
@@ -152,14 +161,37 @@ async fn authenticated(
             }
         }
     }
+    // The gateway callback carries only the binary frame. EMSMDB signals
+    // ContextNotFound with MAPI_E_END_OF_SESSION in the failure status.
+    let code = match (kind, parsed.body) {
+        (
+            mapi_http::RequestType::Execute | mapi_http::RequestType::Disconnect,
+            mapi_http::Response::Failure {
+                status_code: 0x8004_0200,
+            },
+        ) => "10",
+        _ => "0",
+    };
+    let request_type = match kind {
+        mapi_http::RequestType::Connect => "Connect",
+        mapi_http::RequestType::Execute => "Execute",
+        mapi_http::RequestType::Disconnect => "Disconnect",
+    };
     // A completed operation has no intermediate PROCESSING records.
-    response(
+    let mut reply = response(
         StatusCode::OK,
         [b"DONE\r\n\r\n".as_slice(), &reply].concat(),
-    )
+    );
+    let headers = reply.headers_mut();
+    headers.insert("x-requestid", request_id);
+    headers.insert("x-requesttype", HeaderValue::from_static(request_type));
+    headers.insert("x-responsecode", HeaderValue::from_static(code));
+    reply
 }
 
 const CREATE_MESSAGE: u8 = 0x06;
+const SET_COLUMNS: u8 = 0x12;
+const QUERY_ROWS: u8 = 0x15;
 
 // These operations are outside mapi_rop::RopCode. Keep the request schema
 // through dispatch because property rows omit their types and message writes
@@ -172,6 +204,9 @@ struct MailboxBatch<'a> {
 enum MailboxOperation<'a> {
     Properties(Vec<rop::Request<'a>>),
     Write { opcode: u8, index: u8 },
+    SetColumns,
+    QueryRows { count: u16 },
+    Register { index: u8 },
 }
 
 // parse_request/parse_response already checked RPC sizes and LAST placement.
@@ -202,9 +237,36 @@ impl<'a> MailboxBatch<'a> {
                 .get(usize::from(index))
                 .is_some_and(|&h| h != mapi_rop::EMPTY_HANDLE)
         };
-        // StoreCall accepts exactly one write, with no associated-message
-        // or submission flags. Never admit a valid prefix of a longer list.
+        // Table operations address one existing table in slot zero.
+        let table_target = flags == 0
+            && matches!(handles.as_slice(), [h] if *h != 0 && *h != mapi_rop::EMPTY_HANDLE);
+        // Never admit a valid prefix of a longer list.
         let operation = match list {
+            [SET_COLUMNS, _, 0, 0, lo, hi, tags @ ..] if table_target => {
+                let count = usize::from(u16::from_le_bytes([*lo, *hi]));
+                if !(1..=table::MAX_COLUMNS).contains(&count) || tags.len() != 4 * count {
+                    return None;
+                }
+                MailboxOperation::SetColumns
+            }
+            [QUERY_ROWS, _, 0, 0 | 1, 0 | 1, lo, hi] if table_target => {
+                let count = u16::from_le_bytes([*lo, *hi]);
+                if count > table::MAX_PAGE_ROWS {
+                    return None;
+                }
+                MailboxOperation::QueryRows { count }
+            }
+            [notify::ROP_REGISTER_NOTIFICATION, ..] if flags == 0 => {
+                let request = notify::RopRegisterNotification::decode(list).ok()?;
+                let index = request.output_handle_index;
+                if !assigned(request.input_handle_index)
+                    || handles.contains(&0)
+                    || handles.get(usize::from(index)) != Some(&mapi_rop::EMPTY_HANDLE)
+                {
+                    return None;
+                }
+                MailboxOperation::Register { index }
+            }
             [CREATE_MESSAGE, _, input, output, _, _, folder @ .., 0]
                 if flags == 0
                     && assigned(*input)
@@ -254,6 +316,37 @@ impl<'a> MailboxBatch<'a> {
             return None;
         }
         match self.operation {
+            MailboxOperation::SetColumns => {
+                // The synchronous table adapter returns TableStatusComplete.
+                if list != [SET_COLUMNS, 0, 0, 0, 0, 0, 0] {
+                    return None;
+                }
+            }
+            MailboxOperation::QueryRows { count } => {
+                let [QUERY_ROWS, 0, 0, 0, 0, 0, 0..=2, lo, hi, rows @ ..] = list else {
+                    return None;
+                };
+                let returned = u16::from_le_bytes([*lo, *hi]);
+                // Only the bound EMSMDB table knows the projection. Each
+                // untagged PropertyRow needs a flag and at least one value.
+                if returned > count
+                    || rows.len() > table::MAX_ROW_DATA_BYTES
+                    || rows.len() < 2 * usize::from(returned)
+                    || (returned == 0 && !rows.is_empty())
+                    || rows.first().is_some_and(|&flag| flag > 1)
+                {
+                    return None;
+                }
+            }
+            MailboxOperation::Register { index } => {
+                let reply = notify::RopRegisterNotificationResponse::decode(list).ok()?;
+                if reply.output_handle_index != index {
+                    return None;
+                }
+                if reply.return_value == 0 {
+                    assign_handle(&mut expected, &handles, usize::from(index))?;
+                }
+            }
             MailboxOperation::Properties(requests) => {
                 let replies = match rop::decode_responses(list, &requests) {
                     Ok(replies) => replies,
@@ -410,7 +503,6 @@ fn response(status: StatusCode, bytes: Vec<u8>) -> Response<Body> {
             header::CONTENT_TYPE,
             HeaderValue::from_static(mapi_http::CONTENT_TYPE),
         );
-        headers.insert("x-responsecode", HeaderValue::from_static("0"));
     } else if status != StatusCode::NOT_FOUND {
         headers.insert("x-responsecode", HeaderValue::from_static("1"));
     }
@@ -615,6 +707,12 @@ mod tests {
     const CREATED: &[u8] = &[6, 1, 0, 0, 0, 0, 1, 11, 0, 0, 0, 0, 0, 0, 0];
     const SUBMIT: &[u8] = &[0x32, 4, 0, 0];
     const SUBMITTED: &[u8] = &[0x32, 0, 0, 0, 0, 0];
+    const COLUMNS: &[u8] = &[0x12, 4, 0, 0, 1, 0, 3, 0, 1, 0x36];
+    const COLUMNS_SET: &[u8] = &[0x12, 0, 0, 0, 0, 0, 0];
+    const QUERY: &[u8] = &[0x15, 4, 0, 0, 1, 1, 0];
+    const ROWS: &[u8] = &[0x15, 0, 0, 0, 0, 0, 2, 1, 0, 0, 12, 0, 0, 0];
+    const REGISTER: &[u8] = &[0x29, 4, 0, 1, 0x3e, 0, 1];
+    const REGISTERED: &[u8] = &[0x29, 1, 0, 0, 0, 0];
 
     #[tokio::test]
     async fn execute_forwards_mailbox_rops_and_checks_the_reply_budget() {
@@ -623,6 +721,10 @@ mod tests {
             (rgb(GET, &[42]), rgb(ROW, &[42])),
             (rgb(CREATE, &[42, empty]), rgb(CREATED, &[42, 43])),
             (rgb(SUBMIT, &[43]), rgb(SUBMITTED, &[empty])),
+            (rgb(COLUMNS, &[42]), rgb(COLUMNS_SET, &[42])),
+            (rgb(QUERY, &[42]), rgb(ROWS, &[42])),
+            (rgb(QUERY, &[42]), rgb(&[0x15, 0, 0, 0, 0, 0, 2, 0, 0], &[42])),
+            (rgb(REGISTER, &[42, empty]), rgb(REGISTERED, &[42, 43])),
         ] {
             let limit = output.len() as u32;
             let body = completed(exchange(&input, &output, limit).await).await;
@@ -675,6 +777,15 @@ mod tests {
             rgb(SUBMIT, &[empty]),
             rgb(&[0x32, 4, 0, 1], &[43]),
             rgb(&[0x33, 4, 0, 0], &[43]),
+            rgb(&COLUMNS[..9], &[42]),
+            rgb(COLUMNS, &[empty]),
+            rgb(&[COLUMNS, QUERY].concat(), &[42]),
+            rgb(QUERY, &[42, 43]),
+            rgb(&[0x15, 4, 0, 2, 1, 1, 0], &[42]),
+            rgb(&[0x15, 4, 0, 0, 1, 1, 1], &[42]),
+            rgb(&REGISTER[..6], &[42, empty]),
+            rgb(REGISTER, &[empty, empty]),
+            rgb(REGISTER, &[42, 43]),
         ] {
             reject(mailbox_request(&input, 512), 400).await;
         }
@@ -691,6 +802,20 @@ mod tests {
             (rgb(CREATE, &[42, empty]), rgb(&CREATED[..7], &[42, 43])),
             (rgb(SUBMIT, &[43]), rgb(SUBMITTED, &[43])),
             (rgb(SUBMIT, &[43]), rgb(&[0x32, 1, 0, 0, 0, 0], &[empty])),
+            (rgb(COLUMNS, &[42]), rgb(COLUMNS_SET, &[43])),
+            (rgb(COLUMNS, &[42]), rgb(&COLUMNS_SET[..6], &[42])),
+            (rgb(QUERY, &[42]), rgb(COLUMNS_SET, &[42])),
+            (rgb(QUERY, &[42]), rgb(&ROWS[..9], &[42])),
+            (
+                rgb(QUERY, &[42]),
+                rgb(&[0x15, 0, 0, 0, 0, 0, 1, 2, 0, 0, 1, 0, 1], &[42]),
+            ),
+            (rgb(REGISTER, &[42, empty]), rgb(REGISTERED, &[42, empty])),
+            (rgb(REGISTER, &[42, empty]), rgb(REGISTERED, &[42, 42])),
+            (
+                rgb(REGISTER, &[42, empty]),
+                rgb(&[0x29, 0, 0, 0, 0, 0], &[42, 43]),
+            ),
         ] {
             refused(exchange(&input, &output, 512).await, 500).await;
         }
@@ -724,6 +849,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_not_found_preserves_correlation_and_failure_frame() {
+        for (mut req, kind, status_code, code) in [
+            (execute(64), "Execute", 0x8004_0200, "10"),
+            (
+                request("Disconnect", vec![0; 4]),
+                "Disconnect",
+                0x8004_0200,
+                "10",
+            ),
+            (execute(64), "Execute", 1, "0"),
+        ] {
+            req.headers_mut()
+                .insert("x-request-id", HeaderValue::from_static("http-id"));
+            let response =
+                authenticated(req, async |_| encode(Reply::Failure { status_code })).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-responsecode"], code);
+            assert_eq!(response.headers()["x-requesttype"], kind);
+            assert_eq!(
+                response.headers()["x-requestid"],
+                "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23"
+            );
+            assert!(!response.headers().contains_key("x-request-id"));
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                bytes.strip_prefix(b"DONE\r\n\r\n").unwrap(),
+                encode(Reply::Failure { status_code }).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn connect_and_disconnect_return_complete_protocol_replies() {
         let mut bytes = b"/o=A\0".to_vec();
         bytes.extend([0; 20]);
@@ -746,6 +903,11 @@ mod tests {
             })
         })
         .await;
+        assert_eq!(response.headers()["x-requesttype"], "Connect");
+        assert_eq!(
+            response.headers()["x-requestid"],
+            "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23"
+        );
         let body = completed(response).await;
         assert!(mapi_http::parse_response(mapi_http::RequestType::Connect, &body).is_ok());
         let response = authenticated(request("Disconnect", vec![0; 4]), async |op| {
