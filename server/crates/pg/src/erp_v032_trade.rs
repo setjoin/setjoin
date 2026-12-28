@@ -2,8 +2,8 @@
 //! exact matching, audit and notification. Each command consumes one envelope.
 #![forbid(unsafe_code)]
 
-use crate::{AppPool, CommandOutcome, Param, Row, StatementFailure, Type, VerifiedUser};
-use setjoin_contracts::command::CommandEnvelope;
+use crate::{AppPool, CommandOutcome, Param, Rejection, Row, StatementFailure, Type, VerifiedUser};
+use setjoin_contracts::{command::CommandEnvelope, rfc3339};
 use setjoin_db::erp_company_tx::{Access, CompanyTx, SessionGucs, ENTER_SQL};
 use std::time::Instant;
 
@@ -46,6 +46,14 @@ fn void(row: &Row) -> Result<(), StatementFailure> {
         [column] if column.type_() == &Type::VOID => Ok(()),
         _ => Err(StatementFailure::refused("expected void ERP result")),
     }
+}
+
+fn valid_expiry(expires_on: Option<&str>) -> bool {
+    expires_on.is_none_or(|date| {
+        // Reuse the strict calendar checks, excluding year zero for PostgreSQL.
+        date.len() == 10
+            && rfc3339::parse_strict(&format!("{date}T00:00:00Z")).is_some_and(|p| p.year > 0)
+    })
 }
 
 impl<C> TradeCommand<'_, C> {
@@ -136,13 +144,18 @@ impl<C> TradeCommand<'_, C> {
         .await
     }
 
-    /// Bind an optional ISO date through the driver's text codec.
+    /// Accept only a calendar date in YYYY-MM-DD form or no expiry.
     pub async fn erp_lot_create(
         self,
         product_id: i64,
         lot_code: &str,
         expires_on: Option<&str>,
     ) -> CommandOutcome<i64, StatementFailure> {
+        if !valid_expiry(expires_on) {
+            return CommandOutcome::RolledBack(Rejection::Body(StatementFailure::refused(
+                "invalid lot expiry date",
+            )));
+        }
         self.call(
             "SELECT public.erp_lot_create($1, $2, $3, $4, $5::text::date)",
             &[
@@ -265,5 +278,39 @@ impl<C> TradeCommand<'_, C> {
             id,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_expiry;
+
+    #[test]
+    fn lot_expiry_requires_a_canonical_calendar_date() {
+        assert!(valid_expiry(None));
+        for date in ["0001-01-01", "2000-02-29", "2024-02-29", "9999-12-31"] {
+            assert!(valid_expiry(Some(date)), "{date:?}");
+        }
+        for date in [
+            "",
+            "today",
+            "tomorrow",
+            "infinity",
+            "0000-01-01",
+            "1900-02-29",
+            "2023-02-29",
+            "2024-00-01",
+            "2024-13-01",
+            "2024-01-00",
+            "2024-04-31",
+            "2024-1-01",
+            "2024-01-1",
+            "2024/01/01",
+            " 2024-01-01",
+            "2024-01-01 ",
+            "2024-01-01T00:00:00Z",
+        ] {
+            assert!(!valid_expiry(Some(date)), "{date:?}");
+        }
     }
 }

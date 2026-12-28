@@ -35,22 +35,6 @@ fn dsn(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn app_dsn(owner: &str) -> String {
-    if let Some(app) = dsn("DB_APP_DSN") {
-        return app;
-    }
-    if let Some((scheme, rest)) = owner.split_once("://") {
-        let host = rest.split_once('@').map_or(rest, |(_, host)| host);
-        return format!("{scheme}://setjoin_app@{host}");
-    }
-    let mut parts: Vec<_> = owner
-        .split_whitespace()
-        .filter(|p| !p.starts_with("user="))
-        .collect();
-    parts.push("user=setjoin_app");
-    parts.join(" ")
-}
-
 struct Fixture {
     owner: Client,
     pool: AppPool,
@@ -72,7 +56,11 @@ async fn with_fixture(test: &str, check: impl AsyncFnOnce(&Fixture)) {
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let pool = AppPool::from_dsn(&app_dsn(&owner_dsn), 1).expect("app pool");
+    let app_dsn = dsn("DB_APP_DSN").unwrap_or_else(|| {
+        setjoin_pg::rls_preflight::rewrite_dsn_credentials(&owner_dsn, "setjoin_app", "")
+            .expect("derive app DSN")
+    });
+    let pool = AppPool::from_dsn(&app_dsn, 1).expect("app pool");
     let tx = owner.transaction().await.unwrap();
     let tenant: i64 = tx
         .query_one(
@@ -576,6 +564,72 @@ async fn purchase_approval_receipts_and_exact_three_way_match() {
             );
             assert!(fx.read(fx.a, BILLS, small).await.is_empty());
             fx.purchase_state(small, "received", approver).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_revocation_hides_stock_and_denies_writes() {
+    with_fixture(
+        "live_revocation_hides_stock_and_denies_writes",
+        async |fx| {
+            let stock = fx.stock().await;
+            let posted = committed(fx.trade().erp_stock_move_post(stock).await);
+
+            // Keep the original company binding across revocation. A fresh entry
+            // would fail before either table's RLS policy could be exercised.
+            let mut tx = fx.pool.begin_user_read(&fx.creator).await.unwrap();
+            tx.query(ENTER_SQL, &[(&fx.tenant, Type::INT8), (&fx.a, Type::INT8)])
+                .await
+                .unwrap();
+            let mut visible_counts = async || {
+                let rows = tx
+                    .query(
+                        "SELECT
+                           (SELECT count(*) FROM public.erp_warehouses
+                            WHERE tenant_id = $1 AND company_id = $2 AND warehouse_id = $3),
+                           (SELECT count(*) FROM public.erp_stock_moves
+                            WHERE tenant_id = $1 AND company_id = $2 AND move_id = $4)",
+                        &[
+                            (&fx.tenant, Type::INT8),
+                            (&fx.a, Type::INT8),
+                            (&stock.warehouse_id, Type::INT8),
+                            (&posted, Type::INT8),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                (rows[0].get::<_, i64>(0), rows[0].get::<_, i64>(1))
+            };
+            assert_eq!(visible_counts().await, (1, 1));
+            let revoked = fx
+                .owner
+                .execute(
+                    "UPDATE public.erp_company_memberships SET revoked_at = now()
+                     WHERE tenant_id = $1 AND company_id = $2 AND user_id = $3
+                       AND role_key = 'company_admin' AND revoked_at IS NULL",
+                    &[&fx.tenant, &fx.a, &fx.creator.actor().get()],
+                )
+                .await
+                .unwrap();
+            assert_eq!(revoked, 1);
+            assert_eq!(visible_counts().await, (0, 0));
+            tx.finish().await.unwrap();
+
+            rejected(
+                fx.trade().erp_warehouse_create("WH2", "Second").await,
+                "42501",
+            );
+            rejected(
+                fx.trade()
+                    .erp_stock_move_post(StockMove {
+                        reference_key: "R2",
+                        ..stock
+                    })
+                    .await,
+                "42501",
+            );
         },
     )
     .await;
