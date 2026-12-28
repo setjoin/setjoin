@@ -331,9 +331,9 @@ fn line_spacing_paragraph_spacing_indents_and_alignment_geometry() {
     assert_eq!(lines[0].height_twips, 300);
     assert_eq!(lines[0].baseline_y_twips, 100 + 192);
     assert_eq!(lines[1].y_twips, 400);
-    // Between paragraphs: previous after (150) + current before (100).
-    assert_eq!(lines[2].y_twips, 950);
-    assert_eq!(lines[3].y_twips, 1150);
+    // Adjacent paragraph spacing collapses to max(150, 100) = 150 twips.
+    assert_eq!(lines[2].y_twips, 850);
+    assert_eq!(lines[3].y_twips, 1050);
     // First-line indent adds to the left indent; following lines do not.
     assert_eq!(lines[2].x_twips, 100 + 300 + 200);
     assert_eq!(lines[3].x_twips, 100 + 300);

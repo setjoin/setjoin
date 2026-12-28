@@ -3,6 +3,7 @@ import type { SearchFilter } from '$lib/stores/searchQuery';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
 import { composeSensitivity, type SensitivityChoice } from '$lib/mail/sensitivity';
+import { escapeHTML, sanitizeHTML } from '$lib/sanitize';
 
 /** A personal task may carry only the selected primary mailbox's full message key. */
 export function taskFromEmail(email: Pick<Email, 'id' | 'receivedAt' | 'subject' | 'flagDueAt' | 'flagReminderAt'>, shared: boolean) {
@@ -44,12 +45,17 @@ export function replyAllRecipients(
 	return { to, cc };
 }
 
-// Changing a refused selection later must never reveal the restricted preview.
 export function forwardPrefill(email: Email) {
 	const sensitivity = composeSensitivity(email);
+	// Compose accepts HTML. Never seed restricted content, even if the user later changes the label.
+	let body = '';
+	if (sensitivity !== 'restricted') {
+		body = (email.bodyHTML && sanitizeHTML(email.bodyHTML)) ||
+			escapeHTML(email.bodyText || email.preview || '').replace(/\r\n?|\n/g, '<br>');
+	}
 	return {
 		subject: 'Fwd: ' + (email.subject ?? ''),
-		body: sensitivity === 'restricted' ? '' : email.preview ?? '',
+		body,
 		sensitivity,
 	};
 }

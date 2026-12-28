@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::{clamp_progress, ObjectId, SlideId, MAX_GROUP_DEPTH};
 
@@ -44,6 +44,9 @@ pub struct MorphPlan {
     pub target_slide: SlideId,
     pub mode: MorphMode,
     tracks: Vec<MorphMatch>,
+    // Indices into the matched prefix of tracks, back to front on each slide.
+    source_order: Vec<usize>,
+    target_order: Vec<usize>,
 }
 
 struct Index<'a> {
@@ -171,22 +174,23 @@ impl MorphPlan {
         let left = Index::build(source, mode)?;
         let right = Index::build(target, mode)?;
         let mut paired = BTreeMap::new();
-        let mut taken = BTreeSet::new();
+        let mut source_order = vec![None; source.objects.len()];
+        let mut target_order = vec![None; target.objects.len()];
         let mut tracks = Vec::new();
         for pass in [Pass::BangId, Pass::Bang, Pass::Id, Pass::Name] {
             let mut available = BTreeMap::<_, Vec<_>>::new();
-            for b in target.objects.iter().rev() {
-                if !taken.contains(&b.id) {
+            for (j, b) in target.objects.iter().enumerate().rev() {
+                if target_order[j].is_none() {
                     if let Some(key) = pass.key(b) {
-                        available.entry(key).or_default().push(b);
+                        available.entry(key).or_default().push((j, b));
                     }
                 }
             }
-            for a in &source.objects {
-                if paired.contains_key(&a.id) {
+            for (i, a) in source.objects.iter().enumerate() {
+                if source_order[i].is_some() {
                     continue;
                 }
-                let Some(b) = pass
+                let Some((j, b)) = pass
                     .key(a)
                     .and_then(|key| available.get_mut(&key))
                     .and_then(Vec::pop)
@@ -194,7 +198,8 @@ impl MorphPlan {
                     continue;
                 };
                 paired.insert(a.id, b.id);
-                taken.insert(b.id);
+                source_order[i] = Some(tracks.len());
+                target_order[j] = Some(tracks.len());
                 tracks.push(MorphMatch {
                     source: Some(a.clone()),
                     target: Some(b.clone()),
@@ -220,8 +225,8 @@ impl MorphPlan {
             }
             track.regrouped = a.is_some() || b.is_some();
         }
-        for a in &source.objects {
-            if !paired.contains_key(&a.id) {
+        for (a, index) in source.objects.iter().zip(&source_order) {
+            if index.is_none() {
                 tracks.push(MorphMatch {
                     source: Some(a.clone()),
                     target: None,
@@ -232,8 +237,8 @@ impl MorphPlan {
                 });
             }
         }
-        for b in &target.objects {
-            if !taken.contains(&b.id) {
+        for (b, index) in target.objects.iter().zip(&target_order) {
+            if index.is_none() {
                 tracks.push(MorphMatch {
                     source: None,
                     target: Some(b.clone()),
@@ -249,6 +254,8 @@ impl MorphPlan {
             target_slide: target.id,
             mode,
             tracks,
+            source_order: source_order.into_iter().flatten().collect(),
+            target_order: target_order.into_iter().flatten().collect(),
         })
     }
 
@@ -258,13 +265,20 @@ impl MorphPlan {
         &self.tracks
     }
 
-    /// D06 progress semantics, including NaN → 0. No matching or tokenization
-    /// is repeated while scrubbing.
+    /// D06 progress semantics, including NaN → 0. Matched objects paint back
+    /// to front in source order until halfway, then in target order. Outgoing
+    /// and incoming fades retain their positions after the matched objects.
     pub fn snapshot(&self, progress: f64) -> MorphSnapshot<'_> {
         let progress = clamp_progress(progress);
-        let objects = self
-            .tracks
+        let order = if progress < 0.5 {
+            &self.source_order
+        } else {
+            &self.target_order
+        };
+        let objects = order
             .iter()
+            .map(|&index| &self.tracks[index])
+            .chain(&self.tracks[order.len()..])
             .filter_map(|track| track.sample(progress))
             .collect();
         MorphSnapshot { progress, objects }
@@ -295,5 +309,75 @@ impl MorphMatch {
             opacity,
             runs: self.runs.iter().map(|run| run.sample(t, opacity)).collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Bounds;
+
+    fn shape(id: u32, name: &str) -> MorphObject {
+        MorphObject {
+            id: ObjectId(id),
+            name: name.into(),
+            kind: ObjectKind::Shape,
+            parent: None,
+            bounds: Some(Bounds::new(0, 0, 80, 40).unwrap()),
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn explicit_foreground_matches_first_but_paints_last() {
+        let source = MorphSlide {
+            id: SlideId(256),
+            objects: vec![shape(9, "rectangle"), shape(2, "!!foreground")],
+        };
+        let target = MorphSlide {
+            id: SlideId(257),
+            objects: source.objects.clone(),
+        };
+        let plan = MorphPlan::new(&source, &target, MorphMode::Objects).unwrap();
+        assert_eq!(plan.matches()[0].reason, MatchReason::BangName);
+        for t in [0.0, 0.5, 1.0] {
+            let frame = plan.snapshot(t);
+            assert_eq!(frame.objects.len(), 2);
+            assert_eq!(frame.objects[0].track.reason, MatchReason::StableId);
+            assert_eq!(frame.objects[1].track.reason, MatchReason::BangName);
+        }
+    }
+
+    #[test]
+    fn reordered_matches_follow_each_slide_when_scrubbing() {
+        let source = MorphSlide {
+            id: SlideId(256),
+            objects: vec![shape(2, "box"), shape(3, "!!pin"), shape(4, "old")],
+        };
+        let target = MorphSlide {
+            id: SlideId(257),
+            objects: vec![shape(8, "!!pin"), shape(7, "box"), shape(4, "!!new")],
+        };
+        let plan = MorphPlan::new(&source, &target, MorphMode::Objects).unwrap();
+        let reasons = |t| {
+            plan.snapshot(t)
+                .objects
+                .iter()
+                .map(|frame| frame.track.reason)
+                .collect::<Vec<_>>()
+        };
+        let mut expected = [
+            MatchReason::SameName,
+            MatchReason::BangName,
+            MatchReason::FadeOut(FadeReason::NoAvailablePartner),
+            MatchReason::FadeIn(FadeReason::UnmatchedBangName),
+        ];
+        assert_eq!(reasons(0.0), expected);
+        expected.swap(0, 1);
+        assert_eq!(reasons(1.0), expected);
+        assert_eq!(reasons(0.5), expected);
+        assert_eq!(reasons(f64::NAN), reasons(0.0));
     }
 }

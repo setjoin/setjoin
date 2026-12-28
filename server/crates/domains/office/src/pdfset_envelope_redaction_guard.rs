@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 const MAX_TARGETS: usize = 4096;
 const MAX_PROBE_BYTES: usize = 4096;
+const ENDSTREAM: &[u8] = b"endstream";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -258,8 +259,114 @@ fn admit(bytes: &[u8]) -> PdfAdmissionOutcome {
 }
 
 fn editable(bytes: &[u8]) -> bool {
-    matches!(admit(bytes), PdfAdmissionOutcome::SafeEditable)
-        && !bytes.split(|&b| b == b'/').skip(1).any(protected_name)
+    matches!(admit(bytes), PdfAdmissionOutcome::SafeEditable) && check_names(bytes).is_some()
+}
+
+fn check_names(bytes: &[u8]) -> Option<()> {
+    // P01 allows a prefix. Its bytes cannot open a string in the document.
+    let header = bytes.windows(5).position(|part| part == b"%PDF-")?;
+    let (prefix, mut bytes) = bytes.split_at(header);
+    check_opaque_names(prefix)?;
+    while !bytes.is_empty() {
+        let rest = scan_token(bytes)?;
+        let token = &bytes[..bytes.len() - rest.len()];
+        bytes = match token {
+            b"stream" => scan_stream(rest)?,
+            ENDSTREAM => return None,
+            _ => rest,
+        };
+    }
+    Some(())
+}
+
+fn check_opaque_names(bytes: &[u8]) -> Option<()> {
+    (!bytes.split(|&b| b == b'/').skip(1).any(protected_name)).then_some(())
+}
+
+fn find_endstream(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(ENDSTREAM.len())
+        .position(|part| part == ENDSTREAM)
+}
+
+// Isolate stream data so its parentheses cannot hide names in the trailer.
+fn scan_stream(bytes: &[u8]) -> Option<&[u8]> {
+    let data = bytes
+        .strip_prefix(b"\r\n")
+        .or_else(|| bytes.strip_prefix(b"\n"))?;
+    let end = find_endstream(data)?;
+    let mut payload = &data[..end];
+    let rest = &data[end + ENDSTREAM.len()..];
+    if rest.first().is_some_and(|&b| !delimiter(b)) {
+        return None;
+    }
+    if payload.iter().any(|&b| !b.is_ascii() || b == 0) {
+        check_opaque_names(payload)?;
+    } else {
+        while !payload.is_empty() {
+            let next = scan_token(payload)?;
+            // Splitting at the first marker must not hide it inside a comment.
+            if next.is_empty() && payload.starts_with(b"%") {
+                return None;
+            }
+            payload = next;
+        }
+    }
+    Some(rest)
+}
+
+fn delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0 || b"()<>[]{}/%".contains(&byte)
+}
+
+// Return the remainder only when the token is unambiguous and unprotected.
+fn scan_token(bytes: &[u8]) -> Option<&[u8]> {
+    let (&byte, rest) = bytes.split_first()?;
+    match byte {
+        b'%' => {
+            let end = rest.iter().position(|&b| matches!(b, b'\r' | b'\n'));
+            let (comment, tail) = rest.split_at(end.unwrap_or(rest.len()));
+            find_endstream(comment).is_none().then_some(tail)
+        }
+        b'(' => scan_literal(rest),
+        b')' => None,
+        b'<' if rest.starts_with(b"<") => Some(&rest[1..]),
+        b'<' => {
+            let end = rest.iter().position(|&b| b == b'>')?;
+            rest[..end]
+                .iter()
+                .all(|&b| b.is_ascii_hexdigit() || b.is_ascii_whitespace() || b == 0)
+                .then_some(&rest[end + 1..])
+        }
+        b'>' => rest.strip_prefix(b">"),
+        b'/' if protected_name(rest) => None,
+        _ if byte == b'/' || !delimiter(byte) => {
+            let end = rest
+                .iter()
+                .position(|&b| delimiter(b))
+                .unwrap_or(rest.len());
+            Some(&rest[end..])
+        }
+        _ => Some(rest),
+    }
+}
+
+fn scan_literal(bytes: &[u8]) -> Option<&[u8]> {
+    let mut depth = 1usize;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            // A possible stream boundary is ambiguous even after an escape.
+            b'e' if bytes[index..].starts_with(ENDSTREAM) => return None,
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'(' => depth += 1,
+            b')' if depth == 1 => return Some(&bytes[index + 1..]),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 // P01 does not classify signatures. Also refuse incremental references even
@@ -269,7 +376,7 @@ fn protected_name(tail: &[u8]) -> bool {
     let mut name = [0; 12];
     let mut len = 0;
     while let Some(byte) = raw.next() {
-        if byte.is_ascii_whitespace() || byte == 0 || b"()<>[]{}%".contains(&byte) {
+        if delimiter(byte) {
             break;
         }
         let decoded = if byte == b'#' {
@@ -284,16 +391,16 @@ fn protected_name(tail: &[u8]) -> bool {
         if decoded == 0 {
             return true;
         }
-        let Some(slot) = name.get_mut(len) else {
-            return false;
-        };
-        *slot = decoded;
+        if let Some(slot) = name.get_mut(len) {
+            *slot = decoded;
+        }
         len += 1;
     }
-    matches!(
-        &name[..len],
-        b"Sig" | b"ByteRange" | b"DocTimeStamp" | b"DocMDP" | b"Prev"
-    )
+    len <= name.len()
+        && matches!(
+            &name[..len],
+            b"Sig" | b"ByteRange" | b"DocTimeStamp" | b"DocMDP" | b"Prev"
+        )
 }
 
 #[cfg(test)]
@@ -580,6 +687,36 @@ mod tests {
     }
 
     #[test]
+    fn audited_rewrite_preserves_url_fragments_in_literal_strings() {
+        let source = b"%PDF-1.7\n1 0 obj (alpha) endobj\n3 0 obj (beta) endobj\n\
+            4 0 obj <</URI(https://example.org/#section)>> endobj\n%%EOF";
+        let copy = b"%PDF-1.7\n4 0 obj <</URI(https://example.org/#section)>> endobj\n%%EOF";
+        let mut g = grant();
+        g.source_sha256 = sha256(source);
+        let mut a = audit();
+        a.source_sha256 = g.source_sha256;
+        a.report.copy_sha256 = sha256(copy);
+        a.extracted_text = "https://example.org/#section";
+        a.decoded_objects = b"4 0 obj <</URI(https://example.org/#section)>> endobj";
+        assert_eq!(
+            access(g).verify_redacted_copy(source, TARGETS, copy, Some(&a)),
+            Ok(copy.as_slice())
+        );
+    }
+
+    #[test]
+    fn literal_delimiters_respect_nesting_escapes_and_comments() {
+        assert!(editable(
+            b"%PDF-1.7\n% (\r<</Title(a (b) \\) /Sig \\( /#zz \\\\)/Other<ab12>>>\n%%EOF"
+        ));
+        assert!(editable(
+            b"%PDF-1.7\nstream\nBT (https://example.org/#section) Tj ET\nendstream\n%%EOF"
+        ));
+        assert!(editable(b"%PDF-1.7\nstream\n\xff(\nendstream\n%%EOF"));
+        assert!(editable(b"%PDF-1.7\nstream\n% comment\nendstream\n%%EOF"));
+    }
+
+    #[test]
     fn rejected_read_only_signed_and_incremental_bytes_block_both_sides() {
         let cases: &[&[u8]] = &[
             b"",
@@ -589,6 +726,23 @@ mod tests {
             b"%PDF-1.7\n/Byte#52ange[0 1]\n%%EOF",
             b"%PDF-1.7\n/Type/S#69g\n%%EOF",
             b"%PDF-1.7\n/Pr#65v 42\n%%EOF",
+            b"(%PDF-1.7\n/Type/Sig\n% )\n%%EOF",
+            b"%PDF-1.7\n<</Title(ok)/Type/S#69g>>\n%%EOF",
+            b"%PDF-1.7\n% (\r\n/DocMDP (text)\n%%EOF",
+            b"%PDF-1.7\n(escaped \\\\)/DocTimeStamp\n%%EOF",
+            b"%PDF-1.7\nstream\n\xff(\nendstream\n/Prev 42\n%%EOF",
+            b"%PDF-1.7\nstream\n\xff/Sig\nendstream\n%%EOF",
+            b"%PDF-1.7\nstream\n(unclosed\nendstream\n%%EOF",
+            b"%PDF-1.7\nstream\n\xff\nendstream\n(\nendstream\n/Prev 42\n)\n%%EOF",
+            b"%PDF-1.7\nstream\n\xff\nendstream\n% data endstream /Sig\n%%EOF",
+            b"%PDF-1.7\nstream\n\xff\nendstream\n(data endstream /Prev 42)\n%%EOF",
+            b"%PDF-1.7\nstream\n% data endstream\n%%EOF",
+            b"%PDF-1.7\n<</Key/#section>>\n%%EOF",
+            b"%PDF-1.7\n/LongerThanTwelve#zz\n%%EOF",
+            b"%PDF-1.7\n/Name#00\n%%EOF",
+            b"%PDF-1.7\n(unclosed \\)\n%%EOF",
+            b"%PDF-1.7\n(extra))\n%%EOF",
+            b"%PDF-1.7\n<(/Sig)>\n%%EOF",
         ];
         for &bytes in cases {
             let mut a = audit();

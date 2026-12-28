@@ -10,8 +10,8 @@ pub use crate::eas_sync::SyncKey;
 use crate::wbxml::{self, Document, Element, Node};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The synthetic root does not count toward either limit. A full response
-/// with one Add per folder also fits the WBXML node budget.
+/// The synthetic root does not count toward either limit. A complete
+/// replacement fits the WBXML node budget (nine nodes per Add, three per Delete).
 pub const MAX_FOLDERS: usize = 4096;
 pub const MAX_DEPTH: usize = 64;
 const ROOT: &str = "0";
@@ -474,12 +474,19 @@ fn changes_node<'a>(
     count: &'a str,
     full: bool,
 ) -> Result<Node<'a>, Error> {
-    if changes.len() > MAX_FOLDERS {
+    // A delta can replace every folder in the previous snapshot.
+    let max_changes = if full {
+        MAX_FOLDERS
+    } else {
+        MAX_FOLDERS + index.len()
+    };
+    if changes.len() > max_changes {
         return Err(Error::TooManyFolders);
     }
     if full && changes.len() != index.len() {
         return Err(Error::Malformed);
     }
+    let mut previous_len = index.len();
     let mut seen = BTreeSet::new();
     let mut children = vec![value(COUNT, count)];
     for &change in changes {
@@ -497,9 +504,14 @@ fn changes_node<'a>(
             if index.contains_key(id) {
                 return Err(Error::Malformed);
             }
+            previous_len += 1;
             element(DELETE, vec![value(SERVER_ID, id)])
         } else {
             let folder = index.get(id).ok_or(Error::FolderNotFound)?;
+            if tag == ADD {
+                // Each Add names a distinct folder in the current snapshot.
+                previous_len -= 1;
+            }
             element(
                 tag,
                 vec![
@@ -511,6 +523,10 @@ fn changes_node<'a>(
             )
         };
         children.push(Node::Element(entry));
+    }
+    // Check after all changes so Deletes may precede Adds.
+    if previous_len > MAX_FOLDERS {
+        return Err(Error::TooManyFolders);
     }
     Ok(Node::Element(element(CHANGES, children)))
 }
@@ -931,6 +947,55 @@ mod tests {
             })
             .collect();
         assert_eq!(tags, [0x17, 0x0f, 0x11, 0x10]);
+    }
+
+    #[test]
+    fn incremental_sync_encodes_complete_hierarchy_replacements() {
+        for size in [2049, MAX_FOLDERS] {
+            let ids: Vec<_> = (1..=2 * size).map(|i| i.to_string()).collect();
+            let (new, old) = ids.split_at(size);
+            let folders: Vec<_> = new.iter().map(|id| folder(id, ROOT)).collect();
+            let changes: Vec<_> = new
+                .iter()
+                .map(|id| Change::Add(id))
+                .chain(old.iter().map(|id| Change::Delete(id)))
+                .collect();
+            let bytes = SYNC
+                .validate(KEY, &folders)
+                .unwrap()
+                .encode_success(SyncKey(8), Success::Changes(&changes))
+                .unwrap();
+            let doc = wbxml::decode(&bytes).unwrap();
+            let [_, key, Node::Element(delta)] = doc.root.children.as_slice() else {
+                panic!("missing changes")
+            };
+            assert_eq!(key, &value(SYNC_KEY, "8"));
+            assert_eq!(delta.tag, CHANGES);
+            assert_eq!(delta.children[0], value(COUNT, &(2 * size).to_string()));
+            assert_eq!(delta.children.len(), 1 + 2 * size);
+            for (i, node) in delta.children[1..].iter().enumerate() {
+                let Node::Element(entry) = node else {
+                    panic!("missing change element")
+                };
+                assert_eq!(entry.tag, if i < size { ADD } else { DELETE });
+                assert_eq!(entry.children[0], value(SERVER_ID, &ids[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_sync_counts_retained_folders_against_previous_limit() {
+        let ids: Vec<_> = (1..=MAX_FOLDERS).map(|i| i.to_string()).collect();
+        let mut changes: Vec<_> = ids.iter().map(|id| Change::Delete(id)).collect();
+        let sync = SYNC.validate(KEY, &[folder("current", ROOT)]).unwrap();
+        assert_eq!(
+            sync.encode_success(SyncKey(8), Success::Changes(&changes)),
+            Err(Error::TooManyFolders)
+        );
+        changes.push(Change::Add("current"));
+        assert!(sync
+            .encode_success(SyncKey(8), Success::Changes(&changes))
+            .is_ok());
     }
 
     #[test]

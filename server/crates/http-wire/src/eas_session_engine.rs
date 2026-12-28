@@ -822,12 +822,10 @@ mod tests {
     }
 
     #[test]
-    fn oversized_delta_rolls_back_staged_deletion_and_key_issuance() {
+    fn oversized_snapshot_preserves_cursors_for_maximum_replacement() {
         let (mut session, active) = ready();
         let old = session.sync(active, "inbox", ZERO, 1).unwrap();
-        // A full replacement plus one deletion exceeds the response limit
-        // even though each snapshot is valid on its own.
-        let ids: Vec<_> = (0..folder::MAX_FOLDERS)
+        let ids: Vec<_> = (0..=folder::MAX_FOLDERS)
             .map(|i| format!("id-{i}"))
             .collect();
         let replacement: Vec<_> = ids
@@ -844,8 +842,13 @@ mod tests {
         );
         let window = session.sync(active, "inbox", old.sync_key, 1).unwrap();
         assert_eq!(window.sync_key, SyncKey(3));
-        let (next, _) = session.folder_sync(active, SyncKey(1), &[INBOX]).unwrap();
+
+        // The inbox deletion adds a change without counting toward the new snapshot.
+        let valid = &replacement[..folder::MAX_FOLDERS];
+        let (next, _) = session.folder_sync(active, SyncKey(1), valid).unwrap();
         assert_eq!(next, SyncKey(4));
+        assert_eq!(session.folders.len(), folder::MAX_FOLDERS);
+        assert!(!session.folders.contains_key("inbox"));
     }
 
     #[test]

@@ -110,8 +110,18 @@ fn gate_mixed(node: Node<'_, '_>, part: &str) -> Result<(), ReadOnlyReason> {
     Ok(())
 }
 
-/// Parse one slide XML part and admit only the narrow text-shape slice.
+/// Standalone validation has no presentation order, so retain cached field text.
 pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnlyReason> {
+    parse_slide_with_number(part, xml, None)
+}
+
+/// Resolve slide-number fields using the display number supplied by the
+/// presentation. A slide part keeps its name and XML when it moves.
+pub(crate) fn parse_slide_with_number(
+    part: &str,
+    xml: &str,
+    slide_number: Option<usize>,
+) -> Result<ParsedSlide, ReadOnlyReason> {
     let doc = parse_xml(part, xml)?;
     let root = doc.root_element();
     if !is_el(root, PM_NS, "sld") {
@@ -194,7 +204,8 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
     }
     let sp_tree = sp_tree.ok_or_else(|| slide_reason(format!("{part}: p:cSld has no p:spTree")))?;
 
-    let shapes = parse_sp_tree(part, sp_tree)?;
+    let slide_number = slide_number.map(|number| number.to_string());
+    let shapes = parse_sp_tree(part, sp_tree, slide_number.as_deref())?;
     let animations = timing
         .map(crate::animation::parse_slide_timing)
         .transpose()
@@ -404,7 +415,11 @@ fn parse_nv_pr(part: &str, nv_pr: Node<'_, '_>) -> Result<Option<PlaceholderRef>
     Ok(placeholder)
 }
 
-fn parse_sp_tree(part: &str, sp_tree: Node<'_, '_>) -> Result<Vec<ParsedShape>, ReadOnlyReason> {
+fn parse_sp_tree(
+    part: &str,
+    sp_tree: Node<'_, '_>,
+    slide_number: Option<&str>,
+) -> Result<Vec<ParsedShape>, ReadOnlyReason> {
     gate_mixed(sp_tree, part)?;
     let kids = element_children(sp_tree);
     let first = kids.first().copied();
@@ -466,7 +481,7 @@ fn parse_sp_tree(part: &str, sp_tree: Node<'_, '_>) -> Result<Vec<ParsedShape>, 
                 element_label(*candidate)
             )));
         }
-        shapes.push(parse_shape(part, *candidate, &mut ids)?);
+        shapes.push(parse_shape(part, *candidate, &mut ids, slide_number)?);
     }
     Ok(shapes)
 }
@@ -475,6 +490,7 @@ fn parse_shape(
     part: &str,
     sp: Node<'_, '_>,
     ids: &mut BTreeSet<u32>,
+    slide_number: Option<&str>,
 ) -> Result<ParsedShape, ReadOnlyReason> {
     gate_mixed(sp, part)?;
     let mut nv_sp: Option<Node<'_, '_>> = None;
@@ -547,7 +563,7 @@ fn parse_shape(
         )));
     }
     let paragraphs = match tx_body {
-        Some(body) => parse_tx_body(part, body)?,
+        Some(body) => parse_tx_body(part, body, slide_number)?,
         None => Vec::new(),
     };
     Ok(ParsedShape {
@@ -561,6 +577,7 @@ fn parse_shape(
 fn parse_tx_body(
     part: &str,
     tx_body: Node<'_, '_>,
+    slide_number: Option<&str>,
 ) -> Result<Vec<ParsedParagraph>, ReadOnlyReason> {
     gate_mixed(tx_body, part)?;
     let mut body_pr = 0usize;
@@ -572,7 +589,7 @@ fn parse_tx_body(
         } else if is_el(candidate, A_NS, "lstStyle") {
             list_style += 1;
         } else if is_el(candidate, A_NS, "p") {
-            paragraphs.push(parse_paragraph(part, candidate)?);
+            paragraphs.push(parse_paragraph(part, candidate, slide_number)?);
         } else {
             return Err(slide_reason(format!(
                 "{part}: p:txBody child {} is outside the slice",
@@ -625,7 +642,11 @@ fn parse_run_text(part: &str, run: Node<'_, '_>) -> Result<String, ReadOnlyReaso
     Ok(text_of_t(text))
 }
 
-fn parse_paragraph(part: &str, paragraph: Node<'_, '_>) -> Result<ParsedParagraph, ReadOnlyReason> {
+fn parse_paragraph(
+    part: &str,
+    paragraph: Node<'_, '_>,
+    slide_number: Option<&str>,
+) -> Result<ParsedParagraph, ReadOnlyReason> {
     gate_mixed(paragraph, part)?;
     let mut p_pr = 0usize;
     let mut end_para = 0usize;
@@ -646,6 +667,10 @@ fn parse_paragraph(part: &str, paragraph: Node<'_, '_>) -> Result<ParsedParagrap
             text.push('\n');
         } else if is_el(candidate, A_NS, "fld") {
             other_content = true;
+            if let (Some(number), Some("slidenum")) = (slide_number, candidate.attribute("type")) {
+                text.push_str(number);
+                continue;
+            }
             for t in candidate
                 .descendants()
                 .filter(|node| is_el(*node, A_NS, "t"))
@@ -1292,6 +1317,33 @@ pub(crate) fn slide_content_type_markup(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slide_number_uses_display_position_and_keeps_the_field_read_only() {
+        let part = "ppt/slides/slide3.xml";
+        let xml = crate::tests::fixture::Fixture::placeholders().text(part);
+        for (number, expected) in [(None, "3"), (Some(4), "4"), (Some(1), "1")] {
+            let slide = parse_slide_with_number(part, &xml, number).expect("placeholder slide");
+            let field = &slide.shapes[1].paragraphs[2];
+            assert_eq!(field.text, expected);
+            assert!(!field.editable());
+            assert!(!field.run_editable());
+            assert!(field.run_texts().is_empty());
+        }
+    }
+
+    #[test]
+    fn slide_numbers_preserve_adjacent_text_breaks_and_other_fields() {
+        let xml = format!(
+            r#"<a:p xmlns:a="{A_NS}"><a:r><a:t>3 / </a:t></a:r>
+            <a:fld type="slidenum"><a:t>3</a:t></a:fld><a:br/>
+            <a:fld type="datetime1"><a:t>May</a:t></a:fld>
+            <a:fld type="slidenum"/></a:p>"#
+        );
+        let doc = parse_xml("slide", &xml).expect("paragraph XML");
+        let paragraph = parse_paragraph("slide", doc.root_element(), Some("12")).expect("fields");
+        assert_eq!(paragraph.text, "3 / 12\nMay12");
+    }
 
     #[test]
     fn placeholder_seed_labels_and_markup_cover_every_role() {
