@@ -336,11 +336,6 @@
       "expect": 3,
       "panic": 0
     },
-    "server/crates/domains/identity/src/oidc/grants.rs": {
-      "unwrap": 1,
-      "expect": 1,
-      "panic": 0
-    },
     "server/crates/domains/identity/src/oidc/keys.rs": {
       "unwrap": 1,
       "expect": 0,
@@ -469,11 +464,6 @@
     "server/crates/domains/mailboxes/src/ziparchive.rs": {
       "unwrap": 0,
       "expect": 2,
-      "panic": 0
-    },
-    "server/crates/domains/meet/src/livekit.rs": {
-      "unwrap": 0,
-      "expect": 1,
       "panic": 0
     },
     "server/crates/domains/platform/src/airgap.rs": {
