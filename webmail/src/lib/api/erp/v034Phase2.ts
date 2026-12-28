@@ -197,6 +197,7 @@ export function createV034Phase2Client(routes: V034Routes) {
 				return decode(result);
 			} catch (cause) {
 				if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+				requireCurrent();
 				throw new V034RequestError({ cause });
 			}
 		};

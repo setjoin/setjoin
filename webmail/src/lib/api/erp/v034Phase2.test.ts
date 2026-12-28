@@ -179,6 +179,30 @@ describe('V034 response validation and errors', () => {
 		expect(response.bodyUsed).toBe(false);
 	});
 
+	it('discards a 503 when the company changes in flight', async () => {
+		let companyId = scope.companyId;
+		const transport = Promise.withResolvers<Response>();
+		send.mockReturnValueOnce(transport.promise);
+		const pending = client.migrationBatchCreate(batch, {
+			...options, stillCurrent: () => companyId === batch.companyId
+		});
+		companyId = '2';
+		transport.reject(await problemFromResponse(Response.json({ code: 'busy' }, { status: 503 })));
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+	});
+
+	it('discards a failed body read when access is revoked', async () => {
+		let enabled = true;
+		const response = Response.json([total]);
+		vi.spyOn(response, 'json').mockImplementationOnce(() => {
+			enabled = false;
+			return Promise.reject(new TypeError('Body read failed'));
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(client.groupConsolidationTotals(group, { ...options, stillCurrent: () => enabled }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+	});
+
 	it('discards depreciation if access is revoked during the body read', async () => {
 		let enabled = true;
 		const response = new Response('42');
