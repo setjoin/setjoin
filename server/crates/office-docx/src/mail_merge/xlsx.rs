@@ -871,26 +871,26 @@ fn parse_shared_strings_dom(
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() == Some(SPREADSHEETML_NS) && child.tag_name().name() == "si"
         {
-            strings.push(collect_rich_text(child));
+            strings.push(collect_rich_text(child)?);
         }
     }
     Ok(strings)
 }
 
-fn collect_rich_text(node: Node<'_, '_>) -> String {
+fn collect_rich_text(node: Node<'_, '_>) -> Result<String, MailMergeError> {
     let mut output = String::new();
     for child in node.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(SPREADSHEETML_NS) {
             continue;
         }
         match child.tag_name().name() {
-            "t" => append_text_element(child, &mut output),
+            "t" => append_xstring(&element_text(child), &mut output)?,
             "r" => {
                 for run_child in child.children().filter(Node::is_element) {
                     if run_child.tag_name().namespace() == Some(SPREADSHEETML_NS)
                         && run_child.tag_name().name() == "t"
                     {
-                        append_text_element(run_child, &mut output);
+                        append_xstring(&element_text(run_child), &mut output)?;
                     }
                 }
             }
@@ -898,20 +898,56 @@ fn collect_rich_text(node: Node<'_, '_>) -> String {
             _ => {}
         }
     }
-    output
+    Ok(output)
 }
 
-fn append_text_element(node: Node<'_, '_>, output: &mut String) {
+// Each SpreadsheetML <t> is a separate ST_Xstring. Consume escapes only from
+// the input, so _x005F_x0041_ yields the literal _x0041_ even in rich text.
+fn append_xstring(mut input: &str, output: &mut String) -> Result<(), MailMergeError> {
+    while let Some(index) = input.find('_') {
+        output.push_str(&input[..index]);
+        input = &input[index..];
+        let mut units = std::iter::from_fn(|| {
+            let (token, rest) = input.split_at_checked(7)?;
+            let digits = token.strip_prefix("_x")?.strip_suffix('_')?;
+            if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let unit = u16::from_str_radix(digits, 16).ok()?;
+            input = rest;
+            Some(unit)
+        })
+        .peekable();
+        if units.peek().is_none() {
+            output.push('_');
+            input = &input[1..];
+            continue;
+        }
+        for character in char::decode_utf16(units) {
+            let character = character.map_err(|_| {
+                MailMergeError::InvalidXlsx("unpaired surrogate in SpreadsheetML string".into())
+            })?;
+            // Escapes bypass the XML reader's character checks. Keep values
+            // representable in the generated WordprocessingML.
+            if !matches!(character, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..) {
+                return Err(MailMergeError::InvalidXlsx(
+                    "SpreadsheetML string contains an invalid XML character".into(),
+                ));
+            }
+            output.push(character);
+        }
+    }
+    output.push_str(input);
+    Ok(())
+}
+
+fn element_text(node: Node<'_, '_>) -> String {
+    let mut output = String::new();
     for child in node.children() {
         if child.is_text() {
             output.push_str(child.text().unwrap_or(""));
         }
     }
-}
-
-fn element_text(node: Node<'_, '_>) -> String {
-    let mut output = String::new();
-    append_text_element(node, &mut output);
     output
 }
 
@@ -1007,6 +1043,8 @@ fn classify_format_code(code: &str) -> Option<NumberFormatKind> {
     let mut bracket_content = String::new();
     let mut characters = code.chars();
     let mut has_date = false;
+    let mut after_hour = false;
+    let mut pending_month = false;
     let mut has_time = false;
     let mut has_elapsed = false;
     while let Some(character) = characters.next() {
@@ -1024,6 +1062,10 @@ fn classify_format_code(code: &str) -> Option<NumberFormatKind> {
                 {
                     has_time = true;
                     has_elapsed = true;
+                    after_hour = token.starts_with('h');
+                    if token.starts_with('s') {
+                        pending_month = false;
+                    }
                 }
                 bracket_content.clear();
             } else {
@@ -1041,11 +1083,51 @@ fn classify_format_code(code: &str) -> Option<NumberFormatKind> {
                 let _ = characters.next();
             }
             'y' | 'Y' | 'd' | 'D' => has_date = true,
-            'h' | 'H' | 's' | 'S' | 'm' | 'M' => has_time = true,
+            'a' | 'A' => {
+                // Consume the M's in AM/PM as part of the clock marker.
+                for suffix in ["M/PM", "/P"] {
+                    if characters
+                        .as_str()
+                        .get(..suffix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+                    {
+                        let _ = characters.nth(suffix.len() - 1);
+                        has_time = true;
+                        break;
+                    }
+                }
+            }
+            'h' | 'H' => {
+                has_time = true;
+                has_date |= pending_month;
+                after_hour = true;
+            }
+            's' | 'S' => {
+                has_time = true;
+                pending_month = false;
+                after_hour = false;
+            }
+            'm' | 'M' => {
+                // Excel treats m/mm as minutes only after hours or before
+                // seconds. Defer the latter decision until the next token.
+                let mut width = 1usize;
+                while characters.as_str().starts_with(['m', 'M']) {
+                    let _ = characters.next();
+                    width += 1;
+                }
+                has_date |= pending_month || width >= 3;
+                pending_month = !after_hour;
+                after_hour = false;
+            }
+            ';' => {
+                has_date |= pending_month;
+                pending_month = false;
+                after_hour = false;
+            }
             _ => {}
         }
     }
-    if has_date {
+    if has_date || pending_month {
         Some(NumberFormatKind::Date)
     } else if has_elapsed {
         Some(NumberFormatKind::Duration)
@@ -1300,7 +1382,7 @@ fn parse_worksheet_dom(
                                 "cell {cell_ref} has duplicate is element"
                             )));
                         }
-                        inline = Some(collect_rich_text(child));
+                        inline = Some(collect_rich_text(child)?);
                     }
                     _ => {}
                 }
@@ -1767,8 +1849,10 @@ fn build_cell(
         Some("str") => match cached {
             Some(text) => {
                 check_cell_size(row_index, column_one_based, text.len(), context.limits)?;
-                context.materialized.charge(text.len())?;
-                CellValue::Text(text)
+                let mut decoded = String::new();
+                append_xstring(&text, &mut decoded)?;
+                context.materialized.charge(decoded.len())?;
+                CellValue::Text(decoded)
             }
             None => CellValue::Empty,
         },
@@ -2519,6 +2603,101 @@ mod tests {
     }
 
     #[test]
+    fn preview_binds_decoded_recipients_and_keeps_month_only_dates() {
+        use crate::mail_merge::{FieldMapping, MergeMapping, PreviewOutcome, RowDiagnostic};
+
+        let rels = format!(
+            r#"<Relationships xmlns="{RELS_NS}">
+                <Relationship Id="rId1" Type="{OFFICE_REL_NS}/worksheet" Target="worksheets/data.xml"/>
+                <Relationship Id="rId2" Type="{OFFICE_REL_NS}/sharedStrings" Target="sharedStrings.xml"/>
+                <Relationship Id="rId3" Type="{OFFICE_REL_NS}/styles" Target="styles.xml"/>
+            </Relationships>"#
+        );
+        let shared = format!(
+            r#"<sst xmlns="{SPREADSHEETML_NS}">
+                <si><t>user_x005F_x0041_@example.com</t></si>
+            </sst>"#
+        );
+        let styles = format!(
+            r#"<styleSheet xmlns="{SPREADSHEETML_NS}">
+                <numFmts><numFmt numFmtId="164" formatCode="mmmm"/></numFmts>
+                <cellXfs><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs>
+            </styleSheet>"#
+        );
+        let sheet = format!(
+            r#"<worksheet xmlns="{SPREADSHEETML_NS}"><sheetData>
+                <row><c t="str"><v>email</v></c><c t="str"><v>month</v></c></row>
+                <row><c t="s"><v>0</v></c><c s="1"><v>45292</v></c></row>
+                <row><c t="inlineStr"><is><r><t>other_x005f_x0041_</t></r>
+                    <r><t>_x0040_example.com</t></r></is></c>
+                    <c s="1"><f>45292+31</f><v>45323</v></c></row>
+                <row><c t="str"><v>user_x005F_x0041_@example.com</v></c>
+                    <c s="1"><v>45292</v></c></row>
+            </sheetData></worksheet>"#
+        );
+        let bytes = make_pkg(
+            &standard_workbook("Data"),
+            &rels,
+            &[
+                ("xl/sharedStrings.xml", &shared),
+                ("xl/styles.xml", &styles),
+                ("xl/worksheets/data.xml", &sheet),
+            ],
+        );
+        let table = parse_xlsx(&bytes, &XlsxOptions::new("Data")).expect("parse workbook");
+        assert_eq!(
+            table.rows[0].cells[1].value,
+            CellValue::Date {
+                serial: Some("45292".into()),
+                iso: "2024-01-01".into(),
+                system: Some(DateSystem::Excel1900),
+            }
+        );
+        let mapping = MergeMapping::new(
+            "{{month}}",
+            "email",
+            vec![FieldMapping::new("month", "month", true)],
+        )
+        .expect("mapping");
+        let outcomes = mapping.preview_batch(&table);
+        let [PreviewOutcome::Preview(first), PreviewOutcome::Preview(second), PreviewOutcome::Blocked { diagnostics, .. }] =
+            outcomes.as_slice()
+        else {
+            panic!("expected two previews and a blocked duplicate");
+        };
+        assert_eq!(first.recipient, "user_x0041_@example.com");
+        assert_eq!(first.rendered, "2024-01-01");
+        assert_eq!(second.recipient, "other_x0041_@example.com");
+        assert_eq!(second.rendered, "2024-02-01");
+        assert!(matches!(
+            diagnostics.as_slice(),
+            [RowDiagnostic::DuplicateRecipient { first_row: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn xstring_decodes_utf16_once_per_text_element() {
+        let xml = format!(
+            r#"<sst xmlns="{SPREADSHEETML_NS}">
+                <si><t>é&amp;_xD83D__xDE00__x000D__x000A__x12G4_</t></si>
+                <si><r><t>_x00</t></r><r><t>41_</t></r></si>
+                <si><t>_x00<!--split-->41_</t></si>
+            </sst>"#
+        );
+        let doc = XmlDocument::parse(&xml).expect("xml");
+        assert_eq!(
+            parse_shared_strings_dom("xl/sharedStrings.xml", &doc).expect("shared strings"),
+            ["é&\u{1f600}\r\n_x12G4_", "_x0041_", "A"]
+        );
+        for invalid in ["_xD800_", "_xDC00_", "_x0000_", "_xFFFF_"] {
+            assert!(matches!(
+                super::append_xstring(invalid, &mut String::new()),
+                Err(MailMergeError::InvalidXlsx(_))
+            ));
+        }
+    }
+
+    #[test]
     fn parse_xlsx_rejects_bad_worksheet_relationships() {
         let wb = standard_workbook("Data");
         let opts = XlsxOptions::new("Data");
@@ -2941,6 +3120,33 @@ mod tests {
     #[test]
     fn number_format_classification_and_zero_padding_edge_cases() {
         assert_eq!(classify_format(49, None), NumberFormatKind::Text);
+        for code in [
+            "m",
+            "MM",
+            "mmm",
+            "mmmm",
+            "MMMMM",
+            "[$-409]mmmm h:mm",
+            "mm hh:mm",
+        ] {
+            assert_eq!(
+                classify_format_code(code),
+                Some(NumberFormatKind::Date),
+                "{code}"
+            );
+        }
+        for code in ["mm:ss", "h:mm AM/PM", "HH:MM:SS", "AM/PM", "a/p"] {
+            assert_eq!(
+                classify_format_code(code),
+                Some(NumberFormatKind::Time),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            classify_format_code("[mm]"),
+            Some(NumberFormatKind::Duration)
+        );
+        assert_eq!(classify_format_code(r#"0 "mm" \m"#), None);
         assert_eq!(
             classify_format_code("[h]:mm:ss"),
             Some(NumberFormatKind::Duration)
