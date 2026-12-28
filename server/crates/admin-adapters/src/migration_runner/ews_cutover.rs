@@ -154,8 +154,8 @@ impl StoredFence {
         let state = serde_json::to_string(self).map_err(|_| Error::Storage)?;
         let rows = tx
             .query(
-                "SELECT migration_orchestrate($1,'progress',jsonb_build_object('progress', \
-             jsonb_build_object('ewsFenceV2',$2::text::jsonb)))->>'status'",
+                "SELECT public.migration_orchestrate($1,'progress',pg_catalog.jsonb_build_object('progress', \
+                 pg_catalog.jsonb_build_object('ewsFenceV2',$2::text::jsonb)))->>'status'",
                 &[
                     (&self.version.scope.run_id, Type::INT8),
                     (&state, Type::TEXT),
@@ -175,7 +175,7 @@ impl StoredFence {
 async fn serialize(tx: &mut WorkerTx, scope: FenceScope) -> Result<(), Error> {
     let key = format!("ews-cutover:{}:{}", scope.tenant_id, scope.mailbox_id);
     tx.query(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))",
+        "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text,0))",
         &[(&key, Type::TEXT)],
     )
     .await
@@ -183,18 +183,33 @@ async fn serialize(tx: &mut WorkerTx, scope: FenceScope) -> Result<(), Error> {
     Ok(())
 }
 
-async fn lock(tx: &mut WorkerTx, scope: FenceScope) -> Result<Option<StoredFence>, Error> {
+async fn lock(
+    tx: &mut WorkerTx,
+    scope: FenceScope,
+    grantees: &[i64],
+) -> Result<Option<StoredFence>, Error> {
     serialize(tx, scope).await?;
+    // Match mailbox_delegate_grant's users-before-mailboxes lock order.
+    // Lock the holder and all fresh grantees together, even if the holder sorts last.
+    let users = tx
+        .query(
+            "SELECT u.id FROM public.users u \
+             WHERE u.domain_id=$1 AND u.enabled AND (u.id=$2 OR u.id=ANY($3)) \
+             ORDER BY u.id ASC FOR SHARE OF u",
+            &[
+                (&scope.tenant_id, Type::INT8),
+                (&scope.holder_id, Type::INT8),
+                (&grantees, Type::INT8_ARRAY),
+            ],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    if users.len() != grantees.len() + 1 {
+        return Err(FenceError::ScopeMismatch.into());
+    }
     let rows = tx
         .query(
-            "SELECT (j.progress->'ewsFenceV2')::text FROM migration_jobs j \
-             JOIN mailboxes m ON m.id=j.target_mailbox_id AND m.user_id=j.user_id \
-             JOIN migration_source_instances i ON i.job_id=j.id AND i.source_type='ews' \
-             WHERE j.id=$1 AND j.target_mailbox_id=$2 AND m.domain_id=$3 AND j.user_id=$4 \
-               AND j.status = 'completed' AND j.source_type = 'ews' AND m.enabled \
-               AND NOT EXISTS (SELECT 1 FROM migration_jobs newer \
-                 WHERE newer.target_mailbox_id=m.id AND newer.id>j.id AND newer.progress ? 'ewsFenceV2') \
-               AND jsonb_typeof(j.progress)='object' FOR UPDATE OF j,m",
+            include_str!("ews_cutover_lock.sql"),
             &[
                 (&scope.run_id, Type::INT8),
                 (&scope.mailbox_id, Type::INT8),
@@ -222,7 +237,7 @@ async fn check_floor(
 ) -> Result<(), Error> {
     let rows = tx
         .query(
-            "SELECT (progress->'ewsFenceV2')::text, id, user_id FROM migration_jobs \
+            "SELECT (progress->'ewsFenceV2')::text, id, user_id FROM public.migration_jobs \
          WHERE target_mailbox_id=$1 AND id<$2 AND progress ? 'ewsFenceV2' ORDER BY id DESC LIMIT 1",
             &[(&scope.mailbox_id, Type::INT8), (&scope.run_id, Type::INT8)],
         )
@@ -245,10 +260,11 @@ async fn check_floor(
 async fn transaction<T>(
     db: &Db,
     scope: FenceScope,
+    grantees: &[i64],
     operation: impl std::ops::AsyncFnOnce(&mut WorkerTx, Option<StoredFence>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let mut tx = db.begin().await.map_err(|_| Error::Storage)?;
-    let result = match lock(&mut tx, scope).await {
+    let result = match lock(&mut tx, scope, grantees).await {
         Ok(saved) => operation(&mut tx, saved).await,
         Err(e) => Err(e),
     };
@@ -286,9 +302,9 @@ async fn migrate_delegates(
             // Resolve the trusted individual to a live primary address in this
             // domain. Recheck the entire effective result before commit.
             let rows = tx.query(
-                "SELECT mailbox_delegate_grant($1,$2,u.email,$3) FROM users u \
-                 JOIN LATERAL resolve_identity(u.email) r ON r.user_id=u.id AND r.domain_id=u.domain_id \
-                 WHERE u.id=$4 AND u.domain_id=$5 AND u.enabled FOR SHARE OF u",
+                "SELECT public.mailbox_delegate_grant($1,$2,u.email,$3) FROM public.users u \
+                 JOIN LATERAL public.resolve_identity(u.email) r ON r.user_id=u.id AND r.domain_id=u.domain_id \
+                 WHERE u.id=$4 AND u.domain_id=$5 AND u.enabled",
                 &[
                     (&scope.holder_id, Type::INT8),
                     (&scope.mailbox_id, Type::INT8),
@@ -324,7 +340,7 @@ async fn check_sent_copy(tx: &mut WorkerTx, properties: &VerifiedProperties) -> 
     let rows = tx
         .query(
             "SELECT message_copy_for_sent_as_enabled, message_copy_for_send_on_behalf_enabled \
-             FROM mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3 AND enabled",
+             FROM public.mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3 AND enabled",
             &[
                 (&scope.mailbox_id, Type::INT8),
                 (&scope.holder_id, Type::INT8),
@@ -349,8 +365,8 @@ async fn check_target(tx: &mut WorkerTx, properties: &VerifiedProperties) -> Res
         .query(
             "SELECT m.message_copy_for_sent_as_enabled,m.message_copy_for_send_on_behalf_enabled, \
              d.user_id,d.permission,u.domain_id \
-         FROM mailboxes m LEFT JOIN mailbox_delegates d ON d.mailbox_id=m.id \
-         LEFT JOIN users u ON u.id=d.user_id AND u.enabled \
+         FROM public.mailboxes m LEFT JOIN public.mailbox_delegates d ON d.mailbox_id=m.id \
+         LEFT JOIN public.users u ON u.id=d.user_id AND u.enabled \
          WHERE m.id=$1 AND m.user_id=$2 AND m.domain_id=$3",
             &[
                 (&scope.mailbox_id, Type::INT8),
@@ -422,7 +438,7 @@ impl Orchestrator {
     /// Resolve unknown commits from the worker pool. A missing row or a
     /// malformed checkpoint must not be mistaken for permission to start over.
     pub async fn ews_fence_version(&self, scope: FenceScope) -> Result<FenceVersion, Error> {
-        transaction(&self.0.db(), scope, async |_, saved| {
+        transaction(&self.0.db(), scope, &[], async |_, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
             saved.checkpoint.verify(saved.version)?;
             if saved.version.scope != scope {
@@ -453,7 +469,11 @@ impl Orchestrator {
             return Err(FenceError::ScopeMismatch.into());
         }
         let db = self.0.db();
-        let version = transaction(&db, scope, async |tx, saved| match (start, saved) {
+        let ids: Vec<_> = match &start {
+            Start::Fresh { .. } => properties.grants.keys().copied().collect(),
+            Start::Resume(_) => Vec::new(),
+        };
+        let version = transaction(&db, scope, &ids, async |tx, saved| match (start, saved) {
             (
                 Start::Fresh {
                     fence_epoch,
@@ -499,7 +519,7 @@ impl Orchestrator {
         write: TargetWrite,
         apply: impl std::ops::AsyncFnOnce(&mut WorkerTx, JournalRecord) -> Result<(), Error>,
     ) -> Result<FenceVersion, Error> {
-        transaction(&self.0.db(), scope, async move |tx, saved| {
+        transaction(&self.0.db(), scope, &[], async move |tx, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
             let mut fence = saved.restore(scope, expected, Some(signed), records)?;
             let head = fence.append(expected, write)?;
@@ -519,7 +539,7 @@ impl FrozenMigration<'_> {
 
     async fn check_poll_fence(&self) -> Result<(), Error> {
         let scope = self.version.scope;
-        transaction(&self.db, scope, async |_, saved| {
+        transaction(&self.db, scope, &[], async |_, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
             saved.restore_frozen(self.version, &self.properties)?;
             Ok(())
@@ -555,7 +575,7 @@ impl FrozenMigration<'_> {
             .evidence_digest(evidence)
             .map_err(Error::Verification)?;
         let digest = self.engine.final_digest(verified)?;
-        let bound = transaction(&self.db, self.version.scope, async |tx, saved| {
+        let bound = transaction(&self.db, self.version.scope, &[], async |tx, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
             let fence = saved.restore_frozen(self.version, &self.properties)?;
             check_target(tx, &self.properties).await?;
@@ -587,7 +607,7 @@ impl FrozenMigration<'_> {
             return Err(FenceError::InvalidCheckpoint.into());
         }
         let scope = self.version.scope;
-        let version = transaction(&self.db, scope, async |tx, saved| {
+        let version = transaction(&self.db, scope, &[], async |tx, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
             let mut fence = saved.restore_frozen(self.version, &self.properties)?;
             check_target(tx, &self.properties).await?;
@@ -603,7 +623,7 @@ impl FrozenMigration<'_> {
 
     /// Report an observed MX flip only after a committed sign-off.
     pub async fn confirm_mx_flip(&mut self) -> Result<MigrationReceipt, Error> {
-        transaction(&self.db, self.version.scope, async |_, saved| {
+        transaction(&self.db, self.version.scope, &[], async |_, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
             saved.checkpoint.verify(saved.version)?;
             if saved.version.scope != self.version.scope
