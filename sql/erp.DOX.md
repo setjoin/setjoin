@@ -1,4 +1,46 @@
-# ERP M0 through M3
+# ERP CompanyTx, accounting and operations
+
+## ERP operations and CN governance V033
+
+[V033](dbschema/V033__erp_m4_w4_ops_cn_governance.sql) adds eight core tables
+for M4 through M6 and Waves 2 through 4 (#1956 through #1991). Apply as the
+direct migration owner in one runner transaction after V001 through V032.
+ERP stays OFF by default. Each table uses V030's company read policy,
+including claims and timesheets. The [nine commands](reducers/README.md#erp-operations-and-cn-governance-v033)
+lock live authority through V031 or V032. Each change calls
+`erp_accounting_event` for core audit and `app_notify` on
+`erp:<tenant>:<company>` in the same transaction.
+
+BOM edges join active products in one company. Use READ COMMITTED for writes.
+A transaction advisory lock serializes the company's graph changes. The next
+statement walks from component to descendants with a fresh snapshot, rejecting
+any path to the parent, including a zero-length path.
+
+Claims bind the employee to the submitter. Only a different actor can approve
+a submitted claim. Logging time for someone else and recording a seal require
+a live company member as the employee or requester. Seal use binds the approver
+to the caller and requires a different requester, even for admins. A trigger
+rejects updates and deletes. Receipt and contract hashes are integrity evidence
+in the [non-blob digest registry](../config/blob-reference-manifest.json).
+The source application retains the documents.
+
+The pack registry follows the CN, US and EU baselines in
+[ARCH-049](../docs/adr/ARCH-049-single-db-native-erp-companytx-and-jurisdiction-packs.md).
+Activation refreshes one code's version and timestamp. CN fapiao use the
+linked invoice's total and accept 0%, 6%, 9% or 13% VAT. The red-letter flag
+must match a reversed invoice or customer credit note. Each company can
+record a code and number pair once.
+
+Bank imports can link a same-company invoice of matching currency and
+absolute amount. Exact retries return the original ID without another
+audit or notification. The trusted worker provisions active subscriptions.
+Sales or accounting can pause, resume or cancel them. Cancellation is final.
+
+Run [the guard](../scripts/guards/check-erp-m4-w4-sql.sh) with `--self-test`.
+On fresh and upgraded disposable PG17 catalogs, replay [role provisioning](../scripts/provision-roles.sql)
+and run [pgTAP](tests/erp_m4_w4_ops_cn_governance.pg), the
+[CompanyTx matrix](../server/crates/pg/tests/rls_full_matrix.rs) and the
+[FK index check](../scripts/guards/check-sql-fk-partition-hygiene.py).
 
 ## ERP trade and inventory V032
 

@@ -1668,6 +1668,34 @@
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
+    "erp_bank_statements": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_bom_edges": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_cn_einvoices": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_cn_seal_logs": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "erp_companies": {
       "owner": "foundation",
       "security_class": "org_global",
@@ -1680,6 +1708,13 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "user_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_expense_claims": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
@@ -1712,6 +1747,13 @@
       "read_contracts": []
     },
     "erp_journals": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_jurisdiction_packs": {
       "owner": "foundation",
       "security_class": "org_global",
       "rls_posture": "enforced",
@@ -1767,7 +1809,21 @@
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
+    "erp_subscriptions": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "erp_tenant_settings": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_timesheets": {
       "owner": "foundation",
       "security_class": "org_global",
       "rls_posture": "enforced",

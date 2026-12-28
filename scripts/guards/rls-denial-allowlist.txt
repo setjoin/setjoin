@@ -457,3 +457,11 @@ erp_sales_orders	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_s
 erp_purchase_orders	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_purchase_orders	V032 denies reads on tenant mismatch.
 erp_invoices	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_invoices	V032 denies reads on tenant mismatch.
 erp_stock_moves	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_stock_moves	V032 denies reads on tenant mismatch.
+erp_bom_edges	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_bom_edges	V033 denies reads on tenant mismatch.
+erp_expense_claims	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_expense_claims	V033 denies reads on tenant mismatch.
+erp_timesheets	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_timesheets	V033 denies reads on tenant mismatch.
+erp_jurisdiction_packs	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_jurisdiction_packs	V033 denies reads on tenant mismatch.
+erp_bank_statements	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_bank_statements	V033 denies reads on tenant mismatch.
+erp_subscriptions	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_subscriptions	V033 denies reads on tenant mismatch.
+erp_cn_einvoices	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_cn_einvoices	V033 denies reads on tenant mismatch.
+erp_cn_seal_logs	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_cn_seal_logs	V033 denies reads on tenant mismatch.

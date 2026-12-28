@@ -4,6 +4,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 
 ## DOX sections
 
+- [ERP operations and CN governance V033](erp.DOX.md#erp-operations-and-cn-governance-v033) covers BOMs, claims, time, packs, bank imports, subscriptions, fapiao and seals. Run [pgTAP](tests/erp_m4_w4_ops_cn_governance.pg) after provisioning and [the guard](../scripts/guards/check-erp-m4-w4-sql.sh) with `--self-test`.
 - [ERP trade and inventory V032](erp.DOX.md#erp-trade-and-inventory-v032) covers orders, invoice links, lots, stock posting and three-way matching. Run [pgTAP](tests/erp_m1_m3_trade_inventory.pg) after provisioning and [the guard](../scripts/guards/check-erp-m1-m3-sql.sh) with `--self-test`.
 - [ERP accounting V031](erp.DOX.md#erp-accounting-v031) covers posting, reversal, fiscal periods, parties and numbering. Run [pgTAP](tests/erp_m0_accounting_fiscal_parties.pg) after provisioning and [the guard](../scripts/guards/check-erp-m0-accounting-sql.sh) with `--self-test`.
 - [ERP CompanyTx V030](DOX.md#erp-companytx-v030) covers default-OFF tenant settings, company isolation and revocation. Run [pgTAP](tests/erp_m0_company_tx_rls.pg) after provisioning and [the guard](../scripts/guards/check-erp-company-tx-sql.sh) with `--self-test`.

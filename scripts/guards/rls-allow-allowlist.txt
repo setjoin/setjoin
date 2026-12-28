@@ -280,3 +280,11 @@ erp_sales_orders	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_sales
 erp_purchase_orders	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_purchase_orders	V032 admits only the active company.
 erp_invoices	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_invoices	V032 admits only the active company.
 erp_stock_moves	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_stock_moves	V032 admits only the active company.
+erp_bom_edges	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_bom_edges	V033 admits only the active company.
+erp_expense_claims	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_expense_claims	V033 admits only the active company.
+erp_timesheets	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_timesheets	V033 admits only the active company.
+erp_jurisdiction_packs	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_jurisdiction_packs	V033 admits only the active company.
+erp_bank_statements	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_bank_statements	V033 admits only the active company.
+erp_subscriptions	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_subscriptions	V033 admits only the active company.
+erp_cn_einvoices	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_cn_einvoices	V033 admits only the active company.
+erp_cn_seal_logs	COVERED	erp_m4_w4_ops_cn_governance.pg	A sees only A in erp_cn_seal_logs	V033 admits only the active company.
