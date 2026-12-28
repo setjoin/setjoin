@@ -51,6 +51,47 @@ describe('ERP operations live subscription', () => {
 		expect(subscriptionTransition).not.toHaveBeenCalled();
 	});
 
+	it('ignores inherited opt-ins and never invokes enabled getters', async () => {
+		const throwing = vi.fn(() => { throw new Error('Unexpected enabled read'); });
+		const returnsTrue = vi.fn(() => true);
+		const inputs = { liveClient, scope, subscription, scopeKey, snapshot };
+		const inherited = (prototype: object) =>
+			Object.create(prototype, Object.getOwnPropertyDescriptors(inputs));
+		const { container, rerender } = render(Page, {
+			props: { data: inherited(Object.defineProperty({}, 'enabled', { get: throwing })) }
+		});
+		expectEmpty(container);
+		await rerender({ data: inherited({ enabled: true }) });
+		expectEmpty(container);
+		await rerender({ data: inherited(Object.defineProperty({}, 'enabled', { get: returnsTrue })) });
+		expectEmpty(container);
+		await rerender({ data: Object.defineProperty({ ...data }, 'enabled', { get: returnsTrue }) });
+		expectEmpty(container);
+		expect(throwing).not.toHaveBeenCalled();
+		expect(returnsTrue).not.toHaveBeenCalled();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
+	it('ignores inherited client and preview inputs even after explicit opt-in', async () => {
+		const read = vi.fn(() => { throw new Error('Unexpected inherited input read'); });
+		const prototype = {};
+		for (const key of ['liveClient', 'scope', 'subscription', 'record', 'references', 'scopeKey', 'snapshot']) {
+			Object.defineProperty(prototype, key, { get: read });
+		}
+		const { container, rerender } = render(Page, { props: { data: Object.create(prototype) } });
+		expectEmpty(container);
+		await rerender({ data: Object.create(prototype, { enabled: { value: true } }) });
+		expect(screen.getByRole('heading', { name: 'ERP operations' })).toBeVisible();
+		expect(screen.getByText(/The schedule is unavailable/)).toBeVisible();
+		const client = Object.create(Object.defineProperty({}, 'subscriptionTransition', { get: read }));
+		await rerender({ data: { ...data, liveClient: client } });
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
 	it('dispatches only the scoped DTO on click and waits for confirmation across refreshes', async () => {
 		const pending = Promise.withResolvers<null>();
 		subscriptionTransition.mockReturnValueOnce(pending.promise);
@@ -80,20 +121,39 @@ describe('ERP operations live subscription', () => {
 		expect(subscriptionTransition.mock.calls[1][0]).toStrictEqual({ ...expected, state: 'active' });
 	});
 
-	it('reports an unconfirmed result safely and withdraws the action on access denial', async () => {
-		subscriptionTransition.mockRejectedValueOnce(new Error('internal detail'))
-			.mockRejectedValueOnce(new V033ProblemError(new ProblemError({
-				status: 403, code: 'denied', detail: 'internal detail'
-			})));
+	it('reports an unconfirmed result safely and allows a retry', async () => {
+		subscriptionTransition.mockRejectedValueOnce(new Error('internal detail')).mockResolvedValueOnce(null);
 		const { container } = render(Page, { props: { data } });
 		await fireEvent.click(pause());
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm the change');
 		expect(container).not.toHaveTextContent('internal detail');
 		await fireEvent.click(pause());
+		expect(await screen.findByText('Subscription updated.')).toBeVisible();
+		expect(subscriptionTransition).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ source: 'V033', status: 401 },
+		{ source: 'V033', status: 403 },
+		{ source: 'transport', status: 401 },
+		{ source: 'transport', status: 403 }
+	])('withdraws the subscription and prevents retries after $source $status', async ({ source, status }) => {
+		const denial = source === 'V033'
+			? new V033ProblemError(new ProblemError({ status, code: 'denied', detail: 'internal detail' }))
+			: Object.assign(new Error('internal detail'), { status });
+		subscriptionTransition.mockRejectedValueOnce(denial);
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(container).toHaveTextContent(subscription.subId);
+		await fireEvent.click(pause());
 		expect(await screen.findByText(/Live changes are unavailable/)).toBeVisible();
 		expect(container).not.toHaveTextContent(subscription.subId);
 		expect(container).not.toHaveTextContent('internal detail');
+		expect(screen.queryByRole('alert')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ data: { ...data, subscription: { ...subscription } } });
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).toHaveBeenCalledTimes(1);
 	});
 
 	it('rejects late success and failure across a company switch and restored access', async () => {

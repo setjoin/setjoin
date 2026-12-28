@@ -44,27 +44,43 @@
 		}
 	}[$locale]);
 
+	function ownValue<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
+		const desc = source == null ? undefined : Object.getOwnPropertyDescriptor(source, key);
+		return desc && 'value' in desc ? desc.value : undefined;
+	}
+
+	// Admit only explicit host data. Neither the gate nor the previews should run getters.
+	const host = $derived(ownValue(data, 'enabled') === true ? {
+		liveClient: ownValue(data, 'liveClient'),
+		scope: ownValue(data, 'scope'),
+		subscription: ownValue(data, 'subscription'),
+		record: ownValue(data, 'record'),
+		references: ownValue(data, 'references'),
+		scopeKey: ownValue(data, 'scopeKey'),
+		snapshot: ownValue(data, 'snapshot')
+	} : null);
+
 	// Only a host-supplied row can identify a live target. Preview events stay local.
-	const subscriptionTransition = $derived(
-		data?.enabled === true ? data.liveClient?.subscriptionTransition : undefined
-	);
+	const subscriptionTransition = $derived(ownValue(host?.liveClient, 'subscriptionTransition'));
 	const request = $derived.by((): SubscriptionTransitionRequest | null => {
-		if (!subscriptionTransition) return null;
-		const { scope, subscription, record } = data;
-		if (!scope || !subscription || subscription.revoked || !subscription.subId) return null;
+		if (!host || !subscriptionTransition) return null;
+		const { scope, subscription, record } = host;
+		if (!scope || !subscription || subscription.revoked) return null;
+		const subId = ownValue(subscription, 'subId');
+		if (!subId) return null;
 		if (record && (record.access !== 'granted' || record.tenantId !== scope.tenantId ||
 			record.companyId !== scope.companyId)) return null;
 		const row = validateSubscription(scope, subscription);
 		if (!row || row === 'revoked' || dunningHold(row) ||
 			(row.status !== 'active' && row.status !== 'paused')) return null;
 		return {
-			tenantId: scope.tenantId, companyId: scope.companyId, subId: subscription.subId,
+			tenantId: scope.tenantId, companyId: scope.companyId, subId,
 			state: row.status === 'active' ? 'paused' : 'active'
 		};
 	});
 
 	// An equivalent refresh must keep the submit lock. A restored grant gets a fresh signal.
-	const context = $derived(request && JSON.stringify([data.scope?.identityId, data.scopeKey, request]));
+	const context = $derived(request && JSON.stringify([host?.scope?.identityId, host?.scopeKey, request]));
 	let status = $state<'idle' | 'pending' | 'success' | 'error' | 'stale'>('idle');
 	let controller: AbortController | undefined;
 	$effect.pre(() => {
@@ -75,31 +91,33 @@
 	});
 
 	async function updateSubscription() {
-		const client = data.liveClient;
-		if (!client || !request || !controller || (status !== 'idle' && status !== 'error')) return;
-		const send = client.subscriptionTransition;
+		const send = subscriptionTransition;
+		if (!send || !request || !controller || (status !== 'idle' && status !== 'error')) return;
 		const key = context;
 		const { signal } = controller;
 		const stillCurrent = () => !signal.aborted && send === subscriptionTransition && key === context;
 		status = 'pending';
 		try {
-			const result = await client.subscriptionTransition(request, { enabled: true, signal, stillCurrent });
+			const result = await send.call(host?.liveClient, request, { enabled: true, signal, stillCurrent });
 			if (stillCurrent()) status = result === null ? 'success' : 'error';
 		} catch (error) {
 			if (!stillCurrent()) return;
-			status = error instanceof V033ProblemError && [401, 403].includes(error.problem.status)
-				? 'stale' : 'error';
+			// The transport can reject before the V033 client receives a problem response.
+			const failure = error instanceof V033ProblemError ? error.problem : error;
+			const httpStatus = failure && typeof failure === 'object' && 'status' in failure
+				? ownValue(failure, 'status') : undefined;
+			status = httpStatus === 401 || httpStatus === 403 ? 'stale' : 'error';
 		}
 	}
 </script>
 
-{#if data?.enabled === true}
+{#if host}
 	<div class="operations" lang={$locale}>
 		<h1>{labels.title}</h1>
-		{#if data.liveClient && (!request || status === 'stale')}
+		{#if host.liveClient && (!request || status === 'stale')}
 			<p role="status">{labels.stale}</p>
 		{:else}
-			<SuiteBindingsPanel enabled record={data.record} references={data.references} />
+			<SuiteBindingsPanel enabled record={host.record} references={host.references} />
 			{#if request}
 				<Card title={labels.live + ' · ' + request.subId}>
 					<Button disabled={status === 'pending' || status === 'success'}
@@ -113,9 +131,9 @@
 					{/if}
 				</Card>
 			{:else}
-				<SubscriptionPreview enabled scope={data.scope} subscription={data.subscription} />
+				<SubscriptionPreview enabled scope={host.scope} subscription={host.subscription} />
 			{/if}
-			<HelpdeskFieldService enabled scopeKey={data.scopeKey} snapshot={data.snapshot} />
+			<HelpdeskFieldService enabled scopeKey={host.scopeKey} snapshot={host.snapshot} />
 		{/if}
 	</div>
 {/if}
