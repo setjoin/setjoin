@@ -62,6 +62,14 @@ describe('DriveSet voucher review', () => {
 		});
 	});
 
+	it.each(['-1', '0.00', '1e3'])('reports an invalid currency and invalid total %s together', (value) => {
+		const source = replaceField('currency', { value: 'EU' });
+		const fields = { ...source.fields, total: { ...source.fields.total, value } };
+		expect(validateVoucher({ ...source, fields }, scope, 9000, true)).toEqual({
+			status: 'invalid', issues: { currency: 'invalid', total: 'invalid' }, draft: null,
+		});
+	});
+
 	it.each<[string, string, string | null]>([
 		['EUR', '9007199254740993.01', '9007199254740993.01'],
 		['EUR', '0.1', '0.10'],

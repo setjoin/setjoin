@@ -78,12 +78,12 @@ for (const [scale, codes] of [
 	for (const code of codes.split(/\s+/)) currencyScales.set(code, scale);
 }
 
-function draftTotal(value: string, scale: number): string | null {
-	if (typeof value !== 'string' || !/^(0|[1-9]\d*)(\.\d+)?$/.test(value)) return null;
+function draftTotal(value: string, scale: number | undefined): string | null {
+	if (typeof value !== 'string' || !/^(0|[1-9]\d*)(\.\d+)?$/.test(value) || !/[1-9]/.test(value)) return null;
+	if (scale === undefined) return value;
 	const [whole, fraction = ''] = value.split('.');
 	if (fraction.length > scale) return null;
 	const minor = BigInt(whole + fraction.padEnd(scale, '0'));
-	if (minor === 0n) return null;
 	if (scale === 0) return minor.toString();
 	const unit = 10n ** BigInt(scale);
 	return `${minor / unit}.${(minor % unit).toString().padStart(scale, '0')}`;
@@ -120,9 +120,9 @@ export function validateVoucher(
 		}
 	}
 	const scale = currencyScales.get(fields?.currency?.value);
-	const total = scale === undefined ? null : draftTotal(fields?.total?.value, scale);
+	const total = draftTotal(fields?.total?.value, scale);
 	if (scale === undefined) issues.currency = 'invalid';
-	else if (total === null) issues.total = 'invalid';
+	if (total === null) issues.total = 'invalid';
 	const failures = Object.values(issues);
 	if (!validPolicy || !validSource || total === null || failures.includes('invalid')) {
 		return { status: 'invalid', issues, draft: null };
