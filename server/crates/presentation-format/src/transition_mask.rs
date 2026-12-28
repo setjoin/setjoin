@@ -26,6 +26,14 @@ impl SlideSurface<'_> {
     }
 }
 
+fn pattern_pixel_count(width: usize, height: usize) -> Option<usize> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return None;
+    }
+    let count = width * height;
+    (count <= 16 * 1024 * 1024).then_some(count)
+}
+
 impl TransitionFrameDescriptor {
     /// Composite a binary pattern mask into caller-owned RGBA. Returns false
     /// without writing for non-patterns, invalid dimensions or mismatched buffers.
@@ -38,12 +46,10 @@ impl TransitionFrameDescriptor {
         incoming: SlideSurface<'_>,
         output: &mut [[u8; 4]],
     ) -> bool {
-        if !self.uses_pattern_mask || !(1..=8192).contains(&width) || !(1..=8192).contains(&height)
-        {
+        let Some(count) = pattern_pixel_count(width, height) else {
             return false;
-        }
-        let count = width * height;
-        if count > 16 * 1024 * 1024
+        };
+        if !self.uses_pattern_mask
             || [output.len(), outgoing.pixels.len(), incoming.pixels.len()] != [count; 3]
         {
             return false;
@@ -240,4 +246,10 @@ fn threshold(frame: &TransitionFrameDescriptor, x: f64, y: f64, w: f64, h: f64) 
         }
         _ => 1.0,
     }
+}
+
+#[test]
+fn pattern_pixel_limit_includes_exactly_16_mi_pixels() {
+    assert_eq!(pattern_pixel_count(8192, 2048), Some(16 * 1024 * 1024));
+    assert_eq!(pattern_pixel_count(8192, 2049), None);
 }
