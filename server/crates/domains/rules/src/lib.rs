@@ -16,6 +16,7 @@ pub mod encrypt_policy_gate;
 pub mod exchange_rule_migrator;
 pub mod exchange_transport_rules;
 pub mod ext_sender_banner_guard;
+pub mod extension_policy_guard;
 pub mod forward_hop_limit_guard;
 pub mod forward_target_guard;
 pub mod header_mod_allowlist;
