@@ -17,7 +17,10 @@ use setjoin_http_adapters::{
     Body, ClientIdentity, RequestContext,
 };
 use setjoin_http_wire::{
-    autodiscover::{build_get_user_settings_request, Endpoints, Settings, MAX_BODY_BYTES},
+    autodiscover::{
+        build_get_user_settings_request, build_get_user_settings_response, Endpoints, Settings,
+        MAX_BODY_BYTES,
+    },
     autodiscover_scp_plan::Scp,
     mapi_nspi::DirectoryPrincipal,
     oab_binpatch::{Digest, Scope as OabScope},
@@ -222,6 +225,52 @@ async fn success(reply: Response<Body>, media_type: &str) -> Bytes {
     reply.into_body().collect().await.unwrap().to_bytes()
 }
 
+const INVALID_USER: &str = "<UserResponse><ErrorCode>InvalidUser</ErrorCode>\
+    <ErrorMessage>The e-mail address cannot be found.</ErrorMessage>\
+    <UserSettingErrors/><UserSettings/></UserResponse>";
+
+async fn unavailable(path: &str, reply: Response<Body>) -> HeaderMap {
+    if path == SCP {
+        return refused(reply, StatusCode::NOT_FOUND).await;
+    }
+    let headers = reply.headers().clone();
+    let body = success(reply, "text/xml; charset=utf-8").await;
+    assert_eq!(headers.len(), 2); // Only Content-Type and Cache-Control.
+    let xml = std::str::from_utf8(&body).unwrap();
+    assert!(!xml.contains('@'));
+    if path == POX {
+        // Only the UTC clock may vary between otherwise identical POX errors.
+        let time = xml
+            .strip_prefix(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+<Response><Error Time=""#,
+            )
+            .unwrap()
+            .strip_suffix(
+                r#"" Id="0"><ErrorCode>500</ErrorCode><Message>The e-mail address cannot be found.</Message><DebugData/></Error></Response>
+</Autodiscover>"#,
+            )
+            .unwrap();
+        let parsed = jiff::civil::Time::strptime("%H:%M:%S", time).unwrap();
+        assert_eq!(time, parsed.strftime("%H:%M:%S").to_string());
+    } else {
+        assert_eq!(path, SOAP);
+        assert_eq!(
+            xml,
+            format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://schemas.microsoft.com/exchange/2010/Autodiscover">
+<s:Header><a:Action s:mustUnderstand="1">http://schemas.microsoft.com/exchange/2010/Autodiscover/Autodiscover/GetUserSettingsResponse</a:Action></s:Header>
+<s:Body><GetUserSettingsResponseMessage><Response>
+<ErrorCode>NoError</ErrorCode><ErrorMessage/>
+<UserResponses>{INVALID_USER}</UserResponses></Response></GetUserSettingsResponseMessage></s:Body></s:Envelope>"#
+            )
+        );
+    }
+    headers
+}
+
 #[tokio::test]
 async fn anonymous_challenges_precede_payload_validation_and_mailbox_resolution() {
     let basic = r#"Basic realm="mailserver""#;
@@ -338,13 +387,7 @@ async fn invalid_documents_never_return_partial_settings() {
             (POX, xml.replace("2006a", "2006b")),
             (POX, format!("{xml}{xml}")),
             (SOAP, envelope.replace("</s:Envelope>", "")),
-            (
-                SOAP,
-                envelope.replace(
-                    "</Users>",
-                    "<User><Mailbox>second@example.org</Mailbox></User></Users>",
-                ),
-            ),
+            (SOAP, envelope.replace("</Users>", "<User></User></Users>")),
         ] {
             refused(
                 user.send(post(path, body), user.settings()).await,
@@ -352,6 +395,20 @@ async fn invalid_documents_never_return_partial_settings() {
             )
             .await;
         }
+
+        // A well-formed second user gets a separate result, even when unavailable.
+        let mixed = envelope.replace(
+            "</Users>",
+            "<User><Mailbox>second@example.org</Mailbox></User></Users>",
+        );
+        let reply = user.send(post(SOAP, mixed), user.settings()).await;
+        let expected = build_get_user_settings_response(&user.settings().discovery)
+            .unwrap()
+            .replace(
+                "</UserResponses>",
+                &format!("{INVALID_USER}</UserResponses>"),
+            );
+        assert_eq!(success(reply, "text/xml; charset=utf-8").await, expected);
     })
     .await;
 }
@@ -376,10 +433,10 @@ async fn foreign_and_unknown_mailboxes_are_indistinguishable() {
                 let known = reader
                     .send(request(&foreign.email), reader.settings())
                     .await;
-                let hidden = refused(known, StatusCode::NOT_FOUND).await;
+                let hidden = unavailable(path, known).await;
                 for email in [unknown(&foreign.email), unknown(&reader.email)] {
                     let absent = reader.send(request(&email), reader.settings()).await;
-                    assert_eq!(hidden, refused(absent, StatusCode::NOT_FOUND).await);
+                    assert_eq!(hidden, unavailable(path, absent).await);
                 }
                 // Even a valid target must be hidden if the resolver mixes mailboxes.
                 let wrong = reader
