@@ -1014,6 +1014,7 @@ impl OfflineCore {
             self.invalidate_a02(Some(owner_id));
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             for table in [
+                "exchange_sync",
                 "a02_draft_attachments",
                 "a02_outbox_attachments",
                 "a02_drafts",
@@ -1357,6 +1358,21 @@ impl A01Session {
         denied: impl FnOnce(A01AccessState) -> T,
         read: impl FnOnce(&Connection, &str, i64) -> Result<T, OfflineError>,
     ) -> Result<T, OfflineError> {
+        self.with_lease(now_ms, denied, |conn, owner, expires_at| {
+            inbox_mailbox(conn, owner, &self.account_id)?
+                .map(|mailbox_id| read(conn, &mailbox_id, expires_at))
+                .transpose()
+        })
+    }
+
+    // Keep the active owner and license stable through the local transaction.
+    // None means the caller could not establish its scope and rolls back.
+    pub(crate) fn with_lease<T>(
+        &self,
+        now_ms: i64,
+        denied: impl FnOnce(A01AccessState) -> T,
+        run: impl FnOnce(&Connection, &str, i64) -> Result<Option<T>, OfflineError>,
+    ) -> Result<T, OfflineError> {
         self.core.a01_with_conn(|conn| {
             let mut active = self
                 .core
@@ -1385,11 +1401,10 @@ impl A01Session {
                     return Ok(denied(access));
                 }
             };
-            let Some(mailbox_id) = inbox_mailbox(&tx, &self.owner_id, &self.account_id)? else {
+            let Some(result) = run(&tx, &self.owner_id, expires_at)? else {
                 *state = A01AccessState::ScopeUnconfirmed;
                 return Ok(denied(*state));
             };
-            let result = read(&tx, &mailbox_id, expires_at)?;
             tx.commit()?;
             *state = A01AccessState::Allowed;
             Ok(result)

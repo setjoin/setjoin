@@ -16,11 +16,12 @@
 //!
 //! Deliberately NOT a dependency of `desktop-native`: napi `#[napi]` registration
 //! must live in the final cdylib, so it keeps its direct `include!`.
-//! The host-side [`sync_fence`] guard is independent of the N-API exports in
-//! `../../native-shared/native_impl.rs`.
+//! [`suite_app_registry`] and [`sync_fence`] are host-side modules independent
+//! of the N-API exports in `../../native-shared/native_impl.rs`.
 
 use napi_derive::napi;
 
+pub mod suite_app_registry;
 pub mod sync_fence;
 
 include!("../../native-shared/native_impl.rs");

@@ -232,6 +232,7 @@ struct BundledCatalogs {
     attachments: Catalog,
     a01: Catalog,
     a02: Catalog,
+    exchange: Catalog,
 }
 
 // Every sync page can request a version acknowledgement. Build these fixed
@@ -248,6 +249,8 @@ fn bundled_catalogs() -> Result<&'static BundledCatalogs, OfflineError> {
     crate::a01::apply_schema(&a01)?;
     let a02 = Connection::open_in_memory()?;
     crate::a02::apply_schema(&a02)?;
+    let exchange = Connection::open_in_memory()?;
+    crate::exchange_sync_watermark::apply_schema(&exchange)?;
     let catalogs = BundledCatalogs {
         generic: catalog(&generic)?,
         base: expected_group(&MAIL_MANIFEST_STEPS[0])?,
@@ -255,6 +258,7 @@ fn bundled_catalogs() -> Result<&'static BundledCatalogs, OfflineError> {
         attachments: expected_group(&MAIL_MANIFEST_STEPS[2])?,
         a01: catalog(&a01)?,
         a02: catalog(&a02)?,
+        exchange: catalog(&exchange)?,
     };
     Ok(CATALOGS.get_or_init(|| catalogs))
 }
@@ -301,6 +305,9 @@ pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, Offlin
     // native transaction; partial/unknown shapes and (a01=false, a02=true) are refused.
     let a01_present = match_group(&mut disk, &bundled.a01, false)? > 0;
     let a02_present = match_group(&mut disk, &bundled.a02, false)? > 0;
+    if match_group(&mut disk, &bundled.exchange, false)? > 0 && !a02_present {
+        return Err(unexpected());
+    }
     if !disk.is_empty() || current == capture || (current && blobs) {
         return Err(unexpected());
     }
@@ -522,6 +529,7 @@ fn migrate(tx: &Transaction<'_>, app_key: &str, target_version: i64) -> Result<i
     if app_key == "mail" && plan.resulting_version >= 3 {
         crate::a01::apply_schema(tx)?;
         crate::a02::apply_schema(tx)?;
+        crate::exchange_sync_watermark::apply_schema(tx)?;
     }
     if !plan.steps.is_empty() {
         tx.execute(
