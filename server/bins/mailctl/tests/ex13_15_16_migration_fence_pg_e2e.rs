@@ -139,6 +139,7 @@ fn with_ews_job(test: &str, body: impl AsyncFnOnce(&OperatorConnection, FenceSco
         let role = one(
             &db,
             "SELECT rolname='setjoin_worker' AND rolbypassrls AND NOT rolsuper
+                AND session_user = current_user
              FROM pg_catalog.pg_roles WHERE rolname=current_user",
             &[],
         )
@@ -374,7 +375,7 @@ fn recurring_meeting_replay_preserves_exact_uid_and_original_slot_across_dst() {
         let alias = payload.replace(UID, "Review-Caf\u{e9}@example.test");
         let conflict = project(&alias).await.expect_err("UID substitution");
         assert!(conflict.ends_with("(SQLSTATE BZ266)"), "{conflict}");
-        db.batch("ROLLBACK TO uid_replay")
+        db.batch("ROLLBACK TO uid_replay; RELEASE SAVEPOINT uid_replay")
             .await
             .expect("discard conflict");
         assert_eq!(project(&payload).await.expect("exact retry"), "replay");
@@ -444,6 +445,70 @@ async fn lock_fenced_job(db: &OperatorConnection, scope: FenceScope) -> Option<S
     }
 }
 
+async fn check_fence_denials(db: &OperatorConnection, scope: FenceScope) {
+    let foreign = FenceScope {
+        tenant_id: scope.tenant_id + 1,
+        ..scope
+    };
+    assert!(lock_fenced_job(db, foreign).await.is_none(), "cross-tenant");
+    let (_, holder_id) = account(db, "ex13-other").await;
+    let wrong_holder = FenceScope { holder_id, ..scope };
+    assert!(
+        lock_fenced_job(db, wrong_holder).await.is_none(),
+        "wrong holder"
+    );
+
+    db.batch("SAVEPOINT disabled_holder")
+        .await
+        .expect("savepoint");
+    one(
+        db,
+        "UPDATE public.users SET enabled = false
+         WHERE id=$1 AND domain_id=$2 AND enabled RETURNING id",
+        &[
+            (&scope.holder_id, Type::INT8),
+            (&scope.tenant_id, Type::INT8),
+        ],
+    )
+    .await;
+    assert!(
+        lock_fenced_job(db, scope).await.is_none(),
+        "disabled holder"
+    );
+    db.batch("ROLLBACK TO disabled_holder; RELEASE SAVEPOINT disabled_holder")
+        .await
+        .expect("restore holder");
+
+    // Exercise lifecycle denial independently of the mailbox's enabled flag.
+    db.batch("SAVEPOINT suspended_mailbox")
+        .await
+        .expect("savepoint");
+    one(
+        db,
+        "UPDATE public.feature_toggles SET enabled = true
+         WHERE key='feature.mailbox_lifecycle_retention' RETURNING key",
+        &[],
+    )
+    .await;
+    one(
+        db,
+        "UPDATE public.mailbox_lifecycle SET access_state='suspended'
+         WHERE mailbox_id=$1 AND bound_user_id=$2 AND access_state='active' RETURNING mailbox_id",
+        &[
+            (&scope.mailbox_id, Type::INT8),
+            (&scope.holder_id, Type::INT8),
+        ],
+    )
+    .await;
+    assert!(
+        lock_fenced_job(db, scope).await.is_none(),
+        "suspended mailbox"
+    );
+    db.batch("ROLLBACK TO suspended_mailbox; RELEASE SAVEPOINT suspended_mailbox")
+        .await
+        .expect("restore lifecycle and toggle");
+}
+
 #[test]
 fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_evidence() {
     with_ews_job("persisted_write_fence", async |db, scope| {
@@ -476,6 +541,7 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
             .await;
             assert_eq!(row.get::<_, &str>(0), "completed");
         };
+        assert!(lock_fenced_job(db, scope).await.is_none(), "pending job");
         patch(scope, "complete", json!({})).await;
         patch(scope, "progress", progress).await;
         patch(scope, "progress", json!({"progress":{"copied": 1}})).await;
@@ -492,6 +558,7 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
         )
         .await;
         assert_eq!(row.get::<_, &str>(0), "1");
+        check_fence_denials(db, scope).await;
         let saved = lock_fenced_job(db, scope).await.expect("current fence");
         assert_eq!(saved.version, pinned);
         assert_eq!(saved.properties, properties);

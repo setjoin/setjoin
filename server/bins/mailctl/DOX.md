@@ -82,9 +82,11 @@ Run the server workspace checks including `cargo fmt --check` and
 `cargo test -p setjoin-mailctl --test suite_misc -- --test-threads=1` launches
 the compiled CLI and the search, work-queue and Exchange database cases.
 The [Exchange migration tests](tests/ex13_15_16_migration_fence_pg_e2e.rs)
-use `DB_WORKER_DSN` in rollback-only transactions. They verify send denial
-after revocation and run the [EWS lock query](../../crates/admin-adapters/src/migration_runner/ews_cutover_lock.sql)
-before and after a newer job saves its fence.
+require a direct `setjoin_worker` login via `DB_WORKER_DSN` and use rollback-only
+transactions. They verify send denial after revocation and check that the
+[EWS lock query](../../crates/admin-adapters/src/migration_runner/ews_cutover_lock.sql)
+rejects pending or superseded jobs, foreign tenants, wrong or disabled holders
+and suspended mailboxes. The lifecycle toggle change stays inside a savepoint.
 Use the assigned disposable database and Linux verification image. Tests use
 only synthetic credentials. Do not run against an existing operator config.
 
