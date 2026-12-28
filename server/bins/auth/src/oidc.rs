@@ -5,6 +5,49 @@ use setjoin_http_wire::html_escape;
 use setjoin_identity::issuance::form;
 use setjoin_identity::oidc;
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unix_seconds(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn reauth_reason(
+    auth_time: i64,
+    prompt: &str,
+    max_age: Option<i64>,
+    created_at: Option<i64>,
+    now: i64,
+) -> Option<&'static str> {
+    // max_age=0 is equivalent to prompt=login. Both consent steps check the
+    // same request creation second. A silent request has no fresh login yet.
+    if (max_age == Some(0) || prompt.split(' ').any(|p| p == "login"))
+        && created_at.is_none_or(|created| created <= 0 || auth_time < created)
+    {
+        return Some("fresh authentication required");
+    }
+    let limit = max_age.filter(|&age| age != 0)?;
+    if limit < 0 || auth_time <= 0 || now <= 0 || now.saturating_sub(auth_time) > limit {
+        return Some("authentication age exceeds max_age");
+    }
+    None
+}
+
+// Pending requests have no response mode field. Only admit code flows that
+// can be completed in query mode, including any deferred callback errors.
+fn code_response_mode_error(mode: &str, redirect: &str, state: &str) -> Option<String> {
+    if matches!(mode, "" | "query") {
+        return None;
+    }
+    Some(oidc::query_response(
+        redirect,
+        &[
+            ("error", "invalid_request"),
+            ("error_description", "unsupported response_mode"),
+            ("state", state),
+        ],
+        mode == "fragment",
+    ))
+}
 
 async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String>, &'static str> {
     let mut fields = form(req.uri().query().unwrap_or("").as_bytes())?;
@@ -660,27 +703,13 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
         session: &setjoin_identity::session::Session,
         pending: &oidc::Authorization,
     ) -> Option<&'static str> {
-        let auth_time = Self::oidc_session_auth_time(session);
-        if pending.prompt().split(' ').any(|p| p == "login") {
-            let created = pending
-                .created_at()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            if auth_time <= 0 || auth_time < created {
-                return Some("fresh authentication required");
-            }
-        }
-        if let Some(max_age) = pending.max_age() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            if auth_time <= 0 || now.saturating_sub(auth_time) > max_age {
-                return Some("authentication age exceeds max_age");
-            }
-        }
-        None
+        reauth_reason(
+            Self::oidc_session_auth_time(session),
+            pending.prompt(),
+            pending.max_age(),
+            Some(unix_seconds(pending.created_at())),
+            unix_seconds(SystemTime::now()),
+        )
     }
     async fn oidc_bind(
         &self,
@@ -783,6 +812,13 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
                 let (kind,description)=if get("response_type").is_empty(){("invalid_request","The response type is missing in your request. If you have any questions, you may contact the administrator of the application.")}else{("unauthorized_client","The requested response type is missing in the client configuration. If you have any questions, you may contact the administrator of the application.")};
                 return Self::oidc_redirect(&method,&oidc::query_response(get("redirect_uri"),&[("error",kind),("error_description",description),("state",get("state"))],get("response_mode")=="fragment" || (get("response_mode").is_empty() && matches!(get("response_type"),"id_token"|"id_token token"))));
             }
+            if let Some(location) = code_response_mode_error(
+                get("response_mode"),
+                get("redirect_uri"),
+                get("state"),
+            ) {
+                return Self::oidc_redirect(&method, &location);
+            }
             // OAuth 2.1 (#523): a confidential client without a PKCE challenge would only get an unredeemable code.
             if !client.public&&get("code_challenge").is_empty(){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
             if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().and_then(|k|k.verify(get("id_token_hint"))).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
@@ -793,12 +829,14 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
                     Ok(s) if s.user()>0=>s,
                     _=>return fail("login_required","user is not authenticated"),
                 };
-                if let Some(max_age)=max_age {
-                    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-                    let auth_time=Self::oidc_session_auth_time(&session);
-                    if auth_time<=0 || now.saturating_sub(auth_time)>max_age {
-                        return fail("login_required","authentication age exceeds max_age");
-                    }
+                if let Some(reason) = reauth_reason(
+                    Self::oidc_session_auth_time(&session),
+                    get("prompt"),
+                    max_age,
+                    None,
+                    unix_seconds(SystemTime::now()),
+                ) {
+                    return fail("login_required", reason);
                 }
                 return fail("consent_required","user consent is required");
             }
@@ -808,6 +846,46 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
             }
         }.await;
         self.oidc_cors(&req, reply)
+    }
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::{code_response_mode_error, reauth_reason};
+
+    #[test]
+    fn zero_max_age_keeps_fresh_login_valid_through_consent() {
+        let check = |auth_time, now| reauth_reason(auth_time, "", Some(0), Some(100), now);
+        assert_eq!(check(101, 101), None);
+        assert_eq!(check(101, 145), None);
+        assert_eq!(check(100, 145), None);
+        assert!(check(99, 145).is_some());
+        assert!(check(0, 145).is_some());
+        assert!(reauth_reason(101, "none", Some(0), None, 101).is_some());
+    }
+
+    #[test]
+    fn positive_max_age_still_expires_during_consent_and_respects_prompt_login() {
+        assert_eq!(reauth_reason(101, "login", Some(60), Some(100), 161), None);
+        assert!(reauth_reason(101, "login", Some(60), Some(100), 162).is_some());
+        assert!(reauth_reason(99, "consent login", Some(60), Some(100), 101).is_some());
+        assert_eq!(reauth_reason(99, "", Some(60), Some(100), 101), None);
+    }
+
+    #[test]
+    fn code_flow_rejects_fragment_in_the_requested_component_with_state() {
+        let redirect = "https://rp.example/cb?app=mail";
+        let error = code_response_mode_error("fragment", redirect, "a+b&c");
+        assert_eq!(
+            error.as_deref(),
+            Some(concat!(
+                "https://rp.example/cb?app=mail#error=invalid_request",
+                "&error_description=unsupported+response_mode&state=a%2Bb%26c"
+            ))
+        );
+        assert!(code_response_mode_error("form_post", redirect, "").is_some());
+        assert!(code_response_mode_error("query", redirect, "").is_none());
+        assert!(code_response_mode_error("", redirect, "").is_none());
     }
 }
 
