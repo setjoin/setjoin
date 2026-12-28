@@ -163,16 +163,20 @@
 	@keyframes fade {
 		from { opacity: 0; }
 	}
+
 	@keyframes curtains {
 		from { clip-path: inset(0 50%); }
 		to { clip-path: inset(0); }
 	}
+
 	@keyframes exit {
 		to { transform: translateX(-100%); }
 	}
+
 	@keyframes enter {
 		from { transform: translateX(100%); }
 	}
+
 	@keyframes morph {
 		from { left: 12%; border-radius: 50%; }
 	}
@@ -180,9 +184,11 @@
 	@media (prefers-reduced-motion: reduce) {
 		.stage.playing[data-category] .slide, .stage.playing[data-category] .slide::before { animation: none; }
 	}
+
 	@media (pointer: coarse), (max-width: 47.9375rem) {
 		section :global(.sj-check) { min-height: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		.slide::before { border: thin solid; }
 	}
