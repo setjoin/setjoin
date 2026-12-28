@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { basic, insured, run, scope } from './fixtures';
+import { basic, insured, run, scope, scopeChanges } from './fixtures';
 import { validatePayrollRun, type PayrollLine } from './payroll';
 
 function preview(employee: PayrollLine, period = run.period) {
@@ -87,17 +87,30 @@ describe('payroll run validation', () => {
 			.toEqual({ status: 'mismatch', line: 1 });
 	});
 
-	it('withholds all results and diagnostics for absent or mixed company scope', () => {
+	it('withholds all results for missing or malformed authorization context', () => {
 		const unavailable = { status: 'unavailable' };
 		expect(validatePayrollRun(null, run)).toEqual(unavailable);
 		expect(validatePayrollRun(scope, null)).toEqual(unavailable);
-		expect(validatePayrollRun({ ...scope, companyId: ' ' }, run)).toEqual(unavailable);
-		for (const key of ['tenantId', 'companyId'] as const) {
-			expect(validatePayrollRun({ ...scope, [key]: 'other' }, run)).toEqual(unavailable);
-			expect(validatePayrollRun(scope, {
-				...run, employees: [{ ...basic, grossFen: -1n }, { ...insured, [key]: 'other' }]
+		for (const change of [
+			{ companyId: ' ' }, { identityId: ' ' }, { authGeneration: -1 },
+			{ capabilityGeneration: 1.5 }, { capabilityGeneration: Number.MAX_SAFE_INTEGER + 1 }
+		]) {
+			const malformed = { ...scope, ...change };
+			expect(validatePayrollRun(malformed, {
+				...run, ...malformed, employees: [{ ...basic, ...malformed }]
 			})).toEqual(unavailable);
 		}
+	});
+
+	it.each(scopeChanges)('rejects a stale run or row before diagnostics after %o', change => {
+		const nextScope = { ...scope, ...change };
+		const unavailable = { status: 'unavailable' };
+		expect(validatePayrollRun(nextScope, {
+			...run, period: 'invalid', employees: [{ ...basic, ...nextScope }]
+		})).toEqual(unavailable);
+		expect(validatePayrollRun(nextScope, {
+			...run, ...nextScope, employees: [{ ...basic, ...nextScope, grossFen: -1n }, insured]
+		})).toEqual(unavailable);
 	});
 
 	it('rejects malformed run headers, missing IDs and duplicate employees', () => {

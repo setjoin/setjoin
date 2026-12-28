@@ -4,9 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import PayrollRunPreview from './PayrollRunPreview.svelte';
 import { copy } from './copy';
-import { basic, insured, run, scope } from './fixtures';
+import { basic, insured, run, scope, scopeChanges } from './fixtures';
 
 const enabled = { enabled: true, scope, run };
+
+function expectUnavailable() {
+	expect(screen.getByRole('status').textContent?.trim()).toBe(copy.en.unavailable);
+	expect(screen.getByRole('region').textContent?.replace(/\s/g, '')).toBe(
+		(copy.en.title + copy.en.unavailable).replace(/\s/g, '')
+	);
+	expect(screen.queryByRole('combobox')).toBeNull();
+}
 
 beforeEach(() => {
 	vi.stubGlobal('fetch', vi.fn());
@@ -83,19 +91,57 @@ describe('PayrollRunPreview', () => {
 		expect(panel).toHaveTextContent('Sie');
 	});
 
-	it('clears all payroll details on revocation or a mixed-company snapshot', async () => {
-		const { rerender } = render(PayrollRunPreview, enabled);
-		const panel = screen.getByRole('region');
+	it.each(scopeChanges)('resets overlapping employee IDs on a direct switch to %o', async change => {
+		const { rerender } = render(PayrollRunPreview, { ...enabled });
+		const nextScope = { ...scope, ...change };
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: insured.employeeId } });
+		expect(screen.getByRole('status')).toHaveTextContent(insured.employeeId);
+
+		await rerender({
+			scope: nextScope,
+			run: {
+				...run, ...nextScope,
+				employees: [{ ...basic, ...nextScope, grossFen: 400_000n }, { ...insured, ...nextScope }]
+			}
+		});
+		expect(screen.getByRole('combobox')).toHaveValue(basic.employeeId);
+		expect(screen.getByRole('status')).toHaveTextContent(basic.employeeId);
+		expect(screen.getByRole('status')).toHaveTextContent('4,000.00');
+	});
+
+	it.each(scopeChanges)('hides retained runs and mixed rows after %o', async change => {
+		const { rerender } = render(PayrollRunPreview, { ...enabled });
+		const nextScope = { ...scope, ...change };
+		const nextBasic = { ...basic, ...nextScope };
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: insured.employeeId } });
+		expect(screen.getByRole('status')).toHaveTextContent('17,860.00');
+
+		await rerender({ scope: nextScope });
+		expectUnavailable();
+		await rerender({
+			run: { ...run, ...nextScope, employees: [{ ...nextBasic, grossFen: -1n }, insured] }
+		});
+		expectUnavailable();
+		await rerender({
+			run: { ...run, ...nextScope, employees: [nextBasic, { ...insured, ...nextScope }] }
+		});
+		expect(screen.getByRole('combobox')).toHaveValue(basic.employeeId);
+		expect(screen.getByRole('status')).toHaveTextContent(basic.employeeId);
+		await rerender({ run });
+		expectUnavailable();
+	});
+
+	it('clears all payroll details on revocation and rejects the retained run on restoration', async () => {
+		const { rerender } = render(PayrollRunPreview, { ...enabled });
+		const restored = { ...scope, capabilityGeneration: scope.capabilityGeneration + 1 };
 		await fireEvent.change(screen.getByRole('combobox'), { target: { value: insured.employeeId } });
 		await rerender({ scope: null });
-		expect(panel).toHaveTextContent(copy.en.unavailable);
-		expect(panel).not.toHaveTextContent(insured.employeeId);
-		expect(panel).not.toHaveTextContent('17,860.00');
-		expect(screen.queryByRole('combobox')).toBeNull();
-		await rerender({ scope, run: { ...run, employees: [basic, { ...insured, companyId: 'other' }] } });
-		expect(panel).toHaveTextContent(copy.en.unavailable);
-		expect(panel).not.toHaveTextContent(basic.employeeId);
-		await rerender({ run });
+		expectUnavailable();
+		await rerender({ scope: restored });
+		expectUnavailable();
+		await rerender({
+			run: { ...run, ...restored, employees: run.employees.map(row => ({ ...row, ...restored })) }
+		});
 		expect(screen.getByRole('combobox')).toHaveValue(basic.employeeId);
 	});
 

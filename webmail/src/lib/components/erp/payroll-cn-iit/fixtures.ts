@@ -1,6 +1,18 @@
 import type { CompanyScope, PayrollLine, PayrollRun } from './payroll';
 
-export const scope: CompanyScope = { tenantId: 'tenant-a', companyId: 'company-a' };
+export const scope: CompanyScope = {
+	tenantId: 'tenant-a', companyId: 'company-a', identityId: 'viewer-a',
+	authGeneration: 1, capabilityGeneration: 1
+};
+
+export const scopeChanges: Partial<CompanyScope>[] = [
+	{ tenantId: 'tenant-b' },
+	{ companyId: 'company-b' },
+	{ identityId: 'viewer-b' },
+	{ authGeneration: 2 },
+	{ capabilityGeneration: 2 }
+];
+
 const zero = { baseFen: 0n, employeeBps: 0n, employerBps: 0n };
 
 export const basic: PayrollLine = {

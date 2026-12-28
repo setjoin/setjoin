@@ -16,9 +16,13 @@
 	const result = $derived(enabled === true ? validatePayrollRun(scope, run) : null);
 	const view = $derived(result?.status === 'valid' ? result : null);
 	const options = $derived(view?.payslips.map(slip => slip.employeeId) ?? []);
-	// A replacement snapshot resets the selection. A locale change only reformats it.
-	let selected = $derived(options[0] ?? '');
-	const employee = $derived(view?.payslips.find(slip => slip.employeeId === selected));
+	let selected = $state('');
+	// Each validated snapshot produces fresh options, even when employee IDs overlap.
+	// Revocation empties them. Locale-only updates leave the selection alone.
+	$effect.pre(() => {
+		selected = options[0] ?? '';
+	});
+	const employee = $derived(view?.payslips.find(slip => slip.employeeId === selected) ?? view?.payslips[0]);
 	const payFields = [
 		'grossFen', 'employeeInsuranceFen', 'employeeHousingFen', 'iitFen', 'netFen',
 		'employerInsuranceFen', 'employerHousingFen'

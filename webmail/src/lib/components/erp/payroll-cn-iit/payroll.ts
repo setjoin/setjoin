@@ -1,8 +1,14 @@
 // ARCH-049: the host supplies an already authorized CompanyTx snapshot or null.
+// Capture the scope at fetch time. Never relabel retained data with the live scope.
 // Matching scope here only rejects stale/mixed previews. It cannot authorize a payroll run.
 export interface CompanyScope {
 	readonly tenantId: string;
 	readonly companyId: string;
+	readonly identityId: string;
+	/** Advances on reauthentication, even for the same identity. */
+	readonly authGeneration: number;
+	/** Advances whenever effective payroll access changes, including restoration. */
+	readonly capabilityGeneration: number;
 }
 
 // Locally assessed bases (after applicable floors/caps) and rates in basis points.
@@ -86,8 +92,14 @@ function validId(value: string): boolean {
 	return typeof value === 'string' && value !== '' && value.trim() === value;
 }
 
+function validGeneration(value: number): boolean {
+	return Number.isSafeInteger(value) && value >= 0;
+}
+
 function matches(scope: CompanyScope, item: CompanyScope): boolean {
-	return item?.tenantId === scope.tenantId && item.companyId === scope.companyId;
+	return item?.tenantId === scope.tenantId && item.companyId === scope.companyId &&
+		item.identityId === scope.identityId && item.authGeneration === scope.authGeneration &&
+		item.capabilityGeneration === scope.capabilityGeneration;
 }
 
 function nonnegative(value: bigint): boolean {
@@ -155,8 +167,9 @@ const deductionKeys = [
 ] as const;
 
 export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun | null): PayrollPreview {
-	if (!scope || !validId(scope.tenantId) || !validId(scope.companyId) || !run ||
-		!matches(scope, run) || !Array.isArray(run.employees)) return { status: 'unavailable' };
+	if (!scope || !validId(scope.tenantId) || !validId(scope.companyId) || !validId(scope.identityId) ||
+		!validGeneration(scope.authGeneration) || !validGeneration(scope.capabilityGeneration) ||
+		!run || !matches(scope, run) || !Array.isArray(run.employees)) return { status: 'unavailable' };
 	// Check the entire batch before returning even a row-specific diagnostic.
 	const employees: readonly PayrollLine[] = run.employees;
 	for (const employee of employees) {
