@@ -26,11 +26,13 @@ afterEach(() => {
 describe('SalesOrderConfirmation', () => {
 	it('renders nothing by default and removes order data when disabled again', async () => {
 		const { container, rerender } = render(SalesOrderConfirmation, { access, order, fulfillment });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender({ enabled: true });
 		expect(screen.getByText(order.orderId)).toBeInTheDocument();
 		await rerender({ enabled: false });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 	});
 
 	it('previews linked records and amounts locally without claiming a saved order', async () => {
