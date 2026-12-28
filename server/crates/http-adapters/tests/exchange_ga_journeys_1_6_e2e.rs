@@ -731,7 +731,7 @@ impl EwsHost for Lab {
         &self,
         _: &MutateCapability,
         _: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
         panic!("unexpected mutation")
     }
     fn delegate_scope(

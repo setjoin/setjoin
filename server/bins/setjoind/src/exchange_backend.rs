@@ -945,6 +945,15 @@ impl AccountHost {
     }
 }
 
+fn committed_ews_result(
+    outcome: CommandOutcome<Value, StatementFailure>,
+) -> Result<Value, DispatchError> {
+    match outcome {
+        CommandOutcome::Committed(result) => Ok(result),
+        _ => Err(DispatchError::Unavailable),
+    }
+}
+
 impl AccountHost {
     // Each write uses one audited reducer statement under the mailbox
     // capability. No result, a failed projection or an unknown COMMIT is
@@ -1007,10 +1016,7 @@ impl AccountHost {
                 },
             )
             .await;
-        match outcome {
-            CommandOutcome::Committed(result) => Ok(result),
-            _ => Err(unavailable),
-        }
+        committed_ews_result(outcome)
     }
 
     async fn automatic_replies(&self, request: oof::Request<'_>) -> Result<String, DispatchError> {
@@ -1227,10 +1233,12 @@ impl AccountHost {
     async fn update_items(
         &self,
         actions: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
+        let operation = actions.first().ok_or(DispatchError::Forbidden)?.operation;
+        let mailbox_id = self.principal.mailbox().get();
         let mut changes = serde_json::Map::new();
         for action in actions {
-            if action.mailbox_id != self.principal.mailbox().get() {
+            if action.mailbox_id != mailbox_id || action.operation != operation {
                 return Err(DispatchError::Forbidden);
             }
             let patch = match (action.operation, action.updates) {
@@ -1257,7 +1265,18 @@ impl AccountHost {
             }
         }
         if changes.is_empty() {
-            return Ok(vec![Err(items::ItemError::InvalidUpdate); actions.len()]);
+            return Ok(match operation {
+                items::Operation::UpdateItem => batch::BatchResults::Updated(
+                    actions
+                        .iter()
+                        .map(|_| Err(items::ItemError::InvalidUpdate))
+                        .collect(),
+                ),
+                _ => batch::BatchResults::Status(vec![
+                    Err(items::ItemError::InvalidUpdate);
+                    actions.len()
+                ]),
+            });
         }
         let result = self
             .write(
@@ -1301,21 +1320,90 @@ impl AccountHost {
                 Value::Object(changes.clone()),
             )
             .await?;
-        Ok(actions
-            .iter()
-            .map(|action| {
-                if !changes.contains_key(action.id) {
-                    Err(items::ItemError::InvalidUpdate)
-                } else if result["updated"].get(action.id).is_some() {
-                    Ok(())
-                } else if result["notUpdated"].get(action.id).is_some() {
-                    Err(items::ItemError::Internal)
-                } else {
-                    Err(items::ItemError::InvalidChangeKey)
-                }
-            })
-            .collect())
+        if matches!(operation, items::Operation::UpdateItem) {
+            return committed_updates(mailbox_id, actions, &changes, &result);
+        }
+        Ok(batch::BatchResults::Status(
+            actions
+                .iter()
+                .map(|action| {
+                    if !changes.contains_key(action.id) {
+                        Err(items::ItemError::InvalidUpdate)
+                    } else if result["updated"].get(action.id).is_some() {
+                        Ok(())
+                    } else if result["notUpdated"].get(action.id).is_some() {
+                        Err(items::ItemError::Internal)
+                    } else {
+                        Err(items::ItemError::InvalidChangeKey)
+                    }
+                })
+                .collect(),
+        ))
     }
+}
+
+fn committed_updates(
+    mailbox_id: i64,
+    actions: &[items::Mutation<'_>],
+    changes: &serde_json::Map<String, Value>,
+    result: &Value,
+) -> Result<batch::BatchResults, DispatchError> {
+    // A stale fence at lock time omits that ID from the reducer input.
+    // If none matched, the statement returned {} without an audit or write.
+    let mut outcomes: batch::Outcomes<batch::UpdatedItem> = actions
+        .iter()
+        .map(|action| {
+            Err(if changes.contains_key(action.id) {
+                items::ItemError::InvalidChangeKey
+            } else {
+                items::ItemError::InvalidUpdate
+            })
+        })
+        .collect();
+    if result.as_object().is_some_and(|object| object.is_empty()) {
+        return Ok(batch::BatchResults::Updated(outcomes));
+    }
+
+    // Email/set includes a null value for each successful ID, even a no-op.
+    // Only its mailbox-wide newState belongs to this committed batch.
+    let invalid = DispatchError::Unavailable;
+    let revision = |field: &str| {
+        let text = result[field].as_str().ok_or(invalid)?;
+        text.parse::<i64>()
+            .ok()
+            .filter(|&value| value >= 0 && value.to_string() == text)
+            .ok_or(invalid)
+    };
+    let old = revision("oldState")?;
+    let new = revision("newState")?;
+    let updated = result["updated"].as_object().ok_or(invalid)?;
+    let failed = result["notUpdated"].as_object().ok_or(invalid)?;
+    if result["accountId"].as_str().and_then(positive_id) != Some(mailbox_id)
+        || new < old
+        || updated.values().any(|value| !value.is_null())
+        || failed.iter().any(|(id, error)| {
+            updated.contains_key(id) || error["type"].as_str().is_none_or(str::is_empty)
+        })
+        || updated.keys().chain(failed.keys()).any(|id| {
+            changes
+                .get(id)
+                .is_none_or(|patch| patch["key"] != format!("{id}-{old}"))
+        })
+    {
+        return Err(invalid);
+    }
+    for (action, outcome) in actions.iter().zip(&mut outcomes) {
+        if updated.contains_key(action.id) {
+            *outcome = Ok(batch::UpdatedItem {
+                mailbox_id,
+                id: action.id.to_owned(),
+                change_key: format!("{}-{new}", action.id),
+            });
+        } else if failed.contains_key(action.id) {
+            *outcome = Err(items::ItemError::Internal);
+        }
+    }
+    Ok(batch::BatchResults::Updated(outcomes))
 }
 
 fn instant(text: &str, offset_minutes: i16) -> Result<jiff::Timestamp, DispatchError> {
@@ -2229,7 +2317,7 @@ impl EwsHost for AccountHost {
         &self,
         capability: &MutateCapability,
         actions: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
         self.check_batch(capability)?;
         self.update_items(actions).await
     }
@@ -2349,6 +2437,96 @@ mod tests {
     use crate::exchange_protocols::{dispatch, BoundProvider};
     use http_body_util::{BodyExt, Empty};
     use setjoin_http_adapters::{exchange_protocol_router::ExchangeProtocolRouter, ClientIdentity};
+
+    #[test]
+    fn ews_update_item_only_returns_confirmed_reducer_versions() {
+        let patch = items::Updates {
+            subject: None,
+            is_read: Some(true),
+        };
+        let actions =
+            [("13", "13-7"), ("14", "14-7"), ("15", "15-7")].map(|(id, key)| items::Mutation {
+                mailbox_id: 42,
+                operation: &items::Operation::UpdateItem,
+                id,
+                expected_change_key: key,
+                updates: Some(&patch),
+            });
+        let changes = actions
+            .iter()
+            .map(|a| {
+                (
+                    a.id.to_owned(),
+                    json!({"key": a.expected_change_key, "keywords": {"$seen": true}}),
+                )
+            })
+            .collect();
+        let project =
+            |outcome| committed_updates(42, &actions, &changes, &committed_ews_result(outcome)?);
+        for outcome in [
+            CommandOutcome::Unknown {
+                operation: OperationId([7; 16]),
+            },
+            CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable),
+        ] {
+            assert!(matches!(project(outcome), Err(DispatchError::Unavailable)));
+        }
+
+        let result = json!({
+            "accountId": "42", "oldState": "7", "newState": "9223372036854775807",
+            "updated": {"13": null}, "notUpdated": {"15": {"type": "invalidArguments"}}
+        });
+        let batch::BatchResults::Updated(outcomes) =
+            project(CommandOutcome::Committed(result.clone())).unwrap()
+        else {
+            panic!("missing UpdateItem receipts");
+        };
+        let item = outcomes[0].as_ref().unwrap();
+        assert_eq!(item.mailbox_id, 42);
+        assert_eq!(item.id, "13");
+        assert_eq!(item.change_key, "13-9223372036854775807");
+        assert!(matches!(
+            outcomes[1],
+            Err(items::ItemError::InvalidChangeKey)
+        ));
+        assert!(matches!(outcomes[2], Err(items::ItemError::Internal)));
+        let batch::BatchResults::Updated(stale) =
+            project(CommandOutcome::Committed(json!({}))).unwrap()
+        else {
+            panic!("missing stale UpdateItem receipts");
+        };
+        assert_eq!(stale.len(), actions.len());
+        assert!(stale
+            .iter()
+            .all(|item| matches!(item, Err(items::ItemError::InvalidChangeKey))));
+
+        for (field, value) in [
+            ("accountId", json!("43")),
+            ("oldState", json!("6")),
+            ("newState", Value::Null),
+            ("newState", json!(8)),
+            ("newState", json!("6")),
+            ("newState", json!("08")),
+            ("newState", json!("-1")),
+            ("newState", json!("9223372036854775808")),
+            ("updated", json!(["13"])),
+            ("updated", json!({"13": {}})),
+            ("updated", json!({"13": null, "99": null})),
+            ("notUpdated", json!({"99": {"type": "notFound"}})),
+            ("notUpdated", json!({"13": {"type": "notFound"}})),
+            ("notUpdated", json!({"15": null})),
+        ] {
+            let mut invalid = result.clone();
+            invalid[field] = value;
+            assert!(
+                matches!(
+                    project(CommandOutcome::Committed(invalid)),
+                    Err(DispatchError::Unavailable)
+                ),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn guid_selector_is_native_to_one_mailbox_and_never_replaces_an_anchor() {

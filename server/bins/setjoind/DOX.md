@@ -105,6 +105,13 @@ EWS reads return 501 and unsupported MAPI Connect and NSPI operations return
 EWS `SyncFolderItems` binds the signed page offset to the mailbox, folder and
 full 64-bit email revision. A revision change or server restart requires a fresh sync.
 
+EWS `UpdateItem` accepts read-state changes under the same mailbox revision
+fence. A confirmed `jmap_email_set_update` result supplies the new ChangeKey
+for each matching ID in `updated`. A no-op retains the revision unless another
+item changes in the same batch. Stale entries receive `ErrorInvalidChangeKey`.
+An unknown commit or inconsistent reducer result yields no keys. Verify
+`production_ews_update_item_committed_keys_and_retries` in `suite_misc` on PG17.
+
 The runtime passes the original cookie-free request through service dispatch
 and preserves the validated HTTP `X-Request-ID` separately from MAPI
 `X-RequestId`. Full-request dispatch routes Autodiscover through `AutodiscoverOabService`.

@@ -650,7 +650,7 @@ mod injected {
             &self,
             _: &MutateCapability,
             _: &[items::Mutation<'_>],
-        ) -> Result<batch::Outcomes, DispatchError> {
+        ) -> Result<batch::BatchResults, DispatchError> {
             match *self {}
         }
         fn delegate_scope(

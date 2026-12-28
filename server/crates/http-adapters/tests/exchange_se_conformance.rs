@@ -373,7 +373,7 @@ impl EwsHost for Anonymous {
         &self,
         _: &MutateCapability,
         _: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
         panic!("anonymous batch execution")
     }
 

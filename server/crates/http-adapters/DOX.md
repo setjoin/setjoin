@@ -127,6 +127,15 @@ for all delegate operations, `UpdateFolder`, `SetUserOofSettings`, `Subscribe`,
 the host must verify the subscription belongs to the principal. The folder
 adapter also checks target permissions.
 
+Batch operations validate the complete SOAP request before target lookup.
+Invalid shared fields return HTTP 400 with `ErrorSchemaValidation`. More than
+100 items returns HTTP 413. Individual refusals retain their request positions.
+`EwsHost::execute_batch` receives only eligible mutations. Return
+`BatchResults::Updated` for `UpdateItem` with one result per mutation in order,
+including the committed mailbox, item ID and ChangeKey for every success.
+Missing, foreign or malformed receipts withhold success. Other batch operations
+use `BatchResults::Status`.
+
 Host reads allow 256 XML elements, 100 IDs, pages of up to 100 entries and
 up to 512 changes per item sync. `ResolveNames` accepts one nonblank
 `UnresolvedEntry` of up to 256 UTF-8 bytes including the full spelling of

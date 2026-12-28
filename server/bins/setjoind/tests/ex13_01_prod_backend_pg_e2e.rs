@@ -619,3 +619,195 @@ async fn production_missing_and_revoked_sessions_fail_closed() -> Result<(), Box
     )
     .await
 }
+
+fn update_item(changes: &[(i64, i64, bool)]) -> String {
+    let mut xml = String::from(
+        "<m:UpdateItem ConflictResolution='NeverOverwrite' MessageDisposition='SaveOnly'>\
+         <m:ItemChanges>",
+    );
+    for (id, state, seen) in changes {
+        xml.push_str(&format!(
+            "<t:ItemChange><t:ItemId Id='{id}' ChangeKey='{id}-{state}'/><t:Updates>\
+             <t:SetItemField><t:FieldURI FieldURI='message:IsRead'/><t:Message>\
+             <t:IsRead>{seen}</t:IsRead></t:Message></t:SetItemField></t:Updates></t:ItemChange>"
+        ));
+    }
+    xml.push_str("</m:ItemChanges></m:UpdateItem>");
+    xml
+}
+
+async fn update_item_batch(
+    pg: &Pg,
+    api: &Exchange,
+    own: &Account,
+    other: &Account,
+) -> Result<(), BoxError> {
+    let session = Session::issue(pg, own).await?;
+    let send = async |operation: &str, expected: StatusCode| -> Result<String, BoxError> {
+        let reply = api
+            .post(EWS)
+            .bearer_auth(&session.token)
+            .header("content-type", "text/xml")
+            .body(format!(
+                "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' \
+                 xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages' \
+                 xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+                 <s:Body>{operation}</s:Body></s:Envelope>"
+            ))
+            .send()
+            .await?;
+        assert_eq!(reply.status(), expected);
+        assert_eq!(reply.headers()["x-request-id"], "ex13-01");
+        Ok(reply.text().await?)
+    };
+    let audits = async || -> Result<i64, BoxError> {
+        Ok(pg
+            .query_one(
+                "SELECT count(*) FROM mailbox_audit_log
+              WHERE mailbox_id = $1 AND actor_user_id = $2 AND action = 'email_set'
+                AND details ? 'operation'",
+                &[&own.mailbox, &own.user],
+            )
+            .await?
+            .try_get(0)?)
+    };
+    let before = fixture::snapshot(pg, own.mailbox).await?;
+    let foreign = fixture::snapshot(pg, other.mailbox).await?;
+    let initial_audits = audits().await?;
+    let old = before.email_state;
+    let (first, second) = (own.inbox_only, own.two_labels);
+    assert!(!before.is_read[&first] && !before.is_read[&second]);
+    let noop = update_item(&[(first, old, false)]);
+    let bad = send(
+        &noop.replace("SaveOnly", "SendOnly"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    assert!(bad.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+    assert!(!bad.contains("NoError"));
+    let oversized = update_item(&[(first, old, true); 101]);
+    assert!(send(&oversized, StatusCode::PAYLOAD_TOO_LARGE)
+        .await?
+        .is_empty());
+    let unsupported = noop
+        .replace("message:IsRead", "item:Subject")
+        .replace("t:IsRead", "t:Subject");
+    let refused = send(&unsupported, StatusCode::OK).await?;
+    assert!(refused.contains("<m:ResponseCode>ErrorInvalidPropertyUpdate</m:ResponseCode>"));
+    assert!(!refused.contains("ChangeKey="));
+    assert_eq!(audits().await?, initial_audits);
+
+    let xml = send(&noop, StatusCode::OK).await?;
+    assert!(xml.contains(&format!(
+        r#"<t:ItemId Id="{first}" ChangeKey="{first}-{old}"/>"#
+    )));
+    assert_eq!(fixture::snapshot(pg, own.mailbox).await?, before);
+    assert_eq!(audits().await?, initial_audits + 1);
+
+    // A no-op and a changed item share the revision of this one commit.
+    // A stale occurrence does not consume the next eligible occurrence.
+    let mixed = update_item(&[
+        (first, old, false),
+        (second, -1, false),
+        (other.two_labels, foreign.email_state, true),
+        (second, old, true),
+        (first, old, true),
+        (i64::MAX, old, true),
+    ]);
+    let xml = send(&mixed, StatusCode::OK).await?;
+    let committed = fixture::snapshot(pg, own.mailbox).await?;
+    let new = committed.email_state;
+    assert_eq!(new, old + 1);
+    assert!(!committed.is_read[&first] && committed.is_read[&second]);
+    assert_eq!(committed.journal.len(), before.journal.len() + 1);
+    assert!(committed.journal.contains(&fixture::JournalRow {
+        datatype: "email".into(),
+        state_seq: new,
+        entity_id: second,
+        op: "updated".into(),
+    }));
+    let messages: Vec<_> = xml.split("<m:UpdateItemResponseMessage ").skip(1).collect();
+    assert_eq!(messages.len(), 6);
+    for (message, code) in messages.iter().zip([
+        "NoError",
+        "ErrorInvalidChangeKey",
+        "ErrorItemNotFound",
+        "NoError",
+        "ErrorInvalidRequest",
+        "ErrorItemNotFound",
+    ]) {
+        assert!(message.contains(&format!("<m:ResponseCode>{code}</m:ResponseCode>")));
+    }
+    for (index, id) in [(0, first), (3, second)] {
+        assert!(
+            messages[index].contains(&format!(r#"<t:ItemId Id="{id}" ChangeKey="{id}-{new}"/>"#))
+        );
+    }
+    assert_eq!(xml.matches("<t:ItemId ").count(), 2);
+    assert_eq!(audits().await?, initial_audits + 2);
+
+    let replay = send(&mixed, StatusCode::OK).await?;
+    assert!(!replay.contains("NoError") && !replay.contains("ChangeKey="));
+    assert_eq!(replay.matches("ErrorInvalidChangeKey").count(), 4);
+    assert_eq!(fixture::snapshot(pg, own.mailbox).await?, committed);
+    assert_eq!(audits().await?, initial_audits + 2);
+
+    // Reuse the returned version in two competing writes. Only one may win.
+    let next = update_item(&[(second, new, false)]);
+    let (left, right) = tokio::join!(send(&next, StatusCode::OK), send(&next, StatusCode::OK));
+    let replies = [left?, right?];
+    let after = fixture::snapshot(pg, own.mailbox).await?;
+    assert_eq!(after.email_state, new + 1);
+    assert_eq!(after.journal.len(), committed.journal.len() + 1);
+    assert!(!after.is_read[&second]);
+    assert_eq!(audits().await?, initial_audits + 3);
+    let key = format!(r#"ChangeKey="{second}-{}""#, after.email_state);
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|xml| xml.contains(&key) && xml.contains("NoError"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|xml| xml.contains("ErrorInvalidChangeKey") && !xml.contains("NoError"))
+            .count(),
+        1
+    );
+    // Move and move-to-trash still use the status-only response contract.
+    let mut state = after.email_state;
+    for (name, attrs, destination, items) in [
+        (
+            "MoveItem",
+            "",
+            "<m:ToFolderId><t:DistinguishedFolderId Id='sentitems'/></m:ToFolderId>",
+            "<m:Items/>",
+        ),
+        ("DeleteItem", " DeleteType='MoveToDeletedItems'", "", ""),
+    ] {
+        let body = format!(
+            "<m:{name}{attrs}>{destination}<m:ItemIds><t:ItemId Id='{first}' \
+             ChangeKey='{first}-{state}'/></m:ItemIds></m:{name}>"
+        );
+        let reply = send(&body, StatusCode::OK).await?;
+        assert!(reply.contains(&format!(
+            "<m:{name}ResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode>{items}</m:{name}ResponseMessage>"
+        )));
+        let moved = fixture::snapshot(pg, own.mailbox).await?;
+        assert_eq!(moved.email_state, state + 1);
+        state = moved.email_state;
+    }
+    assert_eq!(fixture::snapshot(pg, other.mailbox).await?, foreign);
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_ews_update_item_committed_keys_and_retries() -> Result<(), BoxError> {
+    exercise(
+        "production_ews_update_item_committed_keys_and_retries",
+        update_item_batch,
+    )
+    .await
+}

@@ -767,7 +767,7 @@ impl EwsHost for Host {
         &self,
         _: &MutateCapability,
         _: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
         Err(DispatchError::Forbidden)
     }
     fn delegate_scope(

@@ -485,7 +485,7 @@ impl EwsHost for Host {
         &self,
         _: &MutateCapability,
         _: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
         panic!("unexpected batch mutation")
     }
     async fn subscription(

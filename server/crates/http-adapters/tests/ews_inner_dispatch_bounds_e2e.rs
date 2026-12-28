@@ -174,7 +174,7 @@ impl EwsHost for Host<'_> {
         &self,
         _: &MutateCapability,
         _: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
         panic!("unexpected batch execution")
     }
 
@@ -361,6 +361,30 @@ async fn body_selects_one_read_or_decoded_send_despite_conflicting_action() {
             &[Authority, Scope, Upload, Authority, Scope],
         )
         .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_batch_schema_stops_before_mailbox_lookup_or_execution() {
+    with_owner("ewsbatch", async |p, live| {
+        for operation in [
+            "<m:DeleteItem DeleteType='Bad'><m:ItemIds><t:ItemId Id='a'/></m:ItemIds></m:DeleteItem>",
+            "<m:UpdateItem ConflictResolution='NeverOverwrite' MessageDisposition='SendOnly'>\
+             <m:ItemChanges><t:ItemChange/></m:ItemChanges></m:UpdateItem>",
+            "<m:UpdateItem ConflictResolution='NeverOverwrite'><m:ItemChanges/></m:UpdateItem>",
+        ] {
+            check(
+                ENABLED,
+                Some(p),
+                live,
+                live,
+                &envelope("", operation),
+                SCHEMA,
+                &[Authority, Scope, Upload, Authority, Scope],
+            )
+            .await;
+        }
     })
     .await;
 }

@@ -67,11 +67,13 @@ pub trait EwsHost: Sync {
         cap: &MutateCapability,
         request: &items::Request,
     ) -> impl Future<Output = Result<batch::Snapshot, DispatchError>> + Send;
+    /// Return one outcome per action in order. UpdateItem needs the committed
+    /// identities and ChangeKeys, including for successful no-ops.
     fn execute_batch(
         &self,
         cap: &MutateCapability,
         actions: &[items::Mutation<'_>],
-    ) -> impl Future<Output = Result<batch::Outcomes, DispatchError>> + Send;
+    ) -> impl Future<Output = Result<batch::BatchResults, DispatchError>> + Send;
 
     /// Verified tenant identity and directory row for the same principal.
     fn delegate_scope(
