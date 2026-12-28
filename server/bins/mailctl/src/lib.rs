@@ -6,6 +6,7 @@ mod direct;
 mod entitlement;
 mod exchange;
 mod exchange_a0;
+pub mod exchange_migration_ops;
 mod flags;
 mod identity;
 mod identity_checks;
