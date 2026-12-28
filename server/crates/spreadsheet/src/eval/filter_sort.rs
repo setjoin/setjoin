@@ -40,13 +40,13 @@ impl Grid {
         Ok(Self { rows, cols, cells })
     }
 
-    fn vector(&self, value: Value, ctx: &mut EvalContext<'_>) -> Result<(Axis, Vec<Value>), Value> {
+    fn vector_shape(value: &Value) -> Result<(usize, usize), Value> {
         if let Some(error) = value.error_literal() {
             return Err(Value::error(error));
         }
         // Check the extent before dense reads. An unrelated whole column is
         // a shape mismatch even when it would overflow at the spill anchor.
-        let (rows, cols) = match &value {
+        let (rows, cols) = match value {
             Value::RangeRef { origin, .. } => (
                 (origin.row_end - origin.row_start + 1) as usize,
                 (origin.column_end - origin.column_start + 1) as usize,
@@ -55,6 +55,14 @@ impl Grid {
             Value::Empty => return Err(invalid()),
             _ => (1, 1),
         };
+        if (rows != 1 && cols != 1) || rows.max(cols) > super::MAX_SPILL_CELLS {
+            return Err(invalid());
+        }
+        Ok((rows, cols))
+    }
+
+    fn vector(&self, value: Value, ctx: &mut EvalContext<'_>) -> Result<(Axis, Vec<Value>), Value> {
+        let (rows, cols) = Self::vector_shape(&value)?;
         let axis = if cols == 1 && rows == self.rows {
             Axis::Rows
         } else if rows == 1 && cols == self.cols {
@@ -306,6 +314,22 @@ fn number_or_one(arg: Option<Value>) -> Result<f64, Value> {
     }
 }
 
+fn sort_numbers(arg: Option<Value>, ctx: &mut EvalContext<'_>) -> Result<Vec<f64>, Value> {
+    let value = match arg {
+        Some(value) if super::is_array_like(&value) => value,
+        scalar => return Ok(vec![number_or_one(scalar)?]),
+    };
+    Grid::vector_shape(&value)?;
+    let (_, _, cells, _) = materialize_value_to_array(value, ctx)?;
+    if cells.is_empty() || !ctx.charge(cells.len()) {
+        return Err(invalid());
+    }
+    cells
+        .into_iter()
+        .map(|cell| cell.coerce_number().map_err(Value::Error))
+        .collect()
+}
+
 struct SortKey {
     keys: Vec<Key>,
     descending: bool,
@@ -314,10 +338,10 @@ struct SortKey {
 impl SortKey {
     fn new<'a>(
         values: impl ExactSizeIterator<Item = &'a Value>,
-        order: Option<Value>,
+        order: f64,
         ctx: &mut EvalContext<'_>,
     ) -> Result<Self, Value> {
-        let descending = match number_or_one(order)? {
+        let descending = match order {
             1.0 => false,
             -1.0 => true,
             _ => return Err(invalid()),
@@ -361,16 +385,28 @@ pub(super) fn sort(args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Result<Value,
     }
     let mut args = args.into_iter();
     let grid = Grid::read(args.next(), ctx)?;
-    let index = number_or_one(args.next())?;
+    let indices = sort_numbers(args.next(), ctx)?;
     let order = args.next();
     let axis = axis(args.next())?;
     let (records, fields) = grid.dimensions(axis);
-    if index.fract() != 0.0 || !(1.0..=fields as f64).contains(&index) {
+    if indices
+        .iter()
+        .any(|index| index.fract() != 0.0 || !(1.0..=fields as f64).contains(index))
+    {
         return Err(invalid());
     }
-    let values = (0..records).map(|record| grid.at(axis, record, index as usize - 1));
-    let key = SortKey::new(values, order, ctx)?;
-    sorted(grid, axis, &[key], ctx)
+    let orders = sort_numbers(order, ctx)?;
+    if orders.len() != 1 && orders.len() != indices.len() {
+        return Err(invalid());
+    }
+    // A single order (including the default) applies to every field.
+    let mut keys = Vec::with_capacity(indices.len());
+    for (index, &order) in indices.into_iter().zip(orders.iter().cycle()) {
+        let field = index as usize - 1;
+        let values = (0..records).map(|record| grid.at(axis, record, field));
+        keys.push(SortKey::new(values, order, ctx)?);
+    }
+    sorted(grid, axis, &keys, ctx)
 }
 
 pub(super) fn sort_by(args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Result<Value, Value> {
@@ -384,7 +420,74 @@ pub(super) fn sort_by(args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Result<Val
             return Err(invalid());
         }
         axis = Some(direction);
-        keys.push(SortKey::new(vector.iter(), args.next(), ctx)?);
+        let order = number_or_one(args.next())?;
+        keys.push(SortKey::new(vector.iter(), order, ctx)?);
     }
     sorted(grid, axis.ok_or_else(invalid)?, &keys, ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CellAddr, CellValue, Workbook};
+
+    #[test]
+    fn sort_uses_keys_in_priority_order_on_both_axes() -> crate::Result<()> {
+        for (formula, cols, expected) in [
+            (
+                "=SORT({2,1;1,2;1,3},{1,2},{1,-1})",
+                2,
+                [1., 3., 1., 2., 2., 1.],
+            ),
+            (
+                "=SORT({2,1,1;1,2,3},{1;2},{1;-1},TRUE)",
+                3,
+                [1., 1., 2., 3., 2., 1.],
+            ),
+            ("=SORT({2,1;1,3;1,2},{1,2})", 2, [1., 2., 1., 3., 2., 1.]),
+            ("=SORT({2,1;1,2;1,3},{1,2},-1)", 2, [2., 1., 1., 3., 1., 2.]),
+        ] {
+            let mut book = Workbook::new();
+            let anchor = CellAddr::new(1, 1)?;
+            book.set_formula(0, anchor, formula)?;
+            book.recalculate()?;
+            assert_eq!(
+                book.spill_range(0, anchor).map(|s| (s.rows, s.cols)),
+                Some((expected.len() as u32 / cols, cols)),
+                "{formula}"
+            );
+            for (i, number) in expected.into_iter().enumerate() {
+                let addr = CellAddr::new(i as u32 / cols + 1, i as u32 % cols + 1)?;
+                assert_eq!(
+                    book.effective_value(0, addr),
+                    Some(&CellValue::Number(number)),
+                    "{formula} at {addr}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sort_rejects_invalid_vectors_and_propagates_key_errors() -> crate::Result<()> {
+        for (formula, error) in [
+            ("=SORT({2,1;1,2},{1,2},{1,-1,1})", "#VALUE!"),
+            ("=SORT({2,1;1,2},{1,2;2,1})", "#VALUE!"),
+            ("=SORT({2,1;1,2},A:A)", "#VALUE!"),
+            ("=SORT({2,1;1,2},{1,3})", "#VALUE!"),
+            ("=SORT({2,1;1,2},{1,2},{1,0})", "#VALUE!"),
+            ("=SORT({2,1;1,2},{1,#N/A})", "#N/A"),
+        ] {
+            let mut book = Workbook::new();
+            let anchor = CellAddr::new(2, 4)?;
+            book.set_formula(0, anchor, formula)?;
+            book.recalculate()?;
+            assert_eq!(
+                book.effective_value(0, anchor),
+                Some(&CellValue::Error(error.into())),
+                "{formula}"
+            );
+            assert!(book.spill_range(0, anchor).is_none(), "{formula}");
+        }
+        Ok(())
+    }
 }

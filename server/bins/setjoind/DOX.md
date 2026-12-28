@@ -74,9 +74,10 @@ case. The header-only introspection provider remains
 available to library callers and cannot authorize a mailbox from OAuth status.
 
 The [explicit gateway](src/exchange_gateway.rs) shares its admission and response
-code with the adapter conformance and GA journey tests. It accepts Bearer, Basic
-and Negotiate for provider verification. Standalone NTLM is excluded at this
-boundary. Only hosts that verify it directly can use the router's NTLM support.
+code with the adapter conformance and GA journey tests. Every production mailbox
+401 carries exactly one challenge, `WWW-Authenticate: Bearer realm="mailserver"`.
+Legacy authentication requires a separate provider with a verifier for the
+selected HTTPS route.
 
 When mounted as an explicit provider, [ServiceExchangeHostProvider](src/exchange_service_host.rs)
 introspects one Bearer credential per request. Its backend must supply
@@ -93,6 +94,9 @@ each request to its owner's mailbox and derives its DN from tenant and mailbox
 IDs. It grants no directory membership or persistent handles. Unsupported
 EWS reads return 501 and unsupported MAPI Connect and NSPI operations return
 `MAPI_E_NO_SUPPORT`. A foreign mailbox DN returns 403.
+
+EWS `SyncFolderItems` binds the signed page offset to the mailbox, folder and
+full 64-bit email revision. A revision change or server restart requires a fresh sync.
 
 The runtime passes the original cookie-free request through service dispatch
 and preserves the validated HTTP `X-Request-ID` separately from MAPI

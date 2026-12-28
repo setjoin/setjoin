@@ -432,6 +432,10 @@ async fn exercise(
         .await?;
     assert_eq!(cookie.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
+        cookie.headers().get_all("www-authenticate").iter().count(),
+        1
+    );
+    assert_eq!(
         cookie.headers()["www-authenticate"],
         "Bearer realm=\"mailserver\""
     );
@@ -477,8 +481,12 @@ async fn exercise(
         let reply = request.send().await?;
         assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
+            reply.headers().get_all("www-authenticate").iter().count(),
+            1
+        );
+        assert_eq!(
             reply.headers()["www-authenticate"],
-            "Negotiate, Bearer realm=\"mailserver\""
+            "Bearer realm=\"mailserver\""
         );
         assert!(reply.bytes().await?.is_empty());
     }

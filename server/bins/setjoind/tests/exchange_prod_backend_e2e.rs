@@ -50,12 +50,14 @@ async fn denied(request: RequestBuilder, status: StatusCode) -> Result<(), BoxEr
     assert_eq!(reply.status(), status);
     let path = reply.url().path();
     if status == StatusCode::UNAUTHORIZED {
-        let challenge = if path == "/Microsoft-Server-ActiveSync" {
+        assert_eq!(
+            reply.headers().get_all("www-authenticate").iter().count(),
+            1
+        );
+        assert_eq!(
+            reply.headers()["www-authenticate"],
             "Bearer realm=\"mailserver\""
-        } else {
-            "Negotiate, Bearer realm=\"mailserver\""
-        };
-        assert_eq!(reply.headers()["www-authenticate"], challenge);
+        );
     } else {
         assert!(!reply.headers().contains_key("www-authenticate"));
     }

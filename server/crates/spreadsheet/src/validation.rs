@@ -1,9 +1,9 @@
 //! Data validation rules and structured rejection/diagnostic results (C05, #1077).
 //!
 //! Supports `Whole`, `Decimal`, `List`, `Date`, `TextLength` and `CustomFormula`
-//! rules with `Stop`, `Warning` and `Information` error styles. `Stop` rejects
-//! invalid writes without mutating the cell; `Warning` and `Information` return
-//! visible diagnostics while allowing the write.
+//! rules with `Stop`, `Warning` and `Information` error styles. With error alerts
+//! enabled, `Stop` rejects invalid writes and the other styles allow the write
+//! with a diagnostic. Rules with disabled alerts remain on the worksheet.
 
 use roxmltree::Node;
 
@@ -216,7 +216,7 @@ impl ValidationOperator {
     }
 }
 
-/// Severity / enforcement mode when a cell violates a validation rule.
+/// Enforcement mode when a cell violates a rule with error alerts enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ValidationErrorStyle {
     /// Rejects the write and keeps the previous cell value intact.
@@ -259,7 +259,7 @@ pub struct DataValidationRule {
     pub kind: ValidationType,
     /// Comparison operator (used by `Whole`, `Decimal`, `Date`, `TextLength`).
     pub operator: ValidationOperator,
-    /// Enforcement style (`Stop` blocks invalid writes).
+    /// Enforcement style when `show_error_message` is enabled.
     pub error_style: ValidationErrorStyle,
     /// Whether empty / empty-string inputs pass automatically.
     pub allow_blank: bool,
@@ -375,7 +375,7 @@ pub struct ValidationDiagnostic {
 /// Outcome of validating a candidate cell write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidationResult {
-    /// All matching rules passed (or no rules cover this cell).
+    /// All applicable rules with error alerts enabled passed.
     Valid,
     /// A `Warning` rule failed; write is permitted with this diagnostic.
     Warning(ValidationDiagnostic),
@@ -581,7 +581,7 @@ fn check_single_rule(
     }
 }
 
-/// Evaluate all validation rules on `sheet_index` covering `addr`.
+/// Evaluate rules covering `addr` with error alerts enabled.
 /// Returns the highest-severity failing diagnostic (`Stop` > `Warning` > `Information`).
 pub(crate) fn validate_cell_input(
     workbook: &Workbook,
@@ -595,7 +595,7 @@ pub(crate) fn validate_cell_input(
     let mut first_warning: Option<ValidationDiagnostic> = None;
     let mut first_info: Option<ValidationDiagnostic> = None;
     for rule in rules {
-        if !rule.covers(addr) {
+        if !rule.show_error_message || !rule.covers(addr) {
             continue;
         }
         if !check_single_rule(workbook, sheet_index, addr, value, rule)? {
@@ -899,6 +899,65 @@ mod tests {
 
     fn a1(text: &str) -> CellAddr {
         CellAddr::from_a1(text).expect("addr")
+    }
+
+    #[test]
+    fn disabled_stop_alert_allows_input_and_preserves_the_rule() -> Result<()> {
+        let xml = format!(
+            r#"<dataValidations xmlns="{MAIN_NS}">
+                <dataValidation type="whole" sqref="A1" showErrorMessage="0">
+                    <formula1>1</formula1><formula2>10</formula2>
+                </dataValidation>
+            </dataValidations>"#
+        );
+        let doc = parse_xml(&xml, "test")?;
+        let rules = parse_data_validations(doc.root_element(), "test")?;
+        let mut book = Workbook::new();
+        book.add_data_validation(0, rules[0].clone())?;
+        let addr = a1("A1");
+        let value = CellValue::Number(11.0);
+        assert_eq!(
+            book.set_cell_value_validated(0, addr, value.clone())?,
+            ValidationResult::Valid
+        );
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(reopened.data_validations(0), rules.as_slice());
+        assert_eq!(reopened.effective_value(0, addr), Some(&value));
+
+        // A disabled rule must not mask an overlapping enabled rule.
+        let mut enabled = rules[0].clone();
+        enabled.show_error_message = true;
+        reopened.add_data_validation(0, enabled)?;
+        assert!(matches!(
+            reopened.set_cell_value_validated(0, addr, CellValue::Number(12.0))?,
+            ValidationResult::Rejected(diag) if diag.blocked
+        ));
+        assert_eq!(reopened.effective_value(0, addr), Some(&value));
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_advisory_alerts_produce_no_diagnostic() -> Result<()> {
+        let xml = format!(
+            r#"<dataValidations xmlns="{MAIN_NS}">
+                <dataValidation type="list" sqref="A1" errorStyle="warning" showErrorMessage="false">
+                    <formula1>"Yes,No"</formula1>
+                </dataValidation>
+                <dataValidation type="list" sqref="A1" errorStyle="information">
+                    <formula1>"Yes,No"</formula1>
+                </dataValidation>
+            </dataValidations>"#
+        );
+        let doc = parse_xml(&xml, "test")?;
+        let mut book = Workbook::new();
+        for rule in parse_data_validations(doc.root_element(), "test")? {
+            book.add_data_validation(0, rule)?;
+        }
+        assert_eq!(
+            book.validate_cell_input(0, a1("A1"), &CellValue::Text("Maybe".into()))?,
+            ValidationResult::Valid
+        );
+        Ok(())
     }
 
     #[test]
