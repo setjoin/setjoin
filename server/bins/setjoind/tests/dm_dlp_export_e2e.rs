@@ -237,26 +237,27 @@ fn deleted_dm_exports_all_revisions(
         Some(ExportError::AccessDenied)
     );
 
-    // Both public principal mints use generation 1. Keep the global proof
-    // fixed and advance only the live generation at the session guard.
     let proof = admin.require_global_permission(&[DISCOVERY]).unwrap();
     assert_eq!(proof.actor(), author.user());
+    assert_eq!(proof.generation(), author.generation());
     let binding = |actor, generation| {
         SessionBinding::new(case.channel.tenant_id, actor, token_id, generation).unwrap()
     };
     let mut session = SessionStepUpGuard::new(binding(proof.actor().get(), proof.generation().0));
-    let mut export = |generation| {
-        let live = binding(author.user().get(), generation);
-        let status = session.observe(&live, SessionStatus::ActiveDirectUser);
-        let plan = plan_channel_export(author, status.ok().map(|()| admin), case, &rows);
-        (status, plan)
-    };
-    let (current, plan) = export(author.generation().0);
-    assert_eq!(current, Ok(()));
-    let plan = plan.unwrap();
-    let (stale, denied) = export(author.generation().0 + 1);
-    assert_eq!(stale, Err(Denial::WrongBinding));
-    assert_eq!(denied.err(), Some(ExportError::AccessDenied));
+    let current = binding(author.user().get(), author.generation().0);
+    assert_eq!(
+        session.observe(&current, SessionStatus::ActiveDirectUser),
+        Ok(())
+    );
+    let plan = plan_channel_export(author, Some(admin), case, &rows).unwrap();
+
+    // Both public mints fix generation at 1, so only the guard sees this advance.
+    // See discovery_requires_a_matching_direct_admin_session for the planner predicate.
+    let advanced = binding(author.user().get(), author.generation().0 + 1);
+    assert_eq!(
+        session.observe(&advanced, SessionStatus::ActiveDirectUser),
+        Err(Denial::WrongBinding)
+    );
 
     assert_eq!(plan.channel, case.channel);
     assert_eq!(plan.mode, case.mode);
