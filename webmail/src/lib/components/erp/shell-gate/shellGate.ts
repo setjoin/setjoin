@@ -1,0 +1,84 @@
+// Preview vocabulary only. The server owns the effective capability, CompanyTx
+// and per-company grants. Module visibility never authorizes a data operation.
+const navigation = [
+	['accounting', ['accountant', 'cfo']],
+	['crm', ['sales']],
+	['sales', ['sales']],
+	['purchasing', ['buyer']],
+	['inventory', ['warehouse']],
+	['manufacturing', ['production']],
+	['hr', ['hr']],
+	['expenses', ['employee', 'hr']],
+	['reports', ['accountant', 'cfo']],
+	['consolidation', ['group-consolidation']]
+] as const;
+
+export type ErpModule = (typeof navigation)[number][0];
+export type ErpRole = (typeof navigation)[number][1][number];
+
+type Scope = Readonly<{ tenantId: string; companyId: string; subjectId: string }>;
+
+/** Replace the snapshot on session, company or entitlement changes. */
+export interface ErpShellSnapshot {
+	readonly enabled?: boolean;
+	readonly session: Scope & { readonly companyName: string; readonly guest: boolean };
+	readonly bindings: readonly (Scope & { readonly role: string; readonly active: boolean })[];
+	/** UTC instant at which the session snapshot was issued. */
+	readonly asOf: string;
+}
+
+export type ErpShellView =
+	| { state: 'off' | 'unavailable' | 'denied' }
+	| { state: 'ready'; companyName: string; asOf: string; modules: readonly ErpModule[] };
+
+function hasFields(value: unknown, ...fields: string[]): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+		fields.every(field => Object.hasOwn(value, field));
+}
+
+function identifier(value: unknown): value is string {
+	return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value);
+}
+
+function utcInstant(value: unknown): value is string {
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) {
+		return false;
+	}
+	const ms = Date.parse(value);
+	const canonical = value.length === 20 ? value.slice(0, -1) + '.000Z' : value;
+	return Number.isFinite(ms) && new Date(ms).toISOString() === canonical;
+}
+
+export function validateErpShell(snapshot: unknown): ErpShellView {
+	if (!hasFields(snapshot, 'enabled') || snapshot.enabled !== true) return { state: 'off' };
+	if (!hasFields(snapshot, 'session', 'bindings', 'asOf')) return { state: 'unavailable' };
+
+	const { session, bindings, asOf } = snapshot;
+	if (
+		!hasFields(session, 'tenantId', 'companyId', 'subjectId', 'guest', 'companyName') ||
+		session.guest !== false ||
+		!identifier(session.tenantId) || !identifier(session.companyId) || !identifier(session.subjectId) ||
+		typeof session.companyName !== 'string' || !session.companyName.trim() ||
+		!utcInstant(asOf) || !Array.isArray(bindings)
+	) {
+		return { state: 'unavailable' };
+	}
+
+	const roles = new Set<string>();
+	for (const binding of bindings) {
+		if (
+			hasFields(binding, 'tenantId', 'companyId', 'subjectId', 'active', 'role') &&
+			binding.active === true && typeof binding.role === 'string' &&
+			binding.tenantId === session.tenantId && binding.companyId === session.companyId &&
+			binding.subjectId === session.subjectId
+		) {
+			roles.add(binding.role);
+		}
+	}
+
+	const modules = navigation
+		.filter(([, allowed]) => allowed.some((role: ErpRole) => roles.has(role)))
+		.map(([id]) => id);
+	if (!modules.length) return { state: 'denied' };
+	return { state: 'ready', companyName: session.companyName.trim(), asOf, modules };
+}

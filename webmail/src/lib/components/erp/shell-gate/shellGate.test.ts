@@ -1,0 +1,86 @@
+import { describe, expect, it } from 'vitest';
+import { validateErpShell, type ErpModule, type ErpRole, type ErpShellSnapshot } from './shellGate';
+
+const scope = { tenantId: 'tenant-a', companyId: 'north', subjectId: 'member' };
+const sales = { ...scope, role: 'sales', active: true };
+const snapshot = {
+	enabled: true,
+	asOf: '2026-04-01T00:05:00Z',
+	session: { ...scope, guest: false, companyName: 'North' },
+	bindings: [sales]
+} satisfies ErpShellSnapshot;
+
+describe('ERP shell visibility', () => {
+	it('requires an explicit effective capability, even with an active role', () => {
+		expect(validateErpShell(null)).toEqual({ state: 'off' });
+		expect(validateErpShell({ __proto__: snapshot })).toEqual({ state: 'off' });
+		for (const enabled of [undefined, false, 1, 'true', {}]) {
+			expect(validateErpShell({ ...snapshot, enabled })).toEqual({ state: 'off' });
+		}
+	});
+
+	it('fails closed without a complete, non-guest session and binding list', () => {
+		for (const patch of [
+			{ guest: true }, { guest: undefined }, { tenantId: '' }, { subjectId: null },
+			{ companyId: ' north' }, { companyName: '   ' }
+		]) {
+			const session = { ...snapshot.session, ...patch };
+			expect(validateErpShell({ ...snapshot, session })).toEqual({ state: 'unavailable' });
+		}
+		expect(validateErpShell({ ...snapshot, session: null })).toEqual({ state: 'unavailable' });
+		expect(validateErpShell({ ...snapshot, bindings: sales })).toEqual({ state: 'unavailable' });
+	});
+
+	it('rejects local, malformed and normalized calendar dates', () => {
+		for (const asOf of ['2026-04-01T00:05:00', '2026-02-29T00:05:00Z', 'invalid', null]) {
+			expect(validateErpShell({ ...snapshot, asOf })).toEqual({ state: 'unavailable' });
+		}
+	});
+
+	it('never borrows access from another tenant, company or subject', () => {
+		const bindings = [
+			{ __proto__: sales },
+			{ ...sales, tenantId: 'tenant-b' },
+			{ ...sales, companyId: 'south' },
+			{ ...sales, subjectId: 'other' },
+			{ ...sales, active: false },
+			{ ...sales, active: 'true' },
+			{ ...sales, role: 'admin' },
+			{ ...sales, role: '__proto__' },
+			null
+		];
+		expect(validateErpShell({ ...snapshot, bindings })).toEqual({ state: 'denied' });
+		expect(validateErpShell({ ...snapshot, bindings: [] })).toEqual({ state: 'denied' });
+	});
+
+	it('combines roles once in navigation order without returning identity fields', () => {
+		const bindings = Object.freeze([
+			sales, { ...sales, role: 'accountant' }, sales, { ...sales, role: 'cfo' },
+			{ ...sales, role: 'group-consolidation', companyId: 'south' }
+		]);
+		const input = Object.freeze({ ...snapshot, bindings });
+		expect(validateErpShell(input)).toEqual({
+			state: 'ready', companyName: 'North', asOf: snapshot.asOf,
+			modules: ['accounting', 'crm', 'sales', 'reports']
+		});
+	});
+
+	const roles: Record<ErpRole, readonly ErpModule[]> = {
+		accountant: ['accounting', 'reports'],
+		cfo: ['accounting', 'reports'],
+		sales: ['crm', 'sales'],
+		buyer: ['purchasing'],
+		warehouse: ['inventory'],
+		production: ['manufacturing'],
+		hr: ['hr', 'expenses'],
+		employee: ['expenses'],
+		'group-consolidation': ['consolidation']
+	};
+
+	for (const [role, modules] of Object.entries(roles)) {
+		it(`limits ${role} to its preview modules`, () => {
+			const bindings = [{ ...sales, role }];
+			expect(validateErpShell({ ...snapshot, bindings })).toMatchObject({ state: 'ready', modules });
+		});
+	}
+});
