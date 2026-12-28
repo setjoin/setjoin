@@ -556,7 +556,22 @@
 	}
 
 	async function openEmail(email: Email) {
-		if (cacheUnavailable) return;
+		if (cacheUnavailable || !mountedLogin() || store.accessRevoked || store.accountOverride !== mbxParam) return;
+		// A search or tag can override the sidebar view. Check the row itself.
+		const isDraft = email.keywords?.['$draft'] === true || store.mailboxes.some(
+			(mailbox) => mailbox.role === 'drafts' && email.mailboxIds?.[mailbox.id] === true,
+		);
+		if (isDraft && sharedCanMutate && !localInbox && store.view !== 'scheduled' && store.view !== 'trash') {
+			const source = composeSource(email.id, store) ?? email;
+			if (!isCiphertext(source) && messagePolicy(source).kind === 'advisory') {
+				// A minimized editor may have unsaved changes and a new ID after autosave.
+				const existing = composeStore.collectSessionSnapshots().find(({ draft }) =>
+					draft.accountId === store.accountOverride && draft.editingDraftId === email.id);
+				if (existing) composeStore.restore(existing.id);
+				else openComposeInContext({ draftId: email.id });
+				return;
+			}
+		}
 		const epoch = ++paneEpoch;
 		const login = captureMailLogin();
 		const current = () => login() && epoch === paneEpoch && !store.accessRevoked && store.selectedEmail?.id === email.id;
