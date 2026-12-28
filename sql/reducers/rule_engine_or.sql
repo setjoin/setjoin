@@ -182,8 +182,23 @@ CREATE OR REPLACE FUNCTION public.apply_rules(
   p_rule_id     BIGINT,
   p_sweep_id    UUID,
   p_trusted     BOOLEAN
-) RETURNS VOID SECURITY INVOKER
-SET search_path = pg_catalog, public, pg_temp
+) RETURNS VOID LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  PERFORM public.apply_rules_result(p_message_id, p_received_at, p_mailbox_id,
+                                   p_side, p_organize_only, p_rule_id, p_sweep_id, p_trusted);
+END;
+$$;
+
+-- Return the acting discard rule ID only after its entire subtransaction
+-- succeeds. Existing void callers share the same evaluator and permissions.
+CREATE OR REPLACE FUNCTION public.apply_rules_result(
+  p_message_id BIGINT, p_received_at TIMESTAMPTZ, p_mailbox_id BIGINT,
+  p_side TEXT, p_organize_only BOOLEAN, p_rule_id BIGINT,
+  p_sweep_id UUID, p_trusted BOOLEAN
+) RETURNS BIGINT SECURITY INVOKER
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_msg        RECORD;
@@ -194,6 +209,7 @@ DECLARE
   v_action     JSONB;
   v_claim_id   BIGINT;
   v_acted      BOOLEAN;
+  v_admitted   BOOLEAN;
   v_protected  BOOLEAN;
 BEGIN
   IF p_trusted IS NOT NULL AND NOT public.rls_caller_is_privileged() THEN
@@ -225,7 +241,7 @@ BEGIN
   WHERE id = p_message_id AND received_at = p_received_at
     AND mailbox_id = p_mailbox_id;
   IF NOT FOUND THEN
-    RETURN;
+    RETURN NULL;
   END IF;
   -- Check current eligibility here for WorkQueue and legacy sweeps alike.
   -- Their cursors count inspected rows, so even a full chunk of drafts still
@@ -233,7 +249,7 @@ BEGIN
   IF p_organize_only AND (v_msg.is_deleted OR v_msg.received_at > now()
       OR NOT public.rule_replay_eligible(p_mailbox_id, v_msg.id, v_msg.received_at,
           v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off)) THEN
-    RETURN;
+    RETURN NULL;
   END IF;
   v_orig_msgid := v_msg.message_id;
   v_orig_from  := v_msg.from_addr;
@@ -264,6 +280,8 @@ BEGIN
         CONTINUE;
       END IF;
     EXCEPTION
+      WHEN deadlock_detected OR serialization_failure OR lock_not_available THEN
+        RAISE;
       WHEN invalid_text_representation OR invalid_regular_expression OR numeric_value_out_of_range THEN
         PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
           NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_invalid_condition'));
@@ -307,17 +325,28 @@ BEGIN
         SELECT action FROM jsonb_array_elements(v_rule.actions) WITH ORDINALITY AS a(action, position)
         ORDER BY (action->>'type' IS DISTINCT FROM 'forward_to'), position
       LOOP
-        IF public.rule_apply_action(p_message_id, p_received_at, p_mailbox_id,
-                                    v_action, v_rule.id, p_organize_only) THEN
+        -- delete_draft_message returns void. Establish that this exact
+        -- copy still exists immediately before asking it to discard.
+        IF v_action->>'type' = 'discard' AND NOT EXISTS (
+          SELECT 1 FROM public.messages m
+           WHERE m.mailbox_id=p_mailbox_id AND m.id=p_message_id AND m.received_at=p_received_at
+        ) THEN
+          RAISE serialization_failure USING MESSAGE='Missing rule discard source';
+        END IF;
+        v_admitted := public.rule_apply_action(p_message_id, p_received_at, p_mailbox_id,
+                                               v_action, v_rule.id, p_organize_only);
+        IF v_admitted THEN
           v_acted := TRUE;
         END IF;
+        -- A previous admitted action (e.g. forwarding) cannot prove discard.
+        v_discarded := v_admitted IS TRUE AND v_action->>'type' = 'discard';
         SELECT * INTO v_msg FROM messages
         WHERE id = p_message_id AND received_at = p_received_at
           AND mailbox_id = p_mailbox_id;
-        IF NOT FOUND THEN
-          v_discarded := TRUE;
-          EXIT;
+        IF (NOT FOUND) IS DISTINCT FROM v_discarded THEN
+          RAISE serialization_failure USING MESSAGE='Rule action and message presence disagree';
         END IF;
+        EXIT WHEN v_discarded;
       END LOOP;
 
       IF v_claim_id IS NOT NULL THEN
@@ -343,6 +372,8 @@ BEGIN
       CONTINUE;
 
     EXCEPTION
+      WHEN deadlock_detected OR serialization_failure OR lock_not_available THEN
+        RAISE;
       WHEN invalid_text_representation OR invalid_regular_expression OR numeric_value_out_of_range THEN
         IF p_sweep_id IS NOT NULL THEN
           RAISE;
@@ -363,8 +394,16 @@ BEGIN
     SELECT * INTO v_msg FROM messages
     WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;
   END LOOP;
+  IF v_discarded AND (current_user='setjoin_worker' OR public.rls_caller_is_privileged()) THEN
+    RETURN v_rule.id;
+  END IF;
+  RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.apply_rules_result(bigint,timestamptz,bigint,text,boolean,bigint,uuid,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.apply_rules_result(bigint,timestamptz,bigint,text,boolean,bigint,uuid,boolean)
+  TO setjoin_app, setjoin_worker;
 
 REVOKE ALL ON FUNCTION public.apply_rules(bigint,timestamptz,bigint,text,boolean,bigint,uuid,boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.apply_rules(bigint,timestamptz,bigint,text,boolean,bigint,uuid,boolean)

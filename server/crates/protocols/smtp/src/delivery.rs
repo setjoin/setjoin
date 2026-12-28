@@ -1,12 +1,885 @@
 //! Reducer-backed inbound storage after configured mail authentication and ARC.
 //! Optional filters run before delivery. Group and quarantine decisions commit
 //! with their mailbox mutations through the worker-only reducer.
+use crate::write_fence::{
+    Approver, CutoverCheckpoint, CutoverOwners, CutoverReceipt, FenceCheckpoint, FenceScope,
+    FenceVersion, JournalHead, JournalRecord, MailboxFence, Protocol, Sha256Digest, SignedCutover,
+    TargetWrite, WriteKind,
+};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
+use setjoin_contracts::ids::ActorId;
 use setjoin_mime as mime;
-use setjoin_pg::{Type, WorkerPool, WorkerSkipGuc};
+use setjoin_pg::{Type, WorkerPool, WorkerSkipGuc, WorkerTx};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// Resolve the authorized customer and release signers, in role order,
+/// from an independent local snapshot. Never fetch keys from the receipt.
+pub trait EwsApproverKeys: Send + Sync {
+    fn approvers(
+        &self,
+        tenant: i64,
+        mailbox: i64,
+        run: i64,
+        holder: i64,
+    ) -> Option<[(ActorId, [u8; 32]); 2]>;
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFence {
+    checkpoint: FenceCheckpoint,
+    version: FenceVersion,
+    properties: Sha256Digest,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Signature {
+    actor: i64,
+    key_sha256: Sha256Digest,
+    signature: Vec<u8>,
+}
+impl Signature {
+    fn verify_key(
+        self,
+        (actor, public_key): (ActorId, [u8; 32]),
+    ) -> Result<(Approver, [u8; 64]), Failure> {
+        if self.actor != actor.get()
+            || self.key_sha256 != <[u8; 32]>::from(Sha256::digest(public_key))
+        {
+            return Err(Failure::Fence);
+        }
+        Ok((
+            Approver { actor, public_key },
+            self.signature.try_into().map_err(|_| Failure::Fence)?,
+        ))
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Policy {
+    run_id: i64,
+    authority_epoch: u64,
+    evidence_sha256: Sha256Digest,
+    cutover_at: u64,
+    rollback_until: u64,
+    reversible_writes: Vec<(Protocol, String)>,
+    max_writes: u32,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedEvidence {
+    checkpoint: Policy,
+    customer: Signature,
+    release: Signature,
+    evidence_sha256: Sha256Digest,
+}
+
+struct LockedFence {
+    fence: MailboxFence,
+    properties: Sha256Digest,
+    rollback_until: u64,
+}
+
+fn restore(
+    saved: StoredFence,
+    expected: FenceVersion,
+    evidence: &[u8],
+    keys: &dyn EwsApproverKeys,
+    records: &[JournalRecord],
+    now: u64,
+) -> Result<LockedFence, Failure> {
+    let scope = expected.scope;
+    if saved.version != expected
+        || saved.properties == [0; 32]
+        || expected.sha256 == [0; 32]
+        || saved.checkpoint.frozen_at_unix.is_some()
+        || saved.checkpoint.rolled_back_at_unix.is_some()
+        || saved.checkpoint.cutover_at_unix.is_none_or(|at| at > now)
+    {
+        return Err(Failure::Fence);
+    }
+    let [customer, release] = keys
+        .approvers(
+            scope.tenant_id,
+            scope.mailbox_id,
+            scope.run_id,
+            scope.holder_id,
+        )
+        .ok_or(Failure::Fence)?;
+    let signed = setjoin_contracts::json::parse_json::<
+        setjoin_contracts::json::Object<SignedEvidence>,
+    >(evidence)
+    .map_err(|_| Failure::Fence)?
+    .0;
+    let (customer_acceptance, customer_signature) = signed.customer.verify_key(customer)?;
+    let (product_release, release_signature) = signed.release.verify_key(release)?;
+    let owners = CutoverOwners {
+        customer_acceptance,
+        product_release,
+    };
+    let receipt = CutoverReceipt {
+        customer_signature,
+        release_signature,
+    };
+    let policy = signed.checkpoint;
+    let mut reversible_writes = BTreeSet::new();
+    for (protocol, kind) in policy.reversible_writes {
+        let kind = match kind.as_str() {
+            "create" => WriteKind::Create,
+            "update" => WriteKind::Update,
+            "delete" => WriteKind::Delete,
+            _ => return Err(Failure::Fence),
+        };
+        if !reversible_writes.insert((protocol, kind)) {
+            return Err(Failure::Fence);
+        }
+    }
+    // Expiry requires an operator decision. Do not silently stop journaling.
+    if now >= policy.rollback_until
+        || !reversible_writes.contains(&(Protocol::Smtp, WriteKind::Create))
+        || records.len() >= policy.max_writes as usize
+    {
+        return Err(Failure::Fence);
+    }
+    let checkpoint = CutoverCheckpoint {
+        run_id: policy.run_id,
+        authority_epoch: policy.authority_epoch,
+        evidence_sha256: policy.evidence_sha256,
+        cutover_at: policy.cutover_at,
+        rollback_until: policy.rollback_until,
+        reversible_writes,
+        max_writes: policy.max_writes,
+    };
+    let signed = SignedCutover {
+        checkpoint: &checkpoint,
+        owners: &owners,
+        receipt: &receipt,
+        evidence_sha256: signed.evidence_sha256,
+    };
+    let fence = MailboxFence::restore(saved.checkpoint, expected, Some(signed), records)
+        .map_err(|_| Failure::Fence)?;
+    Ok(LockedFence {
+        fence,
+        properties: saved.properties,
+        rollback_until: policy.rollback_until,
+    })
+}
+
+async fn load_journal(tx: &mut WorkerTx, scope: FenceScope) -> Result<Vec<JournalRecord>, Failure> {
+    let rows = tx.query(
+        "SELECT sequence,head_sha256,authority_epoch::text,protocol,pg_catalog.uuid_send(operation_id),
+                pg_catalog.uuid_send(object_id),before_sha256,after_sha256,
+                message_id,received_at IS NOT NULL AND pg_catalog.isfinite(received_at)
+         FROM public.ews_target_write_journal
+         WHERE run_id=$1 AND tenant_id=$2 AND mailbox_id=$3 AND holder_id=$4 ORDER BY sequence",
+        &[(&scope.run_id, Type::INT8), (&scope.tenant_id, Type::INT8),
+          (&scope.mailbox_id, Type::INT8), (&scope.holder_id, Type::INT8)]
+    ).await.map_err(Failure::FenceDatabase)?;
+    rows.iter()
+        .map(|r| {
+            let bytes = |i: usize| r.try_get::<_, &[u8]>(i).map_err(|_| Failure::Fence);
+            let digest = |i: usize| {
+                r.try_get::<_, Option<&[u8]>>(i)
+                    .map_err(|_| Failure::Fence)?
+                    .map(|v| v.try_into().map_err(|_| Failure::Fence))
+                    .transpose()
+            };
+            let head = JournalHead {
+                sequence: r
+                    .try_get::<_, i64>(0)
+                    .map_err(|_| Failure::Fence)?
+                    .try_into()
+                    .map_err(|_| Failure::Fence)?,
+                sha256: bytes(1)?.try_into().map_err(|_| Failure::Fence)?,
+            };
+            let write = TargetWrite {
+                authority_epoch: r
+                    .try_get::<_, &str>(2)
+                    .map_err(|_| Failure::Fence)?
+                    .parse()
+                    .map_err(|_| Failure::Fence)?,
+                protocol: match r.try_get::<_, &str>(3).map_err(|_| Failure::Fence)? {
+                    "smtp" => Protocol::Smtp,
+                    "imap" => Protocol::Imap,
+                    "jmap" => Protocol::Jmap,
+                    "dav" => Protocol::Dav,
+                    "ecf" => Protocol::Ecf,
+                    _ => return Err(Failure::Fence),
+                },
+                operation_id: bytes(4)?.try_into().map_err(|_| Failure::Fence)?,
+                object_id: bytes(5)?.try_into().map_err(|_| Failure::Fence)?,
+                before: digest(6)?,
+                after: digest(7)?,
+                mailbox_id: scope.mailbox_id,
+            };
+            let id: Option<i64> = r.try_get(8).map_err(|_| Failure::Fence)?;
+            let located: bool = r.try_get(9).map_err(|_| Failure::Fence)?;
+            if head.sha256 == [0; 32]
+                || id.is_some_and(|v| v <= 0)
+                || id.is_some() != located
+                || (write.protocol == Protocol::Smtp
+                    && (!located || write.before.is_some() || write.after.is_none()))
+            {
+                return Err(Failure::Fence);
+            }
+            Ok(JournalRecord { head, write })
+        })
+        .collect()
+}
+
+// Never filter out malformed jobs in the discovery query. Compare both
+// histories before choosing the newest run, including heads missing progress.
+async fn lock_ews_targets(
+    tx: &mut WorkerTx,
+    plan: &Plan,
+    keys: Option<&dyn EwsApproverKeys>,
+) -> Result<BTreeMap<i64, LockedFence>, Failure> {
+    let ids: Vec<_> = plan.targets.keys().copied().collect();
+    let jobs = tx.query(
+        "SELECT j.id,j.target_mailbox_id,j.user_id,(j.progress->'ewsFenceV2')::text,
+                j.source_type='ews' AND j.status='completed' AND pg_catalog.jsonb_typeof(j.progress)='object'
+         FROM public.migration_jobs j WHERE j.target_mailbox_id=ANY($1) AND j.progress ? 'ewsFenceV2'
+         ORDER BY j.id FOR UPDATE OF j", &[(&ids, Type::INT8_ARRAY)]
+    ).await.map_err(Failure::FenceDatabase)?;
+    let runs = jobs
+        .iter()
+        .map(|r| r.try_get::<_, i64>(0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Failure::Fence)?;
+    let sources = if runs.is_empty() {
+        Vec::new()
+    } else {
+        tx.query("SELECT i.job_id FROM public.migration_source_instances i
+                  WHERE i.job_id=ANY($1) AND i.source_type='ews' ORDER BY i.job_id,i.id FOR UPDATE OF i",
+                 &[(&runs, Type::INT8_ARRAY)]).await.map_err(Failure::FenceDatabase)?
+    };
+    let heads = tx.query(
+        "SELECT h.run_id,h.mailbox_id,h.tenant_id,h.holder_id,h.fence_epoch::text,h.authority_epoch::text,
+                h.version_sha256,h.journal_sequence,h.journal_sha256,h.signed_evidence,
+                m.enabled AND u.enabled AND public.mailbox_lifecycle_access_allowed(m.id)
+         FROM public.ews_cutover_heads h
+         LEFT JOIN public.mailboxes m ON m.id=h.mailbox_id AND m.domain_id=h.tenant_id AND m.user_id=h.holder_id
+         LEFT JOIN public.users u ON u.id=h.holder_id AND u.domain_id=h.tenant_id
+         WHERE h.mailbox_id=ANY($1) ORDER BY h.run_id FOR UPDATE OF h", &[(&ids, Type::INT8_ARRAY)]
+    ).await.map_err(Failure::FenceDatabase)?;
+    if jobs.len() != heads.len() || sources.len() != jobs.len() {
+        return Err(Failure::Fence);
+    }
+    let mut latest = BTreeMap::new();
+    for (((job, head), source), run) in jobs.iter().zip(&heads).zip(&sources).zip(runs) {
+        let id = job.try_get::<_, i64>(1).map_err(|_| Failure::Fence)?;
+        let target = plan.targets.get(&id).ok_or(Failure::Fence)?;
+        let holder = target.user.ok_or(Failure::Fence)?;
+        let scope = FenceScope {
+            run_id: run,
+            mailbox_id: id,
+            tenant_id: target.tenant,
+            holder_id: holder,
+        };
+        if job.try_get::<_, i64>(2).ok() != Some(holder)
+            || job.try_get::<_, bool>(4).ok() != Some(true)
+            || source.try_get::<_, i64>(0).ok() != Some(run)
+            || head.try_get::<_, i64>(0).ok() != Some(run)
+            || head.try_get::<_, i64>(1).ok() != Some(id)
+            || head.try_get::<_, i64>(2).ok() != Some(target.tenant)
+            || head.try_get::<_, i64>(3).ok() != Some(holder)
+            || head.try_get::<_, bool>(10).ok() != Some(true)
+        {
+            return Err(Failure::Fence);
+        }
+        let raw: &str = job.try_get(3).map_err(|_| Failure::Fence)?;
+        let saved = setjoin_contracts::json::parse_json::<
+            setjoin_contracts::json::Object<StoredFence>,
+        >(raw.as_bytes())
+        .map_err(|_| Failure::Fence)?
+        .0;
+        let expected = FenceVersion {
+            scope,
+            fence_epoch: head
+                .try_get::<_, &str>(4)
+                .map_err(|_| Failure::Fence)?
+                .parse()
+                .map_err(|_| Failure::Fence)?,
+            sha256: head
+                .try_get::<_, &[u8]>(6)
+                .map_err(|_| Failure::Fence)?
+                .try_into()
+                .map_err(|_| Failure::Fence)?,
+        };
+        saved
+            .checkpoint
+            .verify(expected)
+            .map_err(|_| Failure::Fence)?;
+        let journal = saved.checkpoint.head;
+        let evidence: Option<&[u8]> = head.try_get(9).map_err(|_| Failure::Fence)?;
+        if saved.version != expected
+            || saved.properties == [0; 32]
+            || head.try_get::<_, String>(5).ok()
+                != Some(saved.checkpoint.authority_epoch.to_string())
+            || head.try_get::<_, i64>(7).ok() != Some(i64::from(journal.map_or(0, |h| h.sequence)))
+            || head.try_get::<_, Option<Vec<u8>>>(8).ok()
+                != Some(journal.map(|h| h.sha256.to_vec()))
+            || saved.checkpoint.cutover_at_unix.is_some() != evidence.is_some()
+            || evidence.is_some_and(<[u8]>::is_empty)
+        {
+            return Err(Failure::Fence);
+        }
+        if let Some((prior, _, _)) = latest.insert(id, (saved, expected, evidence)) {
+            if prior.checkpoint.cutover_at_unix.is_some()
+                && prior.checkpoint.rolled_back_at_unix.is_none()
+            {
+                return Err(Failure::Fence);
+            }
+        }
+    }
+    let mut fences = BTreeMap::new();
+    for (id, (saved, expected, evidence)) in latest {
+        let evidence = evidence.ok_or(Failure::Fence)?;
+        let keys = keys.ok_or(Failure::Fence)?;
+        let records = load_journal(tx, expected.scope).await?;
+        let now = jiff::Timestamp::now()
+            .as_second()
+            .try_into()
+            .map_err(|_| Failure::Fence)?;
+        fences.insert(id, restore(saved, expected, evidence, keys, &records, now)?);
+    }
+    Ok(fences)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    mailbox: i64,
+    tenant: i64,
+    user: Option<i64>,
+    email: String,
+    group: Option<i64>,
+}
+
+#[derive(PartialEq, Eq, Default)]
+struct Plan {
+    targets: BTreeMap<i64, Target>,
+    leaves: BTreeSet<(i64, i64)>,
+}
+
+// Follow the same recipient precedence on every edge, including recursive
+// group delivery by primary address. UNION bounds cycles. Forwarding queues
+// outbound mail, but a vacation send can create both Sent and local copies.
+async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Result<Plan, Failure> {
+    let roots: Vec<_> = prepared.iter().map(|p| p.mailbox_id).collect();
+    let addresses: Vec<_> = prepared.iter().map(|p| p.to.as_str()).collect();
+    let senders: Vec<_> = prepared.iter().map(|p| p.sender.as_str()).collect();
+    let rows = tx.query(
+        "WITH RECURSIVE paths(root,addr,sender,member,aux) AS (
+           SELECT id,addr,sender,NULL::bigint,false FROM unnest($1::bigint[],$2::text[],$3::text[]) r(id,addr,sender)
+           UNION
+           SELECT p.root, edge.addr, edge.sender, edge.id, edge.aux
+           FROM paths p JOIN public.mailboxes m ON m.id=coalesce(p.member,p.root)
+           LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id
+           CROSS JOIN LATERAL (
+             SELECT child.email AS addr,p.sender,child.id,p.aux
+             FROM public.expand_group(g.id) x JOIN public.mailboxes child ON child.id=x.mailbox_id
+             WHERE g.id IS NOT NULL
+               AND public.mailbox_lifecycle_delivery_mode(child.id) <> 'rejecting'
+             UNION ALL
+             SELECT dest.addr,m.email,matched.id,true FROM public.vacation_settings v
+             CROSS JOIN LATERAL (
+               SELECT p.sender AS addr
+               UNION SELECT a.bcc_send FROM public.aliases a WHERE a.mailbox_id=m.id AND lower(a.email)=lower(m.email)
+               UNION SELECT action#>>'{params,address}' FROM public.rules r,
+                   LATERAL pg_catalog.jsonb_array_elements(r.actions) action
+                 WHERE (r.is_transport_rule OR r.mailbox_id=m.id) AND r.enabled
+                   AND action->>'type' IN ('bcc','redirect')
+             ) dest
+             JOIN public.domains d ON lower(d.name)=lower(split_part(dest.addr,'@',2)) AND d.is_local
+             JOIN public.mailboxes matched ON matched.id=coalesce(
+                (SELECT a.mailbox_id FROM public.aliases a WHERE lower(a.email)=lower(dest.addr)
+                   AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id) <> 'rejecting'),
+                (SELECT b.id FROM public.mailboxes b WHERE lower(b.email)=lower(dest.addr)
+                   AND public.mailbox_lifecycle_delivery_mode(b.id) <> 'rejecting'),
+                CASE WHEN public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id) <> 'rejecting'
+                     THEN d.catch_all_mailbox_id END)
+             WHERE $4 AND g.id IS NULL AND v.mailbox_id=m.id AND v.enabled
+                AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
+                AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)
+           ) edge
+         )
+         SELECT DISTINCT m.id,m.domain_id,m.user_id,m.email,g.id,p.root,p.aux,
+            m.id=coalesce(
+             (SELECT a.mailbox_id FROM public.aliases a WHERE lower(a.email)=lower(p.addr)
+                AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)<>'rejecting'),
+             (SELECT b.id FROM public.mailboxes b WHERE lower(b.email)=lower(p.addr)
+                AND public.mailbox_lifecycle_delivery_mode(b.id)<>'rejecting'),
+             (SELECT d.catch_all_mailbox_id FROM public.domains d WHERE lower(d.name)=lower(split_part(p.addr,'@',2))
+                AND public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id)<>'rejecting'
+              ORDER BY d.id LIMIT 1))
+         FROM paths p JOIN public.mailboxes m ON m.id=coalesce(p.member,p.root)
+         LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id",
+        &[
+            (&roots, Type::INT8_ARRAY),
+            (&addresses, Type::TEXT_ARRAY),
+            (&senders, Type::TEXT_ARRAY),
+            (&vacation, Type::BOOL),
+        ],
+    ).await.map_err(Failure::Database)?;
+    let mut plan = Plan::default();
+    for row in rows {
+        let t = Target {
+            mailbox: row.try_get(0).map_err(|_| Failure::Other)?,
+            tenant: row.try_get(1).map_err(|_| Failure::Other)?,
+            user: row.try_get(2).map_err(|_| Failure::Other)?,
+            email: row.try_get(3).map_err(|_| Failure::Other)?,
+            group: row.try_get(4).map_err(|_| Failure::Other)?,
+        };
+        let root: i64 = row.try_get(5).map_err(|_| Failure::Other)?;
+        let aux: bool = row.try_get(6).map_err(|_| Failure::Other)?;
+        if row.try_get::<_, bool>(7).ok() != Some(true)
+            || t.mailbox <= 0
+            || t.tenant <= 0
+            || t.user.is_some_and(|u| u <= 0)
+        {
+            return Err(Failure::Changed);
+        }
+        if !aux && t.group.is_none() {
+            plan.leaves.insert((root, t.mailbox));
+        }
+        plan.targets.insert(t.mailbox, t);
+    }
+    for p in prepared {
+        let t = plan.targets.get(&p.mailbox_id).ok_or(Failure::Changed)?;
+        if t.user != p.user_id {
+            return Err(Failure::Changed);
+        }
+    }
+    Ok(plan)
+}
+
+async fn prelock(tx: &mut WorkerTx, prepared: &[Prepared], plan: &Plan) -> Result<(), Failure> {
+    let blobs: Vec<_> = prepared.iter().map(|p| p.raw_ref.as_str()).collect();
+    tx.query(
+        "SELECT pg_catalog.pg_advisory_xact_lock_shared(k) FROM
+         (SELECT DISTINCT public.blob_gc_lock_key(v) k FROM pg_catalog.unnest($1::text[]) v ORDER BY k) locks ORDER BY k",
+        &[(&blobs, Type::TEXT_ARRAY)]).await.map_err(Failure::Database)?;
+    let keys: Vec<_> = plan
+        .targets
+        .values()
+        .map(|t| format!("ews-cutover:{}:{}", t.tenant, t.mailbox))
+        .collect();
+    tx.query(
+        "SELECT pg_catalog.pg_advisory_xact_lock(k) FROM
+         (SELECT DISTINCT pg_catalog.hashtextextended(v,0) k FROM pg_catalog.unnest($1::text[]) v ORDER BY k) locks ORDER BY k",
+        &[(&keys, Type::TEXT_ARRAY)]).await.map_err(Failure::Database)?;
+    let ids: Vec<_> = plan.targets.keys().copied().collect();
+    let users: Vec<_> = plan
+        .targets
+        .values()
+        .filter_map(|t| t.user)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let rows = tx
+        .query(
+            "SELECT id FROM public.users WHERE id=ANY($1) ORDER BY id FOR UPDATE",
+            &[(&users, Type::INT8_ARRAY)],
+        )
+        .await
+        .map_err(Failure::Database)?;
+    if rows.len() != users.len() {
+        return Err(Failure::Changed);
+    }
+    let rows = tx
+        .query(
+            "SELECT id FROM public.mailboxes WHERE id=ANY($1) ORDER BY id FOR UPDATE",
+            &[(&ids, Type::INT8_ARRAY)],
+        )
+        .await
+        .map_err(Failure::Database)?;
+    if rows.len() != ids.len() {
+        return Err(Failure::Changed);
+    }
+    for sql in [
+        "SELECT mailbox_id FROM public.mailbox_lifecycle WHERE mailbox_id=ANY($1) ORDER BY mailbox_id FOR SHARE",
+        "SELECT id FROM public.aliases WHERE mailbox_id=ANY($1) ORDER BY id FOR SHARE",
+        "SELECT id FROM public.domains WHERE catch_all_mailbox_id=ANY($1) ORDER BY id FOR SHARE",
+        "SELECT id FROM public.distribution_groups WHERE mailbox_id=ANY($1) ORDER BY id FOR UPDATE",
+        "SELECT gm.group_id FROM public.distribution_group_members gm JOIN public.distribution_groups g ON g.id=gm.group_id
+         WHERE g.mailbox_id=ANY($1) ORDER BY gm.group_id,gm.mailbox_id FOR SHARE OF gm",
+        "SELECT mailbox_id FROM public.vacation_settings WHERE mailbox_id=ANY($1) ORDER BY mailbox_id FOR SHARE",
+    ] {
+        tx.query(sql, &[(&ids, Type::INT8_ARRAY)]).await.map_err(Failure::Database)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Delivered,
+    Discarded,
+    Expanded,
+    Held,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Discard {
+    rule_id: i64,
+    message_id: i64,
+    received_at: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Leaf {
+    outcome: Outcome,
+    envelope_to: String,
+    subject_user_id: Option<i64>,
+    subject_mailbox_id: i64,
+    message_id: Option<i64>,
+    received_at: Option<String>,
+    discard: Option<Discard>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Evidence {
+    outcome: Option<Outcome>,
+    group_id: Option<i64>,
+    envelope_to: String,
+    leaves: Vec<Leaf>,
+}
+
+struct InboundResult {
+    outcome: Outcome,
+    message: Option<i64>,
+    user: Option<i64>,
+    mailbox: Option<i64>,
+    enrolled: bool,
+    received_at: Option<String>,
+    evidence: Evidence,
+}
+
+impl Leaf {
+    fn locator(&self) -> Option<(i64, &str)> {
+        let (id, at) = match (
+            self.outcome,
+            self.message_id,
+            self.received_at.as_deref(),
+            &self.discard,
+        ) {
+            (Outcome::Delivered, Some(id), Some(at), None) => (id, at),
+            (Outcome::Discarded, None, None, Some(d)) if d.rule_id > 0 => {
+                (d.message_id, d.received_at.as_str())
+            }
+            _ => return None,
+        };
+        let parts = setjoin_contracts::rfc3339::parse_strict(at)?;
+        (id > 0
+            && self.subject_mailbox_id > 0
+            && self.subject_user_id.is_none_or(|u| u > 0)
+            && parts.nanosecond % 1000 == 0)
+            .then_some((id, at))
+    }
+}
+
+impl InboundResult {
+    fn decode(row: &setjoin_pg::Row) -> Result<Self, Failure> {
+        let outcome = match row.try_get::<_, &str>(4).map_err(|_| Failure::Other)? {
+            "delivered" => Outcome::Delivered,
+            "discarded" => Outcome::Discarded,
+            "expanded" => Outcome::Expanded,
+            "held" => Outcome::Held,
+            "rejected" => return Err(Failure::GroupRejected),
+            "deferred" => return Err(Failure::Other),
+            _ => return Err(Failure::Other),
+        };
+        let raw: &str = row.try_get(6).map_err(|_| Failure::Other)?;
+        let evidence = setjoin_contracts::json::parse_json::<
+            setjoin_contracts::json::Object<Evidence>,
+        >(raw.as_bytes())
+        .map_err(|_| Failure::Other)?
+        .0;
+        Ok(Self {
+            outcome,
+            evidence,
+            message: row.try_get(0).map_err(|_| Failure::Other)?,
+            user: row.try_get(1).map_err(|_| Failure::Other)?,
+            mailbox: row.try_get(2).map_err(|_| Failure::Other)?,
+            enrolled: row.try_get(3).map_err(|_| Failure::Other)?,
+            received_at: row.try_get(5).map_err(|_| Failure::Other)?,
+        })
+    }
+
+    fn matches(&self, to: &str, root: &Target, proxy: bool, moderation: bool) -> bool {
+        let e = &self.evidence;
+        if e.envelope_to != to
+            || e.group_id != root.group
+            || (e.outcome != Some(self.outcome)
+                && !(self.outcome == Outcome::Held && e.outcome.is_none()))
+            || e.leaves.iter().any(|l| l.locator().is_none())
+        {
+            return false;
+        }
+        match self.outcome {
+            Outcome::Delivered | Outcome::Discarded => {
+                let [leaf] = e.leaves.as_slice() else {
+                    return false;
+                };
+                root.group.is_none()
+                    && self.mailbox == Some(root.mailbox)
+                    && self.user == root.user
+                    && leaf.envelope_to == to
+                    && leaf.outcome == self.outcome
+                    && leaf.subject_user_id == self.user
+                    && Some(leaf.subject_mailbox_id) == self.mailbox
+                    && leaf.message_id == self.message
+                    && leaf.received_at == self.received_at
+                    && (!proxy || self.user.is_some())
+                    && self.enrolled == (self.outcome == Outcome::Delivered && self.user.is_some())
+            }
+            Outcome::Held | Outcome::Expanded => {
+                !proxy
+                    && root.group.is_some_and(|id| id > 0)
+                    && self.message.is_none()
+                    && self.mailbox.is_none()
+                    && self.user.is_none()
+                    && self.received_at.is_none()
+                    && !self.enrolled
+                    && (self.outcome == Outcome::Expanded || (moderation && e.leaves.is_empty()))
+            }
+        }
+    }
+}
+
+async fn reduce(tx: &mut WorkerTx, p: &Prepared) -> Result<InboundResult, Failure> {
+    let rows = if !p.condemned.is_empty() || p.moderation {
+        tx.query(
+            "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,outcome,
+                    pg_catalog.to_jsonb(received_at)#>>'{}',delivery_evidence::text
+             FROM public.rust_smtp_inbound_security_v2($1::jsonb,$2,$3,$4,pg_catalog.convert_from($5::bytea,'UTF8'))",
+            &[
+                (&p.params, Type::TEXT),
+                (&p.from, Type::TEXT),
+                (&p.to, Type::TEXT),
+                (&p.moderation, Type::BOOL),
+                (&p.condemned, Type::BYTEA),
+            ],
+        ).await
+    } else {
+        tx.query(
+            "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,outcome,
+                    pg_catalog.to_jsonb(received_at)#>>'{}',delivery_evidence::text
+             FROM public.smtp_inbound_deliver_v2($1::jsonb,$2,$3)",
+            &[(&p.params, Type::TEXT), (&p.from, Type::TEXT), (&p.to, Type::TEXT)]
+        ).await
+    }.map_err(Failure::Database)?;
+    let [row] = rows.as_slice() else {
+        return Err(Failure::Other);
+    };
+    InboundResult::decode(row)
+}
+
+#[derive(serde::Serialize)]
+struct CopyProof<'a> {
+    mailbox_id: i64,
+    user_id: Option<i64>,
+    message_id: i64,
+    received_at: &'a str,
+    rule_id: Option<i64>,
+    publication_to: Option<&'a str>,
+    raw_ref: &'a str,
+}
+
+async fn verify_copies(tx: &mut WorkerTx, proofs: &[CopyProof<'_>]) -> Result<(), Failure> {
+    if proofs.is_empty() {
+        return Ok(());
+    }
+    let data = serde_json::to_string(proofs).map_err(|_| Failure::Other)?;
+    // A deleted row alone is never proof. Require the worker's exact rule
+    // result and the corresponding destroyed delta from this transaction.
+    let rows = tx.query(
+        "SELECT p.message_id
+         FROM pg_catalog.jsonb_to_recordset($1::jsonb) p(mailbox_id bigint,user_id bigint,message_id bigint,
+              received_at timestamptz,rule_id bigint,publication_to text,raw_ref text)
+         LEFT JOIN public.messages m ON m.mailbox_id=p.mailbox_id AND m.id=p.message_id AND m.received_at=p.received_at
+         WHERE p.received_at=pg_catalog.transaction_timestamp() AND
+           CASE WHEN p.rule_id IS NOT NULL THEN
+             m.id IS NULL AND EXISTS (
+               SELECT 1 FROM public.jmap_changes_journal c
+               WHERE c.mailbox_id=p.mailbox_id AND c.entity_id=p.message_id AND c.datatype='email'
+                 AND c.op='destroyed' AND c.created_at=p.received_at
+                 AND pg_catalog.pg_xact_status(c.xmin::text::xid8) IN ('in progress','subcommitted'))
+             AND EXISTS (
+               SELECT 1 FROM public.rules r WHERE r.id=p.rule_id AND r.enabled AND r.run_on IN ('server','both')
+                 AND (r.mailbox_id=p.mailbox_id OR r.is_transport_rule)
+                 AND r.actions @> '[{\"type\":\"discard\"}]'::jsonb)
+             AND NOT EXISTS (SELECT 1 FROM public.webhook_publications w
+               WHERE w.subject_mailbox_id=p.mailbox_id AND w.event_id='mail-received-'||p.message_id::text)
+           ELSE m.id IS NOT NULL AND m.raw_ref=p.raw_ref AND
+             (p.publication_to IS NULL OR EXISTS (
+               SELECT 1 FROM public.webhook_publications w
+               WHERE w.event_id='mail-received-'||p.message_id::text AND w.subject_user_id=p.user_id
+                 AND w.subject_mailbox_id=p.mailbox_id AND w.event_type='mail.received'
+                 AND w.audience='mailbox' AND w.payload->>'to'=p.publication_to))
+           END",
+        &[(&data, Type::TEXT)]).await.map_err(Failure::Database)?;
+    if rows.len() != proofs.len() {
+        return Err(Failure::Other);
+    }
+    Ok(())
+}
+
+// The stable object identity includes the complete partition key at PostgreSQL
+// microsecond precision. The image covers the actual post-rule, post-quarantine
+// row plus sorted tags and attachments. Binary record serialization avoids
+// session timestamp formatting and JSON key-order differences.
+async fn append_ews_write_in_tx(
+    tx: &mut WorkerTx,
+    locked: &mut LockedFence,
+    message_id: i64,
+    at: &str,
+) -> Result<(), Failure> {
+    use ring::rand::SecureRandom;
+    if message_id <= 0 || setjoin_contracts::rfc3339::parse_strict(at).is_none() {
+        return Err(Failure::Fence);
+    }
+    let expected = locked.fence.version().map_err(|_| Failure::Fence)?;
+    let mailbox = expected.scope.mailbox_id;
+    let rows = tx.query(
+        "SELECT pg_catalog.timestamptz_send(m.received_at),
+                pg_catalog.sha256(pg_catalog.record_send(m)),
+                ARRAY(SELECT pg_catalog.sha256(pg_catalog.record_send(t)) FROM public.message_tags t
+                      JOIN public.tags g ON g.id=t.tag_id AND g.mailbox_id=m.mailbox_id
+                      WHERE t.message_id=m.id AND t.received_at=m.received_at ORDER BY t.tag_id),
+                ARRAY(SELECT pg_catalog.sha256(pg_catalog.record_send(a)) FROM public.message_attachments a
+                      WHERE a.message_id=m.id AND a.received_at=m.received_at ORDER BY a.id)
+         FROM public.messages m WHERE m.mailbox_id=$1 AND m.id=$2 AND m.received_at=$3::timestamptz",
+        &[(&mailbox, Type::INT8), (&message_id, Type::INT8), (&at, Type::TEXT)]
+    ).await.map_err(Failure::FenceDatabase)?;
+    let [row] = rows.as_slice() else {
+        return Err(Failure::Fence);
+    };
+    let mut identity = Sha256::new();
+    identity.update(b"setjoin.smtp.locator/v1\0");
+    identity.update(mailbox.to_be_bytes());
+    identity.update(message_id.to_be_bytes());
+    identity.update(row.try_get::<_, &[u8]>(0).map_err(|_| Failure::Fence)?);
+    let mut object_id = [0; 16];
+    object_id.copy_from_slice(&identity.finalize()[..16]);
+    let mut image = Sha256::new();
+    image.update(b"setjoin.smtp.message/v1\0");
+    image.update(row.try_get::<_, &[u8]>(1).map_err(|_| Failure::Fence)?);
+    for column in [2, 3] {
+        let parts: Vec<Vec<u8>> = row.try_get(column).map_err(|_| Failure::Fence)?;
+        image.update((parts.len() as u64).to_be_bytes());
+        for part in parts {
+            image.update(part);
+        }
+    }
+    let mut operation_id = [0; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut operation_id)
+        .map_err(|_| Failure::Fence)?;
+    let write = TargetWrite {
+        protocol: Protocol::Smtp,
+        authority_epoch: locked.fence.checkpoint().authority_epoch,
+        mailbox_id: mailbox,
+        operation_id,
+        object_id,
+        before: None,
+        after: Some(image.finalize().into()),
+    };
+    let now = u64::try_from(jiff::Timestamp::now().as_second()).map_err(|_| Failure::Fence)?;
+    if now >= locked.rollback_until
+        || locked
+            .fence
+            .checkpoint()
+            .cutover_at_unix
+            .is_none_or(|at| at > now)
+    {
+        return Err(Failure::Fence);
+    }
+    let head = locked
+        .fence
+        .append(expected, write)
+        .map_err(|_| Failure::Fence)?;
+    let next = StoredFence {
+        checkpoint: locked.fence.checkpoint(),
+        version: locked.fence.version().map_err(|_| Failure::Fence)?,
+        properties: locked.properties,
+    };
+    let scope = expected.scope;
+    let record = serde_json::to_string(&serde_json::json!({
+        "head":head,"write":write,
+        "message_id":message_id, "received_at":at,
+    }))
+    .map_err(|_| Failure::Fence)?;
+    let state = serde_json::to_string(&next).map_err(|_| Failure::Fence)?;
+    let rows = tx
+        .query(
+            "SELECT public.ews_target_write_append($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb)",
+            &[
+                (&scope.run_id, Type::INT8),
+                (&scope.tenant_id, Type::INT8),
+                (&scope.mailbox_id, Type::INT8),
+                (&scope.holder_id, Type::INT8),
+                (&expected.sha256.as_slice(), Type::BYTEA),
+                (&record, Type::TEXT),
+                (&state, Type::TEXT),
+            ],
+        )
+        .await
+        .map_err(Failure::FenceDatabase)?;
+    if rows.len() != 1 {
+        return Err(Failure::Fence);
+    }
+    Ok(())
+}
+
+async fn journal_survivors(
+    tx: &mut WorkerTx,
+    plan: &Plan,
+    fences: &mut BTreeMap<i64, LockedFence>,
+    proofs: &[CopyProof<'_>],
+) -> Result<(), Failure> {
+    let ids: Vec<_> = plan.targets.keys().copied().collect();
+    // Also account for local vacation sends (including the Sent copy), which
+    // are nested send() effects rather than inbound publication subjects.
+    let rows = tx
+        .query(
+            "SELECT m.mailbox_id,m.id,pg_catalog.to_jsonb(m.received_at)#>>'{}',m.raw_ref
+         FROM public.messages m WHERE m.mailbox_id=ANY($1)
+           AND m.received_at=pg_catalog.transaction_timestamp()
+           AND pg_catalog.pg_xact_status(m.xmin::text::xid8) IN ('in progress','subcommitted')
+         ORDER BY m.mailbox_id,m.id,m.received_at",
+            &[(&ids, Type::INT8_ARRAY)],
+        )
+        .await
+        .map_err(Failure::Database)?;
+    let mut pending = proofs
+        .iter()
+        .filter(|p| p.rule_id.is_none())
+        .map(|p| (p.mailbox_id, p.message_id))
+        .collect::<BTreeSet<_>>();
+    for row in rows {
+        let mailbox = row.try_get::<_, i64>(0).map_err(|_| Failure::Other)?;
+        let id = row.try_get::<_, i64>(1).map_err(|_| Failure::Other)?;
+        let at = row.try_get::<_, &str>(2).map_err(|_| Failure::Other)?;
+        if !pending.remove(&(mailbox, id))
+            && row.try_get::<_, &str>(3).ok() != Some("internal://vacation-reply")
+        {
+            return Err(Failure::Changed);
+        }
+        if let Some(locked) = fences.get_mut(&mailbox) {
+            append_ews_write_in_tx(tx, locked, id, at).await?;
+        }
+    }
+    if !pending.is_empty() {
+        return Err(Failure::Other);
+    }
+    Ok(())
+}
 
 /// Resolve a recipient email to `(mailbox_id, user_id)` using the same 3-step
 /// precedence as `deliver()`: alias -> direct mailbox -> domain catch-all
@@ -95,6 +968,7 @@ pub trait RawBlobs: Send + Sync {
 }
 #[derive(Clone)]
 pub(crate) struct Delivery {
+    pub ews_keys: Option<Arc<dyn EwsApproverKeys>>,
     pub proxy_routes: Option<Arc<crate::proxy_rcpt::InboundRoutes>>,
     pub auth: Option<crate::mail_auth::MailAuth>,
     pub flags: Option<Arc<dyn crate::submission::Flags>>,
@@ -108,6 +982,7 @@ pub(crate) struct Delivery {
     pub blobs: Option<Arc<dyn RawBlobs>>,
 }
 struct Prepared {
+    ordinal: usize,
     to: String,
     from: String,
     sender: String,
@@ -143,9 +1018,10 @@ impl Delivery {
         helo: &str,
         ip: &str,
         data: &[u8],
+        batch: crate::ProxyBatch,
     ) -> Result<(), Failure> {
         let headers = crate::message::Headers::parse(data).ok_or(Failure::InvalidHeaders)?;
-        let mut rcpts = self.recipients.iter();
+        let mut rcpts = self.recipients.iter().map(String::as_str).enumerate();
         let mut tasks = FuturesUnordered::new();
         for recipient in rcpts.by_ref().take(8) {
             tasks.push(self.prepare(from, recipient, helo, ip, data, &headers));
@@ -189,116 +1065,47 @@ impl Delivery {
             });
         }
         if prepared.is_empty() {
-            return Ok(());
-        }
-        // Canonical lock ordering across mailboxes to prevent deadlocks.
-        prepared.sort_by_key(|p| (p.mailbox_id, p.to.clone()));
-        let db = self
-            .db
-            .as_ref()
-            .ok_or("SMTP worker database is not configured")?;
-        let mut tx = db
-            .begin_read_write_bounded(std::time::Duration::from_secs(30))
-            .await
-            .map_err(|_| Failure::Other)?;
-        let mut raw_refs: Vec<&str> = prepared.iter().map(|p| p.raw_ref.as_str()).collect();
-        raw_refs.sort_unstable();
-        raw_refs.dedup();
-        for raw_ref in raw_refs {
-            if tx
-                .query(
-                    "SELECT pg_catalog.pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
-                    &[(&raw_ref, Type::TEXT)],
-                )
-                .await
-                .is_err()
-            {
-                let _ = tx.rollback().await;
-                return Err(Failure::Other);
-            }
-        }
-        for (guc, skip) in skip_guc_updates(&self.features) {
-            if tx.set_skip_guc(guc, skip).await.is_err() {
-                let _ = tx.rollback().await;
-                return Err(Failure::Other);
-            }
-        }
-        let mut committed = Vec::with_capacity(prepared.len());
-        for p in prepared {
-            let rows = if !p.condemned.is_empty() || p.moderation {
-                tx.query(
-                    "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,outcome \
-                     FROM rust_smtp_inbound_security($1::jsonb,$2,$3,$4,convert_from($5::bytea,'UTF8'))",
-                    &[
-                        (&p.params, Type::TEXT),
-                        (&p.from, Type::TEXT),
-                        (&p.to, Type::TEXT),
-                        (&p.moderation, Type::BOOL),
-                        (&p.condemned, Type::BYTEA),
-                    ],
-                )
-                .await
-                .map_err(Failure::Database)
+            return if batch.claims.is_empty() {
+                Ok(())
             } else {
-                tx.query(
-                    "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,'delivered'::text \
-                     FROM smtp_inbound_deliver($1::jsonb,$2,$3)",
-                    &[(&p.params, Type::TEXT), (&p.from, Type::TEXT), (&p.to, Type::TEXT)],
+                Err(Failure::Other)
+            };
+        }
+        prepared.sort_by_key(|p| (p.mailbox_id, p.ordinal));
+        let db = self.db.as_ref().ok_or(Failure::Other)?;
+        let mut retried = false;
+        let committed = loop {
+            use std::time::Duration;
+            let mut tx = db
+                .begin_read_committed_write_bounded_with(
+                    Duration::from_secs(30),
+                    Some(Duration::from_secs(30)),
+                    Some(Duration::from_secs(3)),
                 )
                 .await
-                .map_err(Failure::Database)
-            };
-            let rows = match rows {
-                Ok(rows) => rows,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return Err(err);
+                .map_err(|_| Failure::Other)?;
+            match self.deliver_in_tx(&mut tx, &prepared, &batch).await {
+                Ok(results) => {
+                    // No retry beyond this boundary, including an unknown COMMIT.
+                    crate::accept_data(tx, setjoin_pg::MailEffect::SmtpInbound)
+                        .await
+                        .map_err(|_| Failure::Other)?;
+                    break results;
                 }
-            };
-            let [row] = rows.as_slice() else {
-                let _ = tx.rollback().await;
-                return Err(Failure::Other);
-            };
-            let Some(result) = crate::DataResult::decode(row) else {
-                let _ = tx.rollback().await;
-                return Err(Failure::Other);
-            };
-            // A concurrent alias, group expansion or ownership change must
-            // never redirect a proxy delivery. Verify the actual mutation.
-            if self.proxy_routes.is_some()
-                && (result.subject_mailbox != Some(p.mailbox_id)
-                    || result.subject_user != p.user_id
-                    || result.message.is_none_or(|id| id <= 0))
-            {
-                let _ = tx.rollback().await;
-                return Err(Failure::Other);
-            }
-            match row.try_get::<_, &str>(4) {
-                Ok("delivered") => {}
-                Ok("held") if result.message.is_none() => {}
-                Ok("rejected") => {
-                    let _ = tx.rollback().await;
-                    return Err(Failure::GroupRejected);
-                }
-                _ => {
-                    let _ = tx.rollback().await;
-                    return Err(Failure::Other);
+                Err(error) => {
+                    let rolled_back = tx.rollback().await.is_ok();
+                    if rolled_back && !retried && error.retryable() {
+                        retried = true;
+                        continue;
+                    }
+                    if matches!(&error, Failure::Fence | Failure::FenceDatabase(_)) {
+                        eprintln!("setjoin-smtp: EWS cutover verification failed, DATA deferred");
+                    }
+                    return Err(error);
                 }
             }
-            committed.push((p, result));
-        }
-        if self
-            .proxy_routes
-            .as_ref()
-            .is_some_and(|routes| !routes.current_binding())
-        {
-            let _ = tx.rollback().await;
-            return Err(Failure::Other);
-        }
-        crate::accept_data(tx, setjoin_pg::MailEffect::SmtpInbound)
-            .await
-            .map_err(|_| Failure::Other)?;
-        for (p, item) in committed {
+        };
+        for (p, item) in prepared.into_iter().zip(committed) {
             // Post-commit fence (#551): if an orphan cleaner raced between initial PUT and
             // acquiring the commit advisory lock, re-PUT from memory now that the live row is committed.
             if let Some(blobs) = &self.blobs {
@@ -317,14 +1124,14 @@ impl Delivery {
                     }
                 }
             }
-            if item.message.is_some() && !item.enrolled {
+            if item.outcome == Outcome::Delivered && !item.enrolled {
                 if let (Some(events), Some(user), Some(mailbox)) =
-                    (&self.events, item.subject_user, item.subject_mailbox)
+                    (&self.events, item.user, item.mailbox)
                 {
                     events.received(user, mailbox, &p.from, &p.to).await;
                 }
             }
-            if item.message.is_some() {
+            if item.outcome == Outcome::Delivered {
                 crate::inbound::imip::process(
                     &self.inbound,
                     db,
@@ -344,10 +1151,115 @@ impl Delivery {
         Ok(())
     }
 
+    async fn deliver_in_tx(
+        &self,
+        tx: &mut WorkerTx,
+        prepared: &[Prepared],
+        batch: &crate::ProxyBatch,
+    ) -> Result<Vec<InboundResult>, Failure> {
+        let initial = plan(tx, prepared, self.features.vacation).await?;
+        // Bind claims to the original RCPT before any routing row is locked.
+        let mut claims = BTreeSet::new();
+        for p in prepared {
+            if let Some(c) = batch.claim(p.ordinal) {
+                let root = initial.targets.get(&p.mailbox_id).ok_or(Failure::Changed)?;
+                if c.owner.tenant != root.tenant
+                    || c.owner.mailbox != root.mailbox
+                    || Some(c.owner.user) != root.user
+                    || c.owner.primary != p.to
+                    || !claims.insert(c.ordinal)
+                {
+                    return Err(Failure::Other);
+                }
+            }
+        }
+        if claims.len() != batch.claims.len() {
+            return Err(Failure::Other);
+        }
+        prelock(tx, prepared, &initial).await?;
+        batch.prelock(tx).await?;
+        if initial != plan(tx, prepared, self.features.vacation).await? {
+            return Err(Failure::Changed);
+        }
+        let mut fences = lock_ews_targets(tx, &initial, self.ews_keys.as_deref()).await?;
+        for (guc, skip) in skip_guc_updates(&self.features) {
+            tx.set_skip_guc(guc, skip)
+                .await
+                .map_err(|_| Failure::Other)?;
+        }
+        let mut results = Vec::with_capacity(prepared.len());
+        for p in prepared {
+            let root = initial.targets.get(&p.mailbox_id).ok_or(Failure::Changed)?;
+            let claim = batch.claim(p.ordinal);
+            if let Some(routes) = &self.proxy_routes {
+                if !routes.current_binding()
+                    || !root.email.eq_ignore_ascii_case(&p.to)
+                    || !routes
+                        .local(&p.to)
+                        .is_ok_and(|(user, to)| Some(user) == root.user && to == p.to)
+                {
+                    return Err(Failure::Other);
+                }
+            }
+            let result = reduce(tx, p).await?;
+            if !result.matches(
+                &p.to,
+                root,
+                claim.is_some() || self.proxy_routes.is_some(),
+                p.moderation && p.condemned.is_empty(),
+            ) {
+                return Err(Failure::Other);
+            }
+            results.push(result);
+        }
+        let mut proofs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (p, result) in prepared.iter().zip(&results) {
+            for leaf in &result.evidence.leaves {
+                let (id, at) = leaf.locator().ok_or(Failure::Other)?;
+                let target = initial
+                    .targets
+                    .get(&leaf.subject_mailbox_id)
+                    .ok_or(Failure::Changed)?;
+                if !initial.leaves.contains(&(p.mailbox_id, target.mailbox))
+                    || target.user != leaf.subject_user_id
+                    || (result.outcome == Outcome::Expanded && target.email != leaf.envelope_to)
+                    || !seen.insert((target.mailbox, id))
+                    || (leaf.discard.is_some() && !self.features.rules)
+                {
+                    return Err(Failure::Changed);
+                }
+                proofs.push(CopyProof {
+                    mailbox_id: target.mailbox,
+                    user_id: target.user,
+                    message_id: id,
+                    received_at: at,
+                    rule_id: leaf.discard.as_ref().map(|d| d.rule_id),
+                    publication_to: result.enrolled.then_some(p.to.as_str()),
+                    raw_ref: &p.raw_ref,
+                });
+            }
+        }
+        if initial != plan(tx, prepared, self.features.vacation).await? {
+            return Err(Failure::Changed);
+        }
+        journal_survivors(tx, &initial, &mut fences, &proofs).await?;
+        verify_copies(tx, &proofs).await?;
+        batch.revalidate(tx).await?;
+        if self
+            .proxy_routes
+            .as_ref()
+            .is_some_and(|routes| !routes.current_binding())
+        {
+            return Err(Failure::Other);
+        }
+        Ok(results)
+    }
+
     async fn prepare(
         &self,
         from: &str,
-        to: &str,
+        (ordinal, to): (usize, &str),
         helo: &str,
         ip: &str,
         data: &[u8],
@@ -712,6 +1624,7 @@ impl Delivery {
         }
         let moderation = enabled("approval.group_moderation");
         Ok(PrepareOutcome::Ready(Box::new(Prepared {
+            ordinal,
             to: to.to_owned(),
             from: from.to_owned(),
             sender,
@@ -766,7 +1679,21 @@ pub(crate) enum Failure {
     DmarcRejected,
     SandboxRejected,
     Database(setjoin_pg::StatementFailure),
+    FenceDatabase(setjoin_pg::StatementFailure),
+    Fence,
+    Changed,
     Other,
+}
+impl Failure {
+    fn retryable(&self) -> bool {
+        match self {
+            Self::Changed => true,
+            Self::Database(error) | Self::FenceDatabase(error) => {
+                matches!(error.sqlstate.as_deref(), Some("40P01" | "40001" | "55P03"))
+            }
+            _ => false,
+        }
+    }
 }
 impl From<String> for Failure {
     fn from(_: String) -> Self {
@@ -790,6 +1717,230 @@ pub(crate) fn failure(error: &Failure) -> &'static str {
         Failure::DmarcRejected => "550 Message rejected per DMARC policy\r\n",
         Failure::SandboxRejected => "550 5.7.1 Message rejected by malware sandbox policy\r\n",
         Failure::Database(error) => crate::reducer_reply::project(error),
-        Failure::Other => crate::reducer_reply::TEMPORARY,
+        Failure::Other | Failure::Changed | Failure::Fence | Failure::FenceDatabase(_) => {
+            crate::reducer_reply::TEMPORARY
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TO: &str = "ada@example.test";
+    const AT: &str = "2026-12-28T12:34:56.123456+00:00";
+
+    fn root() -> Target {
+        Target {
+            tenant: 1,
+            mailbox: 71,
+            user: Some(7),
+            email: TO.into(),
+            group: None,
+        }
+    }
+
+    fn direct(discarded: bool) -> InboundResult {
+        let (outcome, message, received_at, discard) = if discarded {
+            (
+                Outcome::Discarded,
+                None,
+                None,
+                Some(Discard {
+                    rule_id: 3,
+                    message_id: 42,
+                    received_at: AT.into(),
+                }),
+            )
+        } else {
+            (Outcome::Delivered, Some(43), Some(AT.to_owned()), None)
+        };
+        let leaf = Leaf {
+            outcome,
+            envelope_to: TO.into(),
+            subject_user_id: Some(7),
+            subject_mailbox_id: 71,
+            message_id: message,
+            received_at: received_at.clone(),
+            discard,
+        };
+        InboundResult {
+            outcome,
+            message,
+            user: Some(7),
+            mailbox: Some(71),
+            enrolled: !discarded,
+            received_at,
+            evidence: Evidence {
+                outcome: Some(outcome),
+                group_id: None,
+                envelope_to: TO.into(),
+                leaves: vec![leaf],
+            },
+        }
+    }
+
+    #[test]
+    fn proxy_discard_and_survivor_need_distinct_consistent_evidence() {
+        let root = root();
+        let mut discard = direct(true);
+        let mut delivered = direct(false);
+        assert!(discard.matches(TO, &root, true, false));
+        assert!(delivered.matches(TO, &root, true, false));
+        assert!(!discard.matches("alias@example.test", &root, true, false));
+        assert!(!discard.matches(
+            TO,
+            &Target {
+                user: Some(8),
+                ..root.clone()
+            },
+            true,
+            false
+        ));
+        delivered.enrolled = false;
+        assert!(!delivered.matches(TO, &root, true, false));
+        delivered.enrolled = true;
+        delivered.message = Some(42);
+        assert!(!delivered.matches(TO, &root, true, false));
+        discard.enrolled = true;
+        assert!(!discard.matches(TO, &root, true, false));
+        discard.enrolled = false;
+        discard.evidence.leaves[0].discard.as_mut().unwrap().rule_id = 0;
+        assert!(!discard.matches(TO, &root, true, false));
+        discard.evidence.leaves[0].discard = None;
+        assert!(!discard.matches(TO, &root, true, false));
+    }
+
+    #[test]
+    fn group_leaves_and_holds_cannot_satisfy_a_direct_claim() {
+        let group = Target {
+            group: Some(5),
+            ..root()
+        };
+        let mut expanded = InboundResult {
+            outcome: Outcome::Expanded,
+            message: None,
+            user: None,
+            mailbox: None,
+            received_at: None,
+            enrolled: false,
+            evidence: Evidence {
+                outcome: Some(Outcome::Expanded),
+                group_id: Some(5),
+                envelope_to: TO.into(),
+                leaves: direct(false).evidence.leaves,
+            },
+        };
+        assert!(expanded.matches(TO, &group, false, false));
+        assert!(!expanded.matches(TO, &group, true, false));
+        expanded.outcome = Outcome::Held;
+        expanded.evidence.outcome = None;
+        assert!(!expanded.matches(TO, &group, false, true));
+        expanded.evidence.leaves.clear();
+        assert!(expanded.matches(TO, &group, false, true));
+        assert!(!expanded.matches(TO, &group, true, true));
+        assert!(!expanded.matches(TO, &group, false, false));
+    }
+
+    #[test]
+    fn signed_replay_requires_independent_keys_and_current_head() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        struct Keys([(ActorId, [u8; 32]); 2]);
+        impl EwsApproverKeys for Keys {
+            fn approvers(
+                &self,
+                tenant: i64,
+                mailbox: i64,
+                run: i64,
+                holder: i64,
+            ) -> Option<[(ActorId, [u8; 32]); 2]> {
+                ((tenant, mailbox, run, holder) == (1, 71, 11, 7)).then_some(self.0)
+            }
+        }
+        let signer = |n: u8| {
+            let key = Ed25519KeyPair::from_seed_unchecked(&[n; 32]).unwrap();
+            let actor = ActorId::new(i64::from(n)).unwrap();
+            let public_key = key.public_key().as_ref().try_into().unwrap();
+            (Approver { actor, public_key }, key)
+        };
+        let (customer_acceptance, a) = signer(1);
+        let (product_release, b) = signer(2);
+        let owners = CutoverOwners {
+            customer_acceptance,
+            product_release,
+        };
+        let mut keys = Keys(
+            [customer_acceptance, product_release].map(|owner| (owner.actor, owner.public_key)),
+        );
+        let scope = FenceScope {
+            tenant_id: 1,
+            mailbox_id: 71,
+            run_id: 11,
+            holder_id: 7,
+        };
+        let mut fence = MailboxFence::new(scope, 1, 7).unwrap();
+        fence.freeze_source(fence.version().unwrap(), 100).unwrap();
+        let checkpoint = CutoverCheckpoint {
+            run_id: 11,
+            authority_epoch: 8,
+            evidence_sha256: fence.bind_evidence([9; 32]).unwrap(),
+            cutover_at: 101,
+            rollback_until: 200,
+            max_writes: 3,
+            reversible_writes: BTreeSet::from([(Protocol::Smtp, WriteKind::Create)]),
+        };
+        let digest = checkpoint.signing_digest(&owners).unwrap();
+        let receipt = CutoverReceipt {
+            customer_signature: a.sign(&digest).as_ref().try_into().unwrap(),
+            release_signature: b.sign(&digest).as_ref().try_into().unwrap(),
+        };
+        let signed = SignedCutover {
+            checkpoint: &checkpoint,
+            owners: &owners,
+            receipt: &receipt,
+            evidence_sha256: [9; 32],
+        };
+        fence
+            .cutover(fence.version().unwrap(), signed, 101)
+            .unwrap();
+        let envelope = serde_json::to_vec(&json!({
+            "checkpoint":checkpoint,"evidence_sha256":signed.evidence_sha256,
+            "customer":{"actor":1,"key_sha256":Sha256::digest(customer_acceptance.public_key).to_vec(),
+                        "signature":receipt.customer_signature.as_slice()},
+            "release":{"actor":2,"key_sha256":Sha256::digest(product_release.public_key).to_vec(),
+                       "signature":receipt.release_signature.as_slice()}
+        })).unwrap();
+        let old = fence.version().unwrap();
+        for n in [1, 2] {
+            let write = TargetWrite {
+                protocol: Protocol::Smtp,
+                authority_epoch: 8,
+                mailbox_id: 71,
+                operation_id: [n; 16],
+                object_id: [n; 16],
+                before: None,
+                after: Some([n; 32]),
+            };
+            assert_eq!(
+                fence
+                    .append(fence.version().unwrap(), write)
+                    .unwrap()
+                    .sequence,
+                u32::from(n)
+            );
+        }
+        let latest = fence.version().unwrap();
+        let saved = || StoredFence {
+            checkpoint: fence.checkpoint(),
+            version: latest,
+            properties: [3; 32],
+        };
+        let records = fence.records();
+        assert!(restore(saved(), latest, &envelope, &keys, records, 102).is_ok());
+        assert!(restore(saved(), old, &envelope, &keys, records, 102).is_err());
+        assert!(restore(saved(), latest, &envelope, &keys, &records[1..], 102).is_err());
+        assert!(restore(saved(), latest, &envelope, &keys, records, 200).is_err());
+        keys.0.swap(0, 1);
+        assert!(restore(saved(), latest, &envelope, &keys, records, 102).is_err());
     }
 }

@@ -296,3 +296,7 @@ erp_fixed_assets	COVERED	erp_phase2_migration_consolidation.pg	A sees only A in 
 erp_payroll_runs	COVERED	erp_phase2_migration_consolidation.pg	A sees only A in erp_payroll_runs	V034 admits only the active company.
 erp_helpdesk_tickets	COVERED	erp_phase2_migration_consolidation.pg	A sees only A in erp_helpdesk_tickets	V034 admits only the active company.
 erp_custom_fields	COVERED	erp_phase2_migration_consolidation.pg	A sees only A in erp_custom_fields	V034 admits only the active company.
+pst_import_deliveries	COVERED	ex13_09_11_ics_eas.pg	worker reads pst_import_deliveries	V035 worker writes and reads private evidence under FORCE RLS.
+pst_import_job_bindings	COVERED	ex13_09_11_ics_eas.pg	worker reads pst_import_job_bindings	V035 worker writes and reads private evidence under FORCE RLS.
+ews_cutover_heads	COVERED	ex13_09_11_ics_eas.pg	worker reads ews_cutover_heads	V035 worker writes and reads private evidence under FORCE RLS.
+ews_target_write_journal	COVERED	ex13_09_11_ics_eas.pg	worker reads ews_target_write_journal	V035 worker writes and reads private evidence under FORCE RLS.

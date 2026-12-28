@@ -112,30 +112,161 @@ BEGIN
 END;
 $$;
 
+-- V035 installs the scope columns and live configuration index before replay.
+-- Resolve the same effective grant for reads and writes. The original host
+-- mints Generation(1). New hosts bind the verified generation transactionally.
+-- Neither an agent grant nor an impersonator has a verifiable ICS binding.
+CREATE OR REPLACE FUNCTION public.ex13_ics_authority(p_mailbox_id bigint)
+RETURNS TABLE (tenant_id bigint, actor_user_id bigint, owner_user_id bigint,
+               binding_generation bigint, authority_generation numeric,
+               grant_instance uuid, can_upload boolean)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+  WITH session_scope AS (
+    SELECT nullif(current_setting('app.current_user_id',true),'')::bigint AS actor,
+           nullif(current_setting('app.current_tenant_id',true),'')::bigint AS tenant,
+           nullif(current_setting('app.current_mailbox_id',true),'')::bigint AS mailbox,
+           coalesce(nullif(current_setting('app.current_authority_generation',true),'')::numeric,1) AS authority
+    WHERE nullif(current_setting('app.current_impersonator_id',true),'') IS NULL
+      AND nullif(current_setting('app.current_agent_grant_id',true),'') IS NULL
+  )
+  SELECT s.tenant, s.actor, m.user_id, l.generation, s.authority, d.grant_instance,
+         (s.actor = m.user_id OR d.permission = 'full_access') IS TRUE
+    FROM session_scope s
+    JOIN public.mailboxes m ON m.id = s.mailbox AND m.domain_id = s.tenant AND m.enabled
+    JOIN public.users a ON a.id = s.actor AND a.domain_id = s.tenant AND a.enabled
+    JOIN public.mailbox_lifecycle l ON l.mailbox_id = m.id AND l.access_state = 'active'
+    LEFT JOIN public.users u ON u.id = m.user_id AND u.domain_id = s.tenant AND u.enabled
+    LEFT JOIN LATERAL (
+      SELECT g.grant_instance, g.permission FROM public.mailbox_delegates g
+        WHERE g.mailbox_id = m.id AND g.user_id = s.actor
+          AND g.permission IN ('read','full_access')
+        ORDER BY (g.permission = 'full_access') DESC LIMIT 1
+    ) d ON s.actor IS DISTINCT FROM m.user_id
+    WHERE m.id = p_mailbox_id AND s.actor > 0 AND s.tenant > 0 AND s.mailbox > 0
+      AND s.authority BETWEEN 1 AND 18446744073709551615 AND s.authority = trunc(s.authority)
+      AND public.mailbox_lifecycle_access_allowed(m.id)
+      AND ((l.binding_state = 'bound' AND l.bound_user_id = u.id)
+        OR (l.binding_state = 'shared' AND l.bound_user_id IS NULL AND m.user_id IS NULL))
+      AND (s.actor = m.user_id OR d.grant_instance IS NOT NULL)
+$$;
+
+-- Pin the originally observed binding and grant across waits, in the same
+-- user/mailbox/lifecycle order as detach and delegation changes.
+CREATE OR REPLACE FUNCTION public.ex13_lock_ics_mailbox(p_mailbox_id bigint, p_upload boolean)
+RETURNS TABLE (tenant_id bigint, actor_user_id bigint, binding_generation bigint,
+               authority_generation numeric, grant_instance uuid)
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_scope record;
+BEGIN
+  IF current_user <> 'setjoin_worker' THEN
+    RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
+  END IF;
+  SELECT a.* INTO v_scope FROM public.ex13_ics_authority(p_mailbox_id) a
+    WHERE p_upload IS NOT NULL AND (NOT p_upload OR a.can_upload);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
+  END IF;
+  PERFORM 1 FROM public.users u
+    WHERE u.id IN (v_scope.actor_user_id,v_scope.owner_user_id)
+    ORDER BY u.id FOR NO KEY UPDATE;
+  PERFORM 1 FROM public.mailboxes m
+    WHERE m.id = p_mailbox_id AND m.domain_id = v_scope.tenant_id
+      AND m.user_id IS NOT DISTINCT FROM v_scope.owner_user_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
+  END IF;
+  PERFORM 1 FROM public.mailbox_lifecycle l
+    WHERE l.mailbox_id = p_mailbox_id AND l.generation = v_scope.binding_generation FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
+  END IF;
+  IF v_scope.grant_instance IS NOT NULL THEN
+    PERFORM 1 FROM public.mailbox_delegates d
+      WHERE d.mailbox_id = p_mailbox_id AND d.user_id = v_scope.actor_user_id
+        AND d.grant_instance = v_scope.grant_instance FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
+    END IF;
+  END IF;
+  RETURN QUERY
+    SELECT a.tenant_id, a.actor_user_id, a.binding_generation, a.authority_generation, a.grant_instance
+      FROM public.ex13_ics_authority(p_mailbox_id) a
+      WHERE a.tenant_id = v_scope.tenant_id AND a.actor_user_id = v_scope.actor_user_id
+        AND a.owner_user_id IS NOT DISTINCT FROM v_scope.owner_user_id
+        AND a.binding_generation = v_scope.binding_generation
+        AND a.authority_generation = v_scope.authority_generation
+        AND a.grant_instance IS NOT DISTINCT FROM v_scope.grant_instance
+        AND (NOT p_upload OR a.can_upload);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
+  END IF;
+END;
+$$;
+
+-- Never promote an unbound historical checkpoint or transfer a stream.
+CREATE OR REPLACE FUNCTION public.mapi_ics_scope_guard()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.actor_user_id IS NULL OR NEW.configuration_id IS NULL
+       OR NEW.binding_generation IS NULL OR NEW.authority_generation IS NULL
+       OR NEW.impersonator_id IS NOT NULL
+       OR (NEW.configuration_id = 1 AND NEW.grant_instance IS NOT NULL) THEN
+      RAISE EXCEPTION 'Invalid ICS binding' USING ERRCODE='23514';
+    END IF;
+  ELSIF (NEW.tenant_id, NEW.mailbox_id, NEW.stream_id, NEW.folder_key, NEW.actor_user_id,
+         NEW.configuration_id, NEW.binding_generation, NEW.authority_generation,
+         NEW.grant_instance, NEW.impersonator_id) IS DISTINCT FROM
+        (OLD.tenant_id, OLD.mailbox_id, OLD.stream_id, OLD.folder_key, OLD.actor_user_id,
+         OLD.configuration_id, OLD.binding_generation, OLD.authority_generation,
+         OLD.grant_instance, OLD.impersonator_id) THEN
+    RAISE EXCEPTION 'Immutable ICS binding' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
 -- Commit only a delivered successor. These counters are monotonic revisions,
 -- independent of membership removals in the adapter's sparse ICS2 checkpoint.
-CREATE OR REPLACE FUNCTION public.mapi_ics_advance(
-  p_mailbox_id bigint, p_folder_key text, p_stream_id uuid, p_generation bigint,
+CREATE OR REPLACE FUNCTION public.mapi_ics_advance_v2(
+  p_mailbox_id bigint, p_folder_key text, p_configuration_id numeric, p_stream_id uuid, p_generation bigint,
   p_cn bigint, p_ids bigint, p_read bigint, p_notifications integer DEFAULT 0,
   p_reset boolean DEFAULT false, p_checkpoint bytea DEFAULT NULL
 ) RETURNS public.mapi_ics_watermarks LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
-  v_actor bigint := public.ex13_lock_mailbox(p_mailbox_id,NULL,false);
-  v_tenant bigint := current_setting('app.current_tenant_id')::bigint;
+  v_scope record;
   v_row public.mapi_ics_watermarks%ROWTYPE;
 BEGIN
+  SELECT * INTO STRICT v_scope FROM public.ex13_lock_ics_mailbox(p_mailbox_id,false);
+  IF p_configuration_id IS NULL OR p_configuration_id NOT BETWEEN 1 AND 18446744073709551615
+     OR p_configuration_id <> trunc(p_configuration_id) THEN
+    RAISE EXCEPTION 'Invalid ICS configuration' USING ERRCODE='BZ040', HINT='{"type":"invalidArguments"}';
+  END IF;
+  IF p_configuration_id = 1 AND v_scope.grant_instance IS NOT NULL THEN
+    RAISE EXCEPTION 'Owner configuration required' USING ERRCODE='42501';
+  END IF;
   IF p_notifications IS NULL OR p_notifications < 0 OR p_reset IS NULL
      OR (p_reset AND p_notifications <> 0) THEN
     RAISE EXCEPTION 'Invalid notification count' USING ERRCODE='BZ040', HINT='{"type":"invalidArguments"}';
   END IF;
   IF p_generation = 0 AND p_stream_id IS NULL AND NOT p_reset THEN
     INSERT INTO public.mapi_ics_watermarks
-      (tenant_id, mailbox_id, folder_key, cn_set_watermark, id_set_watermark,
+      (tenant_id, mailbox_id, actor_user_id, folder_key, configuration_id,
+       binding_generation, authority_generation, grant_instance, impersonator_id,
+       cn_set_watermark, id_set_watermark,
        read_state_watermark, notification_count, overflow_pending, checkpoint)
-      VALUES (v_tenant, p_mailbox_id, p_folder_key, p_cn, p_ids, p_read,
+      VALUES (v_scope.tenant_id, p_mailbox_id, v_scope.actor_user_id, p_folder_key, p_configuration_id,
+              v_scope.binding_generation, v_scope.authority_generation, v_scope.grant_instance, NULL,
+              p_cn, p_ids, p_read,
               least(256,p_notifications), p_notifications > 256, p_checkpoint)
-      ON CONFLICT (tenant_id, mailbox_id, folder_key) DO NOTHING
+      ON CONFLICT (tenant_id, mailbox_id, actor_user_id, folder_key, configuration_id,
+                   binding_generation, authority_generation, grant_instance, impersonator_id)
+        WHERE actor_user_id IS NOT NULL DO NOTHING
       RETURNING * INTO v_row;
   ELSE
     UPDATE public.mapi_ics_watermarks w SET
@@ -146,7 +277,11 @@ BEGIN
       overflow_pending = NOT p_reset AND
         (w.overflow_pending OR w.notification_count + p_notifications::bigint > 256),
       generation = w.generation + 1, updated_at = clock_timestamp()
-      WHERE w.tenant_id = v_tenant AND w.mailbox_id = p_mailbox_id
+      WHERE w.tenant_id = v_scope.tenant_id AND w.mailbox_id = p_mailbox_id
+        AND w.actor_user_id = v_scope.actor_user_id AND w.configuration_id = p_configuration_id
+        AND w.binding_generation = v_scope.binding_generation
+        AND w.authority_generation = v_scope.authority_generation
+        AND w.grant_instance IS NOT DISTINCT FROM v_scope.grant_instance AND w.impersonator_id IS NULL
         AND w.folder_key = p_folder_key AND w.stream_id = p_stream_id AND w.generation = p_generation
         AND w.cn_set_watermark <= p_cn AND w.id_set_watermark <= p_ids AND w.read_state_watermark <= p_read
         AND (w.checkpoint IS NULL OR p_checkpoint IS NOT NULL OR
@@ -157,11 +292,24 @@ BEGIN
     RAISE EXCEPTION 'Stale ICS checkpoint' USING ERRCODE='BZ011', HINT='{"type":"cannotCalculateChanges"}';
   END IF;
   INSERT INTO public.mailbox_audit_log(mailbox_id, actor_user_id, action, details)
-    VALUES (p_mailbox_id, v_actor, 'mapi_ics_advance',
+    VALUES (p_mailbox_id, v_scope.actor_user_id, 'mapi_ics_advance',
       jsonb_build_object('stream',v_row.stream_id,'generation',v_row.generation,
                          'overflow',v_row.overflow_pending,'reset',p_reset));
   PERFORM public.app_notify('ics:' || p_mailbox_id, '{"event":"checkpoint_changed"}');
   RETURN v_row;
+END;
+$$;
+
+-- Configuration 1 is owner-only, including when reached through v2 directly.
+CREATE OR REPLACE FUNCTION public.mapi_ics_advance(
+  p_mailbox_id bigint, p_folder_key text, p_stream_id uuid, p_generation bigint,
+  p_cn bigint, p_ids bigint, p_read bigint, p_notifications integer DEFAULT 0,
+  p_reset boolean DEFAULT false, p_checkpoint bytea DEFAULT NULL
+) RETURNS public.mapi_ics_watermarks LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+BEGIN
+  RETURN public.mapi_ics_advance_v2(p_mailbox_id,p_folder_key,1::numeric,p_stream_id,p_generation,
+                                   p_cn,p_ids,p_read,p_notifications,p_reset,p_checkpoint);
 END;
 $$;
 
@@ -174,12 +322,17 @@ CREATE OR REPLACE FUNCTION public.mapi_ics_record_conflict(
 ) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
-  v_actor bigint := public.ex13_lock_mailbox(p_mailbox_id,NULL,false);
-  v_tenant bigint := current_setting('app.current_tenant_id')::bigint;
+  v_scope record;
+  v_tenant bigint;
   v_generation bigint;
 BEGIN
+  SELECT * INTO STRICT v_scope FROM public.ex13_lock_ics_mailbox(p_mailbox_id,true);
+  v_tenant := v_scope.tenant_id;
   UPDATE public.mapi_ics_watermarks w SET generation = w.generation + 1, updated_at = clock_timestamp()
     WHERE w.mailbox_id = p_mailbox_id AND w.tenant_id = v_tenant
+      AND w.actor_user_id = v_scope.actor_user_id AND w.binding_generation = v_scope.binding_generation
+      AND w.authority_generation = v_scope.authority_generation
+      AND w.grant_instance IS NOT DISTINCT FROM v_scope.grant_instance AND w.impersonator_id IS NULL
       AND w.stream_id = p_stream_id AND w.generation = p_generation
     RETURNING w.generation INTO v_generation;
   IF NOT FOUND THEN
@@ -205,16 +358,89 @@ BEGIN
           ORDER BY old.generation DESC, old.item_key OFFSET 512
       );
   INSERT INTO public.mailbox_audit_log(mailbox_id, actor_user_id, action, details)
-    VALUES (p_mailbox_id, v_actor, 'mapi_ics_conflict',
+    VALUES (p_mailbox_id, v_scope.actor_user_id, 'mapi_ics_conflict',
       jsonb_build_object('stream',p_stream_id,'generation',v_generation,'kind',p_kind));
   PERFORM public.app_notify('ics:' || p_mailbox_id, '{"event":"conflict_recorded"}');
   RETURN v_generation;
 END;
 $$;
 
--- The host passes the authenticated device and observed grant generation.
--- Wipe transitions are independent of PolicyKey, so even an unprovisioned
--- device can acknowledge a pending wipe. Never recycle a revoked binding.
+-- A row CHECK cannot distinguish a prior transmission from evidence supplied
+-- alongside an ACK. Preserve legacy receipts verbatim, including NULL delivery.
+CREATE OR REPLACE FUNCTION public.eas_wipe_transition_guard()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.wipe_state IN ('acknowledged','executed') OR NEW.wipe_delivered_at IS NOT NULL THEN
+      RAISE EXCEPTION 'Wipe requires prior transition' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF (NEW.tenant_id,NEW.mailbox_id,NEW.user_id,NEW.device_id) IS DISTINCT FROM
+     (OLD.tenant_id,OLD.mailbox_id,OLD.user_id,OLD.device_id) THEN
+    RAISE EXCEPTION 'Immutable EAS binding' USING ERRCODE='23514';
+  END IF;
+  IF NEW.grant_generation < OLD.grant_generation THEN
+    RAISE EXCEPTION 'Stale EAS grant' USING ERRCODE='23514';
+  END IF;
+  IF (NEW.wipe_state,NEW.wipe_requested_by,NEW.wipe_requested_at,NEW.wipe_delivered_at,
+      NEW.wipe_delivery_generation,NEW.wipe_acked_at,NEW.wipe_executed_at) IS NOT DISTINCT FROM
+     (OLD.wipe_state,OLD.wipe_requested_by,OLD.wipe_requested_at,OLD.wipe_delivered_at,
+      OLD.wipe_delivery_generation,OLD.wipe_acked_at,OLD.wipe_executed_at) THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.grant_generation IS DISTINCT FROM OLD.grant_generation + 1 THEN
+    RAISE EXCEPTION 'Invalid wipe generation' USING ERRCODE='23514';
+  END IF;
+  IF OLD.wipe_state = 'none' AND NEW.wipe_state = 'pending' AND NEW.wipe_delivered_at IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF (NEW.wipe_requested_by,NEW.wipe_requested_at) IS DISTINCT FROM
+     (OLD.wipe_requested_by,OLD.wipe_requested_at) THEN
+    RAISE EXCEPTION 'Immutable wipe request' USING ERRCODE='23514';
+  END IF;
+  IF OLD.wipe_state = 'pending' THEN
+    IF OLD.tenant_id IS DISTINCT FROM nullif(current_setting('app.current_tenant_id',true),'')::bigint
+       OR OLD.mailbox_id IS DISTINCT FROM nullif(current_setting('app.current_mailbox_id',true),'')::bigint
+       OR OLD.user_id IS DISTINCT FROM nullif(current_setting('app.current_user_id',true),'')::bigint
+       OR OLD.device_id IS DISTINCT FROM nullif(current_setting('app.current_device_id',true),'')::bigint THEN
+      RAISE EXCEPTION 'Device access denied' USING ERRCODE='42501';
+    END IF;
+    IF NEW.wipe_state = 'pending' AND NEW.wipe_delivery_generation = NEW.grant_generation
+       AND NEW.wipe_delivered_at >= greatest(OLD.wipe_requested_at,OLD.wipe_delivered_at) THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+  IF (NEW.wipe_delivered_at,NEW.wipe_delivery_generation) IS DISTINCT FROM
+     (OLD.wipe_delivered_at,OLD.wipe_delivery_generation) THEN
+    RAISE EXCEPTION 'Invalid wipe delivery' USING ERRCODE='23514';
+  END IF;
+  IF OLD.wipe_state = 'pending' AND NEW.wipe_state = 'acknowledged'
+     AND OLD.wipe_delivered_at IS NOT NULL AND OLD.wipe_delivery_generation = OLD.grant_generation THEN
+    -- A visible prior version is committed unless this transaction wrote it.
+    -- Include subtransaction XIDs, whose locks survive savepoint release.
+    IF OLD.xmin IS NULL OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_locks
+        WHERE locktype = 'transactionid' AND transactionid = OLD.xmin
+          AND pid = pg_backend_pid() AND mode = 'ExclusiveLock' AND granted
+    ) THEN
+      RAISE EXCEPTION 'Wipe delivery must be committed' USING ERRCODE='42501';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF OLD.wipe_state = 'acknowledged' AND NEW.wipe_state = 'executed'
+     AND NEW.wipe_acked_at = OLD.wipe_acked_at THEN
+    RETURN NEW;
+  END IF;
+  RAISE EXCEPTION 'Invalid wipe transition' USING ERRCODE='23514';
+END;
+$$;
+
+-- The host records each transmission with deliver_wipe and retains the returned
+-- generation independently of the wire request. Only a positive correlated ACK
+-- maps to ack_wipe. On failure leave pending or redeliver at a fresh generation.
+-- Wipe transitions are independent of PolicyKey, even for revoked enrollments.
 CREATE OR REPLACE FUNCTION public.eas_partnership_apply(
   p_mailbox_id bigint, p_device_id bigint, p_operation text,
   p_grant_generation bigint, p_policy_key bigint DEFAULT NULL
@@ -228,12 +454,16 @@ DECLARE
   v_now timestamptz;
 BEGIN
   IF p_device_id IS NULL OR p_operation IS NULL OR p_operation NOT IN
-     ('offer','ack_policy','sync','request_wipe','ack_wipe','execute_wipe') THEN
+     ('offer','ack_policy','sync','request_wipe','deliver_wipe','ack_wipe','execute_wipe') THEN
     RAISE EXCEPTION 'Invalid EAS operation' USING ERRCODE='BZ040', HINT='{"type":"invalidArguments"}';
+  END IF;
+  IF nullif(current_setting('app.current_impersonator_id',true),'') IS NOT NULL
+     OR nullif(current_setting('app.current_agent_grant_id',true),'') IS NOT NULL THEN
+    RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
   END IF;
   v_owner := public.ex13_lock_mailbox(p_mailbox_id,p_device_id,
                                       p_operation IN ('request_wipe','execute_wipe'),
-                                      p_operation = 'ack_wipe');
+                                      p_operation IN ('deliver_wipe','ack_wipe'));
   SELECT e.* INTO v_row FROM public.eas_device_partnerships e
     WHERE e.tenant_id = v_tenant AND e.mailbox_id = p_mailbox_id
       AND e.user_id = v_owner AND e.device_id = p_device_id FOR UPDATE;
@@ -277,9 +507,13 @@ BEGIN
       v_row.revoked_at := coalesce(v_row.revoked_at, v_now);
       v_row.wipe_requested_at := greatest(v_now, v_row.revoked_at);
       v_row.wipe_requested_by := v_actor;
-    ELSIF p_operation = 'ack_wipe' AND v_row.wipe_state = 'pending' THEN
+    ELSIF p_operation = 'deliver_wipe' AND v_row.wipe_state = 'pending' THEN
+      v_row.wipe_delivered_at := greatest(v_now, v_row.wipe_requested_at, v_row.wipe_delivered_at);
+      v_row.wipe_delivery_generation := v_row.grant_generation + 1;
+    ELSIF p_operation = 'ack_wipe' AND v_row.wipe_state = 'pending'
+          AND v_row.wipe_delivered_at IS NOT NULL AND v_row.wipe_delivery_generation = p_grant_generation THEN
       v_row.wipe_state := 'acknowledged';
-      v_row.wipe_acked_at := greatest(v_now, v_row.wipe_requested_at);
+      v_row.wipe_acked_at := greatest(v_now, v_row.wipe_delivered_at);
     ELSIF p_operation = 'execute_wipe' AND v_row.wipe_state = 'acknowledged' THEN
       v_row.wipe_state := 'executed';
       v_row.wipe_executed_at := greatest(v_now, v_row.wipe_acked_at);
@@ -291,6 +525,7 @@ BEGIN
       policy_key = v_row.policy_key, policy_key_generation = v_row.policy_key_generation,
       policy_status = v_row.policy_status, wipe_state = v_row.wipe_state,
       wipe_requested_at = v_row.wipe_requested_at, wipe_requested_by = v_row.wipe_requested_by,
+      wipe_delivered_at = v_row.wipe_delivered_at, wipe_delivery_generation = v_row.wipe_delivery_generation,
       wipe_acked_at = v_row.wipe_acked_at, wipe_executed_at = v_row.wipe_executed_at,
       revoked_at = v_row.revoked_at, last_sync_at = v_row.last_sync_at, updated_at = v_now,
       grant_generation = e.grant_generation + CASE WHEN p_operation = 'sync' THEN 0 ELSE 1 END
@@ -308,14 +543,25 @@ $$;
 
 ALTER FUNCTION public.eas_mailbox_owner_guard() OWNER TO setjoin_worker;
 ALTER FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) OWNER TO setjoin_worker;
+ALTER FUNCTION public.ex13_ics_authority(bigint) OWNER TO setjoin_worker;
+ALTER FUNCTION public.ex13_lock_ics_mailbox(bigint,boolean) OWNER TO setjoin_worker;
+ALTER FUNCTION public.mapi_ics_scope_guard() OWNER TO setjoin_worker;
+ALTER FUNCTION public.eas_wipe_transition_guard() OWNER TO setjoin_worker;
+ALTER FUNCTION public.mapi_ics_advance_v2(bigint,text,numeric,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.eas_partnership_apply(bigint,bigint,text,bigint,bigint) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.eas_mailbox_owner_guard() FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) FROM PUBLIC, setjoin_app;
+REVOKE ALL ON FUNCTION public.ex13_lock_ics_mailbox(bigint,boolean),
+  public.mapi_ics_scope_guard(), public.eas_wipe_transition_guard() FROM PUBLIC, setjoin_app;
+REVOKE ALL ON FUNCTION public.ex13_ics_authority(bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.ex13_ics_authority(bigint) TO setjoin_app, setjoin_owner, setjoin_worker;
 REVOKE ALL ON FUNCTION public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea),
+  public.mapi_ics_advance_v2(bigint,text,numeric,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea),
   public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea),
   public.eas_partnership_apply(bigint,bigint,text,bigint,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea),
+  public.mapi_ics_advance_v2(bigint,text,numeric,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea),
   public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea),
   public.eas_partnership_apply(bigint,bigint,text,bigint,bigint) TO setjoin_app;

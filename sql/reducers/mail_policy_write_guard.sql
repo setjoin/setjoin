@@ -8,8 +8,10 @@ DECLARE
   v_actor bigint;
 BEGIN
   IF TG_OP = 'INSERT' THEN
+    -- Accept the paired V035 defaults and legacy inserts that enable both.
+    -- Mixed policies still require an authorized policy update.
     IF NEW.delegated_sent_policy = 'both'
-       AND NEW.message_copy_for_sent_as_enabled AND NEW.message_copy_for_send_on_behalf_enabled THEN
+       AND NEW.message_copy_for_sent_as_enabled = NEW.message_copy_for_send_on_behalf_enabled THEN
       RETURN NEW;
     END IF;
 

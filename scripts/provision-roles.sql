@@ -1313,3 +1313,160 @@ BEGIN
   END IF;
 END;
 $mam$;
+
+-- V035 follows the blanket grants in both the installer and embedded operator.
+DO $v035_acl$
+DECLARE
+  v_fn record;
+  v_table record;
+BEGIN
+  IF to_regclass('public.pst_import_deliveries') IS NULL
+     AND to_regclass('public.pst_import_job_bindings') IS NULL
+     AND to_regclass('public.ews_cutover_heads') IS NULL
+     AND to_regclass('public.ews_target_write_journal') IS NULL THEN
+    RETURN;
+  END IF;
+  -- V035 private evidence. The batch UNIQUE index also covers its composite FK.
+  REVOKE ALL ON TABLE public.pst_import_deliveries, public.pst_import_job_bindings,
+    public.ews_cutover_heads, public.ews_target_write_journal FROM PUBLIC, setjoin_app, setjoin_worker;
+  GRANT SELECT, INSERT ON TABLE public.pst_import_deliveries TO setjoin_worker;
+  GRANT SELECT, INSERT, UPDATE (checkpoint, checkpoint_sha256, settled, generation)
+    ON TABLE public.pst_import_job_bindings TO setjoin_worker;
+  GRANT SELECT, INSERT, UPDATE (fence_epoch, authority_epoch, version_sha256, signed_evidence,
+    journal_sequence, journal_sha256, updated_at) ON TABLE public.ews_cutover_heads TO setjoin_worker;
+  GRANT SELECT, INSERT ON TABLE public.ews_target_write_journal TO setjoin_worker;
+
+  -- Ownership and application access are independent. The scoped ICS writer,
+  -- checkpoint readers and invoker rule wrappers retain their caller grants.
+  FOR v_fn IN SELECT * FROM (VALUES
+    ('public.guest_account_status(bigint)'::regprocedure, true, true, true, false),
+    ('public.sync_tombstone_floor_at()'::regprocedure, true, true, true, false),
+    ('public.calendar_free_busy(bigint,bigint[],timestamptz,timestamptz)'::regprocedure, true, true, true, false),
+    ('public.calendar_check_conflict(bigint,bigint,timestamptz,timestamptz,bigint,bigint)'::regprocedure, true, true, true, false),
+    ('public.calendar_book_resource(bigint,bigint,bigint,bigint,bigint)'::regprocedure, true, true, true, false),
+    ('public.jmap_calendar_resource_list(bigint)'::regprocedure, true, true, true, false),
+    ('public.calendar_process_itip_reply(text,text,text,text,integer,bigint,timestamptz)'::regprocedure, true, false, false, false),
+    ('public.calendar_process_itip_cancel(text,bigint,text,text,integer)'::regprocedure, true, false, false, false),
+    ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)'::regprocedure, true, true, true, false),
+    ('public.eas_mailbox_owner_guard()'::regprocedure, false, true, true, false),
+    ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)'::regprocedure, false, true, false, false),
+    ('public.ex13_ics_authority(bigint)'::regprocedure, true, true, true, false),
+    ('public.ex13_lock_ics_mailbox(bigint,boolean)'::regprocedure, false, true, false, false),
+    ('public.mapi_ics_scope_guard()'::regprocedure, false, true, false, false),
+    ('public.mapi_ics_advance_v2(bigint,text,numeric,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea)'::regprocedure, true, true, true, true),
+    ('public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea)'::regprocedure, true, true, true, true),
+    ('public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea)'::regprocedure, true, true, true, true),
+    ('public.eas_wipe_transition_guard()'::regprocedure, false, true, false, false),
+    ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)'::regprocedure, true, true, true, true),
+    ('public.ex13_bound_owner(bigint,text)'::regprocedure, false, true, false, true),
+    ('public.ex13_hold_authority()'::regprocedure, false, true, false, true),
+    ('public.ex13_evidence_owner()'::regprocedure, false, true, false, true),
+    ('public.recoverable_item_capture()'::regprocedure, false, true, true, true),
+    ('public.message_tracking_append(bigint,uuid,text,integer,text,text)'::regprocedure, false, true, false, true),
+    ('public.mailbox_quota_apply(bigint,text,bigint,bigint,bigint)'::regprocedure, true, true, true, true),
+    ('public.ex13_quota_limits(public.mailboxes)'::regprocedure, false, true, false, true),
+    ('public.mailbox_quota_status(bigint)'::regprocedure, true, true, true, true),
+    ('public.ex13_quota_charge()'::regprocedure, false, true, true, true),
+    ('public.pst_import_begin(bigint,bytea,bytea[])'::regprocedure, false, true, false, true),
+    ('public.pst_import_checkpoint_v2(bigint,uuid)'::regprocedure, true, true, true, true),
+    ('public.pst_import_checkpoint(bigint,uuid)'::regprocedure, true, true, true, true),
+    ('public.pst_import_item(bigint,uuid,integer,bytea)'::regprocedure, false, true, false, true),
+    ('public.calendar_lock_delegate_grants(bigint,bigint,text[])'::regprocedure, true, true, true, false),
+    ('public.calendar_delegate_invitation(bigint,bigint,bigint,text,text,bigint,uuid[])'::regprocedure, true, true, true, false),
+    ('public.calendar_delegate_invitation(bigint,bigint,bigint,text,text)'::regprocedure, true, true, false, false),
+    ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure, true, false, false, true),
+    ('public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb)'::regprocedure, true, true, true, true),
+    ('public.mail_delegation_policy_set(bigint,bigint,text,text)'::regprocedure, false, true, false, false),
+    ('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)'::regprocedure, false, true, false, false),
+    ('public.mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)'::regprocedure, false, true, false, false),
+    ('public.mail_policy_write_guard()'::regprocedure, false, true, false, false),
+    ('public.mail_submit_identity(bigint,bigint,text,text,boolean)'::regprocedure, false, true, false, false),
+    ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)'::regprocedure, false, true, true, false),
+    ('public.migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text)'::regprocedure, false, true, true, false),
+    ('public.migration_orchestrate(bigint,text,jsonb)'::regprocedure, false, true, false, false),
+    ('public.migration_recover_stuck()'::regprocedure, false, true, false, false),
+    ('public.enforce_retention(integer)'::regprocedure, false, true, false, false),
+    ('public.apply_rules_result(bigint,timestamptz,bigint,text,boolean,bigint,uuid,boolean)'::regprocedure, true, false, false, false),
+    ('public.rust_smtp_imip_request_gate(jsonb,text)'::regprocedure, false, true, false, false),
+    ('public.rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz)'::regprocedure, false, true, false, false),
+    ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz,integer)'::regprocedure, false, true, false, false),
+    ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz)'::regprocedure, false, true, false, false),
+    ('public.rust_smtp_inbound_security_v2(jsonb,text,text,boolean,text)'::regprocedure, false, true, false, false),
+    ('public.rust_smtp_inbound_security(jsonb,text,text,boolean,text)'::regprocedure, false, true, false, false),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)'::regprocedure, true, false, false, true),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)'::regprocedure, false, true, false, true),
+    ('public.deliver_internal_v2(jsonb,text)'::regprocedure, false, true, false, false),
+    ('public.deliver_json_internal_v2(jsonb,text)'::regprocedure, false, true, false, false),
+    ('public.smtp_inbound_deliver_v2(jsonb,text,text)'::regprocedure, false, true, false, false),
+    ('public.smtp_inbound_deliver(jsonb,text,text)'::regprocedure, false, true, false, false),
+    ('public.ews_fence_bytes(jsonb,integer)'::regprocedure, false, true, false, false),
+    ('public.ews_fence_progress_guard()'::regprocedure, false, true, false, false),
+    ('public.ews_target_write_append(bigint,bigint,bigint,bigint,bytea,jsonb,jsonb)'::regprocedure, false, true, false, false),
+    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)'::regprocedure, false, true, false, false)
+  ) AS expected(fn, app_entry, worker_owned, is_definer, utc) LOOP
+    IF v_fn.worker_owned AND EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc WHERE oid = v_fn.fn AND proowner <> 'setjoin_worker'::regrole
+    ) THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+      EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_fn.fn);
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+    EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, public, pg_temp', v_fn.fn);
+    IF v_fn.utc THEN
+      EXECUTE format('ALTER FUNCTION %s SET timezone = %L', v_fn.fn, 'UTC');
+    END IF;
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, setjoin_app', v_fn.fn);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_worker', v_fn.fn);
+    IF v_fn.app_entry THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app', v_fn.fn);
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc p
+      WHERE p.oid = v_fn.fn AND p.prosecdef = v_fn.is_definer
+        AND (NOT v_fn.worker_owned OR p.proowner = 'setjoin_worker'::regrole)
+        AND 'search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)
+        AND (NOT v_fn.utc OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) = 'timezone=utc'))
+        AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
+        AND pg_catalog.has_function_privilege('setjoin_app', p.oid, 'EXECUTE') = v_fn.app_entry
+        AND pg_catalog.has_function_privilege('setjoin_worker', p.oid, 'EXECUTE')
+    ) THEN
+      RAISE EXCEPTION 'V035 unexpected function authority for %', v_fn.fn;
+    END IF;
+  END LOOP;
+
+  IF pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE')
+     OR pg_catalog.has_schema_privilege('setjoin_app','public','CREATE') THEN
+    RAISE EXCEPTION 'V035 unexpected runtime schema privilege';
+  END IF;
+  FOR v_table IN SELECT * FROM (VALUES
+    ('public.pst_import_deliveries'::regclass, ARRAY[]::text[]),
+    ('public.pst_import_job_bindings'::regclass, ARRAY['checkpoint','checkpoint_sha256','settled','generation']),
+    ('public.ews_cutover_heads'::regclass, ARRAY['fence_epoch','authority_epoch','version_sha256',
+      'signed_evidence','journal_sequence','journal_sha256','updated_at']),
+    ('public.ews_target_write_journal'::regclass, ARRAY[]::text[])
+  ) AS expected(rel, writable) LOOP
+    IF NOT EXISTS (
+        SELECT FROM pg_catalog.pg_class c WHERE c.oid = v_table.rel AND c.relkind = 'r'
+          AND c.relowner = 'setjoin_owner'::regrole AND c.relrowsecurity AND c.relforcerowsecurity
+       )
+       OR EXISTS (SELECT FROM pg_catalog.pg_policy WHERE polrelid = v_table.rel)
+       OR pg_catalog.has_table_privilege('setjoin_app', v_table.rel,
+            'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+       OR pg_catalog.has_any_column_privilege('setjoin_app', v_table.rel, 'SELECT,INSERT,UPDATE,REFERENCES')
+       OR NOT pg_catalog.has_table_privilege('setjoin_worker', v_table.rel, 'SELECT')
+       OR NOT pg_catalog.has_table_privilege('setjoin_worker', v_table.rel, 'INSERT')
+       OR pg_catalog.has_table_privilege('setjoin_worker', v_table.rel,
+            'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+       OR pg_catalog.has_any_column_privilege('setjoin_worker', v_table.rel, 'REFERENCES')
+       OR EXISTS (
+         SELECT FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = v_table.rel AND a.attnum > 0 AND NOT a.attisdropped
+           AND pg_catalog.has_column_privilege('setjoin_worker', v_table.rel, a.attnum, 'UPDATE')
+               IS DISTINCT FROM (a.attname::text = ANY(v_table.writable))
+       ) THEN
+      RAISE EXCEPTION 'V035 unexpected policy or privileges on %', v_table.rel;
+    END IF;
+  END LOOP;
+  -- End V035 private evidence.
+END;
+$v035_acl$;

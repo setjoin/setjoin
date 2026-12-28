@@ -932,10 +932,14 @@ const PROBES: &[TableProbe] = &[
         table: "mapi_ics_watermarks",
         class: ManifestClass::MailboxScoped,
         guc_mode: GucMode::BothRequired,
-        seed_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key, stream_id) VALUES (900001, 920001, 'inbox', '91000100-0000-4000-8000-000000000027')",
+        seed_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key, stream_id, \
+                   actor_user_id, configuration_id, binding_generation, authority_generation) \
+                   SELECT 900001, mailbox_id, 'inbox', '91000100-0000-4000-8000-000000000027', \
+                          bound_user_id, 1, generation, 1 FROM mailbox_lifecycle \
+                   WHERE mailbox_id = 920001 AND bound_user_id = 910001",
         where_a: "tenant_id = 900001 AND mailbox_id = 920001 AND folder_key = 'inbox'",
         update_set: "cn_set_watermark = 7",
-        insert_a_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key) VALUES (900001, 920001, 'sent')",
+        insert_a_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key, actor_user_id, configuration_id, binding_generation, authority_generation) VALUES (900001, 920001, 'sent', 910001, 1, 1, 1)",
     },
     TableProbe {
         table: "mapi_ics_conflicts",
@@ -3055,6 +3059,7 @@ async fn cleanup_fixtures(owner: &Client) {
         "DELETE FROM public.erp_companies WHERE tenant_id=900001 AND company_id IN (9300301,9300302)",
         "DELETE FROM public.erp_tenant_settings WHERE tenant_id=900001",
         "DELETE FROM public.notify_intents WHERE channel = 'exchange:900001'",
+        "DELETE FROM public.notify_intents WHERE channel = 'eas:920001'",
         "DELETE FROM public.tenant_quota_defaults WHERE tenant_id = 900001",
         "DELETE FROM public.journaling_rules WHERE tenant_id = 900001 AND rule_id = 28",
         "DELETE FROM public.address_book_policies WHERE tenant_id = 900001 AND policy_id = 28",
@@ -3184,6 +3189,12 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
     {
         let spec = tables_obj[table].as_obj().expect("ERP table");
         assert_eq!(spec["security_class"].as_str(), Some("org_global"));
+        assert_eq!(spec["rls_posture"].as_str(), Some("enforced"));
+        assert_eq!(spec["tenant_column"].as_str(), Some("tenant_id"));
+    }
+    for table in WORKER_EVIDENCE {
+        let spec = tables_obj[table].as_obj().expect("worker evidence");
+        assert_eq!(spec["security_class"].as_str(), Some("system_only"));
         assert_eq!(spec["rls_posture"].as_str(), Some("enforced"));
         assert_eq!(spec["tenant_column"].as_str(), Some("tenant_id"));
     }
@@ -3433,6 +3444,108 @@ const PRIVATE_EXCHANGE_TABLES: [(&str, i64); 9] = [
     ("recoverable_item_versions", 1),
 ];
 
+const WORKER_EVIDENCE: [&str; 4] = [
+    "pst_import_deliveries",
+    "pst_import_job_bindings",
+    "ews_cutover_heads",
+    "ews_target_write_journal",
+];
+
+// Require actual privilege errors. An empty result could hide a leaked grant.
+async fn check_worker_evidence(owner: &Client, app: &Client) {
+    for table in WORKER_EVIDENCE {
+        let private: bool = owner
+            .query_one(
+                "SELECT relowner = 'setjoin_owner'::regrole AND relrowsecurity AND relforcerowsecurity
+                    AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid = c.oid)
+                    AND NOT has_table_privilege('setjoin_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+                    AND NOT has_any_column_privilege('setjoin_app', c.oid, 'SELECT,INSERT,UPDATE')
+                 FROM pg_class c WHERE c.oid = $1::text::regclass",
+                &[&table],
+            )
+            .await
+            .expect("inspect worker evidence")
+            .get(0);
+        assert!(private, "{table} must be private and force RLS");
+        for stmt in [
+            format!("SELECT * FROM public.{table} WHERE tenant_id = 900001"),
+            format!("INSERT INTO public.{table} (tenant_id) VALUES (900001)"),
+            format!("UPDATE public.{table} SET tenant_id = 900002 WHERE tenant_id = 900001"),
+            format!("DELETE FROM public.{table} WHERE tenant_id = 900001"),
+        ] {
+            set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
+            let err = app.batch_execute(&stmt).await.expect_err("app access");
+            rollback_tx(app).await;
+            assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{stmt}");
+        }
+    }
+}
+
+// A rollback-only pgTAP transaction cannot acknowledge its own transmission.
+async fn check_committed_wipe(owner: &Client, app: &Client) {
+    owner
+        .batch_execute(
+            "UPDATE public.eas_device_partnerships
+                SET policy_status='revoked', revoked_at=now(), wipe_state='pending',
+                    wipe_requested_by=910002, wipe_requested_at=now(), grant_generation=2
+              WHERE tenant_id=900001 AND mailbox_id=920001 AND user_id=910001
+                AND device_id=930400 AND grant_generation=1",
+        )
+        .await
+        .expect("seed a pending wipe");
+    for (operation, generation, state) in [
+        ("deliver_wipe", 2_i64, "pending"),
+        ("ack_wipe", 3_i64, "acknowledged"),
+    ] {
+        set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
+        app.batch_execute("SELECT set_config('app.current_device_id','930400',true)")
+            .await
+            .expect("bind wipe device");
+        let valid: bool = app
+            .query_one(
+                "SELECT wipe_state=$3 AND grant_generation=$2+1 AND wipe_delivery_generation=3
+                    AND wipe_delivered_at >= wipe_requested_at AND policy_status='revoked'
+                    AND (wipe_acked_at IS NULL OR wipe_acked_at >= wipe_delivered_at)
+                 FROM public.eas_partnership_apply(920001,930400,$1,$2)",
+                &[&operation, &generation, &state],
+            )
+            .await
+            .expect("advance the device wipe")
+            .get(0);
+        assert!(valid, "{operation}");
+        app.batch_execute("COMMIT").await.expect("commit wipe");
+    }
+    // The administrative grant exists only inside this one implicit transaction.
+    owner
+        .batch_execute(
+            "SELECT set_config('app.current_tenant_id','900001',true),
+                    set_config('app.current_mailbox_id','920001',true),
+                    set_config('app.current_user_id','910002',true);
+             INSERT INTO admin_role_groups (name,permissions)
+               VALUES ('rls-matrix-wipe',ARRAY['mam.write']);
+             INSERT INTO admin_role_assignments (user_id,role_group_id,granted_by)
+               SELECT 910002,id,910001 FROM admin_role_groups WHERE name='rls-matrix-wipe';
+             SELECT public.eas_partnership_apply(920001,930400,'execute_wipe',4);
+             DELETE FROM admin_role_groups WHERE name='rls-matrix-wipe';",
+        )
+        .await
+        .expect("confirm execution independently");
+    set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
+    let executed: bool = app
+        .query_one(
+            "SELECT wipe_state='executed' AND grant_generation=5 AND wipe_requested_by=910002
+                AND wipe_executed_at >= wipe_acked_at AND revoked_at IS NOT NULL
+             FROM public.eas_device_partnerships WHERE tenant_id=900001 AND mailbox_id=920001
+                AND user_id=910001 AND device_id=930400",
+            &[],
+        )
+        .await
+        .expect("read terminal evidence")
+        .get(0);
+    rollback_tx(app).await;
+    assert!(executed, "execution must preserve revocation and the ACK");
+}
+
 async fn check_private_exchange_tables(owner: &Client, app: &Client) {
     for (table, expected) in PRIVATE_EXCHANGE_TABLES {
         let predicate = "tenant_id = 900001";
@@ -3565,6 +3678,7 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
     }
 
     check_private_exchange_tables(owner, app).await;
+    check_worker_evidence(owner, app).await;
 
     // Probe every scoped table under `setjoin_app` (`NOBYPASSRLS`).
     let mut verified_count = 0usize;
@@ -4235,6 +4349,8 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
         "must verify all {} scoped tables",
         PROBES.len()
     );
+
+    check_committed_wipe(owner, app).await;
 
     // Verify `app_unset` still has truly NULL GUCs after all scoped table probes.
     let still_unset: bool = app_unset
