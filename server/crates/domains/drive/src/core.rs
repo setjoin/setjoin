@@ -491,26 +491,30 @@ pub async fn upload_authority(
     }
 }
 
-async fn locked_upload_binding<R>(
-    mut query: impl AsyncFnMut(&'static SqlContract) -> Result<Vec<R>, StatementFailure>,
-) -> Result<Vec<R>, StatementFailure> {
-    let conflict = || StatementFailure {
+fn upload_binding_conflict() -> StatementFailure {
+    StatementFailure {
         sqlstate: Some("BZ254".into()),
         hint: None,
         message: "ACL upload binding is stale or forbidden".into(),
-    };
+    }
+}
+
+#[cfg(test)]
+async fn locked_upload_binding<R>(
+    mut query: impl AsyncFnMut(&'static SqlContract) -> Result<Vec<R>, StatementFailure>,
+) -> Result<Vec<R>, StatementFailure> {
     if query(&sql::CHUNK_BOUND_TREE_LOCK).await?.len() != 1 {
-        return Err(conflict());
+        return Err(upload_binding_conflict());
     }
     // A classification or ACL change may have committed while we waited.
     let rows = query(&sql::CHUNK_BOUND_UPLOAD).await?;
     if rows.len() != 1 {
-        return Err(conflict());
+        return Err(upload_binding_conflict());
     }
     Ok(rows)
 }
 
-fn chunk_scope(rows: &[Row]) -> Option<&str> {
+fn chunk_scope(rows: &[Row]) -> Option<String> {
     let [row] = rows else { return None };
     row.try_get(0).ok()
 }
@@ -550,9 +554,25 @@ where
     factory
         .run_user_effect_write(user, &env, deadline(), async move |tx| {
             let rows = if let (Some(target), Some(epoch)) = (target, epoch) {
-                let binding: &[&(dyn ToSql + Sync)] = &[&actor, &space, &target, &epoch];
-                locked_upload_binding(async |contract| tx.query_contract(contract, binding).await)
+                if tx
+                    .query_contract(
+                        &sql::CHUNK_BOUND_TREE_LOCK,
+                        &[&actor, &space, &target, &epoch],
+                    )
                     .await?
+                    .len()
+                    != 1
+                {
+                    return Err(upload_binding_conflict());
+                }
+                // A classification or ACL change may have committed while we waited.
+                let rows = tx
+                    .query_contract(&sql::CHUNK_BOUND_UPLOAD, &[&actor, &space, &target, &epoch])
+                    .await?;
+                if rows.len() != 1 {
+                    return Err(upload_binding_conflict());
+                }
+                rows
             } else {
                 tx.query_contract(&sql::CHUNK_UPLOAD_REQUIRE, &[&actor, &space])
                     .await?
@@ -572,7 +592,7 @@ where
                         &[&actor, &space, &target, &epoch, &sha, &size],
                     )
                     .await?;
-                verify_registered_scope(scope, chunk_scope(&registered))?;
+                verify_registered_scope(&scope, chunk_scope(&registered).as_deref())?;
             } else {
                 tx.query_contract(&sql::CHUNK_REGISTER, &[&actor, &space, &sha, &size])
                     .await?;
@@ -831,6 +851,6 @@ mod tests {
         assert!(verify_registered_scope("g", Some("s42")).is_err());
         assert!(verify_registered_scope("s42", Some("g")).is_err());
         assert!(verify_registered_scope("s42", Some("s43")).is_err());
-        assert!(verify_registered_scope("s42", chunk_scope(&[])).is_err());
+        assert!(verify_registered_scope("s42", chunk_scope(&[]).as_deref()).is_err());
     }
 }
