@@ -96,7 +96,8 @@ pub fn map_ad_attributes(attrs: AdAttributes<'_>) -> Result<ExchangeRecipient<'_
                 smtp_aliases.insert(mailbox(value).ok_or(InvalidProxy)?);
             }
             ("X500" | "x500", value) => {
-                x500_aliases.insert(legacy_dn(value).ok_or(InvalidProxy)?);
+                // V026 trims outer spaces after checking the raw byte limit.
+                x500_aliases.insert(legacy_dn(value.trim_matches(' ')).ok_or(InvalidProxy)?);
             }
             ("SIP" | "sip", value) => {
                 sip_addresses.insert(mailbox(value).ok_or(InvalidProxy)?);
@@ -165,29 +166,28 @@ fn mailbox(value: &str) -> Option<String> {
     Some(value.to_ascii_lowercase())
 }
 
-// Exchange legacy DNs use slash-separated components, unlike LDAP bind DNs.
+// Historical X500 names need not follow the current Exchange o/ou/cn layout.
+// The resolver and IMCEAEX codec use the original bytes after validation,
+// so require an unpadded DN here and preserve whitespace inside components.
 fn legacy_dn(value: &str) -> Option<&str> {
-    if value.len() > MAX_LEGACY_DN_BYTES || !value.is_ascii() || value.contains(char::is_control) {
+    if value.len() > MAX_LEGACY_DN_BYTES
+        || !value.is_ascii()
+        || value.contains(char::is_control)
+        || value.trim() != value
+    {
         return None;
     }
-    let mut parts = value.strip_prefix('/')?.split('/');
-    for key in ["o", "ou", "cn"] {
-        if !valid_component(parts.next()?, key) {
+    for part in value.strip_prefix('/')?.split('/') {
+        let (name, text) = part.split_once('=')?;
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric())
+            || matches!(text.trim(), "" | "." | "..")
+            || text.contains('\\')
+        {
             return None;
         }
     }
-    parts
-        .all(|part| valid_component(part, "cn"))
-        .then_some(value)
-}
-
-fn valid_component(part: &str, key: &str) -> bool {
-    part.split_once('=').is_some_and(|(name, value)| {
-        name.eq_ignore_ascii_case(key)
-            && !matches!(value, "" | "." | "..")
-            && value.trim() == value
-            && !value.contains(['=', '\\'])
-    })
+    Some(value)
 }
 
 fn display_type(raw: &str) -> Result<RecipientDisplayType, MapError> {
@@ -228,6 +228,9 @@ fn display_type(raw: &str) -> Result<RecipientDisplayType, MapError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy_address_resolver::{
+        decode_imceaex, encode_imceaex, ProxyAddressResolver, Recipient, ResolveError, Scope,
+    };
 
     fn entry() -> AdAttributes<'static> {
         AdAttributes {
@@ -336,7 +339,7 @@ mod tests {
             "smtp: a@example.org",
             "SMTP:a@example.org\r\nsmtp:b@example.org",
             "smtp:a@example.org\0",
-            "X500:/o=Example/cn=Ada",
+            "X500:/o=Example//cn=Ada",
             "SIP:bad",
             "other:a@example.org",
         ] {
@@ -382,18 +385,53 @@ mod tests {
     }
 
     #[test]
-    fn requires_ordered_nonempty_legacy_dn_components() {
+    fn historical_x500_resolves_by_dn_and_imceaex() -> Result<(), ResolveError> {
+        let scope = Scope {
+            tenant_id: 7,
+            abp_segment: Some("east"),
+        };
+        let row = Recipient {
+            id: 11,
+            scope,
+            hidden: false,
+            proxy_addresses: &["SMTP:Owner@mk.test", "X500: /o=Org/cn=Old A:1 "],
+            legacy_exchange_dn: Some("/o=Org/cn=New"),
+        };
+        let index = ProxyAddressResolver::build(scope, "mk.test", &[row])?;
+        let dn = "/o=Org/cn=Old A:1";
+        let address = "IMCEAEX-_o=Org_cn=Old+20A+3A1@mk.test";
+        assert_eq!(encode_imceaex(dn, "mk.test")?, address);
+        assert_eq!(decode_imceaex(address)?.0, dn);
+        assert!(decode_imceaex("IMCEAEX-_o=Org_cn=Old+20A+3A1+20@mk.test").is_err());
+        for query in [dn, "X500:/O=ORG/CN=OLD A:1", address, "/o=Org/cn=New"] {
+            assert_eq!(index.resolve(query)?.map(|r| r.id), Some(row.id), "{query}");
+        }
+        assert_eq!(index.resolve("/o=Org/cn=Old  A:1")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_component_text_after_the_first_equals() {
+        for dn in ["/cn= A=B", "/O=Org/OU1=Old /CN=A"] {
+            assert_eq!(legacy_dn(dn), Some(dn));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_legacy_dn_components() {
         for raw in [
             "o=Ex/ou=Grp/cn=A",
-            "/org=Ex/ou=Grp/cn=A",
-            "/o=Ex/cn=A",
-            "/o=Ex/ou=Grp",
+            "/=Ex/cn=A",
+            "/o=Ex/c-n=A",
+            "/o=Ex/cn",
+            "/o=Ex//cn=A",
             "/o=/ou=Grp/cn=A",
             "/o=Ex/ou= /cn=A",
             "/o=Ex/ou=Grp/cn=",
             "/o=Ex/ou=Grp/cn=A/",
-            "/o=Ex/ou=Grp/cn=A/ou=other",
+            "/o=Ex/cn=.",
             "/o=Ex/ou=Grp/cn=..",
+            "/o=Ex/cn=Å",
             "/o=Ex/ou=Grp/cn=A\r\n",
             "/o=Ex/ou=Grp/cn=A\0",
             "/o=Ex/ou=Grp/cn=A\\B",
