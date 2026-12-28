@@ -158,6 +158,9 @@ pub struct ObjectMeta {
     pub decorative: bool,
     pub z_order: u32,
     pub reading_order: u32,
+    // Orientation retained when a group is removed. Shapes keep their
+    // rotation in ShapeObject, other bounded leaves keep both components here.
+    leaf_transform: GroupTransform,
 }
 
 impl ObjectMeta {
@@ -169,6 +172,7 @@ impl ObjectMeta {
             decorative: false,
             z_order: 0,
             reading_order: 0,
+            leaf_transform: GroupTransform::default(),
         }
     }
 
@@ -245,13 +249,71 @@ impl ShapeObject {
     }
 }
 
-/// Group transform metadata. Children keep absolute slide coordinates; group
-/// bounds are always the exact union of the direct children's stored bounds.
+/// Flip across the local axes, then rotate clockwise about the box center.
+/// Group bounds union direct children's stored boxes and connector endpoints
+/// before applying the group's own transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GroupTransform {
     pub rotation_deg: i32,
     pub flip_horizontal: bool,
     pub flip_vertical: bool,
+}
+
+impl GroupTransform {
+    fn compose(self, child: Self) -> Self {
+        // A single reflection reverses the sense of the child's rotation.
+        let angle = if self.flip_horizontal ^ self.flip_vertical {
+            -child.rotation_deg
+        } else {
+            child.rotation_deg
+        };
+        Self {
+            rotation_deg: (self.rotation_deg + angle) % 360,
+            flip_horizontal: self.flip_horizontal ^ child.flip_horizontal,
+            flip_vertical: self.flip_vertical ^ child.flip_vertical,
+        }
+    }
+
+    // Transform the center, keeping the unrotated size. Doubled EMUs retain
+    // half-unit centers and keep quarter turns exact even near i64 limits.
+    fn place(self, pivot: Bounds, mut bounds: Bounds) -> Result<Bounds, GeometryError> {
+        let cx = 2 * i128::from(pivot.x) + i128::from(pivot.w);
+        let cy = 2 * i128::from(pivot.y) + i128::from(pivot.h);
+        let dx = 2 * i128::from(bounds.x) + i128::from(bounds.w) - cx;
+        let dy = 2 * i128::from(bounds.y) + i128::from(bounds.h) - cy;
+        let x = if self.flip_horizontal { -dx } else { dx };
+        let y = if self.flip_vertical { -dy } else { dy };
+        let (rx, ry) = match self.rotation_deg.rem_euclid(360) {
+            0 => (x, y),
+            90 => (-y, x),
+            180 => (-x, -y),
+            270 => (y, -x),
+            degrees => {
+                let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+                let (x, y) = (x as f64, y as f64);
+                // Round up to a half EMU, then down to a whole EMU below.
+                // Together these round to nearest, with exact ties down.
+                (
+                    (x * cos - y * sin).ceil() as i128,
+                    (x * sin + y * cos).ceil() as i128,
+                )
+            }
+        };
+        let origin = |center: i128, extent: i64| {
+            i64::try_from((center - i128::from(extent)).div_euclid(2))
+                .map_err(|_| GeometryError::Overflow)
+        };
+        bounds.x = origin(cx + rx, bounds.w)?;
+        bounds.y = origin(cy + ry, bounds.h)?;
+        bounds.right()?;
+        bounds.bottom()?;
+        Ok(bounds)
+    }
+
+    fn point(self, pivot: Bounds, point: Point) -> Result<Point, GeometryError> {
+        let placed = self.place(pivot, Bounds::new(point.x, point.y, 0, 0)?)?;
+        Ok(Point::new(placed.x, placed.y))
+    }
 }
 
 /// Nested group of objects.
@@ -410,6 +472,19 @@ impl SlideObject {
 
     pub fn reading_order(&self) -> u32 {
         self.meta().reading_order
+    }
+
+    /// Local orientation about the stored center, excluding ancestor groups.
+    pub fn transform(&self) -> GroupTransform {
+        match self {
+            Self::Group(group) => group.transform,
+            Self::Shape(shape) => GroupTransform {
+                rotation_deg: shape.rotation_deg,
+                ..shape.meta.leaf_transform
+            },
+            Self::Table(_) | Self::Chart(_) | Self::Formula(_) => self.meta().leaf_transform,
+            Self::Connector(_) | Self::UnsupportedEmbedded(_) => GroupTransform::default(),
+        }
     }
 
     /// Stored absolute bounds for geometry-bearing objects. Connectors derive
@@ -990,14 +1065,7 @@ impl ObjectRegistry {
         let z_order = self.next_free_z()?;
         let reading_order = self.next_free_reading()?;
         let id = self.mint_id()?;
-        Ok(ObjectMeta {
-            id,
-            name: name.into(),
-            alt_text: None,
-            decorative: false,
-            z_order,
-            reading_order,
-        })
+        Ok(ObjectMeta::new(id, name).with_orders(z_order, reading_order))
     }
 
     /// Insert one object as a root (or a group that adopts existing roots as
@@ -1113,7 +1181,7 @@ impl ObjectRegistry {
         }
         let mut work = self.clone();
         translate_subtree(&mut work, id, dx, dy)?;
-        update_ancestor_bounds(&mut work, id)?;
+        refresh_group_bounds(&mut work)?;
         validate_slide_objects(&work)?;
         *self = work;
         Ok(())
@@ -1285,8 +1353,8 @@ impl ObjectRegistry {
                 }
             };
             translate_subtree(&mut work, *id, dx, dy)?;
-            update_ancestor_bounds(&mut work, *id)?;
         }
+        refresh_group_bounds(&mut work)?;
         validate_slide_objects(&work)?;
         *self = work;
         Ok(())
@@ -1340,14 +1408,6 @@ impl ObjectRegistry {
             if !self.roots.contains(&id) {
                 return Err(ObjectError::ObjectNotRoot(id));
             }
-            if self
-                .objects
-                .get(&id)
-                .and_then(SlideObject::bounds)
-                .is_none()
-            {
-                return Err(ObjectError::ObjectHasNoGeometry(id));
-            }
         }
         let mut max_depth = 0usize;
         for &id in ids {
@@ -1371,24 +1431,15 @@ impl ObjectRegistry {
                 *id,
             )
         });
-        let mut union_bounds: Option<Bounds> = None;
-        for &id in &child_ids {
-            let child_bounds = self
-                .objects
-                .get(&id)
-                .and_then(SlideObject::bounds)
-                .ok_or(ObjectError::ObjectHasNoGeometry(id))?;
-            union_bounds = Some(match union_bounds {
-                None => child_bounds,
-                Some(current) => Bounds::union(&current, &child_bounds).map_err(|error| {
-                    ObjectError::Geometry {
-                        object: Some(group_id),
-                        error,
-                    }
-                })?,
-            });
-        }
-        let bounds = union_bounds.ok_or(ObjectError::EmptyGroup(group_id))?;
+        let parents = build_parent_map(&self.objects);
+        let bounds = group_bounds(&self.objects, &parents, group_id, &child_ids).map_err(
+            |error| match error {
+                ObjectError::GroupChildHasNoGeometry { child, .. } => {
+                    ObjectError::ObjectHasNoGeometry(child)
+                }
+                other => other,
+            },
+        )?;
         let mut work = self.clone();
         for &id in &child_ids {
             work.roots.remove(&id);
@@ -1450,80 +1501,33 @@ impl ObjectRegistry {
         Ok(group_id)
     }
 
-    /// Ungroup one group, promoting its children in place and preserving their
-    /// absolute positions/bounds. Connectors anchored to the removed group are
-    /// detached to absolute free points with diagnostics; no dangling refs.
+    /// Promote children, composing the removed group's orientation into each
+    /// child. Anchors on the removed group detach at their previous sites.
     pub fn ungroup_object(&mut self, id: ObjectId) -> Result<UngroupReport, ObjectError> {
         self.validate()?;
-        let (children, group_bounds) = match self.objects.get(&id) {
+        let group = match self.objects.get(&id) {
             None => {
                 return Err(ObjectError::UnknownObject {
                     slide: self.slide,
                     object: id,
                 })
             }
-            Some(SlideObject::Group(group)) => (group.children.clone(), group.bounds),
+            Some(SlideObject::Group(group)) => group,
             Some(_) => return Err(ObjectError::NotAGroup(id)),
         };
+        let children = group.children.clone();
         let parents = build_parent_map(&self.objects);
         let mut work = self.clone();
-        let mut detached_anchors = Vec::new();
-        let connector_ids: Vec<ObjectId> = work
-            .objects
-            .iter()
-            .filter_map(|(connector_id, object)| match object {
-                SlideObject::Connector(_) => Some(*connector_id),
-                _ => None,
-            })
-            .collect();
-        for connector_id in connector_ids {
-            let connector = match self.objects.get(&connector_id) {
-                Some(SlideObject::Connector(connector)) => connector.clone(),
-                _ => continue,
-            };
-            let mut updates: Vec<(ConnectorSide, Point)> = Vec::new();
-            for (side, anchor) in [
-                (ConnectorSide::Start, connector.start),
-                (ConnectorSide::End, connector.end),
-            ] {
-                if let Some(anchor) = anchor {
-                    if let ConnectorAnchor::Object { object, site_index } = anchor {
-                        if object == id {
-                            let point =
-                                group_bounds.point_at_site(site_index).map_err(|error| {
-                                    ObjectError::Geometry {
-                                        object: Some(connector_id),
-                                        error,
-                                    }
-                                })?;
-                            updates.push((side, point));
-                            detached_anchors.push(DetachDiagnostic {
-                                connector: connector_id,
-                                side,
-                                previous: anchor,
-                                detached_to: point,
-                                reason: DetachReason::TargetUngrouped,
-                            });
-                        }
-                    }
-                }
-            }
-            if !updates.is_empty() {
-                if let Some(SlideObject::Connector(connector)) = work.objects.get_mut(&connector_id)
-                {
-                    for (side, point) in updates {
-                        match side {
-                            ConnectorSide::Start => {
-                                connector.start = Some(ConnectorAnchor::Free(point));
-                            }
-                            ConnectorSide::End => {
-                                connector.end = Some(ConnectorAnchor::Free(point));
-                            }
-                        }
-                    }
-                }
+        if group.transform != GroupTransform::default() {
+            for &child in &children {
+                promote_child(&mut work, child, group)?;
             }
         }
+        let detached_anchors = self.detach_targets(
+            &mut work,
+            &BTreeSet::from([id]),
+            DetachReason::TargetUngrouped,
+        )?;
         let was_root = work.roots.remove(&id);
         if !was_root {
             let parent = parents
@@ -1551,6 +1555,7 @@ impl ObjectRegistry {
             }
         }
         work.objects.remove(&id);
+        refresh_group_bounds(&mut work)?;
         work.normalize_orders()?;
         validate_slide_objects(&work)?;
         *self = work;
@@ -1590,6 +1595,7 @@ impl ObjectRegistry {
         };
         connector.start = Some(start_anchor);
         connector.end = Some(end_anchor);
+        refresh_group_bounds(&mut work)?;
         validate_slide_objects(&work)?;
         *self = work;
         Ok(())
@@ -1620,32 +1626,17 @@ impl ObjectRegistry {
                         connector: connector_id,
                     });
                 }
-                let target = self
-                    .objects
-                    .get(&object)
-                    .ok_or(ObjectError::UnknownObject {
+                if !self.objects.contains_key(&object) {
+                    return Err(ObjectError::UnknownObject {
                         slide: self.slide,
                         object,
-                    })?;
-                let bounds = target
-                    .bounds()
-                    .ok_or(ObjectError::AnchorTargetNotConnectable {
-                        connector: connector_id,
-                        target: object,
-                    })?;
-                if site_index >= CONNECTOR_SITE_COUNT {
-                    return Err(ObjectError::InvalidAnchorSite {
-                        connector: connector_id,
-                        target: object,
-                        site_index,
                     });
                 }
-                bounds
-                    .point_at_site(site_index)
-                    .map_err(|error| ObjectError::Geometry {
-                        object: Some(connector_id),
-                        error,
-                    })?;
+                resolve_anchor_point(
+                    &self.objects,
+                    connector_id,
+                    ConnectorAnchor::Object { object, site_index },
+                )?;
                 Ok(ConnectorAnchor::Object { object, site_index })
             }
         }
@@ -1684,63 +1675,13 @@ impl ObjectRegistry {
                 .map_or(u32::MAX, |entry| entry.meta().reading_order)
         });
         let mut work = self.clone();
-        let mut detached_anchors = Vec::new();
-        let connector_ids: Vec<ObjectId> = self
-            .objects
-            .iter()
-            .filter_map(|(connector_id, object)| match object {
-                SlideObject::Connector(_) if !removed_set.contains(connector_id) => {
-                    Some(*connector_id)
-                }
-                _ => None,
-            })
-            .collect();
-        for connector_id in connector_ids {
-            let connector = match self.objects.get(&connector_id) {
-                Some(SlideObject::Connector(connector)) => connector.clone(),
-                _ => continue,
-            };
-            let mut updates: Vec<(ConnectorSide, Point)> = Vec::new();
-            for (side, anchor) in [
-                (ConnectorSide::Start, connector.start),
-                (ConnectorSide::End, connector.end),
-            ] {
-                if let Some(anchor) = anchor {
-                    if let ConnectorAnchor::Object { object, .. } = anchor {
-                        if removed_set.contains(&object) {
-                            let point = resolve_anchor_point(&self.objects, connector_id, anchor)?;
-                            updates.push((side, point));
-                            detached_anchors.push(DetachDiagnostic {
-                                connector: connector_id,
-                                side,
-                                previous: anchor,
-                                detached_to: point,
-                                reason: DetachReason::TargetRemoved,
-                            });
-                        }
-                    }
-                }
-            }
-            if !updates.is_empty() {
-                if let Some(SlideObject::Connector(connector)) = work.objects.get_mut(&connector_id)
-                {
-                    for (side, point) in updates {
-                        match side {
-                            ConnectorSide::Start => {
-                                connector.start = Some(ConnectorAnchor::Free(point));
-                            }
-                            ConnectorSide::End => {
-                                connector.end = Some(ConnectorAnchor::Free(point));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let detached_anchors =
+            self.detach_targets(&mut work, &removed_set, DetachReason::TargetRemoved)?;
         for removed_id in &removed_set {
             work.objects.remove(removed_id);
             work.roots.remove(removed_id);
         }
+        refresh_group_bounds(&mut work)?;
         work.normalize_orders()?;
         validate_slide_objects(&work)?;
         *self = work;
@@ -1748,6 +1689,50 @@ impl ObjectRegistry {
             removed,
             detached_anchors,
         })
+    }
+
+    fn detach_targets(
+        &self,
+        work: &mut Self,
+        removed: &BTreeSet<ObjectId>,
+        reason: DetachReason,
+    ) -> Result<Vec<DetachDiagnostic>, ObjectError> {
+        let parents = build_parent_map(&self.objects);
+        let mut diagnostics = Vec::new();
+        for (&id, entry) in &mut work.objects {
+            let SlideObject::Connector(connector) = entry else {
+                continue;
+            };
+            if removed.contains(&id) {
+                continue;
+            }
+            for (side, slot) in [
+                (ConnectorSide::Start, &mut connector.start),
+                (ConnectorSide::End, &mut connector.end),
+            ] {
+                let Some(anchor @ ConnectorAnchor::Object { object, .. }) = *slot else {
+                    continue;
+                };
+                if removed.contains(&object) {
+                    let point = anchor_in_frame(
+                        &self.objects,
+                        &parents,
+                        id,
+                        anchor,
+                        parents.get(&id).copied(),
+                    )?;
+                    *slot = Some(ConnectorAnchor::Free(point));
+                    diagnostics.push(DetachDiagnostic {
+                        connector: id,
+                        side,
+                        previous: anchor,
+                        detached_to: point,
+                        reason,
+                    });
+                }
+            }
+        }
+        Ok(diagnostics)
     }
 
     /// Replace the explicit reading order with a full permutation of every
@@ -1928,36 +1913,73 @@ pub(super) fn resolve_anchor_point(
     connector: ObjectId,
     anchor: ConnectorAnchor,
 ) -> Result<Point, ObjectError> {
-    match anchor {
-        ConnectorAnchor::Free(point) => Ok(point),
-        ConnectorAnchor::Object { object, site_index } => {
-            let target = objects
-                .get(&object)
-                .ok_or(ObjectError::UnknownAnchorTarget {
-                    connector,
-                    target: object,
-                })?;
-            let bounds = target
-                .bounds()
-                .ok_or(ObjectError::AnchorTargetNotConnectable {
-                    connector,
-                    target: object,
-                })?;
-            if site_index >= CONNECTOR_SITE_COUNT {
-                return Err(ObjectError::InvalidAnchorSite {
-                    connector,
-                    target: object,
-                    site_index,
-                });
-            }
-            bounds
-                .point_at_site(site_index)
-                .map_err(|error| ObjectError::Geometry {
-                    object: Some(connector),
-                    error,
-                })
-        }
+    anchor_in_frame(objects, &build_parent_map(objects), connector, anchor, None)
+}
+
+// Stop at the first shared group. Its transform applies to the connector and
+// target together and must not enter the group's own child-union bounds.
+fn target_parents(
+    parents: &BTreeMap<ObjectId, ObjectId>,
+    target: ObjectId,
+    container: Option<ObjectId>,
+) -> impl Iterator<Item = ObjectId> + '_ {
+    std::iter::successors(parents.get(&target).copied(), move |id| {
+        parents.get(id).copied()
+    })
+    .take(MAX_GROUP_DEPTH)
+    .take_while(move |parent| {
+        !std::iter::successors(container, |id| parents.get(id).copied())
+            .take(MAX_GROUP_DEPTH)
+            .any(|id| id == *parent)
+    })
+}
+
+fn anchor_in_frame(
+    objects: &BTreeMap<ObjectId, SlideObject>,
+    parents: &BTreeMap<ObjectId, ObjectId>,
+    connector: ObjectId,
+    anchor: ConnectorAnchor,
+    container: Option<ObjectId>,
+) -> Result<Point, ObjectError> {
+    let (object, site_index) = match anchor {
+        ConnectorAnchor::Free(point) => return Ok(point),
+        ConnectorAnchor::Object { object, site_index } => (object, site_index),
+    };
+    let target = objects
+        .get(&object)
+        .ok_or(ObjectError::UnknownAnchorTarget {
+            connector,
+            target: object,
+        })?;
+    let bounds = target
+        .bounds()
+        .ok_or(ObjectError::AnchorTargetNotConnectable {
+            connector,
+            target: object,
+        })?;
+    if site_index >= CONNECTOR_SITE_COUNT {
+        return Err(ObjectError::InvalidAnchorSite {
+            connector,
+            target: object,
+            site_index,
+        });
     }
+    let geometry = |error| ObjectError::Geometry {
+        object: Some(connector),
+        error,
+    };
+    let site = bounds.point_at_site(site_index).map_err(geometry)?;
+    let mut point = target.transform().point(bounds, site).map_err(geometry)?;
+    for parent in target_parents(parents, object, container) {
+        let Some(SlideObject::Group(group)) = objects.get(&parent) else {
+            return Err(ObjectError::NotAGroup(parent));
+        };
+        point = group
+            .transform
+            .point(group.bounds, point)
+            .map_err(geometry)?;
+    }
+    Ok(point)
 }
 
 fn subtree_group_depth(
@@ -1985,141 +2007,259 @@ fn subtree_group_depth(
     }
 }
 
+fn map_free_points(
+    connector: &mut ConnectorObject,
+    map: impl Fn(Point) -> Result<Point, GeometryError>,
+) -> Result<(), ObjectError> {
+    for anchor in [&mut connector.start, &mut connector.end]
+        .into_iter()
+        .flatten()
+    {
+        if let ConnectorAnchor::Free(point) = anchor {
+            *point = map(*point).map_err(|error| ObjectError::Geometry {
+                object: Some(connector.meta.id),
+                error,
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn translate_subtree(
     registry: &mut ObjectRegistry,
     id: ObjectId,
     dx: i64,
     dy: i64,
 ) -> Result<(), ObjectError> {
-    let slide = registry.slide;
-    let children: Option<Vec<ObjectId>> = match registry.objects.get(&id) {
-        None => return Err(ObjectError::UnknownObject { slide, object: id }),
-        Some(SlideObject::Group(group)) => Some(group.children.clone()),
-        Some(object) => {
+    let object = registry
+        .objects
+        .get_mut(&id)
+        .ok_or(ObjectError::UnknownObject {
+            slide: registry.slide,
+            object: id,
+        })?;
+    match object {
+        SlideObject::Connector(connector) => map_free_points(connector, |point| {
+            Ok(Point::new(
+                point.x.checked_add(dx).ok_or(GeometryError::Overflow)?,
+                point.y.checked_add(dy).ok_or(GeometryError::Overflow)?,
+            ))
+        }),
+        SlideObject::Group(group) => {
+            // Bounds are rebuilt once all targets have reached their new positions.
+            for child in group.children.clone() {
+                translate_subtree(registry, child, dx, dy)?;
+            }
+            Ok(())
+        }
+        _ => {
             let bounds = object
-                .bounds()
+                .bounds_mut()
                 .ok_or(ObjectError::ObjectHasNoGeometry(id))?;
-            let translated = bounds
+            *bounds = bounds
                 .translate(dx, dy)
                 .map_err(|error| ObjectError::Geometry {
                     object: Some(id),
                     error,
                 })?;
-            let target = registry
-                .objects
-                .get_mut(&id)
-                .ok_or(ObjectError::UnknownObject { slide, object: id })?;
-            let slot = target
-                .bounds_mut()
-                .ok_or(ObjectError::ObjectHasNoGeometry(id))?;
-            *slot = translated;
-            None
+            Ok(())
         }
+    }
+}
+
+fn promote_child(
+    registry: &mut ObjectRegistry,
+    id: ObjectId,
+    parent: &GroupObject,
+) -> Result<(), ObjectError> {
+    let child = registry
+        .objects
+        .get_mut(&id)
+        .ok_or(ObjectError::MissingChild {
+            group: parent.meta.id,
+            child: id,
+        })?;
+    if let SlideObject::Connector(connector) = child {
+        return map_free_points(connector, |p| parent.transform.point(parent.bounds, p));
+    }
+    let bounds = child.bounds().ok_or(ObjectError::ObjectHasNoGeometry(id))?;
+    let geometry = |error| ObjectError::Geometry {
+        object: Some(id),
+        error,
     };
-    if let Some(children) = children {
-        let group_bounds = match registry.objects.get(&id) {
-            Some(SlideObject::Group(group)) => group.bounds,
-            _ => return Err(ObjectError::NotAGroup(id)),
+    let placed = parent
+        .transform
+        .place(parent.bounds, bounds)
+        .map_err(geometry)?;
+    let transform = parent.transform.compose(child.transform());
+    if let SlideObject::Group(group) = child {
+        // Move its center and compose once. Descendants remain in the nested
+        // group's unrotated coordinate system until it too is ungrouped.
+        group.transform = transform;
+        let dx = placed
+            .x
+            .checked_sub(bounds.x)
+            .ok_or_else(|| geometry(GeometryError::Overflow))?;
+        let dy = placed
+            .y
+            .checked_sub(bounds.y)
+            .ok_or_else(|| geometry(GeometryError::Overflow))?;
+        return translate_subtree(registry, id, dx, dy);
+    }
+    *child
+        .bounds_mut()
+        .ok_or(ObjectError::ObjectHasNoGeometry(id))? = placed;
+    if let SlideObject::Shape(shape) = child {
+        shape.rotation_deg = transform.rotation_deg;
+        shape.meta.leaf_transform = GroupTransform {
+            rotation_deg: 0,
+            ..transform
         };
-        let translated = group_bounds
-            .translate(dx, dy)
-            .map_err(|error| ObjectError::Geometry {
-                object: Some(id),
-                error,
-            })?;
-        if let Some(SlideObject::Group(group)) = registry.objects.get_mut(&id) {
-            group.bounds = translated;
-        } else {
-            return Err(ObjectError::NotAGroup(id));
-        }
-        for child in children {
-            translate_subtree(registry, child, dx, dy)?;
-        }
+    } else {
+        child.meta_mut().leaf_transform = transform;
     }
     Ok(())
 }
 
-fn update_ancestor_bounds(registry: &mut ObjectRegistry, id: ObjectId) -> Result<(), ObjectError> {
-    let parents = build_parent_map(&registry.objects);
-    let mut cursor = id;
-    while let Some(&parent) = parents.get(&cursor) {
-        let children = match registry.objects.get(&parent) {
-            Some(SlideObject::Group(group)) => group.children.clone(),
-            _ => return Err(ObjectError::NotAGroup(parent)),
-        };
-        let mut union_bounds: Option<Bounds> = None;
-        for child in &children {
-            let child_bounds = registry
-                .objects
-                .get(child)
-                .and_then(SlideObject::bounds)
-                .ok_or(ObjectError::GroupChildHasNoGeometry {
-                    group: parent,
-                    child: *child,
-                })?;
-            union_bounds = Some(match union_bounds {
-                None => child_bounds,
-                Some(current) => Bounds::union(&current, &child_bounds).map_err(|error| {
-                    ObjectError::Geometry {
-                        object: Some(parent),
-                        error,
-                    }
-                })?,
-            });
-        }
-        let union_bounds = union_bounds.ok_or(ObjectError::EmptyGroup(parent))?;
-        if let Some(SlideObject::Group(group)) = registry.objects.get_mut(&parent) {
-            group.bounds = union_bounds;
+fn group_bounds(
+    objects: &BTreeMap<ObjectId, SlideObject>,
+    parents: &BTreeMap<ObjectId, ObjectId>,
+    group: ObjectId,
+    children: &[ObjectId],
+) -> Result<Bounds, ObjectError> {
+    let geometry = |error| ObjectError::Geometry {
+        object: Some(group),
+        error,
+    };
+    let mut union = None;
+    for &child in children {
+        let entry = objects
+            .get(&child)
+            .ok_or(ObjectError::MissingChild { group, child })?;
+        let missing = ObjectError::GroupChildHasNoGeometry { group, child };
+        let bounds = if let SlideObject::Connector(connector) = entry {
+            let (Some(start), Some(end)) = (connector.start, connector.end) else {
+                return Err(missing);
+            };
+            let endpoint = |anchor| {
+                let p = anchor_in_frame(objects, parents, child, anchor, Some(group))?;
+                Bounds::new(p.x, p.y, 0, 0).map_err(geometry)
+            };
+            Bounds::union(&endpoint(start)?, &endpoint(end)?).map_err(geometry)?
         } else {
-            return Err(ObjectError::NotAGroup(parent));
+            entry.bounds().ok_or(missing)?
+        };
+        union = Some(match union {
+            None => bounds,
+            Some(current) => Bounds::union(&current, &bounds).map_err(geometry)?,
+        });
+    }
+    union.ok_or(ObjectError::EmptyGroup(group))
+}
+
+// A group's box can also depend on a group outside its subtree through
+// an attached endpoint. Evaluate those boxes first and reject circular
+// geometry (including a connector attached to its own enclosing group).
+fn group_order(
+    objects: &BTreeMap<ObjectId, SlideObject>,
+    parents: &BTreeMap<ObjectId, ObjectId>,
+) -> Result<Vec<ObjectId>, ObjectError> {
+    let mut dependents: BTreeMap<ObjectId, Vec<ObjectId>> = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    let mut ready = Vec::new();
+    for (&id, entry) in objects {
+        let SlideObject::Group(group) = entry else {
+            continue;
+        };
+        let mut dependencies = BTreeSet::new();
+        for child in &group.children {
+            match objects.get(child) {
+                Some(SlideObject::Group(_)) => {
+                    dependencies.insert(*child);
+                }
+                Some(SlideObject::Connector(link)) => {
+                    for anchor in [link.start, link.end].into_iter().flatten() {
+                        let ConnectorAnchor::Object { object, .. } = anchor else {
+                            continue;
+                        };
+                        if matches!(objects.get(&object), Some(SlideObject::Group(_))) {
+                            dependencies.insert(object);
+                        }
+                        for parent in target_parents(parents, object, Some(id)) {
+                            if matches!(objects.get(&parent), Some(SlideObject::Group(g))
+                                if g.transform != GroupTransform::default())
+                            {
+                                dependencies.insert(parent);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        cursor = parent;
+        if dependencies.is_empty() {
+            ready.push(id);
+        } else {
+            pending.insert(id, dependencies.len());
+            for dependency in dependencies {
+                dependents.entry(dependency).or_default().push(id);
+            }
+        }
+    }
+    let mut order = Vec::new();
+    while let Some(id) = ready.pop() {
+        order.push(id);
+        for group in dependents.remove(&id).unwrap_or_default() {
+            if let Some(count) = pending.get_mut(&group) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.remove(&group);
+                    ready.push(group);
+                }
+            }
+        }
+    }
+    if let Some((&id, _)) = pending.first_key_value() {
+        return Err(ObjectError::GroupCycle(id));
+    }
+    Ok(order)
+}
+
+fn refresh_group_bounds(registry: &mut ObjectRegistry) -> Result<(), ObjectError> {
+    let parents = build_parent_map(&registry.objects);
+    for id in group_order(&registry.objects, &parents)? {
+        let Some(SlideObject::Group(group)) = registry.objects.get(&id) else {
+            return Err(ObjectError::NotAGroup(id));
+        };
+        let bounds = group_bounds(&registry.objects, &parents, id, &group.children)?;
+        if let Some(SlideObject::Group(group)) = registry.objects.get_mut(&id) {
+            group.bounds = bounds;
+        }
     }
     Ok(())
 }
 
 fn validate_anchor(
     registry: &ObjectRegistry,
+    parents: &BTreeMap<ObjectId, ObjectId>,
     connector: ObjectId,
     anchor: ConnectorAnchor,
 ) -> Result<(), ObjectError> {
-    match anchor {
-        ConnectorAnchor::Free(_) => Ok(()),
-        ConnectorAnchor::Object { object, site_index } => {
-            if object == connector {
-                return Err(ObjectError::SelfAnchor { connector });
-            }
-            let target = registry
-                .objects
-                .get(&object)
-                .ok_or(ObjectError::CrossSlideAnchor {
-                    connector,
-                    expected_slide: registry.slide,
-                    actual_slide: None,
-                    target: object,
-                })?;
-            let bounds = target
-                .bounds()
-                .ok_or(ObjectError::AnchorTargetNotConnectable {
-                    connector,
-                    target: object,
-                })?;
-            if site_index >= CONNECTOR_SITE_COUNT {
-                return Err(ObjectError::InvalidAnchorSite {
-                    connector,
-                    target: object,
-                    site_index,
-                });
-            }
-            bounds
-                .point_at_site(site_index)
-                .map_err(|error| ObjectError::Geometry {
-                    object: Some(connector),
-                    error,
-                })?;
-            Ok(())
+    if let ConnectorAnchor::Object { object, .. } = anchor {
+        if object == connector {
+            return Err(ObjectError::SelfAnchor { connector });
         }
+        if !registry.objects.contains_key(&object) {
+            return Err(ObjectError::CrossSlideAnchor {
+                connector,
+                expected_slide: registry.slide,
+                actual_slide: None,
+                target: object,
+            });
+        }
+        anchor_in_frame(&registry.objects, parents, connector, anchor, None)?;
     }
+    Ok(())
 }
 
 fn validate_visit(
@@ -2151,36 +2291,6 @@ fn validate_visit(
             return Err(ObjectError::GroupDepthExceeded {
                 limit: MAX_GROUP_DEPTH,
             });
-        }
-        let mut union_bounds: Option<Bounds> = None;
-        for child in &group.children {
-            let child_object = registry
-                .objects
-                .get(child)
-                .ok_or(ObjectError::MissingChild {
-                    group: id,
-                    child: *child,
-                })?;
-            let child_bounds =
-                child_object
-                    .bounds()
-                    .ok_or(ObjectError::GroupChildHasNoGeometry {
-                        group: id,
-                        child: *child,
-                    })?;
-            union_bounds = Some(match union_bounds {
-                None => child_bounds,
-                Some(current) => Bounds::union(&current, &child_bounds).map_err(|error| {
-                    ObjectError::Geometry {
-                        object: Some(id),
-                        error,
-                    }
-                })?,
-            });
-        }
-        let union_bounds = union_bounds.ok_or(ObjectError::EmptyGroup(id))?;
-        if union_bounds != group.bounds {
-            return Err(ObjectError::GroupBoundsMismatch { group: id });
         }
         for child in &group.children {
             validate_visit(registry, *child, depth, state)?;
@@ -2236,21 +2346,15 @@ pub fn validate_slide_objects(registry: &ObjectRegistry) -> Result<(), ObjectErr
                 value: meta.reading_order,
             });
         }
+        let degrees = object.transform().rotation_deg;
+        if !(-360..=360).contains(&degrees) {
+            return Err(ObjectError::InvalidRotation {
+                object: key,
+                degrees,
+            });
+        }
         match object {
-            SlideObject::Shape(shape) => {
-                if !(-360..=360).contains(&shape.rotation_deg) {
-                    return Err(ObjectError::InvalidRotation {
-                        object: key,
-                        degrees: shape.rotation_deg,
-                    });
-                }
-            }
-            SlideObject::Group(_) => {}
-            SlideObject::Connector(connector) => {
-                for anchor in [connector.start, connector.end].into_iter().flatten() {
-                    validate_anchor(registry, key, anchor)?;
-                }
-            }
+            SlideObject::Shape(_) | SlideObject::Group(_) | SlideObject::Connector(_) => {}
             SlideObject::Table(table) => {
                 table
                     .validate()
@@ -2330,10 +2434,307 @@ pub fn validate_slide_objects(registry: &ObjectRegistry) -> Result<(), ObjectErr
     for root in roots {
         validate_visit(registry, root, 0, &mut state)?;
     }
-    for &id in registry.objects.keys() {
+    for (&id, entry) in &registry.objects {
         if state.get(&id).copied() != Some(2) {
             return Err(ObjectError::OrphanedChild(id));
         }
+        if let SlideObject::Connector(connector) = entry {
+            for anchor in [connector.start, connector.end].into_iter().flatten() {
+                validate_anchor(registry, &parents, id, anchor)?;
+            }
+        }
+    }
+    for id in group_order(&registry.objects, &parents)? {
+        let Some(SlideObject::Group(group)) = registry.objects.get(&id) else {
+            return Err(ObjectError::NotAGroup(id));
+        };
+        if group_bounds(&registry.objects, &parents, id, &group.children)? != group.bounds {
+            return Err(ObjectError::GroupBoundsMismatch { group: id });
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    const SLIDE: SlideId = SlideId(256);
+
+    fn shape(
+        reg: &mut ObjectRegistry,
+        bounds: Bounds,
+        angle: i32,
+    ) -> Result<ObjectId, ObjectError> {
+        let shape = ShapeObject::new(
+            reg.mint_meta("Shape")?,
+            ShapeGeometry::Custom("arrow".into()),
+            bounds,
+            ShapeFill::None,
+            "",
+        )
+        .with_rotation(angle);
+        reg.insert_object(SlideObject::Shape(shape))
+    }
+
+    fn connector(reg: &mut ObjectRegistry) -> Result<ObjectId, ObjectError> {
+        let link = ConnectorObject::new(reg.mint_meta("Link")?, ConnectorRouting::Straight);
+        reg.insert_object(SlideObject::Connector(link))
+    }
+
+    fn square(x: i64) -> Bounds {
+        Bounds {
+            x,
+            y: 0,
+            w: 100,
+            h: 100,
+        }
+    }
+
+    #[test]
+    fn copy_and_delete_detach_at_rotated_sites() -> Result<(), ObjectError> {
+        for (angle, point) in [
+            (90, Point::new(100, 50)),
+            (-90, Point::new(0, 50)),
+            (45, Point::new(85, 15)),
+        ] {
+            let mut reg = ObjectRegistry::new(SLIDE);
+            let target = shape(&mut reg, square(0), angle)?;
+            let link = connector(&mut reg)?;
+            reg.connect_objects(
+                link,
+                ConnectorEndpoint::object(SLIDE, target, 0),
+                ConnectorEndpoint::free(Point::new(200, 0)),
+            )?;
+            let mut copy = ObjectRegistry::new(SlideId(257));
+            let report = reg.copy_selection_to(&[link], &mut copy)?;
+            assert_eq!(report.diagnostics[0].detached_to, point);
+            assert!(
+                matches!(copy.get(report.id_map[&link]), Some(SlideObject::Connector(c))
+                if c.start == Some(ConnectorAnchor::Free(point)))
+            );
+            assert_eq!(
+                reg.remove_object(target)?.detached_anchors[0].detached_to,
+                point
+            );
+            assert!(matches!(reg.get(link), Some(SlideObject::Connector(c))
+                if c.start == Some(ConnectorAnchor::Free(point))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagram_moves_and_copies_with_attached_and_free_ends() -> Result<(), ObjectError> {
+        let mut reg = ObjectRegistry::new(SLIDE);
+        let a = shape(&mut reg, square(0), 0)?;
+        let b = shape(&mut reg, square(200), 0)?;
+        let link = connector(&mut reg)?;
+        assert_eq!(
+            reg.group_objects(&[a, link]),
+            Err(ObjectError::ObjectHasNoGeometry(link))
+        );
+        reg.connect_objects(
+            link,
+            ConnectorEndpoint::object(SLIDE, a, 1),
+            ConnectorEndpoint::object(SLIDE, b, 3),
+        )?;
+        let group = reg.group_objects(&[a, link, b])?;
+        reg.move_by(group, 20, -10)?;
+        assert_eq!(
+            reg.get(group).and_then(SlideObject::bounds),
+            Some(Bounds {
+                x: 20,
+                y: -10,
+                w: 300,
+                h: 100
+            })
+        );
+        let mut copy = ObjectRegistry::new(SlideId(257));
+        let report = reg.copy_selection_to(&[group], &mut copy)?;
+        assert!(report.diagnostics.is_empty());
+        assert!(
+            matches!(copy.get(report.id_map[&link]), Some(SlideObject::Connector(c))
+            if c.start == Some(ConnectorAnchor::Object { object: report.id_map[&a], site_index: 1 })
+            && c.end == Some(ConnectorAnchor::Object { object: report.id_map[&b], site_index: 3 }))
+        );
+        let detached = reg.copy_selection_to(&[link], &mut copy)?;
+        assert_eq!(detached.diagnostics[0].detached_to, Point::new(120, 40));
+        assert_eq!(detached.diagnostics[1].detached_to, Point::new(220, 40));
+
+        reg.connect_objects(
+            link,
+            ConnectorEndpoint::object(SLIDE, a, 1),
+            ConnectorEndpoint::free(Point::new(400, 110)),
+        )?;
+        reg.move_by(group, -20, 10)?;
+        assert_eq!(
+            reg.get(group).and_then(SlideObject::bounds),
+            Some(Bounds {
+                x: 0,
+                y: 0,
+                w: 380,
+                h: 120
+            })
+        );
+        assert!(matches!(reg.get(link), Some(SlideObject::Connector(c))
+            if c.end == Some(ConnectorAnchor::Free(Point::new(380, 120)))));
+        let before = reg.clone();
+        assert_eq!(
+            reg.connect_objects(
+                link,
+                ConnectorEndpoint::object(SLIDE, group, 0),
+                ConnectorEndpoint::free(Point::default()),
+            ),
+            Err(ObjectError::GroupCycle(group))
+        );
+        assert_eq!(reg, before);
+        reg.ungroup_object(group)?;
+        reg.validate()
+    }
+
+    #[test]
+    fn external_target_updates_connector_group_and_ancestors() -> Result<(), ObjectError> {
+        let mut reg = ObjectRegistry::new(SLIDE);
+        let a = shape(&mut reg, square(0), 0)?;
+        let target = reg.group_objects(&[a])?;
+        let link = connector(&mut reg)?;
+        reg.connect_objects(
+            link,
+            ConnectorEndpoint::object(SLIDE, target, 1),
+            ConnectorEndpoint::free(Point::default()),
+        )?;
+        let inner = reg.group_objects(&[link])?;
+        let outer = reg.group_objects(&[inner])?;
+        reg.move_by(a, 200, 0)?;
+        let expected = Some(Bounds {
+            x: 0,
+            y: 0,
+            w: 300,
+            h: 50,
+        });
+        assert_eq!(reg.get(outer).and_then(SlideObject::bounds), expected);
+        reg.remove_object(target)?;
+        assert_eq!(reg.get(inner).and_then(SlideObject::bounds), expected);
+        reg.validate()
+    }
+
+    #[test]
+    fn ungroup_mirrors_children_and_preserves_sites() -> Result<(), ObjectError> {
+        let mut reg = ObjectRegistry::new(SLIDE);
+        let a = shape(&mut reg, square(0), 90)?;
+        let b = shape(
+            &mut reg,
+            Bounds {
+                x: 260,
+                y: 0,
+                w: 40,
+                h: 60,
+            },
+            0,
+        )?;
+        let meta = reg.mint_meta("Flipped")?;
+        let group = reg.insert_object(SlideObject::Group(GroupObject {
+            meta,
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                w: 300,
+                h: 100,
+            },
+            children: vec![a, b],
+            transform: GroupTransform {
+                flip_horizontal: true,
+                ..GroupTransform::default()
+            },
+        }))?;
+        let link = connector(&mut reg)?;
+        reg.connect_objects(
+            link,
+            ConnectorEndpoint::object(SLIDE, a, 0),
+            ConnectorEndpoint::object(SLIDE, group, 1),
+        )?;
+        let mut copy = ObjectRegistry::new(SlideId(257));
+        let before = reg.copy_selection_to(&[link], &mut copy)?;
+        assert_eq!(before.diagnostics[0].detached_to, Point::new(200, 50));
+        let report = reg.ungroup_object(group)?;
+        assert_eq!(report.detached_anchors[0].detached_to, Point::new(0, 50));
+        assert_eq!(reg.get(a).and_then(SlideObject::bounds), Some(square(200)));
+        assert_eq!(
+            reg.get(b).and_then(SlideObject::bounds),
+            Some(Bounds {
+                x: 0,
+                y: 0,
+                w: 40,
+                h: 60
+            })
+        );
+        assert!(matches!(reg.get(a), Some(SlideObject::Shape(s)) if s.rotation_deg == -90));
+        assert!(reg
+            .get(b)
+            .is_some_and(|child| child.transform().flip_horizontal));
+        let after = reg.copy_selection_to(&[link], &mut copy)?;
+        assert_eq!(
+            after.diagnostics[0].detached_to,
+            before.diagnostics[0].detached_to
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_rotation_is_composed_once_and_moves_free_ends() -> Result<(), ObjectError> {
+        let mut reg = ObjectRegistry::new(SLIDE);
+        let a = shape(&mut reg, square(0), 30)?;
+        let inner = reg.group_objects(&[a])?;
+        let link = connector(&mut reg)?;
+        reg.connect_objects(
+            link,
+            ConnectorEndpoint::object(SLIDE, a, 1),
+            ConnectorEndpoint::free(Point::new(300, 50)),
+        )?;
+        let outer = reg.group_objects(&[inner, link])?;
+        if let Some(SlideObject::Group(group)) = reg.get_mut(outer) {
+            group.transform.rotation_deg = 90;
+        }
+        reg.ungroup_object(outer)?;
+        assert!(matches!(reg.get(inner), Some(SlideObject::Group(g))
+            if g.transform.rotation_deg == 90));
+        assert!(matches!(reg.get(link), Some(SlideObject::Connector(c))
+            if c.end == Some(ConnectorAnchor::Free(Point::new(150, 200)))));
+        reg.ungroup_object(inner)?;
+        let expected = Bounds {
+            y: -100,
+            ..square(100)
+        };
+        assert!(matches!(reg.get(a), Some(SlideObject::Shape(s))
+            if s.rotation_deg == 120 && s.bounds == expected));
+        reg.validate()
+    }
+
+    #[test]
+    fn ungroup_overflow_rolls_back_every_child() -> Result<(), ObjectError> {
+        let mut reg = ObjectRegistry::new(SLIDE);
+        let a = shape(&mut reg, square(i64::MAX - 100), 0)?;
+        let b = shape(
+            &mut reg,
+            Bounds {
+                y: 400,
+                ..square(i64::MAX - 100)
+            },
+            0,
+        )?;
+        let group = reg.group_objects(&[a, b])?;
+        if let Some(SlideObject::Group(g)) = reg.get_mut(group) {
+            g.transform.rotation_deg = -90;
+        }
+        let before = reg.clone();
+        assert_eq!(
+            reg.ungroup_object(group),
+            Err(ObjectError::Geometry {
+                object: Some(b),
+                error: GeometryError::Overflow,
+            })
+        );
+        assert_eq!(reg, before);
+        Ok(())
+    }
 }
