@@ -198,6 +198,7 @@ pub mod toc_footnote_plan;
 pub mod tracked_changes;
 pub mod tracked_changes_guard;
 mod wordml;
+pub mod wordset_compat_gate;
 
 #[cfg(test)]
 mod proptest_test;
