@@ -32,3 +32,5 @@ include!("../../native-shared/native_impl.rs");
 // behavior.
 #[cfg(test)]
 mod host_lane_tests;
+#[cfg(test)]
+mod suite_registry_fence_tests;
