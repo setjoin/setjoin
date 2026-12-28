@@ -43,8 +43,20 @@ Graph contact vCards carry the immutable contact ID as their UID. Calendar
 events use the ID returned by `jmap_calendar_event_set_create`. EWS supports
 HTTPS Basic authentication when the server offers it, directly or after a
 Negotiate or NTLM challenge. Discovery skips only missing optional folders
-and propagates other provider errors (#317). Imported mail stores the sender
+and propagates other provider errors (#317). EWS walks the folder hierarchy
+with `FindFolder` and resolves distinguished names for legacy cursors. Within
+each folder the connector tracks fingerprints of consumed SyncState tokens,
+including the restored token. Non-final pages stop on a repeated token or
+when the history reaches 100,000 entries. A final page may echo its input.
+Imported mail stores the sender
 address and display name in their respective columns (#638, #221).
+
+An EWS calendar item must have one `t:UID` matching its iCalendar master.
+Validate unfolded event lines outside alarms. Reject RDATE, invalid zones,
+quoted start/end TZIDs and unsupported time parameters. Keep the original
+slot for detached events and exclusions. A UTC exception retains the master
+display zone and its projected sequence is at least the master's sequence.
+Project exceptions in the same transaction as the master receipt.
 
 Run `migration_providers::` and `migration_runner::` in `suite_serial_platform`
 with the assigned PostgreSQL fixture. The runner uses a TLS client pinned to

@@ -88,13 +88,19 @@ impl Fx {
             ),
             (b.user, "cancelled", 1, "{}", "[]", false),
         ] {
+            let (source, progress) = if label == "fenced" && user == a.user {
+                // Even an unreadable fence must survive administrative deletion.
+                ("ews", r#"{"ewsFenceV2":null}"#)
+            } else {
+                ("imap", progress)
+            };
             let id: i64 = c
                 .query_one(
                     "INSERT INTO migration_jobs (user_id,source_type,status,progress,error_log,created_at,started_at,completed_at,target_mailbox_id) \
-                     VALUES ($1,'imap',$2,$3::text::jsonb,$4::text::jsonb,now()-($5||' hours')::interval, \
+                     VALUES ($1,$8,$2,$3::text::jsonb,$4::text::jsonb,now()-($5||' hours')::interval, \
                      CASE WHEN $6 THEN now()-($5||' hours')::interval+interval '1 minute' END, \
                      CASE WHEN $2<>'cancelled' THEN now()-($5||' hours')::interval+interval '2 minutes' END,$7) RETURNING id",
-                    &[&user, &status, &progress, &errors, &hours.to_string(), &started, &if user == a.user { Some(a.mailbox) } else { Some(b.mailbox) }],
+                    &[&user, &status, &progress, &errors, &hours.to_string(), &started, &if user == a.user { Some(a.mailbox) } else { Some(b.mailbox) }, &source],
                 )
                 .await?
                 .get(0);

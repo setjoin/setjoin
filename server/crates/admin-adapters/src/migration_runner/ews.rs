@@ -6,7 +6,12 @@ use super::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Clone, Default)]
 pub struct EwsConfig {
@@ -49,7 +54,7 @@ pub struct EwsConnector {
     folder: usize,
     states: BTreeMap<String, String>,
     legacy: BTreeMap<String, String>,
-    reset: bool,
+    seen_states: BTreeSet<[u8; 32]>,
 }
 impl EwsConnector {
     fn validate(cfg: &EwsConfig) -> Result<(), String> {
@@ -90,11 +95,10 @@ impl EwsConnector {
             folder: 0,
             states: BTreeMap::new(),
             legacy: BTreeMap::new(),
-            reset: false,
+            seen_states: BTreeSet::new(),
         })
     }
     pub fn identity(&self) -> Result<(String, String), String> {
-        use sha2::{Digest, Sha256};
         let mut selector = self.cfg.impersonate_as.trim();
         if selector.is_empty() {
             selector = self.cfg.username.trim();
@@ -114,10 +118,13 @@ impl EwsConnector {
         legacy: &BTreeMap<String, String>,
         durable: &[(String, String, Value)],
     ) -> Result<(), String> {
-        if !legacy.values().all(|state| !state.trim().is_empty()) {
+        if self.folders.is_some() {
+            return Err("cannot restore EWS checkpoints after discovery".into());
+        }
+        if !legacy.values().all(|state| valid_state(state)) {
             return Err("invalid legacy EWS sync state".into());
         }
-        self.legacy = legacy.clone();
+        let mut states = BTreeMap::new();
         for (scope, kind, v) in durable {
             if kind != "ews_sync_state" {
                 return Err(format!(
@@ -126,14 +133,19 @@ impl EwsConnector {
                     super::imap::go_quote(kind)
                 ));
             }
-            let value = v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            let value = v.as_str().filter(|s| valid_state(s)).ok_or_else(|| {
                 format!(
                     "restore EWS checkpoint {}: invalid sync state",
                     super::imap::go_quote(scope)
                 )
             })?;
-            self.states.insert(scope.clone(), value.into());
+            validate_id(scope)?;
+            if states.insert(scope.clone(), value.into()).is_some() {
+                return Err("duplicate EWS checkpoint".into());
+            }
         }
+        self.states = states;
+        self.legacy = legacy.clone();
         Ok(())
     }
     fn envelope(&self, body: &str) -> String {
@@ -376,7 +388,7 @@ impl EwsConnector {
         else {
             return Ok(None);
         };
-        loop {
+        {
             let previous = self
                 .states
                 .get(&folder.id)
@@ -404,19 +416,12 @@ impl EwsConnector {
                     "ErrorInvalidSyncStateData" | "ErrorInvalidWatermark"
                 )
             {
-                if !previous.is_empty() && !self.reset {
-                    self.states.remove(&folder.id);
-                    self.reset = true;
-                    continue;
-                }
-                return Err("EWS SyncState is invalid or expired".into());
+                return Err("EWS SyncState is invalid or expired; full resync required".into());
             }
             message.success()?;
             let state = message.value("m:SyncState")?.to_owned();
             let last = boolean(message.value("m:IncludesLastItemInRange")?)?;
-            if !last && state == previous {
-                return Err("EWS sync page did not advance".into());
-            }
+            check_page_state(&mut self.seen_states, previous, &state, last)?;
             let changes = sync_changes(&message)?;
             let fetch: Vec<_> = changes
                 .iter()
@@ -425,21 +430,7 @@ impl EwsConnector {
                 .collect();
             let mut fetched = Vec::with_capacity(fetch.len());
             for ids in fetch.chunks(50) {
-                let body = get_items(ids, folder.kind);
-                let response = self
-                    .soap(&body)
-                    .await
-                    .map_err(|e| format!("GetItem delta: {e}"))?;
-                let items = parse_items(&response, folder.kind)?;
-                if items.len() != ids.len() {
-                    return Err("unexpected EWS GetItem response count".into());
-                }
-                for (id, item) in ids.iter().zip(items) {
-                    if item.object_id != *id {
-                        return Err("EWS GetItem id mismatch".into());
-                    }
-                    fetched.push(item);
-                }
+                fetched.extend(self.fetch_items(ids, folder.kind).await?);
             }
             let mut fetched = fetched.into_iter();
             let mut items = Vec::with_capacity(changes.len());
@@ -459,11 +450,11 @@ impl EwsConnector {
             }
             self.states.insert(folder.id.clone(), state.clone());
             if last {
+                self.seen_states.clear();
                 self.folder += 1;
-                self.reset = false;
             }
             let legacy_scope = format!("folder:{}", folder.id);
-            return Ok(Some(Batch {
+            Ok(Some(Batch {
                 items,
                 checkpoint: Checkpoint::Delta {
                     scope: folder.id,
@@ -472,9 +463,67 @@ impl EwsConnector {
                     value: json!(state),
                     legacy: json!({"delta": {legacy_scope: state}}),
                 },
-            }));
+            }))
         }
     }
+
+    async fn fetch_items(&self, ids: &[&str], kind: ItemKind) -> Result<Vec<SourceItem>, String> {
+        let mut slots: Vec<Option<SourceItem>> = ids.iter().map(|_| None).collect();
+        for attempt in 0..3 {
+            let pending: Vec<_> = ids
+                .iter()
+                .zip(&slots)
+                .filter_map(|(&id, item)| item.is_none().then_some(id))
+                .collect();
+            let response = self
+                .soap(&get_items(&pending, kind))
+                .await
+                .map_err(|e| format!("GetItem delta: {e}"))?;
+            let hint = merge_items(ids, &mut slots, &response, kind)?;
+            if slots.iter().all(Option::is_some) {
+                return Ok(slots.into_iter().flatten().collect());
+            }
+            if attempt < 2 {
+                let delay = Duration::from_secs(1 << attempt).max(hint);
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Err("EWS GetItem retry budget exhausted".into())
+    }
+}
+
+fn check_page_state(
+    seen: &mut BTreeSet<[u8; 32]>,
+    previous: &str,
+    state: &str,
+    last: bool,
+) -> Result<(), String> {
+    if !valid_state(state) {
+        return Err("invalid EWS SyncState".into());
+    }
+    if !last {
+        // Remember the input, including a restored cursor. The candidate
+        // remains retryable if GetItem fails before this page is delivered.
+        if !previous.is_empty() {
+            seen.insert(Sha256::digest(previous).into());
+        }
+        let next: [u8; 32] = Sha256::digest(state).into();
+        if seen.contains(&next) {
+            return Err("EWS sync page did not advance".into());
+        }
+        if seen.len() >= 100_000 {
+            return Err("EWS folder sync page limit exceeded".into());
+        }
+    }
+    Ok(())
+}
+
+fn valid_state(state: &str) -> bool {
+    !state.is_empty()
+        && state.len() <= super::delta_checkpoint::MAX_CURSOR_BYTES
+        && state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
 }
 pub(super) async fn bounded(
     mut response: reqwest::Response,
@@ -636,6 +685,8 @@ fn get_items(ids: &[&str], kind: ItemKind) -> String {
         "<t:FieldURI FieldURI=\"message:IsRead\"/><t:FieldURI FieldURI=\"item:Flag\"/>\
          <t:FieldURI FieldURI=\"item:Categories\"/><t:FieldURI FieldURI=\"item:DateTimeReceived\"/>\
          <t:FieldURI FieldURI=\"item:DateTimeSent\"/>"
+    } else if kind == ItemKind::Calendar {
+        r#"<t:FieldURI FieldURI="calendar:UID"/>"#
     } else {
         ""
     };
@@ -680,58 +731,120 @@ fn mail_properties(item: &mut SourceItem, node: &Element) -> Result<(), String> 
     )
 }
 
-fn parse_items(response: &str, kind: ItemKind) -> Result<Vec<SourceItem>, String> {
-    let mut items = Vec::new();
-    for message in messages(response, "GetItem")? {
-        message.success()?;
-        let [node] = message.child("m:Items")?.children.as_slice() else {
-            return Err("invalid EWS item count".into());
-        };
-        let actual = match node.name.as_str() {
-            "t:Message"
-            | "t:MeetingMessage"
-            | "t:MeetingRequest"
-            | "t:MeetingResponse"
-            | "t:MeetingCancellation"
-            | "t:PostItem" => ItemKind::Mail,
-            "t:CalendarItem" => ItemKind::Calendar,
-            "t:Contact" => ItemKind::Contact,
-            _ => return Err("invalid EWS item type".into()),
-        };
-        if actual != kind {
-            return Err("EWS item type disagrees with folder".into());
-        }
-        let mut item = empty(kind);
-        let field = node.child("t:ItemId")?;
-        let id = field.attr("Id")?;
-        validate_id(id)?;
-        item.object_id = id.into();
-        item.version = field.attr("ChangeKey")?.into();
-        validate_id(&item.version)?;
-        let payload = node.value("t:MimeContent")?;
-        let compact: Vec<_> = payload
-            .bytes()
-            .filter(|&b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
-            .collect();
-        let raw = STANDARD
-            .decode(compact)
-            .map_err(|_| "invalid EWS MIME base64")?;
-        match kind {
-            ItemKind::Mail => {
-                validate_mail(&raw)?;
-                mail_properties(&mut item, node)?;
-                item.raw = raw;
-            }
-            ItemKind::Calendar => {
-                item.ics = String::from_utf8(raw).map_err(|_| "invalid EWS calendar encoding")?
-            }
-            ItemKind::Contact => {
-                item.vcf = String::from_utf8(raw).map_err(|_| "invalid EWS contact encoding")?
-            }
-        }
-        items.push(item);
+fn merge_items(
+    ids: &[&str],
+    slots: &mut [Option<SourceItem>],
+    response: &str,
+    kind: ItemKind,
+) -> Result<Duration, String> {
+    let mut backoff = Duration::ZERO;
+    let replies = messages(response, "GetItem")?;
+    if ids.len() != slots.len()
+        || replies.len() != slots.iter().filter(|item| item.is_none()).count()
+    {
+        return Err("unexpected EWS GetItem response count".into());
     }
-    Ok(items)
+    for ((id, slot), message) in ids
+        .iter()
+        .zip(slots)
+        .filter(|(_, slot)| slot.is_none())
+        .zip(replies)
+    {
+        if message.attr("ResponseClass")? == "Error" {
+            match message.value("m:ResponseCode")? {
+                "ErrorInternalServerTransientError"
+                | "ErrorTimeoutExpired"
+                | "ErrorMailboxStoreUnavailable" => continue,
+                "ErrorServerBusy" => {
+                    if let Some(xml) = message.optional("m:MessageXml")? {
+                        for value in &xml.children {
+                            if value.name == "t:Value"
+                                && value.attr("Name")? == "BackOffMilliseconds"
+                            {
+                                let millis = value
+                                    .scalar()?
+                                    .parse::<u64>()
+                                    .map_err(|_| "invalid EWS backoff")?;
+                                if millis > 30_000 {
+                                    return Err("EWS backoff exceeds retry budget".into());
+                                }
+                                backoff = backoff.max(Duration::from_millis(millis));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => return Err("EWS GetItem failed".into()),
+            }
+        }
+        let item = parse_item(message, kind)?;
+        if item.object_id != *id {
+            return Err("EWS GetItem id mismatch".into());
+        }
+        *slot = Some(item);
+    }
+    Ok(backoff)
+}
+
+#[cfg(test)]
+fn parse_items(response: &str, kind: ItemKind) -> Result<Vec<SourceItem>, String> {
+    messages(response, "GetItem")?
+        .into_iter()
+        .map(|m| parse_item(m, kind))
+        .collect()
+}
+
+fn parse_item(message: Element, kind: ItemKind) -> Result<SourceItem, String> {
+    message.success()?;
+    let [node] = message.child("m:Items")?.children.as_slice() else {
+        return Err("invalid EWS item count".into());
+    };
+    let actual = match node.name.as_str() {
+        "t:Message"
+        | "t:MeetingMessage"
+        | "t:MeetingRequest"
+        | "t:MeetingResponse"
+        | "t:MeetingCancellation"
+        | "t:PostItem" => ItemKind::Mail,
+        "t:CalendarItem" => ItemKind::Calendar,
+        "t:Contact" => ItemKind::Contact,
+        _ => return Err("invalid EWS item type".into()),
+    };
+    if actual != kind {
+        return Err("EWS item type disagrees with folder".into());
+    }
+    let mut item = empty(kind);
+    let field = node.child("t:ItemId")?;
+    let id = field.attr("Id")?;
+    validate_id(id)?;
+    item.object_id = id.into();
+    item.version = field.attr("ChangeKey")?.into();
+    validate_id(&item.version)?;
+    let payload = node.value("t:MimeContent")?;
+    let compact: Vec<_> = payload
+        .bytes()
+        .filter(|&b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        .collect();
+    let raw = STANDARD
+        .decode(compact)
+        .map_err(|_| "invalid EWS MIME base64")?;
+    match kind {
+        ItemKind::Mail => {
+            validate_mail(&raw)?;
+            mail_properties(&mut item, node)?;
+            item.raw = raw;
+        }
+        ItemKind::Calendar => {
+            item.ics = String::from_utf8(raw).map_err(|_| "invalid EWS calendar encoding")?;
+            if node.value("t:UID")? != super::ews_series::parse(&item.ics)?.master.uid {
+                return Err("EWS calendar UID mismatch".into());
+            }
+        }
+        ItemKind::Contact => {
+            item.vcf = String::from_utf8(raw).map_err(|_| "invalid EWS contact encoding")?
+        }
+    }
+    Ok(item)
 }
 
 fn challenge_target(bytes: &[u8]) -> Option<String> {
@@ -825,6 +938,72 @@ mod tests {
     }
 
     const RAW: &[u8] = b"Subject: example\r\n\r\nbody";
+
+    #[test]
+    fn partial_get_item_retry_keeps_first_success_and_rejects_replacement() -> Result<(), String> {
+        let ids = ["m&1", "second"];
+        let mut slots = [None, None];
+        let partial = mail(RAW).replace(
+            "</m:ResponseMessages>",
+            r#"
+            <m:GetItemResponseMessage ResponseClass="Error">
+              <m:ResponseCode>ErrorTimeoutExpired</m:ResponseCode>
+            </m:GetItemResponseMessage></m:ResponseMessages>"#,
+        );
+        let busy = partial.replace("ErrorTimeoutExpired</m:ResponseCode>",
+            r#"ErrorServerBusy</m:ResponseCode><m:MessageXml><t:Value Name="BackOffMilliseconds">4700</t:Value></m:MessageXml>"#);
+        assert_eq!(
+            merge_items(&ids, &mut slots, &busy, ItemKind::Mail)?,
+            Duration::from_millis(4700)
+        );
+        assert!(matches!(&slots, [Some(_), None]));
+        assert!(merge_items(&ids, &mut slots, &mail(RAW), ItemKind::Mail).is_err());
+        let other = b"Subject: other\r\n\r\nother";
+        let retry = mail(other).replace("m&amp;1", "second");
+        merge_items(&ids, &mut slots, &retry, ItemKind::Mail)?;
+        assert!(matches!(&slots, [Some(a), Some(b)] if a.raw == RAW && b.raw == other.as_slice()));
+        assert!(merge_items(&ids, &mut slots, &retry, ItemKind::Mail).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_states_reject_cycles_but_allow_fetch_retry_and_final_echo() -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        check_page_state(&mut seen, "A", "B", false)?;
+        check_page_state(&mut seen, "A", "B", false)?;
+        assert!(check_page_state(&mut seen, "B", "A", false).is_err());
+        assert!(check_page_state(&mut seen, "B", "B", false).is_err());
+        check_page_state(&mut seen, "B", "C", false)?;
+        assert!(check_page_state(&mut seen, "C", "A", false).is_err());
+        check_page_state(&mut seen, "C", "C", true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_item_checks_ews_uid_against_icalendar() {
+        let raw="BEGIN:VEVENT\r\nUID:source@example\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T100000Z\r\nEND:VEVENT\r\n";
+        let response = soap(
+            "GetItem",
+            &format!(
+                r#"<m:Items><t:CalendarItem>
+            <t:ItemId Id="opaque" ChangeKey="1"/><t:UID>source@example</t:UID>
+            <t:MimeContent>{}</t:MimeContent></t:CalendarItem></m:Items>"#,
+                STANDARD.encode(raw)
+            ),
+        );
+        assert!(get_items(&["opaque"], ItemKind::Calendar).contains("calendar:UID"));
+        assert!(parse_items(&response, ItemKind::Calendar).is_ok());
+        assert!(parse_items(
+            &response.replace("<t:UID>source@example</t:UID>", ""),
+            ItemKind::Calendar
+        )
+        .is_err());
+        assert!(parse_items(
+            &response.replace("source@example", "different"),
+            ItemKind::Calendar
+        )
+        .is_err());
+    }
 
     #[test]
     fn get_item_preserves_read_flag_labels_and_both_dates() {

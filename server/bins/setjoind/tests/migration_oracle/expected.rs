@@ -54,7 +54,7 @@ impl Call<'_> {
             "jobs" | "job-get" => self.jobs(reply, &expected["jobs"])?,
             "job-delete" if self.label == "invalid" => problem(reply, 400, "invalid job id")?,
             "job-delete" => {
-                if self.label == "missing" || self.attempt != 0 {
+                if matches!(self.label, "missing" | "fenced") || self.attempt != 0 {
                     problem(reply, 404, "job not found")?;
                 } else {
                     reply.api(REQUEST_ID, 204, None, &[])?;

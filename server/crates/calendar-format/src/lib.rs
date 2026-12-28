@@ -89,7 +89,9 @@ pub fn split_components(data: &str) -> Vec<String> {
     components
 }
 
-fn unfold(data: &str) -> Vec<String> {
+/// Return logical content lines using the same continuation handling as
+/// parse_objects, including feeds with LF-only line endings.
+pub fn unfold(data: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in data.split('\n') {
         let line = line.trim_end_matches('\r');
