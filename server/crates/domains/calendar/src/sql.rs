@@ -487,16 +487,18 @@ pub const DAV_OVERRIDES: SqlContract = SqlContract {
 
 // A bounded REPORT matches effective occurrences, but the resource and ETag
 // belong to the master. Expand the owned calendar once, even for many series.
+// Keep the ownership CTE inside the SELECT admitted by the scoped read pool.
 pub const DAV_EVENTS: SqlContract = SqlContract {
     id: "calendar.dav.events",
     domain: "calendar",
-    sql: "WITH owned AS ( \
+    sql: "SELECT to_jsonb(resource)::text FROM ( \
+          WITH owned AS ( \
               SELECT c.id, NULLIF($3,'')::timestamptz AS range_start, \
                      NULLIF($4,'')::timestamptz AS range_end \
                 FROM calendars c JOIN mailboxes mb ON mb.id = c.mailbox_id \
                WHERE c.id = $1 AND mb.user_id = $2 \
           ) \
-          SELECT to_jsonb(ce)::text \
+          SELECT ce.* \
             FROM owned c JOIN calendar_events ce ON ce.calendar_id = c.id \
            WHERE ce.recurrence_override IS NULL \
              AND CASE WHEN c.range_start IS NULL AND c.range_end IS NULL THEN TRUE \
@@ -513,7 +515,7 @@ pub const DAV_EVENTS: SqlContract = SqlContract {
                  ) \
                  ELSE ce.end_at > c.range_start AND ce.start_at < c.range_end \
                  END \
-           ORDER BY ce.start_at LIMIT $5",
+          ) AS resource ORDER BY resource.start_at LIMIT $5",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -1318,6 +1320,11 @@ mod tests {
             .await?;
         assert!(saved.get::<_, bool>(0));
         tx.rollback().await
+    }
+
+    #[test]
+    fn dav_events_is_admitted_by_the_user_read_pipeline() {
+        assert_eq!(setjoin_pg::statement::admit_select(DAV_EVENTS.sql), Ok(()));
     }
 
     #[tokio::test]
