@@ -758,7 +758,7 @@ fn reconcile_page<'a>(
     plan: sync::SyncPlan<'a>,
     options: air::SyncOptions,
     mut server: BTreeMap<&'a str, bool>,
-    mut responses: Vec<Node<'a>>,
+    initial_responses: Vec<Node<'a>>,
 ) -> Result<(Vec<u8>, ItemCommit<'a>)> {
     let collection = &snapshot.collection;
     let id = collection.collection_id;
@@ -770,6 +770,8 @@ fn reconcile_page<'a>(
         now: snapshot.now,
     };
     let mut adds = Vec::new();
+    // Add responses borrow locally assigned IDs only until encoding.
+    let mut responses: Vec<Node<'_>> = initial_responses;
     let mut targets = BTreeSet::new();
     for action in plan.actions {
         match action {
