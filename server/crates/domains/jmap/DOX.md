@@ -252,7 +252,12 @@ Empty error details are omitted by the JMAP problem encoder.
 ## Discovery and HTTP peripherals (#316)
 
 Session discovery reads capabilities, configuration and the actor's
-delegations. Native device registration uses `jmap_session_device_register`.
+delegations. A mailbox with only `full_access` stays listed with
+`delegateGrants` and `isReadOnly: false`. Advertising delegated submission
+and `inlineDelegatedSubmission` requires `send_as` or `send_on_behalf`.
+Only `send_as` populates `sendAsAliases`.
+
+Native device registration uses `jmap_session_device_register`.
 Tests check the device timestamp
 and the effective offline policy returned for a registered device.
 An unresolved commit returns 503 without a lookup ID.
