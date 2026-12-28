@@ -136,7 +136,7 @@ pub(crate) fn apply_schema(conn: &Connection) -> Result<(), OfflineError> {
 /// releases it on process exit even if the empty file remains. No clock or
 /// transport deadline can cause a live submission to be recovered early.
 struct SubmissionClaim {
-    _lock: File,
+    lock: File,
     path: PathBuf,
 }
 
@@ -146,16 +146,21 @@ impl SubmissionClaim {
     fn try_acquire(tx: &Transaction<'_>, operation: &str) -> Result<Option<Self>, OfflineError> {
         let failure =
             |err: std::io::Error| OfflineError::Database(format!("A02 submission lock: {err}"));
-        // operation_id is unique within this database. Never use a caller's
-        // queue ID, an owner name or raw database content as a path component.
+        // Use a bounded sibling name even for a database near NAME_MAX. A
+        // filename cannot contain NUL, so the basename and operation ID have
+        // an unambiguous boundary, including for copies in the same directory.
         let database = tx.path().filter(|path| !path.is_empty()).ok_or_else(|| {
             OfflineError::Database("A02 submission requires a file-backed store".into())
         })?;
-        let mut path = fs::canonicalize(database)
-            .map_err(failure)?
-            .into_os_string();
-        path.push(format!("-a02-{}.lock", sha256_hex(operation.as_bytes())));
-        let path = PathBuf::from(path);
+        let database = fs::canonicalize(database).map_err(failure)?;
+        let basename = database.file_name().ok_or_else(|| {
+            OfflineError::Database("A02 submission requires a database filename".into())
+        })?;
+        let mut hash = Sha256::new();
+        hash.update(basename.as_encoded_bytes());
+        hash.update([0]);
+        hash.update(operation.as_bytes());
+        let path = database.with_file_name(format!(".a02-{}.lock", hex::encode(hash.finalize())));
         let file = match File::create_new(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -174,20 +179,31 @@ impl SubmissionClaim {
             Err(err) => return Err(failure(err)),
         };
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _lock: file, path })),
+            Ok(()) => Ok(Some(Self { lock: file, path })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(err) => Err(OfflineError::Database(format!(
                 "A02 submission lock: {err}"
             ))),
         }
     }
-}
 
-impl Drop for SubmissionClaim {
-    fn drop(&mut self) {
-        // Only remove an empty marker while holding its lock. A failed
-        // unlink cannot confer liveness on the next open.
-        if fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+    // Never unlink from Drop. If the transport unwinds or settlement cannot
+    // begin, closing the handle leaves an unlocked marker for the next opener.
+    // Only a writer holding BEGIN IMMEDIATE may change the marker namespace.
+    fn remove_under_write(self, _writer: &Transaction<'_>) {
+        if !fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+            return;
+        }
+        // A replacement empty file must survive cleanup. An independent open
+        // of our marker is blocked precisely until we release our first lock.
+        // Other participating openers cannot race us while we own the writer.
+        let Ok(probe) = File::options().read(true).write(true).open(&self.path) else {
+            return;
+        };
+        if !matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            return;
+        }
+        if self.lock.unlock().is_ok() && probe.try_lock().is_ok() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -223,8 +239,9 @@ pub(crate) fn recover_interrupted_submissions(tx: &Transaction<'_>) -> Result<()
         })
         .optional()?
     {
-        if let Some(_claim) = SubmissionClaim::try_acquire(tx, &operation)? {
+        if let Some(claim) = SubmissionClaim::try_acquire(tx, &operation)? {
             recover.execute(params![owner, account, queue, operation])?;
+            claim.remove_under_write(tx);
         }
         cursor = operation;
     }
@@ -1653,10 +1670,6 @@ impl A02Session {
         // re-check access BEFORE reading/returning protected item data.
         self.with_store(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
-            // BEGIN IMMEDIATE now excludes recovery. Remove the marker before
-            // committing a terminal state. If settlement fails, the next open
-            // will correctly treat the interrupted submission as uncertain.
-            drop(claim);
             match outcome {
                 SubmitOutcome::Confirmed {
                     receipt_id,
@@ -1685,6 +1698,7 @@ impl A02Session {
                             params![now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
                         assert_single_change(changed, "attempt_send_queued integrity mismatch")?;
+                        claim.remove_under_write(&tx);
                         tx.commit()?;
                         return Err(A02Error::Integrity(
                             "submit receipt integrity mismatch".into(),
@@ -1716,6 +1730,7 @@ impl A02Session {
                     assert_single_change(changed, "attempt_send_queued rejected")?;
                 }
             }
+            claim.remove_under_write(&tx);
             tx.commit()?;
             self.read_settlement(conn, queue_id, &operation_id, now_ms, &sender_mailbox_id)
         })
@@ -2036,7 +2051,10 @@ mod tests {
         result
     }
 
-    struct ClaimProbe<'a>(&'a A02Session);
+    struct ClaimProbe<'a> {
+        session: &'a A02Session,
+        competing_writer: Option<&'a OfflineCore>,
+    }
 
     impl A02Transport for ClaimProbe<'_> {
         fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
@@ -2049,19 +2067,25 @@ mod tests {
 
         fn submit(&self, _: &A02SubmitRequest) -> SubmitOutcome {
             assert_eq!(
-                self.0.get_outbox("q", 2).unwrap().unwrap().state,
+                self.session.get_outbox("q", 2).unwrap().unwrap().state,
                 A02OutboxState::Submitting
             );
+            if let Some(writer) = self.competing_writer {
+                writer
+                    .a01_with_conn(|conn| {
+                        conn.execute_batch("BEGIN IMMEDIATE")?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
             SubmitOutcome::UnknownLostResponse
         }
     }
 
-    #[test]
-    fn a02_retirement_is_blocked_through_queue_and_claim_commits() {
-        let dir = tempfile::tempdir().unwrap();
+    fn draft_session(dir: &tempfile::TempDir) -> (A02Session, Arc<GuardCore>) {
         let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let guard = GuardCore::new_with_key(path("guard.db"), [7; 32]).unwrap();
-        let core = OfflineCore::for_shell(guard);
+        let core = OfflineCore::for_shell(guard.clone());
         core.open_store("mail".into(), path("mail.db"), "standard".into())
             .unwrap();
         let owner = core
@@ -2089,14 +2113,77 @@ mod tests {
             attachments: vec![],
         };
         session.save_draft(&draft, 2).unwrap();
+        (session, guard)
+    }
+
+    #[test]
+    fn a02_retirement_is_blocked_through_queue_and_claim_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _) = draft_session(&dir);
         let queue = retire_at_next_commit(&session);
         session.queue_send("draft", "q", 2).unwrap();
         assert!(queue.try_recv().unwrap());
 
         let claim = retire_at_next_commit(&session);
-        session
-            .attempt_send_queued("q", &ClaimProbe(&session), 2)
-            .unwrap();
+        let probe = ClaimProbe {
+            session: &session,
+            competing_writer: None,
+        };
+        session.attempt_send_queued("q", &probe, 2).unwrap();
         assert!(claim.try_recv().unwrap());
+    }
+
+    #[test]
+    fn a02_failed_settlement_begin_leaves_cleanup_to_the_next_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, guard) = draft_session(&dir);
+        let open = || {
+            let other = OfflineCore::for_shell(guard.clone());
+            let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+            other
+                .open_store("mail".into(), path, "standard".into())
+                .unwrap();
+            other
+        };
+        session.queue_send("draft", "q", 2).unwrap();
+        session
+            .with_store(|conn| {
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+                Ok(())
+            })
+            .unwrap();
+        let writer = open();
+        let probe = ClaimProbe {
+            session: &session,
+            competing_writer: Some(&writer),
+        };
+        assert!(matches!(
+            session.attempt_send_queued("q", &probe, 2),
+            Err(A02Error::Database(_))
+        ));
+        let marker = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".a02-")
+            })
+            .expect("failed BEGIN must not unlink a marker while another writer owns the store");
+        writer
+            .a01_with_conn(|conn| {
+                conn.execute_batch("ROLLBACK")?;
+                Ok(())
+            })
+            .unwrap();
+        let _reopened = open();
+        assert!(!marker.exists());
+        let recovered = session.get_outbox("q", 2).unwrap().unwrap();
+        assert_eq!(recovered.state, A02OutboxState::Unconfirmed);
+        assert_eq!(
+            recovered.last_error.as_deref(),
+            Some("interrupted_submission")
+        );
     }
 }

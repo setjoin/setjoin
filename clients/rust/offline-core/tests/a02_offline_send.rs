@@ -34,8 +34,12 @@ fn unopened_core(dir: &std::path::Path, pass: &str) -> Arc<OfflineCore> {
 }
 
 fn open_core_at(dir: &std::path::Path, pass: &str) -> Arc<OfflineCore> {
+    open_named_core(dir, pass, "mail.db")
+}
+
+fn open_named_core(dir: &std::path::Path, pass: &str, database: &str) -> Arc<OfflineCore> {
     let core = unopened_core(dir, pass);
-    let path = dir.join("mail.db").to_string_lossy().into_owned();
+    let path = dir.join(database).to_string_lossy().into_owned();
     core.open_store("mail".into(), path, "standard".into())
         .expect("open mail store");
     core
@@ -1731,6 +1735,13 @@ fn stage_sample(core: Arc<OfflineCore>) -> (String, A02Session) {
 
 struct DuringSubmit<'a>(&'a dyn Fn(&A02SubmitRequest) -> SubmitOutcome);
 
+fn marker_path(dir: &tempfile::TempDir, database: &str, operation: &str) -> std::path::PathBuf {
+    let name = hex::encode(Sha256::digest(
+        format!("{database}\0{operation}").as_bytes(),
+    ));
+    dir.path().join(format!(".a02-{name}.lock"))
+}
+
 impl A02Transport for DuringSubmit<'_> {
     fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
         Ok(true)
@@ -1849,7 +1860,7 @@ fn a02_reopen_recovers_only_the_crashed_process_while_another_send_is_live() {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with("mail.db-a02-")
+            .starts_with(".a02-")
     }));
     let reopened = open_unlocked_session(open_core(&dir, PASS), &owner, "101", NOW_MS);
     assert_eq!(
@@ -1864,6 +1875,128 @@ fn a02_reopen_recovers_only_the_crashed_process_while_another_send_is_live() {
             .state,
         A02OutboxState::Unconfirmed
     );
+}
+
+#[test]
+fn a02_transport_unwind_leaves_an_unlocked_marker_until_reopen() {
+    const PASS: &str = "a02-unwind";
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, PASS));
+    let live = sender.queue_send("sample", "live", NOW_MS).unwrap();
+    let other = draft_input("other", "mbox-1", &["b@example.test"], "S", "B", vec![]);
+    sender.save_draft(&other, NOW_MS).unwrap();
+    let interrupted = sender.queue_send("other", "interrupted", NOW_MS).unwrap();
+    let marker = marker_path(&dir, "mail.db", &interrupted.operation_id);
+    let submit = |req: &A02SubmitRequest| {
+        let panic = DuringSubmit(&|_| panic!("synthetic transport panic"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sender.attempt_send_queued("interrupted", &panic, NOW_MS)
+        }));
+        assert!(result.is_err());
+        assert!(marker.is_file(), "unwinding must never unlink the marker");
+        let handle = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&marker)
+            .unwrap();
+        handle
+            .try_lock()
+            .expect("the abandoned marker must be unlocked");
+        drop(handle);
+        let peer = open_unlocked_session(open_core(&dir, PASS), &owner, "101", NOW_MS);
+        let recovered = peer.get_outbox("interrupted", NOW_MS).unwrap().unwrap();
+        assert_eq!(recovered.state, A02OutboxState::Unconfirmed);
+        assert_eq!(recovered.operation_id, interrupted.operation_id);
+        assert!(!marker.exists());
+        assert_eq!(
+            peer.get_outbox("live", NOW_MS).unwrap().unwrap().state,
+            A02OutboxState::Submitting
+        );
+        assert!(marker_path(&dir, "mail.db", &live.operation_id).is_file());
+        SubmitOutcome::Confirmed {
+            receipt_id: "live-after-panic".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    let settled = sender
+        .attempt_send_queued("live", &DuringSubmit(&submit), NOW_MS)
+        .unwrap();
+    assert_eq!(settled.state, A02OutboxState::Confirmed);
+    assert!(!marker_path(&dir, "mail.db", &live.operation_id).exists());
+}
+
+#[test]
+fn a02_settlement_preserves_a_replacement_empty_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, sender) = stage_sample(open_core(&dir, "a02-replacement"));
+    let queued = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let marker = marker_path(&dir, "mail.db", &queued.operation_id);
+    let displaced = dir.path().join("displaced");
+    let replace = |_: &A02SubmitRequest| {
+        std::fs::rename(&marker, &displaced).unwrap();
+        std::fs::File::create_new(&marker).unwrap();
+        SubmitOutcome::UnknownLostResponse
+    };
+    let result = sender
+        .attempt_send_queued("q", &DuringSubmit(&replace), NOW_MS)
+        .unwrap();
+    assert_eq!(result.state, A02OutboxState::Unconfirmed);
+    assert!(displaced.is_file());
+    assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+}
+
+#[test]
+fn a02_long_database_name_and_neighbor_with_same_operation_have_independent_markers() {
+    const PASS: &str = "a02-long-name";
+    let dir = tempfile::tempdir().unwrap();
+    // Valid for SQLite and its WAL sidecars, too long to append 74 bytes.
+    let long_name = format!("{}.db", "m".repeat(186));
+    let (owner, sender) = stage_sample(open_named_core(dir.path(), PASS, &long_name));
+    let original = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let (_, neighbor) = stage_sample(open_core(&dir, PASS));
+    let adjacent = neighbor.queue_send("sample", "q", NOW_MS).unwrap();
+    // Model a restored copy in the same directory without copying a live WAL.
+    let raw = open_raw_sqlcipher(&dir, PASS);
+    assert_eq!(
+        raw.execute(
+            "UPDATE a02_outbox_items SET operation_id = ?1
+              WHERE owner_id = ?2 AND account_id = '101' AND queue_id = 'q'
+                AND operation_id = ?3 AND state = 'queued'",
+            [&original.operation_id, &owner, &adjacent.operation_id],
+        )
+        .unwrap(),
+        1
+    );
+    drop(raw);
+    let first = marker_path(&dir, &long_name, &original.operation_id);
+    let second = marker_path(&dir, "mail.db", &original.operation_id);
+    let submit_neighbor = |req: &A02SubmitRequest| {
+        assert_eq!(req.operation_id, original.operation_id);
+        assert!(first.is_file() && second.is_file());
+        let reopened = open_named_core(dir.path(), PASS, &long_name);
+        let peer = open_unlocked_session(reopened, &owner, "101", NOW_MS);
+        assert_eq!(
+            peer.get_outbox("q", NOW_MS).unwrap().unwrap().state,
+            A02OutboxState::Submitting
+        );
+        SubmitOutcome::UnknownLostResponse
+    };
+    let submit = |req: &A02SubmitRequest| {
+        let result = neighbor
+            .attempt_send_queued("q", &DuringSubmit(&submit_neighbor), NOW_MS)
+            .unwrap();
+        assert_eq!(result.state, A02OutboxState::Unconfirmed);
+        assert!(first.is_file() && !second.exists());
+        SubmitOutcome::Confirmed {
+            receipt_id: "long-name".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    let result = sender
+        .attempt_send_queued("q", &DuringSubmit(&submit), NOW_MS)
+        .unwrap();
+    assert_eq!(result.state, A02OutboxState::Confirmed);
+    assert!(!first.exists() && !second.exists());
 }
 
 #[test]
@@ -1889,8 +2022,7 @@ fn a02_recovery_rolls_back_all_claims_when_a_later_probe_fails() {
     );
     drop(raw);
     let later = first.operation_id.max(second.operation_id);
-    let name = hex::encode(Sha256::digest(later.as_bytes()));
-    let invalid = dir.path().join(format!("mail.db-a02-{name}.lock"));
+    let invalid = marker_path(&dir, "mail.db", &later);
     std::fs::write(&invalid, b"unrelated").unwrap();
 
     let core = unopened_core(dir.path(), PASS);
@@ -1924,8 +2056,7 @@ fn a02_invalid_lock_file_keeps_submission_queued_and_cannot_be_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let (_, sender) = stage_sample(open_core(&dir, "a02-invalid-lock"));
     let original = sender.queue_send("sample", "q", NOW_MS).unwrap();
-    let name = hex::encode(Sha256::digest(original.operation_id.as_bytes()));
-    let lock = dir.path().join(format!("mail.db-a02-{name}.lock"));
+    let lock = marker_path(&dir, "mail.db", &original.operation_id);
     std::fs::write(&lock, b"unrelated").unwrap();
     let inbox = SyntheticInbox::default();
     assert!(matches!(

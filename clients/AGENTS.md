@@ -8,7 +8,7 @@ Owns Electron desktop shell and shared client Rust crates; webmail remains the s
 
 ## A02 offline send
 
-[A02 recovery](DOX.md#a02) skips live operation markers across cores and processes. Keep SQLite transactions and core locks out of transport calls. An abandoned submission becomes `unconfirmed` and must never auto-resend.
+[A02 recovery](DOX.md#a02) skips live operation markers across cores and processes. Keep SQLite transactions and core locks out of transport calls. Remove a marker only under an immediate write transaction. Unwinding releases the OS lock and leaves cleanup to recovery. An abandoned submission becomes `unconfirmed` and must never auto-resend.
 
 [Draft and outbox sessions](rust/offline-core/src/a02.rs) on one core share an unlocked owner lifetime. Lock, owner wipe or account replacement retires old editors. Recheck the original operation inside the transaction after each network call. A late submission result may settle only that operation, without returning mail to a retired editor. [SQLCipher tests](rust/offline-core/tests/a02_offline_send.rs) use a synthetic recipient and do not establish hosted delivery or Outlook parity.
 
