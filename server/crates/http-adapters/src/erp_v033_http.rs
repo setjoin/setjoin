@@ -801,7 +801,7 @@ mod tests {
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
             assert_eq!(rejected(&req), Error::Media);
         }
-        let mut req = request(format!("{CLAIM:width$}", width = MAX_BODY_BYTES));
+        let mut req = request(format!("{CLAIM}{}", " ".repeat(MAX_BODY_BYTES - CLAIM.len())));
         req.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),
