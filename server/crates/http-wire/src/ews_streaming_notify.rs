@@ -126,9 +126,16 @@ enum Pending {
 #[derive(Debug)]
 pub struct Connection(Arc<u64>);
 
+/// Identifies the connection that produced a frame without keeping it open.
+pub struct ConnectionId(Weak<u64>);
+
 impl Connection {
     pub fn deadline_secs(&self) -> u64 {
         *self.0
+    }
+
+    pub fn id(&self) -> ConnectionId {
+        ConnectionId(Arc::downgrade(&self.0))
     }
 }
 
@@ -215,6 +222,17 @@ impl StreamingSubscription {
         self.cursor.unsubscribe(self.now_secs);
         self.evict();
         Ok(())
+    }
+
+    /// Recheck a nonterminal frame after an asynchronous host check. The
+    /// original deadline already includes the subscription expiry. Inspect
+    /// the identity without polling or advancing a replacement's cursor.
+    pub fn can_deliver(&self, id: &ConnectionId, now_secs: u64) -> bool {
+        self.connection.ptr_eq(&id.0)
+            && id
+                .0
+                .upgrade()
+                .is_some_and(|end| self.now_secs.max(now_secs) < *end)
     }
 
     /// The expected watermark is the host's last delivered cursor, never a
@@ -845,6 +863,34 @@ mod tests {
         let frame = sub.poll(OWNER, &live, 4, 1)?.unwrap();
         assert_eq!(frame.watermark, 6);
         assert!(!frame.xml.contains("mailbox_id"));
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_recheck_requires_the_original_live_connection_without_pinning_it(
+    ) -> Result<(), Error> {
+        let mut sub = StreamingSubscription::new(OWNER, ID, 4, 0, 120, 1)?;
+        let first = sub.open(OWNER, request(1), 4, 0)?;
+        let id = first.id();
+        let mut other = subscription(1)?;
+        let foreign = other.open(OWNER, request(1), 4, 0)?;
+        assert_eq!(foreign.deadline_secs(), first.deadline_secs());
+        assert!(!sub.can_deliver(&foreign.id(), 59));
+        sub.enqueue(OWNER, 59, change(5))?;
+        assert_eq!(sub.poll(OWNER, &first, 4, 59)?.unwrap().watermark, 5);
+        assert!(sub.can_deliver(&id, 59));
+        assert!(!sub.can_deliver(&id, 60));
+
+        let replacement = sub.open(OWNER, request(1), 5, 60)?;
+        let current = replacement.id();
+        assert!(!sub.can_deliver(&id, 59));
+        assert!(sub.can_deliver(&current, 60));
+        drop(replacement);
+        assert!(!sub.can_deliver(&current, 60));
+        let retry = sub.open(OWNER, request(1), 5, 60)?;
+        assert!(sub.can_deliver(&retry.id(), 60));
+        sub.revoke(OWNER)?;
+        assert!(!sub.can_deliver(&retry.id(), 60));
         Ok(())
     }
 

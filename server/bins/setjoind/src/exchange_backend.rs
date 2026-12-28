@@ -217,7 +217,7 @@ impl ProductionExchangeBackend {
                 .extensions_mut()
                 .insert(grant.host.discovery_policy().ok_or(Forbidden)?);
         }
-        let reply = grant.dispatch(endpoint, request, ctx, id).await?;
+        let mut reply = grant.dispatch(endpoint, request, ctx, id).await?;
         // Discovery can buffer an upload after taking its directory snapshot.
         // EWS and MAPI check live authority inside their operation callbacks.
         // MAPI maps a failed callback and a foreign DN to the same status.
@@ -232,7 +232,13 @@ impl ProductionExchangeBackend {
             if let Service::Ews(ews) = &mut grant.host.service {
                 let leases = ews.take_opened();
                 if !leases.is_empty() {
-                    return Ok(reply.map(|body| AccountHost::watch(grant.host, body, leases)));
+                    let check = reply
+                        .extensions_mut()
+                        .remove::<streaming::DeliveryCheck>()
+                        .ok_or(Forbidden)?;
+                    return Ok(
+                        reply.map(|body| AccountHost::watch(grant.host, body, leases, check))
+                    );
                 }
             }
         }
@@ -1873,11 +1879,16 @@ impl InboxWatch for AccountHost {
 impl AccountHost {
     // Drive journal reads only while the client is polling the response.
     // Dropping the body releases all of the adapter's exclusive connections.
-    fn watch(host: impl InboxWatch, body: Body, leases: Vec<Arc<InboxLease>>) -> Body {
+    fn watch(
+        host: impl InboxWatch,
+        body: Body,
+        leases: Vec<Arc<InboxLease>>,
+        check: streaming::DeliveryCheck,
+    ) -> Body {
         use futures_util::{stream, Stream};
         let frames = stream::unfold(
-            (host, body, leases),
-            |(host, mut body, leases)| async move {
+            (host, body, leases, check),
+            |(host, mut body, leases, check)| async move {
                 loop {
                     let next =
                         tokio::time::timeout(std::time::Duration::from_secs(5), body.frame()).await;
@@ -1885,7 +1896,17 @@ impl AccountHost {
                         return None;
                     }
                     if let Ok(frame) = next {
-                        return Some((frame?, (host, body, leases)));
+                        let frame = frame?;
+                        // The session can outlive the connection that produced
+                        // this frame. Drop stale bodies before the next poll
+                        // can acknowledge the page. A sibling can also be
+                        // unsubscribed while waiting for the queue lock.
+                        if frame.is_ok()
+                            && (!check.can_deliver().await || !leases.iter().all(|l| l.active()))
+                        {
+                            return None;
+                        }
+                        return Some((frame, (host, body, leases, check)));
                     }
                     for lease in &leases {
                         if host.refresh_inbox(lease).await.is_none() {
@@ -3117,9 +3138,15 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct PausedCheck {
+        started: std::sync::atomic::AtomicBool,
+        resume: tokio::sync::Notify,
+    }
+
     enum LiveCheck {
         Accept,
-        Cancelled(Arc<std::sync::atomic::AtomicBool>),
+        Pause(Arc<PausedCheck>),
         Unsubscribe(Arc<InboxLease>),
         SessionLost,
     }
@@ -3133,9 +3160,13 @@ mod tests {
         async fn live(&self) -> Option<(&Account, &str)> {
             match &self.check {
                 LiveCheck::Accept => {}
-                LiveCheck::Cancelled(started) => {
-                    started.store(true, std::sync::atomic::Ordering::Release);
-                    return std::future::pending().await;
+                LiveCheck::Pause(check) => {
+                    if !check
+                        .started
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        check.resume.notified().await;
+                    }
                 }
                 LiveCheck::Unsubscribe(lease) => lease.revoke().await,
                 LiveCheck::SessionLost => return None,
@@ -3181,7 +3212,7 @@ mod tests {
             },
         };
         let adapter = streaming::EwsStreamingNotifyAdapter { enabled: true };
-        let reply = assert_send(adapter.handle(
+        let mut reply = assert_send(adapter.handle(
             request,
             Some(principal),
             &ctx,
@@ -3201,6 +3232,10 @@ mod tests {
         let leases = ews.take_opened();
         assert_eq!(leases.len(), ids.len());
         assert!(ews.take_opened().is_empty());
+        let delivery = reply
+            .extensions_mut()
+            .remove::<streaming::DeliveryCheck>()
+            .unwrap();
         AccountHost::watch(
             WatchProbe {
                 account: account.clone(),
@@ -3208,6 +3243,7 @@ mod tests {
             },
             reply.into_body(),
             leases,
+            delivery,
         )
     }
 
@@ -3232,16 +3268,12 @@ mod tests {
             .to_owned()
     }
 
-    #[tokio::test]
-    async fn streaming_request_opens_and_rechecks_both_inbox_leases() {
+    async fn streaming_owner(case: &str) -> Option<(MailboxPrincipal, Arc<Account>, i64)> {
         use setjoin_conformance::{fixture, harness};
-        use tokio::time::{Duration, Instant};
 
         // Mint a sealed owner through the normal request pool. The streaming
         // registry and the clock are local once the principal is available.
-        let Some(db) = harness::Db::for_case("ews_streaming_multiple_leases") else {
-            return;
-        };
+        let db = harness::Db::for_case(case)?;
         let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
         let client = db.connect().await.unwrap();
         let mailbox = fixture::account(&client, "streaming").await.unwrap();
@@ -3265,31 +3297,170 @@ mod tests {
             email: "streaming@example.org".into(),
             display_name: "Streaming".into(),
         });
-        tokio::time::pause();
-        let mut ews = Ews {
-            hierarchy_key: [0; 32],
-            subscriptions: Subscriptions::default(),
-            opened: Mutex::default(),
-        };
+        Some((principal, account, mailbox.inbox))
+    }
+
+    fn streaming_registry(principal: &MailboxPrincipal, account: &Account, inbox: i64) -> Ews {
+        use tokio::time::{Duration, Instant};
+
+        let mut registry = BTreeMap::new();
         for id in ["first", "second", "third"] {
             let lease = InboxLease {
                 owner: account.key,
                 tenant: account.tenant,
                 family: "streaming".into(),
-                inbox: mailbox.inbox,
+                inbox,
                 expires: Instant::now() + Duration::from_secs(120),
-                handle: Arc::new(streaming::Subscription::new(&principal, id, 0, 120, 1).unwrap()),
+                handle: Arc::new(streaming::Subscription::new(principal, id, 0, 120, 1).unwrap()),
                 cursor: Mutex::new(InboxCursor {
                     revision: 0,
                     watermark: 0,
                 }),
                 revoked: false.into(),
             };
-            ews.subscriptions
-                .lock()
-                .await
-                .insert(id.into(), Arc::new(lease));
+            registry.insert(id.into(), Arc::new(lease));
         }
+        Ews {
+            hierarchy_key: [0; 32],
+            subscriptions: Arc::new(Mutex::new(registry)),
+            opened: Mutex::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_live_check_fences_expired_and_replaced_connections_before_delivery() {
+        use tokio::time::{advance, Duration};
+
+        let Some((principal, account, inbox)) = streaming_owner("ews_streaming_deadline").await
+        else {
+            return;
+        };
+        tokio::time::pause();
+        let ids = ["first"];
+        for (release_at, replace_first) in [(59, false), (60, false), (60, true)] {
+            let mut ews = streaming_registry(&principal, &account, inbox);
+            let lease = ews.subscriptions.lock().await["first"].clone();
+            let check = Arc::new(PausedCheck::default());
+            let mut old = watched_stream(
+                &mut ews,
+                &principal,
+                &account,
+                &ids,
+                LiveCheck::Pause(check.clone()),
+            )
+            .await;
+            advance(Duration::from_secs(59)).await;
+            lease.handle.enqueue(&principal, incoming(1)).await.unwrap();
+            assert!(futures_util::poll!(old.frame()).is_pending());
+            assert!(check.started.load(std::sync::atomic::Ordering::Acquire));
+            // Queue the next event only after the first page has been drained.
+            lease.handle.enqueue(&principal, incoming(2)).await.unwrap();
+            if release_at == 59 {
+                check.resume.notify_one();
+                let page = next_xml(&mut old).await;
+                assert!(page.contains("<t:PreviousWatermark>0</t:PreviousWatermark>"));
+                assert!(page.contains("<t:Watermark>1</t:Watermark>"));
+                let next = next_xml(&mut old).await;
+                assert!(next.contains("<t:PreviousWatermark>1</t:PreviousWatermark>"));
+                assert!(next.contains("<t:Watermark>2</t:Watermark>"));
+                advance(Duration::from_secs(1)).await;
+                let closed = next_xml(&mut old).await;
+                assert!(closed.contains("<m:ConnectionStatus>Closed</m:ConnectionStatus>"));
+                assert!(!closed.contains("<m:Notifications>"));
+                assert!(old.frame().await.is_none());
+                continue;
+            }
+
+            advance(Duration::from_secs(1)).await;
+            assert!(lease.active());
+            if !replace_first {
+                check.resume.notify_one();
+                assert!(old.frame().await.is_none());
+            }
+            let mut replacement =
+                watched_stream(&mut ews, &principal, &account, &ids, LiveCheck::Accept).await;
+            let replay = next_xml(&mut replacement).await;
+            assert!(replay.contains("<t:PreviousWatermark>0</t:PreviousWatermark>"));
+            assert!(replay.contains("<t:Watermark>1</t:Watermark>"));
+            if replace_first {
+                check.resume.notify_one();
+                assert!(old.frame().await.is_none());
+            }
+            // Cancel the replacement before ACK. Neither the old callback nor
+            // the cancelled replay may consume the first page.
+            drop(replacement);
+            let mut third =
+                watched_stream(&mut ews, &principal, &account, &ids, LiveCheck::Accept).await;
+            assert_eq!(next_xml(&mut third).await, replay);
+            let next = next_xml(&mut third).await;
+            assert!(next.contains("<t:PreviousWatermark>1</t:PreviousWatermark>"));
+            assert!(next.contains("<t:Watermark>2</t:Watermark>"));
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_live_check_preserves_detached_missed_frames_and_replay() {
+        let Some((principal, account, inbox)) = streaming_owner("ews_streaming_missed").await
+        else {
+            return;
+        };
+        tokio::time::pause();
+        let mut ews = streaming_registry(&principal, &account, inbox);
+        let ids = ["first", "second"];
+        let lease = ews.subscriptions.lock().await["second"].clone();
+        for watermark in [1, 2] {
+            lease
+                .handle
+                .enqueue(&principal, incoming(watermark))
+                .await
+                .unwrap();
+        }
+        let check = Arc::new(PausedCheck::default());
+        let mut old = watched_stream(
+            &mut ews,
+            &principal,
+            &account,
+            &ids,
+            LiveCheck::Pause(check.clone()),
+        )
+        .await;
+        assert!(futures_util::poll!(old.frame()).is_pending());
+        assert!(check.started.load(std::sync::atomic::Ordering::Acquire));
+        // Missed has already detached both connections. A reconnect can
+        // replay it before the original host finishes its live check.
+        let mut replacement =
+            watched_stream(&mut ews, &principal, &account, &ids, LiveCheck::Accept).await;
+        let missed = next_xml(&mut replacement).await;
+        assert!(missed.contains("ErrorMissedNotificationEvents"));
+        assert!(missed.contains("<m:ConnectionStatus>Closed</m:ConnectionStatus>"));
+        assert!(!missed.contains("private-item"));
+        check.resume.notify_one();
+        assert_eq!(next_xml(&mut old).await, missed);
+        assert!(old.frame().await.is_none());
+        drop(replacement);
+        let mut third =
+            watched_stream(&mut ews, &principal, &account, &ids, LiveCheck::Accept).await;
+        assert_eq!(next_xml(&mut third).await, missed);
+        assert!(third.frame().await.is_none());
+        lease.handle.enqueue(&principal, incoming(3)).await.unwrap();
+        let mut fresh =
+            watched_stream(&mut ews, &principal, &account, &ids, LiveCheck::Accept).await;
+        let next = next_xml(&mut fresh).await;
+        assert!(next.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+        assert!(next.contains("<t:Watermark>3</t:Watermark>"));
+    }
+
+    #[tokio::test]
+    async fn streaming_request_opens_and_rechecks_both_inbox_leases() {
+        use tokio::time::Duration;
+
+        let Some((principal, account, inbox)) =
+            streaming_owner("ews_streaming_multiple_leases").await
+        else {
+            return;
+        };
+        tokio::time::pause();
+        let mut ews = streaming_registry(&principal, &account, inbox);
         let (first, second, third) = {
             let registry = ews.subscriptions.lock().await;
             (
@@ -3340,17 +3511,17 @@ mod tests {
 
         // Cancel after the adapter drained a page but before the live
         // account check completes. Both connections must be reusable.
-        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let check = Arc::new(PausedCheck::default());
         let mut body = watched_stream(
             &mut ews,
             &principal,
             &account,
             &pair,
-            LiveCheck::Cancelled(started.clone()),
+            LiveCheck::Pause(check.clone()),
         )
         .await;
         assert!(futures_util::poll!(body.frame()).is_pending());
-        assert!(started.load(std::sync::atomic::Ordering::Acquire));
+        assert!(check.started.load(std::sync::atomic::Ordering::Acquire));
         drop(body);
         first
             .publish(&principal, committed, 2, &[incoming(2)])
