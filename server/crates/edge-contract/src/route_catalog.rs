@@ -495,6 +495,17 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
+        scope: Scope::Endpoint,
+        family: 5,
+        target: Target::LocalRust,
+        mount: Mount::Api,
+        middleware: Some(Middleware {
+            session: true,
+            limiter: Some(RouteLimit::Admin),
+        }),
+        registrations: &[("POST", "/admin/mailboxes/{id}/pst-import/{job}")],
+    },
+    RouteGroup {
         scope: Scope::Outer,
         family: 5,
         target: Target::LocalRust,
@@ -905,6 +916,21 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         family: 8,
         target: Target::LocalRust,
         mount: Mount::Api,
+        middleware: Some(Middleware {
+            session: true,
+            limiter: Some(RouteLimit::Admin),
+        }),
+        registrations: &[
+            ("GET", "/admin/domains/{domain}/sidecars"),
+            ("GET", "/admin/domains/{domain}/sidecars/{app}"),
+            ("PUT", "/admin/domains/{domain}/sidecars/{app}"),
+        ],
+    },
+    RouteGroup {
+        scope: Scope::Endpoint,
+        family: 8,
+        target: Target::LocalRust,
+        mount: Mount::Api,
         middleware: None,
         registrations: &[("GET", "/admin/switches"), ("PUT", "/admin/switches/{key}")],
     },
@@ -1264,6 +1290,17 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             limiter: Some(RouteLimit::MeetGuestWrite),
         }),
         registrations: &[("POST", "/public/meet/{slug}/join-request")],
+    },
+    RouteGroup {
+        scope: Scope::Endpoint,
+        family: 14,
+        target: Target::LocalRust,
+        mount: Mount::Api,
+        middleware: Some(Middleware {
+            session: true,
+            limiter: None,
+        }),
+        registrations: &[("POST", "/pdfset/{space}/{node}/{version}")],
     },
     RouteGroup {
         scope: Scope::App(App::Drive),

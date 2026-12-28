@@ -1,4 +1,5 @@
 //! Public routing tests use the same resolver and compiled registrations as the host.
+#![forbid(unsafe_code)]
 use hyper::Method;
 use setjoin_edge_contract::routes::{edge_routes, App, Mount, Scope, Target};
 use setjoind::RouteTable;
@@ -181,12 +182,13 @@ fn every_registration_has_one_listener_and_owner() {
         (3, Outer, LocalRust, 35),
         (4, Outer, LocalRust, 39),
         (5, Outer, LocalRust, 48),
+        (5, Endpoint, LocalRust, 1),
         (6, Outer, LocalRust, 57),
         (7, Outer, LocalRust, 35),
         (7, Endpoint, LocalRust, 1),
         (8, Outer, LocalRust, 92),
         (8, Outer, RustAuth, 2),
-        (8, Endpoint, LocalRust, 2),
+        (8, Endpoint, LocalRust, 5),
         (9, Outer, LocalRust, 20),
         (9, Endpoint, LocalRust, 4),
         (10, Outer, LocalRust, 12),
@@ -198,6 +200,7 @@ fn every_registration_has_one_listener_and_owner() {
         (13, Scope::App(Meet), LocalRust, 2),
         (13, Nested(Meet), LocalRust, 39),
         (14, Outer, LocalRust, 10),
+        (14, Endpoint, LocalRust, 1),
         (14, Scope::App(Drive), LocalRust, 1),
         (14, Nested(Drive), LocalRust, 69),
         (15, Outer, LocalRust, 9),
@@ -498,15 +501,79 @@ fn platform_routes_resolve_to_their_owner() {
 }
 
 #[test]
+fn optional_services_have_exact_api_owners_and_budgets() {
+    use setjoin_edge_contract::routes::{registrations, EdgeRoute, Middleware, RouteLimit};
+    let gateway = RouteTable::default();
+    let auth = RouteTable::default().with_edge_routes(|r| !r.scope.gateway());
+    let mut expected = BTreeSet::from([
+        (14, "POST", "/pdfset/{space}/{node}/{version}"),
+        (8, "GET", "/admin/domains/{domain}/sidecars"),
+        (8, "GET", "/admin/domains/{domain}/sidecars/{app}"),
+        (8, "PUT", "/admin/domains/{domain}/sidecars/{app}"),
+        (5, "POST", "/admin/mailboxes/{id}/pst-import/{job}"),
+    ]);
+    for (group, method, path) in registrations().filter(|(_, _, path)| {
+        path.contains("/pdfset") || path.contains("/sidecars") || path.contains("/pst-import")
+    }) {
+        assert!(
+            expected.remove(&(group.family, method, path)),
+            "{method} {path}"
+        );
+        assert_eq!(
+            (group.mount, group.scope, group.target),
+            (Mount::Api, Scope::Endpoint, Target::LocalRust)
+        );
+        assert_eq!(
+            group.middleware,
+            Some(Middleware {
+                session: true,
+                limiter: (group.family != 14).then_some(RouteLimit::Admin)
+            })
+        );
+        let public = format!("/api{path}");
+        assert!(setjoin_edge_contract::CONTRACTED_OPERATIONS.contains(&(method, public.as_str())));
+        let verb = Method::from_bytes(method.as_bytes()).unwrap();
+        let concrete = path
+            .split('/')
+            .map(|part| if part.starts_with('{') { "7" } else { part })
+            .collect::<Vec<_>>()
+            .join("/");
+        let uri = format!("/api{concrete}");
+        assert_eq!(
+            gateway.match_edge(&verb, &uri),
+            Some(EdgeRoute {
+                family: group.family,
+                method,
+                path,
+                scope: Scope::Endpoint,
+                mount: Mount::Api,
+                target: Target::LocalRust,
+            })
+        );
+        assert!(gateway
+            .match_edge(&verb, &concrete)
+            .is_none_or(|r| r.scope == Scope::Root));
+        assert!(auth.match_edge(&verb, &uri).is_none());
+        assert!(auth.match_edge(&verb, &concrete).is_none());
+    }
+    assert!(expected.is_empty(), "missing registrations {expected:?}");
+}
+
+#[test]
 fn mailbox_console_is_mounted_under_admin() {
     let console = edge_routes()
         .filter(|r| r.path.starts_with("/admin/mailbox"))
         .collect::<Vec<_>>();
-    assert_eq!(console.len(), 19);
+    assert_eq!(console.len(), 20);
     for r in console {
+        let scope = if (r.method, r.path) == ("POST", "/admin/mailboxes/{id}/pst-import/{job}") {
+            Scope::Endpoint
+        } else {
+            Scope::Outer
+        };
         assert_eq!(
             (r.mount, r.family, r.scope, r.target),
-            (Mount::Api, 5, Scope::Outer, Target::LocalRust),
+            (Mount::Api, 5, scope, Target::LocalRust),
             "{r:?}"
         );
     }

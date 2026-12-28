@@ -13,6 +13,7 @@ use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 
 pub struct RouteDeps {
+    pub stage_b: crate::stage_b::Services,
     pub approval_key: Option<setjoin_approvals::email::LinkKey>,
     pub configuration: Arc<crate::configuration::Runtime>,
     pub chain: Option<Arc<setjoin_authz::auth_chain::Chain>>,
@@ -184,6 +185,7 @@ async fn build_with_keys<K: KeySource + 'static>(
 ) -> Result<(RouteTable, Option<EdgeLimit>), String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let RouteDeps {
+        stage_b,
         approval_key,
         configuration,
         chain,
@@ -210,6 +212,8 @@ async fn build_with_keys<K: KeySource + 'static>(
     let worker_exec = shared_worker_pool.clone();
     let tx_factory = tx_factory.ok_or("gateway routes require a shared transaction factory")?;
     let issuer = env("JWT_ISSUER").unwrap_or_else(|| "mailserver".into());
+    let mut table = table;
+    table.stage_b = stage_b.bind(&tx_factory, &shared_worker_pool, keys.clone(), &issuer);
     if super::workers::listed("RUST_WORKERS_ON", crate::setup_control::NAME) {
         crate::setup_control::share_admin_auth(tx_factory.clone(), keys.clone(), issuer.clone())?;
     }

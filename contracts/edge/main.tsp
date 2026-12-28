@@ -12,6 +12,7 @@ import "./modules/drive.tsp";
 import "./modules/sharing.tsp";
 import "./modules/agent.tsp";
 import "./modules/notes.tsp";
+import "./modules/stage-b.tsp";
 
 using TypeSpec.Http;
 

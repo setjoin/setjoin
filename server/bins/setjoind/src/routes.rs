@@ -37,6 +37,7 @@ pub struct RouteTable {
     #[cfg(any(test, feature = "route-tests"))]
     selection: Option<Arc<EdgeSelection>>,
     routes: Vec<Arc<dyn Intercept>>,
+    pub(crate) stage_b: crate::stage_b::Mounts,
     report: Arc<crate::exchange_protocols_admin_http::Report>,
     pub(crate) policy_gate: Option<Arc<dyn crate::http_gate::HttpPolicyGate>>,
     pub(crate) catchall: bool,

@@ -22,6 +22,10 @@ use tokio::sync::{watch, Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitedWeb(pub bool);
 
+/// Set by the gateway only for a bound PdfSet endpoint, including method errors.
+#[derive(Clone, Copy)]
+pub struct PdfSetRequest;
+
 /// Whether Conditional Access projected `limited_web` onto this request.
 pub fn is_limited_web<B>(r: &Request<B>) -> bool {
     r.extensions().get::<LimitedWeb>().is_some_and(|v| v.0)
@@ -388,7 +392,7 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
                 tls_active: ctx.identity.proto == "https",
                 require_tls: false,
                 drive_path,
-                required_app: None,
+                required_app: req.extensions().get::<PdfSetRequest>().map(|_| "pdf"),
                 now_secs: None,
             };
 

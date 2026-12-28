@@ -267,6 +267,44 @@ struct BatchActor {
     impersonated: bool,
 }
 
+/// Check the target before the HTTP host opens a job and again after it
+/// measures the archive. Unrestricted proofs must retain the global reach check.
+pub async fn mailbox_reach(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    scope: Scope,
+) -> Result<Reach, Error> {
+    check_reach(
+        factory,
+        proof,
+        scope,
+        proof.enforced_domain_scope().unwrap_or(0),
+    )
+    .await
+}
+
+async fn check_reach(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    scope: Scope,
+    scope_id: i64,
+) -> Result<Reach, Error> {
+    if proof.actor().get() != scope.actor_id
+        || proof
+            .enforced_domain_scope()
+            .is_some_and(|id| id != scope.tenant_id)
+        || domain_of(factory, proof, scope.mailbox_id)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            != Some(scope.tenant_id)
+    {
+        return Err(Error::Forbidden);
+    }
+    reach(factory, proof, scope_id, scope.mailbox_id)
+        .await
+        .map_err(|_| Error::Unavailable)
+}
+
 /// Require the same signed admin and live users.create grant as mailbox import.
 /// Supply the complete, independently remeasured inventory on every call.
 pub async fn run_batch(
@@ -305,19 +343,18 @@ pub async fn run_batch(
         Some((proof, restriction))
     };
     let check_mailbox = async |proof: &AdminPermissionProof, scope: Scope, scope_id: i64| {
-        let mailbox = scope.mailbox_id;
-        let domain = domain_of(factory, proof, mailbox)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        if domain != Some(scope.tenant_id) {
-            return Err(Error::Forbidden);
-        }
-        reach(factory, proof, scope_id, mailbox)
-            .await
-            .map_err(|_| Error::Unavailable)
+        check_reach(factory, proof, scope, scope_id).await
     };
-    let result =
-        run_batch_with(actor, grant, check_mailbox, job_id, source, options, backend).await;
+    let result = run_batch_with(
+        actor,
+        grant,
+        check_mailbox,
+        job_id,
+        source,
+        options,
+        backend,
+    )
+    .await;
     if result == Err(Error::Forbidden) {
         if let Some(operation) = crate::jmap::random() {
             let _ = setjoin_mailboxes::console_denied(
@@ -755,7 +792,16 @@ mod tests {
                 Ok(reach)
             };
             assert_eq!(
-                run_batch_with(actor, grant, check, SCOPE.job_id, &source, APPLY, &mut store).await,
+                run_batch_with(
+                    actor,
+                    grant,
+                    check,
+                    SCOPE.job_id,
+                    &source,
+                    APPLY,
+                    &mut store
+                )
+                .await,
                 Err(Error::Forbidden)
             );
         }
@@ -860,11 +906,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_receipts_cannot_stand_in_for_distinct_digests() -> Result<(), Error> {
-        let source = Manifest::new(
-            HEADER,
-            3,
-            [item("a", "a"), item("b", "a"), item("c", "c")],
-        )?;
+        let source = Manifest::new(HEADER, 3, [item("a", "a"), item("b", "a"), item("c", "c")])?;
         let mut store = Memory::new(&source)?;
         for dest_message_id in [100, 101] {
             store.messages.push(MailboxMessage {
@@ -912,7 +954,10 @@ mod tests {
         assert_eq!(done.head.settled, 3);
         assert_eq!(done.head.source_manifest_sha256, source.digest()?);
         assert_ne!(done.head.checkpoint_sha256, initial.checkpoint_sha256);
-        assert_eq!(process(&PROOF, SCOPE, &source, APPLY, &mut store).await?, done);
+        assert_eq!(
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await?,
+            done
+        );
         assert_eq!(store.messages.len(), 3);
         assert_eq!(store.saves, 1);
         Ok(())

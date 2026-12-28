@@ -22,6 +22,7 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
   Client update and deploy routes retain their own gates.
 - The [Exchange protocol report](../../bins/setjoind/DOX.md#exchange-http) uses the F06 API-only GET registration with session and Admin budget. The host refuses implicit HEAD and all other methods.
 - Native rule previews use `Scope::Endpoint` on the API mount. Both Admin previews require the Admin budget and a session. The personal preview requires a session.
+- [Optional HTTP services](../../bins/setjoind/DOX.md#optional-http-services) use API-only endpoints with a session. F05 PST import and F08 sidecar administration require the Admin budget. F14 PdfSet requires the PDF entitlement. Registration alone enables none of them.
 - Host tests resolve each generated operation and check listener ownership, distinct patterns, session requirements and rate limits. The API namespace and coverage guards compile this same registration source. `setjoind` refuses a nonempty `GATEWAY_ROUTE_INVENTORY`.
 - `#![forbid(unsafe_code)]`.
 - Generated DTOs use plain `serde::Serialize` / `serde::Deserialize`. The crate has **zero** OpenAPI proc-macro crates (`utoipa`, `aide`, `poem-openapi`, `schemars`, etc.), enforced by `scripts/guards/check-openapi-proc-macro-ban.sh`.

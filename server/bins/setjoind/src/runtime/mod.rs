@@ -57,6 +57,8 @@ pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, String
 /// Composition inputs for [`run_with_options`].
 pub struct RuntimeOptions {
     pub subsystems: Subsystems,
+    /// Each optional HTTP service requires its own trusted host binding.
+    pub stage_b: crate::stage_b::Services,
     pub exchange_protocols: setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags,
     /// Legacy provider alone cannot satisfy the TLS service preflight.
     pub exchange_host_provider: Option<Arc<dyn crate::ExchangeHostProvider>>,
@@ -96,6 +98,7 @@ impl RuntimeOptions {
     ) -> Self {
         Self {
             subsystems,
+            stage_b: Default::default(),
             exchange_protocols: Default::default(),
             exchange_host_provider: None,
             exchange_backend: None,
@@ -743,6 +746,7 @@ pub async fn run_with_options(
         let (mut route_table, edge_limit) = routes::build(
             &settings,
             routes::RouteDeps {
+                stage_b: std::mem::take(&mut options.stage_b),
                 approval_key,
                 configuration: configuration.clone(),
                 chain: chain_config.as_ref().map(|_| chain.clone()),
