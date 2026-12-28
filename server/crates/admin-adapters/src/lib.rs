@@ -22,6 +22,7 @@ pub mod devices;
 pub mod directory_sync;
 mod directory_sync_input;
 pub mod exchange_protocols_admin;
+pub mod exchange_sidecar_admin;
 pub mod guests;
 mod identity_migration;
 pub mod identity_self_service;
