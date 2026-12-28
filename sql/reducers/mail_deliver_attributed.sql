@@ -241,8 +241,6 @@ BEGIN
   v_imap_uid := next_imap_uid_for_tag(v_folder_id);
 
   -- 7. Insert message (folder_id kept for backward compat, synced by primary tag trigger)
-  -- Leave held at its default for new mail. V029 checks the live mailbox
-  -- hold separately and preserves protected versions after release.
   INSERT INTO messages (
     mailbox_id, folder_id,
     message_id, subject, from_addr, from_name,
@@ -256,7 +254,7 @@ BEGIN
     vote_response, crypto_type,
     is_external, sender_display_name, sender_addr, is_name_spoof, is_first_time,
     imap_uid, imap_modseq,
-    received_at,
+    held, received_at,
     list_id,
     smime_status, smime_signer_email, smime_signer_cn, smime_issuer_cn
   ) VALUES (
@@ -282,7 +280,7 @@ BEGIN
     p_vote_response, CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE p_crypto_type END,
     p_is_external, p_sender_display_name, p_sender_addr, p_is_name_spoof, v_is_first_time,
     v_imap_uid, COALESCE(v_mailbox.jmap_email_state, 0) + 2,
-    now(),
+    v_mailbox.litigation_hold, now(),
     normalize_list_id(p_list_id),
     p_smime_status, p_smime_signer_email, p_smime_signer_cn, p_smime_issuer_cn
   ) RETURNING id, received_at INTO v_message_id, v_received_at;
