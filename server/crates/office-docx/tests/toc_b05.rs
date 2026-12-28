@@ -415,12 +415,61 @@ fn reject_unsafe_or_oversize_sources_and_combined_output() {
             &[("word/document.xml", bad_doc.as_bytes())]
         ))
         .is_err());
+    // Shared namespace declarations keep short titles compact. Each title
+    // below has just 20 visible characters but occupies 100 escaped bytes.
+    // The 18,000 entries fit the count and text budgets before XML expansion.
     let fields = field("false", "").repeat(12);
+    let title = "&amp;".repeat(20);
     let input = package_with_body(&format!(
         "{fields}{}",
-        heading("Heading1", "", "x").repeat(1500)
+        heading("Heading1", "", &title).repeat(1500)
     ));
-    assert_eq!(engine.refresh(&input), Err(Error::Limit("rendered XML")));
+    assert!(matches!(
+        engine.refresh(&input),
+        Err(Error::Limit("rendered XML"))
+    ));
     engine.custom_styles = (0..257).map(|n| (n.to_string(), 1)).collect();
     assert!(matches!(engine.inspect(&input), Err(Error::Limit(_))));
+}
+
+#[test]
+fn rendered_xml_limit_counts_preserved_bytes_alongside_generated_fields_and_bookmarks() {
+    const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+    let engine = Engine::default();
+    let fields = field("false", "").repeat(2);
+    let chapter = heading("Heading1", "", "A &amp; B");
+    // A trailing comment survives every pass without changing pagination.
+    // Measure the actual rendered bytes, independent of namespace spelling.
+    let package = |padding: usize| {
+        let body = format!("{fields}{chapter}<!--{}-->", "x".repeat(padding));
+        assert!(support::wrap_document(&body).len() < MAX_XML_BYTES);
+        package_with_body(&body)
+    };
+    let reference = engine.refresh(&package(0)).unwrap();
+    assert_eq!(reference.report.fields.len(), 2);
+    assert_eq!(reference.report.headings.len(), 1);
+    let heading = &reference.report.headings[0];
+    assert!(heading.bookmark.is_some());
+    for field in &reference.report.fields {
+        assert_eq!(field.entries.len(), 1);
+        assert_eq!(field.entries[0].text, "A & B");
+        assert_eq!(field.entries[0].hyperlink, heading.bookmark);
+        assert_eq!(field.entries[0].page_ref, heading.bookmark);
+        assert_eq!(field.entries[0].page_number, Some(heading.page_number));
+    }
+    let rendered = document_text(&reference.docx);
+    assert_eq!(rendered.matches("xmlns:w=").count(), 1);
+    let padding = OUTPUT_LIMIT - rendered.len();
+    let over = package(padding + 1);
+    let original = over.clone();
+    assert!(matches!(
+        engine.refresh(&over),
+        Err(Error::Limit("rendered XML"))
+    ));
+    assert_eq!(over, original);
+
+    let exact = engine.refresh(&package(padding)).expect("exactly 8 MiB");
+    assert_eq!(document_text(&exact.docx).len(), OUTPUT_LIMIT);
+    assert_eq!(exact.report, reference.report);
+    assert_eq!(engine.inspect(&exact.docx).unwrap(), exact.report);
 }

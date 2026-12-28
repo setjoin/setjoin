@@ -241,7 +241,8 @@ pub struct Limits {
     /// Maximum summed declared uncompressed size of all entries; also the
     /// shared budget for actual decompressed bytes read while inspecting parts.
     pub max_total_uncompressed_bytes: usize,
-    /// Maximum size of `word/document.xml`, read or rendered.
+    /// Per-part limit for reading the document and its optional style sheet.
+    /// The rendered `word/document.xml` must fit this limit as well.
     pub max_document_xml_bytes: usize,
 }
 

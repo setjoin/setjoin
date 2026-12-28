@@ -6,9 +6,11 @@ use std::fs;
 use std::io::{Cursor, Read};
 
 use setjoin_office_docx::{
-    Document, EditError, Limits, ReadOnlyReason, RunDraft, SaveCopyError, SaveError,
+    Document, EditError, Limits, OpenError, ReadOnlyReason, RunDraft, SaveCopyError, SaveError,
 };
-use support::{document_text, package_with_body, paragraph_texts, wrap_document};
+use support::{
+    document_text, package_with_body, package_with_parts, paragraph_texts, wrap_document, WML,
+};
 use zip::ZipArchive;
 
 fn open_clean(bytes: &[u8]) -> Document {
@@ -119,12 +121,30 @@ fn first_edit_and_followup_preserve_language_boundaries_and_untouched_parts() {
 #[test]
 fn escaped_xml_over_budget_leaves_no_file_and_can_be_retried_at_the_limit() {
     let body = r#"<w:p><w:r><w:t xml:space="preserve">draft</w:t></w:r></w:p>"#;
-    let input = package_with_body(body);
     let limit = wrap_document(body).len();
     let limits = Limits {
         max_document_xml_bytes: limit,
         ..Limits::default()
     };
+    // Visibility resolution reads styles under the same per-part limit as
+    // the body. Exercise both exact boundaries without changing the body.
+    let mut styles = format!(
+        r#"<w:styles xmlns:w="{WML}"><w:docDefaults><w:rPrDefault><w:rPr><w:vanish w:val="off"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>"#
+    );
+    styles.push_str(&" ".repeat(limit - styles.len()));
+    let with_styles =
+        |sheet: &str| package_with_parts(body, &[("word/styles.xml", sheet.as_bytes())]);
+    let input = with_styles(&styles);
+    assert_eq!(support::unzip(&input)["word/styles.xml"].len(), limit);
+    styles.push(' ');
+    assert_eq!(
+        Document::open_with_limits(&with_styles(&styles), &limits).unwrap_err(),
+        OpenError::PartTooLarge {
+            part: "word/styles.xml".into(),
+            bytes: limit + 1,
+            limit,
+        }
+    );
     let dir = tempfile::tempdir().expect("copy directory");
     let source = dir.path().join("source.docx");
     let copy = dir.path().join("copy.docx");
@@ -159,6 +179,10 @@ fn escaped_xml_over_budget_leaves_no_file_and_can_be_retried_at_the_limit() {
     let saved = fs::read(&copy).expect("read copy");
     assert_eq!(written, saved.len());
     assert_eq!(document_text(&saved).len(), limit);
+    assert_eq!(
+        support::unzip(&saved)["word/styles.xml"],
+        support::unzip(&input)["word/styles.xml"]
+    );
     let reopened = Document::open_with_limits(&saved, &limits).expect("reopen at limit");
     assert_eq!(paragraph_texts(&reopened), ["&"]);
     doc.set_paragraph_text(0, "later").expect("another edit");
