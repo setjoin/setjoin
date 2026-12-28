@@ -4,7 +4,7 @@
 //! # Feature isolation
 //!
 //! - Default features (`[]`): domain-safe only (`enqueue_app_in_mailbox_tx`,
-//!   `enqueue_app_in_user_tx`, `collect_stats`, backoff/truncation helpers).
+//!   `enqueue_app_in_user_tx`, `collect_stats`, `outbox`, backoff/truncation helpers).
 //!   Zero `WorkerPool` or `WorkerTx` types are exposed or compiled.
 //! - `worker` feature: enables `setjoin-pg/worker-pool` and the `WorkQueue`
 //!   claim / heartbeat / settle / reclaim / consumer API. Strictly restricted
@@ -23,6 +23,7 @@ use setjoin_pg::{AppPool, MailboxTx, ReadWrite, Row, StatementFailure, Type, Use
 
 #[cfg(feature = "operator")]
 pub mod operator;
+pub mod outbox;
 #[cfg(feature = "worker")]
 pub mod schedule;
 #[cfg(feature = "worker")]
@@ -347,7 +348,8 @@ pub async fn enqueue_app_in_user_tx(
 pub async fn collect_stats(pool: &AppPool) -> Result<WorkQueueStats, WorkQueueError> {
     let rows = pool
         .run_public_read_pipelined(
-            "SELECT pending, leased, dead_letters, oldest_due_age_secs FROM public.work_queue_stats()",
+            "SELECT pending, leased, dead_letters, oldest_due_age_secs \
+             FROM public.work_queue_stats()",
             &[],
         )
         .await?;
