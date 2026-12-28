@@ -1249,6 +1249,144 @@ async fn restore_and_worm_races(a: &Client, b: &Client, owner: i64, member: i64)
     );
 }
 
+async fn mixed_chat_worm_races(a: &Client, b: &Client, owner: i64) {
+    use setjoin_drive::sql;
+    let grant = id(
+        a,
+        "INSERT INTO admin_role_groups(name,permissions)
+        VALUES(gen_random_uuid()::text,ARRAY['chat.compliance_manage']) RETURNING id",
+        &[],
+    )
+    .await;
+    run(
+        a,
+        (
+            "INSERT INTO admin_role_assignments(user_id,role_group_id) VALUES($1,$2)",
+            &[owner, grant],
+        ),
+    )
+    .await;
+    const CLASSIFY: &str = "SELECT rust_chat_classify_channel($1,$2,'gxp',60,'compliance')";
+    const LOCK: &str = "SELECT 1 FROM drive_chunks WHERE scope_key='g'
+        AND sha256=lpad(to_hex($1::bigint),64,'0') FOR UPDATE";
+    for ack_first in [true, false] {
+        let drive = file_fixture(a, owner).await;
+        let chat = file_fixture(a, owner).await;
+        let cid = channel(a, owner).await;
+        let version = id(
+            a,
+            "WITH data AS (SELECT lpad(to_hex($4::bigint),64,'0') AS sha)
+            SELECT (drive_file_put_version($1,$2,sha,13,NULL,$3,
+            jsonb_build_array(jsonb_build_object('sha256',sha,'size',13)),NULL,NULL)
+            ->>'versionId')::bigint FROM data",
+            &[owner, chat.node, chat.version, drive.node],
+        )
+        .await;
+        let message = id(
+            a,
+            "INSERT INTO chat_messages(channel_id,seq,author_id,body)
+            VALUES($1,1,$2,'carrier') RETURNING id",
+            &[cid, owner],
+        )
+        .await;
+        run(a,("INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+            VALUES($1,$2,$3,$4,'mixed',13)",&[cid,message,chat.node,version])).await;
+        run(a,("UPDATE drive_spaces SET classification='gxp',retention_days=90,worm_mode='governance'
+            WHERE id=$1 AND owner_user_id=$2",&[drive.space,owner])).await;
+        run(
+            a,
+            (
+                "UPDATE drive_chunks SET retain_until='2100-06-07 08:09:10.5+00'
+            WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0')",
+                &[drive.node],
+            ),
+        )
+        .await;
+        let sha = format!("{:064x}", drive.node);
+        if ack_first {
+            // The classifier must observe the slightly longer ACK committed
+            // while its ordered chunk SELECT is waiting.
+            contend(a,b,(LOCK,&[drive.node]),
+                ("UPDATE drive_chunks SET worm_applied_until=retain_until+interval '1 microsecond'
+                  WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0')",&[drive.node]),
+                (CLASSIFY,&[owner,cid])).await;
+        }
+        checked(
+            b.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await,
+        );
+        checked(b.query_one(sql::WORM_KEY_LOCK.sql, &[&"g", &sha]).await);
+        if !ack_first {
+            // Keep the transaction open across the row-lock wait and read
+            // policy in the next statement, just like the retry worker.
+            contend(
+                a,
+                b,
+                (CLASSIFY, &[owner, cid]),
+                ("SELECT 1", &[]),
+                (LOCK, &[drive.node]),
+            )
+            .await;
+        }
+        let lock = checked(
+            b.query_one(
+                sql::WORM_CHUNK_LOCK.sql,
+                &[&owner, &drive.node, &drive.version, &"g", &sha],
+            )
+            .await,
+        );
+        assert!(lock.get::<_, bool>(0));
+        let policy = checked(b.query_one(sql::WORM_POLICY.sql, &[&"g", &sha]).await);
+        let until = policy.get::<_, &str>(1);
+        assert_eq!(policy.get::<_, &str>(0), "compliance");
+        assert_eq!(
+            until,
+            if ack_first {
+                "2100-06-07T08:09:10.500001Z"
+            } else {
+                "2100-06-07T08:09:10.500000Z"
+            }
+        );
+        for mode in ["governance", "compliance"] {
+            let receipts = checked(
+                b.query(
+                    sql::WORM_APPLIED.sql,
+                    &[
+                        &owner,
+                        &drive.node,
+                        &drive.version,
+                        &"g",
+                        &sha,
+                        &mode,
+                        &until,
+                    ],
+                )
+                .await,
+            );
+            if mode == "governance" {
+                assert!(
+                    receipts.is_empty(),
+                    "a stale governance ACK cannot settle compliance"
+                );
+            } else {
+                assert_eq!(receipts.len(), 1);
+                assert!(receipts[0].get::<_, bool>(0));
+            }
+        }
+        checked(b.batch_execute("COMMIT").await);
+        assert_eq!(
+            id(
+                a,
+                "SELECT count(*) FROM chat_audit_log WHERE channel_id=$1
+            AND user_id=$2 AND action='classification.change'",
+                &[cid, owner]
+            )
+            .await,
+            1
+        );
+    }
+}
+
 async fn leased_file(a: &Client, owner: i64, member: i64) -> (File, i64) {
     let f = acl_file(a, owner).await;
     let grant = id(
@@ -1416,6 +1554,7 @@ async fn exercise(config: Config) {
     manifest_races(&a, &b, owner).await;
     hold_races(&a, &b, owner, case_id).await;
     restore_and_worm_races(&a, &b, owner, member).await;
+    mixed_chat_worm_races(&a, &b, owner).await;
 }
 
 #[tokio::test]
