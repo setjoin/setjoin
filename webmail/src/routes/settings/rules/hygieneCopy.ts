@@ -34,7 +34,7 @@ export const reviewCopy: Record<Locale, typeof en> = {
 		bundle: '归组',
 		unsubscribe: '退订',
 		dismiss: '忽略',
-		triageReason: n => `你在 14 天内以相同方式整理了 ${n} 封邮件。预览中没有匹配的受保护邮件。`,
+		triageReason: n => `您在 14 天内以相同方式整理了 ${n} 封邮件。预览中没有匹配的受保护邮件。`,
 		cleanupReason: n => `30 天内收到 ${n} 封邮件，均未打开或回复。`,
 		'high-regret': (rescues, matches) => `频繁撤销 · 匹配 ${matches} 次，找回 ${rescues} 封邮件。建议缩小范围。`,
 		dead: days => `未命中 · ${days} 天内没有匹配的邮件。请检查是否仍需此规则。`,
@@ -55,16 +55,16 @@ export const reviewCopy: Record<Locale, typeof en> = {
 		bundle: 'Bündeln',
 		unsubscribe: 'Abbestellen',
 		dismiss: 'Ausblenden',
-		triageReason: n => `In 14 Tagen hast du ${n} Nachrichten so abgelegt. Die Vorschau zeigt keine geschützten Treffer.`,
+		triageReason: n => `In 14 Tagen haben Sie ${n} Nachrichten so abgelegt. Die Vorschau zeigt keine geschützten Treffer.`,
 		cleanupReason: n => `${n} Nachrichten in 30 Tagen, keine geöffnet oder beantwortet.`,
-		'high-regret': (rescues, matches) => `Häufig rückgängig gemacht · ${rescues} von ${matches} Treffern wiederhergestellt. Prüfe die Bedingungen.`,
-		dead: days => `Inaktiv · Keine Treffer in ${days} Tagen. Brauchst du diese Regel noch?`,
+		'high-regret': (rescues, matches) => `Häufig rückgängig gemacht · ${rescues} von ${matches} Treffern wiederhergestellt. Prüfen Sie die Bedingungen.`,
+		dead: days => `Inaktiv · Keine Treffer in ${days} Tagen. Benötigen Sie diese Regel noch?`,
 		shadowed: 'Verdeckt · Frühere Regeln stoppen die Verarbeitung aller Treffer.',
-		draft: 'Prüfe und speichere den Entwurf, um die Regel auf neue Nachrichten anzuwenden.',
+		draft: 'Prüfen und speichern Sie den Entwurf, um die Regel auf neue Nachrichten anzuwenden.',
 		requireClear: 'Zum Speichern muss eine neue Vorschau mindestens einen Treffer und keine geschützten Nachrichten zeigen.',
 		hide: 'Diesen Vorschlag für diesen Besuch ausblenden? Regeln und Nachrichten bleiben unverändert.',
 		group: 'Nachrichten dieses Absenders oder dieser Liste bündeln?',
 		stop: 'Mit der Abmeldung fortfahren? Der Absender sendet diese Nachrichten dann möglicherweise nicht mehr.',
-		unavailable: 'Aktion konnte nicht geöffnet werden. Lade die Regeln neu und versuche es erneut.'
+		unavailable: 'Aktion konnte nicht geöffnet werden. Laden Sie die Regeln neu und versuchen Sie es erneut.'
 	}
 };

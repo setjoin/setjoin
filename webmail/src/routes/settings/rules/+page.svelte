@@ -125,7 +125,11 @@
 		if (!source || source.snapshot?.revision === retiredRevision ||
 			!$authenticated || $impersonating || !$user?.hasMailbox || !$user.userId ||
 			$user.accountType === 'guest' || !$jmapSession || $jmapSession.isGuest ||
-			$jmapSession.username !== $user.email || $jmapSession.effectiveCapabilities?.apps?.mail !== true) return null;
+			$jmapSession.username !== $user.email) return null;
+		const apps = $jmapSession.effectiveCapabilities?.apps;
+		const mailEnabled = apps && typeof apps === 'object' && !Array.isArray(apps) &&
+			Object.hasOwn(apps, 'mail') && apps.mail === true;
+		if (!mailEnabled) return null;
 		const mailboxId = personalPrimary($jmapSession);
 		if (!mailboxId || $jmapSession.accounts[mailboxId].isReadOnly) return null;
 		return ruleReview(source, {
@@ -239,7 +243,9 @@
 		error = '';
 		try {
 			const stored = await listRules(signal);
-			if (!signal.aborted) rules = stored;
+			if (signal.aborted) return;
+			if (!Array.isArray(stored)) throw new Error('Invalid rules list');
+			rules = stored;
 		} catch {
 			if (!signal.aborted) {
 				rules = [];

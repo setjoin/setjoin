@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import type { UserRule } from '$lib/api/rules';
 import type { RuleHealthRule } from '$lib/rules/ruleHealthDiagnostics';
@@ -136,6 +136,16 @@ describe('personal rule review', () => {
 		expect(ruleReview(source({}, rows), viewer, rules.slice(0, -1))?.health).toEqual([]);
 	});
 
+	it('withholds health findings when the snapshot omits an enabled server or hybrid rule', () => {
+		const row = evidence(2, { history: { enabledDays: 60, matches: 0 }, matchClasses: ['list'] });
+		const earlier = stored(evidence(1, { stopProcessing: true, matchClasses: ['list'] }));
+		const health = (extra: UserRule) => ruleReview(source({}, [row]), viewer, [extra, stored(row)])?.health;
+		expect(health(earlier)).toEqual([]);
+		expect(health({ ...earlier, runOn: 'both' })).toEqual([]);
+		expect(health({ ...earlier, runOn: 'client' })).toMatchObject([{ kind: 'dead' }]);
+		expect(health({ ...earlier, enabled: false })).toMatchObject([{ kind: 'dead' }]);
+	});
+
 	it('denies missing, revoked, stale or foreign evidence and cross-mailbox lists', () => {
 		const input = source();
 		expect(ruleReview(undefined, viewer, [])).toBeNull();
@@ -171,7 +181,7 @@ const clearReplay = {
 	totalScanned: 5, matchCount: 5, hurtCount: 0, sampleMatches: [], hurtMatches: [], suggestedException: null
 };
 
-function openPage(input = source()) {
+function openPage(input = source(), apps = { mail: true }) {
 	const email = 'member@example.test';
 	authenticated.set(true);
 	user.set({ userId: 7, email, isAdmin: false, hasMailbox: true, accountType: 'member' });
@@ -179,7 +189,7 @@ function openPage(input = source()) {
 		username: email, state: 's', apiUrl: '', downloadUrl: '', uploadUrl: '', eventSourceUrl: '',
 		accounts: { [mailboxId]: { name: email, isPersonal: true, accountCapabilities: {} } },
 		primaryAccounts: { 'urn:ietf:params:jmap:mail': mailboxId }, capabilities: {},
-		effectiveCapabilities: { apps: { mail: true }, features: {} }
+		effectiveCapabilities: { apps, features: {} }
 	});
 	const openCleanup = vi.fn<NonNullable<RuleReviewSource['openCleanup']>>(() => true);
 	const ruleReview: RuleReviewSource = {
@@ -207,11 +217,39 @@ async function choose(section: string, name: string) {
 
 describe('rule review confirmations', () => {
 	afterEach(() => {
+		// Unmount before clearing the account can trigger another list request.
+		cleanup();
 		user.set(null);
 		authenticated.set(false);
 		jmapSession.set(null);
 		clearToasts();
 		vi.resetAllMocks();
+	});
+
+	it('blocks edits and suggestions after an invalid list response until Retry succeeds', async () => {
+		api.listRules.mockResolvedValueOnce(undefined);
+		openPage();
+		expect(await screen.findByRole('alert')).toHaveTextContent(/load your rules/i);
+		expect(screen.getByRole('button', { name: 'New rule' })).toBeDisabled();
+		expect(screen.queryByText(/No rules yet/)).toBeNull();
+		expect(screen.queryByRole('region', { name: 'Suggested rules' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+		expect(await screen.findByRole('region', { name: 'Suggested rules' })).toBeVisible();
+		expect(screen.getByRole('button', { name: 'New rule' })).toBeEnabled();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(api.listRules).toHaveBeenCalledTimes(2);
+		noWrites();
+	});
+
+	it.each([
+		['inherited', Object.create({ mail: true })],
+		['array', Object.assign([], { mail: true })]
+	] as const)('hides suggestions for an %s mail grant', async (_, apps) => {
+		openPage(source(), apps);
+		await screen.findByText(/No rules yet/);
+		expect(screen.queryByRole('region', { name: 'Suggested rules' })).toBeNull();
+		expect(screen.queryByRole('region', { name: 'Noise cleanup' })).toBeNull();
+		noWrites();
 	});
 
 	it('shows diagnostic evidence without edits and dismisses only the selected suggestion after confirmation', async () => {
@@ -272,9 +310,12 @@ describe('rule review confirmations', () => {
 		};
 		expect(api.replayRule).toHaveBeenCalledWith(program, expect.any(AbortSignal));
 		noWrites();
+		const name = `Archive · ${sender.listId}`;
+		api.createRule.mockResolvedValueOnce(1);
+		api.listRules.mockResolvedValueOnce([{ ...stored(evidence(1, { priority: 0 })), ...program, name }]);
 		await fireEvent.click(save);
-		expect(api.createRule).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(program));
-		await screen.findByText(/No rules yet/);
+		expect(api.createRule).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...program, name }));
+		expect(await screen.findByRole('switch', { name })).toBeChecked();
 		expect(screen.queryByRole('region', { name: 'Suggested rules' })).toBeNull();
 	});
 

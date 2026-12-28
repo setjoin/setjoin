@@ -73,6 +73,8 @@ function healthRows(snapshot: RuleHealthSnapshot, stored: readonly UserRule[]) {
 			row.stopProcessing !== rule.stopProcessing || !Array.isArray(row.matchClasses)) return [];
 		evidence.set(row.id, row);
 	}
+	// An enabled rule added since the snapshot can change which rules run.
+	if (stored.some(rule => rule.enabled && rule.runOn !== 'client' && !evidence.has(rule.id))) return [];
 	return diagnoseRuleHealth(snapshot).flatMap(finding => {
 		const { ruleId, kind, relatedRuleIds } = finding;
 		if (kind !== 'high-regret' && kind !== 'dead' && kind !== 'shadowed') return [];
