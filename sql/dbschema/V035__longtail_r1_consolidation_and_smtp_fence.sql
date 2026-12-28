@@ -6862,6 +6862,11 @@ BEGIN
     IF NOT FOUND THEN
       -- Only the FK cascade after an allowed message purge has no parent.
       IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN RETURN OLD; END IF;
+      -- PostgreSQL runs BEFORE INSERT triggers before RLS WITH CHECK; return
+      -- 42501 for out-of-scope or missing parents to avoid an existence oracle.
+      IF TG_OP = 'INSERT' AND NOT public.rls_caller_is_privileged() THEN
+        RAISE EXCEPTION 'new row violates row-level security policy for table "message_attachments"' USING ERRCODE='42501';
+      END IF;
       RAISE EXCEPTION 'Attachment parent unavailable' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
     END IF;
   ELSE
@@ -6881,6 +6886,9 @@ BEGIN
         AND (public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope(m.mailbox_id))
       FOR UPDATE;
     IF NOT FOUND THEN
+      IF TG_OP = 'INSERT' AND NOT public.rls_caller_is_privileged() THEN
+        RAISE EXCEPTION 'new row violates row-level security policy for table "message_attachments"' USING ERRCODE='42501';
+      END IF;
       RAISE EXCEPTION 'Attachment parent unavailable' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
     END IF;
     v_message := v_parent.parent_row;
