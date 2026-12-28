@@ -302,7 +302,7 @@ impl Env {
             .get(0)
     }
 
-    async fn close(self) {
+    async fn close(mut self) {
         for (key, value) in &self.saved {
             match value {
                 Some(v) => {
@@ -346,6 +346,22 @@ impl Env {
                 &[&vec![self.a.mailbox, self.b.mailbox]],
             )
             .await;
+        // S/MIME edits and attachment teardown can capture append-only versions.
+        // Restore normal triggers before the fixture removes messages and accounts.
+        let tx = self.owner.transaction().await.unwrap();
+        tx.batch_execute("SET LOCAL session_replication_role = replica")
+            .await
+            .unwrap();
+        for account in [&self.a, &self.b] {
+            tx.execute(
+                "DELETE FROM public.recoverable_item_versions \
+                 WHERE mailbox_id = $1 AND user_id = $2 AND tenant_id = $3",
+                &[&account.mailbox, &account.user, &account.domain],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
         fixture::remove(&self.owner, &self.a).await.unwrap();
         fixture::remove(&self.owner, &self.b).await.unwrap();
     }
@@ -2308,7 +2324,8 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         .await
         .unwrap()
         .get(0);
-    e.owner
+    let inserted_blob = e
+        .owner
         .execute(
             "INSERT INTO blobs (sha256, minio_ref, size_bytes, content_type) VALUES ($1, $1, $2, 'application/pdf') ON CONFLICT DO NOTHING",
             &[&att_sha, &(att_bytes.len() as i64)],
@@ -2535,14 +2552,18 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     let _ = e
         .owner
         .execute(
-            "DELETE FROM message_attachments WHERE blob_sha256 = $1",
-            &[&att_sha],
+            "DELETE FROM message_attachments a USING messages m \
+             WHERE a.blob_sha256 = $1 AND m.mailbox_id IN ($2, $3) \
+               AND (m.id, m.received_at) = (a.message_id, a.received_at)",
+            &[&att_sha, &e.a.mailbox, &e.b.mailbox],
         )
         .await;
-    let _ = e
-        .owner
-        .execute("DELETE FROM blobs WHERE sha256 = $1", &[&att_sha])
-        .await;
+    if inserted_blob == 1 {
+        e.owner
+            .execute("DELETE FROM blobs WHERE sha256 = $1", &[&att_sha])
+            .await
+            .unwrap();
+    }
     let _ = e
         .owner
         .execute(
