@@ -581,14 +581,7 @@ fn add_slide_materializes_layout_content_placeholders() {
     let new_rels =
         String::from_utf8(entries["ppt/slides/_rels/slide4.xml.rels"].clone()).expect("UTF-8");
     assert!(new_rels.contains("slideLayout1.xml"));
-    let presentation = String::from_utf8(entries[PRESENTATION_PART].clone()).expect("UTF-8");
-    assert!(presentation.contains("<p:sldId id=\"259\" r:id=\"rId8\"/>"));
-    let presentation_rels =
-        String::from_utf8(entries[PRESENTATION_RELS_PART].clone()).expect("UTF-8");
-    assert!(presentation_rels.contains("Id=\"rId8\""));
-    assert!(presentation_rels.contains("Target=\"slides/slide4.xml\""));
-    let content_types = String::from_utf8(entries[CONTENT_TYPES_PART].clone()).expect("UTF-8");
-    assert!(content_types.contains("PartName=\"/ppt/slides/slide4.xml\""));
+    super::assert_slide_link(&entries, "259", "rId8", "slide4.xml");
 
     deck.set_paragraph_text(new_id, ObjectId(2), 0, "Plan review")
         .expect("materialized title placeholder is editable");

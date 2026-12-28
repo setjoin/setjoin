@@ -636,6 +636,89 @@ fn inherited_prefix_and_timing_survive_reopen_without_changing_d05() {
 }
 
 #[test]
+fn morph_and_transition_metadata_use_the_first_supported_choice_on_reopen() {
+    let target = SlideId(257);
+    let wrapper = format!(
+        r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:ext="urn:future">
+        <mc:Choice Requires="m ext"><p:transition advTm="100"><m:morph option="byObject"/></p:transition></mc:Choice>
+        <mc:Choice xmlns:ext="{M}" xmlns:dur="http://schemas.microsoft.com/office/powerpoint/2010/main" Requires="  dur&#9;ext   p  "><p:transition dur:dur="725" advTm="200"><ext:morph option="byWord"/></p:transition></mc:Choice>
+        <mc:Choice Requires="m"><p:transition advTm="300"><m:morph option="byChar"/></p:transition></mc:Choice>
+        <mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback>
+        </mc:AlternateContent>"#
+    );
+    let mut doc = open(fixture(&wrapper)).into_editable().unwrap();
+    let transition = doc.slide_transition(target).unwrap().unwrap();
+    assert_eq!(transition.advance_after_ms, Some(200));
+    assert_eq!(transition.duration_ms, Some(725));
+    assert!(
+        matches!(transition.effect, TransitionEffect::Unknown { raw_xml, .. } if raw_xml == wrapper)
+    );
+    assert!(doc.clear_slide_transition(target).is_err());
+    assert_eq!(doc.revision(), 0);
+    doc.set_paragraph_text(target, ObjectId(8), 0, "updated")
+        .unwrap();
+    let saved = doc.to_bytes().unwrap();
+    let plan = MorphPlan::from_pptx(&saved, target).unwrap();
+    assert_eq!(plan.mode, MorphMode::Words);
+    assert_eq!(
+        plan.matches()[0].target.as_ref().unwrap().text,
+        "updated\n猫"
+    );
+    let reopened = open(saved).into_editable().unwrap();
+    assert_eq!(
+        MorphPlan::from_pptx(&reopened.to_bytes().unwrap(), target).unwrap(),
+        plan
+    );
+
+    let skipped = wrapper.replace(
+        r#"Requires="  dur&#9;ext   p  ""#,
+        r#"Requires="ext missing""#,
+    );
+    assert_eq!(
+        MorphPlan::from_pptx(&fixture(&skipped), target)
+            .unwrap()
+            .mode,
+        MorphMode::Characters
+    );
+    for first in [r#"<p:cut/>"#, r#"<ext:morph option="future"/>"#] {
+        let other = wrapper.replace(r#"<ext:morph option="byWord"/>"#, first);
+        assert_eq!(
+            MorphPlan::from_pptx(&fixture(&other), target),
+            Err(MorphError::UnsupportedTransition)
+        );
+    }
+    let earlier = wrapper.replace(
+        r#"<mc:Choice Requires="m ext">"#,
+        r#"<mc:Choice Requires="p"><p:transition><p:cut/></p:transition></mc:Choice><mc:Choice Requires="m ext">"#,
+    );
+    let bytes = fixture(&earlier);
+    assert_eq!(
+        MorphPlan::from_pptx(&bytes, target),
+        Err(MorphError::UnsupportedTransition)
+    );
+    let deck = open(bytes).into_editable().unwrap();
+    assert!(matches!(
+        deck.slide_transition(target).unwrap().unwrap().effect,
+        TransitionEffect::Cut { .. }
+    ));
+    let long_prefix = "powerpointExtensionNamespaceForMorph";
+    let long = wrapper
+        .replace("xmlns:ext=", &format!("xmlns:{long_prefix}="))
+        .replace("ext:morph", &format!("{long_prefix}:morph"))
+        .replace("m ext", &format!("m {long_prefix}"))
+        .replace("&#9;ext", &format!("&#9;{long_prefix}"));
+    assert_eq!(
+        MorphPlan::from_pptx(&fixture(&long), target).unwrap().mode,
+        MorphMode::Words
+    );
+    let opaque = skipped.replace(r#"Requires="m""#, r#"Requires="ext""#);
+    assert_eq!(
+        MorphPlan::from_pptx(&fixture(&opaque), target),
+        Err(MorphError::UnsupportedTransition)
+    );
+}
+
+#[test]
 fn unrelated_unknown_and_ambiguous_effects_are_never_treated_as_morph() {
     for effect in [
         r#"<m:morph option="future"/>"#,

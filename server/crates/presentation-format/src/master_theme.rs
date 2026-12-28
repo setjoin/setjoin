@@ -2662,6 +2662,7 @@ fn validate_slide_definition(slide: &Slide, layout: Option<&SlideLayout>) -> Vec
         &format!("slide {} background", slide.id),
     );
     let mut seen = BTreeSet::new();
+    let mut occupied = BTreeSet::new();
     for element in &slide.elements {
         let context = format!("slide {} element {}", slide.id, element.id);
         if !seen.insert(element.id) {
@@ -2687,10 +2688,16 @@ fn validate_slide_definition(slide: &Slide, layout: Option<&SlideLayout>) -> Vec
             ));
         }
         if let (Some(reference), Some(layout)) = (element.placeholder, layout) {
-            if let Err(diagnostic) =
-                resolve_layout_placeholder_binding(layout, slide.id, element.id, reference)
-            {
-                diagnostics.push(diagnostic);
+            match resolve_layout_placeholder_binding(layout, slide.id, element.id, reference) {
+                Ok(slot) if !occupied.insert(slot.id) => diagnostics.push(diag(
+                    DiagnosticCode::DuplicatePlaceholderId,
+                    format!(
+                        "{context} reuses occupied placeholder id {} on layout {}",
+                        slot.id, layout.id
+                    ),
+                )),
+                Ok(_) => {}
+                Err(diagnostic) => diagnostics.push(diagnostic),
             }
         }
     }

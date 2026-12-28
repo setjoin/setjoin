@@ -40,13 +40,8 @@ impl MorphMode {
 fn read_mode(root: Node<'_, '_>) -> Option<MorphMode> {
     let transition = child(root, PM_NS, "transition").or_else(|| {
         let wrapper = child(root, MC_NS, "AlternateContent")?;
-        let choice = wrapper.first_element_child()?;
-        if !is_el(choice, MC_NS, "Choice")
-            || choice.lookup_namespace_uri(Some(choice.attribute("Requires")?)) != Some(P159_NS)
-        {
-            return None;
-        }
-        child(choice, PM_NS, "transition")
+        let choice = crate::transition::supported_choice(wrapper)?;
+        choice.requires_morph.then_some(choice.transition)
     })?;
     let mut effects = element_children(transition)
         .into_iter()
@@ -110,6 +105,9 @@ fn read_slide(
     let mut remaining = MAX_CHARACTERS;
     // parse_state admits only p:sp in this tree and preserves document order.
     for (shape, node) in slide.shapes.iter().zip(children_named(tree, PM_NS, "sp")) {
+        if shape.hidden {
+            continue;
+        }
         let id = ObjectId(shape.id);
         check_name(id, &shape.name)?;
         let mut text = String::new();

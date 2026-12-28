@@ -139,6 +139,7 @@ fn slide_list(entries: &Entries) -> Result<Vec<(SlideId, String)>> {
         let id = slide
             .attribute("id")
             .and_then(|s| s.parse::<u32>().ok())
+            .and_then(SlideId::from_ooxml)
             .ok_or(MediaError::InvalidPresentation)?;
         let rel = slide
             .attribute((R_NS, "id"))
@@ -147,14 +148,13 @@ fn slide_list(entries: &Entries) -> Result<Vec<(SlideId, String)>> {
         let part = rel.resolve(RT_SLIDE, "slides/", "ppt/slides/")?;
         if !is_el(slide, PM_NS, "sldId")
             || slides.len() >= 1000
-            || id == 0
             || !ids.insert(id)
             || !numbered_part(&part, "ppt/slides/slide", ".xml")
             || !targets.insert(part.clone())
         {
             return Err(MediaError::InvalidPresentation);
         }
-        slides.push((SlideId(id), part));
+        slides.push((id, part));
     }
     Ok(slides)
 }
@@ -358,7 +358,7 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::media::{inspect, PlaybackError};
-    use crate::tests::fixture::{Fixture, CONTENT_TYPES_PART};
+    use crate::tests::fixture::{Fixture, CONTENT_TYPES_PART, PRESENTATION_PART};
 
     const SLIDE: &str = "ppt/slides/slide1.xml";
     const RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
@@ -406,6 +406,88 @@ mod tests {
                 </p:cMediaNode></p:audio></p:tnLst></p:timing></p:sld>"#,
         );
         package
+    }
+
+    #[test]
+    fn inspection_validates_the_entire_powerpoint_slide_id_range() {
+        for id in [0, 1, 255, 256, 257, 2_147_483_647, 2_147_483_648, u32::MAX] {
+            let mut package = mp3_package();
+            package.replace(
+                PRESENTATION_PART,
+                r#"<p:sldId id="256""#,
+                &format!(r#"<p:sldId id="{id}""#),
+            );
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(deck.original_bytes(), bytes);
+            let cue = MediaId {
+                slide: SlideId(id),
+                ..CUE
+            };
+            if matches!(id, 256 | 2_147_483_647) {
+                assert_eq!(deck.diagnostics(), &[]);
+                assert_eq!(
+                    deck.slides(),
+                    [SlideId(id), SlideId(257), SlideId(258), SlideId(259)]
+                );
+                assert_eq!(deck.payload(cue), Some(package.entries[PART].as_slice()));
+            } else {
+                // 257 is in range but occupied by the second slide.
+                assert_eq!(
+                    deck.diagnostics(),
+                    &[MediaDiagnostic {
+                        id: None,
+                        error: MediaError::InvalidPresentation
+                    }],
+                    "id={id}"
+                );
+                assert!(deck.clips().is_empty());
+                assert!(deck.slides().is_empty());
+                assert_eq!(deck.payload(cue), None);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_media_timing_never_exposes_the_clip() {
+        for timing in [
+            r#"<p:cTn/><p:cTn repeatCount="indefinite"/>"#,
+            r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst><p:cond evt="onClick"/></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst/></p:cTn>"#,
+        ] {
+            let mut package = mp3_package();
+            package.replace(SLIDE, r#"<p:cTn repeatCount="indefinite"/>"#, timing);
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(deck.original_bytes(), bytes);
+            assert_eq!(
+                deck.diagnostics(),
+                &[MediaDiagnostic {
+                    id: Some(CUE),
+                    error: MediaError::InvalidTiming
+                }]
+            );
+            assert!(deck.clips().is_empty());
+            assert_eq!(deck.payload(CUE), None);
+        }
+
+        // Only direct PresentationML containers control this media node.
+        for timing in [
+            "",
+            "<p:cTn/>",
+            r#"<p:cTn><p:childTnLst><p:par><p:cTn><p:stCondLst/></p:cTn></p:par></p:childTnLst></p:cTn>"#,
+            r#"<a:cTn/><p:cTn><a:stCondLst/></p:cTn>"#,
+        ] {
+            let mut package = mp3_package();
+            package.replace(SLIDE, r#"<p:cTn repeatCount="indefinite"/>"#, timing);
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(deck.diagnostics(), &[]);
+            assert_eq!(
+                deck.clips()[&CUE].start,
+                crate::media::Start::OnClick(Some(CUE.object))
+            );
+        }
     }
 
     #[test]

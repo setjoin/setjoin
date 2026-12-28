@@ -1527,7 +1527,24 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         };
         let mut elements =
             parse_slide_elements_from_root(slide_root, &slide_state.part, &color_map, chain)?;
-        for element in &mut elements {
+        // Both readers traverse only the admitted direct p:sp children, in
+        // document order. Carry the effective root-group visibility through.
+        if elements.len() != slide_state.shapes.len() {
+            return Err(invalid_edit(format!(
+                "{}: inconsistent shape list",
+                slide_state.part
+            )));
+        }
+        for (element, shape) in elements.iter_mut().zip(&slide_state.shapes) {
+            if element.id != ObjectId(shape.id) {
+                return Err(invalid_edit(format!(
+                    "{}: inconsistent shape id",
+                    slide_state.part
+                )));
+            }
+            if shape.hidden {
+                element.hidden = Some(true);
+            }
             let element_id = element.id;
             let Some(reference) = element.placeholder.as_mut() else {
                 continue;
@@ -1855,31 +1872,6 @@ pub(crate) fn set_placeholder_geometry(
     }
     entries.insert(part.to_owned(), updated.into_bytes());
     Ok(true)
-}
-
-fn slide_binding_matches(
-    binding: Option<PlaceholderRef>,
-    layout_idx: u32,
-    layout_kind: PlaceholderKind,
-) -> bool {
-    let Some(binding) = binding else {
-        return false;
-    };
-    // OOXML `CT_Placeholder` defaults: `idx` defaults to 0 and slide
-    // placeholders inherit from the layout placeholder with the same effective
-    // `idx` (MS-OI29500 §2.1.1127). An omitted slide `type` inherits the
-    // matched layout placeholder's role at the same `idx`; an explicit slide
-    // `type` must stay compatible with that role, so a slide `dt` at idx 2
-    // never suppresses materializing a layout `obj` at idx 2 and a slide
-    // `body` at idx 0 never suppresses materializing a layout `title` at
-    // idx 0.
-    if binding.idx.unwrap_or(0) != layout_idx {
-        return false;
-    }
-    match binding.kind {
-        None => true,
-        Some(kind) => placeholder_kinds_compatible(kind, layout_kind),
-    }
 }
 
 enum PlaceholderRewrite {
@@ -2310,22 +2302,19 @@ pub(crate) fn reapply_layout(
     }
     let layout_xml = require_part_root(entries, target_layout_part, PM_NS, "sldLayout")?;
     let target_doc = parse_xml(target_layout_part, &layout_xml).map_err(integrity_reason)?;
-    let mut seen = BTreeSet::new();
+    let mut layout_kinds = BTreeMap::new();
     for (_, ph) in placeholder_nodes(target_doc.root_element()) {
         let idx = parse_placeholder_idx(ph, target_layout_part)?;
-        if effective_placeholder_kind(ph).is_some() && !seen.insert(idx) {
-            return Err(invalid_edit(format!(
-                "layout {target_layout_part} defines duplicate placeholder id {idx}"
-            )));
+        if let Some(kind) = effective_placeholder_kind(ph) {
+            if layout_kinds.insert(idx, kind).is_some() {
+                return Err(invalid_edit(format!(
+                    "layout {target_layout_part} defines duplicate placeholder id {idx}"
+                )));
+            }
         }
     }
     let seeds = slide::layout_text_placeholders(&layout_xml)
         .map_err(|reason| invalid_edit(format!("{target_layout_part}: {}", reason.detail)))?;
-    let layout_chrome_seeds: Vec<(PlaceholderKind, u32)> = seeds
-        .iter()
-        .filter(|seed| !seed.effective_kind().is_content())
-        .map(|seed| (seed.effective_kind(), seed.idx.unwrap_or(0)))
-        .collect();
 
     let slide_xml = part_text(entries, &slide.part)
         .map_err(integrity_reason)?
@@ -2359,47 +2348,53 @@ pub(crate) fn reapply_layout(
     let state = parse_state(entries).map_err(integrity_reason)?;
     let slide_bounds = Geometry::new(0, 0, state.slide_width, state.slide_height);
     let mut rewrites: BTreeMap<u32, PlaceholderRewrite> = BTreeMap::new();
-    let mut claimed_chrome_targets: BTreeSet<u32> = BTreeSet::new();
+    // Reserve every original binding before assigning chrome rebinds.
+    // Pop free slots in layout order without rescanning large layouts.
+    let reserved: BTreeSet<_> = parsed
+        .shapes
+        .iter()
+        .filter_map(|shape| shape.placeholder.map(|binding| binding.idx.unwrap_or(0)))
+        .collect();
+    let mut free_chrome = BTreeMap::<_, Vec<u32>>::new();
+    for seed in seeds.iter().rev() {
+        let kind = seed.effective_kind();
+        let idx = seed.idx.unwrap_or(0);
+        if !kind.is_content() && !reserved.contains(&idx) {
+            free_chrome.entry(kind.as_str()).or_default().push(idx);
+        }
+    }
+    let mut occupied = BTreeSet::new();
     for shape in &parsed.shapes {
         let Some(binding) = shape.placeholder else {
             continue;
         };
-        let binding_idx = binding.idx.unwrap_or(0);
-        let seeds_at_idx: Vec<PlaceholderKind> = seeds
-            .iter()
-            .filter(|seed| seed.idx.unwrap_or(0) == binding_idx)
-            .map(|seed| seed.effective_kind())
-            .collect();
-        let Some(binding_kind) = binding.kind.filter(|k| !k.is_content()) else {
-            if seeds_at_idx.is_empty() {
-                rewrites.insert(shape.id, PlaceholderRewrite::Unbind(binding));
+        let idx = binding.idx.unwrap_or(0);
+        if let Some(&kind) = layout_kinds.get(&idx) {
+            // An omitted type inherits the layout role at the defaulted index.
+            let binding_kind = binding.kind.unwrap_or(kind);
+            if placeholder_kinds_compatible(binding_kind, kind) {
+                if !occupied.insert(idx) {
+                    return Err(invalid_edit(format!(
+                        "{}: duplicate-placeholder-id: multiple shapes bind layout placeholder {idx}",
+                        slide.part
+                    )));
+                }
+                continue;
             }
-            continue;
-        };
-        if seeds_at_idx
-            .iter()
-            .any(|kind| placeholder_kinds_compatible(binding_kind, *kind))
-        {
-            continue;
+            if binding_kind.is_content() {
+                return Err(invalid_edit(format!(
+                    "{}: placeholder-kind-mismatch: slide placeholder idx {} binds as {}, but layout {} defines {}",
+                    slide.part, idx, binding_kind.as_str(), target_layout_part, kind.as_str()
+                )));
+            }
         }
-        let chrome_target = layout_chrome_seeds
-            .iter()
-            .filter(|(candidate_kind, _)| *candidate_kind == binding_kind)
-            .map(|(_, idx)| *idx)
-            .find(|target_idx| {
-                !claimed_chrome_targets.contains(target_idx)
-                    && !parsed.shapes.iter().any(|other| {
-                        other.id != shape.id
-                            && other.placeholder.is_some_and(|other_binding| {
-                                other_binding.idx.unwrap_or(0) == *target_idx
-                            })
-                    })
-            });
+        let chrome_target = binding
+            .kind
+            .filter(|kind| !kind.is_content())
+            .and_then(|kind| free_chrome.get_mut(kind.as_str()))
+            .and_then(Vec::pop);
         let rewrite = match chrome_target {
-            Some(target_idx) => {
-                claimed_chrome_targets.insert(target_idx);
-                PlaceholderRewrite::RebindIndex(target_idx)
-            }
+            Some(target_idx) => PlaceholderRewrite::RebindIndex(target_idx),
             None => PlaceholderRewrite::Unbind(binding),
         };
         rewrites.insert(shape.id, rewrite);
@@ -2414,41 +2409,22 @@ pub(crate) fn reapply_layout(
     let mut available = (first..=2_147_483_647)
         .chain(2..first.min(2_147_483_648))
         .filter(|id| !used_ids.contains(id));
+    let tree = child(slide_doc.root_element(), PM_NS, "cSld")
+        .and_then(|c| child(c, PM_NS, "spTree"))
+        .ok_or_else(|| invalid_edit(format!("{}: missing p:spTree", slide.part)))?;
+    let pm_decl = namespace_decl(tree, "p", PM_NS);
+    let drawing_decl = namespace_decl(tree, "a", A_NS);
     let mut new_shapes: Vec<String> = Vec::new();
     for seed in &seeds {
         let kind = seed.effective_kind();
         let layout_idx = seed.idx.unwrap_or(0);
-        let present = parsed
-            .shapes
-            .iter()
-            .any(|shape| slide_binding_matches(shape.placeholder, layout_idx, kind));
-        if let Some(conflicting_kind) = parsed.shapes.iter().find_map(|shape| {
-            let binding = shape.placeholder?;
-            if binding.idx.unwrap_or(0) != layout_idx {
-                return None;
-            }
-            let binding_kind = binding.kind?;
-            if !binding_kind.is_content() || placeholder_kinds_compatible(binding_kind, kind) {
-                return None;
-            }
-            Some(binding_kind)
-        }) {
-            return Err(invalid_edit(format!(
-                "{}: placeholder-kind-mismatch: slide placeholder idx {} binds as {}, but layout {} defines {}",
-                slide.part,
-                layout_idx,
-                conflicting_kind.as_str(),
-                target_layout_part,
-                kind.as_str()
-            )));
-        }
-        if !kind.is_content() || present {
+        if !kind.is_content() || occupied.contains(&layout_idx) {
             continue;
         }
         let id = available.next().ok_or(EditError::SlideIdSpaceExhausted)?;
         let name = format!("{} {}", seed.label(), id.saturating_sub(1));
         new_shapes.push(format!(
-            "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>",
+            "<p:sp{pm_decl}{drawing_decl}><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>",
             xml_escape_attr(&name),
             seed.markup()
         ));

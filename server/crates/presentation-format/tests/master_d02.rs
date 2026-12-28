@@ -775,14 +775,19 @@ fn geometry_cascades_master_layout_and_slide_and_reports_missing_or_invalid() {
                 .with_element(
                     SlideElement::new(ObjectId(3), "Body")
                         .with_placeholder(PlaceholderRef::by_idx(1)),
-                )
-                .with_element(
-                    SlideElement::new(ObjectId(4), "Slide geometry")
-                        .with_placeholder(PlaceholderRef::by_idx(0))
-                        .with_geometry(geometry(7, 8, 9, 10)),
                 ),
         )
         .expect("slide");
+    // Compare a local override on another slide using the same title slot.
+    engine
+        .insert_slide(
+            Slide::new(SlideId(102), "Geometry override", LayoutId(10)).with_element(
+                SlideElement::new(ObjectId(4), "Slide geometry")
+                    .with_placeholder(PlaceholderRef::by_idx(0))
+                    .with_geometry(geometry(7, 8, 9, 10)),
+            ),
+        )
+        .expect("override slide");
 
     let title = engine
         .resolve_geometry(SlideId(100), ObjectId(2))
@@ -803,7 +808,7 @@ fn geometry_cascades_master_layout_and_slide_and_reports_missing_or_invalid() {
     assert_eq!(body.source, ResolutionSource::MasterPlaceholder);
 
     let explicit = engine
-        .resolve_geometry(SlideId(100), ObjectId(4))
+        .resolve_geometry(SlideId(102), ObjectId(4))
         .expect("slide geometry");
     assert_eq!(explicit.geometry, geometry(7, 8, 9, 10));
     assert_eq!(explicit.source, ResolutionSource::SlideElement);
@@ -870,14 +875,18 @@ fn visibility_cascades_master_layout_slide_element_and_slide_hidden() {
                 .with_element(
                     SlideElement::new(ObjectId(3), "Body")
                         .with_placeholder(PlaceholderRef::by_idx(1)),
-                )
-                .with_element(
-                    SlideElement::new(ObjectId(4), "Title explicit")
-                        .with_placeholder(PlaceholderRef::by_idx(0))
-                        .with_hidden(true),
                 ),
         )
         .expect("slide");
+    engine
+        .insert_slide(
+            Slide::new(SlideId(101), "Visibility override", LayoutId(10)).with_element(
+                SlideElement::new(ObjectId(4), "Title explicit")
+                    .with_placeholder(PlaceholderRef::by_idx(0))
+                    .with_hidden(true),
+            ),
+        )
+        .expect("override slide");
 
     let title = engine
         .resolve_visibility(SlideId(100), ObjectId(2))
@@ -892,7 +901,7 @@ fn visibility_cascades_master_layout_slide_element_and_slide_hidden() {
     assert_eq!(body.source, ResolutionSource::MasterPlaceholder);
 
     let explicit = engine
-        .resolve_visibility(SlideId(100), ObjectId(4))
+        .resolve_visibility(SlideId(101), ObjectId(4))
         .expect("explicit");
     assert!(!explicit.visible);
     assert_eq!(explicit.source, ResolutionSource::SlideElement);
@@ -1559,6 +1568,44 @@ fn slide_placeholder_binding_errors_are_explicit() {
         .expect_err("ambiguous kind");
     assert_eq!(error.code, DiagnosticCode::AmbiguousPlaceholderBinding);
     assert!(error.detail.contains("ids 1 and 2"));
+}
+
+#[test]
+fn slide_occupancy_follows_resolved_layout_ids_and_resets_per_slide() {
+    let mut engine = two_slide_engine();
+    engine
+        .validate()
+        .expect("both slides may bind the same layout slots");
+    let aliases = [
+        PlaceholderRef::by_kind(PlaceholderKind::Title),
+        PlaceholderRef::by_idx(0),
+        PlaceholderRef::exact(PlaceholderKind::Title, 0),
+    ];
+    for first in aliases {
+        for second in aliases {
+            let duplicate = Slide::new(SlideId(102), "Duplicate slot", LayoutId(10))
+                .with_element(SlideElement::new(ObjectId(2), "First").with_placeholder(first))
+                .with_element(
+                    SlideElement::new(ObjectId(3), "Second")
+                        .with_placeholder(second)
+                        .with_hidden(true),
+                );
+            let error = engine
+                .insert_slide(duplicate)
+                .expect_err("occupied placeholder");
+            assert_eq!(error.code, DiagnosticCode::DuplicatePlaceholderId);
+            assert!(error.detail.contains("slide 102 element 3"));
+            assert!(error.detail.contains("placeholder id 0"));
+            assert!(engine.slide(SlideId(102)).is_none());
+        }
+    }
+    let original = engine.slide(SlideId(101)).unwrap().elements[1].placeholder;
+    engine.slide_mut(SlideId(101)).unwrap().elements[1].placeholder = Some(aliases[0]);
+    let failures = engine.validate().expect_err("mutated duplicate slot");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].code, DiagnosticCode::DuplicatePlaceholderId);
+    engine.slide_mut(SlideId(101)).unwrap().elements[1].placeholder = original;
+    engine.validate().expect("restored binding");
 }
 
 #[test]

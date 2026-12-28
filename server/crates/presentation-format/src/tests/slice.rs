@@ -145,14 +145,7 @@ fn add_slide_appends_to_last_section_and_round_trips() {
             "{part} must be untouched by add_slide"
         );
     }
-    let presentation = String::from_utf8(entries[PRESENTATION_PART].clone()).expect("UTF-8");
-    assert!(presentation.contains("<p:sldId id=\"260\" r:id=\"rId9\"/>"));
-    let presentation_rels =
-        String::from_utf8(entries[PRESENTATION_RELS_PART].clone()).expect("UTF-8");
-    assert!(presentation_rels.contains("Id=\"rId9\""));
-    assert!(presentation_rels.contains("Target=\"slides/slide5.xml\""));
-    let content_types = String::from_utf8(entries[CONTENT_TYPES_PART].clone()).expect("UTF-8");
-    assert!(content_types.contains("PartName=\"/ppt/slides/slide5.xml\""));
+    super::assert_slide_link(&entries, "260", "rId9", "slide5.xml");
     let new_slide = String::from_utf8(entries["ppt/slides/slide5.xml"].clone()).expect("UTF-8");
     assert!(new_slide.contains("name=\"TextBox 1\""));
     let new_rels =
@@ -239,15 +232,7 @@ fn duplicate_slide_inserts_after_source_and_keeps_source_identity() {
             "{part} must be untouched by duplicate_slide"
         );
     }
-    assert!(String::from_utf8(entries[PRESENTATION_PART].clone())
-        .expect("UTF-8")
-        .contains("<p:sldId id=\"260\" r:id=\"rId9\"/>"));
-    assert!(String::from_utf8(entries[PRESENTATION_RELS_PART].clone())
-        .expect("UTF-8")
-        .contains("Target=\"slides/slide5.xml\""));
-    assert!(String::from_utf8(entries[CONTENT_TYPES_PART].clone())
-        .expect("UTF-8")
-        .contains("/ppt/slides/slide5.xml"));
+    super::assert_slide_link(&entries, "260", "rId9", "slide5.xml");
 
     deck.set_paragraph_text(duplicate_id, ObjectId(2), 0, "Copied agenda")
         .expect("copy is editable");
@@ -527,11 +512,8 @@ fn max_uint_relationship_id_does_not_hang_and_free_ids_are_reused() {
     let entries = entries_of(&deck);
     let rels = String::from_utf8(entries[PRESENTATION_RELS_PART].clone()).expect("UTF-8");
     assert!(rels.contains("Id=\"rId4294967295\""));
-    assert!(rels.contains("Id=\"rId8\""));
-    assert!(rels.contains("Id=\"rId9\""));
-    let presentation = String::from_utf8(entries[PRESENTATION_PART].clone()).expect("UTF-8");
-    assert!(presentation.contains("<p:sldId id=\"260\" r:id=\"rId8\"/>"));
-    assert!(presentation.contains("<p:sldId id=\"261\" r:id=\"rId9\"/>"));
+    super::assert_slide_link(&entries, "260", "rId8", "slide5.xml");
+    super::assert_slide_link(&entries, "261", "rId9", "slide6.xml");
     let reopened = editable(deck.to_bytes().expect("serialize"));
     assert_eq!(stable(reopened.snapshot()), stable(deck.snapshot()));
     assert!(deck.validate().is_ok());
@@ -836,4 +818,84 @@ fn exports_synthetic_evidence_when_requested() {
     let reopened = editable(edited);
     assert_eq!(stable(reopened.snapshot()), stable(deck.snapshot()));
     assert!(deck.validate().is_ok());
+}
+
+#[test]
+fn add_reapply_and_duplicate_survive_rebound_package_and_shape_prefixes() {
+    use crate::master_theme::{Geometry, PlaceholderId};
+    use crate::{PlaceholderKind, PlaceholderRef};
+    const FIRST: &str = "ppt/slides/slide1.xml";
+    let mut fixture = Fixture::standard();
+    fixture.replace(LAYOUT_PART, "</p:spTree>", r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="7"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="40" y="50"/><a:ext cx="600" cy="700"/></a:xfrm></p:spPr></p:sp></p:spTree>"#);
+    fixture.replace(FIRST, r#"id="1" name="""#, r#"id="5" name="""#);
+    for part in [FIRST, LAYOUT_PART, PRESENTATION_PART] {
+        let renamed = fixture
+            .text(part)
+            .replace("xmlns:p=", r#"xmlns:p="urn:other" xmlns:ppt="#)
+            .replace("<p:", "<ppt:")
+            .replace("</p:", "</ppt:")
+            .replace("xmlns:a=", r#"xmlns:a="urn:other" xmlns:draw="#)
+            .replace("<a:", "<draw:")
+            .replace("</a:", "</draw:")
+            .replace("xmlns:r=", r#"xmlns:r="urn:other" xmlns:rel="#)
+            .replace("r:id=", "rel:id=")
+            .replace("xmlns:p14=", "xmlns:sec=")
+            .replace("p14:", "sec:");
+        fixture.set(part, renamed);
+    }
+    for part in [PRESENTATION_RELS_PART, "ppt/slides/_rels/slide1.xml.rels"] {
+        let rels = fixture
+            .text(part)
+            .replace("xmlns=", r#"xmlns="urn:other" xmlns:pkg="#)
+            .replace("<Relationship", "<pkg:Relationship")
+            .replace("</Relationships>", "</pkg:Relationships>");
+        fixture.set(part, rels);
+    }
+    let types = fixture
+        .text(CONTENT_TYPES_PART)
+        .replace("xmlns=", r#"xmlns="urn:other" xmlns:ct="#)
+        .replace("<Types", "<ct:Types")
+        .replace("<Default", "<ct:Default")
+        .replace("<Override", "<ct:Override")
+        .replace("</Types>", "</ct:Types>");
+    fixture.set(CONTENT_TYPES_PART, types);
+
+    let mut deck = editable(fixture.bytes());
+    let added = deck.add_slide().expect("new slide");
+    deck.reapply_layout(SlideId(256), LAYOUT_PART)
+        .expect("missing placeholder");
+    let copy = deck.duplicate_slide(SlideId(256)).expect("copy");
+    deck.set_paragraph_text(copy, ObjectId(6), 0, "Rebound")
+        .expect("edit copy");
+    let entries = entries_of(&deck);
+    super::assert_slide_link(&entries, "260", "rId9", "slide5.xml");
+    super::assert_slide_link(&entries, "261", "rId10", "slide6.xml");
+    assert_eq!(entries[LAYOUT_PART], fixture.entries[LAYOUT_PART]);
+    let mut reopened = editable(deck.to_bytes().expect("save"));
+    let snapshot = reopened.snapshot();
+    assert_eq!(snapshot, stable(deck.snapshot()));
+    assert_eq!(snapshot.sections[0].slide_ids[1], copy);
+    assert_eq!(snapshot.sections[1].slide_ids.last(), Some(&added));
+    assert_eq!(snapshot.slides[0].shapes[3].id, ObjectId(6));
+    assert_eq!(snapshot.slides[0].shapes[3].paragraphs[0].text, "");
+    assert_eq!(snapshot.slides[1].shapes[3].paragraphs[0].text, "Rebound");
+    assert_eq!(
+        snapshot.slides[1].shapes[3].placeholder,
+        Some(PlaceholderRef::exact(PlaceholderKind::Body, 7))
+    );
+    for (slide, object) in [
+        (SlideId(256), ObjectId(6)),
+        (copy, ObjectId(6)),
+        (added, ObjectId(2)),
+    ] {
+        let resolved = reopened
+            .resolve_slide_element(slide, object)
+            .expect("resolve");
+        assert_eq!(resolved.placeholder, Some(PlaceholderId(7)));
+        assert_eq!(resolved.geometry, Geometry::new(40, 50, 600, 700));
+        reopened.reapply_layout(slide, LAYOUT_PART).expect("repeat");
+    }
+    assert_eq!(reopened.revision(), 0);
+    assert_eq!(entries_of(&reopened), entries);
 }

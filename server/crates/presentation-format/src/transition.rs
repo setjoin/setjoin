@@ -19,7 +19,7 @@ use crate::complex_transition::{
 use crate::model::{ro, ReadOnlyCode, ReadOnlyReason};
 use crate::ooxml::{
     element_children, element_label, has_non_whitespace_text, is_el, parse_xml, splice,
-    xml_escape_attr, xml_valid_text, MC_NS, P14_NS, P15_NS, PM_NS, R_NS,
+    xml_escape_attr, xml_valid_text, MC_NS, P14_NS, P159_NS, P15_NS, PM_NS, R_NS,
 };
 use crate::spatial::{PaperPreset, SpatialTransition, TransitionCapability};
 
@@ -1114,7 +1114,7 @@ pub(crate) fn is_only_known_attrs(node: Node<'_, '_>, allowed: &[(&str, Option<&
         return false;
     }
     for attr in node.attributes() {
-        let limit = if matches!(attr.name(), "embed" | "name") {
+        let limit = if matches!(attr.name(), "embed" | "name" | "Requires") {
             MAX_ATTRIBUTE_BYTES
         } else {
             32
@@ -1588,9 +1588,18 @@ fn validate_alternate_content_branches<'a, 'input>(
     })
 }
 
-// Resolve Requires in each Choice's own namespace context. The effect can
-// be standard PresentationML even when its enclosing transition uses p14.
-fn supported_choice<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+pub(crate) struct TransitionChoice<'a, 'input> {
+    pub transition: Node<'a, 'input>,
+    // Only Morph understands p159. D05 reads the selected timing metadata
+    // but must keep the entire wrapper opaque, even for a familiar child.
+    pub requires_morph: bool,
+}
+
+// Resolve Requires in each Choice's own namespace context. D05 and Morph
+// must agree on the first eligible branch. All branches are validated first.
+pub(crate) fn supported_choice<'a, 'input>(
+    node: Node<'a, 'input>,
+) -> Option<TransitionChoice<'a, 'input>> {
     if !is_only_known_attrs(node, &[]) {
         return None;
     }
@@ -1614,15 +1623,25 @@ fn supported_choice<'a, 'input>(node: Node<'a, 'input>) -> Option<Node<'a, 'inpu
         if requires.is_empty() {
             return None;
         }
-        if selected.is_none()
-            && requires.split_ascii_whitespace().all(|prefix| {
-                matches!(
-                    branch.lookup_namespace_uri(Some(prefix)),
-                    Some(PM_NS | P14_NS | P15_NS)
-                )
-            })
-        {
-            selected = branch.first_element_child();
+        if selected.is_some() {
+            continue;
+        }
+        let mut requires_morph = false;
+        let supported = requires.split_ascii_whitespace().all(|prefix| {
+            match branch.lookup_namespace_uri(Some(prefix)) {
+                Some(PM_NS | P14_NS | P15_NS) => true,
+                Some(P159_NS) => {
+                    requires_morph = true;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if supported {
+            selected = Some(TransitionChoice {
+                transition: branch.first_element_child()?,
+                requires_morph,
+            });
         }
     }
     selected
@@ -1645,9 +1664,11 @@ pub(crate) fn parse_alternate_content_transition(
     let primary_transition = validate_alternate_content_branches(node, part)?;
 
     let selected = supported_choice(node);
-    let mut transition =
-        parse_transition_element(selected.unwrap_or(primary_transition), xml, part)?;
-    if selected.is_some() && !transition.is_unknown() {
+    let node_to_read = selected
+        .as_ref()
+        .map_or(primary_transition, |choice| choice.transition);
+    let mut transition = parse_transition_element(node_to_read, xml, part)?;
+    if selected.is_some_and(|choice| !choice.requires_morph) && !transition.is_unknown() {
         return Ok(transition);
     }
 

@@ -64,6 +64,13 @@ pub(crate) const RT_TABLE_STYLES: &str =
 pub struct SlideId(pub u32);
 
 impl SlideId {
+    /// PowerPoint reserves IDs below 256 and the high bit for other uses.
+    pub(crate) fn from_ooxml(value: u32) -> Option<Self> {
+        (256..=2_147_483_647)
+            .contains(&value)
+            .then_some(Self(value))
+    }
+
     pub const fn get(self) -> u32 {
         self.0
     }
@@ -394,6 +401,9 @@ pub struct ParagraphSnapshot {
 pub struct ShapeSnapshot {
     pub id: ObjectId,
     pub name: String,
+    /// Hidden by this shape or its root group. The editor retains paragraphs
+    /// and object identity, while audience projections omit the shape.
+    pub hidden: bool,
     /// Placeholder binding for a `p:sp` bound by `p:ph`; `None` for an
     /// ordinary text box.
     pub placeholder: Option<PlaceholderRef>,
@@ -625,6 +635,7 @@ impl PresentationState {
                         .map(|shape| ShapeSnapshot {
                             id: ObjectId(shape.id),
                             name: shape.name.clone(),
+                            hidden: shape.hidden,
                             placeholder: shape.placeholder,
                             paragraphs: shape
                                 .paragraphs
@@ -1562,13 +1573,12 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
                 format!("p:sldId id {raw_id:?} is not an integer"),
             )
         })?;
-        if !(256..=2_147_483_647).contains(&numeric) {
-            return Err(ro(
+        let slide_id = SlideId::from_ooxml(numeric).ok_or_else(|| {
+            ro(
                 ReadOnlyCode::UnsupportedPresentation,
                 format!("p:sldId id {numeric} is outside the PowerPoint slide id range"),
-            ));
-        }
-        let slide_id = SlideId(numeric);
+            )
+        })?;
         if !slide_ids.insert(slide_id) {
             return Err(ro(
                 ReadOnlyCode::InconsistentPresentation,

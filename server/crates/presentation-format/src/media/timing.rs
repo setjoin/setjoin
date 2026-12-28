@@ -63,8 +63,20 @@ pub(super) fn collect<'a, 'i>(root: Node<'a, 'i>) -> Result<BTreeMap<ObjectId, N
     Ok(by_object)
 }
 
+fn unique_timing_child<'a, 'input>(
+    parent: Node<'a, 'input>,
+    local: &str,
+) -> Result<Option<Node<'a, 'input>>> {
+    let mut matches = parent.children().filter(|n| is_el(*n, PM_NS, local));
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(MediaError::InvalidTiming);
+    }
+    Ok(first)
+}
+
 fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<(Start, u32)> {
-    let Some(list) = child(time, PM_NS, "stCondLst") else {
+    let Some(list) = unique_timing_child(time, "stCondLst")? else {
         return Ok((Start::OnClick(Some(object)), 0));
     };
     let mut conditions = list.children().filter(Node::is_element);
@@ -132,7 +144,7 @@ fn decode(node: Option<Node<'_, '_>>, object: ObjectId) -> Result<Timing> {
         return Err(MediaError::InvalidTiming);
     }
     timing.muted = flag(node, "mute")?;
-    if let Some(time) = child(node, PM_NS, "cTn") {
+    if let Some(time) = unique_timing_child(node, "cTn")? {
         timing.looping = match time.attribute("repeatCount") {
             None | Some("1000") => false,
             Some("indefinite") => true,

@@ -533,15 +533,19 @@ fn layout_placeholder_seed_gates() {
         1
     );
 
-    // More than 1000 seed placeholders exceeds the materialization cap.
+    // Slide-count limits do not apply to a layout's valid text bindings.
     let mut shapes = String::new();
-    for _ in 0..1001 {
-        shapes.push_str("<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"body\"/></p:nvPr></p:nvSpPr></p:sp>");
+    for idx in 0..1001 {
+        shapes.push_str(&format!(
+            r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="{idx}"/></p:nvPr></p:nvSpPr></p:sp>"#
+        ));
     }
     let many = format!(
         "<p:sldLayout xmlns:p=\"{PM_NS}\"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sldLayout>"
     );
-    assert!(layout_placeholders_for_new_slide(&many).is_none());
+    let seeds = layout_placeholders_for_new_slide(&many).expect("large layout");
+    assert_eq!(seeds.len(), 1_001);
+    assert_eq!(seeds[1_000].idx, Some(1_000));
 }
 
 #[test]

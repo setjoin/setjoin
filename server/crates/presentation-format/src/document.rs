@@ -1,5 +1,5 @@
 //! Open outcome, undo/redo history and the five narrow slice edits.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::archive::{self, Entries};
 use crate::master_package;
@@ -214,11 +214,18 @@ impl PresentationDocument {
         );
         let mut entries = entries;
 
-        let layout_xml = part_text(&entries, &state.first_layout_part)
-            .map_err(to_integrity)?
-            .to_owned();
-        let layout_seeds =
-            slide::layout_placeholders_for_new_slide(&layout_xml).unwrap_or_default();
+        let layout_xml = part_text(&entries, &state.first_layout_part).map_err(to_integrity)?;
+        let layout_seeds = slide::layout_placeholders_for_new_slide(layout_xml).unwrap_or_default();
+        let mut occupied = BTreeSet::new();
+        for seed in &layout_seeds {
+            let idx = seed.idx.unwrap_or(0);
+            if !occupied.insert(idx) {
+                return Err(EditError::InvalidEdit(format!(
+                    "{}: duplicate-placeholder-id: multiple content placeholders at {idx}",
+                    state.first_layout_part
+                )));
+            }
+        }
         let new_slide_xml = if layout_seeds.is_empty() {
             slide::new_slide_xml(state.slide_width, state.slide_height)
         } else {
@@ -968,13 +975,10 @@ fn next_slide_id(state: &PresentationState) -> Result<SlideId, EditError> {
     for slide in &state.slides {
         highest = highest.max(slide.id.0);
     }
-    let next = highest
+    highest
         .checked_add(1)
-        .ok_or(EditError::SlideIdSpaceExhausted)?;
-    if next > 2_147_483_647 {
-        return Err(EditError::SlideIdSpaceExhausted);
-    }
-    Ok(SlideId(next))
+        .and_then(SlideId::from_ooxml)
+        .ok_or(EditError::SlideIdSpaceExhausted)
 }
 
 fn rels_part_for(source_part: &str) -> Option<String> {

@@ -277,7 +277,7 @@ fn document_resolve_slide_element_maps_errors_and_mutators_noop() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn layout_text_placeholders_covers_errors_skips_and_cap() {
+fn layout_text_placeholders_covers_errors_skips_and_large_layouts() {
     let wrong_root = format!("<p:sld xmlns:p=\"{P_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>");
     assert!(layout_text_placeholders(&wrong_root).is_err());
 
@@ -300,7 +300,7 @@ fn layout_text_placeholders_covers_errors_skips_and_cap() {
         "<p:spPr/>",
         "",
     ));
-    // Valid placeholder followed by > 1000 valid placeholders to verify cap.
+    // Keep every valid binding past the old truncation point.
     for i in 0..1002u32 {
         shapes.push_str(&placeholder_sp(
             10 + i,
@@ -310,10 +310,156 @@ fn layout_text_placeholders_covers_errors_skips_and_cap() {
             "",
         ));
     }
-    let seeds = layout_text_placeholders(&wrap_layout("Cap", &shapes, "")).expect("valid layout");
-    assert_eq!(seeds.len(), 1000);
-    assert_eq!(seeds[0].idx, Some(0));
-    assert_eq!(seeds[999].idx, Some(999));
+    let seeds = layout_text_placeholders(&wrap_layout("Large", &shapes, "")).expect("valid layout");
+    assert_eq!(seeds.len(), 1_002);
+    for (i, seed) in seeds.iter().enumerate() {
+        assert_eq!(seed.idx, Some(i as u32));
+        assert_eq!(seed.kind, Some(PlaceholderKind::Body));
+    }
+}
+
+fn large_layout(count: u32) -> Fixture {
+    let mut fixture = Fixture::standard();
+    let mut shapes = String::new();
+    for idx in 0..count {
+        let props = if idx + 1 == count {
+            r#"<p:spPr><a:xfrm><a:off x="11" y="22"/><a:ext cx="333" cy="444"/></a:xfrm></p:spPr>"#
+        } else {
+            "<p:spPr/>"
+        };
+        shapes.push_str(&placeholder_sp(
+            idx + 2,
+            &format!("Body {idx}"),
+            &format!(r#"type="body" idx="{idx}""#),
+            props,
+            "",
+        ));
+    }
+    fixture.set(LAYOUT_PART, wrap_layout("Large", &shapes, ""));
+    fixture
+}
+
+#[test]
+fn add_and_reapply_keep_every_large_layout_binding_across_reopen() {
+    let fixture = large_layout(1_002);
+    let mut deck = editable(fixture.bytes());
+    let first = SlideId(256);
+    let added = deck.add_slide().expect("materialize layout");
+    deck.reapply_layout(first, LAYOUT_PART)
+        .expect("fill missing placeholders");
+    let state = deck.snapshot();
+    assert_eq!(state.slides[0].shapes.len(), 1_005);
+    assert_eq!(state.slides[4].shapes.len(), 1_002);
+    for (slide, offset, first_id) in [(&state.slides[0], 3, 5), (&state.slides[4], 0, 2)] {
+        for (idx, shape) in slide.shapes[offset..].iter().enumerate() {
+            assert_eq!(shape.id, ObjectId(first_id + idx as u32));
+            assert_eq!(
+                shape.placeholder,
+                Some(PlaceholderRef::exact(PlaceholderKind::Body, idx as u32))
+            );
+            assert!(shape.paragraphs[0].editable);
+            assert_eq!(shape.paragraphs[0].text, "");
+        }
+    }
+    let last = [
+        (first, ObjectId(1_006), "Reapplied"),
+        (added, ObjectId(1_003), "Added"),
+    ];
+    for (slide, id, text) in last {
+        deck.set_paragraph_text(slide, id, 0, text)
+            .expect("last binding editable");
+    }
+    let saved = deck.to_bytes().expect("save");
+    let entries = crate::tests::unzip(&saved);
+    assert_eq!(entries[LAYOUT_PART], fixture.entries[LAYOUT_PART]);
+    let mut reopened = editable(saved.clone());
+    let snapshot = reopened.snapshot();
+    assert_eq!(snapshot, crate::tests::stable(deck.snapshot()));
+    assert_eq!(
+        snapshot.slides[0].shapes[0].paragraphs[0].text,
+        "Quarterly Plan"
+    );
+    let engine = reopened.inheritance_engine().expect("read back bindings");
+    for (slide, id, text) in last {
+        let shape = snapshot
+            .slides
+            .iter()
+            .find(|s| s.id == slide)
+            .unwrap()
+            .shapes
+            .last()
+            .unwrap();
+        assert_eq!(shape.id, id);
+        assert_eq!(shape.paragraphs[0].text, text);
+        let resolved = engine.resolve_element(slide, id).expect("last geometry");
+        assert_eq!(resolved.placeholder, Some(PlaceholderId(1_001)));
+        assert_eq!(resolved.geometry, Geometry::new(11, 22, 333, 444));
+        reopened
+            .reapply_layout(slide, LAYOUT_PART)
+            .expect("idempotent reapply");
+    }
+    assert_eq!(reopened.revision(), 0);
+    assert_eq!(reopened.to_bytes().unwrap(), saved);
+}
+
+#[test]
+fn expanded_placeholder_xml_overflow_preserves_all_parts_and_redo() {
+    // Seven input elements per binding fit the reader budget. Even the
+    // smaller reapply template needs thirteen elements per output shape.
+    let fixture = large_layout(crate::ooxml::MAX_XML_NODES / 13 + 1);
+    let bytes = crate::archive::write_editable(&fixture.entries).expect("admissible layout");
+    let mut deck = editable(bytes.clone());
+    let first = SlideId(256);
+    deck.set_paragraph_text(first, ObjectId(2), 0, "Pending")
+        .expect("edit");
+    assert!(deck.undo());
+    let pending = deck.snapshot();
+    assert!(pending.can_redo);
+    assert!(
+        matches!(deck.add_slide(), Err(EditError::Integrity(detail)) if detail.contains("ppt/slides/slide5.xml"))
+    );
+    assert_eq!(deck.snapshot(), pending);
+    assert!(
+        matches!(deck.reapply_layout(first, LAYOUT_PART), Err(EditError::Integrity(detail)) if detail.contains(SLIDE1_PART))
+    );
+    assert_eq!(deck.snapshot(), pending);
+    assert_eq!(deck.to_bytes().expect("unchanged archive"), bytes);
+    assert!(deck.redo());
+    assert_eq!(
+        deck.snapshot().slides[0].shapes[0].paragraphs[0].text,
+        "Pending"
+    );
+}
+
+#[test]
+fn defaulted_and_aliased_bindings_cannot_occupy_the_same_slot() {
+    for alias in [r#"<p:ph idx="0"/>"#, r#"<p:ph type="ctrTitle" idx="0"/>"#] {
+        let mut fixture = Fixture::placeholders();
+        fixture.replace(SLIDE1_PART, r#"<p:ph type="title"/>"#, "<p:ph/>");
+        fixture.replace(SLIDE1_PART, r#"<p:ph type="body" idx="1"/>"#, alias);
+        let mut deck = editable(fixture.bytes());
+        let before = deck.snapshot();
+        assert!(
+            matches!(deck.inheritance_engine(), Err(EditError::InvalidEdit(detail)) if detail.contains("duplicate-placeholder-id"))
+        );
+        assert!(
+            matches!(deck.reapply_layout(SlideId(256), LAYOUT_PART), Err(EditError::InvalidEdit(detail)) if detail.contains("duplicate-placeholder-id"))
+        );
+        assert_eq!(deck.snapshot(), before);
+        assert_eq!(crate::tests::entries_of(&deck), fixture.entries);
+    }
+    let mut fixture = Fixture::placeholders();
+    fixture.replace(
+        LAYOUT_PART,
+        r#"<p:ph type="body" idx="1"/>"#,
+        r#"<p:ph type="ctrTitle" idx="0"/>"#,
+    );
+    let mut deck = editable(fixture.bytes());
+    assert!(
+        matches!(deck.add_slide(), Err(EditError::InvalidEdit(detail)) if detail.contains("duplicate-placeholder-id"))
+    );
+    assert_eq!(deck.revision(), 0);
+    assert_eq!(crate::tests::entries_of(&deck), fixture.entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -1752,11 +1898,23 @@ fn master_package_reapply_layout_edge_cases() {
     );
     let slide_state = first_slide_state(&entries);
     assert!(reapply_layout(&mut entries, &slide_state, LAYOUT2_PART).expect("reapply succeeds"));
-    let updated_slide = String::from_utf8(entries[SLIDE1_PART].clone()).expect("utf8");
-    assert!(updated_slide.contains("idx=\"10\""));
-    assert!(updated_slide.contains("<a:off x=\"10\" y=\"20\"/>"));
-    assert!(updated_slide.contains("<a:off x=\"0\" y=\"0\"/>"));
-    assert!(updated_slide.contains("<a:ext cx=\"500\" cy=\"40\"/>"));
+    let engine = extract_engine(&entries).expect("read completed transforms");
+    for (id, expected) in [
+        (2, Geometry::new(10, 20, 100, 50)),
+        (3, Geometry::new(0, 0, 200, 100)),
+        (4, Geometry::new(1, 2, 500, 40)),
+    ] {
+        let element = engine
+            .resolve_element(slide_state.id, ObjectId(id))
+            .expect("unbound shape");
+        assert_eq!(element.placeholder, None);
+        assert_eq!(element.geometry, expected);
+        assert_eq!(element.geometry_source, ResolutionSource::SlideElement);
+    }
+    let date = engine
+        .resolve_element(slide_state.id, ObjectId(5))
+        .expect("rebound date");
+    assert_eq!(date.placeholder, Some(PlaceholderId(10)));
 
     // No-op reapply to the same layout returns false.
     assert!(!reapply_layout(&mut entries, &slide_state, LAYOUT2_PART).expect("no-op succeeds"));

@@ -1,6 +1,6 @@
 //! D01 (#996) edit, save and continue editing a synthetic PresentationML package.
 
-use fixture::{Fixture, CONTENT_TYPES_PART, PRESENTATION_PART, PRESENTATION_RELS_PART};
+use fixture::{Fixture, APP_PART, CONTENT_TYPES_PART, PRESENTATION_PART, PRESENTATION_RELS_PART};
 use setjoin_presentation_format::{
     open, EditError, ObjectId, PresentationDocument, ReadOnlyCode, SlideId,
 };
@@ -39,6 +39,10 @@ mod archive {
     }
 }
 
+const PRESENTATION_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const SECTION_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
+const PACKAGE_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const CONTENT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const FIRST: SlideId = SlideId(256);
 const TITLE: ObjectId = ObjectId(2);
 const BODY: ObjectId = ObjectId(3);
@@ -147,11 +151,22 @@ fn assert_package_parts(source: &Fixture, parts: &Fixture) {
             PRESENTATION_PART
                 | PRESENTATION_RELS_PART
                 | CONTENT_TYPES_PART
+                | APP_PART
                 | "ppt/slides/slide3.xml"
         ) {
             assert_eq!(&parts.entries[name], data, "{name}");
         }
     }
+    assert_eq!(
+        parts.text(APP_PART),
+        source
+            .text(APP_PART)
+            .replace("<Slides>3</Slides>", "<Slides>5</Slides>")
+            .replace(
+                "<HiddenSlides>1</HiddenSlides>",
+                "<HiddenSlides>2</HiddenSlides>"
+            )
+    );
     const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let manifest = xml(parts, PRESENTATION_PART);
     let rels = xml(parts, PRESENTATION_RELS_PART);
@@ -161,16 +176,31 @@ fn assert_package_parts(source: &Fixture, parts: &Fixture) {
         ("260", "rId9", "slides/slide5.xml"),
     ] {
         assert!(manifest.descendants().any(|node| {
-            node.has_tag_name("sldId")
+            node.has_tag_name((PRESENTATION_NS, "sldId"))
                 && node.attribute("id") == Some(id)
                 && node.attribute((REL_NS, "id")) == Some(rid)
         }));
+        assert_eq!(
+            manifest
+                .descendants()
+                .filter(|node| {
+                    node.has_tag_name((SECTION_NS, "sldId")) && node.attribute("id") == Some(id)
+                })
+                .count(),
+            1
+        );
         assert!(rels.root_element().children().any(|node| {
-            node.attribute("Id") == Some(rid) && node.attribute("Target") == Some(target)
+            node.has_tag_name((PACKAGE_NS, "Relationship"))
+                && node.attribute("Id") == Some(rid)
+                && node.attribute("Type")
+                    == Some(
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
+                    )
+                && node.attribute("Target") == Some(target)
         }));
         let part = format!("/ppt/{target}");
         assert!(types.root_element().children().any(|node| {
-            node.has_tag_name("Override")
+            node.has_tag_name((CONTENT_NS, "Override"))
                 && node.attribute("PartName") == Some(part.as_str())
                 && node.attribute("ContentType")
                     == Some(
@@ -279,11 +309,17 @@ fn missing_section_membership_on_reopen_preserves_the_entire_input() {
     let mut deck = editable(Fixture::placeholders().bytes());
     let added = deck.add_slide().unwrap();
     let mut parts = archive::unpack(&deck.to_bytes().unwrap());
-    parts.replace(
-        PRESENTATION_PART,
-        &format!(r#"<p14:sldId id="{added}"/>"#),
-        "",
-    );
+    let id = added.to_string();
+    let range = xml(&parts, PRESENTATION_PART)
+        .descendants()
+        .find(|node| {
+            node.has_tag_name((SECTION_NS, "sldId")) && node.attribute("id") == Some(id.as_str())
+        })
+        .expect("new slide's section membership")
+        .range();
+    let mut presentation = parts.text(PRESENTATION_PART);
+    presentation.replace_range(range, "");
+    parts.set(PRESENTATION_PART, presentation);
     let damaged = parts.bytes();
     let recovery = open(damaged.clone())
         .into_read_only()
