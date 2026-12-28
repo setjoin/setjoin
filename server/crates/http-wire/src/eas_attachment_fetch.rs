@@ -72,6 +72,26 @@ pub enum MailboxAccess {
     Shared { grant: Option<SharedGrant> },
 }
 
+fn valid_actor(actor: Owner) -> bool {
+    actor.tenant_id > 0 && actor.user_id > 0 && actor.mailbox_id > 0
+}
+
+impl MailboxAccess {
+    /// Check the live mailbox grant before resolving attachment metadata.
+    /// The planner separately binds the resolved tenant and mailbox.
+    pub fn allows(self, actor: Owner) -> bool {
+        if !valid_actor(actor) {
+            return false;
+        }
+        match self {
+            Self::Personal { owner_user_id } => owner_user_id == actor.user_id,
+            Self::Shared { grant } => {
+                grant.is_some_and(|g| g.grantee == actor && g.can_read_attachments && !g.revoked)
+            }
+        }
+    }
+}
+
 /// All fields come from the same lookup of the stored FileReference.
 pub struct ResolvedAttachment<'a> {
     pub tenant_id: i64,
@@ -172,17 +192,11 @@ impl<'a> FetchRequest<'a> {
         resolve: impl FnOnce(Owner, &str) -> Option<ResolvedAttachment<'file>>,
     ) -> Result<FetchPlan, Error> {
         self.check_device(device, policy)?;
-        if actor.tenant_id <= 0 || actor.user_id <= 0 || actor.mailbox_id <= 0 {
+        if !valid_actor(actor) {
             return Err(Error::AccessDenied);
         }
         let file = resolve(actor, self.file_reference).ok_or(Error::AccessDenied)?;
-        let authorized = match file.access {
-            MailboxAccess::Personal { owner_user_id } => owner_user_id == actor.user_id,
-            MailboxAccess::Shared { grant } => {
-                grant.is_some_and(|g| g.grantee == actor && g.can_read_attachments && !g.revoked)
-            }
-        };
-        if file.tenant_id != actor.tenant_id || !authorized {
+        if file.tenant_id != actor.tenant_id || !file.access.allows(actor) {
             return Err(Error::AccessDenied);
         }
         self.plan_bytes(actor.mailbox_id, &file.attachment, max_transfer_bytes)
@@ -640,6 +654,10 @@ mod tests {
                 ..ACTOR
             },
         ] {
+            let access = MailboxAccess::Personal {
+                owner_user_id: actor.user_id,
+            };
+            assert!(!access.allows(actor));
             assert_eq!(
                 request.plan_for(&device, ACTIVE, actor, 5, |_, _| unreachable!()),
                 Err(Error::AccessDenied)

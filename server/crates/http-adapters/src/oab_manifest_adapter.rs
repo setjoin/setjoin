@@ -12,10 +12,54 @@ use setjoin_http_wire::{
     input::read_body,
     mapi_nspi::DirectoryPrincipal,
     oab_binpatch::{DigestProvider, Error as ManifestError, Revision, Scope},
-    oab_manifest_verifier::{verify_manifest, BinPatch, CachedBook, Error, MAX_MANIFEST_BYTES},
+    oab_manifest_verifier::{
+        verify_manifest, BinPatch, CachedBook, Error, Plan, MAX_MANIFEST_BYTES,
+    },
     response::Body,
 };
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// Optional request extension installed by the authenticated NSPI host. The
+/// callback must resolve this mailbox's current grant, including revocation.
+/// Like a DirectoryPrincipal extension it can only narrow the mailbox grant.
+#[derive(Clone)]
+pub struct LiveDirectory(pub Arc<dyn Fn() -> DirectoryPrincipal + Send + Sync>);
+
+pub(crate) fn directory_grant<B>(
+    request: &Request<B>,
+    principal: DirectoryPrincipal,
+) -> DirectoryPrincipal {
+    let extensions = request.extensions();
+    if extensions
+        .get::<DirectoryPrincipal>()
+        .is_some_and(|p| *p != principal)
+        || extensions
+            .get::<LiveDirectory>()
+            .is_some_and(|live| (live.0)() != principal)
+    {
+        return DirectoryPrincipal::Revoked;
+    }
+    principal
+}
+
+/// Trusted staging metadata. The deadline applies to the entire suffix.
+pub struct DeltaChain<'a> {
+    pub cache: CachedBook<'a>,
+    pub patches: &'a [BinPatch<'a>],
+    pub expires_at: SystemTime,
+}
+
+/// A verified Full is still a 3.1 wire envelope. A verified incremental
+/// result has already been decoded and checked against the pinned target.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VerifiedUpdate<'a> {
+    /// Keep the previously verified cache without downloading any files.
+    Current,
+    Full(&'a [u8]),
+    Incremental(Revision, Vec<u8>),
+}
 
 #[derive(Default)]
 pub struct OabManifestAdapter {
@@ -42,7 +86,11 @@ impl DigestProvider for Hashes {
 }
 
 impl Publication {
-    fn authenticate(&self, xml: &[u8], principal: DirectoryPrincipal) -> Result<(), Error> {
+    pub(crate) fn authenticate(
+        &self,
+        xml: &[u8],
+        principal: DirectoryPrincipal,
+    ) -> Result<(), Error> {
         if principal.scope() != Some(self.scope) {
             return Err(ManifestError::WrongScope.into());
         }
@@ -51,6 +99,29 @@ impl Publication {
         }
         if Hashes.sha256(xml) != Some(self.sha256) {
             return Err(ManifestError::DigestMismatch.into());
+        }
+        Ok(())
+    }
+
+    fn check_chain_scope(
+        &self,
+        cache: CachedBook<'_>,
+        patches: &[BinPatch<'_>],
+    ) -> Result<(), Error> {
+        if cache.scope != self.scope {
+            return Err(ManifestError::WrongScope.into());
+        }
+        if patches.len() > setjoin_http_wire::oab_binpatch::MAX_DIFFS {
+            return Err(ManifestError::LimitExceeded.into());
+        }
+        let prefix = format!("/OAB/{}/{}/", self.scope.tenant_id, self.scope.abp_id);
+        if patches.iter().any(|patch| {
+            !patch
+                .url
+                .strip_prefix(&prefix)
+                .is_some_and(crate::oab_handler::basename)
+        }) {
+            return Err(ManifestError::WrongScope.into());
         }
         Ok(())
     }
@@ -67,9 +138,7 @@ impl Publication {
     ) -> Result<(Revision, Vec<u8>), Error> {
         let principal = live();
         self.authenticate(xml, principal)?;
-        if cache.scope != self.scope {
-            return Err(ManifestError::WrongScope.into());
-        }
+        self.check_chain_scope(cache, patches)?;
         // Even a pinned document can contain a broken Diff. Require a fresh
         // Full rather than extracting a URL from a rejected manifest.
         let result = verify_manifest(xml, self.scope, principal)
@@ -82,6 +151,67 @@ impl Publication {
             return Err(ManifestError::WrongScope.into());
         }
         result
+    }
+
+    /// Recheck the grant before reporting a cache hit or releasing an update.
+    /// Never release an unverified Full or a partial suffix.
+    pub fn verify_or_full<'a>(
+        &self,
+        xml: &[u8],
+        live: impl Fn() -> DirectoryPrincipal,
+        chain: DeltaChain<'_>,
+        full: &'a [u8],
+        decode: impl FnMut(&[u8], &[u8], &mut [u8]) -> Option<(usize, u32)>,
+    ) -> Result<VerifiedUpdate<'a>, Error> {
+        let principal = live();
+        self.authenticate(xml, principal)?;
+        self.check_chain_scope(chain.cache, chain.patches)?;
+        let manifest = verify_manifest(xml, self.scope, principal)?;
+        // Even on expiry the planner must reject a foreign OAL or rollback
+        // before we can select Full.
+        let fresh = || SystemTime::now() < chain.expires_at;
+        match manifest.plan(principal, Some(chain.cache)) {
+            Ok(Plan::Current) => {
+                if live() != principal {
+                    return Err(ManifestError::WrongScope.into());
+                }
+                return Ok(VerifiedUpdate::Current);
+            }
+            Ok(Plan::Incremental(_)) if fresh() => {
+                let result = manifest.verify_incremental(
+                    principal,
+                    chain.cache,
+                    chain.patches,
+                    &Hashes,
+                    decode,
+                );
+                if live() != principal {
+                    return Err(ManifestError::WrongScope.into());
+                }
+                match result {
+                    Ok((revision, bytes)) if fresh() => {
+                        return Ok(VerifiedUpdate::Incremental(revision, bytes))
+                    }
+                    Ok(_) | Err(Error::FallbackToFullOab) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(Plan::Full(_) | Plan::Incremental(_)) | Err(Error::FallbackToFullOab) => {}
+            Err(error) => return Err(error),
+        }
+        let Plan::Full(file) = manifest.plan(principal, None)? else {
+            return Err(Error::FallbackToFullOab);
+        };
+        file.verify_download(full, &Hashes)?;
+        let header = setjoin_mailboxes::oab_v4::parse_lzx_header(full)
+            .map_err(|_| ManifestError::InvalidBlock)?;
+        if header.target_size != file.uncompressed_size {
+            return Err(ManifestError::InvalidSize.into());
+        }
+        if live() != principal {
+            return Err(ManifestError::WrongScope.into());
+        }
+        Ok(VerifiedUpdate::Full(full))
     }
 }
 
@@ -117,12 +247,7 @@ impl OabManifestAdapter {
             return response(StatusCode::UNAUTHORIZED);
         };
         // Host middleware may further restrict a read grant, never supply it.
-        if principal.scope() != Some(publication.scope)
-            || request
-                .extensions()
-                .get::<DirectoryPrincipal>()
-                .is_some_and(|p| *p != principal)
-        {
+        if directory_grant(&request, principal).scope() != Some(publication.scope) {
             return response(StatusCode::FORBIDDEN);
         }
         if request.method() != Method::POST {
@@ -139,6 +264,9 @@ impl OabManifestAdapter {
         let Some(current) = live() else {
             return response(StatusCode::UNAUTHORIZED);
         };
+        if directory_grant(&request, current) != principal {
+            return response(StatusCode::FORBIDDEN);
+        }
         let result = publication
             .authenticate(&xml, current)
             .and_then(|()| verify_manifest(&xml, publication.scope, current));
@@ -220,10 +348,13 @@ mod tests {
     }
 
     fn post<B>(body: B) -> Request<B> {
-        Request::post("/")
-            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-            .body(body)
-            .unwrap()
+        let mut request = Request::new(body);
+        *request.method_mut() = Method::POST;
+        request.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        );
+        request
     }
 
     fn check(reply: Response<Body>, status: StatusCode) {
@@ -238,6 +369,33 @@ mod tests {
         assert_eq!(
             headers.contains_key(ALLOW),
             status == StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn live_nspi_revocation_during_upload_overrides_the_mailbox_snapshot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let revoked = Arc::new(AtomicBool::new(false));
+        let state = Arc::clone(&revoked);
+        let mut request = post(Full::new(Bytes::from_static(XML.as_bytes())).map_frame(
+            move |frame| {
+                state.store(true, Ordering::Release);
+                frame
+            },
+        ));
+        request
+            .extensions_mut()
+            .insert(LiveDirectory(Arc::new(move || {
+                if revoked.load(Ordering::Acquire) {
+                    DirectoryPrincipal::Revoked
+                } else {
+                    ACTIVE
+                }
+            })));
+        check(
+            ON.handle(request, Some(SCOPE), &publication(XML.as_bytes()))
+                .await,
+            StatusCode::FORBIDDEN,
         );
     }
 
@@ -321,6 +479,150 @@ mod tests {
     }
 
     #[test]
+    fn current_cache_skips_full_and_rechecks_the_grant_after_delta_expiry() {
+        let xml = XML.as_bytes();
+        let published = publication(xml);
+        let chain = || DeltaChain {
+            cache: CachedBook {
+                revision: Revision {
+                    seq: 3,
+                    size: 16,
+                    crc: 22,
+                },
+                bytes: &[2; 16],
+                ..BASE
+            },
+            patches: &[],
+            expires_at: SystemTime::UNIX_EPOCH,
+        };
+        assert_eq!(
+            published.verify_or_full(xml, || ACTIVE, chain(), &[], decode),
+            Ok(VerifiedUpdate::Current)
+        );
+        let grant = Cell::new(ACTIVE);
+        assert_eq!(
+            published.verify_or_full(
+                xml,
+                || grant.replace(DirectoryPrincipal::Revoked),
+                chain(),
+                &[],
+                decode
+            ),
+            Err(ManifestError::WrongScope.into())
+        );
+    }
+
+    #[test]
+    fn missing_mismatched_and_expired_deltas_return_only_a_verified_full(
+    ) -> Result<(), &'static str> {
+        let mut full = words([3, 1, 32, 16, 1, 20, 16, 0, 32, 7, 1, 4]);
+        full.extend_from_slice(&[0; 4]);
+        let xml = XML.replace("size=\"100\"", "size=\"52\"").replacen(
+            "a54cbcfe9efb7832aa9bf78378951e1d6feae890ba1f14cf7502bcfd691b1545",
+            &format!("{:x}", Sha256::digest(&full)),
+            1,
+        );
+        let xml = xml.as_bytes();
+        let published = publication(xml);
+        let bytes = first_delta();
+        let good = patch(&bytes);
+        let valid = [good];
+        let bad = [BinPatch {
+            parent_sha256: [0; 32],
+            ..good
+        }];
+        let future = SystemTime::now()
+            .checked_add(std::time::Duration::from_secs(3600))
+            .ok_or("deadline")?;
+        let chain = |expires_at| DeltaChain {
+            cache: BASE,
+            patches: &valid,
+            expires_at,
+        };
+        let fallback = Ok(VerifiedUpdate::Full(full.as_slice()));
+        for candidate in [
+            DeltaChain {
+                patches: &[],
+                ..chain(future)
+            },
+            DeltaChain {
+                patches: &bad,
+                ..chain(future)
+            },
+            chain(SystemTime::UNIX_EPOCH),
+        ] {
+            assert_eq!(
+                published.verify_or_full(xml, || ACTIVE, candidate, &full, decode),
+                fallback
+            );
+        }
+        assert!(matches!(
+            published.verify_or_full(xml, || ACTIVE, chain(future), &full, decode),
+            Ok(VerifiedUpdate::Incremental(Revision {seq: 3, ..}, bytes)) if bytes == [2; 16]
+        ));
+        assert_eq!(
+            published.verify_or_full(
+                xml,
+                || ACTIVE,
+                chain(SystemTime::UNIX_EPOCH),
+                &[0; 52],
+                decode
+            ),
+            Err(ManifestError::DigestMismatch.into())
+        );
+        for url in [
+            "/OAB/12/8/3.binpatch",
+            "/OAB/12/7/../3.binpatch",
+            "/OAB/12/7/%2f",
+        ] {
+            let foreign = [BinPatch { url, ..good }];
+            let candidate = DeltaChain {
+                patches: &foreign,
+                ..chain(SystemTime::UNIX_EPOCH)
+            };
+            assert_eq!(
+                published.verify_or_full(xml, || ACTIVE, candidate, &full, decode),
+                Err(ManifestError::WrongScope.into())
+            );
+        }
+        let newer = CachedBook {
+            revision: Revision {
+                seq: 4,
+                ..BASE.revision
+            },
+            ..BASE
+        };
+        assert_eq!(
+            published.verify_or_full(
+                xml,
+                || ACTIVE,
+                DeltaChain {
+                    cache: newer,
+                    ..chain(SystemTime::UNIX_EPOCH)
+                },
+                &full,
+                decode
+            ),
+            Err(ManifestError::InvalidSequence.into())
+        );
+        let status = Cell::new(ACTIVE);
+        assert_eq!(
+            published.verify_or_full(
+                xml,
+                || status.get(),
+                chain(future),
+                &full,
+                |_, _, _| {
+                    status.set(DirectoryPrincipal::Revoked);
+                    None
+                }
+            ),
+            Err(ManifestError::WrongScope.into())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn bad_sequences_hashes_downloads_or_decoder_results_require_full() {
         let xml = XML.as_bytes();
         let published = publication(xml);
@@ -330,6 +632,10 @@ mod tests {
         let check = |patches: &[BinPatch<'_>]| {
             published.verify_incremental(xml, || ACTIVE, BASE, patches, decode)
         };
+        assert_eq!(
+            check(&[good; setjoin_http_wire::oab_binpatch::MAX_DIFFS + 1]),
+            Err(ManifestError::LimitExceeded.into())
+        );
         assert_eq!(check(&[]), fallback);
         assert_eq!(check(&[good, good]), fallback);
         let mut corrupt = bytes.clone();
@@ -532,11 +838,14 @@ mod tests {
                 polled.set(true);
                 frame
             });
-            Request::post("/OAB/12/7/oab.xml?tenant_id=12&abp_id=7")
-                .header("x-tenant-id", "12")
-                .header("x-abp-id", "7")
-                .body(body)
-                .unwrap()
+            let mut req = Request::new(body);
+            *req.method_mut() = Method::POST;
+            *req.uri_mut() = hyper::Uri::from_static("/OAB/12/7/oab.xml?tenant_id=12&abp_id=7");
+            req.headers_mut()
+                .insert("x-tenant-id", HeaderValue::from_static("12"));
+            req.headers_mut()
+                .insert("x-abp-id", HeaderValue::from_static("7"));
+            req
         };
         check(
             OabManifestAdapter::default()
@@ -608,10 +917,9 @@ mod tests {
             "application/xml; charset=utf-16",
             "text/xml; charset=utf-8; charset=utf-8",
         ] {
-            let req = Request::post("/")
-                .header(CONTENT_TYPE, value)
-                .body(Empty::<Bytes>::new())
-                .unwrap();
+            let mut req = post(Empty::<Bytes>::new());
+            req.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(value));
             check(
                 ON.handle(req, Some(SCOPE), &published).await,
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -634,10 +942,11 @@ mod tests {
     #[tokio::test]
     async fn requires_both_exact_publication_and_valid_manifest() {
         let published = publication(XML.as_bytes());
-        let req = Request::post("/")
-            .header(CONTENT_TYPE, "Text/XML; Charset=\"UTF-8\"")
-            .body(Full::new(Bytes::from_static(XML.as_bytes())))
-            .unwrap();
+        let mut req = post(Full::new(Bytes::from_static(XML.as_bytes())));
+        req.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("Text/XML; Charset=\"UTF-8\""),
+        );
         check(
             ON.handle(req, Some(SCOPE), &published).await,
             StatusCode::NO_CONTENT,
