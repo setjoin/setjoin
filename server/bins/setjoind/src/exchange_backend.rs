@@ -666,6 +666,10 @@ fn published_settings(body: &[u8]) -> Option<String> {
                 }))
         {
             let range = node.range();
+            if range.start < offset {
+                // An enclosing element already removed this subtree.
+                continue;
+            }
             result.push_str(text.get(offset..range.start)?);
             offset = range.end;
         }
@@ -1192,7 +1196,8 @@ impl AccountHost {
                     to_char(v.start_date, 'YYYY-MM-DD'), to_char(v.end_date + 1, 'YYYY-MM-DD'),
                     v.body_text, v.body_external
                FROM public.mailboxes m LEFT JOIN public.vacation_settings v ON v.mailbox_id = m.id
-              WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary",
+              WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary
+                AND public.mailbox_lifecycle_access_allowed(m.id)",
                 &[
                     (&self.principal.mailbox().get(), Type::INT8),
                     (&self.principal.actor().get(), Type::INT8),
@@ -1702,6 +1707,7 @@ impl AccountHost {
                 "SELECT t.id, m.jmap_email_state FROM public.mailboxes m
                JOIN public.tags t ON t.mailbox_id = m.id
               WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary
+                AND public.mailbox_lifecycle_access_allowed(m.id)
                 AND t.tag_type = 'system' AND t.name = 'Inbox' LIMIT 2",
                 &[
                     (&self.principal.mailbox().get(), Type::INT8),
@@ -1770,6 +1776,7 @@ impl AccountHost {
                LEFT JOIN public.jmap_changes_journal j ON j.mailbox_id = m.id AND j.datatype = 'email'
                  AND j.state_seq > $4 AND j.state_seq <= m.jmap_email_state
               WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary
+                AND public.mailbox_lifecycle_access_allowed(m.id)
                 AND t.name = 'Inbox' AND t.tag_type = 'system'
               ORDER BY j.state_seq, j.entity_id LIMIT 129",
             &[(&self.principal.mailbox().get(), Type::INT8), (&self.principal.actor().get(), Type::INT8),
@@ -1791,7 +1798,7 @@ impl AccountHost {
             seen = seq;
             match row.try_get::<_, &str>(2).ok()? {
                 "created" => {
-                    if row.try_get::<_, i64>(4).ok()? == lease.inbox {
+                    if row.try_get::<_, Option<i64>>(4).ok()? == Some(lease.inbox) {
                         events.push((
                             row.try_get::<_, &str>(3).ok()?,
                             row.try_get::<_, &str>(5).ok()?,
@@ -2041,8 +2048,23 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
     )
 }
 
+fn email_revision(data: &Value) -> Option<i64> {
+    data["state"].as_str()?.parse().ok().filter(|&n| n >= 0)
+}
+
 fn message_xml(id: i64, revision: i64) -> String {
     format!(r#"<t:Message><t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/></t:Message>"#)
+}
+
+// Bind the full mailbox revision and folder to the key so the signed cursor
+// only needs to hold the page offset.
+fn item_sync_key(root: &[u8; 32], tag: i64, revision: i64) -> Option<[u8; 32]> {
+    let mut key = digest::Context::new(&digest::SHA256);
+    key.update(b"EWS.SyncFolderItems.v2");
+    key.update(root);
+    key.update(&tag.to_be_bytes());
+    key.update(&revision.to_be_bytes());
+    key.finish().as_ref().try_into().ok()
 }
 
 fn item_response(op: ews_soap::Operation, fields: &str) -> String {
@@ -2108,10 +2130,7 @@ impl AccountHost {
             if data["accountId"] != mailbox.to_string() {
                 return Err(unavailable);
             }
-            let revision = data["state"]
-                .as_str()
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or(unavailable)?;
+            let revision = email_revision(&data).ok_or(unavailable)?;
             let mut found = std::collections::BTreeSet::new();
             for row in data["list"].as_array().ok_or(unavailable)? {
                 if !found.insert(
@@ -2141,12 +2160,17 @@ impl AccountHost {
         };
         let rows = self
             .mailbox_rows(
-                "SELECT id FROM public.tags WHERE mailbox_id = $1 AND (id = $2 OR
-                (tag_type = 'system' AND exclusive_group = 'location' AND name = $3)) LIMIT 2",
+                "SELECT t.id, m.jmap_email_state FROM public.tags t
+               JOIN public.mailboxes m ON m.id = t.mailbox_id
+              WHERE t.mailbox_id = $1 AND m.user_id = $4 AND m.enabled AND m.is_primary
+                AND public.mailbox_lifecycle_access_allowed(m.id)
+                AND (t.id = $2 OR (t.tag_type = 'system' AND t.exclusive_group = 'location'
+                     AND t.name = $3)) LIMIT 2",
                 &[
                     (&mailbox, Type::INT8),
                     (&id, Type::INT8),
                     (&name, Type::TEXT),
+                    (&self.principal.actor().get(), Type::INT8),
                 ],
             )
             .await
@@ -2155,19 +2179,15 @@ impl AccountHost {
             return fault("ErrorFolderNotFound");
         };
         let tag: i64 = row.try_get(0).map_err(|_| unavailable)?;
-        // Domain separation prevents replay as a hierarchy or sibling-folder cursor.
-        let mut key = digest::Context::new(&digest::SHA256);
-        key.update(b"EWS.SyncFolderItems.v1");
-        key.update(&ews.hierarchy_key);
-        key.update(&tag.to_be_bytes());
-        let key: [u8; 32] = key.finish().as_ref().try_into().map_err(|_| unavailable)?;
-        let codec = hierarchy::HierarchyCodec::new(mailbox, &key).map_err(|_| unavailable)?;
         let previous = if let Some(state) = state {
+            let revision: i64 = row.try_get(1).map_err(|_| unavailable)?;
+            let key = item_sync_key(&ews.hierarchy_key, tag, revision).ok_or(unavailable)?;
+            let codec = hierarchy::HierarchyCodec::new(mailbox, &key).map_err(|_| unavailable)?;
             let Ok(cursor) = codec.verify_sync_state(&state) else {
                 return fault("ErrorInvalidSyncStateData");
             };
-            offset = i32::try_from(cursor & 0xffff_ffff).map_err(|_| unavailable)?;
-            Some(cursor >> 32)
+            offset = i32::try_from(cursor).map_err(|_| unavailable)?;
+            Some(revision)
         } else {
             None
         };
@@ -2186,11 +2206,9 @@ impl AccountHost {
         if page["accountId"] != mailbox.to_string() || page["position"] != offset {
             return Err(unavailable);
         }
-        let revision = page["state"]
-            .as_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or(unavailable)?;
-        if previous.is_some_and(|v| v != u64::from(revision)) {
+        let revision = email_revision(&page).ok_or(unavailable)?;
+        // The mailbox may have changed since the folder lookup.
+        if previous.is_some_and(|v| v != revision) {
             return fault("ErrorInvalidSyncStateData");
         }
         let total = page["total"].as_i64().ok_or(unavailable)?;
@@ -2202,7 +2220,7 @@ impl AccountHost {
         let mut messages = String::new();
         for value in ids {
             let id = value.as_str().and_then(positive_id).ok_or(unavailable)?;
-            let message = message_xml(id, i64::from(revision));
+            let message = message_xml(id, revision);
             if op == SyncFolderItems {
                 messages.push_str(&format!("<t:Create>{message}</t:Create>"));
             } else {
@@ -2211,8 +2229,10 @@ impl AccountHost {
         }
         let last = next == total;
         let fields = if op == SyncFolderItems {
-            let cursor = (u64::from(revision) << 32)
-                | u64::from(i32::try_from(next).map_err(|_| unavailable)? as u32);
+            let key = item_sync_key(&ews.hierarchy_key, tag, revision).ok_or(unavailable)?;
+            let codec = hierarchy::HierarchyCodec::new(mailbox, &key).map_err(|_| unavailable)?;
+            let cursor = u64::try_from(i32::try_from(next).map_err(|_| unavailable)?)
+                .map_err(|_| unavailable)?;
             let token = codec.encode_sync_state(cursor).map_err(|_| unavailable)?;
             format!("<m:SyncState>{token}</m:SyncState><m:IncludesLastItemInRange>{last}</m:IncludesLastItemInRange><m:Changes>{messages}</m:Changes>")
         } else {
@@ -2303,10 +2323,11 @@ impl EwsHost for AccountHost {
         let ids: Vec<i64> = request.item_ids().filter_map(positive_id).collect();
         let rows = self
             .mailbox_rows(
-                "SELECT b.jmap_email_state, b.litigation_hold, m.id, m.held, m.is_deleted
-               FROM public.mailboxes b LEFT JOIN public.messages m
-                 ON m.mailbox_id = b.id AND m.id = ANY($3)
-              WHERE b.id = $1 AND b.user_id = $2 AND b.enabled AND b.is_primary LIMIT 101",
+                "SELECT m.jmap_email_state, m.litigation_hold, msg.id, msg.held, msg.is_deleted
+               FROM public.mailboxes m LEFT JOIN public.messages msg
+                 ON msg.mailbox_id = m.id AND msg.id = ANY($3)
+              WHERE m.id = $1 AND m.user_id = $2 AND m.enabled AND m.is_primary
+                AND public.mailbox_lifecycle_access_allowed(m.id) LIMIT 101",
                 &[
                     (&mailbox_id, Type::INT8),
                     (&capability.actor().get(), Type::INT8),
@@ -2394,7 +2415,8 @@ impl EwsHost for AccountHost {
         // permission levels or meeting delivery preferences for those rows.
         let rows = self.mailbox_rows(
             "SELECT NOT EXISTS (SELECT 1 FROM public.mailbox_delegates d WHERE d.mailbox_id = m.id)
-               FROM public.mailboxes m WHERE m.id = $1 AND m.user_id = $2 AND m.is_primary AND m.enabled",
+               FROM public.mailboxes m WHERE m.id = $1 AND m.user_id = $2 AND m.is_primary AND m.enabled
+                AND public.mailbox_lifecycle_access_allowed(m.id)",
             &[(&mailbox.mailbox_id, Type::INT8), (&mailbox.owner.user_id, Type::INT8)],
         ).await?;
         if !user_ids.is_empty()
@@ -2556,6 +2578,18 @@ mod tests {
     }
 
     #[test]
+    fn discovery_skips_nested_unpublished_settings_once() {
+        let xml = concat!(
+            r#"<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">"#,
+            r#"<Protocol Type="mapiHttp"><OABUrl>hidden</OABUrl></Protocol>"#,
+            "<EwsUrl>visible</EwsUrl><OABUrl>hidden</OABUrl></Response>"
+        );
+        let result = published_settings(xml.as_bytes()).unwrap();
+        assert!(result.ends_with("><EwsUrl>visible</EwsUrl></Response>"));
+        assert!(!result.contains("hidden"));
+    }
+
+    #[test]
     fn hierarchy_tokens_bind_revision_offset_key_and_mailbox() {
         let cursor = hierarchy_cursor(9, 100).unwrap();
         assert_ne!(Some(cursor), hierarchy_cursor(10, 100));
@@ -2573,6 +2607,27 @@ mod tests {
             .unwrap()
             .verify_sync_state(&token)
             .is_err());
+    }
+
+    #[test]
+    fn item_sync_binds_the_full_email_revision_and_folder() {
+        let revision = i64::from(u32::MAX) + 1;
+        assert_eq!(
+            email_revision(&json!({"state": "4294967296"})),
+            Some(revision)
+        );
+        assert_eq!(email_revision(&json!({"state": "-1"})), None);
+        let key = item_sync_key(&[1; 32], 7, revision).unwrap();
+        let codec = hierarchy::HierarchyCodec::new(17, &key).unwrap();
+        let token = codec.encode_sync_state(100).unwrap();
+        assert_eq!(codec.verify_sync_state(&token).unwrap(), 100);
+        for (tag, state) in [(7, 0), (7, revision + 1), (8, revision)] {
+            let other = item_sync_key(&[1; 32], tag, state).unwrap();
+            assert!(hierarchy::HierarchyCodec::new(17, &other)
+                .unwrap()
+                .verify_sync_state(&token)
+                .is_err());
+        }
     }
 
     fn soap(op: &str) -> String {
