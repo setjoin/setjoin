@@ -1,0 +1,86 @@
+# CalDAV requests and verification
+
+## CalDAV HTTP slice (#426)
+
+`src/http/dav_wire.rs` shares DAV mount matching, decoded paths, response
+headers, body errors and collection deltas. [HTTP wire](../../http-wire/DOX.md)
+escapes XML text. `/caldav/` and `/carddav/` live outside `/api`.
+`src/http/caldav/mod.rs` dispatches by HTTP method. DAV uses `DavBasicAuth`,
+`authorize_basic_member` and `DavBasicAuth::authenticate_negotiate` with
+terminal session admission. Each request uses verified user authority.
+Calendar entitlement denial produces 403 and a best-effort audit.
+
+GET selects the owned master. Detached occurrences share its URI.
+`src/http/caldav/ical.rs` renders VEVENT, VTODO and stored VJOURNAL, including
+all-day values, timezone data, folded UTF-8 and detached occurrences.
+The projection includes organizer, attendees and VTODO priority, completion
+and due fields when present. REPORT accepts calendar-query and
+calendar-multiget for owned masters. Sync uses `caldav_changes` with the collection owner's mailbox GUC.
+Free/busy returns VFREEBUSY for the owned target under the caller's primary
+mailbox. The complete interval list must decode before rendering. Foreign
+targets return an empty multistatus for free/busy. An explicit unknown
+availability result also withholds the CalDAV response element. Only
+known coverage can produce VFREEBUSY. Empty PUT time zones persist as UTC.
+
+GET, PROPFIND and REPORT require complete results. A failed calendar,
+event, attendee, detached occurrence, timezone or free/busy read returns
+a 500 Problem with the request ID and no event, multistatus or sync token.
+A missing event still returns 404 on GET. Multiget ignores missing hrefs.
+Sync accepts only a complete change set from the selected mailbox.
+
+PROPFIND lists up to 500 masters unless Depth is `0`. A resource path selects
+the master and its overrides. Malformed XML uses allprop. Foreign collections
+and resources return an empty multistatus. OPTIONS ignores body and target
+ownership. XML input is limited to 1 MiB and iCalendar input to 10 MiB. Problem
+responses for oversized bodies use the stripped DAV path and negotiated
+language. The tests send the complete oversized bodies.
+
+PUT accepts the advertised VEVENT and VTODO components. A VJOURNAL or other
+parsed, unsupported component returns 403 with the DAV
+`supported-calendar-component` precondition before any reducer call.
+Recurrence parsing rejects comma RECURRENCE-ID and takes the first VALUE/TZID
+parameter. A date-only VTODO uses the all-day projection.
+
+PUT and DELETE use the canonical `jmap_calendar_event_set_*` reducers.
+The publication statement checks collection ownership. The transaction uses
+user scope. With no mailbox GUC, `journal_op` skips the
+mailbox journal. Calendar state and notifications still advance. A committed
+command must explicitly acknowledge the requested master ID or creation key,
+with no per-item failure. Rejection or missing accounting returns a 500
+Problem. No failed master request reconciles detached occurrences. Occurrence
+patches remain independent best-effort writes. PUT loads existing detached
+occurrences and validates each recurrence ID before changing a series.
+Each master or occurrence transaction reads the owned master ETag before
+COMMIT. A failed version read rolls back that transaction.
+An uncertain COMMIT returns 503 without an operation ID.
+
+`MKCALENDAR` creates one collection directly under the calendar home. It
+requires mailbox mutation authority and calls `caldav_create_calendar`.
+Success returns 201 and `Location`.
+Nested paths return 403. Scheduling POST and HEAD return 405. CalDAV writes
+leave the outbound mail queue unchanged. DELETE requires exactly one reducer
+row confirming destruction of the requested event with no refusals. Missing
+or malformed evidence fails the interactive transaction before commit. The
+[destruction test](../../../bins/setjoind/tests/caldav_oracle/mod.rs) corrupts
+the result after deletion and verifies event, state and notification rollback.
+
+`CalDavRoute::new` warms the process-local timezone cache. Calendar ID and
+TZID jointly identify each definition. Only the request pool reads it under
+verified ownership. The shared hub or direct listener receives
+`timezone_changed`, replaces the catalog and clears old entries. Shutdown
+or last-owner drop stops the task. A failed or incomplete catalog refresh
+invalidates cached entries so requests use the verified owner's database view.
+Tests cover stale reads before notification, normal and incomplete refreshes
+and isolation of a matching TZID in another calendar.
+
+Cut the transport on both sides of COMMIT. Require a 503 with the request
+ID, verify both users' state and check the exact durable effect without
+replaying the write.
+
+The [live CalDAV tests](../../../tests/conformance/caldav/README.md) include
+python-caldav through both the gateway and production executable. They check
+the complete XML response, iCalendar bytes, generated DTSTAMP within the
+request interval, actual framing, effects and audit. The executable
+installs the route from `feature.caldav`, warms the cache and subscribes to
+timezone changes. Database fault controls exercise per-item rejections,
+missing audit or notifications, and duplicate state increments.

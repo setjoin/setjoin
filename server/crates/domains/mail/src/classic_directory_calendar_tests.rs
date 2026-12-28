@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use setjoin_contracts::ids::InvalidId;
+use setjoin_contracts::ids::{InvalidId, MailboxId};
 use SendMode::{SendAs, SendOnBehalf};
 
 const BEHALF: &str = "aaaaaaaa-1111-4222-8333-444444444444";
