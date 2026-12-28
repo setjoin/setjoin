@@ -6,6 +6,13 @@ by `mailctl schema` and `setjoind`. The build embeds every
 `V001__baseline.sql`. It rejects redirected files, duplicates and gaps.
 The two role-provisioning passes come from `scripts/provision-roles.sql`.
 
+[ERP schema invariants](src/erp_schema_invariants.rs) compare ordered table
+observations against V030's three CompanyTx tables and the 22 business tables
+in V031 through V033. Unit tests check the embedded migrations against the SQL
+files, including forced RLS, the exact read policies, transaction binding and
+the stock move and seal log guards. Live enforcement and revocation tests
+remain in the [CompanyTx matrix](../pg/tests/rls_full_matrix.rs).
+
 `BUILD_VERSION` comes from the workspace package version. `0.0.0` denotes an
 unpublished build. `parse_calver` accepts canonical `YYYY.M.P` release strings
 and returns a numeric `(u16, u8, u16)` tuple for ordering.

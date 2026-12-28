@@ -10,6 +10,7 @@ pub mod livekit;
 pub mod lk_proto;
 pub mod log;
 pub mod opus;
+pub mod recap_migration_wiring;
 pub mod registry;
 pub mod serve;
 pub mod session;

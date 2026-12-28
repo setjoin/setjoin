@@ -252,6 +252,37 @@ explicit nulls. V1 fact hashing retains its historical binary64 conversion.
 Receipts and reports retain their byte, HTML, digest, mode and create-only
 publication contracts. Validate the UUIDv4 header-only import key.
 
+### Exchange migration previews (#1563, #1564, #1569)
+
+[exchange_migration_ops](src/exchange_migration_ops.rs) provides a library
+planner for one mailbox. It adds no command, live writer or grant path. The
+host imports the [identity guard](../../crates/domains/admin-identity/DOX.md#exchange-estate-and-delegate-migration-ex13-15-1563)
+and passes its module name to the macro. This keeps domain dependencies in
+the host and binds collection and live verification to the same guard.
+
+```rust
+use setjoin_admin_identity::estate_delegate_collector_guard as guard;
+use setjoin_mailctl::exchange_migration_preflight;
+
+let preview = exchange_migration_preflight!(guard, scope, inventory, now_utc, source)?;
+let manifest = preview.manifest();
+let freeze = preview.plan_freeze(source_checkpoint, drained_head, freeze_utc)?;
+let plan = preview.plan_cutover(frozen_checkpoint, approval, observed, cutover_utc, live, grants)?;
+```
+
+Supply positive UTC Unix seconds and independently resolved tenant, company,
+mailbox, run, holder and mapping generation. Register the manifest digest in
+trusted storage. Keep the PST version count separate from the journal head.
+After the actual freeze and final drain, reload protected fence metadata and
+checkpoint bytes. Verify the signed approval for that exact version, scope,
+manifest and grant proposal before planning cutover. Supply fresh target
+measurements and live rights. Only the summaries are intended for CLI output.
+A preview never persists a checkpoint or authorizes dispatch.
+
+Run the `exchange_migration_ops::tests` filter in the `setjoin-mailctl`
+library lane. The tests use an in-memory journal and a stand-in identity
+guard. The identity crate owns permission semantics.
+
 ## Database backups and restore (#355)
 
 Unsynchronized rollback of a hypervisor database VM snapshot is unsupported.

@@ -6,7 +6,7 @@
 //! Map denials to a generic response without a matched DN, diagnostic or retry.
 #![forbid(unsafe_code)]
 
-use crate::abp_filter::{AbpFilter, AddressBookPolicy, Entry, Recipient, View};
+use crate::abp_filter::{AbpFilter, AddressBookPolicy, Entry, View};
 use crate::address_list_eval::{RecipientType, MAX_PAGE_SIZE};
 use crate::attr_redaction_acl::{AclError, MAX_GROUPS};
 use crate::schema_attr_validator::validate_attributes;
@@ -233,7 +233,7 @@ fn collision_key(dn: &str) -> Result<String, GalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abp_filter::Membership;
+    use crate::abp_filter::{Membership, Recipient};
     use crate::attr_redaction_acl::ReadGrants;
     use ldap3_proto::proto::{LdapDerefAliases, LdapFilter, LdapPartialAttribute, LdapSearchScope};
     use GalError::*;

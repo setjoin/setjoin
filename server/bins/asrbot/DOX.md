@@ -24,6 +24,13 @@
   roster, owner, tenant, meeting, room, generation and purpose. Check each capture and
   delivery. Session revocation or consent loss cancels worker tokens immediately.
   The library guard leaves the running bot and feature switches unchanged.
+- [Migrated recap preflight](src/recap_migration_wiring.rs) (#1194, #1197) takes
+  host adapters for the [agent recap fence](../../crates/domains/agent/src/recap_ocr_fence.rs)
+  and [split manifest guard](../../crates/domains/recording/DOX.md#split-migration-manifest-1197).
+  Supply a trusted digest per cited recording. Authorize the full citation list,
+  verify each split once and match the cited logical versions with holds clear.
+  Keep the snapshot stable through delivery and recheck on retry. This library
+  helper enables no daemon route or feature.
 - `src/livekit.rs` and `src/lk_proto.rs` — a minimal LiveKit participant over `webrtc` 0.21
   (pure Rust, sans-io webrtc-rs) and in-tree `prost`/serde protocol types (`lk_proto.rs`,
   replacing `livekit-protocol` in `#449`): signalling protocol 17, dual peer connections, lazy
