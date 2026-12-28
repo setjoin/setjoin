@@ -1,0 +1,291 @@
+use guard_core::offline_posture_guard::{
+    Access, Actor, Attestation, Binding, Denial, Live, OfflinePostureGuard, Platform, Policy,
+};
+use guard_core::{db::store, GuardCore, GuardError};
+use hkdf::Hkdf;
+use p256::elliptic_curve::{sec1::ToSec1Point, Generate};
+use p256::{PublicKey, SecretKey};
+use sha2::Sha256;
+use totp_rs::{Algorithm, TOTP};
+
+fn authenticator() -> TOTP {
+    TOTP::new(
+        Algorithm::SHA256,
+        8,
+        1,
+        45,
+        rand::random::<[u8; 32]>().to_vec(),
+        Some("Fixture".into()),
+        "device".into(),
+    )
+    .unwrap()
+}
+
+// Send to the public point a native device would actually register. The store
+// helper emits the same nonce || ciphertext || tag suffix as the push wire.
+fn push_payload(registration: &str, message: &[u8]) -> Vec<u8> {
+    let point = hex::decode(registration).unwrap();
+    assert_eq!(point.len(), 65);
+    assert_eq!(point[0], 4);
+    let recipient = PublicKey::from_sec1_bytes(&point).unwrap();
+    let ephemeral = SecretKey::generate();
+    let shared = p256::ecdh::diffie_hellman(ephemeral.to_nonzero_scalar(), recipient.as_affine());
+    let mut key = [0; 32];
+    Hkdf::<Sha256>::new(None, shared.raw_secret_bytes())
+        .expand(b"push-challenge", &mut key)
+        .unwrap();
+    let mut wire = ephemeral
+        .public_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .to_vec();
+    wire.extend(store::encrypt(&key, message).unwrap());
+    wire
+}
+
+#[test]
+fn wrong_root_cannot_read_accounts_or_replace_the_persisted_push_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db").to_string_lossy().into_owned();
+    let root = rand::random();
+    let vault = GuardCore::new_with_key(path.clone(), root).unwrap();
+    let totp = authenticator();
+    let id = vault.add_totp_account(totp.get_url()).unwrap();
+    let registration = vault.push_registration_public_key_hex().unwrap();
+    let payload = push_payload(&registration, b"fixture");
+    vault
+        .meta_set("ecdh_sk_enc".into(), "marker".into())
+        .unwrap();
+    let mail = vault.provision_store_key("mail").unwrap();
+    assert!(mail != vault.provision_store_key("drive").unwrap());
+    drop(vault);
+
+    // The raw-key constructor skips the keystore sentinel. Each encrypted
+    // read must still fail, including the lazy get-or-create path.
+    let wrong = GuardCore::new_with_key(path.clone(), rand::random()).unwrap();
+    assert!(matches!(wrong.list_accounts(), Err(GuardError::Crypto(_))));
+    assert!(matches!(
+        wrong.generate_totp(id.clone()),
+        Err(GuardError::Crypto(_))
+    ));
+    assert!(matches!(
+        wrong.meta_get("ecdh_sk_enc".into()),
+        Err(GuardError::Crypto(_))
+    ));
+    assert!(matches!(
+        wrong.get_or_create_ecdh_public_key(),
+        Err(GuardError::Crypto(_))
+    ));
+    drop(wrong);
+
+    let reopened = GuardCore::new_with_key(path, root).unwrap();
+    assert!(mail == reopened.provision_store_key("mail").unwrap());
+    assert_eq!(
+        reopened.push_registration_public_key_hex().unwrap(),
+        registration
+    );
+    assert_eq!(reopened.decrypt_push_challenge(payload).unwrap(), "fixture");
+    assert_eq!(
+        reopened.meta_get("ecdh_sk_enc".into()).unwrap().as_deref(),
+        Some("marker")
+    );
+    let accounts = reopened.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, id);
+    assert_eq!(accounts[0].label, "Fixture:device");
+    let generated = reopened.generate_totp(id).unwrap();
+    assert_eq!(generated.period, 45);
+    assert!(generated.valid_until > 0);
+    assert_eq!(generated.valid_until % 45, 0);
+    // Sample the reported interval so a rollover during the test is harmless.
+    assert!(generated.code == totp.generate((generated.valid_until - 1) as u64));
+}
+
+#[test]
+fn push_rejects_a_different_recipient_truncation_and_a_modified_tag() {
+    let vault = GuardCore::new_with_key(":memory:".into(), rand::random()).unwrap();
+    let other = GuardCore::new_with_key(":memory:".into(), rand::random()).unwrap();
+    let registration = vault.push_registration_public_key_hex().unwrap();
+    let wire = push_payload(&registration, b"fixture");
+    other.get_or_create_ecdh_public_key().unwrap();
+    assert!(matches!(
+        other.decrypt_push_challenge(wire.clone()),
+        Err(GuardError::Crypto(_))
+    ));
+    let mut modified = wire.clone();
+    *modified.last_mut().unwrap() ^= 1;
+    for invalid in [wire[..65 + 12 + 15].to_vec(), modified] {
+        assert!(matches!(
+            vault.decrypt_push_challenge(invalid),
+            Err(GuardError::Crypto(_))
+        ));
+    }
+    assert_eq!(vault.decrypt_push_challenge(wire).unwrap(), "fixture");
+}
+
+#[test]
+fn wipe_removes_both_factors_and_blocks_reopen_even_with_the_original_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db").to_string_lossy().into_owned();
+    let root = rand::random();
+    let vault = GuardCore::new_with_key(path.clone(), root).unwrap();
+    let id = vault.add_totp_account(authenticator().get_url()).unwrap();
+    let wire = push_payload(
+        &vault.push_registration_public_key_hex().unwrap(),
+        b"fixture",
+    );
+    vault.generate_totp(id.clone()).unwrap();
+    assert_eq!(
+        vault.decrypt_push_challenge(wire.clone()).unwrap(),
+        "fixture"
+    );
+
+    vault.mark_wiped().unwrap();
+    assert!(vault.is_wiped());
+    assert!(vault.list_accounts().unwrap().is_empty());
+    assert!(matches!(vault.generate_totp(id), Err(GuardError::NotFound)));
+    assert!(matches!(
+        vault.decrypt_push_challenge(wire),
+        Err(GuardError::Crypto(_))
+    ));
+    drop(vault);
+    assert!(matches!(
+        GuardCore::new_with_key(path, root),
+        Err(GuardError::Wiped)
+    ));
+}
+
+const BINDING: Binding = Binding {
+    tenant_id: 1,
+    owner: 2,
+    user_generation: 3,
+    device_id: 4,
+    enrollment_id: 5,
+    enrollment_generation: 6,
+    profile_id: 7,
+    profile_generation: 8,
+    platform: Platform::Windows,
+    session_id: [9; 16],
+};
+
+fn live(checked_at: i64) -> Live {
+    Live {
+        binding: BINDING,
+        checked_at,
+        account_enabled: true,
+        enrollment_active: true,
+        profile_enabled: true,
+        session_revoked: false,
+        revocation_watermark: 0,
+        password_changed_at: None,
+    }
+}
+
+fn check(
+    guard: &mut OfflinePostureGuard,
+    access: Access,
+    now: i64,
+    authority: Option<Live>,
+) -> Result<(), Denial> {
+    let actor = Actor {
+        tenant_id: Some(BINDING.tenant_id),
+        owner: BINDING.owner,
+        generation: BINDING.user_generation,
+        session_id: BINDING.session_id,
+        direct: true,
+    };
+    let policy = Policy {
+        binding: BINDING,
+        min_os_version: [12, 0, 0, 0],
+        attestation_ttl_secs: 30,
+        offline_grace_secs: 10,
+    };
+    let proof = Attestation {
+        binding: BINDING,
+        attested_at: 100,
+        os_version: policy.min_os_version,
+        encrypted: true,
+        screen_lock_enabled: true,
+        compromised: false,
+    };
+    guard.evaluate(actor, authority, Some(policy), Some(proof), access, now)
+}
+
+#[test]
+fn missing_seed_cannot_create_an_account_or_replace_an_existing_one() {
+    let vault = GuardCore::new_with_key(":memory:".into(), rand::random()).unwrap();
+    let id = vault.add_totp_account(authenticator().get_url()).unwrap();
+    assert!(matches!(
+        vault.add_totp_account("otpauth://totp/Fixture:device".into()),
+        Err(GuardError::InvalidUri(_))
+    ));
+    let accounts = vault.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, id);
+    vault.generate_totp(id).unwrap();
+}
+
+#[test]
+fn offline_account_removal_requires_live_authority_and_unexpired_grace() {
+    let vault = GuardCore::new_with_key(":memory:".into(), rand::random()).unwrap();
+    let id = vault.add_totp_account(authenticator().get_url()).unwrap();
+    let mut guard = OfflinePostureGuard::new(BINDING, 100, 200).unwrap();
+
+    // Model the host checking each operation before dispatching to GuardCore.
+    let remove = |guard: &mut OfflinePostureGuard, now, authority| {
+        check(guard, Access::Offline, now, authority)
+            .map(|()| vault.remove_account(id.clone()).unwrap())
+    };
+    assert_eq!(
+        remove(&mut guard, 100, Some(live(100))),
+        Err(Denial::OfflineExpired)
+    );
+    check(&mut guard, Access::Online, 100, Some(live(100))).unwrap();
+    let mut foreign = live(103);
+    foreign.binding.enrollment_generation += 1;
+    for (now, authority, denial) in [
+        (101, None, Denial::Unavailable),
+        (102, Some(live(101)), Denial::Unavailable),
+        (103, Some(foreign), Denial::BindingMismatch),
+        (110, Some(live(110)), Denial::OfflineExpired),
+        (109, Some(live(109)), Denial::InvalidClock),
+    ] {
+        assert_eq!(remove(&mut guard, now, authority), Err(denial));
+    }
+    vault.generate_totp(id.clone()).unwrap();
+    check(&mut guard, Access::Online, 111, Some(live(111))).unwrap();
+    remove(&mut guard, 120, Some(live(120))).unwrap();
+    assert!(matches!(vault.generate_totp(id), Err(GuardError::NotFound)));
+}
+
+#[test]
+fn fresh_authority_cannot_extend_attestation_lifetime() {
+    let mut guard = OfflinePostureGuard::new(BINDING, 100, 200).unwrap();
+    check(&mut guard, Access::Online, 128, Some(live(128))).unwrap();
+    check(&mut guard, Access::Offline, 129, Some(live(129))).unwrap();
+    for access in [Access::Offline, Access::Online] {
+        assert_eq!(
+            check(&mut guard, access, 130, Some(live(130))),
+            Err(Denial::InvalidAttestation)
+        );
+    }
+}
+
+#[test]
+fn revocation_survives_a_clean_retry_and_online_refresh() {
+    let mut guard = OfflinePostureGuard::new(BINDING, 100, 200).unwrap();
+    check(&mut guard, Access::Online, 100, Some(live(100))).unwrap();
+    check(&mut guard, Access::Offline, 101, Some(live(101))).unwrap();
+    let mut revoked = live(101);
+    revoked.session_revoked = true;
+    assert_eq!(
+        check(&mut guard, Access::Offline, 101, Some(revoked)),
+        Err(Denial::Revoked)
+    );
+    for access in [Access::Offline, Access::Online] {
+        assert_eq!(
+            check(&mut guard, access, 102, Some(live(102))),
+            Err(Denial::Revoked)
+        );
+    }
+}
