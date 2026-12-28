@@ -495,9 +495,9 @@ impl EditableTable {
 
     /// Merge an inclusive rectangular range into its top-left origin cell.
     ///
-    /// Every cell in the range must be an unmerged `1 × 1` origin. The
-    /// top-left cell keeps its text; covered cells lose their text. Any
-    /// overlap or out-of-bounds range is refused without changing the table.
+    /// Every cell in the range must be an unmerged `1 × 1` origin. The origin
+    /// joins non-empty cell texts in row-major order with a newline between
+    /// cells. Overlapping or out-of-bounds ranges leave the table unchanged.
     pub fn merge_cells(&mut self, range: TableRange) -> Result<(), TableError> {
         let height = range.rows()?;
         let width = range.cols()?;
@@ -507,25 +507,22 @@ impl EditableTable {
         if height == 1 && width == 1 {
             return Ok(());
         }
-        let mut candidate = self.clone();
+        let mut merged_text = String::new();
         for row in range.start_row..=range.end_row {
             for col in range.start_col..=range.end_col {
-                let cell = candidate.cell(row, col)?;
+                let cell = self.cell(row, col)?;
                 if cell.covered || cell.row_span != 1 || cell.col_span != 1 {
                     return Err(TableError::OverlappingMerge { row, col });
                 }
+                if !cell.text.is_empty() {
+                    if !merged_text.is_empty() {
+                        merged_text.push('\n');
+                    }
+                    merged_text.push_str(&cell.text);
+                }
             }
         }
-        let origin_index = candidate.index_of(range.start_row, range.start_col)?;
-        let origin_text = candidate
-            .cells
-            .get(origin_index)
-            .ok_or(TableError::GridLengthMismatch {
-                expected: candidate.expected_len()?,
-                actual: candidate.cells.len(),
-            })?
-            .text
-            .clone();
+        let mut candidate = self.clone();
         for row in range.start_row..=range.end_row {
             for col in range.start_col..=range.end_col {
                 let index = candidate.index_of(row, col)?;
@@ -536,12 +533,12 @@ impl EditableTable {
                     .get_mut(index)
                     .ok_or(TableError::GridLengthMismatch { expected, actual })?;
                 if row == range.start_row && col == range.start_col {
-                    cell.text = origin_text.clone();
+                    cell.text = std::mem::take(&mut merged_text);
                     cell.row_span = height;
                     cell.col_span = width;
                     cell.covered = false;
                 } else {
-                    cell.text.clear();
+                    cell.text = String::new();
                     cell.row_span = 0;
                     cell.col_span = 0;
                     cell.covered = true;
@@ -603,5 +600,49 @@ impl EditableTable {
         candidate.validate()?;
         *self = candidate;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ObjectId;
+
+    fn table(rows: usize, cols: usize) -> EditableTable {
+        let meta = ObjectMeta::new(ObjectId(2), "Table");
+        let bounds = Bounds::new(0, 0, 300, 150).expect("valid bounds");
+        EditableTable::new(meta, bounds, rows, cols).expect("valid table")
+    }
+
+    #[test]
+    fn merge_and_split_keep_both_paragraphs_at_the_origin() -> Result<(), TableError> {
+        let mut table = table(1, 2);
+        table.edit_cell_text(0, 0, "A")?;
+        table.edit_cell_text(0, 1, "B")?;
+
+        table.merge_cells(TableRange::new(0, 0, 0, 1)?)?;
+        assert_eq!(table.cell_text(0, 0)?, "A\nB");
+        assert_eq!(table.cell_text(0, 1)?, "A\nB");
+        assert!(table.cell(0, 1)?.text.is_empty());
+
+        table.split_cell(0, 1)?;
+        assert_eq!(table.cell_text(0, 0)?, "A\nB");
+        assert_eq!(table.cell_text(0, 1)?, "");
+        table.validate()
+    }
+
+    #[test]
+    fn merge_skips_empty_cells_and_preserves_text_in_row_major_order() -> Result<(), TableError> {
+        let mut table = table(2, 4);
+        table.edit_cell_text(0, 0, "Outside")?;
+        table.edit_cell_text(0, 2, "A\nB")?;
+        table.edit_cell_text(0, 3, " C ")?;
+        table.edit_cell_text(1, 1, "D")?;
+        table.edit_cell_text(1, 3, "E")?;
+
+        table.merge_cells(TableRange::new(0, 1, 1, 3)?)?;
+        assert_eq!(table.cell_text(0, 1)?, "A\nB\n C \nD\nE");
+        assert_eq!(table.cell_text(0, 0)?, "Outside");
+        table.validate()
     }
 }
