@@ -139,6 +139,11 @@ pub async fn remove(c: &Client, a: &Account) -> Result<(), BoxError> {
     ))
     .await?;
     c.query_typed(
+        "DELETE FROM message_retention_tags WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id=$1)",
+        &[(&mb, Type::INT8)],
+    )
+    .await?;
+    c.query_typed(
         "DELETE FROM messages WHERE mailbox_id=$1",
         &[(&mb, Type::INT8)],
     )
