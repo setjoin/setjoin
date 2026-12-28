@@ -82,7 +82,8 @@ export function docEditA11yModel(entry: DocEditEntry | null, featureEnabled = fa
 
 	const { app, title, baseVersionId, offlineDraft = false, handoff = 'idle' } = entry;
 	const labels = copy[locale];
-	if (typeof offlineDraft !== 'boolean' || !Object.hasOwn(labels.version, handoff)) return null;
+	if (typeof offlineDraft !== 'boolean' || typeof handoff !== 'string' ||
+		!Object.hasOwn(labels.version, handoff)) return null;
 
 	const name = `${app} · ${title.trim()}`;
 	const locked = entry.admission === 'ReadOnly';

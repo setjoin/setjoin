@@ -36,7 +36,7 @@ describe('docEditA11yModel', () => {
 	it('withholds controls for unrecognized document or handoff data', () => {
 		for (const invalid of [
 			{ app: 'unknown' }, { admission: 'unknown' }, { title: null },
-			{ handoff: 'unknown' }, { handoff: 'toString' }, { offlineDraft: 0 }
+			{ handoff: 'unknown' }, { handoff: 'toString' }, { handoff: ['complete'] }, { offlineDraft: 0 }
 		]) {
 			const input: unknown = { ...entry, ...invalid };
 			expect(docEditA11yModel(input as DocEditEntry, true)).toBeNull();
