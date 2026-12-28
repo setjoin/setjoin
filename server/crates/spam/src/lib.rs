@@ -9,6 +9,7 @@ pub mod dkim_align_score_guard;
 pub mod dnsbl_query_budget_guard;
 pub mod header_forge_detect_guard;
 pub mod header_score_cap_guard;
+pub mod inbound_quarantine_guard;
 pub mod model;
 pub mod rbl_dnsbl_timeout_guard;
 pub mod received_hop_trust_guard;
