@@ -411,7 +411,7 @@ impl<'a> Store<'a> {
             )
             .map_err(OfflineError::from)?;
         let mut rows = stmt
-            .query(params![owner, self.key, MAX_RECORD_BYTES])
+            .query(params![owner, self.key, MAX_RECORD_BYTES as i64])
             .map_err(OfflineError::from)?;
         let Some(row) = rows.next().map_err(OfflineError::from)? else {
             return Ok(None);
