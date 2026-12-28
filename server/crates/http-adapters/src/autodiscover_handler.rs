@@ -13,6 +13,7 @@ use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_http_wire::autodiscover::{self, AutodiscoverError, Settings, MAX_BODY_BYTES};
 use setjoin_http_wire::autodiscover_conformance::{self as v2, Protocol};
 use setjoin_http_wire::input::read_body;
+use setjoin_http_wire::{query::decode_query_component, xml_escape};
 
 #[derive(Default)]
 pub struct AutodiscoverHandler {
@@ -64,23 +65,49 @@ impl AutodiscoverHandler {
     }
 }
 
+fn json_protocol(uri: &hyper::Uri, email: &str) -> Result<Protocol, v2::Error> {
+    let path = uri.path();
+    let query = uri.query().unwrap_or_default();
+    let result = v2::parse_v2_request(path, query, email);
+    if result != Err(v2::Error::OutOfScope) {
+        return result;
+    }
+
+    // The wire parser compares local parts exactly. Retry only for a case
+    // variant of the bound mailbox, preserving literal '+' in both forms.
+    let raw = query
+        .split('&')
+        .filter_map(|field| field.split_once('='))
+        .find(|(key, _)| key.eq_ignore_ascii_case("email"))
+        .map(|(_, value)| value)
+        .or_else(|| path.rsplit_once('/').map(|(_, value)| value))
+        .ok_or(v2::Error::InvalidUrl)?;
+    let address = decode_query_component(&raw.replace('+', "%2B")).ok_or(v2::Error::InvalidUrl)?;
+    if !address.eq_ignore_ascii_case(email) {
+        return result;
+    }
+    v2::parse_v2_request(path, query, &address)
+}
+
 fn discovery_json(uri: &hyper::Uri, settings: &Settings<'_>) -> Result<String, StatusCode> {
     settings
         .validate()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let protocol =
-        v2::parse_v2_request(uri.path(), uri.query().unwrap_or_default(), settings.email).map_err(
-            |error| match error {
-                v2::Error::OutOfScope => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_REQUEST,
-            },
-        )?;
+    let protocol = json_protocol(uri, settings.email).map_err(|error| match error {
+        v2::Error::OutOfScope => StatusCode::NOT_FOUND,
+        _ => StatusCode::BAD_REQUEST,
+    })?;
     let external = settings.external;
+    let pox_url;
     let (name, url) = match protocol {
         Protocol::Ews => ("EWS", external.ews_url),
         Protocol::Oab => ("OAB", external.oab_url),
         Protocol::MapiHttp => ("MapiHttp", external.mapi_mail_store_url),
-        Protocol::ActiveSync | Protocol::AutodiscoverV1 => return Err(StatusCode::NOT_FOUND),
+        Protocol::AutodiscoverV1 => {
+            pox_url = format!("https://{}/autodiscover/autodiscover.xml", external.server);
+            ("Autodiscoverv1", pox_url.as_str())
+        }
+        Protocol::ActiveSync => return Err(StatusCode::NOT_FOUND),
     };
     let body = serde_json::json!({"Protocol": name, "Url": url}).to_string();
     if body.len() > v2::MAX_JSON_BYTES {
@@ -141,37 +168,35 @@ fn xml_content_type(headers: &HeaderMap) -> bool {
 fn dispatch(body: &[u8], settings: &Settings<'_>) -> Result<String, StatusCode> {
     // A SOAP envelope is outside the POX grammar. Never retry forbidden
     // markup, an unsupported POX schema or an invalid POX mailbox.
-    let (mailbox, soap) = match autodiscover::parse_pox_request(body) {
-        Ok(pox) => (pox.email, false),
+    match autodiscover::parse_pox_request(body) {
+        Ok(pox) if pox.email.eq_ignore_ascii_case(settings.email) => {
+            autodiscover::build_pox_response(settings)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        Ok(_) => {
+            // Use the common error schema, without echoing either mailbox.
+            let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+            Ok(format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+<Response><Error Time="{}" Id="0"><ErrorCode>500</ErrorCode><Message>The e-mail address cannot be found.</Message><DebugData/></Error></Response>
+</Autodiscover>"#,
+                now.strftime("%H:%M:%S")
+            ))
+        }
         Err(AutodiscoverError::InvalidXml) => {
             let xml = std::str::from_utf8(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            (soap_mailbox(xml).ok_or(StatusCode::BAD_REQUEST)?, true)
+            let request = soap_request(xml).ok_or(StatusCode::BAD_REQUEST)?;
+            soap_response(&request, settings)
         }
-        Err(_) => return Err(StatusCode::BAD_REQUEST),
-    };
-    let Some((local, domain)) = mailbox.split_once('@') else {
-        return Err(StatusCode::BAD_REQUEST);
-    };
-    if !settings
-        .email
-        .split_once('@')
-        .is_some_and(|(user, host)| user == local && host.eq_ignore_ascii_case(domain))
-    {
-        return Err(StatusCode::NOT_FOUND);
+        Err(_) => Err(StatusCode::BAD_REQUEST),
     }
-
-    // Both builders validate every internal and external DNS name and HTTPS URL.
-    if soap {
-        autodiscover::build_get_user_settings_response(settings)
-    } else {
-        autodiscover::build_pox_response(settings)
-    }
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 const SOAP: &[u8] = b"http://schemas.xmlsoap.org/soap/envelope/";
 const ADDRESSING: &[u8] = b"http://www.w3.org/2005/08/addressing";
-const DISCOVERY: &[u8] = b"http://schemas.microsoft.com/exchange/2010/Autodiscover";
+const DISCOVERY_NS: &str = "http://schemas.microsoft.com/exchange/2010/Autodiscover";
+const DISCOVERY: &[u8] = DISCOVERY_NS.as_bytes();
 const ACTION: &str =
     "http://schemas.microsoft.com/exchange/2010/Autodiscover/Autodiscover/GetUserSettings";
 
@@ -181,9 +206,13 @@ fn xml_chars(text: &str) -> bool {
     })
 }
 
-// The wire crate builds SOAP requests but only parses POX. Consume the
-// single-user SOAP 1.1 grammar in order, including the end of the document.
-fn soap_mailbox(xml: &str) -> Option<String> {
+struct SoapRequest {
+    mailboxes: Vec<String>,
+    requested: Vec<String>,
+}
+
+// Consume the complete SOAP 1.1 grammar before producing any per-user results.
+fn soap_request(xml: &str) -> Option<SoapRequest> {
     if xml.contains("<!") || !xml_chars(xml) {
         return None;
     }
@@ -227,26 +256,125 @@ fn soap_mailbox(xml: &str) -> Option<String> {
     soap.open(DISCOVERY, b"GetUserSettingsRequestMessage")?;
     soap.open(DISCOVERY, b"Request")?;
     soap.open(DISCOVERY, b"Users")?;
-    soap.open(DISCOVERY, b"User")?;
-    if !soap.at(DISCOVERY, b"Mailbox") {
-        return None;
+    let mut mailboxes = Vec::new();
+    while soap.at(DISCOVERY, b"User") {
+        soap.advance()?;
+        if !soap.at(DISCOVERY, b"Mailbox") {
+            return None;
+        }
+        let mailbox = soap.field()?;
+        if !mailbox.contains('@') {
+            return None;
+        }
+        mailboxes.push(mailbox);
+        soap.close()?; // User
     }
-    let mailbox = soap.field()?;
-    soap.close()?; // User
     soap.close()?; // Users
     soap.open(DISCOVERY, b"RequestedSettings")?;
-    if !soap.at(DISCOVERY, b"Setting") {
-        return None;
-    }
+    let mut requested = Vec::new();
     while soap.at(DISCOVERY, b"Setting") {
-        soap.field()?;
+        requested.push(soap.field()?);
     }
     soap.close()?; // RequestedSettings
     soap.close()?; // Request
     soap.close()?; // GetUserSettingsRequestMessage
     soap.close()?; // Body
     soap.close()?; // Envelope
-    matches!(soap.event, Event::Eof).then_some(mailbox)
+    if !matches!(soap.event, Event::Eof) || mailboxes.is_empty() || requested.is_empty() {
+        return None;
+    }
+    Some(SoapRequest {
+        mailboxes,
+        requested,
+    })
+}
+
+// The wire builder only supports one user requesting every setting. Keep that
+// response shape for each authorized user, including the shared XML size limit.
+fn soap_response(request: &SoapRequest, settings: &Settings<'_>) -> Result<String, StatusCode> {
+    settings
+        .validate()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns="{DISCOVERY_NS}">
+<s:Header><a:Action s:mustUnderstand="1">{ACTION}Response</a:Action></s:Header>
+<s:Body><GetUserSettingsResponseMessage><Response>
+<ErrorCode>NoError</ErrorCode><ErrorMessage/>
+<UserResponses>"#
+    );
+    for mailbox in &request.mailboxes {
+        if mailbox.eq_ignore_ascii_case(settings.email) {
+            xml.push_str("<UserResponse><ErrorCode>NoError</ErrorCode><ErrorMessage/>\n");
+            append_user_settings(&mut xml, &request.requested, settings)?;
+            xml.push_str("</UserResponse>");
+        } else {
+            xml.push_str(
+                "<UserResponse><ErrorCode>InvalidUser</ErrorCode>\
+                 <ErrorMessage>The e-mail address cannot be found.</ErrorMessage>\
+                 <UserSettingErrors/><UserSettings/></UserResponse>",
+            );
+        }
+        if xml.len() > MAX_BODY_BYTES {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+    xml.push_str(
+        "</UserResponses></Response></GetUserSettingsResponseMessage></s:Body></s:Envelope>",
+    );
+    if xml.len() > MAX_BODY_BYTES {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok(xml)
+}
+
+fn append_user_settings(
+    xml: &mut String,
+    requested: &[String],
+    settings: &Settings<'_>,
+) -> Result<(), StatusCode> {
+    let mut errors = String::new();
+    let mut values = String::new();
+    for name in requested {
+        let value = match name.as_str() {
+            "UserDisplayName" => Some(settings.display_name),
+            "AutoDiscoverSMTPAddress" => Some(settings.email),
+            "InternalRpcClientServer" => Some(settings.internal.server),
+            "ExternalMailboxServer" => Some(settings.external.server),
+            "InternalEwsUrl" => Some(settings.internal.ews_url),
+            "ExternalEwsUrl" => Some(settings.external.ews_url),
+            "InternalOABUrl" => Some(settings.internal.oab_url),
+            "ExternalOABUrl" => Some(settings.external.oab_url),
+            _ => None,
+        };
+        if let Some(value) = value {
+            values.push_str(&format!(
+                r#"<UserSetting i:type="StringSetting"><Name>{name}</Name><Value>{}</Value></UserSetting>"#,
+                xml_escape(value)
+            ));
+        } else {
+            errors.push_str(&format!(
+                "<UserSettingError><ErrorCode>InvalidSetting</ErrorCode>\
+                 <ErrorMessage>Unsupported setting.</ErrorMessage>\
+                 <SettingName>{}</SettingName></UserSettingError>",
+                xml_escape(name)
+            ));
+        }
+        if xml.len() + errors.len() + values.len() > MAX_BODY_BYTES {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+    if errors.is_empty() {
+        xml.push_str("<UserSettingErrors/>");
+    } else {
+        xml.push_str("<UserSettingErrors>");
+        xml.push_str(&errors);
+        xml.push_str("</UserSettingErrors>");
+    }
+    xml.push_str("<UserSettings>");
+    xml.push_str(&values);
+    xml.push_str("</UserSettings>");
+    Ok(())
 }
 
 struct Soap<'a> {
@@ -379,6 +507,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn json_pox_transition_uses_only_the_bound_external_server() {
+        let mut s = settings();
+        s.email = "alex+desk@example.org";
+        s.internal.server = "office.example.org";
+        for uri in [
+            "/autodiscover/autodiscover.json/v1.0/Alex%2BDesk%40EXAMPLE.ORG?Protocol=Autodiscoverv1",
+            "/autodiscover/autodiscover.json?Email=%41lex+Desk%40example.org&Protocol=AutodiscoverV1",
+        ] {
+            let request = Request::get(uri)
+                .header("host", "other.example.net")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let reply = authorized(request, &s).await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()[CONTENT_TYPE], "application/json");
+            assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({
+                    "Protocol": "Autodiscoverv1",
+                    "Url": "https://mail.example.org/autodiscover/autodiscover.xml"
+                })
+            );
+        }
+        let path =
+            "/autodiscover/autodiscover.json/v1.0/Alex%40example.org?Protocol=Autodiscoverv1";
+        assert_eq!(
+            discovery_json(&path.parse().unwrap(), &s),
+            Err(StatusCode::NOT_FOUND)
+        );
+        s.email = "alex@example.org";
+        assert_eq!(
+            discovery_json(
+                &format!("{path}&Email=alex@example.org").parse().unwrap(),
+                &s
+            ),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+
+    #[tokio::test]
     async fn json_distinguishes_invalid_server_and_request_mailboxes() {
         let get = |email: &str| {
             Request::get(format!(
@@ -447,16 +617,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatches_pox_and_namespaced_soap_to_wire_builders() {
+    async fn case_variants_match_the_full_wire_responses() {
         let s = settings();
         for (xml, mime, expected) in [
             (
-                POX.to_owned(),
+                POX.replace("Sam", "sam"),
                 "Application/XML; charset=\"UTF-8\"",
                 autodiscover::build_pox_response(&s),
             ),
             (
-                soap(),
+                soap().replace("Sam&amp;Co@example.org", "SAM&amp;co@EXAMPLE.ORG"),
                 "text/xml; charset=utf-8",
                 autodiscover::build_get_user_settings_response(&s),
             ),
@@ -483,6 +653,86 @@ mod tests {
                 expected.unwrap()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unavailable_recipients_get_protocol_errors_without_mailbox_data() {
+        for (xml, code) in [(POX.to_owned(), "500"), (soap(), "InvalidUser")] {
+            for email in ["missing@example.org", "other@example.net"] {
+                let request = xml
+                    .replace("EXAMPLE.ORG", "example.org")
+                    .replace("Sam&amp;Co@example.org", email);
+                let reply = authorized(post(request), &settings()).await;
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert_eq!(reply.headers()[CONTENT_TYPE], "text/xml; charset=utf-8");
+                assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+                let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+                let body = std::str::from_utf8(&bytes).unwrap();
+                assert!(body.contains(&format!("<ErrorCode>{code}</ErrorCode>")));
+                assert!(!body.contains(['@', '&']));
+                assert!(!body.contains("mail.example.org"));
+                assert!(!body.contains("<Value>"));
+            }
+        }
+    }
+
+    fn with_settings(names: &str) -> String {
+        let mut xml = soap();
+        let start = xml.find("<RequestedSettings>").unwrap() + "<RequestedSettings>".len();
+        let end = xml.find("</RequestedSettings>").unwrap();
+        xml.replace_range(start..end, names);
+        xml
+    }
+
+    #[test]
+    fn soap_reports_only_requested_settings_and_escapes_unsupported_names() {
+        let valid = "<Setting>ExternalEwsUrl</Setting>";
+        let invalid = "<Setting>Bad&lt;Name&amp;</Setting>";
+        for (names, supported, unsupported) in [
+            (valid.to_owned(), true, false),
+            (invalid.to_owned(), false, true),
+            (format!("{invalid}{valid}"), true, true),
+        ] {
+            let xml = dispatch(with_settings(&names).as_bytes(), &settings()).unwrap();
+            assert_eq!(xml.matches("<UserSetting ").count(), usize::from(supported));
+            assert_eq!(
+                xml.contains("<Name>ExternalEwsUrl</Name><Value>https://mail.example.org/EWS/Exchange.asmx</Value>"),
+                supported
+            );
+            assert_eq!(
+                xml.contains("<ErrorCode>InvalidSetting</ErrorCode>"),
+                unsupported
+            );
+            assert_eq!(
+                xml.contains("<SettingName>Bad&lt;Name&amp;</SettingName>"),
+                unsupported
+            );
+            assert!(!xml.contains("Sam"));
+        }
+    }
+
+    #[test]
+    fn soap_authorizes_each_user_in_order_and_bounds_the_complete_reply() {
+        let other = "<User><Mailbox>other@example.org</Mailbox></User>";
+        let request = with_settings("<Setting>UserDisplayName</Setting>")
+            .replace("<Users>", &format!("<Users>{other}"))
+            .replace("</Users>", &format!("{other}</Users>"));
+        let xml = dispatch(request.as_bytes(), &settings()).unwrap();
+        let users: Vec<_> = xml.split("<UserResponse>").skip(1).collect();
+        assert_eq!(users.len(), 3);
+        assert!(users[0].starts_with("<ErrorCode>InvalidUser</ErrorCode>"));
+        assert!(users[1].starts_with("<ErrorCode>NoError</ErrorCode>"));
+        assert!(users[1].contains("<Value>Sam &amp; Co</Value>"));
+        assert!(users[2].starts_with("<ErrorCode>InvalidUser</ErrorCode>"));
+        assert_eq!(xml.matches("<Value>").count(), 1);
+        assert!(!xml.contains("other@example.org"));
+
+        let oversized = soap().replace("</Users>", &format!("{}</Users>", other.repeat(120)));
+        assert!(oversized.len() < MAX_BODY_BYTES);
+        assert_eq!(
+            dispatch(oversized.as_bytes(), &settings()),
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
     }
 
     #[tokio::test]
@@ -550,10 +800,10 @@ mod tests {
             soap.replace(ACTION, "urn:other"),
             soap.replace("2010/Autodiscover", "2010/unrelated"),
             soap.replace("GetUserSettingsRequestMessage", "OtherRequest"),
-            soap.replace(
-                "</User>",
-                "</User><User><Mailbox>other@example.org</Mailbox></User>",
-            ),
+            soap.replace("</User>", "<Mailbox>other@example.org</Mailbox></User>"),
+            soap.replace("</Users>", "<User></User></Users>"),
+            soap.replace("<User><Mailbox>Sam&amp;Co@example.org</Mailbox></User>", ""),
+            with_settings(""),
             soap.replace("</s:Body>", ""),
             format!("{soap}{soap}"),
             format!("{POX}{soap}"),
@@ -569,14 +819,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_returns_settings_for_another_mailbox_or_invalid_endpoints() {
+    async fn never_returns_settings_for_invalid_endpoints() {
         for xml in [POX.to_owned(), soap()] {
-            let other = xml.replace("Sam&amp;Co", "sam&amp;Co");
-            refused(
-                authorized(post(other), &settings()).await,
-                StatusCode::NOT_FOUND,
-            )
-            .await;
             let mut bad_server = settings();
             bad_server.internal.server = "192.0.2.1";
             let mut bad_url = settings();

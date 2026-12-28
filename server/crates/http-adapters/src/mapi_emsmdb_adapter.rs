@@ -4,30 +4,33 @@
 //! loss. Neither MailboxId, client correlation fields nor DNs grant access.
 //!
 //! EX13-07 Stage B uses Reply::StoreConnect for a verified transport. Logon
-//! and property reads use the original dispatch callback. Send one store ROP
-//! per plain Execute block. OpenFolder, GetContentsTable, OpenMessage and
-//! CreateMessage publish handles only after encoding succeeds. Release and
+//! and property reads use the original dispatch callback. A plain Execute
+//! can chain store reads after Logon. Writes stay isolated. OpenFolder,
+//! GetContentsTable, OpenMessage and CreateMessage publish handles only
+//! after encoding succeeds. Release and
 //! confirmed SubmitMessage retire them. The host keeps the transport locked
 //! through resolution, reducer commit and reply, including table requests.
 #![forbid(unsafe_code)]
 
 use crate::{
-    mapi_rop_table_adapter::{Contents, ContentsBinding},
+    mapi_rop_table_adapter::{self as tables, Contents, ContentsBinding},
     mapi_submit_message_adapter::{Confirmed, SubmissionScope, SubmitTarget},
     Body,
 };
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Full};
-use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, StatusCode};
+use hyper::{header, header::HeaderValue, Method, Request, Response, StatusCode};
 use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use setjoin_http_wire::{
-    input::read_body, mapi_freebusy as fb, mapi_http as mapi, mapi_nspi as nspi, mapi_rop,
-    mapi_rop_codec as rop, mapi_submit_message::ROP_SUBMIT_MESSAGE, oab_binpatch as oab,
+    input::read_body, mapi_emsmdb_rop_table as table, mapi_freebusy as fb, mapi_http as mapi,
+    mapi_notification as notify, mapi_nspi as nspi, mapi_rop, mapi_rop_codec as rop,
+    mapi_session_engine::SessionScope, mapi_submit_message::ROP_SUBMIT_MESSAGE,
+    oab_binpatch as oab,
 };
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 type Result<T> = std::result::Result<T, StatusCode>;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -136,6 +139,152 @@ pub trait MailboxStore: Send + Sync {
         folder_id: u64,
         operation: StoreOperation<'a>,
     ) -> BoxFuture<'a, Result<StoreReply>>;
+
+    /// Resolve the retained cursor under the transport lock, reauthorize
+    /// its snapshot and pass it to TableRequest::execute.
+    fn execute_table<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
+        _scope: Scope<'a>,
+        _request: TableRequest<'a>,
+    ) -> BoxFuture<'a, std::result::Result<(), DispatchError>> {
+        Box::pin(async { Err(DispatchError::Unavailable) })
+    }
+
+    /// Authorize the target against the live mailbox, then bind the event
+    /// source to this transport. Stores without an event source fail closed.
+    fn register_notification<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
+        _scope: Scope<'a>,
+        _binding: NotificationBinding,
+    ) -> BoxFuture<'a, std::result::Result<(), DispatchError>> {
+        Box::pin(async { Err(DispatchError::Unavailable) })
+    }
+}
+
+/// Retain this alongside the snapshot and return its Contents proof to
+/// GetContentsTable. The lease distinguishes identically numbered handles
+/// from different connections, even for the same mailbox.
+pub struct BoundTable<'s> {
+    session: tables::TableSession<'s>,
+    live: Weak<()>,
+}
+
+impl<'s> BoundTable<'s> {
+    pub fn open(
+        binding: ContentsBinding<'_>,
+        scope: SessionScope<'s>,
+        schema: &'s [rop::PropertyTag],
+        rows: &'s [table::Row<'s>],
+    ) -> Result<(Self, Contents)> {
+        let live = binding.live.clone();
+        let (session, contents) =
+            tables::TableSession::open_contents(binding, scope, schema, rows)?;
+        Ok((Self { session, live }, contents))
+    }
+
+    pub fn handle(&self) -> u32 {
+        self.session.handle()
+    }
+}
+
+pub struct TableRequest<'a> {
+    principal: &'a MailboxPrincipal,
+    directory: nspi::SessionContext<'a>,
+    handle: u32,
+    live: Weak<()>,
+    request: Request<Body>,
+    response: &'a mut Option<Response<Body>>,
+}
+
+impl TableRequest<'_> {
+    pub fn handle(&self) -> u32 {
+        self.handle
+    }
+
+    pub async fn execute(
+        self,
+        current: SessionScope<'_>,
+        table: &mut BoundTable<'_>,
+    ) -> std::result::Result<(), DispatchError> {
+        if current.directory() != self.directory
+            || table.handle() != self.handle
+            || !self.live.ptr_eq(&table.live)
+        {
+            return Err(DispatchError::Forbidden);
+        }
+        let admission = tables::Admission {
+            principal: self.principal,
+            current,
+            session: &mut table.session,
+        };
+        *self.response = Some(
+            tables::MapiRopTableAdapter { enabled: true }
+                .handle(self.request, Some(admission))
+                .await,
+        );
+        Ok(())
+    }
+}
+
+struct Subscription {
+    owner: notify::Session,
+    pending: Mutex<notify::PendingNotifications>,
+}
+
+/// A single reservation. Only the session retains a strong reference after
+/// registration, so Release, Disconnect and revocation retire the event sink.
+pub struct NotificationBinding {
+    mailbox: MailboxId,
+    handle: u32,
+    request: notify::RopRegisterNotification,
+    slot: Weak<OnceLock<Subscription>>,
+}
+
+pub struct NotificationSink {
+    handle: u32,
+    slot: Weak<OnceLock<Subscription>>,
+}
+
+impl NotificationBinding {
+    pub fn request(&self) -> notify::RopRegisterNotification {
+        self.request
+    }
+
+    pub fn bind(self, owner: notify::Session) -> Result<NotificationSink> {
+        if owner.mailbox_id != self.mailbox.get() || owner.session_id == 0 {
+            return Err(DENIED);
+        }
+        let mut pending = notify::PendingNotifications::new(owner);
+        pending
+            .register(owner, self.handle, self.request)
+            .map_err(|_| BAD)?;
+        self.slot
+            .upgrade()
+            .ok_or(DENIED)?
+            .set(Subscription {
+                owner,
+                pending: Mutex::new(pending),
+            })
+            .map_err(|_| DENIED)?;
+        Ok(NotificationSink {
+            handle: self.handle,
+            slot: self.slot,
+        })
+    }
+}
+
+impl NotificationSink {
+    /// Supply the event's original mailbox session and authorized data.
+    pub fn enqueue(&self, current: notify::Session, event: notify::Event) -> Result<bool> {
+        let slot = self.slot.upgrade().ok_or(DENIED)?;
+        let sub = slot.get().ok_or(DENIED)?;
+        let mut pending = sub.pending.lock().map_err(|_| INVALID_REPLY)?;
+        pending
+            .enqueue(current, self.handle, event)
+            .map_err(|_| DENIED)
+    }
 }
 
 pub enum StoreOperation<'a> {
@@ -221,6 +370,13 @@ pub enum Reply<'a> {
         value: fb::FreeBusy,
     },
     Directory(nspi::Response<'a>),
+    /// Supply original policy and GAL metadata. ResolveNames needs one
+    /// candidate per requested name, including None for each miss.
+    DirectoryLookup {
+        columns: Vec<u32>,
+        candidates: Vec<Option<nspi::DirectoryEntry<'a>>>,
+        code_page: u32,
+    },
     Patch {
         manifest: &'a oab::Manifest<'a>,
         base: oab::Revision,
@@ -292,10 +448,22 @@ impl MapiEmsmdbAdapter {
     }
 }
 
-fn response(result: Result<Bytes>, patch: bool) -> Response<Body> {
-    let (status, bytes) = match result {
-        Ok(bytes) => (StatusCode::OK, bytes),
-        Err(status) => (status, Bytes::new()),
+#[derive(Debug, PartialEq, Eq)]
+struct Completion {
+    bytes: Bytes,
+    correlation: Option<(HeaderValue, HeaderValue)>,
+    response_code: &'static str,
+}
+
+fn response(result: Result<Completion>, patch: bool) -> Response<Body> {
+    let (status, bytes, correlation, code) = match result {
+        Ok(done) => (
+            StatusCode::OK,
+            done.bytes,
+            done.correlation,
+            done.response_code,
+        ),
+        Err(status) => (status, Bytes::new(), None, "1"),
     };
     let mut reply = Response::new(Full::new(bytes).map_err(|never| match never {}).boxed());
     *reply.status_mut() = status;
@@ -319,10 +487,11 @@ fn response(result: Result<Bytes>, patch: bool) -> Response<Body> {
         );
     }
     if !patch && status != StatusCode::NOT_FOUND {
-        headers.insert(
-            "x-responsecode",
-            HeaderValue::from_static(if status == StatusCode::OK { "0" } else { "1" }),
-        );
+        headers.insert("x-responsecode", HeaderValue::from_static(code));
+        if let Some((id, verb)) = correlation {
+            headers.insert("x-requestid", id);
+            headers.insert("x-requesttype", verb);
+        }
     }
     if status == StatusCode::UNAUTHORIZED {
         headers.insert(
@@ -345,7 +514,8 @@ enum Kind {
     Patch,
 }
 
-fn headers(fields: &HeaderMap, patch: bool, directory: bool) -> Result<(Kind, Option<usize>)> {
+fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kind, Option<usize>)> {
+    let fields = request.headers();
     if fields.len() > mapi::MAX_HEADERS {
         return Err(HEADER_LIMIT);
     }
@@ -371,6 +541,14 @@ fn headers(fields: &HeaderMap, patch: bool, directory: bool) -> Result<(Kind, Op
                 }
                 length = Some(value.parse::<usize>().map_err(|_| BAD)?);
             }
+            // Hyper already decoded HTTP/1.1 chunks. Reject ambiguous or
+            // stacked framing and still bound every data frame in read_body.
+            "transfer-encoding"
+                if !patch
+                    && request.version() == hyper::Version::HTTP_11
+                    && !fields.contains_key(header::CONTENT_LENGTH)
+                    && fields.get_all(header::TRANSFER_ENCODING).iter().count() == 1
+                    && value.trim_ascii().eq_ignore_ascii_case("chunked") => {}
             "content-encoding" | "transfer-encoding" | "trailer" => return Err(BAD),
             "content-type"
                 if !patch && !value.trim_ascii().eq_ignore_ascii_case(mapi::CONTENT_TYPE) =>
@@ -430,7 +608,7 @@ impl Session<'_> {
         current: Owner<'_>,
         principal: Option<&MailboxPrincipal>,
         dispatch: impl AsyncFnOnce(Operation<'_>) -> std::result::Result<Reply<'a>, DispatchError>,
-    ) -> Result<Bytes> {
+    ) -> Result<Completion> {
         if self.phase == Phase::Revoked || self.owner != current {
             self.invalidate();
             return Err(DENIED);
@@ -461,7 +639,24 @@ impl Session<'_> {
         if request.method() != if patch { Method::GET } else { Method::POST } {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let (kind, declared) = headers(request.headers(), patch, directory)?;
+        let (kind, declared) = headers(&request, patch, directory)?;
+        let correlation = if patch {
+            None
+        } else {
+            // Copy only the two validated singletons, including the actual
+            // NSPI verb. The gateway owns the independent X-Request-Id.
+            let field = |name: &'static str| {
+                let raw = request
+                    .headers()
+                    .get(name)
+                    .ok_or(BAD)?
+                    .to_str()
+                    .map_err(|_| BAD)?;
+                HeaderValue::from_str(raw.trim_ascii()).map_err(|_| BAD)
+            };
+            Some((field("x-requestid")?, field("x-requesttype")?))
+        };
+        let mut response_code = "0";
         let cap = match kind {
             Kind::Mailbox(_) => mapi::MAX_FRAME_BYTES,
             Kind::Directory(_) => nspi::MAX_FRAME_BYTES,
@@ -490,7 +685,11 @@ impl Session<'_> {
                 manifest
                     .verify_patch(book, base, request.uri().path(), &bytes, &Hashes)
                     .map_err(|_| StatusCode::NOT_FOUND)?;
-                return Ok(bytes);
+                return Ok(Completion {
+                    bytes,
+                    correlation,
+                    response_code,
+                });
             }
             Kind::Directory(kind) => {
                 let input = self
@@ -504,14 +703,29 @@ impl Session<'_> {
                         | nspi::Error::Auxiliary(mapi::Error::LimitExceeded) => LARGE,
                         _ => BAD,
                     })?;
+                let directory_error = |error| match error {
+                    nspi::Error::InvalidSession | nspi::Error::InvalidScope => DENIED,
+                    _ => INVALID_REPLY,
+                };
                 let result = match dispatch(Operation::Directory(input.body)).await {
                     Ok(Reply::Directory(body)) => self
                         .directory
                         .encode_response(scope.context, &frame(body))
-                        .map_err(|e| match e {
-                            nspi::Error::InvalidScope => DENIED,
-                            _ => INVALID_REPLY,
-                        }),
+                        .map_err(directory_error),
+                    Ok(Reply::DirectoryLookup {
+                        columns,
+                        candidates,
+                        code_page,
+                    }) => {
+                        let active = nspi::DirectoryPrincipal::Active(book);
+                        if scope.context != scope.context.with_principal(active) {
+                            Err(DENIED)
+                        } else {
+                            self.directory
+                                .encode_lookup(scope.context, columns, candidates, code_page)
+                                .map_err(directory_error)
+                        }
+                    }
                     Ok(_) => Err(INVALID_REPLY),
                     Err(error) => Err(error.into()),
                 };
@@ -536,10 +750,71 @@ impl Session<'_> {
                         BAD
                     }
                 })?;
-                self.mailbox(input.body, principal, dispatch).await?
+                if matches!(self.phase, Phase::New | Phase::Closed)
+                    && matches!(
+                        input.body,
+                        mapi::Request::Execute { .. } | mapi::Request::Disconnect
+                    )
+                {
+                    // MS-OXCMAPIHTTP ContextNotFound. Keep a meaningful
+                    // failure for transports that forward only the body.
+                    response_code = "10";
+                    encode_mailbox(mapi::Response::Failure {
+                        status_code: 0x8004_0200, // MAPI_E_END_OF_SESSION
+                    })?
+                } else if let Some((handle, live)) = self.table_target(&input.body)? {
+                    let principal = principal.ok_or(DENIED)?;
+                    let store = self.store.as_ref().ok_or(DENIED)?;
+                    request.headers_mut().remove(header::TRANSFER_ENCODING);
+                    *request.body_mut() = Full::new(Bytes::from(bytes))
+                        .map_err(|never| match never {})
+                        .boxed();
+                    // Only the checked table adapter can populate this reply.
+                    let mut response = None;
+                    let op = TableRequest {
+                        principal,
+                        directory: scope.context,
+                        handle,
+                        live,
+                        request,
+                        response: &mut response,
+                    };
+                    let result = store.execute_table(principal, scope, op).await;
+                    let status = match result {
+                        Ok(()) => response.as_ref().ok_or(INVALID_REPLY)?.status(),
+                        Err(error) => error.into(),
+                    };
+                    match status {
+                        StatusCode::OK => {
+                            return Ok(Completion {
+                                bytes: response
+                                    .ok_or(INVALID_REPLY)?
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map_err(|_| INVALID_REPLY)?
+                                    .to_bytes(),
+                                correlation,
+                                response_code,
+                            })
+                        }
+                        LARGE => buffer_too_small()?,
+                        DENIED => {
+                            self.invalidate();
+                            return Err(DENIED);
+                        }
+                        status => return Err(status),
+                    }
+                } else {
+                    self.mailbox(input.body, principal, dispatch).await?
+                }
             }
         };
-        Ok(Bytes::from([b"DONE\r\n\r\n".as_slice(), &reply].concat()))
+        Ok(Completion {
+            bytes: Bytes::from([b"DONE\r\n\r\n".as_slice(), &reply].concat()),
+            correlation,
+            response_code,
+        })
     }
 
     fn mailbox_reply<'a>(
@@ -568,46 +843,82 @@ impl Session<'_> {
             } if self.phase == Phase::Connected => {
                 let max_out = usize::try_from(max_rop_out).map_err(|_| LARGE)?;
                 let (list, handles) = split_buffer(rop_buffer)?;
-                if self.store.is_some() && flags != 0 {
+                if (self.store.is_some() || list.is_empty()) && flags != 0 {
                     return Err(BAD);
                 }
-                if self.store.is_some()
-                    && !matches!(
-                        list.first().copied(),
-                        Some(rop::ROP_LOGON | rop::ROP_GET_PROPERTIES_SPECIFIC)
-                    )
-                {
+                if list.is_empty() {
+                    validate_handles(&handles, &self.objects)?;
+                    return self.poll_notifications(handles, max_out);
+                }
+                let (legacy, calls) = if self.store.is_some() {
+                    store_parts(rop_buffer, list)?
+                } else {
+                    (list, Vec::new())
+                };
+                // Only the staged object table sees dependent slots. On any
+                // failure (including cancellation) new table leases expire.
+                let mut staged = Self::from_owner(self.owner);
+                staged.objects = self.objects.clone();
+                staged.last_handle = self.last_handle;
+                staged.store = self.store.clone();
+                let mut output = Output {
+                    list: Vec::new(),
+                    handles,
+                };
+                if !legacy.is_empty() {
+                    let batch = Batch::parse(legacy, output.handles, &self.objects)?;
+                    if self.store.is_some()
+                        && batch
+                            .requests
+                            .iter()
+                            .any(|r| matches!(r, rop::Request::OpenFolder { .. }))
+                    {
+                        return Err(BAD); // Never route a store open to the legacy resolver.
+                    }
+                    if !fits(
+                        max_out,
+                        batch.handles.len(),
+                        6 * (batch.requests.len() + calls.len()),
+                    ) {
+                        return buffer_too_small();
+                    }
+                    let operation = batch.operation(flags, max_out)?;
+                    let result = self.mailbox_reply(dispatch(operation).await)?;
+                    let Some(encoded) = batch.encode(result, &mut staged)? else {
+                        return buffer_too_small();
+                    };
+                    output = encoded;
+                }
+                for record in calls {
                     let principal = principal.ok_or(DENIED)?;
                     let call =
-                        StoreCall::parse(list, handles, self, principal.authority(), max_out)?;
-                    let result = self.execute_store(principal, call).await;
+                        StoreCall::parse(record, output.handles, &staged, principal.authority())?;
+                    // Draft creation and submission are singletons with
+                    // fixed-size replies. Reserve the full success case first.
+                    if !call.fits_after(output.list.len(), max_out) {
+                        return buffer_too_small();
+                    }
+                    let result = staged.execute_store(principal, call).await;
                     if matches!(result, Err(DENIED | StatusCode::UNAUTHORIZED)) {
                         self.invalidate();
                     }
-                    return result;
+                    let record = result?;
+                    output.list.extend(record.list);
+                    output.handles = record.handles;
+                    if !fits(max_out, output.handles.len(), output.list.len()) {
+                        return buffer_too_small();
+                    }
                 }
-                let batch = Batch::parse(list, handles, &self.objects)?;
-                if self.store.is_some()
-                    && batch
-                        .requests
-                        .iter()
-                        .any(|r| matches!(r, rop::Request::OpenFolder { .. }))
-                {
-                    // Do not bypass the store resolver in a mixed legacy batch.
-                    return Err(BAD);
-                }
-                let operation = batch.operation(flags, max_out)?;
-                let result = self.mailbox_reply(dispatch(operation).await)?;
-                let (rgb, additions) = batch.encode(result, self, max_out)?;
+                let Some(rgb) = rgb_out(&output.list, &output.handles, max_out) else {
+                    return buffer_too_small();
+                };
                 let reply = encode_mailbox(mapi::Response::Execute {
                     error_code: 0,
                     flags: 0,
                     rop_buffer: &rgb,
                 })?;
-                for object in additions {
-                    self.last_handle = self.last_handle.max(object.handle);
-                    self.objects.push(object);
-                }
+                self.objects = staged.objects;
+                self.last_handle = staged.last_handle;
                 return Ok(reply);
             }
             _ => return Err(DENIED),
@@ -656,19 +967,20 @@ impl oab::DigestProvider for Hashes {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone)]
 struct Object {
     handle: u32,
     logon: u8,
     kind: ObjectKind,
 }
 
-#[derive(Debug)]
+#[derive(Clone)]
 enum ObjectKind {
     Store,
     Folder(u64),
+    Notification(Arc<OnceLock<Subscription>>),
     Table {
-        _lease: Arc<()>,
+        lease: Arc<()>,
     },
     Message {
         folder_id: u64,
@@ -681,9 +993,55 @@ const RELEASE: u8 = 0x01;
 const OPEN_MESSAGE: u8 = 0x03;
 const GET_CONTENTS_TABLE: u8 = 0x05;
 const CREATE_MESSAGE: u8 = 0x06;
+const SET_COLUMNS: u8 = 0x12;
+const QUERY_ROWS: u8 = 0x15;
 
-// One ordinary store ROP per Execute. This keeps the success budget and all
-// slots decidable before a draft write or a submission can reach the host.
+// The core framing decoder validates the entire read chain and dependent
+// indices. Keep leading Logons together for the host's all-DN admission.
+// Other legacy lists (including properties) use the typed codec instead.
+fn store_parts<'a>(rgb: &'a [u8], list: &'a [u8]) -> Result<(&'a [u8], Vec<&'a [u8]>)> {
+    use mapi_rop::RopCode;
+    match list.first().copied() {
+        Some(rop::ROP_LOGON | rop::ROP_OPEN_FOLDER | OPEN_MESSAGE | GET_CONTENTS_TABLE) => {}
+        Some(rop::ROP_GET_PROPERTIES_SPECIFIC) | None => return Ok((list, Vec::new())),
+        _ => return Ok((&[], vec![list])),
+    }
+    let chain = match mapi_rop::decode_rgb_in(rgb) {
+        Ok(chain) => chain,
+        Err(mapi_rop::RopError::UnknownOpcode(rop::ROP_GET_PROPERTIES_SPECIFIC)) => {
+            return Ok((list, Vec::new()));
+        }
+        Err(mapi_rop::RopError::TooManyRops) => return Err(LARGE),
+        Err(mapi_rop::RopError::UnsetHandle) => return Err(DENIED),
+        Err(_) => return Err(BAD),
+    };
+    let mut rest = list;
+    let mut calls = Vec::new();
+    let mut prefix = 0;
+    for request in chain.rops {
+        let size = request.payload.len()
+            + 2
+            + usize::from(request.input_handle_index.is_some())
+            + usize::from(request.output_handle_index.is_some());
+        let (record, tail) = rest.split_at_checked(size).ok_or(BAD)?;
+        match request.opcode {
+            RopCode::Logon if calls.is_empty() => prefix += size,
+            RopCode::OpenFolder | RopCode::OpenMessage | RopCode::GetContentsTable => {
+                calls.push(record)
+            }
+            _ => return Err(BAD),
+        }
+        rest = tail;
+    }
+    Ok((list.get(..prefix).ok_or(BAD)?, calls))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Output {
+    list: Vec<u8>,
+    handles: Vec<u32>,
+}
+
 #[derive(Debug)]
 struct StoreCall {
     action: Action,
@@ -692,13 +1050,14 @@ struct StoreCall {
     opcode: u8,
     index: u8,
     handles: Vec<u32>,
-    max_out: usize,
+    record_size: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Action {
     Folder,
     Contents(u8),
+    Register(notify::RopRegisterNotification),
     Open {
         message_id: u64,
         code_page: u16,
@@ -712,13 +1071,28 @@ enum Action {
     },
 }
 
+fn validate_handles(handles: &[u32], objects: &[Object]) -> Result<()> {
+    for (i, &handle) in handles.iter().enumerate() {
+        if handle != mapi_rop::EMPTY_HANDLE
+            && (handles.iter().take(i).any(|h| *h == handle)
+                || !objects.iter().any(|o| o.handle == handle))
+        {
+            return Err(DENIED);
+        }
+    }
+    Ok(())
+}
+
 impl StoreCall {
+    fn fits_after(&self, prior_bytes: usize, max_out: usize) -> bool {
+        fits(max_out, self.handles.len(), prior_bytes + self.record_size)
+    }
+
     fn parse(
         list: &[u8],
         handles: Vec<u32>,
         session: &Session<'_>,
         authority: &MailboxAuthority,
-        max_out: usize,
     ) -> Result<Self> {
         let (&[opcode, logon, input], args) = list.split_first_chunk::<3>().ok_or(BAD)?;
         if !authority.can_read()
@@ -727,14 +1101,7 @@ impl StoreCall {
         {
             return Err(DENIED);
         }
-        for (i, &handle) in handles.iter().enumerate() {
-            if handle != mapi_rop::EMPTY_HANDLE
-                && (handles.iter().take(i).any(|h| *h == handle)
-                    || !session.objects.iter().any(|o| o.handle == handle))
-            {
-                return Err(DENIED);
-            }
-        }
+        validate_handles(&handles, &session.objects)?;
         let handle = *handles.get(usize::from(input)).ok_or(BAD)?;
         let object = session
             .objects
@@ -753,6 +1120,22 @@ impl StoreCall {
         };
 
         let (action, folder_id, record_size) = match (opcode, args) {
+            (notify::ROP_REGISTER_NOTIFICATION, _) => {
+                if !matches!(object.kind, ObjectKind::Store) {
+                    return Err(DENIED);
+                }
+                if session
+                    .objects
+                    .iter()
+                    .filter(|o| matches!(o.kind, ObjectKind::Notification(_)))
+                    .count()
+                    >= notify::MAX_SUBSCRIPTIONS
+                {
+                    return Err(LARGE);
+                }
+                let request = notify::RopRegisterNotification::decode(list).map_err(|_| BAD)?;
+                (Action::Register(request), 0, 6)
+            }
             (RELEASE, []) => (
                 Action::Release {
                     handle,
@@ -833,10 +1216,6 @@ impl StoreCall {
             }
             _ => return Err(BAD),
         };
-        // Both multiplication and addition are bounded by MAX_HANDLES.
-        if max_out < 10 + handles.len() * 4 + record_size {
-            return Err(LARGE);
-        }
         Ok(Self {
             action,
             folder_id,
@@ -844,16 +1223,7 @@ impl StoreCall {
             opcode,
             index,
             handles,
-            max_out,
-        })
-    }
-
-    fn encode(&self, list: &[u8]) -> Result<Vec<u8>> {
-        let rgb = rgb_out(list, &self.handles, self.max_out)?;
-        encode_mailbox(mapi::Response::Execute {
-            error_code: 0,
-            flags: 0,
-            rop_buffer: &rgb,
+            record_size,
         })
     }
 }
@@ -867,6 +1237,94 @@ fn identifier(bytes: &[u8]) -> Result<u64> {
 }
 
 impl Session<'_> {
+    fn table_target(&self, input: &mapi::Request<'_>) -> Result<Option<(u32, Weak<()>)>> {
+        let mapi::Request::Execute {
+            flags: 0,
+            rop_buffer,
+            ..
+        } = input
+        else {
+            return Ok(None);
+        };
+        // Only inspect the first potential opcode here. RopSize still
+        // decides whether it belongs to a record or an empty poll's table.
+        if !matches!(rop_buffer.get(10).copied(), Some(SET_COLUMNS | QUERY_ROWS)) {
+            return Ok(None);
+        }
+        let (list, handles) = split_buffer(rop_buffer)?;
+        if !matches!(list.first().copied(), Some(SET_COLUMNS | QUERY_ROWS)) {
+            return Ok(None);
+        }
+        let ([opcode, logon, 0], args) = list.split_first_chunk::<3>().ok_or(BAD)? else {
+            return Err(BAD);
+        };
+        let &[handle] = handles.as_slice() else {
+            return Err(BAD);
+        };
+        let object = self
+            .objects
+            .iter()
+            .find(|o| o.handle == handle && o.logon == *logon)
+            .ok_or(DENIED)?;
+        let ObjectKind::Table { lease } = &object.kind else {
+            return Err(DENIED);
+        };
+        // Keep malformed input and oversized counts distinct from a valid
+        // query whose first complete row does not fit MaxRopOut.
+        match (*opcode, args) {
+            (SET_COLUMNS, [0, lo, hi, tags @ ..]) => {
+                let count = usize::from(u16::from_le_bytes([*lo, *hi]));
+                if count > table::MAX_COLUMNS {
+                    return Err(LARGE);
+                }
+                if tags.len() != 4 * count {
+                    return Err(BAD);
+                }
+            }
+            (QUERY_ROWS, [0 | 1, 0 | 1, lo, hi]) => {
+                if u16::from_le_bytes([*lo, *hi]) > table::MAX_PAGE_ROWS {
+                    return Err(LARGE);
+                }
+            }
+            _ => return Err(BAD),
+        }
+        Ok(Some((handle, Arc::downgrade(lease))))
+    }
+
+    fn poll_notifications(&self, handles: Vec<u32>, max_out: usize) -> Result<Vec<u8>> {
+        // As in MapiSessionEngine, reserve a maximum-sized event before
+        // popping. A short poll leaves all undelivered events in the queue.
+        let reserve = (8 + 16 + 2 + 4 * notify::MAX_PROPERTY_TAGS)
+            .max(8 + 16 + 4 + 1 + 2 * (notify::MAX_MESSAGE_CLASS_BYTES + 1));
+        let mut list = Vec::new();
+        let mut count = 0;
+        for object in &self.objects {
+            let ObjectKind::Notification(slot) = &object.kind else {
+                continue;
+            };
+            let sub = slot.get().ok_or(INVALID_REPLY)?;
+            let mut pending = sub.pending.lock().map_err(|_| INVALID_REPLY)?;
+            while count < rop::MAX_ROPS && fits(max_out, handles.len(), list.len() + reserve) {
+                let Some(record) = pending
+                    .pop(sub.owner, object.handle)
+                    .map_err(|_| INVALID_REPLY)?
+                else {
+                    break;
+                };
+                list.extend(record.encode().map_err(|_| INVALID_REPLY)?);
+                count += 1;
+            }
+        }
+        let Some(rgb) = rgb_out(&list, &handles, max_out) else {
+            return buffer_too_small();
+        };
+        encode_mailbox(mapi::Response::Execute {
+            error_code: 0,
+            flags: 0,
+            rop_buffer: &rgb,
+        })
+    }
+
     fn next_handle(&self) -> Result<u32> {
         self.last_handle
             .checked_add(1)
@@ -877,11 +1335,41 @@ impl Session<'_> {
     async fn execute_store(
         &mut self,
         principal: &MailboxPrincipal,
-        call: StoreCall,
-    ) -> Result<Vec<u8>> {
+        mut call: StoreCall,
+    ) -> Result<Output> {
         let store = self.store.as_ref().ok_or(DENIED)?;
         let lease = Arc::new(());
         let operation = match call.action {
+            Action::Register(request) => {
+                let handle = self.next_handle()?;
+                let slot = Arc::new(OnceLock::new());
+                let binding = NotificationBinding {
+                    mailbox: self.owner.mailbox,
+                    handle,
+                    request,
+                    slot: Arc::downgrade(&slot),
+                };
+                store
+                    .register_notification(principal, self.owner.scope, binding)
+                    .await?;
+                slot.get().ok_or(INVALID_REPLY)?;
+                *call.handles.get_mut(usize::from(call.index)).ok_or(BAD)? = handle;
+                self.objects.push(Object {
+                    handle,
+                    logon: call.logon,
+                    kind: ObjectKind::Notification(slot),
+                });
+                self.last_handle = handle;
+                let list = notify::RopRegisterNotificationResponse {
+                    output_handle_index: call.index,
+                    return_value: 0,
+                }
+                .encode();
+                return Ok(Output {
+                    list,
+                    handles: call.handles,
+                });
+            }
             Action::Folder => StoreOperation::OpenFolder,
             Action::Contents(flags) => StoreOperation::GetContentsTable {
                 binding: ContentsBinding {
@@ -930,12 +1418,12 @@ impl Session<'_> {
         self.finish_store(call, result, lease)
     }
 
-    fn release(&mut self, call: StoreCall) -> Result<Vec<u8>> {
+    fn release(&mut self, call: StoreCall) -> Result<Output> {
         let Action::Release { handle, store } = call.action else {
             return Err(BAD);
         };
         let logon = call.logon;
-        self.retire(call, &[], |o| {
+        self.retire(call, Vec::new(), |o| {
             o.handle == handle || (store && o.logon == logon)
         })
     }
@@ -943,17 +1431,19 @@ impl Session<'_> {
     fn retire(
         &mut self,
         mut call: StoreCall,
-        list: &[u8],
+        list: Vec<u8>,
         remove: impl Fn(&Object) -> bool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Output> {
         for slot in &mut call.handles {
             if self.objects.iter().any(|o| o.handle == *slot && remove(o)) {
                 *slot = mapi_rop::EMPTY_HANDLE;
             }
         }
-        let reply = call.encode(list)?;
         self.objects.retain(|o| !remove(o));
-        Ok(reply)
+        Ok(Output {
+            list,
+            handles: call.handles,
+        })
     }
 
     fn finish_store(
@@ -961,7 +1451,7 @@ impl Session<'_> {
         mut call: StoreCall,
         result: StoreReply,
         lease: Arc<()>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Output> {
         if result.mailbox != self.owner.mailbox
             || result.tenant_id != self.owner.scope.context.tenant_id()
             || result.folder_id != call.folder_id
@@ -980,7 +1470,7 @@ impl Session<'_> {
                     return Err(DENIED);
                 }
                 list.extend(contents.rows.to_le_bytes());
-                ObjectKind::Table { _lease: lease }
+                ObjectKind::Table { lease }
             }
             (
                 Action::Open {
@@ -1033,7 +1523,7 @@ impl Session<'_> {
                 if confirmed == target =>
             {
                 // Retire aliases of the submitted draft, including other logons.
-                return self.retire(call, &list, |o| {
+                return self.retire(call, list, |o| {
                     matches!(o.kind, ObjectKind::Message { message_id, .. } if message_id == target.message_id)
                 });
             }
@@ -1041,14 +1531,16 @@ impl Session<'_> {
         };
         let handle = self.next_handle()?;
         *call.handles.get_mut(usize::from(call.index)).ok_or(BAD)? = handle;
-        let reply = call.encode(&list)?;
         self.objects.push(Object {
             handle,
             logon: call.logon,
             kind,
         });
         self.last_handle = handle;
-        Ok(reply)
+        Ok(Output {
+            list,
+            handles: call.handles,
+        })
     }
 }
 
@@ -1075,7 +1567,7 @@ fn split_buffer(rgb: &[u8]) -> Result<(&[u8], Vec<u32>)> {
         .ok_or(BAD)?;
     let (list, table) = rest.split_at_checked(len).ok_or(BAD)?;
     let (words, trailing) = table.as_chunks::<4>();
-    if !trailing.is_empty() || words.len() > mapi_rop::MAX_HANDLES || list.is_empty() {
+    if !trailing.is_empty() || words.len() > mapi_rop::MAX_HANDLES {
         return Err(BAD);
     }
     Ok((
@@ -1195,19 +1687,6 @@ impl<'a> Batch<'a> {
     }
 
     fn operation(&self, flags: u32, max_out: usize) -> Result<Operation<'_>> {
-        // Even an all-failure list needs RPC_HEADER_EXT, RopSize, six
-        // bytes per result and the complete object table.
-        let table_size = self.handles.len().checked_mul(4).ok_or(LARGE)?;
-        let minimum = self
-            .requests
-            .len()
-            .checked_mul(6)
-            .and_then(|n| n.checked_add(10))
-            .and_then(|n| n.checked_add(table_size))
-            .ok_or(LARGE)?;
-        if max_out < minimum {
-            return Err(LARGE);
-        }
         if let Some((index, status)) = self.free_busy {
             return Ok(Operation::FreeBusy {
                 handle: *self.handles.get(usize::from(index)).ok_or(BAD)?,
@@ -1222,12 +1701,7 @@ impl<'a> Batch<'a> {
         })
     }
 
-    fn encode(
-        &self,
-        result: Reply<'_>,
-        session: &Session<'_>,
-        max_out: usize,
-    ) -> Result<(Vec<u8>, Vec<Object>)> {
+    fn encode(self, result: Reply<'_>, session: &mut Session<'_>) -> Result<Option<Output>> {
         match (self.free_busy, result) {
             (
                 Some((index, status)),
@@ -1244,15 +1718,16 @@ impl<'a> Batch<'a> {
                     return Err(INVALID_REPLY);
                 }
                 let list = free_busy_row(index, &value)?;
-                Ok((rgb_out(&list, &self.handles, max_out)?, Vec::new()))
+                Ok(Some(Output {
+                    list,
+                    handles: self.handles,
+                }))
             }
             (None, Reply::Execute { responses, handles }) => {
                 if handles.len() != self.handles.len() {
                     return Err(INVALID_REPLY);
                 }
-                let list =
-                    rop::encode_responses(&self.requests, &responses).map_err(|_| INVALID_REPLY)?;
-                let mut expected = self.handles.clone();
+                let mut expected = self.handles;
                 let mut additions: Vec<Object> = Vec::new();
                 for (request, response) in self.requests.iter().zip(&responses) {
                     if matches!(
@@ -1312,7 +1787,16 @@ impl<'a> Batch<'a> {
                 if expected != handles {
                     return Err(INVALID_REPLY);
                 }
-                Ok((rgb_out(&list, &handles, max_out)?, additions))
+                let list = match rop::encode_responses(&self.requests, &responses) {
+                    Ok(list) => list,
+                    Err(rop::Error::PayloadTooLarge) => return Ok(None),
+                    Err(_) => return Err(INVALID_REPLY),
+                };
+                for object in additions {
+                    session.last_handle = session.last_handle.max(object.handle);
+                    session.objects.push(object);
+                }
+                Ok(Some(Output { list, handles }))
             }
             _ => Err(INVALID_REPLY),
         }
@@ -1348,26 +1832,41 @@ fn free_busy_row(index: u8, value: &fb::FreeBusy) -> Result<Vec<u8>> {
     Ok(row)
 }
 
-fn rgb_out(list: &[u8], handles: &[u32], max_out: usize) -> Result<Vec<u8>> {
-    let rop_size = list.len().checked_add(2).ok_or(LARGE)?;
-    let size = handles
-        .len()
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(rop_size))
-        .filter(|&n| n <= rop::MAX_PAYLOAD_BYTES)
-        .ok_or(LARGE)?;
-    let total = size.checked_add(8).filter(|&n| n <= max_out).ok_or(LARGE)?;
-    let size = u16::try_from(size).map_err(|_| LARGE)?.to_le_bytes();
+fn buffer_too_small() -> Result<Vec<u8>> {
+    // No partial results or handle changes. The client can retry the entire
+    // Execute, even if MaxRopOut cannot hold a single failure record.
+    encode_mailbox(mapi::Response::Execute {
+        error_code: 0x0000_047d, // ecBufferTooSmall
+        flags: 0,
+        rop_buffer: &[],
+    })
+}
+
+fn fits(max_out: usize, handles: usize, list: usize) -> bool {
+    // RPC_HEADER_EXT, RopSize, and the complete bounded handle table.
+    handles <= mapi_rop::MAX_HANDLES
+        && list <= rop::MAX_PAYLOAD_BYTES
+        && 10 + handles * 4 + list <= max_out.min(8 + rop::MAX_PAYLOAD_BYTES)
+}
+
+fn rgb_out(list: &[u8], handles: &[u32], max_out: usize) -> Option<Vec<u8>> {
+    if !fits(max_out, handles.len(), list.len()) {
+        return None;
+    }
+    let rop_size = list.len() + 2;
+    let size = rop_size + handles.len() * 4;
+    let total = size + 8;
+    let size = u16::try_from(size).ok()?.to_le_bytes();
     let mut rgb = Vec::with_capacity(total);
     rgb.extend([0, 0, 4, 0]);
     rgb.extend(size);
     rgb.extend(size);
-    rgb.extend(u16::try_from(rop_size).map_err(|_| LARGE)?.to_le_bytes());
+    rgb.extend(u16::try_from(rop_size).ok()?.to_le_bytes());
     rgb.extend_from_slice(list);
     for handle in handles {
         rgb.extend(handle.to_le_bytes());
     }
-    Ok(rgb)
+    Some(rgb)
 }
 
 #[cfg(test)]
@@ -1432,23 +1931,204 @@ mod tests {
         if !matches!(list.first().copied(), Some(ROP_SUBMIT_MESSAGE | RELEASE)) {
             handles.push(mapi_rop::EMPTY_HANDLE);
         }
-        let rgb = rgb_out(list, &handles, 512)?;
+        let rgb = rgb_out(list, &handles, 512).ok_or(BAD)?;
         let (list, handles) = split_buffer(&rgb)?;
-        StoreCall::parse(list, handles, session, authority, max_out)
+        let call = StoreCall::parse(list, handles, session, authority)?;
+        assert!(call.fits_after(0, max_out));
+        Ok(call)
     }
 
-    fn store_rgb(reply: &[u8]) -> Result<&[u8]> {
-        let frame =
-            mapi::parse_response(mapi::RequestType::Execute, reply).map_err(|_| INVALID_REPLY)?;
-        let mapi::Response::Execute {
-            error_code: 0,
-            rop_buffer,
-            ..
-        } = frame.body
-        else {
-            return Err(INVALID_REPLY);
+    fn store_rgb(reply: &Output) -> Result<Vec<u8>> {
+        rgb_out(&reply.list, &reply.handles, 512).ok_or(INVALID_REPLY)
+    }
+
+    #[test]
+    fn dependent_store_reads_use_prior_slots_and_one_final_table() -> Result<()> {
+        let mut staged = Session::from_owner(owner()?);
+        let authority = MailboxAuthority::Owner;
+        let logon = rop::encode_requests(&[rop::Request::Logon {
+            logon_id: 4,
+            output_handle_index: 0,
+            logon_flags: 0,
+            open_flags: 0,
+            store_state: 0,
+            essdn: None,
+        }])
+        .map_err(|_| BAD)?;
+        let table = [GET_CONTENTS_TABLE, 4, 1, 2, 0x10];
+        let list = [logon.as_slice(), FOLDER, &table].concat();
+        let input = rgb_out(&list, &[mapi_rop::EMPTY_HANDLE; 3], 512).ok_or(BAD)?;
+        let (list, handles) = split_buffer(&input)?;
+        let (prefix, records) = store_parts(&input, list)?;
+        assert_eq!(prefix, logon);
+        assert_eq!(records, [FOLDER, &table[..]]);
+        let batch = Batch::parse(prefix, handles, &staged.objects)?;
+        let mut out = batch
+            .encode(
+                Reply::Execute {
+                    handles: vec![42, mapi_rop::EMPTY_HANDLE, mapi_rop::EMPTY_HANDLE],
+                    responses: vec![rop::Response::Logon {
+                        logon_flags: 0,
+                        folder_ids: [9; 13],
+                        store: rop::LogonStore::Public {
+                            repl_id: 1,
+                            repl_guid: [1; 16],
+                            per_user_guid: [2; 16],
+                        },
+                    }],
+                },
+                &mut staged,
+            )?
+            .ok_or(INVALID_REPLY)?;
+        for record in records {
+            let call = StoreCall::parse(record, out.handles, &staged, &authority)?;
+            assert_eq!(call.folder_id, 9);
+            let lease = Arc::new(());
+            let data = match call.action {
+                Action::Folder => StoreData::Folder { has_rules: false },
+                Action::Contents(0x10) => StoreData::Contents(Contents {
+                    live: Arc::downgrade(&lease),
+                    rows: 7,
+                }),
+                _ => return Err(BAD),
+            };
+            let reply = staged.finish_store(call, store_reply(data)?, lease)?;
+            out.list.extend(reply.list);
+            out.handles = reply.handles;
+        }
+        let rgb = store_rgb(&out)?;
+        let decoded = mapi_rop::decode_rgb_out(&rgb).map_err(|_| BAD)?;
+        assert_eq!(decoded.handles, [42, 43, 44]);
+        assert_eq!(
+            decoded
+                .rops
+                .iter()
+                .map(|r| r.opcode as u8)
+                .collect::<Vec<_>>(),
+            [rop::ROP_LOGON, rop::ROP_OPEN_FOLDER, GET_CONTENTS_TABLE]
+        );
+        let handles = [42, mapi_rop::EMPTY_HANDLE, mapi_rop::EMPTY_HANDLE];
+        for tail in [&table[..4], CREATE, SUBMIT] {
+            let list = [FOLDER, tail].concat();
+            let input = rgb_out(&list, &handles, 512).ok_or(BAD)?;
+            assert!(store_parts(&input, &list).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn polls_preserve_pending_events_until_delivery_and_release_expires_sink() -> Result<()> {
+        let mut session = logged_on()?;
+        let request = notify::RopRegisterNotification {
+            logon_id: 4,
+            input_handle_index: 0,
+            output_handle_index: 1,
+            event_mask: notify::OBJECT_DELETED,
+            target: notify::Target::Folder(9),
         };
-        Ok(rop_buffer)
+        let list = request.encode().map_err(|_| BAD)?;
+        let authority = MailboxAuthority::Owner;
+        let call = call(&session, &list, 42, &authority, 24)?;
+        let Action::Register(registration) = call.action else {
+            return Err(BAD);
+        };
+        let handle = session.next_handle()?;
+        let slot = Arc::new(OnceLock::new());
+        let binding = NotificationBinding {
+            mailbox: session.owner.mailbox,
+            handle,
+            request: registration,
+            slot: Arc::downgrade(&slot),
+        };
+        let current = notify::Session {
+            mailbox_id: 5,
+            session_id: 8,
+        };
+        let sink = binding.bind(current)?;
+        session.objects.push(Object {
+            handle,
+            logon: 4,
+            kind: ObjectKind::Notification(slot),
+        });
+        session.last_handle = handle;
+        let event = |folder_id| notify::Event::ObjectDeleted {
+            object: notify::Location::Message {
+                folder_id,
+                message_id: 11,
+            },
+        };
+        assert_eq!(
+            sink.enqueue(
+                notify::Session {
+                    session_id: 9,
+                    ..current
+                },
+                event(9)
+            ),
+            Err(DENIED)
+        );
+        assert!(!sink.enqueue(current, event(10))?);
+        assert!(sink.enqueue(current, event(9))?);
+        for (max, deliver) in [(10, false), (4096, true), (4096, false)] {
+            let done = session
+                .serve(execute_list(&[], &[], max)?, owner()?, None, async |_| {
+                    Err(DispatchError::Unavailable)
+                })
+                .await?;
+            let (list, handles) = split_buffer(rgb(&done)?)?;
+            assert!(handles.is_empty());
+            if !deliver {
+                assert!(list.is_empty());
+            } else {
+                let record = notify::RopNotify::decode(list).map_err(|_| BAD)?;
+                assert_eq!(record.notification_handle, handle);
+                assert_eq!(record.event, event(9));
+            }
+        }
+        let release = StoreCall::parse(&[RELEASE, 4, 0], vec![handle], &session, &authority)?;
+        session.release(release)?;
+        assert_eq!(sink.enqueue(current, event(9)), Err(DENIED));
+        Ok(())
+    }
+
+    #[test]
+    fn table_requests_require_the_live_handle_and_logon() -> Result<()> {
+        let mut session = logged_on()?;
+        let lease = Arc::new(());
+        let live = Arc::downgrade(&lease);
+        session.objects.push(Object {
+            handle: 43,
+            logon: 4,
+            kind: ObjectKind::Table { lease },
+        });
+        let target = |session: &Session<'_>, list: &[u8], handle| {
+            let rgb = rgb_out(list, &[handle], 512).ok_or(BAD)?;
+            session.table_target(&mapi::Request::Execute {
+                flags: 0,
+                rop_buffer: &rgb,
+                max_rop_out: 512,
+            })
+        };
+        let columns = [SET_COLUMNS, 4, 0, 0, 1, 0, 0x1f, 0, 0x37, 0];
+        let rows = [QUERY_ROWS, 4, 0, 0, 1, 7, 0];
+        for list in [columns.as_slice(), rows.as_slice()] {
+            let (handle, binding) = target(&session, list, 43)?.ok_or(BAD)?;
+            assert_eq!(handle, 43);
+            assert!(binding.ptr_eq(&live));
+            assert!(matches!(target(&session, list, 42), Err(DENIED)));
+            assert!(matches!(
+                target(&session, &list[..list.len() - 1], 43),
+                Err(BAD)
+            ));
+        }
+        let mut wrong = rows;
+        wrong[1] = 5;
+        assert!(matches!(target(&session, &wrong, 43), Err(DENIED)));
+        let release = call(&session, &[RELEASE, 4, 0], 43, &MailboxAuthority::Owner, 14)?;
+        session.release(release)?;
+        assert!(live.upgrade().is_none());
+        assert!(matches!(target(&session, &rows, 43), Err(DENIED)));
+        Ok(())
     }
 
     #[test]
@@ -1465,7 +2145,8 @@ mod tests {
             store_reply(StoreData::Folder { has_rules: true })?,
             Arc::new(()),
         )?;
-        let decoded = mapi_rop::decode_rgb_out(store_rgb(&reply)?).map_err(|_| BAD)?;
+        let rgb = store_rgb(&reply)?;
+        let decoded = mapi_rop::decode_rgb_out(&rgb).map_err(|_| BAD)?;
         assert_eq!(decoded.handles, [42, 43]);
         assert_eq!(decoded.rops.first().ok_or(BAD)?.payload, [1, 0]);
 
@@ -1478,7 +2159,8 @@ mod tests {
         };
         let reply =
             session.finish_store(table, store_reply(StoreData::Contents(snapshot))?, lease)?;
-        let decoded = mapi_rop::decode_rgb_out(store_rgb(&reply)?).map_err(|_| BAD)?;
+        let rgb = store_rgb(&reply)?;
+        let decoded = mapi_rop::decode_rgb_out(&rgb).map_err(|_| BAD)?;
         assert_eq!(decoded.handles, [43, 44]);
         assert_eq!(decoded.rops.first().ok_or(BAD)?.payload, 7u32.to_le_bytes());
         assert!(live.upgrade().is_some());
@@ -1499,7 +2181,8 @@ mod tests {
             recipient_count: 2,
         };
         let reply = session.finish_store(open, store_reply(message)?, Arc::new(()))?;
-        let decoded = mapi_rop::decode_rgb_out(store_rgb(&reply)?).map_err(|_| BAD)?;
+        let rgb = store_rgb(&reply)?;
+        let decoded = mapi_rop::decode_rgb_out(&rgb).map_err(|_| BAD)?;
         assert_eq!(decoded.handles, [43, 45]);
         assert_eq!(
             decoded.rops.first().ok_or(BAD)?.opcode,
@@ -1512,7 +2195,8 @@ mod tests {
 
         let release = call(&session, &[1, 4, 0], 44, &full, 14)?;
         let reply = session.release(release)?;
-        let decoded = mapi_rop::decode_rgb_out(store_rgb(&reply)?).map_err(|_| BAD)?;
+        let rgb = store_rgb(&reply)?;
+        let decoded = mapi_rop::decode_rgb_out(&rgb).map_err(|_| BAD)?;
         assert!(decoded.rops.is_empty());
         assert_eq!(decoded.handles, [mapi_rop::EMPTY_HANDLE]);
         assert!(live.upgrade().is_none());
@@ -1529,24 +2213,22 @@ mod tests {
         let full = MailboxAuthority::Delegated([FullAccess].into());
         let read = MailboxAuthority::Delegated([Read].into());
         assert!(matches!(call(&session, CREATE, 42, &read, 33), Err(DENIED)));
-        assert!(matches!(call(&session, CREATE, 42, &full, 32), Err(LARGE)));
         let create = call(&session, CREATE, 42, &full, 33)?;
+        assert!(!create.fits_after(0, 32));
         let reply = session.finish_store(
             create,
             store_reply(StoreData::Created { message_id: 12 })?,
             Arc::new(()),
         )?;
-        let (list, handles) = split_buffer(store_rgb(&reply)?)?;
+        let rgb = store_rgb(&reply)?;
+        let (list, handles) = split_buffer(&rgb)?;
         assert_eq!(handles, [42, 43]);
         assert_eq!(list, [6, 1, 0, 0, 0, 0, 1, 12, 0, 0, 0, 0, 0, 0, 0]);
         assert!(matches!(call(&session, SUBMIT, 43, &full, 20), Err(DENIED)));
         for permission in [SendAs, SendOnBehalf] {
             let delegate = MailboxAuthority::Delegated([FullAccess, permission].into());
-            assert!(matches!(
-                call(&session, SUBMIT, 43, &delegate, 19),
-                Err(LARGE)
-            ));
             let submit = call(&session, SUBMIT, 43, &delegate, 20)?;
+            assert!(!submit.fits_after(0, 19));
             assert!(matches!(
                 submit.action,
                 Action::Submit(SubmitTarget {
@@ -1565,7 +2247,8 @@ mod tests {
             store_reply(StoreData::Submitted(Confirmed(target)))?,
             Arc::new(()),
         )?;
-        let (list, handles) = split_buffer(store_rgb(&reply)?)?;
+        let rgb = store_rgb(&reply)?;
+        let (list, handles) = split_buffer(&rgb)?;
         assert_eq!(list, [0x32, 0, 0, 0, 0, 0]);
         assert_eq!(handles, [mapi_rop::EMPTY_HANDLE]);
         assert!(matches!(
@@ -1664,11 +2347,11 @@ mod tests {
             Err(DENIED)
         ));
         assert!(matches!(
-            StoreCall::parse(CREATE, vec![42, 42], &session, &authority, 512),
+            StoreCall::parse(CREATE, vec![42, 42], &session, &authority),
             Err(DENIED)
         ));
         assert!(matches!(
-            StoreCall::parse(CREATE, vec![42], &session, &authority, 512),
+            StoreCall::parse(CREATE, vec![42], &session, &authority),
             Err(BAD)
         ));
         Ok(())
@@ -1854,13 +2537,67 @@ mod tests {
         post(STORE, "Connect", bytes)
     }
 
+    #[tokio::test]
+    async fn decoded_chunks_match_content_length_and_keep_framing_limits() -> Result<()> {
+        let chunked = || -> Result<Request<Body>> {
+            let mut req = connect()?;
+            req.headers_mut().insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("Chunked"),
+            );
+            Ok(req)
+        };
+        let mut fixed = connect()?;
+        fixed
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("28"));
+        let dispatch = async |_: Operation<'_>| {
+            Ok(Reply::Mailbox(mapi::Response::Connect {
+                error_code: 0,
+                polls_max: 10,
+                retry_count: 3,
+                retry_delay: 5,
+                dn_prefix: "",
+                display_name: "Team".into(),
+            }))
+        };
+        let mut session = Session::from_owner(owner()?);
+        let expected = session.serve(fixed, owner()?, None, dispatch).await?;
+        let mut session = Session::from_owner(owner()?);
+        assert_eq!(
+            session.serve(chunked()?, owner()?, None, dispatch).await?,
+            expected
+        );
+        for (name, value) in [
+            (header::CONTENT_LENGTH, "28"),
+            (header::TRANSFER_ENCODING, "chunked"),
+            (header::TRAILER, "x-requestid"),
+        ] {
+            let mut req = chunked()?;
+            req.headers_mut()
+                .append(name, HeaderValue::from_static(value));
+            reject(&mut session, req, owner()?, BAD).await;
+        }
+        let mut req = chunked()?;
+        *req.version_mut() = hyper::Version::HTTP_10;
+        reject(&mut session, req, owner()?, BAD).await;
+        let mut req = chunked()?;
+        *req.body_mut() = body(vec![0; mapi::MAX_FRAME_BYTES + 1]);
+        reject(&mut session, req, owner()?, LARGE).await;
+        Ok(())
+    }
+
     fn execute(
         request: &rop::Request<'_>,
         handles: &[u32],
         max_rop_out: u32,
     ) -> Result<Request<Body>> {
         let list = rop::encode_requests(std::slice::from_ref(request)).map_err(|_| BAD)?;
-        let rgb = rgb_out(&list, handles, rop::MAX_PAYLOAD_BYTES).map_err(|_| BAD)?;
+        execute_list(&list, handles, max_rop_out)
+    }
+
+    fn execute_list(list: &[u8], handles: &[u32], max_rop_out: u32) -> Result<Request<Body>> {
+        let rgb = rgb_out(list, handles, rop::MAX_PAYLOAD_BYTES).ok_or(BAD)?;
         let bytes = mapi::encode_request(&frame(mapi::Request::Execute {
             flags: 0,
             rop_buffer: &rgb,
@@ -1870,13 +2607,18 @@ mod tests {
         post(STORE, "Execute", bytes)
     }
 
-    fn rgb(bytes: &[u8]) -> Result<&[u8]> {
+    fn rgb(done: &Completion) -> Result<&[u8]> {
         let reply = mapi::parse_response(
             mapi::RequestType::Execute,
-            bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+            done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
         )
         .map_err(|_| BAD)?;
-        let mapi::Response::Execute { rop_buffer, .. } = reply.body else {
+        let mapi::Response::Execute {
+            error_code: 0,
+            rop_buffer,
+            ..
+        } = reply.body
+        else {
             return Err(INVALID_REPLY);
         };
         Ok(rop_buffer)
@@ -1894,7 +2636,17 @@ mod tests {
             essdn: None,
         };
         let request = |max| execute(&logon, &[mapi_rop::EMPTY_HANDLE], max);
-        reject(&mut session, request(512)?, owner()?, DENIED).await;
+        for req in [request(512)?, post(STORE, "Disconnect", vec![0; 4])?] {
+            let result = session
+                .serve(req, owner()?, None, async |_| {
+                    Err(DispatchError::Unavailable)
+                })
+                .await;
+            let reply = response(result, false);
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()["x-responsecode"], "10");
+            assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
+        }
         let result = session
             .serve(connect()?, owner()?, None, async |op| {
                 assert!(matches!(
@@ -1917,6 +2669,12 @@ mod tests {
         let reply = response(result, false);
         assert_eq!(reply.status(), 200);
         assert_eq!(reply.headers()["x-responsecode"], "0");
+        assert_eq!(
+            reply.headers()["x-requestid"],
+            "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23"
+        );
+        assert_eq!(reply.headers()["x-requesttype"], "Connect");
+        assert!(!reply.headers().contains_key("x-request-id"));
         assert_eq!(reply.headers()[header::CONTENT_TYPE], mapi::CONTENT_TYPE);
         reject(&mut session, connect()?, owner()?, DENIED).await;
 
@@ -1941,17 +2699,35 @@ mod tests {
                 handles: vec![42],
             })
         };
-        reject(&mut session, request(19)?, owner()?, LARGE).await;
-        assert_eq!(
-            session.serve(request(20)?, owner()?, None, dispatch).await,
-            Err(LARGE)
-        );
-        assert!(session.objects.is_empty());
-        let bytes = session
+        for max in [0, 19, 20] {
+            let done = session
+                .serve(request(max)?, owner()?, None, dispatch)
+                .await?;
+            let frame = mapi::parse_response(
+                mapi::RequestType::Execute,
+                done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+            )
+            .map_err(|_| BAD)?;
+            assert_eq!(
+                frame.body,
+                mapi::Response::Execute {
+                    error_code: 0x0000_047d,
+                    flags: 0,
+                    rop_buffer: &[],
+                }
+            );
+            assert!(session.objects.is_empty());
+            assert_eq!(session.last_handle, 0);
+        }
+        let done = session
             .serve(request(512)?, owner()?, None, dispatch)
             .await?;
-        let list = rgb(&bytes)?.strip_suffix(&42u32.to_le_bytes()).ok_or(BAD)?;
+        let list = rgb(&done)?.strip_suffix(&42u32.to_le_bytes()).ok_or(BAD)?;
         assert!(rop::decode_responses(&list[10..], &[logon]).is_ok());
+        assert_eq!(
+            response(Ok(done), false).headers()["x-requesttype"],
+            "Execute"
+        );
 
         let open = rop::Request::OpenFolder {
             logon_id: 4,
@@ -1990,9 +2766,21 @@ mod tests {
                 async |_| Ok(Reply::Mailbox(mapi::Response::Disconnect { error_code: 0 })),
             )
             .await?;
-        assert_eq!(result.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?, [0; 12]);
+        assert_eq!(
+            result.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+            [0; 12]
+        );
+        assert_eq!(
+            response(Ok(result), false).headers()["x-requesttype"],
+            "Disconnect"
+        );
         assert!(session.objects.is_empty());
-        reject(&mut session, folder(42)?, owner()?, DENIED).await;
+        let result = session
+            .serve(folder(42)?, owner()?, None, async |_| {
+                Err(DispatchError::Unavailable)
+            })
+            .await;
+        assert_eq!(response(result, false).headers()["x-responsecode"], "10");
         Ok(())
     }
 
@@ -2068,6 +2856,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn numeric_directory_projection_filters_both_lookup_verbs() -> Result<()> {
+        let mut current = owner()?;
+        let context = current
+            .scope
+            .context
+            .with_principal(nspi::DirectoryPrincipal::Active(oab::Scope {
+                tenant_id: 12,
+                abp_id: 7,
+            }));
+        current.scope.context = context;
+        let mut session = Session::from_owner(current);
+        let mut client = nspi::SessionHandle::new(context);
+        let bind = client
+            .encode_request(
+                context,
+                &frame(nspi::Request::Bind {
+                    flags: 0,
+                    state: None,
+                }),
+            )
+            .map_err(|_| BAD)?;
+        let done = session
+            .serve(post(DIRECTORY, "Bind", bind)?, current, None, async |_| {
+                Ok(Reply::Directory(nspi::Response::Bind {
+                    error_code: 0,
+                    server_guid: [7; 16],
+                }))
+            })
+            .await?;
+        client
+            .parse_response(
+                context,
+                done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+            )
+            .map_err(|_| BAD)?;
+        for (kind, request) in [
+            (
+                "QueryRows",
+                nspi::Request::QueryRows {
+                    flags: 0,
+                    state: None,
+                    explicit_table: None,
+                    row_count: 3,
+                    columns: Some(vec![0x3001_001f]),
+                },
+            ),
+            (
+                "ResolveNames",
+                nspi::Request::ResolveNames {
+                    reserved: 0,
+                    state: None,
+                    columns: Some(vec![0x3001_001f]),
+                    names: vec!["A".into(), "B".into(), "C".into()],
+                },
+            ),
+        ] {
+            let bytes = client
+                .encode_request(context, &frame(request))
+                .map_err(|_| BAD)?;
+            let done = session
+                .serve(post(DIRECTORY, kind, bytes)?, current, None, async |_| {
+                    let candidate = |abp_id, hidden_from_gal, name: &str| {
+                        Some(nspi::DirectoryEntry {
+                            abp_id,
+                            hidden_from_gal,
+                            row: nspi::Row {
+                                tenant_id: 12,
+                                abp_segment: "staff",
+                                values: vec![nspi::Value::Unicode(name.into())],
+                            },
+                        })
+                    };
+                    Ok(Reply::DirectoryLookup {
+                        columns: vec![0x3001_001f],
+                        candidates: vec![
+                            candidate(7, false, "A"),
+                            candidate(8, false, "B"),
+                            candidate(7, true, "C"),
+                        ],
+                        code_page: 1252,
+                    })
+                })
+                .await?;
+            let reply = client
+                .parse_response(
+                    context,
+                    done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+                )
+                .map_err(|_| BAD)?;
+            let rows = match reply.body {
+                nspi::Response::QueryRows {
+                    rows: Some(rows), ..
+                } if kind == "QueryRows" => rows,
+                nspi::Response::ResolveNames {
+                    rows: Some(rows),
+                    minimal_ids: Some(ids),
+                    ..
+                } if kind == "ResolveNames" && ids == [2, 0, 0] => rows,
+                _ => return Err(INVALID_REPLY),
+            };
+            assert_eq!(rows.rows.len(), 1);
+            assert_eq!(rows.rows[0].values, [nspi::Value::Unicode("A".into())]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn nspi_bind_query_and_unbind_enforce_row_scope_and_count() -> Result<()> {
         for (tenant_id, segment, count, error) in [
             (13, "staff", 1, Some(DENIED)),
@@ -2089,7 +2984,7 @@ mod tests {
                     }),
                 )
                 .map_err(|_| BAD)?;
-            let bytes = session
+            let done = session
                 .serve(post(DIRECTORY, "Bind", bind)?, owner()?, None, async |_| {
                     Ok(Reply::Directory(nspi::Response::Bind {
                         error_code: 0,
@@ -2098,7 +2993,10 @@ mod tests {
                 })
                 .await?;
             client
-                .parse_response(context, bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?)
+                .parse_response(
+                    context,
+                    done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+                )
                 .map_err(|_| BAD)?;
             let query = client
                 .encode_request(
@@ -2142,9 +3040,12 @@ mod tests {
             if let Some(status) = error {
                 assert_eq!(result, Err(status));
             } else {
-                let bytes = result?;
+                let done = result?;
                 let frame = client
-                    .parse_response(context, bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?)
+                    .parse_response(
+                        context,
+                        done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+                    )
                     .map_err(|_| BAD)?;
                 assert!(matches!(
                     frame.body,
@@ -2219,7 +3120,7 @@ mod tests {
             if corrupt || crc != 11 {
                 assert_eq!(result, Err(StatusCode::NOT_FOUND));
             } else {
-                assert_eq!(result?, patch);
+                assert_eq!(result?.bytes, patch);
             }
         }
         Ok(())

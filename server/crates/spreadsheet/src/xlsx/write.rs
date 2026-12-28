@@ -33,49 +33,78 @@ fn format_number(number: f64) -> String {
     number.to_string()
 }
 
-/// Build the text of one `<c>` element.
-fn write_cell(
-    out: &mut String,
-    address: CellAddr,
-    cell: &Cell,
-    shared_index: &BTreeMap<String, usize>,
-    write_caches: bool,
-    array_ref: Option<&str>,
-) -> Result<()> {
+/// Protect literal SpreadsheetML escape tokens before XML escaping. Scan
+/// only the original underscores, including one shared by adjacent tokens.
+fn escape_cell_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut start = 0;
+    for (index, _) in text.match_indices('_') {
+        if matches!(
+            text.as_bytes().get(index..index + 7),
+            Some([b'_', b'x' | b'X', digits @ .., b'_']) if digits.iter().all(u8::is_ascii_hexdigit)
+        ) {
+            out.push_str(&escape_text(&text[start..index]));
+            out.push_str("_x005F_");
+            start = index + 1;
+        }
+    }
+    if start == 0 {
+        return escape_text(text);
+    }
+    out.push_str(&escape_text(&text[start..]));
+    out
+}
+
+fn extended_error(value: &CellValue) -> bool {
+    matches!(value, CellValue::Error(literal) if !matches!(
+        literal.as_str(),
+        "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum CachePolicy {
+    Drop,
+    Standard,
+    ManualImport,
+}
+
+fn cell_start(address: CellAddr, style: Option<u32>) -> String {
     let mut open = format!("<c r=\"{}\"", address.to_a1());
-    if let Some(style) = cell.style {
+    if let Some(style) = style {
         open.push_str(&format!(" s=\"{style}\""));
     }
-    if let Some(formula) = &cell.formula {
-        let cached = if write_caches {
-            // Extended errors need rich-data metadata. Leave them for Excel to recalculate.
-            cell.cached.as_ref().filter(|value| match value {
-                CellValue::Error(literal) => matches!(
-                    literal.as_str(),
-                    "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
-                ),
-                _ => true,
-            })
-        } else {
-            None
-        };
-        let cell_type = match cached {
-            Some(CellValue::Text(_)) => Some("str"),
-            Some(CellValue::Boolean(_)) => Some("b"),
-            Some(CellValue::Error(_)) => Some("e"),
-            Some(CellValue::Number(_)) => None,
-            Some(CellValue::Date(_)) => {
-                return Err(Error::Conflict(
-                    "formula cached value cannot be a date".to_owned(),
-                ));
-            }
-            Some(CellValue::Empty) | None => None,
-        };
-        if let Some(kind) = cell_type {
-            open.push_str(&format!(" t=\"{kind}\""));
+    open
+}
+
+/// Formula results and manual spill followers use the same cached value types.
+fn write_result(
+    out: &mut String,
+    mut open: String,
+    formula: Option<(&str, Option<&str>)>,
+    cached: Option<&CellValue>,
+) -> Result<()> {
+    let cell_type = match cached {
+        // Without rich-data metadata Excel cannot read these as native
+        // errors. Retain the manual import's display until recalculation.
+        Some(value) if extended_error(value) => Some("str"),
+        Some(CellValue::Text(_)) => Some("str"),
+        Some(CellValue::Boolean(_)) => Some("b"),
+        Some(CellValue::Error(_)) => Some("e"),
+        Some(CellValue::Number(_)) => None,
+        Some(CellValue::Date(_)) => {
+            return Err(Error::Conflict(
+                "formula cached value cannot be a date".to_owned(),
+            ));
         }
-        out.push_str(&open);
-        out.push('>');
+        Some(CellValue::Empty) | None => None,
+    };
+    if let Some(kind) = cell_type {
+        open.push_str(&format!(" t=\"{kind}\""));
+    }
+    out.push_str(&open);
+    out.push('>');
+    if let Some((formula, array_ref)) = formula {
         if let Some(reference) = array_ref {
             out.push_str("<f t=\"array\" ref=\"");
             out.push_str(&escape_attr(reference));
@@ -85,29 +114,49 @@ fn write_cell(
         }
         out.push_str(&escape_text(formula));
         out.push_str("</f>");
-        match cached {
-            Some(CellValue::Text(text)) => {
-                out.push_str("<v>");
-                out.push_str(&escape_text(text));
-                out.push_str("</v>");
-            }
-            Some(CellValue::Number(number)) => {
-                out.push_str("<v>");
-                out.push_str(&format_number(*number));
-                out.push_str("</v>");
-            }
-            Some(CellValue::Boolean(value)) => {
-                out.push_str(if *value { "<v>1</v>" } else { "<v>0</v>" });
-            }
-            Some(CellValue::Error(literal)) => {
-                out.push_str("<v>");
-                out.push_str(&escape_text(literal));
-                out.push_str("</v>");
-            }
-            Some(CellValue::Empty) | Some(CellValue::Date(_)) | None => {}
+    }
+    match cached {
+        Some(CellValue::Text(text)) => {
+            out.push_str("<v>");
+            out.push_str(&escape_cell_text(text));
+            out.push_str("</v>");
         }
-        out.push_str("</c>");
-        return Ok(());
+        Some(CellValue::Number(number)) => {
+            out.push_str("<v>");
+            out.push_str(&format_number(*number));
+            out.push_str("</v>");
+        }
+        Some(CellValue::Boolean(value)) => {
+            out.push_str(if *value { "<v>1</v>" } else { "<v>0</v>" });
+        }
+        Some(CellValue::Error(literal)) => {
+            out.push_str("<v>");
+            out.push_str(&escape_text(literal));
+            out.push_str("</v>");
+        }
+        Some(CellValue::Empty) | Some(CellValue::Date(_)) | None => {}
+    }
+    out.push_str("</c>");
+    Ok(())
+}
+
+/// Build the text of one `<c>` element.
+fn write_cell(
+    out: &mut String,
+    address: CellAddr,
+    cell: &Cell,
+    shared_index: &BTreeMap<String, usize>,
+    policy: CachePolicy,
+    array_ref: Option<&str>,
+) -> Result<()> {
+    let mut open = cell_start(address, cell.style);
+    if let Some(formula) = &cell.formula {
+        let cached = match policy {
+            CachePolicy::Drop => None,
+            CachePolicy::Standard => cell.cached.as_ref().filter(|value| !extended_error(value)),
+            CachePolicy::ManualImport => cell.cached.as_ref(),
+        };
+        return write_result(out, open, Some((formula, array_ref)), cached);
     }
 
     match &cell.value {
@@ -157,16 +206,69 @@ fn write_cell(
     Ok(())
 }
 
+#[derive(Default)]
+struct SheetArrays<'a> {
+    refs: BTreeMap<CellAddr, String>,
+    followers: BTreeMap<u32, BTreeMap<u32, &'a CellValue>>,
+}
+
+impl<'a> SheetArrays<'a> {
+    /// Only emit cached values under their live anchor's multi-cell ref.
+    fn add_followers(&mut self, book: &'a Workbook, range: &crate::SpillRange) -> Result<()> {
+        if !book
+            .cell(range.sheet_index, range.anchor)
+            .is_some_and(Cell::is_formula)
+        {
+            return Err(Error::Conflict(format!(
+                "missing spill formula at {}",
+                range.anchor
+            )));
+        }
+        for address in range.ghost_cells() {
+            let value = book
+                .spilled_value(range.sheet_index, address)
+                .ok_or_else(|| Error::Conflict(format!("missing spill follower {address}")))?;
+            self.followers
+                .entry(address.row())
+                .or_default()
+                .insert(address.column(), value);
+        }
+        Ok(())
+    }
+}
+
+/// Merge sparse row or column indices without cloning the authored grid.
+fn with_followers<'a, T, U>(
+    authored: &'a BTreeMap<u32, T>,
+    followers: &'a BTreeMap<u32, U>,
+) -> impl Iterator<Item = (u32, Option<&'a T>, Option<&'a U>)> {
+    let mut cells = authored.iter().peekable();
+    let mut cached = followers.iter().peekable();
+    std::iter::from_fn(move || {
+        let index = match (cells.peek(), cached.peek()) {
+            (Some((&a, _)), Some((&b, _))) => a.min(b),
+            (Some((&a, _)), None) => a,
+            (None, Some((&b, _))) => b,
+            (None, None) => return None,
+        };
+        let cell = cells.next_if(|(i, _)| **i == index).map(|(_, v)| v);
+        let value = cached.next_if(|(i, _)| **i == index).map(|(_, v)| v);
+        Some((index, cell, value))
+    })
+}
+
 fn write_row(
     out: &mut String,
     row_index: u32,
     row: &Row,
     shared_index: &BTreeMap<String, usize>,
-    write_caches: bool,
-    array_refs: &BTreeMap<CellAddr, String>,
+    policy: CachePolicy,
+    arrays: &SheetArrays<'_>,
 ) -> Result<()> {
     let open = set_attr(&row.open, "r", &row_index.to_string());
-    if row.cells.is_empty() {
+    let empty = BTreeMap::new();
+    let followers = arrays.followers.get(&row_index).unwrap_or(&empty);
+    if row.cells.is_empty() && followers.is_empty() {
         if open.ends_with("/>") {
             out.push_str(&open);
         } else {
@@ -184,11 +286,22 @@ fn write_row(
         open
     };
     out.push_str(&open);
-    for (column, cell) in &row.cells {
-        let address = CellAddr::new(row_index, *column)
+    for (column, cell, follower) in with_followers(&row.cells, followers) {
+        let address = CellAddr::new(row_index, column)
             .map_err(|error| Error::Invalid(format!("row {row_index} column {column}: {error}")))?;
-        let array_ref = array_refs.get(&address).map(String::as_str);
-        write_cell(out, address, cell, shared_index, write_caches, array_ref)?;
+        if let Some(&value) = follower {
+            if cell.is_some_and(|cell| cell.is_formula() || !cell.value.is_empty()) {
+                return Err(Error::Conflict(format!(
+                    "occupied spill follower {address}"
+                )));
+            }
+            value.validate()?;
+            let open = cell_start(address, cell.and_then(|cell| cell.style));
+            write_result(out, open, None, Some(value))?;
+        } else if let Some(cell) = cell {
+            let array_ref = arrays.refs.get(&address).map(String::as_str);
+            write_cell(out, address, cell, shared_index, policy, array_ref)?;
+        }
     }
     out.push_str("</row>");
     Ok(())
@@ -231,8 +344,8 @@ struct SheetLinks<'a> {
 fn write_sheet(
     sheet: &Sheet,
     shared_index: &BTreeMap<String, usize>,
-    write_caches: bool,
-    array_refs: &BTreeMap<CellAddr, String>,
+    policy: CachePolicy,
+    arrays: &SheetArrays<'_>,
     validations: &[DataValidationRule],
     cf_rules: &[ConditionalFormatRule],
     links: SheetLinks<'_>,
@@ -266,6 +379,17 @@ fn write_sheet(
         }
     }
     if let Some((first, last)) = sheet.used_range() {
+        // Spill anchors are already in the used range. Followers can only
+        // extend its bottom and right edges.
+        let mut bottom = last.row();
+        let mut right = last.column();
+        for (&row, columns) in &arrays.followers {
+            bottom = bottom.max(row);
+            if let Some((&column, _)) = columns.last_key_value() {
+                right = right.max(column);
+            }
+        }
+        let last = CellAddr::new(bottom, right)?;
         if first == last {
             out.push_str(&format!("<dimension ref=\"{}\"/>", first.to_a1()));
         } else {
@@ -286,14 +410,15 @@ fn write_sheet(
         out.push_str("<sheetData/>");
     } else {
         out.push_str("<sheetData>");
-        for (row_index, row) in &sheet.rows {
+        let empty = Row::default();
+        for (row_index, row, _) in with_followers(&sheet.rows, &arrays.followers) {
             write_row(
                 &mut out,
-                *row_index,
-                row,
+                row_index,
+                row.unwrap_or(&empty),
                 shared_index,
-                write_caches,
-                array_refs,
+                policy,
+                arrays,
             )?;
         }
         out.push_str("</sheetData>");
@@ -360,7 +485,7 @@ fn write_shared_strings(strings: &[String], occurrences: usize) -> String {
     ));
     for text in strings {
         out.push_str("<si><t xml:space=\"preserve\">");
-        out.push_str(&escape_text(text));
+        out.push_str(&escape_cell_text(text));
         out.push_str("</t></si>");
     }
     out.push_str("</sst>");
@@ -407,7 +532,22 @@ fn write_workbook_xml(workbook: &Workbook) -> Result<String> {
         out.push_str(defined_names);
     }
     let (drop_caches, full_calc) = workbook.write_hints();
-    let recalc = full_calc || drop_caches;
+    // An omitted or display-only extended error needs a calculation request,
+    // even on a clean save of a workbook with fullCalcOnLoad="0".
+    let recalc = full_calc
+        || drop_caches
+        || workbook
+            .sheets
+            .iter()
+            .flat_map(Sheet::cells)
+            .any(|(_, cell)| cell.cached.as_ref().is_some_and(extended_error))
+        || (workbook.calc_mode() == crate::CalcMode::Manual
+            && workbook
+                .calc
+                .spill
+                .ghost_values
+                .values()
+                .any(extended_error));
     let mut attrs = workbook.meta.calc_pr.clone().unwrap_or_default();
     let mut set = |key: &str, value: String| {
         if let Some((_, old)) = attrs.iter_mut().find(|(name, _)| name == key) {
@@ -788,12 +928,21 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     };
     validate_workbook(workbook)?;
     let (drop_caches, _full_calc) = workbook.write_hints();
-    // A load-time calculation request alone keeps existing caches. Edits
-    // affecting formula results, including metadata reads, discard them.
-    let write_caches = !drop_caches;
-    // A manual edit can leave a prior spill over a newly authored literal.
-    // Do not serialize that literal as an array follower to erase on reopen.
-    let stale_extents = workbook.drop_caches_on_save && write_caches;
+    // Preserve imported manual displays until the first calculation. Engine
+    // results follow the standard Excel error-cache compatibility policy.
+    let manual = workbook.calc_mode() == crate::CalcMode::Manual;
+    let policy = if drop_caches {
+        CachePolicy::Drop
+    } else if manual && !workbook.calc.has_calculated {
+        CachePolicy::ManualImport
+    } else {
+        CachePolicy::Standard
+    };
+    // An edit can put authored cells inside a previous spill, even when
+    // manual mode retains the anchor's display cache. A successful calculation
+    // supersedes the imported extent even when it returned a scalar.
+    let stale_extents = workbook.drop_caches_on_save || drop_caches;
+    let keep_imported_extent = !stale_extents && !workbook.calc.has_calculated;
 
     let mut shared: Vec<String> = Vec::new();
     let mut shared_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -848,40 +997,37 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     let mut sheet_xml: Vec<(String, String)> = Vec::new();
     let mut sheet_rels_xml: Vec<(String, String)> = Vec::new();
     for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
-        let mut array_refs: BTreeMap<CellAddr, String> = BTreeMap::new();
-        // Explicit array-formula anchors preserve `t="array"` metadata (and
-        // their declared range when no live calculation has replaced it).
-        for ((anchor_sheet, anchor), end_opt) in &workbook.calc.array_anchors {
-            if *anchor_sheet != sheet_index {
-                continue;
-            }
+        let mut arrays = SheetArrays::default();
+        // Keep explicit array metadata even if only the anchor survives.
+        let bounds = (sheet_index, CellAddr::new(1, 1)?)
+            ..=(
+                sheet_index,
+                CellAddr::new(CellAddr::MAX_ROW, CellAddr::MAX_COLUMN)?,
+            );
+        for ((_, anchor), end_opt) in workbook.calc.array_anchors.range(bounds.clone()) {
             let reference = match end_opt {
-                Some(end) if !stale_extents && *end != *anchor => {
+                Some(end) if keep_imported_extent && *end != *anchor => {
                     format!("{}:{}", anchor.to_a1(), end.to_a1())
                 }
                 _ => anchor.to_a1(),
             };
-            array_refs.insert(*anchor, reference);
+            arrays.refs.insert(*anchor, reference);
         }
         // Live computed spill ranges override declared refs with their exact
         // active extent; blocked anchors fall back to their own cell address.
-        if write_caches {
-            for ((spill_sheet, anchor), range) in &workbook.calc.spill.ranges {
-                if *spill_sheet == sheet_index {
-                    array_refs.insert(
-                        *anchor,
-                        if stale_extents {
-                            anchor.to_a1()
-                        } else {
-                            range.to_a1_ref()
-                        },
-                    );
+        if !drop_caches {
+            for ((_, anchor), range) in workbook.calc.spill.ranges.range(bounds.clone()) {
+                if stale_extents {
+                    arrays.refs.insert(*anchor, anchor.to_a1());
+                    continue;
+                }
+                arrays.refs.insert(*anchor, range.to_a1_ref());
+                if manual {
+                    arrays.add_followers(workbook, range)?;
                 }
             }
-            for (blocked_sheet, anchor) in workbook.calc.spill.blocked.keys() {
-                if *blocked_sheet == sheet_index {
-                    array_refs.insert(*anchor, anchor.to_a1());
-                }
+            for ((_, anchor), _) in workbook.calc.spill.blocked.range(bounds) {
+                arrays.refs.insert(*anchor, anchor.to_a1());
             }
         }
         let sheet_tables: Vec<&TableDef> = workbook
@@ -908,8 +1054,8 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
             write_sheet(
                 sheet,
                 &shared_index,
-                write_caches,
-                &array_refs,
+                policy,
+                &arrays,
                 validations,
                 cf_rules,
                 SheetLinks {
@@ -977,6 +1123,7 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use super::CachePolicy::Standard;
     use super::*;
 
     use crate::date::ExcelDate;
@@ -1029,6 +1176,155 @@ mod tests {
         assert_eq!(error.to_string(), expected);
     }
 
+    fn sheet_xml(bytes: &[u8]) -> String {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("open package");
+        let mut xml = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .expect("worksheet")
+            .read_to_string(&mut xml)
+            .expect("worksheet XML");
+        xml
+    }
+
+    fn imported_sequence() -> Result<Workbook> {
+        let mut book = base_workbook();
+        book.set_cell_value(0, addr("C1"), CellValue::Number(3.0))?;
+        book.set_array_formula(0, addr("A1"), "_xlfn.SEQUENCE(C1)")?;
+        book.recalculate()?;
+        let imported = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert!(sheet_xml(&imported.to_bytes()?).contains(r#"<f t="array" ref="A1:A3">"#));
+        Ok(imported)
+    }
+
+    #[test]
+    fn scalar_recalculation_retires_imported_spill_extent() -> Result<()> {
+        let mut book = imported_sequence()?;
+        book.set_cell_value(0, addr("C1"), CellValue::Number(1.0))?;
+        book.recalculate()?;
+        assert!(book.spill_range(0, addr("A1")).is_none());
+        assert!(sheet_xml(&book.to_bytes()?).contains(r#"<f t="array" ref="A1">"#));
+        book.set_cell_value(0, addr("A2"), CellValue::Number(99.0))?;
+        book.recalculate_incremental()?;
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(
+            reopened.effective_value(0, addr("A2")),
+            Some(&CellValue::Number(99.0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_edit_inside_imported_array_survives_without_recalculation() -> Result<()> {
+        let mut book = imported_sequence()?;
+        assert_eq!(book.calc.mode, None);
+        book.set_cell_value(0, addr("A2"), CellValue::Number(99.0))?;
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(
+            reopened.effective_value(0, addr("A2")),
+            Some(&CellValue::Number(99.0))
+        );
+        assert_eq!(reopened.effective_value(0, addr("A1")), None);
+        reopened.recalculate()?;
+        assert_eq!(
+            reopened.effective_value(0, addr("A1")),
+            Some(&CellValue::Error("#SPILL!".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manual_spill_caches_merge_with_styled_blanks_and_sparse_rows() -> Result<()> {
+        let mut book = base_workbook();
+        book.set_calc_mode(crate::CalcMode::Manual)?;
+        book.set_number_format(0, addr("A2"), "0.00")?;
+        book.set_cell_value(0, addr("C2"), CellValue::Boolean(true))?;
+        book.set_formula(0, addr("A1"), "SEQUENCE(3)")?;
+        book.recalculate()?;
+        let bytes = book.to_bytes()?;
+        let xml = sheet_xml(&bytes);
+        assert!(xml.contains(r#"<dimension ref="A1:C3"/>"#));
+        assert!(xml.contains(r#"<f t="array" ref="A1:A3">SEQUENCE(3)</f><v>1</v>"#));
+        assert_eq!(xml.matches(r#"<c r="A2""#).count(), 1);
+        assert!(xml.contains(r#"<c r="A2" s=""#));
+        assert!(xml.contains(r#"><v>2</v></c><c r="C2" t="b">"#));
+        assert!(xml.contains(r#"<row r="3"><c r="A3"><v>3</v></c></row>"#));
+        assert!(book.cell(0, addr("A3")).is_none());
+        let mut reopened = Workbook::from_bytes(&bytes)?;
+        reopened.recalculate()?;
+        assert_eq!(
+            reopened.spilled_value(0, addr("A3")),
+            Some(&CellValue::Number(3.0))
+        );
+
+        book.set_cell_value(0, addr("A2"), CellValue::Number(99.0))?;
+        let stale = book.to_bytes()?;
+        assert!(!sheet_xml(&stale).contains(r#"<c r="A3""#));
+        assert_eq!(
+            Workbook::from_bytes(&stale)?.effective_value(0, addr("A2")),
+            Some(&CellValue::Number(99.0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manual_import_retains_extended_error_display_and_requests_recalculation() -> Result<()> {
+        for literal in ["#BLOCKED!", "#SPILL!", "#CALC!", "#FIELD!"] {
+            let mut book = base_workbook();
+            book.calc.mode = Some(crate::CalcMode::Manual);
+            book.full_calc_on_load = false;
+            book.drop_caches_on_save = false;
+            book.meta.calc_pr = Some(vec![("fullCalcOnLoad".into(), "0".into())]);
+            insert_cell(
+                &mut book,
+                1,
+                1,
+                Cell {
+                    formula: Some("B1".into()),
+                    cached: Some(CellValue::Error(literal.into())),
+                    ..cell(CellValue::Empty)
+                },
+            );
+            let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+            assert_eq!(reopened.calc_mode(), crate::CalcMode::Manual);
+            assert!(reopened.full_calc_on_load);
+            assert_eq!(
+                reopened.effective_value(0, addr("A1")),
+                Some(&CellValue::Text(literal.into()))
+            );
+
+            book.calc.mode = None;
+            let batch = Workbook::from_bytes(&book.to_bytes()?)?;
+            assert!(batch.full_calc_on_load);
+            assert_eq!(batch.effective_value(0, addr("A1")), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn literal_spreadsheet_escapes_are_protected_once_in_cell_text() {
+        let text = "é&_x0041_<_x005F_x00af_>\r_x12G4_";
+        let expected = "é&amp;_x005F_x0041_&lt;_x005F_x005F_x005F_x00af_&gt;&#13;_x12G4_";
+        assert!(write_shared_strings(&[text.into()], 1).contains(expected));
+        let formula = Cell {
+            formula: Some(r#""_x0041_""#.into()),
+            cached: Some(CellValue::Text("_x0041_".into())),
+            ..cell(CellValue::Empty)
+        };
+        let mut out = String::new();
+        write_cell(
+            &mut out,
+            addr("A1"),
+            &formula,
+            &BTreeMap::new(),
+            Standard,
+            None,
+        )
+        .expect("cached text");
+        assert!(out.contains(r#"<f>"_x0041_"</f><v>_x005F_x0041_</v>"#));
+    }
+
     #[test]
     fn formula_error_caches_only_write_classic_errors() {
         for (literal, expected) in [
@@ -1043,8 +1339,15 @@ mod tests {
                 ..cell(CellValue::Empty)
             };
             let mut out = String::new();
-            write_cell(&mut out, addr("A1"), &formula, &BTreeMap::new(), true, None)
-                .expect("formula error cache");
+            write_cell(
+                &mut out,
+                addr("A1"),
+                &formula,
+                &BTreeMap::new(),
+                Standard,
+                None,
+            )
+            .expect("formula error cache");
             assert_eq!(out, expected, "{literal}");
         }
     }
@@ -1061,7 +1364,8 @@ mod tests {
             cached: Some(CellValue::Boolean(false)),
             style: Some(2),
         };
-        write_cell(&mut out, addr("B2"), &cached_bool, &shared, true, None).expect("bool cache");
+        write_cell(&mut out, addr("B2"), &cached_bool, &shared, Standard, None)
+            .expect("bool cache");
         assert_eq!(
             out,
             "<c r=\"B2\" s=\"2\" t=\"b\"><f>IF(1,TRUE,FALSE)</f><v>0</v></c>"
@@ -1074,7 +1378,8 @@ mod tests {
             cached: Some(CellValue::Boolean(true)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &cached_true, &shared, true, None).expect("true cache");
+        write_cell(&mut out, addr("A1"), &cached_true, &shared, Standard, None)
+            .expect("true cache");
         assert_eq!(out, "<c r=\"A1\" t=\"b\"><f>TRUE()</f><v>1</v></c>");
 
         let mut out = String::new();
@@ -1084,8 +1389,15 @@ mod tests {
             cached: Some(CellValue::Number(2.0)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &cached_number, &shared, true, None)
-            .expect("number cache");
+        write_cell(
+            &mut out,
+            addr("A1"),
+            &cached_number,
+            &shared,
+            Standard,
+            None,
+        )
+        .expect("number cache");
         assert_eq!(out, "<c r=\"A1\"><f>1+1</f><v>2</v></c>");
 
         let mut out = String::new();
@@ -1095,7 +1407,8 @@ mod tests {
             cached: Some(CellValue::Text("Hi".to_owned())),
             style: None,
         };
-        write_cell(&mut out, addr("C3"), &cached_text, &shared, true, None).expect("text cache");
+        write_cell(&mut out, addr("C3"), &cached_text, &shared, Standard, None)
+            .expect("text cache");
         assert_eq!(out, "<c r=\"C3\" t=\"str\"><f>A1</f><v>Hi</v></c>");
 
         let mut out = String::new();
@@ -1105,7 +1418,8 @@ mod tests {
             cached: Some(CellValue::Error("#DIV/0!".to_owned())),
             style: None,
         };
-        write_cell(&mut out, addr("D4"), &cached_error, &shared, true, None).expect("error cache");
+        write_cell(&mut out, addr("D4"), &cached_error, &shared, Standard, None)
+            .expect("error cache");
         assert_eq!(out, "<c r=\"D4\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>");
 
         let mut out = String::new();
@@ -1115,7 +1429,7 @@ mod tests {
             cached: Some(CellValue::Empty),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &empty_cache, &shared, true, None)
+        write_cell(&mut out, addr("A1"), &empty_cache, &shared, Standard, None)
             .expect("empty cache omitted");
         assert_eq!(out, "<c r=\"A1\"><f>1</f></c>");
 
@@ -1126,8 +1440,15 @@ mod tests {
             cached: Some(CellValue::Number(2.0)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &dropped_cache, &shared, false, None)
-            .expect("caches dropped");
+        write_cell(
+            &mut out,
+            addr("A1"),
+            &dropped_cache,
+            &shared,
+            CachePolicy::Drop,
+            None,
+        )
+        .expect("caches dropped");
         assert_eq!(out, "<c r=\"A1\"><f>1+1</f></c>");
 
         let mut out = String::new();
@@ -1138,7 +1459,7 @@ mod tests {
             cached: Some(CellValue::Date(date)),
             style: None,
         };
-        let error = write_cell(&mut out, addr("A1"), &cached_date, &shared, true, None)
+        let error = write_cell(&mut out, addr("A1"), &cached_date, &shared, Standard, None)
             .expect_err("date cache must fail");
         assert_eq!(
             error.to_string(),
@@ -1147,8 +1468,15 @@ mod tests {
 
         let mut out = String::new();
         let missing_shared = cell(CellValue::Text("Missing".to_owned()));
-        let error = write_cell(&mut out, addr("A1"), &missing_shared, &shared, true, None)
-            .expect_err("missing shared index");
+        let error = write_cell(
+            &mut out,
+            addr("A1"),
+            &missing_shared,
+            &shared,
+            Standard,
+            None,
+        )
+        .expect_err("missing shared index");
         assert_eq!(
             error.to_string(),
             "invalid spreadsheet package: internal shared-string index is missing"
@@ -1156,13 +1484,13 @@ mod tests {
 
         let mut out = String::new();
         let text = cell(CellValue::Text("Hello".to_owned()));
-        write_cell(&mut out, addr("A1"), &text, &shared, true, None).expect("shared text");
+        write_cell(&mut out, addr("A1"), &text, &shared, Standard, None).expect("shared text");
         assert_eq!(out, "<c r=\"A1\" t=\"s\"><v>0</v></c>");
 
         let mut out = String::new();
         let mut empty = cell(CellValue::Empty);
         empty.style = Some(1);
-        write_cell(&mut out, addr("A1"), &empty, &shared, true, None).expect("empty style");
+        write_cell(&mut out, addr("A1"), &empty, &shared, Standard, None).expect("empty style");
         assert_eq!(out, "<c r=\"A1\" s=\"1\"/>");
 
         let mut out = String::new();
@@ -1171,7 +1499,7 @@ mod tests {
             addr("A1"),
             &cell(CellValue::Number(1.5)),
             &shared,
-            true,
+            Standard,
             None,
         )
         .expect("number literal");
@@ -1183,7 +1511,7 @@ mod tests {
             addr("A1"),
             &cell(CellValue::Date(date)),
             &shared,
-            true,
+            Standard,
             None,
         )
         .expect("date literal");
@@ -1196,7 +1524,7 @@ mod tests {
             addr("A1"),
             &cell(CellValue::Boolean(true)),
             &shared,
-            true,
+            Standard,
             None,
         )
         .expect("bool literal");
@@ -1208,7 +1536,7 @@ mod tests {
             addr("A1"),
             &cell(CellValue::Error("#N/A".to_owned())),
             &shared,
-            true,
+            Standard,
             None,
         )
         .expect("error literal");
@@ -1218,7 +1546,7 @@ mod tests {
     #[test]
     fn write_row_handles_self_closing_open_and_invalid_positions() {
         let shared = BTreeMap::new();
-        let no_arrays = BTreeMap::new();
+        let no_arrays = SheetArrays::default();
 
         let mut out = String::new();
         let mut row = Row {
@@ -1226,7 +1554,7 @@ mod tests {
             ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(2.0)));
-        write_row(&mut out, 1, &row, &shared, true, &no_arrays)
+        write_row(&mut out, 1, &row, &shared, Standard, &no_arrays)
             .expect("self-closing row with cells");
         assert_eq!(out, "<row r=\"1\"><c r=\"A1\"><v>2</v></c></row>");
 
@@ -1236,7 +1564,7 @@ mod tests {
             ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(3.0)));
-        write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect("open row with cells");
+        write_row(&mut out, 1, &row, &shared, Standard, &no_arrays).expect("open row with cells");
         assert_eq!(out, "<row r=\"1\" ht=\"20\"><c r=\"A1\"><v>3</v></c></row>");
 
         let mut out = String::new();
@@ -1244,7 +1572,8 @@ mod tests {
             open: "<row/>".to_owned(),
             ..Row::default()
         };
-        write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty self-closing row");
+        write_row(&mut out, 5, &row, &shared, Standard, &no_arrays)
+            .expect("empty self-closing row");
         assert_eq!(out, "<row r=\"5\"/>");
 
         let mut out = String::new();
@@ -1252,7 +1581,7 @@ mod tests {
             open: "<row ht=\"20\">".to_owned(),
             ..Row::default()
         };
-        write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty open row");
+        write_row(&mut out, 5, &row, &shared, Standard, &no_arrays).expect("empty open row");
         assert_eq!(out, "<row ht=\"20\" r=\"5\"/>");
 
         let mut out = String::new();
@@ -1262,7 +1591,7 @@ mod tests {
         };
         row.cells.insert(1, cell(CellValue::Empty));
         let error =
-            write_row(&mut out, 0, &row, &shared, true, &no_arrays).expect_err("invalid row");
+            write_row(&mut out, 0, &row, &shared, Standard, &no_arrays).expect_err("invalid row");
         assert_eq!(
             error.to_string(),
             "invalid spreadsheet package: row 0 column 1: invalid spreadsheet package: row 0 is outside 1..=1048576"
@@ -1274,8 +1603,8 @@ mod tests {
             ..Row::default()
         };
         row.cells.insert(0, cell(CellValue::Empty));
-        let error =
-            write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect_err("invalid column");
+        let error = write_row(&mut out, 1, &row, &shared, Standard, &no_arrays)
+            .expect_err("invalid column");
         assert_eq!(
             error.to_string(),
             "invalid spreadsheet package: row 1 column 0: invalid spreadsheet package: column 0 is outside 1..=16384"
