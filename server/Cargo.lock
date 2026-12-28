@@ -6086,6 +6086,7 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-mime",
  "setjoin-pg",
  "setjoin-threat",
  "setjoin-tls",
