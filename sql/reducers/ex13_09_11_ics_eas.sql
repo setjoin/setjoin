@@ -121,7 +121,7 @@ RETURNS TABLE (tenant_id bigint, actor_user_id bigint, owner_user_id bigint,
                binding_generation bigint, authority_generation numeric,
                grant_instance uuid, can_upload boolean)
 LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public, pg_temp AS $$
   WITH session_scope AS (
     SELECT nullif(current_setting('app.current_user_id',true),'')::bigint AS actor,
            nullif(current_setting('app.current_tenant_id',true),'')::bigint AS tenant,
@@ -230,39 +230,6 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE TRIGGER trg_mapi_ics_scope_guard
-  BEFORE INSERT OR UPDATE ON public.mapi_ics_watermarks
-  FOR EACH ROW EXECUTE FUNCTION public.mapi_ics_scope_guard();
-
-ALTER POLICY mapi_ics_watermarks_select ON public.mapi_ics_watermarks TO setjoin_app
-  USING (
-    tenant_id = (SELECT nullif(current_setting('app.current_tenant_id',true),'')::bigint)
-    AND mailbox_id = (SELECT nullif(current_setting('app.current_mailbox_id',true),'')::bigint)
-    AND actor_user_id = (SELECT nullif(current_setting('app.current_user_id',true),'')::bigint)
-    AND impersonator_id IS NULL
-    AND EXISTS (
-      SELECT 1 FROM public.ex13_ics_authority(mapi_ics_watermarks.mailbox_id) a
-        WHERE a.tenant_id = mapi_ics_watermarks.tenant_id
-          AND a.actor_user_id = mapi_ics_watermarks.actor_user_id
-          AND a.binding_generation = mapi_ics_watermarks.binding_generation
-          AND a.authority_generation = mapi_ics_watermarks.authority_generation
-          AND a.grant_instance IS NOT DISTINCT FROM mapi_ics_watermarks.grant_instance
-    )
-  );
-
--- This invoker-side lookup inherits the entire watermark SELECT policy.
-ALTER POLICY mapi_ics_conflicts_select ON public.mapi_ics_conflicts TO setjoin_app
-  USING (
-    tenant_id = (SELECT nullif(current_setting('app.current_tenant_id',true),'')::bigint)
-    AND mailbox_id = (SELECT nullif(current_setting('app.current_mailbox_id',true),'')::bigint)
-    AND EXISTS (
-      SELECT 1 FROM public.mapi_ics_watermarks w
-        WHERE w.tenant_id = mapi_ics_conflicts.tenant_id
-          AND w.mailbox_id = mapi_ics_conflicts.mailbox_id
-          AND w.stream_id = mapi_ics_conflicts.stream_id
-    )
-  );
-
 -- Commit only a delivered successor. These counters are monotonic revisions,
 -- independent of membership removals in the adapter's sparse ICS2 checkpoint.
 CREATE OR REPLACE FUNCTION public.mapi_ics_advance_v2(
@@ -270,7 +237,7 @@ CREATE OR REPLACE FUNCTION public.mapi_ics_advance_v2(
   p_cn bigint, p_ids bigint, p_read bigint, p_notifications integer DEFAULT 0,
   p_reset boolean DEFAULT false, p_checkpoint bytea DEFAULT NULL
 ) RETURNS public.mapi_ics_watermarks LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_scope record;
   v_row public.mapi_ics_watermarks%ROWTYPE;
@@ -339,7 +306,7 @@ CREATE OR REPLACE FUNCTION public.mapi_ics_advance(
   p_cn bigint, p_ids bigint, p_read bigint, p_notifications integer DEFAULT 0,
   p_reset boolean DEFAULT false, p_checkpoint bytea DEFAULT NULL
 ) RETURNS public.mapi_ics_watermarks LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 BEGIN
   RETURN public.mapi_ics_advance_v2(p_mailbox_id,p_folder_key,1::numeric,p_stream_id,p_generation,
                                    p_cn,p_ids,p_read,p_notifications,p_reset,p_checkpoint);
@@ -353,7 +320,7 @@ CREATE OR REPLACE FUNCTION public.mapi_ics_record_conflict(
   p_mailbox_id bigint, p_stream_id uuid, p_generation bigint, p_item_key text,
   p_kind text, p_base_key bytea, p_floor_key bytea, p_current_key bytea
 ) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_scope record;
   v_tenant bigint;
@@ -470,10 +437,6 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE TRIGGER trg_eas_wipe_transition_guard
-  BEFORE INSERT OR UPDATE ON public.eas_device_partnerships
-  FOR EACH ROW EXECUTE FUNCTION public.eas_wipe_transition_guard();
-
 -- The host records each transmission with deliver_wipe and retains the returned
 -- generation independently of the wire request. Only a positive correlated ACK
 -- maps to ack_wipe. On failure leave pending or redeliver at a fresh generation.
@@ -482,7 +445,7 @@ CREATE OR REPLACE FUNCTION public.eas_partnership_apply(
   p_mailbox_id bigint, p_device_id bigint, p_operation text,
   p_grant_generation bigint, p_policy_key bigint DEFAULT NULL
 ) RETURNS public.eas_device_partnerships LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_actor bigint := nullif(current_setting('app.current_user_id',true),'')::bigint;
   v_tenant bigint := nullif(current_setting('app.current_tenant_id',true),'')::bigint;
