@@ -7,6 +7,7 @@ use crate::{
     VerifiedUser,
 };
 use setjoin_contracts::{command::CommandEnvelope, erp_contracts::CompanyTxScope};
+use setjoin_db::erp_company_tx::{Access, CompanyTx, SessionGucs, ENTER_SQL};
 use std::{error::Error, fmt::Write, time::Instant};
 use tokio_postgres::types::{private::BytesMut, to_sql_checked, Format, FromSqlOwned, IsNull};
 
@@ -53,12 +54,7 @@ impl AppPool {
                 return Err(StatementFailure::refused("ERP actor mismatch"));
             }
             let mut accounting = AccountingTx { tx, scope };
-            let roles: Vec<String> = accounting
-                .scalar("SELECT public.erp_company_tx_enter($1, $2)", &[])
-                .await?;
-            if roles.is_empty() {
-                return Err(StatementFailure::refused("missing ERP membership"));
-            }
+            accounting.enter().await?;
             body(&mut accounting).await
         })
         .await
@@ -66,6 +62,57 @@ impl AppPool {
 }
 
 impl AccountingTx<'_> {
+    async fn enter(&mut self) -> Result<(), StatementFailure> {
+        let roles: Vec<String> = self.scalar(ENTER_SQL, &[]).await?;
+        let observed = self
+            .tx
+            .query(
+                "SELECT current_setting('app.current_tenant_id', true),
+                        current_setting('app.current_company_id', true),
+                        current_setting('app.current_user_id', true),
+                        current_setting('app.erp_company_tx', true),
+                        current_setting('transaction_read_only')::boolean,
+                        public.erp_current_company_roles()",
+                &[],
+            )
+            .await?;
+        let [row] = observed.as_slice() else {
+            return Err(StatementFailure::refused("expected one ERP session"));
+        };
+        let decode = |e| StatementFailure::from_db(&e);
+        let gucs = SessionGucs {
+            current_tenant_id: row.try_get(0).map_err(decode)?,
+            current_company_id: row.try_get(1).map_err(decode)?,
+            current_user_id: row.try_get(2).map_err(decode)?,
+            erp_company_tx: row.try_get(3).map_err(decode)?,
+            transaction_read_only: row.try_get(4).map_err(decode)?,
+        };
+        let live: Option<Vec<String>> = row.try_get(5).map_err(decode)?;
+        if live.as_ref() != Some(&roles) {
+            return Err(StatementFailure::refused(
+                "ERP membership changed during entry",
+            ));
+        }
+
+        // CompanyTxScope carries IDs only. Prefer the ordinary accounting role
+        // when both are held. Reducers still enforce admin-only transitions.
+        let roles: Vec<_> = roles.iter().map(String::as_str).collect();
+        let role = ["accountant", "company_admin"]
+            .into_iter()
+            .find(|role| roles.contains(role))
+            .ok_or_else(|| StatementFailure::refused("missing ERP accounting role"))?;
+        let company = CompanyTx::new(
+            &self.scope.tenant_id.get().to_string(),
+            &self.scope.company_id.get().to_string(),
+            &self.tx.actor().get().to_string(),
+            role,
+        )
+        .map_err(|_| StatementFailure::refused("invalid ERP company scope"))?;
+        company
+            .check_session(&gucs, &roles, Access::Write)
+            .map_err(|_| StatementFailure::refused("ERP company scope denied"))
+    }
+
     // Entry and every reducer receive exactly the same first two parameters.
     async fn call(
         &mut self,

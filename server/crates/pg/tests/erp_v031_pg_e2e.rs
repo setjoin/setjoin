@@ -1,5 +1,5 @@
-//! Live V031 through a one-connection app pool. Only provisioning and teardown
-//! use the disposable database owner. REQUIRE_DB=1 makes missing setup fatal.
+//! Live V031 through a one-connection app pool. Only fixture setup, revocation
+//! and teardown use the disposable owner. REQUIRE_DB=1 makes missing setup fatal.
 
 use futures_util::FutureExt;
 use setjoin_contracts::{
@@ -10,7 +10,8 @@ use setjoin_contracts::{
 use setjoin_pg::{
     accepted_contract,
     erp_v031_accounting::{AccountingTx, JournalLine, Party},
-    mint, AppPool, CommandOutcome, Rejection, Row, StatementFailure, Type, VerifiedUser,
+    mint, AppPool, CommandOutcome, Param, ReadOnly, Rejection, Row, StatementFailure, Type, UserTx,
+    VerifiedUser,
 };
 use std::{
     fmt::Debug,
@@ -40,6 +41,7 @@ fn user(scope: CompanyTxScope) -> VerifiedUser {
 
 struct Fixture {
     app: AppPool,
+    owner: Client,
     a: CompanyTxScope,
     b: CompanyTxScope,
     admin: CompanyTxScope,
@@ -61,16 +63,15 @@ async fn with_fixture(test: &str, run: impl AsyncFnOnce(&Fixture)) {
     });
     let app = AppPool::from_dsn(&app_dsn, 1).expect("app pool");
     let tx = owner.transaction().await.unwrap();
-    // mk_account shares one domain, so allocate a dedicated tenant for ERP opt-in.
+    // Isolate ERP opt-in in a dedicated tenant.
     let tenant: i64 = tx.query_one(
         "INSERT INTO public.domains(name) VALUES ('erp31-' || gen_random_uuid()::text || '.test') RETURNING id",
         &[],
     ).await.unwrap().get(0);
     let add_user = async |label: &str| {
         tx.query_one(
-            "INSERT INTO public.users(id, username, domain_id, email, display_name, enabled)
-             SELECT nextval('public.mk_account_user_seq'), $2::text || '@' || name, id,
-                    $2 || '@' || name, $2, true
+            "INSERT INTO public.users(username, domain_id, email, display_name, enabled)
+             SELECT $2::text || '@' || name, id, $2 || '@' || name, $2, true
              FROM public.domains WHERE id=$1 RETURNING id",
             &[&tenant, &label],
         )
@@ -112,17 +113,10 @@ async fn with_fixture(test: &str, run: impl AsyncFnOnce(&Fixture)) {
         .await
         .unwrap()
         .get(0);
-    let fx = Fixture {
-        app,
-        a: CompanyTxScope::new(tenant, a, book).unwrap(),
-        b: CompanyTxScope::new(tenant, b, book).unwrap(),
-        admin: CompanyTxScope::new(tenant, a, admin).unwrap(),
-        period,
-    };
-    let probe = fx
-        .app
+    let accountant = CompanyTxScope::new(tenant, a, book).unwrap();
+    let probe = app
         .run_user_read_pipelined(
-            &user(fx.a),
+            &user(accountant),
             "SELECT current_user = 'setjoin_app' AND session_user = current_user
                 AND NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user",
             &[],
@@ -131,8 +125,16 @@ async fn with_fixture(test: &str, run: impl AsyncFnOnce(&Fixture)) {
         .expect("constrained app connection");
     assert!(probe[0].get::<_, bool>(0));
     tx.commit().await.unwrap();
+    let mut fx = Fixture {
+        app,
+        owner,
+        a: accountant,
+        b: CompanyTxScope::new(tenant, b, book).unwrap(),
+        admin: CompanyTxScope::new(tenant, a, admin).unwrap(),
+        period,
+    };
     let result = AssertUnwindSafe(run(&fx)).catch_unwind().await;
-    cleanup(&mut owner, tenant, &[book, admin], &[a, b]).await;
+    cleanup(&mut fx.owner, tenant, &[book, admin], &[a, b]).await;
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
@@ -249,7 +251,7 @@ impl Fixture {
             .await
     }
 
-    async fn read(&self, scope: CompanyTxScope, sql: &'static str) -> Vec<Row> {
+    async fn begin_company_read(&self, scope: CompanyTxScope) -> UserTx<ReadOnly> {
         let mut tx = self.app.begin_user_read(&user(scope)).await.unwrap();
         let tenant = scope.tenant_id.get();
         let company = scope.company_id.get();
@@ -259,6 +261,12 @@ impl Fixture {
         )
         .await
         .unwrap();
+        tx
+    }
+
+    async fn read(&self, scope: CompanyTxScope, sql: &'static str) -> Vec<Row> {
+        let mut tx = self.begin_company_read(scope).await;
+        let tenant = scope.tenant_id.get();
         let rows = tx.query(sql, &[(&tenant, Type::INT8)]).await.unwrap();
         tx.finish().await.unwrap();
         rows
@@ -498,6 +506,50 @@ async fn fiscal_lock_blocks_posts_and_reversals_until_admin_reopens() {
                 .await,
             );
             committed(fx.reverse(entry).await);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn revoking_accountant_hides_ledger_and_denies_writes() {
+    with_fixture(
+        "revoking_accountant_hides_ledger_and_denies_writes",
+        async |fx| {
+            let ledger = fx.ledger().await;
+            let entry = committed(fx.post(&ledger).await);
+            let tenant = fx.a.tenant_id.get();
+            let company = fx.a.company_id.get();
+            let actor = fx.a.actor.get();
+
+            // Keep the original binding so the next READ COMMITTED statements
+            // exercise live RLS even though a fresh entry would fail.
+            let mut tx = fx.begin_company_read(fx.a).await;
+            let params: &[Param<'_>] = &[(&tenant, Type::INT8), (&company, Type::INT8)];
+            let accounts = "SELECT account_id FROM public.erp_accounts
+                            WHERE tenant_id=$1 AND company_id=$2";
+            let entries = "SELECT entry_id FROM public.erp_journal_entries
+                           WHERE tenant_id=$1 AND company_id=$2";
+            assert_eq!(tx.query(accounts, params).await.unwrap().len(), 2);
+            assert_eq!(tx.query(entries, params).await.unwrap().len(), 1);
+
+            let revoked = fx
+                .owner
+                .execute(
+                    "UPDATE public.erp_company_memberships SET revoked_at = now()
+                     WHERE tenant_id=$1 AND company_id=$2 AND user_id=$3
+                       AND role_key='accountant' AND revoked_at IS NULL",
+                    &[&tenant, &company, &actor],
+                )
+                .await
+                .unwrap();
+            assert_eq!(revoked, 1);
+            assert!(tx.query(accounts, params).await.unwrap().is_empty());
+            assert!(tx.query(entries, params).await.unwrap().is_empty());
+            tx.finish().await.unwrap();
+
+            rejected(fx.post(&ledger).await, "42501", "ERP access denied");
+            rejected(fx.reverse(entry).await, "42501", "ERP access denied");
         },
     )
     .await;
