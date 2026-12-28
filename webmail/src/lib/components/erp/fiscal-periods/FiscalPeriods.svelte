@@ -40,7 +40,7 @@
 	// A same-company quote refresh leaves the authorization result unchanged.
 	let preview = $state<{
 		period: FiscalPeriod;
-		scope: CompanyScope;
+		scope: CompanyScope & { readonly actorId: string };
 		history: readonly AuditEntry[];
 	} | null>(null);
 	let lastPreviewKey = '';
