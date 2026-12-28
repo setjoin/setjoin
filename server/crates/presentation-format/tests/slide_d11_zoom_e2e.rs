@@ -5,8 +5,9 @@ use setjoin_presentation_format::{
         SummaryZoom, ZoomError, ZoomLink, ZoomNavigator, ZoomReturn, ZoomTarget,
         MAX_SECTION_ID_BYTES, MAX_ZOOM_DEPTH, MAX_ZOOM_ITEMS,
     },
-    DisplayEvent, DisplayId, FocusTarget, PresentationKey, SectionSnapshot, SlideId,
-    SlideshowController, SlideshowDeck, SlideshowSlide, SlideshowTransition,
+    AudienceContent, DisplayEvent, DisplayId, FocusTarget, PresentationKey, SectionSnapshot,
+    ShieldReason, SlideId, SlideshowController, SlideshowDeck, SlideshowPhase, SlideshowSlide,
+    SlideshowTransition,
 };
 
 fn start(ids: &[SlideId], hidden: &[SlideId]) -> SlideshowController {
@@ -253,8 +254,23 @@ fn nested_tiles_with_the_same_destination_keep_distinct_return_policies() {
         5,
     );
     assert!(nav.return_stack().is_empty());
-    assert!(nav.advance(&mut show, &sections).unwrap().is_empty());
-    assert_eq!(show.current_slide_id(), Some(end));
+    let black = nav.advance(&mut show, &sections).unwrap();
+    assert_eq!(black.phase, SlideshowPhase::EndOfShow);
+    assert_eq!(show.current_slide_id(), None);
+    assert_eq!(black.audience_frames.len(), 1);
+    assert_eq!(
+        black.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::EndOfShow)
+    );
+    assert!(black.presenter_frames.is_empty());
+    assert_eq!(black.focus_restored, None);
+    assert_slide(
+        nav.handle_key(&mut show, &sections, PresentationKey::PageUp)
+            .unwrap(),
+        end,
+        5,
+    );
+    assert!(nav.return_stack().is_empty());
     assert_slide(
         nav.handle_key(&mut show, &sections, PresentationKey::PageUp)
             .unwrap(),
