@@ -6,6 +6,7 @@ pub mod authority;
 pub mod command;
 pub mod content;
 pub mod envelope;
+pub mod erp_contracts;
 pub mod error;
 pub mod ids;
 #[cfg(feature = "json")]

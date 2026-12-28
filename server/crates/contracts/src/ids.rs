@@ -22,6 +22,8 @@ macro_rules! id {
 }
 id!(
     ActorId,
+    TenantId,
+    CompanyId,
     MailboxId,
     MessageId,
     MeetingId,
