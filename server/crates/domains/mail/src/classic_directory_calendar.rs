@@ -11,7 +11,7 @@ use crate::delegate_send_policy::{
 };
 use crate::delegation_drift_diff::Mailbox;
 use crate::send_grant_revoke_fence::{GrantChange, GrantState, SendGrantFence};
-use setjoin_contracts::ids::{parse_nonzero_uuid, ActorId, Digest, MailboxId, MeetingId};
+use setjoin_contracts::ids::{parse_nonzero_uuid, ActorId, Digest, MeetingId};
 use setjoin_http_wire::ews_availability::BusyStatus;
 use setjoin_http_wire::ews_soap::Operation;
 use std::num::NonZeroU64;

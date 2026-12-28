@@ -118,7 +118,13 @@ token leak in extracted text or decoded object streams always grades
 and its SHA-256 with the original signed PDF. Record each verdict once with
 `Scorecard::record` and export the counts with `to_json`.
 
-The unit tests use synthetic observations. Live engine qualification remains pending.
+The [offline runner](../../../../scripts/qualify/pdfset_oracle_runner.py)
+checks each adapter's capture time against its launch and return times with
+60 seconds of clock skew allowed on either side. Missing captures grade
+`Pending` unless evidence already establishes failure. A dangling symlink,
+changed staged input, reference-engine token leak or explicit `encrypted: false`
+on an envelope grades `Fail`. Run `--self-test` alone for synthetic probes.
+Live engine qualification remains pending.
 
 ## Edit history and restore (#1061)
 
@@ -1837,6 +1843,49 @@ mismatch recommends rollback. Formula values and lossless XML are always
 critical. Missing evidence blocks qualification. Either outcome blocks later
 stages. A passing unchanged commit keeps the current engine. Results are
 in-memory recommendations only. Synthetic tests establish no native parity.
+
+The [offline runner](../../../../scripts/qualify/office_grad_runner.py) adds
+the [ARCH-048 graduation gate](../../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md).
+Use `--captures DIR` with an optional `--stages` prefix and `--fixtures DIR`
+for local copies of the pinned inputs. Both directories must be local and
+free of links. Supply regular UTF-8 JSON files named `<engine>.<role>.json`.
+The runner validates supplied roles even when another role is missing.
+Malformed evidence fails the run. Missing files, an explicit
+`{"available": false}` in place of a capture, or stale captures leave it
+Pending. Run `--self-test` alone for the synthetic CLI cases.
+
+Each capture requires `captured_at` (UTC RFC3339 with `Z` or `+00:00`),
+`fixture_sha256` and `fixtures` keyed by all required dimensions.
+`--max-age-hours` defaults to 24 and accepts integers from 1 through 168.
+Future timestamps fail. The optional `available` flag must be true on a
+populated capture. Unknown keys and non-finite JSON numbers fail.
+
+- `golden` requires `oracle` equal to `Office 2024 LTSC` and a numeric
+  `ltsc_build_id` of the form `16.0.N.N`. Each dimension contains only
+  `checks` and a boolean `critical`.
+- `baseline` and `candidate` require a nonzero lowercase 40-hex
+  `engine_commit_sha`. Their dimension values are the check arrays directly.
+  All three arrays for a dimension must have the same length, from 1 to
+  4096 nonblank strings without control characters.
+- Only `candidate` may include graduation evidence. The trusted collector
+  supplies an integer `upstream_hits` (at most one per check) and boolean
+  `upstream_hits_verified`. Its optional `previous_month` object contains
+  `month` (`YYYY-MM`), `engine_commit_sha`, `fixture_sha256`, integer
+  `upstream_hits`, boolean `verified`, and `checks` and `mismatches` maps of
+  integer counts for every dimension. The collector must verify the source
+  records before setting either flag. The runner validates counts and
+  recomputes rates but cannot authenticate the collector.
+
+Each stage requires at least 98% exact matches across all checks and at
+least 98% on layout. A zero score on any dimension fails. The runner uses
+integer comparisons and reports `strict_ratio` and `upstream_hit_rate` as
+fractions, with null for unknown values. A passing comparison qualifies for
+`graduation_eligible` only when the candidate's UTC capture month and the
+immediately preceding month meet the fidelity gates and have verified
+upstream rates strictly below 5% for the same revision and fixture. Missing
+or unverified history leaves eligibility false. Run totals weight checks
+equally and require every selected stage to qualify for graduation.
+
 ## Pivot chart refresh (C07 Stage A, #1162)
 
 [`xlsx_pivot_chart_bind::verify_refresh`](src/xlsx_pivot_chart_bind.rs) checks

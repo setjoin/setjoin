@@ -66,6 +66,33 @@ Apply paging after filtering. The caller and LDAP size limits can lower the
 1,000-entry cap. Treat an invisible DN like an absent DN, with no matched DN,
 referral, diagnostic or unscoped retry.
 
+## Exchange proxy attributes (#1554)
+
+The Stage B [adapter](src/proxy_address_attr.rs) exposes
+`setjoin_ldap::ldap_proxy_attributes!(&viewer, &row)` for hosts that link
+[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses).
+Use a bound non-guest `UserPrincipal` and an authorized `Recipient` in the same
+positive tenant. Guests receive `InvalidTenant` even with a matching domain.
+Apply directory visibility, ABP and attribute grants before use.
+This helper does not change the listener's public GAL redaction policy.
+
+The adapter requires a positive recipient ID and accepts up to 128 proxies,
+including opaque ones. Canonical parts use `SMTP` for at most one primary,
+`smtp` for aliases, `X500` for DNs and `SIP` for SIP addresses. It rejects
+duplicates within each namespace, ignoring ASCII case. Primary and alias
+SMTP share one namespace. SMTP and SIP require ASCII mailboxes
+with dotted domains. Directory-sync must decode IMCEAEX aliases to X500
+before projection. Noncanonical known prefixes and raw IMCEAEX mailboxes
+in either SMTP role return `InvalidEntry`.
+
+`matches` supports presence and ASCII case-insensitive equality on the two
+attributes. Evaluate it before `project`, which honors named selectors, the
+empty list, `*`, `1.1` and types-only requests. The selector `1.1` suppresses
+attributes only when used alone. Values sort by primary SMTP,
+SMTP alias, X500 and SIP, then by spelling within each group. Opaque proxies
+are excluded. Decoded IMCEAEX aliases appear as X500 values. Only the current
+DN supplies `legacyExchangeDN`.
+
 ## Admission and cleanup
 
 `ThreatPolicy::Disabled` is the unwired default and `serve` refuses it before
@@ -104,6 +131,10 @@ verified TLS. The client decodes whole messages and checks result types,
 diagnostics, membership, projections, ordering, controls, database effects
 and connection reuse. Each authenticated directory script has a separate
 selector. The suite checks complete, unique input membership.
+
+The [proxy macro tests](../../../bins/setjoind/tests/proxy_address_macros.rs)
+in `setjoind` `suite_misc` use the same database lane to mint a sealed viewer
+and check projection of decoded X500 history.
 
 `oracle/` contains request-only BER stimuli, synthetic credential inputs,
 seed and cleanup SQL. Keep the deliberately different user and mailbox
