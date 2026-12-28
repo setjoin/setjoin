@@ -10,7 +10,7 @@ use hyper::{header, header::HeaderValue, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
-    ids::ActorId,
+    ids::{ActorId, Generation},
 };
 use setjoin_http_wire::{mapi_http as mapi, mapi_ics_sync_state::SyncScope, mapi_rop_codec as rop};
 use tokio::sync::Mutex;
@@ -134,7 +134,9 @@ impl<'s> Session<'s> {
 
 impl Admission<'_, '_> {
     fn validate(&mut self) -> bool {
-        if self.mailbox_dn.is_empty()
+        if self.principal.generation() == Generation(0)
+            || self.current.generation == Generation(0)
+            || self.mailbox_dn.is_empty()
             || self.session.scope != self.scope
             || self.session.impersonator != self.principal.impersonator()
             || self.principal.require_read().is_err()
@@ -191,7 +193,8 @@ fn credential(request: &Request<Body>) -> Option<&HeaderValue> {
 impl MapiDispatchService {
     /// Server-local checkpoint POST, separate from EMSMDB ROP framing. The
     /// host selects the authorized folder/configuration and retains the
-    /// session lock through delivery, durable commit and notification.
+    /// session lock through the entire sync, including post-commit delivery
+    /// for uploads.
     pub async fn dispatch_ics<'a, 's: 'a>(
         &self,
         request: Request<Body>,
@@ -340,7 +343,7 @@ fn refusal(status: StatusCode) -> Response<Body> {
 mod tests {
     use super::*;
     use http_body_util::Full;
-    use setjoin_contracts::ids::{Generation, InvalidId, MailboxId};
+    use setjoin_contracts::ids::{InvalidId, MailboxId};
     use setjoin_http_wire::{mapi_nspi as nspi, mapi_rop};
     use std::sync::{
         atomic::{AtomicBool, Ordering},

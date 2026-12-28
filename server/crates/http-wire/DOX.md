@@ -59,13 +59,16 @@ additional host and public address checks to network destinations.
 ## MAPI ICS checkpoints
 
 [SyncState](src/mapi_ics_sync_state.rs) (#1557) accepts an ICS2 checkpoint
-only when it matches the host's last delivered state for the authorized
+only when it matches the host's saved floor for the authorized
 tenant, mailbox and folder. Missing, damaged and mailbox-only ICS1 bytes
 require an explicit reset. Keep the saved state until recovery succeeds.
 CnsetSeen grows by at least one change and retains all earlier intervals.
 IDs leaving IdsetGiven enter the retired set until they return. These two
 sets share a limit of 512 ranges and 1,048,576 IDs. CnsetSeen has a separate
-512-range limit. Each OST batch may contain only one operation per message
+512-range limit. `SyncState::validate_ost` checks offline keys and membership
+against the pre-upload snapshot, which may equal the floor. Only the committed
+successor includes the upload's new change numbers and retired IDs.
+Each OST batch may contain only one operation per message
 (replica GUID and counter). A repeated ID raises `DuplicateMessageId` and
 leaves the checkpoint unchanged. The [adapter](../http-adapters/DOX.md#mapi-ics-admission)
 returns 409 for this conflict and withholds the successor.

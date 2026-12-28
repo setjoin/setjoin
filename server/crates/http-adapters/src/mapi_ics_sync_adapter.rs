@@ -8,11 +8,14 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, StatusCode};
 use setjoin_authz::principals::{MailboxPrincipal, MutateCapability};
-use setjoin_contracts::{authority::AuthorityKey, ids::ActorId};
+use setjoin_contracts::{
+    authority::AuthorityKey,
+    ids::{ActorId, Generation},
+};
 use setjoin_http_wire::{
     input::read_body,
     mapi_ics_sync_state::{
-        CounterRange, Delta, Error, OstChange, SyncScope, SyncState, WatermarkError,
+        CounterRange, Delta, Error, OstChange, OstOperation, SyncScope, SyncState, WatermarkError,
     },
     mapi_notification::{Event, Properties},
     mapi_rop::{MAX_BUFFER_SIZE, MAX_ROPS},
@@ -41,9 +44,10 @@ pub struct Admission<'a> {
     pub next: SyncState,
 }
 
-/// Available only in the successful response's local extensions. Deliver the
-/// delta before persisting the new state. On failure retain the original floor.
+/// The complete delta from the saved floor. The standalone adapter returns
+/// this in local extensions. Dispatch delivers it through the host instead.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct PendingSync {
     pub state: SyncState,
     pub delta: Delta,
@@ -77,7 +81,14 @@ pub struct OstUpload<'a> {
     pub changes: &'a [OstChange<'a>],
 }
 
-/// Last delivered state and independently refreshed authority for this read.
+impl OstUpload<'_> {
+    fn has_mutations(&self) -> bool {
+        // A matching offline delete of an already removed target is a no-op.
+        self.changes.iter().any(|change| change.current_key.is_some())
+    }
+}
+
+/// Durable checkpoint and independently refreshed authority for this read.
 pub struct Watermark {
     pub floor: SyncState,
     pub current: AuthorityKey,
@@ -104,6 +115,49 @@ pub enum HostError {
     Sync(Error),
 }
 
+/// Transaction inputs. The snapshot precedes any writes in this batch.
+pub struct SyncCommit<'a> {
+    pub floor: &'a SyncState,
+    pub snapshot: &'a SyncState,
+    pub upload: Option<OstUpload<'a>>,
+    limit: usize,
+}
+
+impl SyncCommit<'_> {
+    /// Validate the proposed transaction result before saving it. A real
+    /// mutation must extend the remote page, including any sparse CN holes.
+    pub fn prepare(&self, successor: SyncState) -> Result<PendingSync, HostError> {
+        if self.upload.as_ref().is_some_and(OstUpload::has_mutations) {
+            self.snapshot.delta_to(&successor).map_err(HostError::Sync)?;
+        } else if &successor != self.snapshot {
+            return Err(HostError::Sync(Error::InvalidWatermark(
+                WatermarkError::FloorMismatch,
+            )));
+        }
+        if let Some(upload) = &self.upload {
+            for change in upload.changes {
+                let item = change.item;
+                let expected = match change.operation {
+                    OstOperation::Edit => successor.idset_given(),
+                    OstOperation::Delete => successor.retired_ids(),
+                };
+                if !expected.contains(item.replica, item.counter) {
+                    return Err(HostError::Sync(Error::InvalidWatermark(
+                        WatermarkError::IdRegression,
+                    )));
+                }
+            }
+        }
+        // The keys describe the pre-write snapshot, never the new versions.
+        let delta = self.floor.delta_to(&successor).map_err(HostError::Sync)?;
+        check_limit(&delta, self.limit).map_err(HostError::Sync)?;
+        Ok(PendingSync {
+            state: successor,
+            delta,
+        })
+    }
+}
+
 /// Serialize one stream through delivery, including across transports. Check
 /// the live grant and folder at load and delivery. Load the durable ranges
 /// independently of the request, using empty sets only for a new stream.
@@ -113,8 +167,8 @@ pub trait IcsHost: Send {
         stream: SyncStream<'_>,
     ) -> impl Future<Output = Result<Watermark, HostError>> + Send;
 
-    /// Read at most limit changes and limit membership transitions after floor.
-    /// A page must reflect the latest server versions of any OST targets.
+    /// Reserve room in the page limit for the upload. Include the latest
+    /// pre-write versions of all OST targets, even on a partial page.
     fn next_page(
         &mut self,
         stream: SyncStream<'_>,
@@ -130,15 +184,15 @@ pub trait IcsHost: Send {
     ) -> impl Future<Output = Result<(), HostError>> + Send;
 
     /// In one transaction recheck live authority, the complete saved floor
-    /// and every current item key before applying any retained OST payload
-    /// and saving next. Return Sync on a race, Unavailable on unknown commit.
+    /// and every current item key, apply retained OST payloads, then call
+    /// SyncCommit::prepare on the resulting state before saving it. Roll back
+    /// on any error. Return the prepared result only after commit, Sync on a
+    /// race and Unavailable on unknown commit. Retain undelivered uploads.
     fn compare_and_swap(
         &mut self,
         stream: SyncStream<'_>,
-        floor: &SyncState,
-        next: &SyncState,
-        upload: Option<OstUpload<'_>>,
-    ) -> impl Future<Output = Result<(), HostError>> + Send;
+        commit: SyncCommit<'_>,
+    ) -> impl Future<Output = Result<PendingSync, HostError>> + Send;
 
     /// Wake only live registrations for the committed mailbox and folder.
     fn push(&mut self, stream: SyncStream<'_>, event: Event);
@@ -303,10 +357,20 @@ fn prepare(
         return Err(Error::TooManyIds);
     }
     let delta = state.advance(next, changes)?;
+    check_limit(&delta, limit)?;
+    Ok(PendingSync { state, delta })
+}
+
+fn check_limit(delta: &Delta, limit: usize) -> Result<(), Error> {
     // A single compressed CN interval can cover almost 2^48 changes.
     // Count counters, never expand them. One CN can also add or remove an ID.
     let debit = |remaining: usize, range: &CounterRange| {
-        let count = usize::try_from(range.last - range.first + 1).map_err(|_| Error::TooManyIds)?;
+        let count = range
+            .last
+            .checked_sub(range.first)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::InvalidRange)?;
+        let count = usize::try_from(count).map_err(|_| Error::TooManyIds)?;
         remaining.checked_sub(count).ok_or(Error::TooManyIds)
     };
     delta
@@ -320,7 +384,7 @@ fn prepare(
         .iter()
         .chain(delta.removed_ids.ranges())
         .try_fold(limit, debit)?;
-    Ok(PendingSync { state, delta })
+    Ok(())
 }
 
 pub(crate) async fn synchronize(
@@ -330,6 +394,9 @@ pub(crate) async fn synchronize(
     upload: Option<OstUpload<'_>>,
     host: &mut impl IcsHost,
 ) -> Result<SyncReceipt, Refusal> {
+    if stream.authority.generation == Generation(0) {
+        return Err(Refusal::Revoked);
+    }
     let changes = upload.as_ref().map_or(&[][..], |batch| batch.changes);
     if stream.configuration_id == 0 || stream.scope.folder_id == 0 || limit == 0 {
         return Err(Refusal::Http(BAD));
@@ -339,29 +406,50 @@ pub(crate) async fn synchronize(
     }
     let checkpoint = read_checkpoint(request).await?;
     let Watermark { floor, current } = host.load(stream).await?;
+    if current.generation == Generation(0) {
+        return Err(Refusal::Revoked);
+    }
     stream
         .authority
         .check_current(current)
         .map_err(|_| Refusal::Revoked)?;
     let state = SyncState::restore(stream.scope, &checkpoint, &floor)?;
     let Page { next, more } = host.next_page(stream, &floor, limit, changes).await?;
-    // Equality of high counters alone misses sparse holes and retired IDs.
-    if state == next && !more && changes.is_empty() {
+    let commit = SyncCommit {
+        floor: &floor,
+        snapshot: &next,
+        upload,
+        limit,
+    };
+    if let Some(upload) = &commit.upload {
+        if state != next {
+            check_limit(&state.delta_to(&next)?, limit)?;
+        }
+        state.validate_ost(&next, upload.changes)?;
+        let mutated = upload.has_mutations();
+        let pending = host.compare_and_swap(stream, commit).await?;
+        if mutated {
+            host.push(
+                stream,
+                Event::ObjectModified {
+                    folder_id: stream.scope.folder_id,
+                    message_id: None,
+                    properties: Properties::TooMany,
+                },
+            );
+        }
+        let checkpoint = pending.state.checkpoint()?;
+        host.deliver(stream, &pending).await?;
         return Ok(SyncReceipt { checkpoint, more });
     }
-    let pending = prepare(state, next, changes, limit)?;
+    // Equality of high counters alone misses sparse holes and retired IDs.
+    if state == next && !more {
+        return Ok(SyncReceipt { checkpoint, more });
+    }
+    let pending = commit.prepare(next.clone())?;
     let checkpoint = pending.state.checkpoint()?;
     host.deliver(stream, &pending).await?;
-    host.compare_and_swap(stream, &floor, &pending.state, upload)
-        .await?;
-    host.push(
-        stream,
-        Event::ObjectModified {
-            folder_id: stream.scope.folder_id,
-            message_id: None,
-            properties: Properties::TooMany,
-        },
-    );
+    host.compare_and_swap(stream, commit).await?;
     Ok(SyncReceipt { checkpoint, more })
 }
 
@@ -418,13 +506,8 @@ mod tests {
     use http_body_util::StreamBody;
     use hyper::body::Frame;
     use setjoin_authz::principals::{DelegatePermission, MailboxAuthority};
-    use setjoin_contracts::{
-        authority::ResourceScope,
-        ids::{Generation, MailboxId},
-    };
-    use setjoin_http_wire::mapi_ics_sync_state::{
-        ConflictKind, MessageId, OstOperation, MAX_GLOBCNT,
-    };
+    use setjoin_contracts::{authority::ResourceScope, ids::MailboxId};
+    use setjoin_http_wire::mapi_ics_sync_state::{ConflictKind, MessageId, MAX_GLOBCNT};
 
     const SCOPE: SyncScope = SyncScope {
         tenant_id: 1,
@@ -520,18 +603,17 @@ mod tests {
         async fn compare_and_swap(
             &mut self,
             _: SyncStream<'_>,
-            floor: &SyncState,
-            next: &SyncState,
-            upload: Option<OstUpload<'_>>,
-        ) -> Result<(), HostError> {
-            assert!(upload.is_none());
+            commit: SyncCommit<'_>,
+        ) -> Result<PendingSync, HostError> {
+            assert!(commit.upload.is_none());
             self.calls.push("commit");
-            assert_eq!(floor, &self.saved.floor);
+            assert_eq!(commit.floor, &self.saved.floor);
             if let Some(error) = self.commit_error.take() {
                 return Err(error);
             }
-            self.saved.floor = next.clone();
-            Ok(())
+            let pending = commit.prepare(self.page.next.clone())?;
+            self.saved.floor = pending.state.clone();
+            Ok(pending)
         }
 
         fn push(&mut self, binding: SyncStream<'_>, event: Event) {
@@ -589,7 +671,7 @@ mod tests {
             synchronize(post(start.checkpoint()?), stream()?, 2, None, &mut store).await?;
         assert_eq!(receipt.checkpoint, first.checkpoint()?);
         assert!(receipt.more);
-        assert_eq!(store.calls, ["load", "page", "deliver", "commit", "push"]);
+        assert_eq!(store.calls, ["load", "page", "deliver", "commit"]);
 
         // Filling a hole advances the state without increasing its highest CN.
         store.calls.clear();
@@ -600,7 +682,7 @@ mod tests {
         let receipt = synchronize(post(receipt.checkpoint), stream()?, 2, None, &mut store).await?;
         assert_eq!(receipt.checkpoint, last.checkpoint()?);
         assert!(!receipt.more);
-        assert_eq!(store.calls, ["load", "page", "deliver", "commit", "push"]);
+        assert_eq!(store.calls, ["load", "page", "deliver", "commit"]);
 
         store.calls.clear();
         let replay = synchronize(post(last.checkpoint()?), stream()?, 2, None, &mut store).await?;
@@ -611,6 +693,23 @@ mod tests {
         assert_eq!(response.extensions().get::<SyncReceipt>(), Some(&receipt));
         assert!(response.extensions().get::<PendingSync>().is_none());
         assert_eq!(store.saved.floor, last);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_generation_is_revoked_even_when_both_keys_match() -> Result<(), Refusal> {
+        let floor = SyncState::new(SCOPE, &[], &[], &[])?;
+        let mut store = Store::new(floor.clone(), floor.clone())?;
+        let mut binding = stream()?;
+        binding.authority.generation = Generation(0);
+        store.saved.current = binding.authority;
+        let result = synchronize(post(floor.checkpoint()?), binding, 1, None, &mut store).await;
+        assert_eq!(result, Err(Refusal::Revoked));
+        assert!(store.calls.is_empty());
+
+        let result = synchronize(post(floor.checkpoint()?), stream()?, 1, None, &mut store).await;
+        assert_eq!(result, Err(Refusal::Revoked));
+        assert_eq!(store.calls, ["load"]);
         Ok(())
     }
 
