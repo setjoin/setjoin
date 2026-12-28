@@ -200,7 +200,7 @@ async fn discovery_validates_documents_and_caches_by_domain() -> Result<(), BoxE
             assert_eq!(peer.lookup(alpha, invalid).await?, None, "{invalid}");
         }
         let doc = r#"{"features":["jmap"],"login_field":"email","login_domain_hint":"alpha.example.test"}"#;
-        let limit = format!("{doc:<width$}", width = 65_536);
+        let limit = format!("{doc}{}", " ".repeat(65_536 - doc.len()));
         assert_eq!(limit.len(), 65_536);
         assert_eq!(peer.lookup(alpha, &format!("{limit} ")).await?, None);
         let first = peer
