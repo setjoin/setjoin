@@ -10,6 +10,7 @@ pub mod audit_log_tamper_fence_guard;
 pub mod audit_seal_guard;
 pub mod audit_search_scope_guard;
 pub mod auto_expand_archive;
+pub mod case_export_scope_guard;
 pub mod chat;
 pub mod chat_export;
 pub mod collab_case_hold;
