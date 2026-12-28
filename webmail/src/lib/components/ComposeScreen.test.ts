@@ -762,11 +762,11 @@ describe('ComposeScreen', () => {
 			expect(emailSetMock).not.toHaveBeenCalled();
 			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
 		});
-		it('makes a shared draft read-only without retry after a Save and close lease conflict', async () => {
+		it.each([false, true])('saves a full_access draft and stops after a lease conflict (send_as = %s)', async (sendAs) => {
 			const originalJmapCall = vi.mocked(jmapCall).getMockImplementation();
 			const sharedAccount: DelegatedAccount = {
 				id: '9200', name: 'team@example.test', isReadOnly: false,
-				grants: ['full_access'], sendAsAliases: []
+				grants: sendAs ? ['full_access', 'send_as'] : ['full_access'], sendAsAliases: ['alias@example.test']
 			};
 			const session = {
 				id: 'shared-exit-session', messageId: 'saved-exit-draft', receivedAt: '2030-01-01T00:00:00Z',
@@ -774,6 +774,9 @@ describe('ComposeScreen', () => {
 			};
 			try {
 				getDelegatedAccountsMock.mockResolvedValueOnce([sharedAccount]);
+				vi.mocked(mailboxGet).mockResolvedValueOnce([{
+					id: 'drafts-mb', role: 'drafts', name: 'Drafts', myRights: { mayAddItems: true, maySubmit: sendAs }
+				}]);
 				vi.mocked(emailGet).mockResolvedValueOnce([{ id: session.messageId, receivedAt: session.receivedAt, mailboxIds: {} }]);
 				vi.mocked(jmapCall).mockClear();
 				vi.mocked(jmapCall).mockImplementation(async ([[method, , id]]): Promise<JmapResponse> => {
@@ -786,14 +789,30 @@ describe('ComposeScreen', () => {
 				});
 				openCompose({ accountId: '9200', to: 'recipient@example.test' });
 				unmount = render(ComposeScreen).unmount;
-				await waitFor(() => expect(screen.getByLabelText('From')).toHaveValue('s:9200:as'));
+				const from = screen.getByLabelText('From') as HTMLSelectElement;
+				if (sendAs) {
+					await waitFor(() => expect(from).toHaveValue('s:9200:as'));
+				} else {
+					await screen.findByText(t('compose.mailtip.no_send_as', { address: sharedAccount.name }));
+					expect(from).toHaveValue('');
+					expect(Array.from(from.options).some(option => option.value.startsWith('s:'))).toBe(false);
+					expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+				}
 				// The lease starts only after a real acknowledged first save.
 				vi.useFakeTimers();
 				await editDraft('First subject', 'First body');
+				if (!sendAs) {
+					await fireEvent.keyDown(screen.getByTestId('compose-screen'), { key: 'Enter', ctrlKey: true });
+					expect(emailSetMock).not.toHaveBeenCalled();
+					expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+					expect(composeStore.collectLiveSnapshots()[0].delegateMode).toBeUndefined();
+				}
 				await vi.advanceTimersByTimeAsync(5000);
 				vi.useRealTimers();
 				expect(emailSetMock).toHaveBeenCalledTimes(1);
+				expect(emailSetMock.mock.calls[0][0]?.['draft-1']).toMatchObject({ from: [{ email: sharedAccount.name }] });
 				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
+				expect((screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement).disabled).toBe(!sendAs);
 				expect(vi.mocked(jmapCall).mock.calls.some(([calls]) => calls[0][0] === 'MailDraft/open')).toBe(true);
 				await editDraft('Conflicted subject', 'Conflicted body');
 				await fireEvent.click(screen.getByLabelText('Close'));
@@ -1050,7 +1069,7 @@ describe('ComposeScreen', () => {
 		beforeEach(() => {
 			getDelegatedAccountsMock.mockReset().mockResolvedValue([{
 				id: '9200', name: 'shared@example.test', isReadOnly: false,
-				grants: ['full_access'], sendAsAliases: ['shared@example.test'],
+				grants: ['full_access', 'send_as'], sendAsAliases: ['shared@example.test'],
 			}]);
 		});
 
@@ -1238,7 +1257,7 @@ describe('ComposeScreen', () => {
 			emailSubmissionSetMock.mockClear();
 			getDelegatedAccountsMock.mockResolvedValue([{
 				id: '9200', name: 'team@example.test', isReadOnly: false,
-				grants: ['full_access'], sendAsAliases: ['sales@example.test'],
+				grants: ['full_access', 'send_as'], sendAsAliases: ['sales@example.test'],
 			}]);
 		});
 
@@ -1515,7 +1534,7 @@ describe('ComposeScreen', () => {
 			beforeEach(() => {
 				getDelegatedAccountsMock.mockResolvedValue([{
 					id: '9200', name: 'team@example.test', isReadOnly: false,
-					grants: ['full_access'], sendAsAliases: ['sales@example.test'],
+					grants: ['full_access', 'send_as'], sendAsAliases: ['sales@example.test'],
 				}, {
 					id: '9300', name: 'support@example.test', isReadOnly: true,
 					grants: ['send_on_behalf'], sendAsAliases: [],
@@ -1573,7 +1592,7 @@ describe('ComposeScreen', () => {
 			])('requires reselection after Undo loses the %s grant', async (token, address, mode) => {
 				getDelegatedAccountsMock.mockResolvedValueOnce([{
 					id: '9200', name: 'team@example.test', isReadOnly: false,
-					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
+					grants: ['full_access', 'send_as', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
 				}]);
 				await mount();
 				await advance();
@@ -1593,7 +1612,7 @@ describe('ComposeScreen', () => {
 				unmount?.();
 				getDelegatedAccountsMock.mockResolvedValueOnce([{
 					id: '9200', name: 'team@example.test', isReadOnly: false,
-					grants: ['full_access'], sendAsAliases: [],
+					grants: ['full_access', 'send_as'], sendAsAliases: [],
 				}]);
 				vi.mocked(emailGet).mockResolvedValueOnce([{
 					id: 'stage-1', subject: 'Keep this draft', from: [{ email: 'team@example.test' }],
@@ -1611,6 +1630,22 @@ describe('ComposeScreen', () => {
 				await select('s:9200:as');
 				expect(from()).toHaveValue('s:9200:as');
 				expect(send()).toBeEnabled();
+			});
+
+			it('offers only on-behalf sending when full access accompanies that grant', async () => {
+				getDelegatedAccountsMock.mockResolvedValueOnce([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['stale@example.test'],
+				}]);
+				openCompose({ accountId: '9200', from: 'team@example.test', to: 'recipient@example.test', subject: 'Update' });
+				unmount = render(ComposeScreen).unmount;
+				await waitFor(() => expect(from()).toHaveValue('s:9200:onbehalf'));
+				expect(Array.from(from().options, option => option.value).filter(value => value.startsWith('s:')))
+					.toEqual(['s:9200:onbehalf']);
+				await fireEvent.click(send());
+				await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledOnce());
+				expect(lastEmailCreatePayload()?.from).toEqual([{ email: member.email }]);
+				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).toMatchObject({ delegateMode: 'send_on_behalf' });
 			});
 
 			it('keeps both granted modes and restores the transient editor on Undo', async () => {
@@ -1811,7 +1846,7 @@ describe('ComposeScreen', () => {
 			it.each(['own', 'alias', 'behalf', 'after rejection'])('pins the shared sender after autosave (%s)', async (choice) => {
 				getDelegatedAccountsMock.mockResolvedValueOnce([{
 					id: '9200', name: 'team@example.test', isReadOnly: false,
-					grants: ['full_access', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
+					grants: ['full_access', 'send_as', 'send_on_behalf'], sendAsAliases: ['sales@example.test'],
 				}]);
 				await mount();
 				await advance();
@@ -2305,7 +2340,7 @@ describe('ComposeScreen', () => {
 				id: '9200',
 				name: 'shared@test.local',
 				isReadOnly: true,
-				grants: ['full_access'],
+				grants: ['send_as'],
 				sendAsAliases: ['sales@test.local'],
 			}]);
 			openCompose({

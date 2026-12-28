@@ -423,7 +423,7 @@ export interface DelegatedAccount {
   isReadOnly: boolean;
   /** Raw mailbox_delegates.permission values (read|send_as|send_on_behalf|full_access). */
   grants: string[];
-  /** Aliases on this mailbox, exposed only for send_as/full_access delegates. */
+  /** Only an explicit send_as grant makes these aliases available. */
   sendAsAliases: string[];
 }
 
@@ -440,12 +440,13 @@ export async function getDelegatedAccounts(discovery?: JmapSession): Promise<Del
       delegateGrants?: string[];
       sendAsAliases?: string[];
     };
+    const grants = Array.isArray(vendor.delegateGrants) ? vendor.delegateGrants : [];
     out.push({
       id,
       name: acct.name,
       isReadOnly: acct.isReadOnly ?? true,
-      grants: vendor.delegateGrants ?? [],
-      sendAsAliases: vendor.sendAsAliases ?? [],
+      grants,
+      sendAsAliases: grants.includes("send_as") && Array.isArray(vendor.sendAsAliases) ? vendor.sendAsAliases : [],
     });
   }
   return out;

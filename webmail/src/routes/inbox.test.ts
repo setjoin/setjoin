@@ -1374,8 +1374,15 @@ describe('Inbox action receipts and lifetimes', () => {
 		},
 	);
 
-	it.each(['send_as', 'send_on_behalf', 'full_access'])('requires sender selection for a %s reply', async grant => {
-		await inbox('delegated-reply', 'inbox', grant);
+	it.each(['send_as', 'send_on_behalf', 'full_access'])('opens the full composer for a %s reply draft', async grant => {
+		const { container } = await inbox('delegated-reply', 'inbox', grant);
+		const strip = container.querySelector('.sj-inbox__shared-strip');
+		if (grant === 'full_access') {
+			expect(strip).toHaveTextContent('Full access');
+			expect(strip).not.toHaveTextContent(/Can send/);
+		} else {
+			expect(strip).toHaveTextContent(grant === 'send_as' ? 'Can send as' : 'Can send on behalf');
+		}
 		await open();
 		expect(document.querySelector('.sj-reading-body__reply textarea')).toBeNull();
 		expect(screen.getByRole('button', { name: 'Reply' })).toBeEnabled();

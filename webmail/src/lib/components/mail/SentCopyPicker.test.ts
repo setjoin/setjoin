@@ -98,7 +98,7 @@ describe('Sent copy picker in Compose', () => {
 	});
 
 	it('clears shared tags during personal reload and keeps shared filing recovery live', async () => {
-		const team = { id: 'team', name: 'team@example.test', isReadOnly: false, grants: ['full_access'], sendAsAliases: [] };
+		const team = { id: 'team', name: 'team@example.test', isReadOnly: false, grants: ['full_access', 'send_as'], sendAsAliases: [] };
 		vi.mocked(getDelegatedAccounts).mockResolvedValueOnce([team]);
 		const discovery = await loadSession();
 		discovery.accounts.team = {

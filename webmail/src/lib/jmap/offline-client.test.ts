@@ -15,7 +15,7 @@ const delegatedOwner = { v: 2, origin: 'https://mail.test', userId: 17, mailboxI
 // Match the paired discovery emitted by the server. The real grant parser
 // has its own tests in personalSession.test.ts. These fixtures let the
 // dispatcher see different initial and fresh grants for the same account.
-function discovery(primary = '71', grants = ['full_access']): JmapSession {
+function discovery(primary = '71', grants = ['full_access', 'send_as']): JmapSession {
 	const name = 'member' + primary + '@mail.test';
 	return {
 		apiUrl: 'https://mail.test/jmap', username: name, state: 'fixture',
@@ -27,7 +27,7 @@ function discovery(primary = '71', grants = ['full_access']): JmapSession {
 				name: 'shared@mail.test', isPersonal: false, isReadOnly: !grants.includes('full_access'),
 				accountCapabilities: {
 					[mail]: {}, [vendor]: { delegateGrants: grants },
-					...(grants.some(g => ['full_access', 'send_as', 'send_on_behalf'].includes(g)) ? { [submission]: {} } : {}),
+					...(grants.some(g => g === 'send_as' || g === 'send_on_behalf') ? { [submission]: {} } : {}),
 				},
 			},
 		},
@@ -79,7 +79,7 @@ vi.mock('$lib/offline/personalSession', async () => {
 			const caps = account.accountCapabilities;
 			const rights = (caps[vendor] as { delegateGrants?: unknown } | undefined)?.delegateGrants;
 			if (!caps[mail] || !Array.isArray(rights)) return false;
-			return send ? !!caps[submission] && rights.some(g => ['full_access', 'send_as', 'send_on_behalf'].includes(g))
+			return send ? !!caps[submission] && rights.some(g => g === 'send_as' || g === 'send_on_behalf')
 				: !account.isReadOnly && rights.includes('full_access');
 		}),
 		notifyIssueChange: vi.fn(),
@@ -902,7 +902,7 @@ describe('personal offline mutations', () => {
 			await offline.emailSubmissionSet({ send: { emailId: '612' } }, target);
 			const [edit, send] = db._actionQueue;
 			await offline.emailSet(null, null, ['613']);
-			const fresh = discovery('71', mode === 'read' || mode === 'send_as' ? [mode] : ['full_access']);
+			const fresh = discovery('71', mode === 'read' || mode === 'send_as' ? [mode] : undefined);
 			if (mode === 'removed') delete fresh.accounts[target];
 			if (mode === 'malformed') fresh.accounts[target].accountCapabilities[vendor] = { delegateGrants: 'full_access' };
 			if (mode === 'missing submission capability') delete fresh.accounts[target].accountCapabilities[submission];
