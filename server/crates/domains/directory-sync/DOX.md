@@ -7,27 +7,30 @@ unknown properties on closed requests and nulls in required values.
 
 ## Slice ownership
 
-All 31 F02 inventory entries belong to exactly one of four slices.
+All 31 F02 routes belong to one active slice each. Disabled handlers still check permissions.
 
-- **`ad-admin` (slice 1, this crate, 8 routes, ON):** `GET /admin/ad/config`,
-  `GET /admin/ad/sync-log`, `GET /admin/ad/conflicts`,
-  `POST /admin/ad/conflicts/{id}/resolve`, `POST /admin/ad/conflicts/resolve-all`,
-  `GET|PUT /admin/ad/field-policy`, `POST /admin/ad/principal`.
-- **`ad-runtime` (#381, 4 routes, ON):** `PUT /admin/ad/config`, `POST /admin/ad/test-connection`,
-  `POST /admin/ad/sync`, `GET /admin/ad/health` and the `ad-sync` worker, moved together
-  (see AD runtime below). The gateway resolves YAML/environment enablement at
-  startup (#414). Disabled handlers still apply the route permissions.
-- **`ldap-runtime` (#284/#380, 7 routes, ON):** all `/admin/ldap/*` routes
-  (`GET|PUT config`, `GET sync-log`, `POST test-connection`, `GET preview`, `POST sync`,
-  `GET health`) and the `ldap-sync` worker, moved together (see LDAP runtime below).
-- **`scim` (#375, 12 routes, ON):** the root-pinned `/scim/v2/*` routes (see SCIM below).
+- **`ad-admin`** (8 under `/admin/ad/`) covers `GET config`, `GET sync-log`, `GET conflicts`,
+  `POST conflicts/{id}/resolve`, `POST conflicts/resolve-all`, `GET|PUT field-policy`
+  and `POST principal`.
+- **`ad-runtime`** (#381, 4 under `/admin/ad/`) owns `PUT config`, `POST test-connection`,
+  `POST sync`, `GET health` and the `ad-sync` worker.
+- **`ldap-runtime`** (#284/#380, 7 under `/admin/ldap/`) owns `GET|PUT config`, `GET sync-log`,
+  `POST test-connection`, `GET preview`, `POST sync`, `GET health` and the `ldap-sync` worker.
+- **`scim`** (#375) owns all 12 root-pinned `/scim/v2/*` routes.
 
 ## Address book segmentation
 
-[`AbpSegment`](src/abp_segmentation.rs) evaluates a trusted snapshot in memory
-(EX13-18 Stage A, #1566, refs #1548). No protocol handlers are wired in this stage.
-Resolve the viewer's authenticated tenant and current policy assignment before
-search, counts, paging or export. A resolution error must stop the operation.
+[`AbpAssignmentGuard`](src/abp_assignment_guard.rs) wraps the Stage A
+[`AbpSegment`](src/abp_segmentation.rs) in memory (EX13-18 Stage B, #1566, refs #1548).
+Protocol handlers remain unwired. For LDAP, NSPI, OAB and EAS, resolve the authenticated viewer
+against one live tenant revision before search, counts, paging or export. Recheck
+tenant, user, ABP, GAL, room list, OAB and generation on reuse. Stop on any error.
+
+Each changed mailbox row (ABP, hidden or disabled) advances the tenant generation
+once. Identical rows preserve it. Hidden or disabled viewers lose access.
+Overflow closes the guard. The host must persist changes and generation together,
+rebuild at a new generation on catalog, membership or inventory changes and
+exclude disabled recipients from the same revision.
 
 Only visible members of the enabled tenant-local GAL qualify. Room, address
 and offline lists additionally require membership in the selected enabled list.
@@ -194,8 +197,8 @@ old-password proof bind + RFC 3062 `PasswordModify` for `#301`, `Sscanf("%d")` s
 `userAccountControl` (unparsable is an error) and `uSNChanged` (unparsable skips the entry),
 manager GUID lookups in chunks of 100). `config`: shared `EnvConfig`, `enabled_from_env`,
 `escape_like_prefix`, `decrypt_env_password`, `decode_prefixed_rows`, `resolve_ad_config`,
-`AdPasswordWriteback`, and on-demand `AdWriteback` (`#301`, shared by gateway `AdRuntime`/`LdapRuntime`
-and `setjoin-auth`/`setjoind`). `SystemResolver` is hickory-resolver on
+`AdPasswordWriteback`, and on-demand `AdWriteback` (`#301`, shared by gateway
+`AdRuntime`/`LdapRuntime` and `setjoin-auth`/`setjoind`). `SystemResolver` is hickory-resolver on
 `/etc/resolv.conf`; `NameServerResolver` asks one server (tests).
 
 All AD jobs use the identity source `legacy:ad` and the shared worker adapter in
@@ -213,39 +216,31 @@ per request/tick): not enabled means no worker; no `ad_sync_` rows (matched lite
 undecryptable, #183); a row set without `ad_sync_domain` means no worker; discovery failure means
 no worker plus an error (`PUT config` answers `500 saved AD config but could not activate it`).
 Unparsable `uSNChanged` (logged and skipped) and `userAccountControl` (logged fail-closed error)
-include the entry DN (#183). Enabled is Go's resolved `feature.ad_sync`, which pins to
-`ad.sync_enabled` (env `AD_SYNC_ENABLED`) so the database toggle never matters.
-The gateway resolves YAML/environment before wiring it (#414), and keeps disabled
-handlers native; their worker is absent, as in Go.
+include the entry DN (#183). `feature.ad_sync` follows `ad.sync_enabled`
+(`AD_SYNC_ENABLED`). The database toggle has no effect. Disabled AD has no worker.
 
-AD configuration uses the shared `ldap::admin::put_config` with `Kind::Ad`
-and description `AD sync config`. Health uses `health_for(.., "ad")`.
+AD uses `ldap::admin::put_config` with `Kind::Ad` and description `AD sync config`,
+plus `health_for(.., "ad")`. Order SRV targets by priority and weight.
 
-`RUST_WORKERS_ON` accepts `ad-sync`, `ad-toggle-observer`, `identity-toggle-observer`
-and `identity-metrics`. AD sync and its toggle observer need `AD_SYNC_ENABLED=true`
-and `DB_DSN`.
-`ad-sync` runs `AdRuntime::run_until` (reload, cycle, wait the interval, wake on config
-save or observer). The observers listen on `config_changed` over `DB_DIRECT_DSN`
-(`observers::run_observer`; Go's keys: reload hints, `feature.ad_sync`,
-`feature.identity_model_v2`, `identity.source.<id>`); the AD one wakes the AD loop, the
-identity one signals the `Notify` the catalog runtime waits on (see Catalog runtime below; with
-`identity-source-runtime` also Rust's, `identity-toggle-observer` is safe to switch off in Go).
-`identity-metrics` is computed on every `/metrics` scrape by the
-static surface, so it has no task.
-
-Order SRV targets by priority and weight. Retry discovery on each request and tick.
+`RUST_WORKERS_ON` accepts four AD and identity keys. Both `ad-sync` and
+`ad-toggle-observer` require `AD_SYNC_ENABLED=true` and `DB_DSN`. The worker runs
+`AdRuntime::run_until` (reload, cycle, wait for interval, save or observer).
+The AD observer wakes this loop and `identity-toggle-observer` signals the catalog
+runtime's `Notify`. Both use `observers::run_observer` on `DB_DIRECT_DSN` for
+`config_changed` reload hints, `feature.ad_sync`, `feature.identity_model_v2` and
+`identity.source.<id>`. The static surface computes `identity-metrics` on each
+`/metrics` scrape without a task.
 
 Run `cargo test -p setjoind --test suite_serial_platform -- ad_runtime:: --test-threads=1`
-with an isolated PostgreSQL database and permission to bind `127.0.0.1:636`.
-The tests exercise the gateway and scheduled worker using a loopback LDAPS peer
-and an ephemeral DNS SRV service. They check every request, operation sequence,
-account, link, quarantine, log, audit, configuration and committed cursor.
-Use the lane database wrapper to isolate the shared AD source and configuration.
+with the lane database wrapper for isolated PostgreSQL and LDAPS on `127.0.0.1:636`.
+Loopback LDAPS and ephemeral DNS SRV tests check gateway and worker requests,
+operation order, accounts, links, quarantine, logs, audit, config and committed cursors.
 
 ## Gateway configuration (#414)
 
-The executable resolves `SETJOIN_CONFIG` before building AD/LDAP/SCIM adapters.
-SCIM registration and AD enablement are boot settings. AD handlers stay registered when disabled. On-demand LDAP clients read stored `ldap_sync_*` settings. Config reload leaves running workers in place.
+Resolve YAML/environment (`SETJOIN_CONFIG`) before building adapters. Boot fixes SCIM
+registration and AD enablement. Disabled AD handlers stay registered. LDAP reads
+stored `ldap_sync_*` settings on demand. Reload preserves running workers.
 
 ## Security fix: field policy read needs reach (#510, #376)
 

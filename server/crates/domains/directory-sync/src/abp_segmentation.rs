@@ -196,6 +196,10 @@ pub struct AbpSegment<'a> {
 }
 
 impl<'a> AbpSegment<'a> {
+    pub(super) fn policy(&self) -> &AddressBookPolicy {
+        self.policy
+    }
+
     /// Both tenant and assignment must come from authenticated server state.
     pub fn resolve(
         tenant_id: i64,
