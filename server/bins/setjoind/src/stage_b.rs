@@ -119,7 +119,7 @@ impl Endpoint {
             .strip_prefix("/api")
             .filter(|p| p.starts_with('/'))
             .unwrap_or(path);
-        if path.starts_with(erp::PREFIX) {
+        if erp::recognizes(path) {
             return Some(Self::Erp);
         }
         if !path.starts_with("/pdfset/") && !path.starts_with("/admin/") && !path.contains('%') {

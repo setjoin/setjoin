@@ -33,6 +33,24 @@ pub trait ErpHost: Send + Sync + 'static {
 
 struct ErpRoute<H>(TxFactory, Arc<ErpHttpRouter>, Arc<H>);
 
+pub(super) fn recognizes(path: &str) -> bool {
+    if path.starts_with(PREFIX) {
+        return true;
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let cleaned = format!("/{}", parts.join("/"));
+    cleaned.starts_with(PREFIX)
+}
+
 pub(super) fn bind(factory: TxFactory, router: ErpHttpRouter, host: impl ErpHost) -> Handler {
     Arc::new(ErpRoute(factory, Arc::new(router), Arc::new(host)))
 }
@@ -307,7 +325,13 @@ mod tests {
 
     #[tokio::test]
     async fn double_slash_does_not_redirect_to_a_reducer() {
-        assert_malformed_paths_closed(&["/erp//erp_company_create"]).await;
+        assert_malformed_paths_closed(&[
+            "/erp//erp_company_create",
+            "//erp/erp_company_create",
+            "/erp/./erp_company_create",
+            "/x/../erp/erp_company_create",
+        ])
+        .await;
     }
 
     #[tokio::test]
