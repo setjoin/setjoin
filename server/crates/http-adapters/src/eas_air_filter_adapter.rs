@@ -415,9 +415,9 @@ fn decode(bytes: &[u8]) -> Result<Batch<'_>> {
     if previous == SyncKey(0) && get_changes == Some(true) {
         return Err(BAD);
     }
-    // SyncCommand cannot carry a destination. Never downgrade a requested
-    // move to a destructive delete, regardless of field order.
-    if deletes_as_moves == Some(true)
+    // [MS-ASCMD] §2.2.3.42 defaults to moving to Deleted Items. SyncCommand
+    // cannot carry a destination, so require an explicit zero for deletion.
+    if deletes_as_moves.unwrap_or(true)
         && commands.iter().any(|cmd| {
             matches!(
                 cmd,
@@ -785,16 +785,14 @@ fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
         None if truncated => &[],
         None => return Err(BAD),
     };
+    // ItemSnapshot has no trusted S/MIME classification.
+    let mime_allowed = options.mime_support == air::MimeSupport::All
+        && options.body_type != Some(air::BodyType::PlainText);
     let len = match (inline(kind.ok_or(BAD)?)?, data) {
         ("1", [Node::Text(s)]) if s.len() <= wbxml::MAX_BODY_BYTES && !s.contains('\0') => s.len(),
         ("1", []) => 0,
-        // ItemSnapshot has no trusted S/MIME classification.
-        ("4", [Node::Opaque(bytes)])
-            if options.mime_support == air::MimeSupport::All
-                && options.body_type != Some(air::BodyType::PlainText) =>
-        {
-            bytes.len()
-        }
+        ("4", [Node::Opaque(bytes)]) if mime_allowed => bytes.len(),
+        ("4", []) if truncated && mime_allowed => 0,
         _ => return Err(BAD),
     };
     let len = u32::try_from(len).map_err(|_| BAD)?;
@@ -1978,32 +1976,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collection_flags_are_singletons_and_moves_never_become_deletes() -> TestResult {
+    async fn collection_flags_are_singleton_bits() -> TestResult {
         let (store, ctx) = fixture()?;
         hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
         let key = initialize(&ctx, "in").await?;
         let loads = store.loads.load(Ordering::SeqCst);
-        let delete = node(0, DELETE, vec![value(SERVER_ID, "other")]);
-        let commands = node(0, COMMANDS, vec![delete]);
         for extras in [
             vec![value(GET_CHANGES, "2")],
             vec![value(GET_CHANGES, "1"), node(0, GET_CHANGES, vec![])],
             vec![value(DELETES_AS_MOVES, "true")],
             vec![value(DELETES_AS_MOVES, "0"); 2],
-            vec![commands.clone(), node(0, DELETES_AS_MOVES, vec![])],
-            vec![value(DELETES_AS_MOVES, "1"), commands.clone()],
         ] {
             run(&ctx, "in", batch("in", key, extras)?, 400).await?;
         }
         assert_eq!(store.loads.load(Ordering::SeqCst), loads);
         assert_eq!(checkpoint(&ctx)?.item_key("in"), key);
-        let extras = vec![
-            value(DELETES_AS_MOVES, "0"),
-            commands,
-            value(GET_CHANGES, "1"),
-        ];
-        run(&ctx, "in", batch("in", key, extras)?, 200).await?;
-        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_and_soft_delete_require_explicit_deletes_as_moves_zero() -> TestResult {
+        for tag in [DELETE, SOFT_DELETE] {
+            let (store, ctx) = fixture()?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, "in").await?;
+            let loads = store.loads.load(Ordering::SeqCst);
+            let delete = node(0, tag, vec![value(SERVER_ID, "other")]);
+            let commands = node(0, COMMANDS, vec![delete]);
+            for extras in [
+                vec![commands.clone()],
+                vec![commands.clone(), node(0, DELETES_AS_MOVES, vec![])],
+                vec![value(DELETES_AS_MOVES, "1"), commands.clone()],
+            ] {
+                run(&ctx, "in", batch("in", key, extras)?, 400).await?;
+            }
+            assert_eq!(store.loads.load(Ordering::SeqCst), loads);
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(checkpoint(&ctx)?.item_key("in"), key);
+            let extras = vec![
+                commands,
+                value(DELETES_AS_MOVES, "0"),
+                value(GET_CHANGES, "1"),
+            ];
+            run(&ctx, "in", batch("in", key, extras)?, 200).await?;
+            assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        }
         Ok(())
     }
 
@@ -2127,6 +2144,7 @@ mod tests {
                     (vec![command, mark_read("other")], 1)
                 };
                 let fields = vec![
+                    value(DELETES_AS_MOVES, "0"),
                     node(0, OPTIONS, vec![value(0x18, "1"), value(0x1b, "0")]),
                     node(0, COMMANDS, commands),
                 ];
@@ -2188,6 +2206,7 @@ mod tests {
                 "in",
                 key,
                 vec![
+                    value(DELETES_AS_MOVES, "0"),
                     value(WINDOW_SIZE, "1"),
                     node(0, OPTIONS, vec![value(0x1b, conflict)]),
                     node(0, COMMANDS, vec![edit, remove]),
@@ -2290,13 +2309,8 @@ mod tests {
             vec![delete.clone(); 2],
             vec![delete; sync::MAX_SYNC_COMMANDS + 1],
         ] {
-            run(
-                &ctx,
-                "people",
-                batch("people", people, vec![node(0, COMMANDS, commands)])?,
-                400,
-            )
-            .await?;
+            let fields = vec![value(DELETES_AS_MOVES, "0"), node(0, COMMANDS, commands)];
+            run(&ctx, "people", batch("people", people, fields)?, 400).await?;
         }
         assert_eq!(checkpoint(&ctx)?.high_water(), people);
         assert_eq!(store.writes.load(Ordering::SeqCst), 0);
@@ -2342,6 +2356,32 @@ mod tests {
 
     fn property(page: u8, tag: u8, s: &str) -> Node<'_> {
         node(page, tag, vec![Node::Text(s)])
+    }
+
+    #[test]
+    fn truncated_mime_can_omit_data_for_a_zero_byte_prefix() {
+        let body = |truncated| Element {
+            page: 17,
+            tag: 0x0a,
+            children: vec![
+                property(17, 0x06, "4"),
+                property(17, 0x0c, "64"),
+                property(17, 0x0d, truncated),
+            ],
+        };
+        let mut options = air::SyncOptions {
+            mime_support: air::MimeSupport::All,
+            body_type: Some(air::BodyType::Mime),
+            truncation_size: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(server_body(&body("1"), options), Ok(()));
+        assert_eq!(server_body(&body("0"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::PlainText);
+        assert_eq!(server_body(&body("1"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::Mime);
+        options.mime_support = air::MimeSupport::SmimeOnly;
+        assert_eq!(server_body(&body("1"), options), Err(BAD));
     }
 
     #[test]
