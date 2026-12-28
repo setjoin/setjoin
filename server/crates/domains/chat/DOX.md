@@ -14,6 +14,11 @@ The three adapters serve specific registrations. Presence uses the shared WebSoc
 
 The `suite_chat` integration target starts the real host on loopback with disposable PostgreSQL data. Its `chat_admin`, `chat_channels` and `chat_messages` tests compare HTTP status, headers, decoded values or original bytes and framing. Each step checks both principals' rows, an unchanged set of operation receipts, channel and admin audit chains, and ordered notifications. Tests exercise first and repeated requests separately. Object tests use a local HTTP peer that verifies each signed request.
 
+The [DM export test](../../../bins/setjoind/tests/dm_dlp_export_e2e.rs) in
+`suite_chat` mints principals from live PostgreSQL grants before checking
+revision evidence, case authority, DLP and domain isolation. The
+[in-memory DM tests](tests/dm_dlp_export_e2e.rs) cover retention and federation.
+
 ## Authority and transactions
 
 Authenticate with shared authz. Actor identity comes from the verified user regardless of request body, path or query parameters. Resource IDs and participant IDs select targets. The request pool uses the constrained application role. End-user reads use scoped read-only transactions. Scoped writes use the real primary mailbox, the verified actor and `app.current_user_id`. Chat writes, including unfurl claims, cache writes and preview updates, leave operation receipts unchanged.
