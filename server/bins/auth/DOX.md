@@ -472,10 +472,11 @@ defines authorization, authenticated completion, callback capabilities,
 one-shot digest binding and commit publication.
 
 The [code flow](src/oidc.rs) accepts an omitted, empty or `query` response mode.
-Other modes return `invalid_request` with state, in the fragment only for
+Other modes return `invalid_request` with any nonempty state, in the fragment only for
 `fragment`. Like `prompt=login`, `max_age=0` requires fresh login. Silent
-requests then return `login_required`. Both consent steps compare `auth_time`
-with the request creation second. Positive age limits still expire during consent.
+requests then return `login_required`. Both consent steps use a positive
+`auth_time`, falling back to `iat`. Login in the request creation second
+qualifies as fresh. Positive age limits still expire during consent.
 
 OIDC RP startup (#340) uses `OIDC_ENABLED` (YAML `oidc.enabled`, default
 false), independent of the OP switch. GET and HEAD on the gateway link

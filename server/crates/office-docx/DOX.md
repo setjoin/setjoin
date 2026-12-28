@@ -711,8 +711,8 @@ replaces only `word/document.xml`.
   in document order outside inherited content locks. Refresh of an editable
   field fails when a locked heading needs a new bookmark. Reserve names
   across bookmarks, hyperlink anchors and field references, including
-  split instructions and uncached targets. Compare trimmed names with
-  ASCII case folding.
+  split instructions and uncached targets. Reservations and duplicate checks
+  trim names and fold ASCII case. Bookmark lookup still uses exact names.
   Each heading carries a physical page index and a displayed page number.
   Missing, broken, conflicting or stale results identify the field,
   paragraph and XML byte offset. `input_diagnostics` preserves original
@@ -728,8 +728,9 @@ replaces only `word/document.xml`.
   32 TOCs, 20,000 total entries, levels 1 through 9, 4,096 instruction
   bytes per field, 256 caller mappings and eight pagination passes.
   Complex TOCs must occupy dedicated consecutive paragraphs, optionally
-  inside a block content control. Unsupported switches, unrelated complex
-  fields, tables and unsupported section breaks fail closed. Style
+  inside a block content control. Preserve supported outer DATE, REF and SEQ
+  fields. Unsupported switches or fields, tables and unsupported section
+  breaks fail closed. Style
   inheritance, theme formatting and native Word layout remain unverified.
 
 `tests/toc_b05.rs` exercises synthetic DOCX edits, reflow of a multi-page
@@ -983,7 +984,7 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   punctuation). Unsafe schemes (`javascript:`, `data:`, `file:`, `vbscript:`,
   `ftp:`), spaces and control bytes are rejected/ignored; PDF literal delimiters
   (`\`, `(`, `)`) are escaped to prevent PDF injection.
-  Detect links across a paragraph. Each visible line fragment on a selected
+  Detect links across runs and soft wraps up to a hard break. Each visible line fragment on a selected
   page links to the full target. Explicit labels suppress overlapping
   automatic links and exclude surrounding text from the annotation rectangle.
 

@@ -664,7 +664,9 @@ The standalone D03 model can check both with `validate_objects`.
   from reserved time-node IDs only for sequences matching the writer's
   structure. Validate both axes of scale presets. Accept either
   `repeatCount` in thousandths or `repeatDur` in milliseconds for 1–100
-  whole cycles, counting both halves of a reversing pulse. Reject conflicting
+  whole cycles, counting both halves of a reversing pulse. The parser caps
+  `repeatDur` at 3,600,000 ms. A complete `TimelinePlan` also has a separate
+  3,600,000 ms limit. Reject conflicting
   or partial repeats. After-previous followers start after the full repeated
   span. `TimingXml::parse` and
   `with_timeline` support standalone round trips. Edits replace only
