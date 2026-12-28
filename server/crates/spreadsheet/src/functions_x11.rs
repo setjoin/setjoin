@@ -1,4 +1,4 @@
-//! X11 scalar text functions. See DOX.md for the fixed compatibility profile.
+//! X11 text functions. See DOX.md for the fixed compatibility profile.
 //! Offsets are UTF-16 units or DBCS positions, never UTF-8 byte indices.
 
 use crate::eval::{EvalContext, Value, ERR_NA, ERR_NAME, ERR_VALUE};
@@ -86,9 +86,21 @@ pub(crate) fn evaluate(
             return Ok(Value::Bool(text(left, ctx)? == text(right, ctx)?));
         }
         "LEN" | "LENB" => {
-            let [value] = arguments(args)?;
-            let s = text(value, ctx)?;
-            return Ok(Value::Number(Units::for_name(name).length(&s) as f64));
+            let [mut value] = arguments(args)?;
+            let units = Units::for_name(name);
+            let length = |s: String| Value::Number(units.length(&s) as f64);
+            // Map computed arrays in place. Direct ranges retain scalar coercion.
+            if let ("LEN", Value::Array { values, .. }) = (name, &mut value) {
+                for slot in values {
+                    if !ctx.charge(1) {
+                        return Err(invalid());
+                    }
+                    let item = std::mem::replace(slot, Value::Empty);
+                    *slot = text(item, ctx).map(length).unwrap_or_else(Value::Error);
+                }
+                return Ok(value);
+            }
+            return text(value, ctx).map(length);
         }
         "LEFT" | "LEFTB" | "RIGHT" | "RIGHTB" => {
             if args.len() == 1 {
@@ -438,4 +450,42 @@ fn narrow(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CellAddr, CellValue, Workbook};
+
+    #[test]
+    fn len_spills_textsplit_lengths_and_preserves_padding_errors() -> crate::Result<()> {
+        let mut book = Workbook::new();
+        let anchor = CellAddr::from_a1("A1")?;
+        book.set_formula(0, anchor, r#"=LEN(TEXTSPLIT("red,blue",","))"#)?;
+        book.set_formula(
+            0,
+            CellAddr::from_a1("A3")?,
+            r#"=LEN(TEXTSPLIT("😀,;x",",",";"))"#,
+        )?;
+        book.recalculate()?;
+
+        assert_eq!(
+            book.spill_range(0, anchor).map(|s| (s.rows, s.cols)),
+            Some((1, 2))
+        );
+        for (cell, expected) in [
+            ("A1", CellValue::Number(3.0)),
+            ("B1", CellValue::Number(4.0)),
+            ("A3", CellValue::Number(2.0)),
+            ("B3", CellValue::Number(0.0)),
+            ("A4", CellValue::Number(1.0)),
+            ("B4", CellValue::Error("#N/A".into())),
+        ] {
+            assert_eq!(
+                book.effective_value(0, CellAddr::from_a1(cell)?),
+                Some(&expected),
+                "{cell}"
+            );
+        }
+        Ok(())
+    }
 }
