@@ -77,6 +77,11 @@ interface SpaceWire {
 	aclMode: 'acl';
 	aclEpoch: number;
 }
+/** Use the same file node and reconciled epoch for every HEAD and PUT in a save. */
+export interface ChunkUploadBinding {
+	readonly target: number;
+	readonly aclEpoch: string | number;
+}
 interface TreeNodeWire {
 	id: number;
 	parentId: number | null;
@@ -280,17 +285,37 @@ export class DriveHttp {
 		return okJson<SpaceWire[]>(res);
 	}
 
+	private chunkUrl(spaceId: number, sha256: string, binding?: ChunkUploadBinding): string {
+		const qs = new URLSearchParams({ space: String(spaceId) });
+		// Only legacy uploads omit the pair. Never downgrade a malformed binding.
+		if (binding !== undefined) {
+			const { target, aclEpoch } = binding;
+			const epoch = String(aclEpoch);
+			if (
+				!Number.isSafeInteger(target) || target <= 0 ||
+				(typeof aclEpoch !== 'string' && !Number.isSafeInteger(aclEpoch)) ||
+				!/^(0|[1-9]\d{0,18})$/.test(epoch) ||
+				(epoch.length === 19 && epoch > '9223372036854775807')
+			) {
+				throw new Error('Invalid Drive chunk upload binding');
+			}
+			qs.set('target', String(target));
+			qs.set('aclEpoch', epoch);
+		}
+		return this.url(`/chunks/${encodeURIComponent(sha256)}?${qs.toString()}`);
+	}
+
 	/** I-4 anti-oracle existence probe: true only if the chunk exists AND the
 	 *  caller can prove possession — 404 is the expected "not yet uploaded" case. */
-	async headChunk(spaceId: number, sha256: string): Promise<boolean> {
-		const res = await this.fetchFn(this.url(`/chunks/${sha256}?space=${spaceId}`), { method: 'HEAD' });
+	async headChunk(spaceId: number, sha256: string, binding?: ChunkUploadBinding): Promise<boolean> {
+		const res = await this.fetchFn(this.chunkUrl(spaceId, sha256, binding), { method: 'HEAD' });
 		if (res.status === 404) return false;
 		if (!res.ok) return throwProblem(res);
 		return true;
 	}
 
-	async pushChunk(spaceId: number, sha256: string, bytes: Uint8Array): Promise<void> {
-		const res = await this.fetchFn(this.url(`/chunks/${sha256}?space=${spaceId}`), {
+	async pushChunk(spaceId: number, sha256: string, bytes: Uint8Array, binding?: ChunkUploadBinding): Promise<void> {
+		const res = await this.fetchFn(this.chunkUrl(spaceId, sha256, binding), {
 			method: 'PUT',
 			headers: { 'Content-Type': 'application/octet-stream' },
 			body: bytes as unknown as BodyInit,

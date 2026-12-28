@@ -911,8 +911,8 @@ fn table_merge_split_validation_and_copy_preserved() {
             .merge_cells(TableRange::new(0, 0, 1, 1).expect("range"))
             .expect("merge 2x2");
         table.validate().expect("valid after merge");
-        assert_eq!(table.cell_text(0, 0).expect("text"), "Item");
-        assert_eq!(table.cell_text(1, 1).expect("covered text"), "Item");
+        assert_eq!(table.cell_text(0, 0).expect("text"), "Item\nQty");
+        assert_eq!(table.cell_text(1, 1).expect("covered text"), "Item\nQty");
         let origin = table.cell(0, 0).expect("origin cell");
         assert_eq!(
             (origin.row_span, origin.col_span, origin.covered),

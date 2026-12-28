@@ -633,7 +633,9 @@ export class EmailActionStore {
 		// A closed pane may not initiate a new submission. Once submitted,
 		// settle the original mailbox's receipt independently of selection.
 		const preparing = () => scope.current() && (paneCurrent?.() ?? true);
-		const toAddr = email.from?.[0]?.email || '';
+		const toAddr = email.replyTo?.map((addr) => addr?.email?.trim()).find(Boolean)
+			|| email.from?.[0]?.email?.trim();
+		const recipients = toAddr ? [{ email: toAddr }] : [];
 		const draftsMb = this.host.mailboxes.find((m) => m.role === 'drafts');
 		const subject = email.subject?.startsWith('Re:')
 			? email.subject
@@ -647,7 +649,7 @@ export class EmailActionStore {
 			mailboxIds: draftsMb ? { [draftsMb.id]: true } : {},
 			...(policy.kind === 'advisory' && policy.label !== 'normal' ? { sensitivity: policy.label } : {}),
 			...(selfEmail ? { from: [{ email: selfEmail }] } : {}),
-			to: toAddr ? [{ email: toAddr }] : [],
+			to: recipients,
 			subject,
 			inReplyTo: email.id,
 			bodyValues: { text: { value: text, partId: 'text' } },
@@ -667,7 +669,7 @@ export class EmailActionStore {
 				emailId: replyId,
 				envelope: {
 					mailFrom: { email: selfEmail || 'unknown@unknown' },
-					rcptTo: toAddr ? [{ email: toAddr }] : [],
+					rcptTo: recipients,
 				},
 				onSendUndoWindowSeconds: 5,
 			},

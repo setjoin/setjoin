@@ -246,15 +246,33 @@ function admitConfiguredDriveOrigin(
 
 // IPC handlers are process-wide singletons — ipc.ts's registeredChannels set
 // throws on re-registration (by design, to catch copy-paste collisions).
-// createWindow() re-runs from the 'activate' handler whenever macOS
-// reactivates the app with zero windows open, so handler registration must run
-// once at init, not per window (C6, 2026-07-11 codebase review). currentWindow
+// Both the tray and macOS activation can recreate the window, so handlers
+// register once per process (C6, 2026-07-11 codebase review). currentWindow
 // tracks the live window for handlers (pickFilePath's dialog parent) that need
 // "whichever window is open now" — the window live when handlers were first
 // registered may since have closed.
 let ipcHandlersRegistered = false;
 let currentWindow: BrowserWindow | undefined;
 let mamLifecycleOwner: MamLifecycleOwner | undefined;
+
+const openWebmailLabel: Record<TrayLocale, string> = {
+	en: "Open Webmail",
+	de: "Webmail öffnen",
+	zh: "打开网页版邮箱",
+};
+
+function openWebmail(): void {
+	if (mirrorShutdown) return;
+	const win = currentWindow;
+	if (!win || win.isDestroyed()) {
+		createWindow();
+		return;
+	}
+	if (win.isMinimized()) win.restore();
+	win.show();
+	win.focus();
+}
+
 function renderTrayMenu(status: DriveMirrorStatus): void {
 	if (!tray) return;
 	const strings = TRAY_STRINGS[trayLocale];
@@ -270,6 +288,7 @@ function renderTrayMenu(status: DriveMirrorStatus): void {
 		Menu.buildFromTemplate([
 			{ label, enabled: false },
 			{ type: "separator" },
+			{ label: openWebmailLabel[trayLocale], click: openWebmail },
 			...(pickDriveSpace ? [{ label: spacePickerLabel[trayLocale], click: pickDriveSpace }] : []),
 			{ label: strings.open, click: () => {
 				const root = process.platform === "win32" ? mirrorService?.activeRoots()[0] : mirrorBaseDir;
