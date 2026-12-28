@@ -1861,18 +1861,40 @@ pub const SELF_SERVICE_L465: SqlContract = SqlContract {
 pub const SELF_SERVICE_L47: SqlContract = SqlContract {
     id: "identity.self_service_l47",
     domain: "identity",
-    // A retry refreshes the key envelope in place. Only the first insert sets the
-    // creation time and initial default status for this label.
-    sql: "INSERT INTO user_smime_certs(user_id,label,cert_pem,private_key_enc,issued_at,expires_at,is_default,created_at)
-          VALUES($1,$2,$3,pgp_sym_encrypt($4::text,current_setting('app.encryption_key')),
-                 to_timestamp($5::bigint),to_timestamp($6::bigint),
-                 NOT EXISTS(SELECT 1 FROM user_smime_certs WHERE user_id=$1),clock_timestamp())
-          ON CONFLICT(user_id,label) DO UPDATE SET
-              cert_pem=EXCLUDED.cert_pem,private_key_enc=EXCLUDED.private_key_enc,
-              issued_at=EXCLUDED.issued_at,expires_at=EXCLUDED.expires_at
-          WHERE user_smime_certs.user_id=$1 AND user_smime_certs.label=$2",
+    // All three mutations lock the owner first. A waiting INSERT can still have a
+    // pre-lock snapshot. Let the VOLATILE switch reducer see committed contenders
+    // under READ COMMITTED and set exactly one default. The upload caller ignores
+    // rows, so the final division asserts success even for a missing owner or
+    // a reducer failure returned as text. An error rolls back the whole upsert.
+    sql: "WITH owner AS MATERIALIZED (
+              SELECT id FROM users WHERE id=$1
+                AND current_setting('transaction_isolation')='read committed'
+              FOR NO KEY UPDATE
+          ), candidate AS MATERIALIZED (
+              SELECT owner.id, NOT EXISTS(
+                  SELECT 1 FROM user_smime_certs WHERE user_id=owner.id FOR UPDATE
+              ) AS first_cert FROM owner
+          ), stored AS (
+              INSERT INTO user_smime_certs(
+                  user_id,label,cert_pem,private_key_enc,issued_at,expires_at,is_default,created_at
+              )
+              SELECT id,$2,$3,pgp_sym_encrypt($4::text,current_setting('app.encryption_key')),
+                     to_timestamp($5::bigint),to_timestamp($6::bigint),false,clock_timestamp()
+              FROM candidate
+              ON CONFLICT(user_id,label) DO UPDATE SET
+                  cert_pem=EXCLUDED.cert_pem,private_key_enc=EXCLUDED.private_key_enc,
+                  issued_at=EXCLUDED.issued_at,expires_at=EXCLUDED.expires_at
+              WHERE user_smime_certs.user_id=$1 AND user_smime_certs.label=$2
+              RETURNING id
+          )
+          SELECT 1 / ((
+              SELECT CASE WHEN candidate.first_cert
+                          THEN rust_identity_smime_cert_default($1,stored.id)='ok'
+                          ELSE true END
+              FROM stored CROSS JOIN candidate
+          ) IS TRUE)::integer",
     params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8],
-    columns: &[],
+    columns: &[ColumnSpec::unnamed(Type::INT4)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -1980,7 +2002,8 @@ pub const SELF_SERVICE_L653: SqlContract = SqlContract {
 pub const SELF_SERVICE_L67: SqlContract = SqlContract {
     id: "identity.self_service_l67",
     domain: "identity",
-    sql: "SELECT rust_identity_smime_cert_delete($1,$2)",
+    sql: "SELECT rust_identity_smime_cert_delete(owner.id,$2)
+          FROM (SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE) owner",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -2013,7 +2036,8 @@ pub const SELF_READ_RECEIPT_SEND: SqlContract = SqlContract {
 pub const SELF_SERVICE_L83: SqlContract = SqlContract {
     id: "identity.self_service_l83",
     domain: "identity",
-    sql: "SELECT rust_identity_smime_cert_default($1,$2)",
+    sql: "SELECT rust_identity_smime_cert_default(owner.id,$2)
+          FROM (SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE) owner",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -2666,3 +2690,83 @@ pub const CONTRACTS: &[SqlContract] = &[
     WEBAUTHN_L798,
     WEBAUTHN_L9,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_conformance::{
+        fixture,
+        harness::{BoxError, Db},
+    };
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn concurrent_first_certificates_leave_one_default() -> Result<(), BoxError> {
+        let Some(db) = Db::for_case("identity-smime-first-uploads") else {
+            return Ok(());
+        };
+        let observer = db.connect().await?;
+        let account = fixture::account(&observer, "smime").await?;
+        let user = account.user;
+        let result: Result<_, BoxError> = async {
+            let mut a = db.connect_command().await?;
+            let mut b = db.connect_command().await?;
+            let first = a.transaction().await?;
+            let second = b.transaction().await?;
+            let mut pids = Vec::new();
+            for tx in [&first, &second] {
+                let row = tx
+                    .query_one(
+                        "SELECT pg_backend_pid(), set_config('app.current_user_id',$1,true),
+                                set_config('app.encryption_key',gen_random_uuid()::text,true)",
+                        &[&user.to_string()],
+                    )
+                    .await?;
+                pids.push(row.try_get::<_, i32>(0)?);
+            }
+            let upload = SELF_SERVICE_L47.sql;
+            let material = uuid::Uuid::new_v4().to_string();
+            first
+                .query_one(upload, &[&user, &"one", &"cert", &material, &1_i64, &2_i64])
+                .await?;
+            let pending = async move {
+                second
+                    .query_one(upload, &[&user, &"two", &"cert", &material, &1_i64, &2_i64])
+                    .await?;
+                second.commit().await
+            };
+            tokio::pin!(pending);
+            // Force the second statement to take its snapshot before the first commits.
+            let blocked = async {
+                loop {
+                    let row = observer
+                        .query_one("SELECT $1=ANY(pg_blocking_pids($2))", &[&pids[0], &pids[1]])
+                        .await?;
+                    if row.try_get::<_, bool>(0)? {
+                        return Ok::<_, BoxError>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                row = &mut pending => {
+                    row?;
+                    return Err("second upload did not wait for the owner lock".into());
+                }
+                wait = tokio::time::timeout(Duration::from_secs(5), blocked) => wait??,
+            }
+            first.commit().await?;
+            pending.await?;
+            let rows = observer.query(SELF_SERVICE_L94.sql, &[&user]).await?;
+            let defaults = rows
+                .iter()
+                .map(|row| row.try_get::<_, bool>(3))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(defaults)
+        }
+        .await;
+        fixture::remove(&observer, &account).await?;
+        assert_eq!(result?, [true, false]);
+        Ok(())
+    }
+}
