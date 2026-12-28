@@ -1,6 +1,7 @@
 //! Backup transport and frozen signed formats shared by operator and server.
 #![forbid(unsafe_code)]
 
+pub mod dpv_pst_snapshot;
 pub mod recovery;
 pub mod restore;
 pub mod restore_drill_guard;
