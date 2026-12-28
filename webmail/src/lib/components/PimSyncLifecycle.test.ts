@@ -174,12 +174,12 @@ function createLifecycleHarness() {
 				downloadUrl: '/blobs',
 				uploadUrl: '/blobs',
 				username: 'alice@test.local',
-				accounts: { a1: { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
+				accounts: { '71': { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
 				primaryAccounts: {
-					'urn:ietf:params:jmap:mail': 'a1',
-					'urn:ietf:params:jmap:calendar': 'a1',
-					'urn:ietf:params:jmap:contacts': 'a1',
-					'urn:ietf:params:jmap:tasks': 'a1',
+					'urn:ietf:params:jmap:mail': '71',
+					'urn:ietf:params:jmap:calendars': '71',
+					'urn:ietf:params:jmap:contacts': '71',
+					'urn:ietf:params:jmap:tasks': '71',
 				},
 				capabilities: { 'urn:ietf:params:jmap:core': {} },
 			});
@@ -214,7 +214,9 @@ function createLifecycleHarness() {
 						...(sharedAccess === 'read' && sharedOccurrence === 'public'
 							? { title: 'Shared appointment', location: 'Private room', description: 'Private notes' }
 							: { title: 'Busy', location: null, description: null }) };
-					responses.push([name, { list: sharedOccurrence === 'removed' ? [] : [event] }, callId]);
+					responses.push([name, {
+						accountId: '97', ownerEmail: args.ownerEmail, list: sharedOccurrence === 'removed' ? [] : [event]
+					}, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
 				} else if (name === 'Calendar/delegateList') {
@@ -226,10 +228,13 @@ function createLifecycleHarness() {
 						nextCalendarQueryError = null;
 						throw error;
 					}
-					responses.push([name, { ids: currentEvents.map((e) => e.id), total: currentEvents.length }, callId]);
+					responses.push([name, {
+						accountId: '71', state: 'ce1', position: args.position,
+						ids: currentEvents.map((e) => e.id), total: currentEvents.length
+					}, callId]);
 				} else if (name === 'CalendarEvent/get') {
 					const ids = new Set((args.ids as string[]) || []);
-					responses.push([name, { list: currentEvents.filter((e) => ids.has(e.id)), state: 'ce1' }, callId]);
+					responses.push([name, { accountId: '71', list: currentEvents.filter((e) => ids.has(e.id)), state: 'ce1' }, callId]);
 				} else if (name === 'CalendarEvent/set') {
 					if (holdNextCalendarSet) {
 						holdNextCalendarSet = false;

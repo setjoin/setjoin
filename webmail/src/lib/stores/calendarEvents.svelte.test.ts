@@ -1,20 +1,22 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { CalendarEvent } from '$lib/types/jmap';
+import type { CalendarEvent, JmapSession } from '$lib/types/jmap';
 
 const calendarEventQuery = vi.fn();
 const calendarEventGet = vi.fn();
 const getAccountId = vi.fn();
+const loadSession = vi.fn();
 const jmapCall = vi.fn();
 
-vi.mock('$lib/jmap/client', () => ({
-	calendarEventQuery: (...a: unknown[]) => calendarEventQuery(...a),
-	calendarEventGet: (...a: unknown[]) => calendarEventGet(...a),
+vi.mock('$lib/jmap/client', async (importOriginal) => ({
+	...(await importOriginal<typeof import('$lib/jmap/client')>()),
 	getAccountId: () => getAccountId(),
+	loadSession: (...a: unknown[]) => loadSession(...a),
 	jmapCall: (...a: unknown[]) => jmapCall(...a),
 }));
 
-vi.mock('./session', async () => ({ jmapSession: (await import('svelte/store')).writable(null) }));
+vi.mock('./auth', async () => ({ user: (await import('svelte/store')).writable(null) }));
 
+import { user } from './auth';
 import { jmapSession } from './session';
 import { CalendarEventsStore } from './calendarEvents.svelte';
 
@@ -24,10 +26,32 @@ function ev(id: string, overrides: Partial<CalendarEvent> = {}): CalendarEvent {
 
 const RANGE = { start: new Date('2026-07-01'), end: new Date('2026-08-01') };
 
+function session(accountId = '71'): JmapSession {
+	return {
+		apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: '1',
+		username: 'owner@example.test', capabilities: {},
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': accountId, 'urn:ietf:params:jmap:calendars': accountId },
+		accounts: { [accountId]: { name: 'Owner', isPersonal: true, accountCapabilities: {} } }
+	};
+}
+
+function reply(method: 'query' | 'get' | 'getShared', body: Record<string, unknown>) {
+	return { methodResponses: [[`CalendarEvent/${method}`, { accountId: '71', state: 's1', ...body }, '0']] };
+}
+
 beforeEach(() => {
+	user.set(null);
 	jmapSession.set(null);
 	getAccountId.mockReset().mockResolvedValue('71');
-	jmapCall.mockReset();
+	loadSession.mockReset().mockResolvedValue(session());
+	jmapCall.mockReset().mockImplementation(async ([[method, args]]) => {
+		if (method === 'CalendarEvent/query') {
+			const ids = await calendarEventQuery(args.filter, args.limit);
+			return reply('query', { position: args.position, total: ids.length, ids });
+		}
+		if (method === 'CalendarEvent/get') return reply('get', { list: await calendarEventGet(args.ids) });
+		throw new Error(`Unexpected ${method}`);
+	});
 	calendarEventQuery.mockReset().mockResolvedValue(['e1']);
 	calendarEventGet.mockReset().mockResolvedValue([ev('e1')]);
 });
@@ -56,10 +80,9 @@ describe('CalendarEventsStore.load', () => {
 		expect(store.events).toEqual([]);
 	});
 
-	it('restarts a full initial page with metadata and stops exactly at the reported total', async () => {
+	it('reads a full initial page once and stops exactly at the reported total', async () => {
 		const ids = Array.from({ length: 256 }, (_, i) => String(i + 1));
 		const scope = { accountId: '71', state: 's1' };
-		calendarEventQuery.mockResolvedValueOnce(ids);
 		jmapCall
 			.mockResolvedValueOnce({ methodResponses: [['CalendarEvent/query', { ...scope, position: 0, total: 256, ids }, '0']] })
 			.mockResolvedValueOnce({ methodResponses: [['CalendarEvent/get', { ...scope, list: ids.map(id => ev(id)) }, '0']] });
@@ -83,6 +106,7 @@ describe('CalendarEventsStore.load', () => {
 		const store = new CalendarEventsStore();
 
 		const a = store.load(RANGE.start, RANGE.end); // stale load, held open
+		await vi.waitFor(() => expect(calendarEventQuery).toHaveBeenCalledOnce());
 		const b = store.load(RANGE.start, RANGE.end); // newer load
 		await b;
 		expect(store.events.map((e) => e.id)).toEqual(['fresh']);
@@ -112,11 +136,173 @@ describe('CalendarEventsStore.load', () => {
 	});
 });
 
+describe('CalendarEventsStore before UI discovery', () => {
+	it.each([
+		['missing ids', { ids: undefined, total: 0 }],
+		['wrong account', { accountId: '72' }],
+		['missing account', { accountId: undefined }],
+		['missing state', { state: undefined }],
+		['empty state', { state: ' ' }],
+		['missing total', { total: undefined }],
+		['fractional total', { total: 1.5 }],
+		['oversized total', { total: 2 ** 31 }],
+		['missing position', { position: undefined }],
+		['wrong position', { position: 1 }],
+		['truncated page', { total: 2 }],
+		['duplicate ids', { total: 2, ids: ['a', 'a'] }],
+		['blank id', { ids: [' '] }]
+	] as const)('rejects a short query with %s', async (_, patch) => {
+		const store = new CalendarEventsStore();
+		await store.load(RANGE.start, RANGE.end);
+		jmapCall.mockResolvedValueOnce(reply('query', { ids: ['a'], position: 0, total: 1, ...patch }));
+		await expect(store.reload()).rejects.toThrow();
+		expect(store.events).toEqual([ev('e1')]);
+		expect(store.dataVersion).toBe(1);
+		expect(jmapCall).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([
+		['missing collection', {}],
+		['missing event', { list: [] }],
+		['wrong state', { list: [ev('a')], state: 's2' }],
+		['wrong account', { list: [ev('a')], accountId: '72' }],
+		['contradictory miss', { list: [ev('a')], notFound: ['a'] }],
+		['unexpected row', { list: [ev('b')] }],
+		['duplicate row', { list: [ev('a'), ev('a')] }],
+		['missing calendar', { list: [ev('a', { calendarId: '' })] }],
+		['malformed start', { list: [ev('a', { start: '2026-02-30T00:00:00Z' })] }],
+		['numeric start', { list: [{ ...ev('a'), start: 1 }] }],
+		['backwards interval', { list: [ev('a', { end: '2026-07-01T00:00:00Z' })] }]
+	] as const)('rejects a short get with %s', async (_, patch) => {
+		jmapCall.mockResolvedValueOnce(reply('query', { ids: ['a'], position: 0, total: 1 }))
+			.mockResolvedValueOnce(reply('get', patch));
+		const store = new CalendarEventsStore();
+		await expect(store.load(RANGE.start, RANGE.end)).rejects.toThrow();
+		expect(store.events).toEqual([]);
+		expect(store.loading).toBe(false);
+	});
+
+	it.each(['query', 'get'] as const)('matches the method and call id on a short %s', async (method) => {
+		const valid = { accountId: '71', state: 's1', ids: ['a'], position: 0, total: 1, list: [ev('a')] };
+		const name = `CalendarEvent/${method}`;
+		for (const responses of [
+			[['Calendar/get', valid, '0']],
+			[[name, valid, '1']],
+			[[name, valid, '0'], [name, valid, '1']],
+			[['error', { type: 'forbidden' }, '0']]
+		]) {
+			if (method === 'get') jmapCall.mockResolvedValueOnce(reply('query', valid));
+			jmapCall.mockResolvedValueOnce({ methodResponses: responses });
+			const store = new CalendarEventsStore();
+			await expect(store.load(RANGE.start, RANGE.end)).rejects.toThrow();
+			expect(store.events).toEqual([]);
+		}
+	});
+
+	it('keeps the exact requested dates on every page and expands each master only once', async () => {
+		const ids = Array.from({ length: 256 }, (_, i) => String(i + 1));
+		const filter = { after: RANGE.start.toISOString(), before: RANGE.end.toISOString() };
+		const store = new CalendarEventsStore();
+		jmapCall.mockResolvedValueOnce(reply('query', { ids, position: 0, total: 257 }))
+			.mockResolvedValueOnce(reply('get', { list: ids.map(id => ev(id)), notFound: null }))
+			.mockResolvedValueOnce(reply('query', { ids: ['weekly'], position: 256, total: 257 }))
+			.mockImplementationOnce(async () => {
+				expect(store.events).toEqual([]);
+				return reply('get', { list: [ev('weekly', { recurrenceRule: 'FREQ=WEEKLY;COUNT=2' })] });
+			});
+		await store.load(RANGE.start, RANGE.end);
+		expect(jmapCall.mock.calls.map(([calls]) => calls[0])).toEqual([
+			['CalendarEvent/query', { accountId: '71', filter, position: 0, limit: 256 }, '0'],
+			['CalendarEvent/get', { accountId: '71', ids }, '0'],
+			['CalendarEvent/query', { accountId: '71', filter, position: 256, limit: 256 }, '0'],
+			['CalendarEvent/get', { accountId: '71', ids: ['weekly'] }, '0']
+		]);
+		expect(store.events).toHaveLength(258);
+		expect(store.events.slice(-2).map(event => event.start)).toEqual([
+			'2026-07-06T09:00:00.000Z', '2026-07-13T09:00:00.000Z'
+		]);
+	});
+
+	it.each(['account', 'query', 'get', 'overlay'] as const)('drops work when a different session appears during %s', async (phase) => {
+		const store = new CalendarEventsStore();
+		const ownerEmail = 'shared@example.test';
+		store.sharedOwners.set([ownerEmail]);
+		loadSession.mockImplementationOnce(async () => {
+			if (phase === 'account') jmapSession.set(session('72'));
+			return session();
+		});
+		jmapCall.mockImplementationOnce(async () => {
+			if (phase === 'query') jmapSession.set(session('72'));
+			return reply('query', { position: 0, total: 1, ids: ['a'] });
+		}).mockImplementationOnce(async () => {
+			if (phase === 'get') jmapSession.set(session('72'));
+			return reply('get', { list: [ev('a')] });
+		}).mockImplementationOnce(async () => {
+			jmapSession.set(session('72'));
+			return reply('getShared', { ownerEmail, list: [ev('shared')] });
+		});
+		await store.load(RANGE.start, RANGE.end);
+		await store.reload();
+		expect(jmapCall).toHaveBeenCalledTimes({ account: 0, query: 1, get: 2, overlay: 3 }[phase]);
+		expect(store.events).toEqual([]);
+		expect(store.loading).toBe(false);
+	});
+
+	it('does not submit a calendar request without a discovered personal account', async () => {
+		const delegated = session();
+		delegated.accounts['71'].isPersonal = false;
+		loadSession.mockResolvedValueOnce(delegated);
+		const store = new CalendarEventsStore();
+		await expect(store.load(RANGE.start, RANGE.end)).rejects.toThrow('Calendar account changed');
+		expect(jmapCall).not.toHaveBeenCalled();
+	});
+
+	it('does not fall back to the cached account after discovery fails', async () => {
+		loadSession.mockRejectedValueOnce(new Error('Discovery failed'));
+		const store = new CalendarEventsStore();
+		await expect(store.load(RANGE.start, RANGE.end)).rejects.toThrow('Discovery failed');
+		expect(loadSession).toHaveBeenCalledWith(expect.objectContaining({ fresh: true }));
+		expect(getAccountId).not.toHaveBeenCalled();
+		expect(jmapCall).not.toHaveBeenCalled();
+	});
+
+	it('snapshots caller dates before discovery and reuses those dates on reload', async () => {
+		const store = new CalendarEventsStore();
+		const start = new Date(RANGE.start);
+		const end = new Date(RANGE.end);
+		const pending = store.load(start, end);
+		start.setUTCMonth(7);
+		end.setUTCMonth(8);
+		await pending;
+		await store.reload();
+		const window = { after: RANGE.start.toISOString(), before: RANGE.end.toISOString() };
+		expect(calendarEventQuery.mock.calls).toEqual([[window, 256], [window, 256]]);
+	});
+
+	it('clears visible personal rows immediately on discovery while a shared call is pending', async () => {
+		const store = new CalendarEventsStore();
+		const ownerEmail = 'shared@example.test';
+		store.sharedOwners.set([ownerEmail]);
+		let release!: () => void;
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 1, ids: ['mine'] }))
+			.mockResolvedValueOnce(reply('get', { list: [ev('mine')] }))
+			.mockImplementationOnce(() => new Promise(resolve => {
+				release = () => resolve(reply('getShared', { ownerEmail, list: [ev('old')] }));
+			}));
+		const pending = store.load(RANGE.start, RANGE.end);
+		await vi.waitFor(() => expect(jmapCall).toHaveBeenCalledTimes(3));
+		expect(store.events).toEqual([ev('mine')]);
+		jmapSession.set(session('72'));
+		expect(store.events).toEqual([]);
+		expect(store.loading).toBe(false);
+		release();
+		await pending;
+		expect(store.events).toEqual([]);
+	});
+});
+
 describe('CalendarEventsStore personal windows', () => {
 	const first = Array.from({ length: 256 }, (_, i) => String(i + 1));
-	function reply(method: 'query' | 'get', body: Record<string, unknown>) {
-		return { methodResponses: [[`CalendarEvent/${method}`, { accountId: '71', state: 's1', ...body }, '0']] };
-	}
 	function rows(list: CalendarEvent[]) {
 		jmapCall
 			.mockResolvedValueOnce(reply('query', { position: 0, total: list.length, ids: list.map(e => e.id) }))
@@ -129,12 +315,7 @@ describe('CalendarEventsStore personal windows', () => {
 	}
 
 	beforeEach(() => {
-		jmapSession.set({
-			apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: '1',
-			username: 'owner@example.test', capabilities: {},
-			primaryAccounts: { 'urn:ietf:params:jmap:mail': '71', 'urn:ietf:params:jmap:calendars': '71' },
-			accounts: { '71': { name: 'Owner', isPersonal: true, accountCapabilities: {} } }
-		});
+		jmapSession.set(session());
 	});
 
 	it('loads every page under the same filter and batches gets without publishing partial results', async () => {
@@ -202,6 +383,66 @@ describe('CalendarEventsStore personal windows', () => {
 		await expect(store.load(RANGE.start, RANGE.end)).rejects.toThrow('Calendar account changed');
 		expect(jmapCall).not.toHaveBeenCalled();
 		expect(calendarEventQuery).not.toHaveBeenCalled();
+	});
+
+	it('stops on replacement even if the original session object is restored before the query finishes', async () => {
+		const original = session();
+		jmapSession.set(original);
+		const store = new CalendarEventsStore();
+		jmapCall.mockImplementationOnce(async () => {
+			jmapSession.set(session('72'));
+			jmapSession.set(original);
+			return reply('query', { position: 0, total: 1, ids: ['stale'] });
+		});
+		await store.load(RANGE.start, RANGE.end);
+		expect(jmapCall).toHaveBeenCalledOnce();
+		expect(store.events).toEqual([]);
+	});
+
+	it('rebuilds the historical index after rediscovery even with the same mailbox and state', async () => {
+		const store = new CalendarEventsStore();
+		rows([ev('old', { start: '2026-06-29T09:00:00Z', recurrenceRule: 'FREQ=WEEKLY' })]);
+		await store.load(RANGE.start, RANGE.end);
+		expect(store.events).toHaveLength(4);
+		jmapSession.set(session());
+		jmapCall.mockResolvedValueOnce(reply('query', { position: 0, total: 0, ids: [] }));
+		await store.reload();
+		expect(jmapCall.mock.calls[2][0][0][1].filter).toEqual(jmapCall.mock.calls[0][0][0][1].filter);
+		expect(jmapCall).toHaveBeenCalledTimes(3);
+		expect(store.events).toEqual([]);
+	});
+
+	it.each([
+		{ list: undefined }, { ownerEmail: 'different@example.test' }, { accountId: '71' },
+		{ list: [ev('bad', { start: 'bad-date' })] }, { notFound: ['bad'] }
+	])('drops a malformed shared response %j and retains personal and valid shared occurrences', async (change) => {
+		const store = new CalendarEventsStore();
+		user.set({ userId: 97, email: 'owner@example.test', isAdmin: false, hasMailbox: true });
+		store.sharedOwners.set(['a@example.test', 'b@example.test']);
+		const shared = ev('shared', { recurrenceRule: 'FREQ=DAILY', calendarId: 'b' });
+		rows([ev('mine')]);
+		jmapCall.mockResolvedValueOnce(reply('getShared', {
+			accountId: '97', ownerEmail: 'a@example.test', list: [ev('bad')], ...change
+		})).mockResolvedValueOnce(reply('getShared', {
+			accountId: '97', ownerEmail: 'b@example.test', list: [shared, ev('cancelled', { status: 'cancelled' })]
+		}));
+		await expect(store.load(RANGE.start, RANGE.end)).rejects.toThrow();
+		expect(store.events).toEqual([ev('mine'), { ...shared, isReadOnly: true }]);
+		expect(store.loading).toBe(false);
+	});
+
+	it('remembers revoked calendars while personal pages load for an owner with other grants', async () => {
+		const store = new CalendarEventsStore();
+		const ownerEmail = 'shared@example.test';
+		store.sharedOwners.set([ownerEmail]);
+		jmapCall.mockImplementationOnce(async () => {
+			store.removeCalendars(new Set(['retired']));
+			return reply('query', { position: 0, total: 0, ids: [] });
+		}).mockResolvedValueOnce(reply('getShared', {
+			ownerEmail, list: [ev('retired', { calendarId: 'retired' }), ev('current', { calendarId: 'current' })]
+		}));
+		await store.load(RANGE.start, RANGE.end);
+		expect(store.events.map(event => event.id)).toEqual(['current']);
 	});
 
 	it('rechecks only earlier masters until a state change requires rediscovery', async () => {
@@ -316,6 +557,7 @@ describe('CalendarEventsStore — patches', () => {
 		const store = new CalendarEventsStore();
 
 		const p = store.load(RANGE.start, RANGE.end);
+		await vi.waitFor(() => expect(calendarEventQuery).toHaveBeenCalledOnce());
 		store.reset();
 		release(['late']);
 		await p;
@@ -336,7 +578,9 @@ describe('CalendarEventsStore — patches', () => {
 		const store = new CalendarEventsStore();
 
 		const a = store.load(RANGE.start, RANGE.end);
+		await vi.waitFor(() => expect(calendarEventQuery).toHaveBeenCalledOnce());
 		const b = store.load(RANGE.start, RANGE.end);
+		await vi.waitFor(() => expect(calendarEventQuery).toHaveBeenCalledTimes(2));
 		expect(store.loading).toBe(true);
 
 		releaseA(['stale']);
@@ -361,6 +605,7 @@ describe('CalendarEventsStore — patches', () => {
 		let active = true;
 
 		const p = store.load(RANGE.start, RANGE.end, { isActive: () => active });
+		await vi.waitFor(() => expect(calendarEventQuery).toHaveBeenCalledOnce());
 		active = false;
 		release(['stale']);
 		await p;
@@ -382,6 +627,7 @@ describe('CalendarEventsStore — patches', () => {
 		let active = true;
 
 		const first = store.load(RANGE.start, RANGE.end, { isActive: () => active });
+		await vi.waitFor(() => expect(calendarEventQuery).toHaveBeenCalledOnce());
 		const second = store.load(RANGE.start, RANGE.end, { isActive: () => active });
 		await second;
 		expect(store.events.map((e) => e.id)).toEqual(['fresh']);
@@ -399,6 +645,7 @@ describe('CalendarEventsStore — patches', () => {
 		let releaseReload!: (ids: string[]) => void;
 		calendarEventQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseReload = res; }));
 		const reloaded = store.reload();
+		await vi.waitFor(() => expect(calendarEventQuery).toHaveBeenCalledTimes(4));
 		active = false;
 		releaseReload(['after-unmount']);
 		await reloaded;
@@ -425,9 +672,8 @@ describe('CalendarEventsStore — patches', () => {
 	it('guarded patchEventTimes targets only matching occurrence and rejects stale version or mismatched times', async () => {
 		const store = new CalendarEventsStore();
 		const occ1 = ev('rec-1', { start: '2026-07-06T09:00:00.000Z', end: '2026-07-06T10:00:00.000Z' });
-		const occ2 = ev('rec-1', { start: '2026-07-13T09:00:00.000Z', end: '2026-07-13T10:00:00.000Z' });
 		calendarEventQuery.mockResolvedValueOnce(['rec-1']);
-		calendarEventGet.mockResolvedValueOnce([occ1, occ2]);
+		calendarEventGet.mockResolvedValueOnce([{ ...occ1, recurrenceRule: 'FREQ=WEEKLY;COUNT=2' }]);
 		await store.load(RANGE.start, RANGE.end);
 		const ver = store.dataVersion;
 
@@ -472,10 +718,8 @@ describe('CalendarEventsStore — patches', () => {
 		const store = new CalendarEventsStore();
 		const occ2 = ev('rec-1', { start: '2026-07-06T14:00:00.000Z', end: '2026-07-06T15:00:00.000Z' });
 		const occ1 = ev('rec-1', { start: '2026-07-06T10:00:00.000Z', end: '2026-07-06T11:00:00.000Z' });
-		calendarEventQuery.mockResolvedValueOnce(['rec-1']);
 		// Put occ2 at index 0 so linear scan without occurrenceToken would hit index 0 on collision.
-		calendarEventGet.mockResolvedValueOnce([occ2, occ1]);
-		await store.load(RANGE.start, RANGE.end);
+		store.events = [occ2, occ1];
 
 		const ver = store.dataVersion;
 		const tok1 = store.occurrenceToken(store.events[1]);
