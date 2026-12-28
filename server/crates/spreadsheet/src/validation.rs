@@ -105,7 +105,7 @@ pub enum ValidationType {
     Decimal,
     /// Allowed value list (inline comma-separated or cell/range/name reference).
     List,
-    /// Calendar date (Excel 1900 serial or ISO `YYYY-MM-DD`).
+    /// Calendar date (workbook serial or ISO `YYYY-MM-DD`).
     Date,
     /// Text length in UTF-16 code units.
     TextLength,
@@ -400,7 +400,7 @@ impl ValidationResult {
     }
 }
 
-fn parse_iso_date_serial(text: &str) -> Option<f64> {
+fn parse_iso_date_serial(text: &str, date1904: bool) -> Option<f64> {
     let trimmed = text.trim().trim_matches('"');
     let mut parts = trimmed.split('-');
     let year = parts.next()?.parse::<i32>().ok()?;
@@ -411,7 +411,7 @@ fn parse_iso_date_serial(text: &str) -> Option<f64> {
     }
     ExcelDate::from_ymd(year, month, day)
         .ok()
-        .map(ExcelDate::serial)
+        .map(|date| date.in_system(date1904).serial())
 }
 
 fn eval_bound_number(
@@ -423,7 +423,7 @@ fn eval_bound_number(
 ) -> Option<f64> {
     let trimmed = expr.trim().trim_start_matches('=');
     if is_date {
-        if let Some(serial) = parse_iso_date_serial(trimmed) {
+        if let Some(serial) = parse_iso_date_serial(trimmed, workbook.date1904()) {
             return Some(serial);
         }
     }
@@ -432,7 +432,7 @@ fn eval_bound_number(
     }
     match eval::evaluate_formula_text(workbook, sheet_index, Some(addr), trimmed) {
         Ok(CellValue::Number(n)) => n.is_finite().then_some(n),
-        Ok(CellValue::Date(d)) => Some(d.serial()),
+        Ok(CellValue::Date(d)) => Some(d.in_system(workbook.date1904()).serial()),
         _ => None,
     }
 }
@@ -510,7 +510,7 @@ fn check_single_rule(
             let serial = match value {
                 CellValue::Date(d) => d.serial(),
                 CellValue::Number(n) if n.is_finite() => *n,
-                CellValue::Text(s) => match parse_iso_date_serial(s) {
+                CellValue::Text(s) => match parse_iso_date_serial(s, workbook.date1904()) {
                     Some(v) => v,
                     None => return Ok(false),
                 },
@@ -550,13 +550,21 @@ fn check_single_rule(
                 return Ok(false);
             };
             let trimmed = f1.trim();
-            let list_source = if trimmed.starts_with('"') && trimmed.ends_with('"') {
+            let inline = is_inline_list_literal(trimmed);
+            let list_source = if inline {
                 trimmed.to_owned()
             } else {
                 shift_for_rule_anchor(trimmed, &rule.sqref, addr)
             };
             let allowed = resolve_list_items(workbook, sheet_index, addr, &list_source)?;
-            let candidate = value_as_list_text(value).to_lowercase();
+            // Evaluated sources expose dates as numbers. Use the evaluator's
+            // own serial formatting, including the fractional time of day.
+            let candidate = match value {
+                CellValue::Date(date) if !inline => eval::Value::Number(date.serial())
+                    .coerce_text()
+                    .map_err(Error::Invalid)?,
+                _ => value_as_list_text(value).to_lowercase(),
+            };
             Ok(allowed.iter().any(|item| item.to_lowercase() == candidate))
         }
         ValidationType::CustomFormula => {
@@ -591,6 +599,15 @@ pub(crate) fn validate_cell_input(
 ) -> Result<ValidationResult> {
     let Some(rules) = workbook.data_validations.get(sheet_index) else {
         return Ok(ValidationResult::Valid);
+    };
+    // Compare the same serial that stage_cell_value will store. Raw serials
+    // bind to this epoch, while calendar dates convert to it.
+    let bound;
+    let value = if let CellValue::Date(date) = value {
+        bound = CellValue::Date(date.in_system(workbook.date1904()));
+        &bound
+    } else {
+        value
     };
     let mut first_warning: Option<ValidationDiagnostic> = None;
     let mut first_info: Option<ValidationDiagnostic> = None;
@@ -804,6 +821,50 @@ pub(crate) fn serialize_data_validations(rules: &[DataValidationRule]) -> Option
     Some(out)
 }
 
+/// Copy relative operands to the first surviving target in the original
+/// coordinates. The normal grid translation then moves that target and its
+/// references together. A deletion may remove whole leading rectangles.
+pub(crate) fn rebase_rule_for_deletion<'a>(
+    ranges: &[(CellAddr, CellAddr)],
+    edit: GridEdit,
+    formulas: impl IntoIterator<Item = &'a mut String>,
+) -> Result<()> {
+    let Some(&(anchor, _)) = ranges.first() else {
+        return Ok(());
+    };
+    let deleted = edit.at()..=edit.end();
+    let first_survivor = |start, end| {
+        if !deleted.contains(&start) {
+            return Some(start);
+        }
+        (end > edit.end()).then_some(edit.end() + 1)
+    };
+    let target = match edit {
+        GridEdit::DeleteRows { .. } if deleted.contains(&anchor.row()) => {
+            ranges.iter().find_map(|&(start, end)| {
+                Some((first_survivor(start.row(), end.row())?, start.column()))
+            })
+        }
+        GridEdit::DeleteColumns { .. } if deleted.contains(&anchor.column()) => {
+            ranges.iter().find_map(|&(start, end)| {
+                Some((start.row(), first_survivor(start.column(), end.column())?))
+            })
+        }
+        _ => return Ok(()),
+    };
+    let Some((row, col)) = target else {
+        return Ok(());
+    };
+    let rows = i64::from(row) - i64::from(anchor.row());
+    let cols = i64::from(col) - i64::from(anchor.column());
+    for formula in formulas {
+        if !is_inline_list_literal(formula) {
+            *formula = shift_formula_references(formula, rows, cols)?;
+        }
+    }
+    Ok(())
+}
+
 /// Translate `sqref` rectangles for a structural grid edit.
 pub(crate) fn apply_grid_edit_to_sqref(
     ranges: &[(CellAddr, CellAddr)],
@@ -876,6 +937,11 @@ pub(crate) fn apply_grid_edit_to_validations(
     let mut keep = Vec::with_capacity(rules.len());
     for mut rule in std::mem::take(rules) {
         if is_edited_sheet {
+            rebase_rule_for_deletion(
+                &rule.sqref,
+                edit,
+                rule.formula1.iter_mut().chain(&mut rule.formula2),
+            )?;
             rule.sqref = apply_grid_edit_to_sqref(&rule.sqref, edit)?;
         }
         if !rule.sqref.is_empty() {
@@ -899,6 +965,83 @@ mod tests {
 
     fn a1(text: &str) -> CellAddr {
         CellAddr::from_a1(text).expect("addr")
+    }
+
+    fn stop_rule(kind: ValidationType, formula: &str) -> DataValidationRule {
+        DataValidationRule {
+            sqref: vec![(a1("B1"), a1("B1"))],
+            kind,
+            operator: ValidationOperator::Equal,
+            error_style: ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some(formula.into()),
+            formula2: None,
+            error_title: None,
+            error_message: None,
+            show_error_message: true,
+        }
+    }
+
+    #[test]
+    fn date_validation_uses_the_stored_epoch_for_bounds_and_candidates() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_date_1904(true)?;
+        let addr = a1("B1");
+        book.add_data_validation(0, stop_rule(ValidationType::Date, "\"1904-01-01\""))?;
+        for value in [
+            CellValue::Number(0.0),
+            CellValue::Date(ExcelDate::from_serial(0.0)?),
+            CellValue::Date(ExcelDate::from_workbook_serial(0.0, true)?),
+        ] {
+            assert_eq!(
+                book.validate_cell_input(0, addr, &value)?,
+                ValidationResult::Valid
+            );
+        }
+        assert!(matches!(
+            book.validate_cell_input(0, addr, &CellValue::Number(1462.0))?,
+            ValidationResult::Rejected(_)
+        ));
+        book.clear_data_validations(0)?;
+        book.add_data_validation(0, stop_rule(ValidationType::Date, "0"))?;
+        let text = CellValue::Text("1904-01-01".into());
+        assert!(book.validate_cell_input(0, addr, &text)?.is_allowed());
+        let calendar = CellValue::Date(ExcelDate::from_ymd(1904, 1, 1)?);
+        assert_eq!(
+            book.set_cell_value_validated(0, addr, calendar)?,
+            ValidationResult::Valid
+        );
+        assert_eq!(
+            book.effective_value(0, addr),
+            Some(&CellValue::Date(ExcelDate::from_workbook_serial(0.0, true)?))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn range_lists_match_date_serials_with_time_in_both_epochs() -> Result<()> {
+        for date1904 in [false, true] {
+            let mut book = Workbook::new();
+            book.set_date_1904(date1904)?;
+            let date = ExcelDate::from_ymd_hms(2024, 6, 15, 12, 34, 56)?;
+            book.set_cell_value(0, a1("A1"), CellValue::Date(date))?;
+            book.add_data_validation(0, stop_rule(ValidationType::List, "$A$1:$A$2"))?;
+            for candidate in [date, date.in_system(date1904)] {
+                assert_eq!(
+                    book.validate_cell_input(0, a1("B1"), &CellValue::Date(candidate))?,
+                    ValidationResult::Valid
+                );
+            }
+            let midnight = CellValue::Date(ExcelDate::from_ymd(2024, 6, 15)?);
+            assert!(matches!(
+                book.validate_cell_input(0, a1("B1"), &midnight)?,
+                ValidationResult::Rejected(_)
+            ));
+            book.clear_data_validations(0)?;
+            book.add_data_validation(0, stop_rule(ValidationType::List, "\"2024-06-15\""))?;
+            assert!(book.validate_cell_input(0, a1("B1"), &midnight)?.is_allowed());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1016,7 +1159,7 @@ mod tests {
         assert!(ValidationOperator::LessThan.matches(2.0, 3.0, None));
         assert!(ValidationOperator::GreaterThanOrEqual.matches(3.0, 3.0, None));
         assert!(ValidationOperator::LessThanOrEqual.matches(3.0, 3.0, None));
-        assert!(parse_iso_date_serial("2024-06-15").is_some());
-        assert!(parse_iso_date_serial("not-a-date").is_none());
+        assert!(parse_iso_date_serial("2024-06-15", false).is_some());
+        assert!(parse_iso_date_serial("not-a-date", false).is_none());
     }
 }
