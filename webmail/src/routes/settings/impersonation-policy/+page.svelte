@@ -6,8 +6,9 @@
 	import { Card, ListSkeleton } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
+	import GrantReview from './GrantReview.svelte';
 
 	const copy = {
 		en: {
@@ -24,7 +25,8 @@
 		}
 	};
 	const text = $derived(copy[$locale]);
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
+	const allowed = $derived($sessionResolved && $authenticated && $impersonating === false
+		&& $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('mail'));
 	const owner = $derived(allowed
 		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }
@@ -54,8 +56,9 @@
 		<a href="/settings">{t('settings.title')}</a>
 		<Card>
 			{#key owner}
-				<!-- Discovery grants Mail access but supplies no impersonation scopes. -->
+				<!-- Discovery supplies neither assignments nor a resolved target. -->
 				<ExchangeImpersonationPolicyPanel scopes={null} readOnly />
+				<GrantReview actorId={$user?.userId} policy={null} />
 			{/key}
 		</Card>
 	{/if}
