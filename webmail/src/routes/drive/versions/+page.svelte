@@ -4,12 +4,15 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import DriveVersionGraphPanel from '$lib/components/drive/DriveVersionGraphPanel.svelte';
+	import DpvProtectionBadge from '$lib/components/drive/dpv-badge/DpvProtectionBadge.svelte';
 	import { Button, ListSkeleton } from '$lib/components/ui';
 	import { edgeClient } from '$lib/edge/client';
 	import { t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
+
+	let { data }: { data?: { dpvEnabled?: boolean } } = $props();
 
 	function validId(id: number) {
 		return Number.isSafeInteger(id) && id > 0;
@@ -128,6 +131,22 @@
 		<Button onclick={() => retry++}>{t('drive.history.retry')}</Button>
 	{:else}
 		<p class="filename">{result.name}</p>
+		{#if data?.dpvEnabled === true}
+			{@const { versions, headVersionId } = result}
+			{@const head = versions.find(version => version.id === headVersionId)}
+			{#if head}
+				<DpvProtectionBadge
+					featureEnabled={true}
+					versionId={head.id}
+					dpv={head.deleteProtected}
+					legalHold={head.legalHoldActive}
+					worm={head.wormActive}
+					effectiveDeleteProtected={head.effectiveDeleteProtected}
+					canSetDeleteProtection={head.canSetDeleteProtection}
+					stale={false}
+				/>
+			{/if}
+		{/if}
 		<DriveVersionGraphPanel
 			versions={result.versions}
 			branches={result.branches}

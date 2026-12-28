@@ -251,6 +251,8 @@
 	import { page } from '$app/state';
 	import Icon from '$lib/components/Icon.svelte';
 	import { Badge, Button, Drawer, ListSkeleton } from '$lib/components/ui';
+	import DocEditEntryA11y from '$lib/components/office/edit-entry-a11y/DocEditEntryA11y.svelte';
+	import type { DocEditAction } from '$lib/components/office/edit-entry-a11y/docEditA11yModel';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
 	import XlsxGridWorkspace from '$lib/components/office/XlsxGridWorkspace.svelte';
 	import XlsxFormulaBar from '$lib/components/office/XlsxFormulaBar.svelte';
@@ -267,6 +269,11 @@
 	import { user, authIdentity } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
+
+	let { editEntryA11yEnabled = false, onEditEntryAction }: {
+		editEntryA11yEnabled?: boolean;
+		onEditEntryAction?: (action: DocEditAction, baseVersionId: number) => void;
+	} = $props();
 
 	const fileId = $derived(positiveId(page.url.searchParams.getAll('fileId')));
 	const owner = $derived($sessionResolved && $user?.accountType === 'member' && !$isGuestSession &&
@@ -287,6 +294,18 @@
 		current.preview.unsupported ? 'unsupported' : null));
 	const writable = $derived(!!owner && current?.pin.nodeId === fileId && current?.writable === true &&
 		!current.signal.aborted && block === null);
+	const canRequestEdit = $derived(writable && !busy && typeof onEditEntryAction === 'function');
+
+	function handleEditEntryAction(action: DocEditAction, baseVersionId: number) {
+		if (editEntryA11yEnabled !== true || !owner || !current || current.signal.aborted ||
+			current.pin.nodeId !== fileId || current.pin.versionId !== baseVersionId) return;
+		if (action !== 'view' && !canRequestEdit) return;
+		if (typeof onEditEntryAction === 'function') {
+			onEditEntryAction(action, baseVersionId);
+		} else {
+			grid?.querySelector<HTMLElement>('[role="gridcell"][aria-selected="true"]')?.focus();
+		}
+	}
 
 	async function openWorkbook(nodeId: number, signal: AbortSignal) {
 		const rows = await getNodesMeta([nodeId]);
@@ -490,6 +509,17 @@
 	{@const book = current}
 	{@const sheet = active}
 	{#snippet workspace()}
+		{#if editEntryA11yEnabled === true}
+			<DocEditEntryA11y
+				featureEnabled={true}
+				entry={{
+					app: 'GridSet', title: book.title, baseVersionId: book.pin.versionId,
+					admission: canRequestEdit ? 'SafeEditable' : 'ReadOnly'
+				}}
+				locale={$locale}
+				onAction={handleEditEntryAction}
+			/>
+		{/if}
 		<div role="status" class="compatibility">
 			<Badge dot variant="warning" label="MS Compatibility" />
 			{#if block}<strong>{block}</strong>{/if}

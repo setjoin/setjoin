@@ -5,6 +5,13 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import PdfSetPageRail from '$lib/components/pdf/PdfSetPageRail.svelte';
 	import PdfSetToolbar from '$lib/components/pdf/PdfSetToolbar.svelte';
+	import type { EnvelopeEvidence } from '$lib/components/pdfset/envelope-status/envelopeModel';
+	import PdfEnvelopeStatus from '$lib/components/pdfset/envelope-status/PdfEnvelopeStatus.svelte';
+	import PdfRedactionAuditGate from '$lib/components/pdfset/redaction-audit/PdfRedactionAuditGate.svelte';
+	import type { RedactionAudit } from '$lib/components/pdfset/redaction-audit/redactionAuditModel';
+	import PdfWasmViewport from '$lib/components/pdfset/wasm-viewport/PdfWasmViewport.svelte';
+	import type { ViewportProps } from '$lib/components/pdfset/wasm-viewport/viewportModel';
+	import { createWasmHostAdapter, type WasmHostOptions } from '$lib/components/pdfset/wasm-viewport/wasmHostAdapter';
 	import { Badge, Button, ListSkeleton } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { visibleSuiteApps } from '$lib/nav/suiteApps';
@@ -15,7 +22,20 @@
 	import { discoveryRevision, firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
 	import { pageLabels, pdfPageState, type PdfAction, type PdfPageContext } from './pdfPage';
 
-	let { data }: { data?: { pdf?: PdfPageContext } } = $props();
+	interface PdfPageData {
+		pdfPhaseAEnabled?: boolean;
+		pdfWasmEnabled?: boolean;
+		pdf?: PdfPageContext & {
+			envelopeEvidence?: EnvelopeEvidence;
+			wasm?: Omit<WasmHostOptions, 'enabled' | 'document'> & { pageCount: number };
+		};
+	}
+
+	let { data }: { data?: PdfPageData } = $props();
+	const phaseAEnabled = $derived(data != null && Object.hasOwn(data, 'pdfPhaseAEnabled') &&
+		data.pdfPhaseAEnabled === true);
+	const wasmEnabled = $derived(data != null && Object.hasOwn(data, 'pdfWasmEnabled') &&
+		data.pdfWasmEnabled === true);
 	const copy = $derived(pageLabels[$locale]);
 	const actions: PdfAction[] = ['exportCopy', 'commitCopy', 'overwrite', 'deleteVersion'];
 
@@ -33,6 +53,64 @@
 		const handler = viewer.requests[action];
 		if (typeof handler === 'function') handler();
 	}
+
+	// The gate enables its button on a passing receipt. Only forward one for an admitted save.
+	function saveAudit(version: PdfPageContext['version']): RedactionAudit | undefined {
+		const { redaction } = version;
+		if (viewer.kind !== 'document' || typeof viewer.requests.commitCopy !== 'function' ||
+			!redaction?.audit) return;
+		return {
+			...redaction.audit, revision: redaction.audit.copySha256, status: 'completed',
+			method: redaction.method, visualOnly: redaction.visualOnly
+		};
+	}
+
+	function saveRedactedCopy(revision: string) {
+		if (phaseAEnabled && data?.pdf?.version.copySha256 === revision &&
+			viewer.kind === 'document' && typeof viewer.requests.commitCopy === 'function') {
+			return viewer.requests.commitCopy();
+		}
+	}
+
+	const previewUnavailable = $derived({
+		en: 'PDF preview unavailable.',
+		zh: 'PDF 预览不可用。',
+		de: 'PDF-Vorschau nicht verfügbar.'
+	}[$locale]);
+	let viewport = $state.raw<ViewportProps>();
+	$effect.pre(() => {
+		if (!wasmEnabled || viewer.kind !== 'document' || !data?.pdf?.wasm) return;
+		const { version, wasm } = data.pdf;
+		const { protection, redaction } = version;
+		const { wasmPath, integrity, tile, textLayer, rendererCsp, budget, pageCount } = wasm;
+		const preview = { wasmPath, integrity, tile, textLayer };
+		let host: ReturnType<typeof createWasmHostAdapter>;
+		try {
+			host = createWasmHostAdapter({
+				...preview, enabled: true, rendererCsp, budget,
+				document: {
+					...version, pageCount,
+					deleteProtected: protection.deleteProtected || protection.effectiveDeleteProtected,
+					legalHold: protection.legalHoldActive, worm: protection.wormActive
+				}
+			});
+		} catch {
+			// Missing isolation or invalid host inputs leave the viewport unavailable.
+			return;
+		}
+		viewport = {
+			...preview,
+			redaction: viewer.redaction === 'verified_zero_text' && redaction?.audit ? {
+				true_burn: redaction.method === 'true_burn',
+				faux_redaction_count: redaction.audit.fauxRedactionCount,
+				recoverable_text_count: redaction.audit.recoverableTextCount
+			} : undefined
+		};
+		return () => {
+			host.close();
+			viewport = undefined;
+		};
+	});
 
 	$effect(() => {
 		// The parent layout already redirects authenticated guest accounts.
@@ -96,6 +174,26 @@
 								onclick={() => request(action)}>{copy[action]}</Button>
 						{/each}
 					</div>
+					{#if phaseAEnabled || wasmEnabled}
+						<div class="pdf-tools">
+							{#if phaseAEnabled}
+								{#if viewer.signed}
+									<PdfEnvelopeStatus featureEnabled={phaseAEnabled}
+										evidence={data.pdf.envelopeEvidence} />
+								{/if}
+								<PdfRedactionAuditGate
+									currentRevision={data.pdf.version.copySha256 ?? ''}
+									audit={saveAudit(data.pdf.version)}
+									onSave={saveRedactedCopy}
+								/>
+							{/if}
+							{#if wasmEnabled && viewport}
+								<PdfWasmViewport {...viewport} enabled={wasmEnabled} />
+							{:else if wasmEnabled}
+								{@render notice(previewUnavailable)}
+							{/if}
+						</div>
+					{/if}
 				{:else}
 					{@render notice(copy[viewer.kind])}
 				{/if}
@@ -194,6 +292,13 @@
 	.checks { margin-block: var(--space-3); }
 	.checks h2 { font-size: var(--text-lg); }
 	.actions { margin-top: var(--space-4); }
+
+	.pdf-tools {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
+		margin-top: var(--space-4);
+	}
 
 	@media (forced-colors: active) {
 		.notice { border: 1px solid CanvasText; }

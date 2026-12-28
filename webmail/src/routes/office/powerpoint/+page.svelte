@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { page } from '$app/state';
+	import DocEditEntryA11y from '$lib/components/office/edit-entry-a11y/DocEditEntryA11y.svelte';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
 	import PptxSlideWorkspace from '$lib/components/office/PptxSlideWorkspace.svelte';
 	import PptxTransitionInspector from '$lib/components/office/PptxTransitionInspector.svelte';
@@ -21,6 +22,8 @@
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 	import { compatibility, overwriteBlock, readProtection, validPart, type Protection } from '../compatibility';
+
+	let { editEntryA11yEnabled = false }: { editEntryA11yEnabled?: boolean } = $props();
 
 	type Slide = PptxSlide & { transition: boolean; timing: boolean; media: boolean };
 	type Deck = {
@@ -179,6 +182,20 @@
 	let deck = $state.raw<Deck>();
 	let errorKey = $state('');
 	let detailId = $derived(deck?.slides[0]?.id ?? '');
+	let previewTarget: HTMLElement | undefined;
+
+	function registerPreview(node: HTMLElement) {
+		previewTarget = node;
+		return () => {
+			if (previewTarget === node) previewTarget = undefined;
+		};
+	}
+
+	function focusPreview(source: Deck, baseVersionId: number) {
+		if (source !== deck || source.signal.aborted || baseVersionId !== source.pin.versionId) return;
+		const slide = previewTarget?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+		(slide ?? previewTarget)?.focus();
+	}
 
 	function refuse(): never {
 		throw new OfficeApiError('invalid-input');
@@ -271,6 +288,19 @@
 	<OfficeWorkspaceShell title={source.name} family="presentation" baseVersionId={source.pin.versionId}
 		readOnly revoked={false} onExport={pin => exportPdf(source, pin)}>
 		{#snippet preview()}
+			{#if editEntryA11yEnabled === true}
+				<DocEditEntryA11y
+					featureEnabled={editEntryA11yEnabled}
+					entry={{
+						app: 'SlideSet', title: source.name,
+						baseVersionId: source.pin.versionId, admission: 'ReadOnly'
+					}}
+					locale={$locale}
+					onAction={(action, baseVersionId) => {
+						if (action === 'view') focusPreview(source, baseVersionId);
+					}}
+				/>
+			{/if}
 			<div role="status" class="compatibility">
 				<Badge dot variant="warning" label="MS Compatibility" />
 				{#if block}<strong>{block}</strong>{/if}
@@ -279,7 +309,7 @@
 			</div>
 			{#if slides.length}
 				{@const item = slides.find(slide => slide.id === detailId)}
-				<div class="preview">
+				<div class="preview" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}>
 					<PptxSlideWorkspace title={t('compose.plainTextOnly')} initialSlides={slides} readOnly />
 					<details>
 						<summary>{t('drive.history.tab.details')}</summary>
@@ -308,7 +338,8 @@
 					</details>
 				</div>
 			{:else}
-				<p class="notice" role="status">{t('drive.viewer.previewUnsupported')}</p>
+				<p class="notice" role="status" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}
+					tabindex={editEntryA11yEnabled === true ? -1 : undefined}>{t('drive.viewer.previewUnsupported')}</p>
 			{/if}
 		{/snippet}
 	</OfficeWorkspaceShell>
