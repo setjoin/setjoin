@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use setjoin_boot::{run_for_subsystems, HostConfig, Subsystems};
+use setjoin_boot::{run, run_for_subsystems, HostConfig, Subsystems};
 use std::process::Command;
 
 const APP: &str = "postgresql://setjoin_app@db.example.org/mail";
@@ -103,18 +103,35 @@ fn external_imap_requires_both_tls_settings() {
 }
 
 #[test]
+fn legacy_edge_validation_does_not_require_stage_b_dsns() {
+    let host = config(&[
+        ("DB_DSN", APP),
+        ("CRYPTO_ALGORITHM_PROFILE", "smx"),
+        ("MINIO_ACCESS_KEY", "access"),
+        ("MINIO_SECRET_KEY", "secret"),
+    ]);
+    host.validate_for(Subsystems::parse("http,workers").unwrap())
+        .unwrap();
+    assert!(host.validate_credentials(true).is_err());
+    assert_eq!(
+        host.validate_runtime_dsns(),
+        Err("DB_DIRECT_DSN is required")
+    );
+}
+
+#[test]
 fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
     let host = config(&[("DB_DSN", APP)]);
     for key in ["db.direct_dsn", "db.worker_dsn", "db.owner_dsn"] {
         assert_eq!(host.string(key), "");
     }
     assert_eq!(
-        host.validate_credentials(false).unwrap_err(),
+        host.validate_runtime_dsns().unwrap_err(),
         "DB_DIRECT_DSN is required"
     );
     let yaml = format!("db:\n  dsn: '{APP}'\n  direct_dsn: '{DIRECT}'\n  worker_dsn: '{WORKER}'\n");
     let host = HostConfig::parse_ordered(&yaml, &[]).unwrap();
-    assert!(host.validate_credentials(false).is_ok());
+    assert!(host.validate_runtime_dsns().is_ok());
     for (key, value) in [
         ("DB_OWNER_DSN", ""),
         ("DB_OWNER_DSN", "user=operator"),
@@ -126,10 +143,15 @@ fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
         ("DB_WORKER_DSN", ""),
     ] {
         let settings = HostConfig::parse_ordered(&yaml, &[(key.into(), value.into())]).unwrap();
-        assert!(settings.validate_credentials(false).is_err());
+        assert!(settings.validate_runtime_dsns().is_err());
     }
     let owner = HostConfig::parse_ordered(&format!("{yaml}  owner_dsn: null\n"), &[]).unwrap();
-    assert!(owner.validate_credentials(false).is_err());
+    assert!(owner.validate_runtime_dsns().is_err());
+    let owner_only = config(&[("DB_OWNER_DSN", ""), ("DB_DSN", "")]);
+    assert_eq!(
+        owner_only.validate_runtime_dsns(),
+        Err("DB_OWNER_DSN must be absent from runtime units")
+    );
 }
 
 // Re-execute just this test so parallel tests never share a changed environment.
@@ -138,9 +160,7 @@ const CHILD: &str = "SETJOIN_BOOT_REFUSAL_CHILD";
 #[tokio::test]
 async fn invalid_runtime_settings_refuse_before_io_without_echoing_input() {
     if std::env::var_os(CHILD).is_some() {
-        let err = run_for_subsystems(Subsystems::parse("protocols").unwrap(), false)
-            .await
-            .unwrap_err();
+        let err = run().await.unwrap_err();
         assert_eq!(err.exit_code, 1);
         assert!(!format!("{err:?}").contains("example.org"));
         return;
@@ -191,4 +211,33 @@ async fn invalid_runtime_settings_refuse_before_io_without_echoing_input() {
         let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(event, serde_json::json!({"level":"ERROR","msg":expected}));
     }
+}
+
+#[tokio::test]
+async fn legacy_worker_boot_reaches_request_pool_without_direct_dsn() {
+    const NAME: &str = "legacy_worker_boot_reaches_request_pool_without_direct_dsn";
+    if std::env::var_os(CHILD).is_some() {
+        let err = run_for_subsystems(Subsystems::parse("workers").unwrap(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert_eq!(err.message, "database pool failed");
+        return;
+    }
+    // A malformed request URI stops before any network or owner connection.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env_clear()
+        .env(CHILD, "1")
+        .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+        .env("DB_WORKER_DSN", WORKER)
+        .env("DB_OWNER_DSN", "user=operator")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        event,
+        serde_json::json!({"level":"ERROR","msg":"database pool failed"})
+    );
 }

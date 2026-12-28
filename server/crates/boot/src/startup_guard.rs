@@ -1,4 +1,4 @@
-//! Database admission shared by resolved host settings and the pre-listener boot path.
+//! Stage B database admission for resolved host settings and all-subsystem boot.
 use setjoin_pg::rls_preflight::{dsn_username, DsnRoleSummary};
 use setjoin_pg::workers::DirectListener;
 use setjoin_schema::LedgerError;
@@ -197,10 +197,12 @@ mod tests {
             let result = read_database(|key| (key == "DB_OWNER_DSN").then(|| value.into()));
             assert_eq!(result.unwrap_err(), OWNER_FORBIDDEN);
         }
-        assert_eq!(
-            validate(APP, DIRECT, WORKER, true).unwrap_err(),
-            OWNER_FORBIDDEN
-        );
+        for app in ["", "  ", APP] {
+            assert_eq!(
+                validate(app, DIRECT, WORKER, true).unwrap_err(),
+                OWNER_FORBIDDEN
+            );
+        }
     }
 
     #[cfg(unix)]

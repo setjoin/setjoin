@@ -7,14 +7,14 @@ workers. A bare front door without a database retains its existing process contr
 status, storage operation, secret-file contents and mode, and database effects
 against the startup rules below. The gateway's `tests/boot.rs` checks wiring.
 
-Boot checks the runtime DSNs before GeoIP and pool creation. It then verifies
-the schema generation and ledger, S3 client configuration and native RLS
+Stage B `run()` checks the runtime DSNs before GeoIP and pool creation.
+Both boot paths verify the schema generation and ledger, S3 client configuration and native RLS
 catalogs before crash recovery and the optional admin report. WORM-aware
 bucket creation, stale multipart cleanup, MinIO health, WORM policy, config.env
 and security seed checks precede the two secret upgrade transactions.
 
 `AppPool` handles schema/RLS, health/config/toggles. `WorkerPool` handles
-recovery and report transactions. The maintenance timer owns partition DDL
+recovery and report transactions. The maintenance timer owns production partition DDL
 under DEPLOY-004. No SET ROLE. Recovery and report call existing reducers. Config upgrades lock
 candidate rows, authenticate all existing envelopes before writes, seal through
 `setjoin-config-secret`, and apply the batch through a reducer. A failed batch rolls back.
@@ -29,7 +29,7 @@ remains available for audited inventory and cleanup. Check the
 
 ## Startup failures
 
-Fatal boot refusals (#297) (runtime DSNs, DB pools, S3 init, startup
+Fatal boot refusals (#297) (runtime DSNs, DB pools, S3 init, legacy partition ensure, startup
 recovery, WORM init, toggle init, security seed tripwire, schema/RLS/config.env/EK01 errors)
 all exit **1** (never 0). Stale multipart cleanup aborts only each stale upload's specific
 `upload_id` without re-listing or aborting fresher concurrent uploads for the same key.
@@ -75,9 +75,20 @@ HTTP listener. Nodes serving without auth need no private signing keys.
 
 ### Runtime database credentials
 
-`startup_guard` checks both resolved host settings and the environment read by
-boot. Only absence of every runtime DSN allows a bare front door. Any
-`DB_OWNER_DSN` setting, even empty, refuses startup. Database-backed hosts
+The legacy `setjoind` callers of `HostConfig::validate_credentials`, `validate_for`
+and `run_for_subsystems` are pending Stage B rollout migration. Host validation
+requires `DB_DSN` without requiring the LISTEN and worker settings. Subsystem
+boot retains the bare path for an absent or empty `DB_DSN` and leaves LISTEN
+validation to its consumers. A missing or shared worker credential still fails
+the live RLS check. Only an explicit `DB_OWNER_DSN` enables legacy worker
+partition maintenance after RLS admission. Production units must omit it.
+
+Stage B callers use `HostConfig::validate_runtime_dsns()` for a database-backed
+configuration before installing the environment. The all-subsystem `run()`
+checks the environment independently. Both use `startup_guard::validate`.
+Only absence of every runtime DSN allows `run()` to start a bare front door.
+Any `DB_OWNER_DSN` setting, even empty, takes precedence over a missing or
+blank `DB_DSN` and refuses Stage B startup. Database-backed hosts
 must supply all three of `DB_DSN`, `DB_DIRECT_DSN` and `DB_WORKER_DSN`.
 Blank, malformed, non-Unicode and implicit logins fail closed. No DSN inherits
 another. The schema owner login is forbidden in all three slots.
@@ -88,8 +99,14 @@ serve both PgBouncer and LISTEN when their PostgreSQL URIs identify distinct
 hosts or ports. The default port is 5432. Changes to passwords, database names
 or query options cannot establish separation. Use explicit URI authorities
 without user, host, hostaddr or port overrides. Keyword DSNs with distinct
-logins are supported without backslash escapes. Boot validates the direct DSN
+logins are supported without backslash escapes. Stage B validates the direct DSN
 without opening a LISTEN connection. Guard diagnostics omit DSN values.
+
+The URI authority comparison is static. It compares normalized host names and
+ports without resolving DNS or checking the connected endpoint. DNS aliases
+and loopback names such as `localhost` and `127.0.0.1` can therefore pass as
+distinct while reaching the same socket. Verify the PgBouncer and direct
+PostgreSQL routes separately during deployment.
 
 ### Approval links
 
@@ -140,11 +157,11 @@ head matches. Startup never applies migrations or provisions roles.
 
 ## Wave 1.9 Release N+1 fail-closed posture (#547)
 
-`setjoin_boot::run()` returns `Result<BootPosture, Refusal>` and
-unconditionally enforces `EnforcementMode::FailClosedReleaseNPlus1` with zero
+Both boot paths return `Result<BootPosture, Refusal>` and
+unconditionally enforce `EnforcementMode::FailClosedReleaseNPlus1` with zero
 bypass flags (`run_with_mode` and `WarnReleaseN` are removed from production
-entrypoints, guarded by `scripts/guards/check-rls-fail-closed.sh`). It passes
-the validated app and worker role summary to the live RLS preflight. Any
+entrypoints, guarded by `scripts/guards/check-rls-fail-closed.sh`). Both pass
+the configured role summary to the live RLS preflight. Any
 finding from `RlsPreflightReport::fail_closed_errors()` — superuser/`BYPASSRLS` runtime
 `DB_DSN`, direct or `pg_has_role(..., 'MEMBER')` ownership of any `FORCE RLS`
 table, shared app/worker roles,

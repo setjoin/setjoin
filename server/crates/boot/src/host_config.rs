@@ -594,28 +594,33 @@ impl HostConfig {
         self.validate_for(crate::Subsystems::ALL)
     }
 
-    /// Check credentials before a boot operation attempts to use them.
-    pub fn validate_credentials(&self, auth: bool) -> Result<usize, String> {
-        let get = |key| self.string(key);
-        let profile = get("crypto.algorithm_profile");
+    /// Stage B admission for a database-backed host, before installing its environment.
+    pub fn validate_runtime_dsns(&self) -> Result<(), &'static str> {
         let dsn = |key: &str| {
             self.values
                 .get(key)
                 .and_then(Value::as_str)
                 .unwrap_or_default()
         };
-        if dsn("db.dsn").trim().is_empty() {
-            return Err("DB_DSN is required".into());
-        }
-        if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {
-            return Err("CRYPTO_ALGORITHM_PROFILE must be standard, smx, or hybrid".into());
-        }
         crate::startup_guard::validate(
             dsn("db.dsn"),
             dsn("db.direct_dsn"),
             dsn("db.worker_dsn"),
             self.file_keys.contains("db.owner_dsn"),
-        )?;
+        )
+        .map(|_| ())
+    }
+
+    /// Legacy host credential checks. Stage B also requires [Self::validate_runtime_dsns].
+    pub fn validate_credentials(&self, auth: bool) -> Result<usize, String> {
+        let get = |key| self.string(key);
+        let profile = get("crypto.algorithm_profile");
+        if get("db.dsn").is_empty() {
+            return Err("DB_DSN is required".into());
+        }
+        if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {
+            return Err("CRYPTO_ALGORITHM_PROFILE must be standard, smx, or hybrid".into());
+        }
         let floor = if profile == "smx" { 16 } else { 32 };
         if auth && get("jwt.secret").len() < floor {
             return Err(format!(

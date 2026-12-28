@@ -5,7 +5,7 @@
 
 use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, PostureContext};
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
-use setjoin_pg::{AppPool, WorkerPool};
+use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
 pub mod geoip;
 mod host_config;
 mod internal_path;
@@ -55,18 +55,27 @@ fn refuse_detail(exit_code: u8, message: &str, error: &str) -> Refusal {
     }
 }
 
-/// No database means the established bare front door, with no local boot work.
-/// Server deployments run these checks before constructing workers/listeners,
-/// unconditionally enforcing Release N+1 (`FailClosedReleaseNPlus1`) `FORCE RLS`
-/// posture with zero bypass flags.
+/// Stage B boot. Only a completely absent database configuration permits bare startup.
 pub async fn run() -> Result<BootPosture, Refusal> {
-    run_for_subsystems(Subsystems::ALL, true).await
+    setjoin_tls::install_default_provider();
+    let Some(database) = startup_guard::from_env().map_err(|message| refuse(1, message))? else {
+        return Ok(BootPosture::bare());
+    };
+    run_database(
+        Subsystems::ALL,
+        true,
+        &database.app,
+        Some(&database.worker),
+        None,
+        database.roles,
+    )
+    .await
 }
 
-/// Subsystem-gated pre-listener initialization.
+/// Legacy setjoind pre-listener initialization pending Stage B migration.
 ///
 /// - `secrets::bootstrap` runs ONLY when `subsystems.auth` is enabled.
-/// - Only workers run startup recovery. Partition DDL belongs to maintenance.
+/// - Only workers run startup recovery and optional explicit-owner partition DDL.
 /// - Object storage / WORM checks run when workers or HTTP are enabled.
 /// - The complete schema and generation must match before any listener binds.
 ///   The boolean controls only the switch registry in observe mode.
@@ -78,9 +87,38 @@ pub async fn run_for_subsystems(
     if subsystems.is_empty() {
         return Err(refuse(1, "at least one subsystem must be enabled"));
     }
-    let Some(database) = startup_guard::from_env().map_err(|message| refuse(1, message))? else {
+    let configured = |key: &str| std::env::var(key).ok().filter(|s| !s.is_empty());
+    let Some(app) = configured("DB_DSN") else {
         return Ok(BootPosture::bare());
     };
+    let worker = configured("DB_WORKER_DSN");
+    let owner = configured("DB_OWNER_DSN");
+    // A missing worker must trigger the shared-role RLS diagnostic. Never use
+    // the request credential to construct a worker or owner connection.
+    let roles = DsnRoleSummary::from_dsns(
+        Some(&app),
+        Some(worker.as_deref().unwrap_or(&app)),
+        owner.as_deref(),
+    );
+    run_database(
+        subsystems,
+        strict_registry,
+        &app,
+        worker.as_deref(),
+        owner.as_deref(),
+        roles,
+    )
+    .await
+}
+
+async fn run_database(
+    subsystems: Subsystems,
+    strict_registry: bool,
+    app: &str,
+    worker_dsn: Option<&str>,
+    owner_dsn: Option<&str>,
+    roles: DsnRoleSummary,
+) -> Result<BootPosture, Refusal> {
     if subsystems.http || subsystems.auth || subsystems.protocols {
         let configured = std::env::var("GEOIP_DB_PATH").unwrap_or_default();
         let path = if configured.is_empty() {
@@ -98,14 +136,14 @@ pub async fn run_for_subsystems(
     }
     let encryption = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
     let audit_hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
-    let db = AppPool::from_dsn(&database.app, 1)
+    let db = AppPool::from_dsn(app, 1)
         .map_err(|_| refuse(1, "database pool failed"))?
         .with_audit_keys(encryption.clone(), audit_hmac.clone());
     db.run_autocommit_query("SELECT 1", &[])
         .await
         .map_err(|_| refuse(1, "database pool failed"))?;
-    let worker = if subsystems.workers {
-        let pool = WorkerPool::from_dsn(&database.worker, 1)
+    let worker = if let (true, Some(dsn)) = (subsystems.workers, worker_dsn) {
+        let pool = WorkerPool::from_dsn(dsn, 1)
             .map_err(|_| refuse(1, "worker database pool failed"))?
             .with_audit_keys(encryption, audit_hmac);
         pool.run_autocommit_query("SELECT 1", &[])
@@ -114,6 +152,14 @@ pub async fn run_for_subsystems(
         Some(pool)
     } else {
         None
+    };
+    let owner = match (subsystems.workers, owner_dsn) {
+        (true, Some(dsn)) => Some(
+            MonthlyPartitions::connect(dsn)
+                .await
+                .map_err(|_| refuse(1, "owner database pool failed"))?,
+        ),
+        _ => None,
     };
     const PROBE_ERROR: &str = "schema-version probe failed — cannot verify the database schema";
     let rows = match db
@@ -145,14 +191,34 @@ pub async fn run_for_subsystems(
     } else {
         None
     };
-    let boot_posture = assert_rls(&db, database.roles)
+    let boot_posture = assert_rls(&db, roles)
         .await
         .map_err(|_| refuse(1, "native-RLS boot check FAILED — refusing to start"))?;
-    if let Some(worker) = &worker {
+    if let Some(owner) = owner {
+        if owner.ensure().await.is_err() {
+            log(
+                "ERROR",
+                concat!(
+                    "startup: create_monthly_partitions failed — audit/auth inserts ",
+                    "will hard-fail once a month boundary passes without its partition"
+                ),
+            );
+            return Err(refuse(
+                1,
+                "monthly partition ensure failed — refusing to start",
+            ));
+        }
+        log(
+            "INFO",
+            "monthly partitions ready (current + next month, catalog-derived)",
+        );
+    } else if subsystems.workers {
         log(
             "INFO",
             "monthly partition ensure skipped (owned by maintenance timer per DEPLOY-004)",
         );
+    }
+    if let Some(worker) = &worker {
         let recovered = worker_query(worker, "SELECT startup_recovery()::text", &[])
             .await
             .map_err(|_| refuse(1, "database startup recovery failed — refusing to start"))?;
