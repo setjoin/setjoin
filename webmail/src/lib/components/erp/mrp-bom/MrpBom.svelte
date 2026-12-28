@@ -30,10 +30,12 @@
 		return keys.every(key => key?.trim()) ? JSON.stringify(keys) : null;
 	}
 
-	// Compare values across grant refreshes. Remounting drops every editor field and undo entry.
+	// Compare grants by value and snapshots by reference so equivalent refreshes keep the draft.
 	let editorScope = $state(untrack(currentScope));
+	let snapshot = $state.raw(untrack(() => workOrder));
 	$effect.pre(() => {
 		editorScope = currentScope();
+		snapshot = workOrder;
 	});
 </script>
 
@@ -42,9 +44,11 @@
 		<Card title={labels.title}>
 			{#if editorScope === null}
 				<p role="status">{labels.unavailable}</p>
-			{:else if workOrder}
-				{#key [editorScope, workOrder]}
-					<BomEditor {workOrder} {onPreview} />
+			{:else if snapshot}
+				{#key editorScope}
+					{#key snapshot}
+						<BomEditor workOrder={snapshot} {onPreview} />
+					{/key}
 				{/key}
 			{:else}
 				<p role="status">{labels.empty}</p>
