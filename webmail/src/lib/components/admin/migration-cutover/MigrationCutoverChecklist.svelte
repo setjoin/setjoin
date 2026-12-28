@@ -49,14 +49,16 @@
 	const answers: Review = $derived(review?.scope === scope ? review.answers : {});
 	const result = $derived(validateCutover(report, windowState, answers));
 
-	function mark(key: Check, checked: boolean) {
+	function mark(key: Check, input: HTMLInputElement) {
 		now = Math.floor(Date.now() / 1000);
-		if (!result.blocker) review = { scope, answers: { ...answers, [key]: checked } };
+		if (!result.blocker) review = { scope, answers: { ...answers, [key]: input.checked } };
+		else input.checked = answers[key] === true;
 	}
 </script>
 
+<section lang={formats.lang} aria-label={text.title}>
 <Card title={text.title}>
-	<div class="checklist" lang={formats.lang}>
+	<div class="checklist">
 		<p>{text.intro}</p>
 		<div class="summary" role="status" aria-live="polite" aria-atomic="true">
 			{#if result.blocker}
@@ -135,12 +137,13 @@
 					label={text.checks[key]}
 					disabled={result.blocker !== null}
 					checked={answers[key] === true}
-					onchange={(event) => mark(key, event.currentTarget.checked)}
+					onchange={(event) => mark(key, event.currentTarget)}
 				/>
 			{/each}
 		</section>
 	</div>
 </Card>
+</section>
 
 <style>
 	.checklist {
