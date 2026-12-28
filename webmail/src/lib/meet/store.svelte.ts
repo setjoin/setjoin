@@ -30,6 +30,7 @@
 // joinLinkInput/createMeeting/joinByLink/extractSlug — thin UI glue with no
 // push/view-FSM role), and galleryView/currentTheme (display prefs, not
 // meeting state).
+import { onDestroy } from 'svelte';
 import * as meetApi from '$lib/meet/api';
 import { MeetError, type Meeting, type MeetToken } from '$lib/meet/api';
 import { MeetRoom } from '$lib/meet/room.svelte';
@@ -40,9 +41,65 @@ import { goto } from '$app/navigation';
 import { t } from '$lib/i18n';
 import { showToast } from '$lib/components/ui';
 
-export type PreJoinChoice = { micOn: boolean; camOn: boolean; codec: MeetCodec; blurEnabled: boolean };
+export type PreJoinChoice = {
+	micOn: boolean;
+	camOn: boolean;
+	codec: MeetCodec;
+	blurEnabled: boolean;
+	audioDeviceId: string | null;
+	videoDeviceId: string | null;
+};
 
-const DEFAULT_CHOICE: PreJoinChoice = { micOn: false, camOn: false, codec: 'vp8', blurEnabled: false };
+const DEFAULT_CHOICE: PreJoinChoice = {
+	micOn: false, camOn: false, codec: 'vp8', blurEnabled: false, audioDeviceId: null, videoDeviceId: null,
+};
+
+// moveTo builds a new LiveKit Room and calls this.connect again. Set exact
+// capture defaults before MeetRoom can enable either track, even for a
+// participant who joins muted and enables capture later.
+class MemberRoom extends MeetRoom {
+	#closed = false;
+	#choice: PreJoinChoice;
+
+	constructor(choice: PreJoinChoice, meetingId: number) {
+		super(choice.codec, `cc:${meetingId}`);
+		this.#choice = choice;
+		this.localMuted = !choice.micOn;
+		this.localCameraOff = !choice.camOn;
+	}
+
+	override async connect(...args: Parameters<MeetRoom['connect']>): Promise<void> {
+		const { audioDeviceId, videoDeviceId } = this.#choice;
+		this.#ensureOpen();
+		for (const [kind, id] of [['audioinput', audioDeviceId], ['videoinput', videoDeviceId]] as const) {
+			if (!id) continue;
+			if (!(await this.room.switchActiveDevice(kind, id, true))) {
+				throw new Error('Capture device selection failed');
+			}
+			this.#ensureOpen();
+		}
+		try {
+			await super.connect(...args);
+			this.#ensureOpen();
+		} finally {
+			// The transport can finish opening after the first disconnect.
+			if (this.#closed) super.disconnect();
+		}
+	}
+
+	#ensureOpen(): void {
+		// A cancelled connect must also stop moveTo from announcing success.
+		if (this.#closed) throw new DOMException('Meeting closed', 'AbortError');
+	}
+
+	override disconnect(): void {
+		this.#closed = true;
+		// A pending MeetRoom.connect reads these flags after its handshake.
+		this.localMuted = true;
+		this.localCameraOff = true;
+		super.disconnect();
+	}
+}
 
 function errText(e: unknown): string {
 	return e instanceof MeetError ? e.detail : t('common.error');
@@ -69,13 +126,10 @@ export class MeetStore implements MeetActionHost {
 	whiteboardOpen = $state(false);
 	knockCreds = $state<{ requestId: number; secret: string } | null>(null);
 
-	// B2 retro F8: a monotonic generation counter — every openMeeting/
-	// openBySlug/openEndedMeeting call captures its own value before the
-	// await and compares after; a call superseded by a NEWER open* call drops
-	// its response instead of clobbering state the newer call already set.
-	// Plain field (not $state) — never rendered, only compared inside async
-	// closures, exactly like the original component-local `let`.
+	// Every teardown (including a new open) retires pending reads, joins,
+	// knocks and room moves, even when reopening the same meeting ID.
 	openGeneration = 0;
+	#openingRoom: MeetRoom | null = null;
 
 	// B2 Task 10 (D5/D-1/D-7): the in-room recording banner is server state,
 	// seeded from the join envelope's OWN recordingActive (E-F3 — the
@@ -145,6 +199,21 @@ export class MeetStore implements MeetActionHost {
 	// sync $effect (effects live component-side — the MeetStore posture).
 	readonly presentation = new PresentationStore();
 
+	constructor() {
+		// MeetApp's disconnect hook can only see the published room. Own the
+		// lifetime of the admission request and the connecting room here.
+		try {
+			onDestroy(() => this.teardownLiveRoom());
+		} catch (error) {
+			// Standalone stores have no component owner and use explicit teardown.
+			if (!(error instanceof Error && error.message.includes('lifecycle_outside_component'))) throw error;
+		}
+	}
+
+	#current(gen: number, meetingId: number): boolean {
+		return gen === this.openGeneration && this.meeting?.meetingId === meetingId;
+	}
+
 	seedBanned(m: Meeting): void {
 		this.bannedMembers = Object.fromEntries(m.banned.map((b) => [b.identity, b.displayName]));
 	}
@@ -162,6 +231,12 @@ export class MeetStore implements MeetActionHost {
 	// PREVIOUS room's mic/cam hot. Shared by openMeeting/openBySlug (called
 	// first-line) and leave/teardownRoom.
 	teardownLiveRoom(): void {
+		this.openGeneration++;
+		this.meeting = null;
+		this.savedChoice = null;
+		this.knockCreds = null;
+		this.#openingRoom?.disconnect();
+		this.#openingRoom = null;
 		this.room?.disconnect();
 		this.room = null;
 		this.recordingActive = false;
@@ -203,17 +278,13 @@ export class MeetStore implements MeetActionHost {
 
 	async openMeeting(meetingId: number): Promise<void> {
 		this.teardownLiveRoom();
-		const gen = ++this.openGeneration;
+		const gen = this.openGeneration;
 		this.view = 'loading';
 		try {
 			const m = await meetApi.getMeeting(meetingId);
 			if (gen !== this.openGeneration) return; // superseded by a newer open* call
 			this.meeting = m;
 			this.seedBanned(m);
-			// A recording_state push for the PREVIOUS meeting landing inside the
-			// await window above would have re-set the seed flag against the OLD
-			// `meeting` — reset so the NEW meeting's join envelope seeds cleanly.
-			this.recordingSeededByPush = false;
 			this.view = 'prejoin';
 		} catch (e) {
 			if (gen !== this.openGeneration) return;
@@ -224,7 +295,7 @@ export class MeetStore implements MeetActionHost {
 
 	async openBySlug(slug: string): Promise<void> {
 		this.teardownLiveRoom();
-		const gen = ++this.openGeneration;
+		const gen = this.openGeneration;
 		this.view = 'loading';
 		try {
 			const m = await meetApi.resolveSlug(slug);
@@ -239,7 +310,6 @@ export class MeetStore implements MeetActionHost {
 				return;
 			}
 			this.seedBanned(m);
-			this.recordingSeededByPush = false;
 			this.view = 'prejoin';
 		} catch (e) {
 			if (gen !== this.openGeneration) return;
@@ -248,12 +318,10 @@ export class MeetStore implements MeetActionHost {
 		}
 	}
 
-	/** D-2: Recent-list rows open the ENDED view directly — getMeeting is
-	 *  post-end capable via meeting_attendee_role. Recent rows only render on
-	 *  the landing view (no live room to leak), so no teardownLiveRoom() call
-	 *  here — the shared generation counter (F8) still applies. */
+	/** D-2: Recent-list rows open the ENDED view directly. */
 	async openEndedMeeting(meetingId: number): Promise<void> {
-		const gen = ++this.openGeneration;
+		this.teardownLiveRoom();
+		const gen = this.openGeneration;
 		this.view = 'loading';
 		try {
 			const m = await meetApi.getMeeting(meetingId);
@@ -267,21 +335,20 @@ export class MeetStore implements MeetActionHost {
 		}
 	}
 
-	/** D5: "Don't join" — the caller never connects; back to the landing
-	 *  screen, same shape as a normal teardown minus a room to disconnect. */
 	declinePreJoin(): void {
-		this.meeting = null;
-		this.view = 'landing';
-		this.recordingConsented = false;
-		this.recordingSeededByPush = false;
-		void this.loadMeetings();
+		this.teardownRoom();
 	}
 
 	async handlePreJoin(choice: PreJoinChoice, authenticatedGuest = false): Promise<void> {
-		if (!this.meeting) return;
-		this.savedChoice = choice;
+		if (!this.meeting || this.view !== 'prejoin' || this.savedChoice) return;
+		const gen = this.openGeneration;
+		const { meetingId, slug } = this.meeting;
+		// One submission per prejoin, including the knock and consent steps.
+		this.savedChoice = { ...choice };
 		try {
-			const res = await meetApi.join(this.meeting.meetingId);
+			const res = await meetApi.join(meetingId);
+			if (!this.#current(gen, meetingId)) return;
+			if (res.meeting.meetingId !== meetingId) throw new Error('Unexpected meeting');
 			// B3 retro fix (eng finding #7/#11): the join response's OWN
 			// `meeting` is the freshest read available at this point — a
 			// breakout assignment (or any other server fact) made while the
@@ -303,15 +370,19 @@ export class MeetStore implements MeetActionHost {
 			// B3 Task 15: seed the chip from the join envelope's OWN state.
 			this.captionsOn = res.meeting.captionsOn;
 			this.captionsConfigured = res.captionsConfigured ?? false;
-			await this.connectRoom(res.token, res.wsPath, choice);
+			await this.connectRoom(res.token, res.wsPath, this.savedChoice);
 		} catch (e) {
+			if (!this.#current(gen, meetingId)) return;
 			if (e instanceof MeetError && (e.code === 'BZ187' || (authenticatedGuest && e.code === 'BZ215'))) {
 				try {
-					this.knockCreds = authenticatedGuest
-						? await meetApi.knock(this.meeting.meetingId, this.meeting.slug)
-						: await meetApi.knock(this.meeting.meetingId);
+					const creds = authenticatedGuest
+						? await meetApi.knock(meetingId, slug)
+						: await meetApi.knock(meetingId);
+					if (!this.#current(gen, meetingId)) return;
+					this.knockCreds = creds;
 					this.view = 'knocking';
 				} catch (knockErr) {
+					if (!this.#current(gen, meetingId)) return;
 					this.errorMessage = errText(knockErr);
 					this.view = 'error';
 				}
@@ -327,10 +398,11 @@ export class MeetStore implements MeetActionHost {
 	 *  where a recording STARTS while they wait in the lobby: route through
 	 *  the SAME consent gate one more time before ever connecting (the guest
 	 *  join page's pendingAdmittedToken pattern, mirrored for authed members).
-	 *  B3 retro fix (design findings #4/#5): ccIdentity is unused here — a
-	 *  knocking member already has a live `meeting`, so connectRoom derives
-	 *  the SAME `cc:{meetingId}` identity from it directly. */
-	handleKnockAdmitted(token: MeetToken, rec: boolean, captionsOnAtAdmit: boolean, _ccIdentity: string): void {
+	 *  When present, the grant's captions identity must match this meeting. */
+	handleKnockAdmitted(token: MeetToken, rec: boolean, captionsOnAtAdmit: boolean, ccIdentity: string): void {
+		if (!this.meeting || this.room || this.#openingRoom || this.pendingAdmittedToken) return;
+		if (this.view === 'prejoin' || this.view === 'ended') return;
+		if (ccIdentity && ccIdentity !== `cc:${this.meeting.meetingId}`) return;
 		if (!this.recordingSeededByPush) {
 			this.recordingActive = rec;
 			this.recordingStopping = false;
@@ -357,40 +429,46 @@ export class MeetStore implements MeetActionHost {
 	 *  extracted so MeetApp's template stays a thin call-through. */
 	confirmPendingAdmission(): void {
 		const token = this.pendingAdmittedToken;
+		if (!token || !this.meeting) return;
 		this.pendingAdmittedToken = null;
 		this.recordingConsented = true;
-		if (token) void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_CHOICE);
+		void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_CHOICE);
 	}
 
 	declinePendingAdmission(): void {
-		this.pendingAdmittedToken = null;
 		this.declinePreJoin();
 	}
 
 	async connectRoom(token: string, wsPath: string, choice: PreJoinChoice): Promise<void> {
-		// B3 Task 6/7 (F8): the server-attested cc:{meetingId} captions bot
-		// identity for THIS meeting — a data-channel frame from anyone else
-		// claiming to be the bot is dropped (room.svelte.ts's own defense).
-		const r = new MeetRoom(choice.codec, this.meeting ? `cc:${this.meeting.meetingId}` : '');
-		r.localMuted = !choice.micOn;
-		r.localCameraOff = !choice.camOn;
-		await r.connect(token, wsPath, { blurEnabled: choice.blurEnabled });
-		this.room = r;
-		// MEET plan M3: bind + attach the presentation store to the live
-		// room. The client gate seeds from THIS envelope's own projection
-		// (default OFF until the M2 projection key lands); the live-summary
-		// provider closes over THIS store's meeting projection — sync()'s
-		// reauthorization reads meeting_get's `presentation` summary, then
-		// the authorized checkpoint read. The envelope seeds visibility,
-		// never a presenter grant.
-		this.presentation.enabled = this.meeting?.presentationEnabled ?? false;
-		this.presentation.bind(this.meeting?.meetingId ?? 0, () => this.meeting?.presentation ?? null);
-		this.presentation.attach(r);
-		// D10: a member already assigned to an open breakout is join-redirected
-		// straight there by meeting_join itself — seed from the server fact
-		// rather than assuming main.
-		this.currentBreakoutId = this.meeting?.myBreakoutId ?? null;
-		this.view = 'in-room';
+		if (!this.meeting || this.room || this.#openingRoom) return;
+		const gen = this.openGeneration;
+		const { meetingId } = this.meeting;
+		let r: MemberRoom | undefined;
+		try {
+			r = new MemberRoom(choice, meetingId);
+			this.#openingRoom = r;
+			await r.connect(token, wsPath, { blurEnabled: choice.blurEnabled });
+			if (!this.#current(gen, meetingId)) return;
+			// Only a current connection may bind the presentation or seed
+			// the server's initial breakout assignment.
+			this.presentation.enabled = this.meeting.presentationEnabled ?? false;
+			this.presentation.bind(meetingId, () => this.meeting?.presentation ?? null);
+			this.presentation.attach(r);
+			this.currentBreakoutId = this.meeting.myBreakoutId ?? null;
+			this.#openingRoom = null;
+			this.room = r;
+			this.view = 'in-room';
+		} catch (e) {
+			// Lobby admission also calls this method without awaiting it.
+			if (!this.#current(gen, meetingId)) return;
+			this.errorMessage = errText(e);
+			this.view = 'error';
+		} finally {
+			if (r && this.#openingRoom === r) {
+				this.#openingRoom = null;
+				r.disconnect();
+			}
+		}
 	}
 
 	leave(): void {
@@ -399,7 +477,6 @@ export class MeetStore implements MeetActionHost {
 
 	teardownRoom(): void {
 		this.teardownLiveRoom();
-		this.meeting = null;
 		this.view = 'landing';
 		void this.loadMeetings();
 	}
@@ -409,22 +486,24 @@ export class MeetStore implements MeetActionHost {
 	 * the authority for any recording/end/captions/breakout event missed in
 	 * the gap. */
 	async reconcileCurrentMeeting(): Promise<void> {
+		const gen = this.openGeneration;
 		const targetId = this.meeting?.meetingId;
 		if (targetId == null) return;
 		try {
 			const m = await meetApi.getMeeting(targetId);
-			if (this.meeting?.meetingId !== targetId) return;
+			if (!this.#current(gen, targetId)) return;
+			if (m.state === 'ended') {
+				this.teardownLiveRoom();
+				this.meeting = m;
+				this.view = 'ended';
+				return;
+			}
 			this.meeting = m;
 			this.seedBanned(m);
 			this.recordingActive = m.recordingActive;
 			this.recordingStopping = false;
 			this.recordingRequested = false;
 			this.captionsOn = m.captionsOn;
-			if (m.state === 'ended') {
-				this.room?.disconnect();
-				this.view = 'ended';
-				return;
-			}
 			if (this.view === 'in-room' && m.myBreakoutId !== this.currentBreakoutId) {
 				if (m.myBreakoutId == null) void this.actions.rejoinMain();
 				else void this.actions.moveToBreakout(m.myBreakoutId);
@@ -467,20 +546,21 @@ export class MeetStore implements MeetActionHost {
 				if (evt.payload && 'locked' in evt.payload) this.meeting = { ...this.meeting, locked: !!evt.payload.locked };
 				if (evt.payload && 'guestAllowed' in evt.payload) this.meeting = { ...this.meeting, guestAllowed: !!evt.payload.guestAllowed };
 				if (evt.payload?.state === 'ended') {
-					this.room?.disconnect();
+					const previous = this.meeting;
+					this.teardownLiveRoom();
+					const gen = this.openGeneration;
+					this.view = 'loading';
 					// D-2: the prejoin/in-room snapshot predates the recording
 					// rows — refetch BEFORE the ended view (and its
 					// RecordingsList/AttendancePanel) renders. Still transitions
 					// on a failed refetch rather than stranding the caller
 					// mid-teardown.
-					const targetId = this.meeting.meetingId;
 					void meetApi
-						.getMeeting(targetId)
+						.getMeeting(previous.meetingId)
+						.catch(() => previous)
 						.then((m) => {
-							if (this.meeting?.meetingId === targetId) this.meeting = m;
-						})
-						.catch(() => undefined)
-						.finally(() => {
+							if (gen !== this.openGeneration) return;
+							this.meeting = m;
 							this.view = 'ended';
 						});
 				}
@@ -575,6 +655,7 @@ export class MeetStore implements MeetActionHost {
 			return;
 		}
 		if (evt.event === 'join_request_created') {
+			const gen = this.openGeneration;
 			const sameRoom = this.view === 'in-room' && this.meeting?.meetingId === evt.meetingId;
 			// UX #9: LobbyPanel is toggleable (sidePanel), not always-docked —
 			// "LobbyPanel inside the room is the surface" only holds while it's
@@ -582,6 +663,7 @@ export class MeetStore implements MeetActionHost {
 			// whether the panel is open, so a host already in-room sees a knock
 			// arrive live, in the panel OR via toast.
 			void meetApi.getMeeting(evt.meetingId).then((m) => {
+				if (gen !== this.openGeneration) return;
 				if (sameRoom) this.meeting = m;
 				if (sameRoom && this.sidePanel === 'lobby') return; // panel is the surface while open — never both
 				const req = m.pendingJoinRequests[m.pendingJoinRequests.length - 1];
@@ -590,7 +672,7 @@ export class MeetStore implements MeetActionHost {
 					actionLabel: t('meet.knockToast.open'),
 					onAction: sameRoom
 						? () => {
-								this.sidePanel = 'lobby';
+								if (gen === this.openGeneration) this.sidePanel = 'lobby';
 							}
 						: () => void goto(`/meet?slug=${m.slug}`),
 				});

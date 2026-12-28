@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseSearch } from '$lib/stores/searchQuery';
 import type { Mailbox } from '$lib/types/jmap';
 import {
 	buildSearchIntentPreview,
@@ -22,6 +23,31 @@ describe('SearchIntent', () => {
 		const raw = compileSearchIntent(intent, mailboxes);
 		expect(raw).toBe('from:alice subject:"quarterly report" in:"Finance Team" has:attachment');
 		expect(intent.filters).toHaveLength(4);
+	});
+
+	it.each(['is:flagged', 'IS:Flagged'])('keeps %s as a keyword when Enter applies the preview', (raw) => {
+		const preview = buildSearchIntentPreview(raw, mailboxes, 'en');
+		expect(preview.intent.filters).toEqual([{ kind: 'keyword', value: 'starred' }]);
+		expect(preview.raw).toBe('is:starred');
+		expect(parseSearch(preview.raw, mailboxes)).toEqual({ hasKeyword: '$flagged' });
+	});
+
+	it('preserves quoted and unknown is: tokens as text', () => {
+		const intent = intentFromTypedSearch('"is:flagged" is:unknown', mailboxes);
+		expect(intent.filters).toEqual([{ kind: 'text', value: 'is:flagged is:unknown' }]);
+	});
+
+	it('preserves terabyte thresholds through preview and query parsing', () => {
+		const preview = buildSearchIntentPreview('larger:0.5t smaller:1TB', mailboxes, 'en');
+		expect(preview.intent.filters).toEqual([
+			{ kind: 'size', op: 'larger', bytes: 512 * 1024 ** 3 },
+			{ kind: 'size', op: 'smaller', bytes: 1024 ** 4 },
+		]);
+		expect(parseSearch(preview.raw, mailboxes)).toEqual({ minSize: 512 * 1024 ** 3, maxSize: 1024 ** 4 });
+	});
+
+	it('rejects typed sizes above one terabyte', () => {
+		expect(() => intentFromTypedSearch('larger:1.5TB', mailboxes)).toThrowError(SearchIntentError);
 	});
 
 	it('tokenizes spaces inside quoted operator values', () => {
