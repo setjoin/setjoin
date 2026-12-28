@@ -1,7 +1,7 @@
 //! Stage B for a completed EWS import. The authenticated mailbox owner is
 //! the holder, the job is the run, and the tenant is the mailbox domain.
 //! Never accept those IDs or the identity map from the source document.
-//! The job progress reducer retains the protected head across completion.
+//! The private cutover head pins the version mirrored in job progress.
 //! Only hashes and checkpoint metadata belong there, never report contents,
 //! credentials, signatures, message images or the production write journal.
 
@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use setjoin_mailboxes::{
     permission_migrator::MailboxGrant,
     write_fence::{
-        FenceCheckpoint, FenceError, FenceScope, FenceVersion, JournalRecord, MailboxFence,
-        Sha256Digest, SignedCutover, TargetWrite,
+        FenceCheckpoint, FenceError, FenceScope, FenceVersion, JournalHead, JournalRecord,
+        MailboxFence, Protocol, Sha256Digest, SignedCutover, TargetWrite,
     },
 };
 use std::collections::BTreeSet;
@@ -150,19 +150,59 @@ impl StoredFence {
         Ok(fence)
     }
 
-    async fn save(&self, tx: &mut WorkerTx) -> Result<(), Error> {
+    async fn save(
+        &self,
+        tx: &mut WorkerTx,
+        prior: Option<FenceVersion>,
+        evidence: Option<Vec<u8>>,
+    ) -> Result<(), Error> {
+        if self.properties == [0; 32]
+            || self.version.sha256 == [0; 32]
+            || self.checkpoint.head.is_some_and(|h| h.sha256 == [0; 32])
+        {
+            return Err(FenceError::InvalidCheckpoint.into());
+        }
+        self.checkpoint.verify(self.version)?;
         let state = serde_json::to_string(self).map_err(|_| Error::Storage)?;
-        let rows = tx
-            .query(
-                "SELECT public.migration_orchestrate($1,'progress',pg_catalog.jsonb_build_object('progress', \
-                 pg_catalog.jsonb_build_object('ewsFenceV2',$2::text::jsonb)))->>'status'",
-                &[
-                    (&self.version.scope.run_id, Type::INT8),
-                    (&state, Type::TEXT),
-                ],
-            )
-            .await
-            .map_err(|_| Error::Storage)?;
+        let scope = self.version.scope;
+        let epoch = self.version.fence_epoch.to_string();
+        let authority = self.checkpoint.authority_epoch.to_string();
+        let previous = prior.map(|v| v.sha256.to_vec());
+        let hash = self.checkpoint.head.map(|h| h.sha256.to_vec());
+        let sequence = i64::from(self.checkpoint.head.map_or(0, |h| h.sequence));
+        // A new run must insert. A transition must match the independently
+        // locked prior version. Never create authority from a progress patch.
+        let args: &[setjoin_pg::Param<'_>] = &[
+            (&scope.run_id, Type::INT8),
+            (&scope.tenant_id, Type::INT8),
+            (&scope.mailbox_id, Type::INT8),
+            (&scope.holder_id, Type::INT8),
+            (&epoch, Type::TEXT),
+            (&authority, Type::TEXT),
+            (&self.version.sha256.as_slice(), Type::BYTEA),
+            (&evidence, Type::BYTEA),
+            (&sequence, Type::INT8),
+            (&hash, Type::BYTEA),
+            (&previous, Type::BYTEA),
+            (&state, Type::TEXT),
+        ];
+        let rows = tx.query(
+            "WITH changed AS (
+                UPDATE public.ews_cutover_heads SET fence_epoch=$5::numeric,authority_epoch=$6::numeric,
+                  version_sha256=$7,signed_evidence=coalesce($8,signed_evidence),
+                  journal_sequence=$9,journal_sha256=$10,updated_at=pg_catalog.clock_timestamp()
+                WHERE run_id=$1 AND tenant_id=$2 AND mailbox_id=$3 AND holder_id=$4
+                  AND version_sha256=$11 RETURNING run_id
+             ), created AS (
+                INSERT INTO public.ews_cutover_heads(run_id,tenant_id,mailbox_id,holder_id,
+                  fence_epoch,authority_epoch,version_sha256,signed_evidence,journal_sequence,journal_sha256)
+                SELECT $1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9,$10 WHERE $11 IS NULL
+                RETURNING run_id
+             )
+             SELECT public.migration_orchestrate(run_id,'progress',pg_catalog.jsonb_build_object(
+                'progress',pg_catalog.jsonb_build_object('ewsFenceV2',$12::jsonb)))->>'status'
+             FROM (SELECT run_id FROM changed UNION ALL SELECT run_id FROM created) h", args)
+             .await.map_err(|_| Error::Storage)?;
         if !matches!(rows.as_slice(), [row] if matches!(row.try_get::<_,&str>(0),Ok("completed"))) {
             return Err(Error::Storage);
         }
@@ -170,16 +210,172 @@ impl StoredFence {
     }
 }
 
-// Serialize each fence check across runs. Release the transaction and its
-// worker connection before any ExchangeIo call.
-async fn serialize(tx: &mut WorkerTx, scope: FenceScope) -> Result<(), Error> {
-    let key = format!("ews-cutover:{}:{}", scope.tenant_id, scope.mailbox_id);
+// Only references to independently trusted keys travel with signatures.
+fn signed_envelope(signed: SignedCutover<'_>) -> Result<Vec<u8>, Error> {
+    use sha2::{Digest, Sha256};
+    let owner = |a: setjoin_mailboxes::write_fence::Approver, signature: &[u8]| {
+        let key_sha256: Sha256Digest = Sha256::digest(a.public_key).into();
+        serde_json::json!({"actor":a.actor.get(),"key_sha256":key_sha256,"signature":signature})
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "checkpoint":signed.checkpoint,"evidence_sha256":signed.evidence_sha256,
+        "customer":owner(signed.owners.customer_acceptance,&signed.receipt.customer_signature),
+        "release":owner(signed.owners.product_release,&signed.receipt.release_signature)
+    }))
+    .map_err(|_| Error::Storage)
+}
+
+async fn protected_head(
+    tx: &mut WorkerTx,
+    scope: FenceScope,
+    saved: Option<&StoredFence>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let rows = tx
+        .query(
+            "SELECT tenant_id,mailbox_id,holder_id,fence_epoch::text,authority_epoch::text,
+                version_sha256,journal_sequence,journal_sha256,signed_evidence
+         FROM public.ews_cutover_heads WHERE run_id=$1 AND tenant_id=$2 AND mailbox_id=$3 AND holder_id=$4",
+            &[(&scope.run_id, Type::INT8), (&scope.tenant_id, Type::INT8), (&scope.mailbox_id, Type::INT8), (&scope.holder_id, Type::INT8)],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    let (row, saved) = match (rows.as_slice(), saved) {
+        ([], None) => return Ok(None),
+        ([row], Some(saved)) => (row, saved),
+        _ => return Err(FenceError::InvalidCheckpoint.into()),
+    };
+    let head = saved.checkpoint.head;
+    let evidence: Option<Vec<u8>> = row.try_get(8).map_err(|_| Error::Storage)?;
+    if saved.version.scope != scope
+        || saved.properties == [0; 32]
+        || row.try_get::<_, i64>(0).ok() != Some(scope.tenant_id)
+        || row.try_get::<_, i64>(1).ok() != Some(scope.mailbox_id)
+        || row.try_get::<_, i64>(2).ok() != Some(scope.holder_id)
+        || row.try_get::<_, String>(3).ok() != Some(saved.version.fence_epoch.to_string())
+        || row.try_get::<_, String>(4).ok() != Some(saved.checkpoint.authority_epoch.to_string())
+        || row.try_get::<_, &[u8]>(5).ok() != Some(saved.version.sha256.as_slice())
+        || row.try_get::<_, i64>(6).ok() != Some(i64::from(head.map_or(0, |h| h.sequence)))
+        || row.try_get::<_, Option<Vec<u8>>>(7).ok() != Some(head.map(|h| h.sha256.to_vec()))
+        || saved.checkpoint.cutover_at_unix.is_some() != evidence.is_some()
+        || evidence.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err(FenceError::InvalidCheckpoint.into());
+    }
+    saved.checkpoint.verify(saved.version)?;
+    Ok(evidence)
+}
+
+// Serialize even unfenced mailboxes. Sort the hash values, since different
+// mailbox keys can collide or sort in the opposite order to their IDs.
+async fn lock_mailboxes(
+    tx: &mut WorkerTx,
+    scopes: &[FenceScope],
+    grantees: &[i64],
+) -> Result<(), Error> {
+    let mut users = BTreeSet::new();
+    let mut mailboxes = BTreeSet::new();
+    let mut keys = Vec::new();
+    for s in scopes {
+        if !mailboxes.insert(s.mailbox_id) {
+            return Err(FenceError::ScopeMismatch.into());
+        }
+        users.insert((s.holder_id, s.tenant_id));
+        keys.push(format!("ews-cutover:{}:{}", s.tenant_id, s.mailbox_id));
+        for &user in grantees {
+            if !users.insert((user, s.tenant_id)) {
+                return Err(FenceError::ScopeMismatch.into());
+            }
+        }
+    }
     tx.query(
-        "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::text,0))",
-        &[(&key, Type::TEXT)],
+        "SELECT pg_catalog.pg_advisory_xact_lock(k) FROM
+         (SELECT DISTINCT pg_catalog.hashtextextended(v,0) k
+          FROM pg_catalog.unnest($1::text[]) v ORDER BY k) locks ORDER BY k",
+        &[(&keys, Type::TEXT_ARRAY)],
     )
     .await
     .map_err(|_| Error::Storage)?;
+    let (ids, tenants): (Vec<_>, Vec<_>) = users.into_iter().unzip();
+    let rows = tx
+        .query(
+            "SELECT u.id FROM public.users u JOIN unnest($1::bigint[], $2::bigint[]) s(id,tenant)
+         ON u.id=s.id AND u.domain_id=s.tenant WHERE u.enabled ORDER BY u.id FOR UPDATE OF u",
+            &[(&ids, Type::INT8_ARRAY), (&tenants, Type::INT8_ARRAY)],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    if rows.len() != ids.len() {
+        return Err(FenceError::ScopeMismatch.into());
+    }
+    let ids: Vec<_> = mailboxes.into_iter().collect();
+    let rows = tx
+        .query(
+            "SELECT m.id FROM public.mailboxes m WHERE m.id=ANY($1) AND m.enabled
+         ORDER BY m.id FOR UPDATE OF m",
+            &[(&ids, Type::INT8_ARRAY)],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    if rows.len() != scopes.len() {
+        return Err(FenceError::ScopeMismatch.into());
+    }
+    tx.query(
+        "SELECT mailbox_id FROM public.mailbox_lifecycle WHERE mailbox_id=ANY($1)
+              ORDER BY mailbox_id FOR SHARE",
+        &[(&ids, Type::INT8_ARRAY)],
+    )
+    .await
+    .map_err(|_| Error::Storage)?;
+    if !grantees.is_empty() {
+        tx.query(
+            "SELECT mailbox_id FROM public.mailbox_delegates WHERE mailbox_id=ANY($1)
+                  ORDER BY mailbox_id,user_id,permission FOR UPDATE",
+            &[(&ids, Type::INT8_ARRAY)],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    }
+    // Lock all jobs (including predecessors) before their sources and heads.
+    let jobs = tx
+        .query(
+            "SELECT j.id FROM public.migration_jobs j WHERE j.target_mailbox_id=ANY($1)
+         AND (j.progress ? 'ewsFenceV2' OR j.id=ANY($2)) ORDER BY j.id FOR UPDATE OF j",
+            &[
+                (&ids, Type::INT8_ARRAY),
+                (
+                    &scopes.iter().map(|s| s.run_id).collect::<Vec<_>>(),
+                    Type::INT8_ARRAY,
+                ),
+            ],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    let runs = jobs
+        .iter()
+        .map(|row| row.try_get::<_, i64>(0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Storage)?;
+    tx.query(
+        "SELECT i.job_id FROM public.migration_source_instances i WHERE i.job_id=ANY($1)
+              ORDER BY i.job_id,i.id FOR UPDATE OF i",
+        &[(&runs, Type::INT8_ARRAY)],
+    )
+    .await
+    .map_err(|_| Error::Storage)?;
+    let heads = tx
+        .query(
+            "SELECT run_id FROM public.ews_cutover_heads WHERE mailbox_id=ANY($1)
+              ORDER BY run_id FOR UPDATE",
+            &[(&ids, Type::INT8_ARRAY)],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    for head in heads {
+        let run = head.try_get::<_, i64>(0).map_err(|_| Error::Storage)?;
+        if runs.binary_search(&run).is_err() {
+            return Err(FenceError::InvalidCheckpoint.into());
+        }
+    }
     Ok(())
 }
 
@@ -188,25 +384,13 @@ async fn lock(
     scope: FenceScope,
     grantees: &[i64],
 ) -> Result<Option<StoredFence>, Error> {
-    serialize(tx, scope).await?;
-    // Match mailbox_delegate_grant's users-before-mailboxes lock order.
-    // Lock the holder and all fresh grantees together, even if the holder sorts last.
-    let users = tx
-        .query(
-            "SELECT u.id FROM public.users u \
-             WHERE u.domain_id=$1 AND u.enabled AND (u.id=$2 OR u.id=ANY($3)) \
-             ORDER BY u.id ASC FOR SHARE OF u",
-            &[
-                (&scope.tenant_id, Type::INT8),
-                (&scope.holder_id, Type::INT8),
-                (&grantees, Type::INT8_ARRAY),
-            ],
-        )
-        .await
-        .map_err(|_| Error::Storage)?;
-    if users.len() != grantees.len() + 1 {
-        return Err(FenceError::ScopeMismatch.into());
-    }
+    lock_mailboxes(tx, &[scope], grantees).await?;
+    let saved = locked_job(tx, scope).await?;
+    protected_head(tx, scope, saved.as_ref()).await?;
+    Ok(saved)
+}
+
+async fn locked_job(tx: &mut WorkerTx, scope: FenceScope) -> Result<Option<StoredFence>, Error> {
     let rows = tx
         .query(
             include_str!("ews_cutover_lock.sql"),
@@ -223,10 +407,12 @@ async fn lock(
         return Err(FenceError::ScopeMismatch.into());
     };
     let raw: Option<String> = row.try_get(0).map_err(|_| Error::Storage)?;
-    raw.map(|value| {
-        setjoin_contracts::json::parse_json(value.as_bytes()).map_err(|_| Error::Storage)
-    })
-    .transpose()
+    let saved: Option<StoredFence> = raw
+        .map(|value| {
+            setjoin_contracts::json::parse_json(value.as_bytes()).map_err(|_| Error::Storage)
+        })
+        .transpose()?;
+    Ok(saved)
 }
 
 async fn check_floor(
@@ -252,9 +438,254 @@ async fn check_floor(
         if prior.version.scope.run_id != run || prior.version.scope.holder_id != holder {
             return Err(FenceError::ScopeMismatch.into());
         }
+        protected_head(tx, prior.version.scope, Some(&prior)).await?;
         prior.check_successor(scope, epoch, authority)?;
     }
     Ok(())
+}
+
+async fn load_journal(tx: &mut WorkerTx, scope: FenceScope) -> Result<Vec<JournalRecord>, Error> {
+    let rows = tx.query(
+        "SELECT sequence,head_sha256,authority_epoch::text,protocol,pg_catalog.uuid_send(operation_id),
+                pg_catalog.uuid_send(object_id),before_sha256,after_sha256,
+                message_id,received_at IS NOT NULL AND pg_catalog.isfinite(received_at)
+         FROM public.ews_target_write_journal
+         WHERE run_id=$1 AND tenant_id=$2 AND mailbox_id=$3 AND holder_id=$4 ORDER BY sequence",
+        &[(&scope.run_id, Type::INT8), (&scope.tenant_id, Type::INT8),
+          (&scope.mailbox_id, Type::INT8), (&scope.holder_id, Type::INT8)]
+    ).await.map_err(|_| Error::Storage)?;
+    rows.iter()
+        .map(|r| {
+            let bytes = |i: usize| r.try_get::<_, &[u8]>(i).map_err(|_| Error::Storage);
+            let digest = |i: usize| {
+                r.try_get::<_, Option<&[u8]>>(i)
+                    .map_err(|_| Error::Storage)?
+                    .map(|v| v.try_into().map_err(|_| Error::Storage))
+                    .transpose()
+            };
+            let head = JournalHead {
+                sequence: r
+                    .try_get::<_, i64>(0)
+                    .map_err(|_| Error::Storage)?
+                    .try_into()
+                    .map_err(|_| Error::Storage)?,
+                sha256: bytes(1)?.try_into().map_err(|_| Error::Storage)?,
+            };
+            let write = TargetWrite {
+                authority_epoch: r
+                    .try_get::<_, &str>(2)
+                    .map_err(|_| Error::Storage)?
+                    .parse()
+                    .map_err(|_| Error::Storage)?,
+                protocol: match r.try_get::<_, &str>(3).map_err(|_| Error::Storage)? {
+                    "smtp" => Protocol::Smtp,
+                    "imap" => Protocol::Imap,
+                    "jmap" => Protocol::Jmap,
+                    "dav" => Protocol::Dav,
+                    "ecf" => Protocol::Ecf,
+                    _ => return Err(Error::Storage),
+                },
+                operation_id: bytes(4)?.try_into().map_err(|_| Error::Storage)?,
+                object_id: bytes(5)?.try_into().map_err(|_| Error::Storage)?,
+                before: digest(6)?,
+                after: digest(7)?,
+                mailbox_id: scope.mailbox_id,
+            };
+            let id: Option<i64> = r.try_get(8).map_err(|_| Error::Storage)?;
+            let located: bool = r.try_get(9).map_err(|_| Error::Storage)?;
+            if head.sha256 == [0; 32]
+                || id.is_some_and(|v| v <= 0)
+                || id.is_some() != located
+                || (write.protocol == Protocol::Smtp
+                    && (!located || write.before.is_some() || write.after.is_none()))
+            {
+                return Err(Error::Storage);
+            }
+            Ok(JournalRecord { head, write })
+        })
+        .collect()
+}
+
+/// Independently retained worker inputs. Never accept scope or trusted
+/// approvers from the persisted checkpoint itself.
+pub struct MailboxTarget<'a> {
+    pub scope: FenceScope,
+    pub expected: FenceVersion,
+    pub signed: SignedCutover<'a>,
+    pub records: &'a [JournalRecord],
+}
+
+pub struct LockedFence {
+    fence: MailboxFence,
+    properties: Sha256Digest,
+    rollback_until: u64,
+}
+
+pub struct MessageLocator {
+    pub message_id: i64,
+    pub received_at: String,
+}
+
+pub struct WriteReceipt(Option<MessageLocator>);
+impl From<()> for WriteReceipt {
+    fn from(_: ()) -> Self {
+        Self(None)
+    }
+}
+impl From<MessageLocator> for WriteReceipt {
+    fn from(locator: MessageLocator) -> Self {
+        Self(Some(locator))
+    }
+}
+
+impl LockedFence {
+    /// Persist the freeze before beginning inverse execution.
+    pub async fn freeze_target_in_tx(
+        &mut self,
+        tx: &mut WorkerTx,
+        now: u64,
+    ) -> Result<(FenceVersion, JournalHead), Error> {
+        let prior = self.fence.version()?;
+        let head = self.fence.freeze_target(prior, now)?;
+        let next = StoredFence::capture(&self.fence, self.properties)?;
+        next.save(tx, Some(prior), None).await?;
+        Ok((next.version, head))
+    }
+
+    /// Only the trusted rollback worker may attest disposition of every
+    /// inverse through this independently retained head and source reconciliation.
+    pub async fn finish_rollback_in_tx(
+        &mut self,
+        tx: &mut WorkerTx,
+        head: JournalHead,
+        now: u64,
+        source_reconciled: bool,
+    ) -> Result<FenceVersion, Error> {
+        let prior = self.fence.version()?;
+        self.fence
+            .finish_rollback(prior, head, now, source_reconciled)?;
+        let next = StoredFence::capture(&self.fence, self.properties)?;
+        next.save(tx, Some(prior), None).await?;
+        Ok(next.version)
+    }
+}
+
+pub type LockedFences = std::collections::BTreeMap<i64, LockedFence>;
+
+/// All returned fences belong to this worker transaction. Discard them on
+/// any error, including failed persistence or a failed caller mutation.
+pub async fn lock_ews_targets(
+    tx: &mut WorkerTx,
+    targets: &[MailboxTarget<'_>],
+) -> Result<LockedFences, Error> {
+    let scopes = targets.iter().map(|t| t.scope).collect::<Vec<_>>();
+    lock_mailboxes(tx, &scopes, &[]).await?;
+    let mut locked = LockedFences::new();
+    for t in targets {
+        let saved = locked_job(tx, t.scope)
+            .await?
+            .ok_or(FenceError::InvalidCheckpoint)?;
+        let evidence = protected_head(tx, t.scope, Some(&saved)).await?;
+        let stored = evidence.ok_or(FenceError::InvalidCheckpoint)?;
+        let supplied = signed_envelope(t.signed)?;
+        if setjoin_contracts::json::parse_json::<serde_json::Value>(&stored)
+            .map_err(|_| Error::Storage)?
+            != setjoin_contracts::json::parse_json::<serde_json::Value>(&supplied)
+                .map_err(|_| Error::Storage)?
+        {
+            return Err(FenceError::InvalidCheckpoint.into());
+        }
+        let records = load_journal(tx, t.scope).await?;
+        if records != t.records {
+            return Err(FenceError::JournalMismatch.into());
+        }
+        let fence = saved.restore(t.scope, t.expected, Some(t.signed), &records)?;
+        locked.insert(
+            t.scope.mailbox_id,
+            LockedFence {
+                fence,
+                properties: saved.properties,
+                rollback_until: t.signed.checkpoint.rollback_until,
+            },
+        );
+    }
+    Ok(locked)
+}
+
+/// The caller owns the transaction and must roll it back on any failure.
+pub async fn append_ews_write_in_tx(
+    tx: &mut WorkerTx,
+    locked: &mut LockedFence,
+    write: TargetWrite,
+    locator: Option<MessageLocator>,
+) -> Result<FenceVersion, Error> {
+    if locator.as_ref().is_some_and(|l| {
+        l.message_id <= 0 || setjoin_contracts::rfc3339::parse_strict(&l.received_at).is_none()
+    }) || (write.protocol == Protocol::Smtp
+        && (locator.is_none() || write.before.is_some() || write.after.is_none()))
+    {
+        return Err(FenceError::InvalidWrite.into());
+    }
+    let expected = locked.fence.version()?;
+    let now = u64::try_from(jiff::Timestamp::now().as_second()).map_err(|_| Error::Storage)?;
+    if now >= locked.rollback_until
+        || locked
+            .fence
+            .checkpoint()
+            .cutover_at_unix
+            .is_none_or(|at| at > now)
+    {
+        return Err(FenceError::OutsideRollbackWindow.into());
+    }
+    let head = locked.fence.append(expected, write)?;
+    let next = StoredFence::capture(&locked.fence, locked.properties)?;
+    let scope = expected.scope;
+    if write.protocol != Protocol::Smtp {
+        // The standalone protocol reducers already own the mutation and
+        // journal insert. The V035 append reducer admits SMTP creates only.
+        if load_journal(tx, scope).await? != locked.fence.records() {
+            return Err(FenceError::JournalMismatch.into());
+        }
+        next.save(tx, Some(expected), None).await?;
+        return Ok(next.version);
+    }
+    let record = serde_json::to_string(&serde_json::json!({
+        "head":head,"write":write,
+        "message_id":locator.as_ref().map(|l|l.message_id),
+        "received_at":locator.as_ref().map(|l|&l.received_at),
+    }))
+    .map_err(|_| Error::Storage)?;
+    let state = serde_json::to_string(&next).map_err(|_| Error::Storage)?;
+    let rows = tx
+        .query(
+            "SELECT public.ews_target_write_append($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb)",
+            &[
+                (&scope.run_id, Type::INT8),
+                (&scope.tenant_id, Type::INT8),
+                (&scope.mailbox_id, Type::INT8),
+                (&scope.holder_id, Type::INT8),
+                (&expected.sha256.as_slice(), Type::BYTEA),
+                (&record, Type::TEXT),
+                (&state, Type::TEXT),
+            ],
+        )
+        .await
+        .map_err(|_| Error::Storage)?;
+    if rows.len() != 1 {
+        return Err(Error::Storage);
+    }
+    Ok(next.version)
+}
+
+async fn begin_cutover(db: &Db) -> Result<WorkerTx, Error> {
+    use std::time::Duration;
+    db.0.begin_read_committed_write_bounded_with(
+        Duration::from_secs(30),
+        Some(Duration::from_secs(30)),
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    .map_err(|_| Error::Storage)
 }
 
 async fn transaction<T>(
@@ -263,7 +694,7 @@ async fn transaction<T>(
     grantees: &[i64],
     operation: impl std::ops::AsyncFnOnce(&mut WorkerTx, Option<StoredFence>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut tx = db.begin().await.map_err(|_| Error::Storage)?;
+    let mut tx = begin_cutover(db).await?;
     let result = match lock(&mut tx, scope, grantees).await {
         Ok(saved) => operation(&mut tx, saved).await,
         Err(e) => Err(e),
@@ -487,7 +918,7 @@ impl Orchestrator {
                 fence.freeze_source(fence.version()?, frozen_at_unix)?;
                 migrate_delegates(tx, &properties).await?;
                 let next = StoredFence::capture(&fence, properties.digest)?;
-                next.save(tx).await?;
+                next.save(tx, None, None).await?;
                 Ok(next.version)
             }
             (Start::Resume(expected), Some(saved)) => {
@@ -507,28 +938,50 @@ impl Orchestrator {
         })
     }
 
-    /// The trusted worker supplies signed policy and independently retained
-    /// records. Apply the authorized mutation and journal record via the
-    /// caller's reducer on this same transaction. Never perform external I/O.
-    pub async fn commit_ews_write(
+    /// Standalone writes still run the caller's mutation on this transaction.
+    /// Existing non-SMTP reducers return () and persist the record themselves.
+    /// For SMTP the mutation returns its locator for the worker append reducer.
+    pub async fn commit_ews_write<L: Into<WriteReceipt>>(
         &self,
         scope: FenceScope,
         expected: FenceVersion,
         signed: SignedCutover<'_>,
         records: &[JournalRecord],
         write: TargetWrite,
-        apply: impl std::ops::AsyncFnOnce(&mut WorkerTx, JournalRecord) -> Result<(), Error>,
+        apply: impl std::ops::AsyncFnOnce(&mut WorkerTx, JournalRecord) -> Result<L, Error>,
     ) -> Result<FenceVersion, Error> {
-        transaction(&self.0.db(), scope, &[], async move |tx, saved| {
-            let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
-            let mut fence = saved.restore(scope, expected, Some(signed), records)?;
-            let head = fence.append(expected, write)?;
-            apply(tx, JournalRecord { head, write }).await?;
-            let next = StoredFence::capture(&fence, saved.properties)?;
-            next.save(tx).await?;
-            Ok(next.version)
-        })
-        .await
+        let target = MailboxTarget {
+            scope,
+            expected,
+            signed,
+            records,
+        };
+        let db = self.0.db();
+        let mut tx = begin_cutover(&db).await?;
+        let result = async {
+            let mut locked = lock_ews_targets(&mut tx, std::slice::from_ref(&target)).await?;
+            let fence = locked
+                .get_mut(&target.scope.mailbox_id)
+                .ok_or(FenceError::ScopeMismatch)?;
+            // Preview with the same engine so the mutation sees its exact
+            // authorized record before the append checks the created row.
+            let mut preview =
+                MailboxFence::restore(fence.fence.checkpoint(), expected, Some(signed), records)?;
+            let head = preview.append(expected, write)?;
+            let WriteReceipt(locator) = apply(&mut tx, JournalRecord { head, write }).await?.into();
+            append_ews_write_in_tx(&mut tx, fence, write, locator).await
+        }
+        .await;
+        match result {
+            Ok(version) => {
+                tx.commit().await.map_err(|_| Error::Storage)?;
+                Ok(version)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -613,7 +1066,8 @@ impl FrozenMigration<'_> {
             check_target(tx, &self.properties).await?;
             fence.cutover(self.version, signed, now)?;
             let next = StoredFence::capture(&fence, saved.properties)?;
-            next.save(tx).await?;
+            next.save(tx, Some(self.version), Some(signed_envelope(signed)?))
+                .await?;
             Ok(next.version)
         })
         .await?;
