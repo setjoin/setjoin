@@ -269,7 +269,7 @@ test.describe('Network resilience @user-parallel', () => {
     const dialog = await openNewTaskModal(page, title, description);
 
     let postCount = 0;
-    let sawBoardQuery = false;
+    let sawBoardQuery: boolean;
     let markInFlight!: () => void;
     let releaseMutation!: () => void;
     const inFlight = new Promise<void>((resolve) => {
