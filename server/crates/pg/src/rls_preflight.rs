@@ -1685,14 +1685,11 @@ async fn provision(
         ));
     }
 
-    // Step 2 (atomic transaction): repair ONLY the 8 canonical ARCH-018 scope
-    // helpers BEFORE Pass 2 of `provision-roles.sql` so Pass 2's ~30 worker-only
-    // `REVOKE ALL ... FROM setjoin_app` carve-outs always win
-    // last. On PG 15+, a non-superuser schema owner transferring object ownership
-    // (`ALTER FUNCTION/MATERIALIZED VIEW ... OWNER TO setjoin_worker`) requires
-    // the target role to hold `CREATE` on schema `public` during the statement;
-    // granting and immediately revoking it within the same transaction keeps
-    // `CREATE` invisible to all other backends (MVCC) and absent after COMMIT.
+    // Repair the ARCH-018 scope helpers first. The transient schema CREATE
+    // grant below covers only those transfers and is revoked before the
+    // embedded provisioning pass. That pass brackets its own transfers,
+    // including the antiphish materialized view, and applies the final
+    // worker-only restrictions after the broad compatibility grants.
     let mut scope_helpers_repaired = Vec::new();
     let tx = client.transaction().await.map_err(|e| {
         format!(

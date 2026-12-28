@@ -142,4 +142,103 @@ SELECT has_schema_privilege(current_user, 'public', 'CREATE WITH GRANT OPTION')
                   OR has_function_privilege('setjoin_app', p.oid, 'EXECUTE') <> r.app_entry
                   OR NOT has_function_privilege('setjoin_worker', p.oid, 'EXECUTE')
            )
+       ),
+       -- V036 grant verification uses late binding for pre-upgrade inspection.
+       NOT $1::boolean OR NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36)
+       OR (
+           (SELECT count(*) = 3 FROM pg_catalog.pg_class c
+             WHERE c.relpersistence = 'p' AND (
+                 (c.relkind = 'r' AND c.oid IN (pg_catalog.to_regclass('public.outbound_queue'),
+                                                pg_catalog.to_regclass('public.outbound_queue_hot')))
+              OR (c.relkind = 'S' AND c.oid = pg_catalog.to_regclass('public.outbound_queue_id_seq'))
+             ))
+           AND NOT EXISTS (
+               SELECT FROM (VALUES
+    ('public.blob_has_live_reference(text)', false, true, true, false, false, NULL),
+    ('public.blob_live_catalog()', false, true, true, true, false, NULL),
+    ('public.blob_gc_live_sources(text)', false, true, true, false, false, NULL),
+    ('public.calendar_subscription_refresh(bigint,bigint,jsonb)', false, true, false, false, false, NULL),
+    ('public.calendar_subscription_create(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.calendar_subscription_delete(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.clear_captions_if_unchanged(bigint,uuid,text)', false, true, false, false, false, NULL),
+    ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true, false, false, false, NULL),
+    ('public.finish_meeting_if_stale(bigint,uuid,integer)', false, true, false, false, false, NULL),
+    ('public.guest_set_status(bigint,bigint,text,timestamptz)', true, true, true, true, false, NULL),
+    ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true, true, true, true, true, NULL),
+    ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)', true, false, false, false, false, NULL),
+    ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', true, true, false, false, true, NULL),
+    ('public.jmap_calendar_event_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_email_read_state(bigint)', true, true, false, false, false, NULL),
+    ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
+    ('public.jmap_email_get(bigint,bigint[],text[])', true, true, false, false, false, NULL),
+    ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_email_changes(bigint,text,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_email_query_deleted(bigint,integer,integer)', true, true, false, false, true, NULL),
+    ('public.jmap_email_purge(bigint,bigint[],boolean)', true, true, false, false, false, NULL),
+    ('public.purge_deleted_messages()', false, true, false, false, false, NULL),
+    ('public.jmap_entity_changes(bigint,text,text,integer)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_create(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_destroy(bigint,bigint[])', true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_task_set_update(bigint,jsonb)', true, true, false, false, false, NULL),
+    ('public.jmap_thread_get(bigint,text[])', true, true, false, false, false, NULL),
+    ('public.jmap_thread_changes(bigint,text)', true, true, false, false, false, NULL),
+    ('public.jmap_search_snippet_get(bigint,jsonb,bigint[])', true, true, false, false, false, NULL),
+    ('public.mail_attachment_readable(text,bigint,bigint)', false, true, true, false, false, NULL),
+    ('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)', false, true, true, false, false, NULL),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text)', true, true, true, false, false, NULL),
+    ('public.mail_submit_identity(bigint,bigint,text,text,boolean)', false, true, true, false, false, NULL),
+    ('public.meeting_activity_lock(bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_open(bigint,bigint,integer,text[],boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_assign(bigint,bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_close(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_breakout_join(bigint,bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_lock(bigint,bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_set_guest_allowed(bigint,bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_captions_set(bigint,bigint,boolean)', true, true, false, false, false, NULL),
+    ('public.meeting_set_role(bigint,bigint,text,text)', true, true, false, false, false, NULL),
+    ('public.meeting_kick(bigint,bigint,text)', true, true, false, false, false, NULL),
+    ('public.meeting_end_transition(bigint,bigint,timestamptz)', true, true, false, false, false, NULL),
+    ('public.meeting_end(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_join(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_join_request_create(text,text,bigint)', true, true, true, true, false, NULL),
+    ('public.meeting_join_request_poll(text,bigint,text)', true, true, true, true, false, NULL),
+    ('public.meeting_admit(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_deny(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_requests_expire()', true, true, false, false, false, NULL),
+    ('public._meeting_local_lease_lock(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_acquire(bigint,bigint,text,jsonb,jsonb,integer)', true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_heartbeat(bigint,bigint,bigint,bigint,bigint,text,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_expire(integer)', true, true, true, true, false, NULL),
+    ('public.meeting_mark_participant_left_if_unchanged(bigint,text,text)', false, true, false, false, false, NULL),
+    ('public.meeting_participant_event(uuid,text,text,timestamptz)', true, true, true, true, false, NULL),
+    ('public._meeting_presentation_lock(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_presentation_prepare(bigint,bigint,bigint,bigint,text)', true, true, false, false, false, NULL),
+    ('public.meeting_recording_start(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_recording_bind_egress(bigint,text,text,boolean,text)', true, true, false, false, false, NULL),
+    ('public.meeting_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)', true, true, false, false, false, NULL),
+    ('public.meeting_semantic_recording_stop(bigint,bigint)', true, true, false, false, false, NULL),
+    ('public.enforce_retention(integer)', false, true, true, false, false, NULL),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)', true, true, false, false, true, NULL),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)', false, true, true, false, true, NULL),
+    ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)', false, true, true, false, true, NULL),
+    ('public.smtp_submission_assert_target(bigint,bigint)', false, true, true, false, true, NULL),
+    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)', false, true, true, false, true, NULL),
+    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
+    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)', false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
+    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)', true, true, false, false, false, NULL)
+               ) AS r(signature, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting)
+               LEFT JOIN pg_catalog.pg_proc p ON p.oid = pg_catalog.to_regprocedure(r.signature)
+               WHERE p.oid IS NULL OR p.prosecdef <> r.is_definer
+                  OR p.proowner <> CASE WHEN r.worker_owned THEN 'setjoin_worker'::regrole
+                                        ELSE current_user::regrole END
+                  OR ('search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)) IS NOT TRUE
+                  OR (r.utc AND NOT EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc'))
+                  OR (r.local_setting IS NOT NULL AND (r.local_setting = ANY(p.proconfig)) IS NOT TRUE)
+                  OR has_function_privilege('public', p.oid, 'EXECUTE')
+                  OR has_function_privilege('setjoin_app', p.oid, 'EXECUTE') <> r.app_entry
+                  OR has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') <> r.worker_entry
+           )
        )

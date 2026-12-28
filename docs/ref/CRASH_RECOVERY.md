@@ -14,16 +14,22 @@ This is the trade-off for speed. We handle each unlogged table differently:
 |---|---|---|
 | `sessions` | Truncated | Users re-authenticate. Acceptable. |
 | `ws_subscriptions` | Truncated | Gateway reconnects rebuild subscriptions. |
-| `outbound_queue` | Truncated | PROBLEM — see below |
 | `greylist` | Truncated | Rebuilt from scratch. Minor disruption (some legit mail delayed briefly). |
 | `rate_limit_counters` | Truncated | Reset to zero. Slightly permissive briefly. Acceptable. |
 | `smtp_sessions` | Truncated | In-progress SMTP connections dropped. Senders retry. |
 
-**Outbound queue problem**: Mail queued but not yet sent is lost if stored in an
-unlogged table. Solution: outbound_queue is a LOGGED table (durability matters) but
-we use an unlogged `outbound_queue_hot` staging table as a fast write buffer, drained
-every 10 seconds by pg_cron into the logged `outbound_queue`. Worst case on crash:
-10 seconds of queued mail needs to be re-submitted by clients.
+**Accepted mail.** [V036](../../sql/REFERENCE.md#v036-upgrade) keeps both
+`outbound_queue_hot` and `outbound_queue` logged with the same durable ID
+sequence. The drain moves whole rows transactionally. With `fsync=on` and
+durable synchronous commits, WAL recovery preserves acknowledged staging
+rows even if the server stops before the drain. Verify this on a disposable
+durable cluster by pausing the drain, submitting mail, stopping PostgreSQL
+immediately after the 250 reply and checking each envelope once on restart.
+
+An earlier crash may already have erased unlogged staging rows. Reconcile
+those gaps against delivery evidence before any manual resend. Sent copies
+and submission receipts alone cannot prove whether a remote server accepted
+mail. Keep the queues logged during recovery.
 
 ### 2. Go Gateway Crash
 
@@ -40,8 +46,9 @@ The gateway is stateless — all state lives in PostgreSQL. On restart:
 
 Worst case: power cuts mid-fsync.
 
-PostgreSQL with `fsync=on` (default) guarantees no committed transaction is lost.
-WAL ensures partial writes are replayed or rolled back correctly.
+Check `fsync`, synchronous commit and storage durability before relying on
+WAL recovery. An interrupted commit can leave the caller unsure of the outcome.
+Read the committed state before retrying.
 
 **In-flight states that need recovery on startup:**
 
@@ -49,20 +56,20 @@ WAL ensures partial writes are replayed or rolled back correctly.
 |---|---|---|
 | Outbound queue items with `status='sending'` for > 5 min | Startup recovery query | Reset to `status='pending'` |
 | SeaweedFS multipart uploads > 1 hour old | S3 ListMultipartUploads on startup | Abort and delete incomplete uploads |
-| DKIM-signed messages mid-delivery | Check outbound_queue for `dkim_signed=true, delivered=false` | Re-attempt delivery (idempotent — message-ID deduplication at recipient) |
+| DKIM-signed messages mid-delivery | Check the queue and delivery attempts | Reconcile uncertain remote acceptance. A Message-ID does not guarantee recipient deduplication. |
 | Calendar invite emails mid-send | outbound_queue recovery above covers this | Same |
-| Blob ref_count drift | DR integrity scan (`/admin/system` → "Storage DR Scan") | See post-outage procedure below |
+| Approval MIME | Check pending and approved external sends against recorded object keys | Keep unresolved releases and destructive GC paused during reconciliation |
 | Orphaned SeaweedFS objects | DR integrity scan | Re-import via scan reconcile or manual cleanup |
 
 **Post-outage blob storage integrity scan:**
 
 After a power outage, crash, or failover, run the Storage DR Scan from `/admin/system` → "Storage DR Scan". The scan runs three phases:
 
-1. **Orphan detection** — objects in SeaweedFS with no corresponding row in the `blobs` table. These leaked because the DB row was deleted but the S3 delete didn't complete before the crash. Use "Reconcile" to re-import them (they get `ref_count=0`, queued for deferred GC).
+1. **Orphan detection** — compare object keys with catalog and noncanonical references. Pending and approved external sends may retain an exact prefixed key even without a catalog row.
 
 2. **Missing detection** — rows in `blobs` with no backing object in SeaweedFS. These leaked because the SeaweedFS delete completed but the DB cleanup didn't. Restore from backup or re-import the missing blobs individually.
 
-3. **ref_count reconciliation** — compares `blobs.ref_count` against the actual `COUNT(*)` of `message_attachments` rows. Any mismatch is a drifted counter (possible after power loss during a multi-table transaction that touched both `blobs` and `message_attachments`). The scan reports each drift with expected vs. actual counts. To repair: update `blobs.ref_count` to match `COUNT(*)` for the affected SHA-256.
+3. **Live references** — reconcile the [Mark-and-Sweep roots](../../config/blob-reference-manifest.json) and GC state before resuming cleanup. Use locked recovery for eligible roots. Preserve ambiguous objects and approval evidence for operator review.
 
 The scan is non-blocking and runs in the background. Results persist in `storage_dr_scans` for audit. Schedule it after any unplanned restart, or run it weekly as a health check.
 

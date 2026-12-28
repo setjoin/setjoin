@@ -1,6 +1,6 @@
 # PL/pgSQL Reducers — Contract Index
 
-All business logic for the mail server lives in these PostgreSQL stored procedures (SpaceTimeDB pattern). The Go gateway is a thin, stateless protocol translator that calls these functions.
+PostgreSQL reducers own the business transactions. The Rust gateway supplies authenticated scope and translates protocol requests and results.
 
 ## Naming Convention
 
@@ -9,6 +9,29 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 - Error codes: `BZ0xx` with JSON HINT in format `{"type":"slug","detail":"..."}`
 
 ## Function Index
+
+### Mail integrity V036
+
+The [entry points](README.md#mail-integrity-v036) keep the short `send`
+overload available to the app and reserve the extended overload for the
+worker. The SMTP wrappers set `app.smtp_submission_phase=dispatch` locally.
+Acquire distinct signed publication keys, then cutover keys, then user
+and mailbox rows in ascending ID order. Recheck routing and grants under
+lock. Reject a changed plan or unreserved write. Approval replay defers on
+contention because it may already hold a decision row. The immediate queue
+and Sent effects commit together, including any protected journal writes.
+
+COPY accepts up to 4,096 aligned source locators. It rechecks the actor,
+tenant, mailbox, grant and selected memberships before allocating independent
+IDs, destination UIDs and attachment rows. Only immutable blob content is
+shared. Check quota for the batch and publish one created change per copy.
+Repeated and same-folder COPY consume additional quota. A failed batch
+leaves no new rows, audit or notifications.
+
+The three [GC readers](blob_gc.sql) count exact canonical references in
+pending and approved external sends, including owner requests without
+delegation evidence. The [orphan worker](../../server/crates/worker-adapters/src/blob_gc.rs)
+rechecks full object keys under the publication and queue locks.
 
 ### Exchange proxy addresses V026
 

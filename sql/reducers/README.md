@@ -4,6 +4,23 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## Mail integrity V036
+
+See the [upgrade and verification notes](../DOX.md#mail-integrity-and-upgrade-v036)
+and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
+
+| Reducer | Caller | Inputs | Result and effects |
+| --- | --- | --- | --- |
+| [smtp_submission_plan](smtp_submission_reserve.sql) | Worker | Actor, mailbox, selector, mode, envelope | Discovers ordered routes and distinct lock targets without a sender lock |
+| [smtp_submission_reserve](smtp_submission_reserve.sql) | Worker | Plan inputs and exact MIME reference | Locks publication, cutover, authority and routing. Revalidates the plan and binds it to this transaction |
+| [smtp_submission_assert_target](smtp_submission_reserve.sql) | Worker | Tenant and mailbox | Rejects an unreserved destination |
+| [imap_batch_copy](imap_batch_copy.sql) | App or worker with authenticated scope | Mailbox, source and destination tags, aligned IDs, timestamps and UIDs | Returns one ordered UID mapping per fresh message, charges quota and publishes created changes |
+| [imap_store_deleted](imap_store_deleted.sql) | App | Selected mailbox and tag, message IDs, deletion flag | Changes visibility, usage and journal state. Retains memberships until EXPUNGE |
+| [drive_bound_chunk_size_matches](drive_bound_chunk_size_matches.sql) | App or worker | Bound actor, space, file, ACL epoch, scope key, digest, length | Compares the authorized chunk length without exposing other chunk data |
+| [jmap_email_read_state](jmap_email.sql) | App or worker | Mailbox | Reads state under item-read authority |
+| [jmap_email_set_snooze](jmap_email.sql) | App or worker | Mailbox, message and deadline | Converts recognized item errors to JSON, aborts on other failures |
+| [calendar_subscription_refresh](calendar_subscription_refresh.sql) | Worker | Subscription, calendar, complete snapshot | Reconciles master and detached events, resource ETags, calendar state and journal |
+
 ## Meet reconciliation
 
 Follow the [meeting lock order and transition rules](../DOX.md#meet-reconciliation).

@@ -1,0 +1,9456 @@
+-- V036 installs durable submission, independent IMAP copies and approval MIME roots.
+-- The migration runner owns the transaction and execution deadline.
+DO $preflight$
+BEGIN
+  IF current_user <> session_user OR (current_user <> 'setjoin_owner' AND NOT EXISTS (
+       SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=current_user AND rolsuper))
+     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class
+                    WHERE oid = 'public.schema_migrations'::regclass AND relowner = current_user::regrole)
+     OR pg_catalog.obj_description('public.schema_migrations'::regclass, 'pg_class')
+          IS DISTINCT FROM 'setjoin.schema.v1.771' THEN
+    RAISE EXCEPTION 'V036 requires the direct migration owner';
+  END IF;
+  IF (SELECT setting::integer FROM pg_catalog.pg_settings WHERE name = 'lock_timeout')
+     NOT BETWEEN 1 AND 5000 THEN
+    PERFORM pg_catalog.set_config('lock_timeout','5s',true);
+  END IF;
+  IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21840)
+     OR NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21848) THEN
+    RAISE EXCEPTION 'V036 operator lock unavailable';
+  END IF;
+  LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
+  IF (SELECT array_agg(version ORDER BY version) FROM public.schema_migrations)
+      IS DISTINCT FROM ARRAY[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35] THEN
+    RAISE EXCEPTION 'V036 requires the V035 prefix';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_owner'
+                 AND NOT (rolsuper OR rolbypassrls))
+     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_app'
+                 AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb))
+     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_worker'
+                    AND rolbypassrls AND NOT rolsuper)
+     OR NOT pg_catalog.pg_has_role(current_user,'setjoin_worker','USAGE')
+     OR NOT pg_catalog.pg_has_role(current_user,'setjoin_worker','SET')
+     OR pg_catalog.pg_has_role('setjoin_worker','setjoin_owner','MEMBER')
+     OR pg_catalog.pg_has_role('setjoin_app','setjoin_worker','MEMBER')
+     OR pg_catalog.pg_has_role('setjoin_app','setjoin_owner','MEMBER')
+     OR pg_catalog.has_database_privilege('setjoin_app',current_database(),'CREATE')
+     OR pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE')
+     OR pg_catalog.has_schema_privilege('setjoin_app','public','CREATE') THEN
+    RAISE EXCEPTION 'V036 requires isolated application and worker roles';
+  END IF;
+END;
+$preflight$;
+
+SELECT pg_catalog.set_config('search_path','public, pg_temp',true);
+
+-- Quiesce producers and drains before the maintenance window. A rewrite
+-- needs WAL and temporary space for the old heap, indexes and this snapshot.
+-- Keep the cold queue locked while checking the positional drain contract.
+SET LOCAL synchronous_commit = on;
+LOCK TABLE public.outbound_queue_hot IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE public.outbound_queue IN ACCESS EXCLUSIVE MODE;
+
+DO $queue_shape$
+DECLARE
+  v_rel regclass;
+  v_seq regclass := 'public.outbound_queue_id_seq'::regclass;
+  v_shape text[] := ARRAY[
+    'id:bigint','message_id:text','from_addr:text','rcpt_addrs:text[]','raw_ref:text',
+    'dkim_signed:boolean','status:text','attempt_count:integer',
+    'next_attempt_at:timestamp with time zone','last_error:text',
+    'queued_at:timestamp with time zone','delivered_at:timestamp with time zone',
+    'mailbox_id:bigint','dedup_key:text','forward_unwrap_links:boolean','message_pk:bigint'
+  ];
+BEGIN
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_sequence s ON s.seqrelid = c.oid
+     WHERE c.oid = v_seq AND c.relkind = 'S' AND c.relpersistence = 'p'
+       AND c.relowner = current_user::regrole AND s.seqincrement = 1 AND NOT s.seqcycle
+       AND pg_catalog.pg_get_serial_sequence('public.outbound_queue','id')::regclass = v_seq
+  ) THEN
+    RAISE EXCEPTION 'V036 requires the persistent outbound queue sequence';
+  END IF;
+  FOREACH v_rel IN ARRAY ARRAY['public.outbound_queue_hot'::regclass,
+                                'public.outbound_queue'::regclass] LOOP
+    IF NOT EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+       WHERE c.oid = v_rel AND c.relkind = 'r' AND c.relowner = current_user::regrole
+         AND NOT c.relispartition AND NOT c.relrowsecurity
+         AND (c.relpersistence = 'p' OR
+              (v_rel = 'public.outbound_queue_hot'::regclass AND c.relpersistence = 'u'))
+         AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent = c.oid)
+    ) OR (SELECT array_agg(a.attname::text || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod)
+                            ORDER BY a.attnum)
+            FROM pg_catalog.pg_attribute a
+           WHERE a.attrelid = v_rel AND a.attnum > 0 AND NOT a.attisdropped)
+         IS DISTINCT FROM v_shape
+      OR NOT EXISTS (
+        SELECT FROM pg_catalog.pg_attribute a
+          JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+          JOIN pg_catalog.pg_constraint k ON k.conrelid = a.attrelid AND k.contype = 'p'
+            AND k.conkey = ARRAY[a.attnum]
+         WHERE a.attrelid = v_rel AND a.attname = 'id' AND NOT a.attisdropped
+           AND pg_catalog.pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)',v_seq)
+      ) THEN
+      RAISE EXCEPTION 'V036 incompatible queue layout or ID default on %', v_rel;
+    END IF;
+  END LOOP;
+
+  -- The drain currently ignores conflicts on id. Never permit an accepted
+  -- envelope to disappear behind an existing cold row or deduplication key.
+  IF EXISTS (SELECT FROM public.outbound_queue_hot h JOIN public.outbound_queue q USING (id))
+     OR EXISTS (SELECT FROM public.outbound_queue_hot h JOIN public.outbound_queue q USING (dedup_key))
+     OR EXISTS (SELECT FROM public.outbound_queue_hot h WHERE h.dedup_key IS NOT NULL
+                 GROUP BY h.dedup_key HAVING count(*) > 1)
+     OR EXISTS (SELECT FROM public.outbound_queue_id_seq s
+                 WHERE greatest((SELECT max(id) FROM public.outbound_queue_hot),
+                                (SELECT max(id) FROM public.outbound_queue))
+                       >= s.last_value::numeric + s.is_called::int) THEN
+    RAISE EXCEPTION 'V036 conflicting outbound queue IDs, sequence or deduplication evidence';
+  END IF;
+END;
+$queue_shape$;
+
+CREATE TEMP TABLE v036_hot_before ON COMMIT DROP AS
+  TABLE public.outbound_queue_hot;
+
+ALTER TABLE public.outbound_queue_hot SET LOGGED;
+
+DO $queue_preserved$
+BEGIN
+  IF (SELECT count(*) FROM pg_catalog.pg_class
+       WHERE relpersistence = 'p' AND (
+           (relkind = 'r' AND oid IN ('public.outbound_queue'::regclass,'public.outbound_queue_hot'::regclass))
+        OR (relkind = 'S' AND oid = 'public.outbound_queue_id_seq'::regclass)
+       )) <> 3
+     OR EXISTS (
+       SELECT FROM pg_temp.v036_hot_before b FULL JOIN public.outbound_queue_hot h USING (id)
+        WHERE ROW(b.*) IS DISTINCT FROM ROW(h.*)
+     ) THEN
+    RAISE EXCEPTION 'V036 persistent queue conversion failed to preserve accepted envelopes';
+  END IF;
+END;
+$queue_preserved$;
+DROP TABLE pg_temp.v036_hot_before;
+
+-- Support exact approval reference probes, including long prefixed keys.
+CREATE INDEX approval_requests_external_raw_ref_idx
+  ON public.approval_requests USING hash ((payload->>'p_raw_ref'))
+  WHERE consumer_type = 'mail.external_send' AND status IN ('pending','approved');
+
+-- V035 could accept a feed without applying its EXDATEs and moves. A 304
+-- cannot repair that snapshot. Invalidate both validators and supersede
+-- any old fetch claim, keeping URL, last fetch, failure history and status.
+-- The direct migration connection alone assumes the BYPASSRLS worker
+-- during this repair. Block concurrent reparenting in refresh lock order.
+LOCK TABLE public.mailboxes, public.calendars, public.calendar_subscriptions,
+  public.calendar_events IN SHARE ROW EXCLUSIVE MODE;
+SET LOCAL ROLE setjoin_worker;
+DO $webcal$
+DECLARE
+  v_sub record;
+BEGIN
+  FOR v_sub IN
+    UPDATE public.calendar_subscriptions s
+       SET etag = NULL, last_modified = NULL,
+           updated_at = greatest(clock_timestamp(), s.updated_at + interval '1 microsecond')
+      FROM public.calendars c JOIN public.mailboxes m ON m.id = c.mailbox_id
+     WHERE c.id = s.calendar_id AND m.user_id = s.user_id
+     RETURNING s.id, s.calendar_id, s.user_id, c.mailbox_id
+  LOOP
+    -- Preserve existing non-empty tags except for a master whose detached
+    -- component needs repair. A UID and its overrides form one DAV resource.
+    UPDATE public.calendar_events e
+       SET etag = public.generate_etag(), jmap_state = e.jmap_state + 1, updated_at = now()
+      FROM public.calendar_subscriptions s
+      JOIN public.calendars c ON c.id = s.calendar_id
+      JOIN public.mailboxes m ON m.id = c.mailbox_id AND m.user_id = s.user_id
+     WHERE s.id = v_sub.id AND s.user_id = v_sub.user_id
+       AND c.mailbox_id = v_sub.mailbox_id AND c.id = v_sub.calendar_id
+       AND e.calendar_id = c.id
+       AND (nullif(btrim(e.etag), '') IS NULL OR (
+            e.recurrence_override IS NULL AND EXISTS (
+              SELECT FROM public.calendar_events d
+               WHERE d.calendar_id = e.calendar_id AND d.uid = e.uid
+                 AND d.recurrence_override IS NOT NULL AND nullif(btrim(d.etag), '') IS NULL
+            )));
+    IF FOUND THEN
+      PERFORM public.notify_calendar_state(v_sub.mailbox_id, NULL, v_sub.calendar_id, 'events_synced');
+      PERFORM public.journal_resync(v_sub.mailbox_id, 'CalendarEvent');
+    END IF;
+  END LOOP;
+END;
+$webcal$;
+SET LOCAL ROLE NONE;
+
+-- Source: sql/reducers/blob_gc.sql
+
+CREATE OR REPLACE FUNCTION blob_has_live_reference(p_sha256 text)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles
+         WHERE rolname = current_user
+           AND (rolbypassrls OR rolsuper)
+    ) THEN
+        RAISE EXCEPTION 'blob_has_live_reference: caller role % lacks BYPASSRLS privilege', current_user
+            USING ERRCODE = 'BZ003',
+                  HINT = '{"type":"forbidden","reason":"bypassrls_required"}'::text;
+    END IF;
+
+    IF p_sha256 IS NULL OR p_sha256 !~ '^[0-9a-f]{64}$' THEN
+        RETURN false;
+    END IF;
+
+    RETURN EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+         WHERE rv.raw_ref = p_sha256 AND length(rv.raw_ref) = 64 AND rv.raw_ref ~ '^[0-9a-f]{64}$'
+    ) OR EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+          CROSS JOIN LATERAL jsonb_array_elements(rv.attachment_blobs) elem
+         WHERE rv.attachment_blobs @> jsonb_build_array(jsonb_build_object('sha256',p_sha256))
+           AND elem->>'sha256' = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.notes_page_attachments npa
+         WHERE npa.blob_sha256 = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.message_attachments ma
+         WHERE ma.blob_sha256 = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.retired_approval_records ar
+         WHERE ar.blob_sha256 = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.chat_link_previews clp
+         WHERE clp.image_blob_sha256 = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.users u
+         WHERE u.avatar_sha256 = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.contacts c
+         WHERE c.avatar_sha256 = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.messages m
+         WHERE m.raw_ref = p_sha256
+           AND length(m.raw_ref) = 64
+           AND m.raw_ref ~ '^[0-9a-f]{64}$'
+    ) OR EXISTS (
+        SELECT 1 FROM public.outbound_queue oq
+         WHERE oq.raw_ref = p_sha256
+           AND length(oq.raw_ref) = 64
+           AND oq.raw_ref ~ '^[0-9a-f]{64}$'
+    ) OR EXISTS (
+        SELECT 1 FROM public.outbound_queue_hot oqh
+         WHERE oqh.raw_ref = p_sha256
+           AND length(oqh.raw_ref) = 64
+           AND oqh.raw_ref ~ '^[0-9a-f]{64}$'
+    ) OR EXISTS (
+        SELECT 1 FROM public.journal_queue jq
+         WHERE jq.raw_ref = p_sha256
+           AND length(jq.raw_ref) = 64
+           AND jq.raw_ref ~ '^[0-9a-f]{64}$'
+    ) OR EXISTS (
+        SELECT 1 FROM public.held_inbound_messages him
+         WHERE him.raw_ref = p_sha256
+           AND length(him.raw_ref) = 64
+           AND him.raw_ref ~ '^[0-9a-f]{64}$'
+    ) OR EXISTS (
+        SELECT 1 FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing')
+           AND sa.payload->>'prepared_raw_ref' = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved')
+           AND ar.payload->>'p_raw_ref' = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.ediscovery_searches es
+         WHERE es.export_ref IS NOT NULL
+           AND es.export_ref = p_sha256
+           AND length(es.export_ref) = 64
+           AND es.export_ref ~ '^[0-9a-f]{64}$'
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION blob_live_catalog()
+RETURNS TABLE (
+    sha256     text,
+    minio_ref  text,
+    size_bytes bigint
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    WITH live_shas(sha256) AS (
+        SELECT rv.raw_ref FROM public.recoverable_item_versions rv
+         WHERE length(rv.raw_ref) = 64 AND rv.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT elem->>'sha256' FROM public.recoverable_item_versions rv
+          CROSS JOIN LATERAL jsonb_array_elements(rv.attachment_blobs) elem
+        UNION
+        SELECT npa.blob_sha256 FROM public.notes_page_attachments npa
+        UNION
+        SELECT ma.blob_sha256 FROM public.message_attachments ma
+        UNION
+        SELECT ar.blob_sha256 FROM public.retired_approval_records ar
+         WHERE ar.blob_sha256 IS NOT NULL
+        UNION
+        SELECT clp.image_blob_sha256 FROM public.chat_link_previews clp
+         WHERE clp.image_blob_sha256 IS NOT NULL
+        UNION
+        SELECT u.avatar_sha256 FROM public.users u
+         WHERE u.avatar_sha256 IS NOT NULL
+        UNION
+        SELECT c.avatar_sha256 FROM public.contacts c
+         WHERE c.avatar_sha256 IS NOT NULL
+        UNION
+        SELECT m.raw_ref FROM public.messages m
+         WHERE length(m.raw_ref) = 64 AND m.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT oq.raw_ref FROM public.outbound_queue oq
+         WHERE length(oq.raw_ref) = 64 AND oq.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT oqh.raw_ref FROM public.outbound_queue_hot oqh
+         WHERE length(oqh.raw_ref) = 64 AND oqh.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT jq.raw_ref FROM public.journal_queue jq
+         WHERE length(jq.raw_ref) = 64 AND jq.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT him.raw_ref FROM public.held_inbound_messages him
+         WHERE length(him.raw_ref) = 64 AND him.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT sa.payload->>'prepared_raw_ref' FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing')
+           AND sa.payload->>'prepared_raw_ref' ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT ar.payload->>'p_raw_ref' FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved')
+           AND ar.payload->>'p_raw_ref' ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT es.export_ref FROM public.ediscovery_searches es
+         WHERE es.export_ref IS NOT NULL
+           AND length(es.export_ref) = 64
+           AND es.export_ref ~ '^[0-9a-f]{64}$'
+    )
+    SELECT b.sha256, b.minio_ref, b.size_bytes
+      FROM live_shas l
+      JOIN public.blobs b ON b.sha256 = l.sha256
+      LEFT JOIN public.blob_gc_state s ON s.blob_sha256 = b.sha256
+     WHERE COALESCE(s.gc_state, 'active') <> 'purging'
+     ORDER BY b.sha256;
+$$;
+
+CREATE OR REPLACE FUNCTION blob_gc_live_sources(p_sha256 text)
+RETURNS text[]
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_sources text[] := ARRAY[]::text[];
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles
+         WHERE rolname = current_user
+           AND (rolbypassrls OR rolsuper)
+    ) THEN
+        RAISE EXCEPTION 'blob_gc_live_sources: caller role % lacks BYPASSRLS privilege', current_user
+            USING ERRCODE = 'BZ003',
+                  HINT = '{"type":"forbidden","reason":"bypassrls_required"}'::text;
+    END IF;
+
+    IF p_sha256 IS NULL OR p_sha256 !~ '^[0-9a-f]{64}$' THEN
+        RETURN v_sources;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+         WHERE rv.raw_ref = p_sha256 AND length(rv.raw_ref) = 64 AND rv.raw_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'recoverable_item_versions.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.recoverable_item_versions rv
+          CROSS JOIN LATERAL jsonb_array_elements(rv.attachment_blobs) elem
+         WHERE rv.attachment_blobs @> jsonb_build_array(jsonb_build_object('sha256',p_sha256))
+           AND elem->>'sha256' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'recoverable_item_versions.attachment_blobs');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.notes_page_attachments npa WHERE npa.blob_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'notes_page_attachments.blob_sha256');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.message_attachments ma WHERE ma.blob_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'message_attachments.blob_sha256');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.retired_approval_records ar WHERE ar.blob_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'retired_approval_records.blob_sha256');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.chat_link_previews clp WHERE clp.image_blob_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'chat_link_previews.image_blob_sha256');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.users u WHERE u.avatar_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'users.avatar_sha256');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.contacts c WHERE c.avatar_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'contacts.avatar_sha256');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.messages m
+         WHERE m.raw_ref = p_sha256 AND length(m.raw_ref) = 64 AND m.raw_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'messages.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.outbound_queue oq
+         WHERE oq.raw_ref = p_sha256 AND length(oq.raw_ref) = 64 AND oq.raw_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'outbound_queue.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.outbound_queue_hot oqh
+         WHERE oqh.raw_ref = p_sha256 AND length(oqh.raw_ref) = 64 AND oqh.raw_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'outbound_queue_hot.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.journal_queue jq
+         WHERE jq.raw_ref = p_sha256 AND length(jq.raw_ref) = 64 AND jq.raw_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'journal_queue.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.held_inbound_messages him
+         WHERE him.raw_ref = p_sha256 AND length(him.raw_ref) = 64 AND him.raw_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'held_inbound_messages.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing') AND sa.payload->>'prepared_raw_ref' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'scheduled_actions.payload');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved')
+           AND ar.payload->>'p_raw_ref' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'approval_requests.payload');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.ediscovery_searches es
+         WHERE es.export_ref IS NOT NULL
+           AND es.export_ref = p_sha256
+           AND length(es.export_ref) = 64
+           AND es.export_ref ~ '^[0-9a-f]{64}$'
+    ) THEN
+        v_sources := array_append(v_sources, 'ediscovery_searches.export_ref');
+    END IF;
+
+    RETURN v_sources;
+END;
+$$;
+
+-- Source: sql/reducers/calendar_subscription_refresh.sql
+
+CREATE OR REPLACE FUNCTION public.calendar_subscription_refresh(
+  p_subscription_id BIGINT,
+  p_calendar_id     BIGINT,
+  p_events          JSONB
+) RETURNS JSONB LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_mailbox_id BIGINT;
+  v_user_id BIGINT;
+  v_master JSONB;
+  v_item JSONB;
+  v_uid TEXT;
+  v_rule TEXT;
+  v_detached JSONB;
+  v_exdates TIMESTAMPTZ[];
+  v_slots TIMESTAMPTZ[];
+  v_moves TIMESTAMPTZ[];
+  v_slot TIMESTAMPTZ;
+  v_old public.calendar_events%ROWTYPE;
+  v_next public.calendar_events%ROWTYPE;
+  v_changed BOOLEAN;
+  v_added INT := 0;
+  v_updated INT := 0;
+  v_deleted INT := 0;
+BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    RAISE EXCEPTION 'Subscription refresh requires a worker' USING ERRCODE = '42501';
+  END IF;
+  IF jsonb_typeof(p_events) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'Expected a complete subscription snapshot'
+      USING ERRCODE = 'BZ118', HINT = '{"type":"invalidArguments"}';
+  END IF;
+
+  -- Lock in the same order as unsubscribe and DAV. A delete that wins
+  -- while we wait must defeat refresh before even the first event write.
+  SELECT m.id, m.user_id INTO v_mailbox_id, v_user_id
+    FROM public.calendar_subscriptions s
+    JOIN public.calendars c ON c.id = s.calendar_id
+    JOIN public.mailboxes m ON m.id = c.mailbox_id AND m.user_id = s.user_id
+   WHERE s.id = p_subscription_id AND s.calendar_id = p_calendar_id
+     FOR KEY SHARE OF m;
+  IF FOUND THEN
+    PERFORM 1 FROM public.calendars
+     WHERE id = p_calendar_id AND mailbox_id = v_mailbox_id FOR NO KEY UPDATE;
+  END IF;
+  IF FOUND THEN
+    PERFORM 1 FROM public.calendar_subscriptions s
+      JOIN public.calendars c ON c.id = s.calendar_id AND c.mailbox_id = v_mailbox_id
+      JOIN public.mailboxes m ON m.id = c.mailbox_id AND m.user_id = s.user_id
+     WHERE s.id = p_subscription_id AND s.calendar_id = p_calendar_id
+       AND s.user_id = v_user_id FOR UPDATE OF s;
+  END IF;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Subscription not found or calendar does not belong to it'
+      USING ERRCODE = 'BZ118',
+            HINT = jsonb_build_object('type', 'notFound', 'subscription_id', p_subscription_id,
+                                      'calendar_id', p_calendar_id)::text;
+  END IF;
+
+  -- Retain the last plain component for duplicate non-recurring UIDs.
+  -- A series must have exactly one unambiguous master.
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_events) AS e(item)
+     WHERE jsonb_typeof(item->'uid') IS DISTINCT FROM 'string'
+        OR btrim(item->>'uid') = '' OR item ? 'recurrenceId'
+        OR (item ? 'detached' AND jsonb_typeof(item->'detached') <> 'array')
+        OR (item ? 'exdates' AND jsonb_typeof(item->'exdates') <> 'array')
+     ) OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_events) AS e(item)
+     GROUP BY item->>'uid' HAVING count(*) > 1 AND
+       bool_or(nullif(item->>'recurrenceRule', '') IS NOT NULL OR item ?| ARRAY['detached','exdates'])
+  ) THEN
+    RAISE EXCEPTION 'Invalid subscription master'
+      USING ERRCODE = 'BZ118', HINT = '{"type":"invalidArguments"}';
+  END IF;
+
+  FOR v_master IN
+    SELECT DISTINCT ON (item->>'uid') item
+      FROM jsonb_array_elements(p_events) WITH ORDINALITY AS e(item, pos)
+     ORDER BY item->>'uid', pos DESC
+  LOOP
+    v_uid := v_master->>'uid';
+    v_rule := v_master->>'recurrenceRule';
+    v_detached := coalesce(v_master->'detached', '[]'::jsonb);
+    IF length(v_rule) > 4096 OR public.validate_rrule(v_rule) IS NOT NULL
+       OR jsonb_array_length(v_detached) > 4096
+       OR jsonb_array_length(v_master->'exdates') > 4096
+       OR (coalesce(v_rule, '') = '' AND
+           (v_detached <> '[]'::jsonb OR jsonb_array_length(v_master->'exdates') > 0))
+       OR EXISTS (
+         SELECT 1 FROM jsonb_array_elements(v_detached) AS d(item)
+          WHERE item->>'uid' IS DISTINCT FROM v_uid
+             OR item ?| ARRAY['detached','exdates']
+             OR nullif(item->>'recurrenceRule', '') IS NOT NULL
+             OR item->>'recurrenceId' IS NULL
+       ) THEN
+      RAISE EXCEPTION 'Invalid subscription series'
+        USING ERRCODE = 'BZ118', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    -- As in calendar_recurrence.sql, every original slot is an EXDATE.
+    -- Only live exceptions have an override. A cancelled move removes it.
+    SELECT array_agg(DISTINCT slot),
+           array_agg(slot) FILTER (WHERE status IS DISTINCT FROM 'cancelled')
+      INTO v_slots, v_moves
+      FROM (SELECT (item->>'recurrenceId')::timestamptz AS slot, lower(item->>'status') AS status
+              FROM jsonb_array_elements(v_detached) AS d(item)) AS instances;
+    SELECT array_agg(DISTINCT slot ORDER BY slot) INTO v_exdates
+      FROM (
+        SELECT value::timestamptz AS slot FROM jsonb_array_elements_text(v_master->'exdates')
+        UNION ALL SELECT unnest(v_slots)
+      ) AS exclusions;
+    IF cardinality(v_slots) <> jsonb_array_length(v_detached)
+       OR cardinality(v_exdates) > 4096
+       OR EXISTS (SELECT 1 FROM unnest(v_exdates) AS d(slot)
+                   WHERE slot IS NULL OR NOT isfinite(slot) OR slot = '0001-01-01 00:00Z')
+       OR (nullif(v_rule, '') IS NOT NULL AND v_master->>'start' IS NULL) THEN
+      RAISE EXCEPTION 'Invalid subscription recurrence dates'
+        USING ERRCODE = 'BZ118', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    DELETE FROM public.calendar_events
+     WHERE calendar_id = p_calendar_id AND uid = v_uid
+       AND recurrence_override IS NOT NULL
+       AND NOT (recurrence_override = ANY(coalesce(v_moves, '{}'::timestamptz[])));
+    v_changed := FOUND;
+
+    -- Process the master last so an override-only edit rotates its ETag
+    -- exactly once. No-op rows keep their IDs, timestamps and journal state.
+    FOR v_item, v_slot IN
+      SELECT item, (item->>'recurrenceId')::timestamptz AS slot
+        FROM jsonb_array_elements(v_detached) AS d(item)
+       WHERE lower(item->>'status') IS DISTINCT FROM 'cancelled'
+      UNION ALL SELECT v_master, NULL::timestamptz
+      ORDER BY slot NULLS LAST
+    LOOP
+      SELECT * INTO v_old FROM public.calendar_events
+       WHERE calendar_id = p_calendar_id AND uid = v_uid
+         AND recurrence_override IS NOT DISTINCT FROM v_slot FOR UPDATE;
+      v_next := v_old;
+      v_next.title := coalesce(nullif(v_item->>'title', ''), '(untitled)');
+      v_next.description := v_item->>'description';
+      v_next.location := v_item->>'location';
+      v_next.all_day := coalesce((v_item->>'isAllDay')::boolean, false);
+      v_next.timezone := v_item->>'timeZone';
+      v_next.status := coalesce(nullif(lower(v_item->>'status'), ''), 'confirmed');
+      v_next.start_at := (v_item->>'start')::timestamptz;
+      v_next.end_at := (v_item->>'end')::timestamptz;
+      IF v_slot IS NULL THEN
+        v_next.rrule := v_rule;
+        v_next.exdate := v_exdates;
+        -- Preserve the existing feed contract for omitted plain-event dates.
+        IF nullif(v_rule, '') IS NULL THEN
+          v_next.start_at := coalesce(v_next.start_at, v_old.start_at);
+          v_next.end_at := coalesce(v_next.end_at, v_old.end_at);
+        END IF;
+      ELSE
+        v_next.parent_event_uid := v_uid;
+        v_next.rrule := NULL;
+        v_next.exdate := NULL;
+        v_next.end_at := coalesce(v_next.end_at, v_next.start_at +
+          ((v_master->>'end')::timestamptz - (v_master->>'start')::timestamptz));
+      END IF;
+      IF NOT isfinite(v_next.start_at) OR NOT isfinite(v_next.end_at)
+         OR (nullif(v_rule, '') IS NOT NULL AND v_next.end_at < v_next.start_at)
+         OR (v_slot IS NOT NULL AND (v_next.end_at > v_next.start_at) IS NOT TRUE) THEN
+        RAISE EXCEPTION 'Invalid subscription occurrence timing'
+          USING ERRCODE = 'BZ118', HINT = '{"type":"invalidArguments"}';
+      END IF;
+
+      IF v_old.id IS NULL THEN
+        INSERT INTO public.calendar_events (
+          calendar_id, uid, title, description, location, all_day, timezone,
+          rrule, exdate, start_at, end_at, status, parent_event_uid, recurrence_override, etag
+        ) VALUES (
+          p_calendar_id, v_uid, v_next.title, v_next.description, v_next.location,
+          v_next.all_day, v_next.timezone, v_next.rrule, v_next.exdate, v_next.start_at,
+          v_next.end_at, v_next.status, v_next.parent_event_uid, v_slot, public.generate_etag()
+        );
+        v_changed := true;
+        IF v_slot IS NULL THEN v_added := v_added + 1; END IF;
+      ELSIF v_next IS DISTINCT FROM v_old OR nullif(btrim(v_old.etag), '') IS NULL
+            OR (v_slot IS NULL AND v_changed) THEN
+        UPDATE public.calendar_events
+           SET title = v_next.title, description = v_next.description, location = v_next.location,
+               all_day = v_next.all_day, timezone = v_next.timezone, rrule = v_next.rrule,
+               exdate = v_next.exdate, start_at = v_next.start_at, end_at = v_next.end_at,
+               status = v_next.status, parent_event_uid = v_next.parent_event_uid,
+               etag = public.generate_etag(), updated_at = now(), jmap_state = jmap_state + 1
+         WHERE id = v_old.id AND calendar_id = p_calendar_id AND uid = v_uid
+           AND recurrence_override IS NOT DISTINCT FROM v_slot;
+        v_changed := true;
+        IF v_slot IS NULL THEN v_updated := v_updated + 1; END IF;
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  WITH gone AS (
+    DELETE FROM public.calendar_events ce
+     WHERE ce.calendar_id = p_calendar_id
+       AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(p_events) AS e(item)
+                        WHERE item->>'uid' = ce.uid)
+     RETURNING uid
+  )
+  SELECT count(DISTINCT uid) INTO v_deleted FROM gone;
+
+  IF v_added > 0 OR v_updated > 0 OR v_deleted > 0 THEN
+    PERFORM public.notify_calendar_state(v_mailbox_id, NULL, p_calendar_id, 'events_synced');
+    PERFORM public.journal_resync(v_mailbox_id, 'CalendarEvent');
+  END IF;
+  RETURN jsonb_build_object('calendarId', p_calendar_id::text, 'added', v_added,
+                            'updated', v_updated, 'deleted', v_deleted);
+EXCEPTION WHEN data_exception THEN
+  RAISE EXCEPTION 'Invalid subscription event data'
+    USING ERRCODE = 'BZ118', HINT = '{"type":"invalidArguments"}';
+END;
+$$;
+
+-- Source: sql/reducers/calendar_subscriptions.sql
+
+CREATE OR REPLACE FUNCTION calendar_subscription_create(
+    p_mailbox_id BIGINT,
+    p_user_id    BIGINT,
+    p_name       TEXT,
+    p_url        TEXT
+) RETURNS TABLE (sub_id BIGINT, calendar_id BIGINT) LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+    v_calendar BIGINT;
+    v_sub      BIGINT;
+BEGIN
+    PERFORM 1 FROM users WHERE id = p_user_id FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Account not found'
+            USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+    END IF;
+    PERFORM 1 FROM mailboxes
+     WHERE id = p_mailbox_id AND user_id = p_user_id FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Account not found'
+            USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+    END IF;
+    INSERT INTO calendars (mailbox_id, name, color)
+        VALUES (p_mailbox_id, p_name, '#6366f1') RETURNING id INTO v_calendar;
+    INSERT INTO calendar_subscriptions (user_id, calendar_id, url, last_fetch_at, last_status)
+        VALUES (p_user_id, v_calendar, p_url, now(), 'pending') RETURNING id INTO v_sub;
+    RETURN QUERY SELECT v_sub, v_calendar;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION calendar_subscription_delete(
+    p_mailbox_id      BIGINT,
+    p_user_id         BIGINT,
+    p_subscription_id BIGINT
+) RETURNS BIGINT LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+    v_cal_id      BIGINT;
+    v_cal_mailbox BIGINT;
+    v_rows        BIGINT := 0;
+BEGIN
+    IF COALESCE(p_mailbox_id, -1) < 0 THEN
+        RETURN 0;
+    END IF;
+    SELECT c.id, c.mailbox_id INTO v_cal_id, v_cal_mailbox
+      FROM calendar_subscriptions s
+      JOIN calendars c ON c.id = s.calendar_id
+      JOIN mailboxes m ON m.id = c.mailbox_id AND m.user_id = s.user_id
+     WHERE s.id = p_subscription_id AND s.user_id = p_user_id
+       AND (p_mailbox_id = 0 OR c.mailbox_id = p_mailbox_id);
+    IF v_cal_id IS NULL THEN
+        RETURN 0;
+    END IF;
+    -- The user-scoped HTTP delete supplies 0. Resolve its mailbox from the
+    -- verified owner pair, and recheck both after waiting on any lock.
+    PERFORM 1 FROM mailboxes
+     WHERE id = v_cal_mailbox AND user_id = p_user_id ORDER BY id FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RETURN 0;
+    END IF;
+    PERFORM 1 FROM calendars WHERE id = v_cal_id AND mailbox_id = v_cal_mailbox FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN 0;
+    END IF;
+    DELETE FROM calendars c
+     USING calendar_subscriptions s, mailboxes m
+     WHERE c.id = v_cal_id
+       AND c.mailbox_id = v_cal_mailbox
+       AND m.id = c.mailbox_id AND m.user_id = p_user_id
+       AND s.calendar_id = c.id
+       AND s.id = p_subscription_id
+       AND s.user_id = p_user_id;
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    RETURN v_rows;
+END;
+$$;
+
+-- Source: sql/reducers/clear_captions_if_unchanged.sql
+
+CREATE OR REPLACE FUNCTION public.clear_captions_if_unchanged(
+    p_meeting_id bigint, p_room_name uuid, p_captions_since text
+) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_since timestamptz;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    IF p_captions_since IS NOT NULL THEN
+        IF NOT pg_input_is_valid(p_captions_since, 'timestamptz') THEN
+            RETURN false;
+        END IF;
+        v_since := p_captions_since::timestamptz;
+        IF NOT isfinite(v_since) OR v_since >= statement_timestamp() - interval '60 seconds' THEN
+            RETURN false;
+        END IF;
+    END IF;
+    UPDATE meetings
+       SET settings = jsonb_set(settings, '{captionsOn}', 'false')
+     WHERE id = p_meeting_id AND room_name = p_room_name
+       AND settings->'captionsOn' = 'true'::jsonb
+       AND settings->>'captionsSince' IS NOT DISTINCT FROM p_captions_since;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    PERFORM notify_meet_state(p_meeting_id, 'captions_state',
+        jsonb_build_object('on', false, 'botIdentity', 'cc:' || p_meeting_id));
+    RETURN true;
+END;
+$$;
+
+-- Source: sql/reducers/drive_bound_chunk_size_matches.sql
+
+CREATE OR REPLACE FUNCTION public.drive_bound_chunk_size_matches(
+  p_user_id bigint, p_space_id bigint, p_file_node_id bigint, p_acl_epoch bigint,
+  p_scope_key text, p_sha256 text, p_size_bytes bigint
+) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM public.drive_upload_authorizations ua
+      JOIN public.drive_spaces s ON s.id = ua.space_id
+      JOIN public.drive_acl_generations g ON g.space_id = s.id AND g.epoch = ua.acl_epoch
+      JOIN public.drive_nodes n ON n.space_id = s.id AND n.id = ua.target_node_id
+      JOIN public.drive_chunks ch ON ch.scope_key = ua.scope_key AND ch.sha256 = ua.sha256
+     WHERE p_user_id::text = current_setting('app.current_user_id', true)
+       AND ua.user_id = p_user_id AND ua.space_id = p_space_id
+       AND ua.target_node_id = p_file_node_id AND ua.acl_epoch = p_acl_epoch
+       AND ua.expires_at > now() AND s.acl_mode = 'acl'
+       AND ua.scope_key = p_scope_key AND ua.sha256 = p_sha256
+       AND ua.scope_key = CASE WHEN s.classification = 'regular' THEN 'g' ELSE 's' || s.id END
+       AND n.kind = 'file' AND n.deleted_at IS NULL AND n.purged_at IS NULL
+       AND NOT public.is_guest_account(p_user_id)
+       AND public.drive_runtime_has_node_capability(p_user_id, n.id, 'modify_content')
+       AND ch.size_bytes = p_size_bytes
+  )
+$$;
+
+-- Source: sql/reducers/drive_file_put_version.sql
+
+CREATE OR REPLACE FUNCTION public.drive_file_put_version(
+  p_user_id        BIGINT,
+  p_file_node_id   BIGINT,
+  p_content_sha256 TEXT,
+  p_size           BIGINT,
+  p_content_type   TEXT,
+  p_base_version_id BIGINT,
+  p_manifest       JSONB,
+  p_note           TEXT,
+  p_device_label   TEXT,
+  p_branch_id      BIGINT DEFAULT NULL
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_space  BIGINT; v_class TEXT; v_ret INT; v_acl_mode TEXT; v_acl_epoch BIGINT;
+  v_scope  TEXT;   v_policy JSONB;
+  v_vid    BIGINT; v_conflict BOOLEAN := FALSE;
+  v_n      INT;
+  v_branch drive_file_branches%ROWTYPE;
+  v_ref_head BIGINT;
+  v_lock_mode TEXT; v_holder_id BIGINT;
+  v_force_branch BOOLEAN := FALSE;
+  v_auto_branch_id BIGINT;
+  v_bname TEXT; v_candidate TEXT; v_bn INT;
+BEGIN
+  -- The first lookup only identifies the tree. Re-read the file and ACL
+  -- generation under that reservation before locking any ref or checkout.
+  SELECT n.space_id INTO v_space FROM public.drive_nodes n
+   WHERE n.id = p_file_node_id AND n.kind = 'file' AND n.deleted_at IS NULL
+     AND public.drive_user_has_space_access(p_user_id,n.space_id);
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+  PERFORM public.drive_tree_lock(v_space);
+  SELECT n.space_id,s.classification,s.retention_days,s.acl_mode,g.epoch,
+         CASE WHEN s.classification = 'regular' THEN 'g' ELSE 's' || s.id END
+    INTO v_space,v_class,v_ret,v_acl_mode,v_acl_epoch,v_scope
+    FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id
+    JOIN drive_acl_generations g ON g.space_id=s.id
+   WHERE n.id = p_file_node_id AND n.space_id = v_space
+     AND n.kind = 'file' AND n.deleted_at IS NULL;
+  IF v_space IS NULL THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+  PERFORM public.drive_require_node_mutation_capability(
+    p_user_id,p_file_node_id,'modify_content');
+  IF v_acl_mode='acl' THEN
+    SELECT epoch INTO v_acl_epoch FROM public.drive_acl_generations
+     WHERE space_id=v_space;
+  END IF;
+  -- Chat A2 Task 5b (DES-009 D4, BZ175): a node already referenced by
+  -- chat_message_attachments is an immutable point-in-time chat record — no
+  -- new versions via the Drive app (checked before any manifest/quota work).
+  -- Meet B2 Task 3 parity: a node referenced by meeting_recordings is an
+  -- immutable point-in-time meeting record — same guard, same code.
+  IF EXISTS (SELECT 1 FROM chat_message_attachments WHERE file_node_id = p_file_node_id)
+     OR EXISTS (SELECT 1 FROM meeting_recordings WHERE file_node_id = p_file_node_id) THEN
+    RAISE EXCEPTION 'immutable record via Drive' USING ERRCODE='BZ175',
+      HINT='{"type":"forbidden","detail":"chat attachments and meeting recordings are immutable point-in-time records"}';
+  END IF;
+  IF (p_content_sha256 ~ '^[0-9a-f]{64}$') IS NOT TRUE OR p_size IS NULL OR p_size < 0 THEN
+    RAISE EXCEPTION 'invalid version arguments' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"bad content_sha256 or size"}';
+  END IF;
+
+  -- (a) Serialize saves on the target ref before comparing its head.
+  -- Checkouts, including soft-to-hard escalations, lock drive_files FOR UPDATE.
+  IF p_branch_id IS NOT NULL THEN
+    -- Match drive_branch_resolve's branch-then-file order. NO KEY UPDATE
+    -- permits the checkout's foreign key check while we wait on its file.
+    SELECT * INTO v_branch FROM drive_file_branches
+     WHERE id = p_branch_id AND file_node_id = p_file_node_id AND space_id = v_space
+     FOR NO KEY UPDATE;
+    IF NOT FOUND OR v_branch.status NOT IN ('open','review') THEN
+      RAISE EXCEPTION 'branch not open' USING ERRCODE='BZ150',
+        HINT='{"type":"branchError","detail":"branch is not open on this file"}';
+    END IF;
+    v_ref_head := v_branch.head_version_id;
+    -- Other branches can save concurrently. An in-flight checkout must
+    -- finish before the next statement takes its snapshot of the lock.
+    PERFORM 1 FROM drive_files
+     WHERE node_id = p_file_node_id AND space_id = v_space FOR KEY SHARE;
+  ELSE
+    SELECT head_version_id INTO v_ref_head FROM drive_files
+     WHERE node_id = p_file_node_id AND space_id = v_space FOR UPDATE;
+  END IF;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
+
+  -- (b) The ref is locked above. Read the checkout under its SELECT policy.
+  -- FOR UPDATE would restrict the read to the holder's own checkout.
+  SELECT mode, user_id INTO v_lock_mode, v_holder_id FROM drive_file_locks
+   WHERE space_id = v_space AND node_id = p_file_node_id
+     AND user_id <> p_user_id AND expires_at > now()
+     AND branch_id IS NOT DISTINCT FROM p_branch_id;
+  IF FOUND THEN
+    IF v_lock_mode = 'hard' THEN
+      RAISE EXCEPTION 'file checked out by another user' USING ERRCODE='BZ149',
+        HINT=json_build_object('type','locked','detail','file is checked out',
+                               'holderId', v_holder_id)::text;
+    END IF;
+    v_force_branch := TRUE;   -- soft: allow-but-auto-branch, even from a current base
+  END IF;
+
+  -- A stale base may fork, but only within this file. The tree lock also
+  -- serializes prune, so the base cannot disappear before the insert.
+  IF p_base_version_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.drive_file_versions v
+     WHERE v.id = p_base_version_id AND v.file_node_id = p_file_node_id
+       AND v.space_id = v_space
+  ) THEN
+    RAISE EXCEPTION 'base version does not belong to this file' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"baseVersionId must belong to this file"}';
+  END IF;
+
+  -- Prefer an exact save to the requested ref. Pruning a former head
+  -- clears conflict_of. The automatic branch pins its fork point, which
+  -- identifies its original save even after the branch itself advances.
+  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL OR b.id IS NOT NULL
+    INTO v_vid, v_auto_branch_id, v_conflict
+    FROM drive_file_versions v
+    LEFT JOIN drive_file_branches b
+      ON b.id = v.branch_id AND b.auto_created AND b.created_by = p_user_id
+     AND b.space_id = v_space AND b.file_node_id = p_file_node_id
+     AND b.forked_from_version_id = v.parent_version_id
+   WHERE v.space_id = v_space AND v.file_node_id = p_file_node_id
+     AND v.author_user_id = p_user_id AND v.content_sha256 = p_content_sha256
+     AND ((v.branch_id IS NOT DISTINCT FROM p_branch_id
+           AND v.parent_version_id IS NOT DISTINCT FROM p_base_version_id)
+       OR (b.id IS NOT NULL
+           AND b.conflict_source_branch_id IS NOT DISTINCT FROM p_branch_id
+           -- Older rows have no source marker. Only the historical
+           -- main-ref retry with an explicit parent can match them.
+           AND CASE WHEN b.conflict_base_omitted IS TRUE
+                    THEN p_base_version_id IS NULL
+                    ELSE v.parent_version_id = p_base_version_id END))
+   ORDER BY (v.branch_id IS NOT DISTINCT FROM p_branch_id) DESC, v.id
+   LIMIT 1;
+  IF FOUND THEN
+    RETURN jsonb_build_object('versionId', v_vid,
+      'conflict', v_conflict,
+      'branchId', v_auto_branch_id,
+      'headVersionId', (SELECT head_version_id FROM drive_files
+                         WHERE node_id = p_file_node_id AND space_id = v_space),
+      'replayed', true, 'wormPending', false);
+  END IF;
+
+  -- Manifest shape (BZ141): array of {sha256,size}; Σsize = p_size; every chunk
+  -- exactly 4 MiB except the last; 0-byte file = empty manifest.
+  IF p_manifest IS NULL OR jsonb_typeof(p_manifest) <> 'array' THEN
+    RAISE EXCEPTION 'manifest must be an array' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"manifest must be an array"}';
+  END IF;
+  v_n := jsonb_array_length(p_manifest);
+  -- The file size fixes the count and the last chunk's length. Reject an
+  -- impossible count before expanding the array, then validate before casting.
+  IF v_n <> (CASE WHEN p_size = 0 THEN 0 ELSE 1 + (p_size - 1) / 4194304 END) THEN
+    RAISE EXCEPTION 'manifest sizes disagree with size' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"manifest chunk sizes must sum to size"}';
+  END IF;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord)
+              WHERE (c->>'sha256' ~ '^[0-9a-f]{64}$') IS NOT TRUE
+                 OR CASE WHEN pg_input_is_valid(c->>'size', 'bigint')
+                         THEN (c->>'size')::bigint END IS DISTINCT FROM
+                    CASE WHEN ord < v_n THEN 4194304 ELSE p_size - (ord - 1) * 4194304 END) THEN
+    RAISE EXCEPTION 'bad manifest chunk' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"every chunk must be 4 MiB except the last"}';
+  END IF;
+
+  -- Anti-oracle proof (I-4, BZ144): claim by this user in THIS space scope, or
+  -- already referenced by a version the exact download capability exposes.
+  -- The non-ACL claim branch preserves legacy/bound-space compatibility;
+  -- ACL mode requires the target+epoch authorization minted by chunk PUT.
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_manifest) AS m(c)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM drive_upload_claims uc
+       WHERE v_acl_mode<>'acl' AND uc.scope_key=v_scope
+         AND uc.sha256=m.c->>'sha256' AND uc.user_id=p_user_id
+      UNION ALL
+      SELECT 1 FROM drive_upload_authorizations ua
+       WHERE v_acl_mode='acl' AND ua.scope_key=v_scope
+         AND ua.sha256=m.c->>'sha256' AND ua.user_id=p_user_id
+         AND ua.space_id=v_space AND ua.target_node_id=p_file_node_id
+         AND ua.acl_epoch=v_acl_epoch AND ua.expires_at>now()
+    )
+      AND NOT EXISTS (SELECT 1 FROM drive_version_chunks vc
+                       JOIN drive_file_versions fv ON fv.id = vc.version_id
+                      WHERE vc.scope_key = v_scope AND vc.chunk_sha256 = m.c->>'sha256'
+                        AND public.drive_runtime_has_node_capability(
+                              p_user_id,fv.file_node_id,'download'))) THEN
+    RAISE EXCEPTION 'manifest chunk not proven' USING ERRCODE='BZ144',
+      HINT='{"type":"chunkNotProven","detail":"chunk not uploaded by you and not readable by you"}';
+  END IF;
+
+  -- Check every occurrence after proof so an unproven digest cannot be
+  -- used to probe registered lengths. If RLS hides the chunk after another
+  -- space consumes the claim, recheck the exact ACL upload binding. A
+  -- visible mismatch is final. Leave chunk locking to the trigger.
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_manifest) AS m(c)
+     WHERE COALESCE(
+       (SELECT ch.size_bytes = (m.c->>'size')::bigint FROM public.drive_chunks ch
+         WHERE ch.scope_key = v_scope AND ch.sha256 = m.c->>'sha256'),
+       v_acl_mode = 'acl' AND public.drive_bound_chunk_size_matches(
+         p_user_id, v_space, p_file_node_id, v_acl_epoch,
+         v_scope, m.c->>'sha256', (m.c->>'size')::bigint)
+     ) IS NOT TRUE
+  ) THEN
+    RAISE EXCEPTION 'manifest chunk size mismatch' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"chunk size must match the registered length"}';
+  END IF;
+
+  -- Upload-size policy + atomic quota charge (I-14; BZ148 → HTTP 413).
+  v_policy := drive_policy_resolve(v_space);
+  IF (v_policy->>'upload_max_bytes') IS NOT NULL AND p_size > (v_policy->>'upload_max_bytes')::bigint THEN
+    RAISE EXCEPTION 'file exceeds upload limit' USING ERRCODE='BZ148',
+      HINT='{"type":"overQuota","detail":"file exceeds the space upload size limit"}';
+  END IF;
+  IF NOT drive_space_quota_charge(v_space, p_size) THEN
+    RAISE EXCEPTION 'space quota exceeded' USING ERRCODE='BZ148',
+      HINT='{"type":"overQuota","detail":"space quota exceeded"}';
+  END IF;
+
+  -- (c) Conflict decision (ref-agnostic, LR-5): the locked ref
+  -- read in (a) is the truth; a soft-lock holder always forces the branch
+  -- path, even from a current base (§5.4).
+  v_conflict := v_force_branch OR (p_base_version_id IS DISTINCT FROM v_ref_head);
+
+  INSERT INTO drive_file_versions (file_node_id, space_id, parent_version_id, conflict_of,
+                                   branch_id, content_sha256, size_bytes, content_type,
+                                   author_user_id, device_label, note)
+  VALUES (p_file_node_id, v_space, COALESCE(p_base_version_id, v_ref_head),
+          CASE WHEN v_conflict THEN v_ref_head END,
+          CASE WHEN v_conflict THEN NULL ELSE p_branch_id END,
+          p_content_sha256, p_size, p_content_type, p_user_id, p_device_label, p_note)
+  RETURNING id INTO v_vid;
+
+  -- Consume global claims before the manifest trigger locks shared chunks.
+  DELETE FROM public.drive_upload_claims
+   WHERE user_id = p_user_id AND scope_key = v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+  DELETE FROM public.drive_upload_authorizations
+   WHERE user_id=p_user_id AND space_id=v_space AND target_node_id=p_file_node_id
+     AND scope_key=v_scope
+     AND sha256 IN (SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c);
+
+  INSERT INTO public.drive_version_chunks (version_id, ordinal, scope_key, chunk_sha256)
+  SELECT v_vid, (m.ord - 1)::int, v_scope, m.c->>'sha256'
+    FROM jsonb_array_elements(p_manifest) WITH ORDINALITY AS m(c, ord);
+
+  IF v_conflict THEN
+    -- Auto-branch (P4, §5.2/§5.4): the saver's work is NEVER lost. Forked at
+    -- the caller's stated base (or the ref head if base omitted). The
+    -- version->branch link is a set-once-from-NULL UPDATE (the WORM carve in
+    -- V115 exempts exactly this transition — AUTOPLAN batch-1 #2/batch-3
+    -- #2) because the branch row needs v_vid (just minted) as its head
+    -- while the version needs the branch's id — the two rows are mutually
+    -- dependent and can't be created in one INSERT.
+    v_bname := COALESCE(NULLIF(btrim(p_device_label), ''), 'web') || ' ' || to_char(now(), 'YYYY-MM-DD');
+    v_candidate := v_bname; v_bn := 1;
+    WHILE EXISTS (SELECT 1 FROM drive_file_branches b
+                  WHERE b.file_node_id = p_file_node_id AND lower(b.name) = lower(v_candidate)) LOOP
+      v_bn := v_bn + 1; v_candidate := v_bname || ' -' || v_bn;      -- G4, case-insensitive (LR-7)
+    END LOOP;
+    INSERT INTO drive_file_branches (file_node_id, space_id, name, head_version_id,
+        forked_from_version_id, auto_created, created_by,
+        conflict_source_branch_id, conflict_base_omitted)
+    VALUES (p_file_node_id, v_space, v_candidate, v_vid,
+            COALESCE(p_base_version_id, v_ref_head), true, p_user_id,
+            p_branch_id, p_base_version_id IS NULL)
+    RETURNING id INTO v_auto_branch_id;
+    UPDATE drive_file_versions SET branch_id = v_auto_branch_id WHERE id = v_vid;
+    -- Fan-out (Task 8): best-effort, never unwinds the save.
+    BEGIN
+      PERFORM drive_notify_event('branch.conflict', p_user_id, v_space, p_file_node_id, v_auto_branch_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+  ELSIF p_branch_id IS NOT NULL THEN
+    UPDATE drive_file_branches SET head_version_id = v_vid WHERE id = p_branch_id;
+  ELSE
+    UPDATE drive_files SET head_version_id = v_vid, size_bytes = p_size,
+           content_type = COALESCE(p_content_type, content_type)
+     WHERE node_id = p_file_node_id;
+  END IF;
+
+  IF v_class = 'gxp' THEN   -- retain_until bookkeeping now; Object-Lock call is P5 (R5)
+    PERFORM drive_chunks_extend_retention(v_scope,
+      ARRAY(SELECT c->>'sha256' FROM jsonb_array_elements(p_manifest) c),
+      now() + make_interval(days => v_ret));
+  END IF;
+
+  PERFORM drive_notify_change(v_space, p_file_node_id,
+    CASE WHEN p_branch_id IS NULL AND v_ref_head IS NULL THEN 'create' ELSE 'update' END);
+  IF v_conflict THEN
+    PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_auto_branch_id,
+      NULL, jsonb_build_object('name', v_candidate, 'fileNodeId', p_file_node_id, 'auto', true),
+      NULL, 'auto');
+  END IF;
+  PERFORM drive_access_audit(p_user_id, v_space, 'version.create', 'version', v_vid, NULL,
+    jsonb_build_object('fileNodeId', p_file_node_id, 'sha256', p_content_sha256,
+                       'size', p_size, 'conflict', v_conflict,
+                       'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END),
+    NULL, NULL);
+
+  RETURN jsonb_build_object('versionId', v_vid, 'conflict', v_conflict,
+    'branchId', CASE WHEN v_conflict THEN v_auto_branch_id ELSE p_branch_id END,
+    'headVersionId', (SELECT head_version_id FROM drive_files WHERE node_id = p_file_node_id),
+    'replayed', false, 'wormPending', false);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/finish_meeting_if_stale.sql
+
+CREATE OR REPLACE FUNCTION public.finish_meeting_if_stale(
+    p_meeting_id bigint, p_room_name uuid, p_stale_window_secs integer
+) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_cutoff timestamptz;
+BEGIN
+    IF p_stale_window_secs IS NULL OR p_stale_window_secs < 600 THEN
+        RETURN false;
+    END IF;
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    v_cutoff := statement_timestamp() - make_interval(secs => p_stale_window_secs);
+    PERFORM 1 FROM meetings
+     WHERE id = p_meeting_id AND room_name = p_room_name AND state = 'live'
+       AND created_at < v_cutoff
+       FOR UPDATE;
+    IF NOT FOUND OR EXISTS (
+        SELECT 1 FROM meeting_participants
+         WHERE meeting_id = p_meeting_id
+           AND (left_at IS NULL OR joined_at >= v_cutoff OR left_at >= v_cutoff)
+    ) THEN
+        RETURN false;
+    END IF;
+
+    -- A device can heartbeat after its participant disconnects. Lock every
+    -- live lease before deciding whether any renewed deadline still protects it.
+    PERFORM 1 FROM meeting_local_capture_leases
+     WHERE meeting_id = p_meeting_id AND lease_state = 'live' ORDER BY id FOR UPDATE;
+    IF EXISTS (
+        SELECT 1 FROM meeting_local_capture_leases
+         WHERE meeting_id = p_meeting_id AND lease_state = 'live'
+           AND expires_at > statement_timestamp()
+    ) THEN
+        RETURN false;
+    END IF;
+
+    RETURN public.meeting_end_transition(p_meeting_id, NULL, statement_timestamp()) IS NOT NULL;
+END;
+$$;
+
+-- Source: sql/reducers/guest_account.sql
+
+CREATE OR REPLACE FUNCTION guest_set_status(
+    p_admin_user_id bigint, p_guest_user_id bigint, p_action text,
+    p_new_expires_at timestamptz DEFAULT NULL
+) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_status         text;
+    v_expires        timestamptz;
+    v_new_status     text;
+    v_channel_id     bigint;
+    v_meeting_id     bigint;
+    v_bound_space    bigint;
+    v_prior_channels bigint[] := ARRAY[]::bigint[];
+    v_prior_spaces   bigint[] := ARRAY[]::bigint[];
+    v_revoke_reason  text;
+    v_system_expire  boolean := p_admin_user_id IS NULL AND p_action = 'expire';
+    v_transition_id  uuid;
+    v_eviction_count integer := 0;
+    v_revocation_id  bigint;
+    v_invite_id      bigint;
+    v_federated_identity boolean;
+BEGIN
+    -- Universal authority lock order: advisory fence before guest/user rows.
+    -- The users.enabled trigger takes the same fence reentrantly.
+    PERFORM admin_authority_fence();
+
+    IF p_action NOT IN ('disable','enable','expire','extend','reinvite') THEN
+        RAISE EXCEPTION 'guest_set_status: invalid action %', p_action
+            USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"action must be disable|enable|expire|extend|reinvite"}';
+    END IF;
+
+    -- G5 system expiry is the one actor-less entrance. It is narrowed again
+    -- after the target row lock to active+already-due; NULL can never perform
+    -- disable/enable/extend or an early expiry.
+    IF p_admin_user_id IS NULL AND NOT v_system_expire THEN
+        RAISE EXCEPTION 'guests.manage required' USING ERRCODE='BZ002',
+            HINT='{"type":"forbidden","detail":"guests.manage required"}';
+    END IF;
+    IF NOT v_system_expire
+       AND NOT guest_admin_has_live_permission(p_admin_user_id, 'guests.manage') THEN
+        RAISE EXCEPTION 'guests.manage required' USING ERRCODE='BZ002',
+            HINT='{"type":"forbidden","detail":"guests.manage required"}';
+    END IF;
+
+    SELECT g.status, g.expires_at,
+           (u.sync_source = 'sso'
+            OR u.oidc_subject IS NOT NULL OR u.oidc_issuer IS NOT NULL
+            OR u.saml_name_id IS NOT NULL OR u.saml_idp_entity_id IS NOT NULL)
+      INTO v_status, v_expires, v_federated_identity
+     FROM guest_accounts g
+     JOIN users u ON u.id = g.user_id
+     WHERE g.user_id = p_guest_user_id
+       AND (v_system_expire OR guest_admin_can_reach_with_permission(
+           p_admin_user_id, g.user_id, 'guests.manage'))
+     FOR UPDATE OF g, u;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'guest account % not found', p_guest_user_id
+            USING ERRCODE='BZ170', HINT='{"type":"notFound"}';
+    END IF;
+    IF v_system_expire AND (
+        v_status <> 'active' OR v_expires IS NULL OR v_expires > clock_timestamp()
+    ) THEN
+        RAISE EXCEPTION 'guest_set_status: system expiry requires an active due guest'
+            USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"system expiry requires an active guest whose expiry is due"}';
+    END IF;
+
+    CASE p_action
+    WHEN 'disable' THEN
+        -- Guest and user rows are locked first. Admissions take a shared
+        -- guest lock before the meeting lock. Cover pending knocks too.
+        FOR v_meeting_id IN
+            SELECT meeting_id FROM meeting_participants WHERE user_id = p_guest_user_id
+            UNION
+            SELECT meeting_id FROM meeting_join_requests
+             WHERE user_id = p_guest_user_id AND state IN ('pending', 'admitted')
+            ORDER BY meeting_id
+        LOOP
+            PERFORM public.meeting_activity_lock(v_meeting_id);
+        END LOOP;
+        v_new_status := 'disabled';
+        -- A disabled invited principal must not retain a usable credential.
+        -- Stamp already-elapsed links truthfully at their effective expiry,
+        -- then revoke the one remaining live invite under the guest/user lock.
+        UPDATE guest_invites
+           SET used_at = expires_at,
+               terminal_reason = 'expired'
+         WHERE guest_user_id = p_guest_user_id
+           AND used_at IS NULL
+           AND expires_at <= clock_timestamp()
+           AND guest_admin_can_reach_with_permission(
+               p_admin_user_id, p_guest_user_id, 'guests.manage');
+
+        UPDATE guest_invites
+           SET used_at = now(),
+               terminal_reason = 'revoked'
+         WHERE guest_user_id = p_guest_user_id
+           AND used_at IS NULL
+           AND expires_at > clock_timestamp()
+           AND guest_admin_can_reach_with_permission(
+               p_admin_user_id, p_guest_user_id, 'guests.manage')
+         RETURNING id INTO v_invite_id;
+        IF v_invite_id IS NOT NULL THEN
+            PERFORM audit_write(
+                p_admin_user_id, 'guest.invite_revoke', 'guest_invite',
+                v_invite_id, NULL,
+                jsonb_build_object(
+                    'terminalReason', 'revoked',
+                    'guestUserId', p_guest_user_id::text,
+                    'reason', 'guest.disable'
+                ), NULL, 'pending guest invite revoked by lifecycle disable', 'core'
+            );
+        END IF;
+        -- P9 DISABLE = clean slate, via the EXISTING removal shape — per
+        -- affected channel: delete row + (compliance audit when the toggle is
+        -- ON) + notify_chat_state('member_removed'), copied from
+        -- chat_member_remove (chat_channel.sql:388–400). Open-coded rather
+        -- than calling chat_member_remove because that reducer refuses
+        -- dm/group_dm kinds (BZ162) and a guest CAN hold DM memberships (P8).
+        -- No separate change_seq bump: the existing member-remove path bumps
+        -- none either (notify carries seq NULL for membership events).
+        -- Drive derivation arm 2 dies with the channel membership it derives
+        -- from. Authenticated Meet admissions and participants are separate
+        -- future-grant rails (meeting_guest_join_allowed + Drive arm 3), so
+        -- disable invalidates their authority while retaining the rows as
+        -- history. G5 still owes live SFU eviction: this transaction prevents
+        -- every future DB grant but cannot eject an already-connected client.
+        -- ponytail: no owner-succession copy — a guest cannot create channels
+        -- (BZ215), so it can only own one via an explicit role promotion; if
+        -- G1 opens that path it owes the succession arm here.
+        -- Snapshot ALL channels and Drive spaces (direct, chat-bound, meeting-
+        -- bound, and ACL-granted) BEFORE mutations so disable emits revocations
+        -- for every scope whose access is being terminated.
+        SELECT COALESCE(array_agg(DISTINCT cm.channel_id ORDER BY cm.channel_id), ARRAY[]::bigint[])
+          INTO v_prior_channels
+          FROM chat_channel_members cm
+         WHERE cm.user_id = p_guest_user_id;
+
+        SELECT COALESCE(array_agg(DISTINCT s_id ORDER BY s_id), ARRAY[]::bigint[])
+          INTO v_prior_spaces
+          FROM (
+            SELECT dsm.space_id AS s_id
+              FROM drive_space_members dsm
+             WHERE dsm.user_id = p_guest_user_id
+            UNION
+            SELECT s.id AS s_id
+              FROM drive_spaces s
+             WHERE s.owner_user_id = p_guest_user_id
+            UNION
+            SELECT s.id AS s_id
+              FROM drive_spaces s
+              JOIN chat_channel_members cm ON cm.channel_id = s.chat_channel_id
+             WHERE cm.user_id = p_guest_user_id
+            UNION
+            SELECT s.id AS s_id
+              FROM drive_spaces s
+              JOIN meeting_participants mp ON mp.meeting_id = s.meeting_id
+             WHERE mp.user_id = p_guest_user_id
+            UNION
+            SELECT g.space_id AS s_id
+              FROM drive_acl_grants g
+             WHERE g.subject_kind = 'user'
+               AND g.subject_user_id = p_guest_user_id
+               AND g.revoked_at IS NULL
+          ) all_spaces;
+
+        FOR v_channel_id IN
+            SELECT channel_id FROM chat_channel_members
+             WHERE user_id = p_guest_user_id
+             ORDER BY channel_id
+        LOOP
+            DELETE FROM chat_channel_members
+             WHERE channel_id = v_channel_id AND user_id = p_guest_user_id;
+            IF FOUND THEN
+                IF COALESCE((SELECT enabled FROM feature_toggles
+                             WHERE key = 'feature.chat_compliance'), FALSE) THEN
+                    PERFORM chat_access_audit(p_admin_user_id, v_channel_id, 'member.remove',
+                        'member', p_guest_user_id, NULL,
+                        jsonb_build_object('userId', p_guest_user_id, 'reason', 'guest.disable'),
+                        NULL, NULL);
+                END IF;
+                PERFORM notify_chat_state(v_channel_id, 'member_removed', NULL, NULL);
+            END IF;
+        END LOOP;
+
+    WHEN 'expire' THEN
+        IF v_status <> 'active' THEN
+            RAISE EXCEPTION 'guest_set_status: expire requires active status'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"expire is only valid for an active guest"}';
+        END IF;
+        -- Snapshot ALL channels and Drive spaces before freezing so expire
+        -- emits durable scope_revocations for every active guest scope.
+        SELECT COALESCE(array_agg(DISTINCT cm.channel_id ORDER BY cm.channel_id), ARRAY[]::bigint[])
+          INTO v_prior_channels
+          FROM chat_channel_members cm
+         WHERE cm.user_id = p_guest_user_id;
+
+        SELECT COALESCE(array_agg(DISTINCT s_id ORDER BY s_id), ARRAY[]::bigint[])
+          INTO v_prior_spaces
+          FROM (
+            SELECT dsm.space_id AS s_id
+              FROM drive_space_members dsm
+             WHERE dsm.user_id = p_guest_user_id
+            UNION
+            SELECT s.id AS s_id
+              FROM drive_spaces s
+             WHERE s.owner_user_id = p_guest_user_id
+            UNION
+            SELECT s.id AS s_id
+              FROM drive_spaces s
+              JOIN chat_channel_members cm ON cm.channel_id = s.chat_channel_id
+             WHERE cm.user_id = p_guest_user_id
+            UNION
+            SELECT s.id AS s_id
+              FROM drive_spaces s
+              JOIN meeting_participants mp ON mp.meeting_id = s.meeting_id
+             WHERE mp.user_id = p_guest_user_id
+            UNION
+            SELECT g.space_id AS s_id
+              FROM drive_acl_grants g
+             WHERE g.subject_kind = 'user'
+               AND g.subject_user_id = p_guest_user_id
+               AND g.revoked_at IS NULL
+          ) all_spaces;
+        v_new_status := 'expired';  -- P9 EXPIRY = freeze: grant rows kept
+    WHEN 'enable' THEN
+        IF v_status <> 'disabled' THEN
+            RAISE EXCEPTION 'guest_set_status: enable requires disabled status'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"enable is only valid for a disabled guest; invited guests must accept their invitation and expired guests must be extended"}';
+        END IF;
+        IF v_expires IS NOT NULL AND v_expires <= clock_timestamp() THEN
+            RAISE EXCEPTION 'guest_set_status: enable requires a future expiry'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"extend the guest to a future expiry before enabling"}';
+        END IF;
+        v_new_status := 'active';
+    WHEN 'extend' THEN
+        IF v_status NOT IN ('active','disabled','expired') THEN
+            RAISE EXCEPTION 'guest_set_status: extend requires active, disabled, or expired status'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"extend is valid for active, disabled, or expired guests; invited guests must accept their invitation"}';
+        END IF;
+        IF p_new_expires_at IS NULL OR p_new_expires_at <= clock_timestamp() THEN
+            RAISE EXCEPTION 'guest_set_status: extend requires a future p_new_expires_at'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"extend requires a future expiry"}';
+        END IF;
+        v_new_status := 'active';
+    WHEN 'reinvite' THEN
+        -- Recovery preserves the identity and whatever grants the prior
+        -- lifecycle state intentionally retained. A disabled guest therefore
+        -- stays clean-slate; an expired/active guest's grants stay frozen while
+        -- status=invited. A due expiry must be replaced atomically so invite
+        -- acceptance cannot produce an active-but-still-expired account.
+        IF v_federated_identity THEN
+            RAISE EXCEPTION 'guest_set_status: federated guest recovery requires identity policy'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"federated guest recovery cannot mint a local password fallback"}';
+        END IF;
+        IF p_new_expires_at IS NOT NULL AND p_new_expires_at <= clock_timestamp() THEN
+            RAISE EXCEPTION 'guest_set_status: re-invite expiry must be in the future'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"re-invite expiry must be in the future"}';
+        END IF;
+        IF v_expires IS NOT NULL AND v_expires <= clock_timestamp()
+           AND p_new_expires_at IS NULL THEN
+            RAISE EXCEPTION 'guest_set_status: expired recovery requires a future expiry'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"expired guest recovery requires a future expiry"}';
+        END IF;
+        v_new_status := 'invited';
+    END CASE;
+
+    UPDATE guest_accounts g
+       SET status     = v_new_status,
+           expires_at = CASE
+               WHEN p_action = 'extend' THEN p_new_expires_at
+               WHEN p_action = 'reinvite' AND p_new_expires_at IS NOT NULL THEN p_new_expires_at
+               ELSE expires_at
+           END,
+           updated_at = now()
+     WHERE g.user_id = p_guest_user_id
+       AND (v_system_expire OR guest_admin_can_reach_with_permission(
+           p_admin_user_id, g.user_id, 'guests.manage'));
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'guest account % not found', p_guest_user_id
+            USING ERRCODE='BZ170', HINT='{"type":"notFound"}';
+    END IF;
+
+    -- C-7 atomicity: users.enabled + refresh-family death in the SAME txn.
+    -- 47edc4ff made RefreshTokens honor users.enabled, but the guest story
+    -- deliberately does not lean on that alone — the revocation is explicit.
+    UPDATE users SET enabled = (v_new_status = 'active'), updated_at = now()
+     WHERE id = p_guest_user_id
+       AND (v_system_expire OR guest_admin_can_reach_with_permission(
+               p_admin_user_id, p_guest_user_id, 'guests.manage'));
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'guest account % not found', p_guest_user_id
+            USING ERRCODE='BZ170', HINT='{"type":"notFound"}';
+    END IF;
+    IF p_action IN ('disable','expire','reinvite') THEN
+        UPDATE oauth_tokens SET revoked_at = now()
+         WHERE user_id = p_guest_user_id AND revoked_at IS NULL
+           AND (v_system_expire OR guest_admin_can_reach_with_permission(
+                   p_admin_user_id, p_guest_user_id, 'guests.manage'));
+
+        -- G5 live-containment evidence. Snapshot EVERY room belonging to each
+        -- non-ended meeting the guest has participated in, not only the room
+        -- whose participant row is currently open. A recently-left client can
+        -- reconnect with its still-valid token, and a participant moved across
+        -- breakouts can retain a token for an earlier room. LiveKit auto-create
+        -- is OFF, so ended meetings need no retry; ongoing parent + all child
+        -- rooms are the complete stale-token set. Disable closes participant
+        -- rows only after this snapshot. Expiry keeps grants frozen but still
+        -- ejects the peripheral sessions.
+        v_transition_id := gen_random_uuid();
+        INSERT INTO guest_live_eviction_intents
+            (transition_id, guest_user_id, action, room_name, identity)
+        SELECT v_transition_id, p_guest_user_id, p_action, targets.room_name, targets.identity
+          FROM (
+            SELECT m.id AS meeting_id, m.room_name, p.identity
+              FROM meeting_participants p
+              JOIN meetings m ON m.id = p.meeting_id
+             WHERE p.user_id = p_guest_user_id AND m.state <> 'ended'
+            UNION
+            SELECT m.id AS meeting_id, b.room_name, p.identity
+              FROM meeting_participants p
+              JOIN meetings m ON m.id = p.meeting_id
+              JOIN meeting_breakouts b ON b.meeting_id = m.id
+             WHERE p.user_id = p_guest_user_id AND m.state <> 'ended'
+          ) targets
+         ORDER BY targets.meeting_id, targets.room_name, targets.identity
+        ON CONFLICT (transition_id, room_name, identity) DO NOTHING;
+        GET DIAGNOSTICS v_eviction_count = ROW_COUNT;
+
+        -- Existing durable denylist + app_notify rail closes WebSocket and
+        -- EventSource sessions and blocks subsequent HTTP use. NULL creator is
+        -- the explicit system-expiry actor; both audit tables accept it.
+        v_revocation_id := revoke_user_sessions(
+            p_guest_user_id, 'all', 'guest.' || p_action,
+            p_admin_user_id, NULL, NULL);
+
+        IF p_action = 'disable' THEN
+            UPDATE meeting_join_requests
+               SET state = 'expired',
+                   decided_at = COALESCE(decided_at, now())
+             WHERE user_id = p_guest_user_id
+               AND state IN ('pending', 'admitted');
+
+            UPDATE meeting_participants
+               SET left_at = COALESCE(left_at, now()),
+                   banned_at = COALESCE(banned_at, now())
+             WHERE user_id = p_guest_user_id;
+        END IF;
+
+        -- Wave 2.5 (#552): now that guest_accounts.status and users.enabled are
+        -- committed in this tx (and participant rows are closed on disable),
+        -- emit durable scope_revocations for EVERY prior channel and Drive
+        -- space (direct, chat-bound, meeting-bound, and ACL-granted).
+        IF p_action IN ('disable', 'expire') THEN
+            v_revoke_reason := CASE WHEN p_action = 'disable' THEN 'guest_disabled' ELSE 'guest_expired' END;
+            FOREACH v_channel_id IN ARRAY v_prior_channels
+            LOOP
+                PERFORM public.emit_scope_revoked(
+                    p_guest_user_id, 'channel', v_channel_id, v_revoke_reason, NULL
+                );
+            END LOOP;
+            FOREACH v_bound_space IN ARRAY v_prior_spaces
+            LOOP
+                IF NOT public.drive_user_has_space_access(p_guest_user_id, v_bound_space) THEN
+                    PERFORM public.emit_scope_revoked(
+                        p_guest_user_id, 'space', v_bound_space, v_revoke_reason, NULL
+                    );
+                END IF;
+            END LOOP;
+        END IF;
+    END IF;
+
+    PERFORM audit_write(p_admin_user_id, 'guest.' || p_action, 'user', p_guest_user_id,
+        jsonb_build_object('status', v_status, 'expiresAt', v_expires),
+        jsonb_build_object('status', v_new_status,
+                           'expiresAt', CASE
+                               WHEN p_action = 'extend' THEN p_new_expires_at
+                               WHEN p_action = 'reinvite' AND p_new_expires_at IS NOT NULL THEN p_new_expires_at
+                               ELSE v_expires
+                           END,
+                           'liveEvictionTargets', v_eviction_count,
+                           'sessionRevocationId', v_revocation_id,
+                           'system', v_system_expire),
+        NULL, NULL, 'core');
+END;
+$$;
+
+-- Source: sql/reducers/imap_batch_copy.sql
+
+CREATE OR REPLACE FUNCTION public.imap_batch_copy(
+    p_mailbox_id bigint, p_source_tag_id bigint, p_destination_tag_id bigint,
+    p_message_ids bigint[], p_received_ats timestamptz[], p_source_uids bigint[]
+) RETURNS TABLE (
+    ordinal bigint, source_id bigint, source_received_at timestamptz, source_uid bigint,
+    destination_id bigint, destination_received_at timestamptz,
+    destination_uid bigint, destination_uidvalidity bigint
+) LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+    v_scope record;
+    v_count integer := cardinality(p_message_ids);
+    v_keys bigint[];
+    v_key bigint;
+    v_locked bigint;
+    v_bytes numeric;
+    v_hold boolean;
+    v_membership boolean;
+    v_destination jsonb;
+    v_floor bigint;
+    v_uid bigint;
+    v_message public.messages%ROWTYPE;
+    v_attachments bigint;
+BEGIN
+    -- V035 binds positive app.current_user_id, app.current_mailbox_id and
+    -- app.current_tenant_id to enabled principals and an active binding.
+    -- can_upload requires ownership or full_access, including shared boxes.
+    SELECT s.* INTO v_scope FROM public.ex13_ics_authority(p_mailbox_id) s
+     WHERE s.can_upload;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'IMAP COPY access denied' USING ERRCODE = '42501';
+    END IF;
+
+    IF v_count IS NULL OR cardinality(p_received_ats) IS DISTINCT FROM v_count
+       OR cardinality(p_source_uids) IS DISTINCT FROM v_count
+       OR array_ndims(p_message_ids) > 1 OR array_ndims(p_received_ats) > 1
+       OR array_ndims(p_source_uids) > 1 THEN
+        RAISE EXCEPTION 'IMAP COPY requires aligned arrays'
+            USING ERRCODE = 'BZ285', HINT = '{"type":"invalidArguments"}';
+    END IF;
+    IF v_count = 0 THEN RETURN; END IF;
+    -- Bound the batch before sorting, taking locks or allocating any UIDs.
+    IF v_count > 4096 THEN
+        RAISE EXCEPTION 'IMAP COPY batch too large'
+            USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+    END IF;
+    IF p_source_tag_id IS NULL OR p_destination_tag_id IS NULL OR EXISTS (
+        SELECT 1 FROM unnest(p_message_ids, p_received_ats, p_source_uids) i(id, at_time, uid)
+        HAVING count(DISTINCT i.id) <> v_count OR count(DISTINCT i.uid) <> v_count
+            OR NOT bool_and(coalesce(i.id > 0 AND isfinite(i.at_time)
+                                     AND i.uid BETWEEN 1 AND 4294967295, false))
+    ) THEN
+        RAISE EXCEPTION 'Invalid IMAP COPY selection'
+            USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    -- Discover immutable references before row locks. Never acquire a new
+    -- publication lock after waiting for the mailbox or its dependents.
+    SELECT array_agg(DISTINCT k.key ORDER BY k.key) INTO v_keys
+      FROM unnest(p_message_ids, p_received_ats) i(id, at_time)
+      JOIN public.messages m ON (m.id, m.received_at) = (i.id, i.at_time)
+      LEFT JOIN public.message_attachments a ON (a.message_id, a.received_at) = (m.id, m.received_at)
+      CROSS JOIN LATERAL (VALUES (public.blob_gc_lock_key(m.raw_ref)),
+                                 (public.blob_gc_lock_key(a.blob_sha256))) k(key)
+     WHERE m.mailbox_id = p_mailbox_id AND k.key IS NOT NULL;
+    FOREACH v_key IN ARRAY coalesce(v_keys, '{}'::bigint[]) LOOP
+        PERFORM pg_advisory_xact_lock_shared(v_key);
+    END LOOP;
+
+    -- Lock users in ID order, mailbox FOR UPDATE, lifecycle and the exact
+    -- grant. Reject a detach/rebind or grant replacement during discovery.
+    PERFORM 1 FROM public.ex13_lock_ics_mailbox(p_mailbox_id, true) s
+     WHERE s.tenant_id = v_scope.tenant_id AND s.actor_user_id = v_scope.actor_user_id
+       AND s.binding_generation = v_scope.binding_generation
+       AND s.authority_generation = v_scope.authority_generation
+       AND s.grant_instance IS NOT DISTINCT FROM v_scope.grant_instance;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'IMAP COPY access denied' USING ERRCODE = '42501';
+    END IF;
+
+    -- Lock all parents before memberships and tags. SUM(bigint) is numeric,
+    -- so even a rejected batch cannot overflow the mailbox counter.
+    SELECT count(*), sum(locked.size_bytes) INTO v_locked, v_bytes FROM (
+        SELECT m.size_bytes FROM unnest(p_message_ids, p_received_ats) i(id, at_time)
+        JOIN public.messages m ON (m.id, m.received_at) = (i.id, i.at_time)
+        WHERE m.mailbox_id = p_mailbox_id AND NOT m.is_deleted AND m.deleted_at IS NULL
+          AND m.size_bytes >= 0 AND public.blob_gc_lock_key(m.raw_ref) = ANY(v_keys)
+          AND NOT EXISTS (SELECT 1 FROM public.blob_gc_state g
+                          WHERE g.blob_sha256 = m.raw_ref AND g.gc_state = 'purging')
+        ORDER BY m.id, m.received_at FOR UPDATE OF m
+    ) locked;
+    IF v_locked <> v_count THEN
+        RAISE EXCEPTION 'IMAP COPY source unavailable'
+            USING ERRCODE = 'BZ021', HINT = '{"type":"message_not_found"}';
+    END IF;
+
+    PERFORM 1 FROM unnest(p_message_ids, p_received_ats) i(id, at_time)
+      JOIN public.message_tags mt ON (mt.message_id, mt.received_at) = (i.id, i.at_time)
+      JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+     WHERE mt.tag_id = p_source_tag_id AND mt.is_primary
+     ORDER BY mt.message_id, mt.received_at FOR UPDATE OF mt;
+    GET DIAGNOSTICS v_locked = ROW_COUNT;
+    IF v_locked <> v_count THEN
+        RAISE EXCEPTION 'IMAP COPY membership unavailable'
+            USING ERRCODE = 'BZ021', HINT = '{"type":"message_not_found"}';
+    END IF;
+    PERFORM 1 FROM public.tags t WHERE t.mailbox_id = p_mailbox_id AND t.imap_expose
+       AND t.id IN (p_source_tag_id, p_destination_tag_id) ORDER BY t.id FOR UPDATE;
+    GET DIAGNOSTICS v_locked = ROW_COUNT;
+    IF v_locked <> (CASE WHEN p_source_tag_id = p_destination_tag_id THEN 1 ELSE 2 END) THEN
+        RAISE EXCEPTION 'IMAP tag not found' USING ERRCODE = 'BZ268', HINT = '{"type":"notFound"}';
+    END IF;
+    v_membership := (public.imap_membership_uid_readiness(p_source_tag_id)->>'ready')::boolean;
+    SELECT count(*) INTO v_locked
+      FROM unnest(p_message_ids, p_received_ats, p_source_uids) i(id, at_time, uid)
+      JOIN public.messages m ON (m.id, m.received_at) = (i.id, i.at_time)
+      JOIN public.message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
+     WHERE m.mailbox_id = p_mailbox_id AND mt.tag_id = p_source_tag_id AND mt.is_primary
+       AND i.uid = CASE WHEN v_membership THEN mt.imap_uid ELSE m.imap_uid END;
+    IF v_locked <> v_count THEN
+        RAISE EXCEPTION 'Stale IMAP COPY source UID'
+            USING ERRCODE = 'BZ021', HINT = '{"type":"message_not_found"}';
+    END IF;
+
+    SELECT t.imap_uid_validity, public.imap_membership_uid_readiness(t.id)
+      INTO STRICT destination_uidvalidity, v_destination
+      FROM public.tags t WHERE t.mailbox_id = p_mailbox_id AND t.id = p_destination_tag_id;
+    IF destination_uidvalidity NOT BETWEEN 1 AND 4294967295 THEN
+        RAISE EXCEPTION 'Invalid destination UIDVALIDITY'
+            USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    -- A legacy destination may have visible message UIDs above its ledger.
+    -- Raise the floor once without consuming an allocation.
+    IF (v_destination->>'ready')::boolean IS NOT TRUE THEN
+        SELECT greatest(coalesce(max(m.imap_uid), 0), (v_destination->>'maxUid')::bigint)
+          INTO v_floor FROM public.messages m JOIN public.message_tags mt
+            ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
+         WHERE m.mailbox_id = p_mailbox_id AND mt.tag_id = p_destination_tag_id AND mt.is_primary;
+        UPDATE public.tags SET imap_uid_next = v_floor + 1
+         WHERE mailbox_id = p_mailbox_id AND id = p_destination_tag_id AND imap_uid_next <= v_floor;
+    END IF;
+
+    -- Charge once. The V029 ex13_quota_charge trigger on this same UPDATE
+    -- enforces effective ProhibitSendReceive and emits threshold warnings.
+    UPDATE public.mailboxes mb SET used_bytes = mb.used_bytes + v_bytes
+     WHERE mb.id = p_mailbox_id AND mb.domain_id = v_scope.tenant_id AND mb.enabled
+       AND mb.user_id IS NOT DISTINCT FROM v_scope.owner_user_id
+       AND mb.used_bytes + v_bytes <= mb.quota_bytes
+     RETURNING mb.litigation_hold INTO v_hold;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'IMAP COPY exceeds mailbox quota'
+            USING ERRCODE = 'BZ001', HINT = '{"type":"over_quota"}';
+    END IF;
+
+    FOR source_id, source_received_at, source_uid, ordinal IN
+        SELECT i.id, i.at_time, i.uid, i.ord
+          FROM unnest(p_message_ids, p_received_ats, p_source_uids) WITH ORDINALITY i(id, at_time, uid, ord)
+         ORDER BY i.ord
+    LOOP
+        SELECT m.* INTO STRICT v_message FROM public.messages m
+         WHERE m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at;
+        v_uid := public.imap_membership_uid_allocate(p_destination_tag_id);
+        IF v_uid NOT BETWEEN 1 AND 4294967295 THEN
+            RAISE EXCEPTION 'IMAP COPY UID exhausted'
+                USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+        END IF;
+
+        -- Defaults clear deletion, scheduling, reminders and reply authority.
+        -- Explicit false prevents legacy undo lookup by the shared RFC ID.
+        INSERT INTO public.messages (
+            mailbox_id, folder_id, imap_uid, received_at, message_id, subject,
+            from_addr, from_name, sender_addr, to_addrs, cc_addrs, bcc_addrs,
+            reply_to, in_reply_to, references_hdr, body_text, body_html, size_bytes,
+            has_attachments, is_read, is_flagged, is_answered, is_draft, categories,
+            thread_id, spam_score, spam_headers, spf_result, dkim_result, dmarc_result,
+            raw_ref, held, sent_at, dkim_selector, dkim_domain, crypto_type, priority,
+            sensitivity, read_receipt_requested, delivery_receipt_requested, vote_options, vote_response,
+            is_external, sender_display_name, is_name_spoof, is_first_time,
+            list_unsubscribe, list_id, smime_status, smime_signer_email, smime_signer_cn,
+            smime_issuer_cn, submission_handed_off
+        ) VALUES (
+            p_mailbox_id, p_destination_tag_id, v_uid, source_received_at, v_message.message_id,
+            v_message.subject, v_message.from_addr, v_message.from_name, v_message.sender_addr,
+            v_message.to_addrs, v_message.cc_addrs, v_message.bcc_addrs, v_message.reply_to,
+            v_message.in_reply_to, v_message.references_hdr, v_message.body_text, v_message.body_html,
+            v_message.size_bytes, v_message.has_attachments, v_message.is_read, v_message.is_flagged,
+            v_message.is_answered, v_message.is_draft, v_message.categories, v_message.thread_id,
+            v_message.spam_score, v_message.spam_headers, v_message.spf_result, v_message.dkim_result,
+            v_message.dmarc_result, v_message.raw_ref, v_message.held OR v_hold, v_message.sent_at,
+            v_message.dkim_selector, v_message.dkim_domain, v_message.crypto_type, v_message.priority,
+            v_message.sensitivity, v_message.read_receipt_requested, v_message.delivery_receipt_requested,
+            v_message.vote_options, v_message.vote_response, v_message.is_external, v_message.sender_display_name,
+            v_message.is_name_spoof, v_message.is_first_time, v_message.list_unsubscribe,
+            v_message.list_id, v_message.smime_status, v_message.smime_signer_email,
+            v_message.smime_signer_cn, v_message.smime_issuer_cn, false
+        ) RETURNING id, received_at INTO STRICT destination_id, destination_received_at;
+
+        INSERT INTO public.message_tags (message_id, received_at, tag_id, added_by, is_primary, imap_uid)
+        VALUES (destination_id, destination_received_at, p_destination_tag_id, 'imap', true, v_uid)
+        RETURNING imap_uid INTO STRICT destination_uid;
+        IF destination_uid IS DISTINCT FROM v_uid THEN
+            RAISE EXCEPTION 'IMAP COPY allocation changed' USING ERRCODE = '40001';
+        END IF;
+
+        -- Apply the current policy and keep stronger source protection. An
+        -- explicit hold wins even with an expired timestamp. NULL is forever.
+        PERFORM public.tag_retention(destination_id, destination_received_at, p_mailbox_id);
+        INSERT INTO public.message_retention_tags (message_id, received_at, policy_id, expires_at)
+        SELECT destination_id, destination_received_at, r.policy_id, r.expires_at
+          FROM public.messages m JOIN public.message_retention_tags r
+            ON (r.message_id, r.received_at) = (m.id, m.received_at)
+          JOIN public.retention_policies p ON p.id = r.policy_id
+         WHERE m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at
+         FOR SHARE OF r, p
+        ON CONFLICT (message_id, received_at) DO UPDATE
+           SET policy_id = excluded.policy_id, expires_at = excluded.expires_at
+         WHERE EXISTS (
+            SELECT 1 FROM public.messages copy
+              JOIN public.retention_policies src ON src.id = excluded.policy_id
+              JOIN public.retention_policies dst ON dst.id = message_retention_tags.policy_id
+             WHERE copy.mailbox_id = p_mailbox_id
+               AND (copy.id, copy.received_at) = (message_retention_tags.message_id, message_retention_tags.received_at)
+               AND (src.action = 'hold', coalesce(excluded.expires_at, 'infinity'::timestamptz))
+                 > (dst.action = 'hold', coalesce(message_retention_tags.expires_at, 'infinity'::timestamptz))
+         );
+
+        -- V035 serializes attachment changes on the locked parent. Keep its
+        -- normal recoverable preimages for historical held messages.
+        SELECT count(*) INTO v_attachments FROM public.message_attachments a
+          JOIN public.messages m ON (m.id, m.received_at) = (a.message_id, a.received_at)
+         WHERE m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at;
+        INSERT INTO public.message_attachments (
+            message_id, received_at, blob_sha256, filename, content_id, content_type, disposition, size_bytes
+        )
+        SELECT destination_id, destination_received_at, a.blob_sha256, a.filename, a.content_id,
+               a.content_type, a.disposition, a.size_bytes
+          FROM public.message_attachments a
+          JOIN public.messages m ON (m.id, m.received_at) = (a.message_id, a.received_at)
+          JOIN public.blobs b ON b.sha256 = a.blob_sha256 AND b.size_bytes = a.size_bytes
+         WHERE m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at
+           AND public.blob_gc_lock_key(a.blob_sha256) = ANY(v_keys)
+           AND NOT EXISTS (SELECT 1 FROM public.blob_gc_state g
+                           WHERE g.blob_sha256 = a.blob_sha256 AND g.gc_state = 'purging')
+         ORDER BY a.id;
+        GET DIAGNOSTICS v_locked = ROW_COUNT;
+        IF v_locked <> v_attachments OR (v_message.has_attachments AND v_attachments = 0) THEN
+            RAISE EXCEPTION 'IMAP COPY attachment unavailable'
+                USING ERRCODE = 'BZ021', HINT = '{"type":"message_not_found"}';
+        END IF;
+        PERFORM public.notify_state_change(p_mailbox_id, p_destination_tag_id, destination_id, 'created');
+        RETURN NEXT;
+    END LOOP;
+    INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, details)
+    VALUES (p_mailbox_id, v_scope.actor_user_id, 'imap_copy',
+            jsonb_build_object('source_tag_id', p_source_tag_id, 'destination_tag_id', p_destination_tag_id,
+                               'count', v_count, 'bytes', v_bytes));
+END;
+$$;
+
+-- Source: sql/reducers/imap_store_deleted.sql
+
+CREATE OR REPLACE FUNCTION public.imap_store_deleted(
+    p_mailbox_id  BIGINT,
+    p_tag_id      BIGINT,
+    p_message_ids BIGINT[],
+    p_deleted     BOOLEAN
+) RETURNS TABLE (changed_count BIGINT, charged_bytes BIGINT, used_after BIGINT)
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    v_actor        BIGINT := NULLIF(current_setting('app.current_user_id', true), '')::bigint;
+    v_owner        BIGINT;
+    v_count        BIGINT;
+    v_distinct     BIGINT;
+    v_ids          BIGINT[];
+    v_id           BIGINT;
+BEGIN
+    IF p_deleted IS NULL OR COALESCE(cardinality(p_message_ids), 0) NOT BETWEEN 1 AND 10000
+       OR array_ndims(p_message_ids) <> 1 THEN
+        RAISE EXCEPTION 'Invalid IMAP STORE batch'
+            USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    -- #481: mailbox, then messages by ID, then their selected memberships.
+    SELECT mb.user_id, mb.used_bytes INTO v_owner, used_after
+      FROM public.mailboxes mb
+     WHERE mb.id = p_mailbox_id AND mb.enabled
+       AND current_setting('app.current_mailbox_id', true) = p_mailbox_id::text
+       FOR UPDATE OF mb;
+    -- Grant and revoke take this mailbox lock. Re-read live permissions
+    -- afterwards, including when the caller already selected the mailbox.
+    IF NOT FOUND OR NOT EXISTS (
+        SELECT 1 FROM public.tags t
+        JOIN public.users u ON u.id = v_actor AND u.enabled
+        WHERE t.id = p_tag_id AND t.mailbox_id = p_mailbox_id AND t.imap_expose
+          AND public.mailbox_lifecycle_access_allowed(p_mailbox_id)
+          AND (v_owner = v_actor OR public.rls_mailbox_delegate_for_current_user(
+              p_mailbox_id, ARRAY['full_access']))
+    ) THEN
+        RAISE EXCEPTION 'IMAP tag not found'
+            USING ERRCODE = 'BZ268', HINT = '{"type":"tag_not_found"}';
+    END IF;
+
+    PERFORM 1 FROM public.messages m
+     WHERE m.mailbox_id = p_mailbox_id AND m.id = ANY(p_message_ids)
+     ORDER BY m.id, m.received_at FOR UPDATE;
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    IF v_count <> cardinality(p_message_ids) THEN
+        RAISE EXCEPTION 'IMAP STORE target unavailable'
+            USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
+    END IF;
+
+    -- A missing, foreign, duplicate or ambiguous partition key rejects the
+    -- whole batch. Replaying an already applied flag has no side effects.
+    WITH targets AS (
+        SELECT m.id, m.is_deleted, requested.ordinal
+          FROM unnest(p_message_ids) WITH ORDINALITY AS requested(id, ordinal)
+          JOIN public.messages m ON m.id = requested.id AND m.mailbox_id = p_mailbox_id
+          JOIN public.message_tags mt
+            ON mt.message_id = m.id AND mt.received_at = m.received_at
+         WHERE mt.tag_id = p_tag_id AND mt.is_primary
+         ORDER BY m.id, m.received_at FOR UPDATE OF mt
+    )
+    SELECT count(*), count(DISTINCT id),
+           COALESCE(array_agg(id ORDER BY ordinal) FILTER (WHERE is_deleted <> p_deleted), '{}')
+      INTO v_count, v_distinct, v_ids FROM targets;
+    IF v_count <> cardinality(p_message_ids) OR v_count <> v_distinct THEN
+        RAISE EXCEPTION 'IMAP STORE target unavailable'
+            USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
+    END IF;
+
+    WITH changed AS (
+        UPDATE public.messages m
+           SET is_deleted = p_deleted, deleted_at = CASE WHEN p_deleted THEN now() END
+         WHERE m.mailbox_id = p_mailbox_id AND m.id = ANY(v_ids)
+           AND m.is_deleted <> p_deleted AND m.size_bytes >= 0
+        RETURNING m.size_bytes, m.deleted_at
+    )
+    SELECT count(*), COALESCE(sum(size_bytes), 0)
+      INTO changed_count, charged_bytes FROM changed
+     WHERE (deleted_at IS NOT NULL) = p_deleted;
+    IF changed_count <> cardinality(v_ids) THEN
+        RAISE EXCEPTION 'IMAP STORE target changed'
+            USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
+    END IF;
+
+    -- JMAP recovery and startup_recovery charge every live message exactly
+    -- once. Hold history protects the original independently of live quota.
+    -- The membership counter triggers own the IMAP tags until EXPUNGE.
+    IF charged_bytes > 0 THEN
+        UPDATE public.mailboxes mb
+           SET used_bytes = CASE WHEN p_deleted THEN GREATEST(0, mb.used_bytes - charged_bytes)
+                                 ELSE mb.used_bytes + charged_bytes END
+         WHERE mb.id = p_mailbox_id
+           AND (p_deleted OR mb.used_bytes + charged_bytes <= mb.quota_bytes)
+        RETURNING mb.used_bytes INTO used_after;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'IMAP restore exceeds quota'
+                USING ERRCODE = 'BZ001', HINT = '{"type":"over_quota"}';
+        END IF;
+    END IF;
+
+    -- Preserve STORE's per-message journal and MODSEQ order.
+    FOREACH v_id IN ARRAY v_ids LOOP
+        PERFORM public.notify_state_change(p_mailbox_id, NULL, v_id,
+            CASE WHEN p_deleted THEN 'destroyed' ELSE 'created' END);
+    END LOOP;
+    RETURN NEXT;
+END;
+$$;
+
+-- Source: sql/reducers/jmap_calendar.sql
+
+CREATE OR REPLACE FUNCTION public.jmap_calendar_event_set_create_with_replace(
+  p_mailbox_id  BIGINT,
+  p_actor_id    BIGINT,
+  p_actor_email TEXT,
+  p_creates     JSONB,
+  p_replace_map JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
+AS $$
+DECLARE
+  v_key             TEXT;
+  v_obj             JSONB;
+  v_calendar_id     BIGINT;
+  v_event_id        BIGINT;
+  v_uid             TEXT;
+  v_component       TEXT;
+  v_rdate           TIMESTAMPTZ[];
+  v_created         JSONB := '{}'::JSONB;
+  v_notCreated      JSONB := '{}'::JSONB;
+  v_old_state       BIGINT;
+  v_new_state       BIGINT;
+  v_attendee        JSONB;
+  v_delegated_from  TEXT;
+  v_target          public.mailboxes%ROWTYPE;
+  v_invited         BOOLEAN;
+  v_organizer       TEXT;
+  v_organizer_name  TEXT;
+  v_organizers      TEXT[];
+  v_actor_mbox      BIGINT;
+  v_grants          UUID[];
+  v_calendar_ids    BIGINT[];
+  v_default_id      BIGINT;
+  v_delegates       JSONB;
+  v_delegate        JSONB;
+  v_rrule_err       TEXT;
+  v_has_replace_map BOOLEAN := FALSE;
+  v_replace_cal_id  BIGINT;
+  v_replace_by_uid  JSONB := '{}'::JSONB;
+  v_consumed_uids   JSONB := '{}'::JSONB;
+  v_guc_actor_txt   TEXT;
+  v_guc_mailbox_txt TEXT;
+  v_map_uid         TEXT;
+  v_map_ids         JSONB;
+  v_orig_ids        BIGINT[];
+  v_in_delete_phase BOOLEAN;
+  v_did_replace     BOOLEAN;
+BEGIN
+  IF p_replace_map IS NOT NULL AND p_replace_map <> '{}'::JSONB THEN
+    IF jsonb_typeof(p_replace_map) <> 'object' THEN
+      RAISE EXCEPTION 'Invalid replacement plan'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    v_guc_actor_txt := NULLIF(current_setting('app.current_user_id', TRUE), '');
+    v_guc_mailbox_txt := NULLIF(current_setting('app.current_mailbox_id', TRUE), '');
+    IF v_guc_actor_txt IS NULL
+       OR v_guc_mailbox_txt IS NULL
+       OR v_guc_actor_txt !~ '^[0-9]{1,18}$'
+       OR v_guc_mailbox_txt !~ '^[0-9]{1,18}$'
+       OR p_actor_id IS DISTINCT FROM v_guc_actor_txt::BIGINT
+       OR p_mailbox_id IS DISTINCT FROM v_guc_mailbox_txt::BIGINT THEN
+      RAISE EXCEPTION 'Replacement requires matching authenticated actor and mailbox scope'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"forbidden"}';
+    END IF;
+
+    PERFORM 1 FROM public.mailboxes
+    WHERE id = p_mailbox_id
+      AND user_id = p_actor_id
+      AND type = 'personal';
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Replacement requires verified personal mailbox ownership'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"forbidden"}';
+    END IF;
+
+    IF (SELECT count(*) FROM jsonb_object_keys(p_replace_map)) <> 2
+       OR NOT (p_replace_map ? 'calendarId')
+       OR NOT (p_replace_map ? 'byUid')
+       OR jsonb_typeof(p_replace_map->'calendarId') NOT IN ('number', 'string')
+       OR (p_replace_map->>'calendarId') !~ '^[0-9]{1,18}$'
+       OR (p_replace_map->>'calendarId')::BIGINT <= 0
+       OR jsonb_typeof(p_replace_map->'byUid') <> 'object' THEN
+      RAISE EXCEPTION 'Invalid replacement plan structure'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    v_replace_cal_id := (p_replace_map->>'calendarId')::BIGINT;
+    v_replace_by_uid := p_replace_map->'byUid';
+
+    PERFORM 1 FROM public.calendars
+    WHERE id = v_replace_cal_id
+      AND mailbox_id = p_mailbox_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Calendar not found or not owned'
+        USING ERRCODE = 'BZ113',
+              HINT = jsonb_build_object('type', 'notFound', 'calendar_id', v_replace_cal_id)::TEXT;
+    END IF;
+
+    FOR v_map_uid, v_map_ids IN SELECT * FROM jsonb_each(v_replace_by_uid)
+    LOOP
+      IF v_map_uid = ''
+         OR jsonb_typeof(v_map_ids) <> 'array'
+         OR jsonb_array_length(v_map_ids) = 0
+         OR EXISTS (
+           SELECT 1 FROM jsonb_array_elements(v_map_ids) AS e(val)
+           WHERE jsonb_typeof(e.val) NOT IN ('number', 'string')
+              OR (e.val #>> '{}') !~ '^[0-9]{1,18}$'
+              OR (e.val #>> '{}')::BIGINT <= 0
+         ) THEN
+        RAISE EXCEPTION 'Invalid replacement ID group'
+          USING ERRCODE = 'BZ113', HINT = '{"type":"invalidArguments"}';
+      END IF;
+    END LOOP;
+
+    v_has_replace_map := TRUE;
+  END IF;
+
+  IF NOT public.rls_caller_is_privileged() AND
+     (p_actor_id IS NULL OR p_actor_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint
+      OR public.rls_mailbox_in_scope(p_mailbox_id) IS NOT TRUE) THEN
+    RAISE EXCEPTION 'Invalid calendar actor' USING ERRCODE = '42501';
+  END IF;
+  SELECT array_agg(DISTINCT e.obj->>'delegatedFrom') INTO v_organizers
+    FROM jsonb_each(p_creates) e(k, obj)
+   WHERE NULLIF(e.obj->>'delegatedFrom', '') IS NOT NULL;
+  IF v_organizers IS NOT NULL AND p_actor_id IS NOT NULL THEN
+    SELECT g.actor_mailbox_id, g.grant_instances INTO STRICT v_actor_mbox, v_grants
+      FROM public.calendar_lock_delegate_grants(p_mailbox_id, p_actor_id, v_organizers) g;
+    SELECT m.* INTO v_target FROM public.mailboxes m
+     WHERE m.id = p_mailbox_id AND m.enabled AND public.mailbox_lifecycle_access_allowed(m.id);
+  ELSE
+    SELECT m.* INTO v_target FROM public.mailboxes m
+     WHERE m.id = p_mailbox_id AND m.enabled AND public.mailbox_lifecycle_access_allowed(m.id)
+     FOR KEY SHARE;
+  END IF;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Calendar mailbox unavailable' USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+  END IF;
+  -- Freeze the default and the complete set of owned calendars. A newly
+  -- visible calendar must not introduce another lock inside the item loop.
+  SELECT array_agg(id), min(id) FILTER (WHERE is_default)
+    INTO v_calendar_ids, v_default_id
+    FROM (
+      SELECT c.id, c.is_default FROM public.calendars c
+       WHERE c.mailbox_id = p_mailbox_id AND (
+         c.id = v_replace_cal_id OR c.id IN (
+           SELECT CASE WHEN (e.obj->>'calendarId') ~ '^[0-9]{1,18}$'
+             THEN (e.obj->>'calendarId')::BIGINT END
+           FROM jsonb_each(p_creates) e(k, obj)
+         ) OR (c.is_default AND EXISTS (
+           SELECT 1 FROM jsonb_each(p_creates) e(k, obj)
+           WHERE NULLIF(e.obj->>'calendarId', '') IS NULL
+         )))
+       ORDER BY c.id FOR NO KEY UPDATE
+    ) locked;
+
+  -- Finish all ACL locks before the first replacement DELETE or event INSERT.
+  IF cardinality(v_grants) > 0 THEN
+    SELECT jsonb_object_agg(e.k, to_jsonb(d)) INTO v_delegates
+      FROM (
+        SELECT k, obj, CASE WHEN obj->>'calendarId' IS NULL THEN v_default_id
+                            WHEN obj->>'calendarId' ~ '^[0-9]{1,18}$' THEN (obj->>'calendarId')::bigint
+                       END AS calendar_id
+          FROM jsonb_each(p_creates) items(k, obj)
+         WHERE NULLIF(obj->>'delegatedFrom', '') IS NOT NULL
+         ORDER BY calendar_id
+      ) e
+      CROSS JOIN LATERAL public.calendar_delegate_invitation(
+        p_mailbox_id, e.calendar_id, p_actor_id, e.obj->>'delegatedFrom',
+        e.obj->>'delegateMode', v_actor_mbox, v_grants) d
+     WHERE e.calendar_id = ANY(v_calendar_ids);
+  END IF;
+  v_old_state := public.entity_state(p_mailbox_id, 'CalendarEvent');
+
+  FOR v_key, v_obj IN SELECT * FROM jsonb_each(p_creates)
+  LOOP
+    v_in_delete_phase := FALSE;
+    v_did_replace := FALSE;
+    BEGIN
+      v_calendar_id := COALESCE((v_obj->>'calendarId')::BIGINT, v_default_id);
+
+      IF v_calendar_id IS NULL THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'No default calendar'));
+        CONTINUE;
+      END IF;
+
+      IF (v_calendar_id = ANY(v_calendar_ids)) IS NOT TRUE THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Calendar not found'));
+        CONTINUE;
+      END IF;
+
+      v_component := CASE WHEN v_obj ? 'componentType' THEN v_obj->>'componentType' ELSE 'VEVENT' END;
+      -- Match the availability limit, retaining one extra entry to reject overflow.
+      v_rdate := ARRAY(
+        SELECT d::TIMESTAMPTZ
+        FROM jsonb_array_elements_text(NULLIF(v_obj->'rdate', 'null'::JSONB)) d
+        LIMIT 4097
+      );
+      IF v_component IS NULL OR v_component NOT IN ('VEVENT', 'VTODO')
+         OR cardinality(v_rdate) > 4096
+         OR EXISTS (SELECT 1 FROM unnest(v_rdate) d WHERE isfinite(d) IS NOT TRUE)
+         OR jsonb_typeof(v_obj->'attendees') NOT IN ('array', 'null') THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar component, dates or attendees'));
+        CONTINUE;
+      END IF;
+
+      -- Resolve the organizer independently for each invitation in a batch.
+      v_invited := CASE WHEN jsonb_typeof(v_obj->'attendees') = 'array'
+        THEN jsonb_array_length(v_obj->'attendees') > 0 ELSE false END;
+      v_delegated_from := NULLIF(v_obj->>'delegatedFrom', '');
+      v_organizer := NULLIF(v_obj#>>'{organizer,email}', '');
+      v_organizer_name := NULLIF(v_obj#>>'{organizer,name}', '');
+      IF v_delegated_from IS NOT NULL THEN
+        v_delegate := v_delegates->v_key;
+        IF v_delegate IS NULL OR v_obj->>'privacy' IN ('private','secret') THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_key,
+            jsonb_build_object('type', 'forbidden', 'description', 'Calendar delegation unavailable'));
+          CONTINUE;
+        END IF;
+        v_organizer := v_delegated_from;
+        v_organizer_name := v_delegate->>'organizer_name';
+      ELSIF v_target.user_id IS DISTINCT FROM p_actor_id OR v_obj->>'delegateMode' IS NOT NULL THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key, jsonb_build_object('type','forbidden'));
+        CONTINUE;
+      ELSIF v_invited THEN
+        SELECT m.email, COALESCE(u.display_name,m.display_name) INTO v_organizer, v_organizer_name
+          FROM public.mailboxes m JOIN public.users u ON u.id = m.user_id AND u.enabled
+         WHERE m.id = p_mailbox_id AND m.user_id = p_actor_id AND m.enabled
+           AND EXISTS (SELECT 1 FROM public.resolve_identity(m.email) ri
+                        WHERE ri.user_id = p_actor_id AND ri.primary_mailbox = m.id);
+        IF NOT FOUND THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_key, jsonb_build_object('type','forbidden'));
+          CONTINUE;
+        END IF;
+      END IF;
+
+      -- Reject unsupported RRULE frequencies / sub-day / Easter parts at create time.
+      v_rrule_err := public.validate_rrule(v_obj->>'recurrenceRule');
+      IF v_rrule_err IS NOT NULL THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', v_rrule_err));
+        CONTINUE;
+      END IF;
+
+      IF NOT public.calendar_valid_timezone(v_obj->>'timeZone') THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
+      END IF;
+
+      v_uid := COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT);
+
+      IF v_has_replace_map
+         AND v_calendar_id = v_replace_cal_id
+         AND (v_replace_by_uid ? v_uid)
+         AND NOT (v_consumed_uids ? v_uid) THEN
+        v_orig_ids := ARRAY(
+          SELECT (e.val #>> '{}')::BIGINT
+          FROM jsonb_array_elements(v_replace_by_uid->v_uid) AS e(val)
+        );
+        v_in_delete_phase := TRUE;
+        DELETE FROM public.calendar_events ce
+        USING public.calendars c
+        WHERE ce.calendar_id = c.id
+          AND c.id = v_replace_cal_id
+          AND c.mailbox_id = p_mailbox_id
+          AND ce.uid = v_uid
+          AND ce.id = ANY(v_orig_ids);
+        v_in_delete_phase := FALSE;
+        v_did_replace := TRUE;
+      END IF;
+
+      INSERT INTO public.calendar_events (
+        calendar_id, uid, component_type, title, description, location, color,
+        due_at, completed_at, percent_complete, priority,
+        start_at, end_at, all_day, timezone, status, transp, classification,
+        valarm, rrule, rdate, is_meeting, organizer_email, organizer_name, sequence, etag, jmap_state
+      ) VALUES (
+        v_calendar_id,
+        v_uid,
+        v_component,
+        COALESCE(v_obj->>'title', 'Untitled'),
+        v_obj->>'description',
+        v_obj->>'location',
+        v_obj->>'color',
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'dueAt')::TIMESTAMPTZ END,
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'completedAt')::TIMESTAMPTZ END,
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'percentComplete')::INT END,
+        CASE WHEN v_component = 'VTODO' THEN (v_obj->>'priority')::INT END,
+        -- Tasks may have only a due date, or no dates at all.
+        COALESCE((v_obj->>'start')::TIMESTAMPTZ, CASE WHEN v_component = 'VEVENT' THEN now() END),
+        COALESCE((v_obj->>'end')::TIMESTAMPTZ, CASE WHEN v_component = 'VEVENT' THEN now() + interval '1 hour' END),
+        COALESCE((v_obj->>'isAllDay')::BOOL, FALSE),
+        COALESCE(NULLIF(v_obj->>'timeZone', ''), 'UTC'),
+        COALESCE(v_obj->>'status', CASE WHEN v_component = 'VTODO' THEN 'needs-action' ELSE 'confirmed' END),
+        -- freeBusyStatus: 'free' → TRANSPARENT; anything else (incl. absent) → OPAQUE/busy.
+        CASE WHEN v_obj->>'freeBusyStatus' = 'free' THEN 'TRANSPARENT' ELSE 'OPAQUE' END,
+        -- privacy (RFC 8984) → iCal CLASS: private→PRIVATE, secret→CONFIDENTIAL, else PUBLIC.
+        CASE v_obj->>'privacy' WHEN 'private' THEN 'PRIVATE' WHEN 'secret' THEN 'CONFIDENTIAL' ELSE 'PUBLIC' END,
+        -- valarm (RFC 8984 alerts): the client sends an array of {trigger:<ISO>, action}
+        -- with ABSOLUTE trigger instants; scan_due_reminders() enqueues each element whose
+        -- trigger has passed. Stored verbatim as jsonb (NULL when absent).
+        v_obj->'valarm',
+        v_obj->>'recurrenceRule',
+        NULLIF(v_rdate, '{}'::TIMESTAMPTZ[]),
+        v_invited, v_organizer, v_organizer_name,
+        COALESCE((v_obj->>'sequence')::INT, 0),
+        public.generate_etag(),
+        -- Per-row jmap_state must be monotonic within the mailbox: a literal 1 does
+        -- not advance MAX(calendar_events.jmap_state) once the mailbox holds events
+        -- past state 1 (event_query/itip read that MAX), so a state-polling reader
+        -- would miss the create. Stamp MAX+1 (mirrors the jmap_task create fix).
+        (SELECT COALESCE(MAX(ce2.jmap_state), 0) + 1
+           FROM public.calendar_events ce2
+           JOIN public.calendars c2 ON c2.id = ce2.calendar_id
+          WHERE c2.mailbox_id = p_mailbox_id)
+      )
+      RETURNING id INTO v_event_id;
+
+      IF v_delegated_from IS NOT NULL THEN
+        INSERT INTO public.mailbox_audit_log(mailbox_id, actor_user_id, action, details)
+        VALUES (p_mailbox_id, p_actor_id, 'calendar_delegated_create', jsonb_build_object(
+          'calendarId', v_calendar_id, 'eventId', v_event_id, 'organizerEmail', v_organizer,
+          'mode', v_delegate->>'permission', 'grantInstance', v_delegate->>'grant_instance',
+          'sentBy', v_delegate->>'sent_by'));
+      END IF;
+
+      -- Insert attendees if provided
+      IF jsonb_typeof(v_obj->'attendees') = 'array' THEN
+        FOR v_attendee IN SELECT * FROM jsonb_array_elements(v_obj->'attendees')
+        LOOP
+          INSERT INTO public.event_attendees (event_id, email, name, role, status, rsvp)
+          VALUES (
+            v_event_id,
+            v_attendee->>'email',
+            v_attendee->>'name',
+            COALESCE(v_attendee->>'role', 'required'),
+            COALESCE(v_attendee->>'participationStatus', 'needs-action'),
+            COALESCE((v_attendee->>'expectReply')::BOOL, TRUE)
+          );
+        END LOOP;
+      END IF;
+
+      -- Bump calendars.jmap_state + push on 'calendar:{mailbox_id}' through the
+      -- calendar seam (the JMAP path owns the calendar, so p_mailbox_id is the
+      -- owner mailbox here).
+      PERFORM public.notify_calendar_state(p_mailbox_id, v_event_id, v_calendar_id, 'event_created');
+
+      IF v_did_replace THEN
+        v_consumed_uids := v_consumed_uids || jsonb_build_object(v_uid, TRUE);
+      END IF;
+
+      v_created := v_created || jsonb_build_object(v_key, v_event_id::TEXT);
+    EXCEPTION
+      WHEN deadlock_detected OR query_canceled OR transaction_rollback THEN
+        RAISE;
+      WHEN OTHERS THEN
+        IF v_in_delete_phase THEN
+          RAISE;
+        END IF;
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'creation failed'));
+    END;
+  END LOOP;
+
+  v_new_state := public.entity_state(p_mailbox_id, 'CalendarEvent');
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', v_old_state::TEXT,
+    'newState', v_new_state::TEXT,
+    'created', v_created,
+    'notCreated', v_notCreated
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.jmap_calendar_event_set_update(
+  p_mailbox_id BIGINT,
+  p_updates    JSONB
+) RETURNS JSONB
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  v_id          BIGINT;
+  v_patch       JSONB;
+  v_updated     JSONB := '[]'::JSONB;
+  v_notUpdated  JSONB := '{}'::JSONB;
+  v_old_state   BIGINT;
+  v_new_state   BIGINT;
+  v_event_cal_id BIGINT;
+  v_calendar_ids BIGINT[];
+  v_recurrence_override TIMESTAMPTZ;
+  v_component   TEXT;
+  v_rdate       TIMESTAMPTZ[];
+  v_clear_meeting BOOLEAN;
+  v_rrule       TEXT;
+  v_rrule_err   TEXT;
+BEGIN
+  PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  v_calendar_ids := ARRAY(
+    SELECT c.id FROM public.calendars c
+     WHERE c.mailbox_id = p_mailbox_id AND EXISTS (
+       SELECT 1 FROM public.calendar_events ce
+        WHERE ce.calendar_id = c.id AND ce.id IN (
+          SELECT k::BIGINT FROM jsonb_object_keys(p_updates) AS k
+        )
+     )
+     ORDER BY c.id FOR NO KEY UPDATE
+  );
+  v_old_state := public.entity_state(p_mailbox_id, 'CalendarEvent');
+
+  FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
+  LOOP
+    BEGIN
+      v_rrule := NULLIF(btrim(v_patch->>'recurrenceRule', E' \t\r\n'), '');
+      IF v_patch ? 'recurrenceRule' THEN
+        v_rrule_err := public.validate_rrule(v_rrule);
+        IF v_rrule_err IS NOT NULL THEN
+          v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+            jsonb_build_object('type', 'invalidArguments', 'description', v_rrule_err));
+          CONTINUE;
+        END IF;
+      END IF;
+
+      IF v_patch ? 'timeZone' AND NOT public.calendar_valid_timezone(v_patch->>'timeZone') THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
+      END IF;
+
+      SELECT ce.calendar_id, ce.recurrence_override, ce.component_type
+      INTO v_event_cal_id, v_recurrence_override, v_component
+      FROM public.calendar_events ce
+      JOIN public.calendars c ON c.id = ce.calendar_id
+      WHERE ce.id = v_id AND c.mailbox_id = p_mailbox_id AND c.id = ANY(v_calendar_ids)
+      FOR NO KEY UPDATE OF ce;
+
+      IF NOT FOUND THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'notFound'));
+        CONTINUE;
+      END IF;
+
+      IF v_patch ? 'componentType' THEN
+        v_component := v_patch->>'componentType';
+        IF v_component IS NULL OR v_component NOT IN ('VEVENT', 'VTODO') THEN
+          v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+            jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar component'));
+          CONTINUE;
+        END IF;
+      END IF;
+      v_rdate := ARRAY(
+        SELECT d::TIMESTAMPTZ
+        FROM jsonb_array_elements_text(NULLIF(v_patch->'rdate', 'null'::JSONB)) d
+        LIMIT 4097
+      );
+      IF cardinality(v_rdate) > 4096
+         OR EXISTS (SELECT 1 FROM unnest(v_rdate) d WHERE isfinite(d) IS NOT TRUE)
+         OR jsonb_typeof(v_patch->'attendees') <> 'array' THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid recurrence dates or attendees'));
+        CONTINUE;
+      END IF;
+      IF v_recurrence_override IS NOT NULL AND (v_rrule IS NOT NULL OR cardinality(v_rdate) > 0) THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Detached occurrences cannot have a recurrence rule'));
+        CONTINUE;
+      END IF;
+
+      v_clear_meeting := (v_patch->>'isMeeting')::BOOL IS FALSE;
+      UPDATE public.calendar_events ce SET
+        component_type = v_component,
+        title = COALESCE(v_patch->>'title', ce.title),
+        description = COALESCE(v_patch->>'description', ce.description),
+        location = COALESCE(v_patch->>'location', ce.location),
+        color = COALESCE(v_patch->>'color', ce.color),
+        -- A DAV replacement sends explicit nulls. An omitted JMAP property stays unchanged.
+        start_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'start' THEN (v_patch->>'start')::TIMESTAMPTZ
+                        ELSE COALESCE((v_patch->>'start')::TIMESTAMPTZ, ce.start_at) END,
+        end_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'end' THEN (v_patch->>'end')::TIMESTAMPTZ
+                      ELSE COALESCE((v_patch->>'end')::TIMESTAMPTZ, ce.end_at) END,
+        due_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'dueAt' THEN (v_patch->>'dueAt')::TIMESTAMPTZ
+                      WHEN v_component = ce.component_type THEN ce.due_at END,
+        completed_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'completedAt' THEN (v_patch->>'completedAt')::TIMESTAMPTZ
+                            WHEN v_component = ce.component_type THEN ce.completed_at END,
+        percent_complete = CASE WHEN v_component = 'VTODO' AND v_patch ? 'percentComplete' THEN (v_patch->>'percentComplete')::INT
+                                WHEN v_component = ce.component_type THEN ce.percent_complete END,
+        priority = CASE WHEN v_component = 'VTODO' AND v_patch ? 'priority' THEN (v_patch->>'priority')::INT
+                        WHEN v_component = ce.component_type THEN ce.priority END,
+        all_day = COALESCE((v_patch->>'isAllDay')::BOOL, ce.all_day),
+        timezone = CASE WHEN v_patch->>'timeZone' = '' THEN 'UTC'
+                        ELSE COALESCE(v_patch->>'timeZone', ce.timezone) END,
+        status = COALESCE(v_patch->>'status', ce.status),
+        -- Omission keeps the rule. Null and blank strings clear it.
+        rrule = CASE WHEN v_patch ? 'recurrenceRule' THEN v_rrule ELSE ce.rrule END,
+        rdate = CASE WHEN v_patch ? 'rdate' THEN NULLIF(v_rdate, '{}'::TIMESTAMPTZ[]) ELSE ce.rdate END,
+        -- freeBusyStatus patch-present guard: only touch transp when the key is
+        -- present (an unrelated update keeps the existing value). 'tentative' is
+        -- driven by status, not transp, so it maps to OPAQUE here.
+        transp = CASE WHEN v_patch ? 'freeBusyStatus'
+          THEN (CASE WHEN v_patch->>'freeBusyStatus' = 'free' THEN 'TRANSPARENT' ELSE 'OPAQUE' END)
+          ELSE ce.transp END,
+        -- privacy patch-present guard: only touch classification when the key is present.
+        classification = CASE WHEN v_patch ? 'privacy'
+          THEN (CASE v_patch->>'privacy' WHEN 'private' THEN 'PRIVATE' WHEN 'secret' THEN 'CONFIDENTIAL' ELSE 'PUBLIC' END)
+          ELSE ce.classification END,
+        -- valarm patch-present guard: the client recomputes the absolute trigger on every
+        -- edit (a start-time change must move the reminder), so an event edit always resends
+        -- valarm; an unrelated patch (no 'valarm' key) keeps the existing reminder.
+        valarm = CASE WHEN v_patch ? 'valarm' THEN v_patch->'valarm' ELSE ce.valarm END,
+        -- Only a real roster or an attached meeting can set the flag.
+        is_meeting = CASE WHEN v_patch ? 'attendees' THEN
+            jsonb_array_length(v_patch->'attendees') > 0 OR (ce.meeting_url IS NOT NULL AND NOT v_clear_meeting)
+          WHEN v_clear_meeting THEN false ELSE ce.is_meeting END,
+        meeting_url = CASE WHEN v_clear_meeting THEN NULL ELSE ce.meeting_url END,
+        organizer_email = CASE WHEN v_patch ? 'organizer'
+          THEN NULLIF(v_patch->'organizer'->>'email', '') ELSE ce.organizer_email END,
+        organizer_name = CASE WHEN v_patch ? 'organizer'
+          THEN NULLIF(v_patch->'organizer'->>'name', '') ELSE ce.organizer_name END,
+        sequence = COALESCE((v_patch->>'sequence')::INT, ce.sequence),
+        updated_at = now(),
+        jmap_state = ce.jmap_state + 1,
+        etag = public.generate_etag()
+      FROM public.calendars c
+      WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id
+        AND c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id;
+
+      IF NOT FOUND THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT, jsonb_build_object('type', 'notFound'));
+        CONTINUE;
+      END IF;
+
+      -- Replace the whole roster in this item's savepoint, including an explicit [].
+      -- A constraint failure restores the old rows, event and ETag together.
+      IF v_patch ? 'attendees' THEN
+        DELETE FROM public.event_attendees a
+        USING public.calendar_events ce, public.calendars c
+        WHERE a.event_id = ce.id AND ce.id = v_id AND ce.calendar_id = v_event_cal_id
+          AND c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id;
+
+        INSERT INTO public.event_attendees (event_id, email, name, role, status, rsvp)
+        SELECT ce.id, a->>'email', a->>'name', COALESCE(a->>'role', 'required'),
+               COALESCE(a->>'participationStatus', 'needs-action'),
+               COALESCE((a->>'expectReply')::BOOL, TRUE)
+        FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
+        CROSS JOIN jsonb_array_elements(v_patch->'attendees') a
+        WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id AND c.mailbox_id = p_mailbox_id;
+      END IF;
+
+      PERFORM public.notify_calendar_state(p_mailbox_id, v_id, v_event_cal_id, 'event_updated');
+      v_updated := v_updated || to_jsonb(v_id);
+    EXCEPTION
+      WHEN deadlock_detected OR query_canceled OR transaction_rollback THEN
+        RAISE;
+      WHEN OTHERS THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'update failed'));
+    END;
+  END LOOP;
+
+  v_new_state := public.entity_state(p_mailbox_id, 'CalendarEvent');
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', (v_new_state - 1)::TEXT,
+    'newState', v_new_state::TEXT,
+    'updated', v_updated,
+    'notUpdated', v_notUpdated
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/jmap_email.sql
+
+CREATE OR REPLACE FUNCTION public.jmap_email_read_state(p_mailbox_id BIGINT)
+RETURNS BIGINT STABLE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_actor BIGINT := NULLIF(current_setting('app.current_user_id', true), '')::bigint;
+  v_state BIGINT;
+BEGIN
+  -- A selected mailbox alone must not override a supplied actor or a revoked grant.
+  SELECT mb.jmap_email_state INTO v_state
+  FROM public.mailboxes mb
+  WHERE mb.id = p_mailbox_id AND (
+    public.rls_caller_is_privileged() OR (
+      mb.id = NULLIF(current_setting('app.current_mailbox_id', true), '')::bigint
+      AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
+      AND ((v_actor IS NULL AND mb.user_id IS NOT NULL) OR (
+        EXISTS (SELECT 1 FROM public.users u WHERE u.id = v_actor AND u.enabled)
+        AND (mb.user_id = v_actor OR public.rls_mailbox_delegate_for_current_user(
+          mb.id, ARRAY['read','full_access']))
+      ))
+    )
+  );
+  IF v_state IS NULL THEN
+    RAISE EXCEPTION 'Account not found'
+      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+  END IF;
+  RETURN v_state;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION public.jmap_email_set_snooze(
+  p_mailbox_id BIGINT,
+  p_message_id BIGINT,
+  p_until TIMESTAMPTZ
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_hint TEXT;
+  v_error TEXT;
+BEGIN
+  BEGIN
+    RETURN public.message_snooze(p_mailbox_id, p_message_id, p_until);
+  EXCEPTION WHEN SQLSTATE 'BZ030' OR SQLSTATE 'BZ031' THEN
+    GET STACKED DIAGNOSTICS v_hint = PG_EXCEPTION_HINT;
+    IF v_hint IS JSON OBJECT THEN
+      CASE
+        WHEN SQLSTATE = 'BZ030' AND v_hint::jsonb->>'type' = 'message_not_found' THEN
+          v_error := 'notFound';
+        WHEN SQLSTATE = 'BZ031' AND v_hint::jsonb->>'type' = 'snooze_past' THEN
+          v_error := 'invalidArguments';
+        ELSE
+          RAISE;
+      END CASE;
+    ELSE
+      RAISE;
+    END IF;
+  END;
+  RETURN jsonb_build_object('snoozed', false, 'messageId', p_message_id::text, 'type', v_error);
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_email_get(
+  p_mailbox_id BIGINT,
+  p_ids        BIGINT[],
+  p_properties TEXT[] DEFAULT NULL
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_result    JSONB := '[]'::JSONB;
+  -- messages%ROWTYPE (not RECORD): a concrete composite so it can be passed to
+  -- message_to_jmap_email(p_row messages) — a RECORD can't cast to a named type.
+  v_row       messages%ROWTYPE;
+  v_state     BIGINT := public.jmap_email_read_state(p_mailbox_id);
+  v_obj       JSONB;
+  v_found     TEXT[] := ARRAY[]::TEXT[];
+BEGIN
+  FOR v_row IN
+    SELECT m.*
+    FROM messages m
+    WHERE m.mailbox_id = p_mailbox_id
+      AND m.id = ANY(p_ids)
+      AND NOT m.is_deleted
+    ORDER BY m.received_at DESC
+  LOOP
+    -- Shared row-derived projection (single-sourced with jmap_email_query_deleted
+    -- in reducers/message_to_jmap_email.sql), then `||`-merge the request-guarded
+    -- extras that are cross-table / p_properties-dependent and stay caller-local.
+    v_obj := message_to_jmap_email(v_row) || jsonb_build_object(
+      -- ponytail: CASE guard skips the join when mailboxIds not requested; ceiling is
+      -- still a per-row subquery — promote to a lateral join if batch sizes grow large.
+      'mailboxIds', CASE WHEN p_properties IS NULL OR 'mailboxIds' = ANY(p_properties)
+        THEN COALESCE((
+          SELECT jsonb_object_agg(mt.tag_id::TEXT, true)
+          FROM message_tags mt
+          WHERE mt.message_id = v_row.id AND mt.received_at = v_row.received_at
+        ), '{}'::JSONB)
+        ELSE NULL
+      END,
+      -- ponytail: CASE guard skips the attachment scan when inlineImages not requested;
+      -- ceiling is still a per-row subquery — promote to lateral if batch sizes grow.
+      'inlineImages', CASE WHEN p_properties IS NULL OR 'inlineImages' = ANY(p_properties)
+        THEN (
+          SELECT jsonb_object_agg('cid:' || ma.content_id, ma.blob_sha256)
+          FROM message_attachments ma
+          WHERE ma.message_id = v_row.id
+            AND ma.received_at = v_row.received_at
+            AND ma.disposition = 'inline'
+            AND ma.content_id IS NOT NULL
+        )
+        ELSE NULL
+      END,
+      -- Read-only attachment list (RFC 8621 EmailBodyPart subset). Guarded like
+      -- inlineImages so the per-row scan only runs when requested.
+      'attachments', CASE WHEN p_properties IS NULL OR 'attachments' = ANY(p_properties)
+        THEN (
+          SELECT COALESCE(jsonb_agg(jsonb_build_object(
+            'blobId', ma.blob_sha256,
+            'type', ma.content_type,
+            'name', ma.filename,
+            'cid', ma.content_id,
+            'disposition', ma.disposition,
+            'size', ma.size_bytes
+          ) ORDER BY ma.id), '[]'::JSONB)
+          FROM message_attachments ma
+          WHERE ma.message_id = v_row.id
+            AND ma.received_at = v_row.received_at
+        )
+        ELSE NULL
+      END
+    );
+    -- Property projection: when p_properties is given, keep only requested keys
+    -- (id is always retained as the object identity). NULL => full object (legacy).
+    -- ponytail: jsonb_each filter; upgrade to a jsonb_path_exists index if hotpath.
+    IF p_properties IS NOT NULL THEN
+      v_obj := (
+        SELECT COALESCE(jsonb_object_agg(k, v), '{}'::JSONB)
+        FROM jsonb_each(v_obj) AS e(k, v)
+        WHERE e.k = 'id' OR e.k = ANY(p_properties)
+      );
+    END IF;
+    v_result := v_result || v_obj;
+    v_found := v_found || v_row.id::TEXT;
+  END LOOP;
+
+  RETURN build_jmap_get_response(
+    p_mailbox_id, v_state, v_result, v_found,
+    CASE WHEN p_ids IS NOT NULL
+      THEN ARRAY(SELECT x::TEXT FROM unnest(p_ids) AS x) END
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_email_query(
+  p_mailbox_id  BIGINT,
+  p_filter      JSONB DEFAULT NULL,
+  p_sort        JSONB DEFAULT NULL,
+  p_position    INT   DEFAULT 0,
+  p_limit       INT   DEFAULT 50
+) RETURNS JSONB AS $$
+DECLARE
+  v_state       BIGINT := public.jmap_email_read_state(p_mailbox_id);
+  v_ids         TEXT[];
+  v_total       INT;
+  v_sql         TEXT := '';
+  v_where       TEXT := 'm.mailbox_id = $1 AND NOT m.is_deleted';
+  -- Total order (#223): every sort ends with `m.id` in the primary key's
+  -- direction, so equal sort keys (several messages sharing a received_at)
+  -- page by position without repeats or gaps. The Rust inbox-list read
+  -- (server-rust/crates/domains/jmap/src/email_list.rs) uses the same order.
+  v_order       TEXT := 'm.pinned_at IS NOT NULL DESC, m.received_at DESC, m.id DESC';
+  v_in_mailbox  BIGINT;
+  v_text        TEXT;
+  v_other       BIGINT;
+BEGIN
+  -- Parse filter
+  IF p_filter IS NOT NULL THEN
+    IF p_filter ? 'inAllMail' THEN
+      IF jsonb_typeof(p_filter->'inAllMail') IS DISTINCT FROM 'boolean' THEN
+        RAISE EXCEPTION 'Invalid mail query filter'
+          USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+      END IF;
+
+      -- Start from the mailbox's live messages so tagless archives qualify
+      -- and multiple labels never multiply rows in either count or page.
+      -- The quarantine ledger has no receipt timestamp. An active decision
+      -- covers every partition with that message ID in this mailbox.
+      IF p_filter->'inAllMail' = 'true'::JSONB THEN
+        v_where := v_where || $all_mail$
+          AND NOT EXISTS (
+            SELECT 1 FROM public.message_tags mt
+            JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id
+            WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+              AND (t.exclusive_group = 'quarantine'
+                   OR (t.tag_type = 'system' AND t.name IN ('Trash', 'Spam', 'Quarantined')))
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.quarantined_messages q
+            WHERE q.mailbox_id = m.mailbox_id AND q.message_id = m.id
+              AND q.released_at IS NULL AND q.rejected_at IS NULL
+          )
+        $all_mail$;
+      END IF;
+    END IF;
+
+    IF p_filter ? 'inMailbox' THEN
+      -- The webmail sends the '__no_match__' sentinel when a `tag:`/`in:`/`label:`
+      -- search names a tag that doesn't exist; a non-numeric id must return ZERO
+      -- rows (the sentinel's intent), never crash the ::BIGINT cast below.
+      IF p_filter->>'inMailbox' ~ '^\d+$' THEN
+        v_in_mailbox := (p_filter->>'inMailbox')::BIGINT;
+        v_where := v_where || format(' AND EXISTS (SELECT 1 FROM message_tags mt WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND mt.tag_id = %s)', v_in_mailbox);
+        -- Hide snoozed/scheduled messages from their LOCATION view. Snooze keeps the
+        -- location tag (message_snooze sets is_primary FALSE so the message returns to
+        -- Inbox on un-snooze) and adds a 'snooze'-group tag, so a location-mailbox query
+        -- must exclude any message currently carrying a snooze-group tag. The Snoozed /
+        -- Scheduled views query the snooze-group tag directly (inMailbox = that tag), so
+        -- this exclusion must apply ONLY when the queried tag is itself in the 'location'
+        -- group. Constant literal fragment (no user input) — DATABASE_SECURITY ok.
+        IF (SELECT exclusive_group FROM tags WHERE id = v_in_mailbox) = 'location' THEN
+          v_where := v_where ||
+            ' AND NOT EXISTS (SELECT 1 FROM message_tags ms JOIN tags ts ON ts.id = ms.tag_id' ||
+            ' WHERE ms.message_id = m.id AND ms.received_at = m.received_at' ||
+            ' AND ts.exclusive_group = ''snooze'')';
+        END IF;
+      ELSE
+        v_where := v_where || ' AND FALSE';
+      END IF;
+    END IF;
+
+    -- inArchive (A2): archived = the message carries NO tag in the `location`
+    -- exclusive group (Inbox/Sent/Drafts/Trash/Spam all do), but is not deleted.
+    -- This naturally excludes every located mailbox view. The WHERE fragment is a
+    -- constant literal (no user input concatenated) — DATABASE_SECURITY ok.
+    IF p_filter ? 'inArchive' AND (p_filter->>'inArchive')::BOOL THEN
+      v_where := v_where ||
+        ' AND NOT EXISTS (SELECT 1 FROM message_tags mt JOIN tags t ON t.id = mt.tag_id' ||
+        ' WHERE mt.message_id = m.id AND mt.received_at = m.received_at' ||
+        ' AND t.exclusive_group = ''location'')';
+    END IF;
+
+    -- focus (Focused/Other inbox split): 'other' = carries the 'Other' tag;
+    -- 'focused' (any other value) = does NOT. The Other tag id is a resolved
+    -- BIGINT (%s-safe, no user input concatenated). A mailbox without an Other
+    -- tag (e.g. journal): 'other' matches nothing (AND FALSE); 'focused' is a
+    -- no-op (all rows qualify).
+    IF p_filter ? 'focus' THEN
+      v_other := get_tag_id('Other', p_mailbox_id);
+      IF p_filter->>'focus' = 'other' THEN
+        IF v_other IS NULL THEN
+          v_where := v_where || ' AND FALSE';
+        ELSE
+          v_where := v_where || format(' AND EXISTS (SELECT 1 FROM message_tags mt WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND mt.tag_id = %s)', v_other);
+        END IF;
+      ELSIF v_other IS NOT NULL THEN
+        v_where := v_where || format(' AND NOT EXISTS (SELECT 1 FROM message_tags mt WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND mt.tag_id = %s)', v_other);
+      END IF;
+    END IF;
+
+    IF p_filter ? 'text' THEN
+      v_text := lower(p_filter->>'text');
+      v_where := v_where || format(
+        ' AND (m.body_tsv @@ websearch_to_tsquery(''simple'', %L) OR m.subject_tsv @@ websearch_to_tsquery(''simple'', %L) OR m.from_tsv @@ websearch_to_tsquery(''simple'', %L))',
+        v_text, v_text, v_text
+      );
+      -- Plain GIN/tsquery revert (2026-07-04 queue-B #2): no ParadeDB/BM25 is
+      -- ever installed, so @@@/paradedb.score threw on every deployment. Rank
+      -- by summed ts_rank across the 3 columns so a stronger match still sorts
+      -- first; this is a plain-PostgreSQL relevance signal, not BM25.
+      v_order := format(
+        '(ts_rank(m.body_tsv, websearch_to_tsquery(''simple'', %L)) + ts_rank(m.subject_tsv, websearch_to_tsquery(''simple'', %L)) + ts_rank(m.from_tsv, websearch_to_tsquery(''simple'', %L))) DESC, %s',
+        v_text, v_text, v_text, v_order
+      );
+    END IF;
+
+    IF p_filter ? 'from' THEN
+      v_where := v_where || format(' AND lower(m.from_addr) LIKE %L',
+        '%' || lower(p_filter->>'from') || '%');
+    END IF;
+
+    IF p_filter ? 'to' THEN
+      v_where := v_where || format(' AND m.to_addrs::TEXT ILIKE %L',
+        '%' || p_filter->>'to' || '%');
+    END IF;
+
+    IF p_filter ? 'cc' THEN
+      v_where := v_where || format(' AND m.cc_addrs::TEXT ILIKE %L',
+        '%' || p_filter->>'cc' || '%');
+    END IF;
+
+    IF p_filter ? 'bcc' THEN
+      v_where := v_where || format(' AND m.bcc_addrs::TEXT ILIKE %L',
+        '%' || p_filter->>'bcc' || '%');
+    END IF;
+
+    IF p_filter ? 'subject' THEN
+      v_where := v_where || format(' AND lower(m.subject) LIKE %L',
+        '%' || lower(p_filter->>'subject') || '%');
+    END IF;
+
+    IF p_filter ? 'body' THEN
+      v_text := lower(p_filter->>'body');
+      v_where := v_where || format(' AND m.body_tsv @@ websearch_to_tsquery(''simple'', %L)',
+        v_text);
+      v_order := format('ts_rank(m.body_tsv, websearch_to_tsquery(''simple'', %L)) DESC, %s', v_text, v_order);
+    END IF;
+
+    IF p_filter ? 'hasAttachment' THEN
+      v_where := v_where || format(' AND m.has_attachments = %L',
+        (p_filter->>'hasAttachment')::BOOL);
+    END IF;
+
+    IF p_filter ? 'hasKeyword' THEN
+      v_where := v_where || CASE lower(p_filter->>'hasKeyword')
+        WHEN '$seen'     THEN ' AND m.is_read = TRUE'
+        WHEN '$unseen'   THEN ' AND m.is_read = FALSE'
+        WHEN '$flagged'  THEN ' AND m.is_flagged = TRUE'
+        WHEN '$draft'    THEN ' AND m.is_draft = TRUE'
+        WHEN '$answered' THEN ' AND m.is_answered = TRUE'
+        ELSE ''
+      END;
+    END IF;
+
+    IF p_filter ? 'before' THEN
+      v_where := v_where || format(' AND m.received_at < %L', p_filter->>'before');
+    END IF;
+
+    IF p_filter ? 'after' THEN
+      v_where := v_where || format(' AND m.received_at > %L', p_filter->>'after');
+    END IF;
+
+    IF p_filter ? 'minSize' THEN
+      v_where := v_where || format(' AND m.size_bytes >= %s', (p_filter->>'minSize')::BIGINT);
+    END IF;
+
+    IF p_filter ? 'maxSize' THEN
+      v_where := v_where || format(' AND m.size_bytes <= %s', (p_filter->>'maxSize')::BIGINT);
+    END IF;
+  END IF;
+
+  -- Parse sort (simplified: only property + isAscending)
+  IF p_sort IS NOT NULL AND jsonb_array_length(p_sort) > 0 THEN
+    DECLARE
+      v_sort_prop TEXT := p_sort->0->>'property';
+      v_sort_asc  BOOL := COALESCE((p_sort->0->>'isAscending')::BOOL, true);
+      v_sort_dir  TEXT;
+    BEGIN
+      v_sort_dir := CASE
+        WHEN COALESCE(v_sort_prop, '') NOT IN ('receivedAt', 'sentAt', 'size', 'subject', 'from') THEN 'DESC'
+        WHEN v_sort_asc THEN 'ASC' ELSE 'DESC' END;
+      v_order := 'm.pinned_at IS NOT NULL DESC, ' || CASE v_sort_prop
+        WHEN 'sentAt'     THEN 'm.sent_at '
+        WHEN 'size'       THEN 'm.size_bytes '
+        WHEN 'subject'    THEN 'm.subject '
+        WHEN 'from'       THEN 'm.from_addr '
+        ELSE 'm.received_at '
+      END || v_sort_dir || ', m.id ' || v_sort_dir;
+    END;
+  END IF;
+
+  -- Count total
+  EXECUTE format('SELECT COUNT(*) FROM messages m WHERE %s', v_where)
+    INTO v_total USING p_mailbox_id;
+
+  -- Fetch ids
+  EXECUTE format(
+    'SELECT array_agg(id::TEXT) FROM (
+      SELECT m.id FROM messages m WHERE %s ORDER BY %s LIMIT %s OFFSET %s
+    ) sub',
+    v_where, v_order, p_limit, p_position
+  ) INTO v_ids USING p_mailbox_id;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'state', v_state::TEXT,
+    'canCalculateChanges', false,
+    'position', p_position,
+    'total', v_total,
+    'ids', COALESCE(to_jsonb(v_ids), '[]'::JSONB)
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_email_changes(
+  p_mailbox_id  BIGINT,
+  p_since_state TEXT,
+  p_max_changes INT DEFAULT NULL
+) RETURNS JSONB AS $$
+DECLARE
+  v_current   BIGINT := public.jmap_email_read_state(p_mailbox_id);
+  v_since     BIGINT := p_since_state::BIGINT;
+  v_oldest    BIGINT;
+  v_new_state BIGINT;
+  v_next_seq  BIGINT;
+  v_created   BIGINT[] := '{}';
+  v_updated   BIGINT[] := '{}';
+  v_destroyed BIGINT[] := '{}';
+  v_has_more        BOOLEAN  := FALSE;
+  v_tombstone_floor TIMESTAMPTZ;
+  v_cursor_at       TIMESTAMPTZ;
+  r RECORD;
+BEGIN
+  IF v_since > v_current THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  -- Pruned: sinceState predates the oldest retained journal row (decision 11).
+  -- Guard v_since>0: sinceState=0 always means "full history from start", never pruned.
+  SELECT MIN(state_seq) INTO v_oldest
+    FROM jmap_changes_journal WHERE mailbox_id = p_mailbox_id AND datatype = 'email';  -- R1
+  IF v_since > 0 AND (v_oldest IS NULL OR v_since < v_oldest - 1) THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  -- Resync sentinel anywhere in (sinceState, currentState] → coarse path (BZ011).
+  -- ponytail: sentinel means a counter-only bump happened here; we can't produce a
+  -- precise list, so force full-resync. Task 4 converts sentinels to precise rows.
+  IF EXISTS (
+    SELECT 1 FROM jmap_changes_journal
+     WHERE mailbox_id = p_mailbox_id AND datatype = 'email' AND state_seq > v_since AND op = 'resync'  -- R1
+  ) THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  -- Wave 2.6 (#553): if revocation tombstones have been pruned past this cursor
+  -- (or no journal entry <= v_since remains to bound cursor age — fail-closed),
+  -- force a mandatory full scope-membership reconcile via BZ011.
+  v_tombstone_floor := public.sync_tombstone_floor_at();
+  IF v_since > 0 AND v_tombstone_floor > '-infinity'::timestamptz THEN
+    SELECT MAX(created_at)
+      INTO v_cursor_at
+      FROM jmap_changes_journal
+     WHERE mailbox_id = p_mailbox_id
+       AND datatype = 'email'
+       AND state_seq <= v_since;  -- R1
+    IF v_cursor_at IS NULL OR v_cursor_at < v_tombstone_floor THEN
+      RAISE EXCEPTION 'Cannot calculate changes'
+        USING ERRCODE = 'BZ011',
+              HINT = '{"type":"cannotCalculateChanges","reason":"tombstoneFloorExceeded"}';
+    END IF;
+  END IF;
+
+  v_new_state := v_current;
+
+  -- Charge each ID at its first appearance. Ties share a rank, so the first
+  -- excluded sequence starts only after a complete group reaches the cap.
+  -- Later updates of admitted IDs alone do not consume another page.
+  IF p_max_changes > 0 THEN
+    WITH first_seen AS (
+      SELECT MIN(state_seq) AS seq
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = 'email'
+         AND state_seq > v_since AND state_seq <= v_current
+       GROUP BY entity_id
+    ), ranked AS (
+      SELECT seq, rank() OVER (ORDER BY seq) AS first_position FROM first_seen
+    )
+    SELECT MIN(seq) INTO v_next_seq FROM ranked WHERE first_position > p_max_changes;
+
+    IF v_next_seq IS NOT NULL THEN
+      SELECT MAX(state_seq) INTO v_new_state
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = 'email'
+         AND state_seq > v_since AND state_seq < v_next_seq;
+      v_has_more := TRUE;
+    END IF;
+  END IF;
+
+  -- Collapse only the selected prefix. Updates beyond the cursor must not
+  -- move an earlier creation onto a later page.
+  FOR r IN
+    WITH per_id AS (
+      SELECT entity_id,
+             (array_agg(op ORDER BY state_seq DESC))[1] AS latest_op,
+             bool_or(op = 'created')   AS had_created,
+             MAX(state_seq)            AS max_seq
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = 'email'
+         AND state_seq > v_since AND state_seq <= v_new_state AND op <> 'resync'  -- R1
+       GROUP BY entity_id
+    )
+    SELECT entity_id, latest_op, had_created, max_seq
+      FROM per_id
+     ORDER BY max_seq, entity_id
+  LOOP
+    -- RFC 8620 §5.2: created+destroyed since oldState → noop (omit from all lists)
+    IF r.had_created AND r.latest_op = 'destroyed' THEN
+      CONTINUE;
+    END IF;
+
+    IF r.latest_op = 'destroyed' THEN
+      v_destroyed := v_destroyed || r.entity_id;
+    ELSIF r.had_created THEN
+      v_created   := v_created   || r.entity_id;
+    ELSE
+      v_updated   := v_updated   || r.entity_id;
+    END IF;
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'accountId',     p_mailbox_id::TEXT,
+    'oldState',      p_since_state,
+    'newState',      v_new_state::TEXT,
+    'hasMoreChanges', v_has_more,
+    'created',   v_created::TEXT[],
+    'updated',   v_updated::TEXT[],
+    'destroyed', v_destroyed::TEXT[]
+  );
+END;
+$$ LANGUAGE plpgsql STABLE;
+
+CREATE OR REPLACE FUNCTION jmap_email_query_deleted(
+  p_mailbox_id BIGINT,
+  p_limit      INT DEFAULT 50,
+  p_position   INT DEFAULT 0
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_result  JSONB := '[]'::JSONB;
+  -- messages%ROWTYPE (not RECORD) so v_row can be passed to message_to_jmap_email().
+  v_row     messages%ROWTYPE;
+  v_total   INT;
+BEGIN
+  PERFORM public.jmap_email_read_state(p_mailbox_id);
+
+  SELECT COUNT(*) INTO v_total
+  FROM messages m
+  WHERE m.mailbox_id = p_mailbox_id AND m.is_deleted;
+
+  FOR v_row IN
+    SELECT m.*
+    FROM messages m
+    WHERE m.mailbox_id = p_mailbox_id AND m.is_deleted
+    ORDER BY m.deleted_at DESC, m.id DESC
+    LIMIT p_limit OFFSET p_position
+  LOOP
+    -- Same single-sourced row projection jmap_email_get uses, so the inline
+    -- trash-view objects never re-drift from the live Email/get objects. Deleted-
+    -- specific overlay: deletedAt, plus mailboxIds forced to '{}' (a soft-deleted
+    -- message is detached from its tags — there are no mailboxes to report).
+    v_result := v_result || (
+      message_to_jmap_email(v_row)
+      || jsonb_build_object('deletedAt', v_row.deleted_at, 'mailboxIds', '{}'::JSONB)
+    );
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'ids', (SELECT jsonb_agg(sub.id::TEXT ORDER BY sub.deleted_at DESC, sub.id DESC) FROM (
+      SELECT m.id, m.deleted_at FROM messages m
+      WHERE m.mailbox_id = p_mailbox_id AND m.is_deleted
+      ORDER BY m.deleted_at DESC, m.id DESC
+      LIMIT p_limit OFFSET p_position
+    ) sub),
+    'total', v_total,
+    'position', p_position,
+    'list', v_result
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_email_purge(
+  p_mailbox_id BIGINT,
+  p_ids        BIGINT[],
+  p_notify     BOOLEAN DEFAULT TRUE
+) RETURNS JSONB AS $$
+DECLARE
+  v_purged      JSONB    := '[]'::JSONB;
+  v_notPurged   JSONB    := '{}'::JSONB;
+  v_new_state   BIGINT;
+  v_id          BIGINT;
+  v_received_at TIMESTAMPTZ;
+  v_raw_ref     TEXT;
+  v_imap_uid    BIGINT;
+  v_folder_id   BIGINT;
+  v_primary_tag BIGINT;
+  v_purged_ids  BIGINT[] := '{}'::BIGINT[];
+  v_purged_tags BIGINT[] := '{}'::BIGINT[];
+  v_purged_uids BIGINT[] := '{}'::BIGINT[];
+  v_idx         INT;
+BEGIN
+  -- Canonical #481 lock order (mailboxes -> messages).
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+
+  FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
+  LOOP
+    BEGIN
+      SELECT received_at, raw_ref, imap_uid, folder_id
+        INTO v_received_at, v_raw_ref, v_imap_uid, v_folder_id
+      FROM messages
+      WHERE id = v_id AND mailbox_id = p_mailbox_id AND is_deleted;
+
+      IF NOT FOUND THEN
+        v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'notFound'));
+        CONTINUE;
+      END IF;
+
+      SELECT mt.tag_id INTO v_primary_tag
+      FROM message_tags mt
+      WHERE mt.message_id = v_id
+        AND mt.received_at = v_received_at
+        AND mt.is_primary = TRUE
+      LIMIT 1;
+
+      -- Inline MIME has no object to collect and can exceed the hint index key limit.
+      -- Check sharing only in this mailbox (#470). The worker rechecks globally.
+      IF v_raw_ref !~ E'[\r\n]' AND NOT EXISTS (
+        SELECT 1 FROM messages
+        WHERE mailbox_id = p_mailbox_id AND raw_ref = v_raw_ref
+          AND (id != v_id OR received_at != v_received_at)
+      ) THEN
+        INSERT INTO orphaned_message_blobs(raw_ref)
+        VALUES (v_raw_ref)
+        ON CONFLICT DO NOTHING;
+      END IF;
+
+      -- Hard-delete the message row
+      DELETE FROM messages WHERE id = v_id AND received_at = v_received_at
+        AND mailbox_id = p_mailbox_id;
+
+      v_purged_ids  := array_append(v_purged_ids,  v_id);
+      v_purged_tags := array_append(v_purged_tags, COALESCE(v_primary_tag, v_folder_id));
+      v_purged_uids := array_append(v_purged_uids, v_imap_uid);
+      v_purged := v_purged || to_jsonb(v_id::TEXT);
+    EXCEPTION WHEN OTHERS THEN
+      v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
+        jsonb_build_object('type', 'invalidArguments', 'description', 'Purge failed'));
+    END;
+  END LOOP;
+
+  -- Batch-collapse (#554): ONE bump + N precise 'destroyed' journal rows (with
+  -- pre-delete folder_id + imap_uid for QRESYNC VANISHED) + ONE push — unless
+  -- the caller (IMAP expunge) already notified the soft-delete.
+  IF p_notify AND array_length(v_purged_ids, 1) IS NOT NULL THEN
+    v_new_state := bump_email_state(p_mailbox_id);
+    FOR v_idx IN 1..array_length(v_purged_ids, 1) LOOP
+      PERFORM append_email_change(
+        p_mailbox_id, v_new_state, v_purged_ids[v_idx], 'destroyed',
+        v_purged_tags[v_idx], v_purged_uids[v_idx]
+      );
+    END LOOP;
+    PERFORM app_notify('tag:' || p_mailbox_id, json_build_object(
+      'event', 'state_change', 'tag_id', NULL, 'state', v_new_state)::TEXT);
+    PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || p_mailbox_id || ':0:Email');
+  ELSE
+    SELECT jmap_email_state INTO v_new_state FROM mailboxes WHERE id = p_mailbox_id;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'newState', v_new_state::TEXT,
+    'purged', v_purged,
+    'notPurged', v_notPurged
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION public.purge_deleted_messages()
+RETURNS integer
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_now constant timestamptz := now();
+    v_limit constant integer := 1000;
+    v_inherited integer;
+    v_value jsonb;
+    v_encrypted boolean;
+    v_mailbox bigint;
+    v_days integer;
+    v_row record;
+    v_raw_ref text;
+    v_refs text[] := '{}';
+    v_purged integer := 0;
+BEGIN
+    -- A scoped request cannot see all live raw references, even if it has
+    -- accidentally been granted EXECUTE. Match the existing blob-GC boundary.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles
+        WHERE rolname = current_user AND (rolbypassrls OR rolsuper)
+    ) THEN
+        RAISE EXCEPTION 'Global mailbox visibility required for deleted-items cleanup'
+            USING ERRCODE = 'BZ003',
+                  HINT = '{"type":"forbidden","reason":"bypassrls_required"}';
+    END IF;
+
+    SELECT public.effective_deleted_purge_days(NULL, c.value, c.encrypted)
+      INTO v_inherited FROM public.system_config c WHERE c.key = 'deleted_items_purge_days';
+
+    -- No write locks during discovery. Use the partial (mailbox_id, deleted_at)
+    -- index and exclude holds before either limit, including an outstanding
+    -- draft whose matching payload has a missing or malformed receipt time.
+    FOR v_row IN
+        SELECT batch.* FROM (
+            SELECT mb.id AS mailbox_id, due.id, due.received_at, due.deleted_at
+            FROM public.mailboxes mb
+            CROSS JOIN LATERAL (
+                SELECT m.id, m.received_at, m.deleted_at
+                FROM public.messages m
+                WHERE m.mailbox_id = mb.id AND m.is_deleted AND NOT m.held
+                  AND m.deleted_at <= v_now - interval '24 hours'
+                  AND public.deleted_message_purge_due(
+                      m.deleted_at, v_now, COALESCE(mb.deleted_purge_days, v_inherited))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM public.message_retention_tags t
+                      LEFT JOIN public.retention_policies p ON p.id = t.policy_id
+                      WHERE t.message_id = m.id AND t.received_at = m.received_at
+                        AND (p.id IS NULL OR p.action = 'hold' OR t.expires_at IS NULL OR t.expires_at > v_now)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM public.approval_requests a
+                      WHERE a.consumer_type = 'mail.external_send' AND a.status IN ('pending', 'approved')
+                        AND a.payload->>'p_mailbox_id' = m.mailbox_id::text
+                        AND a.payload->>'p_source_message_id' = m.id::text
+                        AND CASE
+                            WHEN a.payload->>'p_source_received_at' ~
+                                 '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$'
+                             AND pg_input_is_valid(a.payload->>'p_source_received_at', 'timestamptz')
+                            THEN (a.payload->>'p_source_received_at')::timestamptz = m.received_at
+                            ELSE true
+                        END
+                  )
+                ORDER BY m.deleted_at, m.id, m.received_at
+                LIMIT v_limit
+            ) due
+            WHERE NOT mb.litigation_hold AND COALESCE(mb.deleted_purge_days, v_inherited) > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.mailbox_lifecycle ml
+                  WHERE ml.mailbox_id = mb.id AND ml.binding_state = 'retained'
+                    AND ml.retention_until > v_now
+              )
+            ORDER BY due.deleted_at, mb.id, due.id, due.received_at
+            LIMIT v_limit
+        ) batch
+        ORDER BY batch.mailbox_id, batch.id, batch.received_at
+    LOOP
+        -- The shortlist conveys no authority. Lock policy once, then follow
+        -- the mailbox-first order of recovery and lifecycle transitions (#481).
+        IF v_mailbox IS NULL THEN
+            SELECT c.value, c.encrypted INTO v_value, v_encrypted
+            FROM public.system_config c WHERE c.key = 'deleted_items_purge_days' FOR SHARE;
+        END IF;
+        IF v_mailbox IS DISTINCT FROM v_row.mailbox_id THEN
+            v_mailbox := v_row.mailbox_id;
+            SELECT public.effective_deleted_purge_days(mb.deleted_purge_days, v_value, v_encrypted)
+              INTO v_days FROM public.mailboxes mb
+             WHERE mb.id = v_mailbox AND NOT mb.litigation_hold FOR UPDATE;
+            IF v_days > 0 THEN
+                PERFORM 1 FROM public.mailbox_lifecycle ml
+                 WHERE ml.mailbox_id = v_mailbox FOR SHARE;
+            END IF;
+        END IF;
+        CONTINUE WHEN v_days IS NULL OR v_days <= 0;
+
+        -- FOR UPDATE also fences new referencing tags through their FK. Lock
+        -- existing tag and policy rows before rechecking in a fresh statement.
+        PERFORM 1 FROM public.messages m
+         WHERE m.mailbox_id = v_mailbox AND m.id = v_row.id AND m.received_at = v_row.received_at
+           AND m.is_deleted AND NOT m.held AND m.deleted_at = v_row.deleted_at
+           AND public.deleted_message_purge_due(m.deleted_at, v_now, v_days)
+         FOR UPDATE;
+        CONTINUE WHEN NOT FOUND;
+        PERFORM 1 FROM public.message_retention_tags t
+        JOIN public.retention_policies p ON p.id = t.policy_id
+        WHERE t.message_id = v_row.id AND t.received_at = v_row.received_at
+        FOR SHARE OF t, p;
+
+        BEGIN
+            DELETE FROM public.messages m
+            USING public.mailboxes mb
+            WHERE m.mailbox_id = v_mailbox AND m.id = v_row.id AND m.received_at = v_row.received_at
+              AND m.is_deleted AND NOT m.held AND m.deleted_at = v_row.deleted_at
+              AND public.deleted_message_purge_due(m.deleted_at, v_now, v_days)
+              AND mb.id = m.mailbox_id AND NOT mb.litigation_hold
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.mailbox_lifecycle ml
+                  WHERE ml.mailbox_id = m.mailbox_id AND ml.binding_state = 'retained'
+                    AND ml.retention_until > v_now
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.message_retention_tags t
+                  LEFT JOIN public.retention_policies p ON p.id = t.policy_id
+                  WHERE t.message_id = m.id AND t.received_at = m.received_at
+                    AND (p.id IS NULL OR p.action = 'hold' OR t.expires_at IS NULL OR t.expires_at > v_now)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.approval_requests a
+                  WHERE a.consumer_type = 'mail.external_send' AND a.status IN ('pending', 'approved')
+                    AND a.payload->>'p_mailbox_id' = m.mailbox_id::text
+                    AND a.payload->>'p_source_message_id' = m.id::text
+                    AND CASE
+                        WHEN a.payload->>'p_source_received_at' ~
+                             '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$'
+                         AND pg_input_is_valid(a.payload->>'p_source_received_at', 'timestamptz')
+                        THEN (a.payload->>'p_source_received_at')::timestamptz = m.received_at
+                        ELSE true
+                    END
+              )
+            RETURNING m.raw_ref INTO v_raw_ref;
+            CONTINUE WHEN NOT FOUND;
+        EXCEPTION WHEN SQLSTATE 'BZ015' THEN
+            -- Only an actual litigation-hold refusal is a successful skip.
+            CONTINUE;
+        END;
+        v_purged := v_purged + 1;
+        -- Count inline MIME deletions without retaining their bodies as blob keys.
+        IF v_raw_ref !~ E'[\r\n]' THEN
+            v_refs := array_append(v_refs, v_raw_ref);
+        END IF;
+    END LOOP;
+
+    -- Check the whole returned set only after the last deletion. The separate
+    -- object worker rechecks live roots, staging, WORM and queue references.
+    IF cardinality(v_refs) > 0 THEN
+        INSERT INTO public.orphaned_message_blobs(raw_ref)
+        SELECT DISTINCT r.ref FROM unnest(v_refs) AS r(ref)
+        WHERE NOT EXISTS (SELECT 1 FROM public.messages m WHERE m.raw_ref = r.ref)
+        ORDER BY r.ref
+        ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN v_purged;
+END;
+$$;
+
+-- Source: sql/reducers/jmap_entity_changes.sql
+
+CREATE OR REPLACE FUNCTION jmap_entity_changes(
+  p_mailbox_id  BIGINT,
+  p_datatype    TEXT,
+  p_since_state TEXT,
+  p_max_changes INT DEFAULT NULL
+) RETURNS JSONB AS $$
+DECLARE
+  v_current   BIGINT := entity_state(p_mailbox_id, p_datatype);  -- R1: auth-derived mailbox
+  v_since     BIGINT := p_since_state::BIGINT;
+  v_oldest    BIGINT;
+  v_new_state BIGINT;
+  v_next_seq  BIGINT;
+  v_created   BIGINT[] := '{}';
+  v_updated   BIGINT[] := '{}';
+  v_destroyed BIGINT[] := '{}';
+  v_has_more        BOOLEAN  := FALSE;
+  v_tombstone_floor TIMESTAMPTZ;
+  v_cursor_at       TIMESTAMPTZ;
+  r RECORD;
+BEGIN
+  IF v_since > v_current THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  -- Pruned: sinceState predates the oldest retained journal row for this datatype.
+  -- Guard v_since>0: sinceState=0 always means "full history from start", never pruned.
+  SELECT MIN(state_seq) INTO v_oldest
+    FROM jmap_changes_journal
+   WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype;  -- R1
+  IF v_since > 0 AND (v_oldest IS NULL OR v_since < v_oldest - 1) THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  -- Resync sentinel anywhere in (sinceState, currentState] → coarse path → BZ011.
+  IF EXISTS (
+    SELECT 1 FROM jmap_changes_journal
+     WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype
+       AND state_seq > v_since AND op = 'resync'  -- R1
+  ) THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  -- Wave 2.6 (#553): if revocation tombstones have been pruned past this cursor
+  -- (or no journal entry <= v_since remains to bound cursor age — fail-closed),
+  -- force a mandatory full scope-membership reconcile via BZ011.
+  v_tombstone_floor := public.sync_tombstone_floor_at();
+  IF v_since > 0 AND v_tombstone_floor > '-infinity'::timestamptz THEN
+    SELECT MAX(created_at)
+      INTO v_cursor_at
+      FROM jmap_changes_journal
+     WHERE mailbox_id = p_mailbox_id
+       AND datatype = p_datatype
+       AND state_seq <= v_since;  -- R1
+    IF v_cursor_at IS NULL OR v_cursor_at < v_tombstone_floor THEN
+      RAISE EXCEPTION 'Cannot calculate changes'
+        USING ERRCODE = 'BZ011',
+              HINT = '{"type":"cannotCalculateChanges","reason":"tombstoneFloorExceeded"}';
+    END IF;
+  END IF;
+
+  v_new_state := v_current;
+
+  -- Count each ID at first appearance. Equal ranks keep a state group atomic,
+  -- even when it exceeds the soft cap. Repeated IDs cost no extra slots.
+  IF p_max_changes > 0 THEN
+    WITH first_seen AS (
+      SELECT MIN(state_seq) AS seq
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype
+         AND state_seq > v_since AND state_seq <= v_current
+       GROUP BY entity_id
+    ), ranked AS (
+      SELECT seq, rank() OVER (ORDER BY seq) AS first_position FROM first_seen
+    )
+    SELECT MIN(seq) INTO v_next_seq FROM ranked WHERE first_position > p_max_changes;
+
+    IF v_next_seq IS NOT NULL THEN
+      SELECT MAX(state_seq) INTO v_new_state
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype
+         AND state_seq > v_since AND state_seq < v_next_seq;
+      v_has_more := TRUE;
+    END IF;
+  END IF;
+
+  -- An update or destruction on a later page must not hide an earlier creation.
+  FOR r IN
+    WITH per_id AS (
+      SELECT entity_id,
+             (array_agg(op ORDER BY state_seq DESC))[1] AS latest_op,
+             bool_or(op = 'created')   AS had_created,
+             MAX(state_seq)            AS max_seq
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = p_datatype
+         AND state_seq > v_since AND state_seq <= v_new_state AND op <> 'resync'  -- R1
+       GROUP BY entity_id
+    )
+    SELECT entity_id, latest_op, had_created, max_seq
+      FROM per_id
+     ORDER BY max_seq, entity_id
+  LOOP
+    -- RFC 8620 §5.2: created+destroyed since oldState → noop (omit from all lists).
+    IF r.had_created AND r.latest_op = 'destroyed' THEN
+      CONTINUE;
+    END IF;
+
+    IF r.latest_op = 'destroyed' THEN
+      v_destroyed := v_destroyed || r.entity_id;
+    ELSIF r.had_created THEN
+      v_created   := v_created   || r.entity_id;
+    ELSE
+      v_updated   := v_updated   || r.entity_id;
+    END IF;
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'accountId',     p_mailbox_id::TEXT,
+    'oldState',      p_since_state,
+    'newState',      v_new_state::TEXT,
+    'hasMoreChanges', v_has_more,
+    'created',   v_created::TEXT[],
+    'updated',   v_updated::TEXT[],
+    'destroyed', v_destroyed::TEXT[]
+  );
+END;
+$$ LANGUAGE plpgsql STABLE;
+
+-- Source: sql/reducers/jmap_mailbox.sql
+
+CREATE OR REPLACE FUNCTION jmap_mailbox_set_create(
+  p_mailbox_id BIGINT,
+  p_creates    JSONB
+) RETURNS JSONB AS $$
+DECLARE
+  v_key         TEXT;
+  v_obj         JSONB;
+  v_created     JSONB := '{}'::JSONB;
+  v_notCreated  JSONB := '{}'::JSONB;
+  v_new_id      BIGINT;
+  v_name        TEXT;
+  v_parent_id   BIGINT;
+  v_changed     BOOLEAN := FALSE;
+  v_new_state   BIGINT;
+BEGIN
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Account not found'
+      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+  END IF;
+
+  FOR v_key, v_obj IN SELECT * FROM jsonb_each(p_creates)
+  LOOP
+    BEGIN
+      v_name := NULLIF(btrim(COALESCE(v_obj->>'name', '')), '');
+
+      -- A name is required and must not collide with an exclusive-group system
+      -- tag (Inbox/Sent/Drafts/Trash/Spam/Snoozed/Scheduled/Quarantined etc),
+      -- which are product-reserved and created automatically per mailbox.
+      IF v_name IS NULL THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidProperties',
+            'properties', jsonb_build_array('name'),
+            'description', 'name is required'));
+        CONTINUE;
+      END IF;
+
+      IF EXISTS (
+        SELECT 1 FROM tags
+        WHERE mailbox_id = p_mailbox_id
+          AND tag_type = 'system'
+          AND LOWER(name) = LOWER(v_name)
+      ) THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'forbidden',
+            'description', 'cannot create a system mailbox'));
+        CONTINUE;
+      END IF;
+
+      -- parentId, if given, must be an existing tag in the SAME mailbox (R3).
+      v_parent_id := NULL;
+      IF v_obj ? 'parentId' AND v_obj->>'parentId' IS NOT NULL THEN
+        v_parent_id := (v_obj->>'parentId')::BIGINT;
+        IF NOT EXISTS (SELECT 1 FROM tags WHERE id = v_parent_id AND mailbox_id = p_mailbox_id) THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_key,
+            jsonb_build_object('type', 'invalidProperties',
+              'properties', jsonb_build_array('parentId'),
+              'description', 'parent mailbox not found'));
+          CONTINUE;
+        END IF;
+      END IF;
+
+      INSERT INTO tags (mailbox_id, parent_id, name, color, tag_type, sort_order, imap_expose)
+      VALUES (
+        p_mailbox_id, v_parent_id, v_name, normalize_tag_color(v_obj->>'color'), 'user',
+        COALESCE((v_obj->>'sortOrder')::INT, 100),
+        COALESCE((v_obj->>'isSubscribed')::BOOL, TRUE)
+      )
+      RETURNING id INTO v_new_id;
+
+      v_created := v_created || jsonb_build_object(v_key,
+        jsonb_build_object('id', v_new_id::TEXT));
+      v_changed := TRUE;
+    EXCEPTION
+      WHEN unique_violation THEN
+        -- A user tag with this name already exists in the mailbox.
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidProperties',
+            'properties', jsonb_build_array('name'),
+            'description', 'a mailbox with this name already exists'));
+      WHEN OTHERS THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments',
+            'description', 'create failed'));
+    END;
+  END LOOP;
+
+  IF v_changed THEN
+    v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_created');
+  ELSE
+    SELECT jmap_mailbox_state INTO v_new_state FROM mailboxes WHERE id = p_mailbox_id;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', CASE WHEN v_changed THEN (v_new_state - 1)::TEXT ELSE v_new_state::TEXT END,
+    'newState', v_new_state::TEXT,
+    'created', v_created,
+    'notCreated', v_notCreated
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_mailbox_set_destroy(
+  p_mailbox_id BIGINT,
+  p_ids        BIGINT[]
+) RETURNS JSONB AS $$
+DECLARE
+  v_id          BIGINT;
+  v_destroyed   JSONB := '[]'::JSONB;
+  v_notDestroyed JSONB := '{}'::JSONB;
+  v_tag_type    TEXT;
+  v_has_email   BOOLEAN;
+  v_has_child   BOOLEAN;
+  v_changed     BOOLEAN := FALSE;
+  v_new_state   BIGINT;
+BEGIN
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Account not found'
+      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
+  END IF;
+
+  FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
+  LOOP
+    BEGIN
+      -- Block FK KEY SHARE from new children and message labels. Keep both
+      -- probes in later statements so they see writers we waited for.
+      SELECT tag_type INTO v_tag_type
+      FROM tags WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE;
+
+      IF v_tag_type IS NULL THEN
+        v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'notFound', 'description', 'mailbox not found'));
+        CONTINUE;
+      END IF;
+
+      -- System tags (Inbox/Sent/Drafts/Trash/Spam, location/snooze/quarantine
+      -- exclusive groups) carry product semantics and are never destroyable.
+      IF v_tag_type = 'system' THEN
+        v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'forbidden', 'description', 'cannot destroy a system mailbox'));
+        CONTINUE;
+      END IF;
+
+      -- A mailbox can only be destroyed when it holds no Email (RFC 8621 §2.5).
+      v_has_email := EXISTS (SELECT 1 FROM message_tags WHERE tag_id = v_id);
+      IF v_has_email THEN
+        v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'mailboxHasEmail', 'description', 'mailbox is not empty'));
+        CONTINUE;
+      END IF;
+
+      -- Refuse to orphan child mailboxes (RFC 8621 §2.5 — must have no children).
+      v_has_child := EXISTS (SELECT 1 FROM tags WHERE parent_id = v_id AND mailbox_id = p_mailbox_id);
+      IF v_has_child THEN
+        v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'mailboxHasChild', 'description', 'mailbox has child mailboxes'));
+        CONTINUE;
+      END IF;
+
+      DELETE FROM tags WHERE id = v_id AND mailbox_id = p_mailbox_id AND tag_type = 'user';
+      IF FOUND THEN
+        v_destroyed := v_destroyed || to_jsonb(v_id::TEXT);
+        v_changed := TRUE;
+      ELSE
+        v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'notFound', 'description', 'mailbox not found'));
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+        jsonb_build_object('type', 'invalidArguments', 'description', 'destroy failed'));
+    END;
+  END LOOP;
+
+  IF v_changed THEN
+    v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_destroyed');
+  ELSE
+    SELECT jmap_mailbox_state INTO v_new_state FROM mailboxes WHERE id = p_mailbox_id;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', CASE WHEN v_changed THEN (v_new_state - 1)::TEXT ELSE v_new_state::TEXT END,
+    'newState', v_new_state::TEXT,
+    'destroyed', v_destroyed,
+    'notDestroyed', v_notDestroyed
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_mailbox_set_update(
+  p_mailbox_id BIGINT,
+  p_updates    JSONB
+) RETURNS JSONB AS $$
+DECLARE
+  v_id          BIGINT;
+  v_patch       JSONB;
+  v_updated     JSONB := '[]'::JSONB;
+  v_notUpdated  JSONB := '{}'::JSONB;
+  v_new_state   BIGINT;
+  v_new_parent  BIGINT;
+BEGIN
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+
+  FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
+  LOOP
+    BEGIN
+      -- Prevent rename/reparent/recolor of system tags (Inbox/Sent/… carry product
+      -- semantics + render with icons, not user hues — recolor is meaningless there).
+      IF EXISTS (SELECT 1 FROM tags WHERE id = v_id AND mailbox_id = p_mailbox_id AND tag_type = 'system'  -- #478: own tags only
+                 AND (v_patch ? 'name' OR v_patch ? 'parentId' OR v_patch ? 'color')) THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Cannot modify system tag'));
+        CONTINUE;
+      END IF;
+
+      -- Validate parentId when the patch sets it. set_create only checks
+      -- same-mailbox existence (a fresh tag has no descendants); set_update must
+      -- ALSO reject self-parent and cycles, since reparenting an existing tag
+      -- under its own descendant would form a loop a recursive client tree-builder
+      -- could spin on. Without this, the bare COALESCE accepted ANY parentId value
+      -- (incl. a foreign mailbox's tag id).
+      IF v_patch ? 'parentId' AND v_patch->>'parentId' IS NOT NULL THEN
+        v_new_parent := (v_patch->>'parentId')::BIGINT;
+        IF v_new_parent = v_id
+           OR NOT EXISTS (SELECT 1 FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id)
+           OR EXISTS (
+             WITH RECURSIVE anc(id, parent_id) AS (
+               SELECT id, parent_id FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id
+               UNION ALL
+               SELECT t.id, t.parent_id FROM tags t
+                 JOIN anc ON t.id = anc.parent_id
+                WHERE t.mailbox_id = p_mailbox_id
+             )
+             SELECT 1 FROM anc WHERE id = v_id
+           ) THEN
+          v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+            jsonb_build_object('type', 'invalidProperties',
+              'properties', jsonb_build_array('parentId'),
+              'description', 'invalid parent mailbox'));
+          CONTINUE;
+        END IF;
+      END IF;
+
+      -- color: patch-present + whitelist guarded in one COALESCE — an absent key or
+      -- an out-of-whitelist hue both normalize to NULL and keep the existing color;
+      -- only a present, whitelisted hue recolors the user tag.
+      UPDATE tags SET
+        name = COALESCE(v_patch->>'name', name),
+        color = COALESCE(normalize_tag_color(v_patch->>'color'), color),
+        parent_id = CASE WHEN v_patch ? 'parentId' THEN (v_patch->>'parentId')::BIGINT ELSE parent_id END,
+        sort_order = COALESCE((v_patch->>'sortOrder')::INT, sort_order),
+        imap_expose = COALESCE((v_patch->>'isSubscribed')::BOOL, imap_expose),
+        updated_at = now()
+      WHERE id = v_id AND mailbox_id = p_mailbox_id;
+
+      IF FOUND THEN
+        v_updated := v_updated || to_jsonb(v_id);
+      ELSE
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'notFound', 'description', 'tag not found'));
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+        jsonb_build_object('type', 'invalidArguments', 'description', 'update failed'));
+    END;
+  END LOOP;
+
+  -- Bump the mailbox/tag-level state and push on the canonical
+  -- 'tag:{mailbox_id}' channel (the channel the WS/IMAP consumers subscribe
+  -- to). The legacy 'mailbox:{id}' channel had NO subscriber, so Mailbox/set
+  -- (folder rename/reparent/subscribe) never reached the webmail. The push
+  -- payload carries 'state' so the consumer wakes and re-reads jmap_mailbox_state.
+  v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', (v_new_state - 1)::TEXT,
+    'newState', v_new_state::TEXT,
+    'updated', v_updated,
+    'notUpdated', v_notUpdated
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/jmap_task.sql
+
+CREATE OR REPLACE FUNCTION jmap_task_set_update(
+  p_mailbox_id BIGINT,
+  p_updates    JSONB
+) RETURNS JSONB AS $$
+DECLARE
+  v_id           BIGINT;
+  v_patch        JSONB;
+  v_updated      JSONB := '[]'::JSONB;
+  v_notUpdated   JSONB := '{}'::JSONB;
+  v_new_state    BIGINT;
+  v_email        TEXT;
+  v_assignee_id  BIGINT;
+  v_assignee_set BOOLEAN;
+  v_prev_status  TEXT;
+  v_prev_assignee BIGINT;
+  v_prev_due     TIMESTAMPTZ;
+  v_prev_reminder TIMESTAMPTZ;
+  v_row          public.tasks%ROWTYPE;
+  v_anchor       TIMESTAMPTZ;
+  v_next         TIMESTAMPTZ;
+  v_delta        INTERVAL;
+  v_rr_count     INT;
+  v_new_rrule    TEXT;
+  v_new_id        BIGINT;
+  v_owner_user_id BIGINT;
+  v_update_ids    BIGINT[];
+  v_user_ids      BIGINT[];
+  v_mailbox_ids   BIGINT[];
+  v_list_ids      BIGINT[];
+BEGIN
+  SELECT user_id INTO v_owner_user_id FROM public.mailboxes WHERE id = p_mailbox_id;
+
+  SELECT array_agg(DISTINCT k::BIGINT ORDER BY k::BIGINT) INTO v_update_ids
+  FROM jsonb_object_keys(COALESCE(p_updates, '{}'::JSONB)) AS k
+  WHERE k ~ '^[0-9]+$';
+
+  -- Canonical lock order: users (sorted) -> mailboxes (sorted) -> task_lists (sorted, 0-row tolerant under FORCE RLS) -> tasks.
+  SELECT array_agg(DISTINCT u_id ORDER BY u_id) INTO v_user_ids
+  FROM (
+    SELECT v_owner_user_id AS u_id WHERE v_owner_user_id IS NOT NULL
+    UNION
+    SELECT ri.user_id AS u_id
+      FROM jsonb_each(COALESCE(p_updates, '{}'::JSONB)) e(k, patch)
+      CROSS JOIN LATERAL public.resolve_identity(NULLIF(btrim(e.patch->>'assigneeEmail'), '')) ri
+     WHERE (e.patch ? 'assigneeEmail')
+       AND NULLIF(btrim(e.patch->>'assigneeEmail'), '') IS NOT NULL
+       AND ri.user_id IS NOT NULL
+    UNION
+    SELECT t.assignee_user_id AS u_id
+      FROM public.tasks t
+     WHERE v_update_ids IS NOT NULL
+       AND t.id = ANY(v_update_ids)
+       AND t.mailbox_id = p_mailbox_id
+       AND t.assignee_user_id IS NOT NULL
+  ) u;
+
+  IF v_user_ids IS NOT NULL THEN
+    PERFORM 1 FROM public.users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
+  END IF;
+
+  SELECT array_agg(DISTINCT mb_id ORDER BY mb_id) INTO v_mailbox_ids
+  FROM (
+    SELECT p_mailbox_id AS mb_id
+    UNION
+    SELECT mb.id AS mb_id
+      FROM public.mailboxes mb
+     WHERE v_user_ids IS NOT NULL
+       AND mb.user_id = ANY(v_user_ids)
+       AND mb.is_primary
+  ) m;
+
+  PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
+
+  IF v_update_ids IS NOT NULL THEN
+    SELECT array_agg(DISTINCT list_id ORDER BY list_id) INTO v_list_ids
+      FROM public.tasks
+     WHERE id = ANY(v_update_ids)
+       AND mailbox_id = p_mailbox_id
+       AND list_id IS NOT NULL;
+    IF v_list_ids IS NOT NULL THEN
+      -- Tolerate 0 rows under FORCE RLS (non-owner member editing a shared-list task via personal surface).
+      PERFORM 1 FROM public.task_lists WHERE id = ANY(v_list_ids) ORDER BY id FOR NO KEY UPDATE;
+    END IF;
+  END IF;
+
+  FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
+  LOOP
+    BEGIN
+      -- Assignment authz (mirrors set_create): a PRESENT 'assigneeEmail' is resolved
+      -- to an INTERNAL users.id in-reducer; empty/absent value = explicit unassign
+      -- (NULL). The raw client 'assigneeUserId' is IGNORED — closing the enumeration
+      -- oracle. An unresolvable-but-present email fails LOUD (BZ040 → notUpdated).
+      v_assignee_set := v_patch ? 'assigneeEmail';
+      v_assignee_id  := NULL;
+      IF v_assignee_set THEN
+        v_email := NULLIF(btrim(v_patch->>'assigneeEmail'), '');
+        IF v_email IS NOT NULL THEN
+          SELECT user_id INTO v_assignee_id FROM public.resolve_identity(v_email);
+          IF v_assignee_id IS NULL THEN
+            RAISE EXCEPTION 'assigneeEmail % does not resolve to an internal user', v_email
+              USING ERRCODE = 'BZ040',
+                    HINT = '{"type":"invalidArguments","detail":"assigneeEmail is not an internal user"}';
+          END IF;
+        END IF;
+      END IF;
+
+      -- Prior status (recurring-completion transition) + prior assignee (so we can
+      -- tell an ACTUAL reassignment from a re-save of the same assignee) — SET refs
+      -- see OLD values but the decisions below run after the UPDATE, so capture here.
+      SELECT status, assignee_user_id, due_at, reminder_at
+      INTO v_prev_status, v_prev_assignee, v_prev_due, v_prev_reminder
+      FROM public.tasks WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE;
+
+      IF (v_patch->>'linkedMessageId' IS NOT NULL OR
+          (NOT v_patch ? 'linkedMessageId' AND v_patch->>'linkedMessageReceivedAt' IS NOT NULL))
+         AND public.task_message_key(p_mailbox_id, (v_patch->>'linkedMessageId')::BIGINT,
+                              (v_patch->>'linkedMessageReceivedAt')::TIMESTAMPTZ) IS NULL THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT, jsonb_build_object('type','notFound'));
+        CONTINUE;
+      END IF;
+      UPDATE public.tasks SET
+        title = COALESCE(v_patch->>'title', title),
+        description = COALESCE(v_patch->>'description', description),
+        status = COALESCE(v_patch->>'status', status),
+        priority = COALESCE((v_patch->>'priority')::INT, priority),
+        start_at = CASE WHEN v_patch ? 'startAt' THEN (v_patch->>'startAt')::TIMESTAMPTZ ELSE start_at END,
+        due_at = CASE WHEN v_patch ? 'dueAt' THEN (v_patch->>'dueAt')::TIMESTAMPTZ ELSE due_at END,
+        reminder_at = CASE WHEN v_patch ? 'reminderAt' THEN (v_patch->>'reminderAt')::TIMESTAMPTZ ELSE reminder_at END,
+        completed_at = CASE
+          WHEN v_patch->>'status' = 'completed' AND status != 'completed' AND NOT v_patch ? 'completedAt' THEN now()
+          WHEN v_patch ? 'completedAt' THEN (v_patch->>'completedAt')::TIMESTAMPTZ
+          -- Un-complete: the patch explicitly moves status off 'completed' → clear the
+          -- stale stamp (guard on `? 'status'` so a plain edit to a completed task keeps it).
+          WHEN v_patch ? 'status' AND v_patch->>'status' != 'completed' AND status = 'completed' THEN NULL
+          ELSE completed_at
+        END,
+        assignee_user_id = CASE WHEN v_assignee_set THEN v_assignee_id ELSE assignee_user_id END,
+        linked_message_id = CASE WHEN v_patch ? 'linkedMessageId'
+          THEN (v_patch->>'linkedMessageId')::BIGINT ELSE linked_message_id END,
+        linked_message_received_at = CASE WHEN v_patch ? 'linkedMessageId'
+          THEN CASE WHEN v_patch->>'linkedMessageId' IS NOT NULL
+                    THEN (v_patch->>'linkedMessageReceivedAt')::TIMESTAMPTZ END
+          ELSE linked_message_received_at END,
+        linked_event_id = COALESCE(
+          (SELECT ce.id FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
+            WHERE ce.id = (v_patch->>'linkedEventId')::BIGINT AND c.mailbox_id = p_mailbox_id),
+          linked_event_id),
+        -- Subtask parent (guard on `? 'parentId'` so a plain edit leaves it alone):
+        -- accept only a parent task IN THIS mailbox and never self (a foreign/dangling/
+        -- self id resolves to NULL → the task becomes top-level rather than carrying a
+        -- cross-tenant or self-cyclic parent). An explicit null/'' clears the parent.
+        parent_id = CASE
+          WHEN v_patch ? 'parentId' THEN
+            (SELECT id FROM public.tasks WHERE id = NULLIF(v_patch->>'parentId', '')::BIGINT
+               AND mailbox_id = p_mailbox_id AND id <> v_id)
+          ELSE parent_id
+        END,
+        categories = CASE WHEN v_patch ? 'categories'
+          THEN ARRAY(SELECT jsonb_array_elements_text(v_patch->'categories')) ELSE categories END,
+        rrule = COALESCE(v_patch->>'recurrenceRule', rrule),
+        -- QoL #20: drag/reorder rides the same Task/set path as every other field.
+        sort_order = COALESCE((v_patch->>'sortOrder')::DOUBLE PRECISION, sort_order),
+        -- QoL #21: whole-array replace ONLY when the key is present (an absent key
+        -- on an unrelated edit must not wipe the checklist — task_checklist_normalize
+        -- returns '[]' for a NULL input, so a plain COALESCE would clobber it).
+        checklist = CASE WHEN v_patch ? 'checklist'
+          THEN public.task_checklist_normalize(v_patch->'checklist') ELSE checklist END,
+        updated_at = now(),
+        jmap_state = jmap_state + 1
+      WHERE id = v_id AND mailbox_id = p_mailbox_id
+      RETURNING * INTO v_row;
+
+      IF FOUND THEN
+        PERFORM public.notify_task_state(p_mailbox_id, 'task_updated', v_id);
+
+        -- C1 fix: a shared-list task (v_row.list_id NOT NULL) still carries the
+        -- CREATOR's mailbox_id, so it is reachable through this personal Task/set
+        -- surface too (not just task_list_task_set). Without this, editing/
+        -- destroying it here silently skipped task_lists.state_seq — other
+        -- members' task_list_tasks poll never saw the change (state token frozen).
+        IF v_row.list_id IS NOT NULL THEN
+          PERFORM public.notify_task_list_state(v_row.list_id, 'task_updated', v_id);
+        END IF;
+
+        -- Change history (QoL #17): record a task_activity row whenever status,
+        -- assignee, or due_at ACTUALLY changed — the system-entry half of the
+        -- unified feed, written alongside the notify_task_assignee call below (not
+        -- a new mechanism). author = the mailbox owner; meta carries old→new.
+        IF v_row.status IS DISTINCT FROM v_prev_status THEN
+          INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+          VALUES (v_id, p_mailbox_id, v_owner_user_id, 'status_change',
+                  jsonb_build_object('old', v_prev_status, 'new', v_row.status));
+        END IF;
+        IF v_row.assignee_user_id IS DISTINCT FROM v_prev_assignee THEN
+          INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+          VALUES (v_id, p_mailbox_id, v_owner_user_id, 'assignee_change',
+                  jsonb_build_object('old', v_prev_assignee, 'new', v_row.assignee_user_id));
+        END IF;
+        IF v_row.due_at IS DISTINCT FROM v_prev_due THEN
+          INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+          VALUES (v_id, p_mailbox_id, v_owner_user_id, 'due_change',
+                  jsonb_build_object('old', v_prev_due, 'new', v_row.due_at));
+        END IF;
+
+        -- Reassigned to someone other than the owner → notify them, but only on an
+        -- ACTUAL change of assignee (one-time notification, not a repeat on every
+        -- unrelated edit that happens to re-send the same assigneeEmail).
+        IF v_assignee_set AND v_assignee_id IS NOT NULL
+           AND v_assignee_id IS DISTINCT FROM v_owner_user_id
+           AND v_assignee_id IS DISTINCT FROM v_prev_assignee THEN
+          BEGIN
+            PERFORM public.notify_task_assignee(p_mailbox_id, v_id, v_assignee_id, v_row.title);
+          EXCEPTION WHEN OTHERS THEN
+            NULL; -- ponytail: best-effort notification, not load-bearing for the update
+          END;
+        END IF;
+
+        -- Recurring regeneration: on the fresh transition into 'completed' of a task
+        -- that carries an rrule, spawn the NEXT occurrence as a new needs-action task
+        -- scoped to this mailbox. Bounds (data-bloat / infinite-chain guard): COUNT is
+        -- decremented per spawn so a COUNT-bounded series stops at its last occurrence,
+        -- and UNTIL is honoured by expand_recurrence (no occurrence strictly after the
+        -- anchor ⇒ no spawn). The anchor is strictly-after the current due_at (or
+        -- start_at) so the same date is never re-spawned.
+        IF v_patch->>'status' = 'completed'
+           AND COALESCE(v_prev_status, '') <> 'completed'
+           AND v_row.rrule IS NOT NULL AND v_row.rrule <> '' THEN
+
+          v_rr_count := substring(v_row.rrule FROM 'COUNT=(\d+)')::INT;
+          v_anchor   := COALESCE(v_row.due_at, v_row.start_at);
+
+          -- COUNT<=1 ⇒ this WAS the final occurrence; a NULL anchor ⇒ no date to shift.
+          IF v_anchor IS NOT NULL AND (v_rr_count IS NULL OR v_rr_count > 1) THEN
+            -- Re-anchor the expansion at the current occurrence (itself a valid series
+            -- point, so the forward sequence/phase is preserved) and take the first
+            -- occurrence strictly after it. UNTIL (absolute) still bounds the walk.
+            SELECT MIN(occ_start) INTO v_next
+            FROM public.expand_recurrence(v_anchor, v_anchor, v_row.rrule,
+                                   v_anchor + INTERVAL '1 microsecond',
+                                   'infinity'::TIMESTAMPTZ)
+            WHERE occ_start > v_anchor;
+
+            IF v_next IS NOT NULL THEN
+              v_delta := v_next - v_anchor;
+              -- Decrement COUNT on the copy so the regeneration chain stays bounded.
+              v_new_rrule := CASE WHEN v_rr_count IS NOT NULL
+                THEN regexp_replace(v_row.rrule, 'COUNT=\d+', 'COUNT=' || (v_rr_count - 1))
+                ELSE v_row.rrule END;
+
+              INSERT INTO public.tasks (
+                mailbox_id, parent_id, title, description, status, priority,
+                start_at, due_at, reminder_at, assignee_user_id,
+                linked_message_id, linked_message_received_at, linked_event_id,
+                categories, rrule, sort_order, jmap_state
+              ) VALUES (
+                p_mailbox_id, v_row.parent_id, v_row.title, v_row.description,
+                'needs-action', v_row.priority,
+                CASE WHEN v_row.start_at    IS NOT NULL THEN v_row.start_at    + v_delta END,
+                CASE WHEN v_row.due_at      IS NOT NULL THEN v_row.due_at      + v_delta END,
+                CASE WHEN v_row.reminder_at IS NOT NULL THEN v_row.reminder_at + v_delta END,
+                v_row.assignee_user_id,
+                v_row.linked_message_id, v_row.linked_message_received_at, v_row.linked_event_id,
+                v_row.categories, v_new_rrule,
+                -- QoL #20: the spawned successor appends at the end of the manual order.
+                (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id),
+                (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)
+              )
+              RETURNING id INTO v_new_id;
+
+              PERFORM public.notify_task_state(p_mailbox_id, 'task_created', v_new_id);
+            END IF;
+          END IF;
+        END IF;
+        IF v_row.reminder_at IS DISTINCT FROM v_prev_reminder
+           OR v_prev_status IN ('completed','cancelled')
+           OR v_row.status IN ('completed','cancelled') THEN
+          PERFORM public.cancel_source_reminders(v_row.mailbox_id, 'task', v_id);
+        END IF;
+        IF v_prev_status NOT IN ('completed','cancelled') AND v_row.status IN ('completed','cancelled') THEN
+          PERFORM public.finish_task_followup(v_row.mailbox_id, v_id, v_owner_user_id);
+        END IF;
+        v_updated := v_updated || to_jsonb(v_id);
+      ELSE
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'notFound', 'description', 'task not found'));
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+        jsonb_build_object('type', 'invalidArguments', 'description', 'update failed'));
+    END;
+  END LOOP;
+
+  v_new_state := public.entity_state(p_mailbox_id, 'Task');
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', (v_new_state - 1)::TEXT,
+    'newState', v_new_state::TEXT,
+    'updated', v_updated,
+    'notUpdated', v_notUpdated
+  );
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+
+-- Source: sql/reducers/jmap_thread.sql
+
+CREATE OR REPLACE FUNCTION jmap_thread_get(
+  p_mailbox_id BIGINT,
+  p_ids        TEXT[] DEFAULT NULL
+) RETURNS JSONB AS $$
+DECLARE
+  v_result    JSONB := '[]'::JSONB;
+  v_thread_id TEXT;
+  v_email_ids BIGINT[];
+  v_state     BIGINT := public.jmap_email_read_state(p_mailbox_id);
+  v_found     TEXT[] := ARRAY[]::TEXT[];
+BEGIN
+  -- RFC 8620 §5.1 (#261): NULL p_ids returns all threads in the mailbox;
+  -- empty array returns an empty list (never crash on FOREACH NULL).
+  IF p_ids IS NULL THEN
+    FOR v_thread_id, v_email_ids IN
+      SELECT thread_id, array_agg(id ORDER BY received_at DESC, id DESC)
+      FROM messages
+      WHERE mailbox_id = p_mailbox_id
+        AND thread_id IS NOT NULL
+        AND NOT is_deleted
+      GROUP BY thread_id
+      ORDER BY MAX(received_at) DESC, thread_id
+    LOOP
+      v_result := v_result || jsonb_build_object(
+        'id', v_thread_id,
+        'emailIds', (SELECT array_agg(x::TEXT) FROM unnest(v_email_ids) AS x)
+      );
+      v_found := v_found || v_thread_id;
+    END LOOP;
+  ELSE
+    FOREACH v_thread_id IN ARRAY p_ids
+    LOOP
+      SELECT array_agg(id ORDER BY received_at DESC, id DESC)
+      INTO v_email_ids
+      FROM messages
+      WHERE mailbox_id = p_mailbox_id
+        AND thread_id = v_thread_id
+        AND NOT is_deleted;
+
+      IF v_email_ids IS NOT NULL THEN
+        v_result := v_result || jsonb_build_object(
+          'id', v_thread_id,
+          'emailIds', (SELECT array_agg(x::TEXT) FROM unnest(v_email_ids) AS x)
+        );
+        v_found := v_found || v_thread_id;
+      END IF;
+    END LOOP;
+  END IF;
+
+  RETURN build_jmap_get_response(p_mailbox_id, v_state, v_result, v_found, p_ids);
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_thread_changes(
+  p_mailbox_id   BIGINT,
+  p_since_state  TEXT
+) RETURNS JSONB AS $$
+DECLARE
+  -- Thread/get and Thread/changes share the email counter and read grant.
+  v_current BIGINT := public.jmap_email_read_state(p_mailbox_id);
+BEGIN
+  -- No thread journal yet (real per-thread delta deferred to F11): an up-to-date
+  -- client (since == current) falls through to an empty delta; any advance forces
+  -- a full resync via BZ011 (correct — coarse but never silently stale).
+  IF p_since_state::BIGINT != v_current THEN
+    RAISE EXCEPTION 'Cannot calculate changes'
+      USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
+  END IF;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'oldState', p_since_state,
+    'newState', v_current::TEXT,
+    'hasMoreChanges', false,
+    'created', '[]'::JSONB,
+    'updated', '[]'::JSONB,
+    'destroyed', '[]'::JSONB
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION jmap_search_snippet_get(
+  p_mailbox_id BIGINT,
+  p_filter     JSONB,
+  p_email_ids  BIGINT[]
+) RETURNS JSONB AS $$
+DECLARE
+  v_result    JSONB := '[]'::JSONB;
+  v_row       RECORD;
+  v_query     TEXT;
+BEGIN
+  PERFORM public.jmap_email_read_state(p_mailbox_id);
+
+  -- Extract text query from filter
+  IF p_filter ? 'text' THEN
+    v_query := p_filter->>'text';
+  ELSIF p_filter ? 'subject' THEN
+    v_query := p_filter->>'subject';
+  ELSIF p_filter ? 'body' THEN
+    v_query := p_filter->>'body';
+  END IF;
+
+  IF v_query IS NULL OR v_query = '' THEN
+    RAISE EXCEPTION 'SearchSnippet/get requires a text/subject/body filter'
+      USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+  END IF;
+
+  FOR v_row IN
+    SELECT id, body_text, subject
+    FROM messages
+    WHERE mailbox_id = p_mailbox_id
+      AND id = ANY(p_email_ids)
+      AND NOT is_deleted
+  LOOP
+    -- Plain GIN/tsquery revert (2026-07-04 queue-B #2): paradedb.snippet threw
+    -- on every deployment (ParadeDB never installed). ts_headline is the plain-
+    -- PostgreSQL equivalent; NULL body_text (encrypted messages) still falls
+    -- through to the left()/subject fallback, unchanged.
+    v_result := v_result || jsonb_build_object(
+      'emailId', v_row.id::TEXT,
+      'subject', COALESCE(ts_headline('simple', v_row.subject, websearch_to_tsquery('simple', v_query),
+        'StartSel=<mark>, StopSel=</mark>, MaxWords=20, MinWords=5'), v_row.subject),
+      'preview', COALESCE(ts_headline('simple', v_row.body_text, websearch_to_tsquery('simple', v_query),
+        'StartSel=<mark>, StopSel=</mark>, MaxWords=35, MinWords=15, MaxFragments=1'), left(v_row.body_text, 200))
+    );
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'list', v_result,
+    'notFound', CASE WHEN p_email_ids IS NOT NULL THEN
+      (SELECT array_agg(x::TEXT) FROM unnest(p_email_ids) AS x
+       WHERE NOT EXISTS (
+         SELECT 1 FROM messages
+         WHERE id = x AND mailbox_id = p_mailbox_id AND NOT is_deleted
+       ))
+    END
+  );
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/mail_attachment_readable.sql
+
+CREATE OR REPLACE FUNCTION public.mail_attachment_readable(
+  p_sha text, p_user_id bigint, p_mailbox_id bigint
+) RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
+BEGIN
+  RETURN EXISTS (
+    SELECT 1 FROM public.message_attachments ma
+    JOIN public.messages m ON (m.id, m.received_at) = (ma.message_id, ma.received_at)
+    JOIN public.mailboxes mb ON mb.id = m.mailbox_id
+    JOIN public.users actor ON actor.id = p_user_id AND actor.enabled
+    WHERE mb.id = p_mailbox_id AND ma.blob_sha256 = p_sha
+      AND NOT m.is_deleted AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
+      AND (mb.user_id = p_user_id OR EXISTS (
+        SELECT 1 FROM public.mailbox_delegates md
+        WHERE md.mailbox_id = mb.id AND md.user_id = p_user_id
+          AND md.permission IN ('read', 'full_access')
+      ))
+  );
+END;
+$$;
+
+-- Source: sql/reducers/mail_deliver_attributed.sql
+
+CREATE OR REPLACE FUNCTION public.mail_deliver_attributed_v2(
+  p_held_group       BIGINT,
+  p_expected_member  BIGINT,
+  p_raw_ref         TEXT,
+  p_message_id      TEXT,
+  p_from_addr       TEXT,
+  p_from_name       TEXT,
+  p_rcpt_addr       TEXT,
+  p_to_addrs        JSONB,
+  p_cc_addrs        JSONB,
+  p_bcc_addrs       JSONB,
+  p_subject         TEXT,
+  p_in_reply_to     TEXT,
+  p_references_hdr  TEXT,
+  p_body_text       TEXT,
+  p_body_html       TEXT,
+  p_size_bytes      BIGINT,
+  p_has_attachments BOOL,
+  p_sent_at         TIMESTAMPTZ,
+  p_spf_result      TEXT,
+  p_dkim_result     TEXT,
+  p_dmarc_result    TEXT,
+  p_spam_score      REAL,
+  p_spam_headers    JSONB,
+  p_vote_response   TEXT,
+  p_crypto_type     TEXT,
+  p_is_external       BOOL,
+  p_sender_display_name TEXT,
+  p_is_name_spoof     BOOL,
+  p_depth           INT,
+  p_list_id         TEXT,
+  p_smime_status        TEXT,
+  p_smime_signer_email  TEXT,
+  p_smime_signer_cn     TEXT,
+  p_smime_issuer_cn     TEXT,
+  p_is_encrypted        BOOLEAN, -- SP1: TRUE = encrypted-at-rest (raw_ref is ciphertext); null the body cols
+  -- Attachment-metadata source: the sender's own message (draft id + its
+  -- received_at) to copy message_attachments rows FROM, onto THIS delivered
+  -- copy's own (message_id, received_at) key. NULL for callers with no such
+  -- source (genuine external-inbound SMTP — no prior message_attachments rows
+  -- exist to copy from; vacation auto-reply / NDR / DSN system messages).
+  p_source_message_id   BIGINT,
+  p_source_received_at  TIMESTAMPTZ,
+  p_source_mailbox_id bigint,
+  p_sender_addr text
+) RETURNS jsonb SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_mailbox         RECORD;
+  v_folder_id       BIGINT;
+  v_inbox_tag_id    BIGINT;
+  v_spam_tag_id     BIGINT;
+  v_message_id      BIGINT;
+  v_received_at     TIMESTAMPTZ;
+  v_thread_id       TEXT;
+  v_imap_uid        BIGINT;
+  v_spam_threshold  REAL := 5.0;
+  v_member          RECORD;
+  v_vacation        RECORD;
+  v_domain          TEXT;
+  v_is_local        BOOL;
+  v_sender_is_internal BOOL;
+  v_send_reply      BOOL;
+  v_reply_text      TEXT;
+  v_reply_html      TEXT;
+  v_is_muted        BOOL := FALSE;
+  v_muted_tag_id    BIGINT;
+  v_is_first_time   BOOL := TRUE;
+  v_group_id        BIGINT;
+  v_member_copy     jsonb;
+  v_leaves          jsonb[] := '{}';
+  v_discard_rule_id bigint;
+  v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+BEGIN
+  IF current_user <> 'setjoin_worker' AND NOT public.rls_caller_is_privileged() THEN
+    RAISE insufficient_privilege USING MESSAGE='Delivery worker required';
+  END IF;
+  -- 1. Resolve the target mailbox (alias → mailbox, or direct mailbox email)
+  SELECT mb.* INTO v_mailbox
+  FROM mailboxes mb
+  JOIN aliases a ON a.mailbox_id = mb.id
+  WHERE lower(a.email) = lower(p_rcpt_addr)
+    AND mailbox_lifecycle_delivery_mode(mb.id) <> 'rejecting';
+
+  IF v_mailbox.id IS NULL THEN
+    -- lower(email) match, index-backed by mailboxes_email_lower_idx: a mailbox
+    -- stored with any uppercase (the unique index is on lower(email), so mixed
+    -- case is allowed) must still be deliverable — case-sensitive '=' left such
+    -- addresses silently undeliverable.
+    SELECT * INTO v_mailbox FROM mailboxes
+    WHERE lower(email) = lower(p_rcpt_addr)
+      AND mailbox_lifecycle_delivery_mode(id) <> 'rejecting';
+  END IF;
+
+  IF v_mailbox.id IS NULL THEN
+    v_domain := split_part(p_rcpt_addr, '@', 2);
+    SELECT mb.* INTO v_mailbox
+    FROM mailboxes mb
+    JOIN domains d ON d.catch_all_mailbox_id = mb.id
+    WHERE lower(d.name) = lower(v_domain)
+      AND mailbox_lifecycle_delivery_mode(mb.id) <> 'rejecting';
+  END IF;
+
+  IF v_mailbox.id IS NULL THEN
+    RAISE EXCEPTION 'no mailbox for %', p_rcpt_addr
+      USING ERRCODE = 'BZ007', HINT = jsonb_build_object('type', 'no_mailbox', 'rcpt', p_rcpt_addr)::TEXT;
+  END IF;
+
+  -- Check group roots as well as leaves, before recursion or a row lock.
+  -- A changed binding is a transaction retry, never a skippable BZ007.
+  IF v_smtp THEN
+    PERFORM public.smtp_submission_assert_target(v_mailbox.domain_id,v_mailbox.id);
+    IF NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+        current_setting('app.smtp_submission_reservation')::jsonb->'routes') r
+       WHERE (r->>'mailbox_id')::bigint=v_mailbox.id
+         AND lower(r->>'addr')=lower(p_rcpt_addr) AND r->>'sender'=lower(p_from_addr)
+         AND (r->>'member')::bigint IS NOT DISTINCT FROM p_expected_member
+    ) THEN
+      RAISE serialization_failure USING MESSAGE='SMTP delivery route changed';
+    END IF;
+  END IF;
+
+  -- Cycle guard: abort if recursion depth exceeds 10 (max nested groups).
+  IF p_depth IS NULL OR p_depth NOT BETWEEN 0 AND 10 THEN
+    RAISE EXCEPTION 'delivery_loop: distribution group nesting exceeded max depth';
+  END IF;
+
+  -- 1a. Distribution group expansion (detected via satellite table, not type enum)
+  SELECT id INTO v_group_id FROM distribution_groups WHERE mailbox_id = v_mailbox.id;
+
+  IF p_expected_member IS NOT NULL AND v_mailbox.id IS DISTINCT FROM p_expected_member THEN
+    RAISE serialization_failure USING MESSAGE='Group member binding changed';
+  END IF;
+  IF p_held_group IS NOT NULL AND p_expected_member IS NULL
+     AND v_group_id IS DISTINCT FROM p_held_group THEN
+    RAISE EXCEPTION 'held group delivery target changed' USING ERRCODE = 'BZ108';
+  END IF;
+
+  IF v_group_id IS NOT NULL THEN
+    FOR v_member IN
+      SELECT m.mailbox_id AS id FROM expand_group(v_group_id) m ORDER BY m.mailbox_id
+    LOOP
+      -- Skip only a missing or over-quota mailbox. Journal failures and other
+      -- unexpected errors must roll back the entire group delivery.
+      BEGIN
+        -- Deliver individually to each member's primary email
+        v_member_copy := public.mail_deliver_attributed_v2(
+          p_held_group, v_member.id,
+          p_raw_ref, p_message_id, p_from_addr, p_from_name,
+          (SELECT email FROM mailboxes WHERE id = v_member.id),
+          p_to_addrs, p_cc_addrs, '[]'::JSONB, p_subject,
+          p_in_reply_to, p_references_hdr, p_body_text, p_body_html,
+          p_size_bytes, p_has_attachments, p_sent_at,
+          p_spf_result, p_dkim_result, p_dmarc_result,
+          p_spam_score, p_spam_headers,
+          p_vote_response, p_crypto_type,
+          p_is_external, p_sender_display_name, p_is_name_spoof,
+          p_depth + 1, p_list_id,
+          p_smime_status, p_smime_signer_email, p_smime_signer_cn, p_smime_issuer_cn,
+          -- SP1: thread encrypted-at-rest flag through to each member copy. Omitting it
+          -- defaulted FALSE → members kept CLEARTEXT body cols even when the send was
+          -- encrypted (raw_ref ciphertext but plaintext-at-rest body cache leak).
+          p_is_encrypted => p_is_encrypted,
+          -- Thread the attachment-metadata source through group fan-out too, so a
+          -- distribution-group send with attachments doesn't regress the same way.
+          p_source_message_id => p_source_message_id,
+          p_source_received_at => p_source_received_at,
+          p_source_mailbox_id => p_source_mailbox_id, p_sender_addr => p_sender_addr
+        );
+        IF v_member_copy->>'outcome' = 'expanded' THEN
+          v_leaves := v_leaves || ARRAY(SELECT jsonb_array_elements(v_member_copy->'leaves'));
+        ELSE
+          v_leaves := array_append(v_leaves, v_member_copy);
+        END IF;
+      EXCEPTION WHEN SQLSTATE 'BZ001' OR SQLSTATE 'BZ007' THEN
+        RAISE WARNING 'distribution group % fan-out: delivery to member % skipped: %',
+          v_group_id, v_member.id, SQLERRM;
+      END;
+    END LOOP;
+    RETURN jsonb_build_object('outcome','expanded', 'group_id',v_group_id,
+                              'envelope_to',p_rcpt_addr, 'leaves',v_leaves);
+  END IF;
+
+  -- Canonical lock order: mailboxes FOR UPDATE before check_quota()/tags/messages/journal.
+  PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE serialization_failure USING MESSAGE='Delivery mailbox disappeared';
+  END IF;
+  SELECT mb.* INTO STRICT v_mailbox FROM public.mailboxes mb
+   WHERE mb.id=v_mailbox.id AND mb.domain_id=v_mailbox.domain_id
+     AND mb.user_id IS NOT DISTINCT FROM v_mailbox.user_id
+     AND public.mailbox_lifecycle_delivery_mode(mb.id) <> 'rejecting';
+
+  -- 2. Quota check (advisory early-exit; atomic enforcement at step 7b)
+  IF NOT check_quota(v_mailbox.id, p_size_bytes) THEN
+    RAISE EXCEPTION 'mailbox % is over quota', v_mailbox.id
+      USING ERRCODE = 'BZ001', HINT = jsonb_build_object('type', 'over_quota', 'mailbox_id', v_mailbox.id)::TEXT;
+  END IF;
+
+  -- 3. Spam threshold
+  SELECT (value #>> '{}')::REAL INTO v_spam_threshold
+  FROM system_config WHERE key = 'spam_threshold';
+  v_spam_threshold := coalesce(v_spam_threshold, 5.0);
+
+  -- 4. Target tag (Inbox or Spam) — tag system with exclusivity
+  v_inbox_tag_id := get_tag_id('Inbox', v_mailbox.id);
+  v_spam_tag_id  := get_tag_id('Spam', v_mailbox.id);
+
+  IF v_inbox_tag_id IS NULL THEN
+    RAISE EXCEPTION 'mailbox % has no Inbox tag', v_mailbox.id
+      USING ERRCODE = 'BZ008', HINT = jsonb_build_object('type', 'missing_inbox', 'mailbox_id', v_mailbox.id)::TEXT;
+  END IF;
+
+  IF v_mailbox.spam_folder_enabled
+    AND p_spam_score IS NOT NULL
+    AND p_spam_score >= v_spam_threshold THEN
+    v_folder_id := COALESCE(v_spam_tag_id, v_inbox_tag_id);
+  ELSE
+    v_folder_id := v_inbox_tag_id;
+  END IF;
+
+  -- 5. Thread ID
+  v_thread_id := compute_thread_id(p_message_id, p_in_reply_to, p_references_hdr, v_mailbox.id);
+
+  -- 5b. First-time sender check (skip if feature toggle disabled)
+  -- is_first_time defaults to TRUE; set to FALSE if a prior message from
+  -- the same from_addr exists in this mailbox.
+  IF current_setting('app.skip_external_sender_first_time', true) IS DISTINCT FROM 'true' THEN
+    -- messages.from_addr is stored case-preserved (the gateway does not lowercase it),
+    -- so compare case-insensitively. Comparing stored case vs lower(p_from_addr) made
+    -- every message from a mixed-case sender (e.g. John.Doe@Example.com) look first-time,
+    -- firing the external-sender banner every time and defeating its purpose.
+    v_is_first_time := NOT EXISTS(
+      SELECT 1 FROM messages
+      WHERE mailbox_id = v_mailbox.id
+        AND lower(from_addr) = lower(p_from_addr)
+      LIMIT 1
+    );
+  END IF;
+
+  -- 5a. Mute / Ignore Conversation (Gmail "Mute"): a muted thread carries the
+  -- Muted tag on ≥1 of its messages, applied via Email/set or the mute_thread
+  -- rule action in rule_engine.sql. A reply to such a thread skips the Inbox
+  -- (auto-archived — step 7 tags it Muted only, no Inbox location), so the
+  -- conversation stays quiet but remains in All Mail / search.
+  v_muted_tag_id := get_tag_id('Muted', v_mailbox.id);
+  IF v_muted_tag_id IS NOT NULL THEN
+    v_is_muted := EXISTS(
+      SELECT 1 FROM message_tags mt
+      JOIN tags t ON t.id = mt.tag_id
+      JOIN messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
+      WHERE m.thread_id = v_thread_id
+        AND m.mailbox_id = v_mailbox.id
+        AND t.name = 'Muted'
+    );
+
+    -- Breakout: an explicit To/Cc recipient overrides the mute (the reply is
+    -- directed at this user, so it should reach the Inbox).
+    IF v_is_muted AND EXISTS (
+      SELECT 1 FROM jsonb_array_elements(COALESCE(p_to_addrs, '[]'::jsonb)) AS elem
+      WHERE lower(btrim(elem->>'email')) = lower(btrim(p_rcpt_addr))
+      UNION ALL
+      SELECT 1 FROM jsonb_array_elements(COALESCE(p_cc_addrs, '[]'::jsonb)) AS elem
+      WHERE lower(btrim(elem->>'email')) = lower(btrim(p_rcpt_addr))
+    ) THEN
+      v_is_muted := FALSE;
+    END IF;
+  END IF;
+
+  -- 6. IMAP UID
+  v_imap_uid := next_imap_uid_for_tag(v_folder_id);
+
+  -- 7. Insert message (folder_id kept for backward compat, synced by primary tag trigger)
+  INSERT INTO messages (
+    mailbox_id, folder_id,
+    message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs,
+    in_reply_to, references_hdr,
+    body_text, body_html,
+    size_bytes, has_attachments,
+    thread_id, raw_ref, sent_at,
+    spf_result, dkim_result, dmarc_result,
+    spam_score, spam_headers,
+    vote_response, crypto_type,
+    is_external, sender_display_name, sender_addr, is_name_spoof, is_first_time,
+    imap_uid, imap_modseq,
+    held, received_at,
+    list_id,
+    smime_status, smime_signer_email, smime_signer_cn, smime_issuer_cn
+  ) VALUES (
+    v_mailbox.id, v_folder_id,
+    p_message_id, p_subject, p_from_addr, p_from_name,
+    p_to_addrs, p_cc_addrs, '[]'::JSONB,
+    p_in_reply_to, p_references_hdr,
+    -- SP1 encrypted-at-rest: store NO cleartext for the encrypted recipient copy.
+    -- raw_ref carries the ciphertext; the FTS trigger blanks body_tsv from a NULL
+    -- body_text. subject stays (S/MIME headers are unencrypted).
+    CASE WHEN p_is_encrypted THEN NULL ELSE p_body_text END,
+    CASE WHEN p_is_encrypted THEN NULL ELSE p_body_html END,
+    p_size_bytes, p_has_attachments,
+    v_thread_id, p_raw_ref, p_sent_at,
+    p_spf_result, p_dkim_result, p_dmarc_result,
+    p_spam_score, p_spam_headers,
+    -- SP1: tie the at-rest crypto discriminator to the SAME flag that nulls the
+    -- body cols (p_is_encrypted) so they can never diverge. Without this the
+    -- encrypted recipient copy stored body=NULL but crypto_type=NULL, and the
+    -- decrypt-on-read gate (mail_decrypt.go: cryptoType=='smime-encrypted') +
+    -- the V029 FTS guard both silently skipped it → blank, unreadable mail.
+    -- When NOT encrypted, preserve the inbound-detected p_crypto_type.
+    p_vote_response, CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE p_crypto_type END,
+    p_is_external, p_sender_display_name, p_sender_addr, p_is_name_spoof, v_is_first_time,
+    v_imap_uid, COALESCE(v_mailbox.jmap_email_state, 0) + 2,
+    v_mailbox.litigation_hold, now(),
+    normalize_list_id(p_list_id),
+    p_smime_status, p_smime_signer_email, p_smime_signer_cn, p_smime_issuer_cn
+  ) RETURNING id, received_at INTO v_message_id, v_received_at;
+
+  -- 7a. Add tag (trigger enforces location exclusivity and updates counters)
+  IF v_is_muted THEN
+    -- No location tag → All Mail only; add Muted label for tracking
+    PERFORM tag_message(v_message_id, now()::TIMESTAMPTZ, 'Muted', v_mailbox.id, 'deliver', FALSE);
+  ELSE
+    PERFORM tag_message(v_message_id, now()::TIMESTAMPTZ,
+      CASE WHEN v_folder_id = v_spam_tag_id THEN 'Spam' ELSE 'Inbox' END,
+      v_mailbox.id, 'deliver', TRUE);
+
+    -- Focused/Other split: only for a message that actually landed in Inbox
+    -- (not Spam). classify_focus (deterministic, first-match-wins) decides; a
+    -- TRUE verdict adds the 'Other' tag (absence = Focused). The Other tag's
+    -- counters come free from the message_tags counter trigger.
+    IF v_folder_id = v_inbox_tag_id
+       AND classify_focus(v_mailbox.id, p_from_addr, p_is_external, v_is_first_time, p_list_id) THEN
+      PERFORM tag_message(v_message_id, now()::TIMESTAMPTZ, 'Other', v_mailbox.id, 'deliver', FALSE);
+    END IF;
+  END IF;
+
+  -- 7a2. Copy attachment metadata (message_attachments rows) from the source
+  -- message (the sender's own draft) onto THIS delivered copy's own (message_id,
+  -- received_at) key. jmap_email_get / message_to_jmap_email project attachments
+  -- and inlineImages by joining message_attachments on (message_id, received_at)
+  -- per copy — without this, a locally-delivered copy (send() → deliver() for a
+  -- local recipient) carried has_attachments=TRUE but zero message_attachments
+  -- rows: Email/get showed attachments:[] / inlineImages:null and cid: images
+  -- rendered as raw text. Mirrors the copy jmap_email_submission_set already does
+  -- onto the SENT copy. p_source_message_id is NULL for callers with nothing to
+  -- copy from (see the parameter's doc comment above).
+  IF p_source_message_id IS NOT NULL AND p_has_attachments THEN
+    INSERT INTO message_attachments
+      (message_id, received_at, blob_sha256, content_type, filename, content_id, disposition, size_bytes)
+    SELECT v_message_id, v_received_at, ma.blob_sha256, ma.content_type, ma.filename,
+           ma.content_id, ma.disposition, ma.size_bytes
+    FROM message_attachments ma
+    WHERE ma.message_id = p_source_message_id AND ma.received_at = p_source_received_at
+      AND EXISTS (SELECT 1 FROM public.messages src WHERE src.id=ma.message_id
+        AND src.received_at=ma.received_at AND src.mailbox_id=p_source_mailbox_id);
+  END IF;
+
+  -- 7b. Atomic quota enforcement (serialized via row lock, prevents TOCTOU race)
+  UPDATE mailboxes
+  SET used_bytes = used_bytes + p_size_bytes
+  WHERE id = v_mailbox.id
+    AND used_bytes + p_size_bytes <= quota_bytes;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'mailbox % is over quota (needed % bytes, available %)',
+      v_mailbox.id, p_size_bytes,
+      (SELECT quota_bytes - used_bytes FROM mailboxes WHERE id = v_mailbox.id)
+      USING ERRCODE = 'BZ001', HINT = jsonb_build_object('type', 'over_quota', 'mailbox_id', v_mailbox.id)::TEXT;
+  END IF;
+
+  -- 7c. The domain sum already includes the charge from step 7b.
+  DECLARE
+    v_domain_quota BIGINT;
+    v_domain_used  BIGINT;
+  BEGIN
+    SELECT d.quota_bytes, COALESCE(SUM(mb.used_bytes), 0)
+    INTO v_domain_quota, v_domain_used
+    FROM domains d
+    LEFT JOIN mailboxes mb ON mb.domain_id = d.id
+    WHERE d.id = v_mailbox.domain_id
+    GROUP BY d.id, d.quota_bytes;
+
+    IF v_domain_quota IS NOT NULL AND v_domain_used > v_domain_quota THEN
+      RAISE EXCEPTION 'domain % is over quota (needed % bytes, available %)',
+        v_mailbox.domain_id, p_size_bytes,
+        v_domain_quota - v_domain_used + p_size_bytes
+        USING ERRCODE = 'BZ009', HINT = jsonb_build_object('type', 'domain_over_quota', 'domain_id', v_mailbox.domain_id)::TEXT;
+    END IF;
+  END;
+
+  -- 8. Rules (test-isolation GUC only; feature.rules_engine retired in V311)
+  IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+    v_discard_rule_id := public.apply_rules_result(
+      v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL);
+  END IF;
+
+  -- 10. Skip retention tagging for discarded mail. Journal the envelope
+  -- even on discard and let enqueue failures abort the transaction.
+  IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true'
+     AND v_discard_rule_id IS NULL THEN
+    PERFORM tag_retention(v_message_id, v_received_at, v_mailbox.id);
+  END IF;
+  IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
+    PERFORM public.journal_if_policy_matches(
+      p_message_id, p_from_addr, p_rcpt_addr, p_raw_ref,
+      v_mailbox.domain_id, 'inbound'
+    );
+  END IF;
+
+  -- 11. Vacation auto-reply (test-isolation GUC only; feature.vacation retired in V311)
+  IF current_setting('app.skip_vacation', true) IS DISTINCT FROM 'true' THEN
+    SELECT * INTO v_vacation FROM vacation_settings
+    WHERE mailbox_id = v_mailbox.id
+      AND enabled = TRUE
+      AND (start_date IS NULL OR start_date <= CURRENT_DATE)
+      AND (end_date IS NULL OR end_date >= CURRENT_DATE);
+
+    -- RFC 3834: never auto-reply to spam, mailing-list traffic, or a null/empty
+    -- return-path. Auto-replying to spam (almost always a forged third party) is
+    -- backscatter that gets the server blacklisted; list mail must not be answered;
+    -- an empty Return-Path means a bounce/null sender. v_folder_id = v_spam_tag_id
+    -- catches the spam-foldered case; the p_spam_score check also catches a high-spam
+    -- message that stayed in Inbox because spam_folder_enabled is off.
+    IF v_vacation.mailbox_id IS NOT NULL
+       AND v_folder_id IS DISTINCT FROM v_spam_tag_id
+       AND NOT (p_spam_score IS NOT NULL AND p_spam_score >= v_spam_threshold)
+       AND p_list_id IS NULL
+       AND p_from_addr IS NOT NULL AND p_from_addr <> '' THEN
+    -- Rate limit: one reply per sender per day
+    IF NOT EXISTS (
+      SELECT 1 FROM vacation_replies
+      WHERE sender_email = lower(p_from_addr)
+        AND mailbox_id = v_mailbox.id
+        AND replied_at > now() - interval '1 day'
+    ) THEN
+      -- Sender locality (independent of the legacy only_contacts gate): a sender is
+      -- internal when their address is a local mailbox or on a local domain.
+      v_domain := split_part(lower(p_from_addr), '@', 2);
+      SELECT EXISTS(SELECT 1 FROM mailboxes WHERE email = lower(p_from_addr))
+          OR EXISTS(SELECT 1 FROM domains WHERE lower(name) = v_domain AND is_local)
+        INTO v_sender_is_internal;
+
+      -- Decide whether to reply at all.
+      v_send_reply := TRUE;
+
+      -- Legacy only_contacts gate: when set, never reply to non-local senders.
+      IF v_vacation.only_contacts AND NOT v_sender_is_internal THEN
+        v_send_reply := FALSE;
+      END IF;
+
+      -- A5 external-audience gate (only applies to EXTERNAL senders):
+      --   'none'     → never auto-reply to external senders
+      --   'contacts' → reply only when the sender is in the OWNER's address book
+      --   'all'      → reply to every external sender
+      IF v_send_reply AND NOT v_sender_is_internal THEN
+        IF v_vacation.external_audience = 'none' THEN
+          v_send_reply := FALSE;
+        ELSIF v_vacation.external_audience = 'contacts' THEN
+          v_send_reply := EXISTS (
+            SELECT 1
+            FROM contacts c
+            JOIN addressbooks ab ON ab.id = c.addressbook_id
+            WHERE ab.mailbox_id = v_mailbox.id
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(c.emails) e
+                WHERE lower(e->>'address') = lower(p_from_addr)
+              )
+          );
+        END IF;
+        -- 'all' leaves v_send_reply = TRUE.
+      END IF;
+
+      IF v_send_reply THEN
+        -- Body selection: external sender uses the external body when present;
+        -- internal senders (and a blank external body) fall back to the internal body.
+        IF v_sender_is_internal OR v_vacation.body_external IS NULL THEN
+          v_reply_text := COALESCE(v_vacation.body_text, '');
+          v_reply_html := COALESCE(v_vacation.body_html, v_vacation.body_text);
+        ELSE
+          v_reply_text := COALESCE(v_vacation.body_external, '');
+          v_reply_html := COALESCE(v_vacation.body_external_html, v_vacation.body_external);
+        END IF;
+
+        -- Claim before recursion so two local auto-responders cannot keep
+        -- sending to one another. A failed send rolls back the claim too.
+        INSERT INTO vacation_replies (sender_email, mailbox_id, vacation_start, replied_at)
+        VALUES (lower(p_from_addr), v_mailbox.id, COALESCE(v_vacation.start_date, CURRENT_DATE), now())
+        ON CONFLICT (sender_email, mailbox_id, vacation_start) DO UPDATE SET replied_at = now();
+
+        PERFORM send(
+          NULL, v_mailbox.id, 'internal://vacation-reply',
+          '<vacation-' || v_mailbox.id || '-' || extract(epoch from now())::bigint || '@mailserver>',
+          v_mailbox.email,
+          jsonb_build_array(jsonb_build_object('email', lower(p_from_addr))),
+          '[]'::jsonb, '[]'::jsonb,
+          coalesce(v_vacation.subject, 'Out of office'),
+          p_message_id, '',
+          v_reply_text,
+          v_reply_html,
+          0, FALSE, NULL
+        );
+      END IF;
+    END IF;
+  END IF;
+  END IF; -- app.skip_vacation
+
+  -- 12. Trace
+  PERFORM trace(p_message_id, 'received', p_from_addr, p_rcpt_addr,
+    NULL, jsonb_build_object('mailbox_id', v_mailbox.id, 'spam_score', p_spam_score));
+
+  -- 13. Notify & 14. Push intent: skip if an inbound rule 'discard'ed the message
+  --     at step 8 (delete_draft_message already emitted the precise 'destroyed' delta).
+  IF EXISTS (
+    SELECT 1 FROM messages
+     WHERE id = v_message_id
+       AND received_at = v_received_at
+       AND mailbox_id = v_mailbox.id
+  ) IS DISTINCT FROM (v_discard_rule_id IS NULL) THEN
+    RAISE serialization_failure USING MESSAGE='Delivery result and message presence disagree';
+  END IF;
+  IF v_discard_rule_id IS NULL THEN
+    IF v_smtp THEN
+      PERFORM set_config('app.smtp_submission_creates',
+        (current_setting('app.smtp_submission_creates')::jsonb || jsonb_build_object(
+          'mailbox_id',v_mailbox.id,'message_id',v_message_id,'received_at',v_received_at))::text,true);
+    END IF;
+    PERFORM notify_state_change(v_mailbox.id, v_folder_id, v_message_id, 'created');
+
+    -- 14. Push intent (QoL #9): enqueue for the mail-push worker when the feature is
+    -- ON, the message did not land in Spam, and the thread isn't muted. The worker
+    -- (pushjobs) re-checks push_should_notify (prefs / VIP / DND) before dispatching
+    -- — this is only the cheap in-txn enqueue. Idempotent per delivered row via
+    -- UNIQUE (mailbox_id, message_id).
+    IF v_folder_id IS DISTINCT FROM v_spam_tag_id
+       AND NOT v_is_muted THEN
+      INSERT INTO push_intents (mailbox_id, message_id, received_at)
+      VALUES (v_mailbox.id, v_message_id, v_received_at)
+      ON CONFLICT (mailbox_id, message_id) DO NOTHING;
+    END IF;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'outcome', CASE WHEN v_discard_rule_id IS NULL THEN 'delivered' ELSE 'discarded' END,
+    'envelope_to', p_rcpt_addr,
+    'subject_user_id', v_mailbox.user_id, 'subject_mailbox_id', v_mailbox.id,
+    'message_id', CASE WHEN v_discard_rule_id IS NULL THEN v_message_id END,
+    'received_at', CASE WHEN v_discard_rule_id IS NULL THEN v_received_at END,
+    'discard', CASE WHEN v_discard_rule_id IS NOT NULL THEN jsonb_build_object(
+      'rule_id', v_discard_rule_id, 'message_id', v_message_id, 'received_at', v_received_at) END);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/mail_external_approval_decide.sql
+
+CREATE OR REPLACE FUNCTION mail_external_approval_decide(
+  p_request_id bigint,
+  p_actor      bigint,
+  p_decision   text,
+  p_comment    text
+) RETURNS text
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  v_status text;
+  v_approved_revision bigint;
+  v_submitter bigint;
+  v_p      jsonb;
+  v_sent_id bigint;
+  v_rcpts jsonb;
+  v_recipient jsonb;
+  v_ordinal bigint;
+  v_origin text;
+  v_previous_request text;
+  v_plan jsonb;
+  v_envelope jsonb;
+  v_recipients jsonb;
+  v_mode text;
+  v_mailbox_id bigint;
+BEGIN
+  -- Preserve consumer mismatch semantics without letting an app session
+  -- apply a real mail decision outside the worker transaction.
+  IF NOT public.rls_caller_is_privileged() THEN
+    IF NOT EXISTS (SELECT 1 FROM public.approval_requests
+       WHERE id=p_request_id AND consumer_type='mail.external_send') THEN
+      RAISE EXCEPTION 'approval request does not match mail.external_send' USING ERRCODE='BZ108';
+    END IF;
+    RAISE EXCEPTION 'Mail release requires worker authority' USING ERRCODE='42501';
+  END IF;
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+
+  SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
+   WHERE id = p_request_id AND consumer_type = 'mail.external_send'
+     AND status = v_status AND decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval request does not match mail.external_send' USING ERRCODE = 'BZ108';
+  END IF;
+
+  IF v_status = 'approved' THEN
+    BEGIN
+    IF v_submitter IS DISTINCT FROM (v_p->>'p_user_id')::bigint THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+
+    -- Replay the original submission. p_skip_approval => true bypasses the hold so this
+    -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
+    v_origin := v_p->>'p_webhook_origin';
+    IF v_origin='smtp_submission' THEN
+      -- The approved payload supplies the actual destinations. Publication
+      -- ordinals can differ, and an encrypted replay uses the saved verdict.
+      v_mode := COALESCE(v_p#>>'{authority,mode}','owner');
+      v_mailbox_id := (v_p->>'p_mailbox_id')::bigint;
+      -- Normalize legacy null lists in memory only. Never rewrite evidence.
+      v_p := v_p || jsonb_build_object(
+        'p_to_addrs',COALESCE(NULLIF(v_p->'p_to_addrs','null'::jsonb),'[]'::jsonb),
+        'p_cc_addrs',COALESCE(NULLIF(v_p->'p_cc_addrs','null'::jsonb),'[]'::jsonb),
+        'p_bcc_addrs',COALESCE(NULLIF(v_p->'p_bcc_addrs','null'::jsonb),'[]'::jsonb));
+      IF (v_p->>'p_is_encrypted')::boolean AND v_p#>'{evidence,effective}' IS NOT NULL THEN
+        v_recipients := COALESCE(NULLIF(v_p#>'{evidence,effective,to_addrs}','null'::jsonb),'[]'::jsonb)
+          || COALESCE(NULLIF(v_p#>'{evidence,effective,cc_addrs}','null'::jsonb),'[]'::jsonb)
+          || COALESCE(NULLIF(v_p#>'{evidence,effective,bcc_addrs}','null'::jsonb),'[]'::jsonb);
+      ELSE
+        v_recipients := (v_p->'p_to_addrs') || (v_p->'p_cc_addrs') || (v_p->'p_bcc_addrs');
+      END IF;
+      IF jsonb_array_length(v_recipients)>1000 THEN
+        RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+      END IF;
+      SELECT COALESCE(jsonb_agg(addr->>'email' ORDER BY n),'[]'::jsonb) INTO v_envelope
+        FROM jsonb_array_elements(v_recipients) WITH ORDINALITY AS recipients(addr,n);
+      -- approval_decide already owns the request. Contention and fence
+      -- errors escape the authority handler and undo the decision itself.
+      PERFORM set_config('app.smtp_submission_phase','replay',true);
+      v_plan := public.smtp_submission_reserve(v_submitter,v_mailbox_id,v_p->>'p_from_addr',
+        v_mode,v_envelope,v_p->>'p_raw_ref');
+    END IF;
+    v_rcpts := COALESCE(NULLIF(v_p->'p_webhook_envelope_rcpts','null'::jsonb),
+      COALESCE(v_p->'p_to_addrs','[]'::jsonb)
+        || COALESCE(v_p->'p_cc_addrs','[]'::jsonb)
+        || COALESCE(v_p->'p_bcc_addrs','[]'::jsonb));
+    IF v_origin='smtp_submission' AND (jsonb_typeof(v_rcpts)<>'array' OR v_rcpts='[]'::jsonb
+        OR jsonb_array_length(v_rcpts)>1000) THEN
+      RAISE EXCEPTION 'Invalid envelope' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+    END IF;
+    PERFORM set_config('app.webhook_origin',COALESCE(v_origin,''),true);
+    PERFORM set_config('app.webhook_envelope_rcpts',v_rcpts::text,true);
+    -- Pass only the row handle. send() checks the approved row and original
+    -- mailbox under its lock. Restore the prior context after this one send.
+    -- A failed send aborts this transaction and its local settings together.
+    v_previous_request := current_setting('app.mail_approval_request_id',true);
+    PERFORM set_config('app.mail_approval_request_id',p_request_id::text,true);
+    IF v_p ? 'evidence' THEN
+    v_sent_id := send(
+      (v_p->>'p_user_id')::bigint,
+      (v_p->>'p_mailbox_id')::bigint,
+      v_p->>'p_raw_ref',
+      v_p->>'p_message_id',
+      v_p->>'p_from_addr',
+      v_p->'p_to_addrs',
+      v_p->'p_cc_addrs',
+      v_p->'p_bcc_addrs',
+      v_p->>'p_subject',
+      v_p->>'p_in_reply_to',
+      v_p->>'p_references_hdr',
+      v_p->>'p_body_text',
+      v_p->>'p_body_html',
+      (v_p->>'p_size_bytes')::bigint,
+      (v_p->>'p_has_attachments')::boolean,
+      (v_p->>'p_send_at')::timestamptz,
+      (v_p->>'p_is_encrypted')::boolean,
+      true,                                  -- p_skip_approval: do not re-hold
+      (v_p->>'p_source_message_id')::bigint,
+      (v_p->>'p_source_received_at')::timestamptz,
+      v_p#>>'{authority,mode}',v_p->'evidence'
+    );
+    ELSE
+      -- A pre-upgrade request has no delegated grant generation.
+      IF NOT EXISTS (SELECT 1 FROM public.mailboxes WHERE id=(v_p->>'p_mailbox_id')::bigint
+          AND user_id=v_submitter AND enabled FOR UPDATE) THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+    v_sent_id := send(
+      (v_p->>'p_user_id')::bigint,
+      (v_p->>'p_mailbox_id')::bigint,
+      v_p->>'p_raw_ref',
+      v_p->>'p_message_id',
+      v_p->>'p_from_addr',
+      v_p->'p_to_addrs',
+      v_p->'p_cc_addrs',
+      v_p->'p_bcc_addrs',
+      v_p->>'p_subject',
+      v_p->>'p_in_reply_to',
+      v_p->>'p_references_hdr',
+      v_p->>'p_body_text',
+      v_p->>'p_body_html',
+      (v_p->>'p_size_bytes')::bigint,
+      (v_p->>'p_has_attachments')::boolean,
+      (v_p->>'p_send_at')::timestamptz,
+      (v_p->>'p_is_encrypted')::boolean,
+      true,                                  -- p_skip_approval: do not re-hold
+      (v_p->>'p_source_message_id')::bigint,
+      (v_p->>'p_source_received_at')::timestamptz
+    );
+    END IF;
+    IF v_origin='smtp_submission' THEN
+      IF public.smtp_submission_plan(v_submitter,v_mailbox_id,v_p->>'p_from_addr',v_mode,v_envelope)
+         IS DISTINCT FROM v_plan THEN
+        RAISE serialization_failure USING MESSAGE='SMTP approval routing changed';
+      END IF;
+      PERFORM set_config('app.smtp_submission_reservation','',true);
+      PERFORM set_config('app.smtp_submission_phase','',true);
+    END IF;
+    PERFORM set_config('app.mail_approval_request_id',COALESCE(v_previous_request,''),true);
+
+    IF v_sent_id IS NULL THEN
+      RAISE EXCEPTION 'approved send did not complete' USING ERRCODE = 'BZ108';
+    END IF;
+    IF NOT (v_p ? 'evidence') AND v_origin IN ('smtp_submission','jmap_submission') THEN
+      FOR v_recipient,v_ordinal IN
+        SELECT value,ordinality FROM jsonb_array_elements(v_rcpts) WITH ORDINALITY
+      LOOP
+        PERFORM webhook_mail_committed_publish(
+          v_sent_id,'mail.sent','approval_replay',v_p->>'p_from_addr',
+          CASE WHEN jsonb_typeof(v_recipient)='string' THEN v_recipient #>> '{}'
+               ELSE v_recipient->>'email' END,
+          v_ordinal::integer);
+      END LOOP;
+    END IF;
+
+    EXCEPTION WHEN SQLSTATE 'BZ002' OR SQLSTATE 'BZ003' THEN
+      UPDATE public.approval_requests ar SET status='apply_failed'
+       WHERE ar.id=p_request_id AND ar.consumer_type='mail.external_send'
+         AND ar.status='approved' AND ar.decided_by_user_id=p_actor
+         AND ar.requester_user_id=v_submitter AND ar.revision=v_approved_revision;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Approval state changed' USING ERRCODE='BZ108';
+      END IF;
+      PERFORM public.audit_write(p_actor,'approval_apply_failed','approval_request',p_request_id,NULL,
+        jsonb_build_object('consumer_type','mail.external_send','reason','send_authority_unavailable'),
+        NULL,p_comment,'core');
+      PERFORM public.app_notify('approval_decided',
+        json_build_object('request_id',p_request_id,'status','apply_failed')::text);
+      RETURN 'apply_failed';
+    END;
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'mail.external_send'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor
+       AND ar.requester_user_id=v_submitter AND ar.revision=v_approved_revision;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+    END IF;
+
+    PERFORM audit_write(
+      p_actor, 'approval_applied', 'approval_request', p_request_id,
+      NULL, jsonb_build_object('consumer_type', 'mail.external_send'),
+      NULL, p_comment, 'core'
+    );
+
+    RETURN 'applied';
+  END IF;
+
+  IF v_status = 'denied' THEN
+    -- Notify the sender their message did not go out. Shared NDR helper so the
+    -- expiry sweep (approval_expire_due) can reuse the same path without duplication.
+    PERFORM mail_external_ndr(p_request_id, p_comment);
+  END IF;
+
+  RETURN v_status;
+END;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
+
+-- Source: sql/reducers/mail_submit_identity.sql
+
+CREATE OR REPLACE FUNCTION public.mail_submit_identity(
+  p_user_id bigint, p_mailbox_id bigint, p_from_addr text, p_mode text, p_lock boolean
+) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_actor public.users%ROWTYPE;
+  v_box public.mailboxes%ROWTYPE;
+  v_personal bigint;
+  v_mode text := p_mode;
+  v_selector text := lower(btrim(p_from_addr));
+  v_shared text;
+  v_behalf boolean;
+  v_grant public.mailbox_delegates%ROWTYPE;
+  v_identity jsonb;
+  v_reserved boolean := p_lock AND NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+BEGIN
+  -- SMTP already holds the complete ordered set. Never extend it by
+  -- selecting a newly elected primary or a replacement delegate here.
+  IF p_lock AND NOT v_reserved THEN
+    PERFORM 1 FROM public.users WHERE id=p_user_id FOR SHARE;
+    PERFORM 1 FROM public.mailboxes WHERE id=p_mailbox_id
+      OR (user_id=p_user_id AND is_primary) ORDER BY id FOR UPDATE;
+    PERFORM 1 FROM public.mailbox_lifecycle l JOIN public.mailboxes mb ON mb.id=l.mailbox_id
+      WHERE mb.id=p_mailbox_id OR (mb.user_id=p_user_id AND mb.is_primary)
+      ORDER BY l.mailbox_id FOR SHARE OF l;
+    PERFORM 1 FROM public.mailbox_delegates
+      WHERE mailbox_id=p_mailbox_id AND user_id=p_user_id ORDER BY permission FOR SHARE;
+    PERFORM 1 FROM public.aliases a JOIN public.mailboxes m ON m.id=a.mailbox_id
+      WHERE lower(a.email)=v_selector AND (a.mailbox_id=p_mailbox_id
+        OR (m.user_id=p_user_id AND m.is_primary)) FOR SHARE OF a;
+  END IF;
+  SELECT * INTO v_actor FROM public.users WHERE id=p_user_id AND enabled;
+  SELECT * INTO v_box FROM public.mailboxes WHERE id=p_mailbox_id AND enabled
+    AND public.mailbox_lifecycle_access_allowed(id);
+  IF v_actor.id IS NULL OR v_box.id IS NULL THEN
+    RAISE EXCEPTION 'Mailbox unavailable' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
+  END IF;
+  IF NULLIF(v_selector,'') IS NULL OR v_selector ~ '[[:cntrl:]]' OR p_from_addr<>btrim(p_from_addr) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  SELECT id INTO v_personal FROM public.mailboxes WHERE user_id=p_user_id AND is_primary
+    AND enabled AND public.mailbox_lifecycle_access_allowed(id);
+  IF lower(v_box.email)=v_selector THEN
+    v_shared := v_box.email;
+  ELSE
+    SELECT email INTO v_shared FROM public.aliases WHERE mailbox_id=p_mailbox_id AND lower(email)=v_selector;
+  END IF;
+  IF v_box.user_id=p_user_id THEN
+    IF v_shared IS NULL OR COALESCE(v_mode,'owner') <> 'owner' THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+    v_mode := 'owner';
+  ELSE
+    v_behalf := lower(v_actor.email)=v_selector OR EXISTS (
+      SELECT 1 FROM public.aliases WHERE mailbox_id=v_personal AND lower(email)=v_selector);
+    IF (p_mode IS NOT NULL AND p_mode NOT IN ('send_as','send_on_behalf'))
+       OR (v_shared IS NOT NULL AND v_behalf) THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+    -- Select one grant before validating the selector. Replays supply the
+    -- recorded mode and compare the entire authority, including grant_instance.
+    SELECT * INTO v_grant FROM public.mailbox_delegates d
+    WHERE d.mailbox_id=p_mailbox_id AND d.user_id=p_user_id
+      AND d.permission IN ('send_as','send_on_behalf')
+      AND (p_mode IS NULL OR d.permission=p_mode)
+    ORDER BY CASE d.permission WHEN 'send_as' THEN 0 ELSE 1 END
+    LIMIT 1;
+    v_mode := v_grant.permission;
+    IF v_grant.grant_instance IS NULL
+       OR (v_mode='send_as' AND v_shared IS NULL)
+       OR (v_mode='send_on_behalf' AND (v_behalf IS NOT TRUE OR v_shared IS NOT NULL))
+       OR (v_personal IS NULL AND public.mail_sent_policy(v_box,v_mode) <> 'shared_only') THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+  END IF;
+  v_identity := jsonb_build_object('actor_user_id',p_user_id,'submission_mailbox_id',p_mailbox_id,
+    'personal_mailbox_id',v_personal,'mode',v_mode,'permission',v_grant.permission,
+    'grant_instance',v_grant.grant_instance,'authorized_from',v_selector,'envelope_from',v_selector,
+    'wire_from',CASE WHEN v_mode='send_on_behalf' THEN v_box.email ELSE v_shared END,
+    'wire_from_name',CASE WHEN v_mode='owner' THEN v_actor.display_name
+                          ELSE COALESCE(NULLIF(btrim(v_box.display_name),''),v_box.email) END,
+    'sender_addr',CASE WHEN v_mode='send_on_behalf' THEN v_actor.email END);
+  IF v_reserved THEN
+    IF v_identity IS DISTINCT FROM
+       NULLIF(current_setting('app.smtp_submission_reservation',true),'')::jsonb->'authority' THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission identity changed';
+    END IF;
+    PERFORM public.smtp_submission_assert_target(v_box.domain_id,p_mailbox_id);
+    IF v_personal IS NOT NULL AND v_personal<>p_mailbox_id THEN
+      PERFORM public.smtp_submission_assert_target(
+        (SELECT domain_id FROM public.mailboxes WHERE id=v_personal AND user_id=p_user_id AND is_primary),
+        v_personal);
+    END IF;
+  END IF;
+  RETURN v_identity;
+END;
+$$;
+
+-- Source: sql/reducers/meeting_activity_lock.sql
+
+CREATE OR REPLACE FUNCTION public.meeting_activity_lock(
+    p_meeting_id bigint, p_skip_locked boolean DEFAULT false
+) RETURNS boolean
+LANGUAGE plpgsql VOLATILE STRICT SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_key bigint := hashtextextended('meeting-activity:' || p_meeting_id::text, 0);
+BEGIN
+    IF p_skip_locked THEN
+        RETURN pg_try_advisory_xact_lock(v_key);
+    END IF;
+    PERFORM pg_advisory_xact_lock(v_key);
+    RETURN true;
+END;
+$$;
+
+-- Source: sql/reducers/meeting_breakout.sql
+
+CREATE OR REPLACE FUNCTION meeting_breakout_open(
+    p_user_id bigint, p_meeting_id bigint, p_count int,
+    p_titles text[] DEFAULT NULL, p_auto_assign boolean DEFAULT false
+) RETURNS jsonb AS $$
+DECLARE
+    v_state text; v_i int; v_row RECORD; v_out jsonb := '[]'::jsonb;
+    v_member RECORD; v_slot int := 0; v_ids bigint[] := '{}';
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    -- E5: the meetings-row lock (B2 genre) — serializes open/assign/close per
+    -- meeting. Without it two concurrent opens race the partial unique index
+    -- (loser = 23505 → 500, not BZ201) and close-all ∥ assign can commit an
+    -- assignment onto a just-closed row. Do not "simplify" this away.
+    SELECT state INTO v_state FROM meetings WHERE id = p_meeting_id FOR UPDATE;
+    IF v_state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+    IF p_count IS NULL OR p_count < 1 OR p_count > 20 THEN
+        RAISE EXCEPTION 'breakout count must be 1..20'
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments"}';
+    END IF;
+    IF EXISTS (SELECT 1 FROM meeting_breakouts WHERE meeting_id = p_meeting_id AND state = 'open') THEN
+        PERFORM raise_breakout_invalid();
+    END IF;
+    FOR v_i IN 1..p_count LOOP
+        INSERT INTO meeting_breakouts (meeting_id, idx, title)
+        VALUES (p_meeting_id, v_i,
+                NULLIF(trim(p_titles[v_i]), ''))  -- D5: NULL = client-rendered i18n default (meet.breakouts.defaultName)
+        RETURNING id, idx, title, room_name INTO v_row;
+        v_out := v_out || jsonb_build_object('breakoutId', v_row.id, 'idx', v_row.idx,
+                                             'title', v_row.title, 'roomName', v_row.room_name);
+        v_ids := v_ids || v_row.id;
+    END LOOP;
+    PERFORM notify_meet_state(p_meeting_id, 'breakout_opened',
+                               jsonb_build_object('count', p_count));
+    IF p_auto_assign THEN
+        -- round-robin over current live, non-banned MEMBERS only (D7:
+        -- host/cohost roam; guests are unassignable by construction here —
+        -- role='member' excludes them).
+        FOR v_member IN
+            SELECT user_id, identity FROM meeting_participants
+             WHERE meeting_id = p_meeting_id AND role = 'member'
+               AND banned_at IS NULL AND left_at IS NULL AND user_id IS NOT NULL
+             ORDER BY id
+        LOOP
+            UPDATE meeting_participants SET breakout_id = v_ids[(v_slot % p_count) + 1]
+             WHERE meeting_id = p_meeting_id AND user_id = v_member.user_id;
+            PERFORM notify_meet_state(p_meeting_id, 'breakout_assigned',
+                jsonb_build_object('identity', v_member.identity,
+                                   'breakoutId', v_ids[(v_slot % p_count) + 1]));
+            v_slot := v_slot + 1;
+        END LOOP;
+    END IF;
+    RETURN v_out;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_breakout_assign(
+    p_user_id bigint, p_meeting_id bigint, p_target_user_id bigint, p_breakout_id bigint
+) RETURNS text AS $$
+DECLARE
+    v_target RECORD; v_current_room text; v_parent uuid;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    -- E5: same meetings-row FOR UPDATE as open/close — the three serialize.
+    SELECT room_name INTO v_parent FROM meetings WHERE id = p_meeting_id AND state <> 'ended'
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+    -- target: a live, non-banned, PRESENT MEMBER-kind participant (u:-identity
+    -- ⇒ never a guest; left_at IS NULL matches the auto-assign arm — E6a:
+    -- assigning a departed participant is deliberately not allowed).
+    -- Anti-oracle: every failure is the same BZ201.
+    SELECT p.id, p.identity, p.breakout_id INTO v_target
+      FROM meeting_participants p
+     WHERE p.meeting_id = p_meeting_id AND p.user_id = p_target_user_id
+       AND p.banned_at IS NULL AND p.left_at IS NULL AND p.identity LIKE 'u:%';
+    IF NOT FOUND THEN PERFORM raise_breakout_invalid(); END IF;
+    IF p_breakout_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM meeting_breakouts
+         WHERE id = p_breakout_id AND meeting_id = p_meeting_id AND state = 'open'
+    ) THEN PERFORM raise_breakout_invalid(); END IF;
+
+    -- CURRENT room (pre-move): the F1 contract — Go evicts from where the
+    -- target actually is, so their client re-runs the join choreography.
+    SELECT COALESCE(
+        (SELECT b.room_name::text FROM meeting_breakouts b
+          WHERE b.id = v_target.breakout_id AND b.state = 'open'),
+        v_parent::text) INTO v_current_room;
+
+    UPDATE meeting_participants SET breakout_id = p_breakout_id WHERE id = v_target.id;
+    PERFORM notify_meet_state(p_meeting_id, 'breakout_assigned',
+        jsonb_build_object('identity', v_target.identity, 'breakoutId', p_breakout_id));
+    RETURN v_current_room;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_breakout_close(
+    p_user_id bigint, p_meeting_id bigint
+) RETURNS jsonb AS $$
+DECLARE
+    v_out jsonb;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    -- E5: same meetings-row lock as open/assign — a close-all cannot race an
+    -- in-flight assign for this meeting (close-all ∥ assign cannot commit an
+    -- assignment onto a just-closed row).
+    PERFORM 1 FROM meetings WHERE id = p_meeting_id FOR UPDATE;
+
+    SELECT COALESCE(jsonb_agg(room_name), '[]'::jsonb) INTO v_out
+      FROM meeting_breakouts WHERE meeting_id = p_meeting_id AND state = 'open';
+
+    UPDATE meeting_breakouts SET state = 'closed', closed_at = now()
+     WHERE meeting_id = p_meeting_id AND state = 'open';
+    IF v_out <> '[]'::jsonb THEN
+        UPDATE meeting_participants SET breakout_id = NULL
+         WHERE meeting_id = p_meeting_id AND breakout_id IS NOT NULL;
+        PERFORM notify_meet_state(p_meeting_id, 'breakout_closed', NULL);
+    END IF;
+    RETURN v_out;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_breakout_join(
+    p_user_id bigint, p_meeting_id bigint, p_breakout_id bigint DEFAULT NULL
+) RETURNS jsonb AS $$
+DECLARE
+    v_meeting   RECORD;
+    v_identity  text := 'u:' || p_user_id;
+    v_part      RECORD;
+    v_name      text;
+    v_ttl       int;
+    v_room      uuid;
+    v_recording boolean;
+BEGIN
+    IF is_guest_account(p_user_id) THEN
+        -- A breakout JWT can outlive this transaction, so share-lock the guest
+        -- lifecycle row exactly like meeting_join before returning a grant.
+        PERFORM guest_require_grantable(p_user_id);
+        PERFORM guest_require_meet_ready(p_user_id);
+        IF NOT check_user_app_entitlement(p_user_id, 'meet') THEN
+            RAISE EXCEPTION 'not available to guest accounts'
+                USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+        END IF;
+    END IF;
+
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    SELECT id, room_name, state, scheduled_end INTO v_meeting
+      FROM meetings WHERE id = p_meeting_id;
+    IF NOT FOUND OR v_meeting.state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+
+    -- A historical participant row is not durable guest authority. Breakout
+    -- re-mints (including p_breakout_id=NULL for the main room) must use the
+    -- same live scope as meeting_join: current channel membership, ownership,
+    -- or an admitted authenticated knock.
+    IF is_guest_account(p_user_id)
+       AND NOT meeting_guest_join_allowed(p_user_id, p_meeting_id) THEN
+        RAISE EXCEPTION 'not available to guest accounts'
+            USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+    END IF;
+
+    SELECT role, banned_at, breakout_id INTO v_part
+      FROM meeting_participants WHERE meeting_id = p_meeting_id AND identity = v_identity;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'participant % not found in meeting %', v_identity, p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
+    END IF;
+    IF v_part.banned_at IS NOT NULL THEN
+        RAISE EXCEPTION 'participant % is banned from meeting %', v_identity, p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden","detail":"kicked; awaiting host re-admit"}';
+    END IF;
+
+    IF v_part.role IN ('host', 'cohost') THEN
+        -- roams: any open breakout (validated) or NULL (main).
+        IF p_breakout_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM meeting_breakouts
+             WHERE id = p_breakout_id AND meeting_id = p_meeting_id AND state = 'open'
+        ) THEN PERFORM raise_breakout_invalid(); END IF;
+    ELSE
+        -- member: only their OWN assignment is joinable (anti-oracle, F13).
+        IF p_breakout_id IS DISTINCT FROM v_part.breakout_id THEN
+            PERFORM raise_breakout_invalid();
+        END IF;
+    END IF;
+
+    IF p_breakout_id IS NOT NULL THEN
+        SELECT room_name INTO v_room FROM meeting_breakouts
+         WHERE id = p_breakout_id AND meeting_id = p_meeting_id AND state = 'open';
+        IF NOT FOUND THEN PERFORM raise_breakout_invalid(); END IF;
+        v_recording := false; -- DN4: breakouts are never recorded
+    ELSE
+        v_room := v_meeting.room_name;
+        v_recording := meeting_recording_active(p_meeting_id);
+    END IF;
+
+    SELECT display_name INTO v_name FROM users WHERE id = p_user_id;
+    v_ttl := LEAST(14400, extract(epoch from (
+        COALESCE(v_meeting.scheduled_end, now() + interval '4 hours')
+        + interval '1 hour' - now()))::int);
+    IF v_ttl < 900 THEN
+        v_ttl := 900;
+    END IF;
+    v_ttl := identity_media_mint_fence(
+        p_user_id,v_room::text,v_identity,v_ttl
+    );
+
+    RETURN jsonb_build_object(
+        'room', v_room,
+        'identity', v_identity,
+        'name', COALESCE(v_name, 'User'),
+        'role', v_part.role,
+        'canPublish', true,
+        'canSubscribe', true,
+        'canPublishData', true,
+        'roomAdmin', v_part.role IN ('host', 'cohost'),
+        'hidden', false,
+        'external', is_guest_account(p_user_id),
+        'ttlSeconds', v_ttl,
+        'recordingActive', v_recording
+    );
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/meeting_control.sql
+
+CREATE OR REPLACE FUNCTION meeting_lock(
+    p_user_id bigint, p_meeting_id bigint, p_locked boolean
+) RETURNS void AS $$
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    UPDATE meetings SET locked = p_locked WHERE id = p_meeting_id;
+    PERFORM notify_meet_state(p_meeting_id, 'meeting_state', jsonb_build_object('locked', p_locked));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_set_guest_allowed(
+    p_user_id bigint, p_meeting_id bigint, p_guest_allowed boolean
+) RETURNS void AS $$
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    UPDATE meetings
+       SET settings = jsonb_set(settings, '{guestAllowed}', to_jsonb(COALESCE(p_guest_allowed, false)))
+     WHERE id = p_meeting_id;
+    PERFORM notify_meet_state(p_meeting_id, 'meeting_state',
+                               jsonb_build_object('guestAllowed', p_guest_allowed));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_captions_set(
+    p_user_id bigint, p_meeting_id bigint, p_on boolean
+) RETURNS jsonb AS $$
+DECLARE
+    v_room_name uuid;
+    v_state     text;
+    v_settings  jsonb;
+    v_was_on    boolean;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+
+    SELECT room_name, state, settings INTO v_room_name, v_state, v_settings
+      FROM meetings WHERE id = p_meeting_id FOR UPDATE;
+    IF v_state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+
+    v_was_on := COALESCE((v_settings ->> 'captionsOn')::boolean, false);
+    IF v_was_on = COALESCE(p_on, false) THEN
+        RETURN NULL;
+    END IF;
+
+    IF p_on THEN
+        UPDATE meetings
+           SET settings = jsonb_set(
+                 jsonb_set(settings, '{captionsOn}', 'true'),
+                 '{captionsSince}', to_jsonb(clock_timestamp()))
+         WHERE id = p_meeting_id;
+        PERFORM notify_meet_state(p_meeting_id, 'captions_state',
+            jsonb_build_object('on', true, 'botIdentity', 'cc:' || p_meeting_id));
+        RETURN jsonb_build_object(
+            'room', v_room_name,
+            'identity', 'cc:' || p_meeting_id,
+            'name', 'Captions',
+            'role', 'bot',
+            'canPublish', false,
+            'canSubscribe', true,
+            'canPublishData', true,
+            'roomAdmin', false,
+            'hidden', false,
+            'ttlSeconds', 14400,
+            'recordingActive', false
+        );
+    ELSE
+        UPDATE meetings
+           SET settings = jsonb_set(settings, '{captionsOn}', 'false')
+         WHERE id = p_meeting_id;
+        PERFORM notify_meet_state(p_meeting_id, 'captions_state',
+            jsonb_build_object('on', false, 'botIdentity', 'cc:' || p_meeting_id));
+        RETURN NULL;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_set_role(
+    p_user_id bigint, p_meeting_id bigint, p_identity text, p_role text
+) RETURNS void AS $$
+DECLARE
+    v_role           text;
+    v_state          text;
+    v_target_user_id bigint;
+BEGIN
+    -- floor (host or cohost) via the shared authorize-preamble, then the
+    -- STRICTER host-only requirement this action needs (role transfer is
+    -- host-exclusive, unlike lock/guest-access/captions/kick above).
+    v_role := meeting_require_authority(p_meeting_id, p_user_id);
+    IF v_role <> 'host' THEN
+        RAISE EXCEPTION 'host authority required to set participant role in meeting %', p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
+    END IF;
+    SELECT state INTO v_state FROM meetings WHERE id = p_meeting_id;
+    IF v_state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+    IF p_role NOT IN ('cohost', 'member') THEN
+        RAISE EXCEPTION 'invalid role %', p_role
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"role must be cohost or member"}';
+    END IF;
+    IF p_identity !~ '^u:[0-9]+$' THEN
+        RAISE EXCEPTION 'guests cannot be promoted (identity %)', p_identity
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"target must be a member identity"}';
+    END IF;
+
+    BEGIN
+        v_target_user_id := substring(p_identity from 3)::bigint;
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        RAISE EXCEPTION 'invalid member identity %', p_identity
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"target must be a member identity"}';
+    END;
+    -- Guest G3: every role mutation can clear banned_at, so every guest target
+    -- must still be active and Meet-entitled. allow_meet_host is narrower: it
+    -- gates promotion to cohost in somebody else's meeting, while member
+    -- demotion/re-admit remains available without that profile permission.
+    IF is_guest_account(v_target_user_id) THEN
+        PERFORM guest_require_grantable(v_target_user_id);
+        IF NOT check_user_app_entitlement(v_target_user_id, 'meet') THEN
+            RAISE EXCEPTION 'not available to guest accounts'
+                USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+        END IF;
+        IF p_role = 'cohost'
+           AND NOT guest_profile_flag(v_target_user_id, 'allow_meet_host') THEN
+            RAISE EXCEPTION 'not available to guest accounts'
+                USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+        END IF;
+    END IF;
+
+    -- Guest lifecycle locks precede meeting activity. Recheck both host
+    -- authority and meeting state after a wait behind an end or demotion.
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    IF meeting_require_authority(p_meeting_id, p_user_id) <> 'host' THEN
+        RAISE EXCEPTION 'host authority required to set participant role in meeting %', p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM meetings WHERE id = p_meeting_id AND state <> 'ended') THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+    UPDATE meeting_participants
+       SET role = p_role, banned_at = NULL
+     WHERE meeting_id = p_meeting_id AND identity = p_identity;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'participant % not found in meeting %', p_identity, p_meeting_id
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"participant not found"}';
+    END IF;
+
+    PERFORM notify_meet_state(p_meeting_id, 'participant_role',
+                               jsonb_build_object('identity', p_identity, 'role', p_role));
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_kick(
+    p_user_id bigint, p_meeting_id bigint, p_identity text
+) RETURNS text AS $$
+DECLARE
+    v_target_breakout bigint; v_current_room text; v_parent uuid;
+    v_removed_channel bigint; v_removed_user bigint; v_removed_role text;
+    v_kicked_user bigint; v_bound_space bigint;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+
+    SELECT room_name INTO v_parent FROM meetings WHERE id = p_meeting_id;
+
+    -- resolve the target's CURRENT (pre-move) room BEFORE the UPDATE below
+    -- clears breakout_id — the meeting_breakout_assign COALESCE shape (F1:
+    -- Go must evict from where the target actually is, main or a child).
+    SELECT breakout_id INTO v_target_breakout
+      FROM meeting_participants WHERE meeting_id = p_meeting_id AND identity = p_identity;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'participant % not found in meeting %', p_identity, p_meeting_id
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"participant not found"}';
+    END IF;
+    SELECT COALESCE(
+        (SELECT b.room_name::text FROM meeting_breakouts b
+          WHERE b.id = v_target_breakout AND b.state = 'open'),
+        v_parent::text) INTO v_current_room;
+
+    -- banned_at is stamped for EVERY identity kind, member and guest alike: it is
+    -- the single marker a kick leaves behind, and meeting_participant_event's
+    -- participant_joined guard reads it to refuse resurrecting a kicked
+    -- participant from a replayed (unordered) LiveKit webhook. Scoping it to u:
+    -- left the guest half of that hole open — a kicked guest's revocation lived
+    -- only in join_requests.state, which the webhook ingest does not consult.
+    -- Every other banned_at consumer (meeting_join, the meeting_set_role and
+    -- meeting_admit re-admit clears, meeting_lobby's member arm) is u:-scoped, so
+    -- stamping guests here is inert everywhere except closing that hole.
+    -- breakout_id is ALSO cleared here (B3): a kick is a full eviction, not a
+    -- move — the target must land back at "main" bookkeeping-wise even
+    -- though they never rejoin without re-admit.
+    UPDATE meeting_participants
+       SET left_at = now(),
+           banned_at = now(),
+           breakout_id = NULL
+     WHERE meeting_id = p_meeting_id AND identity = p_identity;
+
+    IF p_identity LIKE 'g:%' THEN
+        UPDATE meeting_join_requests
+           SET state = 'denied', decided_by = p_user_id, decided_at = now()
+         WHERE meeting_id = p_meeting_id
+           AND id = substring(p_identity FROM 3)::bigint
+           AND state <> 'denied';
+    END IF;
+
+    -- D13: a kicked participant must not keep posting into the meeting's
+    -- bridged chat/polls/Q&A. meeting_join re-inserts membership on re-admit
+    -- + rejoin (meeting_join.sql's ON CONFLICT upsert).
+    --
+    -- V131-gated (pipeline-review confirmation fix): ONLY for a channel
+    -- meeting_create provisioned FOR the meeting (chat_channel_provisioned).
+    -- A huddle bound to a PRE-EXISTING channel/DM (provisioned=false) never
+    -- reaches this DELETE — per V131's invariant, every member of a
+    -- provisioned=false channel is a member who pre-dates the meeting, so
+    -- clearing their membership on kick would strip legitimate access they
+    -- held before the meeting ever existed, permanently (the re-INSERT paths
+    -- in meeting_join/meeting_admit are ALSO provisioned-gated, so nothing
+    -- ever restores it). meeting_join's/meeting_admit's re-insert gate and
+    -- this DELETE's gate must stay symmetric.
+    IF p_identity LIKE 'u:%' THEN
+        WITH removed AS (
+            DELETE FROM chat_channel_members cm
+             USING meetings m
+             WHERE m.id = p_meeting_id AND m.chat_channel_id IS NOT NULL
+               AND m.chat_channel_provisioned
+               AND cm.channel_id = m.chat_channel_id
+               AND cm.user_id = substring(p_identity FROM 3)::bigint
+            RETURNING cm.channel_id, cm.user_id, cm.role
+        )
+        SELECT channel_id, user_id, role INTO v_removed_channel, v_removed_user, v_removed_role FROM removed;
+
+        -- Audit-chain coverage (pipeline review fix): a kick removes chat
+        -- membership straight from chat_channel_members (never routing
+        -- through chat_member_remove), so it bypassed the A4a chain
+        -- entirely. Mirror chat_member_remove's member.remove act shape —
+        -- only when a row was actually removed (a kick on a channel the
+        -- target was never a member of, or a huddle-bound channel they
+        -- never joined per V131, writes nothing).
+        IF v_removed_channel IS NOT NULL THEN
+            PERFORM public.emit_scope_revoked(
+                v_removed_user, 'channel', v_removed_channel, 'meeting_kicked', NULL
+            );
+        END IF;
+        IF v_removed_channel IS NOT NULL
+           AND COALESCE((SELECT enabled FROM feature_toggles
+                         WHERE key = 'feature.chat_compliance'), FALSE) THEN
+            PERFORM chat_access_audit(p_user_id, v_removed_channel, 'member.remove',
+              'member', v_removed_user, NULL,
+              jsonb_build_object('userId', v_removed_user, 'role', v_removed_role), NULL, NULL);
+        END IF;
+        v_kicked_user := substring(p_identity FROM 3)::bigint;
+        FOR v_bound_space IN
+            SELECT s.id
+              FROM public.drive_spaces s
+             WHERE s.meeting_id = p_meeting_id
+                OR (v_removed_channel IS NOT NULL AND s.chat_channel_id = v_removed_channel)
+        LOOP
+            IF NOT public.drive_user_has_space_access(v_kicked_user, v_bound_space) THEN
+                PERFORM public.emit_scope_revoked(
+                    v_kicked_user, 'space', v_bound_space, 'meeting_kicked', NULL
+                );
+            END IF;
+        END LOOP;
+    END IF;
+
+    PERFORM notify_meet_state(p_meeting_id, 'participant_kicked', jsonb_build_object('identity', p_identity));
+    RETURN v_current_room;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION public.meeting_end_transition(
+    p_meeting_id bigint, p_user_id bigint, p_event_at timestamptz
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_room_name  uuid;
+    v_rec_flip   RECORD;
+    v_at         timestamptz := now();
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    IF current_user = 'setjoin_app' AND p_user_id IS DISTINCT FROM
+       NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+        RAISE EXCEPTION 'host authority required to end meeting %', p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
+    END IF;
+    IF current_user = 'setjoin_worker' AND p_user_id IS NULL AND p_event_at IS NOT NULL THEN
+        v_at := p_event_at;
+    ELSIF meeting_require_authority(p_meeting_id, p_user_id) <> 'host' THEN
+        RAISE EXCEPTION 'host authority required to end meeting %', p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden"}';
+    END IF;
+
+    UPDATE meetings SET state = 'ended', ended_at = v_at
+     WHERE id = p_meeting_id AND state <> 'ended'
+    RETURNING room_name INTO v_room_name;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+
+    -- B2 law 1: any in-flight recording flips in the SAME txn — but ONLY a
+    -- row with an egress binding may enter 'stopping' (every convergence leg
+    -- keys on egress_id; an unbound row parked in 'stopping' is a permanent
+    -- wedge — eng E-F2 / plan delta 11). An unbound 'requested' row (Go never
+    -- got as far as StartRoomComposite) goes straight to 'failed', with the
+    -- banner-off push. The end route then calls StopEgress per bound egress
+    -- BEFORE DeleteRoom, and the worker's stop leg sweeps any residue.
+    FOR v_rec_flip IN
+        WITH flipped AS (
+            UPDATE meeting_recordings
+               SET state = CASE WHEN state = 'active' OR egress_id IS NOT NULL
+                                THEN 'stopping' ELSE 'failed' END,
+                   stopped_at = CASE WHEN state = 'requested' AND egress_id IS NULL
+                                     THEN v_at ELSE stopped_at END,
+                   error = CASE WHEN state = 'requested' AND egress_id IS NULL
+                                THEN 'meeting ended before egress bind' ELSE error END
+             WHERE meeting_id = p_meeting_id AND state IN ('requested', 'active')
+             RETURNING id, state
+        )
+        SELECT id FROM flipped WHERE state = 'failed'
+    LOOP
+        PERFORM notify_meet_state(p_meeting_id, 'recording_state',
+            jsonb_build_object('recordingId', v_rec_flip.id, 'state', 'failed'));
+    END LOOP;
+
+    -- B3: close any open breakouts in the SAME txn (law 1: end drops
+    -- everyone — Go's end handler DeleteRooms every child after this commits;
+    -- the worker's child-GC arm is the belt).
+    UPDATE meeting_breakouts SET state = 'closed', closed_at = v_at
+     WHERE meeting_id = p_meeting_id AND state = 'open';
+    IF FOUND THEN
+        UPDATE meeting_participants SET breakout_id = NULL
+         WHERE meeting_id = p_meeting_id AND breakout_id IS NOT NULL;
+        PERFORM notify_meet_state(p_meeting_id, 'breakout_closed', NULL);
+    END IF;
+
+    -- M2 (V265): a live presentation session cannot outlive its meeting —
+    -- the same law-1 same-txn flip the recording arm above makes. CANCELLED
+    -- (not ENDED): the actor is the meeting ending, never a presenter hand
+    -- back, and PREPARING/READY are the cancel arm of the M0 state machine.
+    -- The push rides BEFORE the left_at mass-stamp below (notify_meet_state
+    -- fans out to left_at IS NULL rows — the third end-path ordering bug
+    -- class this file already documents twice).
+    UPDATE meeting_presentations
+       SET status = 'CANCELLED', ended_at = v_at, updated_at = v_at
+     WHERE meeting_id = p_meeting_id
+       AND status IN ('PREPARING','READY','ACTIVE','DEGRADED');
+    IF FOUND THEN
+        PERFORM notify_meet_state(p_meeting_id, 'presentation_state',
+            jsonb_build_object('status', 'CANCELLED'));
+    END IF;
+
+    -- M4 (V266): an in-flight semantic recording cannot outlive its meeting
+    -- either — the same law-1 same-txn flip, the recording arm's shape. The
+    -- segments it never closed stay whatever they truthfully are; the worker
+    -- plane marks them interrupted against the now-terminal recording. The
+    -- push rides before the left_at mass-stamp (the ordering rule above).
+    FOR v_rec_flip IN
+        UPDATE meeting_semantic_recordings
+           SET rec_state = 'stopped', stopped_at = v_at, updated_at = v_at
+         WHERE meeting_id = p_meeting_id AND rec_state = 'active'
+         RETURNING id
+    LOOP
+        PERFORM notify_meet_state(p_meeting_id, 'recording_state',
+            jsonb_build_object('recordingId', v_rec_flip.id, 'state', 'stopped',
+                               'mode', 'semantic'));
+    END LOOP;
+
+    -- M5 (V268): a live local-capture lease cannot outlive its meeting —
+    -- the same law-1 same-txn flip, the revocation/meeting-end stop the
+    -- plan names. The recording stop rode the M4 arm above (same txn); the
+    -- lease flip records WHY it stopped so the capturing device's next
+    -- heartbeat meets the stop fact, never a refreshed deadline.
+    UPDATE meeting_local_capture_leases
+       SET lease_state = 'stopped', stop_reason = 'meeting_ended',
+           stopped_at = v_at, updated_at = v_at
+     WHERE meeting_id = p_meeting_id AND lease_state = 'live';
+
+    -- Emit BEFORE stamping left_at below: notify_meet_state's fan-out
+    -- filters WHERE left_at IS NULL, so firing after the mass-stamp reaches
+    -- zero recipients by construction (the identical ordering bug fixed in
+    -- meeting_participant_event's room_finished arm) — the terminal push
+    -- must go out while the recipient set is still live.
+    PERFORM notify_meet_state(p_meeting_id, 'meeting_state', jsonb_build_object('state', 'ended'));
+
+    -- Expire pending knocks BEFORE the left_at mass-stamp below: the V134
+    -- meeting_join_requests UPDATE policy authorizes via meeting_member_role,
+    -- which filters left_at IS NULL — after the stamp the ending host's own
+    -- row no longer counts, the policy USING goes false, and this UPDATE
+    -- silently hits 0 rows under the constrained setjoin_app role (a pending
+    -- knock then outlives the meeting, polling forever). The third instance
+    -- of this end-path ordering bug class (notify fan-out, room_finished) —
+    -- found live by the 2026-07-16 fresh-VM gate's guest leg.
+    UPDATE meeting_join_requests SET state = 'expired'
+     WHERE meeting_id = p_meeting_id AND state = 'pending';
+    UPDATE meeting_participants SET left_at = v_at
+     WHERE meeting_id = p_meeting_id AND left_at IS NULL;
+
+    RETURN v_room_name::text;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION meeting_end(
+    p_user_id bigint, p_meeting_id bigint
+) RETURNS text AS $$
+BEGIN
+    RETURN public.meeting_end_transition(p_meeting_id, p_user_id, NULL);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/meeting_join.sql
+
+CREATE OR REPLACE FUNCTION meeting_join(
+    p_user_id bigint, p_meeting_id bigint
+) RETURNS jsonb AS $$
+DECLARE
+    v_meeting  RECORD;
+    v_identity text := 'u:' || p_user_id;
+    v_role     text;
+    v_name     text;
+    v_ttl      int;
+    v_redirect_room uuid;
+    v_external boolean := is_guest_account(p_user_id);
+    v_peek_channel bigint;
+    v_channel_change_seq bigint;
+    v_guest_can_post boolean;
+    v_guest_history_from_join boolean;
+BEGIN
+    -- Guest G3: members keep the gate-ratified org-open posture; authenticated
+    -- guest accounts must be active, entitled, and scoped by current channel
+    -- membership, ownership, or a host-admitted authenticated knock.
+    IF v_external THEN
+        -- Guest transfer takes the custodian key before the guest row.
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
+        -- Token mint must serialize with guest_set_status. After this reducer
+        -- commits Go may still be signing the JWT while disable runs; the
+        -- retained participant row lets G5 snapshot every possible room and
+        -- retry eviction through the token horizon.
+        PERFORM guest_require_grantable(p_user_id);
+        PERFORM guest_require_meet_ready(p_user_id);
+        IF NOT check_user_app_entitlement(p_user_id, 'meet') THEN
+            RAISE EXCEPTION 'not available to guest accounts'
+                USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+        END IF;
+    END IF;
+
+    -- Match the custodian/channel order in meeting_admit. Only the
+    -- provisioned channel key is needed before the activity lock.
+    SELECT chat_channel_id INTO v_peek_channel FROM meetings
+     WHERE id = p_meeting_id AND chat_channel_provisioned;
+    IF v_peek_channel IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || p_user_id::text));
+        PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_peek_channel::text));
+    END IF;
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    SELECT id, room_name, state, locked, scheduled_end, chat_channel_id, owner_user_id,
+           chat_channel_provisioned
+      INTO v_meeting
+      FROM meetings WHERE id = p_meeting_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'meeting % not found', p_meeting_id
+            USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+    END IF;
+    IF v_meeting.state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+
+    IF v_external AND NOT meeting_guest_join_allowed(p_user_id, p_meeting_id) THEN
+        RAISE EXCEPTION 'not available to guest accounts'
+            USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+    END IF;
+
+    -- Ban check BEFORE the lock check (gate-ratified): a banned member must
+    -- not even knock-bypass a locked meeting via a stale existing row.
+    IF EXISTS (
+      SELECT 1 FROM meeting_participants
+       WHERE meeting_id = p_meeting_id AND identity = v_identity AND banned_at IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'participant % is banned from meeting %', v_identity, p_meeting_id
+            USING ERRCODE='BZ186', HINT='{"type":"forbidden","detail":"kicked; awaiting host re-admit"}';
+    END IF;
+
+    IF v_meeting.locked AND NOT EXISTS (
+      SELECT 1 FROM meeting_participants WHERE meeting_id = p_meeting_id AND identity = v_identity
+    ) THEN
+        RAISE EXCEPTION 'meeting % is locked', p_meeting_id
+            USING ERRCODE='BZ187', HINT='{"type":"forbidden","detail":"meeting is locked; knock instead"}';
+    END IF;
+
+    IF v_peek_channel IS DISTINCT FROM
+       (CASE WHEN v_meeting.chat_channel_provisioned THEN v_meeting.chat_channel_id END) THEN
+        RAISE EXCEPTION 'meeting channel changed during join' USING ERRCODE='40001';
+    END IF;
+
+    -- Org-open upsert: role assigned once on first join (owner -> host, else
+    -- member); a rejoin only clears left_at, never touching an established
+    -- role (a demoted/promoted member's role survives a leave/rejoin cycle).
+    -- joined_at is deliberately left untouched here — it is webhook-fed
+    -- attendance (meeting_participant_event), not a reducer-stamped field.
+    INSERT INTO meeting_participants (meeting_id, user_id, identity, role)
+      VALUES (p_meeting_id, p_user_id, v_identity,
+              CASE WHEN v_meeting.owner_user_id = p_user_id THEN 'host' ELSE 'member' END)
+      ON CONFLICT (meeting_id, identity) DO UPDATE SET left_at = NULL
+      RETURNING role INTO v_role;
+
+    -- Huddle Slack semantics (V131, pipeline review fix): only auto-add to a
+    -- MEETING-PROVISIONED channel. A huddle bound to a pre-existing channel/
+    -- DM leaves a non-member joiner OUT of the channel — they get the
+    -- meeting, never the channel's history (an already-member joiner is
+    -- untouched either way, ON CONFLICT DO NOTHING). Audit-chain coverage:
+    -- an actual insert on the provisioned path is a member.join act, the
+    -- exact shape chat_channel_join's self-join act uses.
+    IF v_meeting.chat_channel_id IS NOT NULL AND v_meeting.chat_channel_provisioned THEN
+        SELECT change_seq INTO v_channel_change_seq
+          FROM chat_channels WHERE id = v_meeting.chat_channel_id FOR NO KEY UPDATE;
+        IF v_external THEN
+            -- A guest rejoining through an admitted knock may have had the
+            -- provisioned membership removed. Re-grant it with the SAME live
+            -- policy snapshot/history boundary as every other guest add;
+            -- NULL defaults would both disable chat and expose old history.
+            PERFORM guest_require_grantable(p_user_id);
+            SELECT s.can_post, s.history_from_join
+              INTO v_guest_can_post, v_guest_history_from_join
+              FROM guest_chat_policy_snapshot(p_user_id) s;
+        END IF;
+        INSERT INTO chat_channel_members
+            (channel_id, user_id, can_post, history_floor_seq)
+          VALUES (
+            v_meeting.chat_channel_id, p_user_id,
+            CASE WHEN v_external THEN v_guest_can_post ELSE NULL END,
+            CASE WHEN v_external AND v_guest_history_from_join
+                 THEN v_channel_change_seq ELSE NULL END
+          )
+          ON CONFLICT DO NOTHING;
+        IF FOUND AND COALESCE((SELECT enabled FROM feature_toggles
+                                WHERE key = 'feature.chat_compliance'), FALSE) THEN
+            PERFORM chat_access_audit(p_user_id, v_meeting.chat_channel_id, 'member.join',
+              'member', p_user_id, NULL, jsonb_build_object('userId', p_user_id, 'role', 'member'), NULL, NULL);
+        END IF;
+    END IF;
+
+    SELECT display_name INTO v_name FROM users WHERE id = p_user_id;
+
+    v_ttl := LEAST(14400, extract(epoch from (
+        COALESCE(v_meeting.scheduled_end, now() + interval '4 hours')
+        + interval '1 hour' - now()))::int);
+    IF v_ttl < 900 THEN
+        v_ttl := 900;
+    END IF;
+
+    -- D10 (B3): assigned to an OPEN breakout ⇒ the grant names the CHILD
+    -- room — a member cannot mint a main-room token around an assignment.
+    -- Return-to-main is the host's act (assign NULL) or close-all, never a
+    -- rejoin side effect. Envelope shape otherwise unchanged.
+    SELECT b.room_name INTO v_redirect_room
+      FROM meeting_participants p JOIN meeting_breakouts b ON b.id = p.breakout_id
+     WHERE p.meeting_id = p_meeting_id AND p.identity = v_identity AND b.state = 'open';
+    v_ttl := identity_media_mint_fence(
+        p_user_id,
+        COALESCE(v_redirect_room,v_meeting.room_name)::text,
+        v_identity,
+        v_ttl
+    );
+
+    RETURN jsonb_build_object(
+        'room', COALESCE(v_redirect_room, v_meeting.room_name),
+        'identity', v_identity,
+        'name', COALESCE(v_name, 'User'),
+        'role', v_role,
+        'canPublish', true,
+        'canSubscribe', true,
+        'canPublishData', true,
+        'roomAdmin', v_role IN ('host', 'cohost'),
+        'hidden', false,
+        -- Guest G3: Go translates this reducer-authored fact into a signed
+        -- LiveKit participant attribute; identity prefixes are not authority.
+        'external', v_external,
+        'ttlSeconds', v_ttl,
+        -- D5 "rides EVERY admission envelope" — member join included (E-F3):
+        -- Task 10's RecordingBanner seeds off this key, never local state.
+        -- A breakout is never recorded (DN4): redirected into a child room,
+        -- the flag is hard false regardless of the parent's live recording.
+        'recordingActive', CASE WHEN v_redirect_room IS NOT NULL THEN false
+                                 ELSE meeting_recording_active(p_meeting_id) END
+    );
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/meeting_lobby.sql
+
+CREATE OR REPLACE FUNCTION meeting_join_request_create(
+    p_slug text, p_display_name text, p_user_id bigint DEFAULT NULL
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_meeting       RECORD;
+    v_meeting_id    bigint;
+    v_name          text;
+    v_request_id    bigint;
+    v_secret        text;
+    v_pending_count int;
+BEGIN
+    -- Guest G3: authenticated guest accounts use this same secret-bound knock
+    -- rail, but must pass the lifecycle + Meet entitlement belts before a
+    -- request exists. Anonymous model-3 callers remain p_user_id IS NULL and
+    -- continue through the guestAllowed/meet.guest_access anti-oracle below.
+    IF p_user_id IS NOT NULL AND is_guest_account(p_user_id) THEN
+        PERFORM guest_require_grantable(p_user_id);
+        IF NOT check_user_app_entitlement(p_user_id, 'meet') THEN
+            RAISE EXCEPTION 'not available to guest accounts'
+                USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+        END IF;
+    END IF;
+
+    SELECT id INTO v_meeting_id FROM meetings WHERE slug = p_slug;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
+    SELECT id, state, settings INTO v_meeting
+      FROM meetings WHERE id = v_meeting_id AND slug = p_slug;
+
+    IF NOT FOUND OR v_meeting.state = 'ended' THEN
+        RAISE EXCEPTION 'meeting not found'
+            USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+    END IF;
+
+    -- guest-only anti-oracle arm (Task 5 scoping note): unscoped, this would
+    -- also 404 a legitimate member knock with guest_access OFF.
+    IF p_user_id IS NULL THEN
+        IF COALESCE((v_meeting.settings ->> 'guestAllowed')::boolean, false) IS NOT TRUE
+           OR NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'meet.guest_access'), false)
+        THEN
+            RAISE EXCEPTION 'meeting not found'
+                USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+        END IF;
+    END IF;
+
+    v_name := btrim(COALESCE(p_display_name, ''));
+    IF length(v_name) < 1 OR length(v_name) > 80 THEN
+        RAISE EXCEPTION 'display name must be 1-80 characters'
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"display name must be 1-80 characters"}';
+    END IF;
+
+    SELECT count(*) INTO v_pending_count
+      FROM meeting_join_requests WHERE meeting_id = v_meeting.id AND state = 'pending';
+    IF v_pending_count >= 100 THEN
+        RAISE EXCEPTION 'too many pending join requests for meeting %', v_meeting.id
+            USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"join-request flood cap reached"}';
+    END IF;
+
+    INSERT INTO meeting_join_requests (meeting_id, display_name, user_id)
+      VALUES (v_meeting.id, v_name, p_user_id)
+      RETURNING id, secret INTO v_request_id, v_secret;
+
+    PERFORM notify_meet_state(v_meeting.id, 'join_request_created', NULL, ARRAY['host', 'cohost']);
+
+    RETURN jsonb_build_object('requestId', v_request_id, 'secret', v_secret);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION meeting_join_request_poll(
+    p_slug text, p_request_id bigint, p_secret text
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_req       RECORD;
+    v_meeting   RECORD;
+    v_name      text;
+    v_role      text;
+    v_banned_at timestamptz;
+    v_ttl       int;
+    v_guest_id  bigint;
+    v_meeting_id bigint;
+BEGIN
+    -- Discover the guest and meeting keys under the same secret check as
+    -- the final read. Guest disable locks the guest before all its meetings.
+    SELECT r.user_id, r.meeting_id INTO v_guest_id, v_meeting_id
+      FROM meeting_join_requests r
+      JOIN meetings m ON m.id = r.meeting_id AND m.slug = p_slug
+     WHERE r.id = p_request_id AND r.secret = p_secret;
+    IF v_guest_id IS NOT NULL AND is_guest_account(v_guest_id) THEN
+        PERFORM guest_require_grantable(v_guest_id);
+    END IF;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
+    SELECT r.id, r.meeting_id, r.display_name, r.user_id, r.state, r.expires_at
+      INTO v_req
+      FROM meeting_join_requests r
+      JOIN meetings m ON m.id = r.meeting_id AND m.slug = p_slug
+     WHERE r.id = p_request_id AND r.secret = p_secret
+       AND r.meeting_id = v_meeting_id AND r.user_id IS NOT DISTINCT FROM v_guest_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'join request not found'
+            USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+    END IF;
+
+    -- lazy clock-expiry: a poll landing after expires_at settles the row
+    -- instead of waiting on the worker sweep.
+    IF v_req.state = 'pending' AND v_req.expires_at < clock_timestamp() THEN
+        UPDATE meeting_join_requests SET state = 'expired'
+         WHERE id = v_req.id AND meeting_id = v_meeting_id AND state = 'pending';
+        v_req.state := 'expired';
+    END IF;
+
+    -- the guest re-mint kill (Task 5): an admitted guest must not keep
+    -- re-minting a token after the org flips meet.guest_access OFF — keeps
+    -- the V125 toggle description ("the public surface 404s everywhere")
+    -- literally true. Member-knock rows (user_id NOT NULL) are unaffected.
+    IF v_req.user_id IS NULL
+       AND NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'meet.guest_access'), false)
+    THEN
+        RAISE EXCEPTION 'meeting not found'
+            USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+    END IF;
+
+    -- An authenticated guest knock completes on this public, secret-bound
+    -- poll route, outside the JWT/RequireApp middleware. Re-apply both belts
+    -- before every grant re-mint so disable/profile entitlement changes cannot
+    -- be bypassed with a previously-issued poll secret.
+    IF v_req.user_id IS NOT NULL AND is_guest_account(v_req.user_id) THEN
+        IF NOT check_user_app_entitlement(v_req.user_id, 'meet') THEN
+            RAISE EXCEPTION 'not available to guest accounts'
+                USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+        END IF;
+    END IF;
+
+    -- D5: the pending return carries recordingActive (the poll→admit
+    -- flicker-window belt — with the D4 arms a guest can never be admitted
+    -- WHILE recording, but the guest UI treats this as a belt, not the
+    -- primary guarantee). denied/expired carry no flag: D-7 — no consent
+    -- decision remains on a dead request.
+    IF v_req.state = 'pending' THEN
+        RETURN jsonb_build_object('state', v_req.state,
+                                   'recordingActive', meeting_recording_active(v_req.meeting_id));
+    ELSIF v_req.state IN ('denied', 'expired') THEN
+        RETURN jsonb_build_object('state', v_req.state);
+    END IF;
+
+    -- admitted: compose the grant by row kind. A poll must never hand a
+    -- knocking member a guest identity, nor vice versa.
+    SELECT room_name, scheduled_end, state, settings INTO v_meeting FROM meetings WHERE id = v_req.meeting_id;
+
+    -- the DES-011 authority check (Task 5 blocker fix): an admitted row
+    -- outlives meeting_end (meeting_control.sql only expires 'pending' rows
+    -- at end), so without this the poll would keep re-minting a live grant
+    -- for a room that no longer exists — the exact re-mint window the kick
+    -- path (above) deliberately slams shut. Synthesize 'expired' on the wire
+    -- without touching the persisted row: 'admitted' stays the true historical
+    -- decision record: the host really did admit this request.
+    IF v_meeting.state NOT IN ('scheduled', 'live') THEN
+        RETURN jsonb_build_object('state', 'expired');
+    END IF;
+
+    v_ttl := LEAST(14400, extract(epoch from (
+        COALESCE(v_meeting.scheduled_end, now() + interval '4 hours')
+        + interval '1 hour' - now()))::int);
+    IF v_ttl < 900 THEN
+        v_ttl := 900;
+    END IF;
+
+    -- The durable admitted re-mint window (occ_bcdf321's reducer half): the
+    -- mint capability is fenced per join request at 15 minutes past the FIRST
+    -- admitted mint (meeting_lobby_mint_fence, V270 — the reducer owns the
+    -- truth, lobby.go's per-process admittedMintFence is the second layer).
+    -- The fence consults sit immediately before each RETURN that would mint —
+    -- after every shape-deciding arm above (toggle-off BZ185, meeting-ended
+    -- expired, banned denied, the identity_media_mint_fence admission gate on
+    -- the member arm), so the wire-shape priority is exactly what the Go
+    -- fence produced when it was the only time bound. A past-window mint
+    -- raises BZ329; the handler maps it to the SAME wire shape the
+    -- meeting-ended arm just above synthesizes — {"state":"expired"}, bare,
+    -- no riders, the persisted row untouched — so a fenced poll is
+    -- indistinguishable from that arm on the wire, and a WITHIN-window poll
+    -- is byte-identical to the pre-fence behavior. (The member arm's fence
+    -- runs after identity_media_mint_fence so a mint that the identity
+    -- transition gate refuses never burns window; conversely a BZ329 refusal
+    -- here rolls the whole nested block back — the identity admission lease
+    -- that arm just refreshed dies with it, truthful for a poll that minted
+    -- nothing.)
+    BEGIN
+        IF v_req.user_id IS NULL THEN
+            PERFORM meeting_lobby_mint_fence(v_req.id);
+            RETURN jsonb_build_object('state', 'admitted', 'recordingActive',
+                meeting_recording_active(v_req.meeting_id),
+                -- B3 Task 13, DN3: the captions indicator is visible to guests
+                -- too — the recordingActive shape, same envelope, same rider.
+                'captionsOn', COALESCE((v_meeting.settings ->> 'captionsOn')::boolean, false),
+                -- B3 Task 18 retro fix (design finding #4, the guest-captions
+                -- ceiling): the bot's OWN attested identity, unconditional on
+                -- captionsOn — wave B's guest page needs it to pre-attest cc
+                -- frames whether or not captions happen to be on at admit time.
+                'ccIdentity', 'cc:' || v_req.meeting_id,
+                'grant', jsonb_build_object(
+                'room', v_meeting.room_name,
+                'identity', 'g:' || v_req.id,
+                'name', v_req.display_name,
+                'role', 'guest',
+                'canPublish', true, 'canSubscribe', true, 'canPublishData', true,
+                'roomAdmin', false, 'hidden', false, 'external', false,
+                'ttlSeconds', v_ttl
+            ));
+        ELSE
+            IF is_guest_account(v_req.user_id) THEN
+                PERFORM guest_require_meet_ready(v_req.user_id);
+            END IF;
+            SELECT role, banned_at INTO v_role, v_banned_at FROM meeting_participants
+              WHERE meeting_id = v_req.meeting_id AND identity = 'u:' || v_req.user_id;
+
+            -- the banned-member re-mint kill (Task 5 blocker fix, live-reproduced
+            -- 2026-07-12): meeting_kick stamps banned_at on the participant row
+            -- but — unlike the g:-identity arm, where the join_request IS the
+            -- guest's only identity record — a member-knock's join_request row
+            -- and the participant row it created are two records of the SAME
+            -- ban decision. banned_at on meeting_participants is the single
+            -- source of truth every other authority check already reads
+            -- (meeting_join.sql:40, meeting_set_role's re-admit clear); teaching
+            -- meeting_kick to ALSO flip this join_request to 'denied' would just
+            -- create a second copy of the same fact to keep in sync. Read the
+            -- one source instead: a banned identity's knock reports 'denied' on
+            -- the wire (mirroring the guest kick shape) without rewriting the
+            -- persisted 'admitted' history, exactly like the meeting_end arm
+            -- above. Cleared the moment a host re-admits (meeting_set_role),
+            -- same as meeting_join.
+            IF v_banned_at IS NOT NULL THEN
+                RETURN jsonb_build_object('state', 'denied');
+            END IF;
+
+            SELECT display_name INTO v_name FROM users WHERE id = v_req.user_id;
+            v_ttl := identity_media_mint_fence(
+                v_req.user_id,v_meeting.room_name::text,
+                'u:'||v_req.user_id::text,v_ttl
+            );
+            PERFORM meeting_lobby_mint_fence(v_req.id);
+            RETURN jsonb_build_object('state', 'admitted', 'recordingActive',
+                meeting_recording_active(v_req.meeting_id),
+                -- B3 Task 13, DN3: the same captions rider, both admitted arms.
+                'captionsOn', COALESCE((v_meeting.settings ->> 'captionsOn')::boolean, false),
+                -- B3 Task 18 retro fix (design finding #4): the same ccIdentity
+                -- rider, both admitted arms.
+                'ccIdentity', 'cc:' || v_req.meeting_id,
+                'grant', jsonb_build_object(
+                'room', v_meeting.room_name,
+                'identity', 'u:' || v_req.user_id,
+                'name', COALESCE(v_name, 'User'),
+                'role', COALESCE(v_role, 'member'),
+                'canPublish', true, 'canSubscribe', true, 'canPublishData', true,
+                'roomAdmin', false, 'hidden', false,
+                'external', is_guest_account(v_req.user_id), 'ttlSeconds', v_ttl
+            ));
+        END IF;
+    EXCEPTION
+        WHEN SQLSTATE 'BZ329' THEN
+            -- the fence's past-window shape IS the meeting-ended shape above
+            -- (bare expired, no riders); the persisted 'admitted' row stays
+            -- the true historical decision, exactly like that arm.
+            RETURN jsonb_build_object('state', 'expired');
+    END;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION meeting_admit(
+    p_user_id bigint, p_request_id bigint
+) RETURNS jsonb AS $$
+DECLARE
+    v_req                     RECORD;
+    v_identity                text;
+    v_channel_id              bigint;
+    v_peek_channel            bigint;
+    v_channel_change_seq      bigint;
+    v_guest_can_post          boolean;
+    v_guest_history_from_join boolean;
+    v_is_guest_account        boolean := false;
+    v_meeting_id              bigint;
+    v_user_id                 bigint;
+BEGIN
+    SELECT id, meeting_id, display_name, user_id, state, expires_at
+      INTO v_req FROM meeting_join_requests WHERE id = p_request_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+
+    PERFORM meeting_require_authority(v_req.meeting_id, p_user_id);
+
+    IF v_req.state <> 'pending' OR v_req.expires_at < clock_timestamp() THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+
+    -- Resolve and lock the provisioned channel before taking a guest-satellite
+    -- lock, matching chat_member_add's channel -> guest lock order. The lock
+    -- also makes history_floor_seq an atomic boundary against a concurrent
+    -- change_seq bump. A huddle bound to a pre-existing channel deliberately
+    -- finds no row here and never auto-grants its chat history.
+    IF v_req.user_id IS NOT NULL THEN
+        SELECT m.chat_channel_id INTO v_peek_channel FROM meetings m
+         WHERE m.id = v_req.meeting_id AND m.chat_channel_provisioned;
+        IF v_peek_channel IS NOT NULL THEN
+            PERFORM pg_advisory_xact_lock(hashtext('chat_hold_user_' || v_req.user_id::text));
+            PERFORM pg_advisory_xact_lock(hashtext('chat_hold_chan_' || v_peek_channel::text));
+        END IF;
+        SELECT c.id, c.change_seq
+          INTO v_channel_id, v_channel_change_seq
+          FROM meetings m
+          JOIN chat_channels c ON c.id = m.chat_channel_id
+         WHERE m.id = v_req.meeting_id AND m.chat_channel_provisioned
+           AND c.id = v_peek_channel
+         FOR NO KEY UPDATE OF c;
+        IF v_channel_id IS DISTINCT FROM v_peek_channel THEN
+            RAISE EXCEPTION 'meeting channel changed during admission' USING ERRCODE='40001';
+        END IF;
+
+        v_is_guest_account := is_guest_account(v_req.user_id);
+        IF v_is_guest_account THEN
+            PERFORM guest_require_grantable(v_req.user_id);
+            IF NOT check_user_app_entitlement(v_req.user_id, 'meet') THEN
+                RAISE EXCEPTION 'not available to guest accounts'
+                    USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
+            END IF;
+            SELECT s.can_post, s.history_from_join
+              INTO v_guest_can_post, v_guest_history_from_join
+              FROM guest_chat_policy_snapshot(v_req.user_id) s;
+        END IF;
+    END IF;
+
+    -- The initial request only supplied lock keys. Re-read the meeting,
+    -- authority and pending request before creating either kind of admission.
+    v_meeting_id := v_req.meeting_id;
+    v_user_id := v_req.user_id;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
+    PERFORM meeting_require_authority(v_meeting_id, p_user_id);
+    PERFORM 1 FROM meetings m
+     WHERE m.id = v_meeting_id AND m.state <> 'ended'
+       AND (v_user_id IS NULL OR v_channel_id IS NOT DISTINCT FROM
+            (CASE WHEN m.chat_channel_provisioned THEN m.chat_channel_id END))
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+    SELECT id, meeting_id, display_name, user_id INTO v_req
+      FROM meeting_join_requests
+     WHERE id = p_request_id AND meeting_id = v_meeting_id
+       AND user_id IS NOT DISTINCT FROM v_user_id
+       AND state = 'pending' AND expires_at >= clock_timestamp() FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+    -- B2 §8.2 arm 2 (D4) uses the same meeting row lock as recording start.
+    IF v_req.user_id IS NULL AND meeting_recording_active(v_meeting_id) THEN
+        RAISE EXCEPTION 'meeting % is being recorded; stop the recording to admit guests', v_meeting_id
+            USING ERRCODE='BZ199',
+                  HINT='{"type":"forbidden","detail":"stop the recording to admit guests"}';
+    END IF;
+
+    v_identity := CASE WHEN v_req.user_id IS NULL THEN 'g:' || v_req.id
+                       ELSE 'u:' || v_req.user_id END;
+
+    INSERT INTO meeting_participants (meeting_id, user_id, guest_display_name, identity, role)
+      VALUES (v_req.meeting_id, v_req.user_id,
+              CASE WHEN v_req.user_id IS NULL THEN v_req.display_name ELSE NULL END,
+              v_identity,
+              CASE WHEN v_req.user_id IS NULL THEN 'guest' ELSE 'member' END)
+      ON CONFLICT (meeting_id, identity) DO UPDATE SET left_at = NULL, banned_at = NULL;
+
+    -- Huddle Slack semantics (V131, pipeline review fix): mirrors
+    -- meeting_join.sql's gate — a member-knock admit only auto-adds the
+    -- caller to a MEETING-PROVISIONED channel, never a huddle bound to a
+    -- pre-existing channel/DM. Audit-chain coverage (pipeline review fix,
+    -- F2 completion): an actual insert on the provisioned path is a
+    -- member.join act, meeting_join.sql's exact shape — the admitter
+    -- (p_user_id) is the actor, the admitted knocker (v_req.user_id) is the
+    -- target, the chat_org_default_set genre for an actor-acts-for-another
+    -- membership grant.
+    IF v_req.user_id IS NOT NULL AND v_channel_id IS NOT NULL THEN
+        INSERT INTO chat_channel_members
+            (channel_id, user_id, can_post, history_floor_seq)
+          VALUES (
+            v_channel_id, v_req.user_id,
+            CASE WHEN v_is_guest_account THEN v_guest_can_post ELSE NULL END,
+            CASE WHEN v_is_guest_account AND v_guest_history_from_join
+                 THEN v_channel_change_seq ELSE NULL END
+          )
+          ON CONFLICT DO NOTHING;
+
+        IF FOUND AND COALESCE((SELECT enabled FROM feature_toggles
+                                WHERE key = 'feature.chat_compliance'), FALSE) THEN
+            PERFORM chat_access_audit(p_user_id, v_channel_id, 'member.join',
+              'member', v_req.user_id, NULL,
+              jsonb_build_object('userId', v_req.user_id, 'role', 'member'), NULL, NULL);
+        END IF;
+    END IF;
+
+    UPDATE meeting_join_requests SET state = 'admitted', decided_by = p_user_id, decided_at = now()
+     WHERE id = p_request_id AND meeting_id = v_meeting_id AND state = 'pending';
+
+    -- ordering contract (eng #5): the participant row above already ran
+    -- before this call, so an admitted member-knocker is a fan-out target
+    -- for this very event. A denied/expired row never reaches this line —
+    -- the poll is their sole completion contract.
+    PERFORM notify_meet_state(v_req.meeting_id, 'join_request_decided',
+                               jsonb_build_object('requestId', p_request_id, 'state', 'admitted'));
+
+    RETURN jsonb_build_object('identity', v_identity);
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_deny(
+    p_user_id bigint, p_request_id bigint
+) RETURNS void AS $$
+DECLARE
+    v_req RECORD;
+    v_meeting_id bigint;
+BEGIN
+    SELECT meeting_id INTO v_meeting_id FROM meeting_join_requests WHERE id = p_request_id;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
+    SELECT id, meeting_id, state, expires_at INTO v_req
+      FROM meeting_join_requests WHERE id = p_request_id AND meeting_id = v_meeting_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+
+    PERFORM meeting_require_authority(v_req.meeting_id, p_user_id);
+
+    IF v_req.state <> 'pending' OR v_req.expires_at < clock_timestamp() THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+
+    UPDATE meeting_join_requests SET state = 'denied', decided_by = p_user_id, decided_at = now()
+     WHERE id = p_request_id AND meeting_id = v_req.meeting_id AND state = 'pending';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_requests_expire() RETURNS integer AS $$
+DECLARE
+    v_meeting_id bigint;
+    v_rows integer;
+    v_count integer := 0;
+BEGIN
+    -- Bound the number of transaction locks retained across a backlog.
+    FOR v_meeting_id IN
+        SELECT DISTINCT meeting_id FROM meeting_join_requests
+         WHERE state = 'pending' AND expires_at < now()
+         ORDER BY meeting_id
+         LIMIT 256
+    LOOP
+        IF public.meeting_activity_lock(v_meeting_id, true) THEN
+            UPDATE meeting_join_requests SET state = 'expired'
+             WHERE meeting_id = v_meeting_id AND state = 'pending' AND expires_at < now();
+            GET DIAGNOSTICS v_rows = ROW_COUNT;
+            v_count := v_count + v_rows;
+        END IF;
+    END LOOP;
+    RETURN v_count;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/meeting_local_capture.sql
+
+CREATE OR REPLACE FUNCTION _meeting_local_lease_lock(
+    p_meeting_id bigint, p_recording_id bigint
+) RETURNS meeting_local_capture_leases AS $$
+DECLARE
+    v_lease meeting_local_capture_leases;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    SELECT * INTO v_lease
+      FROM meeting_local_capture_leases
+     WHERE meeting_id = p_meeting_id AND recording_id = p_recording_id
+     ORDER BY generation DESC
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no capture lease for recording % on meeting %', p_recording_id, p_meeting_id
+            USING ERRCODE='BZ282', HINT='{"type":"notFound"}';
+    END IF;
+    RETURN v_lease;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_local_capture_lease_acquire(
+    p_user_id bigint, p_meeting_id bigint, p_device_id text,
+    p_surfaces jsonb, p_producer jsonb,
+    p_heartbeat_seconds integer DEFAULT 10
+) RETURNS jsonb AS $$
+DECLARE
+    v_existing   meeting_local_capture_leases;
+    v_recording  meeting_semantic_recordings;
+    v_rec_id     bigint;
+    v_lease      meeting_local_capture_leases;
+    v_generation bigint;
+    v_seconds    integer := COALESCE(p_heartbeat_seconds, 10);
+BEGIN
+    IF p_device_id IS NULL OR length(p_device_id) NOT BETWEEN 1 AND 256 THEN
+        RAISE EXCEPTION 'device id must be 1..256 characters'
+            USING ERRCODE='BZ283', HINT='{"type":"unprocessable","detail":"deviceId"}';
+    END IF;
+    IF NOT _meeting_local_surfaces_ok(p_surfaces) THEN
+        RAISE EXCEPTION 'surfaces must be a non-empty set of microphone/systemAudio'
+            USING ERRCODE='BZ283', HINT='{"type":"unprocessable","detail":"surfaces"}';
+    END IF;
+    IF p_producer IS NULL OR jsonb_typeof(p_producer) <> 'object'
+       OR COALESCE(p_producer->>'platform','') = ''
+       OR COALESCE(p_producer->>'captureApiVersion','') = '' THEN
+        RAISE EXCEPTION 'producer identity must pin platform and captureApiVersion'
+            USING ERRCODE='BZ283', HINT='{"type":"unprocessable","detail":"producer"}';
+    END IF;
+    IF v_seconds NOT BETWEEN 5 AND 60 THEN
+        RAISE EXCEPTION 'heartbeat cadence must be 5..60 seconds'
+            USING ERRCODE='BZ283', HINT='{"type":"unprocessable","detail":"heartbeatSeconds"}';
+    END IF;
+
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    -- Idempotent reattach: the SAME (meeting, owner, device) live lease whose
+    -- recording still runs is THE capture authority (crash recovery).
+    SELECT * INTO v_existing
+      FROM meeting_local_capture_leases
+     WHERE meeting_id = p_meeting_id AND device_id = p_device_id
+       AND started_by = p_user_id AND lease_state = 'live'
+     ORDER BY generation DESC LIMIT 1
+       FOR UPDATE;
+    IF FOUND THEN
+        SELECT * INTO v_recording FROM meeting_semantic_recordings
+         WHERE id = v_existing.recording_id AND meeting_id = p_meeting_id FOR UPDATE;
+        IF FOUND AND v_recording.rec_state = 'active'
+           AND v_recording.capture_mode = 'local_registered' THEN
+            RETURN jsonb_build_object(
+                'recordingId', v_existing.recording_id,
+                'meetingId', v_existing.meeting_id,
+                'leaseGeneration', v_existing.generation,
+                'expiresAtUnixMs', (EXTRACT(EPOCH FROM v_existing.expires_at) * 1000)::bigint,
+                'heartbeatSeconds', v_existing.heartbeat_seconds,
+                'reattached', true);
+        END IF;
+        -- The lease outlived its recording (a foreign stop path): belt it
+        -- terminal — the name is the observable fact, never a user claim.
+        PERFORM _meeting_local_stop_lease(v_existing, 'recording_ended');
+    END IF;
+
+    -- The fence chain rides the M4 start verbatim (its profile records the
+    -- honest evidence_pending class for the SERVER-audio qualification
+    -- contract; the local producer identity rides the lease row itself).
+    v_rec_id := meeting_semantic_recording_start(
+        p_user_id, p_meeting_id, 'local_registered',
+        jsonb_build_object('class', 'evidence_pending',
+                           'producerId', p_producer->>'platform',
+                           'producerVersion', p_producer->>'captureApiVersion'));
+
+    SELECT COALESCE(MAX(generation), 0) + 1 INTO v_generation
+      FROM meeting_local_capture_leases
+     WHERE meeting_id = p_meeting_id AND device_id = p_device_id;
+
+    INSERT INTO meeting_local_capture_leases
+         (meeting_id, recording_id, device_id, lease_state, generation,
+          surfaces, producer, heartbeat_seconds, expires_at, started_by)
+    VALUES (p_meeting_id, v_rec_id, p_device_id, 'live', v_generation,
+            p_surfaces, p_producer, v_seconds,
+            now() + make_interval(secs => v_seconds * 3), p_user_id)
+    RETURNING * INTO v_lease;
+
+    RETURN jsonb_build_object(
+        'recordingId', v_lease.recording_id,
+        'meetingId', v_lease.meeting_id,
+        'leaseGeneration', v_lease.generation,
+        'expiresAtUnixMs', (EXTRACT(EPOCH FROM v_lease.expires_at) * 1000)::bigint,
+        'heartbeatSeconds', v_lease.heartbeat_seconds,
+        'reattached', false);
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_local_capture_lease_heartbeat(
+    p_user_id bigint, p_meeting_id bigint, p_recording_id bigint,
+    p_lease_generation bigint, p_seq bigint,
+    p_capture_state text DEFAULT 'capturing',
+    p_disk_free_bytes bigint DEFAULT NULL
+) RETURNS jsonb AS $$
+DECLARE
+    v_lease meeting_local_capture_leases;
+    v_ttl   interval;
+    v_seen  timestamptz;
+BEGIN
+    IF p_capture_state NOT IN ('capturing','stopping','stopped') THEN
+        RAISE EXCEPTION 'unknown capture state %', p_capture_state
+            USING ERRCODE='BZ283', HINT='{"type":"unprocessable","detail":"captureState"}';
+    END IF;
+    IF p_seq IS NULL OR p_seq < 1 THEN
+        RAISE EXCEPTION 'heartbeat sequence numbers from 1'
+            USING ERRCODE='BZ283', HINT='{"type":"unprocessable","detail":"seq"}';
+    END IF;
+
+    v_lease := _meeting_local_lease_lock(p_meeting_id, p_recording_id);
+    IF v_lease.started_by IS DISTINCT FROM p_user_id THEN
+        -- A lease is device-private: a stranger gets the indistinguishable
+        -- not-found (the semantic read posture), never lease facts.
+        RAISE EXCEPTION 'no capture lease for recording % on meeting %', p_recording_id, p_meeting_id
+            USING ERRCODE='BZ282', HINT='{"type":"notFound"}';
+    END IF;
+    IF v_lease.lease_state <> 'live' THEN
+        -- Already terminal: the truthful stop fact, not an exception (the
+        -- device's stop evaluator consumes exactly this shape). An
+        -- expired row carries no stop_reason — its state IS the reason.
+        RETURN jsonb_build_object('stop', true,
+                                  'stopReason', COALESCE(v_lease.stop_reason, v_lease.lease_state),
+                                  'leaseGeneration', v_lease.generation,
+                                  'recordingState', 'stopped');
+    END IF;
+    IF p_lease_generation IS NULL OR p_lease_generation <> v_lease.generation THEN
+        RAISE EXCEPTION 'lease generation % is stale (current %)', p_lease_generation, v_lease.generation
+            USING ERRCODE='BZ282',
+                  HINT='{"type":"conflict","detail":"stale lease generation"}';
+    END IF;
+
+    -- Meeting-end belt (the meeting_end same-txn arm is the primary): if
+    -- the meeting died without the arm reaching this lease, stop now.
+    IF (SELECT state FROM meetings WHERE id = p_meeting_id) <> 'live' THEN
+        PERFORM _meeting_local_stop_lease(v_lease, 'meeting_ended');
+        RETURN jsonb_build_object('stop', true, 'stopReason', 'meeting_ended',
+                                  'leaseGeneration', v_lease.generation,
+                                  'recordingState', 'stopped');
+    END IF;
+
+    -- Expiry: a live lease past its TTL is dead. Flip + stop + report.
+    IF v_lease.expires_at <= clock_timestamp() THEN
+        UPDATE meeting_local_capture_leases
+           SET lease_state = 'expired', stopped_at = now(), updated_at = now()
+         WHERE id = v_lease.id AND meeting_id = p_meeting_id AND started_by = p_user_id;
+        UPDATE meeting_semantic_recordings
+           SET rec_state = 'stopped', stopped_at = now(), updated_at = now()
+         WHERE id = v_lease.recording_id AND meeting_id = p_meeting_id AND rec_state = 'active';
+        PERFORM notify_meet_state(p_meeting_id, 'recording_state',
+            jsonb_build_object('recordingId', p_recording_id,
+                               'state', 'stopped', 'mode', 'semantic',
+                               'lease', jsonb_build_object(
+                                   'generation', v_lease.generation,
+                                   'stopReason', 'expired')));
+        RETURN jsonb_build_object('stop', true, 'stopReason', 'expired',
+                                  'leaseGeneration', v_lease.generation,
+                                  'recordingState', 'stopped');
+    END IF;
+
+    -- Monotonic seq: an exact replay of the last frame is the lost-response
+    -- retry (refresh kindly); a regression is fabricated history.
+    IF v_lease.last_seq IS NOT NULL AND p_seq < v_lease.last_seq THEN
+        RAISE EXCEPTION 'heartbeat seq % regresses below committed seq %', p_seq, v_lease.last_seq
+            USING ERRCODE='BZ283',
+                  HINT='{"type":"conflict","detail":"heartbeat sequence regression"}';
+    END IF;
+
+    v_ttl := make_interval(secs => v_lease.heartbeat_seconds * 3);
+    -- Device stop and the final frame share the terminal transaction stamp.
+    v_seen := CASE WHEN p_capture_state = 'stopped' THEN now() ELSE clock_timestamp() END;
+    UPDATE meeting_local_capture_leases
+       SET last_seq = p_seq, last_seen_at = v_seen,
+           last_disk_free_bytes = p_disk_free_bytes,
+           expires_at = v_seen + v_ttl, updated_at = v_seen
+     WHERE id = v_lease.id AND meeting_id = p_meeting_id
+       AND started_by = p_user_id AND lease_state = 'live';
+
+    -- The final stopped frame: the capture ended cleanly on the device.
+    IF p_capture_state = 'stopped' THEN
+        PERFORM _meeting_local_stop_lease(v_lease, 'device_stopped');
+        RETURN jsonb_build_object('stop', true, 'stopReason', 'device_stopped',
+                                  'leaseGeneration', v_lease.generation,
+                                  'recordingState', 'stopped');
+    END IF;
+
+    RETURN jsonb_build_object('stop', false,
+                              'leaseGeneration', v_lease.generation,
+                              'seq', p_seq,
+                              'expiresAtUnixMs',
+                              (EXTRACT(EPOCH FROM (v_seen + v_ttl)) * 1000)::bigint);
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_local_capture_lease_expire(
+    p_limit integer DEFAULT 50
+) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_row     RECORD;
+    v_count   integer := 0;
+BEGIN
+    FOR v_row IN
+        SELECT l.id, l.meeting_id, l.recording_id, l.generation
+          FROM meeting_local_capture_leases l
+         WHERE l.lease_state = 'live' AND l.expires_at <= now()
+         ORDER BY l.expires_at, l.id
+         LIMIT GREATEST(COALESCE(p_limit, 50), 1)
+    LOOP
+        IF NOT public.meeting_activity_lock(v_row.meeting_id, true) THEN
+            CONTINUE;
+        END IF;
+        PERFORM 1 FROM meeting_local_capture_leases
+         WHERE id = v_row.id AND meeting_id = v_row.meeting_id
+           AND lease_state = 'live' AND expires_at <= now()
+           FOR UPDATE SKIP LOCKED;
+        IF NOT FOUND THEN
+            CONTINUE;
+        END IF;
+        UPDATE meeting_local_capture_leases
+           SET lease_state = 'expired', stopped_at = now(), updated_at = now()
+         WHERE id = v_row.id AND meeting_id = v_row.meeting_id AND lease_state = 'live';
+        UPDATE meeting_semantic_recordings
+           SET rec_state = 'stopped', stopped_at = now(), updated_at = now()
+         WHERE id = v_row.recording_id AND meeting_id = v_row.meeting_id AND rec_state = 'active';
+        PERFORM notify_meet_state(v_row.meeting_id, 'recording_state',
+            jsonb_build_object('recordingId', v_row.recording_id,
+                               'state', 'stopped', 'mode', 'semantic',
+                               'lease', jsonb_build_object(
+                                   'generation', v_row.generation,
+                                   'stopReason', 'expired')));
+        v_count := v_count + 1;
+    END LOOP;
+    RETURN v_count;
+END;
+$$;
+
+-- Source: sql/reducers/meeting_mark_participant_left_if_unchanged.sql
+
+CREATE OR REPLACE FUNCTION public.meeting_mark_participant_left_if_unchanged(
+    p_meeting_id bigint, p_identity text, p_observed_version text
+) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    UPDATE meeting_participants p
+       SET left_at = statement_timestamp()
+     WHERE p.meeting_id = p_meeting_id AND p.identity = p_identity
+       AND p.role = 'member' AND p.left_at IS NULL AND p.banned_at IS NULL
+       AND p.xmin::text = p_observed_version
+       AND EXISTS (SELECT 1 FROM meetings m WHERE m.id = p.meeting_id AND m.state = 'live');
+    RETURN FOUND;
+END;
+$$;
+
+-- Source: sql/reducers/meeting_participant_event.sql
+
+CREATE OR REPLACE FUNCTION meeting_participant_event(
+    p_room_name uuid, p_event text, p_identity text DEFAULT NULL,
+    p_at timestamptz DEFAULT now()
+) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_meeting_id  bigint;
+    v_state       text;
+    v_breakout_id bigint;
+BEGIN
+    -- Resolve only the meeting key before the lock. Re-read the binding
+    -- and state afterwards, including the parent of a child-room event.
+    SELECT id INTO v_meeting_id FROM meetings WHERE room_name = p_room_name;
+    IF NOT FOUND THEN
+        SELECT meeting_id, id INTO v_meeting_id, v_breakout_id
+          FROM meeting_breakouts WHERE room_name = p_room_name;
+        IF NOT FOUND THEN
+            RETURN;
+        END IF;
+    END IF;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
+    SELECT m.state INTO v_state FROM meetings m
+     WHERE m.id = v_meeting_id
+       AND ((v_breakout_id IS NULL AND m.room_name = p_room_name)
+         OR EXISTS (SELECT 1 FROM meeting_breakouts b
+                     WHERE b.id = v_breakout_id AND b.meeting_id = m.id
+                       AND b.room_name = p_room_name));
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+
+    IF p_event = 'participant_joined' THEN
+        -- banned_at IS NULL guards against un-kicking a banned participant:
+        -- a retried/out-of-order participant_joined (LiveKit retries
+        -- webhooks; delivery is unordered and not guaranteed) must never
+        -- restore authorization a reducer already revoked (spike §2 finding
+        -- 2 — webhooks are facts, never authorization; meeting_member_role
+        -- derives role from left_at IS NULL, so clearing it un-kicks the
+        -- caller on the control plane). v_state <> 'ended' guards against
+        -- resurrecting a ghost participant into a meeting that already
+        -- concluded.
+        UPDATE meeting_participants
+           SET joined_at = COALESCE(joined_at, p_at), left_at = NULL
+         WHERE meeting_id = v_meeting_id AND identity = p_identity
+           AND banned_at IS NULL AND v_state <> 'ended';
+        -- unknown identity, a banned identity, or an ended meeting: silent
+        -- no-op; the reconcile sweep self-heals unknown-identity races.
+
+    ELSIF p_event = 'participant_left' THEN
+        -- B3 (§4.1, do not "simplify" this back): left_at stamps ONLY when
+        -- the leave comes from the room the participant is currently
+        -- ASSIGNED to (assignment is reducer truth, updated before the
+        -- eviction fires). A leave from any other room is expected move
+        -- churn → silent no-op. Both webhook orderings of a move are
+        -- pgTAP-pinned (meet_breakouts.pg).
+        UPDATE meeting_participants p
+           SET left_at = COALESCE(p.left_at, p_at)
+         WHERE p.meeting_id = v_meeting_id AND p.identity = p_identity
+           AND ((v_breakout_id IS NULL AND p.breakout_id IS NULL)
+             OR p.breakout_id = v_breakout_id);
+
+    ELSIF p_event = 'room_started' THEN
+        -- a child room going live never flips meeting state.
+        UPDATE meetings SET state = 'live'
+         WHERE id = v_meeting_id AND state = 'scheduled' AND v_breakout_id IS NULL;
+        IF FOUND THEN
+            PERFORM notify_meet_state(v_meeting_id, 'meeting_state', jsonb_build_object('state', 'live'));
+        END IF;
+        -- an already-live or already-ended meeting: no-op (never re-flips
+        -- ended back to live).
+
+    ELSIF p_event = 'room_finished' AND v_breakout_id IS NOT NULL THEN
+        -- D12 accept-as-close: a child room_finished while its row is still
+        -- 'open' is a breakout-close FACT for THAT one row (idempotent,
+        -- never a meeting end) — the SFU never self-finishes an open
+        -- breakout in practice (D12's pinned generous 86400/86400 params),
+        -- but a lost/late webhook or a stray SFU housekeeping finish must
+        -- still be absorbed honestly instead of leaving the row stuck open.
+        UPDATE meeting_breakouts SET state = 'closed', closed_at = p_at
+         WHERE id = v_breakout_id AND meeting_id = v_meeting_id AND state = 'open';
+        IF FOUND THEN
+            UPDATE meeting_participants SET breakout_id = NULL
+             WHERE breakout_id = v_breakout_id AND meeting_id = v_meeting_id;
+            PERFORM notify_meet_state(v_meeting_id, 'breakout_closed',
+                                       jsonb_build_object('breakoutId', v_breakout_id));
+        END IF;
+        -- an already-closed child row: silent no-op (idempotent replay).
+
+    ELSIF p_event = 'room_finished' AND v_state <> 'ended' THEN
+        PERFORM public.meeting_end_transition(v_meeting_id, NULL, COALESCE(p_at, statement_timestamp()));
+    END IF;
+    -- an unrecognized p_event (B2's egress_* events, or anything else the
+    -- SFU ever adds): silent no-op — Go only forwards the event names it
+    -- knows, but a webhook body is untrusted input; never raise on it.
+    -- egress_* events ride meeting_recording_event, not this reducer.
+END;
+$$;
+
+-- Source: sql/reducers/meeting_presentation.sql
+
+CREATE OR REPLACE FUNCTION _meeting_presentation_lock(
+    p_meeting_id bigint, p_presentation_id bigint
+) RETURNS meeting_presentations AS $$
+DECLARE
+    v_pres meeting_presentations;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    SELECT * INTO v_pres
+      FROM meeting_presentations
+     WHERE id = p_presentation_id AND meeting_id = p_meeting_id
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'presentation % not found on meeting %', p_presentation_id, p_meeting_id
+            USING ERRCODE='BZ272', HINT='{"type":"notFound"}';
+    END IF;
+    RETURN v_pres;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_presentation_prepare(
+    p_user_id bigint, p_meeting_id bigint,
+    p_node_id bigint, p_version_id bigint, p_manifest_digest text
+) RETURNS bigint AS $$
+DECLARE
+    v_meeting_state text;
+    v_role          text;
+    v_participant   bigint;
+    v_sha           text;
+    v_pres_id       bigint;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    SELECT state INTO v_meeting_state FROM meetings WHERE id = p_meeting_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'meeting % not found', p_meeting_id
+            USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+    END IF;
+    v_role := meeting_require_authority(p_meeting_id, p_user_id);
+    IF v_meeting_state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+    IF v_meeting_state <> 'live' THEN
+        RAISE EXCEPTION 'meeting % is not live', p_meeting_id
+            USING ERRCODE='BZ275', HINT='{"type":"conflict","detail":"meeting is not live"}';
+    END IF;
+    v_participant := _meeting_presentation_participant_of(p_meeting_id, p_user_id);
+    IF v_participant IS NULL THEN
+        RAISE EXCEPTION 'presentation authority refused on meeting %', p_meeting_id
+            USING ERRCODE='BZ273', HINT='{"type":"forbidden","detail":"no live participant row"}';
+    END IF;
+
+    -- Source identity comes from DRIVE, in the same transaction: the node
+    -- must be a live file, the version must belong to it, and the actor
+    -- must hold Drive's own preview capability (page-only grants later
+    -- never re-derive any of this).
+    SELECT v.content_sha256 INTO v_sha
+      FROM drive_file_versions v
+      JOIN drive_nodes n ON n.id = v.file_node_id
+     WHERE v.id = p_version_id AND n.id = p_node_id
+       AND n.kind = 'file' AND n.deleted_at IS NULL;
+    IF v_sha IS NULL THEN
+        RAISE EXCEPTION 'drive source %/% not presentable', p_node_id, p_version_id
+            USING ERRCODE='BZ272',
+                  HINT='{"type":"notFound","detail":"sourceVersionGone"}';
+    END IF;
+    IF NOT drive_runtime_has_node_capability(p_user_id, p_node_id, 'preview') THEN
+        RAISE EXCEPTION 'drive source rights required to present %', p_node_id
+            USING ERRCODE='BZ273',
+                  HINT='{"type":"forbidden","detail":"no source right on the Drive node"}';
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM meeting_presentations
+                WHERE meeting_id = p_meeting_id
+                  AND status IN ('PREPARING','READY','ACTIVE','DEGRADED')) THEN
+        RAISE EXCEPTION 'meeting % already has a live presentation', p_meeting_id
+            USING ERRCODE='BZ275',
+                  HINT='{"type":"conflict","detail":"a presentation session already exists"}';
+    END IF;
+
+    IF p_manifest_digest IS NULL OR p_manifest_digest !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'manifest digest must be a 64-hex digest'
+            USING ERRCODE='BZ276',
+                  HINT='{"type":"unprocessable","detail":"manifestDigest"}';
+    END IF;
+
+    INSERT INTO meeting_presentations
+         (meeting_id, drive_node_id, drive_version_id, source_sha256,
+          manifest_digest, status, presenter_participant_id, presenter_generation,
+          initiated_by, last_actor_user_id)
+    VALUES (p_meeting_id, p_node_id, p_version_id, v_sha,
+            p_manifest_digest, 'PREPARING', v_participant, 1,
+            p_user_id, p_user_id)
+    RETURNING id INTO v_pres_id;
+
+    PERFORM notify_meet_state(p_meeting_id, 'presentation_state',
+        jsonb_build_object('presentationId', v_pres_id, 'status', 'PREPARING',
+                           'checkpointSeq', 0, 'presenterGeneration', 1,
+                           'pageIndex', 0, 'manifestGeneration', 1,
+                           'driveNodeId', p_node_id, 'driveVersionId', p_version_id));
+    RETURN v_pres_id;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/meeting_recording.sql
+
+CREATE OR REPLACE FUNCTION meeting_recording_start(
+    p_user_id bigint, p_meeting_id bigint
+) RETURNS bigint AS $$
+DECLARE
+    v_state  text;
+    v_rec_id bigint;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    SELECT state INTO v_state FROM meetings WHERE id = p_meeting_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'meeting % not found', p_meeting_id
+            USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+    END IF;
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    IF v_state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+    IF v_state <> 'live' THEN
+        RAISE EXCEPTION 'meeting % is not live', p_meeting_id
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"meeting is not live"}';
+    END IF;
+    IF meeting_recording_active(p_meeting_id) THEN
+        RAISE EXCEPTION 'meeting % is already being recorded', p_meeting_id
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"already recording"}';
+    END IF;
+    -- §8.2 arm 1 — the ADMISSION fact, not the webhook-fed joined_at: an
+    -- admitted-but-not-yet-joined guest must already block start (the review
+    -- Critical). left_at is webhook-fed too, but it fails CLOSED — a lost
+    -- participant_left blocks start until kick/reconcile clears it (D4's
+    -- accepted direction). joined_at is deliberately ABSENT from this WHERE.
+    IF EXISTS (SELECT 1 FROM meeting_participants
+                WHERE meeting_id = p_meeting_id AND role = 'guest'
+                  AND left_at IS NULL AND banned_at IS NULL) THEN
+        RAISE EXCEPTION 'guests are admitted to meeting %; recording is blocked', p_meeting_id
+            USING ERRCODE='BZ199',
+                  HINT='{"type":"forbidden","detail":"kick or wait out admitted guests before recording"}';
+    END IF;
+
+    INSERT INTO meeting_recordings (meeting_id, started_by)
+      VALUES (p_meeting_id, p_user_id)
+      RETURNING id INTO v_rec_id;
+
+    -- The banner fact: pushed from 'requested', BEFORE Go ever calls Egress
+    -- (§3.2 — a failed Egress call rolls it back via bind_egress p_ok=false).
+    PERFORM notify_meet_state(p_meeting_id, 'recording_state',
+        jsonb_build_object('recordingId', v_rec_id, 'state', 'requested'));
+    RETURN v_rec_id;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_recording_bind_egress(
+    p_recording_id bigint, p_egress_id text, p_staging_key text,
+    p_ok boolean, p_error text
+) RETURNS void AS $$
+DECLARE
+    v_rec RECORD;
+BEGIN
+    SELECT id, meeting_id, state, egress_id INTO v_rec
+      FROM meeting_recordings WHERE id = p_recording_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'recording % not found', p_recording_id
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"recording not found"}';
+    END IF;
+    IF p_ok AND (p_egress_id IS NULL OR p_egress_id = ''
+                 OR p_egress_id ~ '^[[:space:]]|[[:space:]]$|[[:cntrl:]]') THEN
+        RAISE EXCEPTION 'a successful recording bind requires an egress identifier'
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"invalid egress id"}';
+    END IF;
+    IF v_rec.state = 'active' AND v_rec.egress_id = p_egress_id THEN
+        RETURN;  -- idempotent re-bind
+    END IF;
+    IF v_rec.state <> 'requested' THEN
+        RAISE EXCEPTION 'recording % is not awaiting an egress bind (state %)', p_recording_id, v_rec.state
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"recording is not in requested state"}';
+    END IF;
+
+    IF COALESCE(p_ok, false) THEN
+        UPDATE meeting_recordings
+           SET state = 'active', egress_id = p_egress_id, staging_key = p_staging_key
+         WHERE id = p_recording_id AND meeting_id = v_rec.meeting_id AND state = 'requested';
+        PERFORM notify_meet_state(v_rec.meeting_id, 'recording_state',
+            jsonb_build_object('recordingId', p_recording_id, 'state', 'active'));
+    ELSE
+        UPDATE meeting_recordings
+           SET state = 'failed', stopped_at = now(),
+               error = COALESCE(p_error, 'egress start failed')
+         WHERE id = p_recording_id AND meeting_id = v_rec.meeting_id AND state = 'requested';
+        PERFORM notify_meet_state(v_rec.meeting_id, 'recording_state',
+            jsonb_build_object('recordingId', p_recording_id, 'state', 'failed',
+                               'error', COALESCE(p_error, 'egress start failed')));
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_recording_stop(
+    p_user_id bigint, p_meeting_id bigint
+) RETURNS jsonb AS $$
+DECLARE
+    v_rec RECORD;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    SELECT id, egress_id INTO v_rec
+      FROM meeting_recordings
+     WHERE meeting_id = p_meeting_id AND state = 'active'
+     FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no active recording on meeting %', p_meeting_id
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"no active recording"}';
+    END IF;
+
+    UPDATE meeting_recordings SET state = 'stopping' WHERE id = v_rec.id;
+    -- Truthful lifecycle (design D-1): the row IS 'stopping', so that is what
+    -- the push says — clients keep the banner ON for requested|active|stopping
+    -- (copy may switch to a "stopping" line). 'stopped' is pushed only when
+    -- the fact lands (the egress_ended → pending_ingest arm below), so the
+    -- push rail and the envelope predicate (meeting_recording_active counts
+    -- 'stopping') can never disagree: no window where the in-room banner is
+    -- dark while a joiner's envelope still says active.
+    PERFORM notify_meet_state(p_meeting_id, 'recording_state',
+        jsonb_build_object('recordingId', v_rec.id, 'state', 'stopping'));
+    RETURN jsonb_build_object('recordingId', v_rec.id, 'egressId', v_rec.egress_id);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/meeting_semantic_recording.sql
+
+CREATE OR REPLACE FUNCTION meeting_semantic_recording_start(
+    p_user_id bigint, p_meeting_id bigint,
+    p_capture_mode text DEFAULT 'server_audio',
+    p_profile jsonb DEFAULT NULL
+) RETURNS bigint AS $$
+DECLARE
+    v_state   text;
+    v_rec_id  bigint;
+    v_class   text;
+    v_local   boolean;
+BEGIN
+    IF p_capture_mode NOT IN ('server_audio','local_registered','b2_companion_index') THEN
+        RAISE EXCEPTION 'unknown capture mode %', p_capture_mode
+            USING ERRCODE='BZ276',
+                  HINT='{"type":"unprocessable","detail":"captureMode"}';
+    END IF;
+    PERFORM _meeting_semantic_profile_shape(p_profile);
+    v_class := COALESCE(p_profile->>'class', 'evidence_pending');
+    v_local := p_capture_mode = 'local_registered';
+
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    SELECT state INTO v_state FROM meetings WHERE id = p_meeting_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'meeting % not found', p_meeting_id
+            USING ERRCODE='BZ185', HINT='{"type":"notFound"}';
+    END IF;
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    IF v_state = 'ended' THEN
+        RAISE EXCEPTION 'meeting % has ended', p_meeting_id
+            USING ERRCODE='BZ190', HINT='{"type":"conflict","detail":"meeting has ended"}';
+    END IF;
+    IF v_state <> 'live' THEN
+        RAISE EXCEPTION 'meeting % is not live', p_meeting_id
+            USING ERRCODE='BZ200', HINT='{"type":"conflict","detail":"meeting is not live"}';
+    END IF;
+
+    -- Single primary mode + one live semantic recording per meeting: the
+    -- shared predicate covers BOTH directions (it counts live B2 rows and
+    -- live semantic rows), so this one check is the whole invariant.
+    IF meeting_recording_active(p_meeting_id) THEN
+        RAISE EXCEPTION 'meeting % already has a primary recording in flight', p_meeting_id
+            USING ERRCODE='BZ278',
+                  HINT='{"type":"conflict","detail":"single-primary-recording-mode"}';
+    END IF;
+
+    -- BZ199 arm (same-txn, admission-fact based — the meeting_recording_start
+    -- shape verbatim; recording consent extends to every mode).
+    IF EXISTS (SELECT 1 FROM meeting_participants
+                WHERE meeting_id = p_meeting_id AND role = 'guest'
+                  AND left_at IS NULL AND banned_at IS NULL) THEN
+        RAISE EXCEPTION 'guests are admitted to meeting %; recording is blocked', p_meeting_id
+            USING ERRCODE='BZ199',
+                  HINT='{"type":"forbidden","detail":"kick or wait out admitted guests before recording"}';
+    END IF;
+
+    INSERT INTO meeting_semantic_recordings
+         (meeting_id, capture_mode, rec_state, package_state,
+          profile_class, producer_id, producer_version, container, codec,
+          profile_evidence, policy_mode, local_only, started_by)
+    VALUES (p_meeting_id, p_capture_mode, 'active', 'ACTIVE',
+            v_class,
+            COALESCE(p_profile->>'producerId', ''),
+            COALESCE(p_profile->>'producerVersion', ''),
+            COALESCE(p_profile->>'container', ''),
+            COALESCE(p_profile->>'codec', ''),
+            COALESCE(p_profile->>'evidenceRef', ''),
+            'server_only',
+            v_local, p_user_id)
+    RETURNING id INTO v_rec_id;
+
+    -- policy_mode snapshot: the admin policy SOURCE lands with the public
+    -- recording contract (evidence-gated, plan "Recording policy"); until
+    -- that exists the snapshot records the only posture this slice admits
+    -- (server_only semantics) rather than reading a policy that isn't there.
+    PERFORM _meeting_semantic_seed_children(v_rec_id, p_capture_mode = 'server_audio');
+
+    -- The banner fact: server state ahead of any capture (§3.2 discipline,
+    -- extended to the semantic mode). mode:'semantic' lets the client
+    -- label the banner while the show/hide behavior stays the shared one.
+    PERFORM notify_meet_state(p_meeting_id, 'recording_state',
+        jsonb_build_object('recordingId', v_rec_id, 'state', 'requested',
+                           'mode', 'semantic', 'captureMode', p_capture_mode));
+    RETURN v_rec_id;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION meeting_semantic_recording_stop(
+    p_user_id bigint, p_meeting_id bigint
+) RETURNS jsonb AS $$
+DECLARE
+    v_rec meeting_semantic_recordings;
+BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
+    PERFORM meeting_require_authority(p_meeting_id, p_user_id);
+    SELECT * INTO v_rec
+      FROM meeting_semantic_recordings
+     WHERE meeting_id = p_meeting_id AND rec_state = 'active'
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no active semantic recording on meeting %', p_meeting_id
+            USING ERRCODE='BZ278',
+                  HINT='{"type":"conflict","detail":"no active semantic recording"}';
+    END IF;
+    UPDATE meeting_semantic_recordings
+       SET rec_state = 'stopped', stopped_at = now(), updated_at = now()
+     WHERE id = v_rec.id;
+    PERFORM notify_meet_state(p_meeting_id, 'recording_state',
+        jsonb_build_object('recordingId', v_rec.id, 'state', 'stopped',
+                           'mode', 'semantic'));
+    RETURN jsonb_build_object('recordingId', v_rec.id);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/retention.sql
+
+CREATE OR REPLACE FUNCTION enforce_retention(p_batch_size INT DEFAULT 1000) RETURNS INT
+SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_row             RECORD;
+  v_removed         RECORD;
+  v_refs            TEXT[] := ARRAY[]::TEXT[];
+  v_new_email_state BIGINT;
+  v_deleted         INT := 0;
+BEGIN
+  -- Canonical #481 lock order: pre-lock all distinct affected mailboxes in
+  -- deterministic ascending order before deleting retention tags / messages.
+  PERFORM 1
+    FROM mailboxes
+   WHERE id IN (
+     SELECT m.mailbox_id
+       FROM message_retention_tags t
+       JOIN retention_policies p ON p.id = t.policy_id
+       JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
+       JOIN mailboxes mb ON mb.id = m.mailbox_id
+      WHERE t.expires_at IS NOT NULL
+        AND t.expires_at <= now()
+        AND p.action = 'delete'
+        AND NOT m.held
+        AND NOT mb.litigation_hold
+      ORDER BY t.expires_at, t.message_id, t.received_at
+      LIMIT p_batch_size
+   )
+   ORDER BY id
+   FOR UPDATE;
+
+  FOR v_row IN
+    SELECT * FROM (
+      SELECT t.message_id, t.received_at, p.action,
+             m.message_id AS rfc_msgid, m.from_addr, m.mailbox_id,
+             m.imap_uid, m.folder_id,
+             (SELECT mt.tag_id FROM message_tags mt
+               WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND mt.is_primary = TRUE
+               LIMIT 1) AS primary_tag_id
+      FROM message_retention_tags t
+      JOIN retention_policies p ON p.id = t.policy_id
+      JOIN messages m ON m.id = t.message_id AND m.received_at = t.received_at
+      JOIN mailboxes mb ON mb.id = m.mailbox_id
+      WHERE t.expires_at IS NOT NULL
+        AND t.expires_at <= now()
+        AND p.action = 'delete'
+        AND NOT m.held
+        AND NOT mb.litigation_hold
+      ORDER BY t.expires_at, t.message_id, t.received_at
+      LIMIT p_batch_size
+    ) batch
+    ORDER BY batch.mailbox_id, batch.message_id, batch.received_at
+  LOOP
+    BEGIN
+      PERFORM 1 FROM mailboxes WHERE id = v_row.mailbox_id FOR UPDATE;
+
+      DELETE FROM message_retention_tags
+      WHERE message_id = v_row.message_id AND received_at = v_row.received_at;
+
+      DELETE FROM messages
+      WHERE id = v_row.message_id AND received_at = v_row.received_at
+        AND mailbox_id = v_row.mailbox_id
+      RETURNING is_deleted, size_bytes, raw_ref INTO v_removed;
+      IF NOT FOUND THEN
+        CONTINUE;
+      END IF;
+
+      PERFORM trace(v_row.rfc_msgid, 'expired', v_row.from_addr, '',
+        NULL, jsonb_build_object('policy_action', 'delete',
+                                 'mailbox_id', v_row.mailbox_id));
+
+      -- Soft deletion already released quota. Advance JMAP with a precise 'destroyed'
+      -- journal entry carrying (collection_id, imap_uid) so both JMAP Email/changes
+      -- and IMAP QRESYNC VANISHED observe retention deletes incrementally (#554).
+      -- The message_tags ON DELETE CASCADE counter trigger (trg_message_tags_counters)
+      -- already decrements tags.total_count/unread_count for this message.
+      UPDATE mailboxes
+      SET used_bytes         = CASE WHEN v_removed.is_deleted THEN used_bytes
+                                    ELSE GREATEST(0, used_bytes - v_removed.size_bytes) END,
+          jmap_mailbox_state = jmap_mailbox_state + 1,
+          jmap_email_state   = jmap_email_state + 1
+      WHERE id = v_row.mailbox_id
+      RETURNING jmap_email_state INTO v_new_email_state;
+      PERFORM append_email_change(
+        v_row.mailbox_id, v_new_email_state, v_row.message_id, 'destroyed',
+        COALESCE(v_row.primary_tag_id, v_row.folder_id), v_row.imap_uid
+      );
+
+    EXCEPTION WHEN SQLSTATE 'BZ015' THEN
+      -- ONLY the litigation-hold trigger (trg_messages_hold_check raises BZ015) is a
+      -- "skip this row, keep going" outcome. Catching WHEN OTHERS silently miscounted
+      -- every other failure (OOM, constraint/permission error, replication lag) as a
+      -- litigation hold and reported apparent success. Let any non-BZ015 exception
+      -- propagate so the enforcer fails loudly instead of lying. (Mirrors
+      -- content_purge_messages, which had this exact hazard and was narrowed first.)
+      CONTINUE;
+    END;
+
+    v_deleted := v_deleted + 1;
+    -- Only SMTP delivery and submission keys belong here. Leave bare hashes
+    -- to mark-and-sweep and keep inline MIME out of the batch and queue.
+    IF octet_length(v_removed.raw_ref) <= 72
+       AND v_removed.raw_ref COLLATE "C" ~ '^(inbound|blobs)/[0-9a-f]{64}$' THEN
+      v_refs := array_append(v_refs, v_removed.raw_ref);
+    END IF;
+  END LOOP;
+
+  -- As in V007, check all mailboxes after the last deletion. The object
+  -- worker rechecks live roots and holds under the per-key lock.
+  IF cardinality(v_refs) > 0 THEN
+    INSERT INTO public.orphaned_message_blobs(raw_ref)
+    SELECT DISTINCT r.ref FROM unnest(v_refs) AS r(ref)
+    WHERE NOT EXISTS (SELECT 1 FROM public.messages m WHERE m.raw_ref = r.ref)
+    ORDER BY r.ref
+    ON CONFLICT DO NOTHING;
+  END IF;
+
+  RETURN v_deleted;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/send.sql
+
+CREATE OR REPLACE FUNCTION send(
+  p_user_id         BIGINT,
+  p_mailbox_id      BIGINT,    -- the sending mailbox (personal or shared)
+  p_raw_ref         TEXT,      -- MinIO path to the composed RFC 5322 message
+  p_message_id      TEXT,
+  p_from_addr       TEXT,
+  p_to_addrs        JSONB,
+  p_cc_addrs        JSONB,
+  p_bcc_addrs        JSONB,
+  p_subject         TEXT,
+  p_in_reply_to     TEXT,
+  p_references_hdr  TEXT,
+  p_body_text       TEXT,
+  p_body_html       TEXT,
+  p_size_bytes      BIGINT,
+  p_has_attachments BOOL,
+  p_send_at         TIMESTAMPTZ DEFAULT NULL,   -- NULL = send now; future = scheduled send
+  p_is_encrypted    BOOLEAN DEFAULT FALSE,       -- SP1: TRUE = encrypted-at-rest (raw_ref ciphertext); null the body cols, skip signature-append
+  p_skip_approval   BOOLEAN DEFAULT FALSE,       -- T7: TRUE = bypass the external-send approval hold (set only by the approve-replay path)
+  -- Attachment-metadata source for LOCAL delivery: threaded straight through to
+  -- deliver() (see deliver.sql) so a local recipient's copy inherits the SAME
+  -- message_attachments rows as the Sent copy (jmap_email_submission_set copies
+  -- them onto the Sent copy separately, AFTER this call returns — local delivery
+  -- has no other way to see them). Callers with nothing to copy (health-check
+  -- alerts, vacation auto-reply — both p_has_attachments=>FALSE) simply omit it.
+  p_source_message_id   BIGINT DEFAULT NULL,
+  p_source_received_at  TIMESTAMPTZ DEFAULT NULL
+) RETURNS BIGINT SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_mailbox       RECORD;
+  v_sent_folder   BIGINT;
+  v_sent_bytes    BIGINT;
+  v_sent_exists   BOOLEAN := TRUE;
+  v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_sent_at       timestamptz;
+  v_discard_rule_id bigint;
+  v_message_id    BIGINT;
+  v_rcpts         TEXT[];
+  v_rcpt          TEXT;
+  v_domain        TEXT;
+  v_is_local      BOOL;
+  v_is_owner boolean;
+  v_parent_id     BIGINT;
+  v_parent_at     TIMESTAMPTZ;
+  v_parent_thread TEXT;
+  v_dlp_enabled   BOOL;
+  v_dlp_attachments JSONB;
+  v_has_att_snap  BOOL := FALSE;
+  v_smtp_att_raw  TEXT;
+  v_dlp_violation RECORD;
+  v_prev_timeout  TEXT := current_setting('statement_timeout', true);
+BEGIN
+  IF v_smtp THEN
+    IF p_user_id IS NOT NULL THEN
+      PERFORM public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,NULL,true);
+    ELSE
+      -- A nested vacation send has no actor and must reuse the reservation.
+      PERFORM public.smtp_submission_assert_target(
+        (SELECT domain_id FROM public.mailboxes WHERE id=p_mailbox_id AND email=p_from_addr),
+        p_mailbox_id);
+    END IF;
+  ELSE
+    IF p_user_id IS NOT NULL THEN
+      PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'User unavailable' USING ERRCODE='BZ002';
+      END IF;
+    END IF;
+    PERFORM 1 FROM mailboxes mb WHERE mb.id=p_mailbox_id
+       OR (mb.user_id=p_user_id AND mb.is_primary) ORDER BY mb.id FOR UPDATE;
+  END IF;
+  SELECT mb.* INTO v_mailbox FROM mailboxes mb
+  WHERE mb.id = p_mailbox_id AND mb.enabled = TRUE AND public.mailbox_lifecycle_access_allowed(mb.id)
+  FOR UPDATE;
+
+  IF v_mailbox.id IS NULL THEN
+    RAISE EXCEPTION 'Mailbox not found or disabled'
+      USING ERRCODE = 'BZ002', HINT = jsonb_build_object('type', 'forbidden', 'user_id', p_user_id)::TEXT;
+  END IF;
+
+  IF NOT public.rls_caller_is_privileged() AND (p_user_id IS NULL
+     OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint
+     OR p_skip_approval OR p_is_encrypted) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  v_is_owner := p_user_id IS NOT NULL AND v_mailbox.user_id IS NOT DISTINCT FROM p_user_id;
+  IF v_is_owner AND p_is_encrypted AND NOT p_skip_approval AND public.rls_caller_is_privileged() THEN
+    RETURN public.send(p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,p_to_addrs,
+      p_cc_addrs,p_bcc_addrs,p_subject,p_in_reply_to,p_references_hdr,p_body_text,p_body_html,
+      p_size_bytes,p_has_attachments,p_send_at,true,false,p_source_message_id,p_source_received_at,'owner','{}');
+  END IF;
+  IF p_user_id IS NOT NULL AND NOT v_is_owner THEN
+    IF NOT public.rls_caller_is_privileged() OR p_skip_approval OR NOT EXISTS (
+        SELECT 1 FROM public.mailbox_delegates WHERE mailbox_id=p_mailbox_id
+        AND user_id=p_user_id AND permission IN ('send_as','send_on_behalf')) THEN
+      RAISE EXCEPTION 'User cannot send from this mailbox' USING ERRCODE='BZ002';
+    END IF;
+    RETURN public.send(p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,p_to_addrs,
+      p_cc_addrs,p_bcc_addrs,p_subject,p_in_reply_to,p_references_hdr,p_body_text,p_body_html,
+      p_size_bytes,p_has_attachments,p_send_at,p_is_encrypted,false,p_source_message_id,
+      p_source_received_at,NULL,'{}');
+  END IF;
+  IF p_from_addr IS NULL OR btrim(p_from_addr)='' OR
+     (lower(p_from_addr)<>lower(v_mailbox.email) AND NOT EXISTS (
+       SELECT 1 FROM public.aliases WHERE mailbox_id=p_mailbox_id
+         AND lower(email)=lower(p_from_addr) FOR SHARE)) THEN
+    RAISE EXCEPTION 'Not authorized to send from this address'
+      USING ERRCODE='BZ003', HINT='{"type":"send_as_unauthorized"}';
+  END IF;
+
+  -- 2. Sending quota check (reset daily by pg_cron)
+  IF v_mailbox.sending_quota_reset_at < CURRENT_DATE THEN
+    UPDATE mailboxes SET sending_sent_today = 0, sending_quota_reset_at = CURRENT_DATE
+    WHERE id = p_mailbox_id;
+    v_mailbox.sending_sent_today := 0;
+  END IF;
+
+  IF v_mailbox.sending_sent_today >= v_mailbox.sending_quota_day THEN
+    RAISE EXCEPTION 'Daily sending quota reached'
+      USING ERRCODE = 'BZ004', HINT = jsonb_build_object('type', 'sending_quota_exceeded', 'mailbox_id', p_mailbox_id)::TEXT;
+  END IF;
+  IF p_size_bytes IS NULL OR p_size_bytes < 0 THEN
+    RAISE EXCEPTION 'Invalid message size' USING ERRCODE = 'BZ301', HINT = '{"type":"invalidArguments"}';
+  END IF;
+
+  -- Resolve once, before an approval can park this submission. During replay
+  -- only an exact live parent of the locked, approved request is eligible.
+  -- Missing and explicitly unresolved snapshots never fall back to a fresh
+  -- Message-ID lookup, even if that header is now unique.
+  IF v_is_owner AND NULLIF(p_in_reply_to, '') IS NOT NULL
+     AND NULLIF(current_setting('app.current_agent_grant_id', true), '') IS NULL THEN
+    IF p_skip_approval THEN
+      SELECT m.id, m.received_at, m.thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.approval_requests a
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          (a.payload #>> '{reply_parent,id}')::bigint,
+          (a.payload #>> '{reply_parent,received_at}')::timestamptz, p_in_reply_to) m
+       WHERE a.id = NULLIF(current_setting('app.mail_approval_request_id', true), '')::bigint
+         AND public.rls_caller_is_privileged()
+         AND a.consumer_type = 'mail.external_send' AND a.status = 'approved'
+         AND a.requester_user_id = p_user_id AND a.payload->>'p_mailbox_id' = p_mailbox_id::text
+         AND a.payload->>'p_message_id' = p_message_id AND a.payload->>'p_in_reply_to' = p_in_reply_to
+         AND a.payload->>'p_webhook_origin' IN ('jmap_submission','smtp_submission');
+    ELSIF p_source_message_id IS NOT NULL AND current_setting('app.webhook_origin', true) = 'jmap_submission' THEN
+      SELECT m.id, m.received_at, m.thread_id
+        INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.messages d
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          d.reply_parent_id, d.reply_parent_received_at, p_in_reply_to) m
+       WHERE d.mailbox_id = p_mailbox_id AND d.id = p_source_message_id
+         AND d.received_at = p_source_received_at AND d.in_reply_to = p_in_reply_to
+         AND d.reply_parent_id IS NOT NULL AND NOT d.is_deleted;
+    ELSIF p_source_message_id IS NULL AND current_setting('app.webhook_origin', true) = 'smtp_submission' THEN
+      SELECT id, received_at, thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.resolve_reply_parent(p_mailbox_id, jsonb_build_array(p_in_reply_to));
+    END IF;
+  END IF;
+
+  IF v_smtp AND v_parent_id IS NOT NULL THEN
+    PERFORM 1 FROM public.messages m WHERE m.mailbox_id=p_mailbox_id
+      AND m.id=v_parent_id AND m.received_at=v_parent_at AND NOT m.is_deleted
+      ORDER BY m.mailbox_id,m.id,m.received_at FOR UPDATE NOWAIT;
+    IF NOT FOUND THEN
+      RAISE serialization_failure USING MESSAGE='SMTP reply parent changed';
+    END IF;
+  END IF;
+
+  v_dlp_enabled := current_setting('app.skip_dlp', true) IS DISTINCT FROM 'true'
+    AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.dlp'), TRUE);
+  IF v_dlp_enabled OR (NOT COALESCE(p_skip_approval, FALSE) AND p_has_attachments) THEN
+    IF COALESCE(p_skip_approval, FALSE)
+       AND NULLIF(current_setting('app.mail_approval_request_id', true), '') IS NOT NULL
+       AND public.rls_caller_is_privileged() THEN
+      SELECT (a.payload ? 'dlp_attachments'),
+             CASE WHEN jsonb_typeof(a.payload->'dlp_attachments') = 'array'
+                  THEN NULLIF(a.payload->'dlp_attachments', '[]'::jsonb) END
+        INTO v_has_att_snap, v_dlp_attachments
+        FROM public.approval_requests a
+       WHERE a.id = NULLIF(current_setting('app.mail_approval_request_id', true), '')::bigint
+         AND a.consumer_type = 'mail.external_send'
+         AND a.status = 'approved'
+         AND a.requester_user_id = p_user_id
+         AND a.payload->>'p_mailbox_id' = p_mailbox_id::text;
+      v_has_att_snap := COALESCE(v_has_att_snap, FALSE);
+    END IF;
+
+    IF NOT v_has_att_snap AND p_has_attachments
+       AND p_source_message_id IS NOT NULL AND p_source_received_at IS NOT NULL THEN
+      -- Bind attachment metadata strictly to this mailbox + exact source draft identity.
+      SELECT NULLIF(jsonb_agg(jsonb_build_object('filename', filename, 'size_bytes', size_bytes)), '[]'::jsonb)
+        INTO v_dlp_attachments
+      FROM message_attachments
+      WHERE message_id = p_source_message_id AND received_at = p_source_received_at
+        AND EXISTS (SELECT 1 FROM public.messages src WHERE src.id = p_source_message_id
+          AND src.received_at = p_source_received_at AND src.mailbox_id = p_mailbox_id);
+    END IF;
+
+    IF NOT v_has_att_snap AND v_dlp_attachments IS NULL AND p_has_attachments
+       AND public.rls_caller_is_privileged() THEN
+      v_smtp_att_raw := NULLIF(current_setting('app.smtp_dlp_attachments', true), '');
+      IF v_smtp_att_raw IS NOT NULL AND jsonb_typeof(v_smtp_att_raw::jsonb) = 'array' THEN
+        v_dlp_attachments := NULLIF(v_smtp_att_raw::jsonb, '[]'::jsonb);
+      END IF;
+    END IF;
+  END IF;
+  -- Clear any caller-supplied SMTP attachment metadata immediately so it cannot linger across calls.
+  PERFORM set_config('app.smtp_dlp_attachments', '', true);
+
+  -- 2.6 Outbound external-send approval hold (T7). When approval.mail_external is on
+  -- and a real user is sending to an external recipient, a matching policy can park the
+  -- whole submission as an approval_request and RETURN NULL — BEFORE the Sent copy,
+  -- quota bump, or outbound queue — so a denied message leaves no phantom Sent / consumed
+  -- quota. The approve path replays this same send() with p_skip_approval=>true. Captured
+  -- here (pre-signature/pre-auto-BCC) so the replay re-derives those exactly once.
+  -- Skipped for: p_skip_approval (the replay), NULL p_user_id (system sends e.g. vacation;
+  -- also requester_user_id is NOT NULL), toggle off, all-local recipients, or no policy.
+  IF NOT COALESCE(p_skip_approval, FALSE)
+     AND p_user_id IS NOT NULL
+     AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'approval.mail_external'), FALSE)
+  THEN
+    DECLARE
+      v_ext_domain TEXT;
+      v_match      RECORD;
+      v_akind      TEXT;
+      v_aref       BIGINT;
+      v_askip      BOOLEAN;
+      v_ttl        INT;
+    BEGIN
+      -- First external recipient domain across to/cc/bcc (NULL = all local).
+      -- ponytail: one domain drives the policy match (recipient_domain condition); a
+      -- per-domain fan-out is YAGNI until a policy actually keys on a specific domain.
+      SELECT split_part(addr, '@', 2) INTO v_ext_domain
+      FROM (
+        SELECT (jsonb_array_elements(COALESCE(p_to_addrs,  '[]'::JSONB))->>'email') AS addr
+        UNION ALL
+        SELECT (jsonb_array_elements(COALESCE(p_cc_addrs,  '[]'::JSONB))->>'email')
+        UNION ALL
+        SELECT (jsonb_array_elements(COALESCE(p_bcc_addrs, '[]'::JSONB))->>'email')
+      ) r
+      WHERE r.addr IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM domains d
+          WHERE lower(d.name) = lower(split_part(r.addr, '@', 2)) AND d.is_local
+        )
+      ORDER BY 1
+      LIMIT 1;
+
+      IF v_ext_domain IS NOT NULL THEN
+        -- Enforce blocking outbound DLP before approval policy matching, reviewer
+        -- resolution, or persisting an external-send request (#840 / #843). Nonblocking
+        -- verdicts leave zero side effects here and run once on actual dispatch.
+        IF v_dlp_enabled THEN
+          PERFORM dlp_check_outbound(
+            p_mailbox_id, v_mailbox.domain_id,
+            p_subject, p_body_text, p_body_html, v_dlp_attachments, NULL
+          );
+        END IF;
+
+        SELECT * INTO v_match FROM approval_match_policies(
+          'mail.external_send',
+          jsonb_build_object('external', true, 'recipient_domain', v_ext_domain)
+        );
+
+        IF v_match.required THEN
+          SELECT kind, ref, skip INTO v_akind, v_aref, v_askip
+            FROM approval_resolve_approver(p_user_id, v_match.approver_spec);
+
+          IF NOT COALESCE(v_askip, FALSE) THEN
+            v_ttl := COALESCE(
+              (SELECT (value #>> '{}')::int FROM system_config WHERE key = 'approval.request_ttl_minutes'),
+              2880
+            );
+            PERFORM approval_request_create(
+              'mail.external_send',
+              p_user_id,
+              'Send to ' || v_ext_domain,
+              -- Replay payload: every send() arg, verbatim, so the approve path can
+              -- re-invoke send() byte-identically (keys = the parameter names).
+              jsonb_build_object(
+                'p_user_id',         p_user_id,
+                'p_mailbox_id',      p_mailbox_id,
+                'p_raw_ref',         p_raw_ref,
+                'p_message_id',      p_message_id,
+                'p_from_addr',       p_from_addr,
+                'p_to_addrs',        p_to_addrs,
+                'p_cc_addrs',        p_cc_addrs,
+                'p_bcc_addrs',       p_bcc_addrs,
+                'p_subject',         p_subject,
+                'p_in_reply_to',     p_in_reply_to,
+                'p_references_hdr',  p_references_hdr,
+                'p_body_text', CASE WHEN NOT p_is_encrypted THEN p_body_text END,
+                'p_body_html', CASE WHEN NOT p_is_encrypted THEN p_body_html END,
+                'p_size_bytes',      p_size_bytes,
+                'p_has_attachments', p_has_attachments,
+                'p_send_at',         p_send_at,
+                'p_is_encrypted',    p_is_encrypted,
+                'p_source_message_id',  p_source_message_id,
+                'p_source_received_at', p_source_received_at,
+                -- Private replay metadata, never a send() argument.
+                'dlp_attachments', v_dlp_attachments,
+                'reply_parent', CASE WHEN v_parent_id IS NOT NULL THEN
+                  jsonb_build_object('id', v_parent_id, 'received_at', v_parent_at) END,
+                -- Protocol wrappers set these transaction-local values before
+                -- calling send(). They are replay context only; send() itself
+                -- never publishes, and generic/system callers leave them NULL.
+                'p_webhook_origin', NULLIF(current_setting('app.webhook_origin',true),''),
+                'p_webhook_envelope_rcpts', CASE
+                  WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
+                  ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
+                END
+              ),
+              v_match.winner_policy_id,
+              v_akind,
+              v_aref,
+              v_ttl
+            );
+            RETURN NULL;   -- held: no Sent, no quota, no queue (NULL means pending approval)
+          END IF;
+          -- v_askip=true (manager→skip fallback): fall through to a normal send.
+        END IF;
+      END IF;
+    END;
+  END IF;
+
+  -- 2.5 Apply per-identity rules (signature, reply-to, auto-BCC)
+  IF p_from_addr IS NOT NULL THEN
+    DECLARE
+      v_identity_sig      TEXT;
+      v_identity_reply_to TEXT;
+      v_identity_bcc      TEXT;
+    BEGIN
+      SELECT signature, reply_to, bcc_send
+      INTO v_identity_sig, v_identity_reply_to, v_identity_bcc
+      FROM aliases WHERE mailbox_id = p_mailbox_id AND lower(email) = lower(p_from_addr);
+
+      -- Auto-BCC: add to BCC recipients
+      IF v_identity_bcc IS NOT NULL AND v_identity_bcc != '' THEN
+        p_bcc_addrs := COALESCE(p_bcc_addrs, '[]'::JSONB) || jsonb_build_array(
+          jsonb_build_object('email', v_identity_bcc, 'name', COALESCE(v_identity_sig, ''))
+        );
+      END IF;
+
+      -- Signature: append if not already present in body. SKIP entirely on the
+      -- encrypted path: the body columns are not the wire artifact there (raw_ref
+      -- is the ciphertext, built upstream WITH any signature already inside it), so
+      -- mutating p_body_text/p_body_html would only corrupt the cleartext we are
+      -- about to discard (3.4 stores the signature inside the encrypted blob).
+      IF NOT p_is_encrypted
+         AND v_identity_sig IS NOT NULL AND v_identity_sig != ''
+         AND p_body_text NOT LIKE '%' || v_identity_sig || '%' THEN
+        p_body_text := p_body_text || E'\n\n-- \n' || v_identity_sig;
+        IF p_body_html IS NOT NULL THEN
+          p_body_html := p_body_html || '<br><br>--<br>' || replace(v_identity_sig, E'\n', '<br>');
+        END IF;
+      END IF;
+    END;
+  END IF;
+
+  -- 3. Get Sent tag
+  v_sent_folder := get_tag_id('Sent', p_mailbox_id);
+
+  -- 4. Save copy to Sent tag
+  INSERT INTO messages (
+    mailbox_id, folder_id,
+    message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs,
+    in_reply_to, references_hdr, reply_parent_id, reply_parent_received_at,
+    body_text, body_html,
+    size_bytes, has_attachments,
+    thread_id, raw_ref, sent_at,
+    is_read, imap_uid,
+    priority, sensitivity, read_receipt_requested, delivery_receipt_requested,
+    scheduled_at, submission_handed_off,
+    crypto_type,
+    held, received_at
+  )
+  SELECT
+    p_mailbox_id, v_sent_folder,
+    p_message_id, p_subject, p_from_addr,
+    (SELECT display_name FROM users WHERE id = p_user_id),
+    p_to_addrs, p_cc_addrs, p_bcc_addrs,
+    p_in_reply_to, p_references_hdr, v_parent_id, v_parent_at,
+    -- SP1 encrypted-at-rest: store NO cleartext for the Sent copy. raw_ref carries
+    -- the ciphertext; the FTS trigger blanks body_tsv from a NULL body_text.
+    -- subject stays. DLP at step 5a still scans the cleartext p_body_text args.
+    CASE WHEN p_is_encrypted THEN NULL ELSE p_body_text END,
+    CASE WHEN p_is_encrypted THEN NULL ELSE p_body_html END,
+    p_size_bytes, p_has_attachments,
+    COALESCE(v_parent_thread,
+      compute_thread_id(p_message_id, p_in_reply_to, p_references_hdr, p_mailbox_id)),
+    p_raw_ref, coalesce(p_send_at, now()),
+    TRUE,   -- sent messages are pre-read
+    next_imap_uid_for_tag(v_sent_folder),
+    0, NULL, FALSE, FALSE,
+    p_send_at, FALSE,
+    -- SP1: mark the encrypted-at-rest Sent copy so decrypt-on-read fires for the
+    -- sender's own copy (encrypt-to-self). Same flag that nulled the body above.
+    CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE NULL END,
+    v_mailbox.litigation_hold, now()
+  RETURNING id, size_bytes, received_at INTO v_message_id, v_sent_bytes, v_sent_at;
+
+  -- 4a. Add Sent tag (trigger handles location exclusivity and counters)
+  PERFORM tag_message(v_message_id, now()::TIMESTAMPTZ, 'Sent', p_mailbox_id, 'send', TRUE);
+
+  -- 5. Run outbound admin transport rules (DLP, disclaimers, BCC archive).
+  -- Runs AFTER the Sent insert but within the same transaction. A DLP RAISE
+  -- EXCEPTION rolls back the entire submission (Sent insert + quota bump +
+  -- queue insert) — the user never sees a sent copy that never actually went out.
+  IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+    v_discard_rule_id := public.apply_rules_result(
+      v_message_id, v_sent_at, p_mailbox_id, 'outbound', FALSE, NULL, NULL, NULL);
+    PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
+
+    -- 5.2 Re-read rule-mutated recipient/body columns. apply_action has no
+    -- return channel back into this function's locals — a bcc/append_footer/
+    -- redirect rule action (rule_engine.sql) UPDATEs the Sent-copy `messages`
+    -- row directly. The recipient/content resolution below (steps 6-8) must
+    -- see those mutations, not the stale pre-rule parameters, so the effect
+    -- actually reaches the SMTP envelope / local deliver() fan-out. When no
+    -- such action fired this is a no-op (re-reads back the same values).
+    -- Preserve cleartext bodies when p_is_encrypted=TRUE so Step 5a DLP scans real
+    -- content while the Sent copy retains NULL body_text/body_html.
+    SELECT to_addrs, cc_addrs, bcc_addrs,
+           CASE WHEN p_is_encrypted THEN p_body_text ELSE body_text END,
+           CASE WHEN p_is_encrypted THEN p_body_html ELSE body_html END
+    INTO p_to_addrs, p_cc_addrs, p_bcc_addrs, p_body_text, p_body_html
+    FROM messages WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
+    IF NOT FOUND THEN
+      -- A discard action removed the copy before it consumed storage.
+      v_sent_exists := FALSE;
+      v_sent_bytes := 0;
+    END IF;
+  END IF;
+
+  IF v_smtp THEN
+    IF v_sent_exists IS DISTINCT FROM (v_discard_rule_id IS NULL) THEN
+      RAISE serialization_failure USING MESSAGE='SMTP Sent result and message presence disagree';
+    END IF;
+    IF v_sent_exists THEN
+      PERFORM set_config('app.smtp_submission_creates',
+        (current_setting('app.smtp_submission_creates')::jsonb || jsonb_build_object(
+          'mailbox_id',p_mailbox_id,'message_id',v_message_id,'received_at',v_sent_at))::text,true);
+    END IF;
+  END IF;
+
+  -- 5a. DLP check (skip if feature.dlp disabled or app.skip_dlp='true')
+  IF v_dlp_enabled THEN
+    SELECT * INTO v_dlp_violation FROM dlp_check_outbound(
+      p_mailbox_id, v_mailbox.domain_id,
+      p_subject, p_body_text, p_body_html, v_dlp_attachments, v_message_id
+    ) LIMIT 1;
+
+    IF v_dlp_violation.violated THEN
+      CASE v_dlp_violation.action
+        WHEN 'quarantine' THEN
+          -- Move to Spam through the single location seam. send() emits ONE
+          -- notify_state_change at step 10, so suppress the per-swap push here
+          -- (p_notify => FALSE) — no double bump. Provenance preserved ('dlp').
+          PERFORM transition_message_location(v_message_id, now()::TIMESTAMPTZ, 'Spam', p_mailbox_id, 'dlp', FALSE);
+        WHEN 'notify_admin' THEN
+          UPDATE messages SET spam_headers = coalesce(spam_headers,'{}') || jsonb_build_object('dlp_flag', TRUE)
+          WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
+        ELSE NULL;
+      END CASE;
+    END IF;
+  END IF; -- v_dlp_enabled
+
+  -- 5b. Charge once before local delivery. The quota trigger evaluates the
+  -- send and storage thresholds against the same projected mailbox usage.
+  UPDATE public.mailboxes
+     SET used_bytes = used_bytes + v_sent_bytes,
+         sending_sent_today = sending_sent_today + 1
+   WHERE id = p_mailbox_id AND enabled
+     AND user_id IS NOT DISTINCT FROM v_mailbox.user_id
+     AND v_sent_bytes BETWEEN 0 AND quota_bytes - used_bytes;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Destination quota exceeded'
+      USING ERRCODE = 'BZ004', HINT = jsonb_build_object('type', 'sending_quota_exceeded', 'mailbox_id', p_mailbox_id)::TEXT;
+  END IF;
+
+  -- 5c. Tag retention.
+  IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true' AND v_sent_exists THEN
+    PERFORM tag_retention(v_message_id, now()::TIMESTAMPTZ, p_mailbox_id);
+  END IF;
+
+  -- 6. Collect all recipient addresses into a flat array
+  SELECT COALESCE(array_agg(r->>'email'), ARRAY[]::TEXT[])
+  INTO v_rcpts
+  FROM (
+    SELECT jsonb_array_elements(p_to_addrs) AS r
+    UNION ALL
+    SELECT jsonb_array_elements(p_cc_addrs)
+    UNION ALL
+    SELECT jsonb_array_elements(p_bcc_addrs)
+  ) x;
+
+  -- The journal stores one envelope_to per row. Use the same post-rule
+  -- recipients as delivery, including Bcc-only submissions.
+  IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
+    PERFORM public.journal_if_policy_matches(
+      p_message_id, p_from_addr, r.addr, p_raw_ref, v_mailbox.domain_id, 'outbound'
+    ) FROM unnest(v_rcpts) AS r(addr);
+  END IF;
+
+  -- 7. For local recipients, deliver directly via deliver() (avoids SMTP round-trip).
+  --    We build a separate array of external recipients for the outbound queue.
+  DECLARE
+    v_external_rcpts TEXT[] := ARRAY[]::TEXT[];
+  BEGIN
+    FOREACH v_rcpt IN ARRAY v_rcpts
+    LOOP
+      v_domain := split_part(v_rcpt, '@', 2);
+      SELECT EXISTS(SELECT 1 FROM domains WHERE lower(name) = lower(v_domain) AND is_local)
+      INTO v_is_local;
+
+      IF v_is_local THEN
+        -- p_body_text/p_body_html are passed as the CLEARTEXT for the recipient's
+        -- in-deliver scanning; deliver() nulls them for storage when p_is_encrypted.
+        PERFORM deliver(
+          p_raw_ref, p_message_id,
+          p_from_addr, (SELECT display_name FROM users WHERE id = p_user_id),
+          v_rcpt,
+          p_to_addrs, p_cc_addrs, '[]'::JSONB,
+          p_subject, p_in_reply_to, p_references_hdr,
+          p_body_text, p_body_html,
+          p_size_bytes, p_has_attachments, now(),
+          'pass', NULL, NULL,
+          0.0, NULL,
+          p_is_encrypted => p_is_encrypted,
+          p_source_message_id => p_source_message_id,
+          p_source_received_at => p_source_received_at
+        );
+        PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
+      ELSE
+        v_external_rcpts := array_append(v_external_rcpts, v_rcpt);
+      END IF;
+    END LOOP;
+
+    -- 8. Queue only external recipients for outbound SMTP delivery
+    IF array_length(v_external_rcpts, 1) > 0 THEN
+      IF p_send_at IS NULL OR p_send_at <= now() THEN
+        INSERT INTO outbound_queue_hot
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+        VALUES
+          (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id);
+      ELSE
+        INSERT INTO outbound_queue
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+        VALUES
+          (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
+      END IF;
+    END IF;
+    -- 9. The Sent copy is provisional until every recipient is handed off.
+    -- A local-only send has no undoable queue row, even with a future date.
+    IF cardinality(v_rcpts) > 0 AND
+       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
+      UPDATE public.messages SET submission_handed_off = true
+       WHERE mailbox_id = p_mailbox_id AND id = v_message_id AND received_at = now();
+      IF v_parent_id IS NOT NULL THEN
+        PERFORM public.rule_rescue(p_mailbox_id, v_parent_id, v_parent_at, 'reply', p_user_id);
+      END IF;
+    END IF;
+  END;
+
+  -- 10. Notify clients: precise 'created' journal row for the Sent copy
+  --     (offline #3, T8) + tag state bump + push on tag:{mailbox_id}.
+  IF v_sent_exists THEN
+    PERFORM notify_state_change(p_mailbox_id, v_sent_folder, v_message_id, 'created');
+  END IF;
+
+  RETURN v_message_id;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION send(
+  p_user_id         BIGINT,
+  p_mailbox_id      BIGINT,
+  p_raw_ref         TEXT,
+  p_message_id      TEXT,
+  p_from_addr       TEXT,
+  p_to_addrs        JSONB,
+  p_cc_addrs        JSONB,
+  p_bcc_addrs        JSONB,
+  p_subject         TEXT,
+  p_in_reply_to     TEXT,
+  p_references_hdr  TEXT,
+  p_body_text       TEXT,
+  p_body_html       TEXT,
+  p_size_bytes      BIGINT,
+  p_has_attachments BOOL,
+  p_send_at         TIMESTAMPTZ,
+  p_is_encrypted    BOOLEAN,
+  p_skip_approval   BOOLEAN,
+  p_source_message_id   BIGINT,
+  p_source_received_at  TIMESTAMPTZ,
+  p_mode text,
+  p_context jsonb
+) RETURNS bigint LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_identity jsonb;
+  v_mailbox public.mailboxes%ROWTYPE;
+  v_source public.messages%ROWTYPE;
+  v_snapshot jsonb;
+  v_dlp_attachments jsonb;
+  v_verdict jsonb;
+  v_policy text;
+  v_evidence jsonb;
+  v_fire boolean := p_context ? 'action_id';
+  v_future boolean := COALESCE(p_send_at>now(),false);
+  v_approved boolean := COALESCE(p_skip_approval,false);
+  v_result jsonb;
+  v_id bigint;
+  v_dest bigint;
+  v_at timestamptz := now();
+  v_rcpt text;
+  v_external text[] := '{}';
+  v_rcpts text[];
+  v_audit bigint;
+  v_audit_at timestamptz;
+  v_ordinal integer := 0;
+  v_origin text := CASE WHEN v_fire THEN 'scheduled_send' WHEN v_approved THEN 'approval_replay'
+    ELSE NULLIF(current_setting('app.webhook_origin',true),'') END;
+  v_dlp_enabled boolean;
+  v_delegated boolean;
+  v_original_raw text := p_raw_ref;
+  v_stage jsonb;
+  v_unprocessed jsonb;
+  v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_prev_timeout text := current_setting('statement_timeout',true);
+BEGIN
+  v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,p_mode,true);
+  v_delegated := v_identity->>'mode'<>'owner';
+  IF ((v_fire OR v_approved) AND v_delegated AND NOT (p_context ? 'authority'))
+     OR (p_context ? 'authority' AND p_context->'authority' IS DISTINCT FROM v_identity) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  SELECT * INTO STRICT v_mailbox FROM public.mailboxes WHERE id=p_mailbox_id;
+  IF p_source_message_id IS NOT NULL THEN
+    SELECT * INTO v_source FROM public.messages WHERE mailbox_id=p_mailbox_id AND id=p_source_message_id
+      AND received_at=p_source_received_at AND NOT is_deleted FOR UPDATE;
+    IF NOT FOUND AND (v_delegated OR v_fire OR p_is_encrypted) THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+    PERFORM 1 FROM public.message_attachments a WHERE a.message_id=v_source.id
+      AND a.received_at=v_source.received_at FOR SHARE;
+    SELECT jsonb_agg(jsonb_build_object('filename',a.filename,'size_bytes',a.size_bytes) ORDER BY a.id)
+    INTO v_dlp_attachments FROM public.message_attachments a
+    WHERE a.message_id=v_source.id AND a.received_at=v_source.received_at;
+  ELSE
+    v_dlp_attachments := COALESCE(p_context->'dlp_attachments',
+      NULLIF(current_setting('app.smtp_dlp_attachments',true),'')::jsonb);
+  END IF;
+  IF v_delegated AND public.mail_sent_policy(v_mailbox,v_identity->>'mode')='delegate_only'
+     AND public.mail_submission_held(p_mailbox_id,p_source_message_id,p_source_received_at) THEN
+    RAISE EXCEPTION 'Shared copy required by hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF v_delegated AND (
+       (v_source.id IS NOT NULL AND v_source.held AND (v_fire OR v_future OR (v_approved AND p_context->>'submit_only'='true')))
+       OR (p_context ? 'inline' AND v_future AND v_mailbox.litigation_hold)
+     ) THEN
+    RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  PERFORM set_config('app.smtp_dlp_attachments','',true);
+  v_policy := public.mail_policy_fingerprint(p_mailbox_id);
+  v_evidence := jsonb_build_object('version',17,'authority',v_identity,
+    'actor_user_id',p_user_id,'submission_mailbox_id',p_mailbox_id,
+    'is_encrypted',p_is_encrypted,'policy',v_policy,
+    'source_fingerprint',public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at),
+    'wire_fingerprint',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex'),
+    'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
+    'approved',v_approved,'staged_charge',0,
+    'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  -- An owner can detach a reply without changing the wire. Compare all
+  -- other fields against the scheduled source, but never use the saved
+  -- header as authority for rescue.
+  IF NOT v_delegated AND NOT p_is_encrypted AND p_in_reply_to IS NOT NULL THEN
+    v_evidence := v_evidence || jsonb_build_object('reply_header',p_in_reply_to);
+  END IF;
+  IF v_fire AND NOT v_delegated AND NOT p_is_encrypted AND p_in_reply_to IS NULL
+     AND p_context ? 'reply_header' THEN
+    v_evidence := v_evidence || jsonb_build_object('source_fingerprint',
+      public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at,p_context->>'reply_header'));
+  END IF;
+  IF (v_fire OR v_approved) AND p_context ? 'version' AND (
+       p_context->>'version'<>'17'
+       OR (v_delegated OR p_is_encrypted) AND (
+          v_evidence->>'source_fingerprint' IS DISTINCT FROM p_context->>'source_fingerprint'
+          OR v_evidence->>'wire_fingerprint' IS DISTINCT FROM p_context->>'wire_fingerprint')) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF (v_fire OR v_approved) AND p_is_encrypted AND p_context ? 'version'
+     AND p_context->>'policy' IS DISTINCT FROM v_policy THEN
+    RAISE EXCEPTION 'Encrypted submission requires a new policy review'
+      USING ERRCODE='BZ005', HINT='{"type":"dlp_blocked"}';
+  END IF;
+  IF v_delegated THEN
+    -- Only a trusted preparation bound to this identity may vouch for an
+    -- opaque object. Raw inline wire is normalized even without Rust.
+    IF p_context->'authority'=v_identity AND p_context->>'prepared_wire'=v_evidence->>'wire_fingerprint' THEN
+      v_evidence := v_evidence || jsonb_build_object('prepared_wire',p_context->>'prepared_wire');
+      IF NOT p_is_encrypted AND v_source.id IS NOT NULL AND p_raw_ref IS DISTINCT FROM v_source.raw_ref THEN
+        v_evidence := v_evidence || jsonb_build_object('prepared_raw_ref',p_raw_ref,'prepared_size',p_size_bytes);
+      END IF;
+    ELSIF p_is_encrypted THEN
+      RAISE EXCEPTION 'Unverified encrypted wire' USING ERRCODE='BZ003';
+    ELSE
+      p_raw_ref := public.mail_render_wire(p_raw_ref,v_identity);
+    END IF;
+  END IF;
+  IF p_context->>'undo'='true' THEN
+    v_evidence := v_evidence || jsonb_build_object('undo',true);
+  END IF;
+  v_snapshot := jsonb_build_object('authority',v_identity,'source_id',p_source_message_id,
+    'source_at',p_source_received_at,'message_id',p_message_id,'subject',p_subject,
+    'from_addr',v_identity->>'wire_from','from_name',v_identity->>'wire_from_name',
+    'sender_addr',v_identity->>'sender_addr','in_reply_to',p_in_reply_to,'references_hdr',p_references_hdr,
+    'body_text',p_body_text,'body_html',p_body_html,'size_bytes',p_size_bytes,'has_attachments',p_has_attachments,
+    'crypto_type',CASE WHEN p_is_encrypted THEN 'smime-encrypted' END,'raw_ref',p_raw_ref,
+    'thread_id',COALESCE(v_source.thread_id,public.compute_thread_id(p_message_id,p_in_reply_to,p_references_hdr,p_mailbox_id)),
+    'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  IF p_context ? 'inline' THEN
+    v_snapshot := v_snapshot||jsonb_build_object('attachments',p_context->'attachments');
+    v_dlp_attachments := p_context->'attachments';
+    IF v_future THEN
+      v_stage := public.mail_inline_stage(p_mailbox_id,p_user_id,v_snapshot,true);
+      v_source.id := (v_stage->>'id')::bigint;
+      v_source.received_at := (v_stage->>'received_at')::timestamptz;
+      v_evidence := v_evidence||jsonb_build_object('source_fingerprint',
+        public.mail_source_fingerprint(p_mailbox_id,v_source.id,v_source.received_at));
+      p_source_message_id := v_source.id;
+      p_source_received_at := v_source.received_at;
+    END IF;
+  END IF;
+  v_unprocessed := v_snapshot;
+  v_dlp_enabled := current_setting('app.skip_dlp',true) IS DISTINCT FROM 'true'
+    AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.dlp'),true);
+  IF v_fire AND (p_context ? 'version') AND (
+      (p_context->>'is_encrypted')::boolean IS DISTINCT FROM p_is_encrypted OR
+      p_context->>'source_fingerprint' IS DISTINCT FROM v_evidence->>'source_fingerprint') THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF p_is_encrypted AND (v_fire OR v_approved) THEN
+    IF p_context ? 'version' THEN
+      IF NOT (p_context ? 'verdict' AND p_context ? 'effective') THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      v_snapshot := v_snapshot || (p_context->'effective');
+      v_verdict := p_context->'verdict';
+    ELSIF EXISTS (SELECT 1 FROM public.rules WHERE enabled AND is_transport_rule)
+       OR (v_dlp_enabled AND EXISTS (SELECT 1 FROM public.dlp_policies d WHERE d.enabled
+         AND (d.domain_id IS NULL OR d.domain_id=v_mailbox.domain_id) AND (d.applies_to_all OR EXISTS (
+           SELECT 1 FROM public.dlp_policy_targets t WHERE t.policy_id=d.id AND t.mailbox_id=p_mailbox_id)))) THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+  ELSE
+    IF current_setting('app.skip_rules',true) IS DISTINCT FROM 'true' THEN
+      v_snapshot := public.mail_outbound_evaluate(p_user_id,p_mailbox_id,v_snapshot,
+        CASE WHEN v_future THEN 'schedule' WHEN v_approved THEN 'approval_replay' ELSE 'dispatch' END);
+    END IF;
+    IF v_dlp_enabled THEN
+      SELECT to_jsonb(d) - 'reason' INTO v_verdict FROM public.dlp_check_outbound(
+        p_mailbox_id,v_mailbox.domain_id,p_subject,v_snapshot->>'body_text',p_body_html,v_dlp_attachments,NULL) d;
+    END IF;
+  END IF;
+  IF v_smtp THEN
+    -- Effective recipients on older encrypted holds may lack optional lists.
+    v_snapshot := v_snapshot || jsonb_build_object(
+      'to_addrs',COALESCE(NULLIF(v_snapshot->'to_addrs','null'::jsonb),'[]'::jsonb),
+      'cc_addrs',COALESCE(NULLIF(v_snapshot->'cc_addrs','null'::jsonb),'[]'::jsonb),
+      'bcc_addrs',COALESCE(NULLIF(v_snapshot->'bcc_addrs','null'::jsonb),'[]'::jsonb));
+  END IF;
+  p_to_addrs := v_snapshot->'to_addrs';
+  p_cc_addrs := v_snapshot->'cc_addrs';
+  p_bcc_addrs := v_snapshot->'bcc_addrs';
+  -- Only a successful policy evaluation may discard the cleartext source.
+  IF p_is_encrypted AND NOT v_fire AND NOT v_approved AND v_source.id IS NOT NULL THEN
+    UPDATE public.messages SET body_text=NULL, body_html=NULL, crypto_type='smime-encrypted'
+      WHERE mailbox_id=p_mailbox_id AND id=v_source.id AND received_at=v_source.received_at
+        AND raw_ref=p_raw_ref;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+    v_evidence := v_evidence||jsonb_build_object('source_fingerprint',
+      public.mail_source_fingerprint(p_mailbox_id,v_source.id,v_source.received_at));
+  END IF;
+  v_evidence := v_evidence || jsonb_build_object('verdict',v_verdict,'effective',
+    jsonb_build_object('to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs,
+      'forward',COALESCE(v_snapshot->'forward','[]')));
+  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM (
+    SELECT lower(btrim(r->>'email')) addr,min(n) ord
+    FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
+    GROUP BY lower(btrim(r->>'email'))) x;
+  IF COALESCE(cardinality(v_rcpts),0)=0 OR EXISTS (SELECT 1 FROM unnest(v_rcpts) addr
+      WHERE addr IS NULL OR (addr !~ '^[^@[:space:]]+@[^@[:space:]]+$'
+        AND (NOT v_smtp OR public.rule_forwarding_address_valid(to_jsonb(addr)) IS NOT TRUE))) THEN
+    RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301';
+  END IF;
+  IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    IF v_smtp THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission policy changed';
+    END IF;
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF NOT v_approved
+     AND p_user_id IS NOT NULL
+     AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'approval.mail_external'), FALSE)
+  THEN
+    DECLARE
+      v_ext_domain TEXT;
+      v_match      RECORD;
+      v_akind      TEXT;
+      v_aref       BIGINT;
+      v_askip      BOOLEAN;
+      v_ttl        INT;
+    BEGIN
+      -- First external recipient domain across to/cc/bcc (NULL = all local).
+      -- ponytail: one domain drives the policy match (recipient_domain condition); a
+      -- per-domain fan-out is YAGNI until a policy actually keys on a specific domain.
+      SELECT split_part(addr, '@', 2) INTO v_ext_domain
+      FROM (
+        SELECT (jsonb_array_elements(COALESCE(p_to_addrs,  '[]'::JSONB))->>'email') AS addr
+        UNION ALL
+        SELECT (jsonb_array_elements(COALESCE(p_cc_addrs,  '[]'::JSONB))->>'email')
+        UNION ALL
+        SELECT (jsonb_array_elements(COALESCE(p_bcc_addrs, '[]'::JSONB))->>'email')
+        UNION ALL
+        SELECT value FROM jsonb_array_elements_text(v_snapshot->'forward')
+      ) r
+      WHERE r.addr IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM domains d
+          WHERE lower(d.name) = lower(split_part(r.addr, '@', 2)) AND d.is_local
+        )
+      ORDER BY 1
+      LIMIT 1;
+
+      IF v_ext_domain IS NOT NULL THEN
+
+        SELECT * INTO v_match FROM approval_match_policies(
+          'mail.external_send',
+          jsonb_build_object('external', true, 'recipient_domain', v_ext_domain)
+        );
+
+        IF v_match.required THEN
+          SELECT kind, ref, skip INTO v_akind, v_aref, v_askip
+            FROM approval_resolve_approver(p_user_id, v_match.approver_spec);
+
+          IF NOT COALESCE(v_askip, FALSE) THEN
+            v_ttl := COALESCE(
+              (SELECT (value #>> '{}')::int FROM system_config WHERE key = 'approval.request_ttl_minutes'),
+              2880
+            );
+            IF v_fire THEN
+              RAISE EXCEPTION 'Policy now requires approval' USING ERRCODE='BZ003';
+            END IF;
+            IF p_context ? 'inline' AND NOT v_future THEN
+              IF v_mailbox.litigation_hold THEN
+                RAISE EXCEPTION 'Cannot retire a held inline stage' USING ERRCODE='BZ003';
+              END IF;
+              v_stage := public.mail_inline_stage(p_mailbox_id,p_user_id,v_unprocessed,false);
+              p_source_message_id := (v_stage->>'id')::bigint;
+              p_source_received_at := (v_stage->>'received_at')::timestamptz;
+              v_evidence := v_evidence||jsonb_build_object('source_fingerprint',
+                public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at));
+            END IF;
+            PERFORM approval_request_create(
+              'mail.external_send',
+              p_user_id,
+              'Send to ' || v_ext_domain,
+              -- Replay payload: every send() arg, verbatim, so the approve path can
+              -- re-invoke send() byte-identically (keys = the parameter names).
+              jsonb_build_object(
+                'authority', v_identity, 'evidence', v_evidence,
+                'p_user_id',         p_user_id,
+                'p_mailbox_id',      p_mailbox_id,
+                'p_raw_ref',         v_original_raw,
+                'p_message_id',      p_message_id,
+                'p_from_addr',       p_from_addr,
+                'p_to_addrs',        v_unprocessed->'to_addrs',
+                'p_cc_addrs',        v_unprocessed->'cc_addrs',
+                'p_bcc_addrs',       v_unprocessed->'bcc_addrs',
+                'p_subject',         p_subject,
+                'p_in_reply_to',     p_in_reply_to,
+                'p_references_hdr',  p_references_hdr,
+                'p_body_text', CASE WHEN NOT p_is_encrypted THEN p_body_text END,
+                'p_body_html', CASE WHEN NOT p_is_encrypted THEN p_body_html END,
+                'p_size_bytes',      p_size_bytes,
+                'p_has_attachments', p_has_attachments,
+                'p_send_at',         p_send_at,
+                'p_is_encrypted',    p_is_encrypted,
+                'p_source_message_id',  p_source_message_id,
+                'p_source_received_at', p_source_received_at,
+                -- Private replay metadata, never a send() argument.
+                'dlp_attachments', v_dlp_attachments,
+                'reply_parent', NULL,
+                -- Protocol wrappers set these transaction-local values before
+                -- calling send(). They are replay context only; send() itself
+                -- never publishes, and generic/system callers leave them NULL.
+                'p_webhook_origin', NULLIF(current_setting('app.webhook_origin',true),''),
+                'p_webhook_envelope_rcpts', CASE
+                  WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
+                  ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
+                END
+              ),
+              v_match.winner_policy_id,
+              v_akind,
+              v_aref,
+              v_ttl
+            );
+            RETURN NULL;
+          END IF;
+          -- v_askip=true (manager→skip fallback): fall through to a normal send.
+        END IF;
+      END IF;
+    END;
+  END IF;
+  IF v_future THEN
+    IF v_source.id IS NULL THEN
+      RAISE EXCEPTION 'Scheduled source required' USING ERRCODE='BZ301';
+    END IF;
+    PERFORM public.message_schedule(p_mailbox_id,v_source.id,p_send_at,NULL,v_evidence);
+    PERFORM public.notify_state_change(p_mailbox_id,NULL,v_source.id,'updated');
+    RETURN v_source.id;
+  END IF;
+
+  UPDATE public.mailboxes SET sending_sent_today=CASE WHEN sending_quota_reset_at<current_date
+    THEN 1 ELSE sending_sent_today+1 END,sending_quota_reset_at=current_date
+  WHERE id=p_mailbox_id AND enabled AND sending_quota_day >
+    CASE WHEN sending_quota_reset_at<current_date THEN 0 ELSE sending_sent_today END;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Daily sending quota reached' USING ERRCODE='BZ004';
+  END IF;
+  IF v_verdict->>'action'='notify_admin' THEN
+    v_snapshot := v_snapshot||jsonb_build_object('spam_headers',
+      COALESCE(v_snapshot->'spam_headers','{}')||jsonb_build_object('dlp_flag',true));
+  END IF;
+  IF v_fire AND NOT v_delegated THEN
+    v_id := v_source.id;
+    v_dest := p_mailbox_id;
+    UPDATE public.messages SET submission_handed_off=true,is_draft=false,scheduled_at=NULL,
+      to_addrs=p_to_addrs,cc_addrs=p_cc_addrs,bcc_addrs=p_bcc_addrs,
+      body_text=v_snapshot->>'body_text',raw_ref=v_snapshot->>'raw_ref',
+      spam_headers=CASE WHEN v_snapshot ? 'spam_headers' THEN
+        COALESCE(spam_headers,'{}')||(v_snapshot->'spam_headers') ELSE spam_headers END
+    WHERE mailbox_id=p_mailbox_id AND id=v_id AND received_at=p_source_received_at;
+    IF NOT EXISTS (
+      SELECT 1 FROM public.message_tags
+      WHERE message_id=v_id AND received_at=p_source_received_at
+        AND tag_id=public.get_tag_id('Sent',p_mailbox_id)
+    ) THEN
+      PERFORM public.tag_message(v_id,p_source_received_at,'Sent',p_mailbox_id,'schedule',true);
+    END IF;
+    IF current_setting('app.skip_retention',true) IS DISTINCT FROM 'true' THEN
+      PERFORM public.tag_retention(v_id,p_source_received_at,p_mailbox_id);
+    END IF;
+    PERFORM public.notify_state_change(p_mailbox_id,public.get_tag_id('Sent',p_mailbox_id),v_id,'created');
+  ELSE
+    v_result := public.mail_sent_finalize(p_user_id,p_mailbox_id,v_snapshot,v_at);
+    v_dest := (v_result->>'canonical_mailbox_id')::bigint;
+    v_id := (v_result->>'canonical_message_id')::bigint;
+    IF v_smtp THEN
+      -- Both copies use the handoff timestamp. Neither canonical choice
+      -- alone proves which independent Sent messages were created.
+      PERFORM set_config('app.smtp_submission_creates',
+        (current_setting('app.smtp_submission_creates')::jsonb ||
+          (SELECT jsonb_agg(jsonb_build_object('mailbox_id',c.mailbox_id,
+             'message_id',c.message_id,'received_at',v_at) ORDER BY c.mailbox_id)
+           FROM (VALUES (p_mailbox_id,(v_result->>'shared_message_id')::bigint),
+                        ((v_identity->>'personal_mailbox_id')::bigint,
+                         (v_result->>'delegate_message_id')::bigint)) c(mailbox_id,message_id)
+           WHERE c.message_id IS NOT NULL))::text,true);
+    END IF;
+  END IF;
+  IF v_delegated THEN
+    INSERT INTO public.mailbox_audit_log(mailbox_id,actor_user_id,action,message_id,details,occurred_at)
+    VALUES(p_mailbox_id,p_user_id,'delegated_send',(v_result->>'shared_message_id')::bigint,v_result||jsonb_build_object(
+      'grant_instance',v_identity->'grant_instance','mode',v_identity->>'mode',
+      'wire_message_id',p_message_id,'thread_id',v_snapshot->>'thread_id'),v_at)
+    RETURNING id,occurred_at INTO v_audit,v_audit_at;
+    PERFORM public.mail_work_record_first_response(p_mailbox_id,p_user_id,v_snapshot->>'thread_id',
+      (v_result->>'handoff_id')::uuid,v_audit,v_audit_at,v_dest,v_id,v_at);
+  END IF;
+  IF (v_verdict->>'violated')::boolean THEN
+    INSERT INTO public.dlp_violations(policy_id,message_id,mailbox_id,violation_type,matched_text,action_taken)
+    VALUES((v_verdict->>'policy_id')::bigint,
+      CASE WHEN v_delegated THEN (v_result->>'shared_message_id')::bigint ELSE v_id END,p_mailbox_id,'content_match','outbound policy',v_verdict->>'action');
+    IF v_verdict->>'action'='quarantine' THEN
+      RAISE EXCEPTION 'Quarantine requires review' USING ERRCODE='BZ005';
+    END IF;
+  END IF;
+  IF current_setting('app.skip_journaling',true) IS DISTINCT FROM 'true' THEN
+    -- Transport forwards are queued separately from the normal delivery loop.
+    PERFORM public.journal_if_policy_matches(p_message_id,v_identity->>'wire_from',r.addr,
+      v_snapshot->>'raw_ref',v_mailbox.domain_id,'outbound')
+    FROM (
+      SELECT unnest(v_rcpts) AS addr
+      UNION ALL
+      SELECT jsonb_array_elements_text(v_snapshot->'forward')
+    ) r;
+  END IF;
+  FOREACH v_rcpt IN ARRAY v_rcpts LOOP
+    v_ordinal := v_ordinal+1;
+    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',2) AND is_local) THEN
+      PERFORM public.mail_deliver_attributed(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
+        v_identity->>'wire_from',v_identity->>'wire_from_name',v_rcpt,p_to_addrs,p_cc_addrs,'[]',
+        p_subject,p_in_reply_to,p_references_hdr,v_snapshot->>'body_text',p_body_html,
+        p_size_bytes,p_has_attachments,v_at,'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,
+        false,0,NULL,NULL,NULL,NULL,NULL,p_is_encrypted,COALESCE(p_source_message_id,v_id),
+        COALESCE(p_source_received_at,v_at),CASE WHEN p_source_message_id IS NULL THEN v_dest ELSE p_mailbox_id END,v_identity->>'sender_addr');
+      PERFORM set_config('statement_timeout',COALESCE(NULLIF(v_prev_timeout,''),'0'),true);
+    ELSE
+      v_external := array_append(v_external,v_rcpt);
+    END IF;
+    IF v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
+      IF v_delegated THEN
+        PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
+          (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',v_rcpt,v_ordinal);
+      ELSE
+        PERFORM public.webhook_mail_committed_publish(v_id,'mail.sent',v_origin,v_identity->>'envelope_from',v_rcpt,v_ordinal);
+      END IF;
+    END IF;
+  END LOOP;
+  IF cardinality(v_external)>0 THEN
+    INSERT INTO public.outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at,
+      mailbox_id,message_pk,dedup_key)
+    VALUES(p_message_id,v_identity->>'envelope_from',v_external,v_snapshot->>'raw_ref',
+      'pending',now(),v_dest,v_id,p_context->>'dedup_key');
+  END IF;
+  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links)
+    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true
+      FROM jsonb_array_elements_text(v_snapshot->'forward');
+  IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true')) THEN
+    IF v_mailbox.litigation_hold THEN
+      -- The shared Sent copy is committed with this handoff. Soft-delete the
+      -- source so recoverable_item_capture preserves it in Deletions.
+      UPDATE public.messages SET is_deleted=true,deleted_at=v_at,scheduled_at=NULL
+        WHERE mailbox_id=p_mailbox_id AND id=v_source.id AND received_at=v_source.received_at
+          AND NOT held AND NOT is_deleted;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      DELETE FROM public.message_tags mt USING public.tags t
+        WHERE mt.message_id=v_source.id AND mt.received_at=v_source.received_at
+          AND mt.tag_id=t.id AND t.mailbox_id=p_mailbox_id;
+      PERFORM public.notify_state_change(p_mailbox_id,NULL,v_source.id,'destroyed');
+    ELSE
+      PERFORM public.delete_draft_message(v_source.id,v_source.received_at,p_mailbox_id,true);
+    END IF;
+  ELSIF NOT v_delegated AND v_source.reply_parent_id IS NOT NULL AND NULLIF(v_source.in_reply_to,'') IS NOT NULL THEN
+    PERFORM public.rule_rescue(p_mailbox_id,parent.id,parent.received_at,'reply',p_user_id)
+      FROM public.verified_reply_parent(p_mailbox_id,v_source.reply_parent_id,
+        v_source.reply_parent_received_at,v_source.in_reply_to) parent;
+  END IF;
+  IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    IF v_smtp THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission policy changed';
+    END IF;
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  RETURN v_id;
+END;
+$$;
+
+-- Source: sql/reducers/smtp_submission_reserve.sql
+
+CREATE OR REPLACE FUNCTION public.smtp_submission_plan(
+  p_user_id bigint, p_mailbox_id bigint, p_selector text, p_mode text, p_envelope jsonb
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_identity jsonb;
+  v_policy text;
+  v_routes jsonb;
+  v_targets jsonb;
+  v_bad boolean;
+  v_vacation boolean := current_setting('app.skip_vacation',true) IS DISTINCT FROM 'true';
+BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    RAISE insufficient_privilege USING MESSAGE='SMTP worker required';
+  END IF;
+  IF jsonb_typeof(p_envelope) IS DISTINCT FROM 'array' OR p_envelope='[]' THEN
+    RAISE EXCEPTION 'Invalid envelope' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+  END IF;
+  IF octet_length(p_selector)>4096 OR jsonb_array_length(p_envelope)>1000 OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_envelope) r(addr)
+    WHERE jsonb_typeof(addr)<>'string' OR octet_length(addr #>> '{}')>4096
+       OR btrim(addr #>> '{}') !~ '^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$'
+  ) THEN
+    RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+  END IF;
+  v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,false);
+  SELECT public.mail_sent_policy(m,v_identity->>'mode') INTO STRICT v_policy
+    FROM public.mailboxes m WHERE m.id=p_mailbox_id;
+
+  -- Validate configured destinations using the same predicate as the
+  -- transport evaluator. A forward_to creates a queue entry only.
+  IF current_setting('app.skip_rules',true) IS DISTINCT FROM 'true' THEN
+    IF (SELECT COALESCE(sum(n),0) FROM (
+      SELECT greatest(1,jsonb_array_length(r.actions)) AS n FROM public.rules r
+       WHERE r.enabled AND r.is_transport_rule AND r.run_on IN ('server','both')
+       LIMIT 4097
+    ) active)>4096 THEN
+      RAISE serialization_failure USING MESSAGE='Unsupported SMTP routing expansion';
+    END IF;
+    IF EXISTS (
+      SELECT FROM public.rules r CROSS JOIN LATERAL jsonb_array_elements(r.actions) a
+       WHERE r.enabled AND r.is_transport_rule AND r.run_on IN ('server','both')
+         AND a->>'type' IN ('bcc','redirect','forward_to')
+         AND public.rule_forwarding_address_valid(a#>'{params,address}') IS NOT TRUE
+    ) THEN
+      RAISE EXCEPTION 'Invalid transport recipient' USING ERRCODE='BZ005';
+    END IF;
+  END IF;
+
+  -- Conditions depend on MIME and previous actions. Reserve every possible
+  -- transport destination, leaving actual condition evaluation to send().
+  -- forward_to only queues a copy. Group members are delivered by primary
+  -- address even when their domain would not pass the send-side local test.
+  WITH RECURSIVE transport AS MATERIALIZED (
+    SELECT DISTINCT lower(btrim(a#>>'{params,address}')) AS addr
+      FROM public.rules r CROSS JOIN LATERAL jsonb_array_elements(r.actions) a
+     WHERE current_setting('app.skip_rules',true) IS DISTINCT FROM 'true'
+       AND r.enabled AND r.is_transport_rule AND r.run_on IN ('server','both')
+       AND a->>'type' IN ('bcc','redirect')
+  ), walk(mailbox_id,addr,sender,member,depth,replies,domain_id,is_local,alias_id,via_group) AS (
+    -- The seed represents submission, not delivery to the sending mailbox.
+    SELECT p_mailbox_id, NULL::text, lower(v_identity->>'wire_from'), NULL::bigint,
+           -1, ARRAY[]::text[], NULL::bigint, NULL::boolean, NULL::bigint, NULL::bigint
+    UNION ALL
+    SELECT CASE WHEN e.member IS NOT NULL OR d.is_local THEN
+             COALESCE(a.mailbox_id,b.id,CASE WHEN public.mailbox_lifecycle_delivery_mode(
+               d.catch_all_mailbox_id)<>'rejecting' THEN d.catch_all_mailbox_id END) END,
+           e.addr,e.sender,e.member,e.depth,e.replies,d.id,d.is_local,a.id,e.via_group
+      FROM walk w JOIN public.mailboxes m ON m.id=w.mailbox_id
+      LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id AND w.depth>=0
+      CROSS JOIN LATERAL (
+        SELECT child.email AS addr,w.sender,child.id AS member,w.depth+1 AS depth,
+               w.replies,g.id AS via_group
+          FROM public.expand_group(g.id) x JOIN public.mailboxes child ON child.id=x.mailbox_id
+         WHERE g.id IS NOT NULL AND w.depth<=10
+        UNION ALL
+        SELECT dest.addr,CASE WHEN w.depth=-1 THEN w.sender ELSE lower(m.email) END,
+               NULL::bigint,0,CASE WHEN w.depth=-1 THEN w.replies
+                 ELSE array_append(w.replies,m.id::text||':'||w.sender) END,NULL::bigint
+          FROM LATERAL (
+            SELECT lower(btrim(value)) AS addr FROM jsonb_array_elements_text(p_envelope) WHERE w.depth=-1
+            UNION SELECT w.sender WHERE w.depth>=0
+            UNION SELECT CASE WHEN public.rule_forwarding_address_valid(to_jsonb(al.bcc_send))
+                              THEN lower(al.bcc_send) END
+              FROM public.aliases al WHERE al.mailbox_id=m.id
+              AND lower(al.email)=lower(CASE WHEN w.depth=-1 THEN p_selector ELSE m.email END)
+              AND NULLIF(al.bcc_send,'') IS NOT NULL
+            UNION SELECT t.addr FROM transport t
+          ) dest
+         WHERE w.depth=-1 OR (g.id IS NULL AND v_vacation AND cardinality(w.replies)<=10
+           AND NOT (m.id::text||':'||w.sender=ANY(w.replies))
+           AND EXISTS (SELECT 1 FROM public.vacation_settings v WHERE v.mailbox_id=m.id
+             AND v.enabled AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
+             AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)))
+      ) e
+      LEFT JOIN public.domains d ON lower(d.name)=lower(split_part(e.addr,'@',2))
+      LEFT JOIN public.aliases a ON lower(a.email)=lower(e.addr)
+        AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)<>'rejecting'
+      LEFT JOIN public.mailboxes b ON lower(b.email)=lower(e.addr)
+        AND public.mailbox_lifecycle_delivery_mode(b.id)<>'rejecting'
+  ), bounded AS (
+    -- Bound paths as well as unique destinations (overlapping groups).
+    SELECT * FROM walk WHERE depth>=0 LIMIT 4097
+  )
+  SELECT COALESCE(jsonb_agg(route ORDER BY route),'[]'::jsonb),count(*)>4096 OR bool_or(invalid)
+    INTO v_routes,v_bad
+    FROM (SELECT jsonb_build_object('addr',addr,'sender',sender,'mailbox_id',mailbox_id,
+                   'domain_id',domain_id,'is_local',is_local,'alias_id',alias_id,'group_id',via_group,
+                   'member',member,'vacation',cardinality(replies)>0) AS route,
+                 depth>10 OR cardinality(replies)>10 OR addr IS NULL OR
+                 (member IS NOT NULL AND mailbox_id IS NOT NULL AND member<>mailbox_id) AS invalid
+            FROM bounded) paths;
+  IF v_bad IS DISTINCT FROM false THEN
+    RAISE serialization_failure USING MESSAGE='Unsupported SMTP routing expansion';
+  END IF;
+
+  WITH ids AS (
+    SELECT p_mailbox_id AS id
+    UNION SELECT id FROM public.mailboxes WHERE user_id=p_user_id AND is_primary
+    UNION SELECT (r->>'mailbox_id')::bigint FROM jsonb_array_elements(v_routes) r
+    UNION SELECT (r->>'member')::bigint FROM jsonb_array_elements(v_routes) r
+  )
+  SELECT jsonb_agg(jsonb_build_object('mailbox_id',m.id,'tenant_id',m.domain_id,
+           'user_id',m.user_id,'email',m.email,'group_id',g.id,
+           'auto_bcc',(SELECT COALESCE(jsonb_agg(jsonb_build_array(a.id,a.bcc_send) ORDER BY a.id),'[]'::jsonb)
+             FROM public.aliases a WHERE a.mailbox_id=m.id AND NULLIF(a.bcc_send,'') IS NOT NULL
+               AND (lower(a.email)=lower(m.email) OR (m.id=p_mailbox_id AND lower(a.email)=lower(p_selector)))),
+           'delivery',public.mailbox_lifecycle_delivery_mode(m.id)) ORDER BY m.id),
+         bool_or(m.id<=0 OR m.domain_id<=0 OR m.user_id<=0)
+    INTO v_targets,v_bad
+    FROM ids JOIN public.mailboxes m ON m.id=ids.id
+    LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id;
+  IF v_bad OR v_targets IS NULL OR p_user_id<=0 THEN
+    RAISE serialization_failure USING MESSAGE='Invalid SMTP mailbox binding';
+  END IF;
+  RETURN jsonb_build_object('authority',v_identity,'sent_policy',v_policy,
+    'policy',public.mail_policy_fingerprint(p_mailbox_id),'envelope',p_envelope,
+    'targets',v_targets,'routes',v_routes);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.smtp_submission_assert_target(p_tenant_id bigint,p_mailbox_id bigint)
+RETURNS void LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_key bigint := hashtextextended('ews-cutover:'||p_tenant_id||':'||p_mailbox_id,0);
+  v_plan jsonb := NULLIF(current_setting('app.smtp_submission_reservation',true),'')::jsonb;
+BEGIN
+  -- A custom setting is not a capability. Require both the live binding and
+  -- the backend's exclusive single-bigint lock, as in ews_target_write_append.
+  IF NOT public.rls_caller_is_privileged() OR v_plan IS NULL OR pg_current_xact_id_if_assigned() IS NULL
+     OR current_setting('app.smtp_submission_xid',true) IS DISTINCT FROM pg_current_xact_id_if_assigned()::text
+     OR NOT EXISTS (
+       SELECT 1 FROM public.mailboxes m LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id
+        WHERE m.id=p_mailbox_id AND m.domain_id=p_tenant_id
+          AND v_plan->'targets' @> jsonb_build_array(jsonb_build_object(
+            'mailbox_id',m.id,'tenant_id',m.domain_id,'user_id',m.user_id,'email',m.email,'group_id',g.id))
+     ) OR NOT EXISTS (
+       SELECT 1 FROM pg_catalog.pg_locks l
+        WHERE l.pid=pg_backend_pid() AND l.locktype='advisory' AND l.granted
+          AND l.mode='ExclusiveLock' AND l.objsubid=1
+          AND l.classid::bigint=((v_key >> 32) & 4294967295)
+          AND l.objid::bigint=(v_key & 4294967295)
+     ) THEN
+    RAISE serialization_failure USING MESSAGE='Unreserved SMTP submission target';
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.smtp_submission_reserve(
+  p_user_id bigint, p_mailbox_id bigint, p_selector text, p_mode text, p_envelope jsonb, p_raw_ref text
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+DECLARE
+  v_phase text := NULLIF(current_setting('app.smtp_submission_phase',true),'');
+  v_prior jsonb := NULLIF(current_setting('app.smtp_submission_reservation',true),'')::jsonb;
+  v_plan jsonb;
+  v_ids bigint[];
+  v_users bigint[];
+  v_key bigint;
+  v_held_keys bigint[];
+  v_count bigint;
+  v_runs bigint[];
+  v_sources bigint[];
+  v_heads bigint[];
+  v_versions jsonb;
+  v_lock_ms integer;
+  v_verified text := NULLIF(current_setting('app.smtp_submission_verified',true),'');
+  v_try boolean := v_phase IS NOT DISTINCT FROM 'replay' OR v_prior IS NOT NULL OR
+    COALESCE(current_setting('app.smtp_submission_xid',true)=pg_current_xact_id_if_assigned()::text,false);
+BEGIN
+  IF NULLIF(p_raw_ref,'') IS NULL OR octet_length(p_raw_ref)>157286400 THEN
+    RAISE EXCEPTION 'Missing submission reference' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+  END IF;
+  BEGIN
+    v_plan := public.smtp_submission_plan(p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope);
+  EXCEPTION WHEN SQLSTATE 'BZ002' OR SQLSTATE 'BZ003' THEN
+    IF v_prior IS NULL THEN RAISE; END IF;
+    RAISE serialization_failure USING MESSAGE='SMTP submission authority changed';
+  END;
+  IF v_prior IS NOT NULL AND (v_plan IS DISTINCT FROM v_prior OR pg_current_xact_id_if_assigned() IS NULL OR
+       current_setting('app.smtp_submission_xid',true) IS DISTINCT FROM pg_current_xact_id_if_assigned()::text OR
+       current_setting('app.smtp_submission_raw_key',true) IS DISTINCT FROM public.blob_gc_lock_key(p_raw_ref)::text) THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission reservation changed';
+  END IF;
+  SELECT array_agg((t->>'mailbox_id')::bigint ORDER BY (t->>'mailbox_id')::bigint)
+    INTO v_ids FROM jsonb_array_elements(v_plan->'targets') t;
+  SELECT array_agg(id ORDER BY id) INTO v_users FROM (
+    SELECT p_user_id AS id
+    UNION SELECT (t->>'user_id')::bigint FROM jsonb_array_elements(v_plan->'targets') t
+  ) u WHERE id IS NOT NULL;
+
+  -- Direct workers can have lock_timeout disabled. Bound their first
+  -- admission without widening a stricter WorkerTx deadline.
+  IF NOT v_try THEN
+    SELECT setting::integer INTO STRICT v_lock_ms FROM pg_catalog.pg_settings WHERE name='lock_timeout';
+    IF v_lock_ms=0 OR v_lock_ms>3000 THEN
+      PERFORM set_config('lock_timeout','3s',true);
+    END IF;
+  END IF;
+  IF current_setting('synchronous_commit')='off' THEN
+    PERFORM set_config('synchronous_commit','on',true);
+  END IF;
+
+  -- Ranks 2 and 3. Sort signed keys, not their input strings. Re-entry
+  -- and replay (already holding an approval row) must never block.
+  IF v_prior IS NOT NULL THEN
+    SELECT ARRAY(SELECT (l.classid::bigint << 32) | l.objid::bigint
+      FROM pg_catalog.pg_locks l WHERE l.pid=pg_backend_pid() AND l.locktype='advisory'
+        AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1) INTO v_held_keys;
+  END IF;
+  FOR v_key IN
+    SELECT DISTINCT public.blob_gc_lock_key(ref) AS k FROM (
+      SELECT p_raw_ref AS ref UNION ALL SELECT 'internal://vacation-reply'
+        WHERE v_plan->'routes' @> '[{"vacation":true}]'
+    ) refs ORDER BY k
+  LOOP
+    IF NOT v_try THEN
+      PERFORM pg_advisory_xact_lock_shared(v_key);
+    ELSIF NOT pg_try_advisory_xact_lock_shared(v_key) THEN
+      RAISE lock_not_available USING MESSAGE='SMTP publication busy';
+    END IF;
+  END LOOP;
+  FOR v_key IN
+    SELECT DISTINCT hashtextextended('ews-cutover:'||(t->>'tenant_id')||':'||(t->>'mailbox_id'),0) AS k
+      FROM jsonb_array_elements(v_plan->'targets') t ORDER BY k
+  LOOP
+    IF v_prior IS NOT NULL AND NOT (v_key=ANY(v_held_keys)) THEN
+      RAISE serialization_failure USING MESSAGE='Lost SMTP cutover reservation';
+    END IF;
+    IF NOT v_try THEN
+      PERFORM pg_advisory_xact_lock(v_key);
+    ELSIF NOT pg_try_advisory_xact_lock(v_key) THEN
+      RAISE lock_not_available USING MESSAGE='SMTP cutover reservation busy';
+    END IF;
+  END LOOP;
+
+  -- Ranks 4 through 6. Do not take a weaker sender lock and upgrade
+  -- after fan-out. A conflicting lifecycle or routing writer defers us.
+  IF v_try THEN
+    PERFORM 1 FROM public.users u WHERE u.id=ANY(v_users) ORDER BY u.id FOR UPDATE NOWAIT;
+  ELSE
+    PERFORM 1 FROM public.users u WHERE u.id=ANY(v_users) ORDER BY u.id FOR UPDATE;
+  END IF;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  IF v_count<>cardinality(v_users) THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission holder disappeared';
+  END IF;
+  IF v_try THEN
+    PERFORM 1 FROM public.mailboxes m WHERE m.id=ANY(v_ids) ORDER BY m.id FOR UPDATE NOWAIT;
+  ELSE
+    PERFORM 1 FROM public.mailboxes m WHERE m.id=ANY(v_ids) ORDER BY m.id FOR UPDATE;
+  END IF;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  IF v_count<>cardinality(v_ids) THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission mailbox disappeared';
+  END IF;
+  IF v_try THEN
+    PERFORM 1 FROM public.mailbox_lifecycle WHERE mailbox_id=ANY(v_ids)
+      ORDER BY mailbox_id FOR SHARE NOWAIT;
+    PERFORM 1 FROM public.mailbox_delegates WHERE mailbox_id=p_mailbox_id AND user_id=p_user_id
+      ORDER BY mailbox_id,user_id,permission FOR SHARE NOWAIT;
+    PERFORM 1 FROM public.aliases WHERE mailbox_id=ANY(v_ids) ORDER BY id FOR SHARE NOWAIT;
+    PERFORM 1 FROM public.domains WHERE catch_all_mailbox_id=ANY(v_ids)
+      OR id IN (SELECT (r->>'domain_id')::bigint FROM jsonb_array_elements(v_plan->'routes') r)
+      ORDER BY id FOR SHARE NOWAIT;
+    PERFORM 1 FROM public.distribution_groups WHERE mailbox_id=ANY(v_ids) ORDER BY id FOR UPDATE NOWAIT;
+    PERFORM 1 FROM public.distribution_group_members gm JOIN public.distribution_groups g ON g.id=gm.group_id
+      WHERE g.mailbox_id=ANY(v_ids) ORDER BY gm.group_id,gm.mailbox_id FOR SHARE OF gm NOWAIT;
+    PERFORM 1 FROM public.vacation_settings WHERE mailbox_id=ANY(v_ids) ORDER BY mailbox_id FOR SHARE NOWAIT;
+    PERFORM 1 FROM public.rules WHERE enabled AND is_transport_rule AND run_on IN ('server','both')
+      ORDER BY id FOR SHARE NOWAIT;
+  ELSE
+    PERFORM 1 FROM public.mailbox_lifecycle WHERE mailbox_id=ANY(v_ids)
+      ORDER BY mailbox_id FOR SHARE;
+    PERFORM 1 FROM public.mailbox_delegates WHERE mailbox_id=p_mailbox_id AND user_id=p_user_id
+      ORDER BY mailbox_id,user_id,permission FOR SHARE;
+    PERFORM 1 FROM public.aliases WHERE mailbox_id=ANY(v_ids) ORDER BY id FOR SHARE;
+    PERFORM 1 FROM public.domains WHERE catch_all_mailbox_id=ANY(v_ids)
+      OR id IN (SELECT (r->>'domain_id')::bigint FROM jsonb_array_elements(v_plan->'routes') r)
+      ORDER BY id FOR SHARE;
+    PERFORM 1 FROM public.distribution_groups WHERE mailbox_id=ANY(v_ids) ORDER BY id FOR UPDATE;
+    PERFORM 1 FROM public.distribution_group_members gm JOIN public.distribution_groups g ON g.id=gm.group_id
+      WHERE g.mailbox_id=ANY(v_ids) ORDER BY gm.group_id,gm.mailbox_id FOR SHARE OF gm;
+    PERFORM 1 FROM public.vacation_settings WHERE mailbox_id=ANY(v_ids) ORDER BY mailbox_id FOR SHARE;
+    PERFORM 1 FROM public.rules WHERE enabled AND is_transport_rule AND run_on IN ('server','both')
+      ORDER BY id FOR SHARE;
+  END IF;
+  BEGIN
+    IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope)
+       IS DISTINCT FROM v_plan THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+    END IF;
+  EXCEPTION WHEN SQLSTATE 'BZ002' OR SQLSTATE 'BZ003' THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission authority changed';
+  END;
+
+  -- The first call returns to Rust for signature, history and window
+  -- verification. On wrapper entry check both histories under ranks 7/8.
+  -- The worker echoes {run_id: lowercase version hex} for each latest
+  -- restored head in app.smtp_submission_verified. Consume it exactly once.
+  IF v_verified IS NOT NULL AND (v_prior IS NULL OR v_phase IS DISTINCT FROM 'dispatch') THEN
+    RAISE serialization_failure USING MESSAGE='Unexpected SMTP submission verification';
+  END IF;
+  IF v_phase IS NOT NULL THEN
+    IF v_try THEN
+      SELECT ARRAY(SELECT j.id FROM public.migration_jobs j
+        WHERE j.target_mailbox_id=ANY(v_ids) AND j.progress ? 'ewsFenceV2'
+        ORDER BY j.id FOR UPDATE NOWAIT) INTO v_runs;
+      SELECT ARRAY(SELECT i.job_id FROM public.migration_source_instances i
+        WHERE i.job_id=ANY(v_runs) AND i.source_type='ews'
+        ORDER BY i.job_id,i.id FOR UPDATE NOWAIT) INTO v_sources;
+      SELECT ARRAY(SELECT h.run_id FROM public.ews_cutover_heads h
+        WHERE h.mailbox_id=ANY(v_ids) ORDER BY h.run_id FOR UPDATE NOWAIT) INTO v_heads;
+    ELSE
+      SELECT ARRAY(SELECT j.id FROM public.migration_jobs j
+        WHERE j.target_mailbox_id=ANY(v_ids) AND j.progress ? 'ewsFenceV2'
+        ORDER BY j.id FOR UPDATE) INTO v_runs;
+      SELECT ARRAY(SELECT i.job_id FROM public.migration_source_instances i
+        WHERE i.job_id=ANY(v_runs) AND i.source_type='ews'
+        ORDER BY i.job_id,i.id FOR UPDATE) INTO v_sources;
+      SELECT ARRAY(SELECT h.run_id FROM public.ews_cutover_heads h
+        WHERE h.mailbox_id=ANY(v_ids) ORDER BY h.run_id FOR UPDATE) INTO v_heads;
+    END IF;
+    IF v_runs<>v_heads OR v_runs<>v_sources OR
+       (cardinality(v_heads)>0 AND (v_prior IS NULL OR v_phase<>'dispatch')) THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission requires EWS verification';
+    END IF;
+    IF cardinality(v_heads)=0 AND v_verified IS NOT NULL THEN
+      RAISE serialization_failure USING MESSAGE='Unexpected SMTP submission verification';
+    END IF;
+    IF cardinality(v_heads)>0 THEN
+      IF v_verified IS NULL OR NOT pg_input_is_valid(v_verified,'jsonb') THEN
+        RAISE serialization_failure USING MESSAGE='Unverified SMTP submission fence';
+      END IF;
+      -- Sequence zero is the signed cutover anchor, with a real digest.
+      -- The next Create must still fit the unsigned 32-bit journal.
+      SELECT jsonb_object_agg(h.run_id,encode(h.version_sha256,'hex')) INTO v_versions
+        FROM (SELECT DISTINCT ON (mailbox_id) * FROM public.ews_cutover_heads
+              WHERE run_id=ANY(v_heads) ORDER BY mailbox_id,run_id DESC) h
+        JOIN public.migration_jobs j ON j.id=h.run_id
+        JOIN public.mailboxes m ON m.id=h.mailbox_id AND m.domain_id=h.tenant_id AND m.user_id=h.holder_id
+       WHERE j.target_mailbox_id=m.id AND j.user_id=m.user_id AND j.source_type='ews' AND j.status='completed'
+         AND octet_length(h.signed_evidence)>0 AND h.journal_sequence BETWEEN 0 AND 4294967294
+         AND h.journal_sha256 IS NOT NULL
+         AND j.progress#>'{ewsFenceV2,checkpoint,head,sequence}'=to_jsonb(h.journal_sequence)
+         AND public.ews_fence_bytes(j.progress#>'{ewsFenceV2,checkpoint,head,sha256}',32)=h.journal_sha256
+         AND j.progress#>>'{ewsFenceV2,checkpoint,cutover_at_unix}' IS NOT NULL
+         AND j.progress#>>'{ewsFenceV2,checkpoint,frozen_at_unix}' IS NULL
+         AND j.progress#>>'{ewsFenceV2,checkpoint,rolled_back_at_unix}' IS NULL
+         AND public.ews_fence_bytes(j.progress#>'{ewsFenceV2,version,sha256}',32)=h.version_sha256;
+      IF v_versions IS NULL OR v_versions IS DISTINCT FROM v_verified::jsonb OR
+         EXISTS (SELECT 1 FROM public.ews_cutover_heads h WHERE h.run_id=ANY(v_heads)
+                 GROUP BY h.mailbox_id HAVING NOT (v_versions ? max(h.run_id)::text)) THEN
+        RAISE serialization_failure USING MESSAGE='Unverified SMTP submission fence';
+      END IF;
+    END IF;
+  END IF;
+  IF v_lock_ms=0 OR v_lock_ms>3000 THEN
+    PERFORM set_config('lock_timeout',v_lock_ms::text,true);
+  END IF;
+  PERFORM set_config('app.smtp_submission_verified','',true);
+  PERFORM set_config('app.smtp_submission_xid',pg_current_xact_id()::text,true);
+  PERFORM set_config('app.smtp_submission_raw_key',public.blob_gc_lock_key(p_raw_ref)::text,true);
+  PERFORM set_config('app.smtp_submission_reservation',v_plan::text,true);
+  PERFORM set_config('app.smtp_submission_creates','[]',true);
+  RETURN v_plan;
+END;
+$$;
+
+-- Source: sql/reducers/smtp_submission_send.sql
+
+CREATE OR REPLACE FUNCTION smtp_submission_send(
+  p_user_id bigint,
+  p_mailbox_id bigint,
+  p_raw_ref text,
+  p_message_id text,
+  p_from_addr text,
+  p_to_addrs jsonb,
+  p_cc_addrs jsonb,
+  p_bcc_addrs jsonb,
+  p_subject text,
+  p_in_reply_to text,
+  p_references_hdr text,
+  p_body_text text,
+  p_body_html text,
+  p_size_bytes bigint,
+  p_has_attachments boolean,
+  p_send_at timestamptz,
+  p_envelope_rcpts jsonb
+) RETURNS TABLE(
+  message_id bigint,
+  subject_user_id bigint,
+  subject_mailbox_id bigint,
+  publication_enrolled boolean
+) LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
+DECLARE
+  v_plan jsonb;
+  v_message_id bigint;
+  v_to jsonb;
+  v_cc jsonb;
+  v_bcc jsonb;
+  v_recipient text;
+  v_ordinal bigint;
+  v_publication record;
+  v_subject_user_id bigint;
+  v_subject_mailbox_id bigint;
+  v_enrolled boolean := false;
+BEGIN
+  -- NULL retains the short overload's existing owner/delegation selection.
+  v_plan := public.smtp_submission_reserve(
+    p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts,p_raw_ref);
+
+  -- Only RCPT TO authorizes delivery. Keep the first envelope spelling and
+  -- use headers for display names and visibility, preferring To over Cc.
+  WITH recipients AS (
+    SELECT DISTINCT ON (lower(btrim(addr))) btrim(addr) AS email, n AS ord
+    FROM jsonb_array_elements_text(p_envelope_rcpts) WITH ORDINALITY AS r(addr,n)
+    ORDER BY lower(btrim(addr)), n
+  ), headers AS (
+    SELECT DISTINCT ON (lower(btrim(item->>'email')))
+      lower(btrim(item->>'email')) AS email, priority, item
+    FROM (VALUES (1,p_to_addrs),(2,p_cc_addrs),(3,p_bcc_addrs)) AS h(priority,addrs)
+    CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(addrs) = 'array' THEN addrs ELSE '[]'::jsonb END
+    ) WITH ORDINALITY AS a(item,n)
+    ORDER BY lower(btrim(item->>'email')), priority, n
+  ), resolved AS (
+    SELECT r.ord, COALESCE(h.priority,3) AS priority,
+           COALESCE(h.item,'{}'::jsonb) || jsonb_build_object('email',r.email) AS recipient
+    FROM recipients r LEFT JOIN headers h ON h.email=lower(r.email)
+  )
+  SELECT COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=1),'[]'),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=2),'[]'),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER (WHERE priority=3),'[]')
+    INTO v_to,v_cc,v_bcc FROM resolved;
+
+  PERFORM set_config('app.webhook_origin','smtp_submission',true);
+  PERFORM set_config('app.webhook_envelope_rcpts',p_envelope_rcpts::text,true);
+  v_message_id := public.send(
+    p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,
+    v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references_hdr,
+    p_body_text,p_body_html,p_size_bytes,p_has_attachments,p_send_at);
+
+  IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts)
+     IS DISTINCT FROM v_plan THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+  END IF;
+  PERFORM set_config('app.smtp_submission_reservation','',true);
+  IF v_message_id IS NULL THEN
+    RETURN QUERY SELECT NULL::bigint,NULL::bigint,NULL::bigint,false;
+    RETURN;
+  END IF;
+
+  SELECT s.user_id INTO STRICT v_subject_user_id
+    FROM public.account_scope(p_mailbox_id) s;
+  IF v_subject_user_id IS DISTINCT FROM p_user_id THEN
+    -- The extended dispatch has already published against the submitting mailbox.
+    RETURN QUERY SELECT v_message_id,v_subject_user_id,p_mailbox_id,v_subject_user_id IS NOT NULL;
+    RETURN;
+  END IF;
+
+  FOR v_recipient,v_ordinal IN
+    SELECT value,ordinality
+      FROM jsonb_array_elements_text(p_envelope_rcpts) WITH ORDINALITY
+  LOOP
+    SELECT * INTO v_publication
+      FROM webhook_mail_committed_publish(
+        v_message_id,'mail.sent','smtp_submission',p_from_addr,v_recipient,v_ordinal::integer);
+    v_subject_user_id := v_publication.subject_user_id;
+    v_subject_mailbox_id := v_publication.subject_mailbox_id;
+    v_enrolled := v_enrolled OR v_publication.publication_enrolled;
+  END LOOP;
+
+  RETURN QUERY SELECT v_message_id,v_subject_user_id,v_subject_mailbox_id,v_enrolled;
+END $$;
+
+-- Source: sql/reducers/smtp_submit_resolved.sql
+
+CREATE OR REPLACE FUNCTION public.smtp_submit_resolved(
+  p_user_id bigint, p_mailbox_id bigint, p_raw_ref text, p_message_id text, p_selector text,
+  p_to jsonb, p_cc jsonb, p_subject text, p_in_reply_to text, p_references text,
+  p_body_text text, p_body_html text, p_size bigint, p_has_attachments boolean,
+  p_envelope jsonb, p_mode text, p_header_from text, p_actor_email text, p_mail_grant text
+) RETURNS TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean) LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
+DECLARE
+  v_plan jsonb;
+  v_identity jsonb;
+  v_sent bigint;
+  v_to jsonb;
+  v_cc jsonb;
+  v_bcc jsonb;
+BEGIN
+  v_plan := public.smtp_submission_reserve(
+    p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope,p_raw_ref);
+  v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,true);
+  IF p_mode IS NULL OR p_mode NOT IN ('send_as','send_on_behalf')
+      OR lower(v_identity->>'wire_from') IS DISTINCT FROM lower(p_header_from)
+      OR (p_mode='send_as' AND v_identity->>'grant_instance' IS DISTINCT FROM p_mail_grant)
+      OR (p_mode='send_on_behalf' AND v_identity->>'sender_addr' IS DISTINCT FROM p_actor_email) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  -- SMTP RCPT TO is authoritative. Preserve recipient display names only for
+  -- addresses that were actually present on the corresponding visible header.
+  WITH recipients AS (
+    SELECT lower(btrim(addr)) email,min(n) ord
+    FROM jsonb_array_elements_text(p_envelope) WITH ORDINALITY r(addr,n) GROUP BY lower(btrim(addr))
+  ), headers AS (
+    SELECT DISTINCT ON (lower(btrim(item->>'email')))
+      lower(btrim(item->>'email')) AS email,priority,item
+    FROM (VALUES (1,p_to),(2,p_cc)) AS h(priority,addrs)
+    CROSS JOIN LATERAL jsonb_array_elements(
+      COALESCE(NULLIF(addrs,'null'::jsonb),'[]'::jsonb)
+    ) WITH ORDINALITY AS a(item,n)
+    ORDER BY lower(btrim(item->>'email')),priority,n
+  ), resolved AS (
+    SELECT r.ord,COALESCE(h.priority,3) AS priority,
+           COALESCE(h.item,jsonb_build_object('email',r.email)) AS recipient
+      FROM recipients r LEFT JOIN headers h ON h.email=r.email
+  )
+  SELECT COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=1),'[]'::jsonb),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=2),'[]'::jsonb),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=3),'[]'::jsonb)
+    INTO v_to,v_cc,v_bcc FROM resolved;
+  PERFORM set_config('app.webhook_origin','smtp_submission',true);
+  PERFORM set_config('app.webhook_envelope_rcpts',p_envelope::text,true);
+  v_sent := public.send(p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_selector,
+    v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references,p_body_text,p_body_html,
+    p_size,p_has_attachments,NULL,false,false,NULL,NULL,p_mode,jsonb_build_object('authority',v_identity,
+      'prepared_wire',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex')));
+  IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope)
+     IS DISTINCT FROM v_plan THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+  END IF;
+  PERFORM set_config('app.smtp_submission_reservation','',true);
+  IF v_sent IS NULL THEN
+    RETURN QUERY SELECT NULL::bigint,NULL::bigint,NULL::bigint,false;
+  ELSE
+    RETURN QUERY SELECT v_sent,mb.user_id,mb.id,mb.user_id IS NOT NULL
+      FROM public.mailboxes mb WHERE mb.id=p_mailbox_id;
+  END IF;
+END;
+$$;
+
+-- Source: sql/reducers/task_list_tasks.sql
+
+CREATE OR REPLACE FUNCTION task_list_task_set(
+  p_user_id  BIGINT,
+  p_list_id  BIGINT,
+  p_creates  JSONB DEFAULT NULL,
+  p_updates  JSONB DEFAULT NULL,
+  p_destroys JSONB DEFAULT NULL
+) RETURNS JSONB AS $$
+DECLARE
+  v_mailbox_id    BIGINT;
+  v_old_state     BIGINT;
+  v_new_state     BIGINT;
+  v_created       JSONB := '{}'::JSONB;
+  v_notCreated    JSONB := '{}'::JSONB;
+  v_updated       JSONB := '[]'::JSONB;
+  v_notUpdated    JSONB := '{}'::JSONB;
+  v_destroyed     JSONB := '[]'::JSONB;
+  v_notDestroyed  JSONB := '{}'::JSONB;
+  v_key           TEXT;
+  v_constraint    TEXT;
+  v_client_key    TEXT;
+  v_obj           JSONB;
+  v_patch         JSONB;
+  v_id            BIGINT;
+  v_email         TEXT;
+  v_assignee_id   BIGINT;
+  v_assignee_set  BOOLEAN;
+  v_row           public.tasks%ROWTYPE;
+  v_prev_status   TEXT;
+  v_prev_assignee BIGINT;
+  v_prev_due     TIMESTAMPTZ;
+  v_prev_reminder TIMESTAMPTZ;
+  v_new_id        BIGINT;
+  v_anchor        TIMESTAMPTZ;
+  v_next          TIMESTAMPTZ;
+  v_delta         INTERVAL;
+  v_rr_count      INT;
+  v_new_rrule     TEXT;
+  v_user_ids      BIGINT[];
+  v_mailbox_ids   BIGINT[];
+BEGIN
+  SELECT state_seq INTO v_old_state FROM public.task_lists
+  WHERE id = p_list_id AND public.task_list_role(p_list_id, p_user_id) IS NOT NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'task list not found'
+      USING ERRCODE = 'BZ132', HINT = '{"type":"notFound"}';
+  END IF;
+
+  -- Canonical lock order: users (sorted) -> mailboxes (sorted) -> task_lists -> tasks (sorted).
+  SELECT array_agg(DISTINCT u_id ORDER BY u_id) INTO v_user_ids
+  FROM (
+    SELECT p_user_id AS u_id WHERE p_user_id IS NOT NULL
+    UNION
+    SELECT ri.user_id AS u_id
+      FROM jsonb_each(COALESCE(p_creates, '{}'::JSONB)) e(k, obj)
+      CROSS JOIN LATERAL public.resolve_identity(NULLIF(btrim(e.obj->>'assigneeEmail'), '')) ri
+     WHERE NULLIF(btrim(e.obj->>'assigneeEmail'), '') IS NOT NULL
+       AND ri.user_id IS NOT NULL
+    UNION
+    SELECT ri.user_id AS u_id
+      FROM jsonb_each(COALESCE(p_updates, '{}'::JSONB)) e(k, patch)
+      CROSS JOIN LATERAL public.resolve_identity(NULLIF(btrim(e.patch->>'assigneeEmail'), '')) ri
+     WHERE (e.patch ? 'assigneeEmail')
+       AND NULLIF(btrim(e.patch->>'assigneeEmail'), '') IS NOT NULL
+       AND ri.user_id IS NOT NULL
+  ) u;
+
+  IF v_user_ids IS NOT NULL THEN
+    PERFORM 1 FROM public.users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
+  END IF;
+
+  SELECT array_agg(DISTINCT mb_id ORDER BY mb_id) INTO v_mailbox_ids
+  FROM (
+    SELECT mb.id AS mb_id
+      FROM public.mailboxes mb
+     WHERE v_user_ids IS NOT NULL
+       AND mb.user_id = ANY(v_user_ids)
+       AND mb.is_primary
+    UNION
+    SELECT t.mailbox_id AS mb_id
+      FROM public.tasks t
+     WHERE t.list_id = p_list_id
+       AND (
+         (p_updates IS NOT NULL AND t.id IN (
+           SELECT k::BIGINT FROM jsonb_object_keys(p_updates) AS k WHERE k ~ '^[0-9]+$'
+         ))
+         OR (p_destroys IS NOT NULL AND t.id IN (
+           SELECT d::BIGINT FROM jsonb_array_elements_text(p_destroys) AS d WHERE d ~ '^[0-9]+$'
+         ))
+       )
+  ) m;
+
+  IF v_mailbox_ids IS NOT NULL THEN
+    PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
+  END IF;
+
+  SELECT state_seq INTO v_old_state FROM public.task_lists
+  WHERE id = p_list_id AND public.task_list_role(p_list_id, p_user_id) IS NOT NULL
+  FOR NO KEY UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'task list not found'
+      USING ERRCODE = 'BZ132', HINT = '{"type":"notFound"}';
+  END IF;
+
+  -- ── create ────────────────────────────────────────────────────────────
+  IF p_creates IS NOT NULL THEN
+    SELECT id INTO v_mailbox_id FROM public.mailboxes WHERE user_id = p_user_id AND is_primary;
+
+    FOR v_client_key, v_obj IN SELECT * FROM jsonb_each(p_creates)
+    LOOP
+      BEGIN
+        IF v_mailbox_id IS NULL THEN
+          RAISE EXCEPTION 'caller has no primary mailbox'
+            USING ERRCODE = 'BZ133', HINT = '{"type":"invalidArguments","detail":"no primary mailbox"}';
+        END IF;
+
+        v_email := NULLIF(btrim(v_obj->>'assigneeEmail'), '');
+        v_assignee_id := NULL;
+        IF v_email IS NOT NULL THEN
+          SELECT user_id INTO v_assignee_id FROM public.resolve_identity(v_email);
+          IF v_assignee_id IS NULL OR public.task_list_role(p_list_id, v_assignee_id) IS NULL THEN
+            RAISE EXCEPTION 'assigneeEmail % is not a member of this list', v_email
+              USING ERRCODE = 'BZ133', HINT = '{"type":"invalidArguments","detail":"assignee is not a list member"}';
+          END IF;
+        END IF;
+
+        v_key := NULL;
+        IF v_obj->>'linkedMessageId' IS NOT NULL OR v_obj->>'linkedMessageReceivedAt' IS NOT NULL THEN
+          v_key := public.task_message_key(v_mailbox_id, (v_obj->>'linkedMessageId')::BIGINT,
+                                    (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ);
+          IF v_key IS NULL THEN
+            v_notCreated := v_notCreated || jsonb_build_object(v_client_key, jsonb_build_object('type','notFound'));
+            CONTINUE;
+          END IF;
+        END IF;
+        INSERT INTO public.tasks (
+          mailbox_id, list_id, parent_id, title, description, status, priority,
+          start_at, due_at, reminder_at, assignee_user_id,
+          source_dedup_key, linked_message_id, linked_message_received_at, linked_event_id,
+          categories, rrule, sort_order, checklist, jmap_state
+        )
+        SELECT v_mailbox_id, p_list_id,
+          (SELECT id FROM public.tasks WHERE id = (v_obj->>'parentId')::BIGINT AND list_id = p_list_id),
+          COALESCE(v_obj->>'title', 'Untitled Task'),
+          v_obj->>'description',
+          COALESCE(v_obj->>'status', 'needs-action'),
+          COALESCE((v_obj->>'priority')::INT, 0),
+          (v_obj->>'startAt')::TIMESTAMPTZ,
+          (v_obj->>'dueAt')::TIMESTAMPTZ,
+          (v_obj->>'reminderAt')::TIMESTAMPTZ,
+          v_assignee_id,
+          v_key, (v_obj->>'linkedMessageId')::BIGINT,
+          (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ,
+          (SELECT ce.id FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
+            WHERE ce.id = (v_obj->>'linkedEventId')::BIGINT AND c.mailbox_id = v_mailbox_id),
+          COALESCE(array(SELECT jsonb_array_elements_text(v_obj->'categories')), '{}'),
+          v_obj->>'recurrenceRule',
+          -- Board order is PER-LIST (the plan's "board order is per-list" call).
+          COALESCE((v_obj->>'sortOrder')::DOUBLE PRECISION,
+                   (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.tasks WHERE list_id = p_list_id)),
+          public.task_checklist_normalize(v_obj->'checklist'),
+          -- Per-row jmap_state stays scoped to the creator's MAILBOX (not the
+          -- list) — trg_journal_task (V095) journals this write under
+          -- v_mailbox_id automatically, keeping the creator's own personal
+          -- Task/changes cursor truthful even though the row is list-owned.
+          (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM public.tasks WHERE mailbox_id = v_mailbox_id)
+        WHERE public.task_list_role(p_list_id, p_user_id) IS NOT NULL
+        RETURNING id INTO v_id;
+
+        IF NOT FOUND THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_client_key,
+            jsonb_build_object('type', 'notFound', 'description', 'task list not found'));
+          CONTINUE;
+        END IF;
+        PERFORM public.notify_task_list_state(p_list_id, 'task_created', v_id);
+
+        IF v_assignee_id IS NOT NULL AND v_assignee_id IS DISTINCT FROM p_user_id THEN
+          BEGIN
+            PERFORM public.notify_task_assignee(v_mailbox_id, v_id, v_assignee_id, v_obj->>'title');
+          EXCEPTION WHEN OTHERS THEN
+            NULL; -- ponytail: best-effort notification, not load-bearing for the create
+          END;
+        END IF;
+
+        v_created := v_created || jsonb_build_object(v_client_key, jsonb_build_object('id', v_id::TEXT));
+      EXCEPTION WHEN unique_violation THEN
+        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+        IF v_constraint <> 'tasks_mailbox_source_dedup_uidx' THEN RAISE; END IF;
+        v_notCreated := v_notCreated || jsonb_build_object(v_client_key, jsonb_build_object('type','alreadyExists'));
+      WHEN OTHERS THEN
+        v_notCreated := v_notCreated || jsonb_build_object(
+          v_client_key, jsonb_build_object('type', 'invalidArguments', 'description', 'creation failed'));
+      END;
+    END LOOP;
+  END IF;
+
+  -- ── update ────────────────────────────────────────────────────────────
+  IF p_updates IS NOT NULL THEN
+    FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
+    LOOP
+      BEGIN
+        v_assignee_set := v_patch ? 'assigneeEmail';
+        v_assignee_id  := NULL;
+        IF v_assignee_set THEN
+          v_email := NULLIF(btrim(v_patch->>'assigneeEmail'), '');
+          IF v_email IS NOT NULL THEN
+            SELECT user_id INTO v_assignee_id FROM public.resolve_identity(v_email);
+            IF v_assignee_id IS NULL OR public.task_list_role(p_list_id, v_assignee_id) IS NULL THEN
+              RAISE EXCEPTION 'assigneeEmail % is not a member of this list', v_email
+                USING ERRCODE = 'BZ133', HINT = '{"type":"invalidArguments","detail":"assignee is not a list member"}';
+            END IF;
+          END IF;
+        END IF;
+
+        SELECT status, assignee_user_id, due_at, reminder_at
+        INTO v_prev_status, v_prev_assignee, v_prev_due, v_prev_reminder
+        FROM public.tasks WHERE id = v_id AND list_id = p_list_id
+          AND public.task_list_role(p_list_id, p_user_id) IS NOT NULL FOR UPDATE;
+
+        UPDATE public.tasks SET
+          title = COALESCE(v_patch->>'title', title),
+          description = COALESCE(v_patch->>'description', description),
+          status = COALESCE(v_patch->>'status', status),
+          priority = COALESCE((v_patch->>'priority')::INT, priority),
+          start_at = CASE WHEN v_patch ? 'startAt' THEN (v_patch->>'startAt')::TIMESTAMPTZ ELSE start_at END,
+          due_at = CASE WHEN v_patch ? 'dueAt' THEN (v_patch->>'dueAt')::TIMESTAMPTZ ELSE due_at END,
+          reminder_at = CASE WHEN v_patch ? 'reminderAt' THEN (v_patch->>'reminderAt')::TIMESTAMPTZ ELSE reminder_at END,
+          completed_at = CASE
+            WHEN v_patch->>'status' = 'completed' AND status != 'completed' AND NOT v_patch ? 'completedAt' THEN now()
+            WHEN v_patch ? 'completedAt' THEN (v_patch->>'completedAt')::TIMESTAMPTZ
+            WHEN v_patch ? 'status' AND v_patch->>'status' != 'completed' AND status = 'completed' THEN NULL
+            ELSE completed_at
+          END,
+          assignee_user_id = CASE WHEN v_assignee_set THEN v_assignee_id ELSE assignee_user_id END,
+          parent_id = CASE
+            WHEN v_patch ? 'parentId' THEN
+              (SELECT id FROM public.tasks WHERE id = NULLIF(v_patch->>'parentId', '')::BIGINT
+                 AND list_id = p_list_id AND id <> v_id)
+            ELSE parent_id
+          END,
+          categories = CASE WHEN v_patch ? 'categories'
+            THEN ARRAY(SELECT jsonb_array_elements_text(v_patch->'categories')) ELSE categories END,
+          rrule = COALESCE(v_patch->>'recurrenceRule', rrule),
+          sort_order = COALESCE((v_patch->>'sortOrder')::DOUBLE PRECISION, sort_order),
+          checklist = CASE WHEN v_patch ? 'checklist'
+            THEN public.task_checklist_normalize(v_patch->'checklist') ELSE checklist END,
+          updated_at = now(),
+          jmap_state = jmap_state + 1
+        WHERE id = v_id AND list_id = p_list_id
+          AND public.task_list_role(p_list_id, p_user_id) IS NOT NULL
+        RETURNING * INTO v_row;
+
+        IF FOUND THEN
+          PERFORM public.notify_task_list_state(p_list_id, 'task_updated', v_id);
+
+          IF v_row.status IS DISTINCT FROM v_prev_status THEN
+            INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+            VALUES (v_id, v_row.mailbox_id, p_user_id, 'status_change',
+                    jsonb_build_object('old', v_prev_status, 'new', v_row.status));
+          END IF;
+          IF v_row.assignee_user_id IS DISTINCT FROM v_prev_assignee THEN
+            INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+            VALUES (v_id, v_row.mailbox_id, p_user_id, 'assignee_change',
+                    jsonb_build_object('old', v_prev_assignee, 'new', v_row.assignee_user_id));
+          END IF;
+          IF v_row.due_at IS DISTINCT FROM v_prev_due THEN
+            INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+            VALUES (v_id, v_row.mailbox_id, p_user_id, 'due_change',
+                    jsonb_build_object('old', v_prev_due, 'new', v_row.due_at));
+          END IF;
+
+          IF v_assignee_set AND v_assignee_id IS NOT NULL
+             AND v_assignee_id IS DISTINCT FROM v_prev_assignee THEN
+            BEGIN
+              PERFORM public.notify_task_assignee(v_row.mailbox_id, v_id, v_assignee_id, v_row.title);
+            EXCEPTION WHEN OTHERS THEN
+              NULL; -- ponytail: best-effort notification, not load-bearing for the update
+            END;
+          END IF;
+
+          -- Recurring regeneration (mirrors jmap_task_set_update): the
+          -- spawned successor carries list_id forward so the series stays
+          -- in the same shared list.
+          IF v_patch->>'status' = 'completed'
+             AND COALESCE(v_prev_status, '') <> 'completed'
+             AND v_row.rrule IS NOT NULL AND v_row.rrule <> '' THEN
+
+            v_rr_count := substring(v_row.rrule FROM 'COUNT=(\d+)')::INT;
+            v_anchor   := COALESCE(v_row.due_at, v_row.start_at);
+
+            IF v_anchor IS NOT NULL AND (v_rr_count IS NULL OR v_rr_count > 1) THEN
+              SELECT MIN(occ_start) INTO v_next
+              FROM public.expand_recurrence(v_anchor, v_anchor, v_row.rrule,
+                                     v_anchor + INTERVAL '1 microsecond',
+                                     'infinity'::TIMESTAMPTZ)
+              WHERE occ_start > v_anchor;
+
+              IF v_next IS NOT NULL THEN
+                v_delta := v_next - v_anchor;
+                v_new_rrule := CASE WHEN v_rr_count IS NOT NULL
+                  THEN regexp_replace(v_row.rrule, 'COUNT=\d+', 'COUNT=' || (v_rr_count - 1))
+                  ELSE v_row.rrule END;
+
+                INSERT INTO public.tasks (
+                  mailbox_id, list_id, parent_id, title, description, status, priority,
+                  start_at, due_at, reminder_at, assignee_user_id,
+                  linked_message_id, linked_message_received_at, linked_event_id,
+                  categories, rrule, sort_order, jmap_state
+                )
+                SELECT v_row.mailbox_id, p_list_id, v_row.parent_id, v_row.title, v_row.description,
+                  'needs-action', v_row.priority,
+                  CASE WHEN v_row.start_at    IS NOT NULL THEN v_row.start_at    + v_delta END,
+                  CASE WHEN v_row.due_at      IS NOT NULL THEN v_row.due_at      + v_delta END,
+                  CASE WHEN v_row.reminder_at IS NOT NULL THEN v_row.reminder_at + v_delta END,
+                  v_row.assignee_user_id,
+                  v_row.linked_message_id, v_row.linked_message_received_at, v_row.linked_event_id,
+                  v_row.categories, v_new_rrule,
+                  (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.tasks WHERE list_id = p_list_id),
+                  (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM public.tasks WHERE mailbox_id = v_row.mailbox_id)
+                WHERE public.task_list_role(p_list_id, p_user_id) IS NOT NULL
+                RETURNING id INTO v_new_id;
+
+                IF FOUND THEN
+                  PERFORM public.notify_task_list_state(p_list_id, 'task_created', v_new_id);
+                END IF;
+              END IF;
+            END IF;
+          END IF;
+          IF v_row.reminder_at IS DISTINCT FROM v_prev_reminder
+             OR v_prev_status IN ('completed','cancelled')
+             OR v_row.status IN ('completed','cancelled') THEN
+            PERFORM public.cancel_source_reminders(v_row.mailbox_id, 'task', v_id);
+          END IF;
+          IF v_prev_status NOT IN ('completed','cancelled') AND v_row.status IN ('completed','cancelled') THEN
+            PERFORM public.finish_task_followup(v_row.mailbox_id, v_id, p_user_id);
+          END IF;
+          v_updated := v_updated || to_jsonb(v_id);
+        ELSE
+          v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+            jsonb_build_object('type', 'notFound', 'description', 'task not found'));
+        END IF;
+      EXCEPTION WHEN OTHERS THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'update failed'));
+      END;
+    END LOOP;
+  END IF;
+
+  -- ── destroy ───────────────────────────────────────────────────────────
+  IF p_destroys IS NOT NULL THEN
+    FOR v_id IN SELECT d::BIGINT FROM jsonb_array_elements_text(p_destroys) AS d ORDER BY d::BIGINT
+    LOOP
+      BEGIN
+        DELETE FROM public.tasks WHERE id = v_id AND list_id = p_list_id
+          AND public.task_list_role(p_list_id, p_user_id) IS NOT NULL RETURNING mailbox_id INTO v_mailbox_id;
+        IF FOUND THEN
+          PERFORM public.cancel_source_reminders(v_mailbox_id, 'task', v_id);
+          v_destroyed := v_destroyed || to_jsonb(v_id);
+          PERFORM public.notify_task_list_state(p_list_id, 'task_destroyed', v_id);
+        ELSE
+          v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+            jsonb_build_object('type', 'notFound', 'description', 'task not found'));
+        END IF;
+      EXCEPTION WHEN OTHERS THEN
+        v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'serverFail', 'description', 'destroy failed'));
+      END;
+    END LOOP;
+  END IF;
+
+  -- A revocation during the batch aborts any earlier mutations and pushes.
+  SELECT state_seq INTO v_new_state FROM public.task_lists
+  WHERE id = p_list_id AND public.task_list_role(p_list_id, p_user_id) IS NOT NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'task list not found'
+      USING ERRCODE = 'BZ132', HINT = '{"type":"notFound"}';
+  END IF;
+
+  RETURN jsonb_build_object(
+    'listId', p_list_id::TEXT,
+    'oldState', v_old_state::TEXT,
+    'newState', v_new_state::TEXT,
+    'created', v_created, 'notCreated', v_notCreated,
+    'updated', v_updated, 'notUpdated', v_notUpdated,
+    'destroyed', v_destroyed, 'notDestroyed', v_notDestroyed
+  );
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+
+DO $v036_acl$
+DECLARE
+  v_fn record;
+  v_owner oid;
+BEGIN
+  SELECT relowner INTO STRICT v_owner FROM pg_catalog.pg_class
+    WHERE oid = 'public.schema_migrations'::regclass;
+  -- V036 function matrix. Preserve INVOKER owners and caller grants
+  -- independently. In particular STORE must remain app-only, while COPY
+  -- is a scoped worker-owned DEFINER. Never grant all worker helpers to app.
+  FOR v_fn IN SELECT * FROM (VALUES
+    ('public.blob_has_live_reference(text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.blob_live_catalog()'::regprocedure, false, true, true, true, false, NULL),
+    ('public.blob_gc_live_sources(text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.calendar_subscription_refresh(bigint,bigint,jsonb)'::regprocedure, false, true, false, false, false, NULL),
+    ('public.calendar_subscription_create(bigint,bigint,text,text)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.calendar_subscription_delete(bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.clear_captions_if_unchanged(bigint,uuid,text)'::regprocedure, false, true, false, false, false, NULL),
+    ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)'::regprocedure, true, true, true, true, false, NULL),
+    ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.finish_meeting_if_stale(bigint,uuid,integer)'::regprocedure, false, true, false, false, false, NULL),
+    ('public.guest_set_status(bigint,bigint,text,timestamptz)'::regprocedure, true, true, true, true, false, NULL),
+    ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure, true, true, true, true, true, NULL),
+    ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, false, false, false, false, NULL),
+    ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure, true, true, false, false, true, NULL),
+    ('public.jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_email_read_state(bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_email_get(bigint,bigint[],text[])'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_email_changes(bigint,text,integer)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_email_query_deleted(bigint,integer,integer)'::regprocedure, true, true, false, false, true, NULL),
+    ('public.jmap_email_purge(bigint,bigint[],boolean)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.purge_deleted_messages()'::regprocedure, false, true, false, false, false, NULL),
+    ('public.jmap_entity_changes(bigint,text,text,integer)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_create(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_destroy(bigint,bigint[])'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_task_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_thread_get(bigint,text[])'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_thread_changes(bigint,text)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_search_snippet_get(bigint,jsonb,bigint[])'::regprocedure, true, true, false, false, false, NULL),
+    ('public.mail_attachment_readable(text,bigint,bigint)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text)'::regprocedure, true, true, true, false, false, NULL),
+    ('public.mail_submit_identity(bigint,bigint,text,text,boolean)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.meeting_activity_lock(bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_breakout_open(bigint,bigint,integer,text[],boolean)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_breakout_assign(bigint,bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_breakout_close(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_breakout_join(bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_lock(bigint,bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_set_guest_allowed(bigint,bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_captions_set(bigint,bigint,boolean)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_set_role(bigint,bigint,text,text)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_kick(bigint,bigint,text)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_end_transition(bigint,bigint,timestamptz)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_end(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_join(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_join_request_create(text,text,bigint)'::regprocedure, true, true, true, true, false, NULL),
+    ('public.meeting_join_request_poll(text,bigint,text)'::regprocedure, true, true, true, true, false, NULL),
+    ('public.meeting_admit(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_deny(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_requests_expire()'::regprocedure, true, true, false, false, false, NULL),
+    ('public._meeting_local_lease_lock(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_acquire(bigint,bigint,text,jsonb,jsonb,integer)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_heartbeat(bigint,bigint,bigint,bigint,bigint,text,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_local_capture_lease_expire(integer)'::regprocedure, true, true, true, true, false, NULL),
+    ('public.meeting_mark_participant_left_if_unchanged(bigint,text,text)'::regprocedure, false, true, false, false, false, NULL),
+    ('public.meeting_participant_event(uuid,text,text,timestamptz)'::regprocedure, true, true, true, true, false, NULL),
+    ('public._meeting_presentation_lock(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_presentation_prepare(bigint,bigint,bigint,bigint,text)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_recording_start(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_recording_bind_egress(bigint,text,text,boolean,text)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_recording_stop(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_semantic_recording_start(bigint,bigint,text,jsonb)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.meeting_semantic_recording_stop(bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.enforce_retention(integer)'::regprocedure, false, true, true, false, false, NULL),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)'::regprocedure, true, true, false, false, true, NULL),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)'::regprocedure, false, true, true, false, true, NULL),
+    ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)'::regprocedure, false, true, true, false, true, NULL),
+    ('public.smtp_submission_assert_target(bigint,bigint)'::regprocedure, false, true, true, false, true, NULL),
+    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)'::regprocedure, false, true, true, false, true, NULL),
+    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)'::regprocedure, false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
+    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)'::regprocedure, false, true, true, false, false, 'app.smtp_submission_phase=dispatch'),
+    ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)'::regprocedure, true, true, false, false, false, NULL)
+  ) AS expected(fn, app_entry, worker_entry, worker_owned, is_definer, utc, local_setting) LOOP
+    IF v_fn.worker_owned AND EXISTS (
+      SELECT FROM pg_catalog.pg_proc p WHERE p.oid = v_fn.fn AND p.proowner <> 'setjoin_worker'::regrole
+    ) THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+      EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_fn.fn);
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+    EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, public, pg_temp', v_fn.fn);
+    IF v_fn.utc THEN
+      EXECUTE format('ALTER FUNCTION %s SET timezone = %L', v_fn.fn, 'UTC');
+    END IF;
+    IF v_fn.local_setting = 'app.smtp_submission_phase=dispatch' THEN
+      EXECUTE format('ALTER FUNCTION %s SET app.smtp_submission_phase = %L', v_fn.fn, 'dispatch');
+    END IF;
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, setjoin_app, setjoin_worker', v_fn.fn);
+    IF v_fn.app_entry THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app', v_fn.fn);
+    END IF;
+    IF v_fn.worker_entry THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_worker', v_fn.fn);
+    END IF;
+    IF v_fn.worker_owned AND v_fn.is_definer THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_owner', v_fn.fn);
+    ELSIF v_fn.worker_owned AND NOT v_fn.app_entry THEN
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM setjoin_owner', v_fn.fn);
+    END IF;
+    IF NOT EXISTS (
+      SELECT FROM pg_catalog.pg_proc p
+       WHERE p.oid = v_fn.fn AND p.prosecdef = v_fn.is_definer
+         AND p.proowner = CASE WHEN v_fn.worker_owned THEN 'setjoin_worker'::regrole
+                               ELSE v_owner END
+         AND 'search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)
+         AND (NOT v_fn.utc OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg) = 'timezone=utc'))
+         AND (v_fn.local_setting IS NULL OR v_fn.local_setting = ANY(p.proconfig))
+         AND NOT pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE')
+         AND pg_catalog.has_function_privilege('setjoin_app', p.oid, 'EXECUTE') = v_fn.app_entry
+         AND pg_catalog.has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') = v_fn.worker_entry
+    ) THEN
+      RAISE EXCEPTION 'V036 unexpected owner, settings or privileges for %', v_fn.fn;
+    END IF;
+  END LOOP;
+  IF pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE')
+     OR pg_catalog.has_schema_privilege('setjoin_app','public','CREATE') THEN
+    RAISE EXCEPTION 'V036 unexpected runtime schema privilege';
+  END IF;
+  -- End V036 function matrix.
+END;
+$v036_acl$;
+
+-- This remains a direct owner session. No repair may leave cross-tenant
+-- execution active or alter the V035 evidence and mailbox isolation.
+DO $postcondition$
+BEGIN
+  IF current_user <> session_user OR EXISTS (
+    SELECT FROM unnest(ARRAY[
+      'public.mailboxes'::regclass, 'public.messages'::regclass, 'public.message_attachments'::regclass,
+      'public.calendar_subscriptions'::regclass, 'public.calendars'::regclass,
+      'public.calendar_events'::regclass, 'public.ews_cutover_heads'::regclass,
+      'public.ews_target_write_journal'::regclass
+    ]) AS expected(rel)
+    JOIN pg_catalog.pg_class c ON c.oid = expected.rel
+    WHERE NOT c.relrowsecurity OR NOT c.relforcerowsecurity
+       OR pg_catalog.pg_has_role('setjoin_app', c.relowner, 'MEMBER')
+  ) OR EXISTS (
+    SELECT FROM unnest(ARRAY['public.ews_cutover_heads'::regclass,
+                              'public.ews_target_write_journal'::regclass]) AS evidence(rel)
+     WHERE pg_catalog.has_table_privilege('setjoin_app', rel,
+            'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+        OR pg_catalog.has_any_column_privilege('setjoin_app', rel, 'SELECT,INSERT,UPDATE,REFERENCES')
+  ) THEN
+    RAISE EXCEPTION 'V036 requires isolated mailbox, Webcal and EWS evidence access';
+  END IF;
+END;
+$postcondition$;
+
+INSERT INTO public.schema_migrations (version) VALUES (36);

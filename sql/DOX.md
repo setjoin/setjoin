@@ -5,6 +5,31 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## Mail integrity and upgrade V036
+
+[V036](dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql)
+requires the complete V001–V035 ledger and both operator locks in order.
+The runner owns the transaction. The [upgrade procedure](REFERENCE.md#v036-upgrade)
+includes disk, WAL and quiescence requirements, Webcal validator invalidation
+and reconciliation of historical queue and MIME evidence.
+
+The [reducers](reducers/README.md#mail-integrity-v036) reserve submission
+targets before writes, preserve independent IMAP copies and retain pending
+and approved external-send MIME. Reapply the [role matrix](../scripts/provision-roles.sql)
+after any reducer reload. It keeps worker-only calls private, STORE app-only,
+and COPY and the Drive length comparison scoped to authenticated authority.
+The [operator](../server/crates/pg/DOX.md) checks installed grants and queue
+persistence after repair. The V035 evidence restrictions still apply.
+
+Run the [populated rehearsal](../server/bins/mailctl/tests/v036_upgrade.py)
+and fresh installation with two provisioning passes. Check [reservation](tests/smtp_submission_reservation.pg),
+[durability](tests/smtp_queue_durability.pg), [COPY](tests/imap_batch_copy.pg),
+[STORE](tests/imap_store_deleted.pg), [approval roots](tests/approval_mime_gc.pg),
+[Webcal](tests/calendar_subscription_refresh.pg), [Drive](tests/drive_bound_chunk_size_matches.pg)
+and [Meet](tests/meet_reconciliation.pg). The [integrity guard](../scripts/guards/check-v036-mail-integrity.sh)
+and [retention guard](../scripts/guards/check-ex13-20-21-sql.sh) both support
+`--self-test`. A crash qualification needs a separate durable cluster.
+
 ## Meet reconciliation
 
 [Meet](../server/crates/domains/meet/DOX.md#supervised-reconciliation-and-rtc-683)

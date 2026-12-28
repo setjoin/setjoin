@@ -33,6 +33,13 @@ canonical filename and raw SQL digest to `schema_migration_evidence` in the DDL
 transaction. Signed initial installation records V001 evidence with the baseline.
 Even a current target requires grant repair and verification. Provisioning checks
 exactly the owner, app and worker roles.
+The transient schema CREATE grant for ARCH-018 repair ends before the
+database-local pass. That pass brackets each new transfer, including the
+antiphish materialized view, and reapplies the [V036 matrix](../../../sql/DOX.md#mail-integrity-and-upgrade-v036)
+after the broad grants. Source inspection tolerates grant drift before repair.
+Target verification checks both queue heaps and their sequence, explicit
+app and worker EXECUTE rights, definer ownership, UTC and SMTP dispatch settings.
+
 Run `cargo test --locked -p setjoin-pg --features operator --test suite_misc rls_preflight`
 with a disposable `TEST_DB_DSN` and a matching direct `TEST_OWNER_DSN`.
 Without the latter the test serializes temporary access to a dormant,

@@ -575,6 +575,35 @@ and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
 - **Smart mute** (inside `deliver()`) — checks user's Muted tag and matching rules; moves thread to Muted tag if active.
 - **First-time sender flag** — `deliver()` sets `messages.is_first_time = TRUE` when `from_addr` has no prior message in this mailbox; controlled by `app.skip_external_sender_first_time` session var.
 
+### V036 upgrade
+
+1. Pause submission, queue drains, scheduled release, Webcal fetches and
+   destructive blob cleanup. Keep approval releases paused until all referenced
+   MIME is available. Budget a maintenance window for exclusive queue locks,
+   a temporary copy of hot rows, the table and index rewrite and its WAL.
+2. Reconcile the two queues by ID and non-null deduplication key. Check
+   historical delivery evidence before acting on any apparent loss. Inspect
+   both owner and delegated pending or approved requests. Check canonical
+   blob metadata, GC state and the backing objects, including exact prefixed
+   keys. Use the locked recovery path for eligible roots. Escalate missing,
+   malformed or purging objects without manufacturing MIME or replaying mail.
+3. Apply [V036](dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql)
+   as the direct migration owner. It validates both queue layouts and shared
+   ID defaults, rejects collisions and compares every hot row before and
+   after `SET LOGGED`. It leaves historical multi-tag messages intact.
+   Reconcile suspected historic COPY loss from independent evidence.
+4. For each verified subscription, calendar and mailbox owner match, the
+   migration supersedes old fetch claims and clears HTTP validators so the
+   next refresh gets a complete feed. Missing event ETags and affected
+   master tags are repaired together. Changed calendars advance state and
+   publish a resync. Mismatched owners receive no repair.
+5. Reapply role provisioning twice and verify the [permissions and checks](DOX.md#mail-integrity-and-upgrade-v036).
+   Deploy compatible SMTP, IMAP and cleanup workers together. Verify protected
+   heads, durable commit settings, both persistent queue heaps, the shared
+   sequence and object availability before resuming producers and delivery.
+   Resume destructive GC last. Repair forward after a failed upgrade and
+   retain logged storage.
+
 ### Outbound sending
 
 - **`send()`** (`reducers/send.sql`) — full outbound pipeline: NULL-safe mailbox ownership check (shared mailboxes have `user_id NULL`), send delegation (`mailbox_delegates` with `send_as` or `send_on_behalf`), exact from-address authorization by grant, daily sending quota (reset by cron), pre-approval blocking DLP check (runs before external-send approval hold after mailbox/from/quota checks; rejects via `BZ005` with zero hold/notification/Sent/quota/queue side effects and snapshots `dlp_attachments` onto `approval_requests.payload`), per-identity signature injection, per-identity auto-BCC, per-identity reply-to, current-policy DLP evaluation after Sent insert and upon approval release (`dlp_check_outbound()`, resolving attachments from snapshotted payload, mailbox-bound draft rows, or privileged `app.smtp_dlp_attachments` GUC while keeping ordinary approvals free of DLP override authority), outbound transport rules (`apply_rules()` outbound side), retention tagging, journaling, saves Sent copy, local-recipient short-circuit (direct `deliver()` instead of SMTP round-trip — passes `p_source_message_id`/`p_source_received_at` through so the delivered copy inherits the draft's `message_attachments` rows; both DEFAULT NULL, supplied by `jmap_email_submission_set` and carried in the external-send approval replay payload), queues external recipients to `outbound_queue_hot` (immediate) or `outbound_queue` (scheduled/deferred), quota increment, and one `notify_state_change` per retained Sent copy (bumps email + tag state, pushes on `tag:{mailbox_id}`).
@@ -2411,7 +2440,7 @@ application and worker roles. See [R1–R4](../docs/standards/DATABASE_SECURITY.
 - `messages`, `message_tags` (by `received_at`), `message_trace`, `mailbox_audit_log`, `audit_log`, `auth_attempts`, `login_events` (by `occurred_at`) — monthly RANGE partitioned. Current + next month seeded by baseline/migrations; future partitions created by `create_monthly_partitions()` (catalog-derived — see Schema conventions; boot + the cron 25th task both call it). The audit trio has NO default partition (a missing month hard-fails the insert); `health_check()` monitors the same catalog-derived set.
 - `cron_run_log` (`migrations/V031__cron_run_log.sql`) — records cron job execution for auditability.
 - `pg_cron` functions (`migrations/V068__cron_functions.sql`) — SQL helpers for scheduling recurring jobs.
-- `drain_outbound_hot` (`migrations/V067__drain_outbound_hot.sql`) — hot outbound queue for immediate sends.
+- `drain_outbound_hot` moves accepted immediate sends transactionally between two logged queues. See the [V036 upgrade](#v036-upgrade).
 - Scheduled Actions (A6, V080) — the cron worker runs `dispatch-scheduled-actions` (`dispatch_scheduled_actions('cron')`) + `scan-due-reminders` (`scan_due_reminders()`); the legacy `process-snoozed`/`process-scheduled`/`process-message-timers` tasks are removed (see `internal/cron/tasks.go`).
 - **Bulk-role-jobs retention sweep (P3)** — the cron worker includes a task that deletes `bulk_role_jobs` rows with `status IN ('done','error')` older than 30 days, keeping the table and the `queue_status_normalized` UNION-ALL scan bounded (spec eng-review O3). See `internal/cron/tasks.go`.
 

@@ -260,6 +260,7 @@ impl LockedSchema {
             (2, "the migration ledger and Setjoin objects require dedicated DDL ownership"),
             (3, "app, worker and owner database roles must remain separate"),
             (4, "V035 evidence and reducer privileges differ from the provisioned contract"),
+            (5, "V036 queue durability or reducer privileges differ from the provisioned contract"),
         ] {
             if !row.try_get::<_, bool>(column).map_err(error)? {
                 return Err(finding.into());
