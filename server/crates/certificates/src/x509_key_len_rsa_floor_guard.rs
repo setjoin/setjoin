@@ -321,7 +321,7 @@ impl X509KeyLenRsaFloorGuard {
 
 // Each sequence must be consumed exactly, including AlgorithmIdentifier and
 // the embedded PKCS#1 RSAPublicKey. No caller-provided key metadata is trusted.
-fn check_spki(der: &[u8], policy: Policy) -> Result<(), Denial> {
+pub(crate) fn check_spki(der: &[u8], policy: Policy) -> Result<(), Denial> {
     AnyRef::from_der(der)?.sequence(|fields| {
         let algorithm = AnyRef::decode(fields)?;
         let key = BitStringRef::decode(fields)?

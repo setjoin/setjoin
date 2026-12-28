@@ -243,7 +243,7 @@ impl X509EkuPurposePinGuard {
     }
 }
 
-fn check_extensions(
+pub(crate) fn check_extensions(
     leaf: &X509Certificate<'_>,
     purpose: Purpose,
     policy: Policy,

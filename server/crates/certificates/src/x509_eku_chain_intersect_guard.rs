@@ -387,7 +387,11 @@ fn check_chain(request: Request<'_>, policy: Policy, now: i64) -> Result<(), Den
     Ok(())
 }
 
-fn purposes(cert: &X509Certificate<'_>, leaf: bool, policy: Policy) -> Result<u8, Denial> {
+pub(crate) fn purposes(
+    cert: &X509Certificate<'_>,
+    leaf: bool,
+    policy: Policy,
+) -> Result<u8, Denial> {
     use Denial::*;
     if cert.version() != X509Version::V3
         || cert.issuer().iter_attributes().next().is_none()
