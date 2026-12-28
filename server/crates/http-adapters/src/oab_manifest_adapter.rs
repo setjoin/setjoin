@@ -55,6 +55,8 @@ pub struct DeltaChain<'a> {
 /// result has already been decoded and checked against the pinned target.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifiedUpdate<'a> {
+    /// Keep the previously verified cache without downloading any files.
+    Current,
     Full(&'a [u8]),
     Incremental(Revision, Vec<u8>),
 }
@@ -151,8 +153,8 @@ impl Publication {
         result
     }
 
-    /// Return a verified complete update. Only a failed or expired delta can
-    /// trigger fallback. Never release an unverified Full or a partial suffix.
+    /// Recheck the grant before reporting a cache hit or releasing an update.
+    /// Never release an unverified Full or a partial suffix.
     pub fn verify_or_full<'a>(
         &self,
         xml: &[u8],
@@ -169,6 +171,12 @@ impl Publication {
         // before we can select Full.
         let fresh = || SystemTime::now() < chain.expires_at;
         match manifest.plan(principal, Some(chain.cache)) {
+            Ok(Plan::Current) => {
+                if live() != principal {
+                    return Err(ManifestError::WrongScope.into());
+                }
+                return Ok(VerifiedUpdate::Current);
+            }
             Ok(Plan::Incremental(_)) if fresh() => {
                 let result = manifest.verify_incremental(
                     principal,
@@ -188,7 +196,7 @@ impl Publication {
                     Err(error) => return Err(error),
                 }
             }
-            Ok(_) | Err(Error::FallbackToFullOab) => {}
+            Ok(Plan::Full(_) | Plan::Incremental(_)) | Err(Error::FallbackToFullOab) => {}
             Err(error) => return Err(error),
         }
         let Plan::Full(file) = manifest.plan(principal, None)? else {
@@ -468,6 +476,40 @@ mod tests {
         } else {
             None
         }
+    }
+
+    #[test]
+    fn current_cache_skips_full_and_rechecks_the_grant_after_delta_expiry() {
+        let xml = XML.as_bytes();
+        let published = publication(xml);
+        let chain = || DeltaChain {
+            cache: CachedBook {
+                revision: Revision {
+                    seq: 3,
+                    size: 16,
+                    crc: 22,
+                },
+                bytes: &[2; 16],
+                ..BASE
+            },
+            patches: &[],
+            expires_at: SystemTime::UNIX_EPOCH,
+        };
+        assert_eq!(
+            published.verify_or_full(xml, || ACTIVE, chain(), &[], decode),
+            Ok(VerifiedUpdate::Current)
+        );
+        let grant = Cell::new(ACTIVE);
+        assert_eq!(
+            published.verify_or_full(
+                xml,
+                || grant.replace(DirectoryPrincipal::Revoked),
+                chain(),
+                &[],
+                decode
+            ),
+            Err(ManifestError::WrongScope.into())
+        );
     }
 
     #[test]

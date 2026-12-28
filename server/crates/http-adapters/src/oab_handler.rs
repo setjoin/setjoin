@@ -94,24 +94,25 @@ impl<'a> Book<'a> {
             };
             prepare(oab_v4::build_manifest(list.abp_id, &full).ok()?, scope)
         };
-        // The domain checks the aggregate budget, envelope sizes, sequence,
-        // and adjacent CRCs. Only broken delta data can degrade to Full.
-        let (manifest, hashes, diffs) = match oab_v4::build_manifest(list.abp_id, list) {
-            Ok(xml) => {
-                let (manifest, hashes) = prepare(xml, scope)?;
-                (manifest, hashes, list.diffs)
-            }
+        // A Diff can pass the domain envelope checks but exceed the wire
+        // expansion limit. Retry without deltas only if Full validates alone.
+        let prepared = match oab_v4::build_manifest(list.abp_id, list) {
+            Ok(xml) => prepare(xml, scope),
             Err(
                 oab_v4::Error::WrongPolicy
                 | oab_v4::Error::InvalidFileName
                 | oab_v4::Error::InvalidText
                 | oab_v4::Error::LimitExceeded,
             ) => return None,
-            Err(_) if !list.diffs.is_empty() => {
+            Err(_) => None,
+        };
+        let (manifest, hashes, diffs) = match prepared {
+            Some((manifest, hashes)) => (manifest, hashes, list.diffs),
+            None if !list.diffs.is_empty() => {
                 let (manifest, hashes) = full_only()?;
                 (manifest, hashes, &[][..])
             }
-            Err(_) => return None,
+            None => return None,
         };
         if hashes.len() != diffs.len() + 1 {
             return None;
@@ -391,6 +392,45 @@ mod tests {
             assert_hidden(handler.get_live(|| DirectoryPrincipal::Active(scope), None, MANIFEST))
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn overexpanding_diff_retires_the_chain_but_keeps_full() -> Result<(), BoxError> {
+        let bytes = full();
+        // The first 48-byte patch expands to 8192 bytes. The second returns
+        // to the Full size with a matching source size and CRC.
+        let first = words(&[3, 2, 8192, 12, 8192, 11, 22, 4, 8192, 12, 0, 42]);
+        let last = words(&[3, 2, 8192, 8192, 16, 22, 33, 4, 16, 8192, 0, 43]);
+        let diffs = [
+            Download {
+                seq: 2,
+                ..download("2.binpatch", &first)
+            },
+            download("3.binpatch", &last),
+        ];
+        let book = list(&bytes, &diffs);
+        let scope = Scope {
+            tenant_id: 2,
+            abp_id: 7,
+        };
+        let xml = oab_v4::build_manifest(7, &book).map_err(|_| "invalid fixture")?;
+        assert!(prepare(xml, Some(scope)).is_none());
+
+        let handler = OabHandler::scoped(scope, &book, None);
+        let active = || DirectoryPrincipal::Active(scope);
+        let reply = handler.get_live(active, None, MANIFEST);
+        assert_eq!(reply.status(), StatusCode::OK);
+        let xml = reply.into_body().collect().await?.to_bytes();
+        assert!(verify_manifest(&xml, scope, active()).is_ok());
+        assert!(!std::str::from_utf8(&xml)?.contains("<Diff"));
+        let reply = handler.get_live(active, None, "full.lzx");
+        assert_eq!(reply.status(), StatusCode::OK);
+        let served = reply.into_body().collect().await?.to_bytes();
+        assert_eq!(served, bytes.as_slice());
+        for diff in diffs {
+            assert_hidden(handler.get_live(active, None, diff.filename)).await;
+        }
+        Ok(())
     }
 
     #[tokio::test]

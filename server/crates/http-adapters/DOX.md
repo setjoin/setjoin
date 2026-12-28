@@ -124,6 +124,42 @@ calendar reducers, and simulates a client restart. The LDAP disable reducer
 revokes the session before replay on six gateway routes. Real Windows and
 mobile client runs, AD integration and migration evidence remain separate.
 
+### Autodiscover and OAB v4 (#1558)
+
+[AutodiscoverOabService](src/autodiscover_oab_dispatch.rs) checks mailbox
+read access and a nonzero generation before resolving settings for discovery,
+SCP, SRV, mobile profiles, manifest verification and downloads. Any supplied
+`AuthorityKey` must match the actor, mailbox and generation. Resolve the
+tenant and address book policy (ABP) from the mailbox on every request.
+Attach `LiveDirectory` when the grant can change during a request. Its callback
+can only narrow access. The service rechecks the grant after preparing a GET
+or reading the XML body of `POST /OAB/manifest/verify`.
+
+The service accepts the legacy `/OAB/{filename}` and the NSPI path
+`/OAB/{tenant}/{abp}/{filename}`. Scoped GETs require canonical positive
+decimal IDs matching the grant, an exact published basename and no query.
+**Router follow-up** — [`ExchangeProtocolRouter::recognize`](src/exchange_protocol_router.rs)
+currently rejects an empty tail or any further slash after `/OAB/`. Routing
+scoped downloads and manifest verification through that router still requires
+explicit recognition and dispatch for those paths.
+
+[`PublishedBook::with_diff_expiry`](src/autodiscover_oab_dispatch.rs) retires
+all patches at one deadline. The [handler](src/oab_handler.rs) then serves a
+Full-only manifest and the same Full file. A broken chain or a Diff that
+exceeds the wire expansion limit also falls back to a separately validated
+Full. Patch URLs return 404 in either case. A supplied publication pin must
+match the exact XML being served, including the Full-only XML after expiry.
+
+[`Publication::verify_or_full`](src/oab_manifest_adapter.rs) authenticates
+the scoped XML against its pinned SHA-256. Supply a `DeltaChain` with the
+previously verified cache, staged patches and their shared deadline.
+The method rechecks the live grant before returning any `VerifiedUpdate`.
+`Current` keeps the cache without requiring Full bytes, even after patch
+expiry. `Incremental` returns the revision and decoded bytes only after every
+patch verifies. `Full` returns the verified 3.1 wire envelope when the planner
+chooses Full or the chain is unavailable, expired or corrupt. Scope changes
+and sequence rollbacks fail without fallback.
+
 ### Exchange GA-2 Stage A
 
 For #1530, [`exchange_ga2::verify`](src/exchange_ga2.rs) grades sanitized

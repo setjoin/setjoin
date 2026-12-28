@@ -18,7 +18,7 @@ use hyper::{
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
-    ids::MailboxId,
+    ids::{Generation, MailboxId},
 };
 use setjoin_http_wire::{
     autodiscover, autodiscover_conformance::is_v2_path, autodiscover_mobile_config as profile,
@@ -228,6 +228,19 @@ impl AutodiscoverOabService {
         let Ok(read) = principal.require_read() else {
             return reject(StatusCode::FORBIDDEN);
         };
+        let current = AuthorityKey {
+            actor: principal.actor(),
+            scope: ResourceScope::Mailbox(read.mailbox()),
+            generation: principal.generation(),
+        };
+        if current.generation == Generation(0)
+            || request
+                .extensions()
+                .get::<AuthorityKey>()
+                .is_some_and(|key| key.check_current(current).is_err())
+        {
+            return hidden();
+        }
         let Some(settings) = resolve(principal) else {
             return hidden();
         };
@@ -269,18 +282,6 @@ impl AutodiscoverOabService {
                     .await
             }
             Route::Verify | Route::Download(_) => {
-                let current = AuthorityKey {
-                    actor: principal.actor(),
-                    scope: ResourceScope::Mailbox(read.mailbox()),
-                    generation: principal.generation(),
-                };
-                if request
-                    .extensions()
-                    .get::<AuthorityKey>()
-                    .is_some_and(|key| key.check_current(current).is_err())
-                {
-                    return hidden();
-                }
                 let Some(abp_id) = settings.abp_id.filter(|id| *id > 0) else {
                     return hidden();
                 };
