@@ -105,12 +105,19 @@ export class InboxStore {
 	emails = $state<Email[]>([]);
 	threads = $state<Map<string, InboxThread>>(new Map());
 	#selectedEmail = $state<Email | null>(null);
+	// A missing Reply-To is meaningful only on a confirmed full read. A
+	// fallback thread can contain the very same partial row as the list.
+	#replyProjection?: Email;
+	get replyProjection() { return this.#replyProjection; }
 	get selectedEmail(): Email | null {
 		return this.#selectedEmail;
 	}
 	set selectedEmail(email: Email | null) {
 		// Read and follow-up actions replace the object without starting a new read.
-		if (this.#selectedEmail?.id !== email?.id) this.#threadGen++;
+		if (this.#selectedEmail?.id !== email?.id) {
+			this.#threadGen++;
+			this.#replyProjection = undefined;
+		}
 		this.#selectedEmail = email;
 	}
 	/**
@@ -140,14 +147,21 @@ export class InboxStore {
 		}
 	}
 
-	async loadSelectedEmail(email: Email, current: () => boolean) {
+	async loadSelectedEmail(email: Email, current: () => boolean, primaryId?: string) {
 		const flags = this.beginFlagRead();
+		const signal = this.workspaceSignal;
+		const accountId = this.accountOverride ?? primaryId;
+		const stillCurrent = () => !signal.aborted && !this.accessRevoked && current() && this.selectedEmail?.id === email.id;
+		this.#replyProjection = undefined;
 		try {
-			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, this.workspaceSignal, this.accountOverride);
-			if (full && current()) {
-				flags.apply(full);
-				this.selectedEmail = withKnownSensitivity(full, email);
-			}
+			const rows = await emailGet([email.id], FULL_EMAIL_PROPS, signal,
+				accountId ? { accountId, errorPolicy: 'throw', stillCurrent } : this.accountOverride);
+			const full = rows[0];
+			if (!stillCurrent() || rows.length !== 1 || full?.id !== email.id ||
+				(email.threadId && email.threadId !== full.threadId)) return;
+			flags.apply(full);
+			this.selectedEmail = withKnownSensitivity(full, this.selectedEmail ?? email);
+			if (accountId) this.#replyProjection = full;
 		} finally {
 			flags.close();
 		}
@@ -664,7 +678,7 @@ export class InboxStore {
 	 * Guards against a race (a newer open supersedes this one) and falls back to the
 	 * single message on any fetch error so the pane never breaks.
 	 */
-	async loadThread(email: Email): Promise<void> {
+	async loadThread(email: Email, primaryId?: string): Promise<void> {
 		const ticket = ++this.#threadGen;
 		const threadId = email.threadId || email.id;
 		const account = this.accountOverride;
@@ -682,7 +696,9 @@ export class InboxStore {
 				this.threadEmails = [this.selectedEmail ?? email];
 				return;
 			}
-			const msgs = await emailGet(thread.emailIds, FULL_EMAIL_PROPS, signal, account);
+			const accountId = account ?? primaryId;
+			const msgs = await emailGet(thread.emailIds, FULL_EMAIL_PROPS, signal,
+				accountId ? { accountId, errorPolicy: 'throw', stillCurrent } : account);
 			if (!stillCurrent()) return;
 			// Consume each requested ID once so duplicate cards cannot share a key.
 			const remaining = new SvelteSet(thread.emailIds);
@@ -694,11 +710,16 @@ export class InboxStore {
 				return;
 			}
 			msgs.forEach(flags.apply);
+			if (accountId) this.#replyProjection = msgs.find(msg => msg.id === email.id);
 			this.threadEmails = msgs
 				.slice()
 				.sort((a, b) => new Date(a.receivedAt ?? 0).getTime() - new Date(b.receivedAt ?? 0).getTime());
-		} catch {
+		} catch (error) {
 			if (!stillCurrent()) return;
+			if (account && (isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden'))) {
+				this.revokeSharedMailbox(account);
+				return;
+			}
 			const fallback = this.selectedEmail ?? email;
 			flags.apply(fallback);
 			this.threadEmails = [fallback];

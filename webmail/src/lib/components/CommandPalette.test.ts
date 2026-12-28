@@ -539,10 +539,46 @@ describe('CommandPalette', () => {
 	it('navigates via goto (not window.location) for in-app routes', async () => {
 		gotoMock.mockClear();
 		const onClose = vi.fn();
-		render(CommandPalette, { open: true, onclose: onClose });
+		const path = page.url.pathname;
+		try {
+			page.url.pathname = '/drive';
+			render(CommandPalette, { open: true, onclose: onClose });
+			await fireEvent.click(screen.getByText('Inbox'));
+			expect(gotoMock).toHaveBeenCalledWith('/inbox');
+			expect(onClose).toHaveBeenCalled();
+		} finally {
+			page.url.pathname = path;
+		}
+	});
+
+	it.each(['Inbox', 'Sent', 'Drafts'])('keeps the current shared mailbox for %s and omits personal Starred', async label => {
+		page.url.searchParams.set('mbx', '43');
+		page.url.searchParams.set('t', 'old-thread');
+		page.url.searchParams.set('keep', '1');
+		jmapSession.set(sharedSession('read'));
+		try {
+			render(CommandPalette, { open: true });
+			expect(screen.queryByText('Starred')).toBeNull();
+			await fireEvent.click(screen.getByText(label));
+			expect(gotoMock).toHaveBeenCalledWith('/inbox?mbx=43&keep=1&folder=' + label.toLowerCase());
+		} finally {
+			page.url.searchParams.delete('t');
+			page.url.searchParams.delete('keep');
+		}
+	});
+
+	it('ignores a stale personal Starred action after a workspace change', () => {
+		render(CommandPalette, { open: true });
+		const starred = screen.getByText('Starred');
+		page.url.searchParams.set('mbx', '43');
+		starred.click();
+		expect(gotoMock).not.toHaveBeenCalled();
+	});
+
+	it('selects the mounted personal Inbox explicitly, including on the same URL', async () => {
+		render(CommandPalette, { open: true });
 		await fireEvent.click(screen.getByText('Inbox'));
-		expect(gotoMock).toHaveBeenCalledWith('/inbox');
-		expect(onClose).toHaveBeenCalled();
+		expect(gotoMock).toHaveBeenCalledWith('/inbox?folder=inbox');
 	});
 
 	it('returns focus to the trigger when closed via shared focusTrap', async () => {

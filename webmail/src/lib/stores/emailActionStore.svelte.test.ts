@@ -693,6 +693,40 @@ describe('EmailActionStore.dispatch — recall', () => {
 });
 
 describe('EmailActionStore.dispatch — sendReply', () => {
+	it.each(['actor', 'mailbox', 'delegated', 'receipt'])('stops inline preparation when the %s changes', async changed => {
+		const target = em('source', { replyTo: [{ email: 'desk@example.test' }] });
+		const store = new EmailActionStore(makeHost({ selectedEmail: target }));
+		loadSession.mockResolvedValueOnce({
+			username: changed === 'actor' ? 'other@example.test' : 'me@example.test',
+			primaryAccounts: { 'urn:ietf:params:jmap:mail': changed === 'mailbox' ? '42' : '41' },
+			accounts: { '41': { isPersonal: changed !== 'delegated' } },
+		});
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: {
+			accountId: '42', created: { 'reply-1': { id: 'draft' } },
+		} });
+		await expect(store.dispatch({
+			type: 'sendReply', email: target, text: 'Thanks', selfEmail: 'me@example.test', sourceAccount: '41',
+		})).rejects.toMatchObject({ reason: changed === 'receipt' ? 'unknown' : 'stale' });
+		expect(emailSet).toHaveBeenCalledTimes(changed === 'receipt' ? 1 : 0);
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
+	it('uses the same distinct Reply-To addresses in the draft and submission envelope', async () => {
+		const target = em('e1', {
+			from: [{ email: 'sender@example.test' }],
+			replyTo: [
+				{ email: ' desk@example.test ' }, { email: 'me@EXAMPLE.test' },
+				{ email: 'other@example.test' }, { email: 'Desk@example.test' },
+			],
+		});
+		const recipients = [{ email: 'desk@example.test' }, { email: 'other@example.test' }];
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'draft' } } } });
+		const store = new EmailActionStore(makeHost({ selectedEmail: target }));
+		await store.dispatch({ type: 'sendReply', email: target, text: 'Thanks', selfEmail: 'me@example.test' });
+		expect(emailSet.mock.calls[0][0]['reply-1']).toMatchObject({ inReplyTo: 'e1', to: recipients });
+		expect(emailSubmissionSet.mock.calls[0][0]['sub-1'].envelope.rcptTo).toEqual(recipients);
+	});
+
 	it('preserves advisory sensitivity on inline replies without copying the original body', async () => {
 		const target = em('e1', {
 			sensitivityPolicy: { kind: 'advisory', label: 'confidential' },

@@ -3,14 +3,15 @@
 <script lang="ts">
 	import { onMount, onDestroy, getContext, untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-	import { goto } from '$app/navigation';
+	import { goto, replaceState } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { user } from '$lib/stores/auth';
-	import { jmapSession } from '$lib/stores/session';
+	import { discoveryRevision, jmapSession } from '$lib/stores/session';
 	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
 	import {
 		loadSession,
 		emailGet,
+		FULL_EMAIL_PROPS,
 		getAccountId,
 		getDelegatedAccounts,
 		isJmapMethodError,
@@ -20,9 +21,9 @@
 	import { createTask } from '$lib/stores/tasks';
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
-	import { selectionFromUrl, taskFromEmail, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
+	import { selectionFromUrl, resolveViewMailbox, taskFromEmail, replyRecipients, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
 	import { isCiphertext } from '$lib/mail/protectedMail';
-	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
+	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withKnownSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
@@ -87,6 +88,7 @@
 	// info-strip, and (in ComposeScreen) the From Select.
 	let sharedAccounts = $state<DelegatedAccount[]>([]);
 	let mbxParam = $derived($page?.url?.searchParams?.get('mbx') || null);
+	const folderParam = $derived($page?.url?.searchParams?.get('folder'));
 	let currentShared = $derived(mbxParam ? sharedAccounts.find((a) => a.id === mbxParam) ?? null : null);
 	/** True whenever the URL carries ?mbx=, even before sharedAccounts resolves
 	 *  (the read path must not wait — accountOverride is set immediately). */
@@ -271,15 +273,16 @@
 	 *  the shared 4 (Inbox/Drafts/Sent/Trash) collapse to Inbox — the personal-only
 	 *  views (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail) don't exist
 	 *  in shared context. */
-	async function switchContext(mbx: string | null, initial = false) {
+	async function switchContext(mbx: string | null) {
 		if (!mountedLogin()) return;
+		foldersReady = false;
 		workspaceEpoch++;
 		mailWorkLoadEpoch++;
 		mailWorkByThread = {};
 		const route = routeCurrent();
 		const attempt = readEpoch;
 		const current = () => attempt === readEpoch && route() && store.accountOverride === mbx && mbxParam === mbx;
-		paneEpoch++;
+		const initialPane = ++paneEpoch;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
 		leaveFilters();
@@ -303,28 +306,46 @@
 			await store.refreshMailboxes();
 			if (!current() || store.accessRevoked) return;
 			store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
-			if (initial) consumeFolderParam();
+			// A newer command may have arrived during discovery or a retry.
+			// Set the destination before issuing this workspace's first query.
+			foldersReady = true;
+			const view = consumeFolderParam();
+			if (view) {
+				leaveFilters();
+				store.tagFilter = null;
+				store.view = view;
+			}
 			if (!mbx) {
 				void loadBundles();
 				const savedSearchCurrent = () => current() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
 				if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
 			}
 			await loadEmails();
+			if (current() && initialPane === paneEpoch && !store.accessRevoked && store.listConfirmed) restoreDeepLink();
 		} catch {
 			if (!current()) return;
+			foldersReady = false;
 			store.loading = false;
 			store.listIssue = 'folders';
 		}
 	}
 
-	// React to URL ?mbx= changes AFTER the initial mount (a sidebar click, the
-	// back-to-my-mail X, or a direct deep link navigation) — the first run is a
-	// no-op (startInbox handles the initial context) so context isn't
-	// loaded twice on page load.
+	// Only an account change requires fresh folders. The mounted palette
+	// follows exactly the same filter and selection path as the sidebar.
 	let mbxInitialized = false;
+	let foldersReady = false;
 	$effect(() => {
 		const mbx = mbxParam;
-		if (mbxInitialized) untrack(() => { void switchContext(mbx); });
+		const folder = folderParam;
+		untrack(() => {
+			if (!mbxInitialized || !mountedLogin()) return;
+			if (mbx !== store.accountOverride) {
+				void switchContext(mbx);
+			} else if (folder && foldersReady && !store.accessRevoked) {
+				const view = consumeFolderParam();
+				if (view) selectView(view);
+			}
+		});
 	});
 
 	// Wave 2.8 (#555): attach the active mailbox scope (personal or shared ?mbx=)
@@ -351,14 +372,15 @@
 	// STATE (compose/reply/forward disabled) is enforced once here rather than
 	// re-checked at every call site (and covers the keyboard shortcuts, which
 	// bypass a merely-disabled toolbar button).
-	function openComposeInContext(opts: ComposeOpts = {}) {
-		if (sharedReadOnly) return;
-		const source = opts.replyTo && composeSource(opts.replyTo, store);
+	function openComposeInContext(opts: ComposeOpts = {}, projection?: Email) {
+		if (!mountedLogin() || !memberMailbox || store.accessRevoked || sharedReadOnly || store.accountOverride !== mbxParam) return null;
+		const known = opts.replyTo ? composeSource(opts.replyTo, store) : undefined;
+		const source = projection ? withKnownSensitivity(projection, known) : known;
 		if (source && isCiphertext(source)) {
 			showToast(t('protection.reply'));
-			return;
+			return null;
 		}
-		opts = withReplySensitivity(opts, store);
+		opts = withReplySensitivity(opts, { selectedEmail: source ?? null, threadEmails: store.threadEmails, emails: store.emails });
 		// Multi-compose cap (QoL #18): open() returns null when 3 windows are already
 		// open — toast and ask the user to close one rather than silently no-op.
 		const id =
@@ -368,6 +390,7 @@
 		if (id === null) {
 			showToast(t('compose.cap_reached', { n: String(MAX_COMPOSE_SESSIONS) }));
 		}
+		return id;
 	}
 
 	function backToMyMail() {
@@ -415,9 +438,11 @@
 	/** Retry a failed list read/folder load; a confirmed retry restores ?t= like
 	 *  a first load or a WS reload does. */
 	async function retryList(reset = true) {
-		if (store.listIssue === 'folders') await switchContext(mbxParam, true);
-		else await loadEmails(reset);
-		if (reset && !store.listIssue && store.listConfirmed) restoreDeepLink();
+		if (store.listIssue === 'folders') return switchContext(mbxParam);
+		const current = routeCurrent();
+		const epoch = paneEpoch;
+		await loadEmails(reset);
+		if (current() && epoch === paneEpoch && reset && !store.accessRevoked && !store.listIssue && store.listConfirmed) restoreDeepLink();
 	}
 
 	async function loadQuarantineCount() {
@@ -470,6 +495,8 @@
 		// /recover link). Searches typed while in All Mail still keep its scope
 		// because they stay in the same view.
 		leaveFilters();
+		paneEpoch++;
+		store.threadEmails = [];
 		store.selectView(v);
 		if (v === 'inbox') loadBundles();
 	}
@@ -553,6 +580,8 @@
 		if (email) openEmail(email);
 	}
 
+	let detailRead: { epoch: number; read: Promise<void> } | undefined;
+
 	async function openEmail(email: Email) {
 		if (cacheUnavailable || !mountedLogin() || store.accessRevoked || store.accountOverride !== mbxParam) return;
 		// A search or tag can override the sidebar view. Check the row itself.
@@ -572,7 +601,8 @@
 		}
 		const epoch = ++paneEpoch;
 		const login = captureMailLogin();
-		const current = () => login() && epoch === paneEpoch && !store.accessRevoked && store.selectedEmail?.id === email.id;
+		const current = () => login() && epoch === paneEpoch && !store.accessRevoked &&
+			store.accountOverride === mbxParam && store.selectedEmail?.id === email.id;
 		store.selectedEmail = email; // instant: list item carries metadata + preview
 		store.threadEmails = []; // clear the previous conversation; pane falls back to [selectedEmail] until loadThread
 		if (localInbox) return;
@@ -583,11 +613,18 @@
 		// The list projection omits bodyHTML/bodyText/inlineImages, so fetch the full
 		// message on open — otherwise the reading pane falls back to the 256-char preview
 		// and HTML mail never renders. Merge so the pane doesn't flash empty.
+		const read = store.loadSelectedEmail(email, current, accountIdVal);
+		detailRead = { epoch, read };
 		try {
-			await store.loadSelectedEmail(email, current);
-		} catch { /* keep the list item on fetch failure */ }
+			await read;
+		} catch (error) {
+			// Keep the row on an ordinary read failure. A denial retires it.
+			if (current() && mbxParam && sharedWriteDenied(error)) store.revokeSharedMailbox(mbxParam);
+		} finally {
+			if (detailRead?.read === read) detailRead = undefined;
+		}
 		// Conversation-view depth: stack the whole thread as collapsible cards.
-		if (current()) store.loadThread(email);
+		if (current()) store.loadThread(email, accountIdVal);
 	}
 
 	function closeReadingPane() {
@@ -599,20 +636,17 @@
 		} catch { /* navigation may not be available in test */ }
 	}
 
-	// Consume a ?folder=<view> deep link (CommandPalette G S / G D / G T
-	// shortcuts navigate to /inbox?folder=sent|drafts|starred). Select the view,
-	// then strip the param — mirroring the ?t= deep-link cleanup — so a refresh
-	// doesn't re-trigger it. Only known sidebar views are honoured.
-	function consumeFolderParam() {
-		try {
-			const folder = $page?.url?.searchParams?.get('folder');
-			if (!folder || !VIEWS.some((v) => v.id === folder)) return;
-			const view = folder as ViewId;
-			if (!inSharedContext || SHARED_VIEW_IDS.includes(view)) store.view = view;
-			const url = new URL($page.url);
-			url.searchParams.delete('folder');
-			goto(url.pathname + url.search, { replaceState: true, keepFocus: true, noScroll: true });
-		} catch { /* $page/navigation may not be available in test */ }
+	// Shallow replacement preserves the mailbox, thread, hash and router state.
+	function consumeFolderParam(): ViewId | undefined {
+		const view = VIEWS.find(item => item.id === folderParam)?.id;
+		if (!view) return;
+		const url = new URL($page.url);
+		url.searchParams.delete('folder');
+		replaceState(url, $page.state);
+		if (inSharedContext && !SHARED_VIEW_IDS.includes(view)) return;
+		// A missing role must not turn a scoped command into an unfiltered query.
+		if (['inbox', 'sent', 'drafts', 'trash', 'snoozed'].includes(view) && !resolveViewMailbox(view, store.mailboxes)) return;
+		return view;
 	}
 
 	function restoreDeepLink() {
@@ -626,9 +660,13 @@
 			if (match) {
 				const found = store.emails.find((e) => e.id === match.id);
 				if (found) {
+					if (store.selectedEmail?.id !== found.id) {
+						paneEpoch++;
+						store.threadEmails = [];
+					}
 					store.selectedEmail = found;
 					if (localInbox) return;
-					store.loadThread(found); // rebuild the conversation-view stack for the deep-linked thread
+					store.loadThread(found, accountIdVal); // rebuild the conversation-view stack for the deep-linked thread
 
 					// Push-action bridge (QoL #9): a native-shell "Archive" notification tap
 					// stashed the intent (installPushActionHandler in +layout.svelte); apply
@@ -799,14 +837,93 @@
 	}
 
 	// ── Compose actions ──
+	let pendingReply: Current | undefined;
+
+	async function prepareReply(nudge?: EmailNudge) {
+		const selected = store.selectedEmail;
+		const id = nudge?.emailId ?? selected?.id;
+		if (!id || sharedReadOnly || !mountedLogin() || pendingReply?.()) return;
+		const owner = workspace(sharedCanSend);
+		const epoch = paneEpoch;
+		const signal = store.workspaceSignal;
+		const accountId = store.accountOverride ?? accountIdVal;
+		const revision = $discoveryRevision;
+		const actor = $user;
+		const self = actor?.email;
+		const current = () => owner() && !signal.aborted && epoch === paneEpoch &&
+			store.selectedEmail?.id === selected?.id && (!nudge || showNudges) &&
+			revision === $discoveryRevision && !!memberMailbox && $user === actor && $user?.email === self &&
+			onlineMailPrimary($jmapSession) === accountIdVal;
+		if (!self || !accountId || !current()) return;
+		const known = composeSource(id, store);
+		if (known && isCiphertext(known)) {
+			showToast(t('protection.reply'));
+			return;
+		}
+
+		pendingReply = current;
+		try {
+			let full = store.replyProjection;
+			if (!full || full.id !== id) {
+				if (!store.online || offline.effectiveOffline || offline.needsUnlock) {
+					showToast(t('compose.replyContextUnavailable'));
+					return;
+				}
+				if (nudge) {
+					const rows = await emailGet([id], FULL_EMAIL_PROPS, signal, { accountId, errorPolicy: 'throw', stillCurrent: current });
+					if (rows.length === 1 && rows[0]?.threadId === nudge.threadId) full = rows[0];
+				} else if (selected) {
+					// A click can arrive before the ordinary pane read finishes.
+					// Share that read, or hydrate a list-only deep link on demand.
+					await (detailRead?.epoch === epoch ? detailRead.read : store.loadSelectedEmail(selected, current, accountIdVal));
+					full = store.replyProjection;
+				}
+			}
+			if (!current()) return;
+			if (full?.id !== id || (nudge && nudge.threadId !== full.threadId)) {
+				showToast(t('compose.replyContextUnavailable'));
+				return;
+			}
+			const email = withKnownSensitivity(full, composeSource(id, store));
+			if (isCiphertext(email)) {
+				showToast(t('protection.reply'));
+				return;
+			}
+			return { email, self, current, accountId };
+		} catch (error) {
+			if (!current()) return;
+			if (mbxParam && sharedWriteDenied(error)) store.revokeSharedMailbox(mbxParam);
+			else showToast(t('compose.replyContextUnavailable'));
+		} finally {
+			if (pendingReply === current) pendingReply = undefined;
+		}
+	}
+
+	async function openReply(options: { all?: boolean; body?: string; voteResponse?: string; nudge?: EmailNudge } = {}) {
+		const { all, body, voteResponse, nudge } = options;
+		const reply = await prepareReply(nudge);
+		if (!reply?.current()) return null;
+		const { email, self } = reply;
+		const aliases = currentShared ? [currentShared.name, ...currentShared.sendAsAliases] : [];
+		// A follow-up to our own sent message goes to the nudge's counterpart.
+		const destination = nudge?.kind === 'no_reply_sent' ? { ...email, replyTo: [{ email: nudge.counterpart }] } : email;
+		const { to, cc } = (all ? replyAllRecipients : replyRecipients)(destination, self, aliases);
+		if (!to.length) {
+			showToast(t('compose.replyContextUnavailable'));
+			return null;
+		}
+		return openComposeInContext({
+			to: to.join(', '),
+			...(all && { cc: cc.join(', ') }),
+			subject: 'Re: ' + (email.subject || ''),
+			replyTo: email.id,
+			...(body !== undefined && { body, expanded: true }),
+			...(voteResponse !== undefined && { voteResponse }),
+		}, email);
+	}
+
 	function replyTo() {
-		if (!store.selectedEmail) return;
-		const from = store.selectedEmail.from?.[0]?.email || '';
-		openComposeInContext({
-			to: from,
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-		});
+		void openReply();
 	}
 
 	function forwardEmail() {
@@ -830,16 +947,8 @@
 		openComposeInContext(resendPrefill(selectedSource));
 	}
 
-	// Reply All (A2): original sender → To; all other to+cc → Cc; self removed.
 	function replyAllTo() {
-		if (!store.selectedEmail) return;
-		const { to, cc } = replyAllRecipients(store.selectedEmail, $user?.email ?? '');
-		openComposeInContext({
-			to: to.join(', '),
-			cc: cc.join(', '),
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-		});
+		void openReply({ all: true });
 	}
 
 	// Mark read / unread (A2). Optimistic via the action store; refreshes counts.
@@ -904,19 +1013,12 @@
 		if (target) await mutate({ type: 'blockSender', email: target }, undoable(t('triage.sender_blocked')));
 	}
 
-	// One-click "Create rule from this message" (#4): deep-link into the rules
-	// editor with the sender + subject pre-filled. The rules page consumes the
-	// prefill* query params and seeds a new draft rule.
-	// Reply / follow-up from a stale-thread nudge (#13): open compose to the
-	// thread counterpart, seeded as a reply to the nudge's latest message.
 	function nudgeReply(nudge: EmailNudge) {
-		openComposeInContext({
-			to: nudge.counterpart,
-			subject: 'Re: ' + (nudge.subject || ''),
-			replyTo: nudge.emailId,
-		});
+		void openReply({ nudge });
 	}
 
+	// One-click "Create rule from this message" (#4): deep-link into the rules
+	// editor with the sender + subject pre-filled.
 	function createRuleFromMessage(email?: Email) {
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
@@ -970,15 +1072,21 @@
 	}
 
 	async function sendReply(text: string): Promise<ReplyOutcome> {
-		const email = selectedSource;
-		const epoch = paneEpoch;
+		if (!text.trim() || inSharedContext) return 'failed';
 		const owner = workspace(true);
-		const paneCurrent = () => epoch === paneEpoch && store.selectedEmail?.id === email?.id;
+		const prepared = await prepareReply();
+		if (!prepared?.current()) return 'failed';
+		const { email, self } = prepared;
+		const paneCurrent = () => prepared.current() && !!selectedSource && !isCiphertext(selectedSource);
 		const visible = () => owner() && paneCurrent();
-		if (!email || isCiphertext(email) || !text.trim() || !visible()) return 'failed';
+		if (!visible()) return 'failed';
+		if (!replyRecipients(email, self).to.length) {
+			showToast(t('compose.replyContextUnavailable'));
+			return 'failed';
+		}
 		try {
 			const result = await actionStore.dispatch({
-				type: 'sendReply', email, text, selfEmail: $user?.email || '', paneCurrent,
+				type: 'sendReply', email, text, selfEmail: self, sourceAccount: prepared.accountId, paneCurrent,
 			}, owner);
 			if (!result || !('reply' in result)) return 'failed';
 			const reply = result.reply;
@@ -1025,17 +1133,7 @@
 	}
 
 	function scheduleReply(text: string) {
-		if (!store.selectedEmail) return;
-		const from = store.selectedEmail.from?.[0]?.email || '';
-		// Open the full composer prefilled as a reply; the Delivery section lets
-		// the user pick the schedule (the inline footer cannot host a date picker).
-		openComposeInContext({
-			to: from,
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-			body: text,
-			expanded: true,
-		});
+		return openReply({ body: text });
 	}
 
 	// Move a row between the Focused and Other piles (V078). Optimistic + reload lives
@@ -1058,14 +1156,7 @@
 		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
 		if (!guardMutate()) return;
 
-		if (!store.selectedEmail) return;
-		const from = store.selectedEmail.from?.[0]?.email || '';
-		openComposeInContext({
-			to: from,
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-			voteResponse: option,
-		});
+		void openReply({ voteResponse: option });
 	}
 
 	// ── MessageList action facade (candidate 7) ──
@@ -1331,7 +1422,7 @@
 			}
 			// A transition may have interrupted the very first folder request.
 			initialLoad = false;
-			if (mode === 'online' && !store.primaryFolders) void switchContext(null, true);
+			if (mode === 'online' && (!store.primaryFolders || !foldersReady)) void switchContext(null);
 			else void loadEmails();
 		});
 	});
@@ -1356,8 +1447,7 @@
 			accountIdVal = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 			void loadSharedAccounts(discovery);
 			mbxInitialized = true;
-			const initial = switchContext(mbxParam, true);
-			const firstWorkspace = workspaceEpoch;
+			const initial = switchContext(mbxParam);
 			// SyncCoordinator drives Email/Mailbox wakeups + reconnect resync; the
 			// deep-link hook must exist even when the first read fails, so a later
 			// retry or WS reload can still restore ?t=.
@@ -1367,11 +1457,6 @@
 			loadQuickSteps();
 
 			await initial;
-			if (!login() || attempt !== readEpoch || workspaceEpoch !== firstWorkspace) return;
-			if (!store.listConfirmed) return;
-
-			// Deep link restore on initial load
-			restoreDeepLink();
 		} catch (e) {
 			if (login() && workspaceEpoch === 0 && attempt === readEpoch) store.error = parseError(e).message;
 		} finally {

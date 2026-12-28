@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { getAbortSignal } from 'svelte';
+	import { SvelteURLSearchParams } from 'svelte/reactivity';
 	import { migrationAccess } from '../../routes/settings/migration/migrationAccess';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -91,6 +92,27 @@
 
 	function activeMailboxId() {
 		return /^\/inbox\/?$/.test(page.url.pathname) ? page.url.searchParams.get('mbx') : null;
+	}
+
+	function folderAction(folder: 'inbox' | 'sent' | 'drafts' | 'starred') {
+		const session = $jmapSession;
+		const path = page.url.pathname;
+		const mailbox = activeMailboxId();
+		return () => {
+			if (session !== $jmapSession || path !== page.url.pathname || mailbox !== activeMailboxId() ||
+				guestSession || !resolvedEnabledApps.includes('mail') || mailbox === '') return;
+			const mounted = /^\/inbox\/?$/.test(path);
+			if (!mounted && folder === 'inbox') {
+				void goto('/inbox');
+				return;
+			}
+			const params = new SvelteURLSearchParams(mounted ? page.url.searchParams : undefined);
+			// A folder selection retires the previous thread, keeping the
+			// workspace and unrelated parameters intact.
+			params.delete('t');
+			params.set('folder', folder);
+			void goto('/inbox?' + params.toString() + (mounted ? page.url.hash : ''));
+		};
 	}
 
 	// Only an unscoped workspace can open a personal composer. Resolve shared
@@ -188,7 +210,7 @@
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['inbox', 'mail', 'email', '收件箱', '邮件', 'posteingang', 'e-mail'],
-					action: () => void goto('/inbox'),
+					action: folderAction('inbox'),
 				},
 				{
 					label: t('tags.Sent'),
@@ -196,7 +218,7 @@
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['sent', 'outbox', '已发送', 'gesendet'],
-					action: () => void goto('/inbox?folder=sent'),
+					action: folderAction('sent'),
 				},
 				{
 					label: t('tags.Drafts'),
@@ -204,17 +226,19 @@
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['drafts', '草稿', 'entwürfe'],
-					action: () => void goto('/inbox?folder=drafts'),
+					action: folderAction('drafts'),
 				},
-				{
+			);
+			if (activeMailboxId() === null) {
+				list.push({
 					label: t('tags.Starred'),
 					icon: 'Star',
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['starred', 'flagged', '星标', 'markiert'],
-					action: () => void goto('/inbox?folder=starred'),
-				}
-			);
+					action: folderAction('starred'),
+				});
+			}
 		}
 
 		for (const app of RAIL_APPS) {

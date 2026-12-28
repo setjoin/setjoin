@@ -6,6 +6,7 @@
 	import RichTextEditor from './RichTextEditor.svelte';
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
+	import { replyRecipients } from '$lib/stores/inboxModel';
 	import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import type { ComposeLiveSnapshot, ComposeOpts, ComposeSession } from '$lib/stores/compose';
@@ -1183,7 +1184,7 @@
 					error = t('protection.reply');
 					return;
 				}
-				if (!compose.to) compose.to = email.from?.[0]?.email || '';
+				if (!compose.to) compose.to = replyRecipients(email, userEmail).to.join(', ');
 				const sensitivity = composeSensitivity(email);
 				if (sensitivity === 'restricted') return;
 				if (compose.sensitivity === 'normal') compose.sensitivity = sensitivity;

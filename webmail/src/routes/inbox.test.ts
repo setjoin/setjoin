@@ -4,8 +4,12 @@ import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svel
 import { toasts, clearToasts } from '$lib/components/ui';
 import InboxPage from './inbox/+page.svelte';
 import { page } from '$app/stores';
+import { goto, replaceState } from '$app/navigation';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
+import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
+import { jmapSession } from '$lib/stores/session';
+import type { Email } from '$lib/types/jmap';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
 import * as jmap from '$lib/jmap/client';
@@ -329,6 +333,354 @@ function setupInboxTest(
 		},
 	};
 }
+
+describe('Inbox reply sources and folder commands', () => {
+	const actor = inboxMember.email;
+	const row = testEmail({ keywords: { $seen: true } });
+	const full: Email = {
+		...row,
+		replyTo: [{ email: ' desk@test.com ' }, { email: 'next@test.com' }, { email: 'DESK@test.com' }],
+		to: [{ email: actor }, { email: 'Next@test.com' }, { email: 'team@test.com' }],
+		cc: [{ email: 'Team@test.com' }, { email: ' copy@test.com ' }],
+		bcc: [{ email: 'blind@test.com' }], sensitivity: 'private',
+	};
+	const folders = [{ id: 'sent', role: 'sent', name: 'Sent' }, { id: 'drafts', role: 'drafts', name: 'Drafts' }];
+	const sessions = () => get(composeStore).sessions;
+	const route = page as unknown as { set(value: { url: URL; state: unknown }): void };
+	const navigate = (query: string) => route.set({ url: new URL('/inbox' + query, 'https://local.test'), state: {} });
+
+	beforeEach(() => {
+		resetStores();
+		updateMailIdentity(inboxMember, true, false);
+		clearToasts();
+		navigate('');
+		vi.mocked(goto).mockClear();
+		vi.mocked(replaceState).mockReset().mockImplementation((url, state) => {
+			route.set({ url: new URL(url, 'https://local.test'), state });
+		});
+	});
+
+	afterEach(() => {
+		endMailLogin();
+		clearToasts();
+		vi.mocked(replaceState).mockReset();
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	async function openLink(grant?: string) {
+		const harness = setupInboxTest([row], grant ? [grant] : ['full_access'], undefined, folders);
+		navigate(grant ? '?mbx=shared&t=t1' : '?t=t1');
+		await renderInbox();
+		await screen.findByRole('heading', { name: row.subject });
+		return harness;
+	}
+
+	it('hydrates a deep link once, ignoring partial list addresses and preserving the sender', async () => {
+		const deferred = Promise.withResolvers<Email[]>();
+		const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(deferred.promise);
+		const harness = await openLink();
+		const reply = screen.getByRole('button', { name: 'Reply' });
+		await fireEvent.click(reply);
+		await fireEvent.click(reply);
+		expect(read).toHaveBeenCalledOnce();
+		expect(read).toHaveBeenCalledWith([row.id], expect.arrayContaining(['replyTo', 'cc', 'sensitivity', 'cryptoType']),
+			expect.any(AbortSignal), expect.objectContaining({ accountId: '1', errorPolicy: 'throw', stillCurrent: expect.any(Function) }));
+		expect(sessions()).toHaveLength(0);
+		deferred.resolve([full]);
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			to: 'desk@test.com, next@test.com', replyTo: row.id, subject: 'Re: Test Email', sensitivity: 'private',
+		}));
+		expect(sessions()[0].opts).not.toHaveProperty('cc');
+		expect(document.querySelector('.sj-reading-body__sender')).toHaveTextContent('Sender');
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('uses a complete thread card for Reply All and retains keyboard and IME guards', async () => {
+		vi.spyOn(jmap, 'threadGet').mockResolvedValue([{ id: row.threadId, emailIds: [row.id] }]);
+		const read = vi.spyOn(jmap, 'emailGet').mockResolvedValue([full]);
+		await openLink();
+		await waitFor(() => expect(read).toHaveBeenCalledOnce());
+		for (const modifier of [{ ctrlKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+			await fireEvent.keyDown(document.body, { key: 'a', ...modifier });
+		}
+		await fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search mail' }), { key: 'a' });
+		expect(sessions()).toHaveLength(0);
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			to: 'desk@test.com, next@test.com', cc: 'team@test.com, copy@test.com', replyTo: row.id, sensitivity: 'private',
+		}));
+		expect(sessions()[0].opts).not.toHaveProperty('bcc');
+		expect(read).toHaveBeenCalledOnce();
+	});
+
+	it('shares a pending pane read and falls back to From only after confirmation', async () => {
+		const deferred = Promise.withResolvers<Email[]>();
+		const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(deferred.promise);
+		setupInboxTest([row]);
+		await renderInbox();
+		await fireEvent.click(await screen.findByText(row.subject));
+		await fireEvent.keyDown(document.body, { key: 'r' });
+		expect(sessions()).toHaveLength(0);
+		expect(read).toHaveBeenCalledOnce();
+		deferred.resolve([{ ...full, replyTo: [{ email: '  ' }], sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] } }]);
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({ to: 'sender@test.com', omitReplyQuote: true }));
+		expect(read).toHaveBeenCalledOnce();
+	});
+
+	it.each(['wrong message', 'wrong thread', 'missing', 'duplicate', 'failure', 'encrypted', 'malformed'])(
+		'does not fall back to a list sender on a %s source', async reason => {
+			const read = vi.spyOn(jmap, 'emailGet');
+			if (reason === 'failure') read.mockRejectedValueOnce(new Error('offline'));
+			else read.mockResolvedValueOnce(
+				reason === 'wrong message' ? [{ ...full, id: 'other' }] :
+				reason === 'wrong thread' ? [{ ...full, threadId: 'other' }] :
+				reason === 'missing' ? [] : reason === 'duplicate' ? [full, full] :
+				reason === 'encrypted' ? [{ ...full, cryptoType: 'smime-encrypted' }] :
+				[{ ...full, replyTo: [{ email: 'first@test.com,second@test.com' }] }],
+			);
+			const harness = await openLink();
+			await fireEvent.keyDown(document.body, { key: 'r' });
+			await waitFor(() => expect(toasts).toHaveLength(1));
+			expect(sessions()).toHaveLength(0);
+			expect(harness.emailSetRequests).toHaveLength(0);
+		},
+	);
+
+	it.each(['folder', 'selection', 'mailbox', 'login', 'discovery', 'revoked'])(
+		'discards a delayed projection after a change of %s, including a return to the same ID', async reason => {
+			const pending = Promise.withResolvers<Email[]>();
+			const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(pending.promise);
+			const threads = vi.spyOn(InboxStore.prototype, 'loadThread');
+			await openLink(reason === 'revoked' ? 'send_as' : undefined);
+			await fireEvent.keyDown(document.body, { key: 'a' });
+			expect(read).toHaveBeenCalledOnce();
+			const options = read.mock.calls[0][3] as jmap.MailReadOptions;
+			expect(options.stillCurrent?.()).toBe(true);
+			if (reason === 'folder') navigate('?folder=sent');
+			if (reason === 'login') endMailLogin();
+			if (reason === 'discovery') jmapSession.set(get(jmapSession));
+			if (reason === 'revoked') (threads.mock.contexts[0] as InboxStore).revokeSharedMailbox('shared');
+			if (reason === 'selection') {
+				await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+				await fireEvent.click(await screen.findByText(row.subject));
+			}
+			if (reason === 'mailbox') {
+				mailbox('shared');
+				await waitFor(() => expect(document.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+				navigate('?t=t1');
+				await screen.findByRole('heading', { name: row.subject });
+			}
+			await tick();
+			expect(options.stillCurrent?.()).toBe(false);
+			pending.resolve([full]);
+			await pending.promise;
+			await tick();
+			expect(sessions()).toHaveLength(0);
+			expect(toasts).toHaveLength(0);
+		},
+	);
+
+	it.each(['read', 'send_as', 'send_on_behalf', 'full_access'])('respects %s for delegated replies', async grant => {
+		const read = vi.spyOn(jmap, 'emailGet').mockResolvedValue([{ ...full, cc: [{ email: 'SHARED@example.test' }] }]);
+		const harness = await openLink(grant);
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		if (grant === 'read') {
+			expect(read).not.toHaveBeenCalled();
+			expect(sessions()).toHaveLength(0);
+		} else {
+			await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+				from: 'shared@example.test', accountId: 'shared', to: 'desk@test.com, next@test.com',
+				cc: 'team@test.com', replyTo: row.id,
+			}));
+			expect(read.mock.calls[0][3]).toMatchObject({ accountId: 'shared' });
+		}
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it.each(['stale_unanswered', 'no_reply_sent'] as const)('binds a %s nudge to its own source and policy', async kind => {
+		const counterpart = 'counterpart@test.com';
+		vi.spyOn(jmap, 'emailNudges').mockResolvedValue([{
+			kind, counterpart, emailId: 'nudged', threadId: 'nudge-thread', subject: 'Follow-up', lastActivityAt: row.receivedAt,
+		}]);
+		const read = vi.spyOn(jmap, 'emailGet').mockResolvedValue([{
+			...full, id: 'nudged', threadId: 'nudge-thread', subject: 'Confirmed subject',
+			from: kind === 'no_reply_sent' ? [{ email: actor }] : full.from,
+			sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] },
+		}]);
+		const harness = setupInboxTest([row]);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		await fireEvent.click(await screen.findByRole('button', { name: kind === 'no_reply_sent' ? 'Follow up' : 'Reply' }));
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			replyTo: 'nudged', subject: 'Re: Confirmed subject', omitReplyQuote: true,
+			to: kind === 'no_reply_sent' ? counterpart : 'desk@test.com, next@test.com',
+		}));
+		expect(read.mock.calls[0][0]).toEqual(['nudged']);
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('keeps the vote and source in a new addressed editor without sending', async () => {
+		const message = { ...full, voteOptions: ['Agree'] };
+		vi.spyOn(jmap, 'emailGet').mockResolvedValue([message]);
+		const harness = setupInboxTest([row]);
+		await renderInbox();
+		await fireEvent.click(await screen.findByText(row.subject));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Agree' }));
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			to: 'desk@test.com, next@test.com', replyTo: row.id, voteResponse: 'Agree',
+		}));
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('retires a shared mailbox on a denied reply read', async () => {
+		vi.spyOn(jmap, 'emailGet').mockRejectedValueOnce(new jmap.JmapMethodError('forbidden'));
+		await openLink('full_access');
+		await fireEvent.keyDown(document.body, { key: 'r' });
+		await screen.findByText('You no longer have access to this mailbox');
+		expect(sessions()).toHaveLength(0);
+	});
+
+	it.each(['confirmed', 'edited', 'full', 'failure'])('handles a %s delayed Schedule transfer without sending', async state => {
+		const pending = Promise.withResolvers<Email[]>();
+		const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(pending.promise);
+		const submit = vi.spyOn(writes, 'emailSubmissionSet');
+		const harness = await openLink();
+		if (state === 'full') for (let i = 0; i < MAX_COMPOSE_SESSIONS; i++) composeStore.open();
+		const text = '  <literal>\nsecond line  ';
+		const input = document.querySelector<HTMLTextAreaElement>('.sj-reading-body__reply textarea')!;
+		const schedule = screen.getByRole('button', { name: 'Schedule send' });
+		await fireEvent.input(input, { target: { value: text } });
+		await fireEvent.click(schedule);
+		await fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+		expect(read).toHaveBeenCalledOnce();
+		expect(schedule).toBeDisabled();
+		expect(input).toHaveValue(text);
+		if (state === 'edited') await fireEvent.input(input, { target: { value: 'newer' } });
+		if (state === 'failure') pending.reject(new Error('read failed'));
+		else pending.resolve([full]);
+		await waitFor(() => expect(schedule).toBeEnabled());
+		if (state === 'confirmed' || state === 'edited') {
+			expect(sessions()[0]?.opts).toMatchObject({ expanded: true, body: text, replyTo: row.id, to: 'desk@test.com, next@test.com' });
+		} else expect(sessions()).toHaveLength(state === 'full' ? MAX_COMPOSE_SESSIONS : 0);
+		expect(input).toHaveValue(state === 'confirmed' ? '' : state === 'edited' ? 'newer' : text);
+		expect(harness.emailSetRequests).toHaveLength(0);
+		expect(submit).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ folder: 'sent', filter: { inMailbox: 'sent' } },
+		{ folder: 'drafts', filter: { inMailbox: 'drafts' } },
+		{ folder: 'starred', filter: { hasKeyword: '$flagged' } },
+	])('applies mounted $folder once even after an active search, preserving unrelated state', async ({ folder, filter }) => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const discovery = vi.spyOn(jmap, 'mailboxGet');
+		setupInboxTest([row], undefined, undefined, folders);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		const input = screen.getByRole('textbox', { name: 'Search mail' });
+		await fireEvent.input(input, { target: { value: 'in:Trash' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).toEqual({ inMailbox: 'mb2' }));
+		const state = { marker: 'retain' };
+		route.set({ url: new URL('https://local.test/inbox?folder=' + folder + '&keep=1&keep=2#hash'), state });
+		await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).toEqual(filter));
+		await tick();
+		expect(input).toHaveValue('');
+		expect(String(get(page).url)).toBe('https://local.test/inbox?keep=1&keep=2#hash');
+		expect(get(page).state).toEqual(state);
+		expect(replaceState).toHaveBeenCalledOnce();
+		expect(goto).not.toHaveBeenCalled();
+		expect(query).toHaveBeenCalledTimes(3);
+		expect(discovery).toHaveBeenCalledOnce();
+		// Cleaning the URL permits the same command again without remounting.
+		navigate('?folder=' + folder);
+		await waitFor(() => expect(query).toHaveBeenCalledTimes(4));
+		expect(replaceState).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([false, true])('waits for the latest command while loading folders (retry %s)', async retry => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const discovery = vi.spyOn(jmap, 'mailboxGet');
+		const pending = Promise.withResolvers<void>();
+		const harness = setupInboxTest([row], undefined, undefined, folders);
+		harness.queueMailboxLoad(pending.promise);
+		if (retry) discovery.mockRejectedValueOnce(new Error('folders unavailable'));
+		navigate('?folder=sent');
+		await renderInbox();
+		if (retry) {
+			const button = await screen.findByRole('button', { name: /retry|try again/i });
+			expect(replaceState).not.toHaveBeenCalled();
+			await fireEvent.click(button);
+		}
+		await waitFor(() => expect(harness.mailboxRequests).toHaveLength(1));
+		navigate('?folder=drafts&t=t1');
+		await tick();
+		expect(query).not.toHaveBeenCalled();
+		expect(replaceState).not.toHaveBeenCalled();
+		pending.resolve();
+		await screen.findByRole('heading', { name: row.subject });
+		expect(query).toHaveBeenCalledOnce();
+		expect(query.mock.calls[0][0]).toEqual({ inMailbox: 'drafts' });
+		expect(discovery).toHaveBeenCalledTimes(retry ? 2 : 1);
+		expect(replaceState).toHaveBeenCalledOnce();
+		expect(get(page).url.search).toBe('?t=t1');
+	});
+
+	it('uses only the current mailbox folders on a switch and refuses personal commands in shared context', async () => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const pending = Promise.withResolvers<void>();
+		const harness = setupInboxTest([row], ['read'], undefined, folders);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		harness.queueMailboxLoad(pending.promise);
+		navigate('?mbx=shared&folder=sent');
+		await waitFor(() => expect(harness.mailboxRequests.at(-1)).toBe('shared'));
+		navigate('?mbx=shared&folder=drafts&keep=1');
+		await tick();
+		expect(query).toHaveBeenCalledOnce();
+		pending.resolve();
+		await screen.findByText(row.subject);
+		expect(get(page).url.search).toBe('?mbx=shared&keep=1');
+		expect(query.mock.calls[1][0]).toEqual({ inMailbox: 'drafts' });
+		expect(query.mock.calls[1][5]).toBe('shared');
+		navigate('?mbx=shared&folder=starred');
+		await tick();
+		expect(query).toHaveBeenCalledTimes(2);
+		expect(get(page).url.search).toBe('?mbx=shared');
+		navigate('?mbx=shared&folder=invalid');
+		await tick();
+		expect(query).toHaveBeenCalledTimes(2);
+		expect(get(page).url.search).toBe('?mbx=shared&folder=invalid');
+		navigate('?mbx=shared&folder=sent');
+		await waitFor(() => expect(query).toHaveBeenCalledTimes(3));
+		expect(query.mock.calls[2][0]).toEqual({ inMailbox: 'sent' });
+		expect(query.mock.calls[2][5]).toBe('shared');
+	});
+
+	it('keeps the new destination after a stale search failure and never replays a consumed command on retry', async () => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const previous = Promise.withResolvers<Awaited<ReturnType<typeof jmap.emailQuery>>>();
+		setupInboxTest([row], undefined, undefined, folders);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		query.mockReturnValueOnce(previous.promise).mockRejectedValueOnce(new Error('new query failed'));
+		const input = screen.getByRole('textbox', { name: 'Search mail' });
+		await fireEvent.input(input, { target: { value: 'previous' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() => expect(query).toHaveBeenCalledTimes(2));
+		navigate('?folder=sent');
+		const retry = await screen.findByRole('button', { name: /retry|try again/i });
+		previous.reject(new Error('previous query failed'));
+		await tick();
+		await fireEvent.click(retry);
+		await screen.findByText(row.subject);
+		expect(input).toHaveValue('');
+		expect(query.mock.calls.slice(2).map(([filter]) => filter)).toEqual([{ inMailbox: 'sent' }, { inMailbox: 'sent' }]);
+		expect(replaceState).toHaveBeenCalledOnce();
+		expect(screen.queryByText(/previous query failed/)).toBeNull();
+	});
+});
 
 describe('Inbox Page - Coordinator', () => {
 	beforeEach(() => {
@@ -1004,7 +1356,7 @@ describe('Inbox Page - Coordinator', () => {
 
 	it('inline reply send submits via EmailSubmission and shows a Sending/Cancel toast', async () => {
 		clearToasts();
-		const harness = setupInboxTest([testEmail()]);
+		const harness = setupInboxTest([testEmail({ keywords: { $seen: true } })]);
 
 		await renderInbox();
 		await waitFor(() => expect(screen.getByText('Test Email')).toBeTruthy());
@@ -1022,7 +1374,9 @@ describe('Inbox Page - Coordinator', () => {
 
 		// The draft Email/set is the controlled promise — resolve it so the
 		// submission step can proceed.
-		await waitFor(() => expect(harness.emailSetRequests.length).toBeGreaterThan(0));
+		await waitFor(() => expect(harness.emailSetRequests[0]?.body.methodCalls[0][1].create['reply-1']).toMatchObject({
+			to: [{ email: 'sender@test.com' }], inReplyTo: 'e1',
+		}));
 		harness.resolveEmailSet({ created: { 'reply-1': { id: 'reply-1' } } });
 
 		// kit $8: in-flight send shows "Sending in 5s…" with a Cancel action,

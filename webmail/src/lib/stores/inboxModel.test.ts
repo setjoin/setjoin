@@ -4,6 +4,7 @@ import {
 	computeCounts,
 	resolveViewMailbox,
 	selectionFromUrl,
+	replyRecipients,
 	replyAllRecipients,
 } from './inboxModel';
 import type { Email, Mailbox } from '$lib/types/jmap';
@@ -460,6 +461,36 @@ describe('replyAllRecipients (A2)', () => {
 	it('returns empty To when there is no sender', () => {
 		const r = replyAllRecipients({ ...base, from: [] }, 'me@example.com');
 		expect(r.to).toEqual([]);
+	});
+
+	it('keeps all Reply-To addresses in order and removes duplicates, the actor and shared identities', () => {
+		const message = {
+			...base,
+			replyTo: [
+				{ email: ' ' }, { email: ' Alice+desk@example.com ' }, { email: 'me@example.com' },
+				{ email: 'bob@example.com' }, { email: 'ALICE+desk@example.com' },
+			],
+			cc: [{ email: 'SHARED@example.com' }, { email: ' Alias@example.com ' }, { email: 'carol@example.com' }],
+			bcc: [{ email: 'blind@example.com' }],
+		};
+		const aliases = ['shared@example.com', 'alias@example.com'];
+		const to = ['Alice+desk@example.com', 'bob@example.com'];
+		expect(replyRecipients(message, ' ME@example.com ', aliases)).toEqual({ to, cc: [] });
+		expect(replyAllRecipients(message, 'me@example.com', aliases)).toEqual({ to, cc: ['carol@example.com'] });
+		expect(message.from).toBe(base.from);
+	});
+
+	it('falls back only for absent or blank Reply-To, never for self or an ambiguous recipient', () => {
+		const actor = 'me@example.com';
+		expect(replyRecipients({ ...base, replyTo: [{ email: ' ' }] }, actor).to).toEqual(['alice@example.com']);
+		for (const bad of ['ME@example.com', 'a@example.com,b@example.com', 'a@example.com\r\nCc: b@example.com']) {
+			expect(replyRecipients({ ...base, replyTo: [{ email: bad }] }, actor).to).toEqual([]);
+		}
+		const oversized = Array.from({ length: 1001 }, (_, i) => ({ email: i + '@example.com' }));
+		expect(replyAllRecipients({ ...base, cc: oversized }, actor)).toEqual({ to: [], cc: [] });
+		expect(replyAllRecipients({ ...base, from: [{ email: actor }] }, actor)).toEqual({
+			to: ['bob@example.com'], cc: ['carol@example.com'],
+		});
 	});
 });
 

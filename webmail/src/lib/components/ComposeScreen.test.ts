@@ -204,6 +204,16 @@ describe('ComposeScreen', () => {
 			expect(composeStore.collectLiveSnapshots()[0].body).not.toContain('Restricted');
 		});
 
+		it('fills an unaddressed reply from every distinct Reply-To address in the full source', async () => {
+			vi.mocked(emailGet).mockResolvedValueOnce([{
+				id: 'original', mailboxIds: {}, from: [{ email: 'author@example.test' }],
+				replyTo: [{ email: 'a@example.test' }, { email: 'b@example.test' }, { email: 'A@example.test' }],
+			}]);
+			openCompose({ replyTo: 'original' });
+			render(ComposeScreen);
+			await waitFor(() => expect(composeStore.collectLiveSnapshots()[0].to).toBe('a@example.test, b@example.test'));
+		});
+
 		it('keeps the advisory label on a newly fetched reply quote', async () => {
 			vi.mocked(emailGet).mockResolvedValueOnce([{
 				id: 'original', mailboxIds: {}, bodyText: 'Advisory text', sensitivity: 'private',

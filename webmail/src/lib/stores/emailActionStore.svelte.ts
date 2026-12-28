@@ -20,6 +20,7 @@ import { emailGet, emailSubmissionCancel, isJmapMethodError, loadSession, setMes
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { applyQuickStep } from '$lib/jmap/quicksteps';
 import { messagePolicy } from '$lib/mail/sensitivity';
+import { replyRecipients } from './inboxModel';
 import { isSystemLocation, stripLocationTags } from '$lib/stores/tagHelpers';
 
 // Use the smaller of Setjoin's core maxObjectsInGet (256) and maxObjectsInSet (128).
@@ -74,7 +75,7 @@ export type EmailAction =
 	| { type: 'notSpam'; email: Email }
 	| { type: 'applyQuickStep'; email: Email; id: string }
 	| { type: 'recall'; email: Email }
-	| { type: 'sendReply'; email: Email; text: string; selfEmail: string; paneCurrent?: Current }
+	| { type: 'sendReply'; email: Email; text: string; selfEmail: string; sourceAccount?: string; paneCurrent?: Current }
 	| { type: 'cancelScheduled'; emailId: string };
 
 /**
@@ -698,16 +699,17 @@ export class EmailActionStore {
 		// A closed pane may not initiate a new submission. Once submitted,
 		// settle the original mailbox's receipt independently of selection.
 		const preparing = () => scope.current() && (paneCurrent?.() ?? true);
-		const toAddr = email.replyTo?.map((addr) => addr?.email?.trim()).find(Boolean)
-			|| email.from?.[0]?.email?.trim();
-		const recipients = toAddr ? [{ email: toAddr }] : [];
+		const recipients = replyRecipients(email, selfEmail).to.map(email => ({ email }));
 		const draftsMb = this.host.mailboxes.find((m) => m.role === 'drafts');
 		const subject = email.subject?.startsWith('Re:')
 			? email.subject
 			: 'Re: ' + (email.subject || '');
 
-		await loadSession();
+		const discovery = await loadSession({ stillCurrent: preparing });
 		requireCurrent(preparing);
+		if (action.sourceAccount && (scope.account !== null || discovery.username !== selfEmail ||
+			discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] !== action.sourceAccount ||
+			discovery.accounts?.[action.sourceAccount]?.isPersonal !== true)) throw new MailWriteIssue('stale');
 		// Inline replies contain only the author's new text, never a source quote.
 		const policy = messagePolicy(email);
 		const msg: Partial<Email> & Record<string, unknown> = {
@@ -727,7 +729,7 @@ export class EmailActionStore {
 		}
 		if (!created.kind) throw new MailWriteIssue('unavailable');
 		if (created.kind !== 'online') throw new MailWriteIssue('unknown');
-		checkAccount(created.response, scope.account);
+		checkAccount(created.response, action.sourceAccount ?? scope.account);
 		const replyId = createdItem(created.response, 'reply-1', 'Failed to create reply').id;
 		const submitted = await emailSubmissionSet({
 			'sub-1': {
@@ -746,7 +748,7 @@ export class EmailActionStore {
 		}
 		if (!submitted.kind) throw new MailWriteIssue('unavailable');
 		if (submitted.kind !== 'online') throw new MailWriteIssue('unknown');
-		checkAccount(submitted.response, scope.account);
+		checkAccount(submitted.response, action.sourceAccount ?? scope.account);
 		const accepted = createdItem(submitted.response, 'sub-1', 'Failed to submit reply');
 		if (accepted.emailId !== undefined && accepted.emailId !== replyId) throw new MailWriteIssue('unknown');
 		if (accepted.heldForApproval) return { submissionId: null, offline: false, held: true };

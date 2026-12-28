@@ -65,7 +65,8 @@
 		onAddTag: (tagId: string) => void;
 		onCreateTag: (name: string) => void;
 		onSendReply?: (text: string) => Promise<ReplyOutcome>;
-		onScheduleReply: (text: string) => void;
+		/** Only the ID of a new, matching composer confirms the transfer. */
+		onScheduleReply: (text: string) => number | null | Promise<number | null>;
 		onNotSpam?: () => void;
 		onVoteResponse?: (option: string) => void;
 		onRecall?: () => void;
@@ -293,6 +294,7 @@
 	let tagSearch = $state('');
 	let newTagName = $state('');
 	let replyText = $state('');
+	const replyOwner = $derived(JSON.stringify([accountId, email.id]));
 	let replyKey = $derived(JSON.stringify(['reply', accountId, email.id, encrypted]));
 	let replyBusy = $derived(sendBlocked(replyKey));
 	let replyRevision = 0;
@@ -338,12 +340,18 @@
 		}
 	}
 
-	// Message IDs can repeat in another mailbox.
+	// Authored text belongs to the message and mailbox. A newly learned
+	// protection restriction disables the controls without losing that text.
+	$effect(() => {
+		void replyOwner;
+		replyRevision++;
+		replyText = '';
+	});
+
 	$effect(() => {
 		void replyKey;
 		assistLoading = false;
 		dismissAssist();
-		replyText = '';
 		replySuggestions = [];
 	});
 
@@ -490,19 +498,32 @@
 		return { destroy: () => node.removeEventListener('keydown', keydown) };
 	}
 
-	function handleScheduleReply() {
-		if (composeDisabled || replyBusy) return;
+	async function handleScheduleReply() {
+		if (composeDisabled || closed) return;
+		const key = replyKey;
+		const finish = beginSend(key, [], 'saving');
+		if (!finish) return;
 		const text = replyText;
+		const revision = replyRevision;
+		const login = captureMailLogin();
+		const current = () => login() && !closed && !composeDisabled && key === replyKey && revision === replyRevision;
 		const existingIds = $composeStore.sessions.map((session) => session.id);
-		onScheduleReply(text);
-		// The callback returns void. Only a newly opened composer confirms the handoff.
-		const opened = $composeStore.sessions.some(({ id, opts }) =>
-			!existingIds.includes(id) && opts.expanded && opts.replyTo === email.id && opts.body === text &&
-			(!opts.accountId || opts.accountId === accountId)
-		);
-		if (!opened) return;
-		replySuggestions = [];
-		replyText = '';
+		try {
+			const opened = await onScheduleReply(text);
+			if (!current() || opened === null || existingIds.includes(opened) || replyText !== text) return;
+			const editor = $composeStore.sessions.find(({ id }) => id === opened);
+			if (!editor || editor.minimized) return;
+			const { opts } = editor;
+			if (!opts.expanded || opts.replyTo !== email.id || opts.body !== text ||
+				(opts.accountId !== undefined && opts.accountId !== accountId)) return;
+			replySuggestions = [];
+			replyText = '';
+		} catch {
+			if (current()) showToast(t('compose.replyContextUnavailable'));
+		} finally {
+			// Handoff uses the same duplicate-gesture lock as Send but never submits.
+			finish('skipped');
+		}
 	}
 </script>
 

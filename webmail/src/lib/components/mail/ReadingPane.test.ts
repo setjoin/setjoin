@@ -1411,7 +1411,7 @@ describe('#756 inline reply outcomes', () => {
 
 	it('hands off verbatim plain text only when an expanded reply session opens', async () => {
 		const text = '  <b>literal</b>\nsecond line  ';
-		const schedule = vi.fn<(body: string) => void>();
+		const schedule = vi.fn<(body: string) => number | null>().mockReturnValue(null);
 		const view = render(ReadingPane, {
 			email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onScheduleReply: schedule }),
 		});
@@ -1421,7 +1421,7 @@ describe('#756 inline reply outcomes', () => {
 			await fireEvent.input(input, { target: { value: text } });
 			await fireEvent.click(button);
 			expect(input.value).toBe(text);
-			schedule.mockImplementation(body => { composeStore.open({ replyTo: 'e1', expanded: true, body }); });
+			schedule.mockImplementation(body => composeStore.open({ replyTo: 'e1', expanded: true, body }));
 			await fireEvent.click(button);
 			expect(schedule).toHaveBeenLastCalledWith(text);
 			expect(input.value).toBe('');
@@ -1429,6 +1429,52 @@ describe('#756 inline reply outcomes', () => {
 			composeStore.reset();
 		}
 	});
+
+	it.each(['rejected', 'old editor', 'wrong id', 'wrong message', 'wrong mailbox', 'edited back', 'protected'])(
+		'keeps the draft when the Schedule transfer is %s', async state => {
+			const text = 'Keep this';
+			const pending = Promise.withResolvers<number | null>();
+			const schedule = vi.fn(() => pending.promise);
+			const send = vi.fn();
+			const props = {
+				email: makeEmail(), accountId: '1', mailboxes: [], currentRole: null,
+				actions: acts({ onScheduleReply: schedule, onSendReply: send }),
+			};
+			const view = render(ReadingPane, props);
+			const input = view.container.querySelector('textarea')!;
+			const button = view.getByRole('button', { name: 'Schedule send' });
+			const opts = { replyTo: 'e1', expanded: true, body: text };
+			try {
+				const old = composeStore.open(opts);
+				await fireEvent.input(input, { target: { value: text } });
+				await fireEvent.click(button);
+				await fireEvent.click(button);
+				await fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
+				expect(schedule).toHaveBeenCalledOnce();
+				expect(send).not.toHaveBeenCalled();
+				if (state === 'edited back') {
+					await fireEvent.input(input, { target: { value: 'changed' } });
+					await fireEvent.input(input, { target: { value: text } });
+				}
+				if (state === 'protected') await view.rerender({ ...props, email: makeEmail({ cryptoType: 'smime-encrypted' }) });
+				if (state === 'rejected') pending.reject(new Error('no editor'));
+				else if (state === 'old editor') pending.resolve(old);
+				else {
+					const id = composeStore.open({
+						...opts, ...(state === 'wrong message' && { replyTo: 'other' }),
+						...(state === 'wrong mailbox' && { accountId: '2' }),
+					});
+					pending.resolve(state === 'wrong id' ? -1 : id);
+				}
+				await pending.promise.catch(() => null);
+				await tick();
+				expect(input).toHaveValue(text);
+				if (state !== 'protected') expect(button).toBeEnabled();
+			} finally {
+				composeStore.reset();
+			}
+		},
+	);
 
 	it('ignores IME fallback and consumed inline send shortcuts', async () => {
 		const reply = vi.fn(async () => 'accepted' as const);

@@ -20,29 +20,53 @@ export function taskFromEmail(email: Pick<Email, 'id' | 'receivedAt' | 'subject'
 /** The Archive view id (A2). Archived mail = no location-group tag, not deleted. */
 export const ARCHIVE_VIEW: ViewId = 'archive';
 
-/**
- * Compute Reply-All recipients (A2): the original sender goes to To; every other
- * original to+cc recipient goes to Cc; the caller's own address is removed from
- * both. Case-insensitive on the self address and deduplicated.
- */
-export function replyAllRecipients(
+// Email/set accepts at most 1,000 recipients. Refuse an ambiguous projection
+// as a whole: a comma in one address must never create another recipient.
+const MAX_REPLY_RECIPIENTS = 1_000;
+
+/** Pass only a full Email/get projection. A list row omits Reply-To and Cc. */
+export function replyRecipients(
 	email: Email,
 	selfEmail: string,
+	aliases: readonly string[] = [],
+	all = false,
 ): { to: string[]; cc: string[] } {
-	const self = (selfEmail ?? '').toLowerCase();
-	const sender = email.from?.[0]?.email ?? '';
-	const to = sender ? [sender] : [];
-	const seen = new Set<string>([...to.map((a) => a.toLowerCase()), self]);
+	const empty = { to: [], cc: [] };
+	const seen = new Set([selfEmail.trim().toLowerCase()]);
+	for (const alias of aliases) {
+		if (typeof alias === 'string') seen.add(alias.trim().toLowerCase());
+	}
+	const to: string[] = [];
 	const cc: string[] = [];
-	for (const addr of [...(email.to ?? []), ...(email.cc ?? [])]) {
-		const e = addr.email;
-		if (!e) continue;
-		const key = e.toLowerCase();
-		if (seen.has(key)) continue;
-		seen.add(key);
-		cc.push(e);
+	let hasDestination = false;
+	function append(list: EmailAddress[] | undefined, target: string[]) {
+		if (list == null) return true;
+		if (!Array.isArray(list) || list.length > MAX_REPLY_RECIPIENTS) return false;
+		for (const addr of list) {
+			if (typeof addr?.email !== 'string' || addr.email.length > 998 || /[\r\n]/.test(addr.email)) return false;
+			const value = addr.email.trim();
+			if (!value) continue;
+			if (!/^[^@\s,;<>"]+@[^@\s,;<>"]+$/.test(value)) return false;
+			if (target === to) hasDestination = true;
+			const key = value.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			target.push(value);
+			if (to.length + cc.length > MAX_REPLY_RECIPIENTS) return false;
+		}
+		return true;
+	}
+	if (!append(email.replyTo, to) || (!hasDestination && !append(email.from, to))) return empty;
+	if (all) {
+		if (!append(email.to, cc) || !append(email.cc, cc)) return empty;
+		// On our own sent message, put the first other recipient in To.
+		if (hasDestination && !to.length && cc.length) to.push(cc.shift()!);
 	}
 	return { to, cc };
+}
+
+export function replyAllRecipients(email: Email, selfEmail: string, aliases?: readonly string[]) {
+	return replyRecipients(email, selfEmail, aliases, true);
 }
 
 export function forwardPrefill(email: Email) {

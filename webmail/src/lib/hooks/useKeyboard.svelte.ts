@@ -24,7 +24,7 @@ function isTypingElement(el: HTMLElement | null): boolean {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-	if (e.defaultPrevented || e.isComposing || e.repeat) return;
+	if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
 	if (localStorage.getItem('sj-keyboard-shortcuts') === 'false') return;
 	// Never intercept when user is typing in an input, textarea, select, or contenteditable
 	const active = document.activeElement as HTMLElement | null;
