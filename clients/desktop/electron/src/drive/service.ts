@@ -1425,7 +1425,8 @@ export class MirrorService {
 	 *  revoked / token fully lapsed) drops the token; the next runPass then
 	 *  surfaces 'auth-expired' instead of retry-looping. */
 	private async maybeRenewToken(): Promise<void> {
-		const { token, tokenExpiresAt, tokenGeneration, accountId, serverOrigin } = this;
+		const { token, tokenGeneration, accountId, serverOrigin } = this;
+		const tokenExpiresAt = this.tokenExpiresAt;
 		if (!token || tokenExpiresAt == null || !serverOrigin || this.shutdown.signal.aborted) return;
 		const margin = this.deps.renewMarginMs ?? 30 * 60 * 1000;
 		if (Date.now() < tokenExpiresAt - margin) return;
