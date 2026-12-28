@@ -38,8 +38,15 @@
 		};
 	}
 
+	function hasOwn(source: object, key: PropertyKey) {
+		if (Object.hasOwn(source, key)) return true;
+		// Track additions via the $state key set without reading an inherited getter.
+		void Object.keys(source);
+		return false;
+	}
+
 	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		if (!source || typeof source !== 'object' || !(key in source)) return;
+		if (!source || typeof source !== 'object' || !hasOwn(source, key)) return;
 		const desc = Object.getOwnPropertyDescriptor(source, key);
 		// Only read verified data properties through the proxy so $state tracks changes.
 		return desc && 'value' in desc ? source[key] : undefined;
@@ -142,23 +149,47 @@
 	const vendorBills = $derived(own(panels, 'vendorBills'));
 	const vendorPayments = $derived(own(panels, 'vendorPayments'));
 
-	// Only legacy hosts that never supplied route scope can omit it. Bind each
-	// document without a tenant field even if its panel wrapper is replaced.
+	// Svelte 5.56 can wrap one document in several proxies. It checks for its
+	// private target symbol before wrapping. Verify that round trip on a local
+	// object, and use the target only for identity, never for reading panel data.
+	function stateTargetKey() {
+		let key: symbol | undefined;
+		const target = new Proxy({}, {
+			has(_, prop) {
+				if (typeof prop === 'symbol') key = prop;
+				return false;
+			}
+		});
+		const wrapped = $state(target);
+		return key && Object.is(Reflect.get(wrapped, key), target) ? key : undefined;
+	}
+
+	const targetKey = stateTargetKey();
+	function documentIdentity(record: object): object | undefined {
+		if (!targetKey || typeof record !== 'object') return;
+		if (!(targetKey in record)) return record;
+		// A Svelte proxy exposes the target virtually, never as an own or inherited property.
+		if (Object.hasOwn(record, targetKey) || Object.getPrototypeOf(record) !== Object.prototype
+			|| targetKey in Object.prototype) return;
+		const target: unknown = Reflect.get(record, targetKey);
+		if (target && typeof target === 'object') return target;
+	}
+
+	// Only legacy hosts that never supplied route scope can omit it.
 	let companyRequired = $state(false);
 	let tenantRequired = $state(false);
 	const documentTenants = new WeakMap<object, string>();
 	$effect.pre(() => {
 		if (!enabled) return;
-		if (activeCompanyId !== undefined || Object.hasOwn(data, 'activeCompanyId')) companyRequired = true;
-		if (Object.hasOwn(data, 'tenantId')) tenantRequired = true;
+		if (hasOwn(data, 'activeCompanyId')) companyRequired = true;
+		if (hasOwn(data, 'tenantId')) tenantRequired = true;
 		if (!tenantId) return;
 		for (const record of [
 			own(purchaseOrder, 'policy'), ...matchRecords,
 			own(vendorBills, 'context'), own(vendorPayments, 'run')
 		]) {
-			if (record && typeof record === 'object' && !documentTenants.has(record)) {
-				documentTenants.set(record, tenantId);
-			}
+			const identity = record && documentIdentity(record);
+			if (identity && !documentTenants.has(identity)) documentTenants.set(identity, tenantId);
 		}
 	});
 
@@ -167,7 +198,10 @@
 		function visible<T>(panel: T, company?: string | null, ...records: (object | null | undefined)[]) {
 			if (activeCompanyId !== undefined && (!company || company !== activeCompanyId)) return;
 			for (const record of records) {
-				const owner = record && documentTenants.get(record);
+				if (!record || !tenantId) continue;
+				const identity = documentIdentity(record);
+				if (!identity) return;
+				const owner = documentTenants.get(identity);
 				if (owner && owner !== tenantId) return;
 			}
 			return plainData(panel) ? panel : undefined;

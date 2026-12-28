@@ -116,6 +116,18 @@ describe('Purchasing live approval', () => {
 		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
 	});
 
+	it('tracks an initially absent enabled flag added and removed in place', async () => {
+		const data = proxy<{ enabled?: boolean }>({});
+		const { container } = render(Page, { props: { data } });
+		expect(container.childElementCount).toBe(0);
+		data.enabled = true;
+		await tick();
+		expect(screen.getByRole('heading', { level: 1, name: 'Purchasing' })).toBeVisible();
+		delete data.enabled;
+		await tick();
+		expect(container.childElementCount).toBe(0);
+	});
+
 	it('dispatches the scoped command only once and waits for the unit response', async () => {
 		const data = purchasing();
 		const pending = Promise.withResolvers<void>();
@@ -361,6 +373,62 @@ describe('Purchasing live approval', () => {
 			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: mixed } } });
 			expect(screen.queryByText(match[key].id)).toBeNull();
 			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: documents() } } });
+			expect(screen.getByText(match[key].id)).toBeVisible();
+		}
+	);
+
+	it.each(['raw', 'reactive'])(
+		'withdraws a shallow copy of the %s match assigned into reactive state on tenant change', async (source) => {
+			const match = documents();
+			const threeWayMatch = { activeCompanyId: companyId, match };
+			const data = proxy({ enabled: true, tenantId: '7', activeCompanyId: companyId, snapshot: { threeWayMatch } });
+			render(Page, { props: { data } });
+			expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+
+			const panel = data.snapshot.threeWayMatch;
+			data.tenantId = '8';
+			panel.match = source === 'raw' ? { ...match } : { ...panel.match };
+			await tick();
+			expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+			expect(screen.queryByText(match.receipt.id)).toBeNull();
+			expect(screen.queryByText(match.vendorBill.id)).toBeNull();
+		}
+	);
+
+	it.each([
+		['reactive', 'reactive'], ['plain', 'reactive'], ['reactive', 'plain']
+	])('keeps the original tenant across a %s to %s wrapper change', async (from, to) => {
+		const match = documents();
+		const snapshot = { threeWayMatch: { activeCompanyId: companyId, match } };
+		const initial = { enabled: true, tenantId: '7', activeCompanyId: companyId, snapshot };
+		const data = from === 'reactive' ? proxy(initial) : initial;
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		const next = { ...initial, tenantId: '8', snapshot: { ...snapshot } };
+		await rerender({ data: to === 'reactive' ? proxy(next) : next });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+		await rerender({ data });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+	});
+
+	it.each(['purchaseOrder', 'receipt', 'vendorBill'] as const)(
+		'rejects a new proxy for just the original raw %s after an in-place tenant switch', async (key) => {
+			const match = documents();
+			const threeWayMatch = { activeCompanyId: companyId, match };
+			const data = proxy({ enabled: true, tenantId: '7', activeCompanyId: companyId, threeWayMatch });
+			const original = data.threeWayMatch.match[key];
+			render(Page, { props: { data } });
+			expect(screen.getByText(match[key].id)).toBeVisible();
+
+			data.tenantId = '8';
+			data.threeWayMatch.match = { ...documents(), [key]: match[key] };
+			expect(data.threeWayMatch.match[key]).not.toBe(original);
+			await tick();
+			expect(screen.queryByText(match[key].id)).toBeNull();
+
+			// A new tenant can independently issue documents with the same IDs.
+			data.threeWayMatch.match = documents();
+			await tick();
 			expect(screen.getByText(match[key].id)).toBeVisible();
 		}
 	);
