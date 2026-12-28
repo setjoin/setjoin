@@ -33,13 +33,15 @@ afterEach(() => {
 describe('PartyMaster', () => {
 	it('renders nothing until explicitly enabled and drops the draft when disabled', async () => {
 		const { container, rerender } = render(PartyMaster, { ...props, enabled: undefined });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender(props);
 		await fireEvent.input(screen.getByLabelText('Partner name'), { target: { value: 'Edited' } });
 		await fireEvent.click(screen.getByRole('button'));
 		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
 		await rerender({ ...props, enabled: false });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender(props);
 		expect(screen.getByLabelText('Partner name')).toHaveValue('Linden');
 		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
