@@ -1,12 +1,15 @@
-//! Unmounted adapter for a single unframed RopSubmitMessage. The host owns
-//! Execute framing and the authenticated session's open-message table.
+//! Shared submission boundary for EMSMDB Execute and unframed RopSubmitMessage.
+//! The host resolves an immutable stage and commits through the mail reducer.
 #![forbid(unsafe_code)]
 
 use crate::Body;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, StatusCode};
-use setjoin_authz::principals::{DelegatePermission, MailboxAuthority, MailboxPrincipal};
+use setjoin_authz::principals::{
+    DelegatePermission, MailboxAuthority, MailboxPrincipal, SendAsCapability, SubmitCapability,
+};
+use setjoin_contracts::ids::Generation;
 use setjoin_http_wire::{
     input::read_body,
     mapi_http,
@@ -16,10 +19,81 @@ use setjoin_http_wire::{
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Mutex};
 
+/// The authenticated logon and object, independent of client correlation IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmitTarget {
+    pub(crate) scope: SubmissionScope,
+    pub(crate) generation: Generation,
+    pub(crate) logon: u8,
+    pub(crate) index: u8,
+    pub(crate) folder_id: u64,
+    pub(crate) message_id: u64,
+}
+
+impl SubmitTarget {
+    pub fn folder_id(self) -> u64 {
+        self.folder_id
+    }
+    pub fn message_id(self) -> u64 {
+        self.message_id
+    }
+    pub fn logon(self) -> u8 {
+        self.logon
+    }
+    pub fn index(self) -> u8 {
+        self.index
+    }
+}
+
+/// IDs must be read from the stored draft alongside its staged bytes.
+pub struct StoreMessage<'a> {
+    pub folder_id: u64,
+    pub message_id: u64,
+    pub resolved: ResolvedMessage<'a>,
+}
+
+impl<'a> StoreMessage<'a> {
+    fn checked(self, target: SubmitTarget) -> Result<ResolvedMessage<'a>, StatusCode> {
+        if self.folder_id != target.folder_id || self.message_id != target.message_id {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(self.resolved)
+    }
+}
+
+/// Only the shared receipt ledger can acknowledge an Execute submission.
+pub struct Confirmed(pub(crate) SubmitTarget);
+
+pub struct SendCapabilities {
+    pub submit: SubmitCapability,
+    pub send_as: Option<SendAsCapability>,
+}
+
+impl SendCapabilities {
+    fn checked(
+        principal: &MailboxPrincipal,
+        mode: mapi_submit_message::SendMode,
+    ) -> Result<Self, StatusCode> {
+        let submit = principal
+            .require_submit()
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        let send_as = if mode == mapi_submit_message::SendMode::SendAs {
+            Some(
+                principal
+                    .require_send_as()
+                    .map_err(|_| StatusCode::FORBIDDEN)?,
+            )
+        } else {
+            None
+        };
+        Ok(Self { submit, send_as })
+    }
+}
+
 const REQUEST_BYTES: usize = 4;
 const MAX_RECEIPTS: usize = 4096;
 
-/// Share one instance across sessions. This bounded Stage A ledger fails
+/// Share one instance across sessions. This bounded ledger fails
 /// closed when full. Durable deduplication belongs in the commit transaction.
 #[derive(Default)]
 pub struct MapiSubmitMessageAdapter {
@@ -33,7 +107,7 @@ pub struct Admission<'a> {
     pub directory: SessionContext<'a>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubmissionScope {
     pub tenant_id: i64,
     pub actor_id: i64,
@@ -46,6 +120,57 @@ pub struct SubmissionScope {
 pub struct IdempotencyKey {
     pub id: [u8; 16],
     pub scope: SubmissionScope,
+}
+
+/// Accumulate borrowed, content-addressed files without copying their payloads.
+/// The wire validator rechecks the final message (including filenames) even
+/// when a resolver supplies a pre-existing stage.
+pub struct AttachmentStage<'a> {
+    bytes: usize,
+    files: Vec<mapi_submit_message::StagedAttachment<'a>>,
+}
+
+impl<'a> AttachmentStage<'a> {
+    pub fn new(body_bytes: usize) -> Result<Self, Error> {
+        if body_bytes > mapi_submit_message::MAX_MESSAGE_BYTES {
+            return Err(Error::MessageTooLarge);
+        }
+        Ok(Self {
+            bytes: body_bytes,
+            files: Vec::new(),
+        })
+    }
+
+    pub fn push(&mut self, file: mapi_submit_message::StagedAttachment<'a>) -> Result<(), Error> {
+        let total = stage_size(self.files.len(), self.bytes, file.content.len())?;
+        if file.filename.len() > mapi_submit_message::MAX_FILENAME_BYTES {
+            return Err(Error::InvalidFilename);
+        }
+        if <[u8; 32]>::from(Sha256::digest(file.content)) != file.sha256 {
+            return Err(Error::DigestMismatch);
+        }
+        self.files.push(file);
+        self.bytes = total;
+        Ok(())
+    }
+
+    pub fn files(&self) -> &[mapi_submit_message::StagedAttachment<'a>] {
+        &self.files
+    }
+}
+
+fn stage_size(count: usize, bytes: usize, next: usize) -> Result<usize, Error> {
+    use mapi_submit_message::{MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_BYTES};
+    if count >= MAX_ATTACHMENTS {
+        return Err(Error::TooManyAttachments);
+    }
+    if next > MAX_ATTACHMENT_BYTES {
+        return Err(Error::AttachmentTooLarge);
+    }
+    bytes
+        .checked_add(next)
+        .filter(|n| *n <= MAX_MESSAGE_BYTES)
+        .ok_or(Error::MessageTooLarge)
 }
 
 /// Server-side snapshot for the requested logon and handle slot.
@@ -73,7 +198,46 @@ impl From<DispatchError> for StatusCode {
 }
 
 impl MapiSubmitMessageAdapter {
-    /// Stage A has no SQL executor. Never acknowledge preflight as delivery.
+    /// Resolve the exact folder and MID from the session under the live grant.
+    /// The reducer must recheck both, the immutable stage key and the granted
+    /// mode in its transaction. Only a confirmed commit may return success.
+    pub async fn submit_store<'a>(
+        &self,
+        principal: &MailboxPrincipal,
+        target: SubmitTarget,
+        snapshot: StoreMessage<'a>,
+        commit: impl AsyncFnOnce(
+            SendCapabilities,
+            ResolvedMessage<'a>,
+            SubmitPlan,
+        ) -> Result<(), DispatchError>,
+    ) -> Result<Confirmed, StatusCode> {
+        if !self.enabled {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let resolved = snapshot.checked(target)?;
+        let caps = SendCapabilities::checked(principal, resolved.message.mode)?;
+        if principal.generation() != target.generation
+            || caps.submit.actor().get() != target.scope.actor_id
+            || caps.submit.mailbox().get() != target.scope.mailbox_id
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let bytes = [ROP_SUBMIT_MESSAGE, target.logon, target.index, 0];
+        submit_resolved(
+            &bytes,
+            target.scope,
+            principal.authority(),
+            &self.receipts,
+            Some((target.folder_id, target.message_id)),
+            resolved,
+            async move |message, plan| commit(caps, message, plan).await,
+        )
+        .await?;
+        Ok(Confirmed(target))
+    }
+
+    /// Without a commit callback never acknowledge preflight as delivery.
     pub async fn handle<'a>(
         &self,
         request: Request<Body>,
@@ -120,6 +284,9 @@ impl MapiSubmitMessageAdapter {
         else {
             return response(Err(StatusCode::UNAUTHORIZED));
         };
+        if principal.require_submit().is_err() {
+            return response(Err(StatusCode::FORBIDDEN));
+        }
         let result = authenticated(
             request,
             SubmissionScope {
@@ -129,7 +296,12 @@ impl MapiSubmitMessageAdapter {
             },
             principal.authority(),
             &self.receipts,
-            async move |logon, index| resolve(principal, logon, index).await,
+            async move |logon, index| {
+                let resolved = resolve(principal, logon, index).await?;
+                SendCapabilities::checked(principal, resolved.message.mode)
+                    .map_err(|_| DispatchError::Forbidden)?;
+                Ok(resolved)
+            },
             async move |resolved, plan| submit(principal, resolved, plan).await,
         )
         .await;
@@ -143,6 +315,7 @@ async fn unmounted_sql(_: ResolvedMessage<'_>, _: SubmitPlan) -> Result<(), Disp
 
 struct Receipt {
     scope: SubmissionScope,
+    draft: Option<(u64, u64)>,
     fingerprint: [u8; 32],
     confirmed: bool,
 }
@@ -153,6 +326,7 @@ struct Receipts(Mutex<HashMap<[u8; 16], Receipt>>);
 impl Receipts {
     async fn dispatch<'a>(
         &self,
+        draft: Option<(u64, u64)>,
         resolved: ResolvedMessage<'a>,
         plan: SubmitPlan,
         submit: impl AsyncFnOnce(ResolvedMessage<'a>, SubmitPlan) -> Result<(), DispatchError>,
@@ -162,7 +336,7 @@ impl Receipts {
         {
             let mut entries = self.0.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if let Some(previous) = entries.get(&key.id) {
-                if previous.scope != key.scope {
+                if previous.scope != key.scope || previous.draft != draft {
                     return Err(StatusCode::FORBIDDEN);
                 }
                 if previous.fingerprint != fingerprint {
@@ -181,6 +355,7 @@ impl Receipts {
                 key.id,
                 Receipt {
                     scope: key.scope,
+                    draft,
                     fingerprint,
                     confirmed: false,
                 },
@@ -216,13 +391,12 @@ fn verify_stage(message: &Message<'_>, plan: &SubmitPlan) -> Result<[u8; 32], Er
 
     let mut hash = Sha256::new();
     hash.update([plan.mode as u8, plan.sensitivity as u8]);
-    hash.update(
-        plan.deferred_send_time_utc
-            .unwrap_or_default()
-            .to_le_bytes(),
-    );
+    hash.update(plan.deferred_send_time_utc.map_or([0; 8], u64::to_le_bytes));
     field(&mut hash, message.from.as_bytes());
-    field(&mut hash, message.sender.unwrap_or_default().as_bytes());
+    field(
+        &mut hash,
+        message.sender.map_or(b"".as_slice(), str::as_bytes),
+    );
     for list in [message.to, message.cc, message.bcc] {
         hash.update(list.len().to_le_bytes());
         for address in list {
@@ -230,13 +404,11 @@ fn verify_stage(message: &Message<'_>, plan: &SubmitPlan) -> Result<[u8; 32], Er
         }
     }
     field(&mut hash, message.non_attachment_content);
+    let mut stage = AttachmentStage::new(message.non_attachment_content.len())?;
     for file in message.attachments {
-        let digest: [u8; 32] = Sha256::digest(file.content).into();
-        if digest != file.sha256 {
-            return Err(Error::DigestMismatch);
-        }
+        stage.push(*file)?;
         field(&mut hash, file.filename.as_bytes());
-        hash.update(digest);
+        hash.update(file.sha256);
     }
     Ok(hash.finalize().into())
 }
@@ -306,17 +478,23 @@ async fn authenticated<'a>(
         return Err(StatusCode::BAD_REQUEST);
     };
     // FullAccess alone must not allow probing the session's message handles.
-    let (send_as, send_on_behalf) = match authority {
-        MailboxAuthority::Owner => (false, false),
-        MailboxAuthority::Delegated(grants) => (
-            grants.contains(&DelegatePermission::SendAs),
-            grants.contains(&DelegatePermission::SendOnBehalf),
-        ),
-    };
-    if !authority.is_owner() && !send_as && !send_on_behalf {
+    if !authority.can_submit() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let mut resolved = resolve(logon, index).await?;
+    let resolved = resolve(logon, index).await?;
+    submit_resolved(&bytes, scope, authority, receipts, None, resolved, submit).await?;
+    Ok(index)
+}
+
+async fn submit_resolved<'a>(
+    bytes: &[u8],
+    scope: SubmissionScope,
+    authority: &MailboxAuthority,
+    receipts: &Receipts,
+    draft: Option<(u64, u64)>,
+    mut resolved: ResolvedMessage<'a>,
+    submit: impl AsyncFnOnce(ResolvedMessage<'a>, SubmitPlan) -> Result<(), DispatchError>,
+) -> Result<(), StatusCode> {
     let context = &mut resolved.context;
     if scope.tenant_id <= 0
         || scope.actor_id <= 0
@@ -328,12 +506,12 @@ async fn authenticated<'a>(
         return Err(StatusCode::FORBIDDEN);
     }
     // Intersect the exact delegation bits with the live grant before wire validation.
-    context.rights.send_as &= send_as;
-    context.rights.send_on_behalf &= send_on_behalf;
-    let plan = mapi_submit_message::validate_submit_message(&bytes, &resolved.message, context)
+    context.rights.send_as &= !authority.is_owner() && authority.can_send_as();
+    context.rights.send_on_behalf &=
+        !authority.is_owner() && authority.has(DelegatePermission::SendOnBehalf);
+    let plan = mapi_submit_message::validate_submit_message(bytes, &resolved.message, context)
         .map_err(refusal)?;
-    receipts.dispatch(resolved, plan, submit).await?;
-    Ok(index)
+    receipts.dispatch(draft, resolved, plan, submit).await
 }
 
 fn refusal(error: Error) -> StatusCode {
@@ -438,14 +616,17 @@ mod tests {
     const ACTOR: &str = "actor@example.test";
 
     fn post(bytes: &'static [u8]) -> Request<Body> {
-        Request::post("/")
-            .header(header::CONTENT_TYPE, "Application/MAPI-HTTP")
-            .body(
-                Full::new(Bytes::from_static(bytes))
-                    .map_err(|never| match never {})
-                    .boxed(),
-            )
-            .unwrap()
+        let mut req = Request::new(
+            Full::new(Bytes::from_static(bytes))
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        *req.method_mut() = Method::POST;
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("Application/MAPI-HTTP"),
+        );
+        req
     }
 
     fn snapshot<'a>(mode: SendMode) -> ResolvedMessage<'a> {
@@ -515,9 +696,7 @@ mod tests {
             .into_body()
             .collect()
             .await
-            .unwrap()
-            .to_bytes()
-            .is_empty());
+            .is_ok_and(|body| body.to_bytes().is_empty()));
     }
 
     #[tokio::test]
@@ -539,7 +718,7 @@ mod tests {
                 .insert("x-user-id", HeaderValue::from_static("22"));
             let reply = adapter
                 .handle(request, None, async |_, _, _| {
-                    panic!("unexpected resolution")
+                    Err(DispatchError::SqlNotMounted)
                 })
                 .await;
             refused(reply, status).await;
@@ -552,8 +731,8 @@ mod tests {
             SCOPE,
             &MailboxAuthority::Owner,
             &Receipts::default(),
-            async |_, _| panic!("unexpected resolution"),
-            async |_, _| panic!("unexpected submission"),
+            async |_, _| Err(DispatchError::SqlNotMounted),
+            async |_, _| Err(DispatchError::SqlNotMounted),
         )
         .await;
         let reply = response(result);
@@ -630,7 +809,7 @@ mod tests {
             &authority,
             &Receipts::default(),
             async move |_, _| Ok(resolved),
-            async |_, _| panic!("unexpected submission"),
+            async |_, _| Err(DispatchError::SqlNotMounted),
         )
         .await;
         refused(response(result), status).await;
@@ -644,8 +823,8 @@ mod tests {
                 SCOPE,
                 &MailboxAuthority::Delegated([permission].into()),
                 &Receipts::default(),
-                async |_, _| panic!("unexpected resolution"),
-                async |_, _| panic!("unexpected submission"),
+                async |_, _| Err(DispatchError::SqlNotMounted),
+                async |_, _| Err(DispatchError::SqlNotMounted),
             )
             .await;
             refused(response(result), 403).await;
@@ -737,7 +916,49 @@ mod tests {
     }
 
     async fn unexpected_submit(_: ResolvedMessage<'_>, _: SubmitPlan) -> Result<(), DispatchError> {
-        panic!("unexpected submission")
+        Err(DispatchError::SqlNotMounted)
+    }
+
+    #[test]
+    fn staging_checks_count_file_and_aggregate_bytes_before_accepting_content() -> Result<(), Error>
+    {
+        use mapi_submit_message::{MAX_ATTACHMENT_BYTES, MAX_MESSAGE_BYTES};
+        let file = StagedAttachment {
+            filename: "one",
+            content: b"x",
+            sha256: Sha256::digest(b"x").into(),
+        };
+        let mut stage = AttachmentStage::new(MAX_MESSAGE_BYTES - 1)?;
+        assert_eq!(
+            stage.push(StagedAttachment {
+                sha256: [0; 32],
+                ..file
+            }),
+            Err(Error::DigestMismatch)
+        );
+        stage.push(file)?;
+        assert_eq!(stage.push(file), Err(Error::MessageTooLarge));
+        assert_eq!(stage.files().len(), 1);
+        let mut stage = AttachmentStage::new(0)?;
+        for _ in 0..MAX_ATTACHMENTS {
+            stage.push(file)?;
+        }
+        assert_eq!(stage.push(file), Err(Error::TooManyAttachments));
+        assert_eq!(stage.files().len(), MAX_ATTACHMENTS);
+        assert_eq!(
+            stage_size(0, 0, MAX_ATTACHMENT_BYTES),
+            Ok(MAX_ATTACHMENT_BYTES)
+        );
+        assert_eq!(
+            stage_size(0, 0, MAX_ATTACHMENT_BYTES + 1),
+            Err(Error::AttachmentTooLarge)
+        );
+        assert_eq!(stage_size(0, usize::MAX, 1), Err(Error::MessageTooLarge));
+        assert!(matches!(
+            AttachmentStage::new(MAX_MESSAGE_BYTES + 1),
+            Err(Error::MessageTooLarge)
+        ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -791,6 +1012,50 @@ mod tests {
         bad.message.attachments = &changed;
         let result = dispatch(&receipts, SCOPE, bad, unexpected_submit).await;
         refused(response(result), 400).await;
+    }
+
+    #[tokio::test]
+    async fn draft_identity_is_checked_before_commit_and_on_receipt_replay() {
+        let target = SubmitTarget {
+            scope: SCOPE,
+            generation: Generation(2),
+            logon: 7,
+            index: 2,
+            folder_id: 8,
+            message_id: 9,
+        };
+        for (folder_id, message_id) in [(8, 10), (7, 9)] {
+            let stage = StoreMessage {
+                folder_id,
+                message_id,
+                resolved: snapshot(SendMode::SendAs),
+            };
+            assert!(matches!(stage.checked(target), Err(StatusCode::FORBIDDEN)));
+        }
+        let receipts = Receipts::default();
+        let authority = MailboxAuthority::Delegated([SendAs].into());
+        let result = submit_resolved(
+            ROP,
+            SCOPE,
+            &authority,
+            &receipts,
+            Some((8, 9)),
+            snapshot(SendMode::SendAs),
+            async |_, _| Ok(()),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        let replay = submit_resolved(
+            ROP,
+            SCOPE,
+            &authority,
+            &receipts,
+            Some((8, 10)),
+            snapshot(SendMode::SendAs),
+            unexpected_submit,
+        )
+        .await;
+        assert_eq!(replay, Err(StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]
@@ -912,16 +1177,11 @@ mod tests {
                 reply.headers()[header::CONTENT_TYPE],
                 mapi_http::CONTENT_TYPE
             );
-            assert_eq!(
-                reply
-                    .into_body()
-                    .collect()
-                    .await
-                    .unwrap()
-                    .to_bytes()
-                    .as_ref(),
-                &[0x32, 2, 0, 0, 0, 0]
-            );
+            assert!(reply
+                .into_body()
+                .collect()
+                .await
+                .is_ok_and(|body| body.to_bytes().as_ref() == [0x32, 2, 0, 0, 0, 0]));
         }
         let result = authenticated(
             post(ROP),
