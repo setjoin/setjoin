@@ -4,6 +4,7 @@
 pub mod collab_a11y_prefs;
 pub mod prefs;
 pub mod profile;
+pub mod quick_command_guard;
 #[path = "../../mail/src/quick_commands.rs"]
 pub mod quick_commands;
 pub mod security;
