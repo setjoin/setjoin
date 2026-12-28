@@ -17,3 +17,9 @@ mod mail_a10_classic_sync_e2e;
 
 #[path = "mail_a13_shared_offline_e2e.rs"]
 mod mail_a13_shared_offline_e2e;
+
+#[path = "mail_a08_task_followup_e2e.rs"]
+mod mail_a08_task_followup_e2e;
+
+#[path = "mail_a14_std_client_exchange_e2e.rs"]
+mod mail_a14_std_client_exchange_e2e;

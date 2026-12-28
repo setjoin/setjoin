@@ -301,3 +301,21 @@ mod stage_b_mounts_failclosed_e2e;
 mod ex13_07_mapi_store_pg_e2e;
 #[path = "chat_g20_app_bot_actions_e2e.rs"]
 mod chat_g20_app_bot_actions_e2e;
+
+#[path = "erp_v030_gateway_pg_e2e.rs"]
+mod erp_v030_gateway_pg_e2e;
+
+#[path = "erp_v031_gateway_pg_e2e.rs"]
+mod erp_v031_gateway_pg_e2e;
+
+#[path = "erp_v032_gateway_pg_e2e.rs"]
+mod erp_v032_gateway_pg_e2e;
+
+#[path = "erp_v033_gateway_pg_e2e.rs"]
+mod erp_v033_gateway_pg_e2e;
+
+#[path = "erp_v034_gateway_pg_e2e.rs"]
+mod erp_v034_gateway_pg_e2e;
+
+#[path = "comp_j04_evidence_expiry_e2e.rs"]
+mod comp_j04_evidence_expiry_e2e;
