@@ -118,6 +118,33 @@ The caller verifies reviewer identity and authority. Stage A adds no live
 consumer or durable write. The module's unit tests cover transition order,
 write exclusion, binding checks, dual control and terminal outcomes.
 
+## Cross-app evidence and assistant processing
+
+The [Stage B guard](src/governance.rs) (J04 #1013, I16 #1008) runs in memory.
+Supply the complete reviewed and live sets of qualified receipts to
+`check_evidence` for one tenant, owner and positive generation. Compare
+1–640 receipts by app, platform, version, workflow and evidence column.
+Each key and receipt ID must be unique. Changed digests, replaced receipts,
+renewed windows, revocation and expiry require fresh review. Times are Unix
+seconds with an inclusive start and exclusive end.
+
+Call `authorize` with server-verified inputs immediately before each effect.
+Every operation requires read access. Acting also requires an act grant.
+External processing additionally requires an egress grant for the exact
+provider and region. Bind every grant and the human decision to the same
+scope, requester, unique operation, effect, location and payload SHA-256.
+Hash the canonical action, target, revision, selection, input and disclosed
+terms, including the exact result for writeback. Advance the generation
+when authority changes.
+
+Verify that the approver is a currently eligible human in the tenant,
+distinct from the requester. Supply only affirmative decisions and a reason
+of at most 512 UTF-8 bytes with an alphanumeric character and no controls.
+Evidence must be valid at approval and use. The host owns authentication,
+consent, atomic enforcement, replay prevention and durable audit. The guard
+adds no route, provider call, storage or rollout. Unit tests cover receipt
+drift, grant combinations, review identity, time boundaries and redaction.
+
 ## Verification
 
 Run the `approvals` and `guests` modules of `suite_admin`, the
