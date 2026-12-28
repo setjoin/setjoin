@@ -19,6 +19,7 @@ pub mod sni_hostname_policy_guard;
 pub mod tls13_zero_rtt_replay_guard;
 pub mod tls_alpn_fallback_guard;
 pub mod tls_alpn_proto_pin_guard;
+pub mod tls_before_auth_guard;
 pub mod tls_cipher_suite_floor_guard;
 pub mod tls_client_auth_eku_guard;
 pub mod tls_client_cert_chain_cap_guard;
