@@ -90,7 +90,7 @@
 		if (!scope) return;
 		let timer: number;
 		function refresh() {
-			const now = new SvelteDate();
+			const now = new SvelteDate(Date.now());
 			today = now.toISOString().slice(0, 10);
 			const midnight = now.setUTCHours(24, 0, 0, 0);
 			timer = window.setTimeout(refresh, Math.max(1, midnight - Date.now()));
