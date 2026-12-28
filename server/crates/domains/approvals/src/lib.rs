@@ -1,6 +1,7 @@
 //! Approvals family (F10). Reducers own business authority.
 #![forbid(unsafe_code)]
 pub mod email;
+pub mod erp_approval_policy_engine;
 pub mod file_freeze_gate;
 pub mod governance;
 pub mod notify;

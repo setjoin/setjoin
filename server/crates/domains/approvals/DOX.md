@@ -145,6 +145,16 @@ consent, atomic enforcement, replay prevention and durable audit. The guard
 adds no route, provider call, storage or rollout. Unit tests cover receipt
 drift, grant combinations, review identity, time boundaries and redaction.
 
+## ERP approval policy (ERP-W3-07, #1985)
+
+The [in-memory guard](src/erp_approval_policy_engine.rs) checks positive amounts
+in currency minor units. Thresholds start at zero and increase strictly. Each
+threshold reached adds one distinct reviewer in order, excluding the requester.
+Recheck the authenticated tenant, mailbox and company, live policy generation,
+request and votes before each effect. Revoking the policy, request, a required
+grant or a vote halts review even after the last approval. The caller owns
+authentication and atomic enforcement. This guard adds no route or storage.
+
 ## Verification
 
 Run the `approvals` and `guests` modules of `suite_admin`, the
