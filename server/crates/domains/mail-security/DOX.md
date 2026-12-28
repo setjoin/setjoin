@@ -108,6 +108,11 @@ RSA-PSS or ECDSA with SHA-2. A warning blocks release and receipt claims.
 [Unit tests](src/protected_mail_verification_guard/tests.rs) simulate provider
 results. No runtime wiring, plaintext fallback or receipt dispatch.
 
+## Mobile shared send (#1562)
+
+The [offline guard](src/mobile_shared_send_guard.rs) checks the live delegation,
+device binding and originators. From, envelope and DKIM domains must match exactly.
+
 ## Monthly report PDF draft
 
 [I01 Stage A (#1178)](src/pdf_draft_guard.rs) takes a trusted monthly report
