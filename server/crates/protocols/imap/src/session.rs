@@ -19,15 +19,71 @@ use setjoin_pg::{MailboxTx, ReadOnly, StatementFailure, Type};
 use sha2::{Digest as _, Sha256};
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime},
 };
 use tokio::{sync::watch, time::timeout};
 
 const HANDSHAKE: Duration = Duration::from_secs(30);
 
+type BlobRead = futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>;
+pub(crate) type BlobReader = dyn Fn(String, usize) -> BlobRead + Send + Sync;
+
+// Server::serve spawns a separate task per socket. Scope the host callback to
+// that exact listener instance and retain no store or server after shutdown.
+struct BlobBinding {
+    server: Arc<Server>,
+    reader: Arc<BlobReader>,
+}
+
+static BLOB_BINDINGS: Mutex<Vec<Weak<BlobBinding>>> = Mutex::new(Vec::new());
+
+impl BlobBinding {
+    fn register(server: Arc<Server>, reader: Arc<BlobReader>) -> std::io::Result<Arc<Self>> {
+        let mut bindings = BLOB_BINDINGS
+            .lock()
+            .map_err(|_| std::io::Error::other("IMAP blob reader unavailable"))?;
+        bindings.retain(|binding| binding.strong_count() != 0);
+        if bindings
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|binding| Arc::ptr_eq(&binding.server, &server))
+        {
+            return Err(std::io::Error::other("IMAP blob reader already bound"));
+        }
+        let binding = Arc::new(Self { server, reader });
+        bindings.push(Arc::downgrade(&binding));
+        Ok(binding)
+    }
+
+    fn reader(server: &Arc<Server>) -> Option<Arc<BlobReader>> {
+        BLOB_BINDINGS
+            .lock()
+            .ok()?
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|binding| Arc::ptr_eq(&binding.server, server))
+            .map(|binding| binding.reader.clone())
+    }
+}
+
+impl Server {
+    /// Serve with the host's bounded object-store read(key, maximum) callback.
+    /// Each callback must enforce the supplied byte limit while streaming.
+    pub async fn serve_with_blob_reader(
+        self: Arc<Self>,
+        listener: tokio::net::TcpListener,
+        stop: watch::Receiver<bool>,
+        read: impl Fn(String, usize) -> BlobRead + Send + Sync + 'static,
+    ) -> std::io::Result<()> {
+        let _binding = BlobBinding::register(self.clone(), Arc::new(read))?;
+        self.serve(listener, stop).await
+    }
+}
+
 pub(crate) struct Session {
     pub(crate) server: Arc<Server>,
+    pub(crate) blob_reader: Option<Arc<BlobReader>>,
     pub(crate) conn: Conn,
     pub(crate) peer: Option<SocketAddr>,
     pub(crate) secure: bool,
@@ -77,6 +133,7 @@ fn new_session(server: Arc<Server>, io: Io, peer: Option<SocketAddr>) -> Session
     let (close_tx, close_rx) = watch::channel(false);
     Session {
         secure: server.mode == TlsMode::Implicit,
+        blob_reader: BlobBinding::reader(&server),
         server,
         conn: Conn::new(io),
         peer,
@@ -1232,6 +1289,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn blob_reader_is_scoped_to_one_live_server() {
+        let server = || {
+            Arc::new(Server::new(
+                TxFactory::new(setjoin_pg::AppPool::from_dsn("", 1).unwrap()),
+                ThreatPolicy::Unwired,
+                WebhookPolicy::Unwired,
+            ))
+        };
+        let first = server();
+        let second = server();
+        let read: Arc<BlobReader> = Arc::new(|_, _| Box::pin(async { Ok(vec![42]) }));
+        let binding = BlobBinding::register(first.clone(), read.clone()).unwrap();
+        assert!(BlobBinding::register(first.clone(), read).is_err());
+        assert!(BlobBinding::reader(&second).is_none());
+        let reader = BlobBinding::reader(&first).unwrap();
+        assert_eq!(reader("key".into(), 1).await.unwrap(), [42]);
+        drop(binding);
+        assert!(BlobBinding::reader(&first).is_none());
+    }
 
     #[derive(Default)]
     struct LockedGate {

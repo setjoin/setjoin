@@ -1,0 +1,80 @@
+BEGIN;
+SELECT plan(17);
+SELECT mk_account('imap-store') AS mb, mk_account('imap-other') AS other \gset
+SELECT get_tag_id('Inbox', :mb) AS inbox, get_tag_id('Trash', :mb) AS trash,
+       get_tag_id('Inbox', :other) AS foreign_tag \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
+                     size_bytes, imap_uid)
+VALUES (:mb, :inbox, '<ordinary@test>', 'from@test', 'ordinary', 'ordinary', 60, 41)
+RETURNING id AS ordinary, received_at AS ordinary_at \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
+                     size_bytes, imap_uid, held)
+VALUES (:mb, :inbox, '<held@test>', 'from@test', 'held', 'held', 90, 42, true)
+RETURNING id AS held_id, received_at AS held_at \gset
+INSERT INTO message_tags(message_id, received_at, tag_id, is_primary)
+VALUES (:ordinary, :'ordinary_at', :inbox, true), (:held_id, :'held_at', :inbox, true);
+SELECT imap_uid AS original_uid FROM message_tags
+ WHERE message_id = :ordinary AND received_at = :'ordinary_at' AND tag_id = :inbox \gset
+UPDATE mailboxes SET used_bytes = 150 WHERE id = :mb RETURNING jmap_email_state AS initial_state \gset
+
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :mb, :foreign_tag, :ordinary),
+                 'BZ268', NULL, 'foreign folder cannot select a target');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :other, :foreign_tag, :ordinary),
+                 'BZ020', NULL, 'foreign message cannot be changed');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s],true)',
+                         :mb, :trash, :ordinary),
+                 'BZ020', NULL, 'the selected membership must still exist');
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s,%s],true)',
+                         :mb, :inbox, :ordinary, :ordinary),
+                 'BZ020', NULL, 'duplicate targets fail atomically');
+
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:held_id,:ordinary], true)),
+          ARRAY[2,60,90]::bigint[], 'only the ordinary message releases quota');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id = :mb AND is_deleted
+             AND deleted_at IS NOT NULL AND folder_id = :inbox),
+          2::bigint, 'both messages are flagged in their original folder');
+SELECT is((SELECT imap_uid FROM message_tags WHERE message_id = :ordinary
+             AND received_at = :'ordinary_at' AND tag_id = :inbox AND is_primary),
+          :original_uid::bigint, 'STORE retains the membership UID until EXPUNGE');
+SELECT is((SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = :mb
+             AND datatype = 'email' AND op = 'destroyed' AND entity_id IN (:ordinary,:held_id)
+             AND state_seq > :initial_state),
+          2::bigint, 'each deletion has a precise journal entry');
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:ordinary,:held_id], true)),
+          ARRAY[0,0,90]::bigint[], 'repeated STORE does not deduct twice');
+SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id = :mb),
+          :initial_state::bigint + 2, 'repeated flags do not advance state');
+
+UPDATE mailboxes SET quota_bytes = 149 WHERE id = :mb;
+SELECT throws_ok(format('SELECT * FROM imap_store_deleted(%s,%s,ARRAY[%s,%s],false)',
+                         :mb, :inbox, :held_id, :ordinary),
+                 'BZ001', NULL, 'a restore exceeding capacity is refused');
+SELECT ok((SELECT used_bytes = 90 AND jmap_email_state = :initial_state + 2
+             FROM mailboxes WHERE id = :mb)
+          AND (SELECT count(*) = 2 FROM messages WHERE mailbox_id = :mb AND is_deleted),
+          'refusal rolls back flags, charge and state for the whole batch');
+UPDATE mailboxes SET quota_bytes = 150 WHERE id = :mb;
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:ordinary,:held_id], false)),
+          ARRAY[2,60,150]::bigint[], 'restore charges only previously released bytes');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id = :mb
+             AND NOT is_deleted AND deleted_at IS NULL),
+          2::bigint, 'restore clears both timestamps');
+SELECT is((SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = :mb
+             AND datatype = 'email' AND op = 'created' AND entity_id IN (:ordinary,:held_id)
+             AND state_seq > :initial_state),
+          2::bigint, 'restores publish precise creation changes');
+
+UPDATE mailboxes SET litigation_hold = true, quota_bytes = 100 WHERE id = :mb;
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:ordinary], true)),
+          ARRAY[1,0,150]::bigint[], 'mailbox hold keeps ordinary messages charged');
+SELECT is((SELECT ARRAY[changed_count, charged_bytes, used_after]
+             FROM imap_store_deleted(:mb, :inbox, ARRAY[:ordinary], false)),
+          ARRAY[1,0,150]::bigint[], 'held restore needs no quota even above a lowered cap');
+SELECT * FROM finish();
+ROLLBACK;
