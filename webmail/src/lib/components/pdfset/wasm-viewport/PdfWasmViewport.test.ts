@@ -25,7 +25,7 @@ describe('viewport admission', () => {
 		undefined, '', 'renderer.wasm', '//other.test/a.wasm', 'https://other.test/a.wasm',
 		'/\\other.test/a.wasm', '/a//b.wasm', '/./b.wasm', '/a/../b.wasm', '/%2e%2e/b.wasm',
 		'/a%2fb.wasm', '/a.js', '/a.wasm.js', '/.wasm', '/a.wasm?x', '/a.wasm#x', '/a.wasm\n'
-	])('rejects unsafe or missing asset path %j', (wasmPath) => {
+	])('rejects invalid or missing asset path %j', (wasmPath) => {
 		expect(viewportModel({ ...ready, wasmPath }).status).toBe('invalid');
 	});
 
