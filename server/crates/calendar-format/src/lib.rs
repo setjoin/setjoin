@@ -1,6 +1,6 @@
 //! Parse iCalendar feeds for subscriptions, CalDAV and file imports.
 //! Feed JSON contains only the subscription fields. Keep migration details
-//! separately. Components with invalid layouts leave the affected field unset.
+//! separately. Invalid recurrence identities and attendee roles reject the component.
 #![forbid(unsafe_code)]
 use jiff::{civil::DateTime, tz::Offset, Timestamp};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -50,6 +50,11 @@ pub fn split_components(data: &str) -> Vec<String> {
     let mut in_tz = false;
     let mut depth = 0i32;
     for line in split_after_newline(data) {
+        // A continuation can consist entirely of significant whitespace.
+        if depth > 0 && line.starts_with([' ', '\t']) {
+            current.push_str(line);
+            continue;
+        }
         let trimmed = trim_space(line);
         if trimmed.is_empty() {
             continue;
@@ -103,9 +108,9 @@ pub fn unfold(data: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in data.split('\n') {
         let line = line.trim_end_matches('\r');
-        if line.starts_with([' ', '\t']) {
+        if let Some(continuation) = line.strip_prefix([' ', '\t']) {
             if let Some(last) = out.last_mut() {
-                last.push_str(line.trim_start_matches([' ', '\t']));
+                last.push_str(continuation);
             }
         } else {
             out.push(line.to_owned());
@@ -122,20 +127,38 @@ fn unescape(s: &str) -> String {
         .replace("\\\\", "\\")
 }
 
-/// Parse the first calendar object or return its validation error.
+/// Imports may parse a detached occurrence separately from its master.
 pub fn parse_component(data: &str) -> Result<Event, &'static str> {
-    Ok(parse_objects(data)?.remove(0))
+    Ok(parse_object_lines(&unfold(data))?.remove(0))
 }
 
+/// Parse one CalDAV resource, preserving component order for the caller.
 pub fn parse_objects(data: &str) -> Result<Vec<Event>, &'static str> {
-    parse_object_lines(&unfold(data))
+    let objects = parse_object_lines(&unfold(data))?;
+    let mut masters = objects.iter().filter(|event| event.recurrence_id.is_none());
+    let master = masters.next().ok_or("missing series master")?;
+    if masters.next().is_some() {
+        return Err("ambiguous series master");
+    }
+    let mut slots = HashSet::new();
+    for event in &objects {
+        if let Some(slot) = event.recurrence_id {
+            if event.uid != master.uid
+                || master.rrule.is_empty()
+                || !event.rrule.is_empty()
+                || !slots.insert(slot)
+            {
+                return Err("invalid or duplicate detached occurrence");
+            }
+        }
+    }
+    Ok(objects)
 }
 
 fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
     let mut objects: Vec<Event> = Vec::new();
     let mut current: Option<Event> = None;
     let (mut in_tz, mut in_alarm) = (false, false);
-    let mut in_component = false;
     for raw in lines {
         let line = trim_space(raw);
         if line == "BEGIN:VTIMEZONE" {
@@ -150,7 +173,9 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             continue;
         }
         if matches!(line, "BEGIN:VEVENT" | "BEGIN:VTODO" | "BEGIN:VJOURNAL") {
-            in_component = true;
+            if current.is_some() {
+                return Err("nested calendar component");
+            }
             current = Some(Event {
                 component: line.trim_start_matches("BEGIN:").to_owned(),
                 ..Event::default()
@@ -158,11 +183,12 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
             continue;
         }
         if matches!(line, "END:VEVENT" | "END:VTODO" | "END:VJOURNAL") {
-            in_component = false;
-            if let Some(mut done) = current.take() {
-                finalize(&mut done);
-                objects.push(done);
+            let mut done = current.take().ok_or("unexpected component end")?;
+            if line.strip_prefix("END:") != Some(done.component.as_str()) {
+                return Err("mismatched component end");
             }
+            finalize(&mut done);
+            objects.push(done);
             continue;
         }
         if line == "BEGIN:VALARM" {
@@ -176,12 +202,12 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
         if in_alarm {
             continue;
         }
-        if !in_component {
-            continue;
-        }
         if let Some(event) = current.as_mut() {
-            component_line(event, line);
+            component_line(event, line)?;
         }
+    }
+    if current.is_some() {
+        return Err("unterminated calendar component");
     }
     let Some(first) = objects.first() else {
         return Err("no VEVENT/VTODO/VJOURNAL component found");
@@ -228,7 +254,7 @@ fn calendar_address(value: &str) -> &str {
     }
 }
 
-fn component_line(ev: &mut Event, line: &str) {
+fn component_line(ev: &mut Event, line: &str) -> Result<(), &'static str> {
     let upper = line.to_ascii_uppercase();
     let is = |p: &str| upper.starts_with(p);
     if is("UID:") {
@@ -251,8 +277,11 @@ fn component_line(ev: &mut Event, line: &str) {
         }
     } else if is("EXDATE") {
         ev.exdates.extend(recurrence_dates(line));
-    } else if is("RECURRENCE-ID:") || is("RECURRENCE-ID;") {
-        ev.recurrence_id = recurrence_id(line);
+    } else if upper == "RECURRENCE-ID" || is("RECURRENCE-ID:") || is("RECURRENCE-ID;") {
+        if ev.recurrence_id.is_some() {
+            return Err("invalid RECURRENCE-ID");
+        }
+        ev.recurrence_id = Some(recurrence_id(line).ok_or("invalid RECURRENCE-ID")?);
     } else if is("RDATE") {
         let values = recurrence_dates(line);
         ev.migration.insert(
@@ -260,36 +289,34 @@ fn component_line(ev: &mut Event, line: &str) {
             serde_json::json!(values.iter().map(|v| rfc3339(*v)).collect::<Vec<_>>()),
         );
     } else if is("ATTENDEE:") || is("ATTENDEE;") {
-        if let Some((name, value)) = line.split_once(unquoted(':')) {
-            let email = calendar_address(value);
-            let (mut cn, mut role, mut status, mut rsvp) = (
-                String::new(),
-                String::new(),
-                "needs-action".to_owned(),
-                true,
-            );
-            for param in name.split(unquoted(';')) {
-                if let Some((key, value)) = param.split_once('=') {
-                    match key.to_ascii_uppercase().as_str() {
-                        "CN" => cn = value.to_owned(),
-                        "ROLE" => {
-                            role = match value.to_ascii_lowercase().as_str() {
-                                "req-participant" => "required".into(),
-                                "opt-participant" => "optional".into(),
-                                _ => value.to_ascii_lowercase(),
-                            }
-                        }
-                        "PARTSTAT" => status = value.to_ascii_lowercase(),
-                        "RSVP" => rsvp = value.eq_ignore_ascii_case("TRUE"),
-                        _ => {}
+        let (name, value) = line.split_once(unquoted(':')).ok_or("invalid ATTENDEE")?;
+        let email = calendar_address(value);
+        let (mut cn, mut role, mut status, mut rsvp) = ("", None, "needs-action".to_owned(), true);
+        for param in name.split(unquoted(';')).skip(1) {
+            let (key, value) = param.split_once('=').ok_or("invalid ATTENDEE parameter")?;
+            match key.trim().to_ascii_uppercase().as_str() {
+                "CN" => cn = value,
+                "ROLE" => {
+                    if role.is_some() {
+                        return Err("duplicate ATTENDEE role");
                     }
+                    // Chairing a meeting does not confer organizer authority.
+                    role = Some(match unquote(value).to_ascii_lowercase().as_str() {
+                        "req-participant" | "required" | "chair" => "required",
+                        "opt-participant" | "optional" => "optional",
+                        "non-participant" | "resource" => "resource",
+                        _ => return Err("invalid ATTENDEE role"),
+                    });
                 }
+                "PARTSTAT" => status = value.to_ascii_lowercase(),
+                "RSVP" => rsvp = value.eq_ignore_ascii_case("TRUE"),
+                _ => {}
             }
-            ev.attendees.push(serde_json::json!({
-                "email": email, "name": cn, "role": role,
-                "participationStatus": status, "expectReply": rsvp
-            }));
         }
+        ev.attendees.push(serde_json::json!({
+            "email": email, "name": cn, "role": role.unwrap_or("required"),
+            "participationStatus": status, "expectReply": rsvp
+        }));
     } else if is("ORGANIZER:") || is("ORGANIZER;") {
         if let Some((name, value)) = line.split_once(unquoted(':')) {
             ev.migration.insert(
@@ -383,6 +410,7 @@ fn component_line(ev: &mut Event, line: &str) {
     }
     // SEQUENCE, ORGANIZER, ATTENDEE, PRIORITY, PERCENT-COMPLETE, COMPLETED and the
     // other DUE forms stay out of subscription JSON.
+    Ok(())
 }
 
 // ---- iCalendar date and time layouts ----
@@ -992,14 +1020,8 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
                 return Err("invalid SEQUENCE");
             }
             sequence = true;
-        } else if property.eq_ignore_ascii_case("RECURRENCE-ID") {
-            if event.recurrence_id.is_some() {
-                return Err("invalid RECURRENCE-ID");
-            }
-            event.recurrence_id = Some(recurrence_id(line).ok_or("invalid RECURRENCE-ID")?);
-            continue;
         }
-        component_line(&mut event, line);
+        component_line(&mut event, line)?;
     }
     if alarm {
         return Err("unterminated VALARM");
@@ -1066,8 +1088,8 @@ pub fn validate_rrule(raw: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        events_to_json, layout_bare, parse_itip, rfc3339, split_and_parse, validate_rrule,
-        wall_to_utc,
+        events_to_json, layout_bare, parse_component, parse_itip, parse_objects, rfc3339,
+        split_and_parse, unfold, validate_rrule, wall_to_utc,
     };
 
     const MASTER: &str = "BEGIN:VEVENT\nUID:weekly\nSEQUENCE:1\n\
@@ -1078,6 +1100,86 @@ mod tests {
         ORGANIZER:mailto:owner@example.test\nRECURRENCE-ID;TZID=\"Eastern Standard Time\":20260309T090000\n\
         DTSTART;TZID=Eastern Standard Time:20260309T110000\n\
         DTEND;TZID=Eastern Standard Time:20260309T120000\nEND:VEVENT\n";
+
+    #[test]
+    fn attendee_roles_default_and_map_to_stored_participants() {
+        for (params, expected) in [
+            ("", "required"),
+            (";CN=\"Guest: One; Two\"", "required"),
+            (";ROLE=REQ-PARTICIPANT", "required"),
+            (";role=\"Opt-Participant\"", "optional"),
+            (";ROLE=NON-PARTICIPANT", "resource"),
+            (";ROLE=CHAIR", "required"),
+            (";ROLE=required", "required"),
+            (";ROLE=optional", "optional"),
+            (";ROLE=resource", "resource"),
+        ] {
+            let body = format!(
+                "BEGIN:VEVENT\nUID:u\nATTENDEE{params}:mailto:guest@example.test\nEND:VEVENT"
+            );
+            let events = parse_objects(&body).unwrap();
+            let attendee = &events[0].attendees[0];
+            assert_eq!(attendee["email"], "guest@example.test");
+            assert_eq!(attendee["role"], expected, "{params}");
+        }
+    }
+
+    #[test]
+    fn attendee_roles_reject_invalid_or_ambiguous_values() {
+        for params in [
+            "ROLE",
+            "ROLE=",
+            "ROLE=UNKNOWN",
+            "ROLE=ORGANIZER",
+            "ROLE=REQ-PARTICIPANT;role=OPT-PARTICIPANT",
+            "ROLE=OPT-PARTICIPANT; ROLE=UNKNOWN",
+        ] {
+            let body = format!(
+                "BEGIN:VEVENT\nUID:u\nATTENDEE;{params}:mailto:guest@example.test\nEND:VEVENT"
+            );
+            assert!(parse_objects(&body).is_err(), "{params}");
+        }
+    }
+
+    #[test]
+    fn unfolding_removes_only_the_first_space_or_tab() {
+        let body = "BEGIN:VEVENT\r\nUID:u\r\nSUMMARY:Team\r\n  meeting\r\n\
+            DESCRIPTION:One\n\t\tTwo\n \tThree\nLOCATION:A\r\n   \r\n B\r\nEND:VEVENT\r\n";
+        assert_eq!(unfold("SUMMARY:A\r\n \t  B\n\t C"), ["SUMMARY:A\t  B C"]);
+        let (events, errors) = split_and_parse(body.as_bytes());
+        assert_eq!(errors, 0);
+        assert_eq!(events[0].title, "Team meeting");
+        assert_eq!(events[0].description, "One\tTwo\tThree");
+        assert_eq!(events[0].location, "A  B");
+    }
+
+    #[test]
+    fn caldav_requires_one_master_and_distinct_original_instants() {
+        let master = "BEGIN:VEVENT\nUID:u\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n";
+        let moved = "BEGIN:VEVENT\nUID:u\nRECURRENCE-ID:20260302T090000Z\nEND:VEVENT\n";
+        let next = moved.replace("20260302", "20260303");
+        let events = parse_objects(&format!("{moved}{master}{next}")).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].recurrence_id, None);
+        assert!(events.iter().all(|event| event.detached.is_none()));
+        assert_eq!(
+            events[0].recurrence_id,
+            parse_component(moved).unwrap().recurrence_id
+        );
+
+        let same_slot = moved.replace("090000Z", "100000+0100");
+        for body in [
+            moved.to_owned(),
+            format!("{master}{master}"),
+            format!("{master}{moved}{same_slot}"),
+            format!("{master}{}", moved.replace("UID:u", "UID:other")),
+            format!("{master}{}", moved.replace("UID:u", "UID:u\nRRULE:FREQ=DAILY")),
+            format!("{master}{}", moved.replace("END:VEVENT", "")),
+            format!("BEGIN:VEVENT\nUID:u\nEND:VEVENT\n{moved}"),
+        ] {
+            assert!(parse_objects(&body).is_err(), "{body}");
+        }
+    }
 
     #[test]
     fn outlook_request_preserves_eastern_wall_time_and_moved_slot_in_either_order() {
@@ -1128,10 +1230,11 @@ mod tests {
     }
 
     #[test]
-    fn recurrence_id_requires_one_complete_instant_in_requests_and_feeds() {
+    fn recurrence_id_requires_one_complete_instant_in_caldav_itip_and_feeds() {
         let master = "BEGIN:VEVENT\nUID:u\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT\n";
         for id in [
             "",
+            "20260229T120000Z",
             "00010101T000000Z",
             "20260228T120000Z,20260301T120000Z",
             "bad,20260228T120000Z",
@@ -1141,7 +1244,18 @@ mod tests {
             "20260228T120000.badZ",
             "20260228T120000Z\nRECURRENCE-ID:20260301T120000Z",
         ] {
-            let body = format!("{master}BEGIN:VEVENT\nUID:u\nRECURRENCE-ID:{id}\nEND:VEVENT\n");
+            let exception = format!("BEGIN:VEVENT\nUID:u\nRECURRENCE-ID:{id}\nEND:VEVENT\n");
+            assert_eq!(
+                parse_component(&exception).unwrap_err(),
+                "invalid RECURRENCE-ID",
+                "{id:?}"
+            );
+            let body = format!("{master}{exception}");
+            assert_eq!(
+                parse_objects(&body).unwrap_err(),
+                "invalid RECURRENCE-ID",
+                "{id:?}"
+            );
             assert_eq!(
                 parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap_err(),
                 "invalid RECURRENCE-ID",
