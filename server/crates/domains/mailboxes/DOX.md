@@ -104,6 +104,14 @@ delivery and failed filing, only copy recovery is available.
 The unit cases use synthetic snapshots. Durable receipts, live delivery counts
 and the isolated Outlook Classic comparison remain unverified.
 
+## Recoverable Items and mailbox quotas (EX13-20, #1568)
+
+[`recoverable_quotas_guard`](src/recoverable_quotas_guard.rs) checks live access,
+selects the folder for held originals and evaluates projected mailbox usage.
+A positive send count on a later day triggers the send check even if the count
+falls. The [V029 reducers](../../../../sql/reducers/ex13_20_21_recoverable_quotas_pst.sql)
+enforce these rules at write time.
+
 ## Slice migration (#293)
 
 All 16 migration shapes have native adapters (`migration.rs`, `private_policy.rs`,
