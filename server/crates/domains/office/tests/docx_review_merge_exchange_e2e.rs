@@ -352,16 +352,20 @@ fn exchange_preserves_renumbered_word_fields_and_their_bookmark_targets() {
 
     let reopened = CaptionDocument::open(data).unwrap();
     let engine = CaptionEngine::reload(engine.save()).unwrap();
-    assert_eq!(reopened.references(), word.references());
-    for (id, kind, expected) in [
+    let references = reopened.references();
+    assert_eq!(references.len(), 2);
+    assert_eq!(references, word.references());
+    for (reference, (id, kind, expected)) in references.iter().zip([
         (number, ReferenceKind::Object, "Table 1"),
         (text, ReferenceKind::Text, "Tax & fees"),
-    ] {
+    ]) {
+        assert_eq!(reference.target, bookmark);
+        assert_eq!(reference.kind, kind);
         let field = resolved(&engine, id);
         assert_eq!(field.target, target);
         assert_eq!(field.display_text, expected);
         assert_eq!(
-            reopened.resolve(bookmark, kind).unwrap(),
+            reopened.resolve(reference.target, reference.kind).unwrap(),
             field.display_text
         );
     }
