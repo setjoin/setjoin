@@ -846,7 +846,7 @@ impl<'b> Call<'_, 'b> {
             Err(error) => return Ok(error),
         };
         let mut missing = None;
-        for key in keys {
+        for (i, key) in keys.into_iter().enumerate() {
             let value = match key.scalar().and_then(|key| query.find(key, self.ctx)) {
                 Ok(Some(pos)) => {
                     // Array keys produce one cell per key, taking the first
@@ -855,14 +855,35 @@ impl<'b> Call<'_, 'b> {
                     result.get(r, c, self.ctx)?
                 }
                 Ok(None) => {
-                    let value = missing.get_or_insert_with(|| match fallback {
-                        Some(expr) => self.eval(expr).scalar().unwrap_or_else(Value::Error),
-                        None => Value::error(ERR_NA),
+                    let array = missing.get_or_insert_with(|| {
+                        let value = match fallback {
+                            Some(expr) => self.eval(expr),
+                            None => Value::error(ERR_NA),
+                        };
+                        if contains_cycle_error(&value) {
+                            return Err(Value::error(ERR_CYCLE));
+                        }
+                        materialize_value_to_array(value, self.ctx)
                     });
-                    if !self.ctx.charge(value_work_units(value)) {
-                        return Err(ERR_VALUE.into());
+                    let (height, width, cells) = match array {
+                        Ok((h, w, cells, _)) => (*h, *w, cells),
+                        Err(error) => return Ok(error.clone()),
+                    };
+                    // Broadcast singleton axes at the key's original position.
+                    // The fallback never enlarges the lookup spill.
+                    let row = if height == 1 { 0 } else { i / cols };
+                    let col = if width == 1 { 0 } else { i % cols };
+                    if height == 0 || width == 0 {
+                        Value::error(ERR_CALC)
+                    } else if row >= height || col >= width {
+                        Value::error(ERR_NA)
+                    } else {
+                        let value = cells.get(row * width + col).ok_or(ERR_VALUE)?;
+                        if !self.ctx.charge(value_work_units(value)) {
+                            return Err(ERR_VALUE.into());
+                        }
+                        value.clone().dereference()
                     }
-                    value.clone()
                 }
                 Err(error) => Value::Error(error),
             };
