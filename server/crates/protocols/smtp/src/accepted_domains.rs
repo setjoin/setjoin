@@ -90,7 +90,7 @@ pub struct Policy<'a> {
 
 // DnsName checks ASCII, label boundaries, lengths and numeric final labels.
 // Exclude its underscore extension, IDNA A-labels and legacy hex IP forms.
-fn dns_name(value: &str) -> Option<&str> {
+pub(super) fn dns_name(value: &str) -> Option<&str> {
     let name = value.strip_suffix('.').unwrap_or(value);
     DnsName::try_from(name).ok()?;
     let (_, last) = name.rsplit_once('.')?;
@@ -207,9 +207,11 @@ impl Trace<'_> {
         }
         let mut seen = BTreeSet::new();
         self.history.iter().chain([&next]).all(|hop| {
-            dns_name(hop.domain).is_some_and(|name| {
-                seen.insert((hop.tenant_id, name.to_ascii_lowercase(), hop.connector_id))
-            })
+            hop.tenant_id > 0
+                && hop.connector_id > 0
+                && dns_name(hop.domain).is_some_and(|name| {
+                    seen.insert((hop.tenant_id, name.to_ascii_lowercase(), hop.connector_id))
+                })
         })
     }
 }
@@ -226,10 +228,10 @@ impl<'a> Policy<'a> {
     ) -> Route<'a> {
         use Route::*;
 
-        let Some(domain) = dns_name(recipient_domain) else {
+        let Some((index, domain)) = self.select_domain(tenant_id, recipient_domain) else {
             return RejectNotAccepted;
         };
-        let Some(rule) = self.select_domain(tenant_id, domain) else {
+        let Some(rule) = self.domains.get(index) else {
             return RejectNotAccepted;
         };
         match rule.kind {
@@ -274,22 +276,31 @@ impl<'a> Policy<'a> {
         }
     }
 
-    fn select_domain(&self, tenant_id: i64, domain: &str) -> Option<&AcceptedDomain<'a>> {
+    // The router checks the enabled bit at the same index before DN resolution.
+    pub(super) fn select_domain<'n>(
+        &self,
+        tenant_id: i64,
+        domain: &'n str,
+    ) -> Option<(usize, &'n str)> {
+        let domain = dns_name(domain)?;
         if tenant_id <= 0 {
             return None;
         }
         let mut best = None;
         let mut longest = 0;
-        for rule in self.domains.iter().filter(|d| d.tenant_id == tenant_id) {
+        for (index, rule) in self.domains.iter().enumerate() {
+            if rule.tenant_id != tenant_id {
+                continue;
+            }
             let pattern = Pattern::parse(rule.pattern)?;
             if pattern.matches(domain) && pattern.suffix.len() >= longest {
                 // Equal matching lengths identify duplicate canonical rules.
                 // Only a strictly more specific match can resolve the ambiguity.
-                best = (pattern.suffix.len() > longest).then_some(rule);
+                best = (pattern.suffix.len() > longest).then_some(index);
                 longest = pattern.suffix.len();
             }
         }
-        best
+        best.map(|index| (index, domain))
     }
 }
 
@@ -701,6 +712,22 @@ mod tests {
         );
         assert_eq!(route(&[hop, other]), RejectLoopDetected);
         assert_eq!(route(&[other, other]), RejectLoopDetected);
+        for invalid in [
+            RelayHop {
+                tenant_id: 0,
+                ..hop
+            },
+            RelayHop {
+                tenant_id: -1,
+                ..hop
+            },
+            RelayHop {
+                connector_id: 0,
+                ..hop
+            },
+        ] {
+            assert_eq!(route(&[invalid]), RejectLoopDetected);
+        }
     }
 
     #[test]

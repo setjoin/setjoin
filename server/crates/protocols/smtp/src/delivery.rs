@@ -95,6 +95,7 @@ pub trait RawBlobs: Send + Sync {
 }
 #[derive(Clone)]
 pub(crate) struct Delivery {
+    pub proxy_routes: Option<Arc<crate::proxy_rcpt::InboundRoutes>>,
     pub auth: Option<crate::mail_auth::MailAuth>,
     pub flags: Option<Arc<dyn crate::submission::Flags>>,
     pub spam_batch: Option<Arc<tokio::sync::Mutex<setjoin_spam::Batch>>>,
@@ -111,6 +112,7 @@ struct Prepared {
     from: String,
     sender: String,
     mailbox_id: i64,
+    user_id: Option<i64>,
     dkim: crate::mail_auth::DkimVerification,
     raw_ref: String,
     data: Vec<u8>,
@@ -261,6 +263,16 @@ impl Delivery {
                 let _ = tx.rollback().await;
                 return Err(Failure::Other);
             };
+            // A concurrent alias, group expansion or ownership change must
+            // never redirect a proxy delivery. Verify the actual mutation.
+            if self.proxy_routes.is_some()
+                && (result.subject_mailbox != Some(p.mailbox_id)
+                    || result.subject_user != p.user_id
+                    || result.message.is_none_or(|id| id <= 0))
+            {
+                let _ = tx.rollback().await;
+                return Err(Failure::Other);
+            }
             match row.try_get::<_, &str>(4) {
                 Ok("delivered") => {}
                 Ok("held") if result.message.is_none() => {}
@@ -274,6 +286,14 @@ impl Delivery {
                 }
             }
             committed.push((p, result));
+        }
+        if self
+            .proxy_routes
+            .as_ref()
+            .is_some_and(|routes| !routes.current_binding())
+        {
+            let _ = tx.rollback().await;
+            return Err(Failure::Other);
         }
         crate::accept_data(tx, setjoin_pg::MailEffect::SmtpInbound)
             .await
@@ -393,7 +413,19 @@ impl Delivery {
             message_id = format!("<{}@mailserver>", hex(&id))
         }
         let enabled = |key: &str| self.flags.as_ref().is_some_and(|f| f.enabled(key));
-        let resolved_rcpt = resolve_recipient_mailbox(db, to).await;
+        let resolved_rcpt = if let Some(routes) = &self.proxy_routes {
+            let (owner, primary) = routes.local(to).map_err(|_| Failure::Other)?;
+            if primary != to {
+                return Err(Failure::Other);
+            }
+            let mailbox = routes
+                .mailbox(db, owner, primary)
+                .await
+                .map_err(|_| Failure::Other)?;
+            Some((mailbox, Some(owner)))
+        } else {
+            resolve_recipient_mailbox(db, to).await
+        };
         let resolved_mailbox_id = resolved_rcpt.map_or(0, |(mb, _)| mb);
         let resolved_user_id = resolved_rcpt.and_then(|(_, u)| u);
         let smime = if enabled("feature.smime_verify") {
@@ -684,6 +716,7 @@ impl Delivery {
             from: from.to_owned(),
             sender,
             mailbox_id: resolved_mailbox_id,
+            user_id: resolved_user_id,
             dkim,
             raw_ref,
             data,

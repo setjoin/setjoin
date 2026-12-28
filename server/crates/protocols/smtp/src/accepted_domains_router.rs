@@ -99,26 +99,19 @@ impl<'a> AcceptedDomainsRouter<'a> {
         }
     }
 
-    // Stage A's Route omits the winning rule's kind and enabled bit. Keep the
-    // leading dot so a wildcard cannot match the apex or a partial label.
-    // Policy::route still has to validate all names and reject ambiguous matches.
-    fn enabled_kind(&self, tenant_id: i64, name: &str) -> Result<DomainKind, Rejection> {
-        self.rules
-            .iter()
-            .filter(|rule| rule.domain.tenant_id == tenant_id)
-            .filter_map(|rule| {
-                let pattern = bare(rule.domain.pattern);
-                let (candidate, suffix) = match pattern.strip_prefix('*') {
-                    Some(suffix) => (name.get(name.len().checked_sub(suffix.len())?..)?, suffix),
-                    None => (name, pattern),
-                };
-                candidate
-                    .eq_ignore_ascii_case(suffix)
-                    .then_some((suffix.len(), rule))
-            })
-            .max_by_key(|(len, _)| *len)
-            .filter(|(_, rule)| rule.enabled)
-            .map(|(_, rule)| rule.domain.kind)
+    fn policy(&self) -> Policy<'_> {
+        Policy {
+            domains: &self.domains,
+            connectors: self.connectors,
+        }
+    }
+
+    pub(super) fn enabled_kind(&self, tenant_id: i64, name: &str) -> Result<DomainKind, Rejection> {
+        self.policy()
+            .select_domain(tenant_id, name)
+            .and_then(|(index, _)| self.rules.get(index))
+            .filter(|rule| rule.enabled)
+            .map(|rule| rule.domain.kind)
             .ok_or(Rejection::NotAccepted)
     }
 
@@ -133,11 +126,8 @@ impl<'a> AcceptedDomainsRouter<'a> {
     ) -> Result<Delivery<'_>, Rejection> {
         use Rejection::*;
         let name = bare(recipient_domain);
-        let kind = self.enabled_kind(tenant_id, name)?;
-        let policy = Policy {
-            domains: &self.domains,
-            connectors: self.connectors,
-        };
+        let kind = self.enabled_kind(tenant_id, recipient_domain)?;
+        let policy = self.policy();
         let trace = match attempt {
             Some(hop) if hop.tenant_id != tenant_id => return Err(NotAccepted),
             Some(hop) => hop.trace()?,
@@ -530,6 +520,79 @@ mod tests {
             assert_eq!(
                 router.route(7, DOMAIN, kind == ExternalRelay, Some(&hop)),
                 Ok(delivery)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_relays_require_verified_hops() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::proxy_address_lookup::{LookupError, ProxyAddressLookup};
+        use crate::proxy_rcpt::{Binding, Error, ProxyRcptRouter, RcptRoute};
+        use setjoin_contracts::ids::Generation;
+
+        let binding = Binding {
+            tenant_id: 7,
+            listener_id: 1,
+            generation: Generation(3),
+        };
+        let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()])?.cert;
+        let leaf = cert.der().as_ref();
+        let connectors = [connector(leaf)];
+        let primary = "ada@mail.example";
+        for kind in [InternalRelay, ExternalRelay] {
+            let rules = [rule(DOMAIN, kind)];
+            let rows = [(7, 11, Some(primary), [("SMTP", primary)].into_iter())];
+            let lookup = ProxyAddressLookup::build(7, rows.into_iter(), || {
+                Ok(|_, _: &str| Err(LookupError::Ambiguous))
+            })
+            .map_err(|_| "invalid directory fixture")?;
+            let router = ProxyRcptRouter::new(
+                binding,
+                AcceptedDomainsRouter::new(&rules, &connectors),
+                lookup,
+            )
+            .map_err(|_| "invalid listener fixture")?;
+            let hop = attempt(Negotiated(session(leaf)));
+            let target = if kind == InternalRelay {
+                "unknown@mail.example"
+            } else {
+                primary
+            };
+            assert_eq!(
+                router.route(binding, target, None),
+                Err(Error::Routing(TlsRequired))
+            );
+            let expected = if kind == InternalRelay {
+                Delivery::InternalRelay {
+                    connector_id: 42,
+                    smart_host: HOST,
+                }
+            } else {
+                Delivery::ExternalRelay {
+                    connector_id: 42,
+                    mx: HOST,
+                }
+            };
+            assert_eq!(
+                router.route(binding, target, Some(&hop)),
+                Ok(RcptRoute::Relay(expected))
+            );
+            assert_eq!(
+                router.route(binding, "IMCEAEX-_cn=Old@mail.example", Some(&hop)),
+                Err(Error::Lookup(LookupError::Ambiguous))
+            );
+            let mut foreign = hop;
+            foreign.connector_id = 0;
+            assert_eq!(
+                router.route(binding, target, Some(&foreign)),
+                Err(Error::InvalidBinding)
+            );
+            foreign.connector_id = 42;
+            foreign.tenant_id = 8;
+            assert_eq!(
+                router.route(binding, target, Some(&foreign)),
+                Err(Error::InvalidBinding)
             );
         }
         Ok(())
