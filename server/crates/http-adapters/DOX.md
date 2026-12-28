@@ -165,12 +165,19 @@ representation and evaluates its validators before using the
 ## PdfSet Phase A (#1533)
 
 [`PdfSetAdapter`](src/pdfset_sidecar.rs) is unmounted and defaults to
-`Disabled` (503). Bind a verified member with the `pdf` entitlement and a
-fresh Drive read grant. The tenant, actor, generation, space, node, version
-and source SHA-256 must match. Cancel on revocation or disconnect.
+`Disabled` (503). Require a verified member with the `pdf` entitlement and a
+fresh Drive read grant. Reject guests, agent grants and impersonated sessions.
+The tenant, actor, generation, space, node, version and source SHA-256 must
+match. Cancel on revocation or disconnect.
+
+Before mounting, add `pdf` to the allowed apps in
+`user_app_entitlements_app_check` and implement the HTTP operations for page
+rotation, reordering and combining PDFs.
 
 The contract accepts `POST /pdfset/{space}/{node}/{version}` with a single
-JSON object up to 4 KiB. The host supplies the PDFs (up to 64 MiB each).
+JSON object up to 4 KiB. After authorization and path checks, other methods
+return 405 Method Not Allowed with `Allow: POST`. Use `Error::into_response`
+to preserve this header. The host supplies the PDFs (up to 64 MiB each).
 Apply [P01](../mime/DOX.md#pdfset-admission-p01) to both source and candidate.
 Rejected inputs cannot reach the engine. Signed PDFs, including plaintext
 opened by the [Drive envelope slot](../domains/drive/DOX.md#pdfset-envelopes-1532),
@@ -178,7 +185,8 @@ stay read-only even when the byte scan finds no signature marker.
 
 - `op=render` requires a one-based `page` within the document and at most
   10,000, `dpi` from 36 through 600 and `width` and `height` from 1 through
-  4,096. Return exactly that many RGBA8 pixels with private, no-store caching.
+  4,096. Return exactly that many RGBA8 pixels as `application/octet-stream`
+  with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
 - `op=save_redacted_copy` requires a copy grant, editable inputs and the
   lowercase hex `copy_sha256` of the server-staged candidate. Require a
   successful `audit` of those exact bytes with a matching digest, true burn,

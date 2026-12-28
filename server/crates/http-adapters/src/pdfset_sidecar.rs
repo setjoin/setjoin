@@ -8,10 +8,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::body::Body;
-use hyper::header::{HeaderValue, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE};
+use hyper::header::{
+    HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 use setjoin_authz::pdf_envelope_key::{SignedPdf, MAX_ENVELOPE_PAYLOAD_BYTES};
+#[cfg(not(test))]
 use setjoin_authz::principals::UserPrincipal;
 use setjoin_contracts::ids::{ActorId, Digest, Generation};
 use setjoin_contracts::json::{parse_json, Object};
@@ -23,6 +26,10 @@ use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+// Authz seals UserPrincipal and requires a live database to mint one.
+#[cfg(test)]
+use tests::TestPrincipal as UserPrincipal;
+
 const MAX_COMMAND_BYTES: usize = 4096;
 const MAX_TILE_EDGE: u32 = 4096;
 const MAX_PAGES: u32 = 10_000;
@@ -31,6 +38,7 @@ const MAX_PAGES: u32 = 10_000;
 pub enum Error {
     Disabled,
     Forbidden,
+    MethodNotAllowed,
     InvalidRequest,
     TooLarge,
     Rejected,
@@ -46,6 +54,7 @@ impl Error {
         match self {
             Self::Disabled => StatusCode::SERVICE_UNAVAILABLE,
             Self::Forbidden | Self::ReadOnly => StatusCode::FORBIDDEN,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Rejected | Self::AuditRequired => StatusCode::UNPROCESSABLE_ENTITY,
@@ -53,6 +62,17 @@ impl Error {
             Self::Cancelled => StatusCode::REQUEST_TIMEOUT,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
         }
+    }
+
+    pub fn into_response(self) -> Response<Bytes> {
+        let mut response = Response::new(Bytes::new());
+        *response.status_mut() = self.status();
+        if self == Self::MethodNotAllowed {
+            response
+                .headers_mut()
+                .insert(ALLOW, HeaderValue::from_static("POST"));
+        }
+        response
     }
 }
 
@@ -194,7 +214,13 @@ impl PdfSetAdapter {
     pub fn new(enabled: bool, user: &UserPrincipal) -> Self {
         let member = user
             .domain_id()
-            .filter(|&id| id > 0 && !user.is_guest() && user.has_entitlement("pdf"))
+            .filter(|&id| {
+                id > 0
+                    && !user.is_guest()
+                    && user.impersonator().is_none()
+                    && user.agent_grant_id().is_none()
+                    && user.has_entitlement("pdf")
+            })
             .map(|tenant| Member {
                 tenant,
                 actor: user.user(),
@@ -255,9 +281,11 @@ impl PdfSetAdapter {
         {
             return Err(Error::Forbidden);
         }
+        if request.method() != Method::POST {
+            return Err(Error::MethodNotAllowed);
+        }
         let mut types = request.headers().get_all(CONTENT_TYPE).iter();
-        if request.method() != Method::POST
-            || request.uri().query().is_some()
+        if request.uri().query().is_some()
             || request.headers().contains_key(CONTENT_ENCODING)
             || !types
                 .next()
@@ -305,13 +333,13 @@ impl PdfSetAdapter {
                     })
                     .ok_or(Error::SidecarFailed)?;
                 let mut response = Response::new(raster.rgba);
-                response
-                    .headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-                response.headers_mut().insert(
+                let headers = response.headers_mut();
+                headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+                headers.insert(
                     CONTENT_TYPE,
                     HeaderValue::from_static("application/octet-stream"),
                 );
+                headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
                 Ok(Output::Tile(response))
             }
             Command::SaveRedactedCopy { copy_sha256 } => {
@@ -432,17 +460,57 @@ mod tests {
         Digest(Sha256::digest(bytes).into())
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub struct TestPrincipal {
+        actor: ActorId,
+        guest: bool,
+        pdf: bool,
+        impersonator: Option<ActorId>,
+        agent_grant_id: Option<&'static str>,
+    }
+
+    impl TestPrincipal {
+        fn member() -> Result<Self, Error> {
+            Ok(Self {
+                actor: ActorId::new(5).map_err(|_| Error::Forbidden)?,
+                guest: false,
+                pdf: true,
+                impersonator: None,
+                agent_grant_id: None,
+            })
+        }
+
+        pub fn domain_id(&self) -> Option<i64> {
+            Some(1)
+        }
+
+        pub fn user(&self) -> ActorId {
+            self.actor
+        }
+
+        pub fn generation(&self) -> Generation {
+            Generation(6)
+        }
+
+        pub fn is_guest(&self) -> bool {
+            self.guest
+        }
+
+        pub fn has_entitlement(&self, app: &str) -> bool {
+            self.pdf && app == "pdf"
+        }
+
+        pub fn impersonator(&self) -> Option<ActorId> {
+            self.impersonator
+        }
+
+        pub fn agent_grant_id(&self) -> Option<&str> {
+            self.agent_grant_id
+        }
+    }
+
     fn fixture() -> Result<(PdfSetAdapter, Document), Error> {
-        let actor = ActorId::new(5).map_err(|_| Error::Forbidden)?;
-        let generation = Generation(6);
-        let adapter = PdfSetAdapter {
-            enabled: true,
-            member: Some(Member {
-                tenant: 1,
-                actor,
-                generation,
-            }),
-        };
+        let adapter = PdfSetAdapter::new(true, &TestPrincipal::member()?);
         let binding = Binding {
             scope: VersionScope {
                 tenant_id: 1,
@@ -450,8 +518,8 @@ mod tests {
                 file_id: NodeId::new(3).map_err(|_| Error::Forbidden)?,
                 version_id: VersionId::new(4).map_err(|_| Error::Forbidden)?,
             },
-            actor,
-            generation,
+            actor: ActorId::new(5).map_err(|_| Error::Forbidden)?,
+            generation: Generation(6),
             sha256: digest(PDF),
             protection: Protection {
                 delete_protected: true,
@@ -561,6 +629,81 @@ mod tests {
             .await;
         assert_eq!(result.err(), Some(Error::Disabled));
         assert_eq!(Error::Disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_rejects_guests_unentitled_members_agents_and_impersonators() -> Result<(), Error> {
+        let (_, doc) = fixture()?;
+        let member = TestPrincipal::member()?;
+        let runner = Runner::default();
+        let token = CancellationToken::new();
+        for user in [
+            TestPrincipal {
+                guest: true,
+                ..member
+            },
+            TestPrincipal {
+                pdf: false,
+                ..member
+            },
+            TestPrincipal {
+                agent_grant_id: Some("grant"),
+                ..member
+            },
+            TestPrincipal {
+                impersonator: Some(ActorId::new(7).map_err(|_| Error::Forbidden)?),
+                ..member
+            },
+        ] {
+            let adapter = PdfSetAdapter::new(true, &user);
+            assert_eq!(
+                adapter
+                    .handle(post(RENDER), &doc, &runner, &token)
+                    .await
+                    .err(),
+                Some(Error::Forbidden),
+                "{user:?}"
+            );
+        }
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_pdf_member_receives_private_nosniff_tile() -> Result<(), Error> {
+        let (adapter, doc) = fixture()?;
+        let runner = Runner::default();
+        let token = CancellationToken::new();
+        let output = adapter.handle(post(RENDER), &doc, &runner, &token).await?;
+        let Output::Tile(response) = output else {
+            return Err(Error::SidecarFailed);
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+        assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_post_methods_advertise_post_before_body_validation() -> Result<(), Error> {
+        let (adapter, doc) = fixture()?;
+        let runner = Runner::default();
+        let token = CancellationToken::new();
+        for method in [Method::GET, Method::HEAD, Method::PUT, Method::OPTIONS] {
+            let mut request = Request::new(Full::new(Bytes::new()));
+            *request.method_mut() = method;
+            *request.uri_mut() = hyper::Uri::from_static(PATH);
+            let Err(error) = adapter.handle(request, &doc, &runner, &token).await else {
+                return Err(Error::MethodNotAllowed);
+            };
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[ALLOW], "POST");
+        }
         assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
         Ok(())
     }
