@@ -1943,7 +1943,8 @@ fn ensure_slide_shape_geometry(
         .ok_or_else(|| invalid_edit(format!("{slide_part}: missing p:spTree")))?;
     let shape = find_slide_shape_node(sp_tree, shape_id)
         .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} not found")))?;
-    let Some(xfrm) = child(shape, PM_NS, "spPr").and_then(|props| child(props, A_NS, "xfrm")) else {
+    let Some(xfrm) = child(shape, PM_NS, "spPr").and_then(|props| child(props, A_NS, "xfrm"))
+    else {
         return insert_shape_transform(slide_part, slide_xml, shape, geometry);
     };
     let off = child(xfrm, A_NS, "off");
@@ -2794,7 +2795,9 @@ mod tests {
             deck.set(SLIDE, slide);
             let mut doc = editable(deck.bytes());
             let expected = if bound {
-                let before = doc.resolve_slide_element(FIRST, ObjectId(2)).expect("object");
+                let before = doc
+                    .resolve_slide_element(FIRST, ObjectId(2))
+                    .expect("object");
                 assert_eq!(before.geometry, Geometry::new(0, 0, 12_192_000, 6_858_000));
                 before.geometry
             } else {
@@ -2870,7 +2873,11 @@ mod tests {
             };
             assert_eq!(background(&engine), red);
             engine
-                .set_theme_color(ThemeId(1), ThemeColorSlot::Accent1, RgbColor::new(0, 0, 255))
+                .set_theme_color(
+                    ThemeId(1),
+                    ThemeColorSlot::Accent1,
+                    RgbColor::new(0, 0, 255),
+                )
                 .expect("switch accent");
             assert_eq!(background(&engine), blue);
         }

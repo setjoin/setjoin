@@ -723,7 +723,10 @@ mod tests {
             (rgb(SUBMIT, &[43]), rgb(SUBMITTED, &[empty])),
             (rgb(COLUMNS, &[42]), rgb(COLUMNS_SET, &[42])),
             (rgb(QUERY, &[42]), rgb(ROWS, &[42])),
-            (rgb(QUERY, &[42]), rgb(&[0x15, 0, 0, 0, 0, 0, 2, 0, 0], &[42])),
+            (
+                rgb(QUERY, &[42]),
+                rgb(&[0x15, 0, 0, 0, 0, 0, 2, 0, 0], &[42]),
+            ),
             (rgb(REGISTER, &[42, empty]), rgb(REGISTERED, &[42, 43])),
         ] {
             let limit = output.len() as u32;

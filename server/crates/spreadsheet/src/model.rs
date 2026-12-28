@@ -2417,7 +2417,9 @@ impl Workbook {
                 let generated = column
                     .totals_row_function
                     .structured_formula(&table.name, &column.name);
-                let current = self.cell(sheet_index, addr).and_then(|c| c.formula.as_ref());
+                let current = self
+                    .cell(sheet_index, addr)
+                    .and_then(|c| c.formula.as_ref());
                 if generated.is_some() && current == generated.as_ref() {
                     self.set_cell_value(sheet_index, addr, CellValue::Empty)?;
                 }
@@ -3513,7 +3515,9 @@ mod tests {
         book.set_table_calculated_column_formula("Sales", "Column2", "$A2+A$1")?;
         book.insert_rows(0, 2, 1)?;
         assert_eq!(
-            book.tables()[0].columns[1].calculated_column_formula.as_deref(),
+            book.tables()[0].columns[1]
+                .calculated_column_formula
+                .as_deref(),
             Some("$A2+A$1")
         );
         book.delete_rows(0, 2, 2)?;

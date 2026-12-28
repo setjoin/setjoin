@@ -2946,7 +2946,10 @@ mod tests {
     #[test]
     fn cell_text_limits_and_xml_rules_apply_after_decoding() -> Result<()> {
         let limit = MAX_TEXT_UNITS;
-        assert_eq!(decode_cell_text("_x0041_".repeat(limit))?, "A".repeat(limit));
+        assert_eq!(
+            decode_cell_text("_x0041_".repeat(limit))?,
+            "A".repeat(limit)
+        );
         assert!(matches!(
             decode_cell_text("A".repeat(limit) + "_x0041_"),
             Err(Error::Unsupported(_))
@@ -3220,7 +3223,8 @@ mod tests {
         let saved = Workbook::from_bytes(&book.to_bytes()?)?;
         assert!(saved.effective_value(0, CellAddr::from_a1("E1")?).is_none());
         assert_eq!(
-            saved.cell(0, CellAddr::from_a1("C1")?)
+            saved
+                .cell(0, CellAddr::from_a1("C1")?)
                 .and_then(|cell| cell.formula.as_deref()),
             Some("1+2")
         );

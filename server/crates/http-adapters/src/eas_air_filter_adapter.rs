@@ -2613,7 +2613,9 @@ mod tests {
             },
             actions: vec![],
         };
-        let server = snapshot.server_changes(options, false).map_err(diagnostic)?;
+        let server = snapshot
+            .server_changes(options, false)
+            .map_err(diagnostic)?;
         let (bytes, commit) =
             reconcile_page(ctx, snapshot, plan, &batch, server, vec![]).map_err(diagnostic)?;
         let pending: Vec<_> = (sent..snapshot.changes.len()).collect();

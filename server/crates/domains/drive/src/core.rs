@@ -800,7 +800,9 @@ mod tests {
             assert!(!contract.sql.contains("drive_tree_lock"));
             assert!(contract.sql.contains("s.classification"));
             assert!(contract.sql.contains("g.epoch=$4"));
-            assert!(contract.sql.contains("drive_runtime_has_node_capability($1,n.id"));
+            assert!(contract
+                .sql
+                .contains("drive_runtime_has_node_capability($1,n.id"));
             Ok(vec![scope])
         })
         .await;

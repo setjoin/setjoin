@@ -1013,7 +1013,9 @@ mod tests {
         );
         assert_eq!(
             book.effective_value(0, addr),
-            Some(&CellValue::Date(ExcelDate::from_workbook_serial(0.0, true)?))
+            Some(&CellValue::Date(ExcelDate::from_workbook_serial(
+                0.0, true
+            )?))
         );
         Ok(())
     }
@@ -1039,7 +1041,9 @@ mod tests {
             ));
             book.clear_data_validations(0)?;
             book.add_data_validation(0, stop_rule(ValidationType::List, "\"2024-06-15\""))?;
-            assert!(book.validate_cell_input(0, a1("B1"), &midnight)?.is_allowed());
+            assert!(book
+                .validate_cell_input(0, a1("B1"), &midnight)?
+                .is_allowed());
         }
         Ok(())
     }

@@ -147,7 +147,8 @@ impl SyncCommit<'_> {
             return PendingSync::download(self.floor, successor, self.limit)
                 .map_err(HostError::Sync);
         };
-        validate_upload_result(self.snapshot, &successor, upload.changes).map_err(HostError::Sync)?;
+        validate_upload_result(self.snapshot, &successor, upload.changes)
+            .map_err(HostError::Sync)?;
         // The keys describe the pre-write snapshot, never the new versions.
         let delta = self.floor.delta_to(&successor).map_err(HostError::Sync)?;
         check_limit(&delta, self.limit).map_err(HostError::Sync)?;
@@ -967,8 +968,14 @@ mod tests {
             assert_eq!(store.saved.floor, floor);
 
             store.calls.clear();
-            let receipt =
-                synchronize(post(floor.checkpoint()?), stream()?, limit, None, &mut store).await?;
+            let receipt = synchronize(
+                post(floor.checkpoint()?),
+                stream()?,
+                limit,
+                None,
+                &mut store,
+            )
+            .await?;
             assert_eq!(store.calls, ["load", "page", "deliver", "commit"]);
             assert_eq!(receipt.checkpoint, next.checkpoint()?);
             assert_eq!(store.saved.floor, next);
