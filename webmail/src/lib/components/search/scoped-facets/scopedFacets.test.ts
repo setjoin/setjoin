@@ -1,0 +1,194 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import { setLocale } from '$lib/i18n';
+import ScopedFacets from './ScopedFacets.svelte';
+import { copy } from './copy';
+import {
+	projectScopedFacets,
+	type SearchAclSnapshot,
+	type SearchGrant,
+	type SearchHit,
+	type SearchPage,
+} from './scopedFacets';
+
+const scopeKey = 'search-a';
+const file: SearchHit = {
+	kind: 'file', id: 'drive-item', version: 'v2', title: 'Agenda', snippet: 'Discussion topics',
+};
+const transcript: SearchHit = {
+	kind: 'transcript', id: 'meeting-item', version: 'v1', title: 'Weekly review', snippet: 'Budget',
+};
+const hidden: SearchHit = {
+	kind: 'recording', id: 'hidden-id', version: 'v1', title: 'Hidden title', snippet: 'Hidden excerpt',
+};
+const page: SearchPage = { scopeKey, hits: [transcript, hidden, file] };
+
+function grant({ kind, id, version }: SearchHit): SearchGrant {
+	return { kind, id, version, canReadTitle: true, canReadSnippet: true };
+}
+
+const acl: SearchAclSnapshot = {
+	scopeKey, canSearch: true,
+	grants: [
+		grant(file),
+		{ ...grant(transcript), canReadSnippet: false },
+		{ ...grant(hidden), canReadTitle: false },
+	],
+};
+const empty = { rows: [], facets: [] };
+
+describe('projectScopedFacets', () => {
+	it('counts only visible unique rows and keeps authorized search rank', () => {
+		const mixed = { scopeKey, total: 999, hits: [...page.hits, file, { ...file, id: 'unlisted' }] };
+		expect(projectScopedFacets(scopeKey, mixed, acl)).toStrictEqual({
+			rows: [
+				{ key: 'transcript:meeting-item', kind: 'transcript', title: 'Weekly review' },
+				{ key: 'file:drive-item', kind: 'file', title: 'Agenda', snippet: 'Discussion topics' },
+			],
+			facets: [{ kind: 'file', count: 1 }, { kind: 'transcript', count: 1 }],
+		});
+	});
+
+	it('never reads denied text, even to determine whether to include a facet', () => {
+		const denied = {
+			...hidden,
+			get title(): never { throw new Error('Read denied title'); },
+			get snippet(): never { throw new Error('Read denied snippet'); },
+		};
+		const metadata = {
+			...transcript,
+			get snippet(): never { throw new Error('Read denied preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [denied, metadata] }, acl)).toStrictEqual({
+			rows: [{ key: 'transcript:meeting-item', kind: 'transcript', title: 'Weekly review' }],
+			facets: [{ kind: 'transcript', count: 1 }],
+		});
+	});
+
+	it('sorts by descending visible counts then kind regardless of input order', () => {
+		const folder: SearchHit = { ...file, kind: 'folder', title: 'Projects' };
+		const hits = [transcript, folder, file, { ...transcript, id: 'second' }];
+		const grants = hits.map(grant);
+		for (const order of [hits, [...hits].reverse()]) {
+			const result = projectScopedFacets(scopeKey, { scopeKey, hits: order }, { ...acl, grants });
+			expect(result.facets).toStrictEqual([
+				{ kind: 'transcript', count: 2 }, { kind: 'file', count: 1 }, { kind: 'folder', count: 1 },
+			]);
+			expect(result.rows.find((row) => row.kind === 'folder')).toStrictEqual({
+				key: 'folder:drive-item', kind: 'folder', title: 'Projects',
+			});
+		}
+	});
+
+	it('requires an explicit search decision for the active scope and matching page', () => {
+		expect(projectScopedFacets(scopeKey, page)).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, page, null)).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, page, { ...acl, canSearch: false })).toStrictEqual(empty);
+		expect(projectScopedFacets('other', page, acl)).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, page, { ...acl, scopeKey: 'old' })).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, { ...page, scopeKey: 'old' }, acl)).toStrictEqual(empty);
+		expect(projectScopedFacets('', { ...page, scopeKey: '' }, { ...acl, scopeKey: '' })).toStrictEqual(empty);
+	});
+
+	it('rejects ambiguous, stale, missing and wrong-kind decisions', () => {
+		const allow = grant(file);
+		const deny = { ...allow, canReadTitle: false };
+		for (const grants of [
+			[], [allow, deny], [deny, allow], [{ ...allow, version: 'v1' }], [{ ...allow, id: 'other' }],
+			[{ ...allow, kind: 'folder' as const }],
+		]) {
+			expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+		}
+	});
+
+	it('fails closed on malformed snapshots and non-boolean permissions', () => {
+		const malformed: readonly unknown[] = [
+			{}, Object.create(acl), { ...acl, grants: null }, { ...acl, canSearch: 'true' },
+			{ ...acl, grants: [Object.create(grant(file))] },
+			{ ...acl, grants: [null, { ...grant(file), canReadTitle: 1 }] },
+		];
+		for (const snapshot of malformed) {
+			expect(projectScopedFacets(scopeKey, page, snapshot as SearchAclSnapshot)).toStrictEqual(empty);
+		}
+	});
+});
+
+afterEach(() => {
+	cleanup();
+	setLocale('en');
+});
+
+describe('ScopedFacets', () => {
+	it('renders the same DOM for no matches, denied hits, search denial and absent ACLs', async () => {
+		const { container, rerender } = render(ScopedFacets, {
+			scopeKey, page: { scopeKey, hits: [] }, acl,
+		});
+		const baseline = container.innerHTML;
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.empty);
+		expect(screen.queryByRole('group')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		for (const snapshot of [{ ...acl, grants: [] }, { ...acl, canSearch: false }, null]) {
+			await rerender({ page, acl: snapshot });
+			expect(container.innerHTML).toBe(baseline);
+		}
+	});
+
+	it('filters visible rows, resets to all and removes previous content on revocation', async () => {
+		const { container, rerender } = render(ScopedFacets, { scopeKey, page, acl });
+		expect(screen.getByRole('group', { name: 'Filter by type' })).toBeInTheDocument();
+		expect(screen.getAllByRole('button').map((button) => button.textContent?.trim()))
+			.toStrictEqual(['All (2)', 'Files (1)', 'Transcripts (1)']);
+		expect(container.innerHTML).not.toMatch(/hidden|budget|recordings|meeting-item|drive-item/i);
+		const status = screen.getByRole('status');
+		await fireEvent.click(screen.getByRole('button', { name: 'Files (1)' }));
+		expect(screen.getByRole('button', { pressed: true })).toHaveTextContent('Files (1)');
+		expect(screen.getAllByRole('listitem')).toHaveLength(1);
+		expect(screen.getByText('Discussion topics')).toBeInTheDocument();
+		expect(status).toHaveTextContent('Showing 1 result');
+		await fireEvent.click(screen.getByRole('button', { name: 'All (2)' }));
+		expect(screen.getAllByRole('listitem')).toHaveLength(2);
+		await rerender({ acl: { ...acl, grants: [{ ...grant(file), canReadSnippet: false }] } });
+		expect(screen.getByText('Agenda')).toBeInTheDocument();
+		expect(container.innerHTML).not.toMatch(/discussion topics|weekly review|transcripts/i);
+		await rerender({ acl: null });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent(copy.en.empty);
+		expect(container.innerHTML).not.toMatch(/agenda|files|\(1\)/i);
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('renders permitted text literally and clears it when the viewer changes', async () => {
+		const title = '<em>Agenda</em>';
+		const snippet = '<mark>Discussion</mark>';
+		const { container, rerender } = render(ScopedFacets, {
+			scopeKey, page: { scopeKey, hits: [{ ...file, title, snippet }] }, acl,
+		});
+		expect(screen.getByText(title)).toBeInTheDocument();
+		expect(screen.getByText(snippet)).toBeInTheDocument();
+		expect(container.querySelector('em, mark')).toBeNull();
+		await rerender({ scopeKey: 'next-viewer' });
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.empty);
+		expect(container.innerHTML).not.toMatch(/agenda|discussion/i);
+	});
+
+	it('keeps the active filter and localizes labels and neutral guidance on live locale changes', async () => {
+		const { rerender } = render(ScopedFacets, { scopeKey, page, acl });
+		await fireEvent.click(screen.getByRole('button', { name: 'Files (1)' }));
+		for (const language of ['zh', 'de', 'en'] as const) {
+			setLocale(language);
+			await tick();
+			const labels = copy[language];
+			expect(screen.getByRole('region', { name: labels.heading })).toHaveAttribute('lang', language);
+			expect(screen.getByRole('button', { pressed: true })).toHaveTextContent(labels.kinds.file);
+			expect(screen.getByRole('status')).toHaveTextContent(labels.shown('1'));
+		}
+		await rerender({ acl: null });
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('您');
+		setLocale('de');
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent(/\bSie\b/);
+	});
+});

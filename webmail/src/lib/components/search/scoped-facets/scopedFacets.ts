@@ -1,0 +1,102 @@
+const kinds = ['file', 'folder', 'recording', 'transcript'] as const;
+export type SearchKind = (typeof kinds)[number];
+
+interface SearchRef {
+	readonly kind: SearchKind;
+	/** Unique within this kind and scope, including the space or meeting. */
+	readonly id: string;
+	readonly version: string;
+}
+
+export interface SearchHit extends SearchRef {
+	readonly title: string;
+	readonly snippet?: string;
+}
+
+export interface SearchPage {
+	readonly scopeKey: string;
+	readonly hits: readonly SearchHit[];
+}
+
+export interface SearchGrant extends SearchRef {
+	readonly canReadTitle: boolean;
+	readonly canReadSnippet: boolean;
+}
+
+export interface SearchAclSnapshot {
+	readonly scopeKey: string;
+	readonly canSearch: boolean;
+	readonly grants: readonly SearchGrant[];
+}
+
+interface VisibleHit {
+	readonly key: string;
+	readonly kind: SearchKind;
+	readonly title: string;
+	readonly snippet?: string;
+}
+
+interface ScopedResults {
+	readonly rows: readonly VisibleHit[];
+	readonly facets: readonly { kind: SearchKind; count: number }[];
+}
+
+function validKey(value: string): boolean {
+	return typeof value === 'string' && value.length > 0 && value === value.trim();
+}
+
+function itemKey(ref: SearchRef): string | null {
+	if (!ref || !kinds.includes(ref.kind) || !validKey(ref.id)) return null;
+	return `${ref.kind}:${ref.id}`;
+}
+
+function permitted<T extends object>(decision: T, field: keyof T): boolean {
+	return Object.hasOwn(decision, field) && decision[field] === true;
+}
+
+/**
+ * The caller supplies the active scope independently of both responses and
+ * rotates it on viewer, account, query or permission-generation changes.
+ * Grants are current server decisions. This projection only controls display.
+ */
+export function projectScopedFacets(
+	scopeKey: string,
+	page: SearchPage,
+	acl?: SearchAclSnapshot | null,
+): ScopedResults {
+	if (!validKey(scopeKey) || !acl || acl.scopeKey !== scopeKey || !permitted(acl, 'canSearch')
+		|| page.scopeKey !== scopeKey || !Array.isArray(acl.grants) || !Array.isArray(page.hits)) {
+		return { rows: [], facets: [] };
+	}
+
+	// A conflicting decision must never be resolved by grant order.
+	const grants = new Map<string, SearchGrant | null>();
+	for (const grant of acl.grants) {
+		const key = itemKey(grant);
+		if (key) grants.set(key, grants.has(key) ? null : grant);
+	}
+
+	const rows: VisibleHit[] = [];
+	const counts = new Map<SearchKind, number>();
+	for (const hit of page.hits) {
+		const key = itemKey(hit);
+		if (!key) continue;
+		const grant = grants.get(key);
+		if (!grant || !permitted(grant, 'canReadTitle') || !validKey(grant.version) || grant.version !== hit.version) continue;
+		if (typeof hit.title !== 'string' || !hit.title.trim()) continue;
+
+		// Consume each grant once. Never copy raw hits, counts or denied fields.
+		grants.delete(key);
+		const snippet = permitted(grant, 'canReadSnippet') && hit.kind !== 'folder' ? hit.snippet : undefined;
+		rows.push({
+			key, kind: hit.kind, title: hit.title,
+			...(typeof snippet === 'string' && snippet.trim() ? { snippet } : {}),
+		});
+		counts.set(hit.kind, (counts.get(hit.kind) ?? 0) + 1);
+	}
+
+	// Preserve search rank for rows. Equal counts use a locale-independent key.
+	const facets = Array.from(counts, ([kind, count]) => ({ kind, count }));
+	facets.sort((a, b) => b.count - a.count || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+	return { rows, facets };
+}
