@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::eval::{parse_formula, Expr, RefShape, Value, RECALC_EVAL_WORK_BUDGET};
+use crate::eval::{parse_with_bindings, Expr, RefShape, Value, RECALC_EVAL_WORK_BUDGET};
 use crate::formula::normalize_formula;
 use crate::model::MAX_FORMULA_CHARS;
 use crate::recalc::{self, RecalcMode};
@@ -190,7 +190,17 @@ impl LimitProfile {
             text.chars().count(),
             self.max_formula_chars.min(MAX_FORMULA_CHARS),
         )?;
-        let expression = parse_formula(text).map_err(|message| {
+        // Only INDIRECT with a text literal can lose a call during binding.
+        // Check the authored tree first when that fold is possible, then
+        // validate and retain the bound references for the dependency graph.
+        if text.contains('"') && text.contains('(') {
+            self.parse_checked(text, false)?;
+        }
+        self.parse_checked(text, true)
+    }
+
+    fn parse_checked(&self, text: &str, bind_calls: bool) -> Result<(Expr, usize), RecalcError> {
+        let expression = parse_with_bindings(text, bind_calls).map_err(|message| {
             // The C02 parser also has a hard expression-stack guard, which
             // can reject input before an AST is available for inspection.
             if message.starts_with("formula nesting exceeds ") {
@@ -288,6 +298,8 @@ impl Workbook {
     /// diagnostics also leave the previous caches intact. Cancellation is
     /// cooperative during graph construction, between bounded evaluator
     /// calls and during result staging, with a final check before publication.
+    /// Publishing formula results invalidates chart snapshots. Refresh them
+    /// with [Self::recalculate_incremental] before saving a charted workbook.
     pub fn recalculate_with_limits(
         &mut self,
         mode: RecalcMode,
@@ -313,6 +325,11 @@ impl Workbook {
             ..RecalcRun::default()
         };
         let result = recalc::run_controlled(self, mode, &mut run);
+        // Chart projection is outside the controlled work budget. Withhold
+        // old snapshots in the same exclusive borrow as formula publication.
+        if result.as_ref().is_ok_and(|report| report.recalculated > 0) {
+            self.invalidate_charts();
+        }
         run.telemetry.elapsed = run.start.elapsed();
         if let Err(RecalcError::Cancelled(reason)) = &result {
             run.telemetry.cancellation_reason = Some(*reason);
@@ -453,9 +470,7 @@ impl RecalcRun<'_> {
 
     pub(crate) fn parse(&mut self, text: &str) -> Result<Option<Expr>, RecalcError> {
         let Some(profile) = self.profile else {
-            return Ok(
-                crate::eval::parse_with_bindings(text, self.comparison_shapes.is_none()).ok(),
-            );
+            return Ok(parse_with_bindings(text, self.comparison_shapes.is_none()).ok());
         };
         self.poll()?;
         let (expr, bytes) = profile.parse(text)?;
@@ -527,6 +542,113 @@ impl RecalcRun<'_> {
                 anchor.column().saturating_add(columns.saturating_sub(1)),
             )?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::charts::{ChartDefinition, ChartRange, ChartSeries, ChartSource, SeriesName};
+    use crate::{ExcelDate, VolatileContext};
+
+    #[test]
+    fn controlled_publication_withholds_stale_volatile_charts() -> crate::Result<()> {
+        let mut book = Workbook::with_sheet_name("Data")?;
+        let source = CellAddr::from_a1("B1")?;
+        book.set_volatile_context(VolatileContext::fixed(ExcelDate::from_ymd(2024, 6, 15)?, 7))?;
+        book.set_cell_value(0, CellAddr::from_a1("A1")?, CellValue::Number(1.0))?;
+        book.set_formula(0, source, "RAND()")?;
+        book.add_chart(ChartDefinition::new(
+            "Samples",
+            "Data",
+            CellAddr::from_a1("D1")?,
+            ChartSource::Ranges(vec![ChartSeries {
+                name: SeriesName::Literal("Draw".into()),
+                categories: ChartRange::parse("Data!A1")?,
+                values: ChartRange::parse("Data!B1")?,
+            }]),
+        ))?;
+        book.recalculate()?;
+        let profile = LimitProfile::default();
+        for mode in [RecalcMode::Incremental, RecalcMode::Full] {
+            let previous = book.effective_value(0, source).cloned();
+            let snapshot = book.charts()[0].current().cloned();
+            assert!(snapshot.is_some());
+
+            let cancel = CancelToken::new();
+            let stopped =
+                book.recalculate_with_progress(mode, &profile, &cancel, |_| cancel.cancel());
+            assert_eq!(
+                stopped.result,
+                Err(RecalcError::Cancelled(CancelReason::Requested))
+            );
+            assert_eq!(book.effective_value(0, source), previous.as_ref());
+            assert_eq!(book.charts()[0].current(), snapshot.as_ref());
+
+            book.recalculate_with_limits(mode, &profile, &CancelToken::new())
+                .result?;
+            assert_ne!(book.effective_value(0, source), previous.as_ref());
+            assert!(book.charts()[0].current().is_none());
+            assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+            book.recalculate_incremental()?;
+            assert!(!book.to_bytes()?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn literal_indirect_checks_authored_calls_and_bound_grid() -> crate::Result<()> {
+        let profile = LimitProfile {
+            max_nesting_depth: 2,
+            max_arguments: 2,
+            max_rows: 1,
+            ..LimitProfile::default()
+        };
+        let formula = r#"=SUM(iNdIrEcT("A1",))"#;
+        profile.check_formula(formula)?;
+        let mut book = Workbook::new();
+        let target = CellAddr::from_a1("B1")?;
+        book.set_cell_value(0, CellAddr::from_a1("A1")?, CellValue::Number(7.0))?;
+        book.set_formula(0, target, formula)?;
+        let token = CancelToken::new();
+        for (limits, expected) in [
+            (
+                LimitProfile {
+                    max_nesting_depth: 1,
+                    ..profile
+                },
+                LimitKind::NestingDepth,
+            ),
+            (
+                LimitProfile {
+                    max_arguments: 1,
+                    ..profile
+                },
+                LimitKind::Arguments,
+            ),
+        ] {
+            assert!(matches!(
+                limits.check_formula(formula),
+                Err(RecalcError::LimitExceeded { kind, .. }) if kind == expected
+            ));
+            let refused = book.recalculate_with_limits(RecalcMode::Full, &limits, &token);
+            assert!(matches!(
+                refused.result,
+                Err(RecalcError::LimitExceeded { kind, .. }) if kind == expected
+            ));
+            assert_eq!(refused.telemetry.evaluations, 0);
+        }
+        assert!(matches!(
+            profile.check_formula(r#"=INDIRECT("A2")"#),
+            Err(RecalcError::LimitExceeded {
+                kind: LimitKind::Rows,
+                ..
+            })
+        ));
+        book.recalculate_with_limits(RecalcMode::Full, &profile, &token)
+            .result?;
+        assert_eq!(book.effective_value(0, target), Some(&CellValue::Number(7.0)));
         Ok(())
     }
 }
