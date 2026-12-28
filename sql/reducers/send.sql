@@ -43,6 +43,7 @@ DECLARE
   v_mailbox       RECORD;
   v_sent_folder   BIGINT;
   v_sent_bytes    BIGINT;
+  v_sent_exists   BOOLEAN := TRUE;
   v_message_id    BIGINT;
   v_rcpts         TEXT[];
   v_rcpt          TEXT;
@@ -415,6 +416,7 @@ BEGIN
     FROM messages WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
     IF NOT FOUND THEN
       -- A discard action removed the copy before it consumed storage.
+      v_sent_exists := FALSE;
       v_sent_bytes := 0;
     END IF;
   END IF;
@@ -455,7 +457,7 @@ BEGIN
   END IF;
 
   -- 5c. Tag retention.
-  IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true' THEN
+  IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true' AND v_sent_exists THEN
     PERFORM tag_retention(v_message_id, now()::TIMESTAMPTZ, p_mailbox_id);
   END IF;
 
