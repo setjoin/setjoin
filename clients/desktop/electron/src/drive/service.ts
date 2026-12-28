@@ -307,8 +307,16 @@ export class MirrorService {
 	async openLocalOffice(spaceId: number, nodeId: number, appId: LocalOfficeAppId): Promise<void> {
 		const rt = this.spaces.get(spaceId);
 		if (!rt || !this.index) throw new Error('office-local: space is not mirrored');
+		const { token, serverOrigin } = this;
+		if (!token || this.vaultLocked) throw new Error('office-local: authorization is unavailable');
+		const assertActive = () => {
+			if (this.shutdown.signal.aborted || this.vaultLocked || this.token !== token ||
+				this.serverOrigin !== serverOrigin || this.spaces.get(spaceId) !== rt) {
+				throw new Error('office-local: mirror or session changed during open');
+			}
+		};
 		const mirror = await this.index.getMirror(nodeId);
-		if (!mirror || mirror.spaceId !== spaceId || !isOfficeEditPath(mirror.relPath)) {
+		if (!mirror || mirror.spaceId !== spaceId || mirror.materializedOfVersion !== null || !isOfficeEditPath(mirror.relPath)) {
 			throw new Error('office-local: file is not an editable mirrored Office file');
 		}
 		const absolute = path.resolve(rt.root, mirror.relPath);
@@ -316,18 +324,50 @@ export class MirrorService {
 		if (relative === '' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
 			throw new Error('office-local: resolved path escapes the mirror root');
 		}
-		const stat = await fsp.lstat(absolute);
-		if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('office-local: path is not a regular file');
-		if (!this.token) throw new Error('office-local: authorization is unavailable');
+		const stat = await fsp.lstat(absolute).catch(() => null);
+		if (!stat?.isFile() || stat.isSymbolicLink()) throw new Error('office-local: path is not a regular file');
+		assertActive();
 		const auth = await this.fetch(
-			`${this.serverOrigin}/api/drive/files/${nodeId}/office/local-open`,
+			`${serverOrigin}/api/drive/files/${nodeId}/office/local-open`,
 			{
 				method: 'POST',
-				headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
+				headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
 				body: JSON.stringify({ appId, deviceId: this.deps.deviceLabel }),
 			},
 		);
 		if (!auth.ok) throw new Error(`office-local: authorization failed (${auth.status})`);
+		const approval: { accepted?: unknown; baseVersionId?: unknown } | null = await auth.json().catch(() => null);
+		if (approval?.accepted !== true || typeof approval.baseVersionId !== 'number' ||
+			!Number.isSafeInteger(approval.baseVersionId) || approval.baseVersionId < 1) {
+			throw new Error('office-local: invalid authorization response');
+		}
+		if (approval.baseVersionId !== mirror.baseVersionId) {
+			throw new Error('office-local: mirrored version is stale; sync before opening');
+		}
+
+		// Never refresh over a pending local edit. Check the file across both
+		// authorization and hashing, then confirm sync still maps it to this base.
+		const assertUnchanged = async () => {
+			const now = await fsp.lstat(absolute).catch(() => null);
+			if (!now?.isFile() || now.dev !== stat.dev || now.ino !== stat.ino || now.size !== stat.size ||
+				now.mtimeMs !== stat.mtimeMs || now.ctimeMs !== stat.ctimeMs) {
+				throw new Error('office-local: file changed during open');
+			}
+		};
+		await assertUnchanged();
+		assertActive();
+		const manifest = await rt.mirror.readManifestAtPath(mirror.relPath);
+		if (!manifest || manifest.contentSha256 !== mirror.diskSha256 || manifest.size !== mirror.diskSize) {
+			throw new Error('office-local: local content differs from the synced version');
+		}
+		await assertUnchanged();
+		const current = await this.index.getMirror(nodeId);
+		assertActive();
+		if (!current || current.spaceId !== spaceId || current.relPath !== mirror.relPath ||
+			current.baseVersionId !== approval.baseVersionId || current.materializedOfVersion !== null ||
+			current.diskSha256 !== manifest.contentSha256 || current.diskSize !== manifest.size) {
+			throw new Error('office-local: mirror changed during open');
+		}
 		if (!this.deps.localOffice) throw new Error('office-local: launcher is unavailable');
 		await this.deps.localOffice.open(appId, absolute);
 	}
