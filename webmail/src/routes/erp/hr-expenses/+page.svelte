@@ -54,7 +54,7 @@
 		// Track field changes on Svelte state proxies without invoking an accessor.
 		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
 		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? desc.value : undefined;
+		return desc && 'value' in desc ? source[key] : undefined;
 	}
 
 	function withOwnFields<T extends object>(value: T | null | undefined, ...fields: (keyof T)[]): T | null {
@@ -78,12 +78,14 @@
 	});
 	const snapshot = $derived(enabled ? withOwnFields(own(data, 'snapshot'), 'scopeKey', 'employees') : null);
 
+	// Standalone previews are valid, but a partial company or identity switch invalidates both drafts.
+	const previewsAgree = $derived(!context || !scope ||
+		(context.companyId === scope.companyId && context.requesterId === scope.identityId));
+
 	// A directory key belongs to one CompanyTx. Keep only its binding, never employee rows.
 	const directoryOwners = new SvelteMap<string, string>();
 	const directoryOwner = $derived.by(() => {
-		if (context && scope && (context.companyId !== scope.companyId || context.requesterId !== scope.identityId)) {
-			return null;
-		}
+		if (!previewsAgree) return null;
 		return JSON.stringify([context?.tenantId, context?.companyId ?? scope?.companyId,
 			context?.requesterId ?? scope?.identityId, scope?.scopeKey, scope?.capabilityKey]);
 	});
@@ -172,8 +174,8 @@
 			</section>
 		{/if}
 		<HrLeavePreview enabled snapshot={directory} />
-		<ExpenseClaimPreview enabled {context} />
-		<ProjectTimesheets enabled {scope} {project} />
+		<ExpenseClaimPreview enabled context={previewsAgree ? context : null} />
+		<ProjectTimesheets enabled scope={previewsAgree ? scope : null} project={previewsAgree ? project : null} />
 	</div>
 {/if}
 

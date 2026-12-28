@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { V034RequestError, type createV034Phase2Client, type V034Request } from '$lib/api/erp/v034Phase2';
 import { setLocale } from '$lib/i18n';
@@ -53,6 +54,21 @@ describe('HR expenses live client', () => {
 			expect(container.textContent).toBe('');
 		}
 		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it('tracks in-place changes to an own data flag through the proxy read', async () => {
+		const flags = new SvelteMap([['enabled', true]]);
+		class HostData { enabled = true; }
+		const input = new Proxy(new HostData(), {
+			get(target, key, receiver) {
+				return key === 'enabled' ? flags.get(key) : Reflect.get(target, key, receiver);
+			}
+		});
+		const { container } = render(Page, { props: { data: input } });
+		expect(screen.getByRole('region', { name: 'Project timesheet' })).toBeVisible();
+		flags.set('enabled', false);
+		await tick();
+		expect(container.childElementCount).toBe(0);
 	});
 
 	it('never evaluates inherited flags or accessors to decide whether to opt in', async () => {
@@ -188,6 +204,41 @@ describe('HR expenses live client', () => {
 		await tick();
 		expect(options?.stillCurrent?.()).toBe(false);
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 812');
+	});
+
+	it.each([
+		{ first: 'context.companyId', change: { context: { ...data.context, companyId: '23' } } },
+		{ first: 'scope.companyId', change: { scope: { ...data.scope, companyId: '23' } } },
+		{ first: 'context.requesterId', change: { context: { ...data.context, requesterId: 'other' } } },
+		{ first: 'scope.identityId', change: { scope: { ...data.scope, identityId: 'other' } } }
+	])('clears both preview drafts when $first changes first', async ({ change }) => {
+		const project = {
+			id: 'project', name: 'Planning',
+			tasks: [{ available: true, id: 'review', projectId: 'project', title: 'Review plan' }]
+		} as const;
+		const original = { ...data, project };
+		const { rerender } = render(Page, { props: { data: original } });
+		await fireEvent.input(screen.getByLabelText('Business purpose'), { target: { value: 'Travel' } });
+		await fireEvent.change(screen.getByLabelText('NoteSet task'), { target: { value: 'review' } });
+		await fireEvent.input(screen.getByLabelText('Hours worked'), { target: { value: '7.5' } });
+		expect(screen.getByLabelText('Business purpose')).toHaveValue('Travel');
+		expect(screen.getByLabelText('NoteSet task')).toHaveValue('review');
+		expect(screen.getByLabelText('Hours worked')).toHaveValue('7.5');
+
+		await rerender({ data: { ...original, ...change } });
+		expect(screen.getByText('Expense claims are unavailable for this company.')).toBeVisible();
+		expect(screen.getByText('No project is available.')).toBeVisible();
+		expect(screen.queryByText(project.name)).toBeNull();
+		expect(screen.queryByLabelText('Business purpose')).toBeNull();
+		expect(screen.queryByLabelText('NoteSet task')).toBeNull();
+		expect(screen.queryByLabelText('Hours worked')).toBeNull();
+
+		// Even rolling back to the original scope must not restore either draft.
+		await rerender({ data: original });
+		expect(screen.getByLabelText('Business purpose')).toHaveValue('');
+		expect(screen.getByLabelText('NoteSet task')).toHaveValue('');
+		expect(screen.getByLabelText('Hours worked')).toHaveValue('');
+		expect(prepare).not.toHaveBeenCalled();
 	});
 
 	it('rejects a copied directory in local preview until the new company supplies a fresh key', async () => {
