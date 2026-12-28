@@ -329,7 +329,8 @@ mod tests {
 
     fn sealed(g: Grant, pdf: &[u8]) -> EnvelopeSlot {
         let mut slot = EnvelopeSlot::default();
-        slot.wrap_signed_pdf(access(g), &key(), KEY_ID, pdf).unwrap();
+        slot.wrap_signed_pdf(access(g), &key(), KEY_ID, pdf)
+            .unwrap();
         slot
     }
 
@@ -542,7 +543,11 @@ mod tests {
     #[test]
     fn p01_rejection_blocks_wrap_and_authenticated_open() {
         let key = key();
-        for invalid in [b"not a pdf".as_slice(), b"%PDF-1.7\n/Sig", b"%PDF-1.8\n%%EOF"] {
+        for invalid in [
+            b"not a pdf".as_slice(),
+            b"%PDF-1.7\n/Sig",
+            b"%PDF-1.8\n%%EOF",
+        ] {
             let g = grant(invalid);
             let mut slot = EnvelopeSlot::default();
             assert_eq!(
