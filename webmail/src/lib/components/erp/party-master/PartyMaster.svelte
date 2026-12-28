@@ -32,9 +32,7 @@
 {#if enabled === true}
 	<section lang={$locale} aria-label={copy[$locale].title}>
 		{#if canAccess && party && sequence && inCompany(companyId, party) && inCompany(companyId, sequence)}
-			{#key sequence.series}
-				<PartyForm {companyId} {identityId} {party} {sequence} />
-			{/key}
+			<PartyForm {companyId} {identityId} {party} {sequence} />
 		{:else}
 			<p role="status" aria-live="polite">{copy[$locale].unavailable}</p>
 		{/if}

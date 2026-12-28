@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Button, Card, Checkbox, Input } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
@@ -26,7 +27,8 @@
 
 	const statusId = $props.id();
 	let previous = $state<PreviewStep | null>(null);
-	let highestIssued = $state(0);
+	const highestBySeries = new SvelteMap<string, number>();
+	const highestIssued = $derived(highestBySeries.get(sequence.series) ?? 0);
 
 	// Access loss unmounts the form. A direct switch between authorized owners
 	// must also discard every override, even when the host retains the records.
@@ -40,14 +42,16 @@
 			vendor = party.vendor;
 			employee = party.employee;
 			previous = null;
-			highestIssued = validSequence(sequence) ? sequence.lastNumber : 0;
+			highestBySeries.clear();
+			if (validSequence(sequence)) highestBySeries.set(sequence.series, sequence.lastNumber);
 		});
 	});
 
-	// Observe snapshots independently of clicks and draft validation.
+	// Observe snapshots independently of clicks, draft validation, and invalid series.
 	$effect.pre(() => {
-		if (validSequence(sequence) && sequence.lastNumber > highestIssued) {
-			highestIssued = sequence.lastNumber;
+		if (validSequence(sequence)) {
+			const seen = highestBySeries.get(sequence.series) ?? 0;
+			if (sequence.lastNumber > seen) highestBySeries.set(sequence.series, sequence.lastNumber);
 		}
 	});
 
