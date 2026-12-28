@@ -22,7 +22,8 @@ use setjoin_contracts::{
 };
 use setjoin_http_wire::{
     autodiscover, autodiscover_conformance::is_v2_path, autodiscover_mobile_config as profile,
-    mapi_nspi::DirectoryPrincipal, oab_binpatch::Scope, response,
+    mapi_nspi::DirectoryPrincipal, oab_binpatch::Scope, oab_manifest_verifier::CachedBook,
+    response,
 };
 use setjoin_mailboxes::oab_v4::AddressList;
 use std::time::SystemTime;
@@ -35,7 +36,7 @@ pub struct PublishedBook<'a> {
 
 impl<'a> PublishedBook<'a> {
     pub fn new(tenant_id: i64, list: &'a AddressList<'a>) -> Self {
-        Self::publish(tenant_id, list, None)
+        Self::publish(tenant_id, list, None, None)
     }
 
     /// Retire all deltas together. After the deadline the same Full remains
@@ -45,16 +46,34 @@ impl<'a> PublishedBook<'a> {
         list: &'a AddressList<'a>,
         expires: SystemTime,
     ) -> Self {
-        Self::publish(tenant_id, list, Some(expires))
+        Self::publish(tenant_id, list, None, Some(expires))
     }
 
-    fn publish(tenant_id: i64, list: &'a AddressList<'a>, expires: Option<SystemTime>) -> Self {
+    /// Verify the first Diff against its previously verified, decoded parent.
+    /// Resolve the tenant and list independently of the cache. Publication
+    /// borrows the parent only during replay and never serves it. An optional
+    /// deadline retires the entire chain just as in `with_diff_expiry`.
+    pub fn with_retained_parent(
+        tenant_id: i64,
+        list: &'a AddressList<'a>,
+        parent: CachedBook<'_>,
+        expires: Option<SystemTime>,
+    ) -> Self {
+        Self::publish(tenant_id, list, Some(parent), expires)
+    }
+
+    fn publish(
+        tenant_id: i64,
+        list: &'a AddressList<'a>,
+        parent: Option<CachedBook<'_>>,
+        expires: Option<SystemTime>,
+    ) -> Self {
         let scope = Scope {
             tenant_id,
             abp_id: list.abp_id,
         };
         Self {
-            handler: OabHandler::scoped(scope, list, expires),
+            handler: OabHandler::scoped(scope, list, parent, expires),
         }
     }
 

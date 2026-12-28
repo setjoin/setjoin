@@ -2,8 +2,8 @@
 //! download envelopes have different versions. Sequence numbers live in
 //! oab.xml, independently of the decoded header's serial.
 //!
-//! Header parsers check framing. Publication also replays the bounded subset
-//! emitted here (stored Full blocks and literal or reference LZXD frames).
+//! Header parsers check framing. Publication checks every stored Full block's
+//! CRC and replays the literal or reference LZXD frames emitted here.
 //! A chain requiring an unavailable reference must fall back to Full.
 #![forbid(unsafe_code)]
 
@@ -524,6 +524,38 @@ fn escape(value: &str) -> Result<String, Error> {
     Ok(out)
 }
 
+// Match the HTTP basename and wire manifest checks for both Full and Diff.
+// Fold case for reserved names and duplicates, preserving the original in XML.
+fn filename_key(name: &str) -> Result<String, Error> {
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.&'".contains(&b))
+    {
+        return Err(Error::InvalidFileName);
+    }
+    let key = name.to_ascii_lowercase();
+    let stem = key.split_once('.').map_or(key.as_str(), |(stem, _)| stem);
+    if key == "oab.xml"
+        || matches!(
+            stem.as_bytes(),
+            b"con"
+                | b"prn"
+                | b"aux"
+                | b"nul"
+                | [b'c', b'o', b'm', b'0'..=b'9']
+                | [b'l', b'p', b't', b'0'..=b'9']
+        )
+    {
+        return Err(Error::InvalidFileName);
+    }
+    Ok(key)
+}
+
 fn append_download(
     xml: &mut String,
     tag: &str,
@@ -580,16 +612,7 @@ fn manifest(
         budget = budget
             .checked_sub(file.bytes.len())
             .ok_or(Error::LimitExceeded)?;
-        let name = file.filename;
-        if name.is_empty()
-            || name.len() > 255
-            || name.starts_with('.')
-            || name.ends_with('.')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.&'".contains(&b))
-            || !names.insert(name.to_ascii_lowercase())
-        {
+        if !names.insert(filename_key(file.filename)?) {
             return Err(Error::InvalidFileName);
         }
     }
@@ -611,7 +634,12 @@ fn manifest(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<OAB>\n  <OAL id=\"{}\" dn=\"{}\" name=\"{}\">\n",
         escape(list.id)?, escape(list.dn)?, escape(list.name)?
     );
-    let full = parse_lzx_header(list.full.bytes)?;
+    let full = read_full(list.full.bytes, |block| {
+        if block.stored && crc(block.payload) != block.crc {
+            return Err(Error::BrokenChain);
+        }
+        Ok(())
+    })?;
     let sizes = verify_chain(list, full, retained.map(|(_, base)| base))?;
     append_download(&mut xml, "Full", &list.full, full.target_size)?;
     for (diff, size) in list.diffs.iter().zip(sizes) {
@@ -675,7 +703,7 @@ fn verify_chain(
     }
     let mut target = staged.as_deref().ok_or(Error::BrokenChain)?;
     read_full(list.full.bytes, |block| {
-        if !block.stored || crc(block.payload) != block.crc {
+        if !block.stored {
             return Err(Error::BrokenChain);
         }
         target = target
@@ -693,7 +721,7 @@ fn verify_chain(
 mod tests {
     use super::*;
 
-    use setjoin_http_wire::oab_binpatch::Scope;
+    use setjoin_http_wire::{oab_binpatch::Scope, oab_manifest_verifier::verify_manifest};
 
     const SCOPE: Scope = Scope {
         tenant_id: 5,
@@ -790,6 +818,39 @@ mod tests {
             "SHA=\"05BD52B68F9BEFAE49B98F981E7CD0B194898937A9C3E1F667265FCE8308DABE\">a&amp;b.binpatch</Diff>\n",
             "  </OAL>\n</OAB>\n"
         ));
+    }
+
+    #[test]
+    fn publication_rejects_bad_stored_crc_even_on_full_only_retry() {
+        let mut full = FULL;
+        full[7] = 0;
+        let bytes = words(&full);
+        let patch = literal_diff();
+        let diffs = [download("3.binpatch", &patch)];
+        assert!(parse_lzx_header(&bytes).is_ok());
+        assert_eq!(
+            build_manifest(7, &list(&bytes, &diffs)),
+            Err(Error::BrokenChain)
+        );
+        assert_eq!(
+            build_manifest(7, &list(&bytes, &[])),
+            Err(Error::BrokenChain)
+        );
+    }
+
+    #[test]
+    fn full_only_checks_stored_blocks_after_the_decoded_header() {
+        let mut decoded = words(&[32, 7, 0]);
+        decoded.resize(FRAME_BYTES + 1, 0);
+        let mut full = generate_revision(ACTIVE, "abc", 3, &decoded, None)
+            .unwrap()
+            .full;
+        assert!(build_manifest(7, &list(&full, &[])).is_ok());
+        *full.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            build_manifest(7, &list(&full, &[])),
+            Err(Error::BrokenChain)
+        );
     }
 
     #[test]
@@ -906,6 +967,44 @@ mod tests {
         oal.abp_id = 0;
         oal.full.abp_id = 0;
         assert_eq!(build_manifest(0, &oal), Err(Error::WrongPolicy));
+    }
+
+    #[test]
+    fn full_and_diff_names_follow_the_wire_manifest_rules() {
+        let full = words(&FULL);
+        let patch = literal_diff();
+        for name in [
+            "a..b",
+            "oab.xml",
+            "OaB.XML",
+            "CON.lzx",
+            "prn",
+            "Aux.v4.lzx",
+            "NUL",
+            "com0",
+            "Com9.binpatch",
+            "LPT0.lzx",
+            "lpt9",
+        ] {
+            let mut book = list(&full, &[]);
+            book.full.filename = name;
+            assert_eq!(
+                build_manifest(7, &book),
+                Err(Error::InvalidFileName),
+                "{name}"
+            );
+            let diffs = [download(name, &patch)];
+            assert_eq!(
+                build_manifest(7, &list(&full, &diffs)),
+                Err(Error::InvalidFileName),
+                "{name}"
+            );
+        }
+        let diffs = [download("Com10.binpatch", &patch)];
+        let mut book = list(&full, &diffs);
+        book.full.filename = "Console.v4.lzx";
+        let xml = build_manifest(7, &book).unwrap();
+        assert!(verify_manifest(xml.as_bytes(), SCOPE, ACTIVE).is_ok());
     }
 
     #[test]

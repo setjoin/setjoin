@@ -370,7 +370,7 @@ async fn mailbox_principal(kind: Principal) -> MailboxPrincipal {
 
 fn book() -> &'static AddressList<'static> {
     static BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-        [3_u32, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4]
+        [3_u32, 1, 32, 16, 0, 16, 16, 0x332b_b191, 32, 7, 1, 4]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect()

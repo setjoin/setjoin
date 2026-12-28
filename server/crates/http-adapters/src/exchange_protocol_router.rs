@@ -1283,7 +1283,7 @@ mod tests {
 
     #[tokio::test]
     async fn oab_passes_one_exact_filename_and_the_live_policy() {
-        let bytes: Vec<_> = [3_u32, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4]
+        let bytes: Vec<_> = [3_u32, 1, 32, 16, 0, 16, 16, 0x332b_b191, 32, 7, 1, 4]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
