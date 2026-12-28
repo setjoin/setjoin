@@ -3,7 +3,7 @@ export interface BankTransaction {
 	readonly externalId: string;
 	readonly bookingDate: string;
 	readonly currency: string;
-	readonly amountMinor: number;
+	readonly amountMinor: bigint;
 }
 
 export interface BankFeed {
@@ -16,7 +16,26 @@ export interface BankFeed {
 	readonly transactions: readonly BankTransaction[];
 }
 
+/** Match the snapshot's provenance against the live session, even when account IDs repeat. */
+export interface BankFeedScope {
+	readonly companyId: string;
+	readonly identityId: string;
+	readonly capabilityId: string;
+	/** Opaque grant generation. Rotate on reauthorization. */
+	readonly scopeId: string;
+}
+
+export interface BankFeedAccess extends BankFeedScope {
+	readonly canPreview: boolean;
+}
+
+export interface BankFeedRevocation {
+	readonly status: 'revoked';
+}
+
 export interface BankFeedSnapshot {
+	readonly status: 'available';
+	readonly scope: BankFeedScope;
 	/** UTC instant ending in Z, used for deterministic freshness checks during SSR. */
 	readonly asOf: string;
 	/** Last closed booking day (YYYY-MM-DD). Only explicit null means no lock. */
@@ -25,6 +44,7 @@ export interface BankFeedSnapshot {
 }
 
 export interface BankFeedPreview {
+	readonly scope: BankFeedScope;
 	readonly accountId: string;
 	readonly transactionIds: readonly string[];
 }
@@ -77,7 +97,7 @@ function checkFeed(feed: BankFeed, asOf: number, lockDate: string | null) {
 	const rows = feed.transactions.map(({ externalId, currency, amountMinor, bookingDate }) => {
 		const blockers: Blocker[] = [];
 		const day = validDay(bookingDate) ? Date.parse(bookingDate) : null;
-		const amount = Number.isSafeInteger(amountMinor) ? amountMinor : null;
+		const amount = typeof amountMinor === 'bigint' ? amountMinor : null;
 		if (!validId(externalId) || day === null || amount === null) blockers.push('invalid');
 		if (currency !== feed.currency) blockers.push('currencyMismatch');
 		if (duplicates.has(externalId)) blockers.push('duplicate');
@@ -93,9 +113,17 @@ function checkFeed(feed: BankFeed, asOf: number, lockDate: string | null) {
 	};
 }
 
-/** Fail closed on an ambiguous account, missing history, or invalid snapshot fence. */
-export function validateBankFeeds(snapshot: BankFeedSnapshot | null) {
-	if (!snapshot) return null;
+/** Never inspect financial fields until the current grant matches the snapshot. */
+export function validateBankFeeds(
+	snapshot: BankFeedSnapshot | BankFeedRevocation | null,
+	access: BankFeedAccess | null
+) {
+	if (access?.canPreview !== true || snapshot?.status !== 'available' || !snapshot.scope) return null;
+	const { companyId, identityId, capabilityId, scopeId } = snapshot.scope;
+	if (!validId(companyId) || companyId !== access.companyId ||
+		!validId(identityId) || identityId !== access.identityId ||
+		!validId(capabilityId) || capabilityId !== access.capabilityId ||
+		!validId(scopeId) || scopeId !== access.scopeId) return null;
 	const { asOf, lockDate } = snapshot;
 	const time = utcTime(asOf);
 	if (!Array.isArray(snapshot.feeds) || !Number.isFinite(time) ||
@@ -116,5 +144,8 @@ export function validateBankFeeds(snapshot: BankFeedSnapshot | null) {
 		if (!result) return null;
 		feeds.push(result);
 	}
-	return { asOf: time, lockDate: lockDate === null ? null : Date.parse(lockDate), feeds };
+	return {
+		scope: { companyId, identityId, capabilityId, scopeId },
+		asOf: time, lockDate: lockDate === null ? null : Date.parse(lockDate), feeds
+	};
 }

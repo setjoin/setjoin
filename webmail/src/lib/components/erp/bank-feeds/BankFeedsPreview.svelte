@@ -3,23 +3,45 @@
 <script lang="ts">
 	import { Badge, Button, Card, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
-	import { validateBankFeeds, type BankFeedPreview, type BankFeedSnapshot } from './bankFeeds';
+	import {
+		validateBankFeeds, type BankFeedAccess, type BankFeedPreview,
+		type BankFeedRevocation, type BankFeedSnapshot
+	} from './bankFeeds';
 	import { copy } from './copy';
 
 	let {
 		enabled = false,
+		access = null,
 		snapshot = null,
 		onPreview
 	}: {
 		enabled?: boolean;
-		snapshot?: BankFeedSnapshot | null;
+		access?: BankFeedAccess | null;
+		snapshot?: BankFeedSnapshot | BankFeedRevocation | null;
 		/** Optional read-only observer. Never a posting or bank sync command. */
 		onPreview?: (preview: BankFeedPreview) => void | Promise<void>;
 	} = $props();
 
-	const report = $derived(enabled === true ? validateBankFeeds(snapshot) : null);
-	let accountId = $derived(report?.feeds[0]?.accountId ?? '');
-	const active = $derived(report?.feeds.find((feed) => feed.accountId === accountId));
+	const report = $derived(enabled === true ? validateBankFeeds(snapshot, access) : null);
+	let accountId = $state('');
+	let phase = $state<'review' | 'pending' | 'preview' | 'error'>('review');
+	let generation = 0;
+
+	function resetPreview() {
+		generation++;
+		phase = 'review';
+	}
+
+	// Every verified snapshot has a fresh projection, including a simultaneous
+	// grant and snapshot change with identical account IDs.
+	$effect.pre(() => {
+		accountId = report?.feeds[0]?.accountId ?? '';
+		resetPreview();
+	});
+
+	const active = $derived(accountId
+		? report?.feeds.find((feed) => feed.accountId === accountId)
+		: report?.feeds[0]);
 	const display = $derived({
 		labels: copy[$locale],
 		day: new Intl.DateTimeFormat(localeCode(), { timeZone: 'UTC', dateStyle: 'medium' }),
@@ -35,46 +57,43 @@
 		label: `${feed.name} · ${feed.currency} · ${labels[feed.health]}`
 	})) ?? []);
 
-	// Keep minor units exact even near the safe integer limit, including negative subunits.
 	function currencyFormatter(currency: string) {
 		const format = new Intl.NumberFormat(localeCode(), {
 			style: 'currency', currency, currencyDisplay: 'code'
 		});
 		const digits = format.resolvedOptions().maximumFractionDigits ?? 0;
-		const scale = 10 ** digits;
-		return (minor: number) => {
-			const fraction = String(Math.abs(minor) % scale).padStart(digits, '0');
-			return format.formatToParts(Math.trunc(minor / scale))
+		const scale = 10n ** BigInt(digits);
+		return (minor: bigint) => {
+			const whole = minor / scale;
+			const fraction = ((minor < 0n ? -minor : minor) % scale).toString().padStart(digits, '0');
+			// BigInt has no negative zero. Give Intl the sign for amounts such as -0.01.
+			return format.formatToParts(minor < 0n && whole === 0n ? -0 : whole)
 				.map((part) => part.type === 'fraction' ? fraction : part.value).join('');
 		};
 	}
 
-	function previewState() {
-		const state = $state<{ phase: 'review' | 'pending' | 'preview' | 'error' }>({ phase: 'review' });
-		return state;
-	}
-
-	// Replacing the snapshot or switching accounts retires even an in-flight preview.
-	const view = $derived(active && previewState());
-	const previewing = $derived(view?.phase === 'preview');
+	const previewing = $derived(phase === 'preview');
 	const rows = $derived(previewing ? active?.rows.filter((row) => row.eligible) : active?.rows);
 
 	async function togglePreview() {
-		const current = view;
+		const current = report;
 		const feed = active;
-		if (!current || !feed?.eligibleIds.length || current.phase === 'pending') return;
-		if (current.phase === 'preview') {
-			current.phase = 'review';
+		if (!current || !feed?.eligibleIds.length || phase === 'pending') return;
+		if (phase === 'preview') {
+			phase = 'review';
 			return;
 		}
 
-		const selection = { accountId: feed.accountId, transactionIds: [...feed.eligibleIds] };
-		current.phase = 'pending';
+		const selection: BankFeedPreview = {
+			scope: { ...current.scope }, accountId: feed.accountId, transactionIds: [...feed.eligibleIds]
+		};
+		const started = generation;
+		phase = 'pending';
 		try {
 			await onPreview?.(selection);
-			current.phase = 'preview';
+			if (generation === started && active === feed) phase = 'preview';
 		} catch {
-			current.phase = 'error';
+			if (generation === started && active === feed) phase = 'error';
 		}
 	}
 </script>
@@ -85,7 +104,7 @@
 			<div class="review">
 				{#if report && active}
 					<p class="hint">{labels.hint}</p>
-					<Select label={labels.account} {options} bind:value={accountId} />
+					<Select label={labels.account} {options} bind:value={accountId} onchange={resetPreview} />
 					<dl>
 						<div>
 							<dt>{labels.last}</dt>
@@ -124,9 +143,9 @@
 						</div>
 						{#if active.health !== 'current'}
 							<p>{labels.paused}</p>
-						{:else if view?.phase === 'pending'}
+						{:else if phase === 'pending'}
 							<p>{labels.pending}</p>
-						{:else if view?.phase === 'error'}
+						{:else if phase === 'error'}
 							<p class="problem">{labels.error}</p>
 						{/if}
 					{/if}
@@ -160,8 +179,8 @@
 					<div>
 						<Button
 							variant={previewing ? 'secondary' : 'primary'}
-							aria-busy={view?.phase === 'pending'}
-							disabled={!active.eligibleIds.length || view?.phase === 'pending'}
+							aria-busy={phase === 'pending'}
+							disabled={!active.eligibleIds.length || phase === 'pending'}
 							onclick={() => void togglePreview()}
 						>
 							{previewing ? labels.back : labels.preview}
