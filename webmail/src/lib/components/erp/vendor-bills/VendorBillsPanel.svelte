@@ -211,7 +211,7 @@
 		width: var(--space-2);
 		height: var(--space-2);
 		border-radius: var(--radius-full);
-		background: currentColor;
+		background: currentcolor;
 	}
 
 	.blocked {
