@@ -59,6 +59,60 @@ struct VisibilityChange {
     visible: bool,
 }
 
+impl VisibilityChange {
+    fn for_effect(target: ObjectId, kind: AnimationClass, start: u64, end: u64) -> Option<Self> {
+        let (at, visible) = match kind {
+            AnimationClass::Entrance => (start, true),
+            AnimationClass::Exit => (end, false),
+            AnimationClass::MotionPath | AnimationClass::Emphasis => return None,
+        };
+        Some(Self {
+            at,
+            target,
+            visible,
+        })
+    }
+
+    fn apply(&self, hidden: &mut BTreeSet<ObjectId>) {
+        if self.visible {
+            hidden.remove(&self.target);
+        } else {
+            hidden.insert(self.target);
+        }
+    }
+}
+
+/// Replay only started effects from this visit, never one event per repeat.
+/// A late exit can overtake an entrance. Independent triggers can also start
+/// in a different order from the document at the very same millisecond.
+pub(crate) fn live_hidden(
+    timeline: &AnimationTimeline,
+    player: &crate::AnimationPlayer,
+) -> BTreeSet<ObjectId> {
+    let steps = timeline.steps();
+    let mut hidden = initially_hidden(steps.iter().map(|s| (s.target, s.effect.class())));
+    let mut changes: Vec<_> = player
+        .starts()
+        .iter()
+        .filter_map(|start| {
+            let step = steps.get(start.step)?;
+            let end = start.started_ms.checked_add(step.span())?;
+            let change = VisibilityChange::for_effect(
+                step.target,
+                step.effect.class(),
+                start.started_ms,
+                end,
+            )?;
+            (change.at <= player.elapsed_ms()).then_some((start.step, change))
+        })
+        .collect();
+    changes.sort_unstable_by_key(|(step, change)| (change.at, *step));
+    for (_, change) in changes {
+        change.apply(&mut hidden);
+    }
+    hidden
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepFrame {
     pub step: usize,
@@ -256,11 +310,7 @@ impl BuildStep {
 
     fn apply(&self, hidden: &mut BTreeSet<ObjectId>, until: u64) {
         for change in self.changes.iter().take_while(|c| c.at <= until) {
-            if change.visible {
-                hidden.remove(&change.target);
-            } else {
-                hidden.insert(change.target);
-            }
+            change.apply(hidden);
         }
     }
 }
@@ -307,19 +357,15 @@ impl Planner {
     fn finish(mut self, slide_steps: usize, initially_hidden: BTreeSet<ObjectId>) -> TimelinePlan {
         // Compile once so seeking and recording never re-sort events.
         for step in &mut self.steps {
-            for effect in &step.effects {
-                let target = effect.target;
-                let (at, visible) = match effect.kind {
-                    AnimationClass::Entrance => (effect.start_ms, true),
-                    AnimationClass::Exit => (effect.end_ms, false),
-                    AnimationClass::MotionPath | AnimationClass::Emphasis => continue,
-                };
-                step.changes.push(VisibilityChange {
-                    at,
-                    target,
-                    visible,
-                });
-            }
+            step.changes
+                .extend(step.effects.iter().filter_map(|effect| {
+                    VisibilityChange::for_effect(
+                        effect.target,
+                        effect.kind,
+                        effect.start_ms,
+                        effect.end_ms,
+                    )
+                }));
             step.changes.sort_by_key(|change| change.at);
         }
         TimelinePlan {
@@ -415,6 +461,7 @@ impl Planner {
             }
             let ct = required(node, "cTn")?;
             let id = self.register(ct)?;
+            TimingXml::require_forward(ct)?;
             let (explicit, delay) = condition(ct, previous_id)?;
             let (mode, reference) = match explicit {
                 Some(mode) => (mode, previous),
@@ -464,11 +511,16 @@ impl Planner {
     // object. A repeat rule on the leading set cannot be discarded.
     fn behavior(&mut self, ct: Node<'_, '_>, list: Node<'_, '_>) -> Result<(ObjectId, u64)> {
         let mut target = None;
-        let mut timing = None;
+        let mut last = None;
         let mut allow_next = true;
         for behavior in children(list) {
+            if let Some((_, leading)) = last {
+                TimingXml::require_forward(leading)?;
+                if TimingXml::has_repetition(leading) {
+                    return Err(UnsupportedTiming);
+                }
+            }
             if !allow_next
-                || timing.is_some_and(TimingXml::has_repetition)
                 || !matches!(
                     behavior.tag_name().name(),
                     "set"
@@ -482,7 +534,7 @@ impl Planner {
             {
                 return Err(UnsupportedTiming);
             }
-            allow_next = timing.is_none() && is_el(behavior, PM_NS, "set");
+            allow_next = last.is_none() && is_el(behavior, PM_NS, "set");
             let common = required(behavior, "cBhvr")?;
             let time = required(common, "cTn")?;
             self.register(time)?;
@@ -498,9 +550,10 @@ impl Planner {
             if target.replace(id).is_some_and(|other| other != id) {
                 return Err(InvalidTiming);
             }
-            timing = Some(time);
+            last = Some((behavior, time));
         }
-        let (duration, repeats) = TimingXml::effect_timing(ct, timing.ok_or(InvalidTiming)?)?;
+        let (behavior, timing) = last.ok_or(InvalidTiming)?;
+        let (duration, repeats) = TimingXml::effect_timing(ct, behavior, timing)?;
         Ok((target.ok_or(InvalidTiming)?, span_ms(duration, repeats)?))
     }
 }
@@ -804,6 +857,52 @@ mod tests {
             TimelinePlan::from_xml(&xml.replace(r#"dur="50""#, r#"dur="5""#)),
             Err(UnsupportedTiming)
         );
+    }
+
+    #[test]
+    fn recording_rejects_reversals_on_groups_presets_sets_and_non_pulse_effects() {
+        let xml =
+            AnimationTimeline::new(vec![effect(3, AnimationEffect::Spin, WithPrevious, 0, 10)])
+                .unwrap()
+                .to_xml();
+        let set = r#"<p:set><p:cBhvr><p:cTn id="30" dur="1"/><p:tgtEl><p:spTgt spid="3"/></p:tgtEl></p:cBhvr></p:set>"#;
+        let xml = xml.replace("<p:animRot ", &format!("{set}<p:animRot "));
+        let expected = TimelinePlan::from_xml(&xml).unwrap();
+        for id in [1, 2, 4, 5, 6, 30] {
+            let marker = format!(r#"id="{id}" "#);
+            let reversed = xml.replace(&marker, &format!(r#"{marker}autoRev="1" "#));
+            assert_eq!(TimelinePlan::from_xml(&reversed), Err(UnsupportedTiming));
+            assert_eq!(TimingXml::parse(&reversed).unwrap_err(), UnsupportedTiming);
+            let forward = reversed.replace(r#"autoRev="1""#, r#"autoRev="false""#);
+            assert_eq!(TimelinePlan::from_xml(&forward).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn recording_and_player_agree_on_reversing_pulse_and_followers() {
+        let xml = AnimationTimeline::new(vec![
+            AnimationStep {
+                repeat_count: 3,
+                ..effect(3, AnimationEffect::Pulse, WithPrevious, 0, 20)
+            },
+            effect(4, AnimationEffect::Appear, AfterPrevious, 7, 10),
+        ])
+        .unwrap()
+        .to_xml()
+        .replace(r#"dur="20" repeatCount"#, "repeatCount");
+        let planned = TimelinePlan::from_xml(&xml).unwrap();
+        assert_eq!(planned.steps()[0].effects[1].start_ms, 67);
+        assert_eq!(planned.total_duration_ms(), 77);
+        let decoded = TimingXml::parse(&xml).unwrap();
+        assert_eq!(TimelinePlan::from_timeline(&decoded.timeline), Ok(planned));
+        for invalid in [
+            xml.replace(r#"autoRev="1""#, r#"autoRev="0""#),
+            xml.replace(r#"presetID="26""#, r#"presetID="6""#),
+            xml.replace(r#"y="110000""#, r#"y="111000""#),
+        ] {
+            assert_eq!(TimelinePlan::from_xml(&invalid), Err(UnsupportedTiming));
+            assert_eq!(TimingXml::parse(&invalid).unwrap_err(), UnsupportedTiming);
+        }
     }
 
     #[test]

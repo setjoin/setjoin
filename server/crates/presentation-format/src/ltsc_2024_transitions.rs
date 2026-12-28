@@ -14,7 +14,9 @@ use crate::ooxml::{
     children_named, has_non_whitespace_text, parse_xml, part_text, A_NS, CT_NS, PKG_REL_NS, PM_NS,
     R_NS,
 };
-use crate::presenter_notes_isolator::{project_audience, ProjectionRole};
+use crate::presenter_notes_isolator::{
+    check_deck_private, project_audience, ProjectionRole, MAX_SCAN_BYTES,
+};
 use crate::{DisplayId, OutputLayout, SlideshowDeck, SlideshowPhase, SlideshowTransition};
 
 pub const POWERPOINT_BUILD: &str = "16.0.17932";
@@ -523,7 +525,8 @@ pub fn verify_dual_screen(
         crate::courseware::MAX_TEXT_BYTES,
     )
     .map_err(|_| UnsafeProjection)?;
-    let mut current = None;
+    let mut previous = None;
+    let mut scan_left = MAX_SCAN_BYTES;
     // The controller may be reused across sessions. After the first frame
     // require consecutive sequence numbers so omitted updates fail closed.
     let mut last = None;
@@ -551,13 +554,25 @@ pub fn verify_dual_screen(
         }
         let index = step.current_slide.ok_or(MissingFrame)?;
         let source = deck.slide(index).filter(|s| !s.hidden).ok_or(Audience)?;
+        let projected = step.projected_lines(deck).ok_or(Audience)?;
         let matches = |slide: &crate::AudienceSlide| {
-            slide.index == index && slide.slide_id == source.id && slide.lines == source.lines
+            slide.index == index
+                && slide.slide_id == source.id
+                && slide.lines.iter().eq(projected.clone())
         };
-        if current != Some(index)
-            && (step.audience_frames.is_empty() || step.presenter_frames.is_empty())
-        {
-            return Err(MissingFrame);
+        if previous.is_none_or(|prior| !step.same_build(prior)) {
+            if step.audience_frames.is_empty() || step.presenter_frames.is_empty() {
+                return Err(MissingFrame);
+            }
+            // Suppressing a middle shape can join two formerly separate
+            // runs into private text that the full-deck scan did not see.
+            if projected.clone().count() != source.lines.len() {
+                let public: String = projected.clone().map(String::as_str).collect();
+                if !public.is_empty() {
+                    check_deck_private(deck, &public, &mut scan_left)
+                        .map_err(|_| UnsafeProjection)?;
+                }
+            }
         }
         for frame in &step.audience_frames {
             if frame.destination() != audience || !frame.slide().is_some_and(matches) {
@@ -581,7 +596,7 @@ pub fn verify_dual_screen(
             session = Some(meta.session_serial);
             check_sequence(frame.sequence())?;
         }
-        current = Some(index);
+        previous = Some(step);
     }
     Ok(())
 }
@@ -731,7 +746,7 @@ mod tests {
         ])
     }
 
-    fn playback(deck: &SlideshowDeck) -> Vec<SlideshowTransition> {
+    fn controller(deck: &SlideshowDeck) -> SlideshowController {
         let mut controller = SlideshowController::new(deck.clone(), FocusTarget::new("deck"));
         for display in [P, A] {
             controller.handle_display_event(DisplayEvent::DisplayAttached {
@@ -739,12 +754,156 @@ mod tests {
                 primary: display == P,
             });
         }
+        controller
+    }
+
+    fn playback(deck: &SlideshowDeck) -> Vec<SlideshowTransition> {
+        let mut controller = controller(deck);
         vec![
             controller.enter_fullscreen().unwrap(),
             controller.next_slide().unwrap(),
             controller.tick(Duration::from_millis(100)),
             controller.previous_slide().unwrap(),
         ]
+    }
+
+    #[test]
+    fn checks_exact_builds_including_duplicate_lines_static_text_and_triggered_exits() {
+        use crate::{
+            AnimationEffect, AnimationStartMode, AnimationStep, AnimationTimeline, ObjectId,
+        };
+        let mut snapshot = crate::tests::standard_deck().snapshot();
+        snapshot.slides.truncate(1);
+        let first = &mut snapshot.slides[0];
+        first.shapes[0].paragraphs[0].text = "same".into();
+        first.shapes[1].paragraphs[0].text = "same".into();
+        first.shapes[1].paragraphs[1].text = "same".into();
+        first.shapes[2].paragraphs[0].text = "tail".into();
+        first.shapes[2].paragraphs[1].text = "static".into();
+        let enter = AnimationStep {
+            target: ObjectId(3),
+            effect: AnimationEffect::Appear,
+            start: AnimationStartMode::OnClick,
+            delay_ms: 0,
+            duration_ms: 10,
+            repeat_count: 1,
+        };
+        let exit = AnimationStep {
+            effect: AnimationEffect::FadeOut,
+            start: AnimationStartMode::OnShapeClick(ObjectId(2)),
+            ..enter.clone()
+        };
+        first.animations = AnimationTimeline::new(vec![enter.clone(), exit]).unwrap();
+        let mut source = SlideshowDeck::from_snapshot(&snapshot);
+        source.set_speaker_notes(0, "Private prompt").unwrap();
+        let mut show = controller(&source);
+        let mut trace = vec![
+            show.enter_fullscreen().unwrap(),
+            show.manual_click().unwrap(),
+        ];
+        assert!(show.fire_trigger(ObjectId(2)));
+        trace.push(show.tick(Duration::from_millis(9)));
+        // Replaying the click after the held exit gives it a strictly later
+        // timestamp. At exactly 10 ms the higher-index exit would still win.
+        trace.push(show.tick(Duration::from_millis(2)));
+        trace.push(show.previous_slide().unwrap());
+        trace.push(show.manual_click().unwrap());
+        assert_eq!(verify_dual_screen(&source, P, A, &trace), Ok(()));
+        assert_eq!(
+            trace[0].audience_frames[0].slide().unwrap().lines,
+            ["same", "tail", "static"]
+        );
+        assert_eq!(
+            trace[1].audience_frames[0].slide().unwrap().lines,
+            ["same", "same", "same", "tail", "static"]
+        );
+        assert_eq!(
+            trace[3].audience_frames[0].slide(),
+            trace[0].audience_frames[0].slide()
+        );
+        for step in [1, 3, 5] {
+            let mut missing = trace.clone();
+            missing[step].audience_frames.clear();
+            assert_eq!(
+                verify_dual_screen(&source, P, A, &missing),
+                Err(PlaybackError::MissingFrame)
+            );
+            let mut missing = trace.clone();
+            missing[step].presenter_frames.clear();
+            assert_eq!(
+                verify_dual_screen(&source, P, A, &missing),
+                Err(PlaybackError::MissingFrame)
+            );
+        }
+        // Matching sequence numbers, notes and a matching pair of surfaces
+        // cannot authorize an arbitrary subset of a build.
+        for forged in [
+            vec!["tail", "static"],
+            vec!["same", "same", "tail", "static"],
+            vec!["same", "static", "tail"],
+            vec!["same", "tail", "Private prompt"],
+        ] {
+            let mut slide = source.slides()[0].clone();
+            slide.lines = forged.into_iter().map(String::from).collect();
+            let other = SlideshowDeck::new(vec![slide]);
+            let fake = controller(&other).enter_fullscreen().unwrap();
+            let mut first = trace[0].clone();
+            first.presenter_frames = fake.presenter_frames;
+            assert_eq!(
+                verify_dual_screen(&source, P, A, std::slice::from_ref(&first)),
+                Err(PlaybackError::Presenter)
+            );
+            first.audience_frames = fake.audience_frames;
+            assert_eq!(
+                verify_dual_screen(&source, P, A, &[first]),
+                Err(PlaybackError::Audience)
+            );
+        }
+        snapshot.slides[0].animations = AnimationTimeline::new(vec![AnimationStep {
+            target: ObjectId(4),
+            ..enter
+        }])
+        .unwrap();
+        let mut alternate = SlideshowDeck::from_snapshot(&snapshot);
+        alternate.set_speaker_notes(0, "Private prompt").unwrap();
+        let fake = controller(&alternate).enter_fullscreen().unwrap();
+        assert_eq!(
+            verify_dual_screen(&source, P, A, &[fake]),
+            Err(PlaybackError::Audience)
+        );
+    }
+
+    #[test]
+    fn a_hidden_build_cannot_join_public_runs_into_a_private_note() {
+        use crate::{
+            AnimationEffect, AnimationStartMode, AnimationStep, AnimationTimeline, ObjectId,
+        };
+        let mut snapshot = crate::tests::standard_deck().snapshot();
+        snapshot.slides.truncate(2);
+        let first = &mut snapshot.slides[0];
+        first.shapes[0].paragraphs[0].text = "North".into();
+        first.shapes[2].paragraphs[0].text = "Star".into();
+        first.animations = AnimationTimeline::new(vec![AnimationStep {
+            target: ObjectId(3),
+            effect: AnimationEffect::Fade,
+            start: AnimationStartMode::OnClick,
+            delay_ms: 0,
+            duration_ms: 10,
+            repeat_count: 1,
+        }])
+        .unwrap();
+        let mut source = SlideshowDeck::from_snapshot(&snapshot);
+        source
+            .set_speaker_notes(1, "Private\u{2028}NorthStar")
+            .unwrap();
+        assert!(
+            project_audience(ProjectionRole::Audience, &source, &BTreeMap::new(), 1024).is_ok()
+        );
+        let opening = controller(&source).enter_fullscreen().unwrap();
+        assert_eq!(
+            verify_dual_screen(&source, P, A, &[opening]),
+            Err(PlaybackError::UnsafeProjection)
+        );
     }
 
     #[test]

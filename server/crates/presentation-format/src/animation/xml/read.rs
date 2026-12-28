@@ -186,6 +186,13 @@ fn unique_child<'a, 'b>(
 }
 
 impl TimingXml<'_> {
+    pub(crate) fn require_forward(node: Node<'_, '_>) -> Result<(), AnimationError> {
+        if auto_reverse(node)? {
+            return Err(UnsupportedTiming);
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_repetition(node: Node<'_, '_>) -> bool {
         node.has_attribute("repeatCount") || node.has_attribute("repeatDur")
     }
@@ -193,9 +200,23 @@ impl TimingXml<'_> {
     // Both the flat decoder and the grouped planner need the same full cycle.
     pub(crate) fn effect_timing(
         ct: Node<'_, '_>,
+        behavior: Node<'_, '_>,
         timing: Node<'_, '_>,
     ) -> Result<(u32, u32), AnimationError> {
-        let duration_ms = cycle_duration(ct, timing)?;
+        // Recording can retain unrecognized forward effects. A reverse
+        // traversal, however, must be the supported two-way Pulse preset.
+        let reverse = auto_reverse(timing)?;
+        if reverse {
+            if parse_effect(ct, behavior)? != Effect::Pulse {
+                return Err(UnsupportedTiming);
+            }
+        } else if is_el(behavior, PM_NS, "animScale")
+            && ct.attribute("presetClass") == Some("emph")
+            && number(ct, "presetID") == Ok(26)
+        {
+            return Err(UnsupportedTiming);
+        }
+        let duration_ms = cycle_duration(ct, timing, reverse)?;
         Ok((duration_ms, repeat_count(ct, timing, duration_ms)?))
     }
 }
@@ -262,7 +283,8 @@ fn step(
     // PowerPoint often emits a visibility set before the actual behavior.
     if is_el(behavior, PM_NS, "set") {
         if let Some((next, next_timing, next_target)) = behaviors.next().transpose()? {
-            if auto_reverse(timing)? || TimingXml::has_repetition(timing) {
+            TimingXml::require_forward(timing)?;
+            if TimingXml::has_repetition(timing) {
                 return Err(UnsupportedTiming);
             }
             if target_id != next_target {
@@ -276,10 +298,7 @@ fn step(
         return Err(UnsupportedTiming);
     }
     let effect = parse_effect(ct, behavior)?;
-    if auto_reverse(timing)? != (effect == Effect::Pulse) {
-        return Err(UnsupportedTiming);
-    }
-    let (duration_ms, repeat_count) = TimingXml::effect_timing(ct, timing)?;
+    let (duration_ms, repeat_count) = TimingXml::effect_timing(ct, behavior, timing)?;
     Ok(AnimationStep {
         target: target_id,
         effect,
@@ -290,8 +309,11 @@ fn step(
     })
 }
 
-fn cycle_duration(ct: Node<'_, '_>, timing: Node<'_, '_>) -> Result<u32, AnimationError> {
-    let reverse = auto_reverse(timing)?;
+fn cycle_duration(
+    ct: Node<'_, '_>,
+    timing: Node<'_, '_>,
+    reverse: bool,
+) -> Result<u32, AnimationError> {
     let duration_ms = if reverse {
         // Pulse already samples both directions. The writer stores the full
         // cycle on the preset and rounds its half-cycle up on the behavior.
@@ -483,9 +505,7 @@ impl Decoder {
             let ct = unique_child(node, "cTn")?.ok_or(InvalidTiming)?;
             let children = unique_child(ct, "childTnLst")?;
             let id = self.register(ct)?;
-            if auto_reverse(ct)? {
-                return Err(UnsupportedTiming);
-            }
+            TimingXml::require_forward(ct)?;
             let before = self.steps.len();
             let preset = ct.has_attribute("presetClass");
             let (explicit, delay) = condition(ct, previous_id)?;

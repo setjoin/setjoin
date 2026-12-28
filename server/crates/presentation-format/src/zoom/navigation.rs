@@ -80,7 +80,7 @@ impl ZoomNavigator {
         let destination = index.resolve(&link.target)?;
         let position = index.visible(destination)?;
         if destination == source {
-            return Ok(show.jump_to(position)?);
+            return Ok(show.empty_transition());
         }
         if link.return_to_zoom && self.stack.len() >= MAX_ZOOM_DEPTH {
             return Err(ZoomError::StackFull);
@@ -244,6 +244,52 @@ mod tests {
         });
         show.enter_fullscreen().unwrap();
         show
+    }
+
+    #[test]
+    fn self_links_leave_active_transition_sound_and_returns_untouched() {
+        let target = slide(TARGET).with_transition(
+            SlideTransition::new(TransitionEffect::Dissolve)
+                .with_duration_ms(500)
+                .with_sound(crate::SoundAction::StartSound {
+                    rel_id: "rId1".into(),
+                    name: None,
+                    loop_sound: true,
+                }),
+        );
+        let mut show = start(vec![slide(HUB), target]);
+        let mut nav = ZoomNavigator::default();
+        nav.follow(&mut show, &[], &LINK).unwrap();
+        show.tick(Duration::from_millis(123));
+        let state = show.transition_state();
+        let stack = nav.clone();
+        assert!(state.active_sound.is_some());
+        assert_eq!(stack.return_stack().len(), 1);
+        for return_to_zoom in [false, true] {
+            let link = ZoomLink {
+                return_to_zoom,
+                ..LINK
+            };
+            let update = nav.follow(&mut show, &[], &link).unwrap();
+            assert!(update.is_empty());
+            assert!(update.transition_events.is_empty());
+            assert_eq!(update.transition_state, state);
+            assert_eq!(show.transition_state(), state);
+            assert_eq!(show.outgoing_slide_id(), Some(HUB));
+            assert_eq!(nav, stack);
+        }
+        assert!(matches!(
+            show.tick(Duration::from_millis(377))
+                .transition_state
+                .status,
+            TransitionPlaybackStatus::Completed {
+                slide_id: TARGET,
+                ..
+            }
+        ));
+        nav.advance(&mut show, &[]).unwrap();
+        assert_eq!(show.current_slide_id(), Some(HUB));
+        assert!(nav.return_stack().is_empty());
     }
 
     #[test]

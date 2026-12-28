@@ -18,7 +18,7 @@ use crate::slide_diff::MAX_SLIDES;
 use crate::{AudienceSlide, SlideId, SlideshowDeck, SpeakerNotes};
 
 const MAX_LINES: usize = 8192;
-const MAX_SCAN_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_SCAN_BYTES: usize = 512 * 1024 * 1024;
 const UNICODE_BREAKS: [char; 2] = ['\u{2028}', '\u{2029}'];
 const INVISIBLE: [char; 4] = ['\u{200b}', '\u{feff}', '\u{2060}', '\u{00ad}'];
 
@@ -84,14 +84,7 @@ pub fn project_audience(
         .map(String::as_str)
         .collect();
     let mut remaining = MAX_SCAN_BYTES;
-    for slide in deck.slides() {
-        check_private(&public, slide.notes.as_str(), &mut remaining)?;
-        if slide.hidden {
-            for line in &slide.lines {
-                check_private(&public, line, &mut remaining)?;
-            }
-        }
-    }
+    check_deck_private(deck, &public, &mut remaining)?;
     for text in comments.values().flatten() {
         check_private(&public, text, &mut remaining)?;
     }
@@ -104,6 +97,23 @@ pub fn project_audience(
             lines: slide.lines.clone(),
         })
         .collect())
+}
+
+/// Also used when object builds join formerly nonadjacent public runs.
+pub(crate) fn check_deck_private(
+    deck: &SlideshowDeck,
+    public: &str,
+    remaining: &mut usize,
+) -> Result<(), ProjectionError> {
+    for slide in deck.slides() {
+        check_private(public, slide.notes.as_str(), remaining)?;
+        if slide.hidden {
+            for line in &slide.lines {
+                check_private(public, line, remaining)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Project all slides for a confirmed private display. The same limits as
@@ -156,12 +166,23 @@ fn clean(text: &str) -> Result<SpeakerNotes, ProjectionError> {
     Ok(notes)
 }
 
+/// Preserve blank lines for the export budget, counting CRLF once and
+/// avoiding a phantom line after a final separator.
+pub(crate) fn private_lines(text: &str) -> impl Iterator<Item = &str> {
+    const BREAKS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+    let mut after_cr = false;
+    text.split_inclusive(BREAKS).filter_map(move |part| {
+        let joined_lf = after_cr && part == "\n";
+        after_cr = part.ends_with('\r');
+        (!joined_lf).then(|| part.strip_suffix(BREAKS).unwrap_or(part))
+    })
+}
+
 // Match nonblank, trimmed private lines anywhere in public text, even on
 // another slide. Like courseware export, refuse incidental matches as well.
 fn check_private(public: &str, text: &str, remaining: &mut usize) -> Result<(), ProjectionError> {
     let mut check = |value: &str| {
-        for line in value
-            .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        for line in private_lines(value)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {

@@ -50,9 +50,11 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::animation::{AnimationClass, AnimationPlayer, AnimationStartMode, AnimationTimeline};
+use crate::animation::{AnimationPlayer, AnimationStartMode, AnimationTimeline};
+use crate::animation_timeline::live_hidden;
 use crate::model::{ObjectId, PresentationSnapshot, SlideId};
 use crate::spatial::{TransitionCapabilities, TransitionCapability};
 use crate::transition::{SlideTransition, SoundAction, TransitionEffect};
@@ -287,6 +289,22 @@ impl TransitionTimeline {
         cancel_reason: TransitionCancelReason,
     ) -> Vec<TransitionEvent> {
         self.enter(mode, slide_id, transition, cancel_reason, false)
+    }
+
+    /// Actual playback and compatibility replay gate the countdown on the
+    /// same entry group. A standalone transition preview has no builds.
+    pub(crate) fn enter_playback(
+        &mut self,
+        slide: &SlideshowSlide,
+        cancel_reason: TransitionCancelReason,
+    ) -> Vec<TransitionEvent> {
+        self.enter(
+            TransitionPlaybackMode::ActualPlayback,
+            slide.id,
+            slide.transition.as_ref(),
+            cancel_reason,
+            slide.automatic_step_count() != 0,
+        )
     }
 
     fn enter(
@@ -745,8 +763,8 @@ impl SlideshowDeck {
         }
     }
 
-    /// Preserve the owner of every paragraph so the controller can withhold
-    /// all lines of an object until its first entrance starts. Speaker notes
+    /// Preserve the owner of every public paragraph so the controller can
+    /// reveal and hide all lines of an object together. Speaker notes
     /// default to empty because the admitted `.pptx` slice does not read notes parts.
     pub fn from_snapshot(snapshot: &PresentationSnapshot) -> Self {
         let (slides, line_objects) = snapshot
@@ -755,7 +773,7 @@ impl SlideshowDeck {
             .map(|slide| {
                 let mut lines = Vec::new();
                 let mut owners = Vec::new();
-                for shape in &slide.shapes {
+                for shape in slide.shapes.iter().filter(|shape| !shape.hidden) {
                     for paragraph in &shape.paragraphs {
                         lines.push(paragraph.text.clone());
                         owners.push(shape.id);
@@ -780,6 +798,22 @@ impl SlideshowDeck {
 
     pub fn slides(&self) -> &[SlideshowSlide] {
         &self.slides
+    }
+
+    fn visible_lines<'a>(
+        &'a self,
+        index: usize,
+        hidden: &'a BTreeSet<ObjectId>,
+    ) -> impl Iterator<Item = &'a String> + Clone {
+        let owners = self.line_objects.get(index);
+        self.slides[index]
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, line)| {
+                let owner = owners.and_then(|ids| ids.get(i));
+                owner.is_none_or(|id| !hidden.contains(id)).then_some(line)
+            })
     }
 
     pub fn len(&self) -> usize {
@@ -1575,6 +1609,15 @@ impl PresentationKey {
     }
 }
 
+// Only the controller can issue this mask. Bind it to the immutable authored
+// timeline so a trace from a different show cannot suppress static lines.
+// Both are bounded by MAX_ANIMATION_STEPS and shared between unchanged frames.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BuildState {
+    timeline: AnimationTimeline,
+    hidden: BTreeSet<ObjectId>,
+}
+
 /// Frames and observable state produced by one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlideshowTransition {
@@ -1592,11 +1635,26 @@ pub struct SlideshowTransition {
     pub transition_events: Vec<TransitionEvent>,
     /// Snapshot of the shared transition timeline state after this command.
     pub transition_state: TransitionPlaybackState,
+    build: Arc<BuildState>,
 }
 
 impl SlideshowTransition {
     pub fn is_empty(&self) -> bool {
         self.audience_frames.is_empty() && self.presenter_frames.is_empty()
+    }
+
+    pub(crate) fn same_build(&self, other: &Self) -> bool {
+        self.current_slide == other.current_slide && self.build == other.build
+    }
+
+    pub(crate) fn projected_lines<'a>(
+        &'a self,
+        deck: &'a SlideshowDeck,
+    ) -> Option<impl Iterator<Item = &'a String> + Clone> {
+        let index = self.current_slide?;
+        let slide = deck.slide(index)?;
+        (self.build.timeline == slide.animations)
+            .then(|| deck.visible_lines(index, &self.build.hidden))
     }
 }
 
@@ -1621,7 +1679,7 @@ pub struct SlideshowController {
     // At most one input per consumed group in the current visit. Replaying
     // these avoids keeping a copy of the entire player for every build.
     animation_inputs: Vec<(u64, AnimationStartMode)>,
-    pending_entrances: BTreeSet<ObjectId>,
+    build: Arc<BuildState>,
     pause_on_entry: bool,
     animation_sub_ms_nanos: u32,
     pending_sub_ms_nanos: u32,
@@ -1646,7 +1704,7 @@ impl SlideshowController {
                     .collect(),
             ),
             animation_inputs: Vec::new(),
-            pending_entrances: BTreeSet::new(),
+            build: Arc::default(),
             pause_on_entry: false,
             animation_sub_ms_nanos: 0,
             deck,
@@ -1881,8 +1939,7 @@ impl SlideshowController {
         }
         self.animations
             .tick(elapsed.saturating_sub(self.animations.elapsed_ms()));
-        self.reset_entrances(index);
-        self.reveal_started();
+        self.refresh_build();
         true
     }
 
@@ -2172,8 +2229,8 @@ impl SlideshowController {
         self.transition_timeline
             .last_events
             .clone_from(&transition_events);
-        let revealed = self.reveal_started();
-        if advanced || revealed {
+        let changed = self.refresh_build();
+        if advanced || changed {
             let (audience_frames, presenter_frames) = self.render_current();
             return self.make_transition_with_events(
                 audience_frames,
@@ -2292,8 +2349,7 @@ impl SlideshowController {
                 continue;
             };
             started += 1;
-            let span = u64::from(step.duration_ms) * u64::from(step.repeat_count);
-            end = end.max(start.started_ms.saturating_add(span));
+            end = end.max(start.started_ms.saturating_add(step.span()));
         }
         (started == entry.len()).then_some(end)
     }
@@ -2447,7 +2503,7 @@ impl SlideshowController {
         self.outgoing_slide = None;
         self.animations.cancel();
         self.animation_inputs.clear();
-        self.pending_entrances.clear();
+        self.build = Arc::default();
         self.pause_on_entry = false;
         self.animation_sub_ms_nanos = 0;
         self.pending_sub_ms_nanos = 0;
@@ -2531,7 +2587,7 @@ impl SlideshowController {
         self.make_transition(Vec::new(), presenter_frames, None, None)
     }
 
-    fn empty_transition(&self) -> SlideshowTransition {
+    pub(crate) fn empty_transition(&self) -> SlideshowTransition {
         self.make_transition(Vec::new(), Vec::new(), None, None)
     }
 
@@ -2555,28 +2611,23 @@ impl SlideshowController {
         }
     }
 
-    fn reset_entrances(&mut self, index: usize) {
-        self.pending_entrances.clear();
-        let mut seen = BTreeSet::new();
-        for step in self.deck.slides[index].animations.steps() {
-            if seen.insert(step.target) && step.effect.class() == AnimationClass::Entrance {
-                self.pending_entrances.insert(step.target);
-            }
-        }
-    }
-
-    fn reveal_started(&mut self) -> bool {
-        if self.pending_entrances.is_empty() || self.animations.current_index().is_none() {
+    fn refresh_build(&mut self) -> bool {
+        let Some(slide) = self.current.and_then(|index| self.deck.slide(index)) else {
+            return false;
+        };
+        let hidden = live_hidden(&slide.animations, &self.animations);
+        if self.build.timeline == slide.animations && self.build.hidden == hidden {
             return false;
         }
-        let before = self.pending_entrances.len();
-        self.pending_entrances
-            .retain(|&id| self.animations.awaiting_entrance(id));
-        self.pending_entrances.len() != before
+        self.build = Arc::new(BuildState {
+            timeline: slide.animations.clone(),
+            hidden,
+        });
+        true
     }
 
     fn animation_transition(&mut self, events: Vec<TransitionEvent>) -> SlideshowTransition {
-        let (audience, presenter) = if self.reveal_started() {
+        let (audience, presenter) = if self.refresh_build() {
             self.render_current()
         } else {
             (Vec::new(), Vec::new())
@@ -2604,16 +2655,11 @@ impl SlideshowController {
         }
         self.outgoing_slide = self.current_slide_id();
         self.current = Some(index);
-        let events = self.transition_timeline.enter(
-            TransitionPlaybackMode::ActualPlayback,
-            slide.id,
-            slide.transition.as_ref(),
-            cancel_reason,
-            automatic,
-        );
-        self.reset_entrances(index);
+        let events = self
+            .transition_timeline
+            .enter_playback(slide, cancel_reason);
         self.finish_transition();
-        self.reveal_started();
+        self.refresh_build();
         events
     }
 
@@ -2652,6 +2698,7 @@ impl SlideshowController {
             timer: self.timer,
             transition_events,
             transition_state: self.transition_timeline.state(),
+            build: Arc::clone(&self.build),
         }
     }
 
@@ -2685,16 +2732,11 @@ impl SlideshowController {
     fn audience_slide(&self) -> Option<AudienceSlide> {
         let current = self.current?;
         let slide = self.deck.slides.get(current)?;
-        let lines = match self.deck.line_objects.get(current) {
-            Some(owners) if !self.pending_entrances.is_empty() => slide
-                .lines
-                .iter()
-                .zip(owners)
-                .filter(|(_, owner)| !self.pending_entrances.contains(*owner))
-                .map(|(line, _)| line.clone())
-                .collect(),
-            _ => slide.lines.clone(),
-        };
+        let lines = self
+            .deck
+            .visible_lines(current, &self.build.hidden)
+            .cloned()
+            .collect();
         Some(AudienceSlide {
             index: current,
             slide_id: slide.id,
@@ -2795,6 +2837,148 @@ mod playback_tests {
         show.handle_key(Space).unwrap();
         show.handle_key(Space).unwrap();
         assert_eq!(show.handle_key(Space).unwrap().current_slide, Some(2));
+    }
+
+    #[test]
+    fn repeated_exits_hide_whole_objects_at_the_last_boundary_and_rewind_cleanly() {
+        use AnimationStartMode::OnClick;
+        for effect in [
+            AnimationEffect::Disappear,
+            AnimationEffect::FadeOut,
+            AnimationEffect::FlyOut,
+        ] {
+            let exit = AnimationStep {
+                effect,
+                delay_ms: 5,
+                repeat_count: 3,
+                ..entrance(3, OnClick, 10)
+            };
+            let mut show = show(vec![exit, entrance(3, OnClick, 1)], SlideTransition::none());
+            let opening = show.enter_fullscreen().unwrap();
+            assert_eq!(lines(&opening).len(), 5);
+            assert!(show.manual_click().unwrap().audience_frames.is_empty());
+            for delta in [5, 10, 10, 9] {
+                assert!(show
+                    .tick(Duration::from_millis(delta))
+                    .audience_frames
+                    .is_empty());
+            }
+            show.pause_animations();
+            let paused = show.tick(Duration::from_secs(1));
+            assert!(paused.audience_frames.is_empty());
+            assert_eq!(
+                paused.presenter_frames[0].current_slide().lines,
+                lines(&opening)
+            );
+            assert!(show.previous_slide().unwrap().is_empty());
+            show.resume_animations();
+            let hidden = show.tick(Duration::from_millis(1));
+            assert_eq!(
+                lines(&hidden),
+                ["Quarterly Plan", "Mixed formatting", "Editable tail"]
+            );
+            assert!(show.tick(Duration::from_secs(1)).audience_frames.is_empty());
+            assert_eq!(lines(&show.manual_click().unwrap()), lines(&opening));
+            assert_eq!(lines(&show.previous_slide().unwrap()), lines(&hidden));
+            assert_eq!(lines(&show.previous_slide().unwrap()), lines(&opening));
+            show.manual_click().unwrap();
+            assert_eq!(lines(&show.tick(Duration::from_millis(35))), lines(&hidden));
+            show.next_slide().unwrap();
+            assert_eq!(lines(&show.previous_slide().unwrap()), lines(&opening));
+            show.manual_click().unwrap();
+            show.tick(Duration::from_millis(34));
+            show.cancel().unwrap();
+            assert!(show.animations().starts().is_empty());
+            assert_eq!(lines(&show.enter_fullscreen().unwrap()), lines(&opening));
+            assert!(show.tick(Duration::from_secs(1)).audience_frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn coarse_ticks_apply_late_exits_and_redraw_equal_size_visibility_changes() {
+        use AnimationStartMode::{OnClick, WithPrevious};
+        let mut show = show(
+            vec![
+                AnimationStep {
+                    effect: AnimationEffect::FadeOut,
+                    ..entrance(3, OnClick, 100)
+                },
+                AnimationStep {
+                    delay_ms: 50,
+                    ..entrance(3, WithPrevious, 1)
+                },
+                AnimationStep {
+                    delay_ms: 50,
+                    ..entrance(4, WithPrevious, 1)
+                },
+                AnimationStep {
+                    effect: AnimationEffect::Spin,
+                    ..entrance(3, WithPrevious, 1)
+                },
+            ],
+            SlideTransition::none(),
+        );
+        let opening = show.enter_fullscreen().unwrap();
+        assert_eq!(lines(&opening).len(), 3);
+        assert_eq!(lines(&opening)[2], "Retention stayed above 90%.");
+        show.manual_click().unwrap();
+        let mut fine = show.clone();
+        assert!(fine
+            .tick(Duration::from_millis(99))
+            .audience_frames
+            .is_empty());
+        let ended = show.tick(Duration::from_millis(100));
+        assert_eq!(
+            lines(&ended),
+            ["Quarterly Plan", "Mixed formatting", "Editable tail"]
+        );
+        assert_eq!(lines(&fine.tick(Duration::from_millis(1))), lines(&ended));
+        assert!(show.tick(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn ties_between_exits_and_independent_entrances_follow_document_order() {
+        use AnimationStartMode::{OnClick, OnShapeClick, WithPrevious};
+        let trigger = ObjectId(2);
+        let mut show = show(
+            vec![
+                AnimationStep {
+                    effect: AnimationEffect::FadeOut,
+                    ..entrance(3, OnClick, 10)
+                },
+                AnimationStep {
+                    delay_ms: 10,
+                    ..entrance(3, WithPrevious, 1)
+                },
+                AnimationStep {
+                    delay_ms: 10,
+                    ..entrance(4, OnShapeClick(trigger), 1)
+                },
+                AnimationStep {
+                    effect: AnimationEffect::FadeOut,
+                    ..entrance(4, OnClick, 10)
+                },
+            ],
+            SlideTransition::none(),
+        );
+        let opening = show.enter_fullscreen().unwrap();
+        show.manual_click().unwrap();
+        show.manual_click().unwrap();
+        assert!(show.fire_trigger(trigger));
+        let held = show.tick(Duration::from_secs(1));
+        // The later entrance keeps 3 visible, the later exit keeps 4 hidden.
+        assert!(held.audience_frames.is_empty());
+        assert_eq!(
+            held.presenter_frames[0].current_slide().lines,
+            lines(&opening)
+        );
+        assert_eq!(lines(&show.previous_slide().unwrap()).len(), 5);
+        assert!(!show.fire_trigger(trigger));
+        show.manual_click().unwrap();
+        assert_eq!(
+            lines(&show.tick(Duration::from_millis(10))),
+            lines(&opening)
+        );
     }
 
     #[test]

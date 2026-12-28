@@ -152,6 +152,11 @@ impl DeckPlayback {
                     if !objects.contains(&effect.target) {
                         return Err(DeckError::UnknownTarget(id, effect.target));
                     }
+                    if let crate::AnimationStartMode::OnShapeClick(trigger) = effect.trigger {
+                        if !objects.contains(&trigger) {
+                            return Err(DeckError::UnknownTarget(id, trigger));
+                        }
+                    }
                 }
             }
             let notes = match links(&entries, part, NOTES)?.values().next() {
@@ -648,6 +653,38 @@ mod tests {
         animate(&mut f, SLIDE, entrance());
         let deck = DeckPlayback::from_pptx(&f.bytes()).unwrap();
         assert!(deck.frame_at(FIRST, 1, 10).unwrap().is_visible(TITLE));
+    }
+
+    #[test]
+    fn shape_click_requires_a_live_trigger_on_the_effects_slide() {
+        let trigger = ObjectId(999);
+        let shape = r#"<p:sp><p:nvSpPr><p:cNvPr id="999"/></p:nvSpPr></p:sp>"#;
+        let mut f = Fixture::standard();
+        f.replace(
+            "ppt/slides/slide3.xml",
+            "</p:spTree>",
+            &format!("{shape}</p:spTree>"),
+        );
+        animate(
+            &mut f,
+            SLIDE,
+            AnimationStep {
+                start: AnimationStartMode::OnShapeClick(trigger),
+                ..entrance()
+            },
+        );
+        assert_eq!(
+            DeckPlayback::from_pptx(&f.bytes()).err(),
+            Some(DeckError::UnknownTarget(FIRST, trigger))
+        );
+        f.replace(SLIDE, "</p:spTree>", &format!("{shape}</p:spTree>"));
+        let deck = DeckPlayback::from_pptx(&f.bytes()).unwrap();
+        let timeline = deck.timeline(FIRST).unwrap();
+        assert!(!timeline.frame_at(0, u64::MAX).unwrap().is_visible(TITLE));
+        assert!(timeline
+            .frame_after_shape_click(0, trigger, 10)
+            .unwrap()
+            .is_visible(TITLE));
     }
 
     #[test]

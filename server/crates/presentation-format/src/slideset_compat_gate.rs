@@ -16,7 +16,7 @@ use crate::presenter_notes_isolator::{project_audience, ProjectionRole};
 use crate::slide_diff::MAX_SLIDES;
 use crate::{
     DisplayId, SlideId, SlideshowDeck, SlideshowTransition, TransitionCancelReason,
-    TransitionPlaybackMode, TransitionTimeline,
+    TransitionTimeline,
 };
 
 /// One hundredth of a point, inclusive on each of x, y, width and height.
@@ -338,12 +338,7 @@ fn verify_trace(deck: &SlideshowDeck, trace: PlaybackTrace<'_>) -> Result<(), Co
         {
             return Err(PresenterIsolation);
         }
-        let events = timeline.enter_slide(
-            TransitionPlaybackMode::ActualPlayback,
-            slide.id,
-            slide.transition.as_ref(),
-            reason,
-        );
+        let events = timeline.enter_playback(slide, reason);
         reason = TransitionCancelReason::SlideChanged;
         if step.transition_events != events || step.transition_state != timeline.state() {
             return Err(CompatError::Transition);
@@ -734,6 +729,50 @@ mod tests {
             steps[1].transition_events.clear();
             assert_eq!(validate(BUILD, a, a, trace(&steps), NOW), Err(Transition));
         });
+    }
+
+    #[test]
+    fn zero_time_entry_with_automatic_build_defers_even_a_zero_advance() {
+        for start in [
+            AnimationStartMode::WithPrevious,
+            AnimationStartMode::AfterPrevious,
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.show[0].transition = Some(SlideTransition::none().with_advance_after_ms(0));
+            fixture.show[0].animations = AnimationTimeline::new(vec![AnimationStep {
+                start,
+                delay_ms: 0,
+                ..effect()
+            }])
+            .unwrap();
+            fixture.with_capture(|capture| {
+                let mut steps = playback(capture.deck);
+                assert_eq!(
+                    validate(BUILD, capture, capture, trace(&steps), NOW),
+                    Ok(())
+                );
+                assert!(matches!(
+                    steps[0].transition_state.status,
+                    crate::TransitionPlaybackStatus::Completed {
+                        auto_advance_armed_ms: None,
+                        ..
+                    }
+                ));
+                let slide = &capture.deck.slides()[0];
+                let mut early = TransitionTimeline::new();
+                steps[0].transition_events = early.enter_slide(
+                    crate::TransitionPlaybackMode::ActualPlayback,
+                    slide.id,
+                    slide.transition.as_ref(),
+                    TransitionCancelReason::ReplayReset,
+                );
+                steps[0].transition_state = early.state();
+                assert_eq!(
+                    validate(BUILD, capture, capture, trace(&steps), NOW),
+                    Err(Transition)
+                );
+            });
+        }
     }
 
     #[test]

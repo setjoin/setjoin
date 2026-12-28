@@ -4,6 +4,7 @@ use super::{
     CaptionError, Courseware, ExportOptions, Narration, Rehearsal, TrackKind, MAX_COURSE_MS,
     MAX_MEDIA_BYTES, MAX_SLIDES, MAX_SLIDE_MS,
 };
+use crate::presenter_notes_isolator::private_lines;
 use crate::{archive::MAX_ARCHIVE_BYTES, model::sha256_hex, SlideId, SlideshowSlide};
 
 pub const MAX_TRACKS_PER_SLIDE: usize = 8;
@@ -221,7 +222,7 @@ impl Courseware<'_> {
             }
             let notes = slide.notes.as_str();
             charge(&mut bytes, notes.len(), MAX_TEXT_BYTES)?;
-            charge(&mut lines, count_lines(notes), MAX_LINES)?;
+            charge(&mut lines, private_lines(notes).count(), MAX_LINES)?;
             if slide.hidden {
                 continue;
             }
@@ -258,29 +259,6 @@ impl Courseware<'_> {
         }
         Ok(entries)
     }
-}
-
-fn count_lines(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut count = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && bytes[i] != b'\r' && bytes[i] != b'\n' {
-            i += 1;
-        }
-        if i > start || i < bytes.len() {
-            count += 1;
-        }
-        if i < bytes.len() {
-            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    count
 }
 
 fn charge(used: &mut usize, amount: usize, limit: usize) -> Result<(), Issue> {
@@ -353,7 +331,7 @@ impl<'a> Privacy<'a> {
             .slides()
             .iter()
             .filter(|s| s.hidden || !options.include_speaker_notes)
-            .flat_map(|s| s.notes.as_str().split(['\r', '\n']))
+            .flat_map(|s| private_lines(s.notes.as_str()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
