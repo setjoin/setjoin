@@ -1,4 +1,4 @@
-import { cleanup, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as panelModule from '$lib/components/mail/SharedSendAsPolicyPanel.svelte';
@@ -7,6 +7,7 @@ import { pageTitle } from '$lib/nav/pageTitle';
 import * as login from '$lib/offline/mailLogin';
 import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
+import * as sync from '$lib/sync/webmail/runtime.svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
 import source from './+page.svelte?raw';
@@ -14,6 +15,39 @@ import source from './+page.svelte?raw';
 const path = '/settings/shared-sendas';
 const titleKey = 'shell.page.settings_shared_sendas';
 const heading = () => screen.getByRole('heading', { level: 1 });
+const mail = 'urn:ietf:params:jmap:mail';
+const vendor = 'urn:setjoin:params:jmap:mail';
+const submission = 'urn:ietf:params:jmap:submission';
+const address = 'team@example.test';
+
+function discovery(grants: string[], policy: Record<string, unknown> = {}) {
+	const sends = grants.includes('send_as') || grants.includes('send_on_behalf');
+	return {
+		primaryAccounts: { [mail]: '1' },
+		accounts: {
+			'1': { name: 'member@example.test', isPersonal: true, accountCapabilities: { [mail]: {} } },
+			'2': {
+				name: address, isPersonal: false, isReadOnly: !grants.includes('full_access'),
+				accountCapabilities: {
+					[mail]: {}, [vendor]: { delegateGrants: grants, ...policy },
+					...(sends ? { [submission]: {} } : {})
+				}
+			}
+		}
+	};
+}
+
+async function publish(grants: string[], policy: Record<string, unknown> = {}) {
+	jmapSession.update(session => session && { ...session, ...discovery(grants, policy) });
+	await tick();
+}
+
+function badges(name = address) {
+	const panel = within(screen.getByRole('region', { name }));
+	return Object.fromEntries(panel.getAllByRole('term').map(term => [
+		term.textContent, term.nextElementSibling?.textContent?.trim()
+	]));
+}
 
 function openPage(overrides: Record<string, unknown> = {}) {
 	return renderAsUser(Page, {}, { userId: 1, accountType: 'member', email: 'member@example.test' }, {
@@ -49,6 +83,7 @@ beforeEach(() => {
 	resetStores();
 	sessionResolved.set(true);
 	vi.stubGlobal('fetch', vi.fn());
+	vi.spyOn(sync, 'subscribeMailboxInvalidated').mockReturnValue(vi.fn());
 });
 
 afterEach(() => {
@@ -65,6 +100,158 @@ afterEach(() => {
 });
 
 describe(path, () => {
+	it('shows FullAccess alone without either sending permission or a default Sent destination', async () => {
+		await openPage(discovery(['full_access']));
+		expect(badges()).toEqual({
+			'Full access': 'Granted', 'Send as': 'Not granted', 'Send on behalf': 'Not granted',
+			'Your mailbox': 'Unknown', 'Shared mailbox': 'Unknown'
+		});
+		expect(screen.queryByRole('note')).toBeNull();
+		expect(screen.getByText(/Each sending permission must be granted separately/)).toBeVisible();
+	});
+
+	it('toggles only the permission changed by discovery, including send-only access', async () => {
+		await openPage(discovery(['read']));
+		for (const [grants, full, sendAs, behalf] of [
+			[['read'], false, false, false],
+			[['full_access'], true, false, false],
+			[['full_access', 'send_as'], true, true, false],
+			[['full_access'], true, false, false],
+			[['full_access', 'send_on_behalf'], true, false, true],
+			[['full_access', 'send_on_behalf', 'send_as'], true, true, true],
+			[['send_on_behalf', 'send_as'], false, true, true],
+			[['send_as'], false, true, false],
+			[['read'], false, false, false],
+			[['send_on_behalf'], false, false, true]
+		] as const) {
+			await publish([...grants]);
+			expect(badges()).toMatchObject({
+				'Full access': full ? 'Granted' : 'Not granted',
+				'Send as': sendAs ? 'Granted' : 'Not granted',
+				'Send on behalf': behalf ? 'Granted' : 'Not granted'
+			});
+			expect(screen.queryByRole('note')).toBeNull();
+		}
+	});
+
+	it.each([
+		[true, true, 'On', 'On'],
+		[false, true, 'Off', 'On'],
+		[true, false, 'On', 'Off'],
+		[false, false, 'Off', 'Off'],
+		[null, false, 'Unknown', 'Off'],
+		[true, null, 'On', 'Unknown'],
+		[null, null, 'Unknown', 'Unknown'],
+		['true', 1, 'Unknown', 'Unknown']
+	] as const)('renders independent Sent flags %s / %s without inheriting an old mode', async (
+		saveSentForDelegate, saveSentForShared, delegate, shared
+	) => {
+		await openPage(discovery(['send_as'], { saveSentForDelegate: true, saveSentForShared: true }));
+		await publish(['send_as'], { saveSentForDelegate, saveSentForShared, sentCopyMode: 'both' });
+		expect(badges()).toMatchObject({
+			'Your mailbox': delegate, 'Shared mailbox': shared,
+			'Full access': 'Not granted', 'Send as': 'Granted', 'Send on behalf': 'Not granted'
+		});
+		expect(!!screen.queryByText(/copy policy is incomplete/)).toBe(delegate === 'Unknown' || shared === 'Unknown');
+	});
+
+	it.each([
+		{ legacyBundledGrants: true },
+		{ inlineDelegatedSubmission: true },
+		{ sendAsAliases: ['alias@example.test'] }
+	])('warns about legacy signals without enabling sending for %o', async policy => {
+		await openPage(discovery(['full_access'], policy));
+		expect(screen.getByRole('note')).toHaveTextContent(/legacy bundled permissions.*No sending permission is added automatically/);
+		expect(badges()).toMatchObject({ 'Full access': 'Granted', 'Send as': 'Not granted', 'Send on behalf': 'Not granted' });
+	});
+
+	it('treats an old submission capability as a warning and keeps the same badges across languages', async () => {
+		const snapshot = discovery(['full_access'], { saveSentForDelegate: false });
+		Object.assign(snapshot.accounts['2'].accountCapabilities, { [submission]: {} });
+		await openPage(snapshot);
+		expect(screen.getByRole('note')).toBeVisible();
+		expect(badges()['Send as']).toBe('Not granted');
+		const region = screen.getByRole('region', { name: address });
+		i18n.setLocale('zh');
+		await tick();
+		expect(screen.getByRole('region', { name: address })).toBe(region);
+		expect(badges()).toMatchObject({ '完全访问': '已授予', '以共享邮箱身份发送': '未授予', '您的邮箱': '关闭', '共享邮箱': '未知' });
+		i18n.setLocale('de');
+		await tick();
+		expect(badges()).toMatchObject({ Vollzugriff: 'Erteilt', 'Senden als': 'Nicht erteilt', 'Ihr Postfach': 'Aus' });
+	});
+
+	it('keeps permissions and policy scoped to each mailbox', async () => {
+		const first = discovery(['full_access'], { saveSentForShared: false });
+		const second = discovery(['send_on_behalf'], { saveSentForShared: true });
+		const other = 'other@example.test';
+		await openPage({
+			...first, accounts: { ...first.accounts, '3': { ...second.accounts['2'], name: other } }
+		});
+		expect(badges()).toMatchObject({ 'Full access': 'Granted', 'Send on behalf': 'Not granted', 'Shared mailbox': 'Off' });
+		expect(badges(other)).toMatchObject({ 'Full access': 'Not granted', 'Send on behalf': 'Granted', 'Shared mailbox': 'On' });
+	});
+
+	it.each([
+		{ delegateGrants: [] }, { delegateGrants: null }, { delegateGrants: 'send_as' },
+		{ delegateGrants: ['full_access', 'unknown'] }, { delegateGrants: ['send_as', 'send_as'] },
+		{ revoked: true }
+	])('withdraws the mailbox on missing, malformed or revoked delegation %o', async policy => {
+		await openPage(discovery(['send_as']));
+		expect(screen.getByText(address)).toBeVisible();
+		await publish(['send_as'], policy);
+		expect(screen.queryByText(address)).toBeNull();
+		expect(screen.queryByRole('term')).toBeNull();
+	});
+
+	it('withholds a foreign mailbox and a discovery with a mismatched primary owner', async () => {
+		const snapshot = discovery(['send_as']);
+		await openPage({
+			...snapshot, tenantId: 'current',
+			accounts: { ...snapshot.accounts, '2': { ...snapshot.accounts['2'], tenantId: 'foreign' } }
+		});
+		expect(screen.queryByText(address)).toBeNull();
+		jmapSession.update(session => session && {
+			...session, tenantId: undefined, ...snapshot,
+			accounts: { ...snapshot.accounts, '1': { ...snapshot.accounts['1'], name: 'foreign@example.test' } }
+		});
+		await tick();
+		expect(screen.queryByText(address)).toBeNull();
+	});
+
+	it('withdraws revoked discovery until a replacement supplies fresh grants', async () => {
+		const unsubscribe = vi.fn();
+		vi.mocked(sync.subscribeMailboxInvalidated).mockReturnValue(unsubscribe);
+		const { unmount } = await openPage(discovery(['send_as']));
+		expect(badges()['Send as']).toBe('Granted');
+		const [invalidate] = vi.mocked(sync.subscribeMailboxInvalidated).mock.calls[0];
+		invalidate();
+		await tick();
+		expect(unsubscribe).toHaveBeenCalledOnce();
+		expect(screen.queryByText(address)).toBeNull();
+		unmount();
+		render(Page);
+		expect(screen.queryByText(address)).toBeNull();
+		authGeneration.update(n => n + 1);
+		await tick();
+		expect(screen.queryByText(address)).toBeNull();
+		await publish(['full_access']);
+		expect(badges()['Send as']).toBe('Not granted');
+		await replaceFocusedView(() => impersonating.set(true));
+		expectDenied();
+		expect(screen.queryByText(address)).toBeNull();
+	});
+
+	it('requires fresh discovery when the member changes under the same email', async () => {
+		await openPage(discovery(['send_as']));
+		expect(badges()['Send as']).toBe('Granted');
+		user.update(member => member && { ...member, userId: 2 });
+		await tick();
+		expect(screen.queryByText(address)).toBeNull();
+		await publish(['send_on_behalf']);
+		expect(badges()).toMatchObject({ 'Send as': 'Not granted', 'Send on behalf': 'Granted' });
+	});
+
 	it('keeps one heading and stable announcements through discovery, reauthentication and logout', async () => {
 		sessionResolved.set(false);
 		const mount = vi.spyOn(panelModule, 'default');
@@ -139,6 +326,7 @@ describe(path, () => {
 		['sign-out', () => authenticated.set(false)],
 		['missing user', () => user.set(null)],
 		['missing account type', () => user.update(u => u && { ...u, accountType: undefined })],
+		['mailbox removed', () => user.update(u => u && { ...u, hasMailbox: false })],
 		['guest account', () => user.update(u => u && { ...u, accountType: 'guest' })],
 		['guest discovery', () => jmapSession.update(s => s && { ...s, isGuest: true })],
 		['impersonation', () => impersonating.set(true)],
