@@ -2,7 +2,7 @@
 mod support;
 
 use setjoin_spreadsheet::{CellValue, Error, Workbook};
-use support::{a1, xlsx_entries, zip_bytes};
+use support::{a1, replace_part_text, xlsx_entries, zip_bytes};
 
 fn formula(book: &mut Workbook, address: &str, text: &str) {
     book.set_formula(0, a1(address), text).expect(text);
@@ -434,10 +434,9 @@ fn clean_and_poisoned_xlsx_recalculate_from_source_and_round_trip_prefixes() {
 #[test]
 fn worksheet_calls_ignore_cyclic_names_across_function_families() -> setjoin_spreadsheet::Result<()>
 {
-    use setjoin_spreadsheet::{ExcelDate, VolatileContext};
+    use setjoin_spreadsheet::{CellLocation, ExcelDate, VolatileContext};
     use CellValue::{Error, Number, Text};
     let mut book = Workbook::new();
-    book.set_volatile_context(VolatileContext::fixed(ExcelDate::from_ymd(2024, 6, 15)?, 7))?;
     for (addr, value) in [
         ("A1", Number(1.)),
         ("A2", Number(2.)),
@@ -483,22 +482,65 @@ fn worksheet_calls_ignore_cyclic_names_across_function_families() -> setjoin_spr
         (r#"ENCODEURL("a b")"#, Text("a%20b".into())),
         (r#"CUBEVALUE("c","m")"#, Error("#N/A".into())),
     ];
+    let mut stored_names = String::new();
+    let mut competitors = Vec::new();
     for (i, (call, _)) in cases.iter().enumerate() {
         let (name, _) = call.split_once('(').expect("function");
-        book.set_defined_name(name, name)?;
+        if let Some(unprefixed) = name.strip_prefix("_xlfn.") {
+            // The C05 editor reserves storage prefixes. An imported workbook
+            // can still contain the exact spelling as well as the bare name.
+            assert!(matches!(
+                book.set_defined_name(name, name),
+                Err(setjoin_spreadsheet::Error::Invalid(_))
+            ));
+            let bare = unprefixed.strip_prefix("_xlws.").unwrap_or(unprefixed);
+            book.set_defined_name(bare, bare)?;
+            competitors.push(bare);
+            stored_names.push_str(&format!(
+                r#"<definedName name="{name}">{name}</definedName>"#
+            ));
+        } else {
+            book.set_defined_name(name, name)?;
+        }
+        competitors.push(name);
         formula(&mut book, &format!("D{}", i + 1), call);
     }
-    book.set_defined_name("IFNA", "IFNA")?;
+    let bytes = replace_part_text(&book.to_bytes()?, "xl/workbook.xml", |xml| {
+        xml.replace("</definedNames>", &format!("{stored_names}</definedNames>"))
+    });
+    let mut book = Workbook::from_bytes(&bytes)?;
+    book.set_volatile_context(VolatileContext::fixed(ExcelDate::from_ymd(2024, 6, 15)?, 7))?;
+    assert_eq!(book.all_defined_names()?.len(), competitors.len());
     let report = book.recalculate()?;
     assert!(!report.has_cycles(), "{report:?}");
-    for (i, (call, expected)) in cases.into_iter().enumerate() {
+    for (i, (call, expected)) in cases.iter().enumerate() {
         let actual = book.effective_value(0, a1(&format!("D{}", i + 1)));
-        match (actual, &expected) {
+        match (actual, expected) {
             (Some(Number(n)), Number(want)) => {
                 assert!((n - want).abs() < 1e-10, "{call}: {actual:?}")
             }
-            _ => assert_eq!(actual, Some(&expected), "{call}"),
+            _ => assert_eq!(actual, Some(expected), "{call}"),
         }
+    }
+    // Prove every competing definition really is a cycle in value position.
+    // X10 gives the built-ins precedence only when they are called.
+    let mut expected_cycles = Vec::new();
+    for (i, name) in competitors.into_iter().enumerate() {
+        assert_eq!(book.defined_name(name)?.as_deref(), Some(name));
+        let address = a1(&format!("E{}", i + 1));
+        book.set_formula(0, address, name)?;
+        expected_cycles.push(CellLocation {
+            sheet_index: 0,
+            address,
+        });
+    }
+    assert_eq!(book.recalculate_incremental()?.cycle_cells, expected_cycles);
+    assert_eq!(book.recalculate()?.cycle_cells, expected_cycles);
+    for cell in expected_cycles {
+        assert_eq!(
+            book.effective_value(0, cell.address),
+            Some(&Error("#VALUE!".into()))
+        );
     }
     Ok(())
 }

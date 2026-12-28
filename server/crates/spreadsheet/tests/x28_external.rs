@@ -273,6 +273,54 @@ fn check_external(workbook: &Workbook) {
     }
 }
 
+// Forge the requested cells directly. A blocked result can have no <v> at
+// all in a standard XLSX export, while neighboring formulas still have one.
+fn forge_caches(xml: &str, values: &[(&str, &str, &str)]) -> String {
+    let doc = roxmltree::Document::parse(xml).expect("worksheet XML");
+    let mut output = xml.to_owned();
+    let mut count = 0;
+    for cell in doc.descendants().rev().filter(|n| n.has_tag_name("c")) {
+        let addr = cell.attribute("r").expect("cell address");
+        let Some((_, kind, value)) = values.iter().find(|(target, _, _)| *target == addr) else {
+            continue;
+        };
+        let formula = cell
+            .children()
+            .find(|n| n.has_tag_name("f"))
+            .expect("formula");
+        let raw = &xml[formula.range()];
+        output.replace_range(
+            cell.range(),
+            &format!(r#"<c r="{addr}" t="{kind}">{raw}<v>{value}</v></c>"#),
+        );
+        count += 1;
+    }
+    assert_eq!(count, values.len());
+    output
+}
+
+fn reopen_external(bytes: &[u8]) -> Workbook {
+    let parts = xlsx_entries(bytes);
+    let xml = std::str::from_utf8(&parts[SHEET]).unwrap();
+    // Four classic errors have a native cache. IMAGE and STOCKHISTORY need
+    // recalculation because the export does not carry rich-error metadata.
+    assert_eq!(xml.matches(r#"t="e""#).count(), 4);
+    assert!(!xml.contains("#BLOCKED!"));
+    let metadata = std::str::from_utf8(&parts["xl/workbook.xml"]).unwrap();
+    assert!(metadata.contains(r#"fullCalcOnLoad="1""#));
+    let book = Workbook::from_bytes(bytes).unwrap();
+    for (addr, formula, literal) in EXTERNAL {
+        let cell = book.cell(0, a1(addr)).expect("external call");
+        assert_eq!(cell.formula.as_deref(), Some(formula));
+        assert_eq!(
+            cell.cached,
+            (literal != "#BLOCKED!").then(|| error(literal)),
+            "{formula}"
+        );
+    }
+    book
+}
+
 #[test]
 fn clean_and_poisoned_caches_are_replaced_across_calculation_and_save() {
     let mut clean = Workbook::new();
@@ -291,14 +339,13 @@ fn clean_and_poisoned_caches_are_replaced_across_calculation_and_save() {
     clean.recalculate().unwrap();
     check_external(&clean);
     let bytes = clean.to_bytes().unwrap();
+    let mut pristine = reopen_external(&bytes);
+    pristine.recalculate_incremental().unwrap();
+    check_external(&pristine);
     let poisoned = replace_part_text(&bytes, SHEET, |xml| {
-        let mut xml = xml.to_owned();
-        for (_, _, literal) in EXTERNAL {
-            xml = xml.replace(&format!("<v>{literal}</v>"), "<v>forged</v>");
-        }
-        xml = xml
-            .replace("t=\"e\"", "t=\"str\"")
-            .replace("<v>ABC</v>", "<v>forged</v>");
+        let values =
+            ["B1", "C1", "D1", "E1", "F1", "G1", "H1", "I1"].map(|addr| (addr, "str", "forged"));
+        let xml = forge_caches(xml, &values);
         assert_eq!(xml.matches("<v>forged</v>").count(), 8);
         xml
     });
@@ -307,7 +354,11 @@ fn clean_and_poisoned_caches_are_replaced_across_calculation_and_save() {
     check_external(&imported);
     assert_eq!(cache(&imported, "H1"), text("forged"));
     assert_eq!(cache(&imported, "I1"), text("forged"));
-    check_external(&Workbook::from_bytes(&imported.to_bytes().unwrap()).unwrap());
+    let mut resaved = reopen_external(&imported.to_bytes().unwrap());
+    resaved.recalculate_incremental().unwrap();
+    check_external(&resaved);
+    assert_eq!(cache(&resaved, "H1"), text("ABC"));
+    assert_eq!(cache(&resaved, "I1"), text("ABC"));
     for (addr, _, expected) in EXTERNAL {
         assert_eq!(
             imported.evaluate_cell(0, a1(addr)).unwrap(),
@@ -338,9 +389,7 @@ fn clean_and_poisoned_caches_are_replaced_across_calculation_and_save() {
         let parts = xlsx_entries(&saved);
         let xml = std::str::from_utf8(&parts[SHEET]).unwrap();
         assert!(!xml.contains("forged"));
-        assert_eq!(xml.matches("t=\"e\"").count(), 6);
-        let mut reopened = Workbook::from_bytes(&saved).unwrap();
-        check_external(&reopened);
+        let mut reopened = reopen_external(&saved);
         reopened.recalculate().unwrap();
         check_external(&reopened);
         assert_eq!(cache(&reopened, "H1"), text("XY%20Z"));
@@ -359,20 +408,33 @@ fn clean_save_discards_numeric_and_boolean_successes_but_preserves_fallbacks() {
         .unwrap();
     book.recalculate().unwrap();
     let forged = replace_part_text(&book.to_bytes().unwrap(), SHEET, |xml| {
-        xml.replacen("t=\"e\"", "t=\"n\"", 1)
-            .replace("<v>#BLOCKED!</v>", "<v>12345</v>")
-            .replace("t=\"e\"", "t=\"b\"")
-            .replace("<v>#N/A</v>", "<v>1</v>")
+        let forged = forge_caches(xml, &[("A1", "n", "12345"), ("B1", "b", "1")]);
+        assert!(forged.contains("<v>12345</v>"));
+        assert!(forged.contains("<v>1</v>"));
+        forged
     });
     let imported = Workbook::from_bytes(&forged).unwrap();
+    assert_eq!(cache(&imported, "A1"), error("#BLOCKED!"));
+    assert_eq!(cache(&imported, "B1"), error("#N/A"));
     assert_eq!(cache(&imported, "C1"), CellValue::Number(7.0));
-    let parts = xlsx_entries(&imported.to_bytes().unwrap());
+    let bytes = imported.to_bytes().unwrap();
+    let parts = xlsx_entries(&bytes);
     let saved = std::str::from_utf8(&parts[SHEET]).unwrap();
-    assert!(saved.contains("<v>#BLOCKED!</v>"));
+    assert!(!saved.contains("#BLOCKED!"));
     assert!(saved.contains("<v>#N/A</v>"));
     assert!(!saved.contains("<v>12345</v>"));
     assert!(!saved.contains("<v>1</v>"));
     assert!(saved.contains("<v>7</v>"));
+    let mut reopened = Workbook::from_bytes(&bytes).unwrap();
+    let image = reopened.cell(0, a1("A1")).expect("image call");
+    assert_eq!(image.formula, imported.cell(0, a1("A1")).unwrap().formula);
+    assert_eq!(image.cached, None);
+    assert_eq!(cache(&reopened, "B1"), error("#N/A"));
+    assert_eq!(cache(&reopened, "C1"), CellValue::Number(7.0));
+    assert_eq!(reopened.recalculate_incremental().unwrap().recalculated, 3);
+    assert_eq!(cache(&reopened, "A1"), error("#BLOCKED!"));
+    assert_eq!(cache(&reopened, "B1"), error("#N/A"));
+    assert_eq!(cache(&reopened, "C1"), CellValue::Number(7.0));
 }
 
 #[test]

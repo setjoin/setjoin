@@ -437,10 +437,12 @@ fn worksheet_error_types_survive_reopen_and_cache_rebuild() -> Result<()> {
     let report = reopened.recalculate_incremental()?;
     assert_eq!(report.recalculated, literals.len() * 4);
     for (row, literal) in (1..).zip(literals) {
-        let code = if row <= 8 {
-            Number(f64::from(row))
-        } else {
-            error("#N/A")
+        // X25 assigns code 9 to #SPILL! even though the XLSX writer
+        // cannot represent it as a classic scalar formula cache.
+        let code = match literal {
+            "#SPILL!" => Number(9.0),
+            _ if row <= 8 => Number(f64::from(row)),
+            _ => error("#N/A"),
         };
         for (col, expected) in [
             (2, error(literal)),

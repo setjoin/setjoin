@@ -512,8 +512,21 @@ fn forged_caches_for_every_function_are_replaced_on_full_incremental_and_reopen(
     let parts = xlsx_entries(&bytes);
     let xml = std::str::from_utf8(&parts[SHEET]).unwrap();
     assert!(!xml.contains("987654"));
-    assert_eq!(xml.matches("<v>#BLOCKED!</v>").count(), 2);
+    // Extended errors have no scalar XLSX cache. The language calls remain
+    // intact and the first calculation must recreate both blocked results.
+    assert!(!xml.contains("#BLOCKED!"));
+    let metadata = std::str::from_utf8(&parts["xl/workbook.xml"]).unwrap();
+    assert!(metadata.contains(r#"fullCalcOnLoad="1""#));
     let mut reopened = Workbook::from_bytes(&bytes).unwrap();
-    reopened.recalculate_incremental().unwrap();
+    for ((addr, formula), value) in FORMULAS.into_iter().zip(anchors(3.)) {
+        let cell = reopened.cell(0, a1(addr)).expect("saved formula");
+        assert_eq!(cell.formula.as_deref(), Some(formula), "{addr}");
+        let expected_cache = (!matches!(addr, "C18" | "C19")).then_some(value);
+        assert_eq!(cell.cached, expected_cache, "{addr}");
+    }
+    assert_eq!(
+        reopened.recalculate_incremental().unwrap().recalculated,
+        FORMULAS.len()
+    );
     verify(&reopened, 3.);
 }

@@ -113,25 +113,44 @@ fn iterative_cycle_restarts_from_zero_and_publishes_the_last_sweep() -> Result<(
         max_change: 0.5,
     };
     book.set_iteration_settings(settings)?;
-    // Simultaneous (B1, C1) sweeps yield (4, 0), (4, 2), (5, 2), (5, 2.5).
+    // C03 uses workbook-order Gauss-Seidel. Each sweep computes B from
+    // the previous C, then C from the new B. Starting at zero gives
+    // (4, 2), (5, 2.5), (5.25, 2.625), (5.3125, 2.65625).
+    let early = book.last_recalc_report().expect("first tolerance");
+    assert_eq!(early.iterations.len(), 1);
+    assert_eq!(early.iterations[0].iterations_run, 3);
+    assert_eq!(early.iterations[0].max_delta_observed, 0.25);
+    assert!(early.iterations[0].converged);
+    assert_eq!(book.effective_value(0, a1("D1")), Some(&Number(7.875)));
+
+    // Tighten to the exact fourth-sweep delta. A restart from the previous
+    // display caches would incorrectly report convergence after one sweep.
+    let settings = IterationSettings {
+        max_change: 0.0625,
+        ..settings
+    };
+    book.set_iteration_settings(settings)?;
     let report = book.last_recalc_report().expect("iteration enabled");
     assert_eq!(report.cycle_cells, [at(0, "B1"), at(0, "C1")]);
     assert_eq!(report.iterations.len(), 1);
     let cycle = &report.iterations[0];
     assert_eq!(cycle.cells, report.cycle_cells);
     assert_eq!(cycle.iterations_run, 4);
-    assert_eq!(cycle.max_delta_observed, 0.5);
+    assert_eq!(cycle.max_delta_observed, 0.0625);
     assert!(cycle.converged);
     assert_eq!(cycle.failure, None);
-    assert_eq!(book.effective_value(0, a1("D1")), Some(&Number(7.5)));
+    assert_eq!(book.effective_value(0, a1("D1")), Some(&Number(7.96875)));
 
     book.set_calc_mode(CalcMode::Manual)?;
     book.set_cell_value(0, a1("A1"), Number(16.0))?;
     let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
     assert_eq!(reopened.calc_mode(), CalcMode::Manual);
     assert_eq!(reopened.iteration_settings(), settings);
-    assert_eq!(reopened.effective_value(0, a1("B1")), Some(&Number(5.0)));
-    assert_eq!(reopened.effective_value(0, a1("C1")), Some(&Number(2.5)));
+    assert_eq!(reopened.effective_value(0, a1("B1")), Some(&Number(5.3125)));
+    assert_eq!(
+        reopened.effective_value(0, a1("C1")),
+        Some(&Number(2.65625))
+    );
     assert!(reopened.is_stale(0, a1("D1")));
 
     // Doubling the input doubles the fourth delta, exceeding the same tolerance.
@@ -139,12 +158,15 @@ fn iterative_cycle_restarts_from_zero_and_publishes_the_last_sweep() -> Result<(
     assert_eq!(limited.iterations.len(), 1);
     let cycle = &limited.iterations[0];
     assert_eq!(cycle.iterations_run, 4);
-    assert_eq!(cycle.max_delta_observed, 1.0);
+    assert_eq!(cycle.max_delta_observed, 0.125);
     assert!(!cycle.converged);
     assert_eq!(cycle.failure, Some(IterationFailure::IterationLimit));
-    assert_eq!(reopened.effective_value(0, a1("B1")), Some(&Number(10.0)));
-    assert_eq!(reopened.effective_value(0, a1("C1")), Some(&Number(5.0)));
-    assert_eq!(reopened.effective_value(0, a1("D1")), Some(&Number(15.0)));
+    assert_eq!(reopened.effective_value(0, a1("B1")), Some(&Number(10.625)));
+    assert_eq!(reopened.effective_value(0, a1("C1")), Some(&Number(5.3125)));
+    assert_eq!(
+        reopened.effective_value(0, a1("D1")),
+        Some(&Number(15.9375))
+    );
     assert_eq!(reopened.recalculate()?, limited);
     Ok(())
 }

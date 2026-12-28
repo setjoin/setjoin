@@ -262,9 +262,32 @@ fn stale_caches_in_grid_fixture_are_ignored_and_incremental_matches_full_and_reo
     let sheet1 = std::str::from_utf8(&entries["xl/worksheets/sheet1.xml"]).expect("utf8");
     assert!(sheet1.contains("<c r=\"C2\"><f>SUM(B2:B5)</f><v>100</v></c>"));
     assert!(sheet1.contains("<c r=\"D3\"><f>'Data'!B2*2</f><v>40</v></c>"));
-    let reopened = Workbook::from_bytes(&bytes).expect("reopen computed grid");
+    let mut reopened = Workbook::from_bytes(&bytes).expect("reopen computed grid");
     assert_eq!(cached(&reopened, 0, "C2"), Some(CellValue::Number(100.0)));
-    assert_cells_equal(&workbook, &reopened, "grid saved vs reopened");
+    // Only the blocked array and its dependent need their extended errors
+    // rebuilt. All other cells and caches must round-trip exactly.
+    let mut saved = workbook_snapshot(&workbook);
+    for address in ["B1", "A6"] {
+        let cell = saved
+            .iter_mut()
+            .find(|cell| cell.sheet_index == 1 && cell.address == address)
+            .expect("Data spill error");
+        assert_eq!(cell.cached.take(), Some(CellValue::Error("#SPILL!".into())));
+        assert_eq!(cached(&reopened, 1, address), None);
+        assert!(reopened.is_stale(1, a1(address)));
+    }
+    assert_eq!(
+        saved,
+        workbook_snapshot(&reopened),
+        "grid serialized caches"
+    );
+    let metadata = std::str::from_utf8(&entries["xl/workbook.xml"]).expect("workbook XML");
+    assert!(metadata.contains(r#"fullCalcOnLoad="1""#));
+    let rebuilt = reopened
+        .recalculate_incremental()
+        .expect("rebuild omitted errors");
+    assert_eq!(rebuilt.recalculated, 29);
+    assert_cells_equal(&workbook, &reopened, "grid saved vs reopened incremental");
     let mut reopened_recalc = Workbook::from_bytes(&bytes).expect("reopen for recalculation");
     let reopen_report = reopened_recalc
         .recalculate()
