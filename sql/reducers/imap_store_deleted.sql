@@ -39,7 +39,8 @@ BEGIN
               p_mailbox_id, ARRAY['full_access']))
     ) THEN
         RAISE EXCEPTION 'IMAP tag not found'
-            USING ERRCODE = 'BZ268', HINT = '{"type":"tag_not_found"}';
+            USING ERRCODE = 'BZ268',
+                  HINT = jsonb_build_object('type','notFound','tag_id',p_tag_id)::text;
     END IF;
 
     PERFORM 1 FROM public.messages m
@@ -70,16 +71,19 @@ BEGIN
             USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
     END IF;
 
+    -- An IMAP \Deleted mark is still an addressable membership until
+    -- EXPUNGE/CLOSE. Only JMAP soft deletion starts the worker's expiry
+    -- clock. Otherwise a sweep could retire a UID with no VANISHED journal.
     WITH changed AS (
         UPDATE public.messages m
-           SET is_deleted = p_deleted, deleted_at = CASE WHEN p_deleted THEN now() END
+           SET is_deleted = p_deleted, deleted_at = NULL
          WHERE m.mailbox_id = p_mailbox_id AND m.id = ANY(v_ids)
            AND m.is_deleted <> p_deleted AND m.size_bytes >= 0
-        RETURNING m.size_bytes, m.deleted_at
+        RETURNING m.size_bytes, m.is_deleted, m.deleted_at
     )
     SELECT count(*), COALESCE(sum(size_bytes), 0)
       INTO changed_count, charged_bytes FROM changed
-     WHERE (deleted_at IS NOT NULL) = p_deleted;
+     WHERE is_deleted = p_deleted AND deleted_at IS NULL;
     IF changed_count <> cardinality(v_ids) THEN
         RAISE EXCEPTION 'IMAP STORE target changed'
             USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';

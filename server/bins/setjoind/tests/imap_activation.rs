@@ -346,6 +346,31 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
     assert!(login.contains("l OK"), "{login}");
     let inbox = say(&mut peer, "s SELECT Inbox\r\n", "s ").await;
     assert!(inbox.contains("s OK"), "{inbox}");
+    // The destination with one internal space must remain untouched.
+    owner
+        .batch_execute(
+            "INSERT INTO tags(mailbox_id,name,imap_uid_validity) VALUES
+         (9345021,'Two Words',4431),(9345021,'Two  Words',4432)",
+        )
+        .await
+        .unwrap();
+    let moved = say(&mut peer, "m UID MOVE 20 \"Two  Words\"\r\n", "m ").await;
+    assert!(
+        moved.contains("[COPYUID 4432 20 1]") && moved.contains("m OK MOVE"),
+        "{moved}"
+    );
+    let location: String = owner
+        .query_one(
+            "SELECT t.name FROM messages m JOIN message_tags mt ON \
+         (mt.message_id,mt.received_at)=(m.id,m.received_at) \
+         JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id \
+         WHERE m.mailbox_id=9345021 AND m.id=9345108 AND mt.is_primary",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(location, "Two  Words");
     let envelope = say(&mut peer, "e UID FETCH 3 ENVELOPE\r\n", "e ").await;
     assert!(
         envelope.contains(concat!(
@@ -471,6 +496,33 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
         reply.contains("\\Seen") && reply.ends_with("w OK FETCH completed\r\n"),
         "{reply}"
     );
+    // Keep the selected capability open while its owner changes. Either send
+    // grant alone must fail before body I/O, even with a valid login.
+    owner
+        .batch_execute(
+            "UPDATE mailboxes SET is_primary=false,user_id=9345012 WHERE id=9345021;
+         INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+         VALUES (9345021,9345011,'send_as',9345012),(9345021,9345011,'send_on_behalf',9345012)",
+        )
+        .await
+        .unwrap();
+    store.reads.lock().unwrap().clear();
+    let denied = say(&mut peer, "x FETCH 1 (BODY.PEEK[] ENVELOPE)\r\n", "x ").await;
+    assert_eq!(denied, "x NO Server error\r\n");
+    let search = say(&mut peer, "y UID SEARCH ALL\r\n", "y ").await;
+    assert_eq!(search, "y NO Server error\r\n");
+    assert!(store.reads.lock().unwrap().is_empty());
+    owner
+        .batch_execute(
+            "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+         VALUES (9345021,9345011,'read',9345012)",
+        )
+        .await
+        .unwrap();
+    let allowed = say(&mut peer, "r FETCH 1 BODY.PEEK[2]\r\n", "r ").await;
+    assert!(allowed.contains("BODY[2] {4}\r\nb25l"), "{allowed}");
+    let refused = say(&mut peer, "n STORE 1 +FLAGS (\\Deleted)\r\n", "n ").await;
+    assert_eq!(refused, "n NO Store failed\r\n");
     drop(peer);
     stop.send(true).unwrap();
     task.await.unwrap();
@@ -483,6 +535,163 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
             "DELETE FROM blobs WHERE sha256 IN ($1,$2)",
             &[&first, &last],
         )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn gateway_projects_sparse_fetch_store_and_qresync_beyond_100000_rows() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-large-projection") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    for sql in [fixture("session-cleanup.sql"), fixture("session-seed.sql")] {
+        owner.batch_execute(&sql).await.unwrap();
+    }
+    // Bulk-load only the inert prefix on the disposable owner connection.
+    // Populate the matching ledger and tag counts explicitly. All triggers
+    // run for the final message and for the commands over the request role.
+    owner
+        .batch_execute(
+            "BEGIN;
+         SET LOCAL session_replication_role=replica;
+         WITH seeded AS (
+           INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,
+                                raw_ref,imap_uid,imap_modseq)
+           SELECT 9346000000+n,9345021,t.id,'<bulk-'||n||'@imap3.test>',
+                  'from@example.org','bulk','bulk/'||n,2*n,1
+             FROM generate_series(1,100000) n
+             CROSS JOIN tags t WHERE t.mailbox_id=9345021 AND t.name='Empty'
+           RETURNING id,received_at,folder_id,imap_uid
+         )
+         INSERT INTO message_tags(message_id,received_at,tag_id,imap_uid,is_primary)
+           SELECT id,received_at,folder_id,imap_uid,true FROM seeded;
+         INSERT INTO imap_membership_uid_ledger(tag_id,imap_uid,message_id,received_at)
+           SELECT mt.tag_id,mt.imap_uid,mt.message_id,mt.received_at
+             FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
+            WHERE t.mailbox_id=9345021 AND t.name='Empty';
+         UPDATE tags SET imap_uid_next=200002,total_count=100000,unread_count=100000
+          WHERE mailbox_id=9345021 AND name='Empty';
+         COMMIT;
+         INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,
+                              raw_ref,imap_uid,imap_modseq,body_text)
+           VALUES (9346100001,9345021,get_tag_id('Empty',9345021),'<last@imap3.test>',
+                   'from@example.org','last','bulk/last',200002,1,'last');
+         INSERT INTO message_tags(message_id,received_at,tag_id,imap_uid,is_primary)
+           SELECT id,received_at,folder_id,imap_uid,true FROM messages
+            WHERE mailbox_id=9345021 AND id=9346100001;",
+        )
+        .await
+        .unwrap();
+    let plain = listener().await;
+    let addr = plain.local_addr().unwrap();
+    let runtime = imap_runtime::start_with_store(
+        Some(plain),
+        None,
+        &env(&[("DB_DSN", db.app_dsn()), ("DB_WORKER_DSN", db.worker_dsn())]),
+        gate(),
+        hooks(),
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(runtime.run(rx));
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    let login = say(
+        &mut peer,
+        "l LOGIN alice@imap3.test imap3-app-token-alice\r\n",
+        "l ",
+    )
+    .await;
+    assert!(login.contains("l OK"), "{login}");
+    let selected = say(&mut peer, "s SELECT Empty\r\n", "s ").await;
+    assert!(selected.contains("* 100001 EXISTS"), "{selected}");
+    let body = say(
+        &mut peer,
+        "b UID FETCH 200002 (UID BODY.PEEK[TEXT])\r\n",
+        "b ",
+    )
+    .await;
+    assert_eq!(
+        body,
+        "* 100001 FETCH (UID 200002 BODY[TEXT] {4}\r\nlast)\r\nb OK FETCH completed\r\n"
+    );
+    let flags = say(&mut peer, "f FETCH * (UID FLAGS)\r\n", "f ").await;
+    assert_eq!(
+        flags,
+        "* 100001 FETCH (UID 200002 FLAGS ())\r\nf OK FETCH completed\r\n"
+    );
+    let store = say(&mut peer, "t UID STORE 200002 +FLAGS (\\Flagged)\r\n", "t ").await;
+    assert_eq!(
+        store,
+        "* 100001 FETCH (UID 200002 FLAGS (\\Flagged))\r\nt OK STORE completed\r\n"
+    );
+    let changed = say(
+        &mut peer,
+        "c UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1)\r\n",
+        "c ",
+    )
+    .await;
+    assert!(
+        changed.contains("* 100001 FETCH (UID 200002 FLAGS (\\Flagged) MODSEQ ("),
+        "{changed}"
+    );
+    assert_eq!(changed.matches(" FETCH (").count(), 1);
+    let enabled = say(&mut peer, "e ENABLE QRESYNC\r\n", "e ").await;
+    assert!(enabled.contains("e OK"), "{enabled}");
+    let resumed = say(
+        &mut peer,
+        "q SELECT Empty (QRESYNC (6666 1 200002 (100001 200002)))\r\n",
+        "q ",
+    )
+    .await;
+    assert!(resumed.contains("* 100001 EXISTS"), "{resumed}");
+    assert!(
+        resumed.contains("* 100001 FETCH (UID 200002 FLAGS (\\Flagged) MODSEQ ("),
+        "{resumed}"
+    );
+    assert!(!resumed.contains("VANISHED"), "{resumed}");
+    let changed = say(
+        &mut peer,
+        "v UID FETCH 200002 (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n",
+        "v ",
+    )
+    .await;
+    assert!(
+        changed.contains("* 100001 FETCH (UID 200002 FLAGS (\\Flagged) MODSEQ ("),
+        "{changed}"
+    );
+    assert!(!changed.contains("VANISHED"), "{changed}");
+    let count: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM messages WHERE mailbox_id=9345021 AND is_flagged
+           AND folder_id=get_tag_id('Empty',9345021)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    drop(peer);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    owner
+        .batch_execute(
+            "BEGIN; SET LOCAL session_replication_role=replica;
+         DELETE FROM imap_membership_uid_ledger WHERE tag_id=get_tag_id('Empty',9345021)
+           AND message_id BETWEEN 9346000001 AND 9346100000;
+         DELETE FROM message_tags WHERE tag_id=get_tag_id('Empty',9345021)
+           AND message_id BETWEEN 9346000001 AND 9346100000;
+         DELETE FROM messages WHERE mailbox_id=9345021 AND id BETWEEN 9346000001 AND 9346100000;
+         COMMIT;",
+        )
+        .await
+        .unwrap();
+    owner
+        .batch_execute(&fixture("session-cleanup.sql"))
         .await
         .unwrap();
 }

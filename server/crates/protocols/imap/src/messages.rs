@@ -17,7 +17,8 @@ const MAX_WIRE: usize = crate::connection_budget::MAX_LITERAL_BYTES as usize;
 const MAX_FETCH: usize = MAX_WINDOW_BYTES as usize;
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_PARTS: usize = 1024;
-const MAX_FOLDER_ROWS: usize = 100_000;
+const MAX_PROJECTED_ROWS: usize = 100_000;
+const MAX_STORE_TARGETS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range {
@@ -179,10 +180,9 @@ pub(crate) fn parse_strict_ascending_set_no_star(s: &str) -> Option<(Vec<Range>,
 
 /// RFC 7162 §3.2.5.2 `seq-match-data` lower-UID bounding: walks `(seq, uid)`
 /// pairs in lockstep from `seq_ranges` and `uid_ranges` (which must be strictly
-/// ascending and equal-cardinality) while `seq <= rows.len()` and
-/// `rows[seq - 1].msg.uid == uid`. Returns the highest aligned UID (or `0` if
-/// the first pair already mismatched); vanished UIDs `<= aligned_floor` are
-/// guaranteed already absent from the client's view and may be skipped.
+/// ascending and equal-cardinality) against the projected sequence positions.
+/// Returns the highest aligned UID or zero if the first pair mismatched.
+/// Vanished UIDs through this floor were already absent from the client view.
 pub(crate) fn compute_qresync_aligned_uid_floor(
     seq_ranges: &[Range],
     uid_ranges: &[Range],
@@ -193,14 +193,14 @@ pub(crate) fn compute_qresync_aligned_uid_floor(
     let mut s_off: i64 = 0;
     let mut u_off: i64 = 0;
     let mut aligned_floor: i64 = 0;
-    let row_count = rows.len() as i64;
+    let mut projected = rows.iter();
     while si < seq_ranges.len() && ui < uid_ranges.len() {
         let seq = seq_ranges[si].lo.saturating_add(s_off);
         let uid = uid_ranges[ui].lo.saturating_add(u_off);
-        if seq < 1 || seq > row_count {
+        let Some(row) = projected.find(|row| row.msg.seq >= seq) else {
             break;
-        }
-        if rows[(seq - 1) as usize].msg.uid != uid {
+        };
+        if row.msg.seq != seq || row.msg.uid != uid {
             break;
         }
         aligned_floor = uid;
@@ -302,20 +302,7 @@ pub(crate) fn flag_names_joined(m: &Msg) -> String {
     flag_names(m).join(" ")
 }
 
-/// `resolveSeqSet`: `msgs` ascend by UID (NULLS LAST) and carry their 1-based position.
-pub(crate) fn resolve_seq_set(ranges: &[Range], msgs: &[Msg], is_uid: bool) -> Vec<Msg> {
-    if msgs.is_empty() {
-        return Vec::new();
-    }
-    let star = if is_uid {
-        let max_uid = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
-        if max_uid <= 0 {
-            return Vec::new();
-        }
-        max_uid
-    } else {
-        msgs.len() as i64
-    };
+pub(crate) fn range_membership(ranges: &[Range], star: i64) -> impl Fn(i64) -> bool {
     let resolve = |v: i64| if v == STAR { star } else { v };
     // Normalize once. A long sequence set must not rescan every range
     // for each message in a large mailbox.
@@ -332,6 +319,27 @@ pub(crate) fn resolve_seq_set(ranges: &[Range], msgs: &[Msg], is_uid: bool) -> V
         high = high.max(*end);
         *end = high;
     }
+    move |key| {
+        let pos = intervals.partition_point(|&(lo, _)| lo <= key);
+        pos > 0 && key <= intervals[pos - 1].1
+    }
+}
+
+/// `resolveSeqSet`: `msgs` ascend by UID (NULLS LAST) and carry their 1-based position.
+pub(crate) fn resolve_seq_set(ranges: &[Range], msgs: &[Msg], is_uid: bool) -> Vec<Msg> {
+    if msgs.is_empty() {
+        return Vec::new();
+    }
+    let star = if is_uid {
+        let max_uid = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
+        if max_uid <= 0 {
+            return Vec::new();
+        }
+        max_uid
+    } else {
+        msgs.len() as i64
+    };
+    let contains = range_membership(ranges, star);
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for m in msgs {
@@ -339,8 +347,7 @@ pub(crate) fn resolve_seq_set(ranges: &[Range], msgs: &[Msg], is_uid: bool) -> V
             continue;
         }
         let key = if is_uid { m.uid } else { m.seq };
-        let pos = intervals.partition_point(|&(lo, _)| lo <= key);
-        if pos > 0 && key <= intervals[pos - 1].1 && seen.insert(m.id) {
+        if contains(key) && seen.insert(m.id) {
             out.push(m.clone());
         }
     }
@@ -1202,18 +1209,23 @@ impl Session {
             self.reply(tag, "NO No mailbox selected");
             return;
         }
-        let parts: Vec<&str> = args.split_whitespace().collect();
-        if parts.len() < 2 {
+        // Only peel off the subcommand. Whitespace inside quoted mailbox
+        // names and search values belongs to the command-specific parser.
+        let Some((command, rest)) = args.trim_start().split_once(char::is_whitespace) else {
+            self.reply(tag, "BAD Missing arguments");
+            return;
+        };
+        let rest = rest.trim_start();
+        if rest.is_empty() {
             self.reply(tag, "BAD Missing arguments");
             return;
         }
-        let rest = parts[1..].join(" ");
-        match parts[0].to_uppercase().as_str() {
-            "FETCH" => self.fetch(tag, &rest, true).await,
-            "SEARCH" => self.search(tag, true, &rest).await,
-            "STORE" => self.store(tag, true, &rest).await,
-            "COPY" => self.transfer(tag, &rest, true, false).await,
-            "MOVE" => self.transfer(tag, &rest, true, true).await,
+        match command.to_ascii_uppercase().as_str() {
+            "FETCH" => self.fetch(tag, rest, true).await,
+            "SEARCH" => self.search(tag, true, rest).await,
+            "STORE" => self.store(tag, true, rest).await,
+            "COPY" => self.transfer(tag, rest, true, false).await,
+            "MOVE" => self.transfer(tag, rest, true, true).await,
             _ => self.reply(tag, "BAD Unknown UID command"),
         }
     }
@@ -1255,6 +1267,7 @@ impl Session {
             return;
         };
         let snapshot = async {
+            require_live_folder(&mut tx, tag_id).await?;
             let highest = if activate_condstore {
                 let rows = tx
                     .query(
@@ -1270,12 +1283,13 @@ impl Session {
             } else {
                 None
             };
-            let mut rows =
-                read_fetch_rows_in_tx(&mut tx, tag_id, mailbox_id, self.uid_column()).await?;
-            let vanished = if let (true, Some(since)) = (req.vanished, req.changed_since) {
+            let mut fallback_star = None;
+            let mut vanished = if let (true, Some(since)) = (req.vanished, req.changed_since) {
                 let uid_bounds = tx
                     .query(
-                        "SELECT COALESCE(t.imap_uid_next, 1)::bigint, \
+                        "SELECT GREATEST(COALESCE(t.imap_uid_next, 1) - 1, \
+                           COALESCE((SELECT MAX(mt.imap_uid) FROM message_tags mt \
+                            WHERE mt.tag_id = t.id AND mt.is_primary), 0))::bigint, \
                          GREATEST( \
                            COALESCE((SELECT MAX(t2.imap_uid_next) FROM tags t2 WHERE t2.mailbox_id = t.mailbox_id), 1) - 1, \
                            COALESCE((SELECT MAX(m2.imap_uid) FROM messages m2 WHERE m2.mailbox_id = t.mailbox_id), 0), \
@@ -1286,15 +1300,11 @@ impl Session {
                     )
                     .await?;
                 let bounds = uid_bounds.first().ok_or_else(|| failure("missing UID bounds"))?;
-                let next_uid = bounds.try_get::<_, i64>(0)
-                    .map_err(|_| failure("invalid next UID"))?.max(1);
+                let tag_max_uid = bounds.try_get::<_, i64>(0)
+                    .map_err(|_| failure("invalid next UID"))?.max(0);
                 let mailbox_max_uid = bounds.try_get::<_, i64>(1)
                     .map_err(|_| failure("invalid maximum UID"))?.max(0);
-                let max_active_uid = rows.iter().map(|r| r.msg.uid).max().unwrap_or(0);
-                let legacy_bound = if membership { 0 } else { mailbox_max_uid };
-                let star_uid = max_active_uid
-                    .max(next_uid.saturating_sub(1))
-                    .max(legacy_bound);
+                let star_uid = tag_max_uid.max(if membership { 0 } else { mailbox_max_uid });
                 let (vanished, resync_required) = query_vanished_uids_in_tx(
                     &mut tx,
                     mailbox_id,
@@ -1305,31 +1315,35 @@ impl Session {
                     star_uid,
                 )
                 .await?;
-                let formatted = if resync_required {
-                    format_uid_ranges(&subtract_live_from_ranges(&ranges, &rows, star_uid))
+                if resync_required {
+                    fallback_star = Some(star_uid);
+                    None
                 } else {
-                    format_uid_set(&vanished)
-                };
-                (!formatted.is_empty()).then_some(formatted)
+                    (!vanished.is_empty()).then(|| format_uid_set(&vanished))
+                }
             } else {
                 None
             };
-            let all: Vec<Msg> = rows.iter().map(|r| r.msg.clone()).collect();
-            let mut matched = Vec::new();
-            for target in resolve_seq_set(&ranges, &all, is_uid) {
-                if req.changed_since.is_some_and(|since| target.modseq <= since) {
-                    continue;
-                }
-                let row = rows
-                    .get_mut((target.seq - 1) as usize)
-                    .filter(|row| row.msg.id == target.id)
-                    .ok_or_else(|| failure("missing FETCH target"))?;
-                matched.push(std::mem::take(row));
+            // A pruned journal needs only the live UIDs in the requested
+            // intervals. The ordinary path projects actual changes directly.
+            let mut matched = read_fetch_rows_in_tx(
+                &mut tx,
+                tag_id,
+                membership,
+                Some(&ranges),
+                is_uid,
+                req.changed_since.filter(|_| fallback_star.is_none()),
+            )
+            .await?;
+            if let Some(star_uid) = fallback_star {
+                let missing = subtract_live_from_ranges(&ranges, &matched, star_uid);
+                vanished = (!missing.is_empty()).then(|| format_uid_ranges(&missing));
+                matched.retain(|row| req.changed_since.is_none_or(|since| row.msg.modseq > since));
             }
             let body = req.items.iter().any(FetchItem::needs_body);
             let sections = req.items.iter().filter(|item| item.needs_body()).count();
             if sections.saturating_mul(matched.len()) > MAX_SECTIONS
-                || req.items.len().saturating_mul(matched.len()) > MAX_FOLDER_ROWS * 8
+                || req.items.len().saturating_mul(matched.len()) > MAX_PROJECTED_ROWS * 8
             {
                 return Err(failure("too many FETCH body sections"));
             }
@@ -1484,13 +1498,13 @@ impl Session {
                 return;
             }
         };
-        if parsed.has_modseq {
-            self.activate_condstore().await;
-        }
         let Some((matches, max_modseq)) = self.read_search_matches(&parsed).await else {
             self.reply(tag, "NO Server error");
             return;
         };
+        if parsed.has_modseq {
+            self.activate_condstore().await;
+        }
         let nums: Vec<i64> = matches
             .iter()
             .filter_map(|&(uid, seq)| {
@@ -1548,9 +1562,17 @@ impl Session {
         for value in &parsed.params {
             params.push((value, Type::TEXT));
         }
-        let mut tx = tx_factory.begin_mailbox_read(&read_cap).await.ok()?;
-        let rows = tx.query(&sql, &params).await.ok()?;
+        let mut tx = tx_factory
+            .begin_mailbox_read_repeatable(&read_cap)
+            .await
+            .ok()?;
+        let snapshot = async {
+            require_live_folder(&mut tx, self.tag_id).await?;
+            tx.query(&sql, &params).await
+        }
+        .await;
         tx.finish().await.ok()?;
+        let rows = snapshot.ok()?;
         let mut out = Vec::with_capacity(rows.len());
         let mut max_modseq: Option<i64> = None;
         for row in &rows {
@@ -1591,9 +1613,7 @@ impl Session {
                 return;
             }
         };
-        if req.unchanged_since.is_some() {
-            self.activate_condstore().await;
-        }
+        let activate_condstore = req.unchanged_since.is_some() && !self.condstore_enabled;
         let (Some(tx_factory), Some(mutate_cap)) = (self.tx_factory(), self.mutate_cap()) else {
             self.reply(tag, "NO Store failed");
             return;
@@ -1626,6 +1646,12 @@ impl Session {
             self.reply(tag, "NO Store failed");
             return;
         };
+        if activate_condstore {
+            let hms = result.before_modseq;
+            self.condstore_enabled = true;
+            self.selected_highest_modseq = Some(hms);
+            self.reply("*", &format!("OK [HIGHESTMODSEQ {hms}] Highest"));
+        }
         if result.after_modseq > 0
             && self
                 .selected_highest_modseq
@@ -1680,30 +1706,74 @@ impl Session {
     }
 }
 
-/// A fixed-width folder snapshot for FETCH, STORE and QRESYNC. Large headers
-/// and bodies are read only after resolving the requested sequence set.
-const FOLDER_SNAPSHOT_SQL: &str =
-    "SELECT m.id, CASE WHEN $3 THEN mt.imap_uid ELSE m.imap_uid END AS uid, \
-                    m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
-                    COALESCE(m.imap_modseq, 1)::bigint \
-             FROM messages m \
-             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-             JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id AND t.imap_expose \
-             JOIN mailboxes mb ON mb.id = m.mailbox_id AND mb.enabled \
-             JOIN users actor ON actor.id = $5 AND actor.enabled \
-             WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary \
+// Membership and actor must both still be live in this repeatable snapshot.
+// In particular a stale ReadCapability or a send-only grant cannot authorize
+// the VANISHED journal, SEARCH, message metadata or an object-store read.
+pub(crate) async fn require_live_folder(
+    tx: &mut MailboxTx<ReadOnly>,
+    tag: i64,
+) -> Result<(), StatementFailure> {
+    let mailbox = tx.mailbox().get();
+    let actor = tx.actor().get();
+    let rows = tx
+        .query(
+            "SELECT t.id FROM tags t \
+             JOIN mailboxes mb ON mb.id = t.mailbox_id AND mb.enabled \
+             JOIN users u ON u.id = $3 AND u.enabled \
+             WHERE t.id = $1 AND t.mailbox_id = $2 AND t.imap_expose \
                AND mailbox_lifecycle_access_allowed(mb.id) \
-               AND (mb.user_id = actor.id OR rls_mailbox_delegate_for_current_user( \
-                      mb.id, ARRAY['read','send_as','send_on_behalf','full_access'])) \
-             ORDER BY uid NULLS LAST, m.id LIMIT $4";
+               AND (mb.user_id = u.id OR rls_mailbox_delegate_for_current_user( \
+                     mb.id, ARRAY['read','full_access']))",
+            &[
+                (&tag, Type::INT8),
+                (&mailbox, Type::INT8),
+                (&actor, Type::INT8),
+            ],
+        )
+        .await?;
+    if rows.len() != 1 {
+        return Err(failure("selected folder unavailable"));
+    }
+    Ok(())
+}
 
-fn decode_snapshot(rows: &[setjoin_pg::Row]) -> Result<Vec<Msg>, StatementFailure> {
-    if rows.len() > MAX_FOLDER_ROWS {
-        return Err(failure("IMAP snapshot too large"));
+// Number the complete folder (including unexpunged marks) and resolve both
+// forms of '*' before applying ranges or CHANGEDSINCE. Only the selected,
+// ordered rows and one overflow sentinel cross the database boundary.
+const FOLDER_SNAPSHOT_SQL: &str = "\
+    SELECT * FROM ( \
+    WITH folder AS ( \
+      SELECT m.id, m.received_at, CASE WHEN $3 THEN mt.imap_uid ELSE m.imap_uid END AS uid, \
+             m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
+             GREATEST(COALESCE(m.imap_modseq,1),1)::bigint AS modseq \
+      FROM messages m \
+      JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at) \
+      JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id AND t.imap_expose \
+      WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary \
+    ), numbered AS MATERIALIZED ( \
+      SELECT *, row_number() OVER (ORDER BY uid NULLS LAST, id, received_at) AS seq \
+      FROM folder \
+    ), bounds AS ( \
+      SELECT COALESCE(NULLIF(r.lo,-1),f.star) AS lo, COALESCE(NULLIF(r.hi,-1),f.star) AS hi \
+      FROM unnest($5::bigint[], $6::bigint[]) r(lo,hi) \
+      CROSS JOIN (SELECT MAX(CASE WHEN $4 THEN uid ELSE seq END) AS star FROM numbered) f \
+    ), requested AS ( \
+      SELECT range_agg(int8range(least(lo,hi),greatest(lo,hi),'[]')) AS spans FROM bounds \
+    ) \
+    SELECT n.id,n.uid,n.is_read,n.is_flagged,n.is_answered,n.is_draft,n.is_deleted,n.modseq,n.seq \
+    FROM numbered n CROSS JOIN requested r \
+    WHERE (NOT $4 OR n.uid > 0) \
+      AND (cardinality($5::bigint[]) = 0 OR (CASE WHEN $4 THEN n.uid ELSE n.seq END) <@ r.spans) \
+      AND ($7::bigint IS NULL OR n.modseq > $7) \
+    ) AS projected ORDER BY projected.seq LIMIT $8";
+
+fn decode_snapshot(rows: &[setjoin_pg::Row], limit: usize) -> Result<Vec<Msg>, StatementFailure> {
+    if rows.len() > limit {
+        return Err(failure("IMAP projection too large"));
     }
     let mut ids = std::collections::HashSet::with_capacity(rows.len());
     let mut out = Vec::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
+    for row in rows {
         let bad = |_| failure("invalid IMAP row");
         let id = row.try_get(0).map_err(bad)?;
         if !ids.insert(id) {
@@ -1712,13 +1782,13 @@ fn decode_snapshot(rows: &[setjoin_pg::Row]) -> Result<Vec<Msg>, StatementFailur
         out.push(Msg {
             id,
             uid: row.try_get::<_, Option<i64>>(1).map_err(bad)?.unwrap_or(0),
-            seq: i as i64 + 1,
+            seq: row.try_get(8).map_err(bad)?,
             read: row.try_get(2).map_err(bad)?,
             flagged: row.try_get(3).map_err(bad)?,
             answered: row.try_get(4).map_err(bad)?,
             draft: row.try_get(5).map_err(bad)?,
             deleted: row.try_get(6).map_err(bad)?,
-            modseq: row.try_get::<_, i64>(7).map_err(bad)?.max(1),
+            modseq: row.try_get(7).map_err(bad)?,
         });
     }
     Ok(out)
@@ -1727,23 +1797,33 @@ fn decode_snapshot(rows: &[setjoin_pg::Row]) -> Result<Vec<Msg>, StatementFailur
 pub(crate) async fn read_fetch_rows_in_tx(
     tx: &mut MailboxTx<ReadOnly>,
     tag_id: i64,
-    mailbox_id: i64,
-    uid_col: &str,
+    membership: bool,
+    ranges: Option<&[Range]>,
+    is_uid: bool,
+    changed_since: Option<i64>,
 ) -> Result<Vec<FetchRow>, StatementFailure> {
-    let actor = tx.actor().get();
+    let mailbox_id = tx.mailbox().get();
+    let (lo, hi): (Vec<_>, Vec<_>) = ranges
+        .unwrap_or_default()
+        .iter()
+        .map(|r| (r.lo, r.hi))
+        .unzip();
     let rows = tx
         .query(
             FOLDER_SNAPSHOT_SQL,
             &[
                 (&tag_id, Type::INT8),
                 (&mailbox_id, Type::INT8),
-                (&(uid_col == "mt.imap_uid"), Type::BOOL),
-                (&(MAX_FOLDER_ROWS as i64 + 1), Type::INT8),
-                (&actor, Type::INT8),
+                (&membership, Type::BOOL),
+                (&is_uid, Type::BOOL),
+                (&lo, Type::INT8_ARRAY),
+                (&hi, Type::INT8_ARRAY),
+                (&changed_since, Type::INT8),
+                (&(MAX_PROJECTED_ROWS as i64 + 1), Type::INT8),
             ],
         )
         .await?;
-    Ok(decode_snapshot(&rows)?
+    Ok(decode_snapshot(&rows, MAX_PROJECTED_ROWS)?
         .into_iter()
         .map(|msg| FetchRow {
             msg,
@@ -1773,6 +1853,7 @@ pub(crate) struct FetchRow {
 // Guard octet lengths in PostgreSQL before the driver buffers variable-width
 // fields. Body and attachment rows share the selected tag and MVCC snapshot.
 const FETCH_BODIES_SQL: &str = "\
+    SELECT * FROM ( \
     WITH sizes AS MATERIALIZED ( \
       SELECT m.id, m.received_at, \
              octet_length(m.from_addr)::bigint + COALESCE(octet_length(m.sender_addr),0) \
@@ -1802,7 +1883,8 @@ const FETCH_BODIES_SQL: &str = "\
            s.headers + s.sources \
     FROM sizes s JOIN messages m ON (m.id,m.received_at) = (s.id,s.received_at) \
     WHERE m.mailbox_id = $2 AND s.headers <= $5 AND s.largest <= $6 \
-      AND (SELECT sum(headers + sources) FROM sizes) <= $7";
+      AND (SELECT sum(headers + sources) FROM sizes) <= $7 \
+    ) AS selected_bodies";
 
 const FETCH_ATTACHMENTS_SQL: &str = "\
     SELECT m.id, CASE WHEN octet_length(a.blob_sha256) = 64 THEN a.blob_sha256 END, \
@@ -3379,18 +3461,22 @@ async fn store_in_tx(
 ) -> Result<StoreOutcome, StatementFailure> {
     // Canonical #481 lock order: lock mailboxes BEFORE locking messages so
     // concurrent JMAP/IMAP writes serialize cleanly with zero deadlock inversion.
+    let actor = tx.actor().get();
     let mb_rows = tx
         .query(
-            "SELECT (COALESCE(jmap_email_state, 0) + 1)::bigint, used_bytes \
-             FROM mailboxes WHERE id = $1 FOR UPDATE",
-            &[(&mailbox, Type::INT8)],
+            "SELECT (COALESCE(mb.jmap_email_state, 0) + 1)::bigint, mb.used_bytes \
+             FROM mailboxes mb JOIN users u ON u.id = $2 AND u.enabled \
+             WHERE mb.id = $1 AND mb.enabled AND mailbox_lifecycle_access_allowed(mb.id) \
+               AND (mb.user_id = u.id OR rls_mailbox_delegate_for_current_user( \
+                     mb.id, ARRAY['full_access'])) FOR UPDATE OF mb",
+            &[(&mailbox, Type::INT8), (&actor, Type::INT8)],
         )
         .await?;
     let mb = mb_rows.first().ok_or_else(|| failure("missing mailbox"))?;
     let bad = |_| failure("invalid mailbox state");
     let before_modseq = mb.try_get::<_, i64>(0).map_err(bad)?.max(1);
     let mut used = mb.try_get::<_, i64>(1).map_err(bad)?;
-    let actor = tx.actor().get();
+    let (lo, hi): (Vec<_>, Vec<_>) = ranges.iter().map(|r| (r.lo, r.hi)).unzip();
     let rows = tx
         .query(
             FOLDER_SNAPSHOT_SQL,
@@ -3398,13 +3484,15 @@ async fn store_in_tx(
                 (&tag_id, Type::INT8),
                 (&mailbox, Type::INT8),
                 (&(uid_column == "mt.imap_uid"), Type::BOOL),
-                (&(MAX_FOLDER_ROWS as i64 + 1), Type::INT8),
-                (&actor, Type::INT8),
+                (&is_uid, Type::BOOL),
+                (&lo, Type::INT8_ARRAY),
+                (&hi, Type::INT8_ARRAY),
+                (&None::<i64>, Type::INT8),
+                (&(MAX_STORE_TARGETS as i64 + 1), Type::INT8),
             ],
         )
         .await?;
-    let msgs = decode_snapshot(&rows)?;
-    let targets = resolve_seq_set(ranges, &msgs, is_uid);
+    let targets = decode_snapshot(&rows, MAX_STORE_TARGETS)?;
     if targets.is_empty() {
         return Ok(StoreOutcome {
             updated: Vec::new(),
@@ -3415,9 +3503,6 @@ async fn store_in_tx(
     }
     // Lock target message rows in ascending id order BEFORE evaluating
     // UNCHANGEDSINCE and mutating, eliminating any check-then-write race.
-    if targets.len() > 10_000 {
-        return Err(failure("STORE batch too large"));
-    }
     let locked = locked_flags(tx, mailbox, tag_id, &targets).await?;
     let mut eligible = Vec::with_capacity(targets.len());
     let mut modified = Vec::new();
@@ -3524,6 +3609,13 @@ async fn store_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_snapshot_queries_pass_read_only_admission() {
+        for sql in [FOLDER_SNAPSHOT_SQL, FETCH_BODIES_SQL, FETCH_ATTACHMENTS_SQL] {
+            assert_eq!(setjoin_pg::statement::admit_select(sql), Ok(()));
+        }
+    }
 
     fn r(lo: i64, hi: i64) -> Range {
         Range { lo, hi }
@@ -4253,6 +4345,23 @@ mod tests {
                 "must reject {bad:?}"
             );
         }
+        let sparse_anchor = FetchRow {
+            msg: Msg {
+                id: 7,
+                seq: 100_001,
+                uid: 200_002,
+                ..Msg::default()
+            },
+            ..FetchRow::default()
+        };
+        assert_eq!(
+            compute_qresync_aligned_uid_floor(
+                &[r(100_001, 100_001)],
+                &[r(200_002, 200_002)],
+                &[sparse_anchor],
+            ),
+            200_002
+        );
         let aligned_rows: Vec<FetchRow> = [10, 20, 40]
             .iter()
             .enumerate()
