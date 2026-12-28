@@ -156,9 +156,11 @@
 	button:hover { background: var(--surface-hover); }
 	button:active { background: var(--surface-selected); }
 	:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
 	@media (max-width: 767px), (pointer: coarse) {
 		button { min-height: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		section, button { border-color: ButtonBorder; }
 		:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }

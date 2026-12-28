@@ -94,24 +94,31 @@ a nonempty strict subset at commit. No such path is enabled here.
 
 ## Smart Rules agent bridge
 
-[SR6 Stage A (#770)](src/mail/smart_rules.rs) lives in `setjoin_agent::mail`.
-Supply fresh PolicyGate and `agent_access` decisions for the grant and primary
-mailbox. `rules_list` and `rules_preview` require `mail:read`. Replay verifies
+The [MCP bridge](src/rules_mcp_bridge.rs) binds the [SR6 planner](src/mail/smart_rules.rs)
+(#770, Stage A) to the PolicyGate grant and primary mailbox owner.
+Supply a fresh reading of the default-ON `feature.agent_access` switch.
+Missing or disabled readings deny access. `rules_list` accepts an empty object
+and frames names as untrusted metadata. Preview and proposal arguments must
+match the replayed conditions and actions exactly.
+
+`rules_list` and `rules_preview` require `mail:read`. Replay verifies
 up to 1,000 eligible Inbox rows over 90 days. Each hiding match counts at
 most once toward HURT, even when several protection reasons apply.
 
-`rules_propose` requires `mail:act` and stages a single-use in-memory ticket
+`rules_propose` requires `mail:act` and stages a single-use `PendingRuleProposal`
 (`-32042`, URL mode). The owner reviews the exact conditions, actions and
 counts over interactive HTTP. The planner accepts a flat conjunction of sender,
 subject or attachment checks and archive, mute-thread or mark-read actions.
-Approval rechecks policy and the 100-rule cap.
-The caller owns unique action IDs and atomic claims.
+Approval requires fresh grant revalidation, mailbox mutation authority, the
+reviewed digest and room under the 100-rule cap. It returns a create plan.
+The caller owns unique action IDs and atomic claims. No agent memory is stored.
 
-The [advisor](src/mail/smart_rules/advisor.rs) uses [14-day grant
-evidence](#grant-review-evidence). Two distinct scope denials
-or human rejections prompt review. Only unused scopes qualify for removal
-after step-up and revision checks. [Unit tests](src/mail/smart_rules/tests.rs)
-use fixed inputs. No routes, UI, storage or mutations are enabled.
+`Reviewer::grant_advice` uses the [advisor](src/mail/smart_rules/advisor.rs)
+and [14-day grant evidence](#grant-review-evidence). Two distinct BZ330 scope
+denials or two human rejections for one scope prompt review. Only unused
+scopes qualify for removal after human step-up and revision checks.
+Bridge and [planner tests](src/mail/smart_rules/tests.rs) use fixed inputs.
+No routes, UI, storage or mutations are enabled.
 
 ## Security Invariants
 

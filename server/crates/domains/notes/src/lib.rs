@@ -40,6 +40,7 @@ pub mod ocr_text_budget_guard;
 pub mod onenote_import;
 pub mod onenote_roundtrip;
 pub mod outlook_import;
+pub mod outlook_import_recovery;
 pub mod page_export_pdf_guard;
 pub mod page_history_gc_guard;
 pub mod page_merge;

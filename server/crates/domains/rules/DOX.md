@@ -79,14 +79,14 @@ supply no proof. Dismissed rules still stop later rules.
 
 ## Rule Health cleanup
 
-The [Stage A planner for #804](src/health/cleanup.rs) extends
-[personal rule diagnostics](#personal-rule-diagnostics) in
-`setjoin-rules`. It proposes narrowing a High-Regret rule or excluding
-protected messages, disabling or deleting a Dead rule, and reordering or
-merging a Shadowed rule. Confirmation must match the live tenant, owner,
-mailbox, revision, finding, blocker and action. Reloading a scoped dismissal
-hides that rule's findings while preserving its stop. Plans are in memory
-only. Storage, rule edits, HTTP and Webmail integration remain pending.
+The [#804 review](src/rule_health.rs) groups [planner](src/health/cleanup.rs)
+offers by finding. A shadow requires a strictly higher-priority stop.
+`NarrowOrExclude` lets the owner narrow a rule or exclude protected mail.
+Owners can disable or delete Dead rules and reorder or merge Shadowed rules.
+Confirmation binds the live tenant, owner, mailbox, revision, finding,
+blocker and exact choice. A reloaded dismissal hides all findings for one
+rule. Plans are in memory only. Storage, rule edits, HTTP and Webmail
+integration remain pending.
 
 ## Inbox hygiene review
 

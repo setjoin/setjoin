@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
-use setjoin_authz::principals::{MailboxPrincipal, MutateCapability};
+use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal, MutateCapability};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_contracts::ids::{Generation, MailboxId};
 use setjoin_http_wire::{
@@ -23,7 +23,7 @@ use setjoin_http_wire::{
 use crate::ews_batch_item_ops_adapter as batch;
 use crate::ews_delegate_ops_adapter as delegate;
 use crate::ews_folder_perms_adapter as folder;
-use crate::ews_handler::{finish, read_operation, refusal};
+use crate::ews_handler::{authorize_operation, finish, read_operation, refusal, Target};
 use crate::ews_oof_adapter::{DispatchError, EwsOofAdapter, EwsRequest};
 use crate::ews_streaming_notify_adapter as streaming;
 use crate::{Body, RequestContext};
@@ -50,7 +50,8 @@ pub trait EwsHost: Sync {
         principal: &MailboxPrincipal,
     ) -> impl Future<Output = Option<AuthorityKey>> + Send;
 
-    /// The generic SOAP handler checks framing. The host validates read fields.
+    /// Validate read fields and signed cursors for this account. ResolveNames
+    /// must apply the caller's live tenant and address book visibility policy.
     fn read(
         &self,
         principal: &MailboxPrincipal,
@@ -121,6 +122,7 @@ impl EwsDispatchService {
         let binding = principal.map(|p| {
             (
                 p,
+                p.authority(),
                 AuthorityKey {
                     actor: p.actor(),
                     scope: ResourceScope::Mailbox(p.mailbox()),
@@ -148,9 +150,9 @@ impl EwsDispatchService {
         mut request: Request<Body>,
         ctx: &RequestContext,
         request_id: &str,
-        binding: Option<(P, AuthorityKey)>,
+        binding: Option<(P, &MailboxAuthority, AuthorityKey)>,
         current: impl Fn(P) -> Check,
-        run: impl FnOnce(P, MailboxScope, Operation, Request<Vec<u8>>) -> Run,
+        run: impl FnOnce(P, MailboxScope, Target, Request<Vec<u8>>) -> Run,
     ) -> Response<Body>
     where
         Check: Future<Output = Option<(AuthorityKey, Option<MailboxScope>)>>,
@@ -165,7 +167,7 @@ impl EwsDispatchService {
             {
                 return Err(StatusCode::NOT_FOUND);
             }
-            let (principal, key) = binding.ok_or(StatusCode::UNAUTHORIZED)?;
+            let (principal, authority, key) = binding.ok_or(StatusCode::UNAUTHORIZED)?;
             let check = async || {
                 if key.generation == Generation(0)
                     || !matches!(key.scope, ResourceScope::Mailbox(_))
@@ -186,12 +188,16 @@ impl EwsDispatchService {
             if check().await? != scope {
                 return Err(StatusCode::FORBIDDEN);
             }
-            let reply = run(principal, scope, operation, request.map(|_| body)).await;
+            let target = authorize_operation(authority, operation, &body)?;
+            let reply = run(principal, scope, target, request.map(|_| body)).await;
             Ok(finish(operation, reply, ctx, request_id).await)
         }
         .await;
 
-        let mut reply = result.unwrap_or_else(|status| refusal(status, ctx, request_id));
+        let mut reply = match result {
+            Ok(reply) => reply,
+            Err(status) => refusal(status, ctx, request_id),
+        };
         if reply.status() == StatusCode::UNAUTHORIZED {
             reply.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -213,7 +219,7 @@ impl EwsDispatchService {
 pub(super) struct NotificationStream(());
 
 async fn call_adapter(
-    operation: Operation,
+    target: Target,
     request: Request<Vec<u8>>,
     principal: &MailboxPrincipal,
     scope: MailboxScope,
@@ -221,9 +227,26 @@ async fn call_adapter(
     request_id: &str,
     host: &impl EwsHost,
 ) -> Response<Body> {
-    if principal.require_read().is_err() {
-        return refusal(StatusCode::FORBIDDEN, ctx, request_id);
-    }
+    let operation = match target {
+        Target::Adapter(operation) => operation,
+        Target::Decoded(request) => {
+            // Reuse the authorized request. finish validates the resulting
+            // SOAP envelope and operation before returning any success.
+            return match host.oof(principal, request).await {
+                Ok(xml) => {
+                    response::plain_response(xml, StatusCode::OK, ctx.identity.proto, request_id)
+                }
+                Err(error) => {
+                    let status = match error {
+                        DispatchError::Forbidden => StatusCode::FORBIDDEN,
+                        DispatchError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                        DispatchError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+                    };
+                    response::empty_response(status, ctx.identity.proto, request_id)
+                }
+            };
+        }
+    };
     let admitted = Some(principal);
     // Only the dedicated adapters need to replay the bounded HTTP entity.
     let replay = |request: Request<Vec<u8>>| -> Request<Body> {
@@ -311,14 +334,16 @@ async fn call_adapter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ews_handler::tests::{sample, success};
     use crate::response_projection::{context, REQUEST_ID};
     use crate::BoxError;
     use futures_util::stream;
     use http_body_util::StreamBody;
     use hyper::body::Frame;
     use hyper::Method;
+    use setjoin_authz::principals::DelegatePermission;
     use setjoin_contracts::ids::ActorId;
-    use setjoin_http_wire::{ews_dispatch, ews_soap};
+    use setjoin_http_wire::{ews_create_item as item, ews_dispatch, ews_soap};
     use std::cell::Cell;
 
     const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -329,6 +354,7 @@ mod tests {
         ("GetItem", Route::Read),
         ("SyncFolderHierarchy", Route::Read),
         ("SyncFolderItems", Route::Read),
+        ("ResolveNames", Route::Read),
         ("GetUserAvailabilityRequest", Route::Oof),
         ("GetUserAvailability", Route::Oof),
         ("MoveItem", Route::Batch),
@@ -355,19 +381,20 @@ mod tests {
         ("GetStreamingEvents", Route::Streaming),
     ];
 
-    fn scope() -> MailboxScope {
-        MailboxScope {
-            tenant_id: 3,
-            mailbox: MailboxId::new(11).unwrap(),
-        }
-    }
-
-    fn key() -> AuthorityKey {
-        AuthorityKey {
-            actor: ActorId::new(7).unwrap(),
-            scope: ResourceScope::Mailbox(MailboxId::new(11).unwrap()),
+    fn account() -> Result<(AuthorityKey, MailboxScope), BoxError> {
+        let mailbox = MailboxId::new(11).map_err(|_| "invalid mailbox fixture")?;
+        let key = AuthorityKey {
+            actor: ActorId::new(7).map_err(|_| "invalid actor fixture")?,
+            scope: ResourceScope::Mailbox(mailbox),
             generation: Generation(5),
-        }
+        };
+        Ok((
+            key,
+            MailboxScope {
+                tenant_id: 3,
+                mailbox,
+            },
+        ))
     }
 
     fn soap(name: &str) -> String {
@@ -379,20 +406,36 @@ mod tests {
     }
 
     fn post(body: impl Into<Bytes>) -> Request<Body> {
-        Request::post("/EWS/Exchange.asmx")
-            .header(header::CONTENT_TYPE, "text/xml; charset=utf-8")
-            .header("SOAPAction", "DeleteItem")
-            .body(
-                Full::new(body.into())
-                    .map_err(|never| match never {})
-                    .boxed(),
-            )
-            .unwrap()
+        let mut request = Request::new(
+            Full::new(body.into())
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        *request.uri_mut() = hyper::Uri::from_static("/EWS/Exchange.asmx");
+        *request.method_mut() = Method::POST;
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/xml; charset=utf-8"),
+        );
+        request
+            .headers_mut()
+            .insert("SOAPAction", HeaderValue::from_static("DeleteItem"));
+        request
     }
 
     fn unreadable() -> Request<Body> {
-        let frames = stream::poll_fn::<Result<Frame<Bytes>, BoxError>, _>(|_| {
-            panic!("refusal polled the body")
+        struct CheckPoll(bool);
+        impl Drop for CheckPoll {
+            fn drop(&mut self) {
+                assert!(!self.0, "refusal polled the body");
+            }
+        }
+        let mut check = CheckPoll(false);
+        let frames = stream::poll_fn(move |_| {
+            check.0 = true;
+            std::task::Poll::Ready(Some(Err::<Frame<Bytes>, BoxError>(
+                "unexpected poll".into(),
+            )))
         });
         let mut request = post("");
         *request.body_mut() = StreamBody::new(frames).boxed();
@@ -412,39 +455,43 @@ mod tests {
         }
     }
 
-    async fn never(_: (), _: MailboxScope, _: Operation, _: Request<Vec<u8>>) -> Response<Body> {
-        panic!("refused request reached an adapter")
+    async fn never(_: (), _: MailboxScope, _: Target, _: Request<Vec<u8>>) -> Response<Body> {
+        Response::new(Body::default())
     }
 
-    async fn refused(request: Request<Body>, status: StatusCode) {
+    async fn refused(request: Request<Body>, status: StatusCode) -> Result<(), BoxError> {
+        let (key, scope) = account()?;
         let reply = SERVICE
             .dispatch(
                 request,
                 &context(),
                 REQUEST_ID,
-                Some(((), key())),
-                async |_| Some((key(), Some(scope()))),
+                Some(((), &MailboxAuthority::Owner, key)),
+                async |_| Some((key, Some(scope))),
                 never,
             )
             .await;
         check(&reply, status);
-        let body = reply.into_body().collect().await.unwrap().to_bytes();
-        let xml = std::str::from_utf8(&body).unwrap();
+        let body = reply.into_body().collect().await?.to_bytes();
+        let xml = std::str::from_utf8(&body)?;
         let code = match status {
             BAD | StatusCode::NOT_IMPLEMENTED => "ErrorUnsupported",
             StatusCode::FORBIDDEN => "ErrorAccessDenied",
             _ => {
                 assert!(body.is_empty());
-                return;
+                return Ok(());
             }
         };
         assert!(xml.contains("<s:Fault>"));
         assert!(xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
         assert!(!xml.contains("NoError"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn routes_each_body_operation_and_replays_the_original_entity_once() {
+    async fn routes_each_body_operation_and_replays_the_original_entity_once(
+    ) -> Result<(), BoxError> {
+        let (key, scope) = account()?;
         // Independent manifest: additions, omissions, aliases and wrong
         // adapter assignments must all be visible to this test.
         assert_eq!(Operation::ELEMENTS.len(), ROUTES.len());
@@ -463,39 +510,118 @@ mod tests {
                     .count(),
                 1
             );
-            let body = soap(name);
+            let body = sample(name);
             let calls = Cell::new(0);
             let reply = SERVICE
                 .dispatch(
                     post(body.clone()),
                     &context(),
                     REQUEST_ID,
-                    Some(("verified", key())),
+                    Some(("verified", &MailboxAuthority::Owner, key)),
                     async |principal| {
                         assert_eq!(principal, "verified");
                         calls.set(calls.get() + 1);
-                        Some((key(), Some(scope())))
+                        Some((key, Some(scope)))
                     },
-                    async |principal, binding, op, request| {
+                    async |principal, binding, target, request| {
+                        let op = match target {
+                            Target::Adapter(op) => {
+                                assert!(!matches!(
+                                    op,
+                                    Operation::CreateItem
+                                        | Operation::SendItem
+                                        | Operation::GetUserAvailability
+                                ));
+                                op
+                            }
+                            Target::Decoded(EwsRequest::CreateItem(item::Request::SendItem {
+                                ..
+                            })) => Operation::SendItem,
+                            Target::Decoded(EwsRequest::CreateItem(
+                                item::Request::CreateItem { .. },
+                            )) => Operation::CreateItem,
+                            Target::Decoded(EwsRequest::Availability(_)) => {
+                                Operation::GetUserAvailability
+                            }
+                            Target::Decoded(_) => return Response::new(Body::default()),
+                        };
                         assert_eq!(calls.get(), 2);
                         assert_eq!(principal, "verified");
-                        assert_eq!(binding, scope());
+                        assert_eq!(binding, scope);
                         assert_eq!(op.route(), expected, "{name}");
-                        assert_eq!(op.name(), name.strip_suffix("Request").unwrap_or(name));
+                        assert_eq!(op.name(), name.trim_end_matches("Request"));
                         assert_eq!(request.headers()["SOAPAction"], "DeleteItem");
                         assert_eq!(request.into_body(), body.as_bytes());
-                        let stem = op.name();
-                        let xml = soap("Reply").replace("<m:Reply/>", &format!(
-                            "<m:{stem}Response><m:ResponseCode>NoError</m:ResponseCode></m:{stem}Response>"
-                        ));
-                        let mut reply = response::plain_response(xml, StatusCode::OK, "https", REQUEST_ID);
-                        reply.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+                        let mut reply = success(op);
+                        reply
+                            .headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
                         reply
                     },
                 )
                 .await;
             check(&reply, StatusCode::OK);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submission_requires_send_as_even_after_both_live_checks() -> Result<(), BoxError> {
+        use DelegatePermission::{FullAccess, Read, SendAs, SendOnBehalf};
+        let (key, scope) = account()?;
+        for grants in [vec![FullAccess], vec![Read], vec![FullAccess, SendOnBehalf]] {
+            let authority = MailboxAuthority::Delegated(grants.into_iter().collect());
+            for body in [
+                sample("SendItem"),
+                sample("CreateItem").replace("SaveOnly", "SendOnly"),
+                sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
+            ] {
+                let checks = Cell::new(0);
+                let called = Cell::new(false);
+                let reply = SERVICE
+                    .dispatch(
+                        post(body),
+                        &context(),
+                        REQUEST_ID,
+                        Some(((), &authority, key)),
+                        async |_| {
+                            checks.set(checks.get() + 1);
+                            Some((key, Some(scope)))
+                        },
+                        async |_, _, _, _| {
+                            called.set(true);
+                            Response::new(Body::default())
+                        },
+                    )
+                    .await;
+                check(&reply, StatusCode::FORBIDDEN);
+                assert_eq!(checks.get(), 2);
+                assert!(!called.get());
+                let bytes = reply.into_body().collect().await?.to_bytes();
+                assert!(std::str::from_utf8(&bytes)?
+                    .contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+            }
+        }
+        let sender = MailboxAuthority::Delegated([SendAs].into());
+        let reply = SERVICE
+            .dispatch(
+                post(sample("SendItem")),
+                &context(),
+                REQUEST_ID,
+                Some(((), &sender, key)),
+                async |_| Some((key, Some(scope))),
+                async |_, bound, target, _| {
+                    assert_eq!(bound, scope);
+                    assert!(matches!(
+                        target,
+                        Target::Decoded(EwsRequest::CreateItem(item::Request::SendItem { .. }))
+                    ));
+                    success(Operation::SendItem)
+                },
+            )
+            .await;
+        check(&reply, StatusCode::OK);
+        Ok(())
     }
 
     #[tokio::test]
@@ -510,46 +636,54 @@ mod tests {
             (SERVICE, "/ews/exchange.asmx", StatusCode::UNAUTHORIZED),
         ] {
             let mut request = unreadable();
-            *request.uri_mut() = path.parse().unwrap();
+            *request.uri_mut() = hyper::Uri::from_static(path);
             *request.method_mut() = Method::GET;
             request.headers_mut().clear();
+            let lookup = Cell::new(false);
             let reply = service
                 .dispatch(
                     request,
                     &context(),
                     REQUEST_ID,
                     None,
-                    async |_| panic!("missing identity reached authority lookup"),
+                    async |_| {
+                        lookup.set(true);
+                        None
+                    },
                     never,
                 )
                 .await;
+            assert!(!lookup.get());
             check(&reply, status);
         }
     }
 
     #[tokio::test]
-    async fn missing_stale_and_mismatched_authority_fail_before_polling() {
+    async fn missing_stale_and_mismatched_authority_fail_before_polling() -> Result<(), BoxError> {
+        let (key, scope) = account()?;
         for current in [
             None,
             Some(AuthorityKey {
-                actor: ActorId::new(8).unwrap(),
-                ..key()
+                actor: ActorId::new(8).map_err(|_| "invalid actor fixture")?,
+                ..key
             }),
             Some(AuthorityKey {
-                scope: ResourceScope::Mailbox(MailboxId::new(12).unwrap()),
-                ..key()
+                scope: ResourceScope::Mailbox(
+                    MailboxId::new(12).map_err(|_| "invalid mailbox fixture")?,
+                ),
+                ..key
             }),
             Some(AuthorityKey {
-                scope: ResourceScope::User(key().actor),
-                ..key()
+                scope: ResourceScope::User(key.actor),
+                ..key
             }),
             Some(AuthorityKey {
                 generation: Generation(4),
-                ..key()
+                ..key
             }),
             Some(AuthorityKey {
                 generation: Generation(6),
-                ..key()
+                ..key
             }),
         ] {
             let reply = SERVICE
@@ -557,8 +691,8 @@ mod tests {
                     unreadable(),
                     &context(),
                     REQUEST_ID,
-                    Some(((), key())),
-                    async |_| current.map(|key| (key, Some(scope()))),
+                    Some(((), &MailboxAuthority::Owner, key)),
+                    async |_| current.map(|key| (key, Some(scope))),
                     never,
                 )
                 .await;
@@ -566,32 +700,34 @@ mod tests {
         }
         let zero = AuthorityKey {
             generation: Generation(0),
-            ..key()
+            ..key
         };
         let reply = SERVICE
             .dispatch(
                 unreadable(),
                 &context(),
                 REQUEST_ID,
-                Some(((), zero)),
-                async |_| Some((zero, Some(scope()))),
+                Some(((), &MailboxAuthority::Owner, zero)),
+                async |_| Some((zero, Some(scope))),
                 never,
             )
             .await;
         check(&reply, StatusCode::UNAUTHORIZED);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn tenant_and_account_must_match_before_and_after_upload() {
+    async fn tenant_and_account_must_match_before_and_after_upload() -> Result<(), BoxError> {
+        let (key, scope) = account()?;
         for bad in [
             None,
             Some(MailboxScope {
                 tenant_id: 0,
-                ..scope()
+                ..scope
             }),
             Some(MailboxScope {
-                mailbox: MailboxId::new(12).unwrap(),
-                ..scope()
+                mailbox: MailboxId::new(12).map_err(|_| "invalid mailbox fixture")?,
+                ..scope
             }),
         ] {
             let reply = SERVICE
@@ -599,66 +735,68 @@ mod tests {
                     unreadable(),
                     &context(),
                     REQUEST_ID,
-                    Some(((), key())),
-                    async |_| Some((key(), bad)),
+                    Some(((), &MailboxAuthority::Owner, key)),
+                    async |_| Some((key, bad)),
                     never,
                 )
                 .await;
             check(&reply, StatusCode::FORBIDDEN);
         }
-        let current = Cell::new(scope());
+        let current = Cell::new(scope);
         let other = MailboxScope {
             tenant_id: 4,
-            ..scope()
+            ..scope
         };
         let reply = SERVICE
             .dispatch(
                 post(soap("SendItem")),
                 &context(),
                 REQUEST_ID,
-                Some(((), key())),
-                async |_| Some((key(), Some(current.replace(other)))),
+                Some(((), &MailboxAuthority::Owner, key)),
+                async |_| Some((key, Some(current.replace(other)))),
                 never,
             )
             .await;
         check(&reply, StatusCode::FORBIDDEN);
-        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
-        assert!(std::str::from_utf8(&bytes)
-            .unwrap()
-            .contains("ErrorAccessDenied"));
+        let bytes = reply.into_body().collect().await?.to_bytes();
+        assert!(std::str::from_utf8(&bytes)?.contains("ErrorAccessDenied"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn revocation_during_upload_blocks_every_route() {
+    async fn revocation_during_upload_blocks_every_route() -> Result<(), BoxError> {
+        let (key, scope) = account()?;
         for &(name, _) in ROUTES {
-            let live = Cell::new(Some((key(), Some(scope()))));
+            let live = Cell::new(Some((key, Some(scope))));
             let reply = SERVICE
                 .dispatch(
-                    post(soap(name)),
+                    post(sample(name)),
                     &context(),
                     REQUEST_ID,
-                    Some(((), key())),
+                    Some(((), &MailboxAuthority::Owner, key)),
                     async |_| live.take(),
                     never,
                 )
                 .await;
             check(&reply, StatusCode::UNAUTHORIZED);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_unknown_wrong_namespace_ambiguous_and_impersonated_operations() {
-        refused(post(soap("Unknown")), StatusCode::NOT_IMPLEMENTED).await;
+    async fn rejects_unknown_wrong_namespace_ambiguous_and_impersonated_operations(
+    ) -> Result<(), BoxError> {
+        refused(post(soap("Unknown")), StatusCode::NOT_IMPLEMENTED).await?;
         for attr in ["mailbox_id", "m:AccountId", "TenantId"] {
             let xml = soap("GetItem").replace("<m:GetItem/>", &format!("<m:GetItem {attr}='12'/>"));
-            refused(post(xml), StatusCode::FORBIDDEN).await;
+            refused(post(xml), StatusCode::FORBIDDEN).await?;
         }
-        refused(post(soap("GetItem").replace("m:GetItem", "s:GetItem")), BAD).await;
+        refused(post(soap("GetItem").replace("m:GetItem", "s:GetItem")), BAD).await?;
         refused(
             post(soap("GetItem").replace("</s:Body>", "<m:MoveItem/></s:Body>")),
             BAD,
         )
-        .await;
+        .await?;
         for &(name, _) in ROUTES {
             let xml = soap(name);
             for bad in [
@@ -668,7 +806,7 @@ mod tests {
                 xml.replace("/></s:Body>", "></m:Other></s:Body>"),
                 format!("{xml}trailing"),
             ] {
-                refused(post(bad), BAD).await;
+                refused(post(bad), BAD).await?;
             }
         }
         for name in [
@@ -680,18 +818,20 @@ mod tests {
         ] {
             let xml = soap("FindItem")
                 .replace("<s:Header/>", &format!("<s:Header><m:{name}/></s:Header>"));
-            refused(post(xml), StatusCode::FORBIDDEN).await;
+            refused(post(xml), StatusCode::FORBIDDEN).await?;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_oversized_declared_and_streamed_bodies_and_transport_errors() {
+    async fn rejects_oversized_declared_and_streamed_bodies_and_transport_errors(
+    ) -> Result<(), BoxError> {
         let mut request = unreadable();
         request.headers_mut().insert(
             header::CONTENT_LENGTH,
             (ews_soap::MAX_BODY_BYTES + 1).into(),
         );
-        refused(request, StatusCode::PAYLOAD_TOO_LARGE).await;
+        refused(request, StatusCode::PAYLOAD_TOO_LARGE).await?;
 
         let mut exact = soap("FindItem").into_bytes();
         exact.resize(ews_soap::MAX_BODY_BYTES, b' ');
@@ -707,7 +847,7 @@ mod tests {
             Ok(Frame::data(Bytes::from_static(b" "))),
         ];
         *request.body_mut() = StreamBody::new(stream::iter(frames)).boxed();
-        refused(request, StatusCode::PAYLOAD_TOO_LARGE).await;
+        refused(request, StatusCode::PAYLOAD_TOO_LARGE).await?;
 
         let mut request = post("");
         let frames = [
@@ -715,11 +855,13 @@ mod tests {
             Err("stream failure".into()),
         ];
         *request.body_mut() = StreamBody::new(stream::iter(frames)).boxed();
-        refused(request, BAD).await;
+        refused(request, BAD).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn refuses_bad_method_media_and_framing_before_polling() {
+    async fn refuses_bad_method_media_and_framing_before_polling() -> Result<(), BoxError> {
+        let (key, scope) = account()?;
         let mut get = unreadable();
         *get.method_mut() = Method::GET;
         let reply = SERVICE
@@ -727,8 +869,8 @@ mod tests {
                 get,
                 &context(),
                 REQUEST_ID,
-                Some(((), key())),
-                async |_| Some((key(), Some(scope()))),
+                Some(((), &MailboxAuthority::Owner, key)),
+                async |_| Some((key, Some(scope))),
                 never,
             )
             .await;
@@ -737,7 +879,7 @@ mod tests {
 
         let mut missing = unreadable();
         missing.headers_mut().remove(header::CONTENT_TYPE);
-        refused(missing, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+        refused(missing, StatusCode::UNSUPPORTED_MEDIA_TYPE).await?;
         for (header, value) in [
             (header::CONTENT_TYPE, "text/xml"),
             (header::CONTENT_ENCODING, "gzip"),
@@ -746,7 +888,7 @@ mod tests {
             request
                 .headers_mut()
                 .append(header, HeaderValue::from_static(value));
-            refused(request, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+            refused(request, StatusCode::UNSUPPORTED_MEDIA_TYPE).await?;
         }
         for (header, value) in [
             (header::CONTENT_LENGTH, "1"),
@@ -759,13 +901,14 @@ mod tests {
             request
                 .headers_mut()
                 .append(header, HeaderValue::from_static(value));
-            refused(request, BAD).await;
+            refused(request, BAD).await?;
         }
         let mut request = post(soap("FindItem"));
         request
             .headers_mut()
             .insert(header::CONTENT_LENGTH, 1.into());
-        refused(request, BAD).await;
+        refused(request, BAD).await?;
+        Ok(())
     }
 
     #[test]
@@ -795,24 +938,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn normalizes_a_late_authentication_refusal() {
+    async fn normalizes_a_late_authentication_refusal() -> Result<(), BoxError> {
+        let (key, scope) = account()?;
         let reply = SERVICE
             .dispatch(
-                post(soap("GetItem")),
+                post(sample("GetItem")),
                 &context(),
                 REQUEST_ID,
-                Some(((), key())),
-                async |_| Some((key(), Some(scope()))),
+                Some(((), &MailboxAuthority::Owner, key)),
+                async |_| Some((key, Some(scope))),
                 async |_, _, _, _| {
-                    Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .header(header::WWW_AUTHENTICATE, "Basic")
-                        .header(header::CACHE_CONTROL, "public")
-                        .body(Body::default())
-                        .unwrap()
+                    let mut reply = Response::new(Body::default());
+                    *reply.status_mut() = StatusCode::UNAUTHORIZED;
+                    reply
+                        .headers_mut()
+                        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+                    reply
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+                    reply
                 },
             )
             .await;
         check(&reply, StatusCode::UNAUTHORIZED);
+        Ok(())
     }
 }

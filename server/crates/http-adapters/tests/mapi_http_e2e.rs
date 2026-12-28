@@ -400,3 +400,343 @@ async fn foreign_dn_blocks_connect_and_the_entire_logon_batch() {
     })
     .await;
 }
+
+mod ics {
+    use super::*;
+    use setjoin_contracts::ids::Generation;
+    use setjoin_http_adapters::mapi_ics_sync_adapter::{
+        HostError, IcsHost, Page, PendingSync, SyncBatch, SyncCommit, SyncReceipt, SyncStream,
+        Watermark,
+    };
+    use setjoin_http_wire::{
+        mapi_ics_sync_state::{
+            ConflictKind, CounterRange, Error, MessageId, OstChange, OstOperation, SyncScope,
+            SyncState, WatermarkError,
+        },
+        mapi_notification::{Event, Properties},
+    };
+
+    const ITEM: MessageId = MessageId {
+        replica: [1; 16],
+        counter: 1,
+    };
+    const KEY: &[u8] = &[1; 22];
+
+    fn state(scope: SyncScope, cn: u64, deleted: bool) -> SyncState {
+        let range = |last| CounterRange {
+            replica: ITEM.replica,
+            first: 1,
+            last,
+        };
+        let ids = [range(1)];
+        SyncState::new(
+            scope,
+            &[range(cn)],
+            if deleted { &[] } else { &ids },
+            if deleted { &ids } else { &[] },
+        )
+        .expect("valid scoped snapshot")
+    }
+
+    struct Host {
+        scope: SyncScope,
+        saved: SyncState,
+        snapshot: SyncState,
+        successor: SyncState,
+        commit_error: Option<HostError>,
+        delivery_error: Option<HostError>,
+        calls: Vec<&'static str>,
+    }
+
+    impl Host {
+        fn new(transport: &Transport) -> Self {
+            let scope = SyncScope {
+                tenant_id: transport.scope.context.tenant_id(),
+                mailbox_id: transport.principal.mailbox().get(),
+                folder_id: transport.inbox,
+            };
+            Self {
+                scope,
+                saved: state(scope, 1, false),
+                snapshot: state(scope, 1, false),
+                successor: state(scope, 2, false),
+                commit_error: None,
+                delivery_error: None,
+                calls: Vec::new(),
+            }
+        }
+
+        async fn dispatch(
+            &mut self,
+            transport: &mut Transport,
+            operation: OstOperation,
+            current_key: Option<&[u8]>,
+            generation: Generation,
+        ) -> hyper::Response<Body> {
+            let principal = &transport.principal;
+            let admission = Admission {
+                principal,
+                current: AuthorityKey {
+                    actor: principal.actor(),
+                    scope: ResourceScope::Mailbox(principal.mailbox()),
+                    generation,
+                },
+                mailbox_dn: DN,
+                scope: transport.scope,
+                session: &mut transport.session,
+            };
+            let changes = [OstChange {
+                item: ITEM,
+                operation,
+                base_key: KEY,
+                floor_key: KEY,
+                current_key,
+            }];
+            let batch = SyncBatch {
+                folder_id: self.scope.folder_id,
+                configuration_id: 17,
+                limit: 2,
+                changes: &changes,
+            };
+            let request = Request::post("/")
+                .header(header::AUTHORIZATION, AUTH)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(
+                    Full::new(Bytes::from(self.saved.checkpoint().expect("saved floor")))
+                        .map_err(|never| match never {})
+                        .boxed(),
+                )
+                .expect("checkpoint POST");
+            MapiDispatchService { enabled: true }
+                .dispatch_ics(request, async move |_| Some((admission, batch)), self)
+                .await
+        }
+    }
+
+    impl IcsHost for Host {
+        async fn load(&mut self, stream: SyncStream<'_>) -> Result<Watermark, HostError> {
+            assert_eq!(stream.scope, self.scope);
+            assert_eq!(stream.configuration_id, 17);
+            self.calls.push("load");
+            Ok(Watermark {
+                floor: self.saved.clone(),
+                current: stream.authority,
+            })
+        }
+
+        async fn next_page(
+            &mut self,
+            _: SyncStream<'_>,
+            floor: &SyncState,
+            limit: usize,
+            changes: &[OstChange<'_>],
+        ) -> Result<Page, HostError> {
+            assert_eq!(floor, &self.saved);
+            assert_eq!(limit, 2);
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].item, ITEM);
+            self.calls.push("page");
+            Ok(Page {
+                next: self.snapshot.clone(),
+                more: false,
+            })
+        }
+
+        async fn compare_and_swap(
+            &mut self,
+            stream: SyncStream<'_>,
+            commit: SyncCommit<'_>,
+        ) -> Result<PendingSync, HostError> {
+            self.calls.push("cas");
+            assert_eq!(commit.floor, &self.saved);
+            assert_eq!(commit.snapshot, &self.snapshot);
+            let upload = commit.upload.as_ref().ok_or(HostError::Revoked)?;
+            assert_eq!(upload.capability.actor(), stream.authority.actor);
+            assert_eq!(upload.capability.mailbox().get(), self.scope.mailbox_id);
+            assert_eq!(upload.changes[0].item, ITEM);
+            if let Some(error) = self.commit_error.take() {
+                return Err(error);
+            }
+            let pending = commit.prepare(self.successor.clone())?;
+            self.saved = pending.state.clone();
+            self.calls.push("commit");
+            Ok(pending)
+        }
+
+        async fn deliver(
+            &mut self,
+            _: SyncStream<'_>,
+            pending: &PendingSync,
+        ) -> Result<(), HostError> {
+            assert_eq!(self.saved, self.successor);
+            assert_eq!(pending.state, self.saved);
+            let floor = state(self.scope, 1, false);
+            assert_eq!(
+                pending.delta,
+                floor.delta_to(&self.saved).map_err(HostError::Sync)?
+            );
+            self.calls.push("deliver");
+            self.delivery_error.take().map_or(Ok(()), Err)
+        }
+
+        fn push(&mut self, _: SyncStream<'_>, event: Event) {
+            assert_eq!(self.saved, self.successor);
+            assert_eq!(
+                event,
+                Event::ObjectModified {
+                    folder_id: self.scope.folder_id,
+                    message_id: None,
+                    properties: Properties::TooMany,
+                }
+            );
+            self.calls.push("push");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_commits_before_delivery_and_retires_deleted_ids() {
+        with_transport("icsupload", async |transport| {
+            let generation = transport.principal.generation();
+            for (operation, remote_cn) in [
+                (OstOperation::Edit, 1),
+                (OstOperation::Delete, 1),
+                (OstOperation::Delete, 2),
+            ] {
+                let mut host = Host::new(transport);
+                let deleted = operation == OstOperation::Delete;
+                host.snapshot = state(host.scope, remote_cn, false);
+                host.successor = state(host.scope, remote_cn + 1, deleted);
+                let reply = host
+                    .dispatch(transport, operation, Some(KEY), generation)
+                    .await;
+                assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+                assert_eq!(
+                    host.calls,
+                    ["load", "page", "cas", "commit", "push", "deliver"]
+                );
+                let receipt = reply.extensions().get::<SyncReceipt>().expect("receipt");
+                assert!(!receipt.more);
+                assert_eq!(
+                    receipt.checkpoint,
+                    host.saved.checkpoint().expect("committed")
+                );
+                assert_eq!(host.saved.idset_given().contains(ITEM.replica, 1), !deleted);
+                assert_eq!(host.saved.retired_ids().contains(ITEM.replica, 1), deleted);
+            }
+
+            // Concurrent deletes agree. Deliver the remote removal without
+            // creating a second change number or waking registrations.
+            let mut host = Host::new(transport);
+            host.snapshot = state(host.scope, 2, true);
+            host.successor = host.snapshot.clone();
+            let reply = host
+                .dispatch(transport, OstOperation::Delete, None, generation)
+                .await;
+            assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+            assert_eq!(host.calls, ["load", "page", "cas", "commit", "deliver"]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_edit_and_delete_abort_before_cas_or_delivery() {
+        with_transport("icsconflict", async |transport| {
+            let generation = transport.principal.generation();
+            let changed: &[u8] = &[2; 22];
+            for (operation, current, kind) in [
+                (
+                    OstOperation::Edit,
+                    Some(changed),
+                    ConflictKind::ConcurrentEdit,
+                ),
+                (
+                    OstOperation::Delete,
+                    Some(changed),
+                    ConflictKind::EditVsDelete,
+                ),
+                (OstOperation::Edit, None, ConflictKind::EditVsDelete),
+            ] {
+                let mut host = Host::new(transport);
+                host.snapshot = state(host.scope, 2, current.is_none());
+                let reply = host.dispatch(transport, operation, current, generation).await;
+                assert_eq!(reply.status(), StatusCode::CONFLICT);
+                assert_eq!(
+                    reply.extensions().get::<Error>(),
+                    Some(&Error::ConflictDetected { item: ITEM, kind })
+                );
+                assert!(reply.extensions().get::<SyncReceipt>().is_none());
+                assert_eq!(host.calls, ["load", "page"]);
+                assert_eq!(host.saved, state(host.scope, 1, false));
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_upload_never_delivers_and_revocation_evicts_the_session() {
+        with_transport("icsrace", async |transport| {
+            let generation = transport.principal.generation();
+            for (error, status) in [
+                // The proposed checkpoint still has the deleted message live.
+                (None, StatusCode::CONFLICT),
+                (
+                    Some(HostError::Sync(Error::InvalidWatermark(
+                        WatermarkError::FloorMismatch,
+                    ))),
+                    StatusCode::CONFLICT,
+                ),
+                (Some(HostError::Unavailable), StatusCode::SERVICE_UNAVAILABLE),
+                (Some(HostError::Revoked), StatusCode::FORBIDDEN),
+            ] {
+                let mut host = Host::new(transport);
+                if error.is_some() {
+                    host.successor = state(host.scope, 2, true);
+                }
+                host.commit_error = error;
+                let reply = host
+                    .dispatch(transport, OstOperation::Delete, Some(KEY), generation)
+                    .await;
+                assert_eq!(reply.status(), status);
+                assert!(reply.extensions().get::<SyncReceipt>().is_none());
+                assert_eq!(host.calls, ["load", "page", "cas"]);
+                assert_eq!(host.saved, state(host.scope, 1, false));
+            }
+            transport.reject(connect(DN), StatusCode::FORBIDDEN).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_keeps_the_committed_upload_and_withholds_the_receipt() {
+        with_transport("icsdelivery", async |transport| {
+            let generation = transport.principal.generation();
+            let mut host = Host::new(transport);
+            host.delivery_error = Some(HostError::Unavailable);
+            let reply = host
+                .dispatch(transport, OstOperation::Edit, Some(KEY), generation)
+                .await;
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(reply.extensions().get::<SyncReceipt>().is_none());
+            assert_eq!(host.saved, host.successor);
+            assert_eq!(
+                host.calls,
+                ["load", "page", "cas", "commit", "push", "deliver"]
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn zero_generation_revokes_before_loading() {
+        with_transport("icsgeneration", async |transport| {
+            let mut host = Host::new(transport);
+            let reply = host
+                .dispatch(transport, OstOperation::Edit, Some(KEY), Generation(0))
+                .await;
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+            assert!(host.calls.is_empty());
+            transport.reject(connect(DN), StatusCode::FORBIDDEN).await;
+        })
+        .await;
+    }
+}
