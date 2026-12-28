@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TradeError, type createV032TradeClient, type StockMovePostRequest } from '$lib/api/erp/v032Trade';
 import { scope, snapshot } from '$lib/components/erp/warehouses/fixtures';
@@ -32,10 +33,19 @@ function inherited<T extends object>(source: T, key: keyof T, get: () => unknown
 	return copy;
 }
 
-function refresh(data: ReturnType<typeof inventory>) {
+const equivalentRefreshes = [
+	{ label: 'unchanged types', amounts: {} },
+	{ label: 'number quantity', amounts: { qtyMilli: 1250 } },
+	{ label: 'bigint cost', amounts: { unitCostMinor: 50n } }
+];
+
+function refresh(
+	data: ReturnType<typeof inventory>,
+	amounts: Partial<Pick<StockMovePostRequest, 'qtyMilli' | 'unitCostMinor'>>
+) {
 	return {
 		...data, moveGrant: { ...data.moveGrant },
-		liveMove: { ...data.liveMove, request: { ...data.liveMove.request } }
+		liveMove: { ...data.liveMove, request: { ...data.liveMove.request, ...amounts } }
 	};
 }
 
@@ -83,6 +93,20 @@ describe('inventory live stock moves', () => {
 		expect(enable).not.toHaveBeenCalled();
 		expect(throwing).not.toHaveBeenCalled();
 		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it('tracks in-place changes to an own data flag through the host proxy', async () => {
+		const enabled = fromStore(writable(true));
+		const data = new Proxy(inventory(), {
+			get(target, key, receiver) {
+				return key === 'enabled' ? enabled.current : Reflect.get(target, key, receiver);
+			}
+		});
+		const { container } = render(Page, { props: { get data() { return data; } } });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		enabled.current = false;
+		await tick();
+		expect(container.childElementCount).toBe(0);
 	});
 
 	it('ignores inherited client, scope, grant and command fields while enabled', async () => {
@@ -164,13 +188,13 @@ describe('inventory live stock moves', () => {
 		expect(screen.queryByRole('button', action)).toBeNull();
 	});
 
-	it('keeps a denied move unavailable across an equivalent command refresh', async () => {
+	it.each(equivalentRefreshes)('keeps a denied move unavailable on refresh with $label', async ({ amounts }) => {
 		const data = inventory();
 		const post = data.liveClient.stockMovePost.mockRejectedValueOnce(new TradeError({ status: 403 }));
 		const { container, rerender } = render(Page, { props: { data } });
 		await fireEvent.click(screen.getByRole('button', action));
 		expect(await screen.findByText(/We could not verify your company access/)).toBeVisible();
-		await rerender({ data: refresh(data) });
+		await rerender({ data: refresh(data, amounts) });
 		expect(container).toHaveTextContent('We could not verify your company access.');
 		expect(container).not.toHaveTextContent('IN-42');
 		expect(screen.queryByRole('button', action)).toBeNull();
@@ -178,7 +202,7 @@ describe('inventory live stock moves', () => {
 		expect(post).toHaveBeenCalledTimes(1);
 	});
 
-	it('keeps the pending request and posted receipt locked across equivalent refreshes', async () => {
+	it.each(equivalentRefreshes)('keeps pending and posted moves locked on refresh with $label', async ({ amounts }) => {
 		const data = inventory();
 		const pending = Promise.withResolvers<string>();
 		const post = data.liveClient.stockMovePost.mockReturnValueOnce(pending.promise);
@@ -186,7 +210,7 @@ describe('inventory live stock moves', () => {
 		await fireEvent.click(screen.getByRole('button', action));
 		const [, options] = post.mock.calls[0];
 
-		await rerender({ data: { ...refresh(data), liveClient: { ...data.liveClient } } });
+		await rerender({ data: { ...refresh(data, amounts), liveClient: { ...data.liveClient } } });
 		expect(options.signal?.aborted).toBe(false);
 		expect(options.stillCurrent()).toBe(true);
 		expect(screen.getByText('Posting stock move…')).toBeVisible();
@@ -196,14 +220,29 @@ describe('inventory live stock moves', () => {
 
 		pending.resolve('81234');
 		expect(await screen.findByText('Move posted. 81234')).toBeVisible();
-		await rerender({ data: refresh(data) });
+		await rerender({ data: refresh(data, amounts) });
 		expect(screen.getByText('Move posted. 81234')).toBeVisible();
 		expect(screen.getByRole('button', action)).toBeDisabled();
 		await fireEvent.click(screen.getByRole('button', action));
 		expect(post).toHaveBeenCalledTimes(1);
 
-		await rerender({ data: { ...data, liveMove: { ...liveMove, request: { ...request, qtyMilli: 1251n } } } });
+		await rerender({ data: refresh(data, { qtyMilli: 1251n }) });
 		expect(options.signal?.aborted).toBe(true);
+		expect(container).not.toHaveTextContent('Move posted. 81234');
+		expect(screen.getByRole('button', action)).toBeEnabled();
+	});
+
+	it.each(['qtyMilli', 'unitCostMinor'] as const)('distinguishes adjacent large bigint values for %s', async field => {
+		const data = inventory();
+		const post = data.liveClient.stockMovePost.mockResolvedValueOnce('81234');
+		const first = refresh(data, { [field]: 9007199254740992n });
+		const { container, rerender } = render(Page, { props: { data: first } });
+		await fireEvent.click(screen.getByRole('button', action));
+		expect(await screen.findByText('Move posted. 81234')).toBeVisible();
+		expect(post.mock.calls[0][0][field]).toBe(9007199254740992n);
+
+		await rerender({ data: refresh(data, { [field]: 9007199254740993n }) });
+		expect(post.mock.calls[0][1].signal?.aborted).toBe(true);
 		expect(container).not.toHaveTextContent('Move posted. 81234');
 		expect(screen.getByRole('button', action)).toBeEnabled();
 	});

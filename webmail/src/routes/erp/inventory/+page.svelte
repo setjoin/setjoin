@@ -43,10 +43,10 @@
 	}
 
 	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		// Track property presence on reactive host objects without invoking an accessor.
+		// Track presence and read through the reactive proxy only for own data properties.
 		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
 		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && Object.hasOwn(desc, 'value') ? desc.value : undefined;
+		return desc && Object.hasOwn(desc, 'value') ? source[key] : undefined;
 	}
 
 	function record<T extends object>(source: T | null | undefined, ...keys: (keyof T)[]) {
@@ -108,13 +108,22 @@
 		return { stockMovePost, actorId, identityId, idempotencyKey, request: payload };
 	});
 
+	function commandField(request: StockMovePostRequest, key: keyof StockMovePostRequest) {
+		const value = own(request, key);
+		// V032 encodes safe integer numbers and their bigint equivalents identically.
+		if ((key === 'qtyMilli' || key === 'unitCostMinor') && typeof value === 'number'
+			&& Number.isSafeInteger(value)) return BigInt(value);
+		return value;
+	}
+
 	function sameCommand(a: typeof candidate, b: typeof candidate) {
 		if (!a || !b) return a === b;
 		// V032 binds the route in the operation itself. A fresh wrapper can carry the same operation.
 		const keys = Object.keys(a.request) as (keyof StockMovePostRequest)[];
 		return a.stockMovePost === b.stockMovePost
 			&& a.actorId === b.actorId && a.identityId === b.identityId && a.idempotencyKey === b.idempotencyKey
-			&& keys.length === Object.keys(b.request).length && keys.every(key => a.request[key] === own(b.request, key));
+			&& keys.length === Object.keys(b.request).length
+			&& keys.every(key => commandField(a.request, key) === commandField(b.request, key));
 	}
 
 	// Only a different command or access transition should invalidate the request lifetime.
