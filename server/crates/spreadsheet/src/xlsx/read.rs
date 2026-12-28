@@ -20,7 +20,9 @@ use crate::conditional_format::{parse_conditional_formatting, ConditionalFormatR
 use crate::data_model::Feature;
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
-use crate::formula::{normalize_formula, scan_sheet_references, sheet_names_equal};
+use crate::formula::{
+    normalize_formula, scan_sheet_references, sheet_names_equal, shift_formula_references,
+};
 use crate::limits::Limits;
 use crate::model::{
     Cell, ExtraPart, Row, Sheet, SheetLayout, Workbook, WorkbookMeta, MAX_FORMULA_CHARS,
@@ -36,6 +38,14 @@ use crate::xml::{
 };
 
 const MAX_CELLS_ERROR: &str = "cell count";
+const METADATA_PART: &str = "xl/metadata.xml";
+const REL_TYPE_METADATA: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata";
+const CONTENT_TYPE_METADATA: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml";
+const DYNAMIC_ARRAY_NS: &str =
+    "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
+const DYNAMIC_ARRAY_EXT: &str = "{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}";
 
 type ArrayAnchorMap = BTreeMap<CellAddr, Option<CellAddr>>;
 
@@ -181,6 +191,7 @@ struct RawSheet {
 }
 
 struct WorkbookRels {
+    metadata: bool,
     annotations: BTreeSet<String>,
     caches: BTreeMap<String, String>,
     worksheets: BTreeMap<String, String>,
@@ -204,6 +215,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
     let mut worksheet_paths: BTreeSet<String> = BTreeSet::new();
     let mut styles: Option<(String, String)> = None;
     let mut shared_strings: Option<(String, String)> = None;
+    let mut metadata = false;
     let mut themes: Vec<(String, String)> = Vec::new();
     let mut theme_paths: BTreeSet<String> = BTreeSet::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
@@ -285,6 +297,19 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
                 }
                 shared_strings = Some((id, resolved));
             }
+            REL_TYPE_METADATA => {
+                if resolved != METADATA_PART || id.is_empty() {
+                    return Err(Error::Unsupported(format!(
+                        "{WORKBOOK_RELS_PART}: non-canonical sheetMetadata relationship"
+                    )));
+                }
+                if metadata {
+                    return Err(Error::Invalid(format!(
+                        "{WORKBOOK_RELS_PART}: duplicate sheetMetadata relationship"
+                    )));
+                }
+                metadata = true;
+            }
             REL_TYPE_THEME => {
                 if !is_theme_part(&resolved) {
                     return Err(Error::Unsupported(format!(
@@ -306,6 +331,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
     }
     Ok(WorkbookRels {
+        metadata,
         annotations,
         caches,
         worksheets,
@@ -407,8 +433,8 @@ fn parse_root_rels(xml: &str) -> Result<RootRels> {
     Ok(RootRels { core, app })
 }
 
-/// Validate `[Content_Types].xml` and require the plain XLSX main part type.
-fn validate_content_types(xml: &str) -> Result<()> {
+/// Require a plain XLSX workbook and report whether sheet metadata is declared.
+fn validate_content_types(xml: &str) -> Result<bool> {
     let document = parse_xml(xml, CONTENT_TYPES_PART)?;
     let root = document.root_element();
     if root.tag_name().name() != "Types" || root.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
@@ -417,6 +443,7 @@ fn validate_content_types(xml: &str) -> Result<()> {
         )));
     }
     let mut workbook_type: Option<String> = None;
+    let mut metadata = false;
     for child in element_children(root) {
         if child.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
             return Err(Error::Unsupported(format!(
@@ -446,6 +473,13 @@ fn validate_content_types(xml: &str) -> Result<()> {
                         )));
                     }
                     workbook_type = Some(content_type.to_owned());
+                } else if part_name == "/xl/metadata.xml" {
+                    if metadata || content_type != CONTENT_TYPE_METADATA {
+                        return Err(Error::Unsupported(format!(
+                            "{CONTENT_TYPES_PART}: duplicate or unsupported sheetMetadata Override"
+                        )));
+                    }
+                    metadata = true;
                 }
             }
             "Default" => {
@@ -466,7 +500,7 @@ fn validate_content_types(xml: &str) -> Result<()> {
         }
     }
     match workbook_type.as_deref() {
-        Some(CONTENT_TYPE_WORKBOOK) => Ok(()),
+        Some(CONTENT_TYPE_WORKBOOK) => Ok(metadata),
         Some(other) if other.contains("macroEnabled") => Err(Error::Unsupported(
             "macro-enabled workbook content types are not supported".to_owned(),
         )),
@@ -477,6 +511,111 @@ fn validate_content_types(xml: &str) -> Result<()> {
             "{CONTENT_TYPES_PART}: missing /xl/workbook.xml Override"
         ))),
     }
+}
+
+fn unsupported_metadata() -> Error {
+    Error::Unsupported(format!(
+        "{METADATA_PART}: expected dynamic array metadata only"
+    ))
+}
+
+/// Match the entire child sequence. Unknown metadata cannot be discarded on save.
+fn metadata_children<'a, 'input, const N: usize>(
+    parent: Node<'a, 'input>,
+    names: [&str; N],
+) -> Result<[Node<'a, 'input>; N]> {
+    let mut children = parent.children().filter(Node::is_element);
+    let mut matched = [parent; N];
+    for (slot, name) in matched.iter_mut().zip(names) {
+        let child = children.next().ok_or_else(unsupported_metadata)?;
+        let ns = if name == "dynamicArrayProperties" {
+            DYNAMIC_ARRAY_NS
+        } else {
+            MAIN_NS
+        };
+        if !child.has_tag_name((ns, name)) {
+            return Err(unsupported_metadata());
+        }
+        *slot = child;
+    }
+    if children.next().is_some() {
+        return Err(unsupported_metadata());
+    }
+    Ok(matched)
+}
+
+/// Excel's cm=1 selects the first cell block. Its t=1 selects XLDAPR and
+/// v=0 selects the first future block. Normalize this specific mapping to the
+/// engine's array anchors. The writer emits the array ref without the cm index.
+fn validate_dynamic_metadata(xml: &str) -> Result<()> {
+    let document = parse_xml(xml, METADATA_PART)?;
+    let root = document.root_element();
+    if !root.has_tag_name((MAIN_NS, "metadata"))
+        || root.descendants().any(|node| {
+            (node.is_text() && !node.text().unwrap_or_default().trim().is_empty())
+                || (node.is_element() && node.attributes().any(|a| a.namespace().is_some()))
+        })
+    {
+        return Err(unsupported_metadata());
+    }
+    check_no_attrs(root, METADATA_PART)?;
+    let [types, future, cells] =
+        metadata_children(root, ["metadataTypes", "futureMetadata", "cellMetadata"])?;
+    for container in [types, future, cells] {
+        if container.attribute("count") != Some("1") {
+            return Err(unsupported_metadata());
+        }
+    }
+    if types.attributes().len() != 1
+        || cells.attributes().len() != 1
+        || future.attributes().len() != 2
+        || future.attribute("name") != Some("XLDAPR")
+    {
+        return Err(unsupported_metadata());
+    }
+    let [kind] = metadata_children(types, ["metadataType"])?;
+    metadata_children(kind, [])?;
+    if kind.attribute("name") != Some("XLDAPR")
+        || kind.attribute("cellMeta").and_then(parse_bool_attr) != Some(true)
+    {
+        return Err(unsupported_metadata());
+    }
+    for attr in kind.attributes() {
+        match attr.name() {
+            "name" | "cellMeta" => {}
+            "minSupportedVersion" if attr.value() == "120000" => {}
+            "copy" | "pasteAll" | "pasteValues" | "merge" | "splitFirst" | "rowColShift"
+            | "clearFormats" | "clearComments" | "assign" | "coerce"
+                if parse_bool_attr(attr.value()) == Some(true) => {}
+            _ => return Err(unsupported_metadata()),
+        }
+    }
+
+    let [block] = metadata_children(future, ["bk"])?;
+    let [list] = metadata_children(block, ["extLst"])?;
+    let [ext] = metadata_children(list, ["ext"])?;
+    let [properties] = metadata_children(ext, ["dynamicArrayProperties"])?;
+    metadata_children(properties, [])?;
+    let [cell] = metadata_children(cells, ["bk"])?;
+    let [record] = metadata_children(cell, ["rc"])?;
+    metadata_children(record, [])?;
+    for node in [block, list, cell] {
+        check_no_attrs(node, METADATA_PART)?;
+    }
+    if ext.attributes().len() != 1
+        || !ext
+            .attribute("uri")
+            .is_some_and(|uri| uri.eq_ignore_ascii_case(DYNAMIC_ARRAY_EXT))
+        || unexpected_unqualified_attr(properties, &["fDynamic", "fCollapsed"]).is_some()
+        || properties.attribute("fDynamic").and_then(parse_bool_attr) != Some(true)
+        || parse_bool_attr(properties.attribute("fCollapsed").unwrap_or("0")) != Some(false)
+        || record.attributes().len() != 2
+        || record.attribute("t") != Some("1")
+        || record.attribute("v") != Some("0")
+    {
+        return Err(unsupported_metadata());
+    }
+    Ok(())
 }
 
 /// Parse `xl/sharedStrings.xml`; rich-text runs are outside the profile.
@@ -714,6 +853,12 @@ fn parse_sheet_rels(
     Ok(tables)
 }
 
+struct ImportState {
+    total_cells: usize,
+    dynamic_metadata: bool,
+    expansion_left: usize,
+}
+
 fn parse_sheet(
     part: &str,
     xml: &str,
@@ -721,7 +866,7 @@ fn parse_sheet(
     shared_strings: &[String],
     styles: &StyleTable,
     limits: &Limits,
-    total_cells: &mut usize,
+    import: &mut ImportState,
 ) -> Result<ParsedSheet> {
     let document = parse_xml(xml, part)?;
     let root = document.root_element();
@@ -878,7 +1023,7 @@ fn parse_sheet(
         shared_strings,
         styles,
         limits,
-        total_cells,
+        import,
     )?;
     Ok(ParsedSheet {
         note_drawing: seen_layout.contains("legacyDrawing"),
@@ -892,6 +1037,93 @@ fn parse_sheet(
     })
 }
 
+struct SharedFormula {
+    anchor: CellAddr,
+    end: CellAddr,
+    formula: String,
+}
+
+struct SheetFormulas<'a> {
+    sheet_names: &'a [String],
+    shared: BTreeMap<u32, SharedFormula>,
+    dynamic_metadata: bool,
+    expansion_left: usize,
+}
+
+fn check_formula_text(formula: &str, part: &str) -> Result<()> {
+    if formula.is_empty() {
+        return Err(Error::Invalid(format!("{part}: empty formula cell")));
+    }
+    if formula.chars().nth(MAX_FORMULA_CHARS).is_some() {
+        return Err(Error::Unsupported(format!(
+            "{part}: formula exceeds {MAX_FORMULA_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+impl SheetFormulas<'_> {
+    /// Only explicit followers inherit the master. A ref alone never creates
+    /// cells or overwrites other values in the rectangle.
+    fn expand_shared(
+        &mut self,
+        node: Node<'_, '_>,
+        addr: CellAddr,
+        raw: &str,
+        part: &str,
+    ) -> Result<String> {
+        let index = attr_value(node, "si")
+            .ok_or_else(|| Error::Invalid(format!("{part}: shared formula without si")))?;
+        let index = parse_u32_text(index, part)?;
+        if let Some(reference) = attr_value(node, "ref") {
+            let (anchor, end) = crate::table::parse_a1_range(reference, part)?;
+            if anchor != addr || anchor == end {
+                return Err(Error::Unsupported(format!(
+                    "{part}: shared formula must start a multi-cell range at {addr}"
+                )));
+            }
+            let formula = normalize_formula(raw);
+            check_formula_text(formula, part)?;
+            if self.shared.contains_key(&index) {
+                return Err(Error::Invalid(format!(
+                    "{part}: duplicate shared formula master {index}"
+                )));
+            }
+            self.shared.insert(
+                index,
+                SharedFormula {
+                    anchor,
+                    end,
+                    formula: formula.to_owned(),
+                },
+            );
+            return Ok(formula.to_owned());
+        }
+        let master = self.shared.get(&index).ok_or_else(|| {
+            Error::Invalid(format!("{part}: missing shared formula master {index}"))
+        })?;
+        if !raw.trim().is_empty()
+            || !(master.anchor.row()..=master.end.row()).contains(&addr.row())
+            || !(master.anchor.column()..=master.end.column()).contains(&addr.column())
+        {
+            return Err(Error::Invalid(format!(
+                "{part}: invalid shared formula follower {index} at {addr}"
+            )));
+        }
+        let formula = shift_formula_references(
+            &master.formula,
+            i64::from(addr.row()) - i64::from(master.anchor.row()),
+            i64::from(addr.column()) - i64::from(master.anchor.column()),
+        )?;
+        check_formula_text(&formula, part)?;
+        self.expansion_left = self
+            .expansion_left
+            .checked_sub(formula.len().max(master.formula.len()))
+            .ok_or_else(|| Error::LimitExceeded(format!("{part}: shared formula expansion")))?;
+        Ok(formula)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_sheet_data(
     node: Node<'_, '_>,
@@ -901,9 +1133,19 @@ fn parse_sheet_data(
     shared_strings: &[String],
     styles: &StyleTable,
     limits: &Limits,
-    total_cells: &mut usize,
+    import: &mut ImportState,
 ) -> Result<(BTreeMap<u32, Row>, ArrayAnchorMap)> {
     check_no_unqualified_attrs(node, part)?;
+    // Charge generated text against both the worksheet and workbook budgets.
+    let expansion_budget = import
+        .expansion_left
+        .min(limits.max_part_bytes.saturating_sub(xml.len()));
+    let mut formulas = SheetFormulas {
+        sheet_names,
+        shared: BTreeMap::new(),
+        dynamic_metadata: import.dynamic_metadata,
+        expansion_left: expansion_budget,
+    };
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
     let mut array_anchors: BTreeMap<CellAddr, Option<CellAddr>> = BTreeMap::new();
     let mut previous_row = 0u32;
@@ -975,10 +1217,11 @@ fn parse_sheet_data(
                     cell_node.tag_name().name()
                 )));
             }
-            *total_cells = total_cells
+            import.total_cells = import
+                .total_cells
                 .checked_add(1)
                 .ok_or_else(|| Error::LimitExceeded(format!("{MAX_CELLS_ERROR} overflow")))?;
-            if *total_cells > limits.max_cells {
+            if import.total_cells > limits.max_cells {
                 return Err(Error::LimitExceeded(format!(
                     "workbook exceeds {} explicit cells",
                     limits.max_cells
@@ -989,7 +1232,7 @@ fn parse_sheet_data(
                 row_index,
                 &mut previous_column,
                 part,
-                sheet_names,
+                &mut formulas,
                 shared_strings,
                 styles,
             )?;
@@ -1006,6 +1249,7 @@ fn parse_sheet_data(
         }
         rows.insert(row_index, row);
     }
+    import.expansion_left -= expansion_budget - formulas.expansion_left;
     // Reject overlapping imported `t="array" ref="..."` ranges fail-closed so
     // follower-cache clearing cannot silently drop authored values or conflict.
     let imported_rects: Vec<(CellAddr, CellAddr)> = array_anchors
@@ -1091,7 +1335,6 @@ fn parse_sheet_data(
             rows.remove(&row_index);
         }
     }
-    let _ = xml;
     Ok((rows, array_anchors))
 }
 
@@ -1100,11 +1343,11 @@ fn parse_cell(
     row_index: u32,
     previous_column: &mut u32,
     part: &str,
-    sheet_names: &[String],
+    formulas: &mut SheetFormulas<'_>,
     shared_strings: &[String],
     styles: &StyleTable,
 ) -> Result<(u32, Cell, Option<Option<CellAddr>>)> {
-    if let Some(name) = unexpected_unqualified_attr(cell_node, &["r", "s", "t"]) {
+    if let Some(name) = unexpected_unqualified_attr(cell_node, &["r", "s", "t", "cm"]) {
         return Err(Error::Unsupported(format!(
             "{part}: cell attribute {name:?} is outside the supported profile"
         )));
@@ -1181,13 +1424,31 @@ fn parse_cell(
         }
     }
 
+    if let Some(index) = attr_value(cell_node, "cm") {
+        if !formulas.dynamic_metadata
+            || index != "1"
+            || !formula_node.is_some_and(|f| {
+                attr_value(f, "t") == Some("array") && attr_value(f, "ref").is_some()
+            })
+        {
+            return Err(Error::Unsupported(format!(
+                "{part}: cell metadata must reference a dynamic array anchor"
+            )));
+        }
+    }
     if let Some(formula_node) = formula_node {
         if inline_node.is_some() {
             return Err(Error::Unsupported(format!(
                 "{part}: formula cells with inline strings are not supported"
             )));
         }
-        if let Some(name) = unexpected_unqualified_attr(formula_node, &["t", "ref"]) {
+        let kind = attr_value(formula_node, "t");
+        let allowed: &[&str] = if kind == Some("shared") {
+            &["t", "ref", "si"]
+        } else {
+            &["t", "ref"]
+        };
+        if let Some(name) = unexpected_unqualified_attr(formula_node, allowed) {
             return Err(Error::Unsupported(format!(
                 "{part}: formula attribute {name:?} is not supported"
             )));
@@ -1200,13 +1461,13 @@ fn parse_cell(
                 "{part}: namespaced formula attributes are not supported"
             )));
         }
-        let kind = attr_value(formula_node, "t");
         let array_ref_attr = attr_value(formula_node, "ref");
         let array_anchor_info: Option<Option<CellAddr>> = match kind {
+            Some("shared") => None,
             None | Some("normal") => {
                 if array_ref_attr.is_some() {
                     return Err(Error::Unsupported(format!(
-                        "{part}: formula attribute \"ref\" is only supported on t=\"array\" formulas"
+                        "{part}: normal formulas cannot have a ref"
                     )));
                 }
                 None
@@ -1248,7 +1509,7 @@ fn parse_cell(
             }
             Some(other) => {
                 return Err(Error::Unsupported(format!(
-                    "{part}: formula type {other:?} (shared/dataTable) is not supported"
+                    "{part}: formula type {other:?} is not supported"
                 )));
             }
         };
@@ -1261,17 +1522,21 @@ fn parse_cell(
             }
         }
         let raw_formula = leaf_text(formula_node, part)?;
-        let formula = normalize_formula(&raw_formula);
-        if formula.is_empty() {
-            return Err(Error::Invalid(format!("{part}: empty formula cell")));
-        }
-        if formula.chars().count() > MAX_FORMULA_CHARS {
-            return Err(Error::Unsupported(format!(
-                "{part}: formula exceeds {MAX_FORMULA_CHARS} characters"
-            )));
-        }
-        for reference in scan_sheet_references(formula)? {
-            if !sheet_names
+        let formula = if kind == Some("shared") {
+            formulas.expand_shared(
+                formula_node,
+                CellAddr::new(row_index, column)?,
+                &raw_formula,
+                part,
+            )?
+        } else {
+            let formula = normalize_formula(&raw_formula);
+            check_formula_text(formula, part)?;
+            formula.to_owned()
+        };
+        for reference in scan_sheet_references(&formula)? {
+            if !formulas
+                .sheet_names
                 .iter()
                 .any(|name| sheet_names_equal(name, &reference.sheet))
             {
@@ -1283,14 +1548,14 @@ fn parse_cell(
         }
         let cached = match value_node {
             Some(value_node) => parse_formula_cache(value_node, cell_type, part)?
-                .map(|value| crate::eval::guard_imported_cache(formula, value)),
+                .map(|value| crate::eval::guard_imported_cache(&formula, value)),
             None => None,
         };
         return Ok((
             column,
             Cell {
                 value: CellValue::Empty,
-                formula: Some(formula.to_owned()),
+                formula: Some(formula),
                 cached,
                 style,
             },
@@ -1452,7 +1717,7 @@ fn parse_formula_cache(
     }
 }
 
-/// Parse `xl/workbook.xml` into metadata, sheet descriptors and the active index.
+/// Decode calculation settings before exposing the workbook for editing.
 fn calculation_settings(
     meta: &WorkbookMeta,
 ) -> Result<(
@@ -1475,6 +1740,15 @@ fn calculation_settings(
                 })
             }
             "fullCalcOnLoad" => full = parse_bool_attr(value).ok_or_else(invalid)?,
+            "fullPrecision" => {
+                // Rounding cached values here would still feed unrounded results
+                // to dependent formulas on the next recalculation.
+                if !parse_bool_attr(value).ok_or_else(invalid)? {
+                    return Err(Error::Unsupported(
+                        "calcPr fullPrecision=false requires precision as displayed".into(),
+                    ));
+                }
+            }
             "iterate" | "iterateCount" | "iterateDelta" => {
                 let settings = iteration.get_or_insert_with(crate::IterationSettings::default);
                 match name.as_str() {
@@ -1974,9 +2248,14 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         }
     }
 
-    validate_content_types(read_part_utf8(&entries, CONTENT_TYPES_PART)?)?;
+    let metadata = validate_content_types(read_part_utf8(&entries, CONTENT_TYPES_PART)?)?;
     let root_rels = parse_root_rels(read_part_utf8(&entries, ROOT_RELS_PART)?)?;
     let mut workbook_rels = parse_workbook_rels(read_part_utf8(&entries, WORKBOOK_RELS_PART)?)?;
+    if workbook_rels.metadata != metadata {
+        return Err(Error::Invalid(
+            "sheetMetadata relationship and content type do not match".into(),
+        ));
+    }
     let (mut meta, raw_sheets, active) = parse_workbook_xml(
         read_part_utf8(&entries, WORKBOOK_PART)?,
         &workbook_rels.worksheets,
@@ -2062,6 +2341,10 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
     if let Some((_, path)) = &workbook_rels.shared_strings {
         expected.insert(path.clone());
     }
+    if metadata {
+        expected.insert(METADATA_PART.to_owned());
+        validate_dynamic_metadata(read_part_utf8(&entries, METADATA_PART)?)?;
+    }
     for (_, path) in &workbook_rels.themes {
         expected.insert(path.clone());
     }
@@ -2120,7 +2403,13 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
     let mut tables: Vec<TableDef> = Vec::new();
     let mut data_validations: Vec<Vec<DataValidationRule>> = Vec::new();
     let mut conditional_formats: Vec<Vec<ConditionalFormatRule>> = Vec::new();
-    let mut total_cells: usize = 0;
+    let mut import = ImportState {
+        total_cells: 0,
+        dynamic_metadata: metadata,
+        expansion_left: limits
+            .max_uncompressed_bytes
+            .saturating_sub(total_uncompressed),
+    };
     for (sheet_index, raw) in raw_sheets.into_iter().enumerate() {
         let xml = read_part_utf8(&entries, &raw.part)?;
         let mut parsed = parse_sheet(
@@ -2130,7 +2419,7 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             &shared_strings,
             &styles,
             limits,
-            &mut total_cells,
+            &mut import,
         )?;
         if parsed.drawing_id.as_ref()
             != drawings
@@ -2432,7 +2721,11 @@ mod tests {
     ) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
         let sheet_names = vec!["First".to_owned(), "Second".to_owned()];
         let shared_strings = vec!["Alpha".to_owned(), "Beta".to_owned()];
-        let mut total_cells = 0usize;
+        let mut import = ImportState {
+            total_cells: 0,
+            dynamic_metadata: false,
+            expansion_left: limits.max_uncompressed_bytes,
+        };
         parse_sheet(
             "xl/worksheets/sheet1.xml",
             xml,
@@ -2440,7 +2733,7 @@ mod tests {
             &shared_strings,
             styles,
             limits,
-            &mut total_cells,
+            &mut import,
         )
         .map(|parsed| (parsed.rows, parsed.layout))
     }
@@ -2508,6 +2801,199 @@ mod tests {
             format!("{prefix}{expected}")
         };
         assert_eq!(rendered, expected_full);
+    }
+
+    #[test]
+    fn shared_formulas_expand_before_recalculation_and_save() -> Result<()> {
+        let mut rows = String::from(
+            r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="0" ref="B2:B100">A2+$A$2</f></c></row>"#,
+        );
+        for row in 3..=100 {
+            rows.push_str(&format!(
+                r#"<row r="{row}"><c><v>{row}</v></c><c><f t="shared" si="0"/><v>999</v></c></row>"#
+            ));
+        }
+        let entries = replace_text(
+            &minimal_entries(),
+            "xl/worksheets/sheet1.xml",
+            &worksheet_rows(&rows),
+        );
+        let mut book = Workbook::from_bytes(&zip_map(&entries))?;
+        let last = CellAddr::from_a1("B100")?;
+        assert_eq!(
+            book.effective_value(0, last),
+            Some(&CellValue::Number(999.0))
+        );
+        book.recalculate()?;
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        for row in 2..=100 {
+            let addr = CellAddr::new(row, 2)?;
+            let expected = format!("A{row}+$A$2");
+            assert_eq!(
+                reopened.cell(0, addr).and_then(|c| c.formula.as_deref()),
+                Some(expected.as_str())
+            );
+            assert_eq!(
+                reopened.effective_value(0, addr),
+                Some(&CellValue::Number(f64::from(row) + 2.0))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_formula_offsets_preserve_literals_and_mixed_references() -> Result<()> {
+        let xml = worksheet_rows(
+            r#"<row><c><f t="shared" si="7" ref="A1:B2">SUM('Second'!A1:B2,$C1,D$2,$E$3,"A1")</f></c>
+            <c><f t="shared" si="7"/></c></row>
+            <row><c><f t="shared" si="7"/></c><c><f t="shared" si="7"/></c></row>"#,
+        );
+        let (rows, _) = parse_sheet_xml(&xml)?;
+        assert_eq!(
+            rows[&2].cells[&2].formula.as_deref(),
+            Some(r#"SUM('Second'!B2:C3,$C2,E$2,$E$3,"A1")"#)
+        );
+        let limits = Limits {
+            max_part_bytes: xml.len(),
+            ..Limits::default()
+        };
+        assert!(matches!(
+            parse_sheet_with_styles(&xml, &StyleTable::parse(None)?, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_shared_formulas_do_not_fall_back_to_caches() {
+        let master = r#"<c><f t="shared" si="1" ref="A1:B1">A2</f></c>"#;
+        for follower in [
+            r#"<c><f t="shared" si="2"/><v>42</v></c>"#,
+            r#"<c r="C1"><f t="shared" si="1"/></c>"#,
+            r#"<c><f t="shared" si="1">B2</f></c>"#,
+            r#"<c><f t="shared" si="1" ref="B1:C1">B2</f></c>"#,
+            r#"<c><f si="1">B2</f></c>"#,
+            r#"<c><f t="array" si="1">B2</f></c>"#,
+        ] {
+            let xml = worksheet_rows(&format!("<row>{master}{follower}</row>"));
+            assert!(parse_sheet_xml(&xml).is_err(), "{follower}");
+        }
+
+        // A9 fits exactly, but shifting it to A10 exceeds the formula limit.
+        let padding = "x".repeat(MAX_FORMULA_CHARS - 5);
+        let xml = worksheet_rows(&format!(
+            r#"<row><c><f t="shared" si="0" ref="A1:A2">"{padding}"&amp;A9</f></c></row>
+               <row><c><f t="shared" si="0"/></c></row>"#
+        ));
+        assert!(matches!(parse_sheet_xml(&xml), Err(Error::Unsupported(_))));
+    }
+
+    fn dynamic_array_entries() -> BTreeMap<String, Vec<u8>> {
+        let mut entries = minimal_entries();
+        let types = read_part_utf8(&entries, CONTENT_TYPES_PART).expect("types").replace(
+            "</Types>",
+            &format!(r#"<Override PartName="/xl/metadata.xml" ContentType="{CONTENT_TYPE_METADATA}"/></Types>"#),
+        );
+        entries.insert(CONTENT_TYPES_PART.into(), types.into_bytes());
+        let relationships = rels(&format!(
+            "{}{}",
+            relationship("rId1", REL_TYPE_WORKSHEET, "worksheets/sheet1.xml"),
+            relationship("rId2", REL_TYPE_METADATA, "metadata.xml"),
+        ));
+        entries.insert(WORKBOOK_RELS_PART.into(), relationships.into_bytes());
+        let metadata = format!(
+            r#"<metadata xmlns="{MAIN_NS}" xmlns:xda="{DYNAMIC_ARRAY_NS}">
+            <metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000"
+              copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1"
+              clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>
+            <futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{DYNAMIC_ARRAY_EXT}">
+              <xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/>
+            </ext></extLst></bk></futureMetadata>
+            <cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#
+        );
+        entries.insert(METADATA_PART.into(), metadata.into_bytes());
+        let sheet = worksheet_rows(
+            r#"<row><c r="A1" cm="1"><f t="array" ref="A1:A3">_xlfn.SEQUENCE(3)</f><v>1</v></c></row>
+            <row><c r="A2"><v>99</v></c></row><row><c r="A3"><v>99</v></c></row>"#,
+        );
+        entries.insert("xl/worksheets/sheet1.xml".into(), sheet.into_bytes());
+        entries
+    }
+
+    #[test]
+    fn excel_dynamic_array_rebuilds_spill_after_import_and_reopen() -> Result<()> {
+        let mut bytes = zip_map(&dynamic_array_entries());
+        let anchor = CellAddr::from_a1("A1")?;
+        for _ in 0..2 {
+            let mut book = Workbook::from_bytes(&bytes)?;
+            assert!(book.is_array_formula(0, anchor));
+            assert_eq!(
+                book.cell(0, anchor).and_then(|c| c.formula.as_deref()),
+                Some("_xlfn.SEQUENCE(3)")
+            );
+            book.recalculate()?;
+            for row in 2..=3 {
+                assert_eq!(
+                    book.spilled_value(0, CellAddr::new(row, 1)?),
+                    Some(&CellValue::Number(f64::from(row)))
+                );
+            }
+            bytes = book.to_bytes()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_metadata_requires_the_complete_package_and_index_mapping() -> Result<()> {
+        let entries = dynamic_array_entries();
+        let sheet = "xl/worksheets/sheet1.xml";
+        for (part, from, to) in [
+            (WORKBOOK_RELS_PART, "metadata.xml", "other.xml"),
+            (CONTENT_TYPES_PART, CONTENT_TYPE_METADATA, "application/xml"),
+            (METADATA_PART, "XLDAPR", "OTHER"),
+            (METADATA_PART, DYNAMIC_ARRAY_NS, "urn:other"),
+            (METADATA_PART, r#"fDynamic="1""#, r#"fDynamic="0""#),
+            (METADATA_PART, r#"v="0""#, r#"v="1""#),
+            (METADATA_PART, "</metadata>", "<valueMetadata/></metadata>"),
+            (sheet, r#"cm="1""#, r#"cm="2""#),
+            (sheet, r#"r="A2""#, r#"r="A2" cm="1""#),
+        ] {
+            let changed = read_part_utf8(&entries, part)?.replace(from, to);
+            let bytes = zip_map(&replace_text(&entries, part, &changed));
+            assert!(Workbook::from_bytes(&bytes).is_err(), "{part} {from}");
+        }
+        let without_metadata =
+            replace_text(&minimal_entries(), sheet, read_part_utf8(&entries, sheet)?);
+        assert!(Workbook::from_bytes(&zip_map(&without_metadata)).is_err());
+        let mut missing = entries.clone();
+        missing.remove(METADATA_PART);
+        assert!(Workbook::from_bytes(&zip_map(&missing)).is_err());
+        let mut unlinked = minimal_entries();
+        unlinked.insert(METADATA_PART.into(), entries[METADATA_PART].clone());
+        assert!(matches!(
+            Workbook::from_bytes(&zip_map(&unlinked)),
+            Err(Error::Unsupported(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_calculation_precision_is_never_silently_ignored() {
+        let open = |value: &str| {
+            let xml = workbook_xml(&format!(
+                r#"<sheets><sheet name="First" sheetId="1" r:id="rId1"/></sheets><calcPr fullPrecision="{value}"/>"#
+            ));
+            Workbook::from_bytes(&zip_map(&replace_text(
+                &minimal_entries(),
+                WORKBOOK_PART,
+                &xml,
+            )))
+        };
+        assert!(open("1").is_ok());
+        assert!(open("true").is_ok());
+        assert!(matches!(open("false"), Err(Error::Unsupported(_))));
+        assert!(matches!(open("0"), Err(Error::Unsupported(_))));
+        assert!(matches!(open("maybe"), Err(Error::Invalid(_))));
     }
 
     #[test]
@@ -3515,15 +4001,15 @@ mod tests {
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"shared\">1</f></c></row>"),
-                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"shared\" (shared/dataTable) is not supported",
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: shared formula without si",
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"dataTable\">1</f></c></row>"),
-                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"dataTable\" (shared/dataTable) is not supported",
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"dataTable\" is not supported",
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\"><f ref=\"A1:B2\">1</f></c></row>"),
-                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula attribute \"ref\" is only supported on t=\"array\" formulas",
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: normal formulas cannot have a ref",
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"B2:C3\">1</f></c></row>"),

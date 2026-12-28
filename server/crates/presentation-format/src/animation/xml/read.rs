@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::super::{
     AnimationEffect as Effect, AnimationError, AnimationStartMode as Mode, AnimationStep,
-    AnimationTimeline, MotionPath, MAX_ANIMATION_STEPS,
+    AnimationTimeline, MotionPath, MAX_ANIMATION_STEPS, MAX_DELAY_MS,
 };
 use super::write::effect_id;
 use crate::ooxml::{child, is_el, A_NS, PM_NS};
@@ -17,10 +17,21 @@ fn number(node: Node<'_, '_>, name: &str) -> Result<u32, AnimationError> {
 }
 
 fn target(node: Node<'_, '_>) -> Result<ObjectId, AnimationError> {
-    let shape = child(node, PM_NS, "tgtEl")
-        .and_then(|n| child(n, PM_NS, "spTgt"))
-        .ok_or(InvalidTiming)?;
+    let target = unique_child(node, "tgtEl")?.ok_or(InvalidTiming)?;
+    let shape = unique_child(target, "spTgt")?.ok_or(InvalidTiming)?;
+    // ObjectId cannot describe a paragraph, chart item or other subtarget.
+    if timing_children(shape).next().is_some() || timing_children(target).count() != 1 {
+        return Err(UnsupportedTiming);
+    }
     number(shape, "spid").map(ObjectId)
+}
+
+fn auto_reverse(ct: Node<'_, '_>) -> Result<bool, AnimationError> {
+    match ct.attribute("autoRev") {
+        None | Some("0" | "false") => Ok(false),
+        Some("1" | "true") => Ok(true),
+        _ => Err(InvalidTiming),
+    }
 }
 
 fn parse_effect(ct: Node<'_, '_>, behavior: Node<'_, '_>) -> Result<Effect, AnimationError> {
@@ -43,7 +54,16 @@ fn parse_effect(ct: Node<'_, '_>, behavior: Node<'_, '_>) -> Result<Effect, Anim
         (Some("entr"), "animScale") => Effect::Zoom,
         (Some("emph"), "animScale") if preset == Some(26) => Effect::Pulse,
         (Some("emph"), "animScale") => Effect::GrowShrink,
-        (Some("emph"), "animRot") => Effect::Spin,
+        // Spin samples one positive revolution relative to the authored angle.
+        (Some("emph"), "animRot")
+            if !behavior.has_attribute("from")
+                && !behavior.has_attribute("to")
+                && behavior
+                    .attribute("by")
+                    .is_none_or(|v| v.parse::<i32>() == Ok(360 * 60_000)) =>
+        {
+            Effect::Spin
+        }
         (Some("emph"), "animClr") => {
             let color = child(behavior, PM_NS, "to")
                 .and_then(|n| child(n, A_NS, "srgbClr"))
@@ -62,25 +82,58 @@ fn parse_effect(ct: Node<'_, '_>, behavior: Node<'_, '_>) -> Result<Effect, Anim
     })
 }
 
-fn condition<'a, 'b>(ct: Node<'a, 'b>) -> Option<Node<'a, 'b>> {
-    child(ct, PM_NS, "stCondLst").and_then(|list| child(list, PM_NS, "cond"))
-}
-
-fn trigger(ct: Node<'_, '_>) -> Result<Option<ObjectId>, AnimationError> {
-    if let Some(cond) = condition(ct).filter(|n| {
-        n.attribute("evt") == Some("onClick")
-            && child(*n, PM_NS, "tgtEl").is_some_and(|t| child(t, PM_NS, "sldTgt").is_none())
-    }) {
-        return target(cond).map(Some);
+fn condition(
+    ct: Node<'_, '_>,
+    previous_id: Option<u32>,
+) -> Result<(Option<Mode>, u32), AnimationError> {
+    let mode = match ct.attribute("nodeType") {
+        Some("clickEffect" | "clickPar") => Some(Mode::OnClick),
+        Some("withEffect" | "withGroup") => Some(Mode::WithPrevious),
+        Some("afterEffect" | "afterGroup") => Some(Mode::AfterPrevious),
+        Some("tmRoot" | "mainSeq" | "interactiveSeq") if !ct.has_attribute("presetClass") => None,
+        None => None,
+        _ => return Err(UnsupportedTiming),
+    };
+    let Some(list) = unique_child(ct, "stCondLst")? else {
+        return Ok((mode, 0));
+    };
+    let cond = unique_child(list, "cond")?.ok_or(InvalidTiming)?;
+    if let Some(reference) = unique_child(cond, "tn")? {
+        if Some(number(reference, "val")?) != previous_id {
+            return Err(UnsupportedTiming);
+        }
     }
-    Ok(None)
-}
-
-fn delay(ct: Node<'_, '_>) -> Result<u32, AnimationError> {
-    match condition(ct).and_then(|c| c.attribute("delay")) {
-        None | Some("indefinite") => Ok(0),
-        Some(v) => v.parse().map_err(|_| AnimationError::InvalidDelay),
+    let delay = match cond.attribute("delay") {
+        None | Some("indefinite") => 0,
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|&ms| ms <= MAX_DELAY_MS)
+            .ok_or(AnimationError::InvalidDelay)?,
+    };
+    if let Some(targets) = unique_child(cond, "tgtEl")? {
+        if timing_children(targets).count() != 1 {
+            return Err(UnsupportedTiming);
+        }
+        if child(targets, PM_NS, "sldTgt").is_none() {
+            if cond.attribute("evt") != Some("onClick") {
+                return Err(UnsupportedTiming);
+            }
+            return Ok((Some(Mode::OnShapeClick(target(cond)?)), delay));
+        }
     }
+    let event = match cond.attribute("evt") {
+        Some("onClick" | "onNext") => Mode::OnClick,
+        Some("onBegin") => Mode::WithPrevious,
+        Some("onEnd") => Mode::AfterPrevious,
+        None if cond.attribute("delay") == Some("indefinite") => Mode::OnClick,
+        None => return Ok((mode, delay)),
+        _ => return Err(UnsupportedTiming),
+    };
+    if mode.is_some_and(|m| m != event) {
+        return Err(UnsupportedTiming);
+    }
+    Ok((Some(event), delay))
 }
 
 // Only extension lists and foreign markup are inert. Callers must account
@@ -106,7 +159,8 @@ fn step(
     decoder: &mut Decoder,
     ct: Node<'_, '_>,
     list: Node<'_, '_>,
-    interactive: Option<ObjectId>,
+    start: Mode,
+    delay_ms: u32,
 ) -> Result<AnimationStep, AnimationError> {
     let mut behaviors = timing_children(list).map(|behavior| {
         let common = unique_child(behavior, "cBhvr")?.ok_or(UnsupportedTiming)?;
@@ -122,6 +176,9 @@ fn step(
     // PowerPoint often emits a visibility set before the actual behavior.
     if is_el(behavior, PM_NS, "set") {
         if let Some((next, next_timing, next_target)) = behaviors.next().transpose()? {
+            if auto_reverse(timing)? {
+                return Err(UnsupportedTiming);
+            }
             if target_id != next_target {
                 return Err(InvalidTiming);
             }
@@ -132,7 +189,24 @@ fn step(
     if behaviors.next().is_some() {
         return Err(UnsupportedTiming);
     }
-    let duration_ms = if ct.attribute("dur").is_some() {
+    let effect = parse_effect(ct, behavior)?;
+    let duration_ms = if auto_reverse(timing)? {
+        // Pulse already samples both directions. The writer stores the full
+        // cycle on the preset and rounds its half-cycle up on the behavior.
+        if effect != Effect::Pulse {
+            return Err(UnsupportedTiming);
+        }
+        let half = number(timing, "dur")?;
+        if ct.has_attribute("dur") {
+            let cycle = number(ct, "dur")?;
+            if cycle.div_ceil(2) != half {
+                return Err(UnsupportedTiming);
+            }
+            cycle
+        } else {
+            half.checked_mul(2).ok_or(AnimationError::InvalidDuration)?
+        }
+    } else if ct.attribute("dur").is_some() {
         number(ct, "dur")?
     } else {
         number(timing, "dur")?
@@ -146,19 +220,9 @@ fn step(
     if !repeats.is_multiple_of(1000) {
         return Err(AnimationError::InvalidRepeat);
     }
-    let delay_ms = delay(ct)?;
-    let start = match trigger(ct)?.or(interactive) {
-        Some(id) => Mode::OnShapeClick(id),
-        None => match ct.attribute("nodeType") {
-            Some("clickEffect") | None => Mode::OnClick,
-            Some("withEffect" | "withGroup") => Mode::WithPrevious,
-            Some("afterEffect" | "afterGroup") => Mode::AfterPrevious,
-            _ => return Err(UnsupportedTiming),
-        },
-    };
     Ok(AnimationStep {
         target: target_id,
-        effect: parse_effect(ct, behavior)?,
+        effect,
         start,
         delay_ms,
         duration_ms,
@@ -166,13 +230,102 @@ fn step(
     })
 }
 
-/// Descend through actual time containers only. Scope a shape condition to
-/// its own subtree, so an empty sequence cannot steal a sibling's first step.
+#[derive(Clone, Copy, Default)]
+struct Span {
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Start {
+    mode: Mode,
+    at: u64,
+}
+
+struct Group {
+    origin: Start,
+    sequential: bool,
+    interactive: bool,
+    previous: Option<Span>,
+}
+
+impl Group {
+    // The first leaf consumes the shape trigger. Further leaves must explicitly
+    // follow it, even across sibling wrappers. Keep any intervening group delay.
+    fn interactive_start(
+        &self,
+        last: Span,
+        explicit: Option<Mode>,
+        preset: bool,
+    ) -> Result<(Mode, u64), AnimationError> {
+        if matches!(explicit, Some(Mode::OnShapeClick(_))) {
+            return Err(UnsupportedTiming);
+        }
+        let head = self.previous.is_none();
+        if head && matches!(self.origin.mode, Mode::OnShapeClick(_)) {
+            return Ok((self.origin.mode, self.origin.at));
+        }
+        if explicit == Some(Mode::OnClick) || (preset && explicit.is_none()) {
+            return Err(UnsupportedTiming);
+        }
+        if head && self.origin.mode == Mode::AfterPrevious {
+            return Ok((Mode::AfterPrevious, self.origin.at));
+        }
+        let base = if head { self.origin.at } else { last.start };
+        if explicit == Some(Mode::AfterPrevious) {
+            let at = base
+                .checked_add(last.end - last.start)
+                .ok_or(InvalidTiming)?;
+            return Ok((Mode::AfterPrevious, at));
+        }
+        Ok((Mode::WithPrevious, base))
+    }
+
+    fn start(
+        &self,
+        decoder: &Decoder,
+        explicit: Option<Mode>,
+        delay: u32,
+        preset: bool,
+    ) -> Result<Start, AnimationError> {
+        use Mode::*;
+        let (mode, base) = if self.interactive {
+            self.interactive_start(decoder.last, explicit, preset)?
+        } else if let Some(mode @ (OnClick | OnShapeClick(_))) = explicit {
+            (mode, decoder.end.max(self.origin.at))
+        } else if let Some(previous) = self.previous {
+            match explicit {
+                Some(WithPrevious) => (WithPrevious, previous.start),
+                Some(AfterPrevious) => (AfterPrevious, previous.end),
+                _ if self.sequential => (AfterPrevious, previous.end),
+                _ => (WithPrevious, self.origin.at),
+            }
+        } else {
+            // Carry a parent's gate or sequential dependency to its first leaf.
+            let mode = match self.origin.mode {
+                WithPrevious => explicit.unwrap_or(WithPrevious),
+                inherited => inherited,
+            };
+            (mode, self.origin.at)
+        };
+        let at = base
+            .max(decoder.gate)
+            .checked_add(u64::from(delay))
+            .ok_or(AnimationError::InvalidDelay)?;
+        Ok(Start { mode, at })
+    }
+}
+
+/// Use a virtual clock with no waits between clicks. Only relative delays
+/// within a single input group reach the player.
 /// Depth is checked by time_list before traversal.
 #[derive(Default)]
 struct Decoder {
     steps: Vec<(u32, AnimationStep)>,
     ids: BTreeSet<u32>,
+    last: Span,
+    gate: u64,
+    end: u64,
 }
 
 impl Decoder {
@@ -184,78 +337,274 @@ impl Decoder {
         Ok(id)
     }
 
+    // Playback can reference only the preceding leaf. For a sequence after a
+    // parallel group, encode the gap from that leaf to the longest branch.
+    fn push(
+        &mut self,
+        id: u32,
+        ct: Node<'_, '_>,
+        list: Node<'_, '_>,
+        start: Start,
+    ) -> Result<u64, AnimationError> {
+        if self.steps.len() >= MAX_ANIMATION_STEPS {
+            return Err(AnimationError::TooManySteps);
+        }
+        let base = match start.mode {
+            Mode::OnClick | Mode::OnShapeClick(_) => {
+                self.gate = self.end;
+                self.gate
+            }
+            Mode::WithPrevious => self.last.start,
+            Mode::AfterPrevious => self.last.end,
+        };
+        // A negative delay would require reordering the document's effects.
+        let gap = start.at.checked_sub(base).ok_or(UnsupportedTiming)?;
+        let delay_ms = u32::try_from(gap).map_err(|_| AnimationError::InvalidDelay)?;
+        let effect = step(self, ct, list, start.mode, delay_ms)?;
+        let end = start.at.checked_add(effect.span()).ok_or(InvalidTiming)?;
+        self.last = Span {
+            start: start.at,
+            end,
+        };
+        self.end = self.end.max(end);
+        self.steps.push((id, effect));
+        Ok(end)
+    }
+
     fn visit(
         &mut self,
         list: Node<'_, '_>,
-        mut inherited: Option<ObjectId>,
+        sequential: bool,
+        origin: Start,
         in_interactive: bool,
-    ) -> Result<(), AnimationError> {
+    ) -> Result<u64, AnimationError> {
+        let mut group = Group {
+            origin,
+            sequential,
+            interactive: in_interactive,
+            previous: None,
+        };
+        let mut previous_id = None;
+        let mut end = origin.at;
         for node in timing_children(list) {
-            if !is_el(node, PM_NS, "par") && !is_el(node, PM_NS, "seq") {
+            let seq = is_el(node, PM_NS, "seq");
+            if !is_el(node, PM_NS, "par") && !seq {
                 return Err(UnsupportedTiming);
             }
             let ct = unique_child(node, "cTn")?.ok_or(InvalidTiming)?;
             let children = unique_child(ct, "childTnLst")?;
             let id = self.register(ct)?;
-            let before = self.steps.len();
-            // A consumed shape trigger does not switch its descendants
-            // back to the main sequence. Only relative followers fit.
-            let preset = ct.attribute("presetClass").is_some();
-            if in_interactive
-                && inherited.is_none()
-                && (ct.attribute("nodeType") == Some("clickEffect")
-                    || (preset && ct.attribute("nodeType").is_none()))
-            {
+            if auto_reverse(ct)? {
                 return Err(UnsupportedTiming);
             }
-            if preset {
-                if before >= MAX_ANIMATION_STEPS {
-                    return Err(AnimationError::TooManySteps);
-                }
-                let list = children.ok_or(InvalidTiming)?;
-                let effect = step(self, ct, list, inherited.take())?;
-                self.steps.push((id, effect));
+            let before = self.steps.len();
+            let preset = ct.has_attribute("presetClass");
+            let (explicit, delay) = condition(ct, previous_id)?;
+            previous_id = Some(id);
+            let interactive = ct.attribute("nodeType") == Some("interactiveSeq")
+                || node.attribute("nodeType") == Some("interactiveSeq");
+            let shape = matches!(explicit, Some(Mode::OnShapeClick(_)));
+            if interactive && !shape {
+                return Err(InvalidTiming);
+            }
+            let start = group.start(self, explicit, delay, preset)?;
+            let at = start.at;
+            let until = if preset {
+                self.push(id, ct, children.ok_or(InvalidTiming)?, start)?
             } else {
-                let own = trigger(ct)?;
-                let interactive = ct.attribute("nodeType") == Some("interactiveSeq")
-                    || node.attribute("nodeType") == Some("interactiveSeq");
-                if interactive && own.is_none() {
-                    return Err(InvalidTiming);
-                }
-                if in_interactive && own.is_some() {
+                if ct.has_attribute("repeatCount") {
                     return Err(UnsupportedTiming);
                 }
-                if let Some(children) = children {
-                    self.visit(children, own.or(inherited), in_interactive || interactive)?;
-                }
-                if let Some((_, head)) = self.steps.get_mut(before) {
-                    // Group delays apply once. Followers derive their clock
-                    // from that head, never from a preceding sibling group.
-                    head.delay_ms = head
-                        .delay_ms
-                        .checked_add(delay(ct)?)
-                        .ok_or(AnimationError::InvalidDelay)?;
-                    inherited = None;
-                } else if own.is_some() {
+                let mut until = match children {
+                    Some(list) => self.visit(list, seq, start, in_interactive || shape)?,
+                    None => at,
+                };
+                if before == self.steps.len() && (shape || explicit == Some(Mode::OnClick)) {
                     return Err(InvalidTiming);
                 }
+                if let Some(dur) = ct.attribute("dur").filter(|s| *s != "indefinite") {
+                    until = at
+                        .checked_add(dur.parse().map_err(|_| InvalidTiming)?)
+                        .filter(|&limit| limit >= until)
+                        .ok_or(UnsupportedTiming)?;
+                    self.end = self.end.max(until);
+                }
+                until
+            };
+            if before != self.steps.len() {
+                group.previous = Some(Span {
+                    start: at,
+                    end: until,
+                });
             }
+            end = end.max(until);
         }
-        Ok(())
+        Ok(end)
     }
 }
 
 pub(super) fn decode(list: Node<'_, '_>) -> Result<AnimationTimeline, AnimationError> {
     let mut decoder = Decoder::default();
-    decoder.visit(list, None, false)?;
+    decoder.visit(
+        list,
+        false,
+        Start {
+            mode: Mode::WithPrevious,
+            at: 0,
+        },
+        false,
+    )?;
     let mut steps = decoder.steps;
     // Only the reserved dense authoring pattern implies interleaved order.
     // Arbitrary imported IDs are identities, never ordering instructions.
-    if steps.iter().all(|(id, _)| {
-        let id = *id as usize;
-        id >= effect_id(0) && id < effect_id(steps.len()) && (id - effect_id(0)).is_multiple_of(4)
-    }) {
+    let has_triggers = steps
+        .iter()
+        .any(|(_, s)| matches!(s.start, Mode::OnShapeClick(_)));
+    if has_triggers
+        && steps.iter().all(|(id, _)| {
+            let id = *id as usize;
+            id >= effect_id(0)
+                && id < effect_id(steps.len())
+                && (id - effect_id(0)).is_multiple_of(4)
+        })
+    {
         steps.sort_by_key(|entry| entry.0);
     }
     AnimationTimeline::new(steps.into_iter().map(|(_, s)| s).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animation_timeline::TimelinePlan;
+    use crate::{AnimationPlayer, SlideId, TimingXml};
+
+    fn leaf(id: u32, duration: u32) -> String {
+        format!(
+            r#"<par><cTn id="{id}" presetClass="entr"><childTnLst>
+              <set><cBhvr><cTn id="1{id}" dur="{duration}"/>
+                <tgtEl><spTgt spid="{id}"/></tgtEl></cBhvr></set>
+            </childTnLst></cTn></par>"#
+        )
+    }
+
+    #[test]
+    fn one_click_waits_for_the_longest_parallel_branch() {
+        for (first, second, repeats, expected) in [
+            (1000, 20, 1000, 1007),
+            (100, 20, 3000, 307),
+            (10, 200, 1000, 207),
+        ] {
+            let xml = format!(
+                r#"<timing xmlns="{PM_NS}"><tnLst>
+                  <seq><cTn id="1"><childTnLst>
+                    <par><cTn id="2"><stCondLst><cond evt="onClick" delay="7"/></stCondLst>
+                      <childTnLst>{}{}</childTnLst></cTn></par>
+                    {}
+                  </childTnLst></cTn></seq>
+                </tnLst></timing>"#,
+                leaf(3, first).replace("dur=", &format!(r#"repeatCount="{repeats}" dur="#)),
+                leaf(4, second),
+                leaf(5, 30),
+            );
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            let plan = TimelinePlan::from_xml(&xml).unwrap();
+            assert_eq!(plan.click_count(), 1);
+            assert_eq!(plan.total_duration_ms(), expected + 30);
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), timeline)]);
+            assert!(player.advance_click());
+            assert!(!player.advance_click());
+            player.tick(expected);
+            let starts: Vec<_> = player
+                .starts()
+                .iter()
+                .map(|event| (event.target.0, event.started_ms))
+                .collect();
+            assert_eq!(starts, [(3, 7), (4, 7), (5, expected)]);
+        }
+    }
+
+    #[test]
+    fn nested_gate_keeps_one_click_and_holds_the_group_duration() {
+        let xml = format!(
+            r#"<timing xmlns="{PM_NS}"><tnLst>
+              <seq><cTn id="1"><childTnLst>
+                <par><cTn id="2" nodeType="clickPar" dur="50">
+                  <stCondLst><cond delay="indefinite"/></stCondLst>
+                  <childTnLst>{}</childTnLst>
+                </cTn></par>{}
+              </childTnLst></cTn></seq>
+            </tnLst></timing>"#,
+            leaf(3, 10).replace("presetClass", r#"nodeType="clickEffect" presetClass"#),
+            leaf(4, 20),
+        );
+        let timeline = TimingXml::parse(&xml).unwrap().timeline;
+        assert_eq!(timeline.steps()[0].start, Mode::OnClick);
+        assert_eq!(timeline.steps()[1].start, Mode::AfterPrevious);
+        assert_eq!(timeline.steps()[1].delay_ms, 40);
+        assert_eq!(
+            TimingXml::parse(&timeline.to_xml()).unwrap().timeline,
+            timeline
+        );
+    }
+
+    fn spin() -> String {
+        format!(
+            r#"<timing xmlns="{PM_NS}"><tnLst>
+              <par><cTn id="1" presetClass="emph" nodeType="clickEffect"><childTnLst>
+                <animRot by="21600000"><cBhvr><cTn id="2" dur="1000"/>
+                  <tgtEl><spTgt spid="3"/></tgtEl></cBhvr></animRot>
+              </childTnLst></cTn></par>
+            </tnLst></timing>"#
+        )
+    }
+
+    #[test]
+    fn spin_cannot_discard_angles_or_reverse_traversals() {
+        let xml = spin();
+        let plain = TimingXml::parse(&xml).unwrap().timeline;
+        assert_eq!(plain.steps()[0].effect, Effect::Spin);
+        for angle in [r#"by="-5400000""#, r#"by="0""#, r#"from="0" to="5400000""#] {
+            let custom = xml.replace(r#"by="21600000""#, angle);
+            assert_eq!(TimingXml::parse(&custom).unwrap_err(), UnsupportedTiming);
+        }
+        for marker in ["presetClass=", "dur="] {
+            let reverse = xml.replace(marker, &format!(r#"autoRev="1" {marker}"#));
+            assert_eq!(TimingXml::parse(&reverse).unwrap_err(), UnsupportedTiming);
+            let forward = reverse.replace(r#"autoRev="1""#, r#"autoRev="false""#);
+            assert_eq!(TimingXml::parse(&forward).unwrap().timeline, plain);
+        }
+    }
+
+    #[test]
+    fn pulse_round_trip_keeps_the_full_cycle() {
+        let mut timeline = TimingXml::parse(&spin()).unwrap().timeline;
+        let mut pulse = timeline.steps()[0].clone();
+        pulse.effect = Effect::Pulse;
+        pulse.start = Mode::OnShapeClick(ObjectId(4));
+        pulse.duration_ms = 501;
+        let mut follower = timeline.steps()[0].clone();
+        follower.start = Mode::AfterPrevious;
+        follower.delay_ms = 7;
+        timeline.replace(0, pulse).unwrap();
+        timeline.insert(1, follower).unwrap();
+        assert_eq!(
+            TimingXml::parse(&timeline.to_xml()).unwrap().timeline,
+            timeline
+        );
+    }
+
+    #[test]
+    fn paragraph_build_cannot_hide_the_whole_shape() {
+        let xml = format!(
+            r#"<timing xmlns="{PM_NS}"><tnLst>{}</tnLst></timing>"#,
+            leaf(3, 100)
+        );
+        let paragraph = xml.replace(
+            r#"<spTgt spid="3"/>"#,
+            r#"<spTgt spid="3"><txEl><pRg st="1" end="1"/></txEl></spTgt>"#,
+        );
+        assert_eq!(TimingXml::parse(&paragraph).unwrap_err(), UnsupportedTiming);
+        assert_eq!(TimelinePlan::from_xml(&paragraph), Err(UnsupportedTiming));
+    }
 }
