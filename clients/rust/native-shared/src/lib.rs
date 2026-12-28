@@ -19,8 +19,6 @@
 //! The host-side [`sync_fence`] guard is independent of the N-API exports in
 //! `../../native-shared/native_impl.rs`.
 
-#![forbid(unsafe_code)]
-
 use napi_derive::napi;
 
 pub mod sync_fence;
