@@ -377,6 +377,35 @@ struct Message {
     recipients: u16,
 }
 
+// The capability read pipeline accepts SELECT as its first keyword. Count
+// the bounded live refresh rows before checking the requested access JTI.
+const OWNER_READ_SQL: &str = concat!(
+    "SELECT c.domain_id, c.id, t.id, t.xmin::text, msg.id, msg.received_at::text,
+            msg.xmin::text,
+            CASE WHEN octet_length(coalesce(msg.subject, '')) <= $11
+                 THEN coalesce(msg.subject, '') END,
+            jsonb_array_length(msg.to_addrs)::bigint +
+            jsonb_array_length(msg.cc_addrs) + jsonb_array_length(msg.bcc_addrs)
+       FROM (SELECT candidate.*, count(*) OVER () AS matches
+               FROM (",
+    live_account_sql!(),
+    ") candidate) c
+       JOIN public.mailboxes m ON m.id = c.id AND m.user_id = c.user_id
+       JOIN public.tags t ON t.mailbox_id = m.id AND t.name = 'Inbox'
+            AND t.tag_type = 'system' AND t.exclusive_group = 'location' AND t.is_default
+       LEFT JOIN public.messages msg ON msg.mailbox_id = m.id AND msg.folder_id = t.id
+            AND msg.id = $10 AND NOT msg.is_deleted AND msg.deleted_at IS NULL
+            AND EXISTS (SELECT 1 FROM public.message_tags mt
+                         WHERE mt.message_id = msg.id AND mt.received_at = msg.received_at
+                           AND mt.tag_id = t.id AND mt.is_primary)
+      WHERE m.id = $8 AND m.domain_id = $7 AND m.user_id = $1
+        AND m.type = 'personal' AND c.display_name = $12
+        AND c.matches = 1 AND c.access_jti = $5
+        AND t.id > 0 AND ($9::bigint IS NULL OR t.id = $9)
+        AND ($10::bigint IS NULL OR msg.id IS NOT NULL)
+      LIMIT 2"
+);
+
 impl Reader {
     fn host(
         &self,
@@ -410,44 +439,26 @@ impl Reader {
     ) -> Result<Snapshot> {
         let host = self.host(principal, scope)?;
         let auth = &host.session.evidence;
-        let rows = host.mailbox_rows(
-            concat!("WITH candidates AS MATERIALIZED (", live_account_sql!(), ")
-                SELECT c.domain_id, c.id, t.id, t.xmin::text, msg.id, msg.received_at::text,
-                       msg.xmin::text,
-                       CASE WHEN octet_length(coalesce(msg.subject, '')) <= $11
-                            THEN coalesce(msg.subject, '') END,
-                       jsonb_array_length(msg.to_addrs)::bigint +
-                       jsonb_array_length(msg.cc_addrs) + jsonb_array_length(msg.bcc_addrs)
-                  FROM candidates c
-                  JOIN public.mailboxes m ON m.id = c.id AND m.user_id = c.user_id
-                  JOIN public.tags t ON t.mailbox_id = m.id AND t.name = 'Inbox'
-                       AND t.tag_type = 'system' AND t.exclusive_group = 'location' AND t.is_default
-                  LEFT JOIN public.messages msg ON msg.mailbox_id = m.id AND msg.folder_id = t.id
-                       AND msg.id = $10 AND NOT msg.is_deleted AND msg.deleted_at IS NULL
-                       AND EXISTS (SELECT 1 FROM public.message_tags mt
-                                    WHERE mt.message_id = msg.id AND mt.received_at = msg.received_at
-                                      AND mt.tag_id = t.id AND mt.is_primary)
-                 WHERE m.id = $8 AND m.domain_id = $7 AND m.user_id = $1
-                   AND m.type = 'personal' AND c.display_name = $12
-                   AND c.access_jti = $5 AND (SELECT count(*) FROM candidates) = 1
-                   AND t.id > 0 AND ($9::bigint IS NULL OR t.id = $9)
-                   AND ($10::bigint IS NULL OR msg.id IS NOT NULL)
-                 LIMIT 2"),
-            &[
-                (&principal.actor().get(), Type::INT8),
-                (&auth.email(), Type::TEXT),
-                (&auth.token_family(), Type::TEXT),
-                (&auth.issued_at(), Type::INT8),
-                (&auth.token_id(), Type::TEXT),
-                (&auth.expires_at().ok_or(DENIED)?, Type::INT8),
-                (&host.account.tenant, Type::INT8),
-                (&principal.mailbox().get(), Type::INT8),
-                (&folder, Type::INT8),
-                (&mid, Type::INT8),
-                (&((rop::MAX_STRING_BYTES * 2) as i32), Type::INT4),
-                (&host.account.display_name, Type::TEXT),
-            ],
-        ).await.map_err(|_| UNAVAILABLE)?;
+        let rows = host
+            .mailbox_rows(
+                OWNER_READ_SQL,
+                &[
+                    (&principal.actor().get(), Type::INT8),
+                    (&auth.email(), Type::TEXT),
+                    (&auth.token_family(), Type::TEXT),
+                    (&auth.issued_at(), Type::INT8),
+                    (&auth.token_id(), Type::TEXT),
+                    (&auth.expires_at().ok_or(DENIED)?, Type::INT8),
+                    (&host.account.tenant, Type::INT8),
+                    (&principal.mailbox().get(), Type::INT8),
+                    (&folder, Type::INT8),
+                    (&mid, Type::INT8),
+                    (&((rop::MAX_STRING_BYTES * 2) as i32), Type::INT4),
+                    (&host.account.display_name, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
         let [row] = rows.as_slice() else {
             return Err(DENIED);
         };
@@ -658,4 +669,10 @@ fn logon_time() -> [u8; 8] {
         lo,
         hi,
     ]
+}
+
+#[cfg(test)]
+#[test]
+fn private_inbox_statement_is_admitted_by_the_read_only_executor() {
+    assert_eq!(setjoin_pg::statement::admit_select(OWNER_READ_SQL), Ok(()));
 }
