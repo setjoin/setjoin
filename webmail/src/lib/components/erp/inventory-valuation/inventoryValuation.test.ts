@@ -1,0 +1,160 @@
+import { describe, expect, it } from 'vitest';
+import {
+	checkPostingBalance,
+	validateInventoryValuation,
+	type JournalEntry,
+	type Movement,
+	type ValuationInput
+} from './inventoryValuation';
+
+const date = '2024-02-29';
+
+function receipt(quantity: string, unitCostMinor: string): Movement {
+	return { date, kind: 'receipt', quantity, unitCostMinor };
+}
+
+function issue(quantity: string): Movement {
+	return { date, kind: 'issue', quantity };
+}
+
+function calculate(method: ValuationInput['method'], movements: Movement[], standardCostMinor?: string) {
+	const result = validateInventoryValuation({ method, movements, standardCostMinor });
+	if (!result.ok) throw new Error(result.error);
+	expect(result.balance.balanced).toBe(true);
+	expect(result.balance.debitMinor).toBe(result.balance.creditMinor);
+	expect(result.balance.inventoryMinor).toBe(result.valueMinor);
+	expect(result.entries).toHaveLength(movements.length);
+	return result;
+}
+
+describe('perpetual inventory valuation', () => {
+	it('uses FIFO layers in entry order, including partial and same-day receipts', () => {
+		const moves = [
+			receipt('3', '100'), receipt('4', '150'), issue('2'),
+			receipt('1', '230'), issue('3')
+		];
+		const original = structuredClone(moves);
+		const result = calculate('fifo', moves);
+		expect(result).toMatchObject({ quantity: 3n, valueMinor: 530n, cogsMinor: 600n });
+		expect(result.entries[4].lines).toEqual([
+			{ account: 'cogs', side: 'debit', amountMinor: 400n },
+			{ account: 'inventory', side: 'credit', amountMinor: 400n }
+		]);
+		expect(moves).toEqual(original);
+		expect(calculate('fifo', moves)).toEqual(result);
+	});
+
+	it('recomputes AVCO from remaining stock after a new receipt', () => {
+		const result = calculate('avco', [
+			receipt('2', '100'), receipt('2', '200'), issue('3'), receipt('1', '300'), issue('1')
+		]);
+		expect(result).toMatchObject({ quantity: 1n, valueMinor: 225n, cogsMinor: 675n });
+		expect(result.entries[2].lines[0].amountMinor).toBe(450n);
+	});
+
+	it('rounds the extended cost half up and clears the rounding residual on depletion', () => {
+		const result = calculate('avco', [
+			receipt('2', '1'), receipt('2', '2'), issue('2'), issue('1'), issue('1')
+		]);
+		expect(result.entries.slice(2).map((entry) => entry.lines[0].amountMinor)).toEqual([3n, 2n, 1n]);
+		expect(result).toMatchObject({ quantity: 0n, valueMinor: 0n, cogsMinor: 6n });
+	});
+
+	it('books both signs of purchase price variance and issues at standard cost', () => {
+		const result = calculate('standard', [
+			receipt('2', '110'), receipt('1', '70'), receipt('1', '100'), issue('3')
+		], '100');
+		expect(result.entries[0].lines).toEqual([
+			{ account: 'inventory', side: 'debit', amountMinor: 200n },
+			{ account: 'receiptsClearing', side: 'credit', amountMinor: 220n },
+			{ account: 'priceVariance', side: 'debit', amountMinor: 20n }
+		]);
+		expect(result.entries[1].lines[2]).toEqual({
+			account: 'priceVariance', side: 'credit', amountMinor: 30n
+		});
+		expect(result.entries[2].lines).toHaveLength(2);
+		expect(result).toMatchObject({
+			quantity: 1n, valueMinor: 100n, cogsMinor: 300n,
+			balance: { debitMinor: 720n, creditMinor: 720n }
+		});
+	});
+
+	it.each(['fifo', 'avco', 'standard'] as const)('preserves exact large %s quantities and prices', (method) => {
+		const large = 9007199254740993n;
+		const result = calculate(method, [
+			receipt(String(large), String(large)), issue(String(large - 1n))
+		], String(large));
+		expect(result.quantity).toBe(1n);
+		expect(result.valueMinor).toBe(large);
+		expect(result.cogsMinor).toBe(large * (large - 1n));
+	});
+
+	it('allows zero-cost inventory and starts fresh after depletion', () => {
+		const result = calculate('fifo', [receipt('3', '0'), issue('3'), receipt('1', '9')]);
+		expect(result).toMatchObject({ quantity: 1n, valueMinor: 9n, cogsMinor: 0n });
+	});
+});
+
+describe('input validation', () => {
+	it.each(['', ' ', ' 10', '1e2', '1.5', '-1', '+2', '0x20', '1,000', '9'.repeat(41)])(
+		'rejects malformed quantities and costs (%j)', (value) => {
+			expect(validateInventoryValuation({ method: 'fifo', movements: [receipt(value, '1')] }))
+				.toEqual({ ok: false, error: 'invalidQuantity', index: 0 });
+			expect(validateInventoryValuation({ method: 'avco', movements: [receipt('1', value)] }))
+				.toEqual({ ok: false, error: 'invalidCost', index: 0 });
+			expect(validateInventoryValuation({
+				method: 'standard', standardCostMinor: value, movements: [receipt('1', '1')]
+			})).toEqual({ ok: false, error: 'invalidStandard' });
+		}
+	);
+
+	it('requires movements, positive quantities and the relevant costs', () => {
+		expect(validateInventoryValuation({ method: 'fifo', movements: [] }))
+			.toEqual({ ok: false, error: 'empty' });
+		expect(validateInventoryValuation({ method: 'fifo', movements: [receipt('0', '2')] }))
+			.toEqual({ ok: false, error: 'invalidQuantity', index: 0 });
+		expect(validateInventoryValuation({ method: 'standard', movements: [receipt('1', '1')] }))
+			.toEqual({ ok: false, error: 'invalidStandard' });
+		expect(validateInventoryValuation({ method: 'fifo', movements: [{ date, kind: 'receipt', quantity: '2' }] }))
+			.toEqual({ ok: false, error: 'invalidCost', index: 0 });
+		expect(calculate('avco', [receipt('1', '1')], 'invalid').valueMinor).toBe(1n);
+	});
+
+	it('rejects invalid dates and prevents a future receipt from covering a shortfall', () => {
+		const first = receipt('1', '5');
+		for (const invalid of ['', '2023-02-29', '2024-04-31', '2024-1-1', '2024-02-29T10:00Z']) {
+			expect(validateInventoryValuation({ method: 'fifo', movements: [{ ...first, date: invalid }] }))
+				.toEqual({ ok: false, error: 'invalidDate', index: 0 });
+		}
+		expect(validateInventoryValuation({
+			method: 'fifo', movements: [first, { ...issue('1'), date: '2024-02-28' }]
+		})).toEqual({ ok: false, error: 'outOfOrder', index: 1 });
+		expect(validateInventoryValuation({ method: 'fifo', movements: [first, issue('2'), first] }))
+			.toEqual({ ok: false, error: 'insufficientStock', index: 1 });
+	});
+});
+
+describe('perpetual journal check', () => {
+	function entry(debit: bigint, credit: bigint): JournalEntry {
+		return {
+			kind: 'receipt', date,
+			lines: [
+				{ account: 'inventory', side: 'debit', amountMinor: debit },
+				{ account: 'receiptsClearing', side: 'credit', amountMinor: credit }
+			]
+		};
+	}
+
+	it('rejects offsetting imbalances despite equal grand totals', () => {
+		expect(checkPostingBalance([entry(99n, 100n), entry(101n, 100n)])).toMatchObject({
+			balanced: false, debitMinor: 200n, creditMinor: 200n
+		});
+	});
+
+	it('rejects empty, one-sided and negative postings', () => {
+		expect(checkPostingBalance([]).balanced).toBe(false);
+		expect(checkPostingBalance([{ ...entry(0n, 0n), lines: [] }]).balanced).toBe(false);
+		expect(checkPostingBalance([{ ...entry(0n, 0n), lines: [entry(0n, 0n).lines[0]] }]).balanced).toBe(false);
+		expect(checkPostingBalance([entry(-5n, -5n)]).balanced).toBe(false);
+	});
+});
