@@ -65,3 +65,12 @@ version and citations. Independently verify the delivered bytes, extracted
 watermark and stored manifest against the live inventory. These SHA-256
 commitments rely on authenticated evidence. The guard performs no I/O,
 rendering or session cancellation and enables no endpoint or feature.
+
+## Split migration manifest (#1197)
+
+[Verify](src/split_migration_manifest_guard.rs) independently measured source and
+destination inventories against a trusted SHA-256 manifest digest. It binds the
+tenant, mailbox, company, recording, actor and grant generation to separate
+recording, transcript and compliance hold records. Each must preserve its logical
+version, content digest and known hold state. Recheck the live grant and both
+inventories under the cutover fence. The guard performs no I/O or hold release.
