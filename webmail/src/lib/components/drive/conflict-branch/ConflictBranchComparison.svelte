@@ -35,8 +35,9 @@
 
 	function proceed() {
 		if (!context || !intent) return;
+		const payload = intent;
 		selection = null;
-		context.onContinue(intent);
+		context.onContinue(payload);
 	}
 </script>
 
