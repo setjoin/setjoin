@@ -88,6 +88,30 @@ The module has no route, persistence or dispatch. Browser keyboard, narrow
 screen and zoom behavior, sign-in persistence and Outlook Classic comparison
 remain unverified.
 
+### Stage B admission (#991, #905)
+
+[Quick command guard](src/quick_command_guard.rs) checks decoded inputs in memory.
+Supply fresh personal access and generation independently of the request and rows.
+Each must match the same positive tenant, user, primary mailbox and generation.
+Reordering accepts exactly the visible pins in the requested order and preserves
+hidden slots. Keep the complete order with the scope returned by `PinPlan::record`.
+
+Templates and steps require Mail and a writable primary mailbox. Supply the
+organization ID only with live membership and template access. The request selects
+an exact organization, template ID and revision from an approved entry for this
+member. Render its body as literal draft text. Name and body limits are 128 bytes
+and 64 KiB.
+
+Validate the entire personal catalog of up to 256 steps. Names and action targets
+are at most 320 UTF-8 bytes. Each step has 1–32 actions, with at most 32 steps
+on a call path and 32 actions after expansion. Reject missing references, cycles,
+duplicate IDs, names matching after lowercasing and repeated expanded actions.
+Only folder or role moves, categorization, flagging and marking read survive
+expansion. Forwarding is denied and sending has no action variant. Reject unknown
+wire actions and extra fields before constructing these inputs. No route, storage,
+execution or delivery is added. [Unit tests](src/quick_command_guard/tests.rs)
+cover scope, revocation, ordering, limits and nested actions.
+
 ## Webmail 15 Stage A (#905)
 
 [webmail15](../mail/src/lib.rs) is a source module of [setjoin-user-settings](src/lib.rs).
