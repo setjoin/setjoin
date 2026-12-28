@@ -4,7 +4,7 @@ const scope = { tenantId: 'sample-tenant', companyId: 'sample-works' };
 const record = { ...scope, revoked: false };
 const revision = 'B';
 
-export const sampleContext: ReviewContext = { ...scope, canReview: true };
+export const sampleContext: ReviewContext = { ...scope, reviewerId: 'sample-reviewer', canReview: true };
 export const sampleOrder: WorkOrder = {
 	...record,
 	id: 'WO-204',

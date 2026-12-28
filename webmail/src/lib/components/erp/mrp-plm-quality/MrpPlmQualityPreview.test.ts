@@ -1,7 +1,9 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
+import { authGeneration, impersonating, user } from '$lib/stores/auth';
 import { copy } from './copy';
 import { sampleContext, sampleOrder } from './sample';
 import MrpPlmQualityPreview from './MrpPlmQualityPreview.svelte';
@@ -27,6 +29,18 @@ async function clearChecks() {
 	await select(/ECO-18/, 'approved');
 	await select(/QC-53/, 'passed');
 	await select(/MX-07/, 'operational');
+}
+
+function expectFreshReview(
+	status = screen.getByRole('status'),
+	action = screen.getByRole('button', { name: copy.en.action })
+) {
+	expect(status).toHaveTextContent(copy.en.reasons.pending);
+	expect(action).toBeDisabled();
+	expect(screen.getByRole('combobox', { name: /ECO-18/ })).toHaveValue('pending');
+	expect(screen.getByRole('combobox', { name: /QC-53/ })).toHaveValue('unchecked');
+	expect(screen.getByRole('combobox', { name: /MX-07/ })).toHaveValue('unknown');
+	for (const field of screen.getAllByRole('combobox')) expect(field).toBeEnabled();
 }
 
 describe('MrpPlmQualityPreview', () => {
@@ -82,11 +96,7 @@ describe('MrpPlmQualityPreview', () => {
 		}]]);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
-		expect(status).toHaveTextContent(copy.en.reasons.pending);
-		expect(action).toBeDisabled();
-		expect(screen.getByRole('combobox', { name: /ECO-18/ })).toHaveValue('pending');
-		expect(screen.getByRole('combobox', { name: /QC-53/ })).toHaveValue('unchecked');
-		expect(screen.getByRole('combobox', { name: /MX-07/ })).toHaveValue('unknown');
+		expectFreshReview(status, action);
 	});
 
 	it('keeps a maintenance deadline blocking even with a positive equipment report', async () => {
@@ -144,6 +154,96 @@ describe('MrpPlmQualityPreview', () => {
 			expect(region).toHaveTextContent(format.format(sampleOrder.startAt));
 			expect(region).toHaveTextContent(format.format(sampleOrder.equipment.maintenanceDueAt));
 		}
+	});
+
+	it('discards ready decisions on a direct identity change with unchanged props', async () => {
+		const previous = get(user);
+		const reviewer = { userId: 1, email: 'reviewer@example.test', isAdmin: false, hasMailbox: true };
+		const onPreview = vi.fn();
+		try {
+			user.set(reviewer);
+			render(MrpPlmQualityPreview, { enabled: true, onPreview });
+			await clearChecks();
+			user.set({ ...reviewer, displayName: 'Updated name' });
+			await tick();
+			const action = screen.getByRole('button', { name: copy.en.action });
+			expect(action).toBeEnabled();
+
+			user.set({ ...reviewer, userId: 2 });
+			// A click queued before the DOM updates must not use the old decisions.
+			action.click();
+			await tick();
+			expectFreshReview();
+			expect(onPreview).not.toHaveBeenCalled();
+
+			await clearChecks();
+			await fireEvent.click(screen.getByRole('button', { name: copy.en.action }));
+			expect(onPreview).toHaveBeenCalledTimes(1);
+			user.set(reviewer);
+			await tick();
+			expectFreshReview();
+		} finally {
+			user.set(previous);
+		}
+	});
+
+	it('resets a mounted review on session rotation or impersonation', async () => {
+		const generation = get(authGeneration);
+		const originalMode = get(impersonating);
+		try {
+			render(MrpPlmQualityPreview, { enabled: true });
+			await clearChecks();
+			authGeneration.set(generation + 1);
+			await tick();
+			expectFreshReview();
+			await clearChecks();
+			impersonating.set(!originalMode);
+			await tick();
+			expectFreshReview();
+		} finally {
+			authGeneration.set(generation);
+			impersonating.set(originalMode);
+		}
+	});
+
+	it('starts over for another reviewer and hides records without a valid reviewer', async () => {
+		const { container, rerender } = render(MrpPlmQualityPreview, {
+			enabled: true, context: sampleContext, order: sampleOrder
+		});
+		await clearChecks();
+		await rerender({ context: { ...sampleContext, reviewerId: 'second-reviewer' } });
+		expectFreshReview();
+		await rerender({ context: { ...sampleContext, reviewerId: ' ' } });
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.unavailable);
+		expect(container.innerHTML).not.toMatch(/WO-204|QC-53|ECO-18|MX-07/);
+		expect(screen.queryByRole('combobox')).toBeNull();
+	});
+
+	it('resets a completed review across valid companies with identical record IDs', async () => {
+		const companyId = 'second-works';
+		const onPreview = vi.fn();
+		const { rerender } = render(MrpPlmQualityPreview, {
+			enabled: true, context: sampleContext, order: sampleOrder, onPreview
+		});
+		await clearChecks();
+		await fireEvent.click(screen.getByRole('button', { name: copy.en.action }));
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.reviewed);
+		await rerender({
+			context: { ...sampleContext, companyId },
+			order: {
+				...sampleOrder, companyId,
+				eco: { ...sampleOrder.eco, companyId },
+				quality: { ...sampleOrder.quality, companyId },
+				equipment: { ...sampleOrder.equipment, companyId }
+			}
+		});
+		expectFreshReview();
+		expect(onPreview).toHaveBeenCalledTimes(1);
+		await clearChecks();
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.ready);
+		await rerender({ context: sampleContext, order: sampleOrder });
+		expectFreshReview();
+		expect(onPreview).toHaveBeenCalledTimes(1);
 	});
 
 	it('removes all record details on access loss and never reuses the previous approval', async () => {

@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { Badge, Button, Card, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
+	import { authGeneration, authIdentity, impersonating, user } from '$lib/stores/auth';
 	import { copy } from './copy';
 	import { canReview, validateGate } from './gate';
 	import type { Decisions, ReleasePreview, ReviewContext, WorkOrder } from './gate';
@@ -17,17 +18,31 @@
 
 	let { enabled = false, context = sampleContext, order = sampleOrder, onPreview }: Props = $props();
 
+	// A session can change while both immutable preview snapshots stay mounted.
+	const identity = $derived($user ? authIdentity($user) : null);
+	const scope = $derived(enabled === true && canReview(context, order)
+		? { context, order, identity, generation: $authGeneration, impersonating: $impersonating }
+		: null);
+
 	class Draft implements Decisions {
+		readonly owner: typeof scope;
 		approval = $state<Decisions['approval']>('pending');
 		quality = $state<Decisions['quality']>('unchecked');
 		maintenance = $state<Decisions['maintenance']>('unknown');
 		reviewed = $state(false);
+
+		constructor(owner: typeof scope = null) {
+			this.owner = owner;
+		}
 	}
 
-	// Replacing the snapshot, revoking access or closing the preview discards
-	// the decisions. Switching language leaves the current review intact.
-	let draft = $derived(enabled === true && canReview(context, order) ? new Draft() : null);
-	const gate = $derived(draft && validateGate(context, order, draft));
+	let draft = $state(new Draft());
+	function reset() {
+		draft = new Draft(scope);
+	}
+	$effect.pre(reset);
+
+	const gate = $derived(scope && validateGate(scope.context, scope.order, draft));
 	const labels = $derived(copy[$locale]);
 	const dates = $derived.by(() => {
 		void $locale;
@@ -41,7 +56,8 @@
 	}
 
 	function preview() {
-		if (!draft || draft.reviewed || gate?.kind !== 'ready') return;
+		// The session may have changed before the pending pre-effect runs.
+		if (draft.owner !== scope || draft.reviewed || gate?.kind !== 'ready') return;
 		const receipt = gate.preview;
 		draft.reviewed = true;
 		onPreview?.(receipt);
@@ -54,7 +70,7 @@
 			{#snippet actions()}
 				<Badge variant="info" label={labels.preview} />
 			{/snippet}
-			{#if draft && gate && gate.kind !== 'unavailable'}
+			{#if gate && gate.kind !== 'unavailable'}
 				<div class="review">
 					<dl>
 						<div>
@@ -111,7 +127,7 @@
 						<Button onclick={preview} disabled={gate.kind !== 'ready' || draft.reviewed}>
 							{labels.action}
 						</Button>
-						<Button variant="secondary" onclick={() => (draft = new Draft())}>
+						<Button variant="secondary" onclick={reset}>
 							{labels.reset}
 						</Button>
 					</div>

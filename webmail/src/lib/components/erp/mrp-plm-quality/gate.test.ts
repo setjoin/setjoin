@@ -70,7 +70,8 @@ describe('production release gate', () => {
 
 	it('rejects absent permission and empty or foreign session scope', () => {
 		for (const changes of [
-			{ canReview: false }, { companyId: '' }, { tenantId: ' ' },
+			{ canReview: false }, { reviewerId: '' }, { reviewerId: ' reviewer' },
+			{ companyId: '' }, { tenantId: ' ' },
 			{ tenantId: 'other' }, { companyId: 'other' }
 		]) {
 			expect(validateGate({ ...context, ...changes }, order, clear))

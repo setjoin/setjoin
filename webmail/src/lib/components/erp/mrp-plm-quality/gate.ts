@@ -1,7 +1,7 @@
 // ARCH-049: simulate a CompanyTx read model only. The session and native
 // Approvals remain authoritative. No company or actor is chosen in the form.
 type Scope = Readonly<{ tenantId: string; companyId: string }>;
-export type ReviewContext = Scope & Readonly<{ canReview: boolean }>;
+export type ReviewContext = Scope & Readonly<{ reviewerId: string; canReview: boolean }>;
 type RecordRef = Scope & Readonly<{ id: string; revoked: boolean }>;
 
 export type WorkOrder = RecordRef & Readonly<{
@@ -45,7 +45,8 @@ function validTime(ms: number): boolean {
 
 // Check the entire chain before exposing even the work order identifier.
 export function canReview(context: ReviewContext, order: WorkOrder): boolean {
-	if (context?.canReview !== true || !validId(context.tenantId) || !validId(context.companyId)) {
+	if (context?.canReview !== true || !validId(context.reviewerId) ||
+		!validId(context.tenantId) || !validId(context.companyId)) {
 		return false;
 	}
 	if (!order) return false;
