@@ -2,7 +2,7 @@
 -- In one txn, for the OWNER's just-sent message it: cancels any pending deferred
 -- `send` scheduled_action, removes the Sent location tag, restores the Drafts tag,
 -- and deletes the outbound rows from BOTH the durable outbound_queue (deferred,
--- future next_attempt_at) AND the hot UNLOGGED outbound_queue_hot (pending).
+-- future next_attempt_at) AND the durable outbound_queue_hot (pending).
 --
 -- Error contract: BZ021 message-not-found / not-owned; BZ022 message-not-sent.
 --
@@ -10,7 +10,7 @@
 -- statement in undo_send is owner-scoped by p_mailbox_id (the mailbox id); a
 -- foreign mailbox finds no message and raises BZ021 — kept observable by divergent ids.
 BEGIN;
-SELECT plan(14);
+SELECT plan(17);
 
 CREATE TEMP TABLE _us AS
   SELECT mk_account('usA') AS mbA, mk_account('usB') AS mbB;
@@ -64,13 +64,15 @@ SELECT is(
 
 -- Test 5: the durable outbound_queue row is gone.
 SELECT is(
-  (SELECT count(*)::INT FROM outbound_queue WHERE message_id = '<us1@mk.test>'),
+  (SELECT count(*)::INT FROM outbound_queue WHERE message_id = '<us1@mk.test>'
+     AND mailbox_id = (SELECT mbA FROM _us)),
   0,
   'undo_send deletes the deferred outbound_queue row');
 
 -- Test 6: the hot outbound_queue_hot row is gone.
 SELECT is(
-  (SELECT count(*)::INT FROM outbound_queue_hot WHERE message_id = '<us1@mk.test>'),
+  (SELECT count(*)::INT FROM outbound_queue_hot WHERE message_id = '<us1@mk.test>'
+     AND mailbox_id = (SELECT mbA FROM _us)),
   0,
   'undo_send deletes the pending outbound_queue_hot row');
 
@@ -170,6 +172,24 @@ SELECT is(
      WHERE mt.message_id = 8606 AND t.name = 'Sent'),
   1,
   'expired undo rejection leaves Sent tag intact (#259)');
+
+-- The same RFC Message-ID can identify separate submissions. Only the
+-- deferred copy is undoable, before or after the immediate copy drains.
+SELECT m.id AS box, m.user_id AS actor, m.email AS sender
+  FROM mailboxes m WHERE m.id=(SELECT mbA FROM _us) \gset
+SELECT send(:actor,:box,'undo-now','<repeat@mk.test>',:'sender',
+    '[{"email":"now@remote.test"}]','[]','[]','now',NULL,NULL,'body',NULL,4,false,NULL) AS immediate \gset
+SELECT send(:actor,:box,'undo-later','<repeat@mk.test>',:'sender',
+    '[{"email":"later@remote.test"}]','[]','[]','later',NULL,NULL,'body',NULL,4,false,
+    now()+interval '1 hour') AS scheduled \gset
+SELECT throws_ok(format('SELECT undo_send(%s,%s)',:box,:immediate),'BZ022',NULL,
+  'an immediate handoff cannot use a different copy''s undo window');
+SELECT is((undo_send(:box,:scheduled)->>'queueItemsCleared')::integer,1,
+  'undo clears only the exact deferred queue entry');
+SELECT drain_outbound_hot();
+SELECT is((SELECT array_agg(message_pk ORDER BY id) FROM outbound_queue
+           WHERE mailbox_id=:box AND message_id='<repeat@mk.test>'),ARRAY[:immediate]::bigint[],
+  'the accepted copy survives undo and drain once');
 
 SELECT * FROM finish();
 ROLLBACK;

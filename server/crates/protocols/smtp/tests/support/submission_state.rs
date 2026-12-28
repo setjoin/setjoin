@@ -201,19 +201,16 @@ impl Expected {
             "mailbox_id":SENT,"message_id":message_id,"subject":subject,"from_addr":from,
             "from_name":"Alice A","to_addrs":addresses(to),
             "cc_addrs":if alias{addresses(BOB)}else{json!([])},
-            "bcc_addrs":if alias{addresses("hidden@example.org")}else{json!([])},
+            // The alias script's Bcc header has no matching RCPT TO.
+            "bcc_addrs":[],
             "in_reply_to":if alias{"<r@x>"}else{""},"body_text":body,"body_html":"",
             "size_bytes":raw.len(),"raw_ref":raw_ref,"has_attachments":alias,
             "is_draft":false,"is_read":true
         });
         self.messages.push(row.clone());
         if to == OUTSIDE {
-            let mut recipients = vec![OUTSIDE];
-            if alias {
-                recipients.push("hidden@example.org");
-            }
             self.queue.push(
-                json!({"message_id":message_id,"from_addr":from,"rcpt_addrs":recipients,
+                json!({"message_id":message_id,"from_addr":from,"rcpt_addrs":[OUTSIDE],
                 "raw_ref":raw_ref,"status":"pending","mailbox_id":SENT}),
             );
         }

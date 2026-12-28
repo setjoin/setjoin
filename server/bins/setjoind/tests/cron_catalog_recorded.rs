@@ -36,12 +36,12 @@ const CASES: &[Case] = &[
     Case {
         task: "drain-outbound-hot",
         at: EVERY,
-        seed: &["INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id) VALUES ('gofree-cron-hot','a@x.test',ARRAY['b@x.test'],'ref-hot',$MB)"],
+        seed: &["INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id,dedup_key,message_pk) VALUES ('gofree-cron-hot','a@x.test',ARRAY['b@x.test','c@x.test'],'ref-hot',$MB,'gofree-cron-dedup',91743)"],
         observe: &[
-            ("hot", "SELECT message_id FROM outbound_queue_hot WHERE message_id='gofree-cron-hot'"),
-            ("queue", "SELECT message_id||':'||status||':'||attempt_count FROM outbound_queue WHERE message_id='gofree-cron-hot'"),
+            ("hot", "SELECT to_jsonb(q)::text FROM outbound_queue_hot q WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'"),
+            ("queue", "SELECT to_jsonb(q)::text FROM outbound_queue q WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'"),
         ],
-        cleanup: &["DELETE FROM outbound_queue_hot WHERE message_id='gofree-cron-hot'", "DELETE FROM outbound_queue WHERE message_id='gofree-cron-hot'"],
+        cleanup: &["DELETE FROM outbound_queue_hot WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'", "DELETE FROM outbound_queue WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'"],
     },
     Case {
         task: "dispatch-scheduled-actions",
@@ -577,9 +577,20 @@ async fn check_effects(
     let task = case.task;
     match task {
         "drain-outbound-hot" => {
-            assert_eq!(before["hot"], ["gofree-cron-hot"]);
+            assert_eq!(before["hot"].len(), 1);
+            let accepted: serde_json::Value = serde_json::from_str(&before["hot"][0])?;
+            assert_eq!(accepted["status"], "pending");
+            assert_eq!(accepted["attempt_count"], 0);
+            assert_eq!(accepted["message_pk"], 91743);
+            assert_eq!(
+                accepted["rcpt_addrs"],
+                serde_json::json!(["b@x.test", "c@x.test"])
+            );
             assert!(before["queue"].is_empty() && after["hot"].is_empty());
-            assert_eq!(after["queue"], [format!("{}:pending:0", before["hot"][0])]);
+            assert_eq!(
+                after["queue"], before["hot"],
+                "drain must preserve every column"
+            );
         }
         "dispatch-scheduled-actions" => check_dispatch(before, after),
         "scan-due-reminders" => {

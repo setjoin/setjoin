@@ -44,14 +44,17 @@ mod secfix_wave6a;
 mod session;
 #[path = "submission.rs"]
 mod submission;
+#[path = "submission_fence.rs"]
+mod submission_fence;
 #[path = "transport.rs"]
 mod transport;
 #[path = "transport_dns.rs"]
 mod transport_dns;
-#[path = "ex13_17_coexistence_pg_e2e.rs"]
-mod ex13_17_coexistence_pg_e2e;
+
 #[path = "coexistence_relay_e2e.rs"]
 mod coexistence_relay_e2e;
+#[path = "ex13_17_coexistence_pg_e2e.rs"]
+mod ex13_17_coexistence_pg_e2e;
 
 async fn smtp_receipts(owner: &tokio_postgres::Client, command: &str) -> i64 {
     owner

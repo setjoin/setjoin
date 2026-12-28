@@ -11,7 +11,7 @@
 -- SET LOCAL ROLE setjoin_app + set_config, then is(count, …) assertions.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(21);
+SELECT plan(22);
 
 -- ── (a) Table and column existence ────────────────────────────────────────────
 SELECT has_table('public', 'delivery_attempts',
@@ -67,6 +67,15 @@ SELECT is(
      FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'outbound_queue_hot'),
   'outbound_queue and outbound_queue_hot have identical ordinal positions (drain parity)');
+
+SELECT is(
+  (SELECT array_agg(ROW(attnum,atttypid,atttypmod,attcollation,attnotnull)::text ORDER BY attnum)
+     FROM pg_attribute WHERE attrelid='public.outbound_queue_hot'::regclass
+       AND attnum>0 AND NOT attisdropped),
+  (SELECT array_agg(ROW(attnum,atttypid,atttypmod,attcollation,attnotnull)::text ORDER BY attnum)
+     FROM pg_attribute WHERE attrelid='public.outbound_queue'::regclass
+       AND attnum>0 AND NOT attisdropped),
+  'positional drain preserves column types, precision, collation and nullability');
 
 -- ── (b3) V017 itself ENABLE+FORCE'd RLS (prove the migration's posture landed) ─
 -- Not just "FORCE works when applied" — assert the table is already forced after

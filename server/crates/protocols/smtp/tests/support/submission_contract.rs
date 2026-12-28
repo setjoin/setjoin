@@ -444,9 +444,41 @@ async fn lost_submission_commit_never_acknowledges_or_resubmits() {
     for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
         let mut case = scripts()["send-local"].clone();
         case.capture_blobs = cut == CommitCut::AfterCommit;
-        run(
+        // Sequence advancement survives the before-COMMIT disconnect. An
+        // attempted replay must fail even if it too would have rolled back.
+        case.setup_sql = Some(
+            "
+            CREATE SEQUENCE public.smtp36_commit_attempts;
+            GRANT USAGE ON SEQUENCE public.smtp36_commit_attempts TO setjoin_worker;
+            CREATE FUNCTION public.smtp36_count_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('public.smtp36_commit_attempts'); RETURN NEW; END $$;
+            CREATE TRIGGER smtp36_count_commit BEFORE INSERT ON public.rust_operation_receipts
+              FOR EACH ROW WHEN (NEW.family='smtp' AND NEW.command='submission')
+              EXECUTE FUNCTION public.smtp36_count_commit();"
+                .into(),
+        );
+        case.teardown_sql = Some(
+            "
+            DROP TRIGGER smtp36_count_commit ON public.rust_operation_receipts;
+            DROP FUNCTION public.smtp36_count_commit();
+            DROP SEQUENCE public.smtp36_commit_attempts;"
+                .into(),
+        );
+        run_with_post(
             &case,
             session(&[AUTH, OK, OK, SUBMIT, Unconfirmed(cut, Local)]),
+            |db| {
+                Box::pin(async move {
+                    let row = db
+                        .query_one(
+                            "SELECT is_called AND last_value=1 FROM public.smtp36_commit_attempts",
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    assert!(row.get::<_, bool>(0), "ambiguous COMMIT must not replay");
+                })
+            },
         )
         .await;
     }
@@ -908,4 +940,30 @@ async fn incomplete_submission_results_roll_back_real_sent_and_inbox_copies() {
         )
         .await;
     }
+}
+
+// Reuse the script fixture's serialization and runtime principal factory.
+// The fence scenarios use several DATA transactions on one signed session.
+macro_rules! fence_cases {
+    ($($test:ident => $check:ident;)+) => { $(
+        #[tokio::test]
+        async fn $test() {
+            let _serial = SERIAL.lock().await;
+            let db = Db::for_case(stringify!($test)).expect("requires test database");
+            crate::submission_fence::run(
+                &db, tx_factory(&db), crate::submission_fence::Check::$check,
+            ).await;
+        }
+    )+ };
+}
+fence_cases! {
+    smtp_signed_sender_recipient_replay_and_capacity => Signed;
+    smtp_fence_rejects_invalid_or_missing_evidence => Refusals;
+    smtp_fence_requires_independent_keys => MissingKeys;
+    smtp_fence_append_and_recipient_quota_roll_back_every_copy => Rollback;
+    smtp_fence_retry_budget_and_receipt_boundary => Retry;
+    smtp_fence_hold_and_nonblocking_approval_replay => Approval;
+    smtp_fence_alias_catchall_vacation_redirect_discard_and_group => Fanout;
+    smtp_fence_delegated_sent_destinations => Delegation;
+    smtp_queue_survives_restart => Durability;
 }
