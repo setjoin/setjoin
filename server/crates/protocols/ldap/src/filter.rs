@@ -6,35 +6,20 @@ use ldap3_proto::proto::{LdapFilter, LdapSubstringFilter};
 pub fn sql(f: &LdapFilter, ou: &str, start: usize, values: &mut Vec<String>) -> String {
     match f {
         LdapFilter::And(children) | LdapFilter::Or(children) => {
-            let parts = children
-                .iter()
-                .map(|child| sql(child, ou, start, values))
-                .filter(|x| !x.is_empty())
-                .map(|x| format!("({x})"))
-                .collect::<Vec<_>>();
-            parts.join(if matches!(f, LdapFilter::And(_)) {
-                " AND "
-            } else {
-                " OR "
-            })
-        }
-        LdapFilter::Not(child) => {
-            let child = sql(child, ou, start, values);
-            if child.is_empty() {
-                child
-            } else {
-                format!("NOT ({child})")
+            let and = matches!(f, LdapFilter::And(_));
+            if children.is_empty() {
+                return if and { "TRUE" } else { "FALSE" }.into();
             }
+            children
+                .iter()
+                .map(|child| format!("({})", sql(child, ou, start, values)))
+                .collect::<Vec<_>>()
+                .join(if and { " AND " } else { " OR " })
         }
+        LdapFilter::Not(child) => format!("NOT ({})", sql(child, ou, start, values)),
         LdapFilter::Equality(name, value) if name.eq_ignore_ascii_case("objectClass") => {
-            // Each OU projects one fixed class set in directory.rs.
-            let classes: &[&str] = match ou {
-                "people" | "contacts" => {
-                    &["top", "person", "organizationalPerson", "inetOrgPerson"]
-                }
-                "groups" => &["top", "groupOfNames"],
-                "resources" => &["top", "room", "inetOrgPerson"],
-                _ => return "NULL::boolean".into(),
+            let Some(classes) = super::directory::projected_classes(ou) else {
+                return "NULL::boolean".into();
             };
             if classes
                 .iter()
@@ -65,14 +50,17 @@ fn push_literal(pattern: &mut String, value: &str) {
     }
 }
 
-fn substring_pattern(parts: &LdapSubstringFilter) -> Option<String> {
-    if parts
+pub(super) fn empty_substring(parts: &LdapSubstringFilter) -> bool {
+    parts
         .initial
         .iter()
         .chain(&parts.any)
         .chain(&parts.final_)
         .all(String::is_empty)
-    {
+}
+
+fn substring_pattern(parts: &LdapSubstringFilter) -> Option<String> {
+    if empty_substring(parts) {
         return None;
     }
     let mut pattern = String::new();

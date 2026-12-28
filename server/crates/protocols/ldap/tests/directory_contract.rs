@@ -1,10 +1,211 @@
 //! Directory entries from seed.sql and seed-extra.sql. The test names below
 //! specify which entries must match, independently of the listener's SQL.
 use super::client;
+use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::*;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 const DOMAIN: &str = "dc=ldap1,dc=test";
 const PERSON: &[&str] = &["top", "person", "organizationalPerson", "inetOrgPerson"];
+const ALICE: &str = "cn=alice,ou=People,dc=ldap1,dc=test";
+const BOB: &str = "cn=bob,ou=Engineering,ou=People,dc=ldap1,dc=test";
+const FOREIGN: &str = "cn=foreign,ou=People,dc=ldap1,dc=test";
+const TEAM: &str = "cn=Team,ou=Groups,dc=ldap1,dc=test";
+const ROOM: &str = "cn=Room,ou=Resources,dc=ldap1,dc=test";
+const CONTACT: &str = "cn=External,ou=Contacts,dc=ldap1,dc=test";
+
+fn search_request(base: &str, scope: LdapSearchScope, filter: LdapFilter) -> LdapSearchRequest {
+    LdapSearchRequest {
+        base: base.into(),
+        scope,
+        aliases: LdapDerefAliases::Never,
+        sizelimit: 0,
+        timelimit: 0,
+        typesonly: false,
+        filter,
+        attrs: vec!["1.1".into()],
+    }
+}
+
+// A DN-only projection must not remove the attributes needed by the filter.
+// Check the whole response, including empty matched DN and absent cookie.
+async fn check_dns(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    id: i32,
+    search: LdapSearchRequest,
+    ctrl: Vec<LdapControl>,
+    dns: &[&str],
+    code: LdapResultCode,
+) {
+    let mut request = client::message(id, LdapOp::SearchRequest(search));
+    request.ctrl = ctrl;
+    client::send(socket, request).await;
+    for dn in dns {
+        let entry = LdapSearchResultEntry {
+            dn: (*dn).into(),
+            attributes: vec![],
+        };
+        assert_eq!(
+            client::receive(socket).await,
+            client::message(id, LdapOp::SearchResultEntry(entry))
+        );
+    }
+    let done = LdapOp::SearchResultDone(client::result(code, ""));
+    assert_eq!(client::receive(socket).await, client::message(id, done));
+}
+
+pub async fn domain_filters(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+    use LdapFilter::{And, Approx, Equality, Not, Or, Present, Substring};
+    use LdapResultCode::{SizeLimitExceeded, Success};
+    use LdapSearchScope::{Base, OneLevel, Subtree};
+    let class = |value: &str| Equality("ObjectCLASS".into(), value.into());
+    let mut id = 530;
+    let mut check = async |base: &str, scope, filter, dns: &[&str]| {
+        id += 1;
+        check_dns(
+            socket,
+            id,
+            search_request(base, scope, filter),
+            vec![],
+            dns,
+            Success,
+        )
+        .await;
+    };
+
+    check("", Base, Equality("dc".into(), String::new()), &[""]).await;
+    check("", Base, Equality("dc".into(), "ldap1".into()), &[]).await;
+    check("", Subtree, class("top"), &[]).await;
+    check(DOMAIN, Base, class("organization"), &[DOMAIN]).await;
+    check(DOMAIN, Base, class("person"), &[]).await;
+    check(
+        DOMAIN,
+        OneLevel,
+        Substring("ou".into(), "G*ou*s".into()),
+        &["ou=Groups,dc=ldap1,dc=test"],
+    )
+    .await;
+    check(
+        DOMAIN,
+        Subtree,
+        class("top"),
+        &[
+            DOMAIN,
+            "ou=People,dc=ldap1,dc=test",
+            "ou=Groups,dc=ldap1,dc=test",
+            "ou=Resources,dc=ldap1,dc=test",
+            "ou=Contacts,dc=ldap1,dc=test",
+            ALICE,
+            BOB,
+            FOREIGN,
+            TEAM,
+            ROOM,
+            CONTACT,
+        ],
+    )
+    .await;
+    check(
+        DOMAIN,
+        Subtree,
+        class("pERson"),
+        &[ALICE, BOB, FOREIGN, CONTACT],
+    )
+    .await;
+    check(DOMAIN, Subtree, class("groupOfNames"), &[TEAM]).await;
+    check(DOMAIN, Subtree, class("room"), &[ROOM]).await;
+    check(
+        BOB,
+        Base,
+        Equality("mail".into(), "BOB-ALIAS@ldap1.test".into()),
+        &[BOB],
+    )
+    .await;
+    for base in [BOB, TEAM, ROOM, CONTACT] {
+        check(base, Base, Equality("displayName".into(), "%".into()), &[]).await;
+    }
+    for (pattern, expected) in [
+        ("bo*-ali*@ldap1.test", &[BOB][..]),
+        ("bo*ali*-*@ldap1.test", &[]),
+        ("bob-alias*@identity.test", &[]),
+        ("b_b*@ldap1.test", &[]),
+    ] {
+        check(
+            BOB,
+            Base,
+            Substring("mail".into(), pattern.into()),
+            expected,
+        )
+        .await;
+    }
+
+    let empty = LdapSubstringFilter {
+        any: vec![String::new()],
+        ..Default::default()
+    };
+    for assertion in [
+        Substring("objectClass".into(), "to*".into()),
+        Substring("objectClass".into(), "absent*".into()),
+        Approx("objectClass".into(), "top".into()),
+        Approx("objectClass".into(), "absent".into()),
+        Substring("o".into(), empty),
+    ] {
+        check(DOMAIN, Subtree, assertion.clone(), &[]).await;
+        check(DOMAIN, Subtree, Not(Box::new(assertion)), &[]).await;
+    }
+    check(
+        DOMAIN,
+        Subtree,
+        Or(vec![
+            class("room"),
+            Approx("objectClass".into(), "top".into()),
+        ]),
+        &[ROOM],
+    )
+    .await;
+
+    // Three People exactly fill the page. Only a fourth visible match in
+    // Contacts warrants truncation, even with two other views in between.
+    for (filter, code) in [
+        (And(vec![class("person"), Present("mail".into())]), Success),
+        (class("person"), SizeLimitExceeded),
+    ] {
+        id += 1;
+        let page = LdapControl::SimplePagedResults {
+            size: 3,
+            cookie: vec![],
+        };
+        check_dns(
+            socket,
+            id,
+            search_request(DOMAIN, Subtree, filter),
+            vec![page],
+            &[ALICE, BOB, FOREIGN],
+            code,
+        )
+        .await;
+    }
+}
+
+pub async fn guest_visibility(socket: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+    use LdapSearchScope::{Base, Subtree};
+    // In the TOTP fixture Bob is a guest and Hidden has a hidden mailbox.
+    for (id, base, scope, expected) in [
+        (4, DOMAIN, Subtree, &[ALICE, FOREIGN][..]),
+        (5, "cn=bob,ou=People,dc=ldap1,dc=test", Base, &[]),
+        (6, "cn=hidden,ou=People,dc=ldap1,dc=test", Base, &[]),
+    ] {
+        let filter = LdapFilter::Equality("objectClass".into(), "person".into());
+        check_dns(
+            socket,
+            id,
+            search_request(base, scope, filter),
+            vec![],
+            expected,
+            LdapResultCode::Success,
+        )
+        .await;
+    }
+}
 
 struct Entry<'a> {
     request: &'a LdapSearchRequest,

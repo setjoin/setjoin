@@ -258,6 +258,9 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
             let replies = directory_contract::replies(name, i, msg, extra);
             client::exchange(&mut socket, name, step, replies).await;
         }
+        if name == "people-boolean-filter" {
+            directory_contract::domain_filters(&mut socket).await;
+        }
         if matches!(name, "compare-true" | "groups-compare") {
             let mut bad = client::decode(&requests[1]);
             bad.msgid = 527;
@@ -1457,6 +1460,9 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
             ),
             "TOTP user app password must bind cleanly: {reply:?}"
         );
+        let mut socket = framed.into_inner();
+        directory_contract::guest_visibility(&mut socket).await;
+        client::verify_ready(&mut socket).await;
     })
     .catch_unwind()
     .await;

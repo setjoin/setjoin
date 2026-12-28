@@ -43,6 +43,10 @@ const VIEWS: &[View] = &[
     },
 ];
 
+pub(super) fn projected_classes(kind: &str) -> Option<&'static [&'static str]> {
+    VIEWS.iter().find(|v| v.kind == kind).map(|v| v.classes)
+}
+
 #[derive(Default)]
 struct DirectoryDn {
     view: Option<&'static View>,
@@ -198,7 +202,12 @@ fn substring(value: &str, parts: &LdapSubstringFilter) -> bool {
 // Generated entries have no SQL row. Match their full attributes before
 // projection, preserving Undefined for unsupported assertions even under NOT.
 fn matches_static(filter: &LdapFilter, attrs: &[(&str, &[&str])]) -> Option<bool> {
-    let name = match filter {
+    let values = |name: &str| {
+        attrs
+            .iter()
+            .find_map(|(key, values)| name.eq_ignore_ascii_case(key).then_some(*values))
+    };
+    match filter {
         LdapFilter::And(children) | LdapFilter::Or(children) => {
             let and = matches!(filter, LdapFilter::And(_));
             let mut result = Some(and);
@@ -209,25 +218,33 @@ fn matches_static(filter: &LdapFilter, attrs: &[(&str, &[&str])]) -> Option<bool
                     _ => {}
                 }
             }
-            return result;
+            result
         }
-        LdapFilter::Not(child) => return matches_static(child, attrs).map(|v| !v),
-        LdapFilter::Present(name)
-        | LdapFilter::Equality(name, _)
-        | LdapFilter::Approx(name, _)
-        | LdapFilter::Substring(name, _) => name,
-        _ => return None,
-    };
-    let (_, values) = attrs
-        .iter()
-        .find(|(key, _)| name.eq_ignore_ascii_case(key))?;
-    Some(values.iter().any(|value| match filter {
-        LdapFilter::Present(_) => true,
-        LdapFilter::Equality(_, expected) => value.eq_ignore_ascii_case(expected),
-        LdapFilter::Approx(_, expected) => value.to_lowercase().contains(&expected.to_lowercase()),
-        LdapFilter::Substring(_, parts) => substring(value, parts),
-        _ => false,
-    }))
+        LdapFilter::Not(child) => matches_static(child, attrs).map(|v| !v),
+        LdapFilter::Present(name) => Some(!values(name)?.is_empty()),
+        LdapFilter::Equality(name, expected) => Some(
+            values(name)?
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(expected)),
+        ),
+        LdapFilter::Approx(name, expected)
+            if !name.eq_ignore_ascii_case("objectClass") && !expected.trim().is_empty() =>
+        {
+            let expected = expected.trim().to_lowercase();
+            Some(
+                values(name)?
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&expected)),
+            )
+        }
+        LdapFilter::Substring(name, parts)
+            if !name.eq_ignore_ascii_case("objectClass")
+                && !super::filter::empty_substring(parts) =>
+        {
+            Some(values(name)?.iter().any(|value| substring(value, parts)))
+        }
+        _ => None,
+    }
 }
 
 fn add_container(
@@ -339,30 +356,6 @@ fn finish_search(mut ops: Vec<LdapOp>, limit: usize) -> Vec<LdapOp> {
     ops
 }
 
-// objectClass is fixed per view. Resolve it inside boolean expressions,
-// leaving row attributes and their bound values to the SQL filter compiler.
-fn row_filter(filter: &LdapFilter, view: &View, start: usize, values: &mut Vec<String>) -> String {
-    match filter {
-        LdapFilter::And(children) | LdapFilter::Or(children) => {
-            let and = matches!(filter, LdapFilter::And(_));
-            if children.is_empty() {
-                return if and { "TRUE" } else { "FALSE" }.into();
-            }
-            children
-                .iter()
-                .map(|child| format!("({})", row_filter(child, view, start, values)))
-                .collect::<Vec<_>>()
-                .join(if and { " AND " } else { " OR " })
-        }
-        LdapFilter::Not(child) => format!("NOT ({})", row_filter(child, view, start, values)),
-        _ => match matches_static(filter, &[("objectClass", view.classes)]) {
-            Some(true) => "TRUE".into(),
-            Some(false) => "FALSE".into(),
-            None => super::filter::sql(filter, view.kind, start, values),
-        },
-    }
-}
-
 fn search_query(
     view: &View,
     target: &DirectoryDn,
@@ -421,7 +414,7 @@ fn search_query(
         query += " AND (d.path=$2 OR starts_with(d.path, $2 || '/'))";
         values.push(target.departments.join("/").to_lowercase());
     }
-    let condition = row_filter(filter, view, start, &mut values);
+    let condition = super::filter::sql(filter, view.kind, start, &mut values);
     query += &format!(
         " AND ({condition}) ORDER BY {name} LIMIT ${}",
         start + values.len() + 1
@@ -798,7 +791,7 @@ async fn gal_worker_read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use LdapFilter::{And, Equality, Not, Or, Present};
+    use LdapFilter::{And, Approx, Equality, Not, Or, Present, Substring};
     use LdapSearchScope::{Base, OneLevel, Subtree};
 
     const DOMAIN: &str = "example.test";
@@ -813,6 +806,82 @@ mod tests {
             typesonly: false,
             filter,
             attrs: vec![],
+        }
+    }
+
+    #[test]
+    fn undefined_assertions_survive_negation_in_containers_and_every_view() {
+        let attrs: &[(&str, &[&str])] = &[
+            ("objectClass", &["top", "organizationalUnit"]),
+            ("ou", &["People"]),
+        ];
+        let empty = LdapSubstringFilter {
+            initial: Some(String::new()),
+            any: vec![String::new(), String::new()],
+            final_: Some(String::new()),
+        };
+        let target = DirectoryDn::default();
+        for assertion in [
+            Substring("ObjectCLASS".into(), "to*".into()),
+            Substring("objectClass".into(), "absent*".into()),
+            Approx("objectClass".into(), "top".into()),
+            Approx("ObjectClass".into(), "absent".into()),
+            Substring("ou".into(), LdapSubstringFilter::default()),
+            Substring("ou".into(), empty),
+            Approx("ou".into(), "   ".into()),
+        ] {
+            assert_eq!(matches_static(&assertion, attrs), None);
+            let negated = Not(Box::new(assertion));
+            assert_eq!(matches_static(&negated, attrs), None);
+            for view in VIEWS {
+                let (query, values) = search_query(view, &target, &negated).unwrap();
+                assert!(
+                    query.contains(" AND (NOT (NULL::boolean)) ORDER BY "),
+                    "{query}"
+                );
+                assert!(values.is_empty());
+            }
+            for (class, expected) in [("top", true), ("person", false)] {
+                let known = Equality("objectClass".into(), class.into());
+                assert_eq!(
+                    matches_static(&And(vec![negated.clone(), known.clone()]), attrs),
+                    (!expected).then_some(false)
+                );
+                assert_eq!(
+                    matches_static(&Or(vec![negated.clone(), known]), attrs),
+                    expected.then_some(true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_values_match_whole_literals_and_ordered_nonoverlapping_parts() {
+        let attrs: &[(&str, &[&str])] = &[("ou", &[r"A%_B\CD"])];
+        for (filter, expected) in [
+            (Equality("OU".into(), r"a%_b\cd".into()), true),
+            (Equality("ou".into(), "A%".into()), false),
+            (Equality("ou".into(), r"A%_B\CD ".into()), false),
+            (Approx("ou".into(), "  %_  ".into()), true),
+            (Substring("ou".into(), r"a%*_*\*D".into()), true),
+            (Substring("ou".into(), r"a%*\*_*D".into()), false),
+            (Substring("ou".into(), r"a%*_B*B\cd".into()), false),
+            (Substring("ou".into(), "%*D".into()), false),
+            (Substring("ou".into(), "a*C".into()), false),
+        ] {
+            assert_eq!(matches_static(&filter, attrs), Some(expected), "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn empty_boolean_filters_have_the_same_identity_for_rows_and_containers() {
+        for (filter, expected, sql) in [(And(vec![]), true, "TRUE"), (Or(vec![]), false, "FALSE")] {
+            let negated = Not(Box::new(filter));
+            assert_eq!(matches_static(&negated, &[]), Some(!expected));
+            let (query, values) =
+                search_query(&VIEWS[0], &DirectoryDn::default(), &negated).unwrap();
+            assert!(query.contains(&format!(" AND (NOT ({sql})) ORDER BY ")));
+            assert!(values.is_empty());
         }
     }
 
