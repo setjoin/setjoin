@@ -10,7 +10,8 @@ use crate::model::{ro, PlaceholderKind, PlaceholderRef, ReadOnlyCode, ReadOnlyRe
 use crate::ooxml::{
     append_child_markup, child, children_named, element_children, element_label, find_unquoted_gt,
     has_non_whitespace_text, is_el, parse_xml, qname_of, splice, text_needs_preserve,
-    xml_escape_attr, xml_escape_text, xml_valid_text, A_NS, MC_NS, PM_NS, XML_NS,
+    xml_escape_attr, xml_escape_text, xml_valid_text, A_NS, CT_NS, MC_NS, P14_NS, PKG_REL_NS, PM_NS,
+    R_NS, XML_NS,
 };
 use crate::transition::{
     parse_alternate_content_transition, parse_transition_element, SlideTransition,
@@ -28,6 +29,7 @@ pub(crate) struct ParsedSlide {
 pub(crate) struct ParsedShape {
     pub id: u32,
     pub name: String,
+    pub hidden: bool,
     pub placeholder: Option<PlaceholderRef>,
     pub paragraphs: Vec<ParsedParagraph>,
 }
@@ -110,14 +112,30 @@ fn gate_mixed(node: Node<'_, '_>, part: &str) -> Result<(), ReadOnlyReason> {
     Ok(())
 }
 
-/// Standalone validation has no presentation order, so retain cached field text.
+/// Standalone edit verification needs the authored text, including hidden
+/// paragraphs and cached fields. Use `parse_slide_with_number` for snapshots.
 pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnlyReason> {
-    parse_slide_with_number(part, xml, None)
+    parse_slide_xml(part, xml, None)
 }
 
-/// Resolve slide-number fields using the display number supplied by the
-/// presentation. A slide part keeps its name and XML when it moves.
+/// Resolve slide-number fields in presentation order. Every snapshot
+/// paragraph becomes a public slideshow line, so withhold hidden paragraphs
+/// after validation while keeping shape identity, bindings and timing targets.
 pub(crate) fn parse_slide_with_number(
+    part: &str,
+    xml: &str,
+    slide_number: Option<usize>,
+) -> Result<ParsedSlide, ReadOnlyReason> {
+    let mut slide = parse_slide_xml(part, xml, slide_number)?;
+    for shape in &mut slide.shapes {
+        if shape.hidden {
+            shape.paragraphs.clear();
+        }
+    }
+    Ok(slide)
+}
+
+fn parse_slide_xml(
     part: &str,
     xml: &str,
     slide_number: Option<usize>,
@@ -229,7 +247,7 @@ fn parse_cnv_pr(
     node: Node<'_, '_>,
     part: &str,
     require_name: bool,
-) -> Result<(u32, String), ReadOnlyReason> {
+) -> Result<(u32, String, bool), ReadOnlyReason> {
     let raw_id = node
         .attribute("id")
         .ok_or_else(|| slide_reason(format!("{part}: p:cNvPr has no id")))?;
@@ -250,7 +268,16 @@ fn parse_cnv_pr(
         }
         None => String::new(),
     };
-    Ok((id, name))
+    let hidden = match node.attribute("hidden") {
+        None | Some("0" | "false" | "off") => false,
+        Some("1" | "true" | "on") => true,
+        Some(other) => {
+            return Err(slide_reason(format!(
+                "{part}: p:cNvPr/@hidden value {other:?} is not a boolean"
+            )));
+        }
+    };
+    Ok((id, name, hidden))
 }
 
 /// A layout placeholder that can be materialized as a text shape on a new
@@ -469,7 +496,7 @@ fn parse_sp_tree(
     }
     let group_cnv =
         group_cnv.ok_or_else(|| slide_reason(format!("{part}: p:nvGrpSpPr has no p:cNvPr")))?;
-    let (group_id, _) = parse_cnv_pr(group_cnv, part, false)?;
+    let (group_id, _, group_hidden) = parse_cnv_pr(group_cnv, part, false)?;
     let mut ids: BTreeSet<u32> = BTreeSet::new();
     ids.insert(group_id);
 
@@ -481,7 +508,9 @@ fn parse_sp_tree(
                 element_label(*candidate)
             )));
         }
-        shapes.push(parse_shape(part, *candidate, &mut ids, slide_number)?);
+        let mut shape = parse_shape(part, *candidate, &mut ids, slide_number)?;
+        shape.hidden |= group_hidden;
+        shapes.push(shape);
     }
     Ok(shapes)
 }
@@ -552,7 +581,7 @@ fn parse_shape(
         }
     }
     let cnv = cnv.ok_or_else(|| slide_reason(format!("{part}: p:nvSpPr has no p:cNvPr")))?;
-    let (id, name) = parse_cnv_pr(cnv, part, true)?;
+    let (id, name, hidden) = parse_cnv_pr(cnv, part, true)?;
     let placeholder = match nv_pr {
         Some(nv_pr) => parse_nv_pr(part, nv_pr)?,
         None => None,
@@ -569,6 +598,7 @@ fn parse_shape(
     Ok(ParsedShape {
         id,
         name,
+        hidden,
         placeholder,
         paragraphs,
     })
@@ -1134,6 +1164,8 @@ pub(crate) fn new_slide_xml(slide_width: i64, slide_height: i64) -> String {
     )
 }
 
+const MAX_LAYOUT_PLACEHOLDERS: usize = 1_000;
+
 /// Text content placeholders of a slide layout, in `p:spTree` order, when
 /// every placeholder in the layout can be represented as a text `p:sp` on a
 /// new slide. Returns `None` when the layout has a non-text placeholder
@@ -1184,11 +1216,11 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
         }
         let parsed = parse_placeholder("slideLayout", ph_node).ok()?;
         if parsed.effective_kind().is_content() {
+            if seeds.len() >= MAX_LAYOUT_PLACEHOLDERS {
+                return None;
+            }
             seeds.push(parsed);
         }
-    }
-    if seeds.len() > 1000 {
-        return None;
     }
     Some(seeds)
 }
@@ -1198,7 +1230,7 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
 /// and non-placeholder shapes are skipped so `reapply_layout` can preserve
 /// structured text without ever materializing images. Malformed admitted text
 /// placeholders (for example a present `idx="abc"`) are propagated instead of
-/// silently omitted.
+/// silently omitted. An oversized layout must never yield a partial binding list.
 pub(crate) fn layout_text_placeholders(
     xml: &str,
 ) -> Result<Vec<LayoutPlaceholderSeed>, ReadOnlyReason> {
@@ -1229,9 +1261,13 @@ pub(crate) fn layout_text_placeholders(
             continue;
         }
         let parsed = parse_placeholder("slideLayout", ph_node)?;
-        if seeds.len() < 1000 {
-            seeds.push(parsed);
+        if seeds.len() >= MAX_LAYOUT_PLACEHOLDERS {
+            return Err(ro(
+                ReadOnlyCode::LimitExceeded,
+                format!("slideLayout: more than {MAX_LAYOUT_PLACEHOLDERS} text placeholders"),
+            ));
         }
+        seeds.push(parsed);
     }
     Ok(seeds)
 }
@@ -1285,22 +1321,24 @@ pub(crate) fn new_slide_rels_xml(layout_target: &str) -> String {
 }
 
 /// Markup for `p:sldId` inside `p:sldIdLst`.
+/// Declare namespaces locally on all inserted fragments because the parent
+/// may use different prefixes or have no default namespace.
 pub(crate) fn sld_id_markup(slide_id: u32, rel_id: &str) -> String {
     format!(
-        "<p:sldId id=\"{slide_id}\" r:id=\"{}\"/>",
+        r#"<p:sldId xmlns:p="{PM_NS}" xmlns:r="{R_NS}" id="{slide_id}" r:id="{}"/>"#,
         xml_escape_attr(rel_id)
     )
 }
 
 /// Markup for `p14:sldId` inside a section's `p14:sldIdLst`.
 pub(crate) fn section_sld_id_markup(slide_id: u32) -> String {
-    format!("<p14:sldId id=\"{slide_id}\"/>")
+    format!(r#"<p14:sldId xmlns:p14="{P14_NS}" id="{slide_id}"/>"#)
 }
 
 /// Markup for a presentation relationship to a slide.
 pub(crate) fn slide_relationship_markup(rel_id: &str, target: &str) -> String {
     format!(
-        "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"{}\"/>",
+        r#"<Relationship xmlns="{PKG_REL_NS}" Id="{}" Type="{R_NS}/slide" Target="{}"/>"#,
         xml_escape_attr(rel_id),
         xml_escape_attr(target)
     )
@@ -1309,7 +1347,7 @@ pub(crate) fn slide_relationship_markup(rel_id: &str, target: &str) -> String {
 /// Markup for a slide content-type override.
 pub(crate) fn slide_content_type_markup(part: &str) -> String {
     format!(
-        "<Override PartName=\"/{}\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>",
+        r#"<Override xmlns="{CT_NS}" PartName="/{}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"#,
         xml_escape_attr(part)
     )
 }
@@ -1317,11 +1355,149 @@ pub(crate) fn slide_content_type_markup(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::fixture::{
+        Fixture, CONTENT_TYPES_PART, LAYOUT_PART, PRESENTATION_PART, PRESENTATION_RELS_PART,
+    };
+    use crate::tests::{editable, entries_of, stable, unzip};
+    use crate::{
+        AudienceContent, DisplayEvent, DisplayId, EditError, FocusTarget, ObjectId, SlideId,
+        SlideshowController,
+    };
+
+    #[test]
+    fn hidden_shape_keeps_its_xml_and_identity_but_has_no_audience_lines() {
+        let part = "ppt/slides/slide1.xml";
+        let mut fixture = Fixture::standard();
+        fixture.replace(part, r#"name="Body 1""#, r#"name="Body 1" hidden="1""#);
+        let mut document = editable(fixture.bytes());
+        document
+            .set_paragraph_text(SlideId(256), ObjectId(3), 0, "Private draft")
+            .expect("edit hidden text by identity");
+        let bytes = document.to_bytes().expect("save");
+        let saved = unzip(&bytes);
+        let xml = std::str::from_utf8(&saved[part]).expect("slide XML");
+        assert!(xml.contains(r#"hidden="1""#));
+        assert!(xml.contains("Private draft"));
+
+        let snapshot = editable(bytes).snapshot();
+        let body = &snapshot.slides[0].shapes[1];
+        assert_eq!(body.id, ObjectId(3));
+        assert!(body.paragraphs.is_empty());
+        let mut show = SlideshowController::from_snapshot(&snapshot, FocusTarget::new("test"));
+        show.handle_display_event(DisplayEvent::DisplayAttached {
+            display: DisplayId(1),
+            primary: true,
+        });
+        let output = show.enter_fullscreen().expect("start slideshow");
+        assert_eq!(output.audience_frames.len(), 1);
+        assert!(matches!(
+            output.audience_frames[0].content(),
+            AudienceContent::Slide(slide)
+                if slide.lines == ["Quarterly Plan", "Mixed formatting", "Editable tail"]
+        ));
+    }
+
+    #[test]
+    fn shape_visibility_checks_booleans_and_the_enclosing_group() {
+        let part = "ppt/slides/slide1.xml";
+        let xml = Fixture::standard().text(part);
+        let with_flag = |id, flag: &str| {
+            xml.replace(
+                &format!(r#"<p:cNvPr id="{id}""#),
+                &format!(r#"<p:cNvPr id="{id}" hidden="{flag}""#),
+            )
+        };
+        for flag in ["1", "true", "on", "0", "false", "off"] {
+            let slide = parse_slide_with_number(part, &with_flag(2, flag), Some(1))
+                .expect("shape visibility");
+            let hidden = matches!(flag, "1" | "true" | "on");
+            assert_eq!(slide.shapes[0].hidden, hidden);
+            assert_eq!(slide.shapes[0].paragraphs.is_empty(), hidden);
+        }
+        let group = parse_slide_with_number(part, &with_flag(1, "true"), Some(1))
+            .expect("hidden tree");
+        assert!(group.shapes.iter().all(|shape| shape.paragraphs.is_empty()));
+        let error = parse_slide_with_number(part, &with_flag(2, "maybe"), Some(1))
+            .expect_err("invalid flag");
+        assert_eq!(error.code, ReadOnlyCode::UnsupportedSlide);
+    }
+
+    #[test]
+    fn layout_reapplication_refuses_overflow_without_changing_the_revision() {
+        let mut fixture = Fixture::standard();
+        let layout = fixture.text(LAYOUT_PART);
+        let mut shapes = String::new();
+        for idx in 0..1_000 {
+            let id = idx + 2;
+            shapes.push_str(&format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Body {idx}"/><p:cNvSpPr/>
+                <p:nvPr><p:ph type="body" idx="{idx}"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>"#
+            ));
+        }
+        let at_limit = layout.replace("</p:spTree>", &format!("{shapes}</p:spTree>"));
+        let seeds = layout_text_placeholders(&at_limit).expect("exactly at the limit");
+        assert_eq!(seeds.len(), 1_000);
+        assert_eq!(seeds[999].idx, Some(999));
+        let overflow = at_limit.replace(
+            "</p:spTree>",
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="1002" name="Footer"/><p:cNvSpPr/>
+            <p:nvPr><p:ph type="ftr" idx="1000"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree>"#,
+        );
+        let error = layout_text_placeholders(&overflow).expect_err("chrome also counts");
+        assert_eq!(error.code, ReadOnlyCode::LimitExceeded);
+        fixture.set(LAYOUT_PART, overflow);
+        let mut document = editable(fixture.bytes());
+        let before = document.snapshot();
+        let parts = entries_of(&document);
+        assert!(matches!(
+            document.reapply_layout(SlideId(256), LAYOUT_PART),
+            Err(EditError::InvalidEdit(detail)) if detail.contains(&error.detail)
+        ));
+        assert_eq!(document.snapshot(), before);
+        assert_eq!(entries_of(&document), parts);
+    }
+
+    #[test]
+    fn add_and_duplicate_round_trip_with_alternate_namespace_prefixes() {
+        let mut fixture = Fixture::standard();
+        let presentation = fixture
+            .text(PRESENTATION_PART)
+            .replace("xmlns:p=", "xmlns:deck=")
+            .replace("<p:", "<deck:")
+            .replace("</p:", "</deck:")
+            .replace("xmlns:r=", "xmlns:rel=")
+            .replace("r:id=", "rel:id=")
+            .replace("xmlns:p14=", "xmlns:sec=")
+            .replace("p14:", "sec:");
+        fixture.set(PRESENTATION_PART, presentation);
+        let rels = fixture
+            .text(PRESENTATION_RELS_PART)
+            .replace("xmlns=", "xmlns:pkg=")
+            .replace("<Relationship", "<pkg:Relationship")
+            .replace("</Relationships>", "</pkg:Relationships>");
+        fixture.set(PRESENTATION_RELS_PART, rels);
+        let types = fixture
+            .text(CONTENT_TYPES_PART)
+            .replace("xmlns=", "xmlns:ct=")
+            .replace("<Types", "<ct:Types")
+            .replace("<Default", "<ct:Default")
+            .replace("<Override", "<ct:Override")
+            .replace("</Types>", "</ct:Types>");
+        fixture.set(CONTENT_TYPES_PART, types);
+
+        let mut document = editable(fixture.bytes());
+        let added = document.add_slide().expect("append slide");
+        let copy = document.duplicate_slide(SlideId(256)).expect("copy slide");
+        let reopened = editable(document.to_bytes().expect("save")).snapshot();
+        assert_eq!(reopened.sections[0].slide_ids[1], copy);
+        assert_eq!(reopened.sections[1].slide_ids.last(), Some(&added));
+        assert_eq!(reopened, stable(document.snapshot()));
+    }
 
     #[test]
     fn slide_number_uses_display_position_and_keeps_the_field_read_only() {
         let part = "ppt/slides/slide3.xml";
-        let xml = crate::tests::fixture::Fixture::placeholders().text(part);
+        let xml = Fixture::placeholders().text(part);
         for (number, expected) in [(None, "3"), (Some(4), "4"), (Some(1), "1")] {
             let slide = parse_slide_with_number(part, &xml, number).expect("placeholder slide");
             let field = &slide.shapes[1].paragraphs[2];
