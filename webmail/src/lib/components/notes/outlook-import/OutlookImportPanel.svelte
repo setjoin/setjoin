@@ -28,21 +28,27 @@
 		{ value: 'skip', label: text.skip }
 	]);
 
-	function createDraft() {
-		const draft = $state<{
-			choices: Partial<Record<number, Disposition>>;
-			accepted: Partial<Record<number, Disposition>>;
-			phase: 'idle' | 'sending' | 'sent' | 'error';
-		}>({ choices: {}, accepted: {}, phase: 'idle' });
-		return draft;
+	type DraftState = {
+		choices: Partial<Record<number, Disposition>>;
+		accepted: Partial<Record<number, Disposition>>;
+		phase: 'idle' | 'sending' | 'sent' | 'error';
+	};
+
+	function emptyDraft(): DraftState {
+		return { choices: {}, accepted: {}, phase: 'idle' };
 	}
 
 	// Equivalent reads and language changes preserve choices. A different review
-	// gets its own draft, so late callbacks can only update the previous draft.
+	// resets draft state and bumps generation so late callbacks cannot apply.
 	const scope = $derived(JSON.stringify(review));
-	const draft = $derived.by(() => {
-		void scope;
-		return createDraft();
+	let lastScope = '';
+	let draft = $state<DraftState>(emptyDraft());
+	$effect.pre(() => {
+		const next = scope;
+		if (next !== lastScope) {
+			lastScope = next;
+			draft = emptyDraft();
+		}
 	});
 	const plan = $derived(dispositionPlan(review, draft.choices));
 	const retries = $derived(plan?.items.filter(item => item.disposition === 'retry').length ?? 0);
