@@ -164,6 +164,35 @@ describe('V034 preflight', () => {
 });
 
 describe('V034 response validation and errors', () => {
+	it('leaves the response unread when the company changes in flight', async () => {
+		let companyId = scope.companyId;
+		const response = Response.json([total]);
+		const transport = Promise.withResolvers<Response>();
+		send.mockReturnValueOnce(transport.promise);
+		const pending = client.groupConsolidationTotals(group, {
+			...options, stillCurrent: () => companyId === group.companyId
+		});
+		expect(send).toHaveBeenCalledOnce();
+		companyId = '2';
+		transport.resolve(response);
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('discards depreciation if access is revoked during the body read', async () => {
+		let enabled = true;
+		const response = new Response('42');
+		const read = response.text.bind(response);
+		vi.spyOn(response, 'text').mockImplementationOnce(async () => {
+			const token = await read();
+			enabled = false;
+			return token;
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(client.fixedAssetDepreciate(asset, { ...options, stillCurrent: () => enabled }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+	});
+
 	it('sends full-range amounts as JSON integers while quoting IDs and escaping free text', async () => {
 		const referenceKey = 'entry "A"\n' + maxId;
 		send.mockResolvedValueOnce(Response.json('5'));

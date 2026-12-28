@@ -170,19 +170,30 @@ export function createV034Phase2Client(routes: V034Routes) {
 			if (reducer !== 'erp_group_consolidation_totals' && options.idempotencyKey !== undefined) {
 				headers['Idempotency-Key'] = validateIdempotencyKey(options.idempotencyKey);
 			}
+			const { signal, stillCurrent } = options;
+			const requireCurrent = () => {
+				if (signal?.aborted || (stillCurrent && !stillCurrent())) {
+					throw new DOMException('Operation expired', 'AbortError');
+				}
+			};
 			try {
 				const response = await httpRequest(path, {
 					method: 'POST',
 					cache: 'no-store',
 					headers,
 					body,
-					signal: options.signal,
-					stillCurrent: options.stillCurrent,
+					signal,
+					stillCurrent,
 					onError: problemFromResponse
 				});
-				const result: unknown = reducer === 'erp_fixed_asset_depreciate'
-					? depreciation(await response.text())
-					: await response.json();
+				requireCurrent();
+				if (reducer === 'erp_fixed_asset_depreciate') {
+					const token = await response.text();
+					requireCurrent();
+					return decode(depreciation(token));
+				}
+				const result: unknown = await response.json();
+				requireCurrent();
 				return decode(result);
 			} catch (cause) {
 				if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
