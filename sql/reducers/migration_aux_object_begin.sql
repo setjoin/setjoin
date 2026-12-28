@@ -4,7 +4,7 @@ CREATE OR REPLACE FUNCTION public.migration_aux_object_begin(
   p_source_object_id text,p_source_version text,p_source_folder_id text,
   p_source_change text,p_content_hash text
 ) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_instance_id uuid;
   v_mailbox_id bigint;
@@ -14,6 +14,9 @@ DECLARE
   v_same_version boolean;
   v_contact_folder_changed boolean;
 BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    RAISE insufficient_privilege USING MESSAGE='Migration worker required';
+  END IF;
   IF p_object_type NOT IN ('calendar','contact') OR p_source_object_id IS NULL
      OR p_source_object_id='' OR p_source_change NOT IN ('upsert','move','delete') THEN
     RAISE EXCEPTION 'Invalid auxiliary source object envelope' USING ERRCODE='BZ265';
@@ -98,8 +101,6 @@ $$;
 -- apply_worker_ownership(): that applicator grants setjoin_app EXECUTE, and these definer
 -- functions take a caller-chosen job id that alone selects the target mailbox, so only the
 -- migration worker credential may run them.
-ALTER FUNCTION migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) FROM setjoin_app;
-REVOKE ALL ON FUNCTION migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) FROM setjoin_owner;
-GRANT EXECUTE ON FUNCTION migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) TO setjoin_worker;
+ALTER FUNCTION public.migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) FROM PUBLIC, setjoin_app, setjoin_owner;
+GRANT EXECUTE ON FUNCTION public.migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text) TO setjoin_worker;

@@ -534,7 +534,7 @@ REVOKE ALL ON FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text
 GRANT EXECUTE ON FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text) TO setjoin_worker;
 
 -- Keep scalar callers (including held replay) on the same delivery path.
--- A legacy non-SMTP caller can still correlate a destroyed delta by ID.
+-- Held replay requires a surviving copy. Other callers can correlate a destroyed delta by ID.
 CREATE OR REPLACE FUNCTION public.mail_deliver_attributed(
   p_held_group       BIGINT,
   p_expected_member  BIGINT,
@@ -599,7 +599,8 @@ BEGIN
     END IF;
     RETURN v_survivor;
   END IF;
-  RETURN COALESCE(v_result->>'message_id', v_result#>>'{discard,message_id}')::bigint;
+  RETURN CASE WHEN p_held_group IS NOT NULL THEN (v_result->>'message_id')::bigint
+              ELSE COALESCE(v_result->>'message_id', v_result#>>'{discard,message_id}')::bigint END;
 END;
 $$ LANGUAGE plpgsql;
 

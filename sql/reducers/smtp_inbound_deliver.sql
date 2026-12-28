@@ -240,9 +240,6 @@ END $$;
 ALTER FUNCTION public.ews_fence_progress_guard() OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.ews_fence_progress_guard() FROM PUBLIC, setjoin_app, setjoin_owner;
 GRANT EXECUTE ON FUNCTION public.ews_fence_progress_guard() TO setjoin_worker;
-CREATE OR REPLACE TRIGGER ews_fence_progress_guard
-BEFORE INSERT OR UPDATE OR DELETE ON public.migration_jobs
-FOR EACH ROW EXECUTE FUNCTION public.ews_fence_progress_guard();
 
 -- Caller contract: one bounded WorkerTx, all targets prelocked in order,
 -- MailboxFence::restore (trusted signatures and complete ordered records)
