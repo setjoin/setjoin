@@ -4,6 +4,26 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## ERP trade and inventory V032
+
+Enter [CompanyTx](#erp-companytx-v030) first. Each [trade command](erp_m1_m3_trade_inventory.sql)
+takes tenant ID and company ID before the arguments below. A live
+`company_admin` can perform each operation subject to the same separation
+of duties. Scope and authority failures return `42501` with `ERP access denied`.
+Successful commands audit and notify. See [posting and matching rules](../erp.DOX.md#erp-trade-and-inventory-v032).
+
+| Reducer | Role | Remaining arguments in order | Result |
+| --- | --- | --- | --- |
+| `erp_warehouse_create` | inventory | code, name | Warehouse ID |
+| `erp_product_create` | inventory | SKU, name, unit, cost method, unit cost in minor units, optional lot tracking flag (default false) | Product ID |
+| `erp_lot_create` | inventory | product ID, lot code, optional expiry date | Lot ID |
+| `erp_sales_order_create` | sales | order number, customer ID, currency, total and margin in minor units | Draft order ID |
+| `erp_sales_order_confirm` | sales | order ID | Void |
+| `erp_purchase_order_create` | purchasing | PO number, vendor ID, currency, total in minor units | Draft PO ID |
+| `erp_purchase_order_approve` | approver | PO ID | Void |
+| `erp_stock_move_post` | inventory | product ID, warehouse ID, nullable lot ID, kind, quantity in thousandths, unit cost in minor units, reference key, optional PO ID, optional sales order ID | Move ID |
+| `erp_vendor_bill_three_way_match` | accountant | PO ID, invoice number, vendor ID, currency, billed total in minor units, billed quantity in thousandths | Draft bill ID or `BZ041` on mismatch |
+
 ## ERP accounting V031
 
 Each [accounting reducer](erp_m0_accounting_fiscal_parties.sql) takes tenant and company

@@ -273,3 +273,10 @@ erp_parties	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_par
 erp_sequences	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_sequences	V031 admits only the active company.
 erp_journal_entries	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_journal_entries	V031 admits only the active company.
 erp_journal_lines	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_journal_lines	V031 admits only the active company.
+erp_warehouses	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_warehouses	V032 admits only the active company.
+erp_products	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_products	V032 admits only the active company.
+erp_lots	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_lots	V032 admits only the active company.
+erp_sales_orders	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_sales_orders	V032 admits only the active company.
+erp_purchase_orders	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_purchase_orders	V032 admits only the active company.
+erp_invoices	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_invoices	V032 admits only the active company.
+erp_stock_moves	COVERED	erp_m1_m3_trade_inventory.pg	A sees only A in erp_stock_moves	V032 admits only the active company.

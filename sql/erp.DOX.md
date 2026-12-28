@@ -1,4 +1,45 @@
-# ERP M0
+# ERP M0 through M3
+
+## ERP trade and inventory V032
+
+[V032](dbschema/V032__erp_m1_m3_trade_inventory.sql) adds the M1 through M3
+core schema for #1940 through #1955 under [ARCH-049](../docs/adr/ARCH-049-single-db-native-erp-companytx-and-jurisdiction-packs.md).
+Apply after V001 through V031 in one runner transaction as the direct migration
+owner. ERP remains OFF by default. The seven tables use the V030 CompanyTx
+read policy. The [nine commands](reducers/README.md#erp-trade-and-inventory-v032)
+lock the live membership, user, company and tenant setting. They reuse V031's
+`erp_accounting_event` for core audit and `app_notify` on
+`erp:<tenant>:<company>` in the same transaction.
+
+Sales requires an active customer. Only a company admin can create or confirm
+a negative-margin order. Purchasing requires an active vendor. A different
+actor must approve a draft PO, including when the creator is a company admin.
+Customer invoices, credit notes, vendor bills and debit notes share a header.
+Party, sales order, PO, journal and reversal links stay in one company.
+V032 provides schema support for notes and customer invoices. Ledger posting
+remains a separate V031 operation.
+
+Every move has a unique company reference and a positive quantity in
+thousandths of the product unit. Tracked products require a lot of that
+product. Delivery checks the locked lot for blocks and accepts its expiry
+date through the end of that UTC day. A linked delivery requires a confirmed
+or invoiced order. Posted moves reject updates and deletes.
+
+A linked receipt locks the approved PO and marks it received, including
+partial receipts. Matching locks the same PO. One full bill must match its
+active vendor, currency and total, and the posted receipts must agree
+exactly in both quantity and value. Receipts can span products with the
+same unit of measure. Mixed units fail closed. The bill supplies
+the quantity in thousandths and the audit records it. Compare the sum of
+`qty_milli * unit_cost_minor` with `total_minor * 1000` using exact widened
+arithmetic before multiplication. Success creates a draft vendor bill and
+marks the PO billed, closing it to receipts and repeat billing.
+
+Run [the guard](../scripts/guards/check-erp-m1-m3-sql.sh) with `--self-test`.
+On fresh and upgraded disposable PG17 catalogs, replay [role provisioning](../scripts/provision-roles.sql)
+and run [pgTAP](tests/erp_m1_m3_trade_inventory.pg), the
+[CompanyTx matrix](../server/crates/pg/tests/rls_full_matrix.rs) and the
+[FK index check](../scripts/guards/check-sql-fk-partition-hygiene.py).
 
 ## ERP CompanyTx V030
 
