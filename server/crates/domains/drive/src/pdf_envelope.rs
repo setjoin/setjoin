@@ -170,9 +170,15 @@ impl AuthorizedVersion {
         if manifest_size != Some(size) {
             return Err(AccessDenied);
         }
+        let is_pdf = |metadata: &Value| {
+            metadata
+                .get("contentType")
+                .and_then(Value::as_str)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case("application/pdf"))
+        };
         if content.get("size").and_then(Value::as_u64) != Some(size)
-            || row.get("contentType").and_then(Value::as_str) != Some("application/pdf")
-            || content.get("contentType") != row.get("contentType")
+            || !is_pdf(row)
+            || !is_pdf(content)
         {
             return Err(InvalidVersion);
         }
@@ -430,6 +436,32 @@ mod tests {
             assert_eq!(
                 AuthorizedVersion::from_drive(invalid, false, &evidence).err(),
                 Some(AccessDenied)
+            );
+        }
+    }
+
+    #[test]
+    fn both_drive_content_types_must_be_pdf_regardless_of_ascii_case() {
+        let admit = |content: &str, version: &str| {
+            let mut evidence = projection(0);
+            evidence["content"]["contentType"] = json!(content);
+            evidence["versions"][0]["contentType"] = json!(version);
+            AuthorizedVersion::from_drive(scope(), false, &evidence)
+        };
+        assert!(admit("Application/PDF", "Application/PDF").is_ok());
+        assert!(admit("application/pdf", "APPLICATION/PDF").is_ok());
+        for invalid in [
+            "text/plain",
+            "application/pdfx",
+            "application/pdf; charset=utf-8",
+        ] {
+            assert_eq!(
+                admit(invalid, "Application/PDF").err(),
+                Some(InvalidVersion)
+            );
+            assert_eq!(
+                admit("Application/PDF", invalid).err(),
+                Some(InvalidVersion)
             );
         }
     }
