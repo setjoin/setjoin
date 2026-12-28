@@ -245,3 +245,4 @@ notes_import_batches	COVERED	rls_notes.pg	notes RLS allow: owner writes and read
 notes_import_items	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads notes_import_items	Owner isolation under setjoin_app with FORCE RLS (V021).
 notes_page_import_sources	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads notes_page_import_sources	Owner isolation under setjoin_app with FORCE RLS (V021).
 notes_page_email_refs	COVERED	notes_e01.pg	notes RLS allow: owner attaches and reads mail ref as setjoin_app	Legitimate owner mail ref attach/read through setjoin_app + FORCE RLS (V015).
+mailbox_proxy_addresses	COVERED	ex13_06_proxy_addresses.pg	domain administrator writes a primary proxy through setjoin_app	V026 requires an active users.create assignment even for the selected mailbox owner.

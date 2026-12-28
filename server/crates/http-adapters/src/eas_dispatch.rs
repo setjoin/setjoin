@@ -18,7 +18,7 @@ use setjoin_http_wire::{
     eas_attachment_fetch::{self as fetch, Attachment, FetchPlan},
     eas_folder_sync::Folder,
     eas_meeting_response::Source,
-    eas_oof_and_settings::Operation,
+    eas_oof_and_settings::{ExternalAudience, Operation},
     eas_policy::{DevicePolicy, DeviceState as Evidence},
     eas_provision::{self as provision, PolicyKey, Provisioner},
     eas_search::GalScope,
@@ -132,6 +132,14 @@ pub trait Mailbox: Sync {
     fn snapshot(&self, options: air::SyncOptions) -> Option<filter::Snapshot<'_>>;
     fn publish(&self, next: SyncKey, cursor: Option<air::Cursor<'_>>) -> bool;
     fn attachment(&self, mailbox_id: i64, reference: &str) -> Option<(Attachment<'_>, Reader<'_>)>;
+    /// Resolve current ownership independently of the cached enrollment.
+    fn settings_grant(&self, _actor: Owner) -> Option<settings::MailboxGrant<'_>> {
+        None
+    }
+    /// The tenant ceiling for this partnership. External replies default off.
+    fn max_external(&self) -> ExternalAudience {
+        ExternalAudience::None
+    }
     fn settings(
         &self,
         operation: Operation<'_>,
@@ -446,9 +454,14 @@ impl Session<'_, '_> {
                     evidence,
                 };
                 settings::EasOofSettingsAdapter { enabled: true }
-                    .handle(request, Some(session), |op, session| {
-                        mailbox.settings(op, session)
-                    })
+                    .handle_scoped(
+                        request,
+                        Some(session),
+                        owner,
+                        mailbox.max_external(),
+                        |actor| mailbox.settings_grant(actor),
+                        |op, session| mailbox.settings(op, session),
+                    )
                     .await
             }
             Route::Smart => {
@@ -555,6 +568,8 @@ mod tests {
     use super::*;
     use http_body_util::StreamBody;
     use hyper::{body::Frame, header::CONTENT_TYPE};
+    use setjoin_authz::principals::MailboxAuthority;
+    use setjoin_contracts::ids::ActorId;
     use setjoin_http_wire::{
         eas_folder_sync::{self as folder, Command as FolderCommand},
         eas_policy::{PinEvidence, ProvisionDoc, Software, Version, VersionRule},
@@ -775,6 +790,17 @@ mod tests {
                     Some(Bytes::from_static(b"hello"))
                 }),
             ))
+        }
+
+        fn settings_grant(&self, actor: Owner) -> Option<settings::MailboxGrant<'_>> {
+            assert_eq!(actor, GRANT.owner);
+            self.record("grant");
+            Some(settings::MailboxGrant {
+                grantee: GRANT.owner,
+                owner_user_id: Some(ActorId::new(GRANT.owner.user_id).ok()?),
+                authority: &MailboxAuthority::Owner,
+                revoked: false,
+            })
         }
 
         fn settings(
@@ -1303,7 +1329,7 @@ mod tests {
             ("ItemOperations", ITEM, &["ItemOperations"]),
             ("ItemOperations", FILE, &["attachment", "read"]),
             ("Sync", sync, &["Sync", "publish"]),
-            ("Settings", set, &["Settings"]),
+            ("Settings", set, &["grant", "Settings", "grant"]),
             ("Search", gal, &["Search"]),
             ("MeetingResponse", meet, &["MeetingResponse"]),
         ] {
