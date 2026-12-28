@@ -167,7 +167,8 @@ supersede an active cutover even during target freeze. A successor cannot
 lower either epoch. After rollback it must supply a strictly higher authority
 epoch. Freezing the source increments the fence epoch.
 
-The owner grant path rejects `SharedMailbox` with `SharedMailboxUnsupported`.
+The owner grant path accepts only `UserMailbox` and `LinkedMailbox`. Other
+valid recipient types return `SharedMailboxUnsupported` before grant planning.
 V025 defaults both Sent-copy flags to true. Provision the target settings
 to match the reviewed manifest before freeze. `SentCopyMismatch` reports
 the required Send As and Send On Behalf values. The worker checks both

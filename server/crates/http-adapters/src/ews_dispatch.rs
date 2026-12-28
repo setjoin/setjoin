@@ -424,18 +424,8 @@ mod tests {
     }
 
     fn unreadable() -> Request<Body> {
-        struct CheckPoll(bool);
-        impl Drop for CheckPoll {
-            fn drop(&mut self) {
-                assert!(!self.0, "refusal polled the body");
-            }
-        }
-        let mut check = CheckPoll(false);
-        let frames = stream::poll_fn(move |_| {
-            check.0 = true;
-            std::task::Poll::Ready(Some(Err::<Frame<Bytes>, BoxError>(
-                "unexpected poll".into(),
-            )))
+        let frames = stream::poll_fn::<Result<Frame<Bytes>, BoxError>, _>(|_| {
+            panic!("unexpected body poll")
         });
         let mut request = post("");
         *request.body_mut() = StreamBody::new(frames).boxed();

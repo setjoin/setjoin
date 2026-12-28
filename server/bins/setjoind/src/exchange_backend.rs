@@ -770,7 +770,12 @@ mod tests {
         ] {
             assert!(!valid_session(invalid, &jti, 1, Some(2)));
         }
-        for invalid in [String::new(), "a".repeat(31), "A".repeat(32), "g".repeat(32)] {
+        for invalid in [
+            String::new(),
+            "a".repeat(31),
+            "A".repeat(32),
+            "g".repeat(32),
+        ] {
             assert!(!valid_session(family, &invalid, 1, Some(2)));
         }
         for (issued, expires) in [(0, Some(2)), (2, None), (2, Some(2)), (2, Some(1))] {
@@ -866,7 +871,9 @@ mod tests {
         assert!(allowed("User=Alice%40EXAMPLE.ORG"));
         assert!(!allowed("User="));
         assert!(!allowed("User=Alice%40other.org"));
-        assert!(!allowed("User=Alice%40example.org&%75ser=Bob%40example.org"));
+        assert!(!allowed(
+            "User=Alice%40example.org&%75ser=Bob%40example.org"
+        ));
     }
 
     #[test]

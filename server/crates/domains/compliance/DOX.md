@@ -79,6 +79,7 @@ covers `PutObjectRetention` (#301 and #419).
 
 [`hold_quota_audit`](src/hold_quota_audit.rs) compares two complete server
 snapshots against the authorized tenant, mailbox generation and version.
+A scope mismatch returns `Forbidden` even when the other snapshot is missing.
 Litigation Hold, matching In-Place Hold, WORM and Delete-Protected Version
 each veto purge. Checked folder and reservation totals drive inclusive
 warning, prohibit-send and prohibit-send-and-receive thresholds. Ties use

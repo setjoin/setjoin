@@ -566,7 +566,10 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
         Err(reason) if reason.contains("production Exchange backend")
     ));
     options.exchange_host_provider = None;
-    assert_eq!(options.activated.https.as_ref().unwrap().local_addr()?, addr);
+    assert_eq!(
+        options.activated.https.as_ref().unwrap().local_addr()?,
+        addr
+    );
     assert!(options.exchange_backend.is_none() && options.exchange_host_provider.is_none());
     let boot = ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None)?
         .ok_or("production Exchange boot disabled")?;
