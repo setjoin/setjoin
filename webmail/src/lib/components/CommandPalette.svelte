@@ -355,6 +355,7 @@
 			return;
 		}
 		if (e.key === 'Enter' && e.target === inputEl && filtered[selectedIndex]) {
+			if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 			e.preventDefault();
 			selectAction(filtered[selectedIndex]);
 		}

@@ -7,7 +7,7 @@ import { authGeneration, user } from '$lib/stores/auth';
 import { discoveryRevision, jmapSession, sessionResolved } from '$lib/stores/session';
 import type { JmapSession } from '$lib/types/jmap';
 import Page from './+page.svelte';
-import { pdfPageState, type PdfPageContext } from './pdfPage';
+import { pageLabels, pdfPageState, type PdfPageContext } from './pdfPage';
 
 const email = 'member@example.test';
 const copySha256 = 'a'.repeat(64);
@@ -192,6 +192,12 @@ describe('PdfSet version safeguards', () => {
 		const pdf = context();
 		pdf.version.signed = true;
 		pdf.version.outerEnvelope = { encrypted: true, signatureBytesPreserved: true };
+		pdf.envelopeEvidence = {
+			result: 'unwrapped', truncated: false, signatureVerified: true,
+			signedSha256: copySha256, unwrappedSha256: copySha256,
+			signedByteLength: 1024, unwrappedByteLength: 1024
+		};
+		expect(pdfPageState(enabled, scope, pdf)).toMatchObject({ kind: 'document', envelopeVerified: true });
 		openPage(true, pdf);
 		expect(screen.getByText('Signed PDF')).toBeVisible();
 		expect(screen.getByText('Read-only')).toBeVisible();
@@ -200,6 +206,16 @@ describe('PdfSet version safeguards', () => {
 		setLocale('zh');
 		await tick();
 		expect(screen.getByText(/签名字节原样保留/)).toBeVisible();
+	});
+
+	it('shows an unverified envelope when both outer flags are true but evidence is missing', () => {
+		const pdf = context();
+		pdf.version.signed = true;
+		pdf.version.outerEnvelope = { encrypted: true, signatureBytesPreserved: true };
+		expect(pdfPageState(enabled, scope, pdf)).toMatchObject({ kind: 'document', envelopeVerified: false });
+		openPage(true, pdf);
+		expect(screen.getByText(pageLabels.en.unknownEnvelope)).toBeVisible();
+		expect(screen.queryByText(pageLabels.en.verifiedEnvelope)).toBeNull();
 	});
 
 	it.each([undefined, { encrypted: true, signatureBytesPreserved: false },

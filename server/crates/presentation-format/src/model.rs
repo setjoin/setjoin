@@ -541,6 +541,8 @@ pub(crate) struct Relationship {
 pub(crate) struct SlideState {
     pub animations: crate::AnimationTimeline,
     pub id: SlideId,
+    /// One-based position in this revision's p:sldIdLst, including hidden slides.
+    pub display_number: usize,
     pub rid: String,
     pub part: String,
     pub hidden: bool,
@@ -1603,7 +1605,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
 
     let mut slides: Vec<SlideState> = Vec::with_capacity(slide_refs.len());
     let mut first_layout_part: Option<String> = None;
-    for (slide_id, rid, part) in slide_refs {
+    for (index, (slide_id, rid, part)) in slide_refs.into_iter().enumerate() {
         let rels_part = rels_part_for(&part).ok_or_else(|| {
             ro(
                 ReadOnlyCode::InconsistentPresentation,
@@ -1660,13 +1662,15 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             ));
         }
         let text = part_text(entries, &part)?;
-        let parsed = slide::parse_slide(&part, text)?;
+        let display_number = index + 1;
+        let parsed = slide::parse_slide_with_number(&part, text, Some(display_number))?;
         if first_layout_part.is_none() {
             first_layout_part = Some(layout_rel.resolved.clone());
         }
         slides.push(SlideState {
             animations: parsed.animations,
             id: slide_id,
+            display_number,
             rid,
             part,
             hidden: parsed.hidden,
@@ -2032,6 +2036,33 @@ mod tests {
     };
 
     const FIRST_SLIDE: &str = "ppt/slides/slide1.xml";
+
+    #[test]
+    fn slide_number_follows_display_order_without_rewriting_the_field_cache() {
+        let part = "ppt/slides/slide3.xml";
+        let mut fixture = Fixture::placeholders();
+        fixture.replace(part, "<a:t>3</a:t>", "<a:t>99</a:t>");
+        let mut deck = editable(fixture.bytes());
+        let check = |snapshot: PresentationSnapshot, index: usize, expected: &str| {
+            let slide = &snapshot.slides[index];
+            assert_eq!(slide.part, part);
+            let field = &slide.shapes[1].paragraphs[2];
+            assert_eq!(field.text, expected);
+            assert!(!field.editable && !field.run_editable);
+        };
+
+        check(deck.snapshot(), 2, "3");
+        deck.move_slide(2, 0).expect("move to first");
+        check(deck.snapshot(), 0, "1");
+        assert!(deck.undo());
+        check(deck.snapshot(), 2, "3");
+        assert!(deck.redo());
+        check(deck.snapshot(), 0, "1");
+
+        let bytes = deck.to_bytes().expect("save reordered deck");
+        assert_eq!(unzip(&bytes)[part], fixture.entries[part]);
+        check(editable(bytes).snapshot(), 0, "1");
+    }
 
     fn show_fixture(properties: &str) -> Fixture {
         let mut fixture = Fixture::standard();

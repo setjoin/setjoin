@@ -48,6 +48,22 @@ impl Flags for GateFlags {
     }
 }
 
+/// V026 keeps SMTP keys typed and shares a bare key for current and historical
+/// DNs. Only the directory codec may turn a wire address into a DN.
+fn recipient_proxy_key(address: &str) -> Option<String> {
+    use setjoin_directory_sync::proxy_addresses::decode_imceaex;
+
+    if address
+        .get(.."IMCEAEX-".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IMCEAEX-"))
+    {
+        let (dn, _) = decode_imceaex(address).ok()?;
+        Some(dn.to_ascii_lowercase())
+    } else {
+        Some(format!("smtp:{}", address.to_ascii_lowercase()))
+    }
+}
+
 /// Inbound raw messages go to the content-addressed object store under their
 /// reducer-referenced key before the delivery transaction (Go `rawBlobPutter`).
 pub struct MessageBlobs(pub S3Store);
@@ -348,6 +364,7 @@ pub fn start_with_trust_cache_and_tx(
     let inbound_server = || -> Server {
         Server::new()
             .with_database(db.clone())
+            .with_recipient_proxy_routing(recipient_proxy_key)
             .with_spam_store(Arc::new(
                 setjoin_spam::Store::new(Arc::new(setjoin_smtp::SpamModelPool(db.clone())))
                     .with_stats(setjoin_spam::process_stats()),
@@ -687,6 +704,29 @@ mod tests {
     };
     const PEER: &str = "192.0.2.8";
     const FROM: &[u8] = b"From: sender@example.org\r\n";
+
+    #[test]
+    fn inbound_proxy_keys_keep_smtp_and_legacy_namespaces_separate() {
+        assert_eq!(
+            recipient_proxy_key("Sales+Orders@Example.TEST").as_deref(),
+            Some("smtp:sales+orders@example.test")
+        );
+        for address in [
+            "IMCEAEX-_o=Old_cn=Ada+20West@example.test",
+            "imceaex-_o=OLD_cn=ADA+20WEST@other.test",
+        ] {
+            assert_eq!(
+                recipient_proxy_key(address).as_deref(),
+                Some("/o=old/cn=ada west")
+            );
+        }
+        for address in [
+            "IMCEAEX-_cn=+41da@example.test",
+            "imceaex-not-a-dn@example.test",
+        ] {
+            assert_eq!(recipient_proxy_key(address), None);
+        }
+    }
 
     fn aligned_data(record: &dmarc::Record) -> Data<'_> {
         Data {
