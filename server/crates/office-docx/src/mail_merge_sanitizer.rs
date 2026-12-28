@@ -99,13 +99,39 @@ fn unsafe_char(c: char) -> bool {
             | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}')
 }
 
-/// Neutralize controls and bidi formatting before checking the first visible
-/// character. Prefix the entire value, including any leading whitespace.
+enum CellTarget {
+    Csv,
+    WordText,
+}
+
+// Match mail_merge_eval's signed decimal grammar without reformatting the digits.
+fn is_signed_decimal(value: &str) -> bool {
+    let Some(digits) = value.trim().strip_prefix(['+', '-']) else {
+        return false;
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    !(whole.is_empty() && fraction.is_empty())
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+}
+
+/// Strip controls and bidi formatting. For CSV, prefix formula-like values
+/// (including signed numbers) with an apostrophe before any leading whitespace.
 pub fn sanitize_value(value: &str) -> Result<String> {
+    sanitize_cell(value, CellTarget::Csv)
+}
+
+fn sanitize_cell(value: &str, target: CellTarget) -> Result<String> {
     if value.len() > MAX_VALUE_BYTES {
         return Err(Error::Limit("cell"));
     }
     let mut clean: String = value.chars().filter(|&c| !unsafe_char(c)).collect();
+    // An apostrophe would be visible in static Word text.
+    if matches!(target, CellTarget::WordText) && is_signed_decimal(&clean) {
+        return Ok(clean);
+    }
     // Joiners are meaningful in names and emoji, but cannot hide a prefix.
     if clean
         .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200c}' | '\u{200d}'))
@@ -321,8 +347,9 @@ impl MailMergePlan {
         Ok(())
     }
 
-    /// Expand a table from [crate::mail_merge::parse_csv]. A malformed row,
-    /// missing header or budget failure discards the entire batch.
+    /// Expand a table from [crate::mail_merge::parse_csv]. Static Word text
+    /// preserves signed decimal literals. A malformed row, missing header or
+    /// budget failure discards the entire batch.
     pub fn expand(&self, table: &DataTable) -> Result<Vec<String>> {
         let limits = TableLimits::default();
         if table.rows.len() > MAX_RECIPIENTS {
@@ -363,7 +390,7 @@ impl MailMergePlan {
                 };
                 input = charge(input, text.len(), limits.max_input_bytes, "input")?;
                 let mut escaped = String::new();
-                push_escaped_text(&mut escaped, &sanitize_value(text)?);
+                push_escaped_text(&mut escaped, &sanitize_cell(text, CellTarget::WordText)?);
                 values.push(escaped);
             }
             let mut size = self.xml.len();
@@ -473,6 +500,32 @@ mod tests {
             assert_eq!(texts, expected);
             assert!(!xml.contains("fld") && !xml.contains("instrText"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_literals_keep_their_spelling_in_word_only() -> Result<()> {
+        let plan = MailMergePlan::parse(&paragraph(
+            r#"<w:fldSimple w:instr="MERGEFIELD Phone"/>
+               <w:r><w:t> | </w:t></w:r>
+               <w:fldSimple w:instr="MERGEFIELD Balance"/>"#,
+        ))?;
+        let docs = plan.expand(&table(
+            "Phone,Balance\n+442071234567,-125.50\n +00123 ,\u{202e}-0.00\n+SUM(A1),-2+3\n",
+        ))?;
+        let expected = [
+            "+442071234567 | -125.50",
+            " +00123  | -0.00",
+            "'+SUM(A1) | '-2+3",
+        ];
+        assert_eq!(docs.len(), expected.len());
+        for (xml, text) in docs.iter().zip(expected) {
+            let doc = Document::parse(xml).expect("static XML");
+            let node = doc.descendants().find(|n| n.has_tag_name((W, "t")));
+            assert_eq!(node.and_then(|n| n.text()), Some(text));
+        }
+        assert_eq!(sanitize_csv_cell("+442071234567")?, "\"'+442071234567\"");
+        assert_eq!(sanitize_csv_cell("-125.50")?, "\"'-125.50\"");
         Ok(())
     }
 
