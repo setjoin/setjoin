@@ -326,9 +326,7 @@ fn format_attendee(kind: &str, a: &Attendee) -> Option<String> {
         if !a.status.is_empty() {
             params.push(format!("PARTSTAT={}", attendee_partstat_param(&a.status)));
         }
-        if a.rsvp {
-            params.push("RSVP=TRUE".to_owned());
-        }
+        params.push(if a.rsvp { "RSVP=TRUE" } else { "RSVP=FALSE" }.to_owned());
     }
     if params.is_empty() {
         Some(format!("{kind}:{addr}"))
@@ -388,13 +386,22 @@ fn component(
     }
     let timezone = text(event, "timezone");
     if kind == "VEVENT" {
-        for (property, key) in [("DTSTART", "start_at"), ("DTEND", "end_at")] {
-            write_dt(out, property, text(event, key), all_day(event), timezone);
+        let start = text(event, "start_at");
+        let end = text(event, "end_at");
+        write_dt(out, "DTSTART", start, all_day(event), timezone);
+        // A timed event without DTEND is stored as a zero-length interval.
+        // Explicit DTEND must be strictly later than DTSTART.
+        if all_day(event) || end != start {
+            write_dt(out, "DTEND", end, all_day(event), timezone);
         }
     } else {
         let start = date(event, "start_at", "%Y%m%dT%H%M%SZ");
         if start != "00010101T000000Z" {
-            out.push_str(&format!("DTSTART:{start}\r\n"));
+            if kind == "VTODO" && all_day(event) {
+                write_dt(out, "DTSTART", text(event, "start_at"), true, timezone);
+            } else {
+                out.push_str(&format!("DTSTART:{start}\r\n"));
+            }
         }
         if kind == "VTODO" {
             let due_raw = text(event, "due_at");
@@ -436,7 +443,7 @@ fn component(
             out.push_str(&format!("RRULE:{rule}\r\n"));
         }
     }
-    if kind == "VEVENT" {
+    if matches!(kind, "VEVENT" | "VTODO") {
         for (property, key) in [("RDATE", "rdate"), ("EXDATE", "exdate")] {
             if let Some(dates) = event[key].as_array() {
                 for value in dates {
@@ -454,6 +461,8 @@ fn component(
                 }
             }
         }
+    }
+    if kind == "VEVENT" {
         if let Some((instant, day, tz)) = recurrence {
             if day {
                 let value = instant

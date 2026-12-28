@@ -29,7 +29,11 @@ and sync notifications identify the change.
 Success requires per-item acknowledgment. Malformed or absent accounting
 and reducer exceptions return 500. A contact with unreadable stored JSON
 cannot be used for PUT or DELETE. A failed pre-read returns 500 before
-a reducer runs. Conditional writes check the current ETag. PUT reads
+a reducer runs. The write transaction locks the owned contact before
+choosing create, update or delete. It evaluates If-Match and If-None-Match
+against that version and returns 412 for a failed precondition. An absent
+contact without a precondition permits creation and returns 404 for DELETE.
+PUT reads
 the saved contact version before COMMIT. An unavailable version rolls
 back the mutation. The parser
 supports ROLE, PHOTO and CATEGORIES independently of CSV/vCard imports.

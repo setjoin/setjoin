@@ -708,7 +708,11 @@ replaces only `word/document.xml`.
 - `Report::at(section, paragraph)` uses zero-based section and global XML
   paragraph indices, including TOC paragraphs. `by_bookmark` resolves
   paired, unambiguous `_Toc` bookmarks. Refresh installs missing targets
-  in document order, reserving names still referenced by old entries.
+  in document order outside inherited content locks. Refresh of an editable
+  field fails when a locked heading needs a new bookmark. Reserve names
+  across bookmarks, hyperlink anchors and field references, including
+  split instructions and uncached targets. Compare trimmed names with
+  ASCII case folding.
   Each heading carries a physical page index and a displayed page number.
   Missing, broken, conflicting or stale results identify the field,
   paragraph and XML byte offset. `input_diagnostics` preserves original
@@ -949,7 +953,8 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   callouts and printable `/Subtype /Text` annotations (`/F 4`). When callout
   lines exceed the originating page's margin/strip space, printable continuation
   markup page(s) are emitted so no selected revision or comment is dropped from
-  print output. Excluded revisions (including nested `Insert`/`Delete` inside
+  print output. Wrap callouts to each print region and fail export if
+  a continuation cannot fit the text. Excluded revisions (including nested `Insert`/`Delete` inside
   a visible parent revision) and unselected comments are stripped completely.
 - **Page selection:** `PdfPageSelection::All` or `Ranges(Vec<PageRange>)` /
   `PdfPageSelection::parse("1-3,5")` with strict 1-based validation (empty,
@@ -978,6 +983,9 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   punctuation). Unsafe schemes (`javascript:`, `data:`, `file:`, `vbscript:`,
   `ftp:`), spaces and control bytes are rejected/ignored; PDF literal delimiters
   (`\`, `(`, `)`) are escaped to prevent PDF injection.
+  Detect links across a paragraph. Each visible line fragment on a selected
+  page links to the full target. Explicit labels suppress overlapping
+  automatic links and exclude surrounding text from the annotation rectangle.
 
 `src/export_pdf.rs` unit tests and `tests/export_pdf_b08.rs` cover `CleanCopy`
 zero-byte leakage (including after FlateDecode decompression if present) across

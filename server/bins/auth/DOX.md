@@ -471,6 +471,12 @@ refuse startup. The [OP profile](../../crates/domains/identity/OIDC.md)
 defines authorization, authenticated completion, callback capabilities,
 one-shot digest binding and commit publication.
 
+The [code flow](src/oidc.rs) accepts an omitted, empty or `query` response mode.
+Other modes return `invalid_request` with state, in the fragment only for
+`fragment`. Like `prompt=login`, `max_age=0` requires fresh login. Silent
+requests then return `login_required`. Both consent steps compare `auth_time`
+with the request creation second. Positive age limits still expire during consent.
+
 OIDC RP startup (#340) uses `OIDC_ENABLED` (YAML `oidc.enabled`, default
 false), independent of the OP switch. GET and HEAD on the gateway link
 alias return 405 because link registration accepts POST only. Apply

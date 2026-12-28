@@ -323,6 +323,8 @@ fn prepare(text: &str, objects: &mut [Event]) -> Option<()> {
         for attendee in &mut event.attendees {
             if attendee["role"] == "" {
                 attendee["role"] = json!("required");
+            } else if attendee["role"] == "non-participant" {
+                attendee["role"] = json!("resource");
             }
         }
     }
@@ -983,6 +985,7 @@ pub(super) async fn mkcalendar(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ical::{render, Attendee};
     use super::*;
 
     fn prepared(text: &str) -> Option<Vec<Event>> {
@@ -1050,6 +1053,103 @@ mod tests {
     }
 
     #[test]
+    fn rendered_event_preserves_implicit_and_explicit_ends() {
+        let timed = "2026-12-01T09:00:00Z";
+        for (start, end, day, expected) in [
+            (timed, timed, false, None),
+            (
+                timed,
+                "2026-12-01T10:00:00Z",
+                false,
+                Some("DTEND:20261201T100000Z"),
+            ),
+            (
+                "2026-12-01T00:00:00Z",
+                "2026-12-03T00:00:00Z",
+                true,
+                Some("DTEND;VALUE=DATE:20261203"),
+            ),
+        ] {
+            let row = json!({"uid":"one", "start_at":start, "end_at":end, "all_day":day});
+            let ics = render(&row, &[], &[]);
+            assert_eq!(ics.lines().find(|l| l.starts_with("DTEND")), expected);
+            let event = object(&prepared(&ics).unwrap()[0]);
+            assert_eq!(event["start"], start);
+            assert_eq!(event["end"], end);
+            assert_eq!(event["isAllDay"], day);
+        }
+        assert!(appointment("DTSTART;VALUE=DATE:20261201\nDTEND;VALUE=DATE:20261201").is_none());
+    }
+
+    #[test]
+    fn rendered_tasks_keep_recurrence_and_cancellation_without_due() {
+        for (day, time, param, suffix) in [
+            (false, "09:00:00", "", "T090000Z"),
+            (true, "00:00:00", ";VALUE=DATE", ""),
+        ] {
+            let at = |d| format!("2026-12-{d:02}T{time}Z");
+            let row = json!({
+                "uid":"task", "component_type":"VTODO", "all_day":day,
+                "start_at":at(1), "rdate":[at(2), at(3)], "exdate":[at(2)]
+            });
+            let ics = render(&row, &[], &[]);
+            for (key, d) in [("DTSTART", 1), ("RDATE", 2), ("RDATE", 3), ("EXDATE", 2)] {
+                assert!(
+                    ics.contains(&format!("{key}{param}:202612{d:02}{suffix}\r\n")),
+                    "{ics}"
+                );
+            }
+            let events = prepared(&ics).unwrap();
+            let task = object(&events[0]);
+            assert_eq!(task["componentType"], "VTODO");
+            assert_eq!(task["start"], at(1));
+            assert_eq!(task["isAllDay"], day);
+            assert!(task["dueAt"].is_null() && task["end"].is_null());
+            assert_eq!(task["rdate"], row["rdate"]);
+            let cancelled = at(2).parse::<jiff::Timestamp>().unwrap().as_second();
+            assert_eq!(
+                occurrence_patches(&events[0], &events),
+                BTreeMap::from([(cancelled, json!({"excluded":true}))])
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_roster_preserves_resource_and_reply_preferences() {
+        let row = json!({
+            "uid":"one", "organizer_email":"boss@example.test",
+            "start_at":"2026-12-01T09:00:00Z", "end_at":"2026-12-01T10:00:00Z"
+        });
+        let roster = [
+            Attendee {
+                email: "room@example.test".into(),
+                role: "resource".into(),
+                rsvp: false,
+                ..Attendee::default()
+            },
+            Attendee {
+                email: "dev@example.test".into(),
+                role: "required".into(),
+                rsvp: true,
+                ..Attendee::default()
+            },
+        ];
+        let ics = render(&row, &roster, &[]);
+        let wire = ics.replace("\r\n ", "");
+        assert!(wire.contains("ORGANIZER:mailto:boss@example.test\r\n"));
+        assert!(wire.contains("ROLE=NON-PARTICIPANT;RSVP=FALSE:mailto:room@example.test"));
+        assert!(wire.contains("ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:dev@example.test"));
+        let event = object(&prepared(&ics).unwrap()[0]);
+        assert_eq!(event["organizer"]["email"], "boss@example.test");
+        assert_eq!(event["attendees"][0]["role"], "resource");
+        assert_eq!(event["attendees"][0]["expectReply"], false);
+        assert_eq!(event["attendees"][1]["expectReply"], true);
+        let omitted =
+            appointment("DTSTART:20261201T090000Z\nATTENDEE:mailto:dev@example.test").unwrap();
+        assert_eq!(omitted["attendees"][0]["expectReply"], true);
+    }
+
+    #[test]
     fn event_end_uses_duration_or_rfc_defaults_and_rejects_bad_timing() {
         let start = "DTSTART:20261201T090000Z";
         for (fields, expected) in [
@@ -1069,6 +1169,7 @@ mod tests {
         assert!(appointment("DURATION:PT1H").is_none());
         for invalid in [
             "DTEND:bad",
+            "DTEND:20261201T090000Z",
             "DTEND:20261201T080000Z",
             "DTEND:20261201T100000Z\nDURATION:PT1H",
             "DURATION:P1M",

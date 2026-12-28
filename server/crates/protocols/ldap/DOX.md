@@ -37,6 +37,11 @@ optional primary MailboxPrincipal via `authorize_basic_member` and TxFactory.
   lists apply to photos too. Types-only searches omit values. Unknown
   attributes and unsupported matching rules evaluate to Undefined in SQL,
   including under NOT. Compare rejects invalid UTF-8 in textual assertions.
+- [Search filters](src/filter.rs) compare `objectClass` against the classes
+  each OU returns. Text equality matches the entire literal without regard
+  to case, including an empty value. Substrings preserve order and anchors,
+  treat `%`, `_` and `\` literally and must match one address for People
+  mail. An all-empty substring evaluates to Undefined.
 - The People search limit is at most 1,000. A positive page size may lower
   the limit. The listener does not implement continuation cookies. Truncation
   returns SizeLimitExceeded and no paging response control.

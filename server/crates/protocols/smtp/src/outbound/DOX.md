@@ -16,7 +16,7 @@ attempt count and selected row version. Only the winning worker reads the raw
 reference and new `xmin` claim token. Perform network I/O outside database
 transactions. A reference containing CR or LF is an inline message. Otherwise
 fetch the named object from the host's native S3 store. Never transmit a storage
-key in DATA.
+key in DATA or BDAT.
 An empty reference, a missing object or a malformed successful S3 response
 defers delivery. The host preserves the missing-key diagnostic and requires a
 valid Last-Modified header.
@@ -32,15 +32,20 @@ the sending domain. See [SMTP security](../../SECURITY.md).
 Resolve MX records in preference order for each recipient. Successful sessions
 can be reused for the same MX after RSET. A failed reuse gets a fresh connection.
 Idle lifetime is 60 seconds, with at most five idle sessions per host. The
-connect deadline is 30 seconds. Commands share a five-minute deadline and DATA
+connect deadline is 30 seconds. Commands share a five-minute deadline and DATA or BDAT
 gets ten minutes. Transport failures retain the failed stage, including when the
 peer times out without returning an SMTP status.
 
-EHLO recognizes STARTTLS on continuation and final capability lines. After TLS,
-send EHLO again before MAIL. RCPT TO 250 and 251 both continue to DATA. Only a
-successful final DATA reply counts as acceptance. Normalize line endings to
-CRLF, escape each initial dot, terminate an incomplete final line and send the
-separate dot line without appending a blank line to an already terminated body.
+After STARTTLS, replace capabilities with the new EHLO result. Before MAIL,
+require SMTPUTF8 for non-ASCII paths or headers and 8BITMIME for nonbinary
+eight-bit content. Binary MIME declarations, including nested parts, NUL,
+bare CR or lines over 998 octets require CHUNKING and BINARYMIME.
+After RCPT TO 250 or 251, send binary mail declared with BODY=BINARYMIME
+as one `BDAT <octets> LAST` with unchanged bytes. For DATA, wait for 354,
+normalize to CRLF, escape leading dots and terminate with a separate dot
+line without adding a blank line. Only a complete final 250 accepts either
+transfer. Replies allow up to 100 lines of 512 octets each including CRLF,
+all with the same status code.
 
 ## Commit and retry
 

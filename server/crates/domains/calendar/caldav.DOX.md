@@ -47,11 +47,14 @@ user scope. With no mailbox GUC, `journal_op` skips the
 mailbox journal. Calendar state and notifications still advance. A committed
 command must explicitly acknowledge the requested master ID or creation key,
 with no per-item failure. Rejection or missing accounting returns a 500
-Problem. No failed master request reconciles detached occurrences. Occurrence
-patches remain independent best-effort writes. PUT loads existing detached
-occurrences and validates each recurrence ID before changing a series.
-Each master or occurrence transaction reads the owned master ETag before
-COMMIT. A failed version read rolls back that transaction.
+Problem. PUT validates existing exceptions before changing a series. It
+locks the owned version and applies the master, attendee roster and occurrence
+patches in one transaction. It verifies the saved master, each occurrence
+receipt and the final ETag before COMMIT. Failure rolls back the entire PUT.
+An unsatisfied conditional write returns 412. A conflicting unconditional
+write or a replacement that would drop existing exceptions returns 409.
+PUT accepts RDATE values, resolves DURATION to an event end or task due
+time and preserves task priority, progress and completion time.
 An uncertain COMMIT returns 503 without an operation ID.
 
 `MKCALENDAR` creates one collection directly under the calendar home. It
