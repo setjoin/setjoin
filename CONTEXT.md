@@ -488,3 +488,10 @@ An organization-level administrative control governing an external protocol (`im
 - **Native Office Engine** — Setjoin's own pure-Rust document, spreadsheet, and presentation format and calculation engines that own core semantics independently of external office sidecars. _Avoid_: embedded external office fork.
 - **Document Presentation** — a low-bandwidth Meet mode that synchronizes document pages and annotations directly across participants instead of encoding a full-motion video stream of the document. _Avoid_: document screen share.
 - **Semantic Recording** — a structured, compact meeting recording format capturing discrete presentation, annotation, transcript, and state events alongside or independently of full MP4 video egress. _Avoid_: video-only recording.
+
+### ERP (Single-DB Native)
+
+- **CompanyTx** — the explicit active-company transaction context enforced by PL/pgSQL reducers and `FORCE RLS(tenant_id, company_id)` so one user can hold distinct roles across companies in a single PostgreSQL database. See [ARCH-049](docs/adr/ARCH-049-single-db-native-erp-companytx-and-jurisdiction-packs.md). _Avoid_: separate per-company ERP databases, global cross-company admin session.
+- **JurisdictionPack** — a pluggable, clean-room country tax, chart-of-accounts, invoicing, and statutory-reporting pack implemented from public standards (US/EU baselines plus default enhanced CN pack). _Avoid_: vendored LGPL `l10n_*` modules.
+- **Native Suite Binding** — mandatory ERP reuse of MailSet, DriveSet, CalendarSet, PdfSet, Approvals, ChatSet, and NoteSet with synchronous revocation propagation. _Avoid_: duplicated ERP-only mail, file, calendar, or approval stores.
+- **Clean-Room ERP Oracle** — an offline black-box reference (such as Odoo 20.0 or authorized domestic specifications) used solely to validate behavioral parity without copying code, schemas, or LGPL assets. _Avoid_: embedded Odoo runtime, LGPL vendoring.
