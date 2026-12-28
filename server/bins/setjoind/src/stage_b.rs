@@ -1,8 +1,10 @@
 //! Optional API services. Only a trusted runtime binding can enable a mount.
 #![forbid(unsafe_code)]
 
+mod erp;
 mod pdfset;
 mod pst;
+pub use erp::ErpHost;
 pub use pdfset::PdfHost;
 pub use pst::PstJobs;
 
@@ -12,7 +14,9 @@ use setjoin_admin_adapters::sidecar_admin::{
 };
 use setjoin_authz::{principals::TxFactory, token::KeySource};
 use setjoin_edge_contract::routes::{path_score, EdgeRoute, Mount, Scope, Target};
-use setjoin_http_adapters::{routes::with_admin_worker, Body, Intercept};
+use setjoin_http_adapters::{
+    erp_http_router::ErpHttpRouter, routes::with_admin_worker, Body, Intercept,
+};
 use setjoin_http_wire::response;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -23,12 +27,21 @@ type Bind = Box<dyn FnOnce(TxFactory) -> Handler + Send + Sync>;
 /// No implicit providers, ambient credentials or per-request switches.
 #[derive(Default)]
 pub struct Services {
+    erp: Option<Bind>,
     pdfset: Option<Bind>,
     sidecars: Option<Arc<SidecarAdmin>>,
     pst: Option<Bind>,
 }
 
 impl Services {
+    /// Install the gateway root mount only for an enabled boot snapshot.
+    pub fn with_erp(mut self, router: ErpHttpRouter, host: impl ErpHost) -> Self {
+        self.erp = router
+            .erp_enabled
+            .then(|| Box::new(move |factory| erp::bind(factory, router, host)) as Bind);
+        self
+    }
+
     pub fn with_pdfset(mut self, host: impl PdfHost) -> Self {
         self.pdfset = Some(Box::new(move |factory| pdfset::bind(factory, host)));
         self
@@ -58,6 +71,7 @@ impl Services {
         issuer: &str,
     ) -> Mounts {
         Mounts {
+            erp: self.erp.map(|bind| bind(factory.clone())),
             pdfset: self.pdfset.map(|bind| bind(factory.clone())),
             sidecars: self.sidecars.map(|control| {
                 Arc::new(SidecarAdminRoute {
@@ -77,6 +91,7 @@ impl Services {
 
 #[derive(Clone, Default)]
 pub(crate) struct Mounts {
+    erp: Option<Handler>,
     pdfset: Option<Handler>,
     sidecars: Option<Handler>,
     pst: Option<Handler>,
@@ -89,6 +104,7 @@ const PST: &str = "/admin/mailboxes/{id}/pst-import/{job}";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Endpoint {
+    Erp,
     Pdf,
     List,
     Item,
@@ -103,6 +119,9 @@ impl Endpoint {
             .strip_prefix("/api")
             .filter(|p| p.starts_with('/'))
             .unwrap_or(path);
+        if erp::recognizes(path) {
+            return Some(Self::Erp);
+        }
         if !path.starts_with("/pdfset/") && !path.starts_with("/admin/") && !path.contains('%') {
             return None;
         }
@@ -118,7 +137,7 @@ impl Endpoint {
 
     pub(crate) fn budget(self, method: &Method) -> Method {
         match self {
-            Self::Pdf | Self::Pst => Method::POST,
+            Self::Erp | Self::Pdf | Self::Pst => Method::POST,
             Self::Item if *method == Method::PUT => Method::PUT,
             Self::List | Self::Item => Method::GET,
         }
@@ -131,6 +150,26 @@ impl Endpoint {
         owner: Option<EdgeRoute<'_>>,
     ) -> Option<Handler> {
         let (path, family, handler) = match self {
+            // The ERP catalog owns reducer selection under the gateway root wildcard.
+            Self::Erp => {
+                let EdgeRoute {
+                    scope: Scope::Root,
+                    mount: Mount::Root,
+                    target: Target::LocalRust,
+                    path: "/",
+                    method: "*",
+                    ..
+                } = owner?
+                else {
+                    return None;
+                };
+                return table
+                    .stage_b
+                    .erp
+                    .as_ref()
+                    .filter(|h| h.matches(req))
+                    .cloned();
+            }
             Self::Pdf => (PDF, 14, &table.stage_b.pdfset),
             Self::List => (LIST, 8, &table.stage_b.sidecars),
             Self::Item => (ITEM, 8, &table.stage_b.sidecars),
@@ -159,7 +198,7 @@ impl Endpoint {
         Some(handler.clone())
     }
 
-    /// PdfSet owns 405 after verifying its member and exact Drive binding.
+    /// ERP checks the reducer before 405. PdfSet checks its Drive binding.
     pub(crate) fn method_error(self, req: &Request<Body>, scheme: &str) -> Option<Response<Body>> {
         if *req.method() == self.budget(req.method()) {
             return None;
@@ -168,7 +207,7 @@ impl Endpoint {
             Self::List => "GET",
             Self::Item => "GET, PUT",
             Self::Pst => "POST",
-            Self::Pdf => return None,
+            Self::Erp | Self::Pdf => return None,
         };
         let mut reply =
             response::empty_response(StatusCode::METHOD_NOT_ALLOWED, scheme, &request_id(req));

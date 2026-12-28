@@ -51,8 +51,9 @@ Verify listener behavior through `setjoind` integration suites, including `suite
 
 ## ERP HTTP
 
-[`ErpHttpRouter`](src/erp_http_router.rs) is unmounted and defaults OFF (404
-before host lookup or body reads). Only exact `POST /erp/{reducer}` paths
+[`ErpHttpRouter`](src/erp_http_router.rs) defaults OFF (404 before host lookup
+or body reads). The [optional gateway binding](../../bins/setjoind/DOX.md#optional-http-services)
+requires explicit boot configuration. Only exact `POST /erp/{reducer}` paths
 from the 44-entry [catalog](../edge-contract/DOX.md#erp-reducer-contracts)
 dispatch. Unknown paths return 404 and other methods return 405.
 The host supplies fresh evidence. V030–V034 own validation and execution.

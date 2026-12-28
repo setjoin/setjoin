@@ -541,7 +541,11 @@ async fn handle(
     let matched = if let Some(endpoint) = stage_b {
         // Never give a disabled operation to the generic admin adapters or SPA.
         let Some(handler) = endpoint.handler(&shared.routes, &req, route) else {
-            return catchall::not_found(&req, &request_context(identity));
+            let mut reply = catchall::not_found(&req, &request_context(identity));
+            if matches!(endpoint, crate::stage_b::Endpoint::Erp) && req.method() == Method::HEAD {
+                *reply.body_mut() = Body::default();
+            }
+            return reply;
         };
         if matches!(endpoint, crate::stage_b::Endpoint::Pdf) {
             req.extensions_mut().insert(http_gate::PdfSetRequest);
@@ -771,6 +775,14 @@ async fn handle(
     if let Some(reply) = stage_b.and_then(|endpoint| endpoint.method_error(&req, identity.proto)) {
         return reply;
     }
+    // Device body proofs require buffering before PolicyGate admission.
+    // ERP accepts only sessions that can be admitted from headers alone.
+    if matches!(stage_b, Some(crate::stage_b::Endpoint::Erp))
+        && req.method() == Method::POST
+        && req.headers().contains_key("x-device-body-sha256")
+    {
+        return http_gate::problem(req.headers(), &identity, 403, "forbidden");
+    }
     if report {
         if req.method() != Method::GET {
             return crate::exchange_protocols_admin_http::method_not_allowed(&req, identity.proto);
@@ -966,7 +978,7 @@ fn may_carry_guest_token(headers: &hyper::HeaderMap) -> bool {
 
 #[cfg(test)]
 #[path = "../tests/stage_b.rs"]
-mod stage_b_tests;
+pub(crate) mod stage_b_tests;
 
 #[cfg(test)]
 mod exchange_report_tests {

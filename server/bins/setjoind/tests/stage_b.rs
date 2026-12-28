@@ -33,7 +33,7 @@ const OPERATIONS: [(Method, &str); 5] = [
     (Method::POST, PST),
 ];
 
-struct Stub;
+pub(crate) struct Stub;
 
 impl KeySource for Stub {
     async fn key(&self, _: &str) -> Option<VerifyingKey> {
@@ -144,7 +144,7 @@ impl http_gate::HttpPolicyGate for Stub {
     }
 }
 
-struct RefuseSession;
+pub(crate) struct RefuseSession;
 
 impl http_gate::HttpPolicyGate for RefuseSession {
     fn check_optional_guest_belt<'a>(
@@ -182,7 +182,7 @@ impl http_gate::HttpPolicyGate for RefuseSession {
     }
 }
 
-fn gateway(routes: RouteTable) -> Gateway {
+pub(crate) fn gateway(routes: RouteTable) -> Gateway {
     Gateway::new(
         Config {
             trusted_proxies: TrustedProxies::parse("").unwrap(),
@@ -196,7 +196,7 @@ fn gateway(routes: RouteTable) -> Gateway {
     .unwrap()
 }
 
-fn bound(services: Services) -> RouteTable {
+pub(crate) fn bound(services: Services) -> RouteTable {
     let factory =
         TxFactory::new(setjoin_pg::AppPool::from_dsn_with("", 1, Default::default()).unwrap());
     let worker =
@@ -207,7 +207,7 @@ fn bound(services: Services) -> RouteTable {
     table
 }
 
-fn request(method: Method, path: &str) -> Request<Body> {
+pub(crate) fn request(method: Method, path: &str) -> Request<Body> {
     type Frame = Result<hyper::body::Frame<bytes::Bytes>, setjoin_http_adapters::BoxError>;
     let stream = futures_util::stream::poll_fn(|_| -> std::task::Poll<Option<Frame>> {
         panic!("unexpected body poll")
@@ -223,7 +223,7 @@ fn request(method: Method, path: &str) -> Request<Body> {
         .unwrap()
 }
 
-async fn send(gateway: &Gateway, request: Request<Body>) -> Response<Body> {
+pub(crate) async fn send(gateway: &Gateway, request: Request<Body>) -> Response<Body> {
     handle(
         &gateway.shared,
         "192.0.2.25:8080".parse().unwrap(),

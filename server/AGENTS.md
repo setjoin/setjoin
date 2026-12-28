@@ -28,6 +28,7 @@ Go server removal (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)) co
 
 ## Local contracts
 
+- [Optional HTTP services](bins/setjoind/DOX.md#optional-http-services) include the default-OFF [ERP reducer router](crates/http-adapters/DOX.md#erp-http).
 - [EWS SOAP classification](crates/http-wire/DOX.md#ews-soap-dispatch) and [mailbox dispatch](crates/http-adapters/DOX.md#exchange-requests) share operation names, tenant-bound admission and fault handling.
 - [ActiveSync mail, Search and Ping](crates/http-wire/DOX.md#activesync-mail-search-and-ping) covers source snapshots, scoped lookups and heartbeat limits.
 - [Stage A contracts for mail, channel history, Drive and Notes](DOX.md#stage-a-feature-index).
