@@ -281,7 +281,7 @@ impl Status {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use facade::{
         tests::{leaf, resolved},
@@ -349,7 +349,7 @@ mod tests {
         }
     }
 
-    fn read(scope: Scope, detected: Option<Encryption>, view: View) -> Request<'static> {
+    pub(crate) fn read(scope: Scope, detected: Option<Encryption>, view: View) -> Request<'static> {
         Request {
             scope,
             intent: Intent::Read { detected, view },

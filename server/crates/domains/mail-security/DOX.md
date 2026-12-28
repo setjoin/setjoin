@@ -97,6 +97,17 @@ Failures stop sending or leave ciphertext opaque.
 Synthetic checks model provider evidence only. Live encryption, decryption,
 delivery and isolated Outlook Classic comparison remain unverified.
 
+## Protected reads and receipts (U14 and A16 Stage B)
+
+The [offline guard](src/protected_mail_verification_guard.rs) (#1022, #982)
+requires a direct mailbox owner and rechecks both Stage A plans. The adapter
+supplies authenticated output, CMS and report evidence for the exact view,
+recipient and message generation. S/MIME requires pinned, current certificate
+paths, fresh OCSP, RSA-OAEP with SHA-256 and AES-GCM. Signatures require
+RSA-PSS or ECDSA with SHA-2. A warning blocks release and receipt claims.
+[Unit tests](src/protected_mail_verification_guard/tests.rs) simulate provider
+results. No runtime wiring, plaintext fallback or receipt dispatch.
+
 ## Monthly report PDF draft
 
 [I01 Stage A (#1178)](src/pdf_draft_guard.rs) takes a trusted monthly report
