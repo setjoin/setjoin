@@ -1,0 +1,93 @@
+import { describe, expect, it } from 'vitest';
+import { validateEnvelope, type SignEnvelope } from './envelope';
+import { company, envelope, first, proof, second, third } from './fixtures';
+
+const { pdf } = envelope;
+const unsigned = { ...pdf, signed: false, admission: 'SafeEditable', outerEnvelope: null } as const;
+const pending = { ...first, signedAt: null };
+const done = { ...second, signedAt: '2026-12-28T00:15:42.100Z' };
+
+describe('PdfSet signing order', () => {
+	it('accepts an unsigned start, a signed prefix and a completed envelope without mutating inputs', () => {
+		const initial = { ...envelope, pdf: unsigned, signers: [pending, second] };
+		expect(validateEnvelope(company, initial)).toMatchObject({
+			state: 'pending', signedCount: 0, preserved: false
+		});
+		const before = JSON.stringify(envelope);
+		const result = validateEnvelope(company, envelope);
+		expect(result).toEqual({
+			state: 'pending', signedCount: 1, preserved: true, documentName: envelope.documentName,
+			steps: envelope.signers.map(({ order, name, signedAt }) => ({ order, name, signedAt }))
+		});
+		expect(JSON.stringify(envelope)).toBe(before);
+		expect(validateEnvelope(company, { ...envelope, signers: [first, done] }))
+			.toMatchObject({ state: 'complete', signedCount: 2, preserved: true });
+	});
+
+	const broken: Record<string, SignEnvelope['signers']> = {
+		empty: [],
+		'zero based': [{ ...first, order: 0 }],
+		'out of order': [second, first],
+		gap: [first, third],
+		'duplicate position': [first, { ...second, order: 1 }],
+		'duplicate signer': [first, { ...second, signerId: first.signerId }],
+		'blank signer': [{ ...first, signerId: ' ' }],
+		'skipped signer': [pending, done],
+		'non-UTC time': [{ ...first, signedAt: '2026-12-28T00:15:42' }],
+		'impossible date': [{ ...first, signedAt: '2026-02-30T00:00:00Z' }],
+		'decreasing time': [first, { ...done, signedAt: '2026-12-27T23:59:59Z' }]
+	};
+	it.each(Object.entries(broken))('refuses %s', (_, signers) => {
+		expect(validateEnvelope(company, { ...envelope, signers })).toEqual({ state: 'invalidOrder' });
+	});
+});
+
+describe('read-only signed version', () => {
+	const invalid: Record<string, Partial<SignEnvelope['pdf']>> = {
+		'unsigned after signing': unsigned,
+		'editable after signing': { admission: 'SafeEditable' },
+		'missing outer envelope': { outerEnvelope: null },
+		'unencrypted copy': { outerEnvelope: { ...proof, encrypted: false } },
+		'proof for another version': { outerEnvelope: { ...proof, pdfVersionId: 'old' } },
+		'changed bytes of the same length': { outerEnvelope: { ...proof, restoredSha256: 'b'.repeat(64) } },
+		'truncated copy': { outerEnvelope: { ...proof, restoredByteLength: 8191 } },
+		'matching invalid hashes': { sha256: 'x', outerEnvelope: { ...proof, restoredSha256: 'x' } },
+		'empty PDF': { byteLength: 0, outerEnvelope: { ...proof, restoredByteLength: 0 } }
+	};
+	it.each(Object.entries(invalid))('withholds the preview for %s', (_, change) => {
+		expect(validateEnvelope(company, { ...envelope, pdf: { ...pdf, ...change } }))
+			.toEqual({ state: 'unverified' });
+	});
+});
+
+describe('CompanyTx and linked access', () => {
+	const denied = { state: 'unavailable' };
+	it.each(['tenantId', 'companyId', 'envelopeId', 'pdfVersionId', 'accessRevision'] as const)(
+		'requires a current and nonempty %s', key => {
+			expect(validateEnvelope({ ...company, [key]: 'other' }, envelope)).toEqual(denied);
+			expect(validateEnvelope(company, { ...envelope, [key]: 'other' })).toEqual(denied);
+			expect(validateEnvelope(company, { ...envelope, pdf: { ...pdf, [key]: 'other' } })).toEqual(denied);
+			const blank = { ...envelope, [key]: '', pdf: { ...pdf, [key]: '' } };
+			expect(validateEnvelope({ ...company, [key]: '' }, blank)).toEqual(denied);
+		}
+	);
+
+	it('returns the same opaque result for absent, denied and revoked records', () => {
+		expect(validateEnvelope(null, envelope)).toEqual(denied);
+		expect(validateEnvelope(company, undefined)).toEqual(denied);
+		expect(validateEnvelope({ ...company, authorized: false }, envelope)).toEqual(denied);
+		expect(validateEnvelope(company, { ...envelope, pdf: { ...pdf, authorized: false } })).toEqual(denied);
+		expect(validateEnvelope(company, { ...envelope, pdf: { ...pdf, admission: 'Rejected' } })).toEqual(denied);
+		expect(validateEnvelope(company, { ...envelope, revoked: true, signers: [] })).toEqual(denied);
+	});
+
+	it('does not consult protected data after revocation or accept computed grants', () => {
+		const revoked = {
+			...envelope, revoked: true,
+			get signers(): never { throw new Error('Signer data accessed'); }
+		};
+		expect(validateEnvelope(company, revoked)).toEqual(denied);
+		const computed = { ...company, get authorized(): never { throw new Error('Grant accessed'); } };
+		expect(validateEnvelope(computed, envelope)).toEqual(denied);
+	});
+});
