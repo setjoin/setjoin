@@ -52,6 +52,7 @@ pub mod quota_ledger_plan;
 pub mod recent_shared_favorites;
 pub mod retention_hold;
 pub mod share_link_audience;
+pub mod sharing_views_guard;
 pub mod sql;
 pub mod sync_conflict_policy;
 pub mod sync_fault_diagnosis;
