@@ -43,16 +43,44 @@ pub fn project(error: &StatementFailure) -> &'static str {
     }
 }
 
-/// A recognized submission error class keeps its
-/// reply, but an unrecognized (non-BZ or unmapped) error is the generic
-/// `554 5.3.0 Failed to send message`, never the inbound transient default.
-pub fn submission(error: &StatementFailure) -> String {
+/// Unsupported operations, reservation conflicts and lock contention defer
+/// even when replay is exhausted. Preserve the submission BZ contract.
+pub fn submission(error: &StatementFailure) -> &'static str {
     let reply = project(error);
-    let transient = reply == TEMPORARY;
-    let recognized_transient = error.sqlstate.as_deref() == Some("BZ008");
-    if transient && !recognized_transient {
-        "554 5.3.0 Failed to send message\r\n".into()
+    if reply == TEMPORARY
+        && !matches!(
+            error.sqlstate.as_deref(),
+            Some("BZ008" | "40P01" | "40001" | "55P03" | "0A000")
+        )
+    {
+        "554 5.3.0 Failed to send message\r\n"
     } else {
-        reply.into()
+        reply
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contention_defers_without_changing_business_or_unknown_replies() {
+        let reply = |code: &str, hint: Option<&str>| {
+            submission(&StatementFailure {
+                sqlstate: Some(code.into()),
+                message: "private diagnostic".into(),
+                hint: hint.map(str::to_owned),
+            })
+        };
+        for code in ["40P01", "40001", "55P03", "0A000", "BZ008"] {
+            assert_eq!(reply(code, None), TEMPORARY);
+        }
+        assert_eq!(
+            reply("BZ001", Some(r#"{"type":"over_quota"}"#)),
+            "552 5.2.2 Mailbox full\r\n"
+        );
+        for code in ["BZ001", "BZ301", "XX000"] {
+            assert_eq!(reply(code, None), "554 5.3.0 Failed to send message\r\n");
+        }
     }
 }

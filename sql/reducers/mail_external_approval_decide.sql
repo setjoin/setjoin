@@ -27,6 +27,11 @@ DECLARE
   v_ordinal bigint;
   v_origin text;
   v_previous_request text;
+  v_plan jsonb;
+  v_envelope jsonb;
+  v_recipients jsonb;
+  v_mode text;
+  v_mailbox_id bigint;
 BEGIN
   -- Preserve consumer mismatch semantics without letting an app session
   -- apply a real mail decision outside the worker transaction.
@@ -54,11 +59,43 @@ BEGIN
 
     -- Replay the original submission. p_skip_approval => true bypasses the hold so this
     -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
+    v_origin := v_p->>'p_webhook_origin';
+    IF v_origin='smtp_submission' THEN
+      -- The approved payload supplies the actual destinations. Publication
+      -- ordinals can differ, and an encrypted replay uses the saved verdict.
+      v_mode := COALESCE(v_p#>>'{authority,mode}','owner');
+      v_mailbox_id := (v_p->>'p_mailbox_id')::bigint;
+      -- Normalize legacy null lists in memory only. Never rewrite evidence.
+      v_p := v_p || jsonb_build_object(
+        'p_to_addrs',COALESCE(NULLIF(v_p->'p_to_addrs','null'::jsonb),'[]'::jsonb),
+        'p_cc_addrs',COALESCE(NULLIF(v_p->'p_cc_addrs','null'::jsonb),'[]'::jsonb),
+        'p_bcc_addrs',COALESCE(NULLIF(v_p->'p_bcc_addrs','null'::jsonb),'[]'::jsonb));
+      IF (v_p->>'p_is_encrypted')::boolean AND v_p#>'{evidence,effective}' IS NOT NULL THEN
+        v_recipients := COALESCE(NULLIF(v_p#>'{evidence,effective,to_addrs}','null'::jsonb),'[]'::jsonb)
+          || COALESCE(NULLIF(v_p#>'{evidence,effective,cc_addrs}','null'::jsonb),'[]'::jsonb)
+          || COALESCE(NULLIF(v_p#>'{evidence,effective,bcc_addrs}','null'::jsonb),'[]'::jsonb);
+      ELSE
+        v_recipients := (v_p->'p_to_addrs') || (v_p->'p_cc_addrs') || (v_p->'p_bcc_addrs');
+      END IF;
+      IF jsonb_array_length(v_recipients)>1000 THEN
+        RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+      END IF;
+      SELECT COALESCE(jsonb_agg(addr->>'email' ORDER BY n),'[]'::jsonb) INTO v_envelope
+        FROM jsonb_array_elements(v_recipients) WITH ORDINALITY AS recipients(addr,n);
+      -- approval_decide already owns the request. Contention and fence
+      -- errors escape the authority handler and undo the decision itself.
+      PERFORM set_config('app.smtp_submission_phase','replay',true);
+      v_plan := public.smtp_submission_reserve(v_submitter,v_mailbox_id,v_p->>'p_from_addr',
+        v_mode,v_envelope,v_p->>'p_raw_ref');
+    END IF;
     v_rcpts := COALESCE(NULLIF(v_p->'p_webhook_envelope_rcpts','null'::jsonb),
       COALESCE(v_p->'p_to_addrs','[]'::jsonb)
         || COALESCE(v_p->'p_cc_addrs','[]'::jsonb)
         || COALESCE(v_p->'p_bcc_addrs','[]'::jsonb));
-    v_origin := v_p->>'p_webhook_origin';
+    IF v_origin='smtp_submission' AND (jsonb_typeof(v_rcpts)<>'array' OR v_rcpts='[]'::jsonb
+        OR jsonb_array_length(v_rcpts)>1000) THEN
+      RAISE EXCEPTION 'Invalid envelope' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+    END IF;
     PERFORM set_config('app.webhook_origin',COALESCE(v_origin,''),true);
     PERFORM set_config('app.webhook_envelope_rcpts',v_rcpts::text,true);
     -- Pass only the row handle. send() checks the approved row and original
@@ -118,6 +155,14 @@ BEGIN
       (v_p->>'p_source_message_id')::bigint,
       (v_p->>'p_source_received_at')::timestamptz
     );
+    END IF;
+    IF v_origin='smtp_submission' THEN
+      IF public.smtp_submission_plan(v_submitter,v_mailbox_id,v_p->>'p_from_addr',v_mode,v_envelope)
+         IS DISTINCT FROM v_plan THEN
+        RAISE serialization_failure USING MESSAGE='SMTP approval routing changed';
+      END IF;
+      PERFORM set_config('app.smtp_submission_reservation','',true);
+      PERFORM set_config('app.smtp_submission_phase','',true);
     END IF;
     PERFORM set_config('app.mail_approval_request_id',COALESCE(v_previous_request,''),true);
 

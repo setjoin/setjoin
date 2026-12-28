@@ -4,16 +4,19 @@ CREATE OR REPLACE FUNCTION public.smtp_submit_resolved(
   p_body_text text, p_body_html text, p_size bigint, p_has_attachments boolean,
   p_envelope jsonb, p_mode text, p_header_from text, p_actor_email text, p_mail_grant text
 ) RETURNS TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean) LANGUAGE plpgsql SECURITY INVOKER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
 DECLARE
+  v_plan jsonb;
   v_identity jsonb;
   v_sent bigint;
   v_to jsonb;
   v_cc jsonb;
   v_bcc jsonb;
 BEGIN
+  v_plan := public.smtp_submission_reserve(
+    p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope,p_raw_ref);
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,true);
-  IF p_mode NOT IN ('send_as','send_on_behalf')
+  IF p_mode IS NULL OR p_mode NOT IN ('send_as','send_on_behalf')
       OR lower(v_identity->>'wire_from') IS DISTINCT FROM lower(p_header_from)
       OR (p_mode='send_as' AND v_identity->>'grant_instance' IS DISTINCT FROM p_mail_grant)
       OR (p_mode='send_on_behalf' AND v_identity->>'sender_addr' IS DISTINCT FROM p_actor_email) THEN
@@ -24,16 +27,22 @@ BEGIN
   WITH recipients AS (
     SELECT lower(btrim(addr)) email,min(n) ord
     FROM jsonb_array_elements_text(p_envelope) WITH ORDINALITY r(addr,n) GROUP BY lower(btrim(addr))
+  ), headers AS (
+    SELECT DISTINCT ON (lower(btrim(item->>'email')))
+      lower(btrim(item->>'email')) AS email,priority,item
+    FROM (VALUES (1,p_to),(2,p_cc)) AS h(priority,addrs)
+    CROSS JOIN LATERAL jsonb_array_elements(
+      COALESCE(NULLIF(addrs,'null'::jsonb),'[]'::jsonb)
+    ) WITH ORDINALITY AS a(item,n)
+    ORDER BY lower(btrim(item->>'email')),priority,n
   ), resolved AS (
-    SELECT email,ord,
-      (SELECT value FROM jsonb_array_elements(p_to) WHERE lower(btrim(value->>'email'))=email LIMIT 1) t,
-      (SELECT value FROM jsonb_array_elements(p_cc) WHERE lower(btrim(value->>'email'))=email LIMIT 1) c
-    FROM recipients
+    SELECT r.ord,COALESCE(h.priority,3) AS priority,
+           COALESCE(h.item,jsonb_build_object('email',r.email)) AS recipient
+      FROM recipients r LEFT JOIN headers h ON h.email=r.email
   )
-  SELECT COALESCE(jsonb_agg(t ORDER BY ord) FILTER(WHERE t IS NOT NULL),'[]'),
-         COALESCE(jsonb_agg(c ORDER BY ord) FILTER(WHERE t IS NULL AND c IS NOT NULL),'[]'),
-         COALESCE(jsonb_agg(jsonb_build_object('email',email) ORDER BY ord)
-           FILTER(WHERE t IS NULL AND c IS NULL),'[]')
+  SELECT COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=1),'[]'::jsonb),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=2),'[]'::jsonb),
+         COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=3),'[]'::jsonb)
     INTO v_to,v_cc,v_bcc FROM resolved;
   PERFORM set_config('app.webhook_origin','smtp_submission',true);
   PERFORM set_config('app.webhook_envelope_rcpts',p_envelope::text,true);
@@ -41,6 +50,11 @@ BEGIN
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references,p_body_text,p_body_html,
     p_size,p_has_attachments,NULL,false,false,NULL,NULL,p_mode,jsonb_build_object('authority',v_identity,
       'prepared_wire',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex')));
+  IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope)
+     IS DISTINCT FROM v_plan THEN
+    RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+  END IF;
+  PERFORM set_config('app.smtp_submission_reservation','',true);
   IF v_sent IS NULL THEN
     RETURN QUERY SELECT NULL::bigint,NULL::bigint,NULL::bigint,false;
   ELSE

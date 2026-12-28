@@ -6,16 +6,16 @@
 //! Authentication post-checks, principal minting (`UserPrincipal`,
 //! `MailboxPrincipal` -> `SubmitCapability`), sender authorization, and
 //! user/mailbox reads run on `TxFactory` (`AppPool` / `setjoin_app`,
-//! `NOBYPASSRLS`). Only the cross-mailbox `smtp_submission_send` reducer
-//! (which is explicitly `REVOKE ALL FROM setjoin_app; GRANT EXECUTE TO
-//! setjoin_worker` for cross-mailbox local recipient delivery) and pre-auth
+//! `NOBYPASSRLS`). Cross-mailbox submission, EWS evidence and pre-auth
 //! credential/rate-limit bookkeeping run on `WorkerPool`.
 pub use crate::oauth::{OAuthIdentity, OAuthVerifier};
 use crate::{
+    delivery::Failure,
     envelope::Envelope,
     framing, message,
     oauth::{Bearer, BearerMechanism},
     reducer_reply,
+    submission_fence::SubmissionScope,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
@@ -83,6 +83,7 @@ enum Credential<'a> {
 }
 
 pub struct Submission {
+    ews_keys: Option<Arc<dyn crate::EwsApproverKeys>>,
     oauth: Option<Arc<dyn OAuthVerifier>>,
     db: WorkerPool,
     tx_factory: Option<TxFactory>,
@@ -105,6 +106,7 @@ impl Submission {
     pub fn new(db: WorkerPool) -> Self {
         Self {
             db,
+            ews_keys: None,
             tx_factory: None,
             oauth: None,
             gate: None,
@@ -118,6 +120,12 @@ impl Submission {
             registry: None,
             passwords: setjoin_authz::basic::PasswordCache::new(),
         }
+    }
+    /// Resolve role-bound keys independently of the database evidence.
+    /// Without a resolver, submissions touching protected targets defer.
+    pub fn with_ews_approver_keys(mut self, keys: Arc<dyn crate::EwsApproverKeys>) -> Self {
+        self.ews_keys = Some(keys);
+        self
     }
     /// Attach a shared capability-gated [`TxFactory`] backed by `AppPool`
     /// (`setjoin_app`, `NOBYPASSRLS`) and encapsulated `AdminWorkerPool`
@@ -910,7 +918,32 @@ impl Submission {
         Ok(true)
     }
 
-    /// True only when the send reducer committed; every failure replies itself.
+    async fn submission_settings(
+        &self,
+        tx: &mut setjoin_pg::WorkerTx,
+        attachments: Option<&str>,
+    ) -> Result<(), Failure> {
+        for (key, guc) in [
+            ("feature.dlp", WorkerSkipGuc::Dlp),
+            ("feature.journaling", WorkerSkipGuc::Journaling),
+            ("feature.retention", WorkerSkipGuc::Retention),
+        ] {
+            tx.set_skip_guc(guc, !self.feature(key))
+                .await
+                .map_err(Failure::FenceDatabase)?;
+        }
+        tx.set_skip_guc(WorkerSkipGuc::Fts, false)
+            .await
+            .map_err(Failure::FenceDatabase)?;
+        if let Some(json) = attachments {
+            tx.set_smtp_dlp_attachments(json)
+                .await
+                .map_err(Failure::FenceDatabase)?;
+        }
+        Ok(())
+    }
+
+    /// True only when the send reducer committed. Every failure replies itself.
     async fn submit(&self, c: &mut State, data: Vec<u8>) -> io::Result<bool> {
         let mut msg = data;
         let Some(headers) = message::Headers::parse(&msg) else {
@@ -1023,126 +1056,135 @@ impl Submission {
                 return Ok(false);
             }
         }
-        let Ok(mut tx) = self
-            .db
-            .begin_read_write_bounded(Duration::from_secs(30))
-            .await
-        else {
-            c.reply(554, "5.3.0 Internal error").await?;
-            return Ok(false);
-        };
-        // Lock-safe raw_ref publish protocol (#551): take a shared advisory lock so
-        // concurrent publishers of the same raw_ref do not serialize on each other
-        // while still mutually excluding the orphan cleaner's exclusive lock.
-        if tx
-            .query(
-                "SELECT pg_catalog.pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
-                &[(&raw_ref, Type::TEXT)],
-            )
-            .await
-            .is_err()
-        {
-            let _ = tx.rollback().await;
-            c.reply(554, "5.3.0 Internal error").await?;
-            return Ok(false);
-        }
-        for (key, guc) in [
-            ("feature.dlp", WorkerSkipGuc::Dlp),
-            ("feature.journaling", WorkerSkipGuc::Journaling),
-            ("feature.retention", WorkerSkipGuc::Retention),
-        ] {
-            if !self.feature(key) {
-                let _ = tx.set_skip_guc(guc, true).await;
-            }
-        }
-        let _ = tx.set_skip_guc(WorkerSkipGuc::Fts, false).await;
-        if !dlp_attachments.is_empty() {
-            let attachments_json = Value::Array(dlp_attachments).to_string();
-            if tx
-                .set_smtp_dlp_attachments(&attachments_json)
-                .await
-                .is_err()
-            {
-                let _ = tx.rollback().await;
-                c.reply(554, "5.3.0 Internal error").await?;
-                return Ok(false);
-            }
-        }
+        let attachments =
+            (!dlp_attachments.is_empty()).then(|| Value::Array(dlp_attachments).to_string());
         let envelope = Value::from(c.envelope.to.clone()).to_string();
         let (body_text, body_html) = message::body(&msg);
         let size = msg.len() as i64;
         let none: Option<&str> = None;
-        let rows = if delegated {
-            tx.query(
-                "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
-                 FROM smtp_submit_resolved($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::text::jsonb,$16,$17,$18,$19)",
-                &[
-                    (&user, Type::INT8),
-                    (&mailbox, Type::INT8),
-                    (&raw_ref, Type::TEXT),
-                    (&message_id, Type::TEXT),
-                    (&from_addr, Type::TEXT),
-                    (&to_addrs, Type::TEXT),
-                    (&cc_addrs, Type::TEXT),
-                    (&subject, Type::TEXT),
-                    (&in_reply_to, Type::TEXT),
-                    (&references, Type::TEXT),
-                    (&body_text, Type::TEXT),
-                    (&body_html, Type::TEXT),
-                    (&size, Type::INT8),
-                    (&has_attachments, Type::BOOL),
-                    (&envelope, Type::TEXT),
-                    (&mode, Type::TEXT),
-                    (&header_from, Type::TEXT),
-                    (&auth_email, Type::TEXT),
-                    (&c.mail_grant, Type::TEXT),
-                ],
-            )
-            .await
-        } else {
-            tx.query(
-                "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
-                 FROM smtp_submission_send($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8::text::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::text::timestamptz,$17::text::jsonb)",
-                &[
-                    (&user, Type::INT8),
-                    (&mailbox, Type::INT8),
-                    (&raw_ref, Type::TEXT),
-                    (&message_id, Type::TEXT),
-                    (&from_addr, Type::TEXT),
-                    (&to_addrs, Type::TEXT),
-                    (&cc_addrs, Type::TEXT),
-                    (&bcc_addrs, Type::TEXT),
-                    (&subject, Type::TEXT),
-                    (&in_reply_to, Type::TEXT),
-                    (&references, Type::TEXT),
-                    (&body_text, Type::TEXT),
-                    (&body_html, Type::TEXT),
-                    (&size, Type::INT8),
-                    (&has_attachments, Type::BOOL),
-                    (&none, Type::TEXT),
-                    (&envelope, Type::TEXT),
-                ],
-            )
-            .await
+        let scope = SubmissionScope {
+            actor: user,
+            primary: submit_cap.mailbox().get(),
+            mailbox,
+            selector: &from_addr,
+            mode: &mode,
+            envelope: &envelope,
+            raw_ref: &raw_ref,
         };
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(error) => {
-                let _ = tx.rollback().await;
-                let reply = reducer_reply::submission(&error);
-                c.write(reply.as_bytes()).await?;
+        let mut retried = false;
+        let (tx, result) = loop {
+            if retried {
+                // Re-mint on the app pool only after releasing the failed
+                // worker transaction. Never rewrite MIME under a new grant.
+                let fresh = tx_factory
+                    .mint_mailbox_from_authorized(authorized, target, &c.ip)
+                    .await
+                    .ok()
+                    .and_then(|mb| submission_capability(&mb, &mode));
+                if fresh.as_ref() != Some(&cap) {
+                    c.write(reducer_reply::TEMPORARY.as_bytes()).await?;
+                    return Ok(false);
+                }
+            }
+            let Ok(mut tx) = self
+                .db
+                .begin_read_committed_write_bounded_with(
+                    Duration::from_secs(30),
+                    Some(Duration::from_secs(30)),
+                    Some(Duration::from_secs(3)),
+                )
+                .await
+            else {
+                c.reply(554, "5.3.0 Internal error").await?;
                 return Ok(false);
+            };
+            let attempt = async {
+                self.submission_settings(&mut tx, attachments.as_deref())
+                    .await?;
+                // Recheck the live actor, selector, grants and all routing on
+                // each attempt before either send wrapper can lock its sender.
+                let reservation = scope.reserve(&mut tx, self.ews_keys.as_deref()).await?;
+                let rows = if delegated {
+                    tx.query(
+                        "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
+                         FROM public.smtp_submit_resolved($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::text::jsonb,$16,$17,$18,$19)",
+                        &[
+                            (&user, Type::INT8),
+                            (&mailbox, Type::INT8),
+                            (&raw_ref, Type::TEXT),
+                            (&message_id, Type::TEXT),
+                            (&from_addr, Type::TEXT),
+                            (&to_addrs, Type::TEXT),
+                            (&cc_addrs, Type::TEXT),
+                            (&subject, Type::TEXT),
+                            (&in_reply_to, Type::TEXT),
+                            (&references, Type::TEXT),
+                            (&body_text, Type::TEXT),
+                            (&body_html, Type::TEXT),
+                            (&size, Type::INT8),
+                            (&has_attachments, Type::BOOL),
+                            (&envelope, Type::TEXT),
+                            (&mode, Type::TEXT),
+                            (&header_from, Type::TEXT),
+                            (&auth_email, Type::TEXT),
+                            (&c.mail_grant, Type::TEXT),
+                        ],
+                    )
+                    .await
+                } else {
+                    tx.query(
+                        "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
+                         FROM public.smtp_submission_send($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8::text::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::text::timestamptz,$17::text::jsonb)",
+                        &[
+                            (&user, Type::INT8),
+                            (&mailbox, Type::INT8),
+                            (&raw_ref, Type::TEXT),
+                            (&message_id, Type::TEXT),
+                            (&from_addr, Type::TEXT),
+                            (&to_addrs, Type::TEXT),
+                            (&cc_addrs, Type::TEXT),
+                            (&bcc_addrs, Type::TEXT),
+                            (&subject, Type::TEXT),
+                            (&in_reply_to, Type::TEXT),
+                            (&references, Type::TEXT),
+                            (&body_text, Type::TEXT),
+                            (&body_html, Type::TEXT),
+                            (&size, Type::INT8),
+                            (&has_attachments, Type::BOOL),
+                            (&none, Type::TEXT),
+                            (&envelope, Type::TEXT),
+                        ],
+                    )
+                    .await
+                }
+                .map_err(Failure::Database)?;
+                let [row] = rows.as_slice() else {
+                    return Err(Failure::Other);
+                };
+                let result = crate::DataResult::decode(row).ok_or(Failure::Other)?;
+                reservation.finish(&mut tx, &scope, &result).await?;
+                Ok(result)
+            }
+            .await;
+            match attempt {
+                Ok(result) => break (tx, result),
+                Err(error) => {
+                    let rolled_back = tx.rollback().await.is_ok();
+                    if retry_submission(&error, rolled_back, retried) {
+                        retried = true;
+                        continue;
+                    }
+                    let reply = match error {
+                        Failure::Database(error) => reducer_reply::submission(&error),
+                        Failure::Other => "554 5.3.0 Internal error\r\n",
+                        _ => reducer_reply::TEMPORARY,
+                    };
+                    c.write(reply.as_bytes()).await?;
+                    return Ok(false);
+                }
             }
         };
-        let result = match rows.as_slice() {
-            [row] => crate::DataResult::decode(row),
-            _ => None,
-        };
-        let Some(result) = result else {
-            let _ = tx.rollback().await;
-            c.reply(554, "5.3.0 Internal error").await?;
-            return Ok(false);
-        };
+        // A receipt failure or either side of a lost COMMIT is never replayed.
         if crate::accept_data(tx, setjoin_pg::MailEffect::SmtpSubmission)
             .await
             .is_err()
@@ -1174,6 +1216,17 @@ impl Submission {
         }
         Ok(true)
     }
+}
+
+fn retry_submission(error: &Failure, rolled_back: bool, retried: bool) -> bool {
+    rolled_back
+        && !retried
+        && match error {
+            Failure::Changed => true,
+            Failure::Database(e) => matches!(e.sqlstate.as_deref(), Some("40P01" | "40001")),
+            Failure::FenceDatabase(e) => e.sqlstate.as_deref() == Some("40P01"),
+            _ => false,
+        }
 }
 
 trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -1333,7 +1386,7 @@ impl State {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1349,6 +1402,34 @@ fn local_hostname() -> String {
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
+
+    #[test]
+    fn only_one_replay_after_confirmed_rollback_and_never_for_a_head_conflict() {
+        let error = |code: &str| setjoin_pg::StatementFailure {
+            sqlstate: Some(code.into()),
+            message: String::new(),
+            hint: None,
+        };
+        for failure in [
+            Failure::Changed,
+            Failure::Database(error("40P01")),
+            Failure::Database(error("40001")),
+            Failure::FenceDatabase(error("40P01")),
+        ] {
+            assert!(retry_submission(&failure, true, false));
+            assert!(!retry_submission(&failure, false, false));
+            assert!(!retry_submission(&failure, true, true));
+        }
+        for failure in [
+            Failure::Fence,
+            Failure::FenceDatabase(error("40001")),
+            Failure::Database(error("55P03")),
+            Failure::Database(error("BZ003")),
+            Failure::Other,
+        ] {
+            assert!(!retry_submission(&failure, true, false));
+        }
+    }
 
     #[tokio::test]
     async fn full_access_never_supplies_smtp_send_as() {

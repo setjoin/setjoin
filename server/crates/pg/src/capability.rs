@@ -2094,6 +2094,73 @@ impl WorkerTx {
         Ok(())
     }
 
+    /// Pass only the restored, locked SMTP cutover versions to one dispatch.
+    /// The reducer rechecks the full set of latest heads before consuming it.
+    pub async fn set_smtp_submission_verified(
+        &mut self,
+        versions_json: &str,
+    ) -> Result<(), StatementFailure> {
+        if self.read_only {
+            return Err(StatementFailure::refused(
+                "worker read-only transaction refuses set_smtp_submission_verified",
+            ));
+        }
+        // At most 4096 routing paths plus the actor and submission mailbox.
+        // Bound the document before decoding it, including duplicate keys.
+        type Versions = std::collections::BTreeMap<String, String>;
+        let invalid = || StatementFailure::refused("invalid SMTP cutover versions");
+        if versions_json.len() > 512 * 1024 {
+            return Err(invalid());
+        }
+        let versions = setjoin_contracts::json::parse_json::<Versions>(versions_json.as_bytes())
+            .map_err(|_| invalid())?;
+        if versions.is_empty()
+            || versions.len() > 4098
+            || versions.iter().any(|(run, digest)| {
+                !run.parse::<i64>()
+                    .is_ok_and(|id| id > 0 && id.to_string() == *run)
+                    || digest.len() != 64
+                    || digest.bytes().all(|b| b == b'0')
+                    || !digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        {
+            return Err(invalid());
+        }
+        // The fixed setting is never available through caller-supplied SQL.
+        // A second handoff on this reservation must not replace the first.
+        let stream = self
+            .lease
+            .client()
+            .query_typed_raw(
+                "SELECT pg_catalog.set_config('app.smtp_submission_verified', $1, true)
+                 WHERE NULLIF(pg_catalog.current_setting('app.smtp_submission_reservation', true), '') IS NOT NULL
+                   AND pg_catalog.current_setting('app.smtp_submission_xid', true) =
+                       pg_catalog.pg_current_xact_id_if_assigned()::text
+                   AND NULLIF(pg_catalog.current_setting('app.smtp_submission_verified', true), '') IS NULL",
+                [(&versions_json as &(dyn ToSql + Sync), Type::TEXT)],
+            )
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?;
+        futures_util::pin_mut!(stream);
+        let mut rows = 0;
+        while stream
+            .try_next()
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?
+            .is_some()
+        {
+            rows += 1;
+        }
+        if rows != 1 {
+            return Err(StatementFailure::refused(
+                "fresh SMTP submission reservation and verified heads required",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn commit(self) -> Result<(), StatementFailure> {
         match self.lease.client().batch_execute("COMMIT").await {
             Ok(()) => {

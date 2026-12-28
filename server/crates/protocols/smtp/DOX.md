@@ -216,6 +216,66 @@ when the envelope has multiple recipients. A hold has no Sent copy, queue
 entry or `mail.sent` event until approval. An unclassified reducer failure
 maps to `554 5.3.0 Failed to send message`.
 
+### V036 submission reservation and EWS evidence
+
+[Submission](src/submission.rs) prepares the wire message, envelope and DLP
+metadata once. Each attempt uses a fresh bounded READ COMMITTED worker
+transaction with checked feature settings. The [reservation](src/submission_fence.rs)
+calls `smtp_submission_plan` and `smtp_submission_reserve` with the authenticated
+actor, submitting mailbox, authorized selector, mode and ordered RCPT array.
+Reservation also receives the exact raw reference. SQL locks the blob and
+EWS advisory keys in signed hash order, then users, the full mailbox set
+and routing rows. First admission waits up to three seconds per lock or
+the worker's shorter limit. Reentry and approval replay take nonblocking
+locks. Both wrappers reuse the reservation. Direct SQL callers and approval
+replay defer protected writes. Acceptance upgrades asynchronous local
+commit to synchronous commit for this transaction.
+
+Reject an empty envelope or more than 1,000 RCPT entries. Keep missing
+To, Cc and Bcc lists as empty arrays in stored and approved submissions.
+Header-only Bcc recipients receive nothing. Configured alias auto-BCC and
+transport BCC or redirects participate in reservation. Queue-only forwarding
+uses the same address validator. Limit the plan to 4,096 routes, counting
+overlapping group paths and possible vacation replies. Group fan-out skips
+only a member's `BZ001` or `BZ007`.
+
+The V036 SQL and Rust interfaces must agree on these details.
+
+- Both functions return the same deterministic JSONB object. Its `targets`
+  array contains one object per mailbox with positive `mailbox_id`,
+  `tenant_id` and a required, nullable `user_id`. Rust compares the entire
+  plan again after sending, including authority and routing inputs.
+  It checks live bindings and calls `smtp_submission_assert_target(tenant, mailbox)`
+  before entering the shared [EWS verifier](src/delivery.rs). SQL must also
+  assert each destination before locking it during recursive delivery.
+- The verifier restores every latest signed head under lock. A sequence-zero
+  anchor must have a digest. Sequence 4,294,967,295 has no room for a Create.
+  [WorkerTx](../../pg/DOX.md#existing-executor-and-worker-contract) passes a
+  map from run ID to lowercase version digest in transaction-local
+  `app.smtp_submission_verified`. Dispatch checks the complete map against
+  the locked heads and consumes it once. An unfenced send needs no map.
+- Reservation initializes transaction-local `app.smtp_submission_creates`
+  to `[]`. SQL records each surviving Create at its origin as an object with
+  exactly `mailbox_id`, `message_id` and RFC 3339 `received_at` at PostgreSQL
+  precision. Include both Sent destinations when applicable, local deliveries
+  and nested vacation copies. Exclude discarded copies. This list supplies
+  evidence only. SQL retains authority over permissions and held locks.
+- Rust reconciles the list against transaction-local message rows before
+  appending protected Creates in mailbox, message and partition timestamp
+  order. Each append uses the inbound locator, after-image and head CAS.
+  A hold requires the null-ID result, a matching pending approval and no
+  survivors. A discarded owner Sent copy requires a matching destroyed delta.
+  Qualify durable acceptance with both `fsync` and `synchronous_commit`
+  enabled on the V036 database.
+
+Supply independent role-bound keys via `Submission::with_ews_approver_keys`.
+Without a trusted resolver, protected targets defer. A frozen or unverifiable
+run, unsupported write, expired window, exhausted journal, missing capture or
+lock timeout returns `451 4.3.0`. Retry a deadlock or changed reservation once
+only after confirmed rollback. Receipt creation and COMMIT are outside the
+retry loop. Only after confirmed commit does the MSA check blob existence,
+re-PUT if needed, and dispatch eligible fallback events.
+
 ## Verification
 
 Run `cargo test --locked -p setjoin-smtp --lib` for envelope, SASL, framing
@@ -234,6 +294,10 @@ Message-IDs, receipt failures and both COMMIT cuts. The
 clients. Verify plaintext and CA-checked TLS, capabilities, relay refusal,
 dot transparency, authentication results and raw object references for four
 deliveries. Tests remove their own clients and retain the shared image.
+Run [SMTP reservation pgTAP](../../../../sql/tests/smtp_submission_reservation.pg)
+for role isolation, fan-out, Sent policies, approval replay and rollback.
+The [worker pool tests](../../pg/tests/db_scope.rs) check transaction-local
+verification on a single reused backend.
 
 ## S/MIME outbound and decrypt-on-read primitives (`src/smime.rs`, #328/#356)
 

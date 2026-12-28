@@ -210,6 +210,82 @@ async fn read_only_submission_refuses_dlp_attachment_metadata() {
             refusal.message,
             "refused by executor: worker read-only transaction refuses set_smtp_dlp_attachments"
         );
+        let refusal = tx
+            .set_smtp_submission_verified("{}")
+            .await
+            .expect_err("read-only worker cannot authorize a dispatch");
+        assert_eq!(refusal.sqlstate, None);
+        assert_eq!(
+            refusal.message,
+            "refused by executor: worker read-only transaction refuses set_smtp_submission_verified"
+        );
+        tx.rollback().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn smtp_verification_requires_one_reservation_and_never_leaks_to_the_next_lease() {
+    with_env("smtp_verified", async |env: &Env| {
+        let pool = submission_pool();
+        let mut backend = None;
+        let proof = format!(r#"{{"123":"{}"}}"#, "ab".repeat(32));
+        let state = "SELECT pg_backend_pid(),
+                     NULLIF(current_setting('app.smtp_submission_verified',true),''),
+                     NULLIF(current_setting('app.smtp_submission_reservation',true),'')";
+        for commit in [false, true] {
+            let mut tx = pool.begin_read_write().await.unwrap();
+            let rows = tx.query(state, &[]).await.unwrap();
+            let pid = rows[0].get::<_, i32>(0);
+            assert_eq!(*backend.get_or_insert(pid), pid);
+            assert_eq!(rows[0].get::<_, Option<String>>(1), None);
+            assert_eq!(rows[0].get::<_, Option<String>>(2), None);
+            let refused = tx
+                .query(
+                    "SELECT set_config('app.smtp_submission_verified',$1,true)",
+                    &[(&proof, Type::TEXT)],
+                )
+                .await
+                .expect_err("caller SQL cannot set verification");
+            assert_eq!(refused.sqlstate, None);
+            assert!(tx.set_smtp_submission_verified(&proof).await.is_err());
+            let rows = tx
+                .query(
+                    "SELECT public.smtp_submission_reserve($1,$2,m.email,'owner',
+                        '[\"test@outside.invalid\"]'::jsonb,'smtp-verification-test')::text
+                     FROM public.mailboxes m WHERE m.id=$2 AND m.user_id=$1",
+                    &[(&env.a.user, Type::INT8), (&env.a.mailbox, Type::INT8)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            for invalid in [
+                "{}".to_owned(),
+                "[]".to_owned(),
+                "x".repeat(512 * 1024 + 1),
+                proof.replace("123", "0123"),
+                proof.replace("ab", "AB"),
+                proof.replace("ab", "00"),
+                proof.replace("ab", "a"),
+                proof.replace('{', r#"{"123":"bad","#),
+            ] {
+                assert!(tx.set_smtp_submission_verified(&invalid).await.is_err());
+            }
+            tx.set_smtp_submission_verified(&proof).await.unwrap();
+            assert!(tx.set_smtp_submission_verified(&proof).await.is_err());
+            let rows = tx.query(state, &[]).await.unwrap();
+            assert_eq!(rows[0].get::<_, String>(1), proof);
+            if commit {
+                tx.commit().await.unwrap();
+            } else {
+                tx.rollback().await.unwrap();
+            }
+        }
+        let mut tx = pool.begin_read_write().await.unwrap();
+        let rows = tx.query(state, &[]).await.unwrap();
+        assert_eq!(Some(rows[0].get::<_, i32>(0)), backend);
+        assert_eq!(rows[0].get::<_, Option<String>>(1), None);
+        assert_eq!(rows[0].get::<_, Option<String>>(2), None);
         tx.rollback().await.unwrap();
     })
     .await;

@@ -1,0 +1,312 @@
+BEGIN;
+SELECT plan(60);
+SELECT mk_shared_mailbox('smtp-list') AS list_mb, mk_account('smtp-archive') AS archive,
+       mk_account('smtp-other') AS other_mb \gset
+SELECT email AS list_addr FROM mailboxes WHERE id=:list_mb \gset
+SELECT email AS archive_addr FROM mailboxes WHERE id=:archive \gset
+SELECT email AS other_addr FROM mailboxes WHERE id=:other_mb \gset
+\ir _a03_shared.sql
+
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN ('smtp_submission_plan','smtp_submission_reserve','smtp_submission_assert_target')
+  AND NOT prosecdef AND proowner='setjoin_worker'::regrole
+  AND has_function_privilege('setjoin_worker',oid,'EXECUTE')
+  AND NOT has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE')
+  AND 'search_path=pg_catalog, public, pg_temp'=ANY(proconfig)
+  AND EXISTS (SELECT FROM unnest(proconfig) c WHERE lower(c)='timezone=utc')),
+  3::bigint,'all reservation helpers are private worker invokers with pinned settings');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT smtp_submission_plan(%s,%s,%L,''owner'',''["a@outside.test"]'')',
+  :actor,:d,:'personal'),'42501',NULL,'application cannot discover cross-mailbox routes');
+SELECT throws_ok(format('SELECT smtp_submission_reserve(%s,%s,%L,''owner'',''["a@outside.test"]'',''private'')',
+  :actor,:d,:'personal'),'42501',NULL,'application cannot reserve worker targets');
+SELECT throws_ok(format('SELECT smtp_submission_assert_target(%s,%s)',:domain,:d),
+  '42501',NULL,'application cannot inspect worker reservations');
+SELECT throws_ok('SELECT run_id FROM public.ews_cutover_heads','42501',NULL,
+  'application cannot read protected EWS evidence');
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format('SELECT smtp_submission_assert_target(%s,%s)',:domain,:d),
+  '40001','Unreserved SMTP submission target','missing reservation fails closed');
+SELECT throws_ok(format('SELECT smtp_submission_plan(%s,%s,%L,''owner'',''[null]'')',:actor,:d,:'personal'),
+  'BZ301',NULL,'malformed blind recipient rejected');
+SELECT throws_ok(format('SELECT smtp_submission_plan(%s,%s,%L,''owner'',''["a@outside.test"]'')',
+  :actor,:d,:'recipient'),'BZ003',NULL,'selector cannot supply sender authority');
+
+-- All header arrays are deliberately empty. The envelope alone authorizes
+-- these blind deliveries. Preserve its spelling and order for publication.
+RESET ROLE;
+CREATE FUNCTION pg_temp.submit_blind(p_actor bigint,p_box bigint,p_from text,p_ref text,p_rcpts jsonb)
+RETURNS bigint LANGUAGE sql VOLATILE AS $$
+  SELECT message_id FROM public.smtp_submission_send(p_actor,p_box,p_ref,'<'||p_ref||'>',p_from,
+    '[]','[]','[]','reservation',NULL,NULL,'body',NULL,4,false,NULL,p_rcpts)
+$$;
+CREATE FUNCTION pg_temp.exact_writes(p_boxes bigint[]) RETURNS boolean LANGUAGE sql VOLATILE AS $$
+  WITH captured AS (
+    SELECT mailbox_id,message_id,received_at FROM jsonb_to_recordset(
+      current_setting('app.smtp_submission_creates')::jsonb)
+      AS w(mailbox_id bigint,message_id bigint,received_at timestamptz)
+  )
+  SELECT (SELECT array_agg(mailbox_id ORDER BY mailbox_id) FROM captured)
+           = ARRAY(SELECT id FROM unnest(p_boxes) id ORDER BY id)
+    AND (SELECT count(DISTINCT (m.mailbox_id,m.id,m.received_at)) FROM captured c
+         JOIN public.messages m ON m.mailbox_id=c.mailbox_id AND m.id=c.message_id
+           AND m.received_at=c.received_at AND m.received_at=transaction_timestamp())
+           = cardinality(p_boxes)
+$$;
+SET LOCAL ROLE setjoin_worker;
+SELECT jsonb_build_array(:'recipient','outside@outside.test',upper(:'recipient')) AS env \gset
+SELECT throws_ok(format('SELECT pg_temp.submit_blind(%s,%s,%L,''empty'',''[]'')',:actor,:d,:'personal'),
+  'BZ301','Invalid envelope','empty envelope cannot create an empty owner submission');
+SELECT throws_ok(format($q$SELECT smtp_submit_resolved(%s,%s,'empty','<empty>',%L,'[]','[]',
+  'empty',NULL,NULL,'body',NULL,4,false,'[]','send_as',%L,%L,NULL)$q$,
+  :actor,:s,:'shared',:'shared',:'personal'),
+  'BZ301','Invalid envelope','empty envelope cannot create a delegated submission');
+SELECT throws_ok(format($q$SELECT smtp_submission_plan(%s,%s,%L,'owner',
+  (SELECT jsonb_agg('a@outside.test'::text) FROM generate_series(1,1001)))$q$,:actor,:d,:'personal'),
+  'BZ301','Invalid recipients','bound envelope ordinals before deduplication');
+SELECT throws_ok(format($q$SELECT smtp_submission_plan(%s,%s,%L,'owner',
+  jsonb_build_array(repeat('a',4097)||'@outside.test'))$q$,:actor,:d,:'personal'),
+  'BZ301','Invalid recipients','oversized recipient is rejected before expansion');
+SAVEPOINT reserve_only;
+SELECT smtp_submission_plan(:actor,:d,:'personal','owner',:'env') AS discovered \gset
+SELECT is(:'discovered'::jsonb->'envelope',:'env'::jsonb,'recipient ordinals survive target deduplication');
+SELECT is(ARRAY(SELECT (t->>'mailbox_id')::bigint FROM jsonb_array_elements(:'discovered'::jsonb->'targets') t),
+  ARRAY[:d,:r]::bigint[],'owner and local target appear once in ascending order');
+SELECT is(smtp_submission_plan(:reviewer,:r,:'recipient','owner',jsonb_build_array(:'personal'))->'targets',
+  :'discovered'::jsonb->'targets','reciprocal submissions have identical ordered targets');
+SAVEPOINT forged;
+SELECT set_config('app.smtp_submission_reservation',:'discovered',true),
+       set_config('app.smtp_submission_xid',pg_current_xact_id()::text,true);
+SELECT throws_ok(format('SELECT smtp_submission_assert_target(%s,%s)',:domain,:r),
+  '40001','Unreserved SMTP submission target','copied plan and current transaction ID cannot replace actual locks');
+ROLLBACK TO forged;
+SELECT is(smtp_submission_reserve(:actor,:d,:'personal','owner',:'env','mixed'),
+  :'discovered'::jsonb,'locked and read-only plans agree');
+SELECT lives_ok(format('SELECT smtp_submission_assert_target(%s,%s)',:domain,:r),
+  'recipient advisory lock is held before send');
+SELECT throws_ok(format('SELECT smtp_submission_assert_target(%s,%s)',:domain,:s),
+  '40001',NULL,'a grant on another mailbox does not reserve it');
+SELECT throws_ok(format('SELECT smtp_submission_assert_target(%s,%s)',:domain+1,:r),
+  '40001',NULL,'same mailbox with wrong tenant denied');
+SELECT throws_ok(format('SELECT pg_temp.submit_blind(%s,%s,%L,''substituted'',%L)',:actor,:d,:'personal',:'env'),
+  '40001',NULL,'raw reference cannot be substituted after admission');
+SAVEPOINT unexpected_proof;
+SELECT set_config('app.smtp_submission_verified',jsonb_build_object('1',repeat('ab',32))::text,true);
+SELECT throws_ok(format('SELECT pg_temp.submit_blind(%s,%s,%L,''mixed'',%L)',:actor,:d,:'personal',:'env'),
+  '40001','Unexpected SMTP submission verification','proof for another run cannot authorize an unfenced dispatch');
+ROLLBACK TO unexpected_proof;
+SELECT pg_temp.submit_blind(:actor,:d,:'personal','mixed',:'env') AS sent \gset
+SELECT ok((SELECT to_addrs='[]'::jsonb AND cc_addrs='[]'::jsonb AND jsonb_array_length(bcc_addrs)=2
+  FROM messages WHERE id=:sent AND mailbox_id=:d),'blind send stores empty visible arrays and two distinct Bcc recipients');
+SELECT ok(pg_temp.exact_writes(ARRAY[:d,:r]::bigint[]),'owner Sent and blind delivery each have one exact locator');
+SELECT is((SELECT count(*) FROM webhook_publications WHERE event_id LIKE 'mail-sent-'||:sent||'-%'),
+  3::bigint,'publication retains all three envelope ordinals');
+SELECT throws_ok(format('SELECT smtp_submission_assert_target(%s,%s)',:domain,:d),
+  '40001',NULL,'completed wrapper consumes its reservation even with locks still held');
+SELECT ok(NULLIF(current_setting('app.smtp_submission_verified',true),'') IS NULL
+  AND NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NULL,
+  'dispatch leaves no verification or active phase in the transaction');
+ROLLBACK TO reserve_only;
+
+SAVEPOINT quota;
+UPDATE mailboxes SET quota_bytes=1 WHERE id=:other_mb;
+SELECT throws_ok(format($q$SELECT pg_temp.submit_blind(%s,%s,%L,'quota',jsonb_build_array(%L::text,%L::text,
+  'ext@outside.test'))$q$,:actor,:d,:'personal',:'recipient',:'other_addr'),
+  'BZ001',NULL,'direct over-quota recipient aborts the whole envelope');
+SELECT ok(NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:r,:other_mb) AND raw_ref='quota')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='quota')
+  AND NOT EXISTS (SELECT FROM webhook_publications WHERE subject_mailbox_id=:d)
+  AND (SELECT bool_and(used_bytes=0 AND sending_sent_today=0) FROM mailboxes WHERE id IN (:d,:r,:other_mb)),
+  'no Sent, previously delivered recipient, queue, publication or quota charge survives rejection');
+INSERT INTO distribution_groups(mailbox_id) VALUES (:list_mb) RETURNING id AS quota_group \gset
+INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES (:quota_group,:r),(:quota_group,:other_mb);
+SELECT pg_temp.submit_blind(:actor,:d,:'personal','group-quota',jsonb_build_array(:'list_addr'));
+SELECT ok(pg_temp.exact_writes(ARRAY[:d,:r]::bigint[]) AND
+  NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:other_mb AND raw_ref='group-quota'),
+  'a group member BZ001 skips only that copy and its locator');
+ROLLBACK TO quota;
+
+SAVEPOINT routing;
+INSERT INTO aliases(mailbox_id,domain_id,email,bcc_send)
+  VALUES (:d,:domain,'submit-alias@mk.test',:'archive_addr'),(:r,:domain,'receive-alias@mk.test',NULL);
+UPDATE domains SET catch_all_mailbox_id=:other_mb WHERE id=:domain;
+SELECT smtp_submission_reserve(:actor,:d,'submit-alias@mk.test','owner',
+  '["receive-alias@mk.test","catch@mk.test"]','routed') AS routed \gset
+SELECT is(ARRAY(SELECT (t->>'mailbox_id')::bigint FROM jsonb_array_elements(:'routed'::jsonb->'targets') t),
+  ARRAY(SELECT id FROM mailboxes WHERE id IN (:d,:r,:archive,:other_mb) ORDER BY id),
+  'alias, auto-BCC and catch-all all contribute targets');
+UPDATE aliases SET bcc_send=:'recipient' WHERE mailbox_id=:d AND email='submit-alias@mk.test';
+SELECT throws_ok(format($q$SELECT pg_temp.submit_blind(%s,%s,'submit-alias@mk.test','routed',
+  '["receive-alias@mk.test","catch@mk.test"]')$q$,:actor,:d),
+  '40001',NULL,'changed route rejected even when destination is already reserved');
+ROLLBACK TO routing;
+
+SAVEPOINT fanout;
+INSERT INTO distribution_groups(mailbox_id) VALUES (:list_mb) RETURNING id AS grp \gset
+INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES (:grp,:r),(:grp,:archive);
+INSERT INTO vacation_settings(mailbox_id,enabled) VALUES (:r,true);
+INSERT INTO rules(mailbox_id,name,enabled,run_on,actions)
+  VALUES (:archive,'discard local copy',true,'server','[{"type":"discard"}]');
+SELECT smtp_submission_plan(:actor,:d,:'personal','owner',jsonb_build_array(:'list_addr')) AS fanout \gset
+SELECT ok(:'fanout'::jsonb->'targets' @> jsonb_build_array(jsonb_build_object('group_id',:grp))
+  AND :'fanout'::jsonb->'routes' @> jsonb_build_array(jsonb_build_object('mailbox_id',:d,'vacation',true)),
+  'group root and nested vacation destination discovered');
+SELECT pg_temp.submit_blind(:actor,:d,:'personal','fanout',jsonb_build_array(:'list_addr'));
+SELECT ok(pg_temp.exact_writes(ARRAY[:d,:d,:r,:r]::bigint[]) AND
+  NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:archive AND raw_ref='fanout'),
+  'discarded group copy omitted and both vacation copies captured');
+SELECT smtp_submission_reserve(:actor,:d,:'personal','owner',jsonb_build_array(:'list_addr'),'drift');
+SELECT set_config('app.smtp_submission_phase','dispatch',true);
+INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES (:grp,:other_mb);
+SELECT throws_ok(format($q$SELECT deliver('drift','<drift>',%L,NULL,%L,'[]','[]','[]',
+  'drift',NULL,NULL,'body',NULL,4,false,now(),'pass',NULL,NULL,0.0,NULL)$q$,:'personal',:'list_addr'),
+  '40001','Unreserved SMTP submission target','new member aborts fan-out through the group skip handler');
+ROLLBACK TO fanout;
+
+SAVEPOINT transport;
+INSERT INTO rules(name,is_transport_rule,enabled,run_on,actions)
+  VALUES ('transport destinations',true,true,'server',jsonb_build_array(
+    jsonb_build_object('type','redirect','params',jsonb_build_object('address',:'archive_addr')),
+    jsonb_build_object('type','bcc','params',jsonb_build_object('address',:'recipient')),
+    jsonb_build_object('type','forward_to','params',jsonb_build_object('address',:'other_addr'))));
+SELECT smtp_submission_plan(:actor,:d,:'personal','owner','["one@outside.test"]') AS transport \gset
+SELECT is(ARRAY(SELECT (t->>'mailbox_id')::bigint FROM jsonb_array_elements(:'transport'::jsonb->'targets') t),
+  ARRAY(SELECT id FROM mailboxes WHERE id IN (:d,:r,:archive) ORDER BY id),
+  'transport BCC and redirect are local candidates and queue-only forwarding is excluded');
+INSERT INTO rules(name,is_transport_rule,enabled,run_on,actions)
+  VALUES ('invalid transport',true,true,'server','[{"type":"bcc","params":{"address":"bad..local@outside.test"}}]');
+SELECT throws_ok(format($q$SELECT pg_temp.submit_blind(%s,%s,%L,'invalid-route','["one@outside.test"]')$q$,
+  :actor,:d,:'personal'),'BZ005','Invalid transport recipient',
+  'transport discovery applies the forwarding address validator');
+ROLLBACK TO transport;
+
+SAVEPOINT discard;
+INSERT INTO rules(name,is_transport_rule,enabled,run_on,actions)
+  VALUES ('discard submission',true,true,'server','[{"type":"discard"}]');
+SELECT pg_temp.submit_blind(:actor,:d,:'personal','discard',jsonb_build_array(:'recipient')) AS discarded \gset
+SELECT ok(current_setting('app.smtp_submission_creates')::jsonb='[]'::jsonb
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:r) AND raw_ref='discard')
+  AND (SELECT array_agg(op ORDER BY state_seq)=ARRAY['destroyed']::text[] FROM jmap_changes_journal
+       WHERE mailbox_id=:d AND datatype='email' AND entity_id=:discarded),
+  'an actual owner discard emits only destruction evidence and no surviving Create');
+ROLLBACK TO discard;
+
+SAVEPOINT delegated;
+SELECT mail_delegation_policy_set(:reviewer,:s,
+  '{"policy":"both","messageCopyForSentAsEnabled":true,"messageCopyForSendOnBehalfEnabled":true}',
+  'enable both shared Sent copy modes');
+SELECT grant_instance AS grant_id FROM mailbox_delegates
+  WHERE user_id=:actor AND mailbox_id=:s AND permission='send_as' \gset
+SELECT * FROM smtp_submit_resolved(:actor,:s,'both','<both>',:'shared','[]','[]',
+  'both',NULL,NULL,'body',NULL,4,false,jsonb_build_array(:'recipient'),'send_as',:'shared',:'personal',:'grant_id');
+SELECT ok(pg_temp.exact_writes(ARRAY[:s,:d,:r]::bigint[]),'both delegated Sent copies and delivery captured');
+SELECT ok((SELECT count(*)=2 AND bool_and(to_addrs='[]'::jsonb AND cc_addrs='[]'::jsonb
+    AND bcc_addrs=jsonb_build_array(jsonb_build_object('email',:'recipient')))
+    FROM messages WHERE mailbox_id IN (:s,:d) AND raw_ref='both'),
+  'both delegated copies preserve empty arrays and the blind recipient');
+SELECT mail_delegation_policy_set(:reviewer,:s,'delegate_only','test personal copy');
+SELECT * FROM smtp_submit_resolved(:actor,:s,'personal','<personal>',:'shared','[]','[]',
+  'personal',NULL,NULL,'body',NULL,4,false,jsonb_build_array(:'recipient'),'send_as',:'shared',:'personal',:'grant_id');
+SELECT ok(pg_temp.exact_writes(ARRAY[:d,:r]::bigint[]),'delegate-only omits the shared locator');
+SELECT mail_delegation_policy_set(:reviewer,:s,'shared_only','test shared copy');
+SELECT * FROM smtp_submit_resolved(:actor,:s,'shared','<shared>',:'personal','[]','[]',
+  'shared',NULL,NULL,'body',NULL,4,false,jsonb_build_array(:'recipient'),'send_on_behalf',:'shared',:'personal',NULL);
+SELECT ok(pg_temp.exact_writes(ARRAY[:s,:r]::bigint[]),'shared-only on-behalf delivery uses the wire From');
+SELECT smtp_submission_reserve(:actor,:s,:'shared','send_as',jsonb_build_array(:'recipient'),'stale');
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor AND permission='send_as';
+SELECT throws_ok(format($q$SELECT smtp_submit_resolved(%s,%s,'stale','<stale>',%L,'[]','[]',
+  'stale',NULL,NULL,'body',NULL,4,false,jsonb_build_array(%L::text),'send_as',%L,%L,%L)$q$,
+  :actor,:s,:'shared',:'recipient',:'shared',:'personal',:'grant_id'),
+  '40001','SMTP submission authority changed','revoked send-as cannot use an earlier reservation');
+ROLLBACK TO delegated;
+
+UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+  VALUES ('mail.external_send','SMTP review',1,'{"external":true}',true,
+    jsonb_build_object('kind','named','user_id',:reviewer));
+SELECT is(pg_temp.submit_blind(:actor,:d,:'personal','held',:'env'),NULL::bigint,
+  'approval hold retains nullable wrapper result');
+SELECT is(current_setting('app.smtp_submission_creates')::jsonb,'[]'::jsonb,'approval hold creates no locators');
+SELECT id AS req FROM approval_requests WHERE requester_user_id=:actor AND status='pending'
+  AND payload->>'p_raw_ref'='held' \gset
+SELECT ok((SELECT payload->'p_to_addrs'='[]'::jsonb AND payload->'p_cc_addrs'='[]'::jsonb
+  AND jsonb_array_length(payload->'p_bcc_addrs')=2 AND payload->'p_webhook_envelope_rcpts'=:'env'::jsonb
+  FROM approval_requests WHERE id=:req AND requester_user_id=:actor),
+  'hold captures empty arrays without losing envelope ordinals');
+SAVEPOINT protected;
+-- An orphan protected head must not look like an unfenced mailbox just
+-- because no progress entry was returned by the migration job query.
+INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status)
+  VALUES (:reviewer,'ews',:r,'completed') RETURNING id AS run \gset
+INSERT INTO ews_cutover_heads(run_id,tenant_id,mailbox_id,holder_id,fence_epoch,authority_epoch,version_sha256)
+  VALUES (:run,:domain,:r,:reviewer,1,1,sha256('version'));
+SELECT throws_ok(format('SELECT pg_temp.submit_blind(%s,%s,%L,''blocked'',jsonb_build_array(%L::text))',
+  :actor,:d,:'personal',:'recipient'),'40001','SMTP submission requires EWS verification',
+  'direct SQL wrapper refuses a protected recipient before creating Sent');
+SELECT throws_ok(format('SELECT pg_temp.submit_blind(%s,%s,%L,''reverse'',jsonb_build_array(%L::text))',
+  :reviewer,:r,:'recipient',:'personal'),'40001','SMTP submission requires EWS verification',
+  'direct SQL wrapper refuses a protected sender');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''approve'',''release'')',:req,:reviewer),
+  '40001','SMTP submission requires EWS verification','replay refuses unsupported fenced delivery');
+SELECT ok((SELECT status='pending' FROM approval_requests WHERE id=:req AND requester_user_id=:actor)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:r) AND raw_ref IN ('blocked','held')),
+  'fence refusal rolls back approval transition and all copies');
+-- Even with a matching job, source instance, advisory lock and version,
+-- an unsigned frozen checkpoint cannot admit a Create.
+INSERT INTO migration_source_instances(job_id,source_type,source_mailbox_key,selector_digest)
+  VALUES (:run,'ews','reservation-source',encode(sha256('selector'),'hex'));
+SELECT jsonb_build_object('run_id',:run,'tenant_id',:domain,'mailbox_id',:r,'holder_id',:reviewer) AS scope \gset
+UPDATE migration_jobs SET progress=jsonb_build_object('ewsFenceV2',jsonb_build_object(
+  'version',jsonb_build_object('scope',:'scope'::jsonb,'fence_epoch',1,
+    'sha256',(SELECT jsonb_agg(get_byte(sha256('version'),n) ORDER BY n) FROM generate_series(0,31) n)),
+  'checkpoint',jsonb_build_object('scope',:'scope'::jsonb,'fence_epoch',1,'authority_epoch',1,
+    'head',NULL,'frozen_at_unix',1)))
+  WHERE id=:run AND user_id=:reviewer AND target_mailbox_id=:r;
+SELECT smtp_submission_reserve(:actor,:d,:'personal','owner',:'env','frozen');
+SELECT set_config('app.smtp_submission_verified',jsonb_build_object(:run,encode(sha256('version'),'hex'))::text,true);
+SELECT throws_ok(format('SELECT pg_temp.submit_blind(%s,%s,%L,''frozen'',%L)',:actor,:d,:'personal',:'env'),
+  '40001','Unverified SMTP submission fence','matching version alone cannot admit a frozen mailbox');
+-- Exercise the SQL side of the handoff without granting a write or
+-- manufacturing trusted signatures. Live SMTP restores signed checkpoints.
+UPDATE ews_cutover_heads SET journal_sha256=sha256('anchor'),signed_evidence='opaque'::bytea
+  WHERE run_id=:run AND tenant_id=:domain AND mailbox_id=:r AND holder_id=:reviewer;
+UPDATE migration_jobs SET progress=jsonb_set(progress,'{ewsFenceV2,checkpoint}',
+  jsonb_build_object('scope',:'scope'::jsonb,'fence_epoch',1,'authority_epoch',1,
+    'frozen_at_unix',NULL,'cutover_at_unix',2,'source_frozen_at_unix',1,'rolled_back_at_unix',NULL,
+    'head',jsonb_build_object('sequence',0,'sha256',
+      (SELECT jsonb_agg(get_byte(sha256('anchor'),n) ORDER BY n) FROM generate_series(0,31) n))))
+  WHERE id=:run AND user_id=:reviewer AND target_mailbox_id=:r;
+SELECT format('SELECT pg_temp.submit_blind(%s,%s,%L,''frozen'',%L)',:actor,:d,:'personal',:'env') AS dispatch \gset
+SAVEPOINT proofs;
+SELECT set_config('app.smtp_submission_verified','',true);
+SELECT throws_ok(:'dispatch','40001','Unverified SMTP submission fence','missing proof rejects a reserved run');
+SELECT set_config('app.smtp_submission_verified','{',true);
+SELECT throws_ok(:'dispatch','40001','Unverified SMTP submission fence','malformed proof is a temporary refusal');
+SELECT set_config('app.smtp_submission_verified',jsonb_build_object(:run,repeat('cd',32))::text,true);
+SELECT throws_ok(:'dispatch','40001','Unverified SMTP submission fence','stale version cannot authorize the latest run');
+ROLLBACK TO proofs;
+UPDATE ews_cutover_heads SET journal_sha256=NULL
+  WHERE run_id=:run AND tenant_id=:domain AND mailbox_id=:r AND holder_id=:reviewer;
+SELECT throws_ok(:'dispatch','40001','Unverified SMTP submission fence','a sequence-zero anchor needs a digest');
+UPDATE ews_cutover_heads SET journal_sha256=sha256('other')
+  WHERE run_id=:run AND tenant_id=:domain AND mailbox_id=:r AND holder_id=:reviewer;
+SELECT throws_ok(:'dispatch','40001','Unverified SMTP submission fence','mismatched anchor digest refuses dispatch');
+UPDATE ews_cutover_heads SET journal_sequence=4294967295,journal_sha256=sha256('anchor')
+  WHERE run_id=:run AND tenant_id=:domain AND mailbox_id=:r AND holder_id=:reviewer;
+UPDATE migration_jobs SET progress=jsonb_set(progress,'{ewsFenceV2,checkpoint,head,sequence}','4294967295')
+  WHERE id=:run AND user_id=:reviewer AND target_mailbox_id=:r;
+SELECT throws_ok(:'dispatch','40001','Unverified SMTP submission fence','exhausted journal cannot accept a Create');
+SELECT ok(NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:r) AND raw_ref='frozen')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='frozen')
+  AND NOT EXISTS (SELECT FROM approval_requests WHERE requester_user_id=:actor AND payload->>'p_raw_ref'='frozen'),
+  'failed proofs leave no messages, queue rows or pending holds');
+ROLLBACK TO protected;
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','release'),'applied',
+  'unfenced replay succeeds after rollback');
+SELECT ok(pg_temp.exact_writes(ARRAY[:d,:r]::bigint[]) AND
+  (SELECT to_addrs='[]'::jsonb AND cc_addrs='[]'::jsonb AND jsonb_array_length(bcc_addrs)=2
+    FROM messages WHERE mailbox_id=:d AND raw_ref='held'),
+  'approved blind replay restores empty arrays and complete write locators');
+SELECT * FROM finish();
+ROLLBACK;

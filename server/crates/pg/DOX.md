@@ -95,6 +95,13 @@ PgBouncer tracks `TimeZone` across transactions by default.
     session advisory lock on a dedicated worker backend. `workers::DirectListener`
     takes the separate direct DSN for LISTEN.
 
+After [SMTP submission reservation](../protocols/smtp/DOX.md#v036-submission-reservation-and-ews-evidence),
+`WorkerTx::set_smtp_submission_verified` hands the restored run versions to
+one dispatch on that same worker transaction. It requires a fresh reservation
+and refuses read-only transactions or a second pending proof. The fixed setting
+uses transaction-local scope. Caller SQL cannot set it. The
+[single-connection tests](tests/db_scope.rs) check both commit and rollback.
+
 ## Disaster recovery (#355)
 
 The operator restore connection accepts the already separated password in driver

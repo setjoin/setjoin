@@ -78,10 +78,20 @@ struct SignedEvidence {
     evidence_sha256: Sha256Digest,
 }
 
-struct LockedFence {
+pub(super) struct LockedFence {
     fence: MailboxFence,
     properties: Sha256Digest,
     rollback_until: u64,
+}
+
+fn writable_head(head: Option<JournalHead>) -> bool {
+    head.is_some_and(|h| h.sequence < u32::MAX && h.sha256 != [0; 32])
+}
+
+impl LockedFence {
+    pub(super) fn submission_version(&self) -> Result<FenceVersion, Failure> {
+        self.fence.version().map_err(|_| Failure::Fence)
+    }
 }
 
 fn restore(
@@ -231,14 +241,24 @@ async fn load_journal(tx: &mut WorkerTx, scope: FenceScope) -> Result<Vec<Journa
         .collect()
 }
 
+/// Live bindings from the reserved routing plan, independent of the EWS evidence.
+#[derive(serde::Deserialize)]
+pub(super) struct EwsTarget {
+    pub mailbox_id: i64,
+    pub tenant_id: i64,
+    // Shared mailboxes may have a null holder. An omitted binding is malformed.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub user_id: Option<i64>,
+}
+
 // Never filter out malformed jobs in the discovery query. Compare both
 // histories before choosing the newest run, including heads missing progress.
-async fn lock_ews_targets(
+pub(super) async fn lock_ews_targets(
     tx: &mut WorkerTx,
-    plan: &Plan,
+    targets: &BTreeMap<i64, EwsTarget>,
     keys: Option<&dyn EwsApproverKeys>,
 ) -> Result<BTreeMap<i64, LockedFence>, Failure> {
-    let ids: Vec<_> = plan.targets.keys().copied().collect();
+    let ids: Vec<_> = targets.keys().copied().collect();
     let jobs = tx.query(
         "SELECT j.id,j.target_mailbox_id,j.user_id,(j.progress->'ewsFenceV2')::text,
                 j.source_type='ews' AND j.status='completed' AND pg_catalog.jsonb_typeof(j.progress)='object'
@@ -272,12 +292,12 @@ async fn lock_ews_targets(
     let mut latest = BTreeMap::new();
     for (((job, head), source), run) in jobs.iter().zip(&heads).zip(&sources).zip(runs) {
         let id = job.try_get::<_, i64>(1).map_err(|_| Failure::Fence)?;
-        let target = plan.targets.get(&id).ok_or(Failure::Fence)?;
-        let holder = target.user.ok_or(Failure::Fence)?;
+        let target = targets.get(&id).ok_or(Failure::Fence)?;
+        let holder = target.user_id.ok_or(Failure::Fence)?;
         let scope = FenceScope {
             run_id: run,
             mailbox_id: id,
-            tenant_id: target.tenant,
+            tenant_id: target.tenant_id,
             holder_id: holder,
         };
         if job.try_get::<_, i64>(2).ok() != Some(holder)
@@ -285,7 +305,7 @@ async fn lock_ews_targets(
             || source.try_get::<_, i64>(0).ok() != Some(run)
             || head.try_get::<_, i64>(0).ok() != Some(run)
             || head.try_get::<_, i64>(1).ok() != Some(id)
-            || head.try_get::<_, i64>(2).ok() != Some(target.tenant)
+            || head.try_get::<_, i64>(2).ok() != Some(target.tenant_id)
             || head.try_get::<_, i64>(3).ok() != Some(holder)
             || head.try_get::<_, bool>(10).ok() != Some(true)
         {
@@ -340,6 +360,11 @@ async fn lock_ews_targets(
     for (id, (saved, expected, evidence)) in latest {
         let evidence = evidence.ok_or(Failure::Fence)?;
         let keys = keys.ok_or(Failure::Fence)?;
+        // A signed cutover starts at zero with a real digest. Do not load
+        // the journal when even one Create could not fit the sequence.
+        if !writable_head(saved.checkpoint.head) {
+            return Err(Failure::Fence);
+        }
         let records = load_journal(tx, expected.scope).await?;
         let now = jiff::Timestamp::now()
             .as_second()
@@ -734,7 +759,7 @@ async fn verify_copies(tx: &mut WorkerTx, proofs: &[CopyProof<'_>]) -> Result<()
 // microsecond precision. The image covers the actual post-rule, post-quarantine
 // row plus sorted tags and attachments. Binary record serialization avoids
 // session timestamp formatting and JSON key-order differences.
-async fn append_ews_write_in_tx(
+pub(super) async fn append_ews_write_in_tx(
     tx: &mut WorkerTx,
     locked: &mut LockedFence,
     message_id: i64,
@@ -837,6 +862,23 @@ async fn append_ews_write_in_tx(
     Ok(())
 }
 
+/// Include nested vacation sends and all Sent copies. This independent read
+/// must stay scoped to the mailboxes reserved before the first mutation.
+pub(super) async fn surviving_messages(
+    tx: &mut WorkerTx,
+    ids: &[i64],
+) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
+    tx.query(
+        "SELECT m.mailbox_id,m.id,pg_catalog.to_jsonb(m.received_at)#>>'{}',m.raw_ref
+         FROM public.messages m WHERE m.mailbox_id=ANY($1)
+           AND m.received_at=pg_catalog.transaction_timestamp()
+           AND pg_catalog.pg_xact_status(m.xmin::text::xid8) IN ('in progress','subcommitted')
+         ORDER BY m.mailbox_id,m.id,m.received_at",
+        &[(&ids, Type::INT8_ARRAY)],
+    )
+    .await
+}
+
 async fn journal_survivors(
     tx: &mut WorkerTx,
     plan: &Plan,
@@ -844,17 +886,7 @@ async fn journal_survivors(
     proofs: &[CopyProof<'_>],
 ) -> Result<(), Failure> {
     let ids: Vec<_> = plan.targets.keys().copied().collect();
-    // Also account for local vacation sends (including the Sent copy), which
-    // are nested send() effects rather than inbound publication subjects.
-    let rows = tx
-        .query(
-            "SELECT m.mailbox_id,m.id,pg_catalog.to_jsonb(m.received_at)#>>'{}',m.raw_ref
-         FROM public.messages m WHERE m.mailbox_id=ANY($1)
-           AND m.received_at=pg_catalog.transaction_timestamp()
-           AND pg_catalog.pg_xact_status(m.xmin::text::xid8) IN ('in progress','subcommitted')
-         ORDER BY m.mailbox_id,m.id,m.received_at",
-            &[(&ids, Type::INT8_ARRAY)],
-        )
+    let rows = surviving_messages(tx, &ids)
         .await
         .map_err(Failure::Database)?;
     let mut pending = proofs
@@ -1181,7 +1213,19 @@ impl Delivery {
         if initial != plan(tx, prepared, self.features.vacation).await? {
             return Err(Failure::Changed);
         }
-        let mut fences = lock_ews_targets(tx, &initial, self.ews_keys.as_deref()).await?;
+        let targets = initial
+            .targets
+            .values()
+            .map(|t| {
+                let target = EwsTarget {
+                    mailbox_id: t.mailbox,
+                    tenant_id: t.tenant,
+                    user_id: t.user,
+                };
+                (t.mailbox, target)
+            })
+            .collect();
+        let mut fences = lock_ews_targets(tx, &targets, self.ews_keys.as_deref()).await?;
         for (guc, skip) in skip_guc_updates(&self.features) {
             tx.set_skip_guc(guc, skip)
                 .await
@@ -1671,6 +1715,7 @@ fn crypto_type(ct: &str) -> &'static str {
     }
     "none"
 }
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum Failure {
     InvalidHeaders,
     GroupRejected,
@@ -1843,6 +1888,22 @@ mod tests {
     }
 
     #[test]
+    fn smtp_create_requires_a_checkpoint_and_sequence_capacity() {
+        let head = |sequence| JournalHead {
+            sequence,
+            sha256: [1; 32],
+        };
+        assert!(writable_head(Some(head(0))));
+        assert!(writable_head(Some(head(u32::MAX - 1))));
+        assert!(!writable_head(Some(head(u32::MAX))));
+        assert!(!writable_head(None));
+        assert!(!writable_head(Some(JournalHead {
+            sequence: 0,
+            sha256: [0; 32],
+        })));
+    }
+
+    #[test]
     fn signed_replay_requires_independent_keys_and_current_head() {
         use ring::signature::{Ed25519KeyPair, KeyPair};
         struct Keys([(ActorId, [u8; 32]); 2]);
@@ -1911,6 +1972,16 @@ mod tests {
                        "signature":receipt.release_signature.as_slice()}
         })).unwrap();
         let old = fence.version().unwrap();
+        let anchor = StoredFence {
+            checkpoint: fence.checkpoint(),
+            version: old,
+            properties: [3; 32],
+        };
+        let head = anchor.checkpoint.head.unwrap();
+        assert_eq!(head.sequence, 0);
+        assert_ne!(head.sha256, [0; 32]);
+        let first = restore(anchor, old, &envelope, &keys, &[], 102).unwrap();
+        assert_eq!(first.submission_version().unwrap(), old);
         for n in [1, 2] {
             let write = TargetWrite {
                 protocol: Protocol::Smtp,
@@ -1936,7 +2007,30 @@ mod tests {
             properties: [3; 32],
         };
         let records = fence.records();
-        assert!(restore(saved(), latest, &envelope, &keys, records, 102).is_ok());
+        let mut restored = restore(saved(), latest, &envelope, &keys, records, 102)
+            .unwrap()
+            .fence;
+        // A nested copy must consume the same signed budget as the first
+        // submission copy. An unsupported update must never advance the head.
+        let create = TargetWrite {
+            operation_id: [3; 16],
+            object_id: [3; 16],
+            ..records[0].write
+        };
+        let update = TargetWrite {
+            before: Some([2; 32]),
+            ..create
+        };
+        assert!(restored.append(latest, update).is_err());
+        assert_eq!(restored.append(latest, create).unwrap().sequence, 3);
+        let next = restored.version().unwrap();
+        let extra = TargetWrite {
+            operation_id: [4; 16],
+            object_id: [4; 16],
+            ..create
+        };
+        assert!(restored.append(next, extra).is_err());
+        assert_eq!(restored.version().unwrap(), next);
         assert!(restore(saved(), old, &envelope, &keys, records, 102).is_err());
         assert!(restore(saved(), latest, &envelope, &keys, &records[1..], 102).is_err());
         assert!(restore(saved(), latest, &envelope, &keys, records, 200).is_err());
