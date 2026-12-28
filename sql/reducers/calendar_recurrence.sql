@@ -13,15 +13,16 @@
 --                           occurrence instead: exdate still gains the slot, but no
 --                           override row is created/kept.
 --   p_scope = 'following' → UNTIL-split the master at (p_recurrence_id - 1s) and create a
---                           new master starting at p_recurrence_id carrying the patch.
+--                           new master carrying the patch and the original UNTIL
+--                           or remaining COUNT, including the split occurrence.
 --                           {"excluded":true} truncates the master's rrule the same way
 --                           but creates no tail master, and drops any detached
 --                           occurrences/exdates at or after the cut (they no longer
 --                           belong to any recurrence).
 --   p_scope = 'series'    → patch the master row in place. {"excluded":true} destroys
---                           the whole series (master + all override siblings) — the
---                           same orphan-free cleanup jmap_calendar_event_set_destroy
---                           performs for a direct destroy of a recurring master.
+--                           the whole series (master + all override siblings) and
+--                           returns an organizer CANCEL without RECURRENCE-ID
+--                           when there are attendees to notify.
 --
 -- Shared edits require a live explicit grant on this calendar and a verified
 -- primary actor. Only inbound workers can supply organizer sequence numbers.
@@ -50,6 +51,8 @@ DECLARE
   v_calendar_id BIGINT;
   v_new_id      BIGINT;
   v_new_rrule   TEXT;
+  v_tail_rrule  TEXT;
+  v_remaining   INTEGER;
   v_new_state   BIGINT;
   v_excluded    BOOLEAN;
   v_event_name  TEXT := 'event_updated';
@@ -293,12 +296,28 @@ BEGIN
     END IF;
 
   ELSIF p_scope = 'following' THEN
-    -- UNTIL-split the master one second before the chosen occurrence. Strip any
-    -- existing UNTIL/COUNT first — appending onto a master that was already split
-    -- (or created with COUNT=) would otherwise yield an invalid RRULE carrying
-    -- both COUNT and UNTIL.
-    v_new_rrule := regexp_replace(v_master.rrule, ';?(UNTIL|COUNT)=[^;]*', '', 'g');
-    v_new_rrule := trim(both ';' from v_new_rrule) || ';UNTIL=' ||
+    -- Only the head gets a new UNTIL. Match whole parts in any order, as
+    -- expand_recurrence_tz accepts mixed case and an optional RRULE: prefix.
+    v_tail_rrule := v_master.rrule;
+    SELECT string_agg(btrim(part), ';' ORDER BY ord)
+             FILTER (WHERE btrim(part) <> '' AND btrim(part) !~* '^(UNTIL|COUNT)='),
+           max(substring(upper(btrim(part)) FROM '^COUNT=(.+)$')::integer)
+      INTO v_new_rrule, v_remaining
+      FROM unnest(string_to_array(regexp_replace(btrim(v_master.rrule), '^RRULE:', '', 'i'), ';'))
+           WITH ORDINALITY AS parts(part, ord);
+
+    IF NOT v_excluded AND v_remaining IS NOT NULL THEN
+      -- COUNT applies to generated slots before EXDATE and independently of
+      -- RDATE. The exclusive range end leaves the split slot in the tail.
+      SELECT v_remaining - count(*) INTO v_remaining
+        FROM public.expand_recurrence_tz(v_master.start_at, v_master.end_at, v_master.rrule,
+          v_master.start_at, p_recurrence_id, v_master.timezone);
+      IF v_remaining <= 0 THEN
+        RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'No remaining recurrence slots');
+      END IF;
+      v_tail_rrule := v_new_rrule || ';COUNT=' || v_remaining;
+    END IF;
+    v_new_rrule := v_new_rrule || ';UNTIL=' ||
       to_char((p_recurrence_id - INTERVAL '1 second') AT TIME ZONE 'UTC', 'YYYYMMDD"T"HH24MISS"Z"');
 
     UPDATE public.calendar_events
@@ -323,12 +342,6 @@ BEGIN
       v_new_id := p_master_id;
       v_event_name := 'event_destroyed';
     ELSE
-      -- New (tail) master from the split point with the original recurrence rule +
-      -- patch. Strip any stale UNTIL/COUNT the OLD master's rrule already carried
-      -- (e.g. a previous split) rather than copying it verbatim onto the tail —
-      -- ponytail: COUNT-remainder recomputation is deliberately not attempted
-      -- (Open Decision 9); the tail master runs unbounded (no COUNT/UNTIL) until a
-      -- later edit sets one explicitly.
       v_new_uid := gen_random_uuid()::TEXT;
 
       INSERT INTO public.calendar_events (
@@ -355,7 +368,7 @@ BEGIN
         v_master.meeting_url,
         v_master.organizer_email,
         v_master.organizer_name,
-        trim(both ';' from regexp_replace(v_master.rrule, ';?(UNTIL|COUNT)=[^;]*', '', 'g')),
+        v_tail_rrule,
         NULL,
         generate_etag(),
         1
@@ -381,9 +394,8 @@ BEGIN
 
   ELSE  -- 'series'
     IF v_excluded THEN
-      -- Delete the whole series: master + every detached override sibling
-      -- (the same orphan-free cleanup jmap_calendar_event_set_destroy performs).
-      DELETE FROM public.calendar_events WHERE calendar_id = v_calendar_id AND uid = v_master.uid;
+      -- Keep the locked series until we have read its roster and revisions.
+      v_next := v_master;
       v_new_id := p_master_id;
       v_event_name := 'event_destroyed';
     ELSE
@@ -412,7 +424,7 @@ BEGIN
   END IF;
 
   -- Normal JMAP creation may store a roster without is_meeting or organizer.
-  IF p_scope = 'this' AND NOT p_suppress_invite THEN
+  IF NOT p_suppress_invite AND (p_scope = 'this' OR (p_scope = 'series' AND v_excluded)) THEN
     IF v_master.organizer_email IS NULL THEN
       SELECT email, display_name INTO v_master.organizer_email, v_master.organizer_name
       FROM public.mailboxes WHERE id = v_owner_mbox;
@@ -423,9 +435,24 @@ BEGIN
     )) INTO v_attendees
     FROM public.event_attendees ea
     WHERE ea.event_id = v_master.id AND ea.role != 'resource'
-      AND lower(ea.email) <> lower(v_master.organizer_email);
+      AND lower(ea.email) <> lower(v_master.organizer_email)
+      -- Removing an attendee's local copy must never cancel the meeting.
+      AND (p_scope = 'this' OR EXISTS (
+        SELECT 1 FROM public.resolve_identity(v_master.organizer_email) ri
+         WHERE ri.primary_mailbox = v_owner_mbox));
 
     IF v_attendees IS NOT NULL AND jsonb_array_length(v_attendees) > 0 THEN
+      IF p_scope = 'series' THEN
+        -- A detached instance can have a newer SEQUENCE than the master.
+        SELECT max(ce.sequence) INTO v_next_seq
+          FROM public.calendar_events ce
+         WHERE ce.calendar_id = v_calendar_id AND ce.uid = v_master.uid;
+        IF v_next_seq >= 2147483647 THEN
+          RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'Sequence exhausted');
+        END IF;
+        v_next_seq := v_next_seq + 1;
+      END IF;
+
       v_invite_payload := jsonb_build_object(
         'eventId', v_new_id::TEXT,
         'calendarId', v_calendar_id::text,
@@ -444,10 +471,18 @@ BEGIN
         'sequence', v_next_seq,
         'rrule', NULL,
         'attendees', v_attendees,
-        'recurrenceId', to_char(p_recurrence_id AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
         'method', CASE WHEN v_excluded THEN 'CANCEL' ELSE 'REQUEST' END
       );
+      IF p_scope = 'this' THEN
+        v_invite_payload := v_invite_payload || jsonb_build_object(
+          'recurrenceId', to_char(p_recurrence_id AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+      END IF;
     END IF;
+  END IF;
+
+  IF p_scope = 'series' AND v_excluded THEN
+    -- Deleting the master cascades to its attendees. Remove all overrides too.
+    DELETE FROM public.calendar_events WHERE calendar_id = v_calendar_id AND uid = v_master.uid;
   END IF;
 
   IF v_sent_by IS NOT NULL AND NOT v_excluded THEN
