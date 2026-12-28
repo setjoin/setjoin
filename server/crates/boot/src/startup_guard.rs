@@ -4,7 +4,7 @@ use setjoin_pg::workers::DirectListener;
 use setjoin_schema::LedgerError;
 use std::ffi::OsString;
 
-pub(super) const OWNER_FORBIDDEN: &str = "DB_OWNER_DSN must be absent from runtime units";
+const OWNER_FORBIDDEN: &str = "DB_OWNER_DSN must be absent from runtime units";
 
 pub(super) struct RuntimeDatabase {
     pub app: String,

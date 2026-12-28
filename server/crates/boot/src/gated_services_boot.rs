@@ -7,16 +7,12 @@
 //! the HTTPS listener, authority, production backend and policy gate, and
 //! enforces CompanyTx and per-domain authorization on each request.
 
-use crate::{startup_guard::OWNER_FORBIDDEN, Subsystems};
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 
-const PROTOCOLS: &str = "SETJOIN_EXCHANGE_PROTOCOLS";
-const ALLOW_EAS: &str = "SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_EAS";
-const ALLOW_OAB: &str = "SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_OAB";
+const OWNER_FORBIDDEN: &str = "DB_OWNER_DSN must be absent from runtime units";
 
-/// Only explicit protocol selection can request EAS or OAB. Preserve absence
-/// separately from an empty setting.
+/// An absent SETJOIN_EXCHANGE_PROTOCOLS selects no protocols. Each qualification
+/// setting applies only when its protocol is explicitly selected.
 #[derive(Clone, Copy, Default)]
 pub struct Flags<'a> {
     pub exchange_protocols: Option<&'a str>,
@@ -89,16 +85,16 @@ pub fn validate(flags: Flags<'_>, bindings: Bindings) -> Result<Admission, &'sta
     }
     let eas = protocols.contains("eas");
     let oab = protocols.contains("oab");
-    if flags.allow_qualification_eas != eas.then_some("1") {
-        return Err("select eas and SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_EAS=1 together");
+    if eas && flags.allow_qualification_eas != Some("1") {
+        return Err("eas requires SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_EAS=1");
     }
-    if flags.allow_qualification_oab != oab.then_some("1") {
-        return Err("select oab and SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_OAB=1 together");
+    if oab && flags.allow_qualification_oab != Some("1") {
+        return Err("oab requires SETJOIN_EXCHANGE_ALLOW_QUALIFICATION_OAB=1");
     }
     if flags.erp_routes && !bindings.erp_rollout_approved {
         return Err("ERP routes require explicit rollout approval");
     }
-    if eas || oab || flags.erp_routes {
+    if !protocols.is_empty() || flags.erp_routes {
         if !bindings.http_enabled || !bindings.request_pool_configured {
             return Err("gated routes require HTTP and the request database pool");
         }
@@ -134,69 +130,6 @@ pub fn validate(flags: Flags<'_>, bindings: Bindings) -> Result<Admission, &'sta
     })
 }
 
-pub(super) fn check_exchange_env(subsystems: Subsystems) -> Result<(), &'static str> {
-    check_exchange(subsystems, |key| std::env::var_os(key))
-}
-
-// Run before either bare-boot shortcut. The legacy subsystem path retains
-// its separate maintenance contract when no Exchange settings are present.
-fn check_exchange(
-    subsystems: Subsystems,
-    read: impl Fn(&str) -> Option<OsString>,
-) -> Result<(), &'static str> {
-    let protocols = read(PROTOCOLS);
-    let eas = read(ALLOW_EAS);
-    let oab = read(ALLOW_OAB);
-    if protocols.is_none() && eas.is_none() && oab.is_none() {
-        return Ok(());
-    }
-    if read("DB_OWNER_DSN").is_some() {
-        return Err(OWNER_FORBIDDEN);
-    }
-    let decode = |value: Option<OsString>| {
-        value
-            .map(OsString::into_string)
-            .transpose()
-            .map_err(|_| "Exchange settings must be valid UTF-8")
-    };
-    let protocols = decode(protocols)?;
-    let eas = decode(eas)?;
-    let oab = decode(oab)?;
-    let flags = Flags {
-        exchange_protocols: protocols.as_deref(),
-        allow_qualification_eas: eas.as_deref(),
-        allow_qualification_oab: oab.as_deref(),
-        ..Flags::default()
-    };
-    let bindings = Bindings {
-        http_enabled: subsystems.http,
-        request_pool_configured: configured(read("DB_DSN")),
-        tls_key_bound: tls_pair_bound(read),
-        ..Bindings::default()
-    };
-    validate(flags, bindings).map(|_| ())
-}
-
-fn configured(value: Option<OsString>) -> bool {
-    value
-        .as_deref()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| !s.trim().is_empty())
-}
-
-// HostConfig can publish both spellings of a pair. Require them to agree
-// and never splice primary and fallback settings. TLS loads and verifies PEM.
-fn tls_pair_bound(read: impl Fn(&str) -> Option<OsString>) -> bool {
-    let primary = (read("TLS_CERT"), read("TLS_KEY"));
-    let fallback = (read("TLS_CERT_FILE"), read("TLS_KEY_FILE"));
-    let (cert, key) = match (primary, fallback) {
-        ((None, None), pair) | (pair, (None, None)) => pair,
-        (pair, alias) if pair == alias => pair,
-        _ => return false,
-    };
-    configured(cert) && configured(key)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,11 +159,12 @@ mod tests {
     }
 
     #[test]
-    fn bindings_never_enable_services() {
+    fn bindings_and_qualification_flags_never_select_services() {
         for bindings in [Bindings::default(), READY] {
-            for exchange_protocols in [None, Some("autodiscover,ews,mapi_http")] {
+            for value in [None, Some("0"), Some(""), Some("1")] {
                 let flags = Flags {
-                    exchange_protocols,
+                    allow_qualification_eas: value,
+                    allow_qualification_oab: value,
                     ..Flags::default()
                 };
                 assert_eq!(validate(flags, bindings), Ok(Admission::default()));
@@ -240,11 +174,12 @@ mod tests {
 
     #[test]
     fn exchange_requires_exact_independent_opt_ins() {
-        for (protocols, expected_eas, expected_oab) in [
-            (None, None, None),
-            (Some("eas"), Some("1"), None),
-            (Some("oab"), None, Some("1")),
-            (Some(" oab , eas "), Some("1"), Some("1")),
+        for (protocols, eas, oab) in [
+            (None, false, false),
+            (Some("autodiscover,ews,mapi_http"), false, false),
+            (Some("eas"), true, false),
+            (Some("oab"), false, true),
+            (Some(" oab , eas "), true, true),
         ] {
             let values = [
                 None,
@@ -266,14 +201,14 @@ mod tests {
                         ..Flags::default()
                     };
                     let result = validate(flags, READY);
-                    if (allow_qualification_eas, allow_qualification_oab)
-                        == (expected_eas, expected_oab)
+                    if (!eas || allow_qualification_eas == Some("1"))
+                        && (!oab || allow_qualification_oab == Some("1"))
                     {
                         assert_eq!(
                             result,
                             Ok(Admission {
-                                eas: expected_eas.is_some(),
-                                oab: expected_oab.is_some(),
+                                eas,
+                                oab,
                                 ..Admission::default()
                             })
                         );
@@ -324,6 +259,18 @@ mod tests {
     #[test]
     fn every_gated_route_requires_http_pool_and_tls_binding() {
         for flags in [
+            Flags {
+                exchange_protocols: Some("autodiscover"),
+                ..Flags::default()
+            },
+            Flags {
+                exchange_protocols: Some("ews"),
+                ..Flags::default()
+            },
+            Flags {
+                exchange_protocols: Some("mapi_http"),
+                ..Flags::default()
+            },
             Flags {
                 exchange_protocols: Some("eas"),
                 allow_qualification_eas: Some("1"),
@@ -467,76 +414,5 @@ mod tests {
             assert_eq!(validate(flags, READY), Ok(expected));
         }
         assert_eq!(validate(Flags::default(), owner), Err(OWNER_FORBIDDEN));
-    }
-
-    #[test]
-    fn tls_aliases_must_agree_and_bind_nonblank_values() {
-        for (alias, expected) in [("key", true), ("other", false), ("", false), ("  ", false)] {
-            let bound = tls_pair_bound(|name| match name {
-                "TLS_CERT" | "TLS_CERT_FILE" => Some("cert".into()),
-                "TLS_KEY" => Some("key".into()),
-                "TLS_KEY_FILE" => Some(alias.into()),
-                _ => None,
-            });
-            assert_eq!(bound, expected);
-        }
-        for value in ["", " ", "\t"] {
-            assert!(!tls_pair_bound(|_| Some(value.into())));
-        }
-    }
-
-    #[test]
-    fn environment_checks_run_before_bare_boot_and_do_not_mix_tls_pairs() {
-        assert_eq!(check_exchange(Subsystems::NONE, |_| None), Ok(()));
-        let check = |subsystems, names: &[&str]| {
-            check_exchange(subsystems, |key| match key {
-                PROTOCOLS => Some("oab".into()),
-                ALLOW_OAB => Some("1".into()),
-                "DB_OWNER_DSN" if names.contains(&key) => Some(OsString::new()),
-                _ => names.contains(&key).then(|| OsString::from(key)),
-            })
-        };
-        let primary = ["DB_DSN", "TLS_CERT", "TLS_KEY"];
-        let fallback = ["DB_DSN", "TLS_CERT_FILE", "TLS_KEY_FILE"];
-        assert_eq!(check(Subsystems::ALL, &primary), Ok(()));
-        assert_eq!(check(Subsystems::ALL, &fallback), Ok(()));
-        assert!(check(Subsystems::NONE, &primary).is_err());
-        assert_eq!(
-            check(Subsystems::ALL, &["DB_OWNER_DSN"]),
-            Err(OWNER_FORBIDDEN)
-        );
-        for names in [
-            &["TLS_CERT", "TLS_KEY"][..],
-            &["DB_DSN", "TLS_CERT"],
-            &["DB_DSN", "TLS_KEY"],
-            &["DB_DSN", "TLS_CERT", "TLS_KEY_FILE"],
-            &["DB_DSN", "TLS_CERT_FILE", "TLS_KEY_FILE", "TLS_KEY"],
-        ] {
-            assert!(check(Subsystems::ALL, names).is_err());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_unicode_is_never_treated_as_absent() {
-        use std::os::unix::ffi::OsStringExt;
-        for name in [
-            PROTOCOLS,
-            ALLOW_EAS,
-            ALLOW_OAB,
-            "DB_OWNER_DSN",
-            "DB_DSN",
-            "TLS_KEY",
-            "TLS_CERT",
-        ] {
-            let result = check_exchange(Subsystems::ALL, |key| match key {
-                k if k == name => Some(OsString::from_vec(vec![255])),
-                PROTOCOLS => Some("eas".into()),
-                ALLOW_EAS => Some("1".into()),
-                "TLS_KEY" | "TLS_CERT" | "DB_DSN" => Some(key.into()),
-                _ => None,
-            });
-            assert!(result.is_err());
-        }
     }
 }
