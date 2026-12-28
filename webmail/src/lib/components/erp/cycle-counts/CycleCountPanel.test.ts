@@ -70,11 +70,13 @@ function expectEmptyDraft() {
 describe('warehouse cycle count', () => {
 	it('renders nothing by default and drops the draft when the capability is withdrawn', async () => {
 		const { container, rerender } = render(CycleCountPanel, { props: { count } });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender(props);
 		await review();
 		await rerender({ enabled: false });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 		await rerender(props);
 		expect(screen.getByLabelText('Counted quantity')).toHaveValue('');
 		expect(screen.queryByText(adjustment.reason)).toBeNull();
@@ -203,6 +205,7 @@ describe('warehouse cycle count', () => {
 		expect(button('Edit count')).toBeDisabled();
 
 		pending.resolve(receipt);
+		await pending.promise;
 		await tick();
 		expect(screen.getByText(receipt.auditId)).toBeVisible();
 		await rerender({ access: { ...access } });
@@ -229,6 +232,7 @@ describe('warehouse cycle count', () => {
 		expect(onApprove).toHaveBeenCalledWith(adjustment);
 		expect(status).toHaveTextContent('Waiting for approval');
 		pending.resolve(receipt);
+		await pending.promise;
 		await tick();
 		expect(status).toHaveTextContent('Adjustment approved');
 		expect(screen.getByText(receipt.auditId)).toBeVisible();
@@ -321,6 +325,7 @@ describe('warehouse cycle count', () => {
 
 		if (outcome === 'success') pending.resolve(receipt);
 		else pending.reject(new Error('Interrupted'));
+		await pending.promise.catch(() => {});
 		await tick();
 		expect(screen.queryByText(receipt.auditId)).toBeNull();
 		expect(button('Approve adjustment')).toBeEnabled();
@@ -343,6 +348,7 @@ describe('warehouse cycle count', () => {
 		await fireEvent.click(button('Approve adjustment'));
 		if (outcome === 'success') pending.resolve(receipt);
 		else pending.reject(new Error('Interrupted'));
+		await pending.promise.catch(() => {});
 		await tick();
 		expect(button('Approve adjustment')).toBeEnabled();
 		expect(onApprove).toHaveBeenCalledTimes(1);
@@ -357,6 +363,7 @@ describe('warehouse cycle count', () => {
 		await fireEvent.click(button('Approve adjustment'));
 		await rerender({ count: { ...count } });
 		pending.resolve(receipt);
+		await pending.promise;
 		await tick();
 		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
 		expect(screen.getByLabelText('Counted quantity')).toHaveValue('');

@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
 	import { Button, Input, Textarea } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import {
@@ -36,17 +36,22 @@
 	let approvalPending = $state(false);
 
 	// A restored callback starts a new review even if it is the same function as before.
-	const context = $derived({ count, onApprove });
-	let active: typeof context | null = null;
+	let active: { count: StockLine; onApprove?: ApproveAdjustment } | null = null;
+
+	function currentReview() {
+		return active && active.count === count && active.onApprove === onApprove ? active : null;
+	}
+
 	$effect.pre(() => {
-		active = context;
+		if (currentReview()) return;
+		active = { count, onApprove };
 		input = '';
 		reason = '';
 		request = null;
 		receipt = null;
 		phase = 'editing';
-		return () => { active = null; };
 	});
+	onDestroy(() => { active = null; });
 
 	const result = $derived(validateCycleCount(count.expected, input, reason));
 	const delta = $derived(request?.delta ?? result.delta);
@@ -59,7 +64,7 @@
 	});
 
 	async function review() {
-		if (active !== context || phase !== 'editing' || result.kind !== 'ready') return;
+		if (!currentReview() || phase !== 'editing' || result.kind !== 'ready') return;
 		const { counted, delta, reason } = result;
 		request = Object.freeze({ ...count, counted, delta, reason });
 		phase = 'reviewing';
@@ -76,8 +81,8 @@
 	}
 
 	async function approve() {
-		const reviewed = context;
-		if (approvalPending || active !== reviewed || phase !== 'reviewing' || !request || !reviewed.onApprove) return;
+		const reviewed = currentReview();
+		if (approvalPending || phase !== 'reviewing' || !request || !reviewed?.onApprove) return;
 		const adjustment = request;
 		const submit = reviewed.onApprove;
 		approvalPending = true;

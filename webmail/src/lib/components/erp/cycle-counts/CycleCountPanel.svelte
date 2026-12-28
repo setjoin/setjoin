@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { stockSnapshot, type ApproveAdjustment, type CycleCount, type CycleCountAccess } from './cycleCount';
@@ -24,14 +25,25 @@
 	} = $props();
 
 	const copy = $derived(messages[$locale]);
-	// Access is compared by scope. A replacement count still represents a new stock read.
-	const activeCompanyId = $derived(access?.revoked === false ? access.activeCompanyId : null);
-	const identityKey = $derived(access?.revoked === false ? access.identityKey : null);
-	const snapshot = $derived(
-		enabled === true && activeCompanyId !== null && identityKey !== null
-			? stockSnapshot(count, { revoked: false, activeCompanyId, identityKey })
-			: null
-	);
+
+	function currentRead() {
+		if (enabled !== true || !count || access?.revoked !== false) return null;
+		return { count, activeCompanyId: access.activeCompanyId, identityKey: access.identityKey };
+	}
+
+	// Keep the keyed review mounted across equivalent grants and callback changes.
+	// A replacement count is a new stock read even when all its fields match.
+	let read = $state.raw(untrack(currentRead));
+	$effect.pre(() => {
+		const next = currentRead();
+		if (next?.count !== read?.count || next?.activeCompanyId !== read?.activeCompanyId
+			|| next?.identityKey !== read?.identityKey) {
+			read = next;
+		}
+	});
+	const snapshot = $derived(read && stockSnapshot(read.count, {
+		revoked: false, activeCompanyId: read.activeCompanyId, identityKey: read.identityKey
+	}));
 </script>
 
 {#if enabled === true}
