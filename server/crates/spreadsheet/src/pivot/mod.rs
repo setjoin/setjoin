@@ -110,7 +110,7 @@ impl Item {
         &self.0.value
     }
 
-    fn pivot_match<'a>(&self, set: &'a BTreeSet<Self>) -> Option<&'a Self> {
+    pub(crate) fn pivot_match<'a>(&self, set: &'a BTreeSet<Self>) -> Option<&'a Self> {
         let Some(folded) = &self.0.folded else {
             return set.get(self);
         };
@@ -121,6 +121,18 @@ impl Item {
             .next()
             .filter(matches)
             .or_else(|| set.range(..self).next_back().filter(matches))
+    }
+
+    /// Remember the first spelling in this field, independently of other
+    /// fields and of the filters applied to the record.
+    pub(crate) fn canonical(self, captions: &mut BTreeSet<Self>) -> Self {
+        if self.0.folded.is_some() {
+            if let Some(first) = self.pivot_match(captions) {
+                return first.clone();
+            }
+            captions.insert(self.clone());
+        }
+        self
     }
 
     pub fn caption(&self) -> String {
@@ -175,7 +187,7 @@ pub enum Selection {
     Exclude(BTreeSet<Item>),
 }
 impl Selection {
-    fn allows(&self, item: &Item) -> bool {
+    pub(crate) fn allows(&self, item: &Item) -> bool {
         match self {
             Self::Include(set) => item.pivot_match(set).is_some(),
             Self::Exclude(set) => item.pivot_match(set).is_none(),
@@ -673,6 +685,12 @@ impl Workbook {
     pub(crate) fn publish_pivot(&mut self, index: usize, version: u64) -> Result<()> {
         let snapshot = self.build_pivot(index, version)?;
         let pivot = &mut self.meta.pivots[index];
+        // PivotChart source and series formulas must agree with the worksheet
+        // name recovered from its relationship on reopen.
+        pivot
+            .definition
+            .sheet
+            .clone_from(&snapshot.definition.sheet);
         pivot.version = snapshot.version;
         pivot.fingerprint = Some(snapshot.fingerprint);
         pivot.headers = snapshot.fields.clone();
@@ -686,9 +704,9 @@ impl Workbook {
     fn build_pivot(&self, index: usize, version: u64) -> Result<PivotSnapshot> {
         let pivot = &self.meta.pivots[index];
         let def = &pivot.definition;
-        if self.sheet_by_name(&def.sheet).is_none() {
-            return Err(invalid("missing report sheet"));
-        }
+        let destination = self
+            .sheet_by_name(&def.sheet)
+            .ok_or_else(|| invalid("missing report sheet"))?;
         let (sheet, start, end, headers, totals, table) = match &def.source {
             PivotSource::Deleted => return Err(invalid("deleted source")),
             PivotSource::Range { sheet, start, end } => {
@@ -805,16 +823,14 @@ impl Workbook {
                 // Feed one spelling per field to both the rollup and calculated
                 // item formulas, which reference the displayed name exactly.
                 if let (Some(set), CellValue::Text(_)) = (&mut categories[i], v) {
-                    if let Some(caption) = item.pivot_match(set) {
-                        if caption.value() != v {
-                            source_spellings.push((records.len(), i, v));
-                        }
-                        record.push(caption.value().clone());
-                        continue;
+                    let caption = item.canonical(set);
+                    if caption.value() != v {
+                        source_spellings.push((records.len(), i, v));
                     }
-                    set.insert(item);
+                    record.push(caption.value().clone());
+                } else {
+                    record.push(v.clone());
                 }
-                record.push(v.clone());
             }
             records.push(record);
         }
@@ -833,7 +849,10 @@ impl Workbook {
         drop(distinct);
         drop(categories);
         let mut result = PivotSnapshot {
-            definition: def.clone(),
+            definition: PivotDefinition {
+                sheet: destination.name().to_owned(),
+                ..def.clone()
+            },
             version,
             fingerprint: fingerprint.0,
             fields,

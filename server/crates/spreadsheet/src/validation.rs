@@ -11,9 +11,11 @@ use crate::address::CellAddr;
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
 use crate::eval;
-use crate::formula::{shift_formula_references, translate_formula_references};
+use crate::formula::{
+    normalize_formula, shift_formula_references, skip_double_quoted, translate_formula_references,
+};
 use crate::grid::{shift_range_for_delete, shift_range_for_insert, GridEdit};
-use crate::model::Workbook;
+use crate::model::{Workbook, MAX_FORMULA_CHARS};
 use crate::table::{format_range, parse_a1_range};
 use crate::value::{is_xml_safe_text, CellValue};
 use crate::xml::{attr_value, escape_attr, escape_text, leaf_text, MAIN_NS};
@@ -50,11 +52,11 @@ pub(crate) fn shift_rule_formula_for_cell(
     shift_formula_references(formula, row_off, col_off).unwrap_or_else(|_| formula.to_owned())
 }
 
-/// True when `formula` is an inline quoted list literal (e.g. `"Open,Closed"`),
-/// NOT a formula expression beginning with `=`.
+/// An inline list is one complete quoted literal. An expression such as
+/// `"x"&A1&"y"` can also begin and end with quotes.
 pub(crate) fn is_inline_list_literal(formula: &str) -> bool {
     let trimmed = formula.trim();
-    !trimmed.starts_with('=') && trimmed.starts_with('"') && trimmed.ends_with('"')
+    trimmed.starts_with('"') && skip_double_quoted(trimmed, 0).is_ok_and(|end| end == trimmed.len())
 }
 
 /// Translate references inside a rule formula for a structural grid edit.
@@ -63,22 +65,23 @@ pub(crate) fn translate_rule_formula_for_grid_edit(
     formula_sheet: &str,
     edited_sheet: &str,
     edit: GridEdit,
-) -> String {
-    let has_leading_eq = formula.trim_start().starts_with('=');
+) -> Result<String> {
     if is_inline_list_literal(formula) {
-        return formula.to_owned();
+        return Ok(formula.to_owned());
     }
-    let body = formula.trim().trim_start_matches('=');
-    match translate_formula_references(body, Some(formula_sheet), edited_sheet, edit) {
-        Ok((translated, _)) => {
-            if has_leading_eq {
-                format!("={translated}")
-            } else {
-                translated
-            }
-        }
-        Err(_) => formula.to_owned(),
+    let (translated, changed) =
+        translate_formula_references(formula, Some(formula_sheet), edited_sheet, edit)?;
+    if changed != 0
+        && normalize_formula(&translated)
+            .chars()
+            .nth(MAX_FORMULA_CHARS)
+            .is_some()
+    {
+        return Err(Error::Conflict(format!(
+            "translated rule formula exceeds {MAX_FORMULA_CHARS} characters"
+        )));
     }
+    Ok(translated)
 }
 
 /// Shift a rule formula's relative references from `rule.sqref[0].start` to `addr`.
@@ -306,18 +309,17 @@ impl DataValidationRule {
                 )));
             }
         }
-        if let Some(f1) = &self.formula1 {
-            if !is_xml_safe_text(f1) {
-                return Err(Error::Unsupported(
-                    "dataValidation formula1 contains XML-unsafe text".to_owned(),
-                ));
-            }
-        }
-        if let Some(f2) = &self.formula2 {
-            if !is_xml_safe_text(f2) {
-                return Err(Error::Unsupported(
-                    "dataValidation formula2 contains XML-unsafe text".to_owned(),
-                ));
+        // The worksheet retains dialog attributes even when alerts are hidden.
+        for (field, text) in [
+            ("formula1", &self.formula1),
+            ("formula2", &self.formula2),
+            ("errorTitle", &self.error_title),
+            ("error", &self.error_message),
+        ] {
+            if text.as_deref().is_some_and(|s| !is_xml_safe_text(s)) {
+                return Err(Error::Unsupported(format!(
+                    "dataValidation {field} contains XML-unsafe text"
+                )));
             }
         }
         if self.kind != ValidationType::None
@@ -945,11 +947,13 @@ pub(crate) fn apply_grid_edit_to_validations(
             rule.sqref = apply_grid_edit_to_sqref(&rule.sqref, edit)?;
         }
         if !rule.sqref.is_empty() {
-            if let Some(f1) = &mut rule.formula1 {
-                *f1 = translate_rule_formula_for_grid_edit(f1, formula_sheet, edited_sheet, edit);
-            }
-            if let Some(f2) = &mut rule.formula2 {
-                *f2 = translate_rule_formula_for_grid_edit(f2, formula_sheet, edited_sheet, edit);
+            for formula in rule.formula1.iter_mut().chain(&mut rule.formula2) {
+                *formula = translate_rule_formula_for_grid_edit(
+                    formula,
+                    formula_sheet,
+                    edited_sheet,
+                    edit,
+                )?;
             }
             keep.push(rule);
         }
@@ -1044,6 +1048,106 @@ mod tests {
             assert!(book
                 .validate_cell_input(0, a1("B1"), &midnight)?
                 .is_allowed());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dialog_attributes_must_be_xml_safe_even_with_alerts_disabled() -> Result<()> {
+        for enabled in [false, true] {
+            let mut book = Workbook::new();
+            let mut rule = stop_rule(ValidationType::Whole, "1");
+            rule.show_error_message = enabled;
+            rule.error_title = Some("Été <\"1\"> & 2".into());
+            rule.error_message = Some("First\trow\r\nSecond & last".into());
+            book.add_data_validation(0, rule.clone())?;
+            let before = book.to_bytes()?;
+            for control in ['\0', '\u{b}', '\u{1f}', '\u{fffe}', '\u{ffff}'] {
+                for title in [false, true] {
+                    let mut invalid = rule.clone();
+                    let field = if title {
+                        &mut invalid.error_title
+                    } else {
+                        &mut invalid.error_message
+                    };
+                    *field = Some(format!("before{control}after"));
+                    assert!(matches!(invalid.validate(), Err(Error::Unsupported(_))));
+                    assert!(matches!(
+                        book.add_data_validation(0, invalid),
+                        Err(Error::Unsupported(_))
+                    ));
+                }
+            }
+            assert_eq!(book.to_bytes()?, before);
+            let reopened = Workbook::from_bytes(&before)?;
+            assert_eq!(reopened.data_validations(0), &[rule]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rule_translation_preserves_literals_and_refuses_unrepresentable_rewrites() -> Result<()> {
+        let translate = |formula: &str| {
+            translate_rule_formula_for_grid_edit(
+                formula,
+                "Data",
+                "Data",
+                GridEdit::InsertRows { at: 1, count: 1 },
+            )
+        };
+        let literal = "\"A9,\"\"B2\"\"\"";
+        assert_eq!(translate(literal)?, literal);
+        assert_eq!(translate(r#""A9"&A9&"B2""#)?, r#""A9"&A10&"B2""#);
+        assert!(matches!(
+            translate("SUM(A1:B2#)"),
+            Err(Error::Unsupported(_))
+        ));
+        let fits = format!("=A9+\"{}\"", "x".repeat(MAX_FORMULA_CHARS - 5));
+        assert!(matches!(translate(&fits), Err(Error::Conflict(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn validation_bound_overflow_rolls_back_every_staged_change() -> Result<()> {
+        for (sheet, low, high) in [
+            (0, "=$XFD$1", "2"),
+            (1, "='O''Brien'!A1", "'o''brien'!A1048576"),
+        ] {
+            let mut book = Workbook::with_sheet_name("O'Brien")?;
+            book.add_sheet("Rules")?;
+            book.set_cell_value(0, a1("A1"), CellValue::Number(5.0))?;
+            book.add_data_validation(0, stop_rule(ValidationType::Whole, "A1"))?;
+            let mut rule = stop_rule(ValidationType::Whole, low);
+            rule.sqref = vec![(a1("B2"), a1("B2"))];
+            rule.operator = ValidationOperator::Between;
+            rule.formula2 = Some(high.into());
+            book.add_data_validation(sheet, rule)?;
+            let mut list = stop_rule(ValidationType::List, "\"XFD1,A1048576\"");
+            list.sqref = vec![(a1("B3"), a1("B3"))];
+            book.add_data_validation(sheet, list)?;
+            book.save_undo_point("before edit");
+            let before = book.to_bytes()?;
+            for _ in 0..2 {
+                let result = if sheet == 0 {
+                    book.insert_columns(0, 1, 1)
+                } else {
+                    book.insert_rows(0, 1, 1)
+                };
+                assert!(matches!(result, Err(Error::Conflict(_))));
+                assert_eq!(book.to_bytes()?, before);
+                assert_eq!(book.undo_depth(), 1);
+            }
+            book.delete_rows(0, 1, 1)?;
+            let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+            let surviving = &reopened.data_validations(sheet)[0];
+            assert_eq!(surviving.formula1.as_deref(), Some("=#REF!"));
+            assert_eq!(
+                reopened.data_validations(sheet)[1].formula1.as_deref(),
+                Some("\"XFD1,A1048576\"")
+            );
+            if sheet == 1 {
+                assert_eq!(surviving.formula2.as_deref(), Some("'o''brien'!A1048575"));
+            }
         }
         Ok(())
     }

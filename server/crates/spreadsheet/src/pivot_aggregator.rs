@@ -96,11 +96,7 @@ impl PivotSpec {
     fn matches(&self, record: &[CellValue]) -> Result<bool> {
         for (&field, selection) in &self.filters {
             let item = Item::new(value_at(record, field)?.clone())?;
-            let allowed = match selection {
-                Selection::Include(items) => items.contains(&item),
-                Selection::Exclude(items) => !items.contains(&item),
-            };
-            if !allowed {
+            if !selection.allows(&item) {
                 return Ok(false);
             }
         }
@@ -114,21 +110,67 @@ fn value_at(record: &[CellValue], field: usize) -> Result<&CellValue> {
         .ok_or_else(|| Error::Invalid("pivot field outside source".into()))
 }
 
-fn key(record: &[CellValue], fields: &[usize], bytes_left: &mut usize) -> Result<Vec<Item>> {
+fn key(
+    record: &[CellValue],
+    fields: &[usize],
+    captions: &mut [BTreeSet<Item>],
+) -> Result<Vec<Item>> {
     fields
         .iter()
         .map(|&field| {
-            let value = value_at(record, field)?;
-            // Charge before cloning. Repeated long labels can dominate the
-            // memory cost even when the number of intersections is small.
-            if let CellValue::Text(text) = value {
-                *bytes_left = bytes_left
-                    .checked_sub(text.len())
-                    .ok_or_else(|| limit("axis text"))?;
-            }
-            Item::new(value.clone())
+            let item = Item::new(value_at(record, field)?.clone())?;
+            Ok(item.canonical(&mut captions[field]))
         })
         .collect()
+}
+
+// A filtered record can supply the first spelling of a selected label.
+// Restrict that lookup to selected text so discarded labels cannot build
+// an unbounded dictionary or consume the selected-key budget.
+fn selected_records(
+    records: &[Vec<CellValue>],
+    spec: &PivotSpec,
+    width: usize,
+    mut bytes_left: usize,
+) -> Result<(Vec<bool>, Vec<BTreeSet<Item>>)> {
+    let mut selected = Vec::with_capacity(records.len());
+    let mut wanted = vec![BTreeSet::new(); width];
+    let mut saw_filtered = false;
+    for record in records {
+        if record.len() != width {
+            return Err(Error::Invalid("ragged pivot source".into()));
+        }
+        for value in record {
+            value.validate()?;
+        }
+        let matches = spec.matches(record)?;
+        selected.push(matches);
+        if !matches {
+            saw_filtered = true;
+            continue;
+        }
+        for &field in spec.rows.iter().chain(&spec.columns) {
+            let value = value_at(record, field)?;
+            let CellValue::Text(text) = value else {
+                continue;
+            };
+            // Charge the original UTF-8 bytes on every occurrence.
+            bytes_left = bytes_left
+                .checked_sub(text.len())
+                .ok_or_else(|| limit("axis text"))?;
+            if saw_filtered && !text.is_empty() {
+                let labels = &mut wanted[field];
+                Item::new(value.clone())?.canonical(labels);
+                // Each distinct label requires at least one output tuple.
+                if spec.rows.contains(&field) {
+                    check_size(labels.len(), 1, spec.values.len())?;
+                } else {
+                    check_size(1, labels.len(), spec.values.len())?;
+                }
+            }
+        }
+    }
+    Ok((selected, wanted))
 }
 
 fn projected_len<T>(axis: &BTreeMap<Vec<Item>, T>, key: &[Item]) -> Result<usize> {
@@ -209,7 +251,8 @@ impl<'a> Accumulator<'a> {
     }
 }
 
-/// Aggregate rectangular records in source order. Filters run before grouping.
+/// Aggregate rectangular records in source order. Each field retains its first
+/// source spelling, including records that filters exclude from the totals.
 /// Totals consume the original observations, so averages are weighted correctly.
 /// Empty or fully filtered input returns empty maps and a grand total of zero
 /// for each measure except Average, which yields `#DIV/0!`.
@@ -219,25 +262,29 @@ pub fn aggregate(records: &[Vec<CellValue>], spec: &PivotSpec) -> Result<PivotRe
         return Err(limit("source dimensions"));
     }
     spec.validate(width)?;
+    let (selected, wanted) = selected_records(records, spec, width, MAX_KEY_BYTES)?;
+    let mut captions = vec![BTreeSet::new(); width];
     let measures = spec.values.len();
     let empty = || vec![Accumulator::default(); measures];
     let mut rows = BTreeMap::new();
     let mut columns = BTreeMap::new();
     let mut cells = BTreeMap::new();
     let mut grand = empty();
-    let mut bytes_left = MAX_KEY_BYTES;
-    for record in records {
-        if record.len() != width {
-            return Err(Error::Invalid("ragged pivot source".into()));
-        }
-        for value in record {
-            value.validate()?;
-        }
-        if !spec.matches(record)? {
+    for (record, matches) in records.iter().zip(selected) {
+        if !matches {
+            for &field in spec.rows.iter().chain(&spec.columns) {
+                let value = value_at(record, field)?;
+                if !wanted[field].is_empty() && matches!(value, CellValue::Text(_)) {
+                    let item = Item::new(value.clone())?;
+                    if item.pivot_match(&wanted[field]).is_some() {
+                        item.canonical(&mut captions[field]);
+                    }
+                }
+            }
             continue;
         }
-        let row = key(record, &spec.rows, &mut bytes_left)?;
-        let column = key(record, &spec.columns, &mut bytes_left)?;
+        let row = key(record, &spec.rows, &mut captions)?;
+        let column = key(record, &spec.columns, &mut captions)?;
         check_size(
             projected_len(&rows, &row)?,
             projected_len(&columns, &column)?,
@@ -355,13 +402,15 @@ mod tests {
     }
 
     #[test]
-    fn typed_keys_merge_signed_zeros_and_blanks_only() -> Result<()> {
+    fn typed_keys_merge_signed_zeros_blanks_and_text_case_variants() -> Result<()> {
         let data = [
             Text("0".into()),
             Number(-0.),
             Empty,
             Number(0.),
             Text(String::new()),
+            Text("Zero".into()),
+            Text("ZERO".into()),
         ]
         .map(|v| vec![v, Number(1.)]);
         let spec = PivotSpec {
@@ -370,13 +419,17 @@ mod tests {
             ..PivotSpec::default()
         };
         let result = aggregate(&data, &spec)?;
-        assert_eq!(result.row_totals.len(), 3);
+        assert_eq!(result.row_totals.len(), 4);
         assert_eq!(
             result.row_totals[&vec![Item::new(Number(0.))?]],
             [Number(2.)]
         );
         assert_eq!(result.row_totals[&vec![Item::new(Empty)?]], [Number(2.)]);
-        assert_eq!(result.column_totals[&vec![]], [Number(5.)]);
+        assert_eq!(
+            result.row_totals[&vec![Item::new(Text("Zero".into()))?]],
+            [Number(2.)]
+        );
+        assert_eq!(result.column_totals[&vec![]], [Number(7.)]);
         Ok(())
     }
 
@@ -388,6 +441,10 @@ mod tests {
         };
         let report = aggregate(&[], &spec)?;
         assert_eq!(report, aggregate(&[vec![Number(1.)]], &spec)?);
+        assert!(matches!(
+            aggregate(&[vec![Number(f64::NAN)]], &spec),
+            Err(Error::Invalid(_))
+        ));
         assert!(report.cells.is_empty());
         assert!(report.row_totals.is_empty());
         assert!(report.column_totals.is_empty());
@@ -473,12 +530,27 @@ mod tests {
 
     #[test]
     fn label_budget_is_shared_across_axes_and_counts_utf8_bytes() -> Result<()> {
-        let record = [Text("abc".into()), Text("é".into())];
-        let mut remaining = 4;
-        key(&record, &[0], &mut remaining)?;
-        assert_eq!(remaining, 1);
+        let spec = PivotSpec {
+            rows: vec![0],
+            columns: vec![1],
+            filters: BTreeMap::from([(2, Selection::Include([Item::new(Boolean(true))?].into()))]),
+            values: vec![(2, Count)],
+        };
+        let data = [
+            vec![Text("excluded".into()), Text("É".into()), Boolean(false)],
+            vec![Text("abc".into()), Text("é".into()), Boolean(true)],
+            vec![Text("ABC".into()), Text("É".into()), Boolean(true)],
+        ];
+        let (selected, wanted) = selected_records(&data, &spec, 3, 10)?;
+        assert_eq!(selected, [false, true, true]);
+        assert_eq!(wanted[0].len(), 1);
+        assert_eq!(wanted[1].len(), 1);
+        let report = aggregate(&data, &spec)?;
+        let row = vec![Item::new(Text("abc".into()))?];
+        let column = vec![Item::new(Text("É".into()))?];
+        assert_eq!(report.cells[&(row, column)], [Number(2.)]);
         assert!(matches!(
-            key(&record, &[1], &mut remaining),
+            selected_records(&data, &spec, 3, 9),
             Err(Error::LimitExceeded(_))
         ));
         Ok(())

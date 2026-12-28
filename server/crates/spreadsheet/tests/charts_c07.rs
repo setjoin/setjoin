@@ -307,6 +307,66 @@ fn single_refresh_publishes_edited_filtered_pivot_and_standard_chart() -> Result
 }
 
 #[test]
+fn pivot_chart_publishes_the_exact_report_sheet_for_source_and_leaf_runs() -> Result<()> {
+    let mut book = ledger()?;
+    let sheet = "Été d'Ouest";
+    book.add_sheet(sheet)?;
+    let mut def = book.pivot("Totals").unwrap().definition().clone();
+    def.sheet = "été D'OUEST".into();
+    def.rows.push("Zone".into());
+    def.columns.clear();
+    book.update_pivot(def.clone())?;
+    book.refresh_pivot("Totals")?;
+    let pivot = book.pivot("Totals").unwrap();
+    assert_eq!(pivot.definition().sheet, sheet);
+    assert_eq!(pivot.current().unwrap().definition, *pivot.definition());
+    let series = current(&book, "Report").series.clone();
+    assert_eq!(series.len(), 1);
+    assert_eq!(
+        series[0].category_formula,
+        "('Été d''Ouest'!$C$3:$C$4,'Été d''Ouest'!$C$6,'Été d''Ouest'!$C$8)"
+    );
+    assert_eq!(
+        series[0].value_formula,
+        "('Été d''Ouest'!$D$3:$D$4,'Été d''Ouest'!$D$6,'Été d''Ouest'!$D$8)"
+    );
+    let bytes = book.to_bytes()?;
+    let path = "xl/charts/chart2.xml";
+    let xml = part(&bytes, path);
+    assert!(xml.contains("<c:pivotSource><c:name>'Été d''Ouest'!Totals</c:name>"));
+    // A noncanonical qualifier in any of these locations is still refused.
+    for suffix in ["Totals", "$C$6", "$D$8"] {
+        let original = format!("'Été d''Ouest'!{suffix}");
+        let modified = format!("'été D''OUEST'!{suffix}");
+        assert!(xml.contains(&original));
+        let forged = replace_part_text(&bytes, path, |s| s.replace(&original, &modified));
+        assert!(matches!(
+            Workbook::from_bytes(&forged),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    let mut reopened = Workbook::from_bytes(&bytes)?;
+    reopened.recalculate_incremental()?;
+    assert_eq!(current(&reopened, "Report").series, series);
+    def.sheet = "Missing".into();
+    reopened.update_pivot(def.clone())?;
+    assert!(reopened.refresh_pivot("Totals").is_err());
+    stale(&reopened);
+    let pivot = reopened.pivot("Totals").unwrap();
+    assert_eq!(pivot.previous().unwrap().definition.sheet, sheet);
+    assert_eq!(pivot.version(), 2);
+    def.sheet = "ÉTÉ D'OUEST".into();
+    reopened.update_pivot(def)?;
+    reopened.refresh_pivot("Totals")?;
+    let mut again = Workbook::from_bytes(&reopened.to_bytes()?)?;
+    again.refresh_pivot("Totals")?;
+    assert_revision(&again, 4);
+    assert_eq!(current(&again, "Report").series, series);
+    Ok(())
+}
+
+#[test]
 fn failed_projection_never_commits_an_intermediate_pivot_or_formula() -> Result<()> {
     let mut b = ledger()?;
     b.recalculate()?;

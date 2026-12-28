@@ -99,6 +99,92 @@ fn start() -> Result<Workbook> {
 }
 
 #[test]
+fn analytics_and_worksheet_share_first_spellings_before_intersecting_filters() -> Result<()> {
+    use setjoin_spreadsheet::pivot_aggregator::{aggregate, Aggregation, PivotSpec};
+
+    let mut book = Workbook::with_sheet_name("Data")?;
+    book.add_sheet("Report")?;
+    let records = [
+        vec![text("Été"), text("été"), text("HOLD"), Number(999.)],
+        vec![text("ÉTÉ"), text("Été"), text("active"), Number(2.)],
+        vec![text("été"), text("ÉTÉ"), text("Active"), Number(3.)],
+        vec![text("Été "), text("été"), text("active"), Number(999.)],
+        vec![text("ete"), text("été"), text("active"), Number(999.)],
+        vec![Empty, text("été"), text("active"), Number(1.)],
+        vec![text(""), text("été"), text("active"), Error("#N/A".into())],
+        vec![
+            Error("#REF!".into()),
+            text("ÉTÉ"),
+            text("active"),
+            Number(7.),
+        ],
+        vec![text("#REF!"), text("été"), text("active"), Number(999.)],
+    ];
+    let headers = ["Dept", "Region", "Status", "Amount"].map(text);
+    for (row, cells) in std::iter::once(&headers[..])
+        .chain(records.iter().map(Vec::as_slice))
+        .enumerate()
+    {
+        for (col, value) in cells.iter().enumerate() {
+            book.set_cell_value(
+                0,
+                CellAddr::new(row as u32 + 1, col as u32 + 1)?,
+                value.clone(),
+            )?;
+        }
+    }
+    let error = Item::new(Error("#REF!".into()))?;
+    let dept = Selection::Include([item("éTé"), item(""), error.clone()].into());
+    let region = Selection::Include([item("éTÉ")].into());
+    let status = Selection::Exclude([item("hold")].into());
+    let spec = PivotSpec {
+        rows: vec![0],
+        columns: vec![1],
+        filters: [(0, dept.clone()), (1, region.clone()), (2, status.clone())].into(),
+        values: vec![(3, Aggregation::Sum), (3, Aggregation::Count)],
+    };
+    let analytics = aggregate(&records, &spec)?;
+    assert_eq!(analytics.cells.len(), 3);
+    assert_eq!(
+        analytics.row_totals[&vec![item("Été")]],
+        [Number(5.), Number(2.)]
+    );
+    assert_eq!(
+        analytics.row_totals[&vec![item("")]],
+        [Error("#N/A".into()), Number(2.)]
+    );
+    assert_eq!(analytics.row_totals[&vec![error]], [Number(7.), Number(1.)]);
+    assert_eq!(
+        analytics.column_totals[&vec![item("été")]],
+        [Error("#N/A".into()), Number(5.)]
+    );
+    assert_eq!(analytics.grand_total, [Error("#N/A".into()), Number(5.)]);
+
+    let mut def = PivotDefinition::new("Monthly", range("D10"), "Report", a1("A1"));
+    def.rows.push("Dept".into());
+    def.columns.push("Region".into());
+    def.pages.push("Status".into());
+    def.values = vec![("Amount".into(), Sum), ("Amount".into(), Count)];
+    def.filters.insert("Dept".into(), dept);
+    def.filters.insert("Region".into(), region);
+    def.slicers.insert("Status".into(), status);
+    book.add_pivot(def)?;
+    for _ in 0..2 {
+        refresh(&mut book)?;
+        let worksheet = current(&book);
+        assert_eq!(worksheet.records[1][0], text("ÉTÉ"));
+        assert_eq!(worksheet.records[1][1], text("Été"));
+        assert_eq!(aggregate(&worksheet.records, &spec)?, analytics);
+        assert_eq!(total(&book), analytics.grand_total.as_slice());
+        for (key, value) in &analytics.cells {
+            assert_eq!(&worksheet.grid[key], value);
+        }
+        book = Workbook::from_bytes(&book.to_bytes()?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn subtotals_weighted_averages_slicers_and_empty_selections() -> Result<()> {
     let (mut b, mut d) = ledger()?;
     d.values = [Sum, Count, CountNums, Average, Min, Max]
