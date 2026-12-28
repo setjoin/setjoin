@@ -152,6 +152,7 @@ describe('Protected section and page recovery', () => {
 		await vi.advanceTimersByTimeAsync(1);
 		expect(status).toHaveTextContent('Please unlock');
 		old.reject(new Error('hidden-detail'));
+		await old.promise.catch(() => {});
 		await tick();
 		expect(status).toHaveTextContent('Please unlock');
 		expect(container.innerHTML).not.toMatch(/Agenda|Decision|hidden-detail/);
@@ -186,6 +187,7 @@ describe('Protected section and page recovery', () => {
 		expect(button).toHaveAccessibleName('解锁分区');
 		expect(status).toHaveTextContent('正在处理请求');
 		attempt.reject(new Error('hidden-detail'));
+		await attempt.promise.catch(() => {});
 		await tick();
 		expect(status).toHaveTextContent('请您检查访问权限');
 		setLocale('de');
