@@ -163,10 +163,11 @@ impl ExchangeRuntimeBoot {
             ));
         }
         if backend.is_some() && options.exchange_backend.is_some() {
-            return Err(format!("{PROTOCOLS} received two Exchange service backends"));
+            return Err(format!(
+                "{PROTOCOLS} received two Exchange service backends"
+            ));
         }
-        for (enabled, name, gate) in
-            [(flags.eas, "eas", ALLOW_EAS), (flags.oab, "oab", ALLOW_OAB)]
+        for (enabled, name, gate) in [(flags.eas, "eas", ALLOW_EAS), (flags.oab, "oab", ALLOW_OAB)]
         {
             if !enabled {
                 continue;
@@ -179,7 +180,11 @@ impl ExchangeRuntimeBoot {
             match get(gate) {
                 Ok(value) if value == "1" => {}
                 Err(VarError::NotUnicode(_)) => return Err(format!("{gate} must be UTF-8")),
-                _ => return Err(format!("{PROTOCOLS} {name} qualification requires {gate}=1")),
+                _ => {
+                    return Err(format!(
+                        "{PROTOCOLS} {name} qualification requires {gate}=1"
+                    ))
+                }
             }
         }
         let (Some(authority), Some(frontend)) = (options.auth_authority.clone(), frontend) else {

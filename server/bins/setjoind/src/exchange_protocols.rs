@@ -160,7 +160,10 @@ fn credential(headers: &HeaderMap) -> Option<(&str, &str)> {
 // repeated field. The wire helper replaces invalid or absent IDs with a UUID.
 fn dispatch_id(headers: &HeaderMap, random: Option<[u8; 16]>) -> Option<String> {
     let mut values = headers.get_all("x-request-id").iter();
-    let single = values.next().filter(|_| values.next().is_none());
+    let single = values
+        .next()
+        .filter(|_| values.next().is_none())
+        .filter(|v| v.to_str().is_ok());
     let id = request_id(single, random.unwrap_or_default());
     // Without entropy only a validated, unchanged inbound ID is usable.
     // Never publish the wire helper's deterministic fallback.
@@ -254,7 +257,8 @@ pub(super) async fn dispatch(
 // Some protocol adapters emit their own responses without an HTTP ID.
 // MAPI's X-RequestId is a separate protocol field.
 pub(super) fn with_request_id(mut reply: Response<Body>, id: &str) -> Response<Body> {
-    let Ok(value) = HeaderValue::from_str(id) else {
+    let valid = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b > 32 && b < 127);
+    let Some(Ok(value)) = valid.then(|| HeaderValue::from_str(id)) else {
         // A direct service caller violated the validated-ID contract. Keep
         // the protocol result and any existing ID. Never log the input.
         eprintln!("Exchange dispatch received an invalid HTTP request ID");
@@ -480,18 +484,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn non_ascii_request_id_is_replaced_with_one_shared_uuid() {
+        let mut req = request();
+        let value = HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap();
+        req.headers_mut().insert("x-request-id", value);
+        assert_eq!(dispatch_id(req.headers(), None), None);
+
+        let reply = send(Service::Reply(StatusCode::OK), req).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let headers = reply.headers();
+        let id = headers["x-request-id"].to_str().unwrap();
+        assert_eq!(setjoin_contracts::ids::parse_uuid(id).as_deref(), Some(id));
+        assert_eq!(headers["x-service-id"], id);
+        assert_eq!(headers["x-requestid"], MAPI_ID);
+    }
+
     #[test]
     fn invalid_direct_service_id_keeps_the_existing_error_and_headers() {
-        let reply = Response::builder()
+        let mut reply = Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .header("x-request-id", "existing")
             .header("x-requestid", MAPI_ID)
             .body(Body::default())
             .unwrap();
-        let reply = with_request_id(reply, "invalid\r\nid");
-        assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(reply.headers()["x-request-id"], "existing");
-        assert_eq!(reply.headers()["x-requestid"], MAPI_ID);
+        for id in ["", "a b", "invalid\r\nid", "caf\u{00e9}", &"a".repeat(65)] {
+            reply = with_request_id(reply, id);
+            assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(reply.headers()["x-request-id"], "existing");
+            assert_eq!(reply.headers()["x-requestid"], MAPI_ID);
+        }
+        let limit = "a".repeat(64);
+        let reply = with_request_id(reply, &limit);
+        assert_eq!(reply.headers()["x-request-id"], limit);
     }
 
     #[test]
