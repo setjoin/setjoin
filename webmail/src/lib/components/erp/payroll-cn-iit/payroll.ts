@@ -1,0 +1,212 @@
+// ARCH-049: the host supplies an already authorized CompanyTx snapshot or null.
+// Capture the scope at fetch time. Never relabel retained data with the live scope.
+// Matching scope here only rejects stale/mixed previews. It cannot authorize a payroll run.
+export interface CompanyScope {
+	readonly tenantId: string;
+	readonly companyId: string;
+	readonly identityId: string;
+	/** Advances on reauthentication, even for the same identity. */
+	readonly authGeneration: number;
+	/** Advances whenever effective payroll access changes, including restoration. */
+	readonly capabilityGeneration: number;
+}
+
+// Locally assessed bases (after applicable floors/caps) and rates in basis points.
+// Only tax-deductible personal contributions are in scope for this preview.
+interface Contribution {
+	readonly baseFen: bigint;
+	readonly employeeBps: bigint;
+	readonly employerBps: bigint;
+}
+
+const schemes = ['pension', 'medical', 'unemployment', 'workInjury', 'maternity', 'housingFund'] as const;
+type Contributions = Readonly<Record<(typeof schemes)[number], Contribution>>;
+
+export interface PayrollLine extends CompanyScope {
+	readonly employeeId: string;
+	readonly grossFen: bigint;
+	readonly contributions: Contributions;
+	/** This month's eligible deductions other than contributions and the basic allowance. */
+	readonly otherDeductionsFen: bigint;
+	/** Null at the first eligible month of this tax year with this employer. */
+	readonly prior: {
+		readonly through: string;
+		readonly months: number;
+		readonly grossFen: bigint;
+		/** Includes prior personal contributions and other deductions, excludes the basic allowance. */
+		readonly deductionsFen: bigint;
+		readonly withheldFen: bigint;
+	} | null;
+	readonly reported?: Deductions;
+}
+
+export interface PayrollRun extends CompanyScope {
+	readonly period: string;
+	readonly currency: string;
+	readonly employees: readonly PayrollLine[];
+}
+
+interface Deductions {
+	readonly employeeInsuranceFen: bigint;
+	readonly employerInsuranceFen: bigint;
+	readonly employeeHousingFen: bigint;
+	readonly employerHousingFen: bigint;
+	readonly iitFen: bigint;
+	readonly netFen: bigint;
+}
+
+interface Totals extends Deductions {
+	readonly grossFen: bigint;
+}
+
+interface Payslip extends Totals {
+	readonly employeeId: string;
+	readonly allowanceFen: bigint;
+	readonly taxableFen: bigint;
+	readonly ratePercent: bigint;
+	readonly quickDeductionFen: bigint;
+	readonly cumulativeIitFen: bigint;
+	readonly previouslyWithheldFen: bigint;
+}
+
+export type PayrollPreview =
+	| { status: 'unavailable' | 'invalidPeriod' | 'invalidCurrency' | 'empty' }
+	| { status: 'invalidEmployee' | 'duplicate' | 'invalidAmount' | 'invalidHistory'
+		| 'invalidContribution' | 'negativeNet' | 'mismatch'; line: number }
+	| { status: 'valid'; period: string; totals: Totals; payslips: readonly Payslip[] };
+
+// Resident wages, ordinary cumulative method. State Taxation Administration
+// Announcement 2018 No. 61, art. 6 and withholding rate table 1.
+// Inclusive ceiling (fen), percent, quick deduction (fen).
+const brackets = [
+	[3_600_000n, 3n, 0n],
+	[14_400_000n, 10n, 252_000n],
+	[30_000_000n, 20n, 1_692_000n],
+	[42_000_000n, 25n, 3_192_000n],
+	[66_000_000n, 30n, 5_292_000n],
+	[96_000_000n, 35n, 8_592_000n]
+] as const;
+const topBracket = [null, 45n, 18_192_000n] as const;
+
+function validId(value: string): boolean {
+	return typeof value === 'string' && value !== '' && value.trim() === value;
+}
+
+function validGeneration(value: number): boolean {
+	return Number.isSafeInteger(value) && value >= 0;
+}
+
+function matches(scope: CompanyScope, item: CompanyScope): boolean {
+	return item?.tenantId === scope.tenantId && item.companyId === scope.companyId &&
+		item.identityId === scope.identityId && item.authGeneration === scope.authGeneration &&
+		item.capabilityGeneration === scope.capabilityGeneration;
+}
+
+function nonnegative(value: bigint): boolean {
+	return typeof value === 'bigint' && value >= 0n;
+}
+
+function validHistory(prior: PayrollLine['prior'], period: string): boolean {
+	if (prior === null) return true;
+	const month = Number(period.slice(5));
+	return !!prior && Number.isInteger(prior.months) && prior.months >= 1 && prior.months < month &&
+		prior.through === period.slice(0, 5) + String(month - 1).padStart(2, '0') &&
+		nonnegative(prior.grossFen) && nonnegative(prior.deductionsFen) &&
+		nonnegative(prior.withheldFen) && prior.withheldFen <= prior.grossFen;
+}
+
+// Round each nonnegative charge half up to one fen, before adding charges.
+function charge(base: bigint, bps: bigint): bigint {
+	return (base * bps + 5_000n) / 10_000n;
+}
+
+function contributions(input: Contributions) {
+	let employeeInsuranceFen = 0n;
+	let employerInsuranceFen = 0n;
+	let employeeHousingFen = 0n;
+	let employerHousingFen = 0n;
+	for (const scheme of schemes) {
+		const entry = input?.[scheme];
+		if (!entry) return null;
+		const { baseFen, employeeBps, employerBps } = entry;
+		if (!nonnegative(baseFen) || !nonnegative(employeeBps) || employeeBps > 10_000n ||
+			!nonnegative(employerBps) || employerBps > 10_000n) return null;
+		// PRC Social Insurance Law, arts. 33 and 53: employer only.
+		if ((scheme === 'workInjury' || scheme === 'maternity') && employeeBps !== 0n) return null;
+		if (scheme === 'housingFund') {
+			employeeHousingFen = charge(baseFen, employeeBps);
+			employerHousingFen = charge(baseFen, employerBps);
+		} else {
+			employeeInsuranceFen += charge(baseFen, employeeBps);
+			employerInsuranceFen += charge(baseFen, employerBps);
+		}
+	}
+	return { employeeInsuranceFen, employerInsuranceFen, employeeHousingFen, employerHousingFen };
+}
+
+function positivePart(amount: bigint): bigint {
+	return amount > 0n ? amount : 0n;
+}
+
+function withholding({ grossFen, prior, otherDeductionsFen }: PayrollLine, personalFen: bigint) {
+	const allowanceFen = BigInt((prior?.months ?? 0) + 1) * 500_000n;
+	const taxableFen = positivePart((prior?.grossFen ?? 0n) + grossFen - allowanceFen -
+		(prior?.deductionsFen ?? 0n) - personalFen - otherDeductionsFen);
+	const [, ratePercent, quickDeductionFen] = brackets.find(([ceiling]) => taxableFen <= ceiling) ?? topBracket;
+	const cumulativeIitFen = charge(taxableFen, ratePercent * 100n) - quickDeductionFen;
+	const previouslyWithheldFen = prior?.withheldFen ?? 0n;
+	// A negative difference carries forward. Never issue a refund in a monthly run.
+	const iitFen = positivePart(cumulativeIitFen - previouslyWithheldFen);
+	return { allowanceFen, taxableFen, ratePercent, quickDeductionFen, cumulativeIitFen,
+		previouslyWithheldFen, iitFen };
+}
+
+const deductionKeys = [
+	'employeeInsuranceFen', 'employerInsuranceFen', 'employeeHousingFen', 'employerHousingFen',
+	'iitFen', 'netFen'
+] as const;
+
+export function validatePayrollRun(scope: CompanyScope | null, run: PayrollRun | null): PayrollPreview {
+	if (!scope || !validId(scope.tenantId) || !validId(scope.companyId) || !validId(scope.identityId) ||
+		!validGeneration(scope.authGeneration) || !validGeneration(scope.capabilityGeneration) ||
+		!run || !matches(scope, run) || !Array.isArray(run.employees)) return { status: 'unavailable' };
+	// Check the entire batch before returning even a row-specific diagnostic.
+	const employees: readonly PayrollLine[] = run.employees;
+	for (const employee of employees) {
+		if (!matches(scope, employee)) return { status: 'unavailable' };
+	}
+	if (typeof run.period !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(run.period) ||
+		run.period < '2019-01') return { status: 'invalidPeriod' };
+	if (run.currency !== 'CNY') return { status: 'invalidCurrency' };
+	if (!employees.length) return { status: 'empty' };
+
+	const seen = new Set<string>();
+	const payslips: Payslip[] = [];
+	const totals = {
+		grossFen: 0n, employeeInsuranceFen: 0n, employerInsuranceFen: 0n,
+		employeeHousingFen: 0n, employerHousingFen: 0n, iitFen: 0n, netFen: 0n
+	};
+	for (const [index, employee] of employees.entries()) {
+		const line = index + 1;
+		const { employeeId, grossFen, otherDeductionsFen, prior, reported } = employee;
+		if (!validId(employeeId)) return { status: 'invalidEmployee', line };
+		if (seen.has(employeeId)) return { status: 'duplicate', line };
+		seen.add(employeeId);
+		if (!nonnegative(grossFen) || !nonnegative(otherDeductionsFen)) return { status: 'invalidAmount', line };
+		if (!validHistory(prior, run.period)) return { status: 'invalidHistory', line };
+		const shares = contributions(employee.contributions);
+		if (!shares) return { status: 'invalidContribution', line };
+		const personalFen = shares.employeeInsuranceFen + shares.employeeHousingFen;
+		const tax = withholding(employee, personalFen);
+		const netFen = grossFen - personalFen - tax.iitFen;
+		if (netFen < 0n) return { status: 'negativeNet', line };
+		const slip = { employeeId, grossFen, ...shares, ...tax, netFen };
+		if (reported !== undefined && deductionKeys.some(key => reported?.[key] !== slip[key])) {
+			return { status: 'mismatch', line };
+		}
+		payslips.push(slip);
+		totals.grossFen += grossFen;
+		for (const key of deductionKeys) totals[key] += slip[key];
+	}
+	return { status: 'valid', period: run.period, totals, payslips };
+}
