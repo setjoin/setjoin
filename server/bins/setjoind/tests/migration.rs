@@ -36,6 +36,7 @@ case!(job_get_foreign, "job-get", "foreign");
 case!(job_get_denied, "job-get", "denied");
 case!(job_get_wrong_perm, "job-get", "wrong-perm");
 case!(job_delete_success, "job-delete", "success");
+case!(job_delete_fenced, "job-delete", "fenced");
 case!(job_delete_repeat, "job-delete", "repeat");
 case!(job_delete_other, "job-delete", "other");
 case!(job_delete_invalid, "job-delete", "invalid");

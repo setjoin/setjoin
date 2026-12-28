@@ -1193,6 +1193,205 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Rules.AdminDlpReplayInput'
+  /api/admin/domains/{domain}/sidecars:
+    get:
+      operationId: SidecarAdmin_list
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StageB.SidecarEntry'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+  /api/admin/domains/{domain}/sidecars/{app}:
+    get:
+      operationId: SidecarAdmin_read
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: app
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StageB.SidecarEntry'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+    put:
+      operationId: SidecarAdmin_update
+      parameters:
+        - name: domain
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: app
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Audit-Reason
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StageB.SidecarState'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StageB.SidecarUpdate'
   /api/admin/exchange-protocols:
     get:
       operationId: AdminExchangeApi_getExchangeProtocols
@@ -2223,6 +2422,84 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Admin.GuestRevokeInviteRequest'
+  /api/admin/mailboxes/{id}/pst-import/{job}:
+    post:
+      operationId: StageB_runPstImport
+      description: Preview or apply a batch from an existing server-pinned PST job. Counts exclude preview results.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: job
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StageB.PstBatchReport'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StageB.PstBatchOptions'
   /api/admin/offline/enabled:
     put:
       operationId: RetiredOfflineSwitch_setOfflineEnabled
@@ -11255,6 +11532,88 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Offline
+  /api/pdfset/{space}/{node}/{version}:
+    post:
+      operationId: StageB_pdfSet
+      description: Render an RGBA8 tile or publish an audited copy of a granted Drive version. Disabled by default.
+      parameters:
+        - name: space
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: node
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: version
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/octet-stream:
+              schema:
+                contentMediaType: application/octet-stream
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '408':
+          description: Client error
+        '413':
+          description: Client error
+        '422':
+          description: Client error
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '502':
+          description: Server error
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '504':
+          description: Server error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: '#/components/schemas/StageB.PdfRender'
+                - $ref: '#/components/schemas/StageB.PdfRedactedCopy'
   /api/settings/rule-templates:
     get:
       operationId: RuleTemplateOperations_listPersonalTemplates
@@ -23963,3 +24322,206 @@ components:
         - ou
         - group
         - user
+    StageB.PdfRedactedCopy:
+      type: object
+      required:
+        - op
+        - copy_sha256
+      properties:
+        op:
+          type: string
+          enum:
+            - save_redacted_copy
+        copy_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+      unevaluatedProperties:
+        not: {}
+      additionalProperties: false
+      x-setjoin-strict: true
+    StageB.PdfRender:
+      type: object
+      required:
+        - op
+        - page
+        - dpi
+        - width
+        - height
+      properties:
+        op:
+          type: string
+          enum:
+            - render
+        page:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 10000
+        dpi:
+          type: integer
+          format: uint32
+          minimum: 36
+          maximum: 600
+        width:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 4096
+        height:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 4096
+      unevaluatedProperties:
+        not: {}
+      additionalProperties: false
+      x-setjoin-strict: true
+    StageB.PstBatchOptions:
+      type: object
+      properties:
+        dry_run:
+          type: boolean
+          default: true
+        batch_size:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 50
+          default: 50
+      unevaluatedProperties:
+        not: {}
+      additionalProperties: false
+      x-setjoin-strict: true
+    StageB.PstBatchReport:
+      type: object
+      required:
+        - imported
+        - skipped_duplicate
+        - quarantined_corrupt
+        - pending
+        - preview
+      properties:
+        imported:
+          type: integer
+          format: uint64
+        skipped_duplicate:
+          type: integer
+          format: uint64
+        quarantined_corrupt:
+          type: integer
+          format: uint64
+        pending:
+          type: integer
+          format: uint64
+        preview:
+          anyOf:
+            - $ref: '#/components/schemas/StageB.PstPreview'
+            - type: 'null'
+    StageB.PstPreview:
+      type: object
+      required:
+        - imports
+        - duplicates
+        - corrupt
+      properties:
+        imports:
+          type: integer
+          format: uint64
+        duplicates:
+          type: integer
+          format: uint64
+        corrupt:
+          type: integer
+          format: uint64
+    StageB.SidecarEntry:
+      type: object
+      required:
+        - state
+        - digest
+        - revision
+        - app_id
+        - repo
+        - license
+        - tier
+        - server_eligible
+        - forbidden_dep_classes
+        - qualification_status
+      properties:
+        state:
+          type: string
+          enum:
+            - disabled
+            - shadow
+            - canary
+            - enabled
+        digest:
+          anyOf:
+            - type: string
+            - type: 'null'
+        revision:
+          type: integer
+          format: uint64
+        app_id:
+          type: string
+        repo:
+          type: string
+        license:
+          type: string
+        tier:
+          type: string
+        server_eligible:
+          type: boolean
+        forbidden_dep_classes:
+          type: array
+          items:
+            type: string
+        qualification_status:
+          type: string
+          enum:
+            - qualified
+            - unqualified
+    StageB.SidecarState:
+      type: object
+      required:
+        - state
+        - digest
+        - revision
+      properties:
+        state:
+          type: string
+          enum:
+            - disabled
+            - shadow
+            - canary
+            - enabled
+        digest:
+          anyOf:
+            - type: string
+            - type: 'null'
+        revision:
+          type: integer
+          format: uint64
+    StageB.SidecarUpdate:
+      type: object
+      required:
+        - state
+        - expected_revision
+      properties:
+        state:
+          type: string
+          enum:
+            - disabled
+            - shadow
+            - canary
+            - enabled
+        expected_revision:
+          type: integer
+          format: uint64
+        digest:
+          anyOf:
+            - type: string
+            - type: 'null'
+      unevaluatedProperties:
+        not: {}
+      additionalProperties: false
+      x-setjoin-strict: true

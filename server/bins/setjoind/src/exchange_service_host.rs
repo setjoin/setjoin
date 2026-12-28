@@ -20,7 +20,7 @@ use setjoin_http_adapters::{
     drive_git_service::DriveGitService,
     eas_dispatch::{self, EasDispatchService},
     ews_dispatch::{EwsDispatchService, EwsHost},
-    exchange_protocol_router::{Endpoint, ExchangeProtocolRouter, ProtocolHost},
+    exchange_protocol_router::{Endpoint, ExchangeAuth, ExchangeProtocolRouter, ProtocolHost},
     mapi_dispatch as mapi,
     mapi_http_handler::ValidatedRequest,
     Body, RequestContext,
@@ -28,6 +28,7 @@ use setjoin_http_adapters::{
 use setjoin_http_wire::{
     autodiscover::Settings, eas_provision::State, ews_soap, mapi_http, mapi_nspi, response,
 };
+use setjoin_identity::exchange_auth_profile::{AuthMechanism, ExchangeProtocol, Transport};
 
 use crate::{ExchangeDenial, ExchangeHostProvider, ExchangeSession};
 pub use mapi::MapiBinding;
@@ -66,6 +67,9 @@ pub type DeviceBinding<'a> = (
 /// Supply only the admitted endpoint's operations. Recheck operation targets
 /// in their owning transactions. Keep the device locked through publication.
 /// Keep the admitted principal and service bindings stable across lookups.
+/// Explicit gateway hosts must implement `ProtocolHost::exchange_auth` using
+/// the verified Bearer metadata from `resolve`, trusted route and TLS policy,
+/// and an independent live read for the exact session and protocol.
 pub trait ServiceHost: ProtocolHost + Send + Sync + 'static {
     type Ews: EwsHost;
     type Git: Repository + Sync;
@@ -164,10 +168,7 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
             .await
             .ok_or(Forbidden)?;
         let key = grant.authenticated;
-        if key.actor != actor
-            || key.generation == Generation(0)
-            || key.check_current(grant.current).is_err()
-        {
+        if key.actor != actor || !grant.is_current() {
             return Err(Forbidden);
         }
         let host = &grant.host;
@@ -185,26 +186,10 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
                 }
             }
             _ => {
-                let p = host.mailbox().ok_or(Forbidden)?;
-                if p.actor() != actor
-                    || ResourceScope::Mailbox(p.mailbox()) != key.scope
-                    || p.generation() != key.generation
-                {
-                    return Err(Forbidden);
-                }
+                let p = grant.checked_mailbox().ok_or(Forbidden)?;
                 match endpoint {
                     Endpoint::Autodiscover | Endpoint::Oab(_) => {
-                        let settings = host.directory().ok_or(Forbidden)?;
-                        if p.require_read().is_err()
-                            || settings.scope.mailbox != p.mailbox()
-                            || settings.scope.tenant_id <= 0
-                            || settings.scope.email != settings.discovery.email
-                            || (matches!(endpoint, Endpoint::Oab(_))
-                                && (settings.book.is_none()
-                                    || !settings.abp_id.is_some_and(|id| id > 0)))
-                        {
-                            return Err(Forbidden);
-                        }
+                        grant.checked_directory(p, endpoint).ok_or(Forbidden)?;
                     }
                     Endpoint::Ews => {
                         let live = host
@@ -216,8 +201,7 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
                         key.check_current(live).map_err(|_| Forbidden)?;
                     }
                     Endpoint::Eas => {
-                        if p.require_read().is_err()
-                            || p.require_owner().is_err()
+                        if p.require_owner().is_err()
                             || p.impersonator().is_some()
                             || p.agent_grant_id().is_some()
                         {
@@ -225,9 +209,7 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
                         }
                     }
                     Endpoint::Mapi => {
-                        if host.transport().ok_or(Forbidden)?.mailbox_dn.is_empty()
-                            || p.require_read().is_err()
-                        {
+                        if host.transport().ok_or(Forbidden)?.mailbox_dn.is_empty() {
                             return Err(Forbidden);
                         }
                     }
@@ -275,33 +257,80 @@ impl<B: ExchangeBackend> ExchangeService for ServiceExchangeHostProvider<B> {
         id: String,
     ) -> AuthFuture<'a, Result<Response<Body>, ExchangeDenial>> {
         Box::pin(async move {
-            let grant = self.admit(endpoint, request.headers(), ctx).await?;
+            let mut grant = self.admit(endpoint, request.headers(), ctx).await?;
             grant.dispatch(endpoint, request, ctx, id).await
         })
     }
 }
 
 impl<H: ServiceHost> ServiceGrant<H> {
+    fn is_current(&self) -> bool {
+        self.authenticated.generation != Generation(0)
+            && self.authenticated.check_current(self.current).is_ok()
+    }
+
+    // Check the exact principal handed to the adapter. A service can expose
+    // a different binding between admission and a later callback.
+    fn checked_mailbox(&self) -> Option<&MailboxPrincipal> {
+        let p = self.host.mailbox()?;
+        let key = self.authenticated;
+        (self.is_current()
+            && p.actor() == key.actor
+            && ResourceScope::Mailbox(p.mailbox()) == key.scope
+            && p.generation() == key.generation
+            && p.require_read().is_ok())
+        .then_some(p)
+    }
+
+    fn checked_directory(
+        &self,
+        p: &MailboxPrincipal,
+        endpoint: Endpoint<'_>,
+    ) -> Option<MailboxSettings<'_>> {
+        let settings = self.host.directory()?;
+        if settings.scope.mailbox != p.mailbox()
+            || settings.scope.tenant_id <= 0
+            || settings.scope.email != settings.discovery.email
+            || (matches!(endpoint, Endpoint::Oab(_))
+                && (settings.book.is_none() || !settings.abp_id.is_some_and(|id| id > 0)))
+        {
+            return None;
+        }
+        Some(settings)
+    }
+
     pub(crate) async fn dispatch(
-        mut self,
+        &mut self,
         endpoint: Endpoint<'_>,
         mut request: Request<Body>,
         ctx: &RequestContext,
         id: String,
     ) -> Result<Response<Body>, ExchangeDenial> {
+        if !self.is_current()
+            || ExchangeProtocolRouter::recognize(request.uri().path()) != Some(endpoint)
+        {
+            return Err(Forbidden);
+        }
         request.extensions_mut().insert(self.authenticated);
-        let host = &mut self.host;
         Ok(match endpoint {
             Endpoint::Autodiscover | Endpoint::Oab(_) => {
-                let settings = host.directory().ok_or(Forbidden)?;
+                let p = self.checked_mailbox().ok_or(Forbidden)?;
+                let settings = self.checked_directory(p, endpoint).ok_or(Forbidden)?;
                 AutodiscoverOabService { enabled: true }
-                    .handle(request, host.mailbox(), ctx, &id, |_| Some(settings))
+                    .handle(request, Some(p), ctx, &id, |_| Some(settings))
                     .await
             }
-            Endpoint::Ews => dispatch_ews(host, request, ctx, &id).await?,
-            Endpoint::Mapi => dispatch_mapi(host, self.current, request).await?,
+            Endpoint::Ews => {
+                let p = self.checked_mailbox().ok_or(Forbidden)?;
+                dispatch_ews(&self.host, p, request, ctx, &id).await?
+            }
+            Endpoint::Mapi => {
+                let p = self.checked_mailbox().ok_or(Forbidden)?;
+                dispatch_mapi(&self.host, p, self.current, request).await?
+            }
             Endpoint::Eas => {
-                let (binding, session) = checked_device(host, self.current)?;
+                self.checked_mailbox().ok_or(Forbidden)?;
+                let (binding, session) = checked_device(&mut self.host, self.current)?;
                 // This is the same singleton header verified during admission.
                 EasDispatchService { enabled: true }
                     .handle(
@@ -318,7 +347,7 @@ impl<H: ServiceHost> ServiceGrant<H> {
                 enabled: true,
                 authenticated: Some(self.authenticated),
             }
-            .handle(request, host.repository_backend().ok_or(Forbidden)?)
+            .handle(request, self.host.repository_backend().ok_or(Forbidden)?)
             .await
             .map(full),
         })
@@ -355,6 +384,7 @@ fn checked_device(
 
 async fn dispatch_ews(
     host: &impl ServiceHost,
+    principal: &MailboxPrincipal,
     request: Request<Body>,
     ctx: &RequestContext,
     id: &str,
@@ -362,7 +392,7 @@ async fn dispatch_ews(
     Ok(EwsDispatchService { enabled: true }
         .handle(
             request,
-            host.mailbox(),
+            Some(principal),
             ctx,
             id,
             host.ews_backend().ok_or(Forbidden)?,
@@ -372,10 +402,10 @@ async fn dispatch_ews(
 
 async fn dispatch_mapi(
     host: &impl ServiceHost,
+    principal: &MailboxPrincipal,
     current: AuthorityKey,
     request: Request<Body>,
 ) -> Result<Response<Body>, ExchangeDenial> {
-    let principal = host.mailbox().ok_or(Forbidden)?;
     let binding = host.transport().ok_or(Forbidden)?;
     Ok(binding
         .dispatch(request, principal, current, async |p, scope, op| {
@@ -392,6 +422,7 @@ fn full(bytes: Vec<u8>) -> Body {
 
 struct GatewayHost<H> {
     grant: ServiceGrant<H>,
+    endpoint: Endpoint<'static>,
     headers: HeaderMap,
     ctx: RequestContext,
 }
@@ -404,8 +435,10 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
         ctx: &'a RequestContext,
     ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>> {
         Box::pin(async move {
-            match endpoint {
-                Endpoint::Ews | Endpoint::Mapi | Endpoint::Autodiscover => {}
+            let endpoint = match endpoint {
+                Endpoint::Ews => Endpoint::Ews,
+                Endpoint::Mapi => Endpoint::Mapi,
+                Endpoint::Autodiscover => Endpoint::Autodiscover,
                 // These protocols must use ServiceExchangeHostProvider::dispatch.
                 // Only EasDispatchService sees DeviceId and enforces device
                 // policy, evidence, wipe state and the version floor together.
@@ -417,7 +450,7 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
                 // after buffering and before publication, validate SHA-256
                 // ref OIDs and enforce the LFS batch checks.
                 Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => return Err(Forbidden),
-            }
+            };
             let grant = self.admit(endpoint, headers, ctx).await?;
             Ok(grant.gateway_session(endpoint, headers, ctx))
         })
@@ -427,7 +460,7 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
 impl<H: ServiceHost> ServiceGrant<H> {
     fn gateway_session(
         self,
-        endpoint: Endpoint<'_>,
+        endpoint: Endpoint<'static>,
         headers: &HeaderMap,
         ctx: &RequestContext,
     ) -> ExchangeSession {
@@ -442,6 +475,7 @@ impl<H: ServiceHost> ServiceGrant<H> {
             current: self.current,
             host: Box::new(GatewayHost {
                 grant: self,
+                endpoint,
                 headers,
                 ctx: ctx.clone(),
             }),
@@ -483,24 +517,66 @@ fn mapi_error(status: StatusCode) -> mapi_http::Error {
 }
 
 impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
+    fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+        let host = &mut self.grant.host;
+        let tenant = match (self.endpoint, protocol) {
+            (Endpoint::Autodiscover, ExchangeProtocol::Autodiscover) => {
+                host.directory()?.scope.tenant_id
+            }
+            (Endpoint::Ews, ExchangeProtocol::Ews) => {
+                let principal = host.mailbox()?;
+                let scope = host.ews_backend()?.mailbox_scope(principal)?;
+                if scope.mailbox != principal.mailbox() {
+                    return None;
+                }
+                scope.tenant_id
+            }
+            (Endpoint::Mapi, ExchangeProtocol::MapiHttp | ExchangeProtocol::Nspi) => {
+                host.transport()?.scope.context.tenant_id()
+            }
+            _ => return None,
+        };
+        let mut auth = host.exchange_auth(protocol)?;
+        if self.ctx.identity.proto != "https" {
+            auth.transport = Transport::PlaintextOrUnverified;
+        }
+        // Never replace a newer revocation with the grant captured at admission.
+        // A missing live pair lets the router apply policy and evict the session.
+        let current = self.grant.current;
+        auth.live = auth.live.and_then(|(principal, live)| {
+            (auth.profile.tenant_id == tenant
+                && auth.session?.mechanism == AuthMechanism::OAuth2Bearer
+                && current.check_current(live).is_ok())
+            .then_some((principal, current))
+        });
+        Some(auth)
+    }
+
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
-        self.grant.host.mailbox()
+        self.grant.checked_mailbox()
     }
     fn autodiscover(&self) -> Option<Settings<'_>> {
-        Some(self.grant.host.directory()?.discovery)
+        Some(
+            self.grant
+                .checked_directory(self.mailbox()?, Endpoint::Autodiscover)?
+                .discovery,
+        )
     }
     fn ews<'a>(
         &'a self,
-        _: &'a MailboxPrincipal,
+        principal: &'a MailboxPrincipal,
         _: ews_soap::Operation,
         body: Vec<u8>,
     ) -> AuthFuture<'a, Option<Response<Body>>> {
         Box::pin(async move {
+            if self.mailbox()? != principal {
+                return None;
+            }
             let request = self.post("/EWS/Exchange.asmx", body);
             let random = setjoin_http_adapters::jmap::random()?;
             let id = response::request_id(self.headers.get("x-request-id"), random);
             Some(
-                dispatch_ews(&self.grant.host, request, &self.ctx, &id)
+                dispatch_ews(&self.grant.host, principal, request, &self.ctx, &id)
                     .await
                     .unwrap_or_else(|_| {
                         response::empty_response(
@@ -513,6 +589,7 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
         })
     }
     fn nspi(&self) -> Option<(AuthorityKey, MapiBinding<'_>)> {
+        self.mailbox()?;
         Some((self.grant.current, self.grant.host.transport()?))
     }
     fn execute_nspi<'a>(
@@ -521,18 +598,26 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
         scope: mapi::Scope<'a>,
         request: mapi_nspi::Request,
     ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        if self.mailbox() != Some(principal)
+            || self.grant.host.transport().is_none_or(|b| b.scope != scope)
+        {
+            return Box::pin(async { Err(mapi::DispatchError::Forbidden) });
+        }
         self.grant
             .host
             .execute(principal, scope, mapi::Operation::Directory(request))
     }
     fn mapi<'a>(
         &'a self,
-        _: &'a MailboxPrincipal,
+        principal: &'a MailboxPrincipal,
         request: ValidatedRequest<'a>,
     ) -> AuthFuture<'a, Result<Vec<u8>, mapi_http::Error>> {
         Box::pin(async move {
+            if self.mailbox() != Some(principal) {
+                return Err(mapi_http::Error::InvalidStatus);
+            }
             let post = self.post("/mapi/emsmdb/", mapi_http::encode_request(&request.frame)?);
-            let reply = dispatch_mapi(&self.grant.host, self.grant.current, post)
+            let reply = dispatch_mapi(&self.grant.host, principal, self.grant.current, post)
                 .await
                 .map_err(|_| mapi_http::Error::InvalidStatus)?;
             if !reply.status().is_success() {

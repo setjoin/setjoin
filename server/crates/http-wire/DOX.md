@@ -11,6 +11,11 @@ profile can authorize impersonation headers. Field decoding and target
 authorization remain with the selected codec and host.
 ## ActiveSync mail, Search and Ping
 
+[`DeviceState::sync_commands`](src/eas_sync.rs) validates live targets and Add
+receipts. The [enrolled Sync adapter](../http-adapters/DOX.md#activesync-folder-and-item-synchronization-1560)
+uses `ApplicationData::validate` for Changes against authorized tombstones
+before returning per-item status 8. Keep tombstones out of the live ID set.
+
 [ComposeMail](src/eas_meeting_response.rs) validates the complete OPAQUE
 message for SendMail, SmartReply and SmartForward. The MIME limit is 16 MiB
 within the WBXML transport limit. Allow 32 KiB of CRLF headers, 998 bytes
@@ -59,13 +64,16 @@ additional host and public address checks to network destinations.
 ## MAPI ICS checkpoints
 
 [SyncState](src/mapi_ics_sync_state.rs) (#1557) accepts an ICS2 checkpoint
-only when it matches the host's last delivered state for the authorized
+only when it matches the host's saved floor for the authorized
 tenant, mailbox and folder. Missing, damaged and mailbox-only ICS1 bytes
 require an explicit reset. Keep the saved state until recovery succeeds.
 CnsetSeen grows by at least one change and retains all earlier intervals.
 IDs leaving IdsetGiven enter the retired set until they return. These two
 sets share a limit of 512 ranges and 1,048,576 IDs. CnsetSeen has a separate
-512-range limit. Each OST batch may contain only one operation per message
+512-range limit. `SyncState::validate_ost` checks offline keys and membership
+against the pre-upload snapshot, which may equal the floor. Only the committed
+successor includes the upload's new change numbers and retired IDs.
+Each OST batch may contain only one operation per message
 (replica GUID and counter). A repeated ID raises `DuplicateMessageId` and
 leaves the checkpoint unchanged. The [adapter](../http-adapters/DOX.md#mapi-ics-admission)
 returns 409 for this conflict and withholds the successor.
@@ -145,6 +153,10 @@ MeetingResponse rejects either proposed time, including on tentative replies.
 ItemOperations and GetAttachment accept only opaque ASCII references matching
 `[A-Za-z0-9_-]+`. Once both endpoints pass validation, a span exceeding the
 wire transfer limit fails before lookup with `TransferTooLarge`.
+Use [`MailboxAccess::allows`](src/eas_attachment_fetch.rs) before resolving
+attachment metadata. `FetchRequest::plan_for` checks the same permission
+and binds the resolved tenant and mailbox. The [scoped adapter](../http-adapters/DOX.md#activesync-secondary-commands-1562)
+rechecks the live grant before publishing bytes.
 See [device admission](../domains/devices/DOX.md#activesync-attachment-admission-1562).
 
 Settings rejects controls, line and paragraph separators, U+FFFE, U+FFFF,
@@ -154,6 +166,25 @@ in every DeviceInformation field.
 ## Responses
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.
+
+For strict browser routes, call [`security_headers::guarded_headers`](src/security_headers.rs)
+under `wire` before dispatch. Supply the authenticated live scope, trusted listener
+scheme and independently configured HTTPS origin. The policy and optional cookie
+issuer must match the same positive tenant ID, owner ID and generation. Deny on
+any error. This opt-in guard leaves existing routes unchanged.
+
+Use the [DNS name profile](src/autodiscover.rs) and a canonical port (default 443).
+Host or URI authority must be present and all supplied authorities must match.
+Require a single Origin or Referer and check both when present. Only Referer
+allows paths and queries (8192 bytes total). If present, Sec-Fetch-Site must
+be `same-origin`.
+
+Start the response with the returned listener headers, including CSP
+`frame-ancestors 'none'` and `nosniff`. Never append unchecked cookies.
+The optional `__Host-` cookie has a nonempty name suffix and value drawn from
+ASCII letters, digits and `-._~`. Its 4096-byte limit includes the fixed
+`Path=/; Secure; HttpOnly; SameSite=Strict` attributes. Reject any Domain.
+See the [boundary tests](src/security_headers/tests.rs).
 
 The `wire` feature exports `range::{preconditions, parse_ranges}`. Callers check
 authority and set representation validators before evaluating a request.

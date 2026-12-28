@@ -79,14 +79,14 @@ supply no proof. Dismissed rules still stop later rules.
 
 ## Rule Health cleanup
 
-The [Stage A planner for #804](src/health/cleanup.rs) extends
-[personal rule diagnostics](#personal-rule-diagnostics) in
-`setjoin-rules`. It proposes narrowing a High-Regret rule or excluding
-protected messages, disabling or deleting a Dead rule, and reordering or
-merging a Shadowed rule. Confirmation must match the live tenant, owner,
-mailbox, revision, finding, blocker and action. Reloading a scoped dismissal
-hides that rule's findings while preserving its stop. Plans are in memory
-only. Storage, rule edits, HTTP and Webmail integration remain pending.
+The [#804 review](src/rule_health.rs) groups [planner](src/health/cleanup.rs)
+offers by finding. A shadow requires a strictly higher-priority stop.
+`NarrowOrExclude` lets the owner narrow a rule or exclude protected mail.
+Owners can disable or delete Dead rules and reorder or merge Shadowed rules.
+Confirmation binds the live tenant, owner, mailbox, revision, finding,
+blocker and exact choice. A reloaded dismissal hides all findings for one
+rule. Plans are in memory only. Storage, rule edits, HTTP and Webmail
+integration remain pending.
 
 ## Inbox hygiene review
 
@@ -104,12 +104,13 @@ within 30 days. Any open, read, reply, Safe Sender, contact, VIP or matching
 opt-out excludes the group. Supply complete history, deliveries and dismissals
 with lowercase ASCII sender and list keys. Each collection allows 4,096 rows.
 
-The [SR4 Stage A planner](src/hygiene/review.rs) (#768) binds offers to the
-tenant, owner, mailbox, revision and evaluation time. Both triage and cleanup
-archive rules require a zero-HURT preview. Confirmation consumes the offer
-and returns only a plan. Bundle and opt-out need no preview. Unsubscribe
-requires caller-verified RFC 8058 evidence for a recent group member.
-The [unit tests](src/hygiene/tests.rs) cover bounds, replay and scope changes.
+[SR4](src/triage_hygiene.rs) (#768) checks the direct owner and binds evidence
+to tenant, user, mailbox, revision and time. Engagement on ordinary mail
+also excludes that sender's lists. Reload dismissal keys across revisions.
+The [planner](src/hygiene/review.rs) requires zero HURT for rules and verified
+RFC 8058 evidence for unsubscribe. Bundle and dismissal need no replay.
+Confirmation rechecks authorization generation and dismissals, consumes
+the offer and returns only a plan.
 
 ## Mail merge dispatch
 
@@ -207,35 +208,41 @@ facts before use. Any observed change retires the gate. This preflight has no
 delivery effects. [Document approval](../../office-docx/DOX.md#mail-merge-approval-b11--1160)
 separately covers the generated drafts and artifacts.
 
+## Stage B extension policy (#1049/#1050/#1052)
+
+[`extension_policy_guard`](src/extension_policy_guard.rs) classifies macros,
+self-hosted extensions and workbook automation for audit only. It rechecks
+the direct owner, distinct admin with global `access.policy_write`, approval
+window and SHA-256 pin. Revocation closes the generation.
+
 ## Server rule delivery
 
-The [A07 Stage A planner (#978)](src/server_delivery.rs) belongs to
-`setjoin-rules`. It orders up to 100 personal rules by priority and ID for
+The [A07 Stage A planner (#978)](src/server_delivery.rs) in `setjoin-rules`
+orders up to 100 personal rules by priority and ID for
 1–64 synthetic attempts in one tenant and mailbox. Literal ASCII subject
 matches and exceptions determine categories, flags, read state and stops.
 Review all client-only IDs, including disabled rules. Missing classification
 blocks the plan. See the [migration contract](#offline-a07-contract-checks).
 
-Within a batch, exact retries preserve classification without another stored
-forward, vacation reply or `rule.match` event. Audit details contain only
-`rule_id`. Eligible new mail shares a 24-hour reply window per sender.
+Within a batch, exact retries keep classification without repeating a stored
+forward, vacation reply or `rule.match`. Audit details contain only `rule_id`.
+Eligible new mail shares a 24-hour reply window per sender.
 [Unit cases](src/server_delivery/tests.rs) mirror the
 [synthetic fixture](../../../../sql/tests/rules_a07.pg). No runtime wiring,
-persistence or delivery. Outlook Classic comparison remains unverified.
+persistence or delivery.
 
 ## Offline A07 contract checks
 
-`tests/delivery_oracle.rs` is DB-free: it exercises production `input::*` and
-`authority::*` APIs and pins exact SQL/contract fragments in `sql/reducers/`,
-`sql/dbschema/` (including the merged `V011` migration, zero new DDL) and
-`protocols/smtp` (the `with_flags` branch keeps rules and vacation enabled).
-The DB-free `bins/setjoind/tests/rules_offline.rs` checks the static
-denied-operation projection, admin route table and metadata-only audit
-expectations. Live HTTP/preview/audit execution runs through `rules_oracle`
-with real PostgreSQL commit cuts. The [A07 pgTAP case](../../../../sql/tests/rules_a07.pg)
+Offline, `tests/delivery_oracle.rs` exercises production `input::*` and
+`authority::*` and pins fragments in `sql/reducers/`, `sql/dbschema/` (merged
+`V011`, no new DDL) and `protocols/smtp` (`with_flags` keeps rules and vacation
+enabled). `bins/setjoind/tests/rules_offline.rs` checks the denied-operation
+projection, admin routes and metadata-only audit. Live `rules_oracle` tests
+HTTP, preview and audit across PostgreSQL commit cuts.
+[A07 pgTAP](../../../../sql/tests/rules_a07.pg)
 checks delivery order, an exception, disabled and client rules, automatic replies,
-a repeated forward claim and the exact mailbox audit projection in one rollback.
-It exercises a stored forwarding action. It grants no permission to import one.
+a repeated forward claim and exact mailbox audit in one rollback. Testing stored
+forwarding grants no import permission.
 
 For migration, pair GetInboxRules with an Outlook inventory including local
 rules missing from EWS. Preserve Outlook `IsLocalRule` as `ClientOnly` in the
@@ -248,10 +255,10 @@ Review the whole local rule by source index, including disabled rules.
 A blocked stop withholds subsequent drafts. In a server-only evaluation a
 client rule has no effect, including its stop.
 
-Outlook Classic comparison remains pending. With approval, use independent
-synthetic copies, close both clients and inject the three sample subjects
-in fixture order with a local reply recipient and isolated capture for forwards.
-Record sample IDs and digests, both builds, role, locale, region, settings,
-classification and reply counts per side. Record retries separately from new
-deliveries. Keep unexplained differences open and cite approval for intentional
-differences. Database replay cannot establish native behavior.
+Outlook Classic comparison is pending. With approval, close both clients
+and inject all three subjects in fixture order into separate synthetic copies.
+Use a local reply recipient and isolated forward capture. Log sample IDs,
+digests, builds, role, locale, region, settings, classifications and reply
+counts per side.
+Separate retries from new deliveries. Keep unexplained differences open and
+cite approval for intentional ones. DB replay cannot prove native behavior.

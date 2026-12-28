@@ -56,6 +56,7 @@ pub mod oidc_namespace;
 pub mod routes;
 pub mod runtime;
 pub mod smtp_runtime;
+pub mod stage_b;
 pub mod tls_runtime;
 mod unmatched;
 

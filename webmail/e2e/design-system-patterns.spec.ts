@@ -466,28 +466,25 @@ async function installInboxCommandBarMocks(
 		const calls = reqBody?.methodCalls ?? [];
 		const methodResponses: Array<[string, Record<string, unknown>, string]> = [];
 		for (const [name, _args, callId] of calls) {
-			if (name === 'Mailbox/get') {
-				methodResponses.push([
-					name,
-					{
-						list: [
-							{ id: 'mb1', name: 'Inbox', role: 'inbox', totalEmails: 1, unreadEmails: 0 },
-							...(options.trashFixture === 'missing' ? [] : [
-								{ id: 'mb2', name: 'Trash', role: 'trash', totalEmails: options.trashFixture === 'message' ? 1 : 0, unreadEmails: 0 },
-							]),
-							{ id: 'mb3', name: 'Archive', role: 'archive', totalEmails: 0, unreadEmails: 0 },
-							...(options.otherMailbox ? [{ id: 'mb6', name: 'Other', role: null, totalEmails: 0, unreadEmails: 0 }] : []),
-							...(options.extendedInbox
-								? [
-										{ id: 'mb4', name: 'Drafts', role: 'drafts', totalEmails: 0, unreadEmails: 0 },
-										{ id: 'mb5', name: 'Finance', role: null, totalEmails: 0, unreadEmails: 0 },
-									]
-								: []),
-						],
-						state: 's1',
-					},
-					callId,
-				]);
+			if (name === 'Mailbox/get' || name === 'Mailbox/query') {
+				const list = [
+					{ id: 'mb1', name: 'Inbox', role: 'inbox', totalEmails: 1, unreadEmails: 0 },
+					...(options.trashFixture === 'missing' ? [] : [
+						{ id: 'mb2', name: 'Trash', role: 'trash', totalEmails: options.trashFixture === 'message' ? 1 : 0, unreadEmails: 0 },
+					]),
+					{ id: 'mb3', name: 'Archive', role: 'archive', totalEmails: 0, unreadEmails: 0 },
+					...(options.otherMailbox ? [{ id: 'mb6', name: 'Other', role: null, totalEmails: 0, unreadEmails: 0 }] : []),
+					...(options.extendedInbox
+						? [
+								{ id: 'mb4', name: 'Drafts', role: 'drafts', totalEmails: 0, unreadEmails: 0 },
+								{ id: 'mb5', name: 'Finance', role: null, totalEmails: 0, unreadEmails: 0 },
+							]
+						: []),
+				];
+				const result = name === 'Mailbox/get' ? { list } : {
+					ids: list.map(folder => folder.id), position: 0, total: list.length,
+				};
+				methodResponses.push([name, { accountId: _args.accountId, state: 's1', ...result }, callId]);
 			} else if (name === 'SavedSearch/list' && options.extendedInbox) {
 				const listArgs = _args as { accountId: string };
 				methodResponses.push([

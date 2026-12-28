@@ -1,0 +1,385 @@
+-- EX13-09 (#1557) and EX13-11 (#1559). Keep user, mailbox and device IDs distinct.
+BEGIN;
+SELECT plan(105);
+SELECT mk_account('exchange-a') AS a, mk_account('exchange-b') AS b \gset
+SELECT user_id AS ua, domain_id AS tenant FROM account_scope(:a) \gset
+SELECT user_id AS ub FROM account_scope(:b) \gset
+INSERT INTO domains(name) VALUES ('exchange-other.test') RETURNING id AS other_tenant \gset
+INSERT INTO users(id,username,email,display_name,domain_id)
+VALUES (nextval('mk_account_user_seq'),'exchange-c','c@exchange-other.test','C',:other_tenant)
+RETURNING id AS uc \gset
+INSERT INTO mailboxes(id,user_id,email,display_name,domain_id,is_primary)
+VALUES (nextval('mk_account_mb_seq'),:uc,'c@exchange-other.test','C',:other_tenant,true)
+RETURNING id AS c \gset
+INSERT INTO devices(user_id,fingerprint,enroll_state) VALUES (:ua,'exchange-a','approved') RETURNING id AS dev \gset
+INSERT INTO devices(user_id,fingerprint,enroll_state) VALUES (:ub,'exchange-b','approved') RETURNING id AS dev_b \gset
+
+SELECT is((SELECT count(*) FROM pg_class WHERE oid IN ('public.mapi_ics_watermarks'::regclass,
+  'public.mapi_ics_conflicts'::regclass,'public.eas_device_partnerships'::regclass)
+  AND relrowsecurity AND relforcerowsecurity AND has_table_privilege('setjoin_app',oid,'SELECT')
+  AND NOT has_table_privilege('setjoin_app',oid,'INSERT,UPDATE,DELETE,TRUNCATE')),
+  3::bigint,'all Exchange state tables force RLS and grant SELECT only');
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN ('mapi_ics_advance','mapi_ics_record_conflict','eas_partnership_apply')
+  AND prosecdef AND proowner='setjoin_worker'::regrole
+  AND has_function_privilege('setjoin_app',oid,'EXECUTE') AND NOT has_function_privilege('public',oid,'EXECUTE')),
+  3::bigint,'only worker-owned definer entry points admit application mutations');
+SELECT ok(NOT has_function_privilege('setjoin_app','public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)','EXECUTE'),
+  'lock helper remains private on role replay');
+SELECT ok((SELECT prosecdef AND proowner='setjoin_worker'::regrole
+  AND NOT has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE')
+  FROM pg_proc WHERE oid='public.eas_mailbox_owner_guard()'::regprocedure),
+  'owner trigger remains worker-owned and private on role replay');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($q$INSERT INTO mapi_ics_watermarks(tenant_id,mailbox_id,folder_key)
+  VALUES (%s,%s,'inbox')$q$,:other_tenant,:a),'23503',NULL,'worker cannot forge mailbox tenant');
+SELECT throws_ok(format($q$INSERT INTO mapi_ics_watermarks(tenant_id,mailbox_id,folder_key)
+  VALUES (%s,%s,'  ')$q$,:tenant,:a),'23514',NULL,'blank folder is invalid');
+SELECT throws_ok(format($q$INSERT INTO mapi_ics_watermarks(tenant_id,mailbox_id,folder_key,notification_count)
+  VALUES (%s,%s,'inbox',257)$q$,:tenant,:a),'23514',NULL,'notification count is bounded on import');
+SELECT throws_ok(format($q$INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id)
+  VALUES (%s,%s,%s,%s)$q$,:tenant,:a,:ua,:dev_b),'23503',NULL,'worker cannot bind another user device');
+SELECT throws_ok(format($q$INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id)
+  VALUES (%s,%s,%s,%s)$q$,:tenant,:b,:ua,:dev),'23503',NULL,'worker cannot swap owners within a tenant');
+SELECT throws_ok(format($q$INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id)
+  VALUES (%s,%s,%s,%s)$q$,:other_tenant,:a,:ua,:dev),'23503',NULL,'worker cannot forge partnership tenant');
+SELECT throws_ok(format($q$INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id,wipe_state)
+  VALUES (%s,%s,%s,%s,'executed')$q$,:tenant,:a,:ua,:dev),'23514',NULL,'wipe execution requires evidence');
+SELECT throws_ok(format($q$INSERT INTO eas_device_partnerships
+  (tenant_id,mailbox_id,user_id,device_id,policy_status,wipe_state,wipe_requested_by,wipe_requested_at,revoked_at)
+  VALUES (%s,%s,%s,%s,'revoked','pending',%s,now(),now())$q$,:tenant,:a,:ua,:dev,:uc),
+  '23503',NULL,'worker cannot attribute a wipe to a foreign tenant');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:ua::text,true), set_config('app.current_mailbox_id',:a::text,true),
+       set_config('app.current_tenant_id','',true), set_config('app.current_device_id',:dev::text,true);
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',NULL,0,1,2,3)$q$,:a),
+  '42501',NULL,'missing tenant denies a new stream');
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+SELECT is((SELECT generation FROM mapi_ics_advance(:a,'inbox',NULL,0,1,2,3,256)),
+  1::bigint,'owner creates the ICS stream');
+SELECT stream_id AS stream FROM mapi_ics_watermarks WHERE mailbox_id=:a AND folder_key='inbox' \gset
+SELECT ok((SELECT notification_count=256 AND NOT overflow_pending FROM mapi_ics_watermarks
+  WHERE mailbox_id=:a AND stream_id=:'stream'),'exactly full is not overflow');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',NULL,0,1,2,3)$q$,:a),
+  'BZ011',NULL,'initialization cannot replace an existing stream');
+SELECT ok((SELECT generation=2 AND notification_count=256 AND overflow_pending AND stream_id=:'stream'
+  FROM mapi_ics_advance(:a,'inbox',:'stream',1,5,6,7,2147483647)),
+  'advance preserves the stable identifier and saturates on overflow');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',%L,1,8,8,8)$q$,:a,:'stream'),
+  'BZ011',NULL,'stale generation cannot overwrite committed progress');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'other',%L,2,8,8,8)$q$,:a,:'stream'),
+  'BZ011',NULL,'stream cannot be moved to a different folder');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',%L,2,4,6,7,0,true)$q$,:a,:'stream'),
+  'BZ011',NULL,'overflow reset cannot rewind the change watermark');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',%L,2,5,5,7,0,true)$q$,:a,:'stream'),
+  'BZ011',NULL,'overflow reset cannot rewind the ID watermark');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',%L,2,5,6,6,0,true)$q$,:a,:'stream'),
+  'BZ011',NULL,'overflow reset cannot rewind the read watermark');
+SELECT ok((SELECT overflow_pending AND generation=3 FROM mapi_ics_advance(:a,'inbox',:'stream',2,6,6,7)),
+  'overflow persists across ordinary advances');
+SELECT ok((SELECT NOT overflow_pending AND notification_count=0 AND generation=4
+  FROM mapi_ics_advance(:a,'inbox',:'stream',3,6,6,7,0,true)),'explicit resync clears overflow');
+SELECT is(public.mapi_ics_record_conflict(:a,:'stream',4,'item-1','concurrent_edit',
+  repeat('a',17)::bytea,repeat('a',17)::bytea,repeat('b',17)::bytea),5::bigint,
+  'owner records the OST conflict');
+SELECT ok((SELECT winner='server' AND resolution='retain_offline_copy' AND current_key=repeat('b',17)::bytea
+  FROM mapi_ics_conflicts WHERE mailbox_id=:a AND stream_id=:'stream' AND item_key='item-1'),
+  'server wins deterministically while offline evidence is retained');
+SELECT is(public.mapi_ics_record_conflict(:a,:'stream',5,'item-1','edit_vs_delete',
+  repeat('a',17)::bytea,repeat('a',17)::bytea,NULL),6::bigint,'new conflict replaces the same item');
+SELECT is((SELECT count(*) FROM mapi_ics_conflicts WHERE mailbox_id=:a AND stream_id=:'stream'),
+  1::bigint,'one conflict record per item');
+SELECT ok((SELECT cn_set_watermark=6 AND id_set_watermark=6 AND read_state_watermark=7
+  FROM mapi_ics_watermarks WHERE mailbox_id=:a AND stream_id=:'stream'),'conflicts preserve the delivered floor');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO mapi_ics_conflicts
+  (tenant_id,mailbox_id,stream_id,item_key,conflict_kind,base_key,floor_key,generation)
+  SELECT :tenant,:a,:'stream','old-'||i,'edit_vs_delete',repeat('a',17)::bytea,repeat('a',17)::bytea,1
+  FROM generate_series(1,511) AS old(i);
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT is(public.mapi_ics_record_conflict(:a,:'stream',6,'new','edit_vs_delete',
+  repeat('a',17)::bytea,repeat('a',17)::bytea,NULL),7::bigint,'full history admits the newest item');
+SELECT is((SELECT count(*) FROM mapi_ics_conflicts WHERE mailbox_id=:a AND stream_id=:'stream'),
+  512::bigint,'history is capped per stream');
+SELECT is((SELECT count(*) FROM mapi_ics_conflicts WHERE mailbox_id=:a AND stream_id=:'stream'
+  AND item_key IN ('new','item-1')),2::bigint,'pruning retains the two newest records');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',%L,7,9,9,9,0,false,repeat('x',32769)::bytea)$q$,
+  :a,:'stream'),'23514',NULL,'oversize checkpoint cannot displace the delivered floor');
+
+SELECT ok((SELECT policy_status='offered' AND policy_key=1 AND grant_generation=1 AND wipe_state='none'
+  FROM eas_partnership_apply(:a,:dev,'offer',0,0)),'owner creates a device partnership');
+SELECT is((SELECT policy_key FROM eas_partnership_apply(:a,:dev,'offer',1,1)),1::bigint,
+  'retrying the current offer does not rotate the temporary key');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',1,1)$q$,:a,:dev),
+  '42501',NULL,'temporary PolicyKey cannot sync');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'ack_policy',1,2)$q$,:a,:dev),
+  '42501',NULL,'future PolicyKey cannot complete Provision');
+SELECT ok((SELECT policy_key=2 AND policy_key_generation=2 AND policy_status='active'
+  FROM eas_partnership_apply(:a,:dev,'ack_policy',1,1)),'policy acknowledgement issues a distinct final key');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',2,1)$q$,:a,:dev),
+  '42501',NULL,'stale PolicyKey denied with current grant');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',1,2)$q$,:a,:dev),
+  '42501',NULL,'current PolicyKey cannot redeem stale grant');
+SELECT ok((SELECT last_sync_at IS NOT NULL FROM eas_partnership_apply(:a,:dev,'sync',2,2)),
+  'live PolicyKey records sync time');
+SELECT is((SELECT policy_key FROM eas_partnership_apply(:a,:dev,'offer',2,2)),3::bigint,
+  'renewal advances the temporary key');
+SELECT is((SELECT policy_key FROM eas_partnership_apply(:a,:dev,'ack_policy',3,3)),4::bigint,
+  'renewal advances the final key');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id,
+  policy_key,policy_key_generation,grant_generation,policy_status)
+  VALUES (:tenant,:b,:ub,:dev_b,4294967294,4294967294,4294967294,'active');
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:ub::text,true),set_config('app.current_mailbox_id',:b::text,true),
+       set_config('app.current_device_id',:dev_b::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'offer',4294967294,4294967294)$q$,:b,:dev_b),
+  '42501',NULL,'key exhaustion never wraps or creates an unacknowledgeable offer');
+SELECT set_config('app.current_user_id',:ua::text,true),set_config('app.current_mailbox_id',:a::text,true),
+       set_config('app.current_device_id',:dev::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',4,2)$q$,:a,:dev),
+  '42501',NULL,'previous final key remains invalid');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',4)$q$,:a,:dev),
+  '42501',NULL,'owner cannot arm a wipe without permission');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'ack_wipe',4)$q$,:a,:dev),
+  '42501',NULL,'early acknowledgement is denied');
+
+SELECT throws_ok('INSERT INTO mapi_ics_watermarks DEFAULT VALUES',
+  '42501',NULL,'owner cannot insert ICS watermarks directly');
+SELECT throws_ok('UPDATE mapi_ics_watermarks SET tenant_id=tenant_id',
+  '42501',NULL,'owner cannot update ICS watermarks directly');
+SELECT throws_ok('DELETE FROM mapi_ics_watermarks',
+  '42501',NULL,'owner cannot delete ICS watermarks directly');
+SELECT throws_ok('INSERT INTO mapi_ics_conflicts DEFAULT VALUES',
+  '42501',NULL,'owner cannot insert ICS conflicts directly');
+SELECT throws_ok('UPDATE mapi_ics_conflicts SET tenant_id=tenant_id',
+  '42501',NULL,'owner cannot update ICS conflicts directly');
+SELECT throws_ok('DELETE FROM mapi_ics_conflicts',
+  '42501',NULL,'owner cannot delete ICS conflicts directly');
+SELECT throws_ok('INSERT INTO eas_device_partnerships DEFAULT VALUES',
+  '42501',NULL,'owner cannot insert EAS partnerships directly');
+SELECT throws_ok('UPDATE eas_device_partnerships SET tenant_id=tenant_id',
+  '42501',NULL,'owner cannot update EAS partnerships directly');
+SELECT throws_ok('DELETE FROM eas_device_partnerships',
+  '42501',NULL,'owner cannot delete EAS partnerships directly');
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT is((SELECT count(*) FROM mapi_ics_watermarks WHERE mailbox_id=:a),0::bigint,
+  'other account cannot see ICS watermarks');
+SELECT is((SELECT count(*) FROM mapi_ics_conflicts WHERE mailbox_id=:a),0::bigint,
+  'other account cannot see ICS conflicts');
+SELECT is((SELECT count(*) FROM eas_device_partnerships WHERE mailbox_id=:a),0::bigint,
+  'other account cannot see EAS partnerships');
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',%L,7,8,8,8)$q$,:a,:'stream'),
+  '42501',NULL,'account swap cannot write another stream');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',4)$q$,:a,:dev),
+  '42501',NULL,'another user cannot wipe without a permission');
+SELECT set_config('app.current_user_id',:uc::text,true),set_config('app.current_mailbox_id',:c::text,true),
+       set_config('app.current_tenant_id',:other_tenant::text,true);
+SELECT is((SELECT count(*) FROM mapi_ics_watermarks WHERE mailbox_id=:a),0::bigint,
+  'foreign tenant cannot see ICS watermarks');
+SELECT is((SELECT count(*) FROM mapi_ics_conflicts WHERE mailbox_id=:a),0::bigint,
+  'foreign tenant cannot see ICS conflicts');
+SELECT is((SELECT count(*) FROM eas_device_partnerships WHERE mailbox_id=:a),0::bigint,
+  'foreign tenant cannot see EAS partnerships');
+SELECT set_config('app.current_user_id',:ua::text,true),set_config('app.current_mailbox_id',:a::text,true);
+SELECT is((SELECT count(*) FROM mapi_ics_watermarks WHERE mailbox_id=:a),0::bigint,
+  'correct account still requires the matching tenant');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',4,4)$q$,:a,:dev),
+  '42501',NULL,'correct user and mailbox cannot override the tenant');
+
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($q$INSERT INTO mapi_ics_conflicts
+  (tenant_id,mailbox_id,stream_id,item_key,conflict_kind,base_key,floor_key,generation)
+  VALUES (%s,%s,%L,'item-2','edit_vs_delete',repeat('a',17)::bytea,repeat('a',17)::bytea,1)$q$,
+  :tenant,:b,:'stream'),'23503',NULL,'worker cannot transplant a conflict across mailboxes');
+SELECT throws_ok(format($q$INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id)
+  VALUES (%s,%s,%s,%s)$q$,:tenant,:a,:ua,:dev),'23505',NULL,'second partnership denied');
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET mailbox_id=%s
+  WHERE tenant_id=%s AND user_id=%s AND device_id=%s$q$,:b,:tenant,:ua,:dev),
+  '23503','EAS mailbox owner mismatch','worker cannot move a partnership to another owner');
+RESET ROLE;
+INSERT INTO admin_role_groups(name,permissions,domain_scope)
+  VALUES ('Exchange wipe',ARRAY['mam.write'],:tenant) RETURNING id AS grp \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:ub,:grp,:ua);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_tenant_id',:tenant::text,true),set_config('app.current_user_id',:ub::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',4)$q$,:a,:dev),
+  '42501',NULL,'domain-only assignment cannot authorize an unrestricted wipe');
+RESET ROLE;
+UPDATE admin_role_groups SET domain_scope=NULL WHERE id=:grp;
+UPDATE feature_toggles SET enabled=true WHERE key='rbac.jit';
+UPDATE admin_role_assignments SET eligible=true,activated_until=NULL WHERE role_group_id=:grp AND user_id=:ub;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',4)$q$,:a,:dev),
+  '42501',NULL,'dormant eligible role grants no wipe authority');
+RESET ROLE;
+UPDATE admin_role_assignments SET eligible=false WHERE role_group_id=:grp AND user_id=:ub;
+UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=:grp AND user_id=:ub;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',4)$q$,:a,:dev),
+  '42501',NULL,'expired admin cannot request a wipe');
+RESET ROLE;
+UPDATE admin_role_assignments SET expires_at=NULL WHERE role_group_id=:grp AND user_id=:ub;
+INSERT INTO admin_role_groups(name,permissions,domain_scope)
+  VALUES ('Exchange scoped reader',ARRAY['users.read'],:tenant) RETURNING id AS scoped_grp \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:ub,:scoped_grp,:ua);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',4)$q$,:a,:dev),
+  '42501','Wipe authority required','an unrelated domain role vetoes global mam.write');
+RESET ROLE;
+UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=:scoped_grp AND user_id=:ub;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT wipe_state='pending' AND wipe_requested_by=:ub AND wipe_requested_at IS NOT NULL
+  AND revoked_at IS NOT NULL AND grant_generation=5 FROM eas_partnership_apply(:a,:dev,'request_wipe',4)),
+  'admin requests a wipe on another user device and revokes access immediately');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'execute_wipe',5)$q$,:a,:dev),
+  '42501',NULL,'admin cannot skip acknowledgement');
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',5,4)$q$,:a,:dev),
+  '42501',NULL,'pending wipe blocks the latest key');
+SELECT set_config('app.current_device_id',:dev_b::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'ack_wipe',5)$q$,:a,:dev),
+  '42501',NULL,'device binding is required for acknowledgement');
+SELECT set_config('app.current_device_id',:dev::text,true);
+SELECT ok((SELECT wipe_state='acknowledged' AND wipe_acked_at IS NOT NULL AND wipe_executed_at IS NULL
+  AND policy_status='revoked' AND revoked_at IS NOT NULL FROM eas_partnership_apply(:a,:dev,'ack_wipe',5)),
+  'acknowledgement leaves access revoked');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'offer',6,4)$q$,:a,:dev),
+  '42501',NULL,'acknowledged wipe cannot be cleared by Provision');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'execute_wipe',6)$q$,:a,:dev),
+  '42501',NULL,'owner cannot confirm execution as administrator');
+SELECT set_config('app.current_user_id',:ub::text,true);
+RESET ROLE;
+UPDATE admin_role_groups SET domain_scope=NULL WHERE id=:scoped_grp;
+UPDATE admin_role_assignments SET expires_at=NULL,domain_override=:tenant WHERE role_group_id=:scoped_grp AND user_id=:ub;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'execute_wipe',6)$q$,:a,:dev),
+  '42501','Wipe authority required','a domain override on another role blocks execution confirmation');
+RESET ROLE;
+UPDATE admin_role_assignments SET domain_override=NULL WHERE role_group_id=:scoped_grp AND user_id=:ub;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT wipe_state='executed' AND wipe_executed_at >= wipe_acked_at AND grant_generation=7
+  FROM eas_partnership_apply(:a,:dev,'execute_wipe',6)),'admin records confirmed execution separately');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',7)$q$,:a,:dev),
+  '42501',NULL,'executed wipe is terminal even for an administrator');
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'offer',0,0)$q$,:a,:dev),
+  '42501',NULL,'initial registration cannot replace a wiped partnership');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',7,4)$q$,:a,:dev),
+  '42501',NULL,'execution never restores sync');
+SELECT ok((SELECT wipe_state='executed' AND wipe_requested_by=:ub AND revoked_at IS NOT NULL
+  FROM eas_device_partnerships WHERE user_id=:ua AND device_id=:dev),'owner sees the durable terminal state');
+
+SAVEPOINT before_advance;
+SELECT generation FROM mapi_ics_advance(:a,'inbox',:'stream',7,9,9,9) \gset
+ROLLBACK TO SAVEPOINT before_advance;
+SELECT is((SELECT generation FROM mapi_ics_watermarks WHERE mailbox_id=:a AND stream_id=:'stream'),
+  7::bigint,'rollback preserves the previous generation');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:a AND action IN
+  ('mapi_ics_advance','mapi_ics_conflict') AND actor_user_id=:ua),7::bigint,
+  'only committed stream changes leave audit rows');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='ics:'||:a),7::bigint,
+  'failed or rolled back updates leave no ICS notifications');
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:a AND actor_user_id=:ub
+  AND action IN ('eas_request_wipe','eas_execute_wipe')),2::bigint,'wipe audit uses the acting administrator');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='eas:'||:a),8::bigint,
+  'every EAS change emits one intent and offer retries emit none');
+UPDATE users SET enabled=false WHERE id=:ua;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT mapi_ics_advance(%s,'inbox',%L,7,9,9,9)$q$,:a,:'stream'),
+  '42501',NULL,'disabled owner cannot advance the stream');
+SELECT is((SELECT count(*) FROM eas_device_partnerships WHERE user_id=:ua),0::bigint,
+  'disabled owner cannot read partnership state');
+RESET ROLE;
+
+-- A prior revocation ahead of the wall clock must survive the whole wipe.
+UPDATE feature_toggles SET enabled=true WHERE key='feature.mailbox_lifecycle_retention';
+UPDATE admin_role_groups SET permissions=ARRAY['mam.write','users.delete'] WHERE id=:grp;
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT generation AS lifecycle_gen FROM mailbox_lifecycle WHERE mailbox_id=:a \gset
+SELECT mailbox_lifecycle_transition(:ub,:a,gen_random_uuid(),'suspend',:lifecycle_gen,repeat('a',64),'containment');
+INSERT INTO devices(user_id,fingerprint,enroll_state,wipe_requested,revoked_at)
+  VALUES (:ua,'exchange-revoked','revoked',true,now()) RETURNING id AS revoked_dev \gset
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id,policy_status,revoked_at)
+  VALUES (:tenant,:a,:ua,:revoked_dev,'revoked',now()+interval '1 day');
+RESET ROLE;
+UPDATE users SET enabled=false WHERE id=:ub;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',1)$q$,:a,:revoked_dev),
+  '42501','Exchange access denied','a disabled administrator cannot request a wipe');
+RESET ROLE;
+UPDATE users SET enabled=true WHERE id=:ub;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT wipe_state='pending' AND revoked_at=now()+interval '1 day'
+  AND wipe_requested_at=revoked_at AND wipe_requested_by=:ub
+  FROM eas_partnership_apply(:a,:revoked_dev,'request_wipe',1)),
+  'admin can request a wipe for a disabled user and suspended mailbox without changing prior revocation');
+RESET ROLE;
+UPDATE users SET enabled=true WHERE id=:ua;
+SELECT mailbox_lifecycle_transition(:ub,:a,gen_random_uuid(),'resume',:lifecycle_gen+1,repeat('b',64),'restore owner');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:ua::text,true),set_config('app.current_device_id',:revoked_dev::text,true);
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'offer',2,1)$q$,:a,:revoked_dev),
+  '42501','Device access denied','revoked enrollment still blocks Provision');
+SELECT ok((SELECT wipe_state='acknowledged' AND wipe_acked_at=wipe_requested_at
+  FROM eas_partnership_apply(:a,:revoked_dev,'ack_wipe',2)),
+  'bound device with wipe_requested and revoked enrollment can acknowledge after a clock step');
+RESET ROLE;
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT mailbox_lifecycle_transition(:ub,:a,gen_random_uuid(),'suspend',:lifecycle_gen+2,repeat('c',64),'containment');
+UPDATE users SET enabled=false WHERE id=:ua;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT wipe_state='executed' AND wipe_executed_at=wipe_acked_at
+  FROM eas_partnership_apply(:a,:revoked_dev,'execute_wipe',3)),
+  'admin can confirm execution for a disabled user and suspended mailbox after a clock step');
+RESET ROLE;
+
+-- Detach with both live and wiped partnerships. No device flag or disabled
+-- account should mask a failure to check the mailbox binding.
+UPDATE users SET enabled=true WHERE id=:ua;
+SELECT mailbox_lifecycle_transition(:ub,:a,gen_random_uuid(),'resume',:lifecycle_gen+3,repeat('d',64),'restore owner');
+INSERT INTO devices(user_id,fingerprint,enroll_state)
+  VALUES (:ua,'exchange-live','approved') RETURNING id AS live_dev \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:ua::text,true),set_config('app.current_device_id',:live_dev::text,true);
+SELECT eas_partnership_apply(:a,:live_dev,'offer',0,0);
+SELECT eas_partnership_apply(:a,:live_dev,'ack_policy',1,1);
+SELECT ok((SELECT last_sync_at IS NOT NULL FROM eas_partnership_apply(:a,:live_dev,'sync',2,2)),
+  'new device can sync before detach');
+RESET ROLE;
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT is(mailbox_lifecycle_transition(:ub,:a,gen_random_uuid(),'detach_retain',:lifecycle_gen+4,
+  repeat('e',64),'employee departure')->>'binding','retained','live and wiped partnerships allow detach_retain');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'request_wipe',2)$q$,:a,:live_dev),
+  '42501','Exchange access denied','admin cannot wipe a detached mailbox');
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT is((SELECT count(*) FROM eas_device_partnerships WHERE mailbox_id=:a),0::bigint,
+  'former owner cannot read detached partnerships');
+SELECT throws_ok(format($q$SELECT eas_partnership_apply(%s,%s,'sync',2,2)$q$,:a,:live_dev),
+  '42501','Exchange access denied','former owner cannot sync after detach');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+WITH changed AS (
+  UPDATE eas_device_partnerships SET policy_status='revoked',revoked_at=now()
+    WHERE tenant_id=:tenant AND mailbox_id=:a AND user_id=:ua AND device_id=:live_dev
+    RETURNING revoked_at
+)
+SELECT ok((SELECT revoked_at IS NOT NULL FROM changed),'worker can revoke the retained partnership after detach');
+SELECT throws_ok(format($q$UPDATE eas_device_partnerships SET user_id=user_id
+  WHERE tenant_id=%s AND mailbox_id=%s AND user_id=%s AND device_id=%s$q$,:tenant,:a,:ua,:live_dev),
+  '23503','EAS mailbox owner mismatch','even a binding rewrite on a detached partnership must revalidate ownership');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

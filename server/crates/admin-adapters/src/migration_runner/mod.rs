@@ -26,7 +26,9 @@ pub mod cutover_readiness;
 pub mod delta_checkpoint;
 pub mod ews;
 pub mod ews_batch_plan;
+pub mod ews_cutover;
 pub mod ews_oof_rule_migrator;
+mod ews_series;
 pub mod ews_throttle_budget;
 mod ews_xml;
 pub mod exchange_migration_engine;
@@ -774,7 +776,9 @@ impl Orchestrator {
         item: &SourceItem,
     ) -> Result<String, String> {
         let db = self.0.db();
-        self.0.import_aux_item(&db, id, mailbox, item, false).await
+        self.0
+            .import_aux_item(&db, id, mailbox, item, false, None)
+            .await
     }
 
     pub fn worker(&self) -> &WorkerPool {
@@ -1399,12 +1403,26 @@ impl Inner {
                 "source mailbox changed between preflight and enumeration".into(),
             ));
         }
-        let durable = self.load_checkpoints(db, id, generation).await;
-        let delta = self.load_delta(db, id).await;
+        let durable = self
+            .load_checkpoints(db, id, generation, mailbox)
+            .await
+            .map_err(Stop::Failed)?;
         match source {
             Source::Imap(c) => c.restore(&resume, &durable).map_err(Stop::Failed)?,
-            Source::Ews(c) => c.restore(&delta, &durable).map_err(Stop::Failed)?,
-            Source::M365(c) => c.restore(&delta, &durable).map_err(Stop::Failed)?,
+            Source::Ews(c) => {
+                let delta = self
+                    .load_delta(db, id, mailbox)
+                    .await
+                    .map_err(Stop::Failed)?;
+                c.restore(&delta, &durable).map_err(Stop::Failed)?;
+            }
+            Source::M365(c) => {
+                let delta = self
+                    .load_delta(db, id, mailbox)
+                    .await
+                    .map_err(Stop::Failed)?;
+                c.restore(&delta, &durable).map_err(Stop::Failed)?;
+            }
         }
         let mut progress = Progress::default();
         let mut last_save = std::time::Instant::now();
@@ -1505,8 +1523,24 @@ impl Inner {
                     }
                 }
                 ItemKind::Calendar | ItemKind::Contact => {
+                    let series = if item.kind == ItemKind::Calendar
+                        && item.change != Change::Delete
+                        && matches!(
+                            &batch.checkpoint,
+                            Checkpoint::Delta {
+                                kind: "ews_sync_state",
+                                ..
+                            }
+                        ) {
+                        Some(ews_series::parse(&item.ics).map_err(|e| {
+                            progress.items_failed += 1;
+                            Stop::Failed(e.into())
+                        })?)
+                    } else {
+                        None
+                    };
                     match self
-                        .import_aux_item(db, id, mailbox, &item, use_identity)
+                        .import_aux_item(db, id, mailbox, &item, use_identity, series.as_ref())
                         .await
                     {
                         Ok(outcome) => progress.count(&outcome),
@@ -1612,21 +1646,29 @@ impl Inner {
         db: &Db,
         id: i64,
         generation: i64,
-    ) -> Vec<(String, String, Value)> {
-        let Ok(rows) = db
+        mailbox: i64,
+    ) -> Result<Vec<(String, String, Value)>, String> {
+        let rows = db
             .query(
-                "SELECT scope_key, cursor_kind, cursor_value::text FROM migration_checkpoints \
-                 WHERE job_id=$1 AND source_generation=$2 ORDER BY scope_key, cursor_kind",
-                &[(&id, Type::INT8), (&generation, Type::INT8)],
+                "SELECT scope_key, cursor_kind, cursor_value::text FROM migration_checkpoints c \
+                 JOIN migration_jobs j ON j.id=c.job_id AND j.target_mailbox_id=$3 \
+                 WHERE c.job_id=$1 AND source_generation=$2 ORDER BY scope_key, cursor_kind",
+                &[
+                    (&id, Type::INT8),
+                    (&generation, Type::INT8),
+                    (&mailbox, Type::INT8),
+                ],
             )
-            .await
-        else {
-            return vec![];
-        };
+            .await?;
         rows.iter()
-            .filter_map(|r| {
-                let value: String = r.get(2);
-                Some((r.get(0), r.get(1), serde_json::from_str(&value).ok()?))
+            .map(|r| {
+                let invalid = "invalid durable migration checkpoint";
+                let value: String = r.try_get(2).map_err(|_| invalid)?;
+                Ok((
+                    r.try_get(0).map_err(|_| invalid)?,
+                    r.try_get(1).map_err(|_| invalid)?,
+                    serde_json::from_str(&value).map_err(|_| invalid)?,
+                ))
             })
             .collect()
     }

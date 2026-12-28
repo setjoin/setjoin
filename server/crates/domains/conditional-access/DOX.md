@@ -8,210 +8,90 @@ strings and bodies name targets and never grant authority.
 
 ## Assistant processing governance
 
-[`ai_assist`](src/ai_assist.rs) (#1008, I16 Stage A) previews one versioned
-object or byte selection (up to 512 KiB) for rewrite, translation, summary or
-analysis. Show the approved scope, location, retention and exit method before
-consent. External processing requires explicit provider and region keys.
-Offline, revoked, expired, mismatched or unconfirmed requests yield no plan.
+[Consent and writeback](GOVERNANCE.DOX.md#assistant-processing-governance)
 
-The host supplies authenticated live access, current consent, unique operation
-IDs and verified digests. Recheck at dispatch and writeback. Only an editor
-confirming the exact result can plan replacement of the original scope.
-Synthetic provider tests cover denial and result binding. This metadata-only
-module leaves [existing routes](../static/DOX.md#assist-and-translation)
-unchanged. Live enforcement, durable audit and product acceptance remain pending.
 ## Self-hosted extension approval
 
-[`extension_approval`](src/extension_approval.rs) (#1050, I06 Stage A) models
-one review per direct owner session and mailbox. A same-tenant administrator
-with global `access.policy_write` can approve a subset of the requested
-document reads, edits and account sends. Review shows the local source,
-extension ID, version, host, package digest and permissions. Labels allow
-128 ASCII bytes and each permission set allows 1–64 distinct actions.
+[Review scope and revocation](GOVERNANCE.DOX.md#self-hosted-extension-approval)
 
-The host supplies verified snapshots and advances the revision on changes,
-including rollback. Check current organization and user rights before each
-action. Rejection, revocation, sign-out or observed snapshot changes close
-the review. Synthetic unit cases only. No marketplace, runtime dispatch,
-persistence or rollout is enabled. Product acceptance remains unverified.
 ## Outlook Web add-in guard
 
-[`outlook_addin_guard`](src/outlook_addin_guard.rs) (#1156, I09 Stage A)
-checks read and compose commands against the approved original's manifest,
-live grant and mailbox service. Listing attachments and using a shared
-mailbox each require an additional capability. Send review requires an
-`OnMessageSend` event and approval for the exact draft, sender and scope.
-Missing services or events return denials.
+[Commands and send review](GOVERNANCE.DOX.md#outlook-web-add-in-guard)
 
-The host supplies trusted snapshots to `plan` and `Plan::recheck`. Rotate
-the scope revision on session, sender, item, grant or review changes, even
-when restoring earlier values. Serialize rechecks with those changes.
-This in-memory guard produces no Office.js reply or delivery. Comparison
-with Outlook Classic, an isolated mailbox and an approved original remains
-unverified.
 ## Platform comparison
 
-[`platform_comparison::verify`](src/platform_comparison.rs) (J05 Stage A,
-#1055) plans Web, Windows, Mac, mobile, virtual desktop and isolated network
-checks. The host supplies trusted synthetic scope, provenance and decisions.
-Each device needs distinct copies of the same sample and matching procedures.
-The verifier keeps installation, workload and user denials distinct. An
-intentional difference requires an exact decision for both runs and values.
+[J05 Stage A comparison criteria](GOVERNANCE.DOX.md#platform-comparison)
 
-Local results leave server, second-device, peripheral and license checks
-pending. Missing prerequisites, simulations and unknown platforms cannot
-qualify. Limits are 64 targets, 14 observations and 14 approvals per target,
-and 128 bytes per label. Original comparisons remain untested. No rollout.
+## Offline posture guard (J05 Stage B, EX13-04, #1055/#1552)
+
+[`offline_posture_guard`](src/offline_posture_guard.rs) checks one operation
+per call. The host serializes checks on one in-memory guard per verified
+session, including retries and refreshes. It pins the original issue and
+expiry times. Bind the direct, authenticated owner to the tenant, device,
+enrollment, profile, platform and server-issued `session_id`. Match the
+user, enrollment and profile generations. Resolve each binding independently
+from trusted records.
+The host owns Exchange transport and authentication checks, enrollment
+lookup, attestation verification and durable revocation.
+
+Call `evaluate` at each use, wake and heartbeat with nondecreasing trusted
+Unix seconds. Even offline workloads require live authority checked in
+the same second, current policy and a verified attestation. Only `Ok(())`
+admits the operation. Keep denial reasons internal. `observe` alone never
+grants access.
+
+- A matching live record permanently revokes the session on explicit
+  revocation, disabled account or profile, inactive enrollment, or a
+  revocation watermark or password change at or after issue.
+- A current, matching attestation reporting compromise also revokes the
+  session. Every later `evaluate` returns `Denial::Revoked` before checking
+  inputs or advancing the clock, even without live authority or with a
+  newer clean proof. Require fresh sign-in with a new session ID and
+  re-enrollment as needed. After state loss, require fresh sign-in.
+- Proofs must date from session issue through the current second and be
+  younger than the policy TTL (1–86,400 seconds). An OS below the floor,
+  missing encryption or a disabled screen lock clears grace. Recovery
+  requires a strictly newer compliant proof and successful online check.
+- Only the host can select `Online` after fresh authentication. Success
+  starts or renews grace. Offline use cannot extend it. Zero grace disables
+  offline access. Both grace and session expiry exclude the end instant.
+  Within a session the OS floor can only rise, and TTL and grace can only
+  shrink. Grace is capped at 86,400 seconds.
+
+[Unit tests](src/offline_posture_guard/tests.rs) use synthetic records.
+Stage B adds no route, persistent store or rollout approval.
+
 ## First-round candidate audit
 
-[`first_round_candidate_audit::verify_roster`](src/first_round_candidate_audit.rs)
-(J01 Stage A, #1010) checks exactly 68 distinct original IDs across apps in
-one tenant. The host supplies the authenticated tenant, audit day, existing
-Classic dates and owner attestations independently of the supplement. IDs,
-app names and versions allow 128 bytes each. Other text and HTTPS citations
-allow 2,048 bytes each. Source dates use `YYYY-MM-DD` through the audit day.
-Malformed provenance, repeated IDs and foreign records reject the whole batch.
+[J01 provenance and dispositions](GOVERNANCE.DOX.md#first-round-candidate-audit)
 
-As in the [Stage 0 review](../../../../webmail/DOX.md#first-round-candidate-review-j01-1010),
-unsigned or changed proposals, pending device checks, unverified evidence and
-Classic lifecycle conflicts stay at `NeedsDecision`. Disputed dates remain
-in the recorded difference. The audit returns the original retirement and
-deprecation dates unchanged. A matching owner review can recommend `Merge`
-with a distinct target, `KeepAsEvidence` or `ProposeNew`. No disposition
-adopts a requirement or authorizes an implementation ticket. Unit tests use
-synthetic records. The verifier performs no I/O or rollout.
 ## Twelve-round candidate audit
 
-[`j02_candidate_audit::verify`](src/j02_candidate_audit.rs) (J02 Stage A, #1011)
-checks the [Stage 0 dossier](../../../../webmail/src/lib/governance/twelveRoundFamilyAdjudication.ts)
-in memory. The host supplies authenticated tenant and owner IDs, trusted
-originals and checklists, and verified approvals. Each of 65 distinct IDs
-from rounds 1–12 must occur in the baseline or Round 1. Both lists must be
-nonempty. They may overlap. Each of 17 original downgrade proposals must
-match a candidate. `pending_downgrades` returns the intersection with the
-pending checklist. IDs retain leading zeroes. Each list allows 4,096 IDs,
-each ID 128 bytes and each text field 4,096 UTF-8 bytes.
+[J02 coverage and approvals](GOVERNANCE.DOX.md#twelve-round-candidate-audit)
 
-Version and license footnotes, duplicates and Round-1 matches add no
-standalone features. The audit retains evidence and disagreements verbatim.
-Open disputes, missing comparisons, hardware holds and listed pending items
-stay `PendingVerification`. Only an owner receipt for the exact current
-approval target can admit original or reduced scope. Coverage and adoption
-grant no product pass or rollout. J02 stays OFF. [Unit tests](src/j02_candidate_audit/tests.rs)
-use synthetic records.
 ## Rolling candidate audit
 
-[`rolling_candidate_audit::verify_roster`](src/rolling_candidate_audit.rs)
-(J03 Stage A, #1012) checks slots 1 through 68 in memory. The host supplies
-the authenticated tenant, final round, UTC cutoff and a separately verified
-record for each slot. Each submission must match its record exactly. The
-host verifies source authenticity and applicability before calling. Publication
-must precede or equal verification, which cannot exceed the cutoff. All three
-dates use `YYYY-MM-DD`.
-
-Product, scope, change and version IDs allow 1–128 ASCII bytes. Each starts
-with a letter or digit and permits `._+-` thereafter. Versions must differ.
-Within a source class, repeated product, scope and change IDs with the same
-version pair fail the whole audit, even across rounds. Duplicate checks fold
-ASCII case for those three IDs and preserve version case. Each canonical
-source reference identifies a notice or section in 1–512 visible ASCII bytes,
-includes a letter or digit and can have only one class.
-
-Preview, retired and inapplicable entries stay excluded. Tenant announcements
-remain observations in every round. Applicable official public documents
-can yield leads for owner review only before the final two observation rounds.
-No result creates a requirement, commits a lead or enables a route. Unit tests
-use synthetic records. The original roster and owner sign-off remain unverified.
+[J03 sources and cutoffs](GOVERNANCE.DOX.md#rolling-candidate-audit)
 
 ## DM migration isolation
 
-`dm_migration_boundary::verify_migration` (#1192, H12 Stage A) checks complete
-before/after snapshots in memory. The host supplies stable local IDs and trusted
-external organization and identity mappings separately from the import. Both
-maps default to empty and must be one-to-one, even for unchanged external IDs.
-Private DMs have two local members or a group of at least three. Federated
-threads need both local and external members. Each thread retains its kind,
-exact mapped membership and message count. Public channels, shared destinations
-and overflowing batch totals fail verification. No route or write is enabled.
+[Membership and mapping checks](GOVERNANCE.DOX.md#dm-migration-isolation)
 
 ## Collaboration authorization matrix
 
-[`collab_authz_matrix::Checklist`](src/collab_authz_matrix.rs) (#1005, G01
-Stage A) models the [Stage 0 design](../../../../docs/design/2026-12-23-internal-collaboration-permission-isolation-acceptance.md).
-`plan` takes positive synthetic tenant and fixture IDs and one reference
-product. `rows` pairs 19 scenarios with one operation from each of 62 entry
-groups. `Entry::details` identifies the authority, intended effect and open
-finding. Re-entry excludes earlier history even when a separate grant survives.
-
-`verify` requires all 1,178 distinct rows in the same scope with unchanged
-targets. Unknowns stay pending. Isolation, evidence, licenses, thresholds
-and stop lines await sign-off. Teams and Skype for Business comparisons
-remain untested. This module performs no I/O and grants no pilot approval.
+[G01 scenarios and isolation](GOVERNANCE.DOX.md#collaboration-authorization-matrix)
 
 ## Restricted collaboration pilot approval
 
-[`collab_pilot_gate::verify`](src/collab_pilot_gate.rs) (G02 Stage A, #1043)
-checks one operation against the current organization decision. SP-0 covers
-evidence submission, review, withdrawal and expiry. SP-A separately covers
-synthetic internal Web text reads and posts. Neither permits sharing files,
-attachments, real phone numbers or emergency routing takeover. Both phone
-and emergency operations must appear on the explicit forbidden list.
-
-The host verifies the signers and computes the manifest digest over the pilot,
-tenant, stage, site, version, flag snapshot, grants, prohibitions, handling
-plan, positive retention period in days and licensing inventory. Supply one
-current decision each for organization approval, data handling, retention,
-licensing and independent review. The reviewer must be outside the pilot
-accounts and other signers. Supply missing, stale or unverifiable decisions
-as absent. Never fall back to an older approval.
-
-Use the authenticated tenant, account, role and server-selected operation.
-The gate accepts up to 256 distinct grants and 10 distinct prohibitions.
-Site, version and role are case-sensitive ASCII identifiers of 1–128 bytes
-starting with a letter or digit and allowing `.`, `_`, `-` and `+`.
-Missing evidence, denial, invalid scope or inability to enforce the limits
-returns `RetainExistingSystem`. Desktop visibility confers no authority.
-This in-memory check leaves G03 evidence, G04 enrollment, live ACLs and
-rollout decisions separate. It adds no route, storage or feature switch.
+[G02 grants and restrictions](GOVERNANCE.DOX.md#restricted-collaboration-pilot-approval)
 
 ## Collaboration acceptance evidence (G03 Stage 0, #1122)
 
-[`collab_evidence_ledger`](src/collab_evidence_ledger.rs) evaluates a pilot in
-memory. The host supplies authenticated actors, verified receipt digests,
-nondecreasing Unix seconds, the live tenant build and flag snapshot, and the
-full list of required scenario and role pairs. Only the latest submission
-for each pair counts. Every pair needs an unexpired, independently approved
-pass. Empty lists, missing evidence and exceptions cannot qualify a pilot.
-
-The ledger retains up to 4,096 receipts including closed ones. Checklists
-allow up to 256 pairs. Build, flag, scenario and role labels each allow
-up to 128 UTF-8 bytes. Receipts expire within 365 days of submission. The
-ledger rejects times after Unix second 253402300799. Invalid tenant IDs and
-missing receipts leave the clock unchanged on review or withdrawal.
-
-Each digest identifies one immutable submission across tenants and outcomes.
-Withdrawal, expiry and configuration mismatch preserve the review history.
-Run `pilot_readiness` on every build or flag change. It marks mismatched
-receipts for that tenant as needing re-verification, even after rollback.
-The module's unit tests cover lifecycle, isolation and readiness. Stage 0
-adds no routes, storage or rollout approval.
+[Receipt lifecycle and readiness](GOVERNANCE.DOX.md#collaboration-acceptance-evidence-g03-stage-0-1122)
 
 ## Admin applicability
 
-[`admin_applicability::report`](src/admin_applicability.rs) (J04 Stage A, #1013)
-requires an unrestricted admin and a live tenant-wide report grant matching
-the actor and generation. The host supplies current receipt metadata and Unix
-seconds for up to 128 app, platform, version and workflow scopes. Keys use
-1–64 ASCII letters, digits, dots, hyphens or underscores and start with a
-letter or digit. Each column accepts at most one receipt per scope.
-
-Business outcome, file round-trip, legacy client, permissions and history
-are independent. Only a current, independently approved matching run can
-show availability. Differences and active exceptions restrict it. Missing,
-expired, withdrawn, wrong-version or unapproved evidence and expired exceptions
-require review. Evidence details are limited to opaque IDs and typed results.
-Synthetic fixtures cover the in-memory rules. No route, raw material access,
-product qualification or rollout is enabled.
+[J04 report scope and evidence](GOVERNANCE.DOX.md#admin-applicability)
 
 ## Route ownership
 

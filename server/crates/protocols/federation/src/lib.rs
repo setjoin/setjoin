@@ -29,6 +29,7 @@ pub mod saml_slo_logout_guard;
 pub mod scim_webhook_hmac_guard;
 pub mod sender;
 pub mod service;
+pub mod shared_channel_guard;
 pub mod spam;
 pub mod stream;
 pub mod trust;

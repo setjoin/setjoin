@@ -25,6 +25,37 @@ unparseable list at commas to infer recipients. `extract_addr` is a separate
 helper for SMTP envelope paths. `parse_http_time` accepts the three HTTP date
 forms supported by `httpdate` and returns an optional Unix instant.
 
+## Stage B journal admission (#1554, #1567)
+
+Use [`rfc5322_journal_guard!`](src/rfc5322_journal_guard.rs) with live user
+and admin principals, a host grant and an independent transport snapshot.
+The grant must select the same positive tenant, owner, message and message
+generation. Bind the direct operator and session generation separately.
+Require a single tenant-scoped security role with `compliance.write`. Supply
+no grant for inactive or quarantined selections or incomplete evidence.
+Keep the live selection through the operation. The host owns revocation,
+durable replay handling and delivery. This crate performs no I/O.
+
+`Guard::build` and `Guard::verify` each consume the guard. Require the original
+SHA-256 from the queue, a valid From and one top-level Message-ID matching
+the transport spelling. Reject an already journaled selection or an outer
+`X-MS-Journal-Report` field in the original. Neither can exempt a message
+from required journaling. Preserve the transport sender, ordered deliveries
+including repeated Bcc, expansions, delegate and timestamp independently of
+the visible headers. Verify canonical framing and the entire envelope before
+releasing any bytes. The [low-level codec](src/journal_envelope.rs) alone
+treats originals as opaque and provides no authorization.
+
+The [iterative walker](src/mime_nested_rfc822_depth_guard.rs) checks CRLF
+framing, folds and singleton uniqueness per entity. Multipart children,
+digest wrappers and encapsulated messages share depth and part limits.
+The original starts at depth zero. The policy caps wire and decoded bytes,
+depth, entities and fields per entity. Additional ceilings are 64 KiB for
+the outer headers including the separator, 8,192 logical fields and 1 MiB
+of header bytes across the tree excluding blank separators. Declare binary
+bodies with `Content-Transfer-Encoding: binary`. Keep every accepted octet,
+including trailing newlines. Send reports only to the authorized archive.
+
 ## Body decoding and rewriting
 
 Parse the media type and parameters before walking multipart boundaries.

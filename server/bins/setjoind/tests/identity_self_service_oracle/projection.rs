@@ -1,6 +1,8 @@
 //! Independent expected results for the current user's optional migration receipt.
+#![forbid(unsafe_code)]
+
 use super::{admin, check, fixture, BoxError};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio_postgres::Client;
 
 const ENDPOINT: &str = "/auth/me/migration";

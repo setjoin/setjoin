@@ -3,11 +3,14 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as panelModule from '$lib/components/tasks/MyDayPlannerPanel.svelte';
 import * as i18n from '$lib/i18n';
+import * as jmap from '$lib/jmap/client';
 import { pageTitle } from '$lib/nav/pageTitle';
 import * as login from '$lib/offline/mailLogin';
 import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { loadTasks, reset as resetTasks, tasks } from '$lib/stores/tasks';
 import { renderAsUser, resetStores } from '$lib/test-utils';
+import type { JmapSession, Task } from '$lib/types/jmap';
 import Page from './+page.svelte';
 import source from './+page.svelte?raw';
 
@@ -20,6 +23,28 @@ function openPage(overrides: Record<string, unknown> = {}) {
 		effectiveCapabilities: { apps: { tasks: true }, features: {} },
 		...overrides
 	});
+}
+
+const personal = {
+	apiUrl: '/jmap', uploadUrl: '', downloadUrl: '', eventSourceUrl: '', state: '1',
+	username: 'alice@test.local', capabilities: {},
+	accounts: { '71': { name: 'Personal', isPersonal: true, accountCapabilities: {} } },
+	primaryAccounts: { 'urn:ietf:params:jmap:mail': '71', 'urn:ietf:params:jmap:tasks': '71' },
+	effectiveCapabilities: { apps: { tasks: true }, features: {} }
+} satisfies JmapSession;
+const task: Task = {
+	id: '11', title: 'Review <draft>', status: 'needs-action', priority: 5,
+	dueAt: '2024-02-29T20:30:00-05:00', linkedMessageId: 'private-message',
+	linkedMessageReceivedAt: '2023-01-01T01:00:00Z', description: 'Mail content'
+};
+
+function mockBoardRead() {
+	vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+	vi.setSystemTime(new Date('2024-03-01T00:00:00Z'));
+	const session = vi.spyOn(jmap, 'loadSession').mockResolvedValue(personal);
+	const query = vi.spyOn(jmap, 'taskQuery').mockResolvedValue([task.id]);
+	const rows = vi.spyOn(jmap, 'taskGet').mockResolvedValue([task]);
+	return { session, query, rows };
 }
 
 function expectDenied() {
@@ -53,6 +78,8 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup();
+	resetTasks();
+	vi.useRealTimers();
 	const requests = vi.mocked(globalThis.fetch).mock.calls.length;
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
@@ -65,6 +92,114 @@ afterEach(() => {
 });
 
 describe(path, () => {
+	it('shows only verified personal suggestions, then removes all task data on revocation', async () => {
+		const { query } = mockBoardRead();
+		const { container } = await openPage(personal);
+		tasks.set([task]);
+		await tick();
+		expect(container).not.toHaveTextContent(task.title);
+		expect(query).not.toHaveBeenCalled();
+		await loadTasks({});
+		await tick();
+		const panel = screen.getByRole('region');
+		expect(panel).toHaveTextContent('2024-03-01');
+		expect(panel).toHaveTextContent('Due today');
+		expect(screen.getByRole('button', { name: 'Add to My Day — Review <draft>' })).toBeDisabled();
+		expect(container.querySelector('draft')).toBeNull();
+		expect(container.innerHTML).not.toMatch(/private-message|2023-01-01|Mail content/);
+		await replaceFocusedView(() => jmapSession.set({
+			...personal, effectiveCapabilities: { apps: { tasks: false }, features: {} }
+		}));
+		expectDenied();
+		expect(container).not.toHaveTextContent(task.title);
+		jmapSession.set(personal);
+		await tick();
+		expect(screen.getByRole('region')).toHaveTextContent('My Day is unavailable');
+		expect(query).toHaveBeenCalledOnce();
+	});
+
+	it('expires the displayed read at UTC midnight and never revives it on remount', async () => {
+		mockBoardRead();
+		vi.setSystemTime(new Date('2024-03-01T23:59:59.999Z'));
+		const { container, unmount } = await openPage(personal);
+		await loadTasks();
+		await tick();
+		expect(container).toHaveTextContent(task.title);
+		vi.advanceTimersByTime(1);
+		await tick();
+		expect(container).not.toHaveTextContent(task.title);
+		expect(screen.getByRole('region')).toHaveTextContent('My Day is unavailable');
+		unmount();
+		await openPage(personal);
+		expect(screen.getByRole('region')).toHaveTextContent('My Day is unavailable');
+	});
+
+	it('distinguishes verified empty results from filtered, mismatched and failed reads', async () => {
+		const { query, session } = mockBoardRead();
+		const { container } = await openPage(personal);
+		query.mockResolvedValueOnce([]);
+		await loadTasks();
+		await tick();
+		expect(heading()).toHaveAccessibleDescription('No tasks · UTC');
+		expect(screen.getByRole('region')).toHaveTextContent('No more open tasks.');
+		expect(screen.queryByRole('tablist')).toBeNull();
+		await loadTasks({ text: 'draft' });
+		await tick();
+		expect(screen.getByRole('region')).toHaveTextContent('My Day is unavailable');
+		session.mockResolvedValueOnce({ ...personal, username: 'other@example.test' });
+		await loadTasks();
+		await tick();
+		expect(container).not.toHaveTextContent(task.title);
+		await loadTasks();
+		await tick();
+		expect(container).toHaveTextContent(task.title);
+		query.mockRejectedValueOnce({ jmapType: 'accountNotFound', message: 'Private error' });
+		await expect(loadTasks()).rejects.toMatchObject({ jmapType: 'accountNotFound' });
+		await tick();
+		expect(screen.getByRole('region')).toHaveTextContent('My Day is unavailable');
+		expect(container.innerHTML).not.toMatch(/Review|Private error/);
+	});
+
+	it('requires current personal Tasks discovery on the read that produced the rows', async () => {
+		const { session } = mockBoardRead();
+		const { container } = await openPage(personal);
+		for (const source of [
+			{ ...personal, isGuest: true },
+			{ ...personal, effectiveCapabilities: { apps: { tasks: false }, features: {} } },
+			{ ...personal, primaryAccounts: { ...personal.primaryAccounts, 'urn:ietf:params:jmap:tasks': '72' } },
+			{ ...personal, accounts: { '71': { ...personal.accounts['71'], isPersonal: false } } }
+		]) {
+			session.mockResolvedValueOnce(source);
+			await loadTasks();
+			await tick();
+			expect(screen.getByRole('region')).toHaveTextContent('My Day is unavailable');
+			expect(container).not.toHaveTextContent(task.title);
+		}
+	});
+
+	it.each([
+		['user', () => user.update(actor => actor && { ...actor, userId: 2 })],
+		['deployment', () => jmapSession.set({ ...personal, apiUrl: '/other/jmap' })],
+		['login generation', () => authGeneration.update(n => n + 1)]
+	] as const)('drops a late board read after a change of %s with reused IDs', async (_, change) => {
+		const { rows } = mockBoardRead();
+		const { container } = await openPage(personal);
+		const started = Promise.withResolvers<void>();
+		const pending = Promise.withResolvers<Task[]>();
+		rows.mockImplementationOnce(() => {
+			started.resolve();
+			return pending.promise;
+		});
+		const read = loadTasks();
+		await started.promise;
+		change();
+		pending.resolve([task]);
+		await read;
+		await tick();
+		expect(screen.getByRole('region')).toHaveTextContent('My Day is unavailable');
+		expect(container).not.toHaveTextContent(task.title);
+	});
+
 	it('keeps one heading and stable announcements through discovery, reauthentication and logout', async () => {
 		sessionResolved.set(false);
 		const mount = vi.spyOn(panelModule, 'default');
@@ -138,6 +273,8 @@ describe(path, () => {
 	it.each([
 		['sign-out', () => authenticated.set(false)],
 		['missing user', () => user.set(null)],
+		['missing user ID', () => user.update(u => u && { ...u, userId: undefined })],
+		['invalid user ID', () => user.update(u => u && { ...u, userId: 0 })],
 		['missing account type', () => user.update(u => u && { ...u, accountType: undefined })],
 		['guest account', () => user.update(u => u && { ...u, accountType: 'guest' })],
 		['guest discovery', () => jmapSession.update(s => s && { ...s, isGuest: true })],

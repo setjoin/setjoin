@@ -39,7 +39,35 @@ Leaf crate defining compile-time static SQL contracts (`SqlContract`, `SqlScope`
      unconditionally) asserting `42501` or `0` visible rows under unset and
      foreign scope GUCs.
 
+## Reducer catalog guard (Stage B)
+
+Call `reducer_catalog::validate_reducer_catalog` with an independently authorized
+`CatalogScope`, a trusted ownership manifest and the observed public reducers.
+Supply one complete snapshot per tenant, owner and generation. All three values
+must be positive and match every row on both sides. The guard compares decoded
+metadata in memory. It does not read SQL files, query PostgreSQL or grant access.
+
+- Each side must contain exactly one row per signature. A signature consists
+  of the bare function name and ordered input OIDs, including INOUT and VARIADIC.
+  OUT arguments participate in the full parameter comparison. Omit result columns
+  from `RETURNS TABLE`. Empty snapshots and unmatched rows fail.
+- Use canonical lowercase ASCII identifiers and named arguments with built-in
+  types. The guard rejects `p_account_id` in any argument mode. Both
+  `p_mailbox_id` and `p_user_id` require `bigint` and must match the manifest
+  by position, name, mode and type.
+- Supply the function-local `search_path` as ordered schema names. Only invokers
+  may omit it. The guard accepts `pg_catalog`, `pg_catalog, public` and the existing
+  `public` pin, each with optional trailing `pg_temp`. Both the path and security
+  mode must match the manifest. Keep the stricter
+  [ARCH-018](../../../docs/adr/ARCH-018-force-rls-scope-helper-recipe.md)
+  pin of `pg_catalog, public` for RLS scope helpers.
+- Errors identify the input and zero-based row when applicable. Debug output
+  omits scope values, identifiers and settings.
+
 ## Verification
+
+- From `server/`, run `cargo test --locked -p setjoin-sql-catalog --lib reducer_catalog`
+  for the in-memory manifest and parameter checks.
 
 - `bash scripts/guards/check-rust-sql-contracts-selftest.sh` — proves all 8 negative
   mutant classes fail deterministically (broken column `42703`, bind type

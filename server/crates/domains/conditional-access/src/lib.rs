@@ -46,6 +46,7 @@ pub mod legacy_auth_block_guard;
 pub mod location_named_range_guard;
 pub mod locations;
 pub mod mam_policy_floor_guard;
+pub mod offline_posture_guard;
 pub mod outlook_addin_guard;
 pub mod platform_comparison;
 pub mod policies;

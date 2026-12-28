@@ -40,6 +40,7 @@ pub mod ocr_text_budget_guard;
 pub mod onenote_import;
 pub mod onenote_roundtrip;
 pub mod outlook_import;
+pub mod outlook_import_recovery;
 pub mod page_export_pdf_guard;
 pub mod page_history_gc_guard;
 pub mod page_merge;
@@ -62,6 +63,7 @@ pub mod shared_copy_acl_guard;
 pub mod shared_notebook_guard;
 pub mod sharing;
 pub mod sql;
+pub mod stage_b_guard;
 pub mod tag_taxonomy_cap_guard;
 pub mod template_safe_guard;
 #[cfg(test)]

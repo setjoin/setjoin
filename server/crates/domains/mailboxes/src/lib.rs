@@ -69,6 +69,7 @@ pub mod mailbox_shared_send_on_behalf_guard;
 pub mod mailboxes;
 pub mod migration;
 pub mod migration_batch_scheduler;
+pub mod migration_preflight;
 pub mod migration_shadow;
 pub mod move_throttle_budget;
 pub mod oab_v4;

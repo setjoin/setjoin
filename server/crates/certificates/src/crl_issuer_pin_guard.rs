@@ -302,7 +302,11 @@ impl CrlIssuerPinGuard {
         authorize(self.expected.tenant_id)?;
         // Even a failed freshness check must prevent rollback past expiry.
         self.last_now = now;
-        let (update, base_number) = parse(crl.der, policy)?;
+        let Parsed {
+            update,
+            base_number,
+            ..
+        } = parse(crl.der, policy)?;
         update.check(policy, now)?;
         if let Some(chain) = &self.chain {
             if update.number <= chain.latest.number {
@@ -402,9 +406,9 @@ fn entry_extensions(reader: &mut SliceReader<'_>) -> Result<(), Denial> {
     }
 }
 
-// Direct lists only. Reject duplicate serials, and never keep a serial beyond
-// this call. Charge the next entry before decoding it or growing the set.
-fn entries(reader: &mut SliceReader<'_>, limit: usize) -> Result<usize, Denial> {
+// Direct lists only. Borrow canonical serials for this admission only.
+// Charge the next entry before decoding it or growing the set.
+fn entries<'a>(reader: &mut SliceReader<'a>, limit: usize) -> Result<HashSet<&'a [u8]>, Denial> {
     let mut seen = HashSet::new();
     if reader.is_finished() {
         return Err(Denial::Malformed);
@@ -427,16 +431,50 @@ fn entries(reader: &mut SliceReader<'_>, limit: usize) -> Result<usize, Denial> 
                 entry.sequence(entry_extensions)?;
             }
             seen.try_reserve(1).map_err(|_| Denial::Capacity)?;
-            if !seen.insert(serial) {
+            // Match raw_serial() including canonical DER sign padding.
+            if !seen.insert(integer.value()) {
                 return Err(Denial::Malformed);
             }
             Ok(())
         })?;
     }
-    Ok(seen.len())
+    Ok(seen)
 }
 
-fn parse(der: &[u8], policy: Policy) -> Result<(Update, Option<Number>), Denial> {
+struct Parsed<'a> {
+    update: Update,
+    base_number: Option<Number>,
+    issuer: &'a [u8],
+    serials: HashSet<&'a [u8]>,
+}
+
+/// Check a signature-verified full direct list for one certificate. The caller
+/// authenticates the signing key and distribution scope before trusting a hit.
+pub(crate) fn check_complete(
+    der: &[u8],
+    issuer_der: &[u8],
+    raw_serial: &[u8],
+    now: i64,
+) -> Result<(Number, i64), Denial> {
+    let policy = Policy {
+        max_revoked_entries: MAX_REVOKED_ENTRIES,
+        max_wire_bytes: MAX_WIRE_BYTES,
+    };
+    let list = parse(der, policy)?;
+    if list.base_number.is_some() || list.issuer != AnyRef::from_der(issuer_der)?.value() {
+        return Err(Denial::Malformed);
+    }
+    list.update.check(policy, now)?;
+    if now - list.update.this_update > super::crl_delta_freshness_guard::MAX_AGE_SECS {
+        return Err(Denial::Expired);
+    }
+    if list.serials.contains(raw_serial) {
+        return Err(Denial::Revoked);
+    }
+    Ok((list.update.number, list.update.this_update))
+}
+
+fn parse(der: &[u8], policy: Policy) -> Result<Parsed<'_>, Denial> {
     let bytes = u64::try_from(der.len()).map_err(|_| Denial::WireSize)?;
     if !(1..=policy.max_wire_bytes).contains(&bytes) {
         return Err(Denial::WireSize);
@@ -449,18 +487,19 @@ fn parse(der: &[u8], policy: Policy) -> Result<(Update, Option<Number>), Denial>
             return Err(Denial::Malformed);
         }
         tbs.sequence(|fields| {
-            if u8::decode(fields)? != 1
-                || <&SequenceRef>::decode(fields)? != algorithm
-                || <&SequenceRef>::decode(fields)?.as_bytes().is_empty()
-            {
+            if u8::decode(fields)? != 1 || <&SequenceRef>::decode(fields)? != algorithm {
+                return Err(Denial::Malformed);
+            }
+            let issuer = <&SequenceRef>::decode(fields)?.as_bytes();
+            if issuer.is_empty() {
                 return Err(Denial::Malformed);
             }
             let this_update = time(fields)?;
             let next_update = time(fields)?;
-            let entries = if Tag::peek(fields)? == Tag::Sequence {
+            let serials = if Tag::peek(fields)? == Tag::Sequence {
                 fields.sequence(|r| entries(r, policy.max_revoked_entries))?
             } else {
-                0
+                HashSet::new()
             };
             let wrapper = AnyRef::decode(fields)?;
             let explicit = Tag::ContextSpecific {
@@ -471,16 +510,18 @@ fn parse(der: &[u8], policy: Policy) -> Result<(Update, Option<Number>), Denial>
                 return Err(Denial::Malformed);
             }
             let (number, base) = AnyRef::from_der(wrapper.value())?.sequence(extensions)?;
-            Ok((
-                Update {
+            Ok(Parsed {
+                update: Update {
                     number,
                     this_update,
                     next_update,
-                    entries,
+                    entries: serials.len(),
                     bytes,
                 },
-                base,
-            ))
+                base_number: base,
+                issuer,
+                serials,
+            })
         })
     })
 }
@@ -846,7 +887,7 @@ mod tests {
             entry.extend(utc(0));
             entry.extend(wrap(Tag::Sequence, extensions));
             let encoded = wrap(Tag::Sequence, &entry);
-            entries(&mut SliceReader::new(&encoded).unwrap(), 1)
+            entries(&mut SliceReader::new(&encoded).unwrap(), 1).map(|set| set.len())
         };
         assert_eq!(count(&extension(99, false, &[1])), Ok(1));
         for bad in [

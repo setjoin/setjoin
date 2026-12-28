@@ -8,8 +8,10 @@
 //! LTSC, Android Outlook, iOS Outlook and separate iOS Mail probe wire runs.
 #![forbid(unsafe_code)]
 
+#[path = "support/exchange_auth.rs"]
+mod exchange_auth;
 // Same mount as exchange_se_conformance, without a server binary dependency.
-#[path = "../../../bins/setjoind/src/exchange_protocols.rs"]
+#[path = "../../../bins/setjoind/src/exchange_gateway.rs"]
 mod gateway;
 
 use std::collections::BTreeSet;
@@ -30,7 +32,7 @@ use setjoin_authz::{
 use setjoin_conformance::{fixture, harness};
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
-    ids::{ActorId, MailboxId},
+    ids::{ActorId, Generation, MailboxId},
 };
 use setjoin_http_adapters::{
     eas_attachment_fetch_adapter as attachment,
@@ -47,7 +49,9 @@ use setjoin_http_adapters::{
     exchange_ga_scorecard::{
         CellOutcome, ExchangeClient, ExchangeProtocol, Journey, Scorecard, ScorecardCell,
     },
-    exchange_protocol_router::{EasSession, Endpoint, ExchangeProtocolRouter, ProtocolHost},
+    exchange_protocol_router::{
+        EasSession, Endpoint, ExchangeAuth, ExchangeProtocolRouter, ProtocolHost,
+    },
     mapi_dispatch as transport,
     mapi_http_handler::ValidatedRequest,
     oab_handler::OabHandler,
@@ -65,6 +69,7 @@ use setjoin_http_wire::{
     wbxml::{self, Element, Node},
     xml_escape,
 };
+use setjoin_identity::exchange_auth_profile::ExchangeProtocol as AuthProtocol;
 use setjoin_mailboxes::oab_v4::{AddressList, Download};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -139,13 +144,11 @@ async fn success(reply: Response<Body>) -> Bytes {
     bytes
 }
 
-async fn denial(reply: Response<Body>) -> u16 {
+async fn denial(reply: Response<Body>, expected: StatusCode) -> u16 {
+    assert_eq!(reply.status(), expected);
     let status = reply.status().as_u16();
-    assert!(
-        matches!(status, 401 | 403),
-        "unexpected HTTP status {status}"
-    );
     for name in [
+        header::ALLOW,
         header::SET_COOKIE,
         header::LOCATION,
         header::ETAG,
@@ -218,6 +221,19 @@ impl Lab {
             &[&account.user]).await.unwrap().get(0);
         let mut credential = header::HeaderValue::from_str(&format!("Bearer {id}")).unwrap();
         credential.set_sensitive(true);
+        Self::bound(db, tx, account, principal, email, credential)
+    }
+
+    // Separate device and bound NSPI session per mailbox, even when the
+    // authenticated actor and the database session are the same.
+    fn bound(
+        db: Arc<Client>,
+        tx: TxFactory,
+        account: fixture::Account,
+        principal: MailboxPrincipal,
+        email: String,
+        credential: header::HeaderValue,
+    ) -> Self {
         let mut device = DeviceState::default();
         let ProvisionResponse::PolicyOffer(offer) =
             device.provision(Provision::RequestPolicy).unwrap()
@@ -233,7 +249,7 @@ impl Lab {
             context: nspi::SessionContext::new(
                 account.domain,
                 "team",
-                i128::from(account.mailbox).to_le_bytes(),
+                i128::from(principal.mailbox().get()).to_le_bytes(),
             )
             .unwrap(),
             abp_id: BOOK.abp_id,
@@ -375,6 +391,18 @@ struct Host {
 }
 
 impl ProtocolHost for Host {
+    fn exchange_auth(
+        &mut self,
+        protocol: setjoin_identity::exchange_auth_profile::ExchangeProtocol,
+    ) -> Option<ExchangeAuth<'_>> {
+        Some(exchange_auth::bearer(
+            protocol,
+            self.scope.context.tenant_id(),
+            authority(&self.p),
+            "lab-session",
+        ))
+    }
+
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
         Some(&self.p)
     }
@@ -807,7 +835,7 @@ async fn discovery(lab: &Lab) {
     let anonymous = gateway::AuthAuthorityProtocolHost::new(None);
     let reply = gateway::dispatch(&lab.router, &anonymous, pox(&lab.email), &context()).await;
     assert!(reply.headers().contains_key(header::WWW_AUTHENTICATE));
-    assert_eq!(denial(reply).await, 401);
+    denial(reply, StatusCode::UNAUTHORIZED).await;
     let bytes = success(lab.request(pox(&lab.email)).await).await;
     let xml = std::str::from_utf8(&bytes).unwrap();
     assert!(xml.contains(&format!(
@@ -953,6 +981,15 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
     let delegate = lab.live(MailboxId::new(shared).unwrap()).await.unwrap();
     assert_eq!(delegate.actor(), lab.principal.actor());
     assert!(delegate.require_owner().is_err());
+    let delegated = Lab::bound(
+        db.clone(),
+        lab.tx.clone(),
+        lab.account.clone(),
+        delegate.clone(),
+        email.into(),
+        lab.credential.clone(),
+    );
+    bind_and_check_routes(&delegated).await;
     let xml = send(email, &lab.email, "Delegated", None);
     let read = find("Delegated");
     db.batch_execute("BEGIN").await.unwrap();
@@ -984,11 +1021,18 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
         .unwrap(),
         1
     );
+    replay_denied(&delegated, StatusCode::FORBIDDEN).await;
     for operation in [&read, &xml] {
-        assert_eq!(denial(lab.ews(&delegate, operation).await).await, 401);
+        denial(
+            lab.ews(&delegate, operation).await,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
     }
     assert!(lab.live(delegate.mailbox()).await.is_none());
-    assert!(lab.live(lab.principal.mailbox()).await.is_some());
+    // The same credential must still work against its own mailbox.
+    bind_and_check_routes(lab).await;
+    replay_denied(&delegated, StatusCode::FORBIDDEN).await;
 }
 
 // EWS supports structured messages, not native CalendarItem writes here.
@@ -1185,26 +1229,146 @@ struct Probe {
     probe_ref: String,
 }
 
-async fn revoke(lab: &Lab) -> Vec<Probe> {
+// No database needed for the router's independent live check. Warm a real
+// publication on the same verified session before each protocol's first replay.
+struct RetainedHost {
+    key: AuthorityKey,
+    expected: AuthProtocol,
+    revoked: bool,
+    book: Option<OabHandler<'static>>,
+}
+
+impl ProtocolHost for RetainedHost {
+    fn exchange_auth(&mut self, protocol: AuthProtocol) -> Option<ExchangeAuth<'_>> {
+        assert_eq!(protocol, self.expected);
+        let mut auth = exchange_auth::bearer(protocol, 1, self.key, "lab-session");
+        auth.live.as_mut()?.0.session_revoked_at = self.revoked.then_some(101);
+        Some(ExchangeAuth {
+            evict: Box::new(move || self.book = None),
+            ..auth
+        })
+    }
+
+    fn mailbox(&self) -> Option<&MailboxPrincipal> {
+        panic!("revoked request reached mailbox lookup")
+    }
+
+    fn eas(&mut self) -> Option<EasSession<'_>> {
+        panic!("revoked request reached device lookup")
+    }
+
+    fn oab(&self) -> Option<(&OabHandler<'_>, i64)> {
+        assert!(!self.revoked);
+        assert_eq!(self.key.generation, Generation(1));
+        Some((self.book.as_ref()?, BOOK.abp_id))
+    }
+}
+
+#[tokio::test]
+async fn offline_revocation_evicts_retained_state_on_each_first_replay() {
+    let router =
+        ExchangeProtocolRouter::new(gateway::parse_exchange_protocols(Some("all")).unwrap());
+    let original = AuthorityKey {
+        actor: ActorId::new(1).unwrap(),
+        scope: ResourceScope::Mailbox(MailboxId::new(2).unwrap()),
+        generation: Generation(1),
+    };
+    let request = |path: &str| {
+        let builder = if path.starts_with("/OAB/") {
+            Request::get(path)
+        } else {
+            Request::post(path)
+        };
+        let mut req = builder
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {:x}", Sha256::digest(b"lab-session")),
+            )
+            .body(body(Bytes::new()))
+            .unwrap();
+        req.extensions_mut().insert(original);
+        req
+    };
+    for (protocol, path) in [
+        (AuthProtocol::Autodiscover, POX),
+        (AuthProtocol::Ews, EWS),
+        (AuthProtocol::Eas, "/Microsoft-Server-ActiveSync?Cmd=Ping"),
+        (AuthProtocol::MapiHttp, "/mapi/emsmdb/"),
+        (AuthProtocol::Nspi, "/mapi/nspi/"),
+        (AuthProtocol::Oab, "/OAB/full.lzx"),
+    ] {
+        for revoke_session in [true, false] {
+            let mut host = RetainedHost {
+                key: original,
+                expected: AuthProtocol::Oab,
+                revoked: false,
+                book: Some(OabHandler::new(true, &BOOK)),
+            };
+            let warm = router
+                .dispatch(request("/OAB/full.lzx"), &context(), "warm", &mut host)
+                .await;
+            assert_eq!(success(warm).await.as_ref(), BOOK.full.bytes);
+            assert!(host.book.is_some());
+            host.expected = protocol;
+            if revoke_session {
+                host.revoked = true;
+            } else {
+                // The live grant advanced, the credential still carries generation 1.
+                host.key.generation = Generation(2);
+            }
+            let replay = request(path).map(|_| {
+                type Frame = Result<hyper::body::Frame<Bytes>, setjoin_http_adapters::BoxError>;
+                let frames = futures_util::stream::poll_fn::<Frame, _>(|_| {
+                    panic!("revoked request body read")
+                });
+                http_body_util::StreamBody::new(frames).boxed()
+            });
+            let reply = router
+                .dispatch(replay, &context(), "replay", &mut host)
+                .await;
+            assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                reply.headers()[header::WWW_AUTHENTICATE],
+                r#"Negotiate, Bearer realm="mailserver""#
+            );
+            let mapi = matches!(protocol, AuthProtocol::MapiHttp | AuthProtocol::Nspi);
+            assert_eq!(
+                reply.headers().get("x-responsecode").map(|v| v.as_bytes()),
+                mapi.then_some(b"1".as_slice())
+            );
+            denial(reply, StatusCode::UNAUTHORIZED).await;
+            assert!(host.book.is_none(), "{protocol:?} retained stale access");
+        }
+    }
+}
+
+async fn bind_and_check_routes(lab: &Lab) {
     let bind = mapi_request("/mapi/nspi/", "Bind", vec![0; 9]);
     let bytes = success(lab.request(bind).await).await;
     let mut bound = vec![0; 8];
-    bound.extend(i128::from(lab.account.mailbox).to_le_bytes());
+    bound.extend(i128::from(lab.principal.mailbox().get()).to_le_bytes());
     bound.extend([0; 4]);
     assert_eq!(
         bytes.strip_prefix(b"DONE\r\n\r\n").unwrap(),
         bound.as_slice()
     );
-    let read = find("oracle");
-    success(lab.ews(&lab.principal, &read).await).await;
+    check_routes(lab).await;
+}
+
+async fn check_routes(lab: &Lab) {
     // Positive controls exclude disabled mounts and malformed probes.
     for protocol in ExchangeProtocol::ALL {
         let reply = lab.request(probe(lab, protocol)).await;
         let bytes = success(reply).await;
         match protocol {
-            ExchangeProtocol::Autodiscover => assert!(std::str::from_utf8(&bytes)
-                .unwrap()
-                .contains("<Action>settings</Action>")),
+            ExchangeProtocol::Autodiscover => {
+                let xml = std::str::from_utf8(&bytes).unwrap();
+                assert!(xml.contains("<Action>settings</Action>"));
+                assert!(xml.contains(&format!(
+                    "<AutoDiscoverSMTPAddress>{}</AutoDiscoverSMTPAddress>",
+                    lab.email
+                )));
+            }
             ExchangeProtocol::Ews => assert!(std::str::from_utf8(&bytes)
                 .unwrap()
                 .contains("<m:ResponseCode>NoError</m:ResponseCode>")),
@@ -1233,12 +1397,109 @@ async fn revoke(lab: &Lab) -> Vec<Probe> {
                     ]
                 );
             }
-            ExchangeProtocol::Oab => assert!(std::str::from_utf8(&bytes)
-                .unwrap()
-                .contains(BOOK.full.filename)),
+            ExchangeProtocol::Oab => assert_eq!(
+                bytes.as_ref(),
+                setjoin_mailboxes::oab_v4::build_manifest(BOOK.abp_id, &BOOK)
+                    .unwrap()
+                    .as_bytes()
+            ),
         }
     }
+}
 
+async fn replay_denied(lab: &Lab, expected: StatusCode) -> Vec<Probe> {
+    let mut probes = Vec::new();
+    for protocol in ExchangeProtocol::ALL {
+        let probe_ref = format!("lab-replay-{protocol:?}");
+        let mut request = probe(lab, protocol);
+        request
+            .headers_mut()
+            .insert("x-request-id", probe_ref.parse().unwrap());
+        let reply = lab.request(request).await;
+        assert_eq!(reply.status(), expected, "{protocol:?}");
+        let mut headers = response::empty_response::<setjoin_http_adapters::BoxError>(
+            expected, "https", &probe_ref,
+        )
+        .into_parts()
+        .0
+        .headers;
+        if expected == StatusCode::UNAUTHORIZED {
+            let scheme = if protocol == ExchangeProtocol::Eas {
+                r#"Basic realm="mailserver""#
+            } else {
+                r#"Negotiate, Bearer realm="mailserver""#
+            };
+            headers.insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static(scheme),
+            );
+        }
+        if matches!(
+            protocol,
+            ExchangeProtocol::MapiHttp | ExchangeProtocol::Nspi
+        ) {
+            headers.insert("x-responsecode", header::HeaderValue::from_static("1"));
+        }
+        assert_eq!(reply.headers(), &headers, "{protocol:?}");
+        probes.push(Probe {
+            protocol,
+            status: denial(reply, expected).await,
+            probe_ref,
+        });
+    }
+    assert_eq!(
+        probes.iter().map(|p| p.protocol).collect::<Vec<_>>(),
+        [
+            ExchangeProtocol::Autodiscover,
+            ExchangeProtocol::Ews,
+            ExchangeProtocol::Eas,
+            ExchangeProtocol::MapiHttp,
+            ExchangeProtocol::Nspi,
+            ExchangeProtocol::Oab,
+        ]
+    );
+    probes
+}
+
+async fn revoke_one_session(lab: &Lab) {
+    let other = Lab::new(lab.db.clone(), lab.tx.clone(), lab.account.clone()).await;
+    assert_ne!(other.credential, lab.credential);
+    bind_and_check_routes(&other).await;
+    let id = other
+        .credential
+        .to_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    let revocation: i64 = lab
+        .db
+        .query_one(
+            "SELECT revoke_user_sessions($1,'jti','exchange lab revoke',NULL,$2,NULL)",
+            &[&lab.account.user, &id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    replay_denied(&other, StatusCode::UNAUTHORIZED).await;
+    lab.db
+        .query_one(
+            "SELECT 1 FROM session_revocations
+         WHERE id=$1 AND user_id=$2 AND scope='jti' AND jti=$3
+         AND NOT EXISTS (SELECT 1 FROM sessions WHERE user_id=$2 AND id=$3)",
+            &[&revocation, &lab.account.user, &id],
+        )
+        .await
+        .unwrap();
+    // An account-wide denial or a broken route would fail this control.
+    check_routes(lab).await;
+    replay_denied(&other, StatusCode::UNAUTHORIZED).await;
+}
+
+async fn revoke(lab: &Lab) -> Vec<Probe> {
+    check_routes(lab).await;
+    revoke_one_session(lab).await;
+    let read = find("oracle");
+    success(lab.ews(&lab.principal, &read).await).await;
     let a = &lab.account;
     let disabled: bool = lab
         .db
@@ -1251,28 +1512,12 @@ async fn revoke(lab: &Lab) -> Vec<Probe> {
         .get(0);
     assert!(disabled);
     // Separate client observation with the pre-disable EWS principal.
-    assert_eq!(denial(lab.ews(&lab.principal, &read).await).await, 401);
-    let mut probes = Vec::new();
-    for protocol in ExchangeProtocol::ALL {
-        let probe_ref = format!("lab-replay-{protocol:?}");
-        let mut request = probe(lab, protocol);
-        request
-            .headers_mut()
-            .insert("x-request-id", probe_ref.parse().unwrap());
-        let reply = lab.request(request).await;
-        assert_eq!(reply.headers()["x-request-id"].to_str().unwrap(), probe_ref);
-        if matches!(
-            protocol,
-            ExchangeProtocol::MapiHttp | ExchangeProtocol::Nspi
-        ) {
-            assert_eq!(reply.headers()["x-responsecode"], "1");
-        }
-        probes.push(Probe {
-            protocol,
-            status: denial(reply).await,
-            probe_ref,
-        });
-    }
+    denial(
+        lab.ews(&lab.principal, &read).await,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let probes = replay_denied(lab, StatusCode::UNAUTHORIZED).await;
     let closed: bool = lab
         .db
         .query_one(

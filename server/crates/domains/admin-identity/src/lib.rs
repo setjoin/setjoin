@@ -19,6 +19,7 @@ pub mod admin_emergency_rotate_guard;
 pub mod admin_jit_approval_ttl_guard;
 pub mod admin_jit_elevation_cap_guard;
 pub mod admin_jit_elevation_ttl_guard;
+pub mod admin_mixed_scope_guard;
 pub mod admin_role_assign_cap_guard;
 pub mod admin_role_elevation_quorum_guard;
 pub mod admin_role_expiry_guard;

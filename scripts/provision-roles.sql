@@ -623,6 +623,49 @@ BEGIN
     REVOKE ALL ON TABLE public.blob_dedup_uploads FROM PUBLIC, setjoin_app;
     GRANT SELECT, INSERT ON public.blob_dedup_uploads TO setjoin_app, setjoin_worker;
   END IF;
+  IF to_regclass('public.mailbox_proxy_addresses') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.mailbox_proxy_addresses FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON SEQUENCE public.mailbox_proxy_addresses_id_seq FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.mailbox_proxy_addresses TO setjoin_app;
+  END IF;
+  IF to_regclass('public.mapi_ics_watermarks') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.mapi_ics_watermarks, public.mapi_ics_conflicts,
+      public.eas_device_partnerships FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.mapi_ics_watermarks, public.mapi_ics_conflicts,
+      public.eas_device_partnerships TO setjoin_app;
+    REVOKE ALL ON FUNCTION public.eas_mailbox_owner_guard() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) FROM PUBLIC, setjoin_app;
+  END IF;
+  IF to_regclass('public.accepted_domains') IS NOT NULL THEN
+    REVOKE ALL ON TABLE
+      public.accepted_domains, public.coexistence_connectors, public.address_book_lists,
+      public.address_book_policies, public.address_book_policy_assignments, public.journaling_rules,
+      public.journaling_envelopes, public.journaling_dead_letter FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT ON TABLE public.address_book_policy_assignments TO setjoin_app;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.accepted_domains, public.address_book_policies,
+      public.address_book_policy_assignments, public.journaling_rules TO setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE (enabled) ON TABLE public.coexistence_connectors,
+      public.address_book_lists TO setjoin_worker;
+    GRANT SELECT, INSERT ON TABLE public.journaling_envelopes, public.journaling_dead_letter TO setjoin_worker;
+    REVOKE ALL ON FUNCTION public.ex13_policy_admin(text) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_policy_audit() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.accepted_domain_apply(text,bigint,text,bigint,boolean) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.accepted_domain_route(bigint,text,boolean) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.abp_owner_guard() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.abp_check_lists(public.address_book_policies) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.address_book_policy_apply(bigint,bigint,text,bigint,bigint,bigint,bigint[],boolean) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.address_book_policy_assign(bigint,bigint,bigint) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.address_book_policy_resolve(bigint) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.journaling_targets(bigint,bigint,bigint,text[]) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.journaling_rule_apply(bigint,bigint,text,bigint,bigint,bigint,text,boolean) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.journaling_retry(bigint,uuid,integer,text,bigint,bytea) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.journaling_failure(bigint,bigint,bigint,uuid,bigint,bigint,text,text,text,text[],bytea,boolean,text) FROM PUBLIC, setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.accepted_domain_apply(text,bigint,text,bigint,boolean) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.address_book_policy_apply(bigint,bigint,text,bigint,bigint,bigint,bigint[],boolean) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.address_book_policy_assign(bigint,bigint,bigint) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.address_book_policy_resolve(bigint) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.journaling_rule_apply(bigint,bigint,text,bigint,bigint,bigint,text,boolean) TO setjoin_app;
+  END IF;
   IF to_regclass('public.rule_applications') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
     REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;

@@ -4,7 +4,7 @@
 //! vault-locked-vs-unlocked semantics (some paths return `null`/`false`, others
 //! throw "vault locked").
 //!
-//! The actual implementation lives in `../../native-shared/native_impl.rs`,
+//! The exported implementation lives in `../../native-shared/native_impl.rs`,
 //! `include!`d verbatim so the `native-shared` host test lane exercises the
 //! exact same boundary-delegation contract.
 //!
@@ -13,5 +13,8 @@
 //! prior `vaultOpen()` set.
 
 use napi_derive::napi;
+
+/// Rust-only Office admission. No change to the exported bridge.
+pub mod native_handoff;
 
 include!("../../native-shared/native_impl.rs");

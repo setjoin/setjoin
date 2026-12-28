@@ -3,13 +3,12 @@
 <script lang="ts">
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { myDayKey, updateMyDayPlanner, type MyDayPlanner } from '$lib/tasks/myDayPlanner';
-	import type { Task } from '$lib/types/jmap';
+	import { myDayDue, type MyDayDetails } from '$lib/tasks/myDayPreview';
 
 	// The planner owns status and order. Only join display fields from the current account.
-	type Details = Readonly<Pick<Task, 'id' | 'title' | 'dueAt' | 'priority'> & { accountId: string }>;
 	let { planner, tasks, atMs, readOnly = false, revoked = false, onChange }: {
 		planner: MyDayPlanner;
-		tasks: readonly Details[];
+		tasks: readonly MyDayDetails[];
 		atMs: number;
 		readOnly?: boolean;
 		revoked?: boolean;
@@ -37,19 +36,6 @@
 		}
 	});
 
-	function dueDay(value: string | undefined, zone: string) {
-		if (!value || !/^\d{4}-\d{2}-\d{2}/.test(value)) return;
-		// A date or floating task time is already in the account calendar.
-		const floating = value.length === 10 || !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value);
-		const instant = Date.parse(floating && value.length > 10 ? value + 'Z' : value);
-		if (!Number.isFinite(instant)) return;
-		try {
-			return myDayKey(instant, floating ? 'UTC' : zone);
-		} catch {
-			return;
-		}
-	}
-
 	// Reclassify due dates only when the account calendar or task metadata changes.
 	let details = $derived.by(() => {
 		if (!day) return null;
@@ -57,7 +43,7 @@
 		for (const task of tasks) {
 			if (task.accountId !== accountId) continue;
 			if (!task.id.trim() || items.has(task.id)) return null;
-			const due = dueDay(task.dueAt ?? undefined, planner.timeZone);
+			const due = myDayDue(task.dueAt, planner.timeZone)?.day;
 			const reasons: string[] = [];
 			if (due && due < day) reasons.push('Overdue');
 			if (due === day) reasons.push('Due today');
@@ -93,7 +79,7 @@
 	}) ?? []);
 
 	$effect(() => {
-		if (revoked || editState?.base !== planner) editState = undefined;
+		if (!view || editState?.base !== planner) editState = undefined;
 		if (!view) {
 			selected = 0;
 			notice = undefined;
@@ -186,7 +172,11 @@
 	{#if revoked}
 		<p role="alert">Access to My Day has been revoked.</p>
 	{:else if !view}
-		<p role="alert">My Day is unavailable. Check the account date, time zone and task IDs.</p>
+		<p role="alert">My Day is unavailable. {readOnly
+			? 'Open Tasks and clear any filters to refresh your suggestions.'
+			: 'Check the account date, time zone and task IDs.'}</p>
+	{:else if readOnly && !view.planned.length && !view.open.length}
+		<p class="empty">No more open tasks.</p>
 	{:else}
 		{#if readOnly}<p class="hint">My Day is read-only.</p>{/if}
 		{#if view.rollover}

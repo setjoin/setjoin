@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod admin;
+pub mod agent_connected_access_guard;
 pub mod agent_cost_token_budget_guard;
 pub mod agent_delegated_scope_cap_guard;
 pub mod agent_delegation_depth_guard;
@@ -44,6 +45,7 @@ pub mod mcp;
 pub mod monthly_report_resume;
 pub mod oauth;
 pub mod recommendations;
+pub mod rules_mcp_bridge;
 pub mod sql;
 pub mod tool_arg_schema_guard;
 

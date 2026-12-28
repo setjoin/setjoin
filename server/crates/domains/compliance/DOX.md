@@ -75,6 +75,21 @@ calls `S3Store::legal_hold_with_retries` for `PutObjectLegalHold`. With uploads
 disabled, the response still counts distinct attachment objects. F16 also
 covers `PutObjectRetention` (#301 and #419).
 
+## Recoverable Items hold and quota audit (#1568, #1003)
+
+[`hold_quota_audit`](src/hold_quota_audit.rs) compares two complete server
+snapshots against the authorized tenant, mailbox generation and version.
+A scope mismatch returns `Forbidden` even when the other snapshot is missing.
+Litigation Hold, matching In-Place Hold, WORM and Delete-Protected Version
+each veto purge. Checked folder and reservation totals drive inclusive
+warning, prohibit-send and prohibit-send-and-receive thresholds. Ties use
+the strictest limit. Invalid evidence blocks purge.
+
+The in-memory result records each protection change, newly reached threshold
+and refused purge using fixed categories only. The caller rechecks authority
+and evidence under lock and persists audit in the authorized scope. Eligibility
+clears only this check. No live purge or hold mutation runs here.
+
 ## Search results and jobs
 
 `GET /admin/ediscovery/{id}` uses `mail.export`. Results are nullable and
@@ -150,6 +165,22 @@ Use [the HTTP cases](../../../tests/conformance/compliance/CASES.md) and
 `sql/tests/rust_compliance.pg`. Native `suite_chat` tests exercise all 12
 routes, compare HTTP responses and database state, verify audit chains and
 notifications, and check committed effects after interrupted COMMITs.
+
+## External encryption and restricted evidence (Stage B)
+
+[`interop_evidence_guard`](src/interop_evidence_guard.rs) requires a direct
+tenant user and current server snapshots. Recheck at use and on every retry.
+
+- U15 (#1060) admits only mandatory OME with current provider confirmation
+  for the owner, message revision, final envelope and exact rights. Purview
+  templates and unknown methods are unsupported. Missing, stale or mismatched
+  confirmation is unavailable. Any refusal or encryption failure stops delivery.
+- G02 (#1043) checks one SP-0 approval per actor, generation, action and
+  evidence revision. Bind the context digest and current approval reference.
+  Owners may record or withdraw. A separate actor may review. Self-approval,
+  withdrawal and either exclusive expiry block access.
+
+These checks enable no provider, pilot, content access or export.
 
 ## Collaboration retention and case holds (G21 Stage A, #1153)
 

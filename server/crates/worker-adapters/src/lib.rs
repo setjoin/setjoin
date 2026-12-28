@@ -4,6 +4,7 @@
 pub use setjoin_blobs::{retention as blob_retention, store as blob_store};
 pub use setjoin_meet::livekit as meet_livekit;
 pub mod admin_job_workers;
+pub mod archive_export_worker;
 pub mod blob_cleanup;
 pub mod blob_gc;
 pub mod booking_worker;

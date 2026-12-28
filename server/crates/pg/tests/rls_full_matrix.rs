@@ -326,7 +326,7 @@ impl<'a> JsonParser<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 194-table RLS probe specification
+// RLS probe specification (totals derived from PROBES and checked against the manifest)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,7 +373,7 @@ struct TableProbe {
 // H1 = 'a1...' (64 hex chars), H2 = 'b2...' (64 hex chars)
 // UUIDs: 91000100-0000-4000-8000-0000000000XX
 
-/// Non-scoped parent fixture rows required by foreign keys of the 194 scoped tables.
+/// Non-scoped parent fixture rows required by foreign keys of the scoped tables.
 const NON_SCOPED_PARENT_SETUP_BEFORE_USERS: &str = r#"
 INSERT INTO domains (id, name) VALUES (900001, 'rls-matrix-546e.test') ON CONFLICT (id) DO NOTHING;
 INSERT INTO blobs (sha256, minio_ref, size_bytes) VALUES
@@ -723,6 +723,65 @@ const PROBES: &[TableProbe] = &[
         where_a: "mailbox_id = 920001 AND user_id = 910003 AND permission = 'read'",
         update_set: "permission = permission",
         insert_a_sql: "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) VALUES (920001, 910003, 'send_as', 910001)",
+    },
+    TableProbe {
+        table: "mailbox_proxy_addresses",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO mailbox_proxy_addresses (tenant_id, mailbox_id, scheme, address_value, lookup_key, is_legacy_exchange_dn) VALUES (900001, 920001, 'X500', '/o=Matrix/cn=Old A', '/o=matrix/cn=old a', true)",
+        where_a: "mailbox_id = 920001 AND tenant_id = 900001 AND lookup_key = '/o=matrix/cn=old a'",
+        update_set: "is_legacy_exchange_dn = false",
+        insert_a_sql: "INSERT INTO mailbox_proxy_addresses (tenant_id, mailbox_id, scheme, address_value, lookup_key) VALUES (900001, 920001, 'smtp', 'proxy@rls-matrix-546e.test', 'smtp:proxy@rls-matrix-546e.test')",
+    },
+    TableProbe {
+        table: "address_book_policy_assignments",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        // Use the real writers, with a grant that never becomes visible to another session.
+        seed_sql: r#"
+            SELECT set_config('app.current_user_id','910002',true),
+                   set_config('app.current_mailbox_id','920001',true),
+                   set_config('app.current_tenant_id','900001',true);
+            INSERT INTO admin_role_groups (name,permissions)
+              VALUES ('rls-546e-exchange',ARRAY['domains.write','identity.write','compliance.write']);
+            INSERT INTO admin_role_assignments (user_id,role_group_id,granted_by)
+              SELECT 910002,id,910001 FROM admin_role_groups WHERE name='rls-546e-exchange';
+            INSERT INTO coexistence_connectors (tenant_id,connector_id,destination,enabled)
+              VALUES (900001,28,'rls-matrix-546e.test',true);
+            SELECT accepted_domain_apply('rls-matrix-546e.test',0,'InternalRelay',28,true);
+            INSERT INTO address_book_lists (tenant_id,list_id,kind,enabled) VALUES
+              (900001,1,'GlobalAddressList',true),(900001,2,'RoomList',true),
+              (900001,3,'OfflineAddressBook',true),(900001,4,'AddressList',true);
+            SELECT address_book_policy_apply(28,0,'Matrix',1,2,3,ARRAY[4]::bigint[],true);
+            SELECT address_book_policy_assign(920001,0,28);
+            SELECT journaling_rule_apply(28,0,'Global',NULL,920001,920002,'defer',true);
+            SELECT journaling_failure(900001,28,1,'91000100-0000-4000-8000-000000000028',
+              920001,920002,'rls_a@rls-matrix-546e.test','rls_b@rls-matrix-546e.test',
+              '<matrix@example.test>',ARRAY['from@example.test','to@example.test'],
+              'matrix report'::bytea,true,'transient');
+            DELETE FROM admin_role_groups WHERE name='rls-546e-exchange';
+        "#,
+        where_a: "tenant_id = 900001 AND mailbox_id = 920001 AND user_id = 910001",
+        update_set: "generation = generation + 1",
+        insert_a_sql: "INSERT INTO address_book_policy_assignments (tenant_id,mailbox_id,user_id,policy_id) VALUES (900001,920002,910002,28)",
+    },
+    TableProbe {
+        table: "mapi_ics_watermarks",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key, stream_id) VALUES (900001, 920001, 'inbox', '91000100-0000-4000-8000-000000000027')",
+        where_a: "tenant_id = 900001 AND mailbox_id = 920001 AND folder_key = 'inbox'",
+        update_set: "cn_set_watermark = 7",
+        insert_a_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key) VALUES (900001, 920001, 'sent')",
+    },
+    TableProbe {
+        table: "mapi_ics_conflicts",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO mapi_ics_conflicts (tenant_id, mailbox_id, stream_id, item_key, conflict_kind, base_key, floor_key, generation) VALUES (900001, 920001, '91000100-0000-4000-8000-000000000027', 'item1', 'edit_vs_delete', repeat('a',17)::bytea, repeat('a',17)::bytea, 1)",
+        where_a: "tenant_id = 900001 AND mailbox_id = 920001 AND item_key = 'item1'",
+        update_set: "conflict_kind = 'stale_change_key'",
+        insert_a_sql: "INSERT INTO mapi_ics_conflicts (tenant_id, mailbox_id, stream_id, item_key, conflict_kind, base_key, floor_key, generation) VALUES (900001, 920001, '91000100-0000-4000-8000-000000000027', 'item2', 'edit_vs_delete', repeat('a',17)::bytea, repeat('a',17)::bytea, 1)",
     },
     TableProbe {
         table: "mailbox_address_claims",
@@ -1696,6 +1755,15 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO devices (id, user_id, fingerprint) VALUES (939400, 910001, 'fp-rls-ins')",
     },
     TableProbe {
+        table: "eas_device_partnerships",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO devices (id, user_id, fingerprint) VALUES (939427, 910001, 'fp-rls-eas'); INSERT INTO eas_device_partnerships (tenant_id, mailbox_id, user_id, device_id) VALUES (900001, 920001, 910001, 930400)",
+        where_a: "tenant_id = 900001 AND user_id = 910001 AND device_id = 930400",
+        update_set: "grant_generation = 2",
+        insert_a_sql: "INSERT INTO eas_device_partnerships (tenant_id, mailbox_id, user_id, device_id) VALUES (900001, 920001, 910001, 939427)",
+    },
+    TableProbe {
         table: "device_enroll_events",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::UserOnly,
@@ -2514,6 +2582,11 @@ const ON_CONFLICT_PROBES: &[OnConflictProbe] = &[
 
 async fn set_scope(app: &Client, user: Option<i64>, mailbox: Option<i64>) {
     app.batch_execute("BEGIN").await.expect("BEGIN");
+    // A and B are different accounts in the same domain. Isolate tenant
+    // mismatch separately while holding both owner settings fixed.
+    app.batch_execute("SELECT set_config('app.current_tenant_id', '900001', true)")
+        .await
+        .expect("set tenant GUC");
     if let Some(u) = user {
         app.execute(
             "SELECT set_config('app.current_user_id', $1, true)",
@@ -2746,10 +2819,22 @@ async fn cleanup_fixtures(owner: &Client) {
         .map(|r| r.get(0))
         .unwrap_or(false);
     if is_super {
+        // Never cut a hole in the audit chain if another test appended after our fixture.
         owner
             .batch_execute(
                 "BEGIN; \
                  SET LOCAL session_replication_role = replica; \
+                 DELETE FROM public.notify_intents n USING public.journaling_envelopes e \
+                   WHERE e.tenant_id = 900001 AND e.transport_id = '91000100-0000-4000-8000-000000000028' \
+                     AND n.channel = 'admin:alert' AND n.payload LIKE '%' || e.incident_id::text || '%'; \
+                 DELETE FROM public.journaling_dead_letter d USING public.journaling_envelopes e \
+                   WHERE d.tenant_id = 900001 AND e.tenant_id = d.tenant_id AND e.incident_id = d.incident_id \
+                     AND e.transport_id = '91000100-0000-4000-8000-000000000028'; \
+                 DELETE FROM public.journaling_envelopes WHERE tenant_id = 900001 AND transport_id = '91000100-0000-4000-8000-000000000028'; \
+                 SELECT pg_advisory_xact_lock('public.admin_audit_log'::regclass::int, 0); \
+                 DELETE FROM public.admin_audit_log WHERE user_id = 910002 AND target_id = 900001 AND action LIKE 'exchange.%' \
+                   AND id > COALESCE((SELECT max(id) FROM public.admin_audit_log \
+                     WHERE (user_id = 910002 AND target_id = 900001 AND action LIKE 'exchange.%') IS NOT TRUE), 0); \
                  DELETE FROM public.mailbox_audit_log WHERE mailbox_id IN (920001, 920002, 920003); \
                  DELETE FROM public.drive_audit_log WHERE space_id = 930100; \
                  DELETE FROM public.agent_audit_log WHERE user_id IN (910001, 910002); \
@@ -2785,6 +2870,12 @@ async fn cleanup_fixtures(owner: &Client) {
         }
     }
     for stmt in [
+        "DELETE FROM public.notify_intents WHERE channel = 'exchange:900001'",
+        "DELETE FROM public.journaling_rules WHERE tenant_id = 900001 AND rule_id = 28",
+        "DELETE FROM public.address_book_policies WHERE tenant_id = 900001 AND policy_id = 28",
+        "DELETE FROM public.address_book_lists WHERE tenant_id = 900001 AND list_id BETWEEN 1 AND 4",
+        "DELETE FROM public.accepted_domains WHERE tenant_id = 900001 AND domain_name = 'rls-matrix-546e.test'",
+        "DELETE FROM public.coexistence_connectors WHERE tenant_id = 900001 AND connector_id = 28",
         "DELETE FROM public.mailbox_delegates WHERE mailbox_id=920003 AND user_id=910003",
         "DELETE FROM public.mail_work_outbox WHERE id IN (900070, 900071)",
         "DELETE FROM public.user_identity_links WHERE id = 900060",
@@ -2901,6 +2992,17 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
             }
             _ => {}
         }
+    }
+    assert_eq!((mailbox_count, user_count, PROBES.len()), (65, 140, 205));
+    for (table, _) in PRIVATE_EXCHANGE_TABLES {
+        let spec = tables_obj[table].as_obj().expect("Exchange table");
+        assert_eq!(spec["rls_posture"].as_str(), Some("enforced"));
+        assert_eq!(spec["tenant_column"].as_str(), Some("tenant_id"));
+        let class = match table {
+            "journaling_envelopes" | "journaling_dead_letter" => "system_only",
+            _ => "org_global",
+        };
+        assert_eq!(spec["security_class"].as_str(), Some(class));
     }
     let expected_mailbox_count = PROBES
         .iter()
@@ -3122,6 +3224,82 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
     }
 }
 
+// The manifest classifies tenant policy as org_global and confidential reports
+// as system_only. Neither class admits even the target mailbox owner directly.
+const PRIVATE_EXCHANGE_TABLES: [(&str, i64); 7] = [
+    ("coexistence_connectors", 1),
+    ("accepted_domains", 1),
+    ("address_book_lists", 4),
+    ("address_book_policies", 1),
+    ("journaling_rules", 1),
+    ("journaling_envelopes", 1),
+    ("journaling_dead_letter", 1),
+];
+
+async fn check_private_exchange_tables(owner: &Client, app: &Client) {
+    for (table, expected) in PRIVATE_EXCHANGE_TABLES {
+        let predicate = "tenant_id = 900001";
+        assert_eq!(
+            select_count(owner, table, predicate).await,
+            expected,
+            "{table}"
+        );
+        let forced: bool = owner
+            .query_one(
+                "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = $1::text::regclass",
+                &[&table],
+            )
+            .await
+            .expect("inspect private Exchange table")
+            .get(0);
+        assert!(forced, "{table} must force RLS");
+        for (user, mailbox, tenant) in [
+            (USER_A, MAILBOX_A, "900001"),
+            (USER_B, MAILBOX_B, "900001"),
+            (USER_A, MAILBOX_A, "900002"),
+            (USER_A, MAILBOX_A, ""),
+        ] {
+            set_scope(app, Some(user), Some(mailbox)).await;
+            app.execute(
+                "SELECT set_config('app.current_tenant_id', $1, true)",
+                &[&tenant],
+            )
+            .await
+            .expect("bind private Exchange tenant");
+            assert_eq!(
+                select_count_in_tx(app, table, predicate).await,
+                0,
+                "{table}"
+            );
+            for stmt in [
+                format!("INSERT INTO public.{table} (tenant_id) VALUES (900001)"),
+                format!("UPDATE public.{table} SET tenant_id = 900002 WHERE {predicate}"),
+                format!("DELETE FROM public.{table} WHERE {predicate}"),
+            ] {
+                app.batch_execute("SAVEPOINT exchange_denial")
+                    .await
+                    .expect("savepoint");
+                let err = app
+                    .execute(&stmt, &[])
+                    .await
+                    .expect_err("private Exchange write");
+                assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{stmt}");
+                app.batch_execute(
+                    "ROLLBACK TO SAVEPOINT exchange_denial; RELEASE SAVEPOINT exchange_denial",
+                )
+                .await
+                .expect("rollback denied write");
+            }
+            rollback_tx(app).await;
+        }
+        assert_eq!(
+            select_count(owner, table, predicate).await,
+            expected,
+            "{table}"
+        );
+    }
+}
+
 async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client) {
     // Seed non-scoped parent rows before users.
     owner
@@ -3154,6 +3332,8 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                 .expect("seed mail_work_outbox parent");
         }
     }
+
+    check_private_exchange_tables(owner, app).await;
 
     // Probe every scoped table under `setjoin_app` (`NOBYPASSRLS`).
     let mut verified_count = 0usize;
@@ -3444,6 +3624,78 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     "[{}] (USER_A, MAILBOX_A) must see Tenant A row",
                     probe.table
                 );
+                if probe.table == "address_book_policy_assignments" {
+                    let id: i64 = app
+                        .query_one(
+                            "SELECT (policy).policy_id FROM address_book_policy_resolve(920001)",
+                            &[],
+                        )
+                        .await
+                        .expect("owner resolves the assigned address book")
+                        .get(0);
+                    assert_eq!(id, 28);
+                }
+                if matches!(
+                    probe.table,
+                    "mapi_ics_watermarks"
+                        | "mapi_ics_conflicts"
+                        | "eas_device_partnerships"
+                        | "address_book_policy_assignments"
+                ) {
+                    let ctx = "Exchange owner";
+                    assert_update_denied(app, probe, ctx).await;
+                    assert_delete_denied(app, probe, ctx).await;
+                    assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, ctx).await;
+                    let writable: bool = app
+                        .query_one(
+                            "SELECT has_table_privilege(current_user, $1::text, 'INSERT,UPDATE,DELETE,TRUNCATE')",
+                            &[&probe.table],
+                        )
+                        .await
+                        .expect("inspect Exchange grants")
+                        .get(0);
+                    assert!(!writable, "{} must be read-only", probe.table);
+                    for tenant in ["900002", ""] {
+                        app.execute(
+                            "SELECT set_config('app.current_tenant_id', $1, true)",
+                            &[&tenant],
+                        )
+                        .await
+                        .expect("change only tenant GUC");
+                        assert_eq!(
+                            select_count_in_tx(app, probe.table, probe.where_a).await,
+                            0,
+                            "{} exposed with foreign or missing tenant",
+                            probe.table
+                        );
+                    }
+                }
+                if probe.table == "mailbox_proxy_addresses" {
+                    let ctx = "proxy address owner";
+                    assert_update_denied(app, probe, ctx).await;
+                    assert_delete_denied(app, probe, ctx).await;
+                    assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, ctx).await;
+                    let privs = app
+                        .query_one(
+                            "SELECT has_table_privilege('setjoin_app', \
+                                        'public.mailbox_proxy_addresses', 'SELECT'), \
+                                    has_table_privilege('setjoin_app', \
+                                        'public.mailbox_proxy_addresses', 'INSERT,UPDATE,DELETE,TRUNCATE'), \
+                                    has_sequence_privilege('setjoin_app', \
+                                        'public.mailbox_proxy_addresses_id_seq', 'USAGE,SELECT,UPDATE')",
+                            &[],
+                        )
+                        .await
+                        .expect("inspect proxy address grants");
+                    assert!(
+                        privs.get::<_, bool>(0) && !privs.get::<_, bool>(1),
+                        "setjoin_app must have SELECT only on mailbox_proxy_addresses"
+                    );
+                    assert!(
+                        !privs.get::<_, bool>(2),
+                        "setjoin_app must have no access to mailbox_proxy_addresses_id_seq"
+                    );
+                }
                 rollback_tx(app).await;
             }
             GucMode::MailboxOrOwnerUser => {
@@ -3494,10 +3746,9 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         rollback_tx(app).await;
                     }
                     // The probe seeds a read grant for 910003 on MAILBOX_A.
-                    for (user, visible, ctx) in [
-                        (USER_B, 0, "unrelated user"),
-                        (910003, 1, "named delegate"),
-                    ] {
+                    for (user, visible, ctx) in
+                        [(USER_B, 0, "unrelated user"), (910003, 1, "named delegate")]
+                    {
                         set_scope(app, Some(user), Some(MAILBOX_A)).await;
                         assert_eq!(
                             select_count_in_tx(app, probe.table, probe.where_a).await,

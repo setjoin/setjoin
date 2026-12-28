@@ -1,7 +1,10 @@
+#![forbid(unsafe_code)]
+
 pub mod archive_bomb_guard;
 pub mod attachment_hash_fence_guard;
 pub mod attachment_ole_macro_guard;
 mod denylist;
+pub mod dlp_action_order_guard;
 pub mod email_archive_bomb_ratio_guard;
 pub mod email_homoglyph_display_name_guard;
 pub mod email_homograph_punycode_guard;

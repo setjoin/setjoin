@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod chat_attachment_revoke;
 pub mod collab_save_conflict;
+pub mod controlled_file_api;
 pub mod core;
 pub mod files_on_demand_policy;
 pub mod git_archive_cap;
@@ -51,6 +52,7 @@ pub mod quota_ledger_plan;
 pub mod recent_shared_favorites;
 pub mod retention_hold;
 pub mod share_link_audience;
+pub mod sharing_views_guard;
 pub mod sql;
 pub mod sync_conflict_policy;
 pub mod sync_fault_diagnosis;

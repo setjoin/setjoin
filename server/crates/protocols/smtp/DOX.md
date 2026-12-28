@@ -14,6 +14,29 @@ is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED
 - [Security decisions](SECURITY.md) lists the tested protocol boundaries.
 - [Shared MIME parsing](../../mime/DOX.md) defines field and body decoding.
 
+## Exchange proxy lookup (#1554)
+
+Build the [lookup](src/proxy_address_lookup.rs) with
+`setjoin_smtp::smtp_proxy_lookup!(tenant_id, &rows)` and one authorized
+[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses)
+`Recipient` snapshot. Limits include opaque proxies and allow 50,000 rows,
+128 entries per owner and 200,000 total. Mixed tenants, duplicate owners and
+conflicting claims fail construction. SMTP aliases, current DNs, X500 history
+and IMCEAEX resolve to the owner's declared primary. Only `Ok(None)` is a miss.
+
+**Check accepted domains before raw `resolve` calls.** DN matching ignores
+the IMCEAEX domain. For bare RCPT use [ProxyRcptRouter](src/proxy_rcpt.rs).
+It checks the original domain before lookup and the primary before local
+delivery. Supply the live tenant, listener ID and generation. Advance the
+generation on directory or policy changes. Relay requires separate authority
+and verified transport for the original recipient.
+
+`Server::with_proxy_routing` opts a single-tenant listener into local delivery
+only. Tenant and recipient IDs must match the database domain and user.
+RCPT rewrites to a unique active primary without alias or catch-all fallback.
+DATA rechecks ownership, reducer subjects and the live binding before commit.
+The default listener retains its database lookup.
+
 ## Sessions
 
 Use `smtp-proto` for standard requests. The command reader requires CRLF and
@@ -189,8 +212,10 @@ maps to `554 5.3.0 Failed to send message`.
 
 ## Verification
 
-Run `cargo test --locked -p setjoin-smtp --lib` for envelope, SASL and framing
-unit tests. The listener suite verifies inbound and authenticated BDAT,
+Run `cargo test --locked -p setjoin-smtp --lib` for envelope, SASL, framing
+and proxy lookup tests. The [proxy macro tests](../../../bins/setjoind/tests/proxy_address_macros.rs)
+in `setjoind` `suite_misc` cover directory errors and lookups after the source
+rows have been dropped. The listener suite verifies inbound and authenticated BDAT,
 raw blob fidelity, reset, cumulative overflow and failed reauthentication.
 Run `cargo nextest run --locked --profile lane -p setjoin-smtp` with the
 assigned disposable PostgreSQL roles and pinned `setjoin-interop-smtp:local`

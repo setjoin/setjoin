@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use crate::framing::{command, data, long_line, DataError, Line};
 use crate::mail_auth::relaxed_aligned;
 use crate::outbound::tlsrpt::{classify_tls_error, parse_tlsrpt_txt};
+use crate::proxy_address_lookup::{LookupError, ProxyAddressLookup};
 use crate::smime::{
     decode_enveloped_der, is_signed_message, parse_cert_pem, parse_decrypt_candidate,
 };
@@ -24,6 +25,109 @@ fn cfg() -> ProptestConfig {
 
 proptest! {
     #![proptest_config(cfg())]
+
+    #[test]
+    fn proxy_lookup_enforces_scope_and_target_boundaries(
+        target in prop_oneof![
+            any::<String>(),
+            "[ -~]{0,300}",
+            "/cn=[a-zA-Z]{1,1050}",
+            "(smtp:)?[aA]lias@example[.]org",
+        ],
+        local in "[a-zA-Z]{1,32}",
+    ) {
+        const PRIMARY: &str = "primary@example.org";
+        let entries = [("SMTP", PRIMARY), ("smtp", "alias@example.org")];
+        let rows = [(7, 11, Some(PRIMARY), entries.into_iter())];
+        // Even a permissive DN resolver must never see padded or ambiguous targets.
+        let lookup = ProxyAddressLookup::build(7, rows.into_iter(), || {
+            Ok(|_, _: &str| Ok(Some(11)))
+        })
+        .map_err(|_| TestCaseError::fail("valid proxy snapshot rejected"))?;
+        prop_assert_eq!(lookup.resolve(8, &target), Err(LookupError::InvalidTenant));
+        let result = lookup.resolve(7, &target);
+        if target.len() > 1024 + "X500:".len() {
+            prop_assert_eq!(result, Err(LookupError::LimitExceeded));
+        } else if target.is_empty()
+            || target.trim_ascii() != target
+            || !target.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            prop_assert_eq!(result, Err(LookupError::InvalidTarget));
+        } else if target.eq_ignore_ascii_case("alias@example.org")
+            || target.eq_ignore_ascii_case("smtp:alias@example.org")
+        {
+            prop_assert_eq!(result, Ok(Some(PRIMARY)));
+        }
+        let ambiguous = format!("/cn={local}@example.org");
+        prop_assert_eq!(lookup.resolve(7, &ambiguous), Err(LookupError::Ambiguous));
+        for padded in [format!(" {ambiguous}"), format!("{ambiguous} ")] {
+            prop_assert_eq!(lookup.resolve(7, &padded), Err(LookupError::InvalidTarget));
+        }
+    }
+
+    #[test]
+    fn proxy_rcpt_never_uses_the_decoded_dn_to_authorize_a_wire_domain(
+        label in "[a-zA-Z]{1,20}",
+        local in "[a-zA-Z0-9]{1,96}",
+        foreign in any::<bool>(),
+        stale in any::<bool>(),
+        owner in 1i64..=i64::MAX,
+    ) {
+        use crate::accepted_domains::{AcceptedDomain, DomainKind};
+        use crate::accepted_domains_router::{AcceptedDomainsRouter, DomainRule};
+        use crate::proxy_rcpt::{Binding, Error, ProxyRcptRouter, RcptRoute};
+        use setjoin_contracts::ids::Generation;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let live = Binding { tenant_id: 7, listener_id: 1, generation: Generation(2) };
+        let rules = [DomainRule {
+            domain: AcceptedDomain {
+                tenant_id: 7,
+                pattern: "*.shared.example",
+                kind: DomainKind::InternalRelay,
+                connector_id: None,
+            },
+            enabled: true,
+        }];
+        let primary = "current@local.shared.example";
+        let rows = [(7, owner, Some(primary), [("SMTP", primary)].into_iter())];
+        let calls = AtomicUsize::new(0);
+        let directory = ProxyAddressLookup::build(7, rows.into_iter(), || {
+            Ok(|_, _: &str| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(owner))
+            })
+        }).map_err(|_| TestCaseError::fail("valid directory rejected"))?;
+        let router = ProxyRcptRouter::new(
+            live, AcceptedDomainsRouter::new(&rules, &[]), directory,
+        ).map_err(|_| TestCaseError::fail("valid binding rejected"))?;
+        let suffix = if foreign { "shared.example.foreign" } else { "SHARED.example" };
+        let target = format!("IMCEAEX-_cn={local}@{label}.{suffix}");
+        let current = if stale { Binding { generation: Generation(3), ..live } } else { live };
+        let result = router.route(current, &target, None);
+        if stale {
+            prop_assert_eq!(result, Err(Error::InvalidBinding));
+        } else if foreign {
+            prop_assert!(result.is_err());
+        } else {
+            prop_assert_eq!(result, Ok(RcptRoute::Local { owner, primary }));
+        }
+        prop_assert_eq!(calls.load(Ordering::Relaxed), usize::from(!foreign && !stale));
+    }
+
+    #[test]
+    fn proxy_rcpt_allows_only_necessary_printable_imceaex_escapes(
+        byte in any::<u8>(),
+        lower in any::<bool>(),
+    ) {
+        use crate::proxy_address_lookup::rcpt_domain;
+        let hex = if lower { format!("{byte:02x}") } else { format!("{byte:02X}") };
+        let target = format!("IMCEAEX-_o=Org_cn=A+{hex}B@example.org");
+        let canonical = (0x20..=0x7e).contains(&byte)
+            && !byte.is_ascii_alphanumeric()
+            && !matches!(byte, b'=' | b'-' | b'/');
+        prop_assert_eq!(rcpt_domain(&target).is_ok(), canonical);
+    }
 
     #[test]
     fn esmtp_parameters_and_sasl_handle_arbitrary_text(text in ".{0,256}") {

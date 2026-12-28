@@ -154,15 +154,19 @@ if not str(doc.get("openapi", "")).startswith("3.1."):
 
 ts_text = ts_path.read_text(encoding="utf-8")
 rs_text = rs_path.read_text(encoding="utf-8")
+# gen-rust-dtos.mjs wraps long tuples and adds a comma after the path.
+rs_operations = set(re.findall(
+    r'(?m)^[ \t]*\(\s*"([A-Z]+)"\s*,\s*"([^"\n]+)"\s*,?\s*\),',
+    rs_text,
+))
 errors = []
 for p, item in sorted((doc.get("paths") or {}).items()):
     if f'"{p}":' not in ts_text:
         errors.append(f"schema.d.ts missing path {p}")
     for m in ("get", "post", "put", "delete", "patch", "head", "options"):
         if isinstance(item, dict) and m in item:
-            pair = f'("{m.upper()}", "{p}")'
-            if pair not in rs_text:
-                errors.append(f"generated.rs missing operation {pair}")
+            if (m.upper(), p) not in rs_operations:
+                errors.append(f'generated.rs missing operation ("{m.upper()}", "{p}")')
 
 
 def rust_name(schema_key):

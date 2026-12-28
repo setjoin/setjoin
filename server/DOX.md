@@ -1520,7 +1520,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 - [Complete query results](crates/pg/DOX.md#complete-query-results-760) are required before returning a successful list.
 - `crates/config-secret` — [EK01 codec](crates/config-secret/DOX.md) and [PdfSet envelope encryption](crates/config-secret/DOX.md#pdfset-envelope-encryption-1532).
-- `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
+- `crates/protocols/ldap` (`setjoin-ldap`, #342) — [inbound GAL listener](crates/protocols/ldap/DOX.md) and [address book policy adapter](crates/protocols/ldap/DOX.md#address-book-policies-ex13-18-stage-b-1566).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership. See the [contract](crates/domains/compliance/DOX.md) and [collaboration retention and case holds](crates/domains/compliance/DOX.md#collaboration-retention-and-case-holds-g21-stage-a-1153).
   - [Mail retention review](crates/domains/compliance/DOX.md#mail-retention-review) (A17 Stage A, #983) compares recovery and hold evidence and checks each exported item against its grant and audit receipt in memory.
@@ -1577,6 +1577,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 
 Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
+- [Native macro replay](crates/domains/office/DOX.md#native-macro-replay-i04-stage-a-1048) checks approved business results, per-action consent and rollback evidence in memory.
 - [VBA and legacy macro audit](crates/domains/office/DOX.md#vba-and-legacy-macro-audit-i05-stage-a-1049) inventories dependencies and compares approved synthetic captures in memory without running macros.
 - [Windows COM and VSTO boundary](crates/domains/office/DOX.md#windows-com-and-vsto-boundary-i11-stage-a-1051) checks isolated original add-in eligibility and exit evidence in memory.
 - [VSTO runtime evidence](crates/domains/office/DOX.md#vsto-runtime-evidence-i13-stage-a-1126) compares synthetic lifecycle, isolation and uninstall observations in memory.
@@ -1677,7 +1678,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
 - [External editor channel guard](crates/domains/office/DOX.md#external-editor-channel-guard-p05-stage-a) (#1063) checks provider evidence and plans launch-bound exits in memory. Real WOPI and native Office parity remain pending.
 - [Office.js sample](crates/domains/office/DOX.md#officejs-sample-i08-stage-a-1155) checks synthetic host events, save retries and reopened objects per add-in and host.
-- [MS Compatibility gradient](crates/domains/office/DOX.md#ms-compatibility-gradient-1535) compares WordSet, SlideSet and GridSet revisions against supplied Office 2024 LTSC captures in memory.
+- [MS Compatibility gradient](crates/domains/office/DOX.md#ms-compatibility-gradient-1535) compares WordSet, SlideSet and GridSet against Office 2024 LTSC captures. The offline runner checks capture integrity, Strict fidelity and two consecutive months of graduation evidence.
 - [PPTX Morph transition](crates/domains/office/DOX.md#pptx-morph-transition-1145) matches slide objects and interpolates transforms in memory.
 - [PPTX transition validation](crates/domains/office/DOX.md#pptx-transition-validation-1143) checks D08 geometry and timing and resolves reduced motion for Dynamic Content and 3D presets.
 - [Spreadsheet engine](crates/spreadsheet/DOX.md) extends the pure XLSX C01 slice with no DB/auth/runtime wiring; native Excel reopen is unverified. See [calc modes](crates/spreadsheet/DOX.md#calculation-modes-c03-1075), [charts](crates/spreadsheet/DOX.md#editable-charts-c07-1162), [X01–X29](crates/spreadsheet/DOX.md#worksheet-functions), [X30](crates/spreadsheet/DOX.md#entity-fields-x30-1139), [X31](crates/spreadsheet/DOX.md#microsoft-365-increment-x31-1140), [Power Query](crates/spreadsheet/DOX.md#controlled-external-data-and-power-query-preview-c11-1134), [data models](crates/spreadsheet/DOX.md#data-models-relationships-and-measures-c12-1163), [what-if](crates/spreadsheet/DOX.md#what-if-analysis-c13-1079), [read-only exchange](crates/spreadsheet/DOX.md#read-only-workbook-exchange-c14-1030) and [co-authoring](crates/spreadsheet/DOX.md#offline-co-authoring-c16-1173).

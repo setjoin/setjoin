@@ -847,7 +847,7 @@ pub const MIGRATION_JOB_STATUS: SqlContract = SqlContract {
 pub const MIGRATION_JOB_DELETE: SqlContract = SqlContract {
     id: "mailboxes.migration_job_delete",
     domain: "mailboxes",
-    sql: "WITH d AS (DELETE FROM migration_jobs WHERE id = $1 RETURNING 1) SELECT count(*)::bigint FROM d",
+    sql: "WITH d AS (DELETE FROM migration_jobs WHERE id = $1 AND NOT (progress ? 'ewsFenceV2') RETURNING 1) SELECT count(*)::bigint FROM d",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::WorkerBypass,

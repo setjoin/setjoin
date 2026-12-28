@@ -422,3 +422,15 @@ notes_page_import_sources	COVERED	rls_notes.pg	notes RLS denial: foreign user se
 notes_page_email_refs	COVERED	notes_e01.pg	notes RLS denial: foreign user sees zero mail refs	FORCE RLS notes_page_email_refs owner-only denial proof under setjoin_app (V015).
 notes_notebook_members	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notebook memberships	An entitled nonmember cannot read an owner-visible membership under setjoin_app (V018).
 notes_page_attachments	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero page attachments	An entitled nonmember cannot read an owner-visible attachment under setjoin_app (V018).
+mailbox_proxy_addresses	COVERED	ex13_06_proxy_addresses.pg	foreign tenant cannot see proxy addresses	V026 checks selected mailbox ownership and tenant isolation under setjoin_app.
+mapi_ics_watermarks	COVERED	ex13_09_11_ics_eas.pg	foreign tenant cannot see ICS watermarks	V027 tenant, mailbox and owner isolation under setjoin_app.
+mapi_ics_conflicts	COVERED	ex13_09_11_ics_eas.pg	foreign tenant cannot see ICS conflicts	V027 tenant, mailbox and owner isolation under setjoin_app.
+eas_device_partnerships	COVERED	ex13_09_11_ics_eas.pg	foreign tenant cannot see EAS partnerships	V027 tenant, mailbox and owner isolation under setjoin_app.
+accepted_domains	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read accepted_domains	V028 denies foreign application access after seeding live rows.
+coexistence_connectors	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read coexistence_connectors	V028 denies foreign application access after seeding live rows.
+address_book_lists	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read address_book_lists	V028 denies foreign application access after seeding live rows.
+address_book_policies	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read address_book_policies	V028 denies foreign application access after seeding live rows.
+address_book_policy_assignments	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot see policy assignment	V028 denies foreign application access after seeding live rows.
+journaling_rules	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_rules	V028 denies foreign application access after seeding live rows.
+journaling_envelopes	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_envelopes	V028 denies foreign application access after seeding live rows.
+journaling_dead_letter	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_dead_letter	V028 denies foreign application access after seeding live rows.

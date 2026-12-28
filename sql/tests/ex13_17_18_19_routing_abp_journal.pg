@@ -1,0 +1,341 @@
+-- EX13-17/18/19. Loaded after provisioning and reducer replay.
+BEGIN;
+SELECT plan(105);
+SELECT mk_account('ex28-viewer') AS a, mk_account('ex28-admin') AS b,
+       mk_account('ex28-journal') AS j, mk_account('ex28-alternate') AS alt \gset
+SELECT user_id AS ua, domain_id AS tenant FROM account_scope(:a) \gset
+SELECT user_id AS ub FROM account_scope(:b) \gset
+SELECT email AS ja FROM mailboxes WHERE id=:j \gset
+SELECT email AS aa FROM mailboxes WHERE id=:alt \gset
+INSERT INTO domains(name) VALUES ('foreign28.test') RETURNING id AS other \gset
+INSERT INTO users(id,username,email,display_name,domain_id)
+  VALUES (nextval('mk_account_user_seq'),'ex28-c','c@foreign28.test','C',:other) RETURNING id AS uc \gset
+INSERT INTO mailboxes(id,user_id,email,display_name,domain_id,is_primary)
+  VALUES (nextval('mk_account_mb_seq'),:uc,'c@foreign28.test','C',:other,true) RETURNING id AS c \gset
+INSERT INTO admin_role_groups(name,permissions) VALUES ('Exchange V028',
+  ARRAY['domains.write','identity.write','compliance.write','users.delete']) RETURNING id AS grp \gset
+INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES ('Scoped V028',ARRAY['users.read'],:tenant)
+  RETURNING id AS restricted \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
+  VALUES (:ub,:grp,:ua),(:ub,:restricted,:ua);
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+  AND relname IN ('accepted_domains','coexistence_connectors','address_book_lists','address_book_policies',
+    'address_book_policy_assignments','journaling_rules','journaling_envelopes','journaling_dead_letter')
+  AND relrowsecurity AND relforcerowsecurity
+  AND NOT has_table_privilege('setjoin_app',oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+  AND NOT has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE')
+  AND has_table_privilege('setjoin_app',oid,'SELECT') = (relname='address_book_policy_assignments')),
+  8::bigint,'role replay preserves all eight FORCE policies and assignment-only reads');
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN ('accepted_domain_apply','address_book_policy_apply','address_book_policy_assign',
+    'address_book_policy_resolve','journaling_rule_apply') AND prosecdef AND proowner='setjoin_worker'::regrole
+  AND has_function_privilege('setjoin_app',oid,'EXECUTE') AND NOT has_function_privilege('public',oid,'EXECUTE')),
+  5::bigint,'five worker-owned application entry points survive replay');
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN ('ex13_policy_admin','ex13_policy_audit','abp_owner_guard','abp_check_lists',
+    'accepted_domain_route','journaling_targets','journaling_failure','journaling_retry')
+  AND proowner='setjoin_worker'::regrole AND NOT has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE') AND has_function_privilege('setjoin_worker',oid,'EXECUTE')),
+  8::bigint,'role replay keeps triggers, worker transport and authority helpers private');
+SELECT ok(NOT has_table_privilege('setjoin_worker','journaling_dead_letter','UPDATE,DELETE')
+  AND NOT has_table_privilege('setjoin_worker','journaling_envelopes','UPDATE,DELETE'),
+  'role replay leaves journal evidence append only');
+
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO coexistence_connectors(tenant_id,connector_id,destination,enabled)
+  VALUES (:tenant,1,'mk.test',true),(:tenant,2,'mk.test',false),(:other,3,'mk.test',true);
+SELECT is((SELECT count(*) FROM coexistence_connectors WHERE tenant_id=:tenant),2::bigint,
+  'worker registers tenant connector destinations');
+INSERT INTO address_book_lists(tenant_id,list_id,kind,enabled) VALUES
+  (:tenant,1,'GlobalAddressList',true),(:tenant,2,'RoomList',true),(:tenant,3,'OfflineAddressBook',true),
+  (:tenant,4,'AddressList',true),(:tenant,5,'AddressList',false),(:other,6,'GlobalAddressList',true),
+  (:other,7,'RoomList',true),(:other,8,'OfflineAddressBook',true),(:other,9,'AddressList',true);
+SELECT is((SELECT count(*) FROM address_book_lists WHERE tenant_id=:tenant AND enabled),4::bigint,
+  'worker registers typed directory lists');
+RESET ROLE;
+
+SELECT set_config('app.current_tenant_id',:tenant::text,true),set_config('app.current_user_id',:ub::text,true),
+       set_config('app.current_mailbox_id',:a::text,true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',0,'Authoritative',NULL,true)$$,
+  '42501','Unrestricted Exchange authority required','mixed domain role vetoes domains.write');
+SELECT throws_ok($$SELECT address_book_policy_apply(1,0,'A',1,2,3,ARRAY[4]::bigint[],true)$$,
+  '42501','Unrestricted Exchange authority required','mixed domain role vetoes identity.write');
+SELECT throws_ok(format('SELECT address_book_policy_assign(%s,0,1)',:a),
+  '42501','Unrestricted Exchange authority required','mixed domain role vetoes policy assignment');
+SELECT throws_ok(format($$SELECT journaling_rule_apply(1,0,'Global',NULL,%s,%s,'defer',true)$$,:j,:alt),
+  '42501','Unrestricted Exchange authority required','mixed domain role vetoes compliance.write');
+RESET ROLE;
+UPDATE admin_role_groups SET domain_scope=NULL WHERE id=:restricted;
+UPDATE admin_role_assignments SET domain_override=:other WHERE role_group_id=:restricted;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',0,'Authoritative',NULL,true)$$,
+  '42501',NULL,'unrelated foreign override also vetoes global authority');
+RESET ROLE;
+UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=:restricted;
+UPDATE feature_toggles SET enabled=true WHERE key='rbac.jit';
+UPDATE admin_role_assignments SET eligible=true,activated_until=NULL WHERE role_group_id=:grp;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',0,'Authoritative',NULL,true)$$,
+  '42501',NULL,'inactive JIT administrator is denied');
+RESET ROLE;
+UPDATE admin_role_assignments SET eligible=false WHERE role_group_id=:grp;
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_tenant_id',:other::text,true);
+SELECT throws_ok($$SELECT accepted_domain_apply('foreign28.test',0,'Authoritative',NULL,true)$$,
+  '42501','Exchange administrator required','global grant cannot change the actor tenant');
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+SELECT is((SELECT revision FROM accepted_domain_apply('MK.Test',0,'Authoritative',NULL,true)),1::bigint,
+  'admin creates canonical accepted domain');
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',0,'Authoritative',NULL,true)$$,
+  '23505',NULL,'case duplicate is rejected');
+SELECT throws_ok($$SELECT accepted_domain_apply('*.mk.test',0,'Authoritative',NULL,true)$$,
+  '23514',NULL,'wildcard domain is rejected');
+SELECT throws_ok($$SELECT accepted_domain_apply('bad..test',0,'Authoritative',NULL,true)$$,
+  '23514',NULL,'empty label is rejected');
+SELECT throws_ok($$SELECT accepted_domain_apply(repeat('a',64)||'.test',0,'Authoritative',NULL,true)$$,
+  '23514',NULL,'oversize label is rejected');
+SELECT throws_ok($$SELECT accepted_domain_apply('foreign28.test',0,'Authoritative',NULL,true)$$,
+  '42501',NULL,'another tenant domain cannot be claimed');
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',1,'InternalRelay',NULL,true)$$,
+  '23514',NULL,'relay without connector is invalid');
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',1,'InternalRelay',3,true)$$,
+  '42501',NULL,'foreign connector is denied');
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',1,'InternalRelay',2,true)$$,
+  '42501',NULL,'disabled connector is denied');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT route FROM accepted_domain_route(:tenant,'mk.test',false)),'RejectUnknownRecipient',
+  'authoritative miss never relays');
+SELECT throws_ok(format($$SELECT accepted_domain_route(%s,'mk.test',true)$$,:other),
+  '42501',NULL,'foreign tenant has no local or relay route');
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT revision FROM accepted_domain_apply('mk.test',1,'InternalRelay',1,true)),2::bigint,
+  'coexistence switch commits the connector and revision together');
+SELECT throws_ok($$SELECT accepted_domain_apply('mk.test',1,'Authoritative',NULL,true)$$,
+  '40001',NULL,'stale switch is rejected');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT route FROM accepted_domain_route(:tenant,'MK.TEST',true)),'DeliverLocal',
+  'internal relay prefers known recipients');
+SELECT ok((SELECT route='InternalRelay' AND connector_id=1 AND revision=2
+  FROM accepted_domain_route(:tenant,'mk.test',false)),'internal miss selects exactly the pinned connector');
+UPDATE coexistence_connectors SET enabled=false WHERE tenant_id=:tenant AND connector_id=1;
+SELECT throws_ok(format($$SELECT accepted_domain_route(%s,'mk.test',false)$$,:tenant),
+  '42501',NULL,'connector withdrawal blocks relay');
+UPDATE coexistence_connectors SET enabled=true WHERE tenant_id=:tenant AND connector_id=1;
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT revision FROM accepted_domain_apply('mk.test',2,'ExternalRelay',1,true)),3::bigint,
+  'external cutover increments revision');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT route FROM accepted_domain_route(:tenant,'mk.test',true)),'ExternalRelay',
+  'external relay never falls back to local delivery');
+RESET ROLE;
+SAVEPOINT before_disable;
+SET LOCAL ROLE setjoin_app;
+SELECT revision AS disabled_rev FROM accepted_domain_apply('mk.test',3,'ExternalRelay',1,false) \gset
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT enabled AS disabled_route FROM accepted_domains WHERE tenant_id=:tenant AND domain_name='mk.test' \gset
+ROLLBACK TO SAVEPOINT before_disable;
+SELECT ok(NOT :'disabled_route'::boolean AND :disabled_rev=4,'admin disables the selected route');
+SELECT is((SELECT revision FROM accepted_domains WHERE tenant_id=:tenant AND domain_name='mk.test'),
+  3::bigint,'rollback restores accepted route and revision');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='exchange:'||:tenant
+  AND payload=jsonb_build_object('event','accepted_domains')::text),3::bigint,'failed and rolled back domains publish no intent');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:ub AND target_id=:tenant
+  AND action='exchange.accepted_domains' AND target_type='accepted_domains'),3::bigint,
+  'only successful domain transitions leave audit evidence');
+
+SET LOCAL ROLE setjoin_app;
+SELECT is(address_book_policy_apply(1,0,'Staff',1,2,3,ARRAY[4]::bigint[],true),1::bigint,
+  'admin creates tenant address book policy');
+SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',6,2,3,ARRAY[4]::bigint[],true)$$,
+  '23503',NULL,'foreign GAL is rejected');
+SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',1,7,3,ARRAY[4]::bigint[],true)$$,
+  '23503',NULL,'foreign room list is rejected');
+SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',1,2,8,ARRAY[4]::bigint[],true)$$,
+  '23503',NULL,'foreign OAB is rejected');
+SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',2,1,3,ARRAY[4]::bigint[],true)$$,
+  '23503',NULL,'list types cannot be exchanged');
+SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',1,2,3,ARRAY[4,4]::bigint[],true)$$,
+  '42501',NULL,'duplicate address lists fail closed');
+SELECT throws_ok($$SELECT address_book_policy_apply(2,0,'Bad',1,2,3,ARRAY[9]::bigint[],true)$$,
+  '42501',NULL,'foreign ordinary list fails closed');
+SELECT set_config('app.current_mailbox_id',:c::text,true);
+SELECT throws_ok(format('SELECT address_book_policy_assign(%s,0,1)',:c),'42501','Invalid policy viewer',
+  'foreign target is denied');
+SELECT set_config('app.current_mailbox_id',:a::text,true),set_config('app.current_user_id',:ua::text,true);
+SELECT throws_ok(format('SELECT address_book_policy_resolve(%s)',:a),'42501',NULL,'missing assignment has no default GAL');
+SELECT throws_ok(format('SELECT address_book_policy_assign(%s,0,1)',:a),'42501',NULL,'viewer cannot self assign');
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT is(address_book_policy_assign(:a,0,1),1::bigint,'admin assigns the selected mailbox');
+SELECT throws_ok(format('SELECT address_book_policy_assign(%s,0,1)',:a),
+  '23505',NULL,'ambiguous second assignment is structurally rejected');
+SELECT is((SELECT count(*) FROM address_book_policy_assignments WHERE mailbox_id=:a),0::bigint,
+  'administrator cannot read another account assignment directly');
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT ok((SELECT (policy).global_address_list_id=1 AND (policy).room_list_id=2
+  AND (policy).offline_address_book_id=3 AND assignment_generation=1 FROM address_book_policy_resolve(:a)),
+  'viewer resolves only assigned lists');
+SELECT throws_ok('DELETE FROM address_book_policy_assignments','42501',NULL,'viewer cannot delete assignment');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format('UPDATE address_book_policy_assignments SET user_id=%s WHERE mailbox_id=%s',:ub,:a),
+  '23503','ABP mailbox owner mismatch','privileged binding rewrite cannot swap owners');
+UPDATE address_book_lists SET enabled=false WHERE tenant_id=:tenant AND list_id=4;
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT address_book_policy_resolve(%s)',:a),'42501',NULL,'missing live list denies resolution');
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT address_book_policy_apply(1,1,'Staff',1,2,3,ARRAY[4]::bigint[],false) AS disabled_generation \gset
+RESET ROLE;
+SELECT enabled AS policy_enabled FROM address_book_policies WHERE tenant_id=:tenant AND policy_id=1 \gset
+UPDATE address_book_lists SET enabled=true WHERE tenant_id=:tenant AND list_id=4;
+SET LOCAL ROLE setjoin_app;
+SELECT ok(NOT :'policy_enabled'::boolean AND :disabled_generation=2
+  AND address_book_policy_apply(1,:disabled_generation,'Staff V2',1,2,3,ARRAY[4]::bigint[],true)=3,
+  'disabling after list withdrawal and re-enabling after restoration each advance policy generation');
+SELECT throws_ok($$SELECT address_book_policy_apply(1,1,'Stale',1,2,3,ARRAY[4]::bigint[],true)$$,
+  '40001',NULL,'stale policy replacement is denied');
+SELECT is(address_book_policy_assign(:a,1,NULL),2::bigint,'revocation bumps assignment generation');
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT throws_ok(format('SELECT address_book_policy_resolve(%s)',:a),'42501',NULL,'revoked assignment fails closed');
+SELECT set_config('app.current_user_id',:ub::text,true);
+SELECT throws_ok(format('SELECT address_book_policy_assign(%s,1,1)',:a),'40001',NULL,'stale assignment cannot undo revoke');
+SELECT is(address_book_policy_assign(:a,2,1),3::bigint,'regrant retains monotonic generation');
+
+SELECT throws_ok(format($$SELECT journaling_rule_apply(1,0,'Global',NULL,%s,%s,'defer',true)$$,:j,:j),
+  '42501',NULL,'journal target and alternate must differ');
+SELECT throws_ok(format($$SELECT journaling_rule_apply(1,0,'Global',NULL,%s,%s,'defer',true)$$,:j,:c),
+  '42501',NULL,'foreign alternate fails closed');
+SELECT throws_ok(format($$SELECT journaling_rule_apply(1,0,'Global',NULL,%s,%s,'drop',true)$$,:j,:alt),
+  '23514',NULL,'journal rules cannot silently drop failures');
+SELECT is(journaling_rule_apply(1,0,'Global',NULL,:j,:alt,'fail_closed',true),1::bigint,
+  'admin installs fail closed journal rule');
+RESET ROLE;
+SELECT format($q$SELECT journaling_failure(%s,1,1,gen_random_uuid(),%s,%s,%L,%L,'<msg@test>',
+  ARRAY['sender@example.test','recipient@example.test'],'report'::bytea,true,'transient')$q$,
+  :tenant,:j,:alt,:'ja',:'aa') AS failed \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(:'failed','42501','Journal failure blocks primary delivery','fail closed stops primary delivery');
+SELECT is((SELECT count(*) FROM journaling_envelopes WHERE tenant_id=:tenant),0::bigint,
+  'failed primary leaves no partial report');
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.core_audit_written','0',true);
+SELECT is(journaling_rule_apply(1,1,'External',NULL,:j,:alt,'defer',true),2::bigint,
+  'rule scope and failure policy change atomically');
+SELECT throws_ok(format($$SELECT journaling_rule_apply(1,1,'Global',NULL,%s,%s,'defer',true)$$,:j,:alt),
+  '40001',NULL,'stale rule change rejected');
+RESET ROLE;
+SELECT ok(current_setting('app.core_audit_written',true)='1' AND EXISTS (
+  SELECT 1 FROM admin_audit_log WHERE user_id=:ub AND target_id=:tenant
+    AND action='exchange.journaling_rules' AND target_type='journaling_rules'
+    AND before_state->>'scope'='Global' AND after_state->>'scope'='External'
+    AND after_state->>'failure_policy'='defer' AND checksum IS NOT NULL),
+  'core audit captures old and new rule scope');
+SELECT throws_ok(format($$DELETE FROM admin_audit_log WHERE user_id=%s AND action='exchange.journaling_rules'$$,:ub),
+  'BZ017',NULL,'journal scope audit cannot be deleted');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(:'failed','42501',NULL,'old rule revision cannot admit a report');
+SELECT replace(:'failed',',1,1,gen_random_uuid()',',1,2,gen_random_uuid()') AS deferred \gset
+SELECT throws_ok(replace(:'deferred','recipient@example.test',upper(:'aa')),'42501',NULL,
+  'expanded alternate recipient loop is denied');
+SELECT throws_ok(replace(:'deferred','sender@example.test',:'ja'),'42501',NULL,'journal sender loop is denied');
+SELECT throws_ok(replace(:'deferred',:'ja','wrong@example.test'),'42501',NULL,'report target must match pinned mailbox');
+SELECT throws_ok(replace(:'deferred','true','false'),'42501',NULL,'unverified wrapper marker is denied');
+SELECT throws_ok(replace(:'deferred','sender@example.test','bad..sender@example.test'),'42501',NULL,
+  'malformed sender is denied');
+SELECT incident_id AS incident FROM journaling_failure(:tenant,1,2,gen_random_uuid(),:j,:alt,:'ja',:'aa',
+  '<msg@test>',ARRAY['sender@example.test','recipient@example.test'],'report'::bytea,true,'transient') \gset
+SELECT ok((SELECT report='report'::bytea AND report_sha256=sha256('report'::bytea) AND journal_mailbox_id=:j
+  FROM journaling_envelopes WHERE tenant_id=:tenant AND incident_id=:'incident'),'worker persists exact journal envelope');
+SELECT ok((SELECT status='deferred' AND attempt_count=1 AND next_attempt_at=recorded_at+interval '1 minute'
+  FROM journaling_dead_letter WHERE tenant_id=:tenant AND incident_id=:'incident'),'worker appends first deferred attempt');
+SELECT ok(EXISTS (SELECT 1 FROM notify_intents WHERE channel='admin:alert' AND payload LIKE '%'||:'incident'||'%'
+  AND payload NOT LIKE '%@%' AND payload NOT LIKE '%report%'),'defer includes a redacted alert');
+SELECT throws_ok(:'deferred','23505',NULL,'same pinned report cannot restart retries');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'delivered',%s,sha256('report'::bytea))$$,:tenant,:'incident',:j),
+  '42501',NULL,'early retry rejected');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'delivered',%s,sha256('report'::bytea))$$,:other,:'incident',:j),
+  '42501','Unverified journal attempt','foreign tenant cannot settle report');
+SELECT throws_ok('DELETE FROM journaling_dead_letter','42501',NULL,'worker cannot discard attempt history');
+SELECT is((SELECT status FROM journaling_failure(:tenant,1,2,gen_random_uuid(),:j,:alt,:'ja',:'aa',
+  '<terminal@test>',ARRAY['sender@example.test','recipient@example.test'],'terminal'::bytea,true,'terminal')),
+  'quarantined','terminal failure quarantines immediately');
+RESET ROLE;
+SELECT throws_ok(format('UPDATE journaling_envelopes SET report=NULL WHERE incident_id=%L',:'incident'),
+  'BZ017',NULL,'even owner cannot overwrite report evidence');
+
+-- Backdate independent fixtures instead of changing the clock or editing history.
+INSERT INTO journaling_envelopes(tenant_id,transport_id,rule_id,rule_revision,journal_mailbox_id,
+  alternate_mailbox_id,journal_address,alternate_address,message_id,participants,report,created_at)
+SELECT tenant_id,gen_random_uuid(),rule_id,rule_revision,journal_mailbox_id,alternate_mailbox_id,
+  journal_address,alternate_address,label,participants,label::bytea,now()-age
+  FROM journaling_envelopes CROSS JOIN (VALUES ('retry',interval '1 hour'),('last',interval '1 day'),
+    ('expired',interval '8 days'),('receipt',interval '1 hour')) f(label,age)
+  WHERE tenant_id=:tenant AND incident_id=:'incident';
+INSERT INTO journaling_dead_letter(tenant_id,incident_id,generation,attempt_count,status,outcome,
+  recorded_at,next_attempt_at,retention_until)
+SELECT tenant_id,incident_id,n,n,'deferred','transient',created_at,created_at+interval '1 minute',created_at+interval '7 days'
+  FROM journaling_envelopes CROSS JOIN LATERAL generate_series(1,CASE WHEN message_id='last' THEN 9 ELSE 1 END) n
+  WHERE tenant_id=:tenant AND message_id IN ('retry','last','expired','receipt');
+SELECT incident_id AS retry FROM journaling_envelopes WHERE tenant_id=:tenant AND message_id='retry' \gset
+SELECT incident_id AS last_id FROM journaling_envelopes WHERE tenant_id=:tenant AND message_id='last' \gset
+SELECT incident_id AS expired FROM journaling_envelopes WHERE tenant_id=:tenant AND message_id='expired' \gset
+SELECT incident_id AS receipt FROM journaling_envelopes WHERE tenant_id=:tenant AND message_id='receipt' \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT generation FROM journaling_retry(:tenant,:'retry',1,'claim',:j,sha256('retry'::bytea))),
+  1,'due claim locks the current attempt without consuming a retry');
+SELECT ok((SELECT attempt_count=2 AND next_attempt_at=recorded_at+interval '2 minutes'
+  FROM journaling_retry(:tenant,:'retry',1,'transient',:j,sha256('retry'::bytea))),'bounded backoff doubles');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'terminal',%s,sha256('retry'::bytea))$$,:tenant,:'retry',:j),
+  '42501',NULL,'lost claim cannot append stale attempt');
+SELECT ok((SELECT attempt_count=10 AND status='quarantined' AND next_attempt_at IS NULL
+  FROM journaling_retry(:tenant,:'last_id',9,'transient',:j,sha256('last'::bytea))),'tenth attempt quarantines');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,10,'delivered',%s,sha256('last'::bytea))$$,:tenant,:'last_id',:j),
+  '42501',NULL,'quarantine is terminal');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'claim',%s,sha256('expired'::bytea))$$,:tenant,:'expired',:j),
+  '42501',NULL,'expired evidence cannot be claimed for delivery');
+SELECT ok((SELECT attempt_count=1 AND status='quarantined'
+  FROM journaling_retry(:tenant,:'expired',1,'expired',:j,sha256('expired'::bytea))),'deadline preserves evidence without retry');
+SELECT throws_ok(format($$SELECT journaling_retry(%s,%L,1,'delivered',%s,sha256('wrong'::bytea))$$,:tenant,:'receipt',:j),
+  '42501','Unverified journal attempt','unmatched digest cannot settle delivery');
+SELECT is((SELECT status FROM journaling_retry(:tenant,:'receipt',1,'delivered',:j,sha256('receipt'::bytea))),
+  'delivered','matching receipt settles delivery');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:ua::text,true),set_config('app.current_tenant_id',:other::text,true);
+SELECT is((SELECT count(*) FROM address_book_policy_assignments WHERE mailbox_id=:a),0::bigint,
+  'foreign tenant cannot see policy assignment');
+SELECT throws_ok(format('SELECT address_book_policy_resolve(%s)',:a),'42501',NULL,'foreign tenant cannot resolve policy');
+SELECT throws_ok('SELECT * FROM accepted_domains','42501',NULL,'foreign tenant cannot read accepted_domains');
+SELECT throws_ok('SELECT * FROM coexistence_connectors','42501',NULL,'foreign tenant cannot read coexistence_connectors');
+SELECT throws_ok('SELECT * FROM address_book_lists','42501',NULL,'foreign tenant cannot read address_book_lists');
+SELECT throws_ok('SELECT * FROM address_book_policies','42501',NULL,'foreign tenant cannot read address_book_policies');
+SELECT throws_ok('SELECT * FROM journaling_rules','42501',NULL,'foreign tenant cannot read journaling_rules');
+SELECT throws_ok('SELECT * FROM journaling_envelopes','42501',NULL,'foreign tenant cannot read journaling_envelopes');
+SELECT throws_ok('SELECT * FROM journaling_dead_letter','42501',NULL,'foreign tenant cannot read journaling_dead_letter');
+SELECT throws_ok(:'deferred','42501',NULL,'application cannot submit journal failures');
+RESET ROLE;
+UPDATE feature_toggles SET enabled=true WHERE key='feature.mailbox_lifecycle_retention';
+SELECT set_config('app.current_user_id',:ub::text,true),set_config('app.current_tenant_id',:tenant::text,true);
+SELECT generation AS lifecycle FROM mailbox_lifecycle WHERE mailbox_id=:a \gset
+SELECT is(mailbox_lifecycle_transition(:ub,:a,gen_random_uuid(),'detach_retain',:lifecycle,repeat('a',64),
+  'employee departure')->>'binding','retained','active assignment allows detach_retain');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:ua::text,true);
+SELECT is((SELECT count(*) FROM address_book_policy_assignments WHERE mailbox_id=:a),0::bigint,
+  'detached viewer no longer sees assignment');
+SELECT throws_ok(format('SELECT address_book_policy_resolve(%s)',:a),'42501',NULL,'detached viewer cannot resolve GAL');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

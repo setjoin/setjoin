@@ -1,8 +1,9 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	import { SvelteDate } from 'svelte/reactivity';
 	import type { Locale } from '$lib/i18n';
+	import { oofCopy } from '$lib/mail/oofCopy';
+	import { replyIssue, validateUtcWindow } from '$lib/mail/oofSchedule';
 
 	const modes = ['Disabled', 'Enabled', 'Scheduled'] as const;
 	const audiences = ['None', 'Known', 'All'] as const;
@@ -26,23 +27,11 @@
 			&& encoder.encode(value).length <= maxReplyBytes;
 	}
 
-	function utcKey(value: string | null): string | null {
-		if (typeof value !== 'string' || value.length > 30 || value.startsWith('0000')) return null;
-		const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(value);
-		if (!match) return null;
-		const whole = match[1];
-		const instant = new SvelteDate(whole + 'Z');
-		if (!Number.isFinite(instant.getTime()) || instant.toISOString().slice(0, 19) !== whole) return null;
-		return whole + (match[2] ?? '').padEnd(9, '0');
-	}
-
 	function validSnapshot(value: ExchangeOofSettings | null): value is ExchangeOofSettings {
 		if (!value || !modes.includes(value.state) || !audiences.includes(value.externalAudience)
 			|| !fitsReply(value.internalReply) || !fitsReply(value.externalReply)) return false;
 		if (value.startUtc === null && value.endUtc === null) return value.state !== 'Scheduled';
-		const start = utcKey(value.startUtc);
-		const end = utcKey(value.endUtc);
-		return start !== null && end !== null && start < end;
+		return validateUtcWindow(value.startUtc, value.endUtc).valid;
 	}
 
 	// A datetime-local control supplies wall-clock digits. Interpret them as UTC in every zone.
@@ -75,7 +64,7 @@
 		mode: 'When to send replies', Disabled: 'Off', Enabled: 'On until turned off', Scheduled: 'Scheduled',
 		start: 'Start (UTC)', end: 'End (UTC)', time: 'Enter a valid date and time in UTC.',
 		order: 'Choose an end time after the start time.',
-		required: 'Enter a reply.', limit: 'Shorten the reply to 64 KiB or less in UTF-8.',
+		limit: 'Shorten the reply to 64 KiB or less in UTF-8.',
 		readOnly: 'You can view these settings but cannot change them.',
 		unavailable: 'Automatic reply settings are unavailable.'
 	};
@@ -85,7 +74,7 @@
 			mode: '发送自动回复的时间', Disabled: '关闭', Enabled: '开启，直到手动关闭', Scheduled: '按计划发送',
 			start: '开始时间 (UTC)', end: '结束时间 (UTC)', time: '请输入有效的 UTC 日期和时间。',
 			order: '结束时间必须晚于开始时间。',
-			required: '请输入回复内容。', limit: '请缩短回复内容，按 UTF-8 编码最多为 64 KiB。',
+			limit: '请缩短回复内容，按 UTF-8 编码最多为 64 KiB。',
 			readOnly: '您只能查看这些设置，无法更改。',
 			unavailable: '自动回复设置暂不可用。'
 		},
@@ -93,7 +82,7 @@
 			mode: 'Wann Antworten gesendet werden', Disabled: 'Aus', Enabled: 'Bis zum Ausschalten', Scheduled: 'Geplant',
 			start: 'Beginn (UTC)', end: 'Ende (UTC)', time: 'Geben Sie ein gültiges Datum mit Uhrzeit in UTC ein.',
 			order: 'Das Ende muss nach dem Beginn liegen.',
-			required: 'Geben Sie eine Antwort ein.', limit: 'Kürzen Sie die Antwort auf höchstens 64 KiB in UTF-8.',
+			limit: 'Kürzen Sie die Antwort auf höchstens 64 KiB in UTF-8.',
 			readOnly: 'Sie können diese Einstellungen nur ansehen.',
 			unavailable: 'Die Einstellungen für automatische Antworten sind nicht verfügbar.'
 		}
@@ -103,7 +92,6 @@
 <script lang="ts">
 	import { Button, Input, Select, Spinner, Textarea } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
-	import { required } from '$lib/validation';
 
 	let { settings, onChange, readOnly = false }: {
 		settings: ExchangeOofSettings | null;
@@ -114,6 +102,7 @@
 
 	const id = $props.id();
 	const text = $derived(copy[$locale]);
+	const messages = $derived(oofCopy[$locale]);
 	const modeOptions = $derived(modes.map(value => ({ value, label: text[value] })));
 	const audienceOptions = $derived([
 		{ value: 'None', label: t('autoReply.audience_none') },
@@ -124,10 +113,19 @@
 	// A replacement snapshot or permission change discards the old draft and its pending result.
 	function editor(snapshot: ExchangeOofSettings | null, writable: boolean) {
 		if (!validSnapshot(snapshot)) return null;
+		const confirmed = effective(snapshot);
+		const needsReview = writable && confirmed.externalAudience !== 'None'
+			&& replyIssue(confirmed.externalReply, confirmed.internalReply) !== null;
+		const values: ExchangeOofSettings = {
+			...snapshot,
+			externalAudience: needsReview ? 'None' : confirmed.externalAudience,
+			externalReply: needsReview ? '' : confirmed.externalReply
+		};
 		const fields = $state({
 			writable,
-			values: { ...snapshot },
-			confirmed: effective(snapshot),
+			needsReview,
+			values,
+			confirmed,
 			status: 'idle' as 'idle' | 'busy' | 'saved' | 'failed'
 		});
 		return fields;
@@ -136,24 +134,27 @@
 	const busy = $derived(draft?.status === 'busy');
 	const disabled = $derived(!draft?.writable || busy);
 	const next = $derived(draft && effective(draft.values));
-	const start = $derived(utcKey(next?.startUtc ?? null));
-	const end = $derived(utcKey(next?.endUtc ?? null));
-	const startError = $derived(next?.state === 'Scheduled' && !start ? text.time : '');
-	const endError = $derived(next?.state !== 'Scheduled' ? '' :
-		!end ? text.time : start && start >= end ? text.order : '');
+	const bounds = $derived(next?.state === 'Scheduled' ? validateUtcWindow(next.startUtc, next.endUtc) : null);
+	const startError = $derived(bounds?.invalidStart ? text.time : '');
+	const endError = $derived(bounds?.invalidEnd ? text.time : bounds?.outOfOrder ? text.order : '');
 
-	function replyError(reply: string) {
+	function replyError(reply: string, internal?: string) {
 		if (!fitsReply(reply)) return text.limit;
-		return required(text.required)(reply) ?? '';
+		const issue = replyIssue(reply, internal);
+		return issue ? messages[issue] : '';
 	}
 	const internalError = $derived(next && next.state !== 'Disabled' ? replyError(next.internalReply) : '');
-	const externalError = $derived(next && next.externalAudience !== 'None' ? replyError(next.externalReply) : '');
+	const externalError = $derived(next && next.externalAudience !== 'None'
+		? replyError(next.externalReply, next.internalReply) : '');
 	const canSave = $derived(!disabled && draft && next && modes.includes(next.state)
 		&& audiences.includes(next.externalAudience) && !startError && !endError && !internalError && !externalError
 		&& changed(next, draft.confirmed));
 
 	function edited() {
-		if (draft && !disabled) draft.status = 'idle';
+		if (!draft || disabled) return;
+		draft.status = 'idle';
+		if (draft.values.state === 'Disabled') draft.values.externalAudience = 'None';
+		if (draft.values.externalAudience === 'None') draft.values.externalReply = '';
 	}
 
 	async function save() {
@@ -166,6 +167,7 @@
 			// After saving, re-enabling replies must not revive a discarded external audience or draft.
 			target.values = { ...change };
 			target.confirmed = change;
+			target.needsReview = false;
 			target.status = 'saved';
 		} catch {
 			target.status = 'failed';
@@ -175,6 +177,7 @@
 
 <section aria-labelledby="{id}-title">
 	<h2 id="{id}-title">{t('autoReply.title')}</h2>
+	<p>{messages.loopPrevention}</p>
 	{#if !draft}
 		<p role="status">{text.unavailable}</p>
 	{:else}
@@ -202,6 +205,7 @@
 					{disabled} required maxlength={maxReplyBytes} error={internalError} />
 				<Select label={t('autoReply.external_audience_label')} options={audienceOptions}
 					bind:value={draft.values.externalAudience} {disabled} />
+				{#if draft.needsReview}<p role="status">{messages.review}</p>{/if}
 				{#if draft.values.externalAudience !== 'None'}
 					<Textarea label={t('autoReply.external_label')} bind:value={draft.values.externalReply}
 						{disabled} required maxlength={maxReplyBytes} error={externalError} />

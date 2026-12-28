@@ -245,3 +245,15 @@ notes_import_batches	COVERED	rls_notes.pg	notes RLS allow: owner writes and read
 notes_import_items	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads notes_import_items	Owner isolation under setjoin_app with FORCE RLS (V021).
 notes_page_import_sources	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads notes_page_import_sources	Owner isolation under setjoin_app with FORCE RLS (V021).
 notes_page_email_refs	COVERED	notes_e01.pg	notes RLS allow: owner attaches and reads mail ref as setjoin_app	Legitimate owner mail ref attach/read through setjoin_app + FORCE RLS (V015).
+mailbox_proxy_addresses	COVERED	ex13_06_proxy_addresses.pg	domain administrator writes a primary proxy through setjoin_app	V026 requires an active users.create assignment even for the selected mailbox owner.
+mapi_ics_watermarks	COVERED	ex13_09_11_ics_eas.pg	owner creates the ICS stream	V027 owner mutation through a worker-owned reducer under setjoin_app.
+mapi_ics_conflicts	COVERED	ex13_09_11_ics_eas.pg	owner records the OST conflict	V027 owner mutation through a worker-owned reducer under setjoin_app.
+eas_device_partnerships	COVERED	ex13_09_11_ics_eas.pg	owner creates a device partnership	V027 owner mutation through a worker-owned reducer under setjoin_app.
+accepted_domains	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin creates canonical accepted domain	V028 verifies the authorized writer under FORCE RLS.
+coexistence_connectors	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker registers tenant connector destinations	V028 verifies the authorized writer under FORCE RLS.
+address_book_lists	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker registers typed directory lists	V028 verifies the authorized writer under FORCE RLS.
+address_book_policies	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin creates tenant address book policy	V028 verifies the authorized writer under FORCE RLS.
+address_book_policy_assignments	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin assigns the selected mailbox	V028 verifies the authorized writer under FORCE RLS.
+journaling_rules	COVERED	ex13_17_18_19_routing_abp_journal.pg	admin installs fail closed journal rule	V028 verifies the authorized writer under FORCE RLS.
+journaling_envelopes	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker persists exact journal envelope	V028 verifies the authorized writer under FORCE RLS.
+journaling_dead_letter	COVERED	ex13_17_18_19_routing_abp_journal.pg	worker appends first deferred attempt	V028 verifies the authorized writer under FORCE RLS.

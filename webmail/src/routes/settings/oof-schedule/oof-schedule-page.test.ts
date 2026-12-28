@@ -98,6 +98,9 @@ describe('/settings/oof-schedule', () => {
 	it('shows the unavailable schedule without requesting or inventing a reply', async () => {
 		const { container } = await renderAsUser(Page, {}, member);
 		expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings');
+		expect(screen.getByRole('link', { name: 'Manage automatic replies by calendar date' }))
+			.toHaveAttribute('href', '/settings/automatic-replies');
+		expect(within(panel()).getByText(/prevent reply loops/i)).toBeVisible();
 		expect(within(panel()).getByRole('status')).toHaveTextContent('Automatic reply settings are unavailable.');
 		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
 		expect(container.querySelector('button, input, select, textarea, form')).toBeNull();

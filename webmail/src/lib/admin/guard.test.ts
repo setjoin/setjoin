@@ -88,6 +88,21 @@ describe('adminNavigation', () => {
 		expect(adminNavigation(['mail', 'system'], grants).allowedPath('/admin/exchange-migration')).toBe(true);
 	});
 
+	it.each([
+		['/admin/mail/accepted-domains', 'mail', 'mail.pipeline', 'domains.read'],
+		['/admin/directory/address-book-policies', 'auth', 'identity.write', 'users.read'],
+		['/admin/compliance/journaling', 'mail', 'compliance.write', 'mail.pipeline'],
+		['/admin/compliance/recoverable-quotas', 'mail', 'compliance.write', 'compliance.read'],
+		['/admin/system/sidecars', 'system', 'apps.manage', 'apps.view']
+	] as const)('requires the console and page grant for %s', (path, id, grant, other) => {
+		expect(adminNavigation([], [grant]).allowedPath(path)).toBe(false);
+		expect(adminNavigation([id], [other]).allowedPath(path)).toBe(false);
+		const nav = adminNavigation([id], [grant]);
+		expect(nav.allowedPath(path)).toBe(true);
+		expect(nav.allowedPath(path + '/unknown')).toBe(false);
+		expect(nav.consoles.flatMap(c => c.items.map(item => item.path))).not.toContain(path);
+	});
+
 	it('requires a Mail read grant for Background Jobs', () => {
 		const path = '/admin/background-jobs';
 		for (const grant of ['domains.read', 'queue.read', 'reports.read', 'mail.pipeline', 'mail.security']) {

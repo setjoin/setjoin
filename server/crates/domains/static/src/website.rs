@@ -1,5 +1,5 @@
-//! Frozen `cmd/mailserverd/static_responder.go`: operator build validation and
-//! representation negotiation. HTTP framing belongs to the gateway.
+//! Operator build validation and representation negotiation. HTTP framing belongs to the gateway.
+use crate::asset_guard;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -36,16 +36,18 @@ pub struct Website {
 impl Website {
     pub fn load(root: &Path) -> Result<Self, String> {
         let root = std::path::absolute(root).map_err(|e| e.to_string())?;
-        if !root.is_dir() {
-            return Err("webmail root is not a directory".into());
-        }
-        let bytes = std::fs::read(root.join(MANIFEST))
+        // A trailing separator can make even symlink_metadata follow a directory link.
+        let root = root.components().collect::<PathBuf>();
+        let manifest_path = asset_guard::checked_path(&root, &format!("/{MANIFEST}"))
+            .ok_or("invalid static representation manifest path")?;
+        let bytes = std::fs::read(manifest_path)
             .map_err(|e| format!("read static representation manifest: {e}"))?;
         let manifest: Manifest = serde_json::from_slice(&bytes)
             .map_err(|e| format!("decode static representation manifest: {e}"))?;
+        let version_path = asset_guard::checked_path(&root, "/_app/version.json")
+            .ok_or("invalid webmail build version path")?;
         let version: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(root.join("_app/version.json"))
-                .map_err(|e| format!("read webmail build version: {e}"))?,
+            &std::fs::read(version_path).map_err(|e| format!("read webmail build version: {e}"))?,
         )
         .map_err(|e| e.to_string())?;
         if manifest.schema_version != 1
@@ -56,34 +58,26 @@ impl Website {
         }
         let mut assets = HashMap::new();
         let mut declared = HashSet::new();
-        for mut asset in manifest.assets {
-            let path = contained(&asset.path).ok_or("invalid static identity path")?;
+        for asset in manifest.assets {
+            let path = asset.path.clone();
             if path == format!("/{MANIFEST}") || assets.contains_key(&path) {
                 return Err("invalid or duplicate static identity path".into());
             }
-            verify(
-                &root.join(&path[1..]),
-                asset.identity_bytes,
-                &asset.identity_sha256,
-            )?;
-            asset.path = path.clone();
-            if let Some(representations) = asset.representations.as_mut() {
+            verify(&root, &path, asset.identity_bytes, &asset.identity_sha256)?;
+            if let Some(representations) = &asset.representations {
                 for (coding, sidecar) in representations {
                     let suffix = match coding.as_str() {
                         "br" => ".br",
                         "gzip" => ".gz",
                         _ => return Err("unsupported static encoding".into()),
                     };
-                    let side_path =
-                        contained(&sidecar.path).ok_or("invalid static sidecar path")?;
-                    if side_path != format!("{path}{suffix}")
+                    if sidecar.path != format!("{path}{suffix}")
                         || sidecar.bytes >= asset.identity_bytes
                     {
                         return Err("misbound static sidecar".into());
                     }
-                    verify(&root.join(&side_path[1..]), sidecar.bytes, &sidecar.sha256)?;
-                    sidecar.path = side_path.clone();
-                    declared.insert(side_path);
+                    verify(&root, &sidecar.path, sidecar.bytes, &sidecar.sha256)?;
+                    declared.insert(sidecar.path.clone());
                 }
             }
             assets.insert(path, asset);
@@ -94,10 +88,7 @@ impl Website {
             assets: &HashMap<String, Asset>,
             declared: &HashSet<String>,
         ) -> Result<(), String> {
-            let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-            if meta.file_type().is_symlink() {
-                return Err("webmail build contains symlink".into());
-            }
+            let meta = asset_guard::visible_metadata(path).ok_or("invalid webmail build entry")?;
             if meta.is_dir() {
                 for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
                     walk(
@@ -109,12 +100,14 @@ impl Website {
                 }
                 return Ok(());
             }
-            let url = format!(
-                "/{}",
-                path.strip_prefix(root)
-                    .map_err(|e| e.to_string())?
-                    .to_string_lossy()
-            );
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_str()
+                .ok_or("invalid webmail build filename")?;
+            #[cfg(windows)]
+            let relative = relative.replace('\\', "/");
+            let url = format!("/{relative}");
             if url.ends_with(".br") || url.ends_with(".gz") {
                 if !declared.contains(&url) {
                     return Err(format!("undeclared static sidecar {url}"));
@@ -128,13 +121,17 @@ impl Website {
         Ok(Self { root, assets })
     }
     pub fn record(&self, path: &str) -> Asset {
-        self.assets.get(path).cloned().unwrap_or_default()
+        self.identity(path).cloned().unwrap_or_default()
+    }
+    pub(super) fn identity(&self, path: &str) -> Option<&Asset> {
+        self.assets.get(path)
     }
 }
-fn verify(path: &Path, size: i64, hash: &str) -> Result<(), String> {
+fn verify(root: &Path, path: &str, size: i64, hash: &str) -> Result<(), String> {
     if size < 0 || hash.len() != 64 {
         return Err("invalid size or SHA-256".into());
     }
+    let path = asset_guard::checked_path(root, path).ok_or("invalid static file path")?;
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
     let mut count = 0;
@@ -152,18 +149,14 @@ fn verify(path: &Path, size: i64, hash: &str) -> Result<(), String> {
     }
     Ok(())
 }
-/// Go rejects NUL, backslash and decoded parent segments before cleaning.
+/// The gateway has already decoded the request. Preserve the SPA root and slash alias.
 pub fn contained(path: &str) -> Option<String> {
-    if path.is_empty() || path.contains(['\0', '\\']) || path.split('/').any(|p| p == "..") {
-        return None;
+    if path == "/" {
+        return Some(path.into());
     }
-    Some(format!(
-        "/{}",
-        path.split('/')
-            .filter(|p| !p.is_empty() && *p != ".")
-            .collect::<Vec<_>>()
-            .join("/")
-    ))
+    let path = path.strip_suffix('/').unwrap_or(path);
+    asset_guard::relative(path)?;
+    Some(path.into())
 }
 #[derive(Clone)]
 pub struct Representation {
@@ -172,6 +165,8 @@ pub struct Representation {
     pub hash: String,
 }
 pub fn choose(asset: &Asset, header: &str, range: bool) -> Option<Representation> {
+    // An unknown type must never reach the gateway's content sniffing fallback.
+    response_type(&asset.path)?;
     let mut values: HashMap<String, f64> = HashMap::new();
     for item in header.to_lowercase().split(',') {
         let mut parts = item.trim().split(';');
@@ -252,6 +247,7 @@ pub fn choose(asset: &Asset, header: &str, range: bool) -> Option<Representation
         Some(choice)
     }
 }
+/// Mounted catch-all compatibility policy. Stage B derives its cache header in asset_guard.
 pub fn cache(path: &str) -> &'static str {
     if path.starts_with("/_app/immutable/") {
         "public, max-age=31536000, immutable"
@@ -269,54 +265,17 @@ pub fn cache(path: &str) -> &'static str {
         "public, max-age=3600"
     }
 }
-/// Go's standard MIME builtins, its static responder's three overrides, then
-/// the host MIME database used by Go itself. Unknown extensions are sniffed.
+/// The mounted responder also serves directly requested gzip sidecars.
+fn response_type(path: &str) -> Option<&'static str> {
+    if path.ends_with(".gz") {
+        asset_guard::relative(path)?;
+        return Some("application/gzip");
+    }
+    asset_guard::media_type(path)
+}
+
 pub fn content_type(path: &str) -> Option<String> {
-    let ext = Path::new(path).extension()?.to_str()?.to_lowercase();
-    let mime = match ext.as_str() {
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "webmanifest" => "application/manifest+json",
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "txt" => "text/plain; charset=utf-8",
-        "xml" => "text/xml; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "pdf" => "application/pdf",
-        "wasm" => "application/wasm",
-        "gz" => "application/gzip",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        _ => "",
-    };
-    if !mime.is_empty() {
-        return Some(mime.into());
-    }
-    for file in [
-        "/etc/mime.types",
-        "/etc/apache2/mime.types",
-        "/etc/apache/mime.types",
-    ] {
-        if let Ok(text) = std::fs::read_to_string(file) {
-            for line in text.lines() {
-                let mut parts = line.split('#').next().unwrap_or("").split_whitespace();
-                let mime = parts.next().unwrap_or("");
-                if parts.any(|p| p == ext) {
-                    return Some(if mime.starts_with("text/") {
-                        format!("{mime}; charset=utf-8")
-                    } else {
-                        mime.into()
-                    });
-                }
-            }
-        }
-    }
-    None
+    response_type(path).map(str::to_owned)
 }
 
 /// The existing public first-boot predicate: disclose only whether setup is

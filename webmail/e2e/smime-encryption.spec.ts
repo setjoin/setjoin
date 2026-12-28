@@ -120,6 +120,8 @@ async function installMocks(page: Page, state: MockState) {
       switch (method) {
         case 'Mailbox/get':
           return ['Mailbox/get', { accountId: ACCOUNT, state: 's', list: MAILBOXES, notFound: [] }, callId];
+        case 'Mailbox/query':
+          return [method, { accountId: ACCOUNT, state: 's', ids: MAILBOXES.map(folder => folder.id), position: 0, total: MAILBOXES.length }, callId];
         case 'Email/query':
           return ['Email/query', { accountId: ACCOUNT, queryState: 'q', ids: state.emailIds, total: state.emailIds.length, position: 0 }, callId];
         case 'Email/get': {

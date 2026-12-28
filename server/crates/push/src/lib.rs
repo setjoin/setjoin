@@ -1,6 +1,7 @@
 //! Shared push transports, ported on demand for the standalone operator CLI.
 #![forbid(unsafe_code)]
 mod apns;
+pub mod eas_ping;
 mod webpush;
 use base64::{
     alphabet::URL_SAFE,

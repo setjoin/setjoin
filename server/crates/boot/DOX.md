@@ -7,18 +7,15 @@ workers. A bare front door without a database retains its existing process contr
 status, storage operation, secret-file contents and mode, and database effects
 against the startup rules below. The gateway's `tests/boot.rs` checks wiring.
 
-Order: GeoIP ensure/validated open; request/worker/owner connection creation;
-schema generation and ledger (exact compiled head for strict startup); S3 client
-configuration validation; native-RLS catalogs; current/next monthly partitions;
-crash recovery and optional admin report; WORM-aware bucket creation; stale
-multipart cleanup; MinIO connectivity/health row; WORM policy; config.env;
-security seed tripwire; connector secrets then named secrets in separate
-transactions. No worker transfer flags select boot steps.
+Stage B `run()` checks the runtime DSNs before GeoIP and pool creation.
+Both boot paths verify the schema generation and ledger, S3 client configuration and native RLS
+catalogs before crash recovery and the optional admin report. WORM-aware
+bucket creation, stale multipart cleanup, MinIO health, WORM policy, config.env
+and security seed checks precede the two secret upgrade transactions.
 
-Credentials: `AppPool` handles schema/RLS, health/config/toggles. `WorkerPool` handles recovery and report transactions. The fixed `MonthlyPartitions` operation uses the optional owner DSN for
-partition DDL (skipped when `DB_OWNER_DSN` is unset per DEPLOY-004 so runtime units
-never attempt DDL as `setjoin_app`, #297); worker DSN for cross-tenant recovery/report.
-No SET ROLE. Recovery and report call existing reducers. Config upgrades lock
+`AppPool` handles schema/RLS, health/config/toggles. `WorkerPool` handles
+recovery and report transactions. The maintenance timer owns production partition DDL
+under DEPLOY-004. No SET ROLE. Recovery and report call existing reducers. Config upgrades lock
 candidate rows, authenticate all existing envelopes before writes, seal through
 `setjoin-config-secret`, and apply the batch through a reducer. A failed batch rolls back.
 
@@ -32,14 +29,12 @@ remains available for audited inventory and cleanup. Check the
 
 ## Startup failures
 
-Fatal boot refusals (#297) (DB pools, S3 init, partition ensure, startup
+Fatal boot refusals (#297) (runtime DSNs, DB pools, S3 init, legacy partition ensure, startup
 recovery, WORM init, toggle init, security seed tripwire, schema/RLS/config.env/EK01 errors)
 all exit **1** (never 0). Stale multipart cleanup aborts only each stale upload's specific
 `upload_id` without re-listing or aborting fresher concurrent uploads for the same key.
-`create_monthly_partitions` keeps per-table isolation for known benign conditions
-(`duplicate_table`, `lock_not_available`, `check_violation` on DEFAULT-backed parents) and
-raises on non-benign DDL errors (such as `42501` insufficient privilege). `secrets::bootstrap`
-preserves an active env `DB_ENCRYPTION_KEY` when generating `config.env`, and `upgrade::run`
+`secrets::bootstrap` preserves an active env `DB_ENCRYPTION_KEY` when generating
+`config.env`, and `upgrade::run`
 uses the freshly generated key when `DB_ENCRYPTION_KEY` is unset so next-boot reloads succeed.
 Non-fatal warnings (stale-upload listing/abort, MinIO ping, health recording, recovery-report
 mail, GeoIP failures) still log and continue.
@@ -77,7 +72,43 @@ Auth retains its own listener, signing and threat settings. It uses explicit
 inputs so an omitted `LISTEN_ADDR` cannot inherit the gateway bind address.
 Direct auth requires TLS off loopback. A co-located auth subsystem uses the
 HTTP listener. Nodes serving without auth need no private signing keys.
-Runtime database pools require separate app and worker credentials.
+
+### Runtime database credentials
+
+The legacy `setjoind` callers of `HostConfig::validate_credentials`, `validate_for`
+and `run_for_subsystems` are pending Stage B rollout migration. Host validation
+requires `DB_DSN` without requiring the LISTEN and worker settings. Subsystem
+boot retains the bare path for an absent or empty `DB_DSN` and leaves LISTEN
+validation to its consumers. A missing or shared worker credential still fails
+the live RLS check. Only an explicit `DB_OWNER_DSN` enables legacy worker
+partition maintenance after RLS admission. Production units must omit it.
+
+Stage B callers use `HostConfig::validate_runtime_dsns()` for a database-backed
+configuration before installing the environment. The all-subsystem `run()`
+checks the environment independently. Both use `startup_guard::validate`.
+Only absence of every runtime DSN allows `run()` to start a bare front door.
+Any `DB_OWNER_DSN` setting, even empty, takes precedence over a missing or
+blank `DB_DSN` and refuses Stage B startup. Database-backed hosts
+must supply all three of `DB_DSN`, `DB_DIRECT_DSN` and `DB_WORKER_DSN`.
+Blank, malformed, non-Unicode and implicit logins fail closed. No DSN inherits
+another. The schema owner login is forbidden in all three slots.
+
+The worker login must differ from both request and LISTEN logins. As in the
+[deployment contract](../../../deploy/DOX.md), a constrained app login may
+serve both PgBouncer and LISTEN when their PostgreSQL URIs identify distinct
+hosts or ports. The default port is 5432. Changes to passwords, database names
+or query options cannot establish separation. Use explicit URI authorities
+without user, host, hostaddr or port overrides. Keyword DSNs with distinct
+logins are supported without backslash escapes. Stage B validates the direct DSN
+without opening a LISTEN connection. Guard diagnostics omit DSN values.
+
+The URI authority comparison is static. It compares normalized host names and
+ports without resolving DNS or checking the connected endpoint. DNS aliases
+and loopback names such as `localhost` and `127.0.0.1` can therefore pass as
+distinct while reaching the same socket. Verify the PgBouncer and direct
+PostgreSQL routes separately during deployment.
+
+### Approval links
 
 [Approval email](../domains/approvals/DOX.md#inputs-and-links) requires a
 separate private `APPROVAL_LINK_SECRET` for verification and delivery.
@@ -113,34 +144,30 @@ Gateway and unified hosts start polling after 50 ms and run a bounded 24-hour pr
 ## Subsystem-gated preflight & strict schema (#543)
 
 `subsystems::Subsystems` (`http`, `auth`, `protocols`, `workers`; `ALL`, `NONE`,
-`parse("--subsystems=...")`) parameterizes `run_for_subsystems(subsystems,
-strict_schema)`: `secrets::bootstrap` runs only when `subsystems.auth` is set,
-partition ensure and `startup_recovery()` run only when `subsystems.workers` is
-set, S3/WORM checks run only when `subsystems.workers || subsystems.http`, and
-`strict_schema == true` refuses both behind and ahead schema versions
-and calls `setjoin_schema::compare_ledger` on every ordered row before binding.
-Missing, duplicate, unknown or undecodable versions fail even if the head matches.
-All database-backed boots require the current owner-stamped ledger generation.
-Startup reads the ledger without applying migrations or provisioning roles. `run()` delegates to
-`(Subsystems::ALL, false)` for backward compatibility.
+`parse("--subsystems=...")`) selects the work in `run_for_subsystems`.
+Only auth runs `secrets::bootstrap`, only workers run `startup_recovery()`,
+and workers or HTTP enable S3/WORM checks. `run()` selects all subsystems
+and strict registry checks. The boolean argument to `run_for_subsystems`
+affects only the switch registry in observe mode.
+
+Every database-backed boot uses `setjoin_schema::compare_ledger` and requires
+the exact positive compiled head and current owner-stamped generation before
+binding. Missing, duplicate, unknown or undecodable versions fail even if the
+head matches. Startup never applies migrations or provisions roles.
 
 ## Wave 1.9 Release N+1 fail-closed posture (#547)
 
-`setjoin_boot::run()` returns `Result<BootPosture, Refusal>` and
-unconditionally enforces `EnforcementMode::FailClosedReleaseNPlus1` with zero
+Both boot paths return `Result<BootPosture, Refusal>` and
+unconditionally enforce `EnforcementMode::FailClosedReleaseNPlus1` with zero
 bypass flags (`run_with_mode` and `WarnReleaseN` are removed from production
-entrypoints, guarded by `scripts/guards/check-rls-fail-closed.sh`). It passes the
-effective `worker_dsn` (so omitting `DB_WORKER_DSN` fails closed loudly instead
-of reusing `DB_DSN`) and `raw_owner_dsn.as_deref()` (so production units
-intentionally omitting `DB_OWNER_DSN` per DEPLOY-004 succeed while an
-explicitly shared `DB_OWNER_DSN` fails closed). Any finding from
-`RlsPreflightReport::fail_closed_errors(false)` — superuser/`BYPASSRLS` runtime
+entrypoints, guarded by `scripts/guards/check-rls-fail-closed.sh`). Both pass
+the configured role summary to the live RLS preflight. Any
+finding from `RlsPreflightReport::fail_closed_errors()` — superuser/`BYPASSRLS` runtime
 `DB_DSN`, direct or `pg_has_role(..., 'MEMBER')` ownership of any `FORCE RLS`
-table, shared app/worker or app/owner roles (including username-less DSNs),
+table, shared app/worker roles,
 policy tables missing `ENABLE` or `FORCE ROW LEVEL SECURITY`, PG
 `CVE-2026-14666` (`< 17.11` or `18.0–18.5`), or drifted roles / ARCH-018 scope
 helpers — logs `ERROR` and refuses boot with exit `1` before binding any
 listener. Tests default to separate `DB_APP_DSN` and `DB_WORKER_DSN`
-connections. `shared-owner-refused` verifies refusal of a shared request and
-owner role (#547). `tests/recorded.rs` proves a distinct unprivileged `DB_OWNER_DSN` still boots
-cleanly.
+connections. The recorded cases verify owner refusal for both shared and
+distinct logins, and successful recovery without runtime partition DDL.

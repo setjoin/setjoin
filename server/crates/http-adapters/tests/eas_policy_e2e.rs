@@ -145,6 +145,7 @@ impl Phone {
             evidence: self.evidence,
             minimum_version: self.floor,
             sender: "user@example.org",
+            send_grant: None,
             folder_key: SyncKey(0),
             folders: &[],
             gal_scope: None,
@@ -277,7 +278,11 @@ async fn failed_attempt_limit_blocks_ping_and_replaces_sync_with_wipe() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        decode(phone.post("Sync", "16.1", SYNC).await).await,
+        phone.post("Sync", "16.1", SYNC).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        phone.provision(Provision::RequestPolicy).await,
         Reply::RemoteWipe
     );
     assert_eq!(phone.device.provisioner.state(), State::WipePending);

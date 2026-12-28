@@ -7,12 +7,14 @@
 //! `setjoin-system-config-v1 \0 deployment \0 source \0 configKey \0 keyVersion`.
 //! Key material is never logged, formatted or placed in an error.
 //!
-//! See [`pdf_envelope`] for the standalone PdfSet outer envelope.
+//! See [`pdf_envelope`] for the standalone PdfSet outer envelope and
+//! [`secret_material`] for scoped secret access and rotation.
 
 #![forbid(unsafe_code)]
 
 mod envelope;
 pub mod pdf_envelope;
+pub mod secret_material;
 mod sm4;
 
 pub use envelope::{CryptoProfile, EnvelopeError};

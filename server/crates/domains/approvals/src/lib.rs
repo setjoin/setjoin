@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod email;
 pub mod file_freeze_gate;
+pub mod governance;
 pub mod notify;
 pub mod sql;
 pub mod team_freeze_gate;

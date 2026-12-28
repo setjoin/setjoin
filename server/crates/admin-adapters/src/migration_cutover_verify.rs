@@ -3,15 +3,23 @@
 //! RFC Message-ID alone. Digests are SHA-256 over the same bytes on each side.
 #![forbid(unsafe_code)]
 
+use serde::Serialize;
+use setjoin_mailboxes::{
+    exchange_estate_facts::{self, Status},
+    permission_migrator::{plan_permissions_decoupled, ExchangePermission, MailboxGrant},
+    write_fence::{FenceScope, Sha256Digest},
+};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Attachment {
     pub sha256: [u8; 32],
     pub size_bytes: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Message {
     pub id: String,
     /// Stable logical recipient mailbox, independent of storage location.
@@ -26,7 +34,7 @@ pub struct Message {
     pub flagged: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Snapshot {
     pub messages: Vec<Message>,
     /// Items the collector could not represent, with a reason for each.
@@ -34,7 +42,7 @@ pub struct Snapshot {
 }
 
 /// Renames applied only to source names. Unlisted names retain their identity.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct Mapping {
     pub folders: BTreeMap<String, String>,
     pub tags: BTreeMap<String, String>,
@@ -177,6 +185,264 @@ pub fn verify_fidelity(source: &Snapshot, target: &Snapshot, mapping: &Mapping) 
     reconcile(source, None, Side::Source, target, Side::Target, mapping)
 }
 
+/// Independently authorized mapping for ONE report. Hashes from the collector
+/// are report-local, so neither a hash nor a provider address is a principal.
+pub struct EstateBinding<'a> {
+    pub scope: FenceScope,
+    pub report_sha256: Sha256Digest,
+    pub mailbox_hash: &'a str,
+    /// Exact individual resolutions after group, inheritance and deny review.
+    pub trustees: &'a BTreeMap<String, Trustee>,
+}
+
+pub struct Trustee {
+    pub tenant_id: i64,
+    pub user_id: i64,
+    pub effective: BTreeSet<MailboxGrant>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerificationError {
+    Manifest(exchange_estate_facts::Error),
+    Digest,
+    Incomplete,
+    Scope,
+    /// The owner-scoped grant reducer cannot administer ownerless mailboxes.
+    SharedMailboxUnsupported,
+    UnresolvedDelegate,
+    Mail,
+    Meetings,
+}
+
+/// Only the validator can construct the plan used for grants and sign-off.
+pub struct VerifiedProperties {
+    pub(crate) scope: FenceScope,
+    pub(crate) digest: Sha256Digest,
+    pub(crate) grants: BTreeMap<i64, BTreeSet<MailboxGrant>>,
+    pub(crate) sent_as_copy: bool,
+    pub(crate) behalf_copy: bool,
+}
+
+pub fn verify_property_manifest(
+    report: &[u8],
+    binding: &EstateBinding<'_>,
+) -> Result<VerifiedProperties, VerificationError> {
+    let facts = exchange_estate_facts::validate(report).map_err(VerificationError::Manifest)?;
+    if Sha256Digest::from(Sha256::digest(report)) != binding.report_sha256 {
+        return Err(VerificationError::Digest);
+    }
+    let scope = binding.scope;
+    if [
+        scope.tenant_id,
+        scope.run_id,
+        scope.mailbox_id,
+        scope.holder_id,
+    ]
+    .iter()
+    .any(|id| *id <= 0)
+    {
+        return Err(VerificationError::Scope);
+    }
+    let complete = |status| matches!(status, Status::Complete | Status::CompleteZero);
+    let mailbox = &facts
+        .mailboxes()
+        .items
+        .iter()
+        .find(|m| m.0.mailbox_id == binding.mailbox_hash)
+        .ok_or(VerificationError::Scope)?
+        .0;
+    if !matches!(
+        mailbox.recipient_type_details.as_str(),
+        "UserMailbox" | "LinkedMailbox"
+    ) {
+        return Err(VerificationError::SharedMailboxUnsupported);
+    }
+    if !complete(facts.mailboxes().status)
+        || !complete(facts.accepted_domains().status)
+        || !complete(facts.address_book_policies().status)
+        || mailbox
+            .calendar_processing
+            .as_ref()
+            .is_some_and(|p| !complete(p.0.status))
+    {
+        return Err(VerificationError::Incomplete);
+    }
+    // Use the V025 planner directly. The legacy plan_for path withholds
+    // explicit send-only rights. FullAccess maps conservatively to Read,
+    // since full_access on the target also allows calendar responses.
+    let mut rights = BTreeMap::<&str, Vec<ExchangePermission<'static>>>::new();
+    for (probe, right) in [
+        (
+            &mailbox.full_access.0,
+            ExchangePermission::MailboxPermission("FullAccess"),
+        ),
+        (
+            &mailbox.send_as.0,
+            ExchangePermission::RecipientPermission("SendAs"),
+        ),
+        (
+            &mailbox.grant_send_on_behalf_to.0,
+            ExchangePermission::GrantSendOnBehalfTo,
+        ),
+    ] {
+        if !complete(probe.status) {
+            return Err(VerificationError::Incomplete);
+        }
+        for hash in &probe.items {
+            rights.entry(hash).or_default().push(right);
+        }
+    }
+    if rights.len() != binding.trustees.len() {
+        return Err(VerificationError::UnresolvedDelegate);
+    }
+    let mut grants = BTreeMap::new();
+    for (hash, permissions) in rights {
+        let trustee = binding
+            .trustees
+            .get(hash)
+            .ok_or(VerificationError::UnresolvedDelegate)?;
+        if trustee.tenant_id != scope.tenant_id
+            || trustee.user_id <= 0
+            || trustee.user_id == scope.holder_id
+        {
+            return Err(VerificationError::Scope);
+        }
+        let plan = plan_permissions_decoupled(scope.mailbox_id, trustee.user_id, &permissions);
+        if plan.mailbox_grants != trustee.effective
+            || grants
+                .insert(trustee.user_id, plan.mailbox_grants)
+                .is_some()
+        {
+            return Err(VerificationError::UnresolvedDelegate);
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"setjoin.exchange.resolved-estate/v2\0");
+    serde_json::to_writer(
+        &mut hash,
+        &(scope, binding.report_sha256, binding.mailbox_hash, &grants),
+    )
+    .map_err(|_| VerificationError::Digest)?;
+    Ok(VerifiedProperties {
+        scope,
+        digest: hash.finalize().into(),
+        grants,
+        sent_as_copy: mailbox.message_copy_for_sent_as_enabled,
+        behalf_copy: mailbox.message_copy_for_send_on_behalf_enabled,
+    })
+}
+
+/// A detached instance keeps its original UTC slot even when start changes.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+pub struct Meeting {
+    pub uid: String,
+    pub recurrence_id: Option<i64>,
+    pub start: i64,
+    pub end: Option<i64>,
+    pub timezone: String,
+    pub cancelled: bool,
+    pub recurrence_rule: String,
+}
+
+pub struct Inventory<'a> {
+    pub scope: FenceScope,
+    /// Use the decimal target mailbox ID as the mapped owner on both sides.
+    pub mail: &'a Snapshot,
+    pub meetings: &'a [Meeting],
+}
+
+pub struct CutoverEvidence<'a> {
+    pub source: Inventory<'a>,
+    pub target: Inventory<'a>,
+    pub mapping: &'a Mapping,
+}
+
+// Called only after reconciliation has rejected duplicate IDs and unsupported
+// items. Preserve attachment multiplicity while removing collector order.
+fn canonical_mail(mail: &Snapshot) -> BTreeMap<&str, Cow<'_, Message>> {
+    mail.messages
+        .iter()
+        .map(|message| {
+            let mut sorted = Cow::Borrowed(message);
+            if !message.attachments.is_sorted() {
+                sorted.to_mut().attachments.sort_unstable();
+            }
+            (message.id.as_str(), sorted)
+        })
+        .collect()
+}
+
+type MeetingIndex<'a> = BTreeMap<(&'a str, Option<i64>), &'a Meeting>;
+
+fn meeting_index(meetings: &[Meeting]) -> Result<MeetingIndex<'_>, VerificationError> {
+    let mut index = BTreeMap::new();
+    for event in meetings {
+        if event.uid.is_empty()
+            || event.uid.trim() != event.uid
+            || event.uid.contains(char::is_control)
+            || (event.recurrence_id.is_some() && !event.recurrence_rule.is_empty())
+            || index
+                .insert((event.uid.as_str(), event.recurrence_id), event)
+                .is_some()
+        {
+            return Err(VerificationError::Meetings);
+        }
+    }
+    for &(uid, slot) in index.keys() {
+        if slot.is_some()
+            && index
+                .get(&(uid, None))
+                .is_none_or(|master| master.recurrence_rule.is_empty())
+        {
+            return Err(VerificationError::Meetings);
+        }
+    }
+    Ok(index)
+}
+
+impl VerifiedProperties {
+    pub(crate) fn evidence_digest(
+        &self,
+        evidence: &CutoverEvidence<'_>,
+    ) -> Result<Sha256Digest, VerificationError> {
+        let source = &evidence.source;
+        let target = &evidence.target;
+        let owner = self.scope.mailbox_id.to_string();
+        if source.scope != self.scope
+            || target.scope != self.scope
+            || source
+                .mail
+                .messages
+                .iter()
+                .chain(&target.mail.messages)
+                .any(|message| message.owner != owner)
+        {
+            return Err(VerificationError::Scope);
+        }
+        if !verify_fidelity(source.mail, target.mail, evidence.mapping).allows_cutover() {
+            return Err(VerificationError::Mail);
+        }
+        let expected = meeting_index(source.meetings)?;
+        if expected != meeting_index(target.meetings)? {
+            return Err(VerificationError::Meetings);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"setjoin.exchange.verified-cutover/v3\0");
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                self.digest,
+                canonical_mail(source.mail),
+                canonical_mail(target.mail),
+                evidence.mapping,
+                expected.into_values().collect::<Vec<_>>(),
+            ),
+        )
+        .map_err(|_| VerificationError::Digest)?;
+        Ok(hash.finalize().into())
+    }
+}
+
 fn reconcile(
     source: &Snapshot,
     extra: Option<&Message>,
@@ -294,6 +560,249 @@ pub fn verify_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    const SCOPE: FenceScope = FenceScope {
+        run_id: 31,
+        tenant_id: 9,
+        mailbox_id: 47,
+        holder_id: 4,
+    };
+
+    fn report() -> Value {
+        let empty = json!({"status":"complete_zero","count":0,"items":[]});
+        let one = |item: Value| json!({"status":"complete","count":1,"items":[item]});
+        let mailbox = json!({
+            "mailboxId":"a".repeat(64),"recipientTypeDetails":"UserMailbox",
+            "messageCopyForSentAsEnabled":true,"messageCopyForSendOnBehalfEnabled":false,
+            "hiddenFromAddressListsEnabled":false,"legacyExchangeDnPresent":false,
+            "legacyExchangeDnHash":"","emailAddresses":{"primarySmtp":1,"secondarySmtp":0,"x500":0,"sip":0,"other":0},
+            "issueWarningQuota":1,"prohibitSendQuota":2,"prohibitSendReceiveQuota":3,
+            "fullAccess":one(json!("b".repeat(64))),"sendAs":one(json!("c".repeat(64))),
+            "grantSendOnBehalfTo":empty
+        });
+        json!({"schemaVersion":exchange_estate_facts::SCHEMA_VERSION,
+            "mailboxes":one(mailbox),
+            "acceptedDomains":{"status":"complete","count":1,"domainTypes":{"authoritative":1,"internalRelay":0,"externalRelay":0}},
+            "addressBookPolicies":{"status":"complete_zero","count":0}})
+    }
+
+    fn trustees() -> BTreeMap<String, Trustee> {
+        [("b", 5, MailboxGrant::Read), ("c", 6, MailboxGrant::SendAs)]
+            .into_iter()
+            .map(|(key, user_id, right)| {
+                (
+                    key.repeat(64),
+                    Trustee {
+                        tenant_id: 9,
+                        user_id,
+                        effective: BTreeSet::from([right]),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn verified(
+        doc: Value,
+        map: &BTreeMap<String, Trustee>,
+    ) -> Result<VerifiedProperties, VerificationError> {
+        let raw = doc.to_string();
+        verify_property_manifest(
+            raw.as_bytes(),
+            &EstateBinding {
+                scope: SCOPE,
+                report_sha256: Sha256::digest(raw.as_bytes()).into(),
+                mailbox_hash: &"a".repeat(64),
+                trustees: map,
+            },
+        )
+    }
+
+    #[test]
+    fn a_valid_report_cannot_replace_the_pinned_source_manifest() {
+        let raw = report().to_string();
+        let binding = EstateBinding {
+            scope: SCOPE,
+            report_sha256: Sha256::digest(raw.as_bytes()).into(),
+            mailbox_hash: &"a".repeat(64),
+            trustees: &trustees(),
+        };
+        let modified = raw.replace("UserMailbox", "SharedMailbox");
+        assert!(matches!(
+            verify_property_manifest(modified.as_bytes(), &binding),
+            Err(VerificationError::Digest)
+        ));
+    }
+
+    #[test]
+    fn shared_mailbox_never_uses_owner_scoped_grants() {
+        let mut shared = report();
+        shared["mailboxes"]["items"][0]["recipientTypeDetails"] = json!("SharedMailbox");
+        assert!(matches!(
+            verified(shared, &trustees()),
+            Err(VerificationError::SharedMailboxUnsupported)
+        ));
+    }
+
+    #[test]
+    fn resource_mailboxes_never_use_owner_scoped_grants() {
+        for kind in ["RoomMailbox", "EquipmentMailbox", "LinkedRoomMailbox"] {
+            let mut doc = report();
+            let mailbox = &mut doc["mailboxes"]["items"][0];
+            mailbox["recipientTypeDetails"] = json!(kind);
+            mailbox["calendarProcessing"] = json!({
+                "status":"complete","count":1,"items":[{
+                    "automateProcessing":"AutoAccept","bookingWindowInDays":180,
+                    "maximumDurationInMinutes":120,"allowConflicts":false,
+                    "allBookInPolicy":true,"resourceDelegatesCount":0
+                }]
+            });
+            assert!(
+                matches!(
+                    verified(doc, &trustees()),
+                    Err(VerificationError::SharedMailboxUnsupported)
+                ),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn v025_full_access_never_mints_send_as_or_the_reverse() -> Result<(), VerificationError> {
+        let mut map = trustees();
+        let plan = verified(report(), &map)?;
+        assert_eq!(
+            plan.grants.get(&5),
+            Some(&BTreeSet::from([MailboxGrant::Read]))
+        );
+        assert_eq!(
+            plan.grants.get(&6),
+            Some(&BTreeSet::from([MailboxGrant::SendAs]))
+        );
+        map.get_mut(&"b".repeat(64))
+            .ok_or(VerificationError::Scope)?
+            .effective
+            .insert(MailboxGrant::SendAs);
+        assert!(matches!(
+            verified(report(), &map),
+            Err(VerificationError::UnresolvedDelegate)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rejects_foreign_or_missing_trustees_partial_and_legacy_reports(
+    ) -> Result<(), VerificationError> {
+        let mut map = trustees();
+        map.get_mut(&"b".repeat(64))
+            .ok_or(VerificationError::Scope)?
+            .tenant_id = 10;
+        assert!(matches!(
+            verified(report(), &map),
+            Err(VerificationError::Scope)
+        ));
+        map.remove(&"b".repeat(64));
+        assert!(matches!(
+            verified(report(), &map),
+            Err(VerificationError::UnresolvedDelegate)
+        ));
+        let mut partial = report();
+        partial["mailboxes"]["items"][0]["sendAs"]["status"] = json!("partial");
+        assert!(matches!(
+            verified(partial, &trustees()),
+            Err(VerificationError::Incomplete)
+        ));
+        let mut legacy = report();
+        legacy["schemaVersion"] = json!("setjoin.exchange.collector-output/v1");
+        assert!(matches!(
+            verified(legacy, &trustees()),
+            Err(VerificationError::Manifest(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn equal_mail_does_not_hide_a_changed_slot_or_foreign_inventory(
+    ) -> Result<(), VerificationError> {
+        let plan = verified(report(), &trustees())?;
+        let master = Meeting {
+            uid: "series".into(),
+            recurrence_id: None,
+            start: 1,
+            end: Some(3601),
+            timezone: "UTC".into(),
+            cancelled: false,
+            recurrence_rule: "FREQ=DAILY".into(),
+        };
+        let moved = Meeting {
+            recurrence_id: Some(86401),
+            start: 90001,
+            end: Some(93601),
+            recurrence_rule: String::new(),
+            ..master.clone()
+        };
+        let series = [master, moved];
+        let mut mail = snapshot(&["a", "b"]);
+        for message in &mut mail.messages {
+            message.owner = SCOPE.mailbox_id.to_string();
+        }
+        let mut reordered = mail.clone();
+        reordered.messages.reverse();
+        reordered.messages[0].attachments.reverse();
+        let digest = |source: &[Meeting], target: &[Meeting], source_mail: &Snapshot, scope| {
+            plan.evidence_digest(&CutoverEvidence {
+                source: Inventory {
+                    scope: SCOPE,
+                    mail: source_mail,
+                    meetings: source,
+                },
+                target: Inventory {
+                    scope,
+                    mail: &mail,
+                    meetings: target,
+                },
+                mapping: &Mapping::default(),
+            })
+        };
+        let original = digest(&series, &series, &mail, SCOPE)?;
+        let reversed = [series[1].clone(), series[0].clone()];
+        assert_eq!(digest(&reversed, &series, &reordered, SCOPE)?, original);
+        let foreign = FenceScope {
+            tenant_id: 10,
+            ..SCOPE
+        };
+        assert_eq!(
+            digest(&series, &series, &mail, foreign),
+            Err(VerificationError::Scope)
+        );
+        let mut shifted = series.clone();
+        shifted[1].recurrence_id = Some(shifted[1].start);
+        let mut shorter = series.clone();
+        shorter[1].end = Some(91801);
+        let mut zoned = series.clone();
+        zoned[0].timezone = "Europe/Berlin".into();
+        for changed in [shifted, shorter, zoned] {
+            assert_eq!(
+                digest(&series, &changed, &mail, SCOPE),
+                Err(VerificationError::Meetings)
+            );
+            assert_ne!(digest(&changed, &changed, &mail, SCOPE)?, original);
+        }
+        let mut invalid = series.clone();
+        invalid[1].recurrence_rule = "FREQ=DAILY".into();
+        let mut padded = series.clone();
+        for meeting in &mut padded {
+            meeting.uid.push(' ');
+        }
+        for bad in [invalid, padded, [series[0].clone(), series[0].clone()]] {
+            assert_eq!(
+                digest(&bad, &bad, &mail, SCOPE),
+                Err(VerificationError::Meetings)
+            );
+        }
+        Ok(())
+    }
 
     fn mail(id: &str) -> Message {
         Message {
@@ -494,6 +1003,55 @@ mod tests {
             assert_eq!(
                 check(&run),
                 Err(RecoveryFailure::QueuesNotDrained { source, target })
+            );
+        }
+    }
+
+    #[test]
+    fn replay_and_restore_require_exact_pre_and_post_mx_deliveries() {
+        let mut accepted = mail("new");
+        accepted.content_sha256 = [4; 32];
+        accepted.attachments[0].sha256 = [5; 32];
+        let mut recovered = snapshot(&["old"]);
+        recovered.messages.push(accepted.clone());
+        for action in [RecoveryAction::Replay, RecoveryAction::RestoreAndReconcile] {
+            let verify = |snapshot: &Snapshot| {
+                check(&RecoveryDrill {
+                    action,
+                    ..drill(&accepted, snapshot)
+                })
+            };
+            assert_eq!(verify(&recovered), Ok(()));
+            for (index, id) in [(0, "old"), (1, "new")] {
+                let mut corrupted = recovered.clone();
+                corrupted.messages[index].content_sha256[0] ^= 1;
+                corrupted.messages[index].attachments[0].sha256[0] ^= 1;
+                assert_eq!(
+                    verify(&corrupted),
+                    Err(RecoveryFailure::Reconciliation(Ledger {
+                        by_id: BTreeMap::from([(
+                            id.into(),
+                            vec![Difference::ContentSha256, Difference::Attachments],
+                        )]),
+                    }))
+                );
+            }
+
+            // Matching totals can conceal a duplicate final page and lost SMTP mail.
+            assert_eq!(
+                verify(&snapshot(&["old", "old"])),
+                Err(RecoveryFailure::Reconciliation(Ledger {
+                    by_id: BTreeMap::from([
+                        ("new".into(), vec![Difference::Missing]),
+                        (
+                            "old".into(),
+                            vec![Difference::Duplicate {
+                                side: Side::Recovered,
+                                copies: 2,
+                            }]
+                        ),
+                    ]),
+                }))
             );
         }
     }

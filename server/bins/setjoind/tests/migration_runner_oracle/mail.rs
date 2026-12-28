@@ -14,6 +14,7 @@ struct Mail<'a> {
     message_id: Option<String>,
     tag: &'static str,
     provider: bool,
+    received: Option<&'static str>,
     is_read: bool,
     is_flagged: bool,
 }
@@ -32,8 +33,9 @@ pub async fn imported(
             subject: "Provider mail",
             text: "hello",
             message_id: Some("<m7@example.test>".into()),
-            tag: if ews { "inbox" } else { "Inbox" },
+            tag: "Inbox",
             provider: true,
+            received: ews.then_some("2026-11-07T09:00:00+00:00"),
             is_read: false,
             is_flagged: false,
         };
@@ -69,6 +71,7 @@ pub async fn imported(
                         .then(|| format!("<m{}-{}@example.org>", message.uid, subject.len())),
                     tag,
                     provider: false,
+                    received: None,
                     is_read,
                     is_flagged,
                 };
@@ -128,7 +131,6 @@ fn tag_id(e: &mut Changes, mailbox: i64, name: &str, parent: Option<i64>) -> Res
     }
     let order = match name {
         "Projects" | "Work" => 20,
-        "inbox" => 10,
         _ => return Err("expected default mailbox tag".into()),
     };
     let id = e.identity("tags")?;
@@ -180,7 +182,10 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
     let mailbox = fx.b.mailbox;
     let row = e.next("messages")?;
     let id = e.identity("messages")?;
-    let at = e.timestamp(&row["received_at"])?;
+    // The provider date identifies the message partition. Membership and
+    // tag counters still carry the import transaction timestamp.
+    let imported = e.timestamp(&e.next("membership")?["added_at"])?;
+    let at = mail.received.map_or_else(|| imported.clone(), Value::from);
     let parent = if mail.tag == "Projects" {
         Some(tag_id(e, mailbox, "Work", None)?)
     } else {
@@ -214,7 +219,7 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
     let uid = t["imap_uid_next"].as_i64().ok_or("missing next UID")?;
     t["imap_uid_next"] = json!(uid + 2);
     t["imap_modseq"] = json!(modseq.max(t["imap_modseq"].as_i64().ok_or("missing tag modseq")?));
-    t["updated_at"] = at.clone();
+    t["updated_at"] = imported.clone();
     for (field, n) in [
         ("jmap_state", 1),
         ("total_count", 1),
@@ -278,12 +283,12 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
     }
     check::same("imported message", &expected, &row)?;
     e.add("messages", expected)?;
-    e.add("membership",json!({"message_id":id,"received_at":at,"tag_id":tag,"added_at":at,"added_by":"import",
+    e.add("membership",json!({"message_id":id,"received_at":at,"tag_id":tag,"added_at":imported,"added_by":"import",
         "snooze_until":null,"scheduled_at":null,"is_primary":true,"imap_uid":uid+1,"imap_modseq":modseq}))?;
     e.add(
         "ledger",
         json!({"message_id":id,"received_at":at,"tag_id":tag,"imap_uid":uid+1,"active":true,
-        "allocated_at":at,"retired_at":null,"retired_modseq":null}),
+        "allocated_at":imported,"retired_at":null,"retired_modseq":null}),
     )?;
     e.note(
         "tag",

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cross_tenant_b2b_guard;
+pub mod guest_account_profile_guard;
 pub mod guest_bulk_import_cap_guard;
 pub mod guest_bulk_invite_burst_guard;
 pub mod guest_consent_scope_cap_guard;

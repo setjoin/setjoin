@@ -101,11 +101,14 @@ function stubInboxFetch() {
 					responses.push([
 						name,
 						{
+							accountId: _args.accountId,
 							list: [{ id: 'mb1', name: 'Inbox', role: 'inbox', totalEmails: 2, unreadEmails: 1 }],
 							state: 's1',
 						},
 						callId,
 					]);
+				} else if (name === 'Mailbox/query') {
+					responses.push([name, { accountId: _args.accountId, ids: ['mb1'], position: 0, total: 1, state: 's1' }, callId]);
 				} else if (name === 'Email/query') {
 					responses.push([name, { ids: ['e1', 'e2'], total: 2, position: 2 }, callId]);
 				} else if (name === 'Email/get') {

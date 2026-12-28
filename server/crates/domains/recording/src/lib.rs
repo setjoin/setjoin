@@ -22,6 +22,7 @@ pub mod meet_office_session;
 pub mod office_deck_broadcast;
 pub mod playback_seek_acl_guard;
 pub mod playback_token_guard;
+pub mod recap_access_guard;
 pub mod retention_auto_purge_guard;
 pub mod retention_gc_planner;
 pub mod screenshare_control;

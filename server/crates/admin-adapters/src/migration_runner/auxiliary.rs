@@ -135,28 +135,29 @@ impl Inner {
         }
         Ok(cfg)
     }
-    pub(super) async fn load_delta(&self, db: &Db, id: i64) -> BTreeMap<String, String> {
+    pub(super) async fn load_delta(
+        &self,
+        db: &Db,
+        id: i64,
+        mailbox: i64,
+    ) -> Result<BTreeMap<String, String>, String> {
         let rows = db
             .query(
-                "SELECT COALESCE(resume_cursor,'{}') FROM migration_jobs WHERE id=$1",
-                &[(&id, Type::INT8)],
+                "SELECT COALESCE(resume_cursor,'{}') FROM migration_jobs WHERE id=$1 AND target_mailbox_id=$2",
+                &[(&id, Type::INT8),(&mailbox, Type::INT8)],
             )
-            .await
-            .unwrap_or_default();
-        let value = rows
-            .first()
-            .map(|r| r.get::<_, String>(0))
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .unwrap_or_default();
-        value
-            .get("delta")
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.into())))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .await?;
+        let invalid = "invalid migration resume cursor";
+        let [row] = rows.as_slice() else {
+            return Err(invalid.into());
+        };
+        let raw: &str = row.try_get(0).map_err(|_| invalid)?;
+        let mut cursor: BTreeMap<String, Value> =
+            setjoin_contracts::json::parse_json(raw.as_bytes()).map_err(|_| invalid)?;
+        match cursor.remove("delta") {
+            None => Ok(BTreeMap::new()),
+            Some(delta) => serde_json::from_value(delta).map_err(|_| invalid.into()),
+        }
     }
 }
 
@@ -204,6 +205,7 @@ impl Inner {
         mailbox: i64,
         item: &SourceItem,
         identity: bool,
+        series: Option<&ews_series::Series>,
     ) -> Result<String, String> {
         if !identity {
             let errors = if item.kind == ItemKind::Calendar {
@@ -246,7 +248,9 @@ impl Inner {
         use sha2::{Digest, Sha256};
         let hash =
             (item.change != Change::Delete).then(|| imap::hex(&Sha256::digest(payload.as_bytes())));
-        let (objects, parse_error) = if item.kind == ItemKind::Calendar {
+        let (objects, parse_error) = if let Some(series) = series {
+            (series.master_json()?, None)
+        } else if item.kind == ItemKind::Calendar {
             let (events, errors) = events(payload);
             (
                 crate::ics::events_to_json(&events),
@@ -268,10 +272,47 @@ impl Inner {
         let op = operation_id(id, item);
         let kind = item.kind.as_str();
         let change = item.change.as_str();
-        let rows=db.query("SELECT rust_migration_apply_aux_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9::text::jsonb,$10)::text",&[(&id,Type::INT8),(&op,Type::TEXT),(&kind,Type::TEXT),(&item.object_id,Type::TEXT),(&item.version,Type::TEXT),(&item.folder_id,Type::TEXT),(&change,Type::TEXT),(&hash,Type::TEXT),(&objects,Type::TEXT),(&parse_error,Type::TEXT)]).await.map_err(|e|if let Some(p)=parse_error.as_ref().filter(|p|e.contains(p.as_str())){p.clone()}else if e.contains("projection reducer did not create an object"){ "projection reducer did not create an object".into() }else{e})?;
-        let value: Value =
-            serde_json::from_str(&rows[0].get::<_, String>(0)).map_err(|e| e.to_string())?;
-        Ok(value["outcome"].as_str().unwrap_or_default().into())
+        let mut tx = db.begin().await?;
+        let result = async {
+            let rows = tx.query(
+                "SELECT rust_migration_apply_aux_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9::text::jsonb,$10)->>'outcome'",
+                &[
+                    (&id, Type::INT8),
+                    (&op, Type::TEXT),
+                    (&kind, Type::TEXT),
+                    (&item.object_id, Type::TEXT),
+                    (&item.version, Type::TEXT),
+                    (&item.folder_id, Type::TEXT),
+                    (&change, Type::TEXT),
+                    (&hash, Type::TEXT),
+                    (&objects, Type::TEXT),
+                    (&parse_error, Type::TEXT),
+                ],
+            ).await.map_err(format_pg_error).map_err(|e| {
+                if let Some(p) = parse_error.as_ref().filter(|p| e.contains(p.as_str())) {
+                    p.clone()
+                } else if e.contains("projection reducer did not create an object") {
+                    "projection reducer did not create an object".into()
+                } else {
+                    e
+                }
+            })?;
+            let [row] = rows.as_slice() else {
+                return Err("missing auxiliary receipt".into());
+            };
+            let outcome: String = row.try_get(0).map_err(|_| "invalid auxiliary receipt")?;
+            match outcome.as_str() {
+                "imported" | "updated" | "moved" => {
+                    if let Some(series) = series {
+                        series.apply_exceptions(&mut tx, id, mailbox, &op).await?;
+                    }
+                }
+                "replay" | "unchanged" | "deleted" => {}
+                _ => return Err("unknown auxiliary receipt".into()),
+            }
+            Ok(outcome)
+        }.await;
+        Db::finish(tx, result).await
     }
     async fn import_ics(
         &self,

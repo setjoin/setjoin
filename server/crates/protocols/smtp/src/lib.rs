@@ -44,6 +44,8 @@ pub mod mta_sts_policy_guard;
 mod oauth;
 pub mod outbound;
 pub mod pipelining_sync_guard;
+pub mod proxy_address_lookup;
+pub mod proxy_rcpt;
 pub mod queue_fairness_plan;
 pub mod rcpt_domain_relay_guard;
 pub mod rcpt_limit_window_guard;
@@ -209,6 +211,7 @@ struct Effective {
     features: DeliveryFeatures,
 }
 pub struct Server {
+    proxy_routes: Option<Arc<proxy_rcpt::InboundRoutes>>,
     auth: Option<mail_auth::MailAuth>,
     greylisting: bool,
     max_connections: usize,
@@ -227,6 +230,7 @@ pub struct Server {
 impl Default for Server {
     fn default() -> Self {
         Self {
+            proxy_routes: None,
             auth: None,
             db: None,
             greylisting: false,
@@ -245,6 +249,22 @@ impl Default for Server {
     }
 }
 impl Server {
+    /// Opt into Exchange routing on a single-tenant inbound listener. The host
+    /// maps tenant and recipient IDs to domain and user IDs respectively.
+    /// Return None on revocation or when live configuration is unavailable.
+    /// Relay and legacy database fallback are both disabled in this mode.
+    pub fn with_proxy_routing(
+        mut self,
+        router: proxy_rcpt::ProxyRcptRouter<'static>,
+        current: impl Fn() -> Option<proxy_rcpt::Binding> + Send + Sync + 'static,
+    ) -> Self {
+        self.proxy_routes = Some(Arc::new(proxy_rcpt::InboundRoutes {
+            router,
+            current: Box::new(current),
+        }));
+        self
+    }
+
     pub fn with_inbound_config(mut self, config: inbound::Config) -> Self {
         self.inbound = inbound::Pipeline::new(config);
         self
@@ -595,8 +615,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     phase = Phase::Rcpt;
                     if envelope.to.len() >= 1000 {
                         "452 Too many recipients\r\n"
-                    } else if let Ok(recipient) = envelope.rcpt(arg) {
-                        let known = recipient_exists(&server, &recipient.address).await;
+                    } else if let Ok(mut recipient) = envelope.rcpt(arg) {
+                        let known = recipient_exists(&server, &mut recipient.address).await;
                         if known == Lookup::Failed {
                             // A lookup outage must be retried, never bounced (#488).
                             "451 4.3.0 Temporary lookup failure, please try again later\r\n"
@@ -684,6 +704,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     Err(ref error) => error.as_str(),
                     Ok(mail) => {
                         let service = delivery::Delivery {
+                            proxy_routes: server.proxy_routes.clone(),
                             auth: eff.auth.clone(),
                             flags: server.flags.clone(),
                             inbound: server.inbound.clone(),
@@ -813,7 +834,23 @@ enum Lookup {
     /// The database could not answer: neither a yes nor a no.
     Failed,
 }
-async fn recipient_exists(server: &Server, addr: &str) -> Lookup {
+async fn recipient_exists(server: &Server, recipient: &mut String) -> Lookup {
+    if let Some(routes) = &server.proxy_routes {
+        let (owner, primary) = match routes.local(recipient) {
+            Ok(hit) => hit,
+            Err(error) => return error,
+        };
+        let Some(db) = &server.db else {
+            return Lookup::Failed;
+        };
+        if let Err(error) = routes.mailbox(db, owner, primary).await {
+            return error;
+        }
+        // Rewrite only the address. Keep DSN parameters tied to this RCPT.
+        *recipient = primary.to_owned();
+        return Lookup::Found;
+    }
+    let addr = recipient.as_str();
     let Some(db) = &server.db else {
         return Lookup::Missing;
     };

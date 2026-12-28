@@ -41,6 +41,72 @@ optional primary MailboxPrincipal via `authorize_basic_member` and TxFactory.
   the limit. The listener does not implement continuation cookies. Truncation
   returns SizeLimitExceeded and no paging response control.
 
+## Address book policies (EX13-18 Stage B, #1566)
+
+[`LdapAbpGalGuard`](src/ldap_abp_gal_guard.rs) confines queued GAL searches
+and base-object probes using the in-memory [`AbpFilter`](src/abp_filter.rs).
+The listener does not invoke these adapters yet. For each operation the host
+must resolve the bound user's current
+[Stage A segment](../../domains/directory-sync/DOX.md#address-book-segmentation)
+and supply its three list references, authorized directory rows and read
+grants from one snapshot. Stop on missing assignment or resolution failure.
+Populate `Membership` only from successful `filter_gal`, `filter_room_list`
+and `can_view_oab` decisions. Preserve each row's own tenant and ABP.
+Supply a canonical CN or UID leaf DN under a public OU for every `Recipient`,
+including referenced groups. Domain and OU containers can serve as search
+bases only.
+
+Capture the trusted tenant, reader ID, unique bind ID, authentication and
+directory generations, ABP and GAL IDs at enqueue. At dispatch, supply the
+current direct member principal, independently resolved active binding and
+policy, configured domain and authorized root (domain or public OU). Hold the
+snapshot through dispatch. Rotate the directory generation when the root,
+policy, membership, visibility or grants change. Preserve the original binding
+on every authorized entry and group link. A changed binding denies the search.
+Stale or hidden rows and links cannot contribute to matching or projection.
+Group links must stay under the authorized root even outside the search window.
+Pass the decoded LDAP filter unchanged. The guard evaluates assertions as
+data within the authorized set and never builds a textual filter.
+
+Search and base-DN lookup share the public GAL scope guard and attribute ACL.
+Validate the filter, size and time limits and attribute bounds before checking
+the base DN. Violations return `AclError::InvalidRequest` for any base.
+Every result requires the current GAL. Room lists also require a room in the
+assigned list. Offline searches check the publication tenant, policy and book.
+Only groups visible in the selected view contribute to `memberOf` matching
+or projection. Room lists exclude distribution groups, so rooms have no
+`memberOf` in that view. Never fall back to the GAL to resolve those links.
+Apply paging after filtering. The caller and LDAP size limits can lower the
+1,000-entry cap. Treat an invisible DN like an absent DN, with no matched DN,
+referral, diagnostic or unscoped retry.
+
+## Exchange proxy attributes (#1554)
+
+The Stage B [adapter](src/proxy_address_attr.rs) exposes
+`setjoin_ldap::ldap_proxy_attributes!(&viewer, &row)` for hosts that link
+[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses).
+Use a bound non-guest `UserPrincipal` and an authorized `Recipient` in the same
+positive tenant. Guests receive `InvalidTenant` even with a matching domain.
+Apply directory visibility, ABP and attribute grants before use.
+This helper does not change the listener's public GAL redaction policy.
+
+The adapter requires a positive recipient ID and accepts up to 128 proxies,
+including opaque ones. Canonical parts use `SMTP` for at most one primary,
+`smtp` for aliases, `X500` for DNs and `SIP` for SIP addresses. It rejects
+duplicates within each namespace, ignoring ASCII case. Primary and alias
+SMTP share one namespace. SMTP and SIP require ASCII mailboxes
+with dotted domains. Directory-sync must decode IMCEAEX aliases to X500
+before projection. Noncanonical known prefixes and raw IMCEAEX mailboxes
+in either SMTP role return `InvalidEntry`.
+
+`matches` supports presence and ASCII case-insensitive equality on the two
+attributes. Evaluate it before `project`, which honors named selectors, the
+empty list, `*`, `1.1` and types-only requests. The selector `1.1` suppresses
+attributes only when used alone. Values sort by primary SMTP,
+SMTP alias, X500 and SIP, then by spelling within each group. Opaque proxies
+are excluded. Decoded IMCEAEX aliases appear as X500 values. Only the current
+DN supplies `legacyExchangeDN`.
+
 ## Admission and cleanup
 
 `ThreatPolicy::Disabled` is the unwired default and `serve` refuses it before
@@ -79,6 +145,10 @@ verified TLS. The client decodes whole messages and checks result types,
 diagnostics, membership, projections, ordering, controls, database effects
 and connection reuse. Each authenticated directory script has a separate
 selector. The suite checks complete, unique input membership.
+
+The [proxy macro tests](../../../bins/setjoind/tests/proxy_address_macros.rs)
+in `setjoind` `suite_misc` use the same database lane to mint a sealed viewer
+and check projection of decoded X500 history.
 
 `oracle/` contains request-only BER stimuli, synthetic credential inputs,
 seed and cleanup SQL. Keep the deliberately different user and mailbox

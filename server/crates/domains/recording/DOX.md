@@ -42,3 +42,26 @@ video duration and included audio duration. Invalid bindings, timing, text or
 totals fail the entire check. The validator follows the
 [offline courseware](../../presentation-format/DOX.md#offline-courseware-1147-d17)
 timeline and limits. It grants no access and performs no capture or encoding.
+
+## Controlled meeting recap and recording access (#1194, G24 Stage B)
+
+Use one [RecapAccessGuard](src/recap_access_guard.rs) per authenticated archive
+session. Serialize revocation with every read and chunk. Resolve committed
+membership, the scoped grant, retention, consent, holds and current artifact
+under one fence held through delivery. Advance participant generations on
+removal and re-entry and grant generations on permission or policy changes.
+Cancel every delivery on eviction. Re-entry requires a new guard.
+
+Playback and transcript reads have separate grants. A recap also needs its own
+grant, AI consent, tenant approval for the processor and location, and live
+read access to every cited source. Recording downloads and transcript exports
+each require their own grant, source access, host or organizer status and DLP
+clearance. Ownership confers no permission. Active or unknown holds block all
+operations. Stop at the earliest applicable exclusive Unix-second deadline.
+Hold release preserves the original retention deadlines.
+
+Reserve a fresh nonce for each rendition. Bind the source digest to its exact
+version and citations. Independently verify the delivered bytes, extracted
+watermark and stored manifest against the live inventory. These SHA-256
+commitments rely on authenticated evidence. The guard performs no I/O,
+rendering or session cancellation and enables no endpoint or feature.

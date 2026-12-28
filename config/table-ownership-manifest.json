@@ -152,6 +152,13 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "accepted_domains": {
+      "owner": "platform",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "access_review_campaigns": {
       "owner": "admin-identity",
       "security_class": "org_global",
@@ -162,6 +169,28 @@
       "owner": "admin-identity",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "address_book_lists": {
+      "owner": "directory-sync",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "address_book_policies": {
+      "owner": "directory-sync",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "address_book_policy_assignments": {
+      "owner": "directory-sync",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
       "read_contracts": []
     },
     "addressbooks": {
@@ -1010,6 +1039,13 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "coexistence_connectors": {
+      "owner": "platform",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "common_passwords": {
       "owner": "identity",
       "security_class": "system_only",
@@ -1584,6 +1620,14 @@
       "owner": "admin-identity",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "eas_device_partnerships": {
+      "owner": "devices",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "tenant_column": "tenant_id",
       "read_contracts": []
     },
     "ediscovery_cases": {
@@ -2307,10 +2351,31 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "journaling_dead_letter": {
+      "owner": "compliance",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "journaling_envelopes": {
+      "owner": "compliance",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "journaling_policies": {
       "owner": "compliance",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "journaling_rules": {
+      "owner": "compliance",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
       "read_contracts": []
     },
     "link_protect_audit": {
@@ -2557,6 +2622,13 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "mailbox_proxy_addresses": {
+      "owner": "directory-sync",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "read_contracts": []
+    },
     "mailbox_purge_requests": {
       "owner": "mailboxes",
       "security_class": "mailbox_scoped",
@@ -2659,6 +2731,22 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
+    "mapi_ics_conflicts": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "mapi_ics_watermarks": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
       "read_contracts": []
     },
     "mdm_device_state": {

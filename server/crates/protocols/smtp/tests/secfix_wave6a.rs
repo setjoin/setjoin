@@ -200,6 +200,128 @@ async fn multi_recipient_data_rolls_back_atomically_on_failure() {
 }
 
 #[tokio::test]
+async fn proxy_rcpt_rewrites_only_authorized_recipients_and_rechecks_at_data() {
+    use crate::smtp_peer::Peer;
+    use futures_util::FutureExt;
+    use setjoin_contracts::ids::Generation;
+    use setjoin_smtp::accepted_domains::{AcceptedDomain, DomainKind};
+    use setjoin_smtp::accepted_domains_router::{AcceptedDomainsRouter, DomainRule};
+    use setjoin_smtp::proxy_address_lookup::ProxyAddressLookup;
+    use setjoin_smtp::proxy_rcpt::{Binding, ProxyRcptRouter};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const BINDING: Binding = Binding {
+        tenant_id: 9348001,
+        listener_id: 1,
+        generation: Generation(2),
+    };
+    const RULES: &[DomainRule<'static>] = &[DomainRule {
+        domain: AcceptedDomain {
+            tenant_id: BINDING.tenant_id,
+            pattern: "smtp1.test",
+            kind: DomainKind::Authoritative,
+            connector_id: None,
+        },
+        enabled: true,
+    }];
+    const PRIMARY: &str = "alice@smtp1.test";
+    const DN: &str = "IMCEAEX-_cn=Old+20Alice@smtp1.test";
+    let entries = [("SMTP", PRIMARY), ("smtp", "sales@smtp1.test")];
+    let rows = [(
+        BINDING.tenant_id,
+        9348011,
+        Some(PRIMARY),
+        entries.into_iter(),
+    )];
+    let lookup = ProxyAddressLookup::build(BINDING.tenant_id, rows.into_iter(), || {
+        Ok(|_, target: &str| Ok(target.eq_ignore_ascii_case(DN).then_some(9348011)))
+    })
+    .unwrap();
+    let router =
+        ProxyRcptRouter::new(BINDING, AcceptedDomainsRouter::new(RULES, &[]), lookup).unwrap();
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("smtp-proxy-rcpt").expect("requires test database");
+    let owner = fresh(&db).await;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let live = Arc::new(AtomicBool::new(true));
+    let current = live.clone();
+    let server = setjoin_smtp::Server::new()
+        .with_proxy_routing(router, move || {
+            current.load(Ordering::SeqCst).then_some(BINDING)
+        })
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
+        .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut peer = Peer::connect(addr).await;
+        peer.reply(220, "mailserver ESMTP").await;
+        peer.send(b"EHLO peer.test\r\nMAIL FROM:<>\r\n").await;
+        peer.ehlo(None).await;
+        peer.reply(250, "OK").await;
+        for denied in [
+            "alias@smtp1.test",
+            "bob@smtp1-other.test",
+            "IMCEAEX-_cn=Old+20Alice@smtp1-catch.test",
+            "IMCEAEX-_cn=+41lice@smtp1.test",
+        ] {
+            peer.send(format!("RCPT TO:<{denied}>\r\n").as_bytes())
+                .await;
+            peer.reply(550, "No such user here").await;
+        }
+        for (target, revoke) in [(DN, false), ("sales@smtp1.test", true)] {
+            if revoke {
+                peer.send(b"MAIL FROM:<>\r\n").await;
+                peer.reply(250, "OK").await;
+            }
+            peer.send(format!("RCPT TO:<{target}>\r\n").as_bytes())
+                .await;
+            peer.reply(250, "OK").await;
+            live.store(!revoke, Ordering::SeqCst);
+            peer.send(b"DATA\r\n").await;
+            peer.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
+                .await;
+            let msg = format!(
+                "From: peer@remote.test\r\nTo: {target}\r\nMessage-ID: <{revoke}@remote.test>\r\n\
+                 Subject: proxy test\r\n\r\nbody\r\n.\r\n"
+            );
+            peer.send(msg.as_bytes()).await;
+            if revoke {
+                peer.reply(451, "4.3.0 Temporary failure, please try again later")
+                    .await;
+            } else {
+                peer.reply(250, "OK").await;
+            }
+        }
+        peer.send(b"QUIT\r\n").await;
+        peer.reply(221, "Bye").await;
+        let row = owner
+            .query_one(
+                "SELECT mailbox_id, message_id FROM messages \
+             WHERE mailbox_id BETWEEN 9348021 AND 9348023",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 9348021);
+        assert_eq!(row.get::<_, String>(1), "<false@remote.test>");
+    })
+    .catch_unwind()
+    .await;
+    let stopped = stop.send(true);
+    let joined = task.await;
+    cleanup(&owner).await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+    stopped.unwrap();
+    joined.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn inbound_bdat_requires_admission_and_preserves_the_complete_message() {
     use crate::smtp_peer::Peer;
     let _serial = SERIAL.lock().await;

@@ -70,7 +70,7 @@ pub struct PrintPage {
 }
 
 impl PageSetup {
-    fn printable(self) -> Result<Rect<f64>, PlanError> {
+    pub(crate) fn printable(self) -> Result<Rect<f64>, PlanError> {
         let span = |side: f64, start: f64, end: f64| {
             if !side.is_finite() || side <= 0.0 || side > MAX_PAGE_SIDE_PT {
                 return Err(PlanError::InvalidPage);

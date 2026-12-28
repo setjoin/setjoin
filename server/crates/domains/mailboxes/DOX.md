@@ -131,6 +131,22 @@ Provider tests isolate all external dependencies.
   Consent derives `redirect_uri` from `HOSTNAME`, escapes the client ID,
   and sets `m365_oauth_state`. Executable startup tests exercise route selection.
 
+## OneDrive and Teams migration preflight (H02–H04 Stage B)
+
+[`migration_preflight::verify`](src/migration_preflight.rs) requires a direct
+job owner with global `mail.pipeline`. Pin the tenant, owner, generation and
+immutable manifest ID independently. Supply approved identity pairs and a
+complete inventory with stable positive IDs, unique per workload. Bind each
+Stage A observation to the original item and source owner. A missing, extra,
+duplicate or mismatched row rejects the entire report.
+
+Use bare ASCII dot-atom addresses with a dotted DNS domain and an alphabetic
+suffix of at least two letters. Comparison folds case and preserves dots and
+tags. Only one pair can claim an address. Only tombstones and verified empty
+histories qualify for skips. Unmapped owners cannot yield eligible items.
+Review every skipped or unmigratable row before cutover. This offline
+accounting step makes no writes or access grants.
+
 ## Journey 7 cutover reconciliation
 
 [`cutover_reconcile`](src/cutover_reconcile.rs) checks Exchange-GA-3 (#1531)

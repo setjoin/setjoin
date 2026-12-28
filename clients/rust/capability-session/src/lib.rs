@@ -2,6 +2,14 @@
 //!
 //! The session owns the security guard and the lazily-created offline engine.
 //! Runtime adapters supply paths and marshal errors; keys never cross this API.
+//! Token-bound callers use [`CapabilitySession::open_scoped_keystore`] and
+//! present the original [`SessionScope`] on each borrow.
+
+#![forbid(unsafe_code)]
+
+mod epoch;
+
+pub use epoch::SessionScope;
 
 use guard_core::GuardCore;
 use offline_core::OfflineCore;
@@ -32,6 +40,7 @@ const RETIRED_WITNESSES: &str = "continuity-token:";
 
 #[derive(Default)]
 pub struct CapabilitySession {
+    fence: epoch::SessionFence,
     guard: Option<Arc<GuardCore>>,
     offline: Option<Arc<OfflineCore>>,
 }
@@ -46,14 +55,24 @@ impl CapabilitySession {
         store: &dyn guard_core::SecureStore,
         reason: &str,
     ) -> Result<bool, SessionError> {
-        self.offline = None;
-        self.guard = None;
+        self.retire();
+        if self.fence.is_scoped() {
+            return Err(SessionError::Locked);
+        }
+        self.guard = Some(Self::unlock(db_path, store, reason)?);
+        Ok(true)
+    }
+
+    fn unlock(
+        db_path: String,
+        store: &dyn guard_core::SecureStore,
+        reason: &str,
+    ) -> Result<Arc<GuardCore>, SessionError> {
         let core = GuardCore::new_with_keystore(db_path, store, reason)?;
         // Independent stores may be interrupted between unlock and mail open.
         // Retrying this one statement does not depend on a mail version marker.
         core.meta_retire(RETIRED_DEVICE_KEY, RETIRED_WITNESSES)?;
-        self.guard = Some(core);
-        Ok(true)
+        Ok(core)
     }
 
     /// Open or provision the vault using the platform OS keystore (Model M).
@@ -65,30 +84,38 @@ impl CapabilitySession {
         )
     }
 
+    /// Availability to unscoped callers. Scoped access always requires a fresh check.
     pub fn is_unlocked(&self) -> bool {
-        self.guard.is_some()
+        !self.fence.is_scoped() && self.guard.is_some()
     }
 
     /// Trusted native capabilities such as TOTP, push, and MAM may borrow the
     /// guard without receiving any key material.
     pub fn guard_core(&self) -> Result<Arc<GuardCore>, SessionError> {
-        self.guard.clone().ok_or(SessionError::Locked)
+        self.guard_core_if_unlocked().ok_or(SessionError::Locked)
     }
 
     /// Null form used only by operations whose established locked contract is
     /// an absent result rather than an exception.
     pub fn guard_core_if_unlocked(&self) -> Option<Arc<GuardCore>> {
-        self.guard.clone()
+        self.guard
+            .as_ref()
+            .filter(|_| !self.fence.is_scoped())
+            .cloned()
     }
 
     pub fn offline_core(&mut self) -> Result<Arc<OfflineCore>, SessionError> {
-        if let Some(core) = &self.offline {
-            return Ok(core.clone());
+        if self.fence.is_scoped() {
+            return Err(SessionError::Locked);
         }
-        let guard = self.guard_core()?;
-        let core = OfflineCore::for_shell(guard);
-        self.offline = Some(core.clone());
-        Ok(core)
+        self.cached_offline().cloned()
+    }
+
+    fn cached_offline(&mut self) -> Result<&Arc<OfflineCore>, SessionError> {
+        let guard = self.guard.as_ref().ok_or(SessionError::Locked)?;
+        Ok(self
+            .offline
+            .get_or_insert_with(|| OfflineCore::for_shell(guard.clone())))
     }
 
     pub fn secure_get(&self, key: String) -> Result<Option<String>, SessionError> {

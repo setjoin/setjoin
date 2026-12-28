@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-use setjoin_boot::{run_for_subsystems, HostConfig, Subsystems};
-use setjoin_pg::rls_preflight::DsnRoleSummary;
+use setjoin_boot::{run, run_for_subsystems, HostConfig, Subsystems};
 use std::process::Command;
 
 const APP: &str = "postgresql://setjoin_app@db.example.org/mail";
+const DIRECT: &str = "postgresql://listener@db.example.org/mail";
 const WORKER: &str = "postgresql://setjoin_worker@db.example.org/mail";
 
 fn config(settings: &[(&str, &str)]) -> HostConfig {
@@ -18,7 +18,11 @@ fn config(settings: &[(&str, &str)]) -> HostConfig {
 #[test]
 fn required_settings_follow_the_selected_subsystems() {
     assert_eq!(config(&[]).validate().unwrap_err(), "DB_DSN is required");
-    let host = config(&[("DB_DSN", APP), ("DB_WORKER_DSN", WORKER)]);
+    let host = config(&[
+        ("DB_DSN", APP),
+        ("DB_DIRECT_DSN", DIRECT),
+        ("DB_WORKER_DSN", WORKER),
+    ]);
     for selection in ["http", "workers", "http,workers"] {
         assert_eq!(
             host.validate_for(Subsystems::parse(selection).unwrap())
@@ -34,6 +38,7 @@ fn required_settings_follow_the_selected_subsystems() {
     let key = "x".repeat(32);
     config(&[
         ("DB_DSN", APP),
+        ("DB_DIRECT_DSN", DIRECT),
         ("DB_WORKER_DSN", WORKER),
         ("JWT_SECRET", &key),
     ])
@@ -79,6 +84,7 @@ fn external_imap_requires_both_tls_settings() {
     let protocols = Subsystems::parse("--subsystems=protocols").unwrap();
     let mut settings = vec![
         ("DB_DSN", APP),
+        ("DB_DIRECT_DSN", DIRECT),
         ("DB_WORKER_DSN", WORKER),
         ("IMAP_ADDR", "192.0.2.10:143"),
         ("SMTP_SUBMISSION_ADDR", ""),
@@ -97,115 +103,141 @@ fn external_imap_requires_both_tls_settings() {
 }
 
 #[test]
-fn worker_fallback_and_alternate_dsn_spelling_do_not_separate_roles() {
-    for (worker, distinct) in [
-        (None, false),
+fn legacy_edge_validation_does_not_require_stage_b_dsns() {
+    let host = config(&[
+        ("DB_DSN", APP),
+        ("CRYPTO_ALGORITHM_PROFILE", "smx"),
+        ("MINIO_ACCESS_KEY", "access"),
+        ("MINIO_SECRET_KEY", "secret"),
+    ]);
+    host.validate_for(Subsystems::parse("http,workers").unwrap())
+        .unwrap();
+    assert!(host.validate_credentials(true).is_err());
+    assert_eq!(
+        host.validate_runtime_dsns(),
+        Err("DB_DIRECT_DSN is required")
+    );
+}
+
+#[test]
+fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
+    let host = config(&[("DB_DSN", APP)]);
+    for key in ["db.direct_dsn", "db.worker_dsn", "db.owner_dsn"] {
+        assert_eq!(host.string(key), "");
+    }
+    assert_eq!(
+        host.validate_runtime_dsns().unwrap_err(),
+        "DB_DIRECT_DSN is required"
+    );
+    let yaml = format!("db:\n  dsn: '{APP}'\n  direct_dsn: '{DIRECT}'\n  worker_dsn: '{WORKER}'\n");
+    let host = HostConfig::parse_ordered(&yaml, &[]).unwrap();
+    assert!(host.validate_runtime_dsns().is_ok());
+    for (key, value) in [
+        ("DB_OWNER_DSN", ""),
+        ("DB_OWNER_DSN", "user=operator"),
+        ("DB_DIRECT_DSN", APP),
         (
-            Some("host=worker.example.org user=setjoin_app dbname=mail"),
-            false,
+            "DB_WORKER_DSN",
+            "host=worker.example.org user=setjoin_app dbname=mail",
         ),
-        (Some(WORKER), true),
+        ("DB_WORKER_DSN", ""),
     ] {
-        let mut settings = vec![("DB_DSN", APP)];
-        if let Some(dsn) = worker {
-            settings.push(("DB_WORKER_DSN", dsn));
+        let settings = HostConfig::parse_ordered(&yaml, &[(key.into(), value.into())]).unwrap();
+        assert!(settings.validate_runtime_dsns().is_err());
+    }
+    let owner = HostConfig::parse_ordered(&format!("{yaml}  owner_dsn: null\n"), &[]).unwrap();
+    assert!(owner.validate_runtime_dsns().is_err());
+    let owner_only = config(&[("DB_OWNER_DSN", ""), ("DB_DSN", "")]);
+    assert_eq!(
+        owner_only.validate_runtime_dsns(),
+        Err("DB_OWNER_DSN must be absent from runtime units")
+    );
+}
+
+// Re-execute just this test so parallel tests never share a changed environment.
+const CHILD: &str = "SETJOIN_BOOT_REFUSAL_CHILD";
+
+#[tokio::test]
+async fn invalid_runtime_settings_refuse_before_io_without_echoing_input() {
+    if std::env::var_os(CHILD).is_some() {
+        let err = run().await.unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert!(!format!("{err:?}").contains("example.org"));
+        return;
+    }
+    for (name, value, expected) in [
+        (
+            "DB_OWNER_DSN",
+            Some(""),
+            "DB_OWNER_DSN must be absent from runtime units",
+        ),
+        (
+            "DB_OWNER_DSN",
+            Some("user=operator"),
+            "DB_OWNER_DSN must be absent from runtime units",
+        ),
+        ("DB_WORKER_DSN", None, "DB_WORKER_DSN is required"),
+        ("DB_DIRECT_DSN", None, "DB_DIRECT_DSN is required"),
+        (
+            "DB_DIRECT_DSN",
+            Some(APP),
+            "DB_DSN and DB_DIRECT_DSN must be distinct",
+        ),
+        (
+            "DB_DSN",
+            Some("postgresql://app@db.example.org:invalid/mail"),
+            "database pool failed",
+        ),
+    ] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "invalid_runtime_settings_refuse_before_io_without_echoing_input",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("DB_DSN", APP)
+            .env("DB_DIRECT_DSN", DIRECT)
+            .env("DB_WORKER_DSN", WORKER);
+        if let Some(value) = value {
+            child.env(name, value);
+        } else {
+            child.env_remove(name);
         }
-        let host = config(&settings);
-        let roles = DsnRoleSummary::from_dsns(
-            Some(&host.string("db.dsn")),
-            Some(&host.string("db.worker_dsn")),
-            None,
-        );
-        assert_eq!(roles.app_role.as_deref(), Some("setjoin_app"));
-        assert_eq!(
-            roles.worker_role.as_deref(),
-            Some(if distinct {
-                "setjoin_worker"
-            } else {
-                "setjoin_app"
-            })
-        );
-        assert_eq!(roles.distinct_roles, distinct);
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "child failed for {name}");
+        let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(event, serde_json::json!({"level":"ERROR","msg":expected}));
     }
 }
 
-// Boot reads process-wide settings. Re-execute only the selected Rust test so
-// parallel tests never inherit its DSNs or mutate the caller's environment.
-const CHILD: &str = "SETJOIN_BOOT_REFUSAL_CHILD";
-
-fn boot_log(test: &str, dsn: &str) -> String {
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env_clear()
-        .env(CHILD, "1")
-        .env("DB_DSN", dsn)
-        .env("DB_OWNER_DSN", dsn)
-        .output()
-        .expect("run isolated boot test");
-    assert!(output.status.success(), "{test} failed in child process");
-    String::from_utf8(output.stderr).unwrap()
-}
-
 #[tokio::test]
-async fn malformed_dsn_refuses_boot_without_echoing_input() {
-    const BAD: &str = "postgresql://setjoin_app@db.example.org:invalid/mail";
+async fn legacy_worker_boot_reaches_request_pool_without_direct_dsn() {
+    const NAME: &str = "legacy_worker_boot_reaches_request_pool_without_direct_dsn";
     if std::env::var_os(CHILD).is_some() {
         let err = run_for_subsystems(Subsystems::parse("workers").unwrap(), true)
             .await
             .unwrap_err();
         assert_eq!(err.exit_code, 1);
-        assert_eq!(err.to_string(), "database pool failed");
+        assert_eq!(err.message, "database pool failed");
         return;
     }
-    let log = boot_log("malformed_dsn_refuses_boot_without_echoing_input", BAD);
-    assert!(!log.contains("db.example.org"));
-    let event: serde_json::Value = serde_json::from_str(&log).unwrap();
-    assert_eq!(event["level"], "ERROR");
-    assert_eq!(event["msg"], "database pool failed");
-}
-
-#[tokio::test]
-async fn missing_worker_and_shared_owner_refuse_boot() {
-    if std::env::var_os(CHILD).is_some() {
-        // Protocols run the RLS checks without worker recovery or owner DDL.
-        let err = run_for_subsystems(Subsystems::parse("protocols").unwrap(), true)
-            .await
-            .unwrap_err();
-        assert_eq!(err.exit_code, 1);
-        assert_eq!(
-            err.message,
-            "native-RLS boot check FAILED — refusing to start"
-        );
-        return;
-    }
-    let Some(dsn) = std::env::var("TEST_DB_DSN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    else {
-        assert!(
-            !matches!(std::env::var("REQUIRE_DB").as_deref(), Ok("1" | "true")),
-            "TEST_DB_DSN is required for the boot role check"
-        );
-        std::io::Write::write_all(
-            &mut std::io::stderr(),
-            b"CONFORMANCE-SKIP (reason=no-db case=boot_config_failclosed_e2e) missing TEST_DB_DSN\n",
-        )
+    // A malformed request URI stops before any network or owner connection.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env_clear()
+        .env(CHILD, "1")
+        .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+        .env("DB_WORKER_DSN", WORKER)
+        .env("DB_OWNER_DSN", "user=operator")
+        .output()
         .unwrap();
-        return;
-    };
-    let log = boot_log("missing_worker_and_shared_owner_refuse_boot", &dsn);
-    for key in ["DB_WORKER_DSN", "DB_OWNER_DSN"] {
-        let prefix = format!("native-RLS boot check: DB_DSN and {key} share role ");
-        assert!(
-            log.lines().any(|line| {
-                serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
-                    event["level"] == "ERROR"
-                        && event["msg"]
-                            .as_str()
-                            .is_some_and(|msg| msg.starts_with(&prefix))
-                })
-            }),
-            "missing role collision diagnostic for {key}"
-        );
-    }
+    assert!(output.status.success());
+    let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        event,
+        serde_json::json!({"level":"ERROR","msg":"database pool failed"})
+    );
 }

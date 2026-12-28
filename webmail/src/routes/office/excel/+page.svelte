@@ -2,8 +2,11 @@
 
 <script module lang="ts">
 	import { SvelteMap } from 'svelte/reactivity';
-	import { displayCell, parseCellReference, type XlsxCell, type XlsxSheet } from '$lib/office/xlsxGridStore.svelte';
+	import {
+		displayCell, parseCellReference, type CalculationMode, type XlsxCell, type XlsxSheet
+	} from '$lib/office/xlsxGridStore.svelte';
 	import type { XlsxEntry } from '$lib/components/office/XlsxStructuredTablePanel.svelte';
+	import { compatibility, overwriteBlock, readProtection, validPart } from '../compatibility';
 
 	function positiveId(values: string[]) {
 		if (values.length !== 1 || !/^[1-9]\d{0,15}$/.test(values[0])) return null;
@@ -40,7 +43,7 @@
 		const directory = u32(end + 16);
 		requireValid(count <= 128 && count === u16(end + 8) && directory + u32(end + 12) === end);
 		const decoder = new TextDecoder('utf-8', { fatal: true });
-		const parts = new SvelteMap<string, { start: number; size: number; length: number; method: number }>();
+		const parts = new SvelteMap<string, { start: number; size: number; length: number; method: number; crc: number }>();
 		let offset = directory;
 		let remaining = 3 * limit;
 		for (let i = 0; i < count; i++) {
@@ -55,7 +58,7 @@
 				!(u16(offset + 8) & 1) && (method === 0 || method === 8) && method === u16(local + 8) &&
 				start + size <= directory && length <= limit && length <= remaining && !parts.has(name) &&
 				name === decoder.decode(bytes.subarray(local + 30, local + 30 + u16(local + 26))));
-			parts.set(name, { start, size, length, method });
+			parts.set(name, { start, size, length, method, crc: u32(offset + 16) });
 			remaining -= length;
 			offset = nameEnd + u16(offset + 30) + u16(offset + 32);
 		}
@@ -85,28 +88,93 @@
 				}
 				requireValid(written === length);
 			}
-			requireValid(data.length === length);
+			requireValid(data.length === length && validPart(data, part.crc));
 			const text = decoder.decode(data);
 			requireValid(!/<!DOCTYPE|<!ENTITY/i.test(text));
 			const doc = new DOMParser().parseFromString(text, 'application/xml');
 			requireValid(doc.documentElement.localName === root && !doc.querySelector('parsererror'));
 			return doc;
 		}
-		return { xml, hasSharedStrings: parts.has('xl/sharedStrings.xml') };
+		return { xml, parts };
 	}
 
+	// Anything outside the plain grid profile stays preview-only, even when the
+	// native engine can return recalculated bytes for it.
+	const spreadsheet = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+	const relationships = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+	const workbookTags = ['fileVersion', 'workbookPr', 'bookViews', 'sheets', 'definedNames', 'calcPr'];
+	const sheetTags = ['sheetPr', 'dimension', 'sheetViews', 'sheetFormatPr', 'cols', 'sheetData',
+		'mergeCells', 'printOptions', 'pageMargins', 'pageSetup', 'headerFooter'];
+
+	function unsupportedObjects(doc: Document, tags: string[]) {
+		for (const child of doc.documentElement.children) {
+			// Some writers emit an empty marker even without workbook restrictions.
+			if (doc.documentElement.localName === 'workbook' && child.localName === 'workbookProtection' &&
+				!child.hasAttributes() && !child.hasChildNodes()) continue;
+			if (!tags.includes(child.localName)) return true;
+		}
+		for (const node of doc.getElementsByTagName('*')) {
+			if (node.namespaceURI !== spreadsheet ||
+				['extLst', 'oleObject', 'drawing', 'control', 'picture'].includes(node.localName)) return true;
+		}
+		return false;
+	}
+
+	class UnreadableWorkbook extends Error {}
+
 	async function previewWorkbook(content: string, signal: AbortSignal) {
-		const { xml, hasSharedStrings } = workbookParts(content);
+		try {
+			return await readWorkbook(content, signal);
+		} catch {
+			signal.throwIfAborted();
+			throw new UnreadableWorkbook();
+		}
+	}
+
+	async function readWorkbook(content: string, signal: AbortSignal) {
+		const { xml, parts } = workbookParts(content);
 		const workbook = await xml('xl/workbook.xml', 'workbook');
 		const links = await xml('xl/_rels/workbook.xml.rels', 'Relationships');
-		const strings = hasSharedStrings
+		const types = await xml('[Content_Types].xml', 'Types');
+		const rootLinks = await xml('_rels/.rels', 'Relationships');
+		const ids = new SvelteMap<string, Element>();
+		const contentTypes = Array.from(types.documentElement.children);
+		const mainType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml';
+		const main = contentTypes.filter(item => item.getAttribute('PartName') === '/xl/workbook.xml');
+		const roots = Array.from(rootLinks.documentElement.children);
+		const documents = roots.filter(link => link.getAttribute('Type') === relationships + 'officeDocument');
+		requireValid(documents.length === 1 && documents[0].getAttribute('Target')?.replace(/^\//, '') === 'xl/workbook.xml' &&
+			main.length === 1 && main[0].getAttribute('ContentType'));
+		let unsupported = unsupportedObjects(workbook, workbookTags) ||
+			main[0].getAttribute('ContentType') !== mainType ||
+			contentTypes.some(item => /macroEnabled|vbaProject|oleObject|activeX/i.test(item.getAttribute('ContentType') ?? '')) ||
+			roots.some(item => (item.getAttribute('TargetMode') ?? 'Internal') !== 'Internal');
+		for (const link of links.documentElement.children) {
+			const id = link.getAttribute('Id');
+			const target = link.getAttribute('Target')?.replace(/^\/xl\//, '');
+			requireValid(link.localName === 'Relationship' && id && !ids.has(id) && target);
+			ids.set(id, link);
+			const kind = link.getAttribute('Type');
+			if (!['worksheet', 'styles', 'theme', 'sharedStrings'].some(type => kind === relationships + type) ||
+				(link.getAttribute('TargetMode') ?? 'Internal') !== 'Internal' || !parts.has('xl/' + target)) unsupported = true;
+		}
+		const strings = parts.has('xl/sharedStrings.xml')
 			? Array.from((await xml('xl/sharedStrings.xml', 'sst')).querySelectorAll('si'), item => item.textContent)
 			: [];
 		const sheets: XlsxSheet[] = [];
 		const errors: string[] = [];
 		const names: XlsxEntry[] = [];
+		let printArea = false;
+		const calc = workbook.querySelector('calcPr');
+		const enabled = (key: string) => ['1', 'true'].includes(calc?.getAttribute(key) ?? '');
+		const mode = calc?.getAttribute('calcMode') ?? 'auto';
+		requireValid(['manual', 'auto', 'autoNoTable'].includes(mode));
+		const calculationMode: CalculationMode = mode === 'manual' ? 'manual' : enabled('iterate') ? 'iterative' : 'auto';
+		let needsRecalc = mode !== 'auto' || enabled('fullCalcOnLoad') || enabled('forceFullCalc') ||
+			['0', 'false'].includes(calc?.getAttribute('calcCompleted') ?? '');
 		for (const item of workbook.querySelectorAll('definedNames > definedName')) {
 			const name = item.getAttribute('name');
+			if (name?.toLowerCase() === '_xlnm.print_area') printArea = true;
 			if (name && !item.hasAttribute('localSheetId') && item.getAttribute('hidden') !== '1') {
 				names.push({ kind: 'name', name, range: item.textContent, scope: 'workbook' });
 			}
@@ -120,16 +188,20 @@
 			signal.throwIfAborted();
 			const id = tab.getAttribute('r:id');
 			const name = tab.getAttribute('name');
-			const link = Array.from(links.querySelectorAll('Relationship')).find(item => item.getAttribute('Id') === id);
+			const link = ids.get(id ?? '');
 			const target = link?.getAttribute('Target')?.replace(/^\/xl\//, '');
-			requireValid(id && name && target && /^worksheets\/[^/]+\.xml$/.test(target));
+			requireValid(id && name && target && /^worksheets\/[^/]+\.xml$/.test(target) &&
+				link?.getAttribute('Type') === relationships + 'worksheet');
 			const sheet = await xml('xl/' + target, 'worksheet');
+			requireValid(sheet.querySelectorAll('worksheet > sheetData').length === 1);
+			if (unsupportedObjects(sheet, sheetTags)) unsupported = true;
 			const cells: XlsxSheet['cells'] = {};
 			for (const node of sheet.querySelectorAll('sheetData > row > c')) {
 				const address = node.getAttribute('r');
 				requireValid(remaining-- > 0 && address && parseCellReference(address) && !cells[address]);
 				const raw = node.querySelector('v')?.textContent ?? '';
 				const expression = node.querySelector('f')?.textContent;
+				if (expression !== undefined && !raw) needsRecalc = true;
 				const cell: XlsxCell = expression ? { formula: '=' + expression } : {};
 				switch (node.getAttribute('t')) {
 					case 's':
@@ -137,7 +209,10 @@
 						cell.value = strings[Number(raw)];
 						break;
 					case 'inlineStr': cell.value = node.querySelector('is')?.textContent; break;
-					case 'b': cell.value = raw === '1'; break;
+					case 'b':
+						requireValid(['0', '1', 'false', 'true'].includes(raw));
+						cell.value = raw === '1' || raw === 'true';
+						break;
 					case 'e':
 						errors.push(raw);
 						if (raw === '#SPILL!' || raw === '#REF!' || raw === '#DIV/0!' || raw === '#VALUE!') cell.error = raw;
@@ -149,14 +224,25 @@
 							cell.value = Number(raw);
 						}
 						break;
-					default: cell.value = raw;
+					case 'str': case 'd': cell.value = raw; break;
+					default: unsupported = true; cell.value = raw;
 				}
 				cells[address] = cell;
 			}
 			requireValid(!tab.hasAttribute('state') || tab.getAttribute('state') === 'visible');
 			sheets.push({ id, name, cells, active: sheets.length === activeIndex });
 		}
-		return { sheets, errors, names, activeIndex };
+		// Unconsumed parts include embedded binaries, charts and orphan worksheets.
+		for (const [path, root] of Object.entries({
+			'xl/styles.xml': 'styleSheet', 'xl/theme/theme1.xml': 'theme',
+			'docProps/core.xml': 'coreProperties', 'docProps/app.xml': 'Properties'
+		})) {
+			if (parts.has(path)) await xml(path, root);
+		}
+		return {
+			sheets, errors, names, activeIndex, printArea, needsRecalc, calculationMode,
+			unsupported: unsupported || parts.size > 0
+		};
 	}
 </script>
 
@@ -164,7 +250,7 @@
 	import { tick } from 'svelte';
 	import { page } from '$app/state';
 	import Icon from '$lib/components/Icon.svelte';
-	import { Button, Drawer, ListSkeleton } from '$lib/components/ui';
+	import { Badge, Button, Drawer, ListSkeleton } from '$lib/components/ui';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
 	import XlsxGridWorkspace from '$lib/components/office/XlsxGridWorkspace.svelte';
 	import XlsxFormulaBar from '$lib/components/office/XlsxFormulaBar.svelte';
@@ -173,7 +259,7 @@
 	import XlsxStructuredTablePanel from '$lib/components/office/XlsxStructuredTablePanel.svelte';
 	import XlsxPrintExportDialog, { type XlsxPrintOptions } from '$lib/components/office/XlsxPrintExportDialog.svelte';
 	import { getNodesMeta } from '$lib/drive/api';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import {
 		OfficeApiError, openOfficeDocument, recalculateWorkbook, saveOfficeVersion, exportOfficePdf
@@ -183,10 +269,11 @@
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 
 	const fileId = $derived(positiveId(page.url.searchParams.getAll('fileId')));
-	const owner = $derived($sessionResolved && $user && $user.accountType !== 'guest' && !$isGuestSession &&
+	const owner = $derived($sessionResolved && $user?.accountType === 'member' && !$isGuestSession &&
 		$effectiveCaps.enabledApps.includes('drive') ? authIdentity($user) : null);
 	let retry = $state(0);
 	let failure = $state('');
+	let unreadable = $state(false);
 	let busy = $state(false);
 	let panel = $state<'pivot' | 'chart' | 'structure' | 'print' | null>(null);
 	let current = $state.raw<Awaited<ReturnType<typeof openWorkbook>> | null>(null);
@@ -195,13 +282,18 @@
 	let address = $state('A1');
 	const active = $derived(current?.preview.sheets[sheetIndex]);
 	const cell = $derived(active?.cells[address]);
+	const labels = $derived(compatibility[$locale]);
+	const block = $derived(current && overwriteBlock($locale, current.protection,
+		current.preview.unsupported ? 'unsupported' : null));
+	const writable = $derived(!!owner && current?.pin.nodeId === fileId && current?.writable === true &&
+		!current.signal.aborted && block === null);
 
 	async function openWorkbook(nodeId: number, signal: AbortSignal) {
 		const rows = await getNodesMeta([nodeId]);
 		signal.throwIfAborted();
 		const [meta] = rows;
-		if (rows.length !== 1 || meta?.nodeId !== nodeId || meta.kind !== 'file' || meta.deletedAt ||
-			meta.traverseOnly || !Array.isArray(meta.capabilities) || !meta.capabilities.includes('download')) {
+		if (rows.length !== 1 || meta?.nodeId !== nodeId || meta.kind !== 'file' || meta.deletedAt !== null ||
+			meta.traverseOnly !== false || !Array.isArray(meta.capabilities) || !meta.capabilities.includes('download')) {
 			throw new OfficeApiError('revoked');
 		}
 		const versionId = meta.headVersionId;
@@ -212,8 +304,10 @@
 		const opened = await openOfficeDocument(target, signal);
 		signal.throwIfAborted();
 		const preview = await previewWorkbook(opened.contentBase64, signal);
+		const protection = await readProtection(target, signal);
 		return {
-			pin: { ...target, versionToken: opened.versionToken }, title: meta.name, signal, preview,
+			pin: { ...target, versionToken: opened.versionToken }, title: meta.name, signal, preview, protection,
+			recalculated: false,
 			writable: meta.capabilities.includes('modify_content'), content: opened.contentBase64, changed: false
 		};
 	}
@@ -221,6 +315,7 @@
 	function fail(error: unknown) {
 		current = null;
 		panel = null;
+		unreadable = error instanceof UnreadableWorkbook;
 		failure = error instanceof OfficeApiError && error.code === 'revoked' ? 'drive.errors.BZ323'
 			: error instanceof OfficeApiError && error.code === 'conflict' ? 'drive.office.conflict'
 			: error instanceof OfficeApiError && error.code === 'invalid-input' ? 'drive.errors.BZ322'
@@ -233,6 +328,7 @@
 		panel = null;
 		busy = false;
 		failure = '';
+		unreadable = false;
 		sheetIndex = 0;
 		address = 'A1';
 		if (!fileId || !owner) return;
@@ -261,7 +357,7 @@
 
 	async function recalculate() {
 		const book = current;
-		if (!book?.writable || book.changed || busy || book.signal.aborted) return;
+		if (!book || !writable || book.changed || busy || book.signal.aborted) return;
 		busy = true;
 		try {
 			const result = await recalculateWorkbook(book.pin, book.signal);
@@ -270,7 +366,7 @@
 			if (!book.signal.aborted) {
 				sheetIndex = preview.activeIndex;
 				address = 'A1';
-				current = { ...book, preview, content: result.contentBase64,
+				current = { ...book, preview, content: result.contentBase64, recalculated: true,
 					changed: result.contentBase64 !== book.content };
 			}
 		} catch (error) {
@@ -283,23 +379,31 @@
 	// Only the format engine can produce bytes suitable for a new Drive version.
 	async function save(baseVersionId: number) {
 		const book = current;
-		if (!book?.writable || !book.changed || busy || book.pin.versionId !== baseVersionId) {
+		if (!book || !writable || !book.changed || busy || book.signal.aborted || book.pin.versionId !== baseVersionId) {
 			throw new OfficeApiError('invalid-input');
 		}
 		busy = true;
 		try {
 			const { nodeId, family, versionToken } = book.pin;
+			const protection = await readProtection(book.pin, book.signal);
+			book.signal.throwIfAborted();
+			if (current !== book || !writable) throw new OfficeApiError('revoked');
+			if (protection !== 'clear') {
+				current = { ...book, protection };
+				throw new OfficeApiError('invalid-input');
+			}
 			const receipt = await saveOfficeVersion({
 				nodeId, family, baseVersionId, versionToken, contentBase64: book.content
 			}, book.signal);
+			const nextProtection = await readProtection(receipt, book.signal);
 			if (!book.signal.aborted) {
-				current = { ...book, changed: false, pin: { nodeId, family,
+				current = { ...book, changed: false, protection: nextProtection, pin: { nodeId, family,
 					versionId: receipt.versionId, versionToken: receipt.versionToken } };
 				sheetIndex = book.preview.activeIndex;
 				address = 'A1';
 			}
 		} catch (error) {
-			if (!book.signal.aborted) fail(error);
+			if (!book.signal.aborted && current === book) fail(error);
 			throw error;
 		} finally {
 			if (!book.signal.aborted) busy = false;
@@ -372,7 +476,10 @@
 
 {#if !fileId || ($sessionResolved && !owner) || failure}
 	<div class="message">
-		<p role="alert">{t(!fileId ? 'drive.errors.BZ322' : !owner ? 'drive.errors.BZ323' : failure)}</p>
+		<p role="alert">
+			{t(!fileId ? 'drive.errors.BZ322' : !owner ? 'drive.errors.BZ323' : failure)}
+			{#if unreadable}{labels.unreadable} {labels.blocked}{/if}
+		</p>
 		{#if fileId && owner && failure !== 'drive.errors.BZ323'}
 			<Button onclick={() => retry++}>{t('common.retry')}</Button>
 		{/if}
@@ -383,11 +490,17 @@
 	{@const book = current}
 	{@const sheet = active}
 	{#snippet workspace()}
+		<div role="status" class="compatibility">
+			<Badge dot variant="warning" label="MS Compatibility" />
+			{#if block}<strong>{block}</strong>{/if}
+			<span>{book.preview.printArea ? labels.savedArea : labels.print}</span>
+			<span>{book.recalculated && !book.preview.needsRecalc ? labels.recalculated : labels.stale}</span>
+		</div>
 		<div class="tools">
 			{#if book.changed}
 				<span role="status">{t('common.unsaved_title')}</span>
 				<Button variant="secondary" onclick={() => retry++} disabled={busy}>{t('common.unsaved_leave')}</Button>
-			{:else if book.writable}
+			{:else if writable}
 				<Button variant="secondary" onclick={() => void recalculate()} disabled={busy}>
 					<Icon name="RefreshCw" size={16} aria-hidden="true" /> {t('inbox.shared.refresh')}
 				</Button>
@@ -410,14 +523,15 @@
 			readOnly onJump={jump} onCommit={readOnly} />
 		<div role="presentation" bind:this={grid} onfocusin={followSelection} onclick={followSelection}>
 			{#key book.preview}
-				<XlsxGridWorkspace workbookId={String(book.pin.nodeId)} initialSheets={book.preview.sheets} readOnly />
+				<XlsxGridWorkspace workbookId={String(book.pin.nodeId)} initialSheets={book.preview.sheets}
+					calculationMode={book.preview.calculationMode} readOnly />
 			{/key}
 		</div>
 	{/snippet}
 
 	<OfficeWorkspaceShell family="sheet" title={book.title} baseVersionId={book.pin.versionId}
-		revoked={false} readOnly={!book.writable} preview={workspace} children={workspace}
-		onSave={book.writable && book.changed && !busy ? save : undefined} />
+		revoked={false} readOnly={!writable} preview={workspace} children={workspace}
+		onSave={writable && book.changed && !busy ? save : undefined} />
 
 	{#if panel === 'pivot'}
 		{@const headers = Object.keys(sheet.cells).filter(key => /^[A-Z]+1$/.test(key))}
@@ -448,7 +562,7 @@
 {/if}
 
 <style>
-	.message, .tools {
+	.message, .tools, .compatibility {
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
@@ -457,6 +571,12 @@
 		color: var(--text-primary);
 		background: var(--surface-card);
 		border-bottom: 1px solid var(--border-default);
+	}
+
+	.compatibility {
+		background: var(--warning-bg);
+		color: var(--warning-fg);
+		overflow-wrap: anywhere;
 	}
 
 	.message {

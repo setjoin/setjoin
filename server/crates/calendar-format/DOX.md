@@ -5,6 +5,9 @@ duplicate METHOD, requires exact VEVENT markers and takes the first event.
 `split_and_parse` validates the complete byte slice as UTF-8 before splitting
 components. Invalid text returns no events and one error. For valid text it
 retains independent parse results and counts errors by component.
+The public `unfold` helper supplies the logical lines used by `parse_objects`
+and strict EWS validation. It joins space and tab continuations before
+property checks.
 
 TZID parsing searches the directory named by `ZONEINFO` first, then the system
 zoneinfo roots. Supply a TZif directory on hosts without system data. Missing
@@ -19,6 +22,37 @@ The crate has no database, authentication or calendar authority. Run
 `cargo test --locked -p setjoin-calendar-format` for byte and component cases.
 SMTP `enabled_imip_*`, the subscription worker and the live `caldav` tests
 exercise the consumers.
+
+## Stage B recurrence admission (#1564)
+
+Call [`recurrence_guard::validate_recurrence`](src/recurrence_guard.rs) on
+the original UTF-8 bytes of one complete recurring VEVENT resource before
+lossy decoding. Supply a fresh server-authorized binding or `None` for
+missing or revoked access. The independently resolved target must match its
+positive tenant, owner mailbox, calendar and generation and exact UID.
+Every component needs the same unescaped UID (up to 1,024 bytes) and a
+DTSTART. The result contains counts only. The caller owns authentication,
+organizer checks and any transactional revision check. Existing import,
+iTIP, CalDAV and `validate_rrule` behavior is unchanged.
+
+The guard accepts bare events or a VCALENDAR wrapper. It allows DATE, UTC
+and one named Jiff zone per series. Floating times, unknown zones, embedded
+VTIMEZONEs, leap seconds and gaps or folds in explicit or generated starts
+fail closed. DATE and timed midnight remain distinct. EXDATEs and detached
+RECURRENCE-IDs must each be unique and match original starts. A moved
+instance can share its original start with an EXDATE.
+
+[Rule checks](src/recurrence_guard/rule.rs) accept DAILY through YEARLY
+with INTERVAL up to 3,660, WKST, BYDAY, BYMONTHDAY, BYMONTH and BYSETPOS.
+Require COUNT or inclusive UNTIL within 3,660 days, never both. Cap each
+BY list at 64 values, each rule at 4,096 bytes and the original schedule
+at 4,096 starts. The scan charges full periods including skipped intervals
+against 36,600 civil days and 1,000,000 comparison units. Unsupported
+properties and rule parts fail closed. Resource limits are 64 KiB, 2,048
+physical lines, 8 KiB per logical line, 256 exclusions and 128 overrides.
+
+Focused verification from `server/` uses
+`cargo test --locked -p setjoin-calendar-format --lib recurrence_guard`.
 
 ## Why not `calcard` (#459)
 Evaluated `calcard = "=0.3.14"` (Stalwart Labs, `Apache-2.0 OR MIT`) and decided **not** to adopt it (as a normal or dev dependency):

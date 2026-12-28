@@ -38,7 +38,7 @@ pub struct Selection {
     pub alpn: &'static [u8],
 }
 
-fn dns_name(name: &str) -> Result<DnsName<'_>, Error> {
+pub(crate) fn dns_name(name: &str) -> Result<DnsName<'_>, Error> {
     if name.len() > MAX_NAME_BYTES || !name.is_ascii() {
         return Err(Error::InvalidHostname);
     }

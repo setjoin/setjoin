@@ -176,6 +176,9 @@ function mapSchemaType(schema, schemas) {
     return { baseRustType: 'bool', usesValue: false, nullable: false };
   }
   if (schema.type === 'integer') {
+    if (schema.format === 'uint64' || schema.format === 'uint32') {
+      return { baseRustType: schema.format === 'uint64' ? 'u64' : 'u32', usesValue: false, nullable: false };
+    }
     if (schema.format === 'int64') {
       return { baseRustType: 'i64', usesValue: false, nullable: false };
     }

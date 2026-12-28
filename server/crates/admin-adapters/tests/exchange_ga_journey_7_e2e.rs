@@ -100,7 +100,10 @@ struct Peer {
     target: Vec<Mail>,
     cursor: Option<String>,
     checkpoint: String,
+    replay_initial: bool,
+    interrupt_before_commit: bool,
     lose_ack: bool,
+    commits: Vec<(String, String)>,
     fetches: Vec<i64>,
 }
 
@@ -132,11 +135,18 @@ impl ExchangeIo for Peer {
         assert_eq!(folder, FOLDER);
         assert_eq!(previous, self.cursor.as_deref());
         // Each phase reads the append-only tail since the last committed offset.
-        let offset = previous.map_or(0, |value| value.parse::<usize>().unwrap());
-        let end = self.source.len();
+        let (offset, end) = if std::mem::take(&mut self.replay_initial) {
+            // The protected local cursor is current but the peer repeats page one.
+            (0, 1)
+        } else {
+            (
+                previous.map_or(0, |value| value.parse::<usize>().unwrap()),
+                self.source.len(),
+            )
+        };
         assert!(offset < end);
         Ok(SyncPage {
-            items: self.source[offset..]
+            items: self.source[offset..end]
                 .iter()
                 .map(|mail| (mail.id.to_string(), mail.size()))
                 .collect(),
@@ -175,6 +185,10 @@ impl ExchangeIo for Peer {
     ) -> bool {
         assert_eq!(folder, FOLDER);
         assert!(quarantined.is_empty());
+        self.commits.push((sync_state.into(), checkpoint.encode()));
+        if std::mem::take(&mut self.interrupt_before_commit) {
+            return false;
+        }
         if self.cursor.as_deref() == Some(sync_state) {
             assert!(self.staged.is_empty());
             assert_eq!(self.checkpoint, checkpoint.encode());
@@ -266,10 +280,41 @@ fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
     assert_eq!(engine.current(), final_sync);
     peer.cursor = current;
 
-    peer.lose_ack = true;
+    peer.replay_initial = true;
+    assert_eq!(
+        poll(&mut engine, peer),
+        Err(EngineError::Checkpoint(CheckpointError::StaleProgress))
+    );
+    assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), delta);
+    assert_eq!(peer.checkpoint, delta);
+    assert_eq!(peer.cursor.as_deref(), Some("2"));
+    assert_eq!(peer.commits.len(), 2);
+    assert_eq!(peer.fetches, [1, 2]);
+    assert!(peer.staged.is_empty());
+
+    // Stop once before publication, then lose the acknowledgement after
+    // publication. Neither interruption can advance the engine's receipt.
+    peer.interrupt_before_commit = true;
     assert_eq!(poll(&mut engine, peer), Ok(SyncStatus::Pending));
     assert_eq!(poll(&mut engine, peer), Ok(SyncStatus::Pending));
     assert_eq!(poll(&mut engine, peer), Err(EngineError::CommitUnconfirmed));
+    assert_eq!(peer.cursor.as_deref(), Some("2"));
+    assert_eq!(peer.checkpoint, delta);
+    assert_eq!(peer.target.as_slice(), &peer.source[..2]);
+    assert_eq!(
+        peer.staged.values().collect::<Vec<_>>(),
+        peer.source[2..].iter().collect::<Vec<_>>()
+    );
+    assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), delta);
+    assert_eq!(
+        engine.apply(final_sync, AdvanceTo(Cutover)),
+        Err(EngineError::SyncIncomplete)
+    );
+    peer.lose_ack = true;
+    assert_eq!(poll(&mut engine, peer), Err(EngineError::CommitUnconfirmed));
+    assert_eq!(peer.cursor.as_deref(), Some("4"));
+    assert_eq!(peer.target, peer.source);
+    assert!(peer.staged.is_empty());
     assert_ne!(peer.checkpoint, delta);
     assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), delta);
     assert_eq!(
@@ -277,15 +322,38 @@ fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
         Err(EngineError::SyncIncomplete)
     );
     let retry = engine.apply(final_sync, Step::Retry).unwrap();
-    assert_eq!(retry.sync.applied, 2);
+    assert_eq!(
+        retry.sync,
+        SyncTotals {
+            pages: 2,
+            applied: 2,
+            quarantined: 0
+        }
+    );
+    assert_eq!(engine.apply(final_sync, Step::Retry), Ok(retry));
     assert_eq!(
         engine.sync_next(final_sync, FOLDER, &mut budget, peer),
         Err(EngineError::Cutover(CutoverError::StaleStep))
     );
-    assert!(matches!(
+    assert_eq!(
         engine.sync_next(engine.current(), FOLDER, &mut budget, peer),
-        Ok(SyncStatus::Committed { last: true, .. })
-    ));
+        Ok(SyncStatus::Committed {
+            last: true,
+            progress: Progress {
+                watermark: 4,
+                sequence: 4
+            }
+        })
+    );
+    assert_eq!(
+        engine.sync_next(engine.current(), FOLDER, &mut budget, peer),
+        Err(EngineError::FolderClosed)
+    );
+    assert_eq!(
+        peer.commits[2..],
+        vec![("4".to_owned(), peer.checkpoint.clone()); 3]
+    );
+    assert_eq!(peer.target, peer.source);
     assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), peer.checkpoint);
     assert_eq!(peer.fetches, [1, 2, 3, RETRIED]);
     assert!(verify_fidelity(
@@ -633,14 +701,13 @@ fn matching_ids_cannot_hide_corrupted_message_or_attachment_bytes() {
 }
 
 // Rehash each mutation so rejection must come from the evidence itself.
-fn rejects(error: EvidenceError, mutate: impl FnOnce(&mut Value)) {
+fn rejects(errors: Vec<EvidenceError>, mutate: impl FnOnce(&mut Value)) {
     let (record, mut artifact) = journey();
     mutate(&mut artifact);
     let (record, bytes) = bind(record, &artifact);
-    let errors = verify_artifact_and_build_cell(&record, &bytes).unwrap_err();
-    assert!(
-        errors.contains(&error),
-        "expected {error:?}, got {errors:?}"
+    assert_eq!(
+        verify_artifact_and_build_cell(&record, &bytes),
+        Err(errors.clone())
     );
     assert_eq!(
         verify_bundle(&[(&record, &bytes)], &LAB),
@@ -650,17 +717,23 @@ fn rejects(error: EvidenceError, mutate: impl FnOnce(&mut Value)) {
 
 #[test]
 fn missing_post_mx_delivery_fails() {
-    rejects(EvidenceError::MessagesLost, |artifact| {
-        let ids = artifact["destination_item_ids"].as_array_mut().unwrap();
-        let post = json!(evidence_id(&POST_MX.to_string()));
-        let index = ids.iter().position(|id| id == &post).unwrap();
-        ids.remove(index);
-    });
+    rejects(
+        vec![
+            EvidenceError::ItemCountMismatch,
+            EvidenceError::MessagesLost,
+        ],
+        |artifact| {
+            let ids = artifact["destination_item_ids"].as_array_mut().unwrap();
+            let post = json!(evidence_id(&POST_MX.to_string()));
+            let index = ids.iter().position(|id| id == &post).unwrap();
+            ids.remove(index);
+        },
+    );
 }
 
 #[test]
 fn duplicated_final_page_delivery_fails() {
-    rejects(EvidenceError::MessagesDuplicated, |artifact| {
+    rejects(vec![EvidenceError::MessagesDuplicated], |artifact| {
         let ids = artifact["destination_item_ids"].as_array_mut().unwrap();
         let retried = json!(evidence_id(&RETRIED.to_string()));
         assert!(ids.contains(&retried));
@@ -669,8 +742,25 @@ fn duplicated_final_page_delivery_fails() {
 }
 
 #[test]
+fn duplicate_retry_cannot_mask_a_missing_post_mx_delivery_at_equal_counts() {
+    rejects(
+        vec![
+            EvidenceError::ItemCountMismatch,
+            EvidenceError::MessagesLost,
+            EvidenceError::MessagesDuplicated,
+        ],
+        |artifact| {
+            let ids = artifact["destination_item_ids"].as_array_mut().unwrap();
+            let post = json!(evidence_id(&POST_MX.to_string()));
+            let index = ids.iter().position(|id| id == &post).unwrap();
+            ids[index] = json!(evidence_id(&RETRIED.to_string()));
+        },
+    );
+}
+
+#[test]
 fn unexpected_delivery_fails() {
-    rejects(EvidenceError::UnexpectedDestinationItem, |artifact| {
+    rejects(vec![EvidenceError::UnexpectedDestinationItem], |artifact| {
         artifact["destination_item_ids"]
             .as_array_mut()
             .unwrap()
@@ -680,14 +770,14 @@ fn unexpected_delivery_fails() {
 
 #[test]
 fn unverified_fence_fails() {
-    rejects(EvidenceError::UnverifiedWriteFencing, |artifact| {
+    rejects(vec![EvidenceError::UnverifiedWriteFencing], |artifact| {
         artifact["recovery_receipt"]["write_fencing_verified"] = json!(false);
     });
 }
 
 #[test]
 fn receipt_from_another_run_fails() {
-    rejects(EvidenceError::RecoveryRunMismatch, |artifact| {
+    rejects(vec![EvidenceError::RecoveryRunMismatch], |artifact| {
         artifact["recovery_receipt"]["migration_run_id"] = json!((BATCH + 1).to_string());
     });
 }

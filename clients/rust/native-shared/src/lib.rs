@@ -16,10 +16,12 @@
 //!
 //! Deliberately NOT a dependency of `desktop-native`: napi `#[napi]` registration
 //! must live in the final cdylib, so it keeps its direct `include!`.
-//! This crate adds no code to that contract — it exists to execute it.
-//! Edit the native contract and its tests in `../../native-shared/native_impl.rs` only.
+//! The host-side [`sync_fence`] guard is independent of the N-API exports in
+//! `../../native-shared/native_impl.rs`.
 
 use napi_derive::napi;
+
+pub mod sync_fence;
 
 include!("../../native-shared/native_impl.rs");
 

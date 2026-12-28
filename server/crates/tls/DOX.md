@@ -32,9 +32,27 @@ Slim pure-`rustls` (`aws-lc-rs`) TLS transport and centralized policy for all Se
   - `reqwest` across all `server/` crates uses `rustls-tls-native-roots-no-provider` (zero `ring` TLS edge) and installs the policy provider idempotently via `install_default_provider()` at startup in the runtime binaries (`setjoind`, `mailctl`, `asrbotd`), their library entrypoints (`Gateway::new`, `run_with_options`, `setjoind::run_cli`, `AuthServer::new`/`load*`, `setjoin_mailctl::run`), `setjoin_boot::run_for_subsystems`, and every `reqwest` / `rust-s3` client constructor so standalone unit/integration test processes never hit `No provider set`.
   - Explicit `rustls::ClientConfig` outbound clients (`crates/protocols/smtp` outbound `STARTTLS` with 10 s bounded pre-cert fallback + 24 h negative cache, `crates/domains/directory-sync` LDAPS/STARTTLS via `LdapConnSettings::set_config`, `bins/asrbot` `wsdial`, `bins/setjoind` Office proof/IMAP migration) consume `client_provider*` / `hybrid_client_provider` / `classical_client_provider` / `signature_verification_algorithms` directly, honoring `TLS_PQC=0` without `ring`.
 
+## TLS before AUTH (#1552, Stage B)
+
+[`tls_before_auth_guard::Guard`](src/tls_before_auth_guard.rs) is opt-in. The host
+calls `authorize` before each credential check, including after STARTTLS. Bind one
+guard to the locally resolved tenant, route owner, connection and generation.
+Supply the live rustls connection and the verified certificate window for that
+handshake, including on resumption. Use nondecreasing Unix seconds and an
+exclusive expiry cutoff. A PEM reload cannot extend the window.
+
+Both profiles require completed TLS 1.2 or 1.3, the listener AEAD allowlist,
+a fresh key exchange and a current certificate. A policy may require TLS 1.3.
+Strict requires matching SNI and negotiated ALPN. Standard permits either to
+be absent on a dedicated route. Both reject conflicts and changes after admission.
+Report downgrades and revocations immediately. An in-scope denial closes AUTH
+for the generation. Retire the guard on disconnect, policy change or state loss.
+The host still owns certificate verification and identity authorization.
+
 ## Verification
 
 - `cargo test --locked -p setjoin-tls`:
+  - `tls_before_auth_guard` unit tests cover scoped admission, in-memory rustls handshakes, downgrade refusal, certificate expiry and route binding.
   - `tests/listener.rs` — ALPN (`h2` / `http/1.1`), built-in `Ticketer` session resumption with 0-RTT disabled (`max_early_data_size == 0`), `X25519MLKEM768` default negotiation + classical fallback + `TLS_PQC=0`/`false` kill-switch, 30s handshake timeout, `TLS_CERT`/`TLS_KEY` loading.
   - `tests/pem_hot_reload.rs` — DANE-EE key-reuse & full key rotation with active h2 survival, concurrent fault tolerance & cooldown recovery, symlink rotation, size/mismatch startup refusal, and direct HTTPS + mTLS `PeerCertificate` across atomic PEM swap.
   - `tests/policy.rs` — TLS 1.2/1.3 cipher/curve/ALPN negotiation at a real client for nine offers with each hardware AES-GCM preference, refusal alerts, same-suite resumption and cross-suite full handshakes, `pqc_enabled_from` matrix, and centralized provider invariants.

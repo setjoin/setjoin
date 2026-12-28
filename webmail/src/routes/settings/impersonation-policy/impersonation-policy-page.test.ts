@@ -1,13 +1,15 @@
-import { cleanup, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import * as login from '$lib/offline/mailLogin';
-import { authGeneration, user } from '$lib/stores/auth';
+import { authenticated, authGeneration, impersonating, user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
 import source from './+page.svelte?raw';
+import GrantReview from './GrantReview.svelte';
+import type { ImpersonationPolicy } from './grantPolicy';
 
 const member = { userId: 1, accountType: 'member', email: 'member@example.test' } as const;
 const panel = () => screen.getByRole('region', { name: 'ApplicationImpersonation scopes' });
@@ -23,6 +25,7 @@ function expectDenied() {
 
 beforeEach(() => {
 	resetStores();
+	impersonating.set(false);
 	sessionResolved.set(true);
 	vi.spyOn(globalThis, 'fetch');
 });
@@ -31,6 +34,7 @@ afterEach(() => {
 	cleanup();
 	vi.restoreAllMocks();
 	resetStores();
+	impersonating.set(false);
 	sessionResolved.set(false);
 	authGeneration.set(0);
 	setLocale('en');
@@ -101,6 +105,38 @@ describe('/settings/impersonation-policy', () => {
 		expect(container.querySelector('button, input, select, textarea, form, ul')).toBeNull();
 		expect(container).not.toHaveTextContent('No impersonation scopes are configured.');
 		expect(globalThis.fetch).not.toHaveBeenCalled();
+	});
+
+	it('keeps grants blocked for an admin with FullAccess and no explicit policy', async () => {
+		const { container } = await renderAsUser(Page, {}, {
+			...member, isAdmin: true,
+			delegates: [{ id: 2, email: 'delegate@example.test', permission: 'FullAccess' }]
+		});
+		expect(screen.getByText('Impersonation requests are blocked.')).toBeVisible();
+		expect(container).toHaveTextContent('target mailbox in the same tenant');
+		expect(container).toHaveTextContent('Each request needs an audit reason.');
+		expect(container).toHaveTextContent('FullAccess and administrator roles do not grant impersonation.');
+		expect(container.querySelector('button, input, select, textarea, form')).toBeNull();
+		expect(globalThis.fetch).not.toHaveBeenCalled();
+	});
+
+	it('retires the policy for nested impersonation, lost authentication or unknown account type', async () => {
+		const { authUser } = await renderAsUser(Page, {}, member);
+		const original = panel();
+		impersonating.set(true);
+		await tick();
+		expectDenied();
+		expect(screen.queryByText(/FullAccess/)).toBeNull();
+		impersonating.set(false);
+		await tick();
+		expect(panel()).not.toBe(original);
+		authenticated.set(false);
+		await tick();
+		expectDenied();
+		user.set({ ...authUser, accountType: undefined });
+		authenticated.set(true);
+		await tick();
+		expectDenied();
 	});
 
 	it('keeps the settings link focus visible in forced colors and expands its touch target', () => {
@@ -208,6 +244,7 @@ describe('/settings/impersonation-policy', () => {
 			expect(screen.getByRole('region')).toBe(original);
 			expect(within(original).getByRole('alert')).toBe(unavailable);
 			expect(unavailable).toHaveTextContent(message);
+			expect(screen.getByText(language === 'zh' ? /审计原因/ : /Begründung für das Audit/)).toBeVisible();
 		}
 		user.set(null);
 		await tick();
@@ -217,5 +254,49 @@ describe('/settings/impersonation-policy', () => {
 		await tick();
 		expect(screen.getByRole('alert')).toBe(alert);
 		expect(alert).toHaveTextContent('您无法使用此账户访问这些设置。');
+	});
+});
+
+describe('impersonation grant review', () => {
+	function policyFor(actorId: number, mailboxId: number): ImpersonationPolicy {
+		return {
+			actorTenantId: 10,
+			target: { tenantId: 10, mailboxId, ownerId: 3, adminOnly: false },
+			allowlist: [{ permission: 'ApplicationImpersonation', actorId, tenantId: 10, mailboxId, status: 'active' }]
+		};
+	}
+
+	it('requires an explicit reason for the current match and never claims a grant', async () => {
+		const policy = policyFor(1, 21);
+		const { rerender } = render(GrantReview, { actorId: 1, policy });
+		const reason = () => screen.getByRole('textbox', { name: 'Audit reason' });
+		expect(screen.getByText('Tenant ID 10 · Mailbox ID 21')).toBeVisible();
+		expect(reason()).toBeRequired();
+		expect(reason()).toHaveValue('');
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		await fireEvent.input(reason(), { target: { value: '   ' } });
+		expect(reason()).toBeInvalid();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		await fireEvent.input(reason(), { target: { value: 'Check delivery' } });
+		expect(screen.getByRole('status')).toHaveTextContent('Ready for review. No access has been granted.');
+		await fireEvent.input(reason(), { target: { value: '' } });
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+
+		for (const next of [
+			{ actorId: 1, policy: policyFor(1, 22) },
+			{ actorId: 2, policy: policyFor(2, 22) }
+		]) {
+			await fireEvent.input(reason(), { target: { value: 'Check delivery' } });
+			await rerender(next);
+			expect(reason()).toHaveValue('');
+			expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		}
+		await fireEvent.input(reason(), { target: { value: 'Check delivery' } });
+		await rerender({ actorId: 2, policy: { ...policyFor(2, 22), allowlist: [] } });
+		expect(screen.getByText('Impersonation requests are blocked.')).toBeVisible();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('status')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 });

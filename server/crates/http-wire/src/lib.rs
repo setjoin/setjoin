@@ -58,6 +58,8 @@ pub mod query;
 pub mod range;
 #[cfg(feature = "wire")]
 pub mod response;
+#[cfg(feature = "wire")]
+pub mod security_headers;
 pub mod wbxml;
 
 #[cfg(feature = "wire")]

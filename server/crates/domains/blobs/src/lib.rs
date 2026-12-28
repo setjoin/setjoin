@@ -5,6 +5,7 @@ pub mod content;
 pub mod file_cutover_revoke;
 pub mod gc;
 pub mod http;
+pub mod office_handoff;
 pub mod promotion;
 pub mod retention;
 pub mod sql;

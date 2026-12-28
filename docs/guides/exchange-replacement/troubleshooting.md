@@ -18,7 +18,7 @@ V1A public taxonomy.
 | `A0-COLLECT-RESOURCE` | Resource-booking probe failed | Resource row status and bounded detail; verify the source topology label. | Resolve the read-only resource-policy access issue and rerun; preserve the blocker if it remains. |
 | `A0-MISSING` | A report row was synthesized because the collector emitted no result for a registry capability | Registry digest, input digest, and the missing capability ID. | Rerun the collector or keep the row explicitly `unassessed`; never treat a missing row as success. |
 
-The A0 Go validator also rejects malformed schema/kind/version, registry digest
+The Rust `mailctl exchange-a0` validator also rejects malformed schema/kind/version, registry digest
 mismatch, unknown or duplicate capabilities, invalid timestamps, unknown JSON
 fields, oversized files/facts, and incomplete status rows. Those errors are local
 validator messages, not stable public diagnostic IDs.

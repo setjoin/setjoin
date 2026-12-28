@@ -68,20 +68,6 @@ impl HostConfig {
         let mut values: BTreeMap<String, Value> =
             serde_json::from_str(include_str!("defaults.json"))
                 .map_err(|_| "invalid compiled host defaults")?;
-        // LoadBase seeds these defaults from env BEFORE the YAML layer. In
-        // particular, a YAML DB_DSN does not rewrite a previously seeded worker DSN.
-        for (key, name, fallback) in [
-            ("db.direct_dsn", "DB_DIRECT_DSN", "DB_DSN"),
-            ("db.worker_dsn", "DB_WORKER_DSN", "DB_DSN"),
-            ("db.owner_dsn", "DB_OWNER_DSN", "DB_DSN"),
-        ] {
-            let value = env_get(name)
-                .filter(|v| !v.is_empty())
-                .or_else(|| env_get(fallback));
-            if let Some(value) = value {
-                values.insert(key.into(), value.to_owned().into());
-            }
-        }
         let mut file = BTreeMap::new();
         if !yaml.trim().is_empty() {
             let normalized_yaml = normalize_yaml_underscore_numbers(yaml);
@@ -608,7 +594,24 @@ impl HostConfig {
         self.validate_for(crate::Subsystems::ALL)
     }
 
-    /// Check credentials before a boot operation attempts to use them.
+    /// Stage B admission for a database-backed host, before installing its environment.
+    pub fn validate_runtime_dsns(&self) -> Result<(), &'static str> {
+        let dsn = |key: &str| {
+            self.values
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        };
+        crate::startup_guard::validate(
+            dsn("db.dsn"),
+            dsn("db.direct_dsn"),
+            dsn("db.worker_dsn"),
+            self.file_keys.contains("db.owner_dsn"),
+        )
+        .map(|_| ())
+    }
+
+    /// Legacy host credential checks. Stage B also requires [Self::validate_runtime_dsns].
     pub fn validate_credentials(&self, auth: bool) -> Result<usize, String> {
         let get = |key| self.string(key);
         let profile = get("crypto.algorithm_profile");
@@ -944,10 +947,21 @@ mod tests {
             workers: false,
         };
 
+        let database = BTreeMap::from([
+            ("DB_DSN".into(), "user=app host=db.example.org".into()),
+            (
+                "DB_DIRECT_DSN".into(),
+                "user=listener host=db.example.org".into(),
+            ),
+            (
+                "DB_WORKER_DSN".into(),
+                "user=worker host=db.example.org".into(),
+            ),
+        ]);
+
         // Non-auth HTTP node validates without JWT_SECRET, SM2_PRIVATE_KEY_FILE,
         // or protocol TLS certs (even under profile=smx).
-        let mut env = BTreeMap::new();
-        env.insert("DB_DSN".into(), "postgres://mail@127.0.0.1/mail".into());
+        let mut env = database.clone();
         env.insert("CRYPTO_ALGORITHM_PROFILE".into(), "smx".into());
         env.insert("MINIO_ACCESS_KEY".into(), "ak".into());
         env.insert("MINIO_SECRET_KEY".into(), "sk".into());
@@ -958,8 +972,7 @@ mod tests {
 
         // Auth-only node requires JWT_SECRET + SM2_PRIVATE_KEY_FILE for smx,
         // but does NOT require MinIO or SMTP/IMAP listeners.
-        let mut auth_env = BTreeMap::new();
-        auth_env.insert("DB_DSN".into(), "postgres://mail@127.0.0.1/mail".into());
+        let mut auth_env = database.clone();
         auth_env.insert("CRYPTO_ALGORITHM_PROFILE".into(), "smx".into());
         auth_env.insert("JWT_SECRET".into(), "0123456789abcdef".into());
         let s_auth_missing_sm2 = HostConfig::parse("", &auth_env).unwrap();
@@ -974,8 +987,7 @@ mod tests {
 
         // Protocols-only node does not require JWT_SECRET or MinIO, but does
         // enforce STARTTLS for non-loopback IMAP/submission.
-        let mut proto_env = BTreeMap::new();
-        proto_env.insert("DB_DSN".into(), "postgres://mail@127.0.0.1/mail".into());
+        let mut proto_env = database.clone();
         proto_env.insert("IMAP_ADDR".into(), "127.0.0.1:143".into());
         proto_env.insert("SMTP_SUBMISSION_ADDR".into(), "127.0.0.1:587".into());
         let s_proto = HostConfig::parse("", &proto_env).unwrap();
@@ -1016,8 +1028,7 @@ mod tests {
             "WEBHOOK_SECRET_KEY",
             "DEVICE_HMAC_KEY",
         ] {
-            let mut std_env = BTreeMap::new();
-            std_env.insert("DB_DSN".into(), "postgres://mail@127.0.0.1/mail".into());
+            let mut std_env = database.clone();
             std_env.insert("MINIO_ACCESS_KEY".into(), "ak".into());
             std_env.insert("MINIO_SECRET_KEY".into(), "sk".into());
             std_env.insert(secret_env.into(), "too-short-31-chars-012345678901".into());

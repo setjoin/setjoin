@@ -22,6 +22,7 @@ pub mod kql_exchange;
 pub mod model;
 pub mod pipeline;
 pub mod reauth;
+pub mod scoped_hits;
 pub mod tantivy_engine;
 pub mod tier1_pg;
 pub mod tokenizers;

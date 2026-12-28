@@ -87,7 +87,7 @@ impl Peer {
                             let anchor = r.headers().get("x-anchormailbox").and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
                             let body = r.into_body().collect().await.unwrap().to_bytes();
                             let body = String::from_utf8_lossy(&body);
-                            let operation = if body.contains("<m:GetFolder>") {"GetFolder"} else if body.contains("<m:SyncFolderItems>") {"SyncFolderItems"} else if body.contains("<m:GetItem>") {"GetItem"} else {""};
+                            let operation = if body.contains("<m:FindFolder ") {"FindFolder"} else if body.contains("<m:GetFolder>") {"GetFolder"} else if body.contains("<m:SyncFolderItems>") {"SyncFolderItems"} else if body.contains("<m:GetItem>") {"GetItem"} else {""};
                             seen.lock().unwrap().push(json!({"path":path,"operation":operation,"authorization":auth,"prefer":prefer,"anchor":anchor,"connection":remote.port()}));
                             if scenario=="negotiate" {
                                 let token=auth.strip_prefix("Negotiate ").and_then(|v|STANDARD.decode(v).ok());
@@ -99,15 +99,27 @@ impl Peer {
                             }
                             let mut status = 200;
                             let response = if scenario == "http-error" { status = 403; "refused".into() }
-                            else if operation == "GetFolder" {
+                            else if operation == "FindFolder" {
+                                let folders = [("inbox", "Folder"), ("calendar", "CalendarFolder"), ("contacts", "ContactsFolder")]
+                                    .into_iter()
+                                    .filter(|(id, _)| scenario != "contacts-only" || *id != "calendar")
+                                    .map(|(id, tag)| format!(r#"<t:{tag}><t:FolderId Id="{id}"/><t:DisplayName>{id}</t:DisplayName><t:ChildFolderCount>0</t:ChildFolderCount></t:{tag}>"#))
+                                    .collect::<String>();
+                                format!(r#"<m:RootFolder IncludesLastItemInRange="true"><t:Folders>{folders}</t:Folders></m:RootFolder>"#)
+                            } else if operation == "GetFolder" {
                                 let folder = ["inbox", "calendar", "contacts"].into_iter().filter(|f|scenario!="contacts-only"||*f!="calendar").find(|f| body.contains(&format!("Id=\"{f}\"")));
-                                match folder { Some(f) => format!("<t:FolderId Id=\"{f}\"/>"), None => {status=404; String::new()} }
+                                match folder { Some(f) => format!(r#"<m:Folders><t:Folder><t:FolderId Id="{f}"/></t:Folder></m:Folders>"#), None => {status=404; String::new()} }
                             } else if operation == "SyncFolderItems" {
                                 let f = ["inbox", "calendar", "contacts"].into_iter().find(|f| body.contains(&format!("Id=\"{f}\""))).unwrap();
-                                format!("<m:SyncState>state-{f}</m:SyncState><m:IncludesLastItemInRange>true</m:IncludesLastItemInRange><t:Create><t:ItemId Id=\"{f}-item\" ChangeKey=\"v1\"/></t:Create>")
+                                format!(r#"<m:SyncState>state-{f}</m:SyncState><m:IncludesLastItemInRange>true</m:IncludesLastItemInRange><m:Changes><t:Create><t:Item><t:ItemId Id="{f}-item" ChangeKey="v1"/></t:Item></t:Create></m:Changes>"#)
                             } else if operation == "GetItem" {
                                 let (f, tag, payload) = if body.contains("calendar-item") {("calendar", "CalendarItem", ICS)} else if body.contains("contacts-item") {("contacts", "Contact", VCF)} else {("inbox", "Message", MAIL)};
-                                format!("<t:{tag}><t:ItemId Id=\"{f}-item\" ChangeKey=\"v1\"/><t:MimeContent>{}</t:MimeContent></t:{tag}>", STANDARD.encode(payload))
+                                let properties = match tag {
+                                    "CalendarItem" if body.contains("calendar:UID") => "<t:UID>m7-event</t:UID>",
+                                    "Message" => "<t:IsRead>false</t:IsRead><t:DateTimeReceived>2026-11-07T09:00:00Z</t:DateTimeReceived>",
+                                    _ => "",
+                                };
+                                format!(r#"<m:Items><t:{tag}><t:ItemId Id="{f}-item" ChangeKey="v1"/>{properties}<t:MimeContent>{}</t:MimeContent></t:{tag}></m:Items>"#, STANDARD.encode(payload))
                             } else if path.contains("/oauth2/v2.0/token") {
                                 if scenario == "token-error" {status=400; json!({"error":"invalid_client","error_description":"fixture rejected client"}).to_string()}
                                 else {json!({"access_token":"fixture-token","token_type":"Bearer","expires_in":3600}).to_string()}
@@ -127,6 +139,11 @@ impl Peer {
                                 json!({"value":value,"@odata.deltaLink":format!("{graph}/v1.0/done/messages")}).to_string()
                             } else if path.contains("/users?") {if scenario=="empty-users" {json!({"value":[]}).to_string()} else {json!({"value":[{"id":"source-user"}]}).to_string()}}
                             else {json!({"id":"source-user","mail":"source@example.test","userPrincipalName":"source@example.test"}).to_string()};
+                            let response = if !operation.is_empty() && status == 200 {
+                                soap_response(operation, &response)
+                            } else {
+                                response
+                            };
                             Ok::<_, std::convert::Infallible>(Response::builder().status(status).header("content-type", if operation.is_empty() {"application/json"} else {"text/xml"}).body(full(response)).unwrap())
                         }
                     });
@@ -142,6 +159,18 @@ impl Peer {
             task,
         })
     }
+}
+
+fn soap_response(op: &str, content: &str) -> String {
+    format!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+        xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+        xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+        <s:Body><m:{op}Response><m:ResponseMessages>
+        <m:{op}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+        {content}</m:{op}ResponseMessage></m:ResponseMessages></m:{op}Response>
+        </s:Body></s:Envelope>"#
+    )
 }
 
 // A provider challenge frame, not a crypto implementation. Frozen Go consumes

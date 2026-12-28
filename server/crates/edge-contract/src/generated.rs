@@ -5516,6 +5516,23 @@ pub struct PasswordPolicyResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfRedactedCopy {
+    pub op: String,
+    pub copy_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfRender {
+    pub op: String,
+    pub page: u32,
+    pub dpi: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionCatalogEntry {
     pub key: String,
     pub category: String,
@@ -5619,6 +5636,40 @@ pub struct ProtectedRuleMatch {
     pub from_addr: String,
     pub subject: String,
     pub reasons: Vec<RuleProtectionReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PstBatchOptions {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub dry_run: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub batch_size: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PstBatchReport {
+    pub imported: u64,
+    pub skipped_duplicate: u64,
+    pub quarantined_corrupt: u64,
+    pub pending: u64,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub preview: Option<PstPreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PstPreview {
+    pub imports: u64,
+    pub duplicates: u64,
+    pub corrupt: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6301,6 +6352,42 @@ pub enum SharingOwnerScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarEntry {
+    pub state: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub digest: Option<String>,
+    pub revision: u64,
+    pub app_id: String,
+    pub repo: String,
+    pub license: String,
+    pub tier: String,
+    pub server_eligible: bool,
+    pub forbidden_dep_classes: Vec<String>,
+    pub qualification_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarState {
+    pub state: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub digest: Option<String>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidecarUpdate {
+    pub state: String,
+    pub expected_revision: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub digest: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SodModeConflictBody {
     pub error: String,
     pub violations: Vec<SodViolation>,
@@ -6728,6 +6815,9 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/admin/dengbao/sod-mode"),
     ("PUT", "/api/admin/dengbao/sod-mode"),
     ("POST", "/api/admin/dlp/replay"),
+    ("GET", "/api/admin/domains/{domain}/sidecars"),
+    ("GET", "/api/admin/domains/{domain}/sidecars/{app}"),
+    ("PUT", "/api/admin/domains/{domain}/sidecars/{app}"),
     ("GET", "/api/admin/exchange-protocols"),
     ("GET", "/api/admin/guest-profile-domains"),
     ("GET", "/api/admin/guest-profiles"),
@@ -6746,6 +6836,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/admin/guests/{id}/sponsor-options"),
     ("POST", "/api/admin/guests/{id}/transfer"),
     ("DELETE", "/api/admin/guests/{userId}/invite"),
+    ("POST", "/api/admin/mailboxes/{id}/pst-import/{job}"),
     ("PUT", "/api/admin/offline/enabled"),
     ("GET", "/api/admin/outbound-tls-policy"),
     ("PUT", "/api/admin/outbound-tls-policy"),
@@ -6890,6 +6981,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/notes/{pageId}/mail-refs/{refId}"),
     ("POST", "/api/notes/{pageId}/move"),
     ("GET", "/api/offline/size-estimate"),
+    ("POST", "/api/pdfset/{space}/{node}/{version}"),
     ("GET", "/api/settings/rule-templates"),
     ("POST", "/api/settings/rules"),
     ("GET", "/api/settings/rules-list"),

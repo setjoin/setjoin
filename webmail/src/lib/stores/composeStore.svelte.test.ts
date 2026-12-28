@@ -84,31 +84,32 @@ describe('ComposeStore mailbox lookups', () => {
 		expect(c.getSentId()).toBe('mb-sent');
 	});
 
-	it('does not select a delegated system folder for personal compose', () => {
+	it.each([null, 'draft-only', 'both'])('selects Drafts and Sent by account with V025 rights (shared = %s)', shared => {
 		const c = new ComposeStore();
-		c.mailboxes = [
-			{ id: 'delegated-drafts', name: 'Drafts', role: 'drafts', myRights: { maySubmit: true } },
-			{ id: 'own-drafts', name: 'Drafts', role: 'drafts', myRights: { maySubmit: null } },
-			{ id: 'delegated-sent', name: 'Sent', role: 'sent', myRights: { maySubmit: true } },
-			{ id: 'own-sent', name: 'Sent', role: 'sent', myRights: { maySubmit: null } },
-		];
-
-		expect(c.getDraftsId()).toBe('own-drafts');
-		expect(c.getSentId()).toBe('own-sent');
+		c.primaryId = 'own';
+		c.sharedAccountId = shared;
+		c.mailboxes = ['draft-only', 'both', 'own'].flatMap(accountId => MAILBOXES.map(folder => ({
+			...folder, accountId, id: accountId + '-' + folder.role,
+			myRights: {
+				mayReadItems: true, mayAddItems: true, mayRemoveItems: true, maySetSeen: true, maySetKeywords: true,
+				mayCreateChild: true, mayRename: false, mayDelete: false, maySubmit: accountId !== 'draft-only',
+			},
+		})));
+		expect(c.getDraftsId()).toBe((shared ?? 'own') + '-drafts');
+		expect(c.getSentId()).toBe((shared ?? 'own') + '-sent');
 	});
 
-	it('selects the send-capable delegated system folder in shared compose', () => {
+	it('refuses foreign or ambiguous system folders instead of choosing the first role', () => {
 		const c = new ComposeStore();
-		c.sharedAccountId = 'shared-account';
+		c.primaryId = 'own';
 		c.mailboxes = [
-			{ id: 'own-drafts', name: 'Drafts', role: 'drafts', myRights: { maySubmit: null } },
-			{ id: 'shared-drafts', name: 'Drafts', role: 'drafts', myRights: { maySubmit: true } },
-			{ id: 'own-sent', name: 'Sent', role: 'sent', myRights: { maySubmit: null } },
-			{ id: 'shared-sent', name: 'Sent', role: 'sent', myRights: { maySubmit: true } },
+			{ ...MAILBOXES[0], accountId: 'team' },
+			{ ...MAILBOXES[1], accountId: 'own' }, { ...MAILBOXES[1], accountId: 'own', id: 'other-sent' },
 		];
-
-		expect(c.getDraftsId()).toBe('shared-drafts');
-		expect(c.getSentId()).toBe('shared-sent');
+		expect(c.getDraftsId()).toBeNull();
+		expect(c.getSentId()).toBeNull();
+		c.mailboxes = MAILBOXES;
+		expect(c.getDraftsId()).toBeNull();
 	});
 });
 

@@ -22,6 +22,31 @@ the [one-tick checks](../../bins/setjoind/tests/cron_catalog_recorded.rs)
 for no duplicate audit or notification. Only GC removes objects after
 checking live roots, queues and storage protections.
 
+## Policy archive and controlled export (#1017, #983)
+
+The [Stage B guard](src/archive_export_worker.rs) stages immutable copies for
+one tenant, mailbox owner and job generation. Supply live direct principals,
+the server grant, the complete ordered window and capacity excluding this
+job's reservation. [U04](../domains/compliance/DOX.md#policy-archive-and-controlled-export)
+selects due, unheld archive copies under global `compliance.write`.
+Case exports require global `mail.export`, the complete committed
+[A17 audit](../domains/compliance/DOX.md#mail-retention-review) and a live
+grant for every version. Held mail may be copied for an authorized case.
+Never move, overwrite or purge originals.
+
+Pin the reviewed worker SHA-256 independently at enqueue. Load the job, pin
+and last committed cursor under the same exclusive claim. Repeat `review`
+before each chunk and under the commit fence after staging. Read back the
+staging pin and exact MIME bytes. A chunk holds at most 64 whole messages
+and 64 MiB. A message exceeding the job budget blocks the entire plan.
+Commit the verified copies and cursor together. Reconcile an uncertain
+commit before retrying. Log only counts and fixed denials.
+
+The guard performs no I/O and registers no schedule. Completion covers
+staging only. Retain the independent full export and audit verification
+before release. Exercise the [worker tests](src/archive_export_worker/tests.rs)
+with the `archive_export_worker` unit test filter.
+
 ## Journal delivery (#1567)
 
 The [Stage B worker](src/journaling_worker.rs) processes one rule-selected
