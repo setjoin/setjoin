@@ -241,6 +241,9 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
             ));
         };
         request.headers_mut().remove(COOKIE);
+        if endpoint == Endpoint::Autodiscover {
+            router.restrict_discovery(&mut request);
+        }
         let reply = self
             .dispatch_request(endpoint, request, ctx, id.to_owned())
             .await?;

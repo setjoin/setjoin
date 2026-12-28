@@ -1075,6 +1075,27 @@ async fn legacy_challenges_follow_the_exact_verified_route_through_session_revoc
                 let request = || server.request(method(sibling), sibling);
                 denied(sibling, request(), 401).await;
                 denied(sibling, request().bearer_auth(token()), 401).await;
+                if matches!(path, POX | SOAP | JSON | JSON_PATH)
+                    && matches!(sibling, POX | SOAP | JSON | JSON_PATH)
+                {
+                    // The fixture accepts this exact password for the shared
+                    // Autodiscover endpoint. Only the raw route may release it.
+                    denied(sibling, credential(request(), &provider.token), 401).await;
+                    denied(
+                        sibling,
+                        credential(server.request(Method::DELETE, sibling), &provider.token),
+                        401,
+                    )
+                    .await;
+                    let bearer = server
+                        .request(Method::DELETE, sibling)
+                        .bearer_auth(&provider.token)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(bearer.status(), 405, "{sibling}");
+                    assert_eq!(bearer.headers()[ALLOW], method(sibling).as_str());
+                }
             }
         }
         // The router discloses methods only after verifying the credential and

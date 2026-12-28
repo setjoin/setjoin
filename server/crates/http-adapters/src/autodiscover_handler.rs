@@ -26,8 +26,8 @@ pub trait AliasDirectory: Send + Sync {
 }
 
 /// Trusted request extension supplied by the host after authenticating the
-/// mailbox. Hosts without this extension supply fully published Settings
-/// and support only the primary mailbox.
+/// mailbox. Hosts without this extension support only the primary mailbox
+/// and publish the settings permitted by the mounted routes.
 #[derive(Clone)]
 pub struct DiscoveryPolicy {
     pub authority: AuthorityKey,
@@ -48,6 +48,31 @@ impl DiscoveryPolicy {
                 })
                 .is_ok()
     }
+}
+
+// The gateway binds these limits before a backend can install its mailbox
+// policy. Keep them separate so neither the alias directory nor either
+// restriction can be replaced by the other.
+#[derive(Clone, Copy)]
+struct DiscoveryRoutes(PublishedProtocols);
+
+fn publication<B>(request: &Request<B>, backend: Option<PublishedProtocols>) -> PublishedProtocols {
+    match (request.extensions().get::<DiscoveryRoutes>(), backend) {
+        (Some(DiscoveryRoutes(routes)), Some(allowed)) => PublishedProtocols {
+            ews: routes.ews && allowed.ews,
+            oab: routes.oab && allowed.oab,
+            mapi_http: routes.mapi_http && allowed.mapi_http,
+        },
+        (Some(routes), None) => routes.0,
+        (None, Some(allowed)) => allowed,
+        // Only standalone handlers without either restriction publish all settings.
+        (None, None) => PublishedProtocols::ALL,
+    }
+}
+
+pub(crate) fn restrict_discovery<B>(request: &mut Request<B>, routes: PublishedProtocols) {
+    let routes = publication(request, Some(routes));
+    request.extensions_mut().insert(DiscoveryRoutes(routes));
 }
 
 #[derive(Default)]
@@ -86,6 +111,7 @@ impl AutodiscoverHandler {
             return response(Err(StatusCode::UNAUTHORIZED), json);
         };
         let policy = request.extensions_mut().remove::<DiscoveryPolicy>();
+        let published = publication(&request, policy.as_ref().map(|policy| policy.published));
         let method = if json { Method::GET } else { Method::POST };
         let parsed = if request.method() != method {
             Err(StatusCode::METHOD_NOT_ALLOWED)
@@ -106,7 +132,7 @@ impl AutodiscoverHandler {
             }
         };
         let result = match parsed {
-            Ok(parsed) => parsed.reply(settings, policy.as_ref()).await,
+            Ok(parsed) => parsed.reply(settings, published, policy.as_ref()).await,
             Err(status) => Err(status),
         };
         response(result, json)
@@ -123,9 +149,9 @@ impl DiscoveryRequest {
     async fn reply(
         &self,
         settings: &Settings<'_>,
+        published: PublishedProtocols,
         policy: Option<&DiscoveryPolicy>,
     ) -> Result<String, StatusCode> {
-        let published = policy.map_or(PublishedProtocols::ALL, |policy| policy.published);
         let targets = match self {
             Self::Json(email, protocol) => {
                 let enabled = match protocol {
@@ -772,6 +798,39 @@ mod tests {
         )
         .await;
         assert!(directory.reads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_mailbox_policy_preserves_mount_limits_and_alias_rechecks() {
+        let alias = vec!["sales+uk@example.org".to_owned()];
+        for (protocol, status, reads) in [
+            ("EWS", StatusCode::NOT_FOUND, 0),
+            ("MapiHttp", StatusCode::NOT_FOUND, 0),
+            ("OAB", StatusCode::FORBIDDEN, 2),
+        ] {
+            let directory = Arc::new(Directory {
+                reads: Mutex::default(),
+                snapshots: [Some(alias.clone()), Some(Vec::new())],
+            });
+            let mut request = get(&format!(
+                "/autodiscover/autodiscover.json?Email=sales+uk%40example.org&Protocol={protocol}"
+            ));
+            restrict_discovery(
+                &mut request,
+                PublishedProtocols {
+                    ews: false,
+                    ..PublishedProtocols::ALL
+                },
+            );
+            restrict_discovery(&mut request, PublishedProtocols::ALL);
+            // A mailbox backend supplies the authorized directory after
+            // gateway admission and declines to publish MAPI.
+            let mut mailbox = policy(directory.clone(), true);
+            mailbox.published.oab = true;
+            request.extensions_mut().insert(mailbox);
+            refused(authorized(request, &settings()).await, status).await;
+            assert_eq!(directory.reads.lock().unwrap().len(), reads);
+        }
     }
 
     #[tokio::test]

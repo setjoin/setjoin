@@ -44,7 +44,7 @@ use setjoin_http_adapters::{
     oab_handler::OabHandler,
 };
 use setjoin_http_wire::{
-    autodiscover::{build_get_user_settings_request, Endpoints},
+    autodiscover::{build_get_user_settings_request, Endpoints, PublishedProtocols},
     eas_activesync_air_filter as air,
     eas_attachment_fetch::Attachment,
     eas_meeting_response::Source,
@@ -642,7 +642,13 @@ impl ServiceHost for Host {
             discovery: Settings {
                 email: "a@example.org",
                 display_name: "A",
-                internal: endpoints,
+                internal: Endpoints {
+                    server: "inside.example.org",
+                    ews_url: "https://inside.example.org/EWS/Exchange.asmx",
+                    oab_url: "https://inside.example.org/OAB/",
+                    mapi_mail_store_url: "https://inside.example.org/mapi/emsmdb/",
+                    mapi_address_book_url: "https://inside.example.org/mapi/nspi/",
+                },
                 external: endpoints,
             },
             scp: None,
@@ -1190,6 +1196,276 @@ async fn eas_dispatch_requires_direct_owner_and_matching_device() {
             Ok(provision::Response::RemoteWipe)
         );
         server.shutdown().await;
+    }
+    authority.shutdown().await;
+}
+
+fn check_discovery_xml(pox: &str, soap: &str, published: PublishedProtocols) {
+    assert!(pox.contains("<AutoDiscoverSMTPAddress>a@example.org</AutoDiscoverSMTPAddress>"));
+    assert!(soap.contains("<Name>AutoDiscoverSMTPAddress</Name><Value>a@example.org</Value>"));
+    for (network, kind, server) in [
+        ("Internal", "EXCH", "inside.example.org"),
+        ("External", "EXPR", "mail.example.org"),
+    ] {
+        assert_eq!(
+            pox.contains(&format!("<Type>{kind}</Type><Server>{server}</Server>")),
+            published.ews || published.oab
+        );
+        let ews = format!("https://{server}/EWS/Exchange.asmx");
+        let oab = format!("https://{server}/OAB/");
+        assert_eq!(
+            pox.contains(&format!("<ASUrl>{ews}</ASUrl>")),
+            published.ews
+        );
+        for (setting, url, enabled) in [
+            ("EwsUrl", ews, published.ews),
+            ("OABUrl", oab, published.oab),
+        ] {
+            assert_eq!(
+                pox.contains(&format!("<{setting}>{url}</{setting}>")),
+                enabled
+            );
+            assert_eq!(pox.contains(&url), enabled);
+            assert_eq!(soap.contains(&url), enabled);
+            let name = format!("{network}{setting}");
+            assert_eq!(
+                soap.contains(&format!("<Name>{name}</Name><Value>{url}</Value>")),
+                enabled
+            );
+            assert_eq!(
+                soap.contains(&format!("<ErrorCode>InvalidSetting</ErrorCode><ErrorMessage>Unsupported setting.</ErrorMessage><SettingName>{name}</SettingName>")),
+                !enabled
+            );
+        }
+        for path in ["emsmdb", "nspi"] {
+            let url = format!("https://{server}/mapi/{path}/");
+            assert_eq!(pox.contains(&url), published.mapi_http);
+            assert_eq!(
+                pox.contains(&format!("<{network}Url>{url}</{network}Url>")),
+                published.mapi_http
+            );
+        }
+    }
+    assert_eq!(
+        pox.contains(r#"<Protocol Type="mapiHttp""#),
+        published.mapi_http
+    );
+    assert!(!soap.contains("/mapi/"));
+}
+
+#[tokio::test]
+async fn autodiscover_intersects_routes_and_mailbox_policy_across_dispatch_paths() {
+    use crate::exchange_protocols::{dispatch, BoundProvider};
+    use setjoin_http_adapters::autodiscover_handler::{AliasDirectory, DiscoveryPolicy};
+
+    struct Aliases(AtomicU64);
+    impl AliasDirectory for Aliases {
+        fn lookup<'a>(&'a self, targets: &'a [String]) -> AuthFuture<'a, Option<Vec<String>>> {
+            assert_eq!(targets, ["sales+uk@EXAMPLE.ORG"]);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Some(vec!["sales+uk@example.org".to_owned()]) })
+        }
+    }
+
+    let authority = Authority::start().await;
+    let store = Arc::new(Store::new().await);
+    let key = AuthorityKey {
+        actor: store.principal.actor(),
+        scope: ResourceScope::Mailbox(store.principal.mailbox()),
+        generation: store.principal.generation(),
+    };
+    let provider = Arc::new(ServiceExchangeHostProvider::new(
+        Some(authority.remote.clone()),
+        Some(store),
+    ));
+    let mut ctx = context();
+    ctx.identity.proto = "https";
+    let none = PublishedProtocols::default();
+    let all = PublishedProtocols::ALL;
+    let ews = PublishedProtocols { ews: true, ..none };
+    let oab = PublishedProtocols { oab: true, ..none };
+    let mapi = PublishedProtocols {
+        mapi_http: true,
+        ..none
+    };
+    let ews_oab = PublishedProtocols {
+        mapi_http: false,
+        ..all
+    };
+    let ews_mapi = PublishedProtocols { oab: false, ..all };
+    let oab_mapi = PublishedProtocols { ews: false, ..all };
+
+    for (entry, binding) in [
+        ("provider", Some(BoundProvider::Explicit(provider.clone()))),
+        ("service", Some(BoundProvider::Service(provider.clone()))),
+        ("direct", None),
+    ] {
+        let run = async |router: &ExchangeProtocolRouter, mut request: Request<Body>| {
+            request.headers_mut().insert(
+                AUTHORIZATION,
+                format!("Bearer {}", authority.bearer).parse().unwrap(),
+            );
+            request
+                .headers_mut()
+                .insert("host", "untrusted.example.net".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-request-id", "discovery".parse().unwrap());
+            let reply = match &binding {
+                Some(binding) => dispatch(router, binding, None, request, &ctx).await,
+                None => provider
+                    .dispatch(router, request, &ctx, "discovery")
+                    .await
+                    .ok()
+                    .unwrap(),
+            };
+            assert_eq!(reply.headers()["x-request-id"], "discovery");
+            assert!(!reply.headers().contains_key(hyper::header::ALLOW));
+            reply
+        };
+        let disabled = ExchangeProtocolRouter::new(ProtocolSurfaceFlags {
+            autodiscover: false,
+            ..ProtocolSurfaceFlags::ALL
+        });
+        let before = authority.calls.load(Ordering::SeqCst);
+        for path in ["/Autodiscover/Autodiscover.xml", SOAP, JSON, JSON_PATH] {
+            let reply = run(
+                &disabled,
+                Request::delete(path).body(Body::default()).unwrap(),
+            )
+            .await;
+            assert_eq!(reply.status(), 404, "{entry} {path}");
+            assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+            assert!(!reply.headers().contains_key("x-soap-enabled"));
+            assert!(!reply.headers().contains_key("x-oauth-enabled"));
+            assert!(reply
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+        assert_eq!(authority.calls.load(Ordering::SeqCst), before);
+
+        let stale = Request::get(JSON)
+            .extension(DiscoveryPolicy {
+                authority: AuthorityKey {
+                    generation: Generation(key.generation.0 + 1),
+                    ..key
+                },
+                published: all,
+                aliases: Arc::new(Aliases(AtomicU64::new(0))),
+            })
+            .body(Body::default())
+            .unwrap();
+        let reply = run(
+            &ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL),
+            stale,
+        )
+        .await;
+        assert_eq!(reply.status(), 401, "{entry}");
+        assert!(reply
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        for (routes, backend, expected) in [
+            (none, None, none),
+            (ews, None, ews),
+            (oab, None, oab),
+            (mapi, None, mapi),
+            (all, None, all),
+            (none, Some(all), none),
+            (all, Some(none), none),
+            (ews_oab, Some(ews_mapi), ews),
+            (oab_mapi, Some(ews_oab), oab),
+            (ews_mapi, Some(oab_mapi), mapi),
+        ] {
+            let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags {
+                autodiscover: true,
+                ews: routes.ews,
+                oab: routes.oab,
+                mapi_http: routes.mapi_http,
+                eas: true,
+                ..Default::default()
+            });
+            let aliases = Arc::new(Aliases(AtomicU64::new(0)));
+            let email = if backend.is_some() {
+                "sales+uk@EXAMPLE.ORG"
+            } else {
+                "a@example.org"
+            };
+            let send = async |path: &str, xml: Option<&str>, enabled: bool| {
+                let mut request = match xml {
+                    Some(xml) => Request::post(path)
+                        .header(CONTENT_TYPE, "text/xml")
+                        .body(full(xml.as_bytes().to_vec())),
+                    None => Request::get(path).body(Body::default()),
+                }
+                .unwrap();
+                if let Some(published) = backend {
+                    request.extensions_mut().insert(DiscoveryPolicy {
+                        authority: key,
+                        published,
+                        aliases: aliases.clone(),
+                    });
+                }
+                let reply = run(&router, request).await;
+                assert_eq!(
+                    reply.status(),
+                    if enabled { 200 } else { 404 },
+                    "{entry} {path} {routes:?} {backend:?}"
+                );
+                assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+                let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+                let body = String::from_utf8(bytes.to_vec()).unwrap();
+                assert_eq!(body.is_empty(), !enabled);
+                assert!(!body.contains("untrusted.example.net"));
+                assert_eq!(
+                    aliases.0.swap(0, Ordering::Relaxed),
+                    if enabled && backend.is_some() { 2 } else { 0 }
+                );
+                body
+            };
+            let pox = format!("<Autodiscover><Request><EMailAddress>{email}</EMailAddress>\
+                <AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a\
+                </AcceptableResponseSchema></Request></Autodiscover>");
+            let soap = build_get_user_settings_request(
+                email,
+                "https://mail.example.org/Autodiscover/Autodiscover.svc",
+            )
+            .unwrap();
+            let pox = send("/Autodiscover/Autodiscover.xml", Some(&pox), true).await;
+            let soap = send(SOAP, Some(&soap), true).await;
+            check_discovery_xml(&pox, &soap, expected);
+            let address = email.replace('+', "%2B").replace('@', "%40");
+            for (protocol, enabled, path) in [
+                ("EWS", expected.ews, "EWS/Exchange.asmx"),
+                ("OAB", expected.oab, "OAB/"),
+                ("MapiHttp", expected.mapi_http, "mapi/emsmdb/"),
+                ("ActiveSync", false, ""),
+                ("Autodiscoverv1", true, "autodiscover/autodiscover.xml"),
+            ] {
+                for uri in [
+                    format!("/Autodiscover/Autodiscover.json?Email={address}&Protocol={protocol}"),
+                    format!("/autodiscover/autodiscover.json/v1.0/{address}?Protocol={protocol}"),
+                ] {
+                    let body = send(&uri, None, enabled).await;
+                    if enabled {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&body).unwrap(),
+                            json!({
+                                "Protocol": protocol, "Url": format!("https://mail.example.org/{path}")
+                            })
+                        );
+                    }
+                }
+            }
+        }
     }
     authority.shutdown().await;
 }

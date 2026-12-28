@@ -14,8 +14,13 @@ use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_contracts::ids::{parse_nonzero_uuid, Generation};
 use setjoin_http_wire::{
-    autodiscover::Settings, autodiscover_conformance::is_v2_path, eas_sync::DeviceState,
-    ews_soap::Operation, input::read_body, mapi_http, mapi_nspi, response::empty_response,
+    autodiscover::{PublishedProtocols, Settings},
+    autodiscover_conformance::is_v2_path,
+    eas_sync::DeviceState,
+    ews_soap::Operation,
+    input::read_body,
+    mapi_http, mapi_nspi,
+    response::empty_response,
     wbxml::Node,
 };
 use setjoin_identity::exchange_auth_profile::{
@@ -23,7 +28,7 @@ use setjoin_identity::exchange_auth_profile::{
     VerifiedSession,
 };
 
-use crate::autodiscover_handler::AutodiscoverHandler;
+use crate::autodiscover_handler::{restrict_discovery, AutodiscoverHandler};
 use crate::drive_git_handler::{
     lfs_content_type, DriveGitHandler, GitRef, LfsBatch, RepositoryAccess, MAX_BODY_BYTES,
 };
@@ -280,6 +285,19 @@ impl ExchangeProtocolRouter {
         self.endpoint(path).is_some()
     }
 
+    /// Bound the URLs a full-request backend may publish after this router
+    /// admits Autodiscover. A mailbox policy may narrow this selection further.
+    pub fn restrict_discovery<B>(&self, request: &mut Request<B>) {
+        restrict_discovery(
+            request,
+            PublishedProtocols {
+                ews: self.flags.ews,
+                oab: self.flags.oab,
+                mapi_http: self.flags.mapi_http,
+            },
+        );
+    }
+
     fn endpoint<'a>(&self, path: &'a str) -> Option<Endpoint<'a>> {
         Self::recognize(path).filter(|endpoint| match endpoint {
             Endpoint::Autodiscover => self.flags.autodiscover,
@@ -433,6 +451,7 @@ impl ExchangeProtocolRouter {
                 let Some(settings) = host.autodiscover() else {
                     return reject(StatusCode::NOT_FOUND);
                 };
+                self.restrict_discovery(&mut request);
                 AutodiscoverHandler { enabled: true }
                     .handle(request, mailbox, &settings)
                     .await

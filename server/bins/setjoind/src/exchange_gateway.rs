@@ -218,6 +218,14 @@ pub(super) async fn dispatch(
                 ExchangeDenial::UnauthorizedWithLegacyAuth,
             );
             let (scheme, _) = credential(req.headers()).ok_or(unauthorized)?;
+            // XML, SOAP and both JSON paths share one endpoint. Check the
+            // exact HTTPS path before handing a password to that verifier.
+            if endpoint == Endpoint::Autodiscover
+                && scheme.eq_ignore_ascii_case("Basic")
+                && legacy != Some(AuthMechanism::BasicOverTls)
+            {
+                return Err(unauthorized);
+            }
             if scheme.eq_ignore_ascii_case("NTLM")
                 && (!matches!(endpoint, Endpoint::Mapi | Endpoint::Oab(_))
                     || legacy != Some(AuthMechanism::NegotiateNtlm))
@@ -262,7 +270,10 @@ where
     F: Future<Output = Result<Response<Body>, ExchangeDenial>> + Send,
 {
     // Backend selection alone says nothing about legacy authentication.
-    dispatch_with_policy(router, path, req, ctx, |endpoint, req, id| async move {
+    dispatch_with_policy(router, path, req, ctx, |endpoint, mut req, id| async move {
+        if endpoint == Endpoint::Autodiscover {
+            router.restrict_discovery(&mut req);
+        }
         dispatch(endpoint, req, id).await.map(|reply| (reply, None))
     })
     .await
@@ -542,6 +553,93 @@ mod tests {
                 assert_eq!(reply.status(), StatusCode::NOT_FOUND);
                 assert!(!reply.headers().contains_key("x-soap-enabled"));
                 assert!(!reply.headers().contains_key("x-oauth-enabled"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn autodiscover_basic_credentials_reach_only_the_exact_https_verifier() {
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::header::ALLOW;
+        use setjoin_http_adapters::BoxError;
+
+        const BASIC: &str = "bAsIc YTpi";
+        const PATHS: [&str; 4] = [
+            "/Autodiscover/Autodiscover.xml",
+            "/autodiscover/autodiscover.svc",
+            "/Autodiscover/Autodiscover.json?Email=a%40example.org&Protocol=EWS",
+            "/autodiscover/autodiscover.json/v1.0/a%40example.org?Protocol=EWS",
+        ];
+        struct Verifier {
+            path: &'static str,
+            calls: AtomicUsize,
+        }
+        impl ExchangeHostProvider for Verifier {
+            fn legacy_auth(&self, path: &str, ctx: &RequestContext) -> Option<AuthMechanism> {
+                assert_eq!(ctx.identity.proto, "https");
+                (path == self.path).then_some(AuthMechanism::BasicOverTls)
+            }
+
+            fn authenticate<'a>(
+                &'a self,
+                endpoint: Endpoint<'a>,
+                headers: &'a HeaderMap,
+                _: &'a RequestContext,
+            ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>> {
+                assert_eq!(endpoint, Endpoint::Autodiscover);
+                assert_eq!(headers[AUTHORIZATION], BASIC);
+                assert!(!headers.contains_key(COOKIE));
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err(ExchangeDenial::Unauthorized) })
+            }
+        }
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+        for supported in PATHS {
+            let provider = Verifier {
+                path: supported.split('?').next().unwrap(),
+                calls: AtomicUsize::new(0),
+            };
+            for path in PATHS.into_iter().chain([
+                "/autodiscover/autodiscover.xml",
+                "/Autodiscover/scp",
+                "/Autodiscover/srv",
+            ]) {
+                for proto in ["https", "http"] {
+                    let eligible = proto == "https" && path == supported;
+                    type Frame = Result<hyper::body::Frame<bytes::Bytes>, BoxError>;
+                    let frames = futures_util::stream::poll_fn::<Frame, _>(|_| {
+                        panic!("denied discovery body was polled")
+                    });
+                    let req = Request::post(path)
+                        .header(AUTHORIZATION, BASIC)
+                        .header(COOKIE, "ignored")
+                        .body(StreamBody::new(frames).boxed())
+                        .unwrap();
+                    let reply = dispatch(&router, &provider, req, &context(proto)).await;
+                    assert_eq!(
+                        provider.calls.swap(0, Ordering::Relaxed),
+                        usize::from(eligible),
+                        "{proto} {path}"
+                    );
+                    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+                    assert!(!reply.headers().contains_key(ALLOW));
+                    assert_eq!(reply.headers().get_all(WWW_AUTHENTICATE).iter().count(), 1);
+                    assert_eq!(
+                        reply.headers()[WWW_AUTHENTICATE],
+                        if eligible {
+                            r#"Basic realm="mailserver", Bearer realm="mailserver""#
+                        } else {
+                            BEARER
+                        }
+                    );
+                    assert!(reply
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty());
+                }
             }
         }
     }
