@@ -245,6 +245,11 @@ pub(crate) fn method_not_allowed<B>(request: &Request<B>, scheme: &str) -> Respo
     reply
         .headers_mut()
         .insert(ALLOW, HeaderValue::from_static("GET"));
+    if request.method() == Method::HEAD {
+        reply = reply.map(|_| {
+            response::empty_response(StatusCode::METHOD_NOT_ALLOWED, scheme, &id).into_body()
+        });
+    }
     reply
 }
 
@@ -594,6 +599,7 @@ mod tests {
             Method::HEAD,
             Method::OPTIONS,
         ] {
+            let is_head = method == Method::HEAD;
             let reply = handle_get_exchange_protocols(
                 &request(method),
                 "https",
@@ -603,9 +609,18 @@ mod tests {
                 unexpected_health,
             );
             assert_eq!(reply.headers()[ALLOW], "GET");
-            let problem = body(reply, StatusCode::METHOD_NOT_ALLOWED).await;
-            assert_eq!(problem["status"], 405);
-            assert!(problem.get("surfaces").is_none());
+            if is_head {
+                assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
+                assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+                assert_eq!(reply.headers()[CONTENT_TYPE], "application/problem+json");
+                assert_eq!(reply.headers()["x-request-id"], "status-test");
+                let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+                assert!(bytes.is_empty());
+            } else {
+                let problem = body(reply, StatusCode::METHOD_NOT_ALLOWED).await;
+                assert_eq!(problem["status"], 405);
+                assert!(problem.get("surfaces").is_none());
+            }
         }
     }
 }
