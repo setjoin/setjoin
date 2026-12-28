@@ -175,6 +175,7 @@ mod tests {
     use super::*;
     use crate::page_tag_acl_index::PageTags;
     use crate::recovery::Protection;
+    use crate::stage_b_guard::{authorize_copy, Resource, TransferGrants};
     use acl::Role;
 
     const OWNER: OwnerScope = OwnerScope {
@@ -201,7 +202,11 @@ mod tests {
         },
         deleted: false,
         title: "Agenda",
-        content_json: br#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Saved"}]}]}"#,
+        content_json: concat!(
+            r#"{"type":"doc","content":[{"type":"paragraph","#,
+            r#""content":[{"type":"text","text":"Saved"}]}]}"#
+        )
+        .as_bytes(),
         local_draft: Some(b"Unpublished"),
     };
     const TARGET: Target = Target {
@@ -239,6 +244,110 @@ mod tests {
             max_role: Role::Write,
         },
     };
+
+    #[test]
+    fn stage_b_requires_live_space_and_explicit_confirmation_even_without_files() {
+        let check = |access: &Access, target: Option<&Target>, request: &CopyRequest| {
+            authorize_copy(access, &NOTE, target, request, &[], None).err()
+        };
+        assert_eq!(check(&ACCESS, None, &REQUEST), Some(NotesError::NotFound));
+        let revoked = Access {
+            write: None,
+            ..ACCESS
+        };
+        assert_eq!(
+            check(&revoked, Some(&TARGET), &REQUEST),
+            Some(NotesError::NotFound)
+        );
+        let mut unconfirmed = REQUEST;
+        unconfirmed.copy.confirmed = false;
+        let mut stale = REQUEST;
+        stale.copy.expected_acl_version -= 1;
+        for request in [unconfirmed, stale] {
+            assert_eq!(
+                check(&ACCESS, Some(&TARGET), &request),
+                Some(NotesError::PreconditionFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn stage_b_transfers_only_selected_resources_under_the_exact_grant() -> Result<(), NotesError> {
+        let publish = |selected: &[Resource], grants: Option<&TransferGrants<'_>>| {
+            authorize_copy(&ACCESS, &NOTE, Some(&TARGET), &REQUEST, selected, grants)
+        };
+        let plain = publish(&[], None)?;
+        assert!(plain.transfers().is_empty());
+        let file = Resource::Attachment([8; 16]);
+        let hidden = Resource::HiddenReference([8; 16]);
+        let mut grants = TransferGrants {
+            source: Provenance {
+                tenant_id: OWNER.tenant,
+                notebook_id: NOTE.source.notebook,
+                source: NOTE.source.page.key,
+                revision: NOTE.source.page.revision,
+            },
+            source_digest: plain.source_digest(),
+            target: plain.copy().page().target,
+            allowed: &[file],
+        };
+        for selection in [&[file][..], &[hidden], &[file, hidden]] {
+            assert_eq!(publish(selection, None).err(), Some(NotesError::NotFound));
+        }
+        for selection in [[file, hidden], [file, file]] {
+            assert_eq!(
+                publish(&selection, Some(&grants)).err(),
+                Some(NotesError::NotFound)
+            );
+        }
+        let allowed = [file, hidden];
+        grants.allowed = &allowed;
+        assert_eq!(publish(&allowed, Some(&grants))?.transfers().len(), 2);
+        let plan = publish(&[hidden], Some(&grants))?;
+        assert_eq!(
+            plan.transfers().iter().copied().collect::<Vec<_>>(),
+            [hidden]
+        );
+        assert_eq!(plan.source_digest(), plain.source_digest());
+        assert_eq!(plan.copy().provenance(), &grants.source);
+        assert!(publish(&[], Some(&grants))?.transfers().is_empty());
+        grants.target.acl_version += 1;
+        assert_eq!(
+            publish(&[file], Some(&grants)).err(),
+            Some(NotesError::NotFound)
+        );
+        grants.target = plain.copy().page().target;
+        grants.source_digest[0] ^= 1;
+        assert_eq!(
+            publish(&[file], Some(&grants)).err(),
+            Some(NotesError::NotFound)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage_b_hashes_saved_fields_and_excludes_local_state() -> Result<(), NotesError> {
+        let hash = |note: &StickyNote<'_>| {
+            authorize_copy(&ACCESS, note, Some(&TARGET), &REQUEST, &[], None)
+                .map(|plan| plan.source_digest())
+        };
+        assert_eq!(
+            hash(&NOTE)?,
+            [
+                0x74, 0x61, 0xe0, 0xcb, 0x1b, 0xab, 0xf3, 0x6f, 0x82, 0xa7, 0xee, 0xd5, 0x57, 0xf1,
+                0x63, 0x45, 0x8b, 0x75, 0xa9, 0x4f, 0x50, 0x0b, 0xc5, 0x87, 0x88, 0x00, 0x1d, 0x6d,
+                0x81, 0xbe, 0xd9, 0x58
+            ]
+        );
+        let mut note = NOTE;
+        note.local_draft = None;
+        note.source.page.personal_tags = &[];
+        note.source.page.mail_refs = &[];
+        assert_eq!(hash(&note)?, hash(&NOTE)?);
+        note.content_json = br#"{"type":"doc","content":[]}"#;
+        assert_ne!(hash(&note)?, hash(&NOTE)?);
+        Ok(())
+    }
 
     #[test]
     fn plan_leaves_the_original_intact_and_owns_the_copy() -> Result<(), NotesError> {

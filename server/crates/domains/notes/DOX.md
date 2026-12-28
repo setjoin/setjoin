@@ -1,248 +1,45 @@
-# Notes (E03 W0–W1, V012, #999)
+# Notes
 
-`setjoin-notes` owns the Notes domain: canonical v1 document codec, SQL
-contract catalog, typed read/write helpers over `setjoin-pg`, and the
-`/api/notes/*` adapter in `setjoin-http-adapters` (`src/notes.rs`). The
-feature switch `feature.notes` defaults OFF (missing/off returns 404); an
-explicit `user_app_entitlements(app='notes', enabled=true)` row is also
-required and Guests never receive Notes. A missing entitlement returns an
-application-level 403 for concrete Notes routes and records a best-effort
-`app_blocked` audit before any resource lookup.
-
-## Schema and RLS (V012)
-
-`sql/dbschema/V012__notes_notebooks_sections_pages.sql` creates five tables,
-all `ENABLE` + `FORCE ROW LEVEL SECURITY`:
-
-- `notes_notebooks` (standard or one quick-notes container per owner; title
-  1..200; structural guards are triggers).
-- `notes_sections` (notebook FK `RESTRICT`, unique `(notebook_id, position)`,
-  one default section per notebook, `tree_version`).
-- `notes_pages` (owner/notebook/section composite `RESTRICT` FKs, deferred
-  self-parent FK, deferred unique sibling position, notebook-scoped
-  `conflict_of_page_id` and owner-scoped `copied_from_page_id` `SET NULL` with
-  detached-conflict base-revision cleanup, 256 KiB/2000-node/32-depth/8-list-depth
-  canonical content with derived `search_text` ≤64 KiB, `revision`,
-  categories ≤20 × 64 chars, six-token colour palette).
-- `notes_operation_receipts` (PK `(owner_user_id, operation_id)`, 64-hex
-  request digest, closed operation/outcome vocabulary, replay extras).
-- `notes_audit_log` (append-only, closed 12-action vocabulary, zero RLS
-  policies, worker-only SELECT/INSERT and identity sequence; app role has no
-  privilege).
-
-Policies restrict app reads/writes through `notes_account_active(bigint)`,
-`notes_notebook_role(bigint, uuid)` and row ownership predicates (owner direct
-branch on `notes_notebooks_select` for `INSERT ... RETURNING`; receipts require
-an active Notes account). Helpers
-live in `sql/reducers/notes_*.sql`. Deliver each change verbatim in a new
-forward migration. V012, V015 and V018 are immutable. The same transaction performs data mutation,
-`tree_version`/`revision` bumps, audit append (`notes_audit_write`) and
-`app_notify` on the affected Notes channels; receipts make idempotent replays return
-the first committed response shape and reject digest reuse with BZ339.
-
-Account deletion hooks: `rust_admin_user_delete` and `scim_delete_user`
-`PERFORM notes_purge_user(...)` before deleting the user row; the worker-only
-retention sweep is `notes_prune_operation_receipts(integer)`.
-
-## Reducers
-
-- Core: `notes_notebooks_list`, `notes_notebook_create`, `notes_notebook_rename`,
-  `notes_notebook_delete`, `notes_section_create`, `notes_section_rename`,
-  `notes_section_delete`, `notes_tree`, `notes_page_get`,
-  `notes_page_create`, `notes_page_save`, `notes_page_move`,
-  `notes_page_copy`, `notes_page_delete`, `notes_search`.
-- Quick-notes compatibility: `notes_quick_notes_ensure`,
-  `notes_quick_page_create` (internal/E01 seam; not exposed by the W1 HTTP
-  routes).
-- Helpers: canonical codec, categories/title/colour/link validation, search
-  pattern escaping, position allocation, receipt replay, audit writer.
-- Error band: BZ334 no-oracle notFound; BZ335 invalid arguments with hint
-  slug; BZ336 document/search ceiling; BZ337 import revision conflict;
-  BZ338 tree version conflict with current version hints; BZ339 idempotency
-  digest conflict; BZ340/BZ341 non-empty container; BZ342 quick-notes
-  protection; BZ343 depth/subtree limit; BZ344 stale precondition; BZ345 unavailable attachment. See
-  [reducer error codes](../../../../docs/reducer-error-codes.md#BZ334).
-
-## Domain crate
-
-`src/canonical.rs` mirrors the SQL codec/normalization rules byte-for-byte
-(ASCII whitespace trim/collapse, NFC, link allowlist, title/category/search
-bounds, derived search text) for early validation and deterministic tests.
-`src/sql.rs` registers the SQL contracts (user-scoped/auth-pre-scope, standard
-audit, `notes.*` reducer names). `src/lib.rs` exposes typed read/write helpers
-using `TxFactory`; rejected contract failures stay typed. `src/tests.rs` and
-`src/proptest_test.rs` cover codec/validation boundaries (deterministic
-proptest, 256 cases, fixed seed).
-
-## HTTP routes
-
-Family 23 has 37 user-scoped registrations under `/api/notes`. E03 provides
-`GET|POST /notebooks`, `PATCH|DELETE /notebooks/{id}`,
-`POST /notebooks/{id}/sections`, `GET /notebooks/{id}/tree`,
-`PATCH|DELETE /sections/{id}`, `POST /sections/{id}/pages`,
-`GET /search`, `GET|PATCH|DELETE /{pageId}`,
-`POST /{pageId}/move`, `POST /{pageId}/copy`. Writes require an
-`Idempotency-Key` UUID header. JSON commands have a 512 KiB limit except for
-import creation (2 MiB). Multipart uploads have separate limits below. Errors are RFC 9457 Problem
-Details with `cache-control: no-store`: 404 `notes_not_found` (uniform for
-missing/foreign), 400 slugs from the hint, 413 `notes_document_too_large`, 409
-`notes_revision_conflict`/`notes_tree_conflict`/`notes_idempotency_conflict`
-etc., 503 `notes_outcome_unknown` for unacknowledged commits. The OpenAPI
-contract is `contracts/edge/modules/notes.tsp`; the edge route ratchet covers
-the Notes operations.
-
-## Verification
-
-- `cargo test --offline --manifest-path server/Cargo.toml -p setjoin-notes`
-  (unit + proptest; no database required).
-- `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
-  --all-targets --no-deps -- -D warnings`.
-- PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (191
-  assertions), `sql/tests/rls_notes.pg` (69 assertions, live RLS denial/allow
-  via `scripts/guards/rls_coverage.py`), and
-  `sql/tests/feature_toggle_registry.pg` (V335 digest).
-- Concurrency proofs (require `REQUIRE_DB=1` and DB credentials):
-  `notes_concurrent_stale_saves_create_exactly_one_conflict_copy`,
-  `notes_concurrent_same_idempotency_key_replays_one_commit`,
-  `notes_concurrent_moves_serialize_without_deadlock_or_duplicate_positions`,
-  `notes_concurrent_page_creates_keep_unique_positions`,
-  `notes_concurrent_save_and_delete_serialize_without_orphans` in
-  `server/tests/conformance/tests/reducer_concurrency.rs`.
-- Schema migration framing: `cargo test -p setjoin-schema`.
-
-## E01 Quick Notes & Zero-Copy Mail Refs (V015, #998, ARCH-045)
-
-`sql/dbschema/V015__notes_quick_notes_mail_refs.sql` adds
-`public.notes_page_email_refs` (zero copied mail metadata, no FK to
-`mailboxes`/`messages`, owner-only `ENABLE` + `FORCE ROW LEVEL SECURITY` with
-`SELECT`/`INSERT`/`DELETE` only and no `UPDATE` policy or grant to
-`setjoin_app`), extends `notes_operation_receipts` (`result_ref_id`,
-`quick_page_from_mail`/`page_mail_ref_attach`/`page_mail_ref_detach`,
-`existing`/`attached`/`detached`), and expands `notes_audit_actions()` to 14
-events (`page.mail_ref_attach`, `page.mail_ref_detach`).
-
-Live authorization resolves on every read through worker-owned
-`SECURITY DEFINER STABLE` helpers `notes_mail_ref_can_read(bigint,bigint,bigint,timestamptz)`
-and 5-arg `notes_mail_ref_resolve_one(uuid,bigint,bigint,bigint,timestamptz)`
-(pinned `search_path`, no `PUBLIC EXECUTE`), requiring active Notes account,
-`mail` entitlement, active mailbox lifecycle, owner or mail delegate
-(`read`/`send_as`/`send_on_behalf`/`full_access`), non-deleted message, and
-absence of active quarantine. Both `available` and `inaccessible` states carry
-note-side `id` so tombstones remain detachable while omitting all mail metadata
-when inaccessible.
-
-E01 added six HTTP routes under family 23.
-`GET /api/notes/quick`, `POST /api/notes/quick`,
-`POST /api/notes/quick/from-mail`, `GET /api/notes/by-mail`,
-`POST /api/notes/{pageId}/mail-refs`, and
-`DELETE /api/notes/{pageId}/mail-refs/{refId}`. `BZ338` honors `hint_slug` so
-cross-page attach conflicts return `notes_mail_ref_conflict`.
+[Runtime contracts and verification](RUNTIME.md) cover V012–V021, RLS,
+reducers, HTTP, Quick Notes and shared notebooks. `feature.notes` stays OFF.
 
 ## Outlook imports
 
-E02 (#1036, [V021](../../../../sql/DOX.md#outlook-imports)) adds eight routes
-under the existing default-off entitlement gate. The accepted package is decoded
-JSON with `targetMode` (`quick_notes` or `section`), both target IDs for a section,
-and 1–500 items. Each item uses `sourceAccountKey`, `sourceItemId`, canonical v1
-`content`, optional title, categories, color and strict RFC 3339 source timestamps.
-Only canonical text and supported marks can enter pages. HTML input and
-attachments are unsupported. Display strings containing tag-like markup are
-quarantined with the original record for correction. Render all returned
-strings as text, including owner-only raw fields. Source IDs never name files.
-Native Outlook Classic parity remains unverified.
-
-- POST `/imports` stages up to 2 MiB, depth 16, with at most five open batches
-  per user. The server hashes the exact request bytes. Individual records may
-  occupy up to 256 KiB. Duplicate packages are allowed with distinct operation IDs.
-- GET `/imports` pages by creation time and batch UUID. GET `/imports/{batchId}`
-  returns counts and status. GET `/imports/{batchId}/items` supports an ordinal
-  cursor and optional state. Both lists accept `limit` from 1 to 100.
-- POST `/imports/{batchId}/run` processes up to 50 pending records. POST
-  `/imports/{batchId}/cancel` scrubs remaining records and counts them as skipped.
-  Both require the batch's `expectedRevision`. The response's `revision` always
-  refers to the batch. Use `status` to distinguish running and paused batches.
-- PATCH `/imports/{batchId}/items/{itemId}` with the item’s `expectedRevision`
-  and a valid replacement `record` requeues a missing or invalid record for the
-  next run. Embedded mail references are quarantined. POST to the same item’s
-  `/resolve` suffix with its revision and a resolution of `keep_existing`,
-  `save_as_copy` or `apply_update`. Only `apply_update` accepts and requires a
-  positive `expectedPageRevision`. Other resolutions must omit the field.
-  Copies into a different shared notebook omit the original page ID.
-
-Only the owner sees `importOrigin` on page detail and Quick Notes cards.
-Search and tree omit it. Operation receipts replay the original metadata even
-after retention. V021 keeps raw replay worker-only. The authorized replay
-function checks the active owner, operation kind, request digest and any
-batch and item IDs from the path. Shared editors cannot import into another owner’s notebook.
-Test with `notes_e02.pg`, `rls_notes.pg`, the `notes_e02`
-HTTP suite and the import race in `reducer_concurrency.rs`.
+See [E02 routes and owner-only metadata](RUNTIME.md#outlook-imports).
 
 ### Outlook import planning (E02 Stage A, #1036)
 
-[`outlook_import::plan`](src/outlook_import/plan.rs) reuses the package limits
-above. Keep one in-memory `Ledger` per tenant and owner, up to 500 committed
-source pairs. Supply the trusted package origin and fresh owner, destination
-and source grants. Private originals and shared copies use separate grants.
-Embedded mail references stay quarantined.
-
-`Batch::plan` reports one result per ordinal. Call `record_committed` only
-after a confirmed create, then replan waiting rows. Retry with the same
-ledger. Timestamp drift alone is a duplicate. Conflicts compare title, body,
-categories and color with the last imported source. `correct` replaces one
-failed record and reruns deduplication on the next plan.
-[Synthetic tests](src/outlook_import/plan/tests.rs) cover this offline model.
-V021 owns durable writes and live page comparisons. Outlook Classic parity
-remains unverified.
-
-[`outlook_import_recovery`](src/outlook_import_recovery.rs) tracks a SHA-256
-digest of each sorted JSON record and its outcome. Keep one in-memory recovery
-state per unique batch ID. Resume at the earliest unresolved ordinal. Call
-`begin` before submission and `finish` only on a confirmed outcome. Reconcile
-unknown writes before retrying. Permanent failures remain in the report.
-For a committed shared page, `authorize_shared` checks the owner, current
-member version and page rights on every grant or asset attachment. Recheck
-under lock at publication. This adds no HTTP attachment support or live writes.
+See [batch planning and recovery](RUNTIME.md#outlook-import-planning-e02-stage-a-1036).
 
 ## Shared notebooks and attachments (V018, #1037)
 
-V018 expanded family 23 to 29 registrations. A standard notebook can start shared through
-`isShared` on creation. Only its owner may manage members and structure.
-Viewers can read and search. Editors can save and create conflict copies
-owned by the notebook owner. Each response uses current permissions. Author
-labels require a real reference and directory visibility. Hidden or deleted
-authors have no label. Private pages and mail remain independent. Copying
-across the shared boundary requires explicit confirmation, source revision,
-target ACL revision and selected attachment IDs. The destination has no
-source pointer or mail references.
-
-Membership and file lists require distinct grants. Only an owner or an
-authorized editor can upload, and editors can remove only their own files.
-Each effective change rotates the generation checked during download and
-receipt replay. After revocation a retry fails with BZ334. When authorized
-under a new grant the old key is obsolete (BZ339). Supply a new operation
-only after a fresh decision. BZ344 means a stale precondition (412).
-BZ345 means the canonical object is unavailable (503).
-
-The [adapter](../../http-adapters/DOX.md) measures and hashes each private
-spool, checks authorized replay before durable storage, promotes through
-F16, and verifies live object size. One reducer publishes the page and all
-references after locking blob and GC state. A failed batch creates no page.
-The download handler resolves again after registration and before headers.
-Session loss or a membership reduction interrupts pending object reads.
+See [V018 publication and revocation](RUNTIME.md#shared-notebooks-and-attachments-v018-1037).
 
 ### Shared notebook guard (E04 Stage A, #1037)
 
-[`shared_notebook_guard`](src/shared_notebook_guard.rs) plans owner changes
-for internal members. Supply fresh membership and page access on every call.
-Reads expose only directory-visible author labels. Edits credit the actor
-and preserve ownership. Snippets accept only the matching shared copy.
-Downloads recheck the actor, page, attachment and member ACL revision, so
-regranting access leaves old entries invalid.
+See [membership and attachment checks](RUNTIME.md#shared-notebook-guard-e04-stage-a-1037).
 
-For a new page in an open section, the owner gets a plan only after the
-whole batch passes quota, digest and stored-size checks. This in-memory
-model leaves live grant IDs and atomic publication to V018. Isolated
-OneNote comparison remains pending.
+## Stage B guards (E05–E07, #1109–#1111)
+
+[`stage_b_guard`](src/stage_b_guard.rs) extends the in-memory checks below.
+Supply fresh access after Notes admission. Recheck grants and versions and
+persist receipts with writes in the reducer. No routes or live writes change.
+
+- `authorize_copy` requires a live target, owner confirmation and matching ACL.
+  Resolve revoked spaces to `None`. Only selected attachments and non-mail hidden
+  references with independent grants for the exact source and destination can
+  transfer (eight total). Keep transfer IDs, source provenance and its SHA-256
+  private. Share only `copy().page()`.
+- Capture `Version` before editing. SHA-256 covers the exact title, JSON bytes,
+  color and ordered categories with length prefixes. Keep one `RecoveryLedger`
+  per session and page for up to 128 operations. A revision or digest mismatch
+  preserves the draft for explicit merge, keep-both or discard. Reconnect to
+  review a changed head. Retry the same operation and decision for a receipt.
+  Keep durable drafts until the save or sibling creation commits.
+- `validate_print_layout` checks the canvas and tables, positive margins,
+  printable area and the 128-sheet limit at one point per canvas unit.
+
+Run the Notes unit tests matching `stage_b` for all three guards.
 
 ## Offline page edits (E06, #1110)
 
