@@ -19,6 +19,7 @@ pub mod pkcs10_key_usage_floor_guard;
 pub mod pkcs12_import_budget_guard;
 pub mod scep_csr_policy_guard;
 pub mod self_signed;
+pub mod smime_pdf_freshness;
 pub mod smime_tls_chain_pin_guard;
 pub mod trust;
 pub mod x509_crl_delta_fresh_guard;
