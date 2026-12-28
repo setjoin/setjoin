@@ -266,14 +266,12 @@ impl LiveKit {
         grant: Value,
         body: Value,
     ) -> Result<(), ()> {
-        self.twirp_call(service, method, grant, body)
+        self.twirp_bytes(service, method, grant, body)
             .await
             .map(|_| ())
             .map_err(|_| ())
     }
 
-    /// One JSON twirp call; the error says whether the service reported
-    /// capacity exhaustion (the twirp `resource_exhausted`/`unavailable` codes).
     async fn twirp_call(
         &self,
         service: &str,
@@ -281,6 +279,19 @@ impl LiveKit {
         grant: Value,
         body: Value,
     ) -> Result<Value, PeripheralError> {
+        let bytes = self.twirp_bytes(service, method, grant, body).await?;
+        setjoin_http_wire::input::parse_json(&bytes).map_err(|_| PeripheralError::Failed)
+    }
+
+    /// One JSON twirp call; the error says whether the service reported
+    /// capacity exhaustion (the twirp `resource_exhausted`/`unavailable` codes).
+    async fn twirp_bytes(
+        &self,
+        service: &str,
+        method: &str,
+        grant: Value,
+        body: Value,
+    ) -> Result<bytes::Bytes, PeripheralError> {
         let mut claims = self.registered("", 6 * 3600);
         claims.insert("video".into(), grant);
         let token = self
@@ -309,7 +320,7 @@ impl LiveKit {
             .await
             .map_err(|_| PeripheralError::Failed)?;
         if status.is_success() {
-            return Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null));
+            return Ok(bytes);
         }
         Err(twirp_error(status.as_u16(), json, &bytes))
     }
@@ -467,46 +478,14 @@ impl LiveKit {
             )
             .await
             .map_err(|_| ())?;
-        let number = |v: &Value| match v {
-            Value::String(s) => s.parse::<i64>().unwrap_or(0),
-            other => other.as_i64().unwrap_or(0),
-        };
-        Ok(out
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|it| {
-                        let status = it
-                            .get("status")
-                            .cloned()
-                            .unwrap_or(json!("EGRESS_STARTING"));
-                        let active = match &status {
-                            Value::String(s) => {
-                                matches!(
-                                    s.as_str(),
-                                    "EGRESS_STARTING" | "EGRESS_ACTIVE" | "EGRESS_ENDING"
-                                )
-                            }
-                            other => matches!(other.as_i64().unwrap_or(0), 0..=2),
-                        };
-                        let mut started = it.get("startedAt").map_or(0, number);
-                        if started == 0 {
-                            started = it.get("updatedAt").map_or(0, number);
-                        }
-                        (
-                            it.get("egressId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            active,
-                            started,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        // ProtoJSON can omit an empty repeated field. Any incomplete list
+        // could otherwise make the worker declare a live recording vanished.
+        let root = out.as_object().ok_or(())?;
+        if root.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items = root.get("items").and_then(Value::as_array).ok_or(())?;
+        items.iter().map(egress_entry).collect()
     }
 
     /// The bot probes its own configured FunASR endpoint with the recognition dialer.
@@ -823,6 +802,34 @@ const STATUS: [&str; 7] = [
     "EGRESS_LIMIT_REACHED",
 ];
 
+fn egress_entry(item: &Value) -> Result<(String, bool, i64), ()> {
+    let id = item
+        .get("egressId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.trim() == *id)
+        .ok_or(())?;
+    let status = match item.get("status") {
+        None => 0, // ProtoJSON omits EGRESS_STARTING.
+        Some(Value::String(name)) => STATUS.iter().position(|s| *s == name).ok_or(())?,
+        Some(value) => usize::try_from(value.as_u64().ok_or(())?).map_err(|_| ())?,
+    };
+    if status >= STATUS.len() {
+        return Err(());
+    }
+    let timestamp = |key: &str| match item.get(key) {
+        None => Ok(0),
+        Some(Value::String(s)) => s.parse::<i64>().map_err(|_| ()),
+        Some(value) => value.as_i64().ok_or(()),
+    };
+    let started = timestamp("startedAt")?;
+    let updated = timestamp("updatedAt")?;
+    if started < 0 || updated < 0 {
+        return Err(());
+    }
+    let start = if started == 0 { updated } else { started };
+    Ok((id.to_owned(), status <= 2, start))
+}
+
 fn egress_info(pairs: &Pairs) -> Result<EgressInfo, ()> {
     let egress_id = text(field(pairs, "egressId", "egress_id")?)?;
     let room_name = text(field(pairs, "roomName", "room_name")?)?;
@@ -910,6 +917,72 @@ fn names(v: &Value, list: &str, field: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn list_egress_rejects_incomplete_snapshots_and_accepts_the_next_lookup() {
+        use http_body_util::{BodyExt, Full};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::{convert::Infallible, net::Ipv4Addr};
+
+        let invalid = [
+            r#"{"items":[{"egressId":"EG_live""#,
+            "null",
+            "[]",
+            r#"{"error":"unavailable"}"#,
+            r#"{"items":null}"#,
+            r#"{"items":{}}"#,
+            r#"{"items":[{"egressId":"EG_live"}],"items":[]}"#,
+            r#"{"items":[{"egressId":"EG_other"},{}]}"#,
+            r#"{"items":[{"egressId":" "}]}"#,
+            r#"{"items":[{"egressId":"EG_live","status":"UNKNOWN"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","status":99}]}"#,
+            r#"{"items":[{"egressId":"EG_live","startedAt":"bad"}]}"#,
+        ];
+        let valid = r#"{"items":[
+            {"egressId":"EG_live","status":"EGRESS_ACTIVE","startedAt":"9007199254740993"},
+            {"egressId":"EG_starting","updatedAt":42},
+            {"egressId":"EG_done","status":3}
+        ]}"#;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            for body in invalid.into_iter().chain([valid, "{}", r#"{"items":[]}"#]) {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| async move {
+                        assert_eq!(req.uri().path(), "/twirp/livekit.Egress/ListEgress");
+                        req.into_body().collect().await.unwrap();
+                        Ok::<_, Infallible>(hyper::Response::new(Full::new(
+                            bytes::Bytes::from_static(body.as_bytes()),
+                        )))
+                    },
+                );
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = LiveKit::new("k", "s", &url, true, false);
+        for body in invalid {
+            assert!(client.list_egress().await.is_err(), "{body}");
+        }
+        assert_eq!(
+            client.list_egress().await.unwrap(),
+            [
+                ("EG_live".to_owned(), true, 9_007_199_254_740_993),
+                ("EG_starting".to_owned(), true, 42),
+                ("EG_done".to_owned(), false, 0),
+            ]
+        );
+        assert_eq!(client.list_egress().await, Ok(Vec::new()));
+        assert_eq!(client.list_egress().await, Ok(Vec::new()));
+        peer.await.unwrap();
+    }
 
     #[test]
     fn egress_s3_does_not_double_prepend_scheme() {

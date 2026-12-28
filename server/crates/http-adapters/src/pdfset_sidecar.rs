@@ -22,6 +22,7 @@ use setjoin_drive::pdf_envelope::{Protection, VersionScope};
 use setjoin_http_wire::input::read_body;
 use setjoin_mime::pdf::{inspect_pdf_package, PdfAdmissionLimits, PdfAdmissionOutcome};
 use setjoin_office::pdf_wasm_viewport::{CopyAudit, MAX_TIMEOUT_MS};
+use setjoin_office::pdfset_envelope_redaction_guard::{Access, StructuralAudit, Target};
 use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -104,11 +105,46 @@ impl Source {
     }
 }
 
-/// Bind the server-produced unsigned candidate to the grant and source
-/// snapshot used to generate it. Never take audit evidence from the client.
+/// Keep both fields private so neither the verified bytes nor their source
+/// can be substituted between structural verification and the HTTP audit.
 pub struct ProposedCopy {
-    pub source: Binding,
-    pub bytes: Bytes,
+    source: Binding,
+    bytes: Bytes,
+}
+
+impl ProposedCopy {
+    /// Stage on a blocking worker with fresh access, the trusted burn plan and
+    /// complete server observations from reopening the unsigned candidate.
+    pub fn verify(
+        access: Access,
+        document: &Document,
+        targets: &[Target<'_>],
+        bytes: Bytes,
+        audit: &StructuralAudit<'_>,
+    ) -> Result<Self, Error> {
+        let source = document.binding;
+        let drive = audit.binding.scope.drive;
+        if !document.can_create_copy
+            || audit.binding.actor != source.actor
+            || audit.binding.user_generation != source.generation
+            || drive.tenant_id != source.scope.tenant_id
+            || drive.space_id != source.scope.space_id
+            || drive.object_id != source.scope.file_id
+            || drive.version_id != source.scope.version_id
+            || audit.source_sha256 != source.sha256
+        {
+            return Err(Error::Forbidden);
+        }
+        let Source::Unsigned(original) = &document.source else {
+            return Err(Error::ReadOnly);
+        };
+        // The guard also checks the mailbox/company grant, a single full
+        // rewrite, exact burns and probe removal across all three channels.
+        access
+            .verify_redacted_copy(original, targets, &bytes, Some(audit))
+            .map_err(|_| Error::AuditRequired)?;
+        Ok(Self { source, bytes })
+    }
 }
 
 /// A fresh server snapshot for this actor and version.
@@ -364,6 +400,9 @@ impl PdfSetAdapter {
                 }
                 let bytes = candidate.bytes.clone();
                 preflight(Source::Unsigned(bytes.clone()), sha256, true).await?;
+                if sha256 == binding.sha256 {
+                    return Err(Error::AuditRequired);
+                }
                 let job = Invocation {
                     input: &bytes,
                     argv: vec!["audit".into(), "input.pdf".into()],
@@ -457,6 +496,7 @@ mod tests {
     use super::*;
     use http_body_util::Full;
     use setjoin_authz::pdf_envelope_key::PdfEnvelopeKey;
+    use setjoin_conformance::harness::BoxError;
     use setjoin_contracts::ids::{NodeId, SpaceId, VersionId};
     use setjoin_office::pdf_sidecar::PdfAuditResponse;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -853,6 +893,123 @@ mod tests {
             assert_eq!(doc.source.bytes(), signed);
         }
         assert_eq!(runner.calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staging_requires_a_bound_full_rewrite() -> Result<(), BoxError> {
+        use setjoin_conformance::{
+            fixture as accounts,
+            harness::{request_tx, Db},
+        };
+        use setjoin_office::{
+            pdf_envelope_encryption::Scope as DriveScope,
+            pdfset_envelope_redaction_guard::{Binding as AuditBinding, Grant, Scope, Signature},
+        };
+
+        let Some(db) = Db::for_case("pdfset.staging") else {
+            return Ok(());
+        };
+        let factory = request_tx(db.app_dsn(), 2)?;
+        let client = db.connect().await?;
+        let account = accounts::account(&client, "pdfset").await?;
+        let (user_id, tenant_id) = (account.user, account.domain);
+        // Keep cleanup outside the task so failed assertions also release the fixture.
+        let result = tokio::spawn(async move {
+            let actor = ActorId::new(user_id).map_err(|_| "invalid test actor")?;
+            let user = factory.mint_capability_user(actor, "", "").await?;
+            let mailbox = factory
+                .mint_capability_primary_mailbox(actor, "", "")
+                .await?;
+            let (_, mut doc) = fixture().map_err(|_| "invalid test document")?;
+            doc.proposed_copy = None;
+            doc.binding.scope.tenant_id = tenant_id;
+            doc.binding.actor = actor;
+            doc.binding.generation = user.generation();
+            let scope = Scope {
+                drive: DriveScope {
+                    tenant_id,
+                    space_id: doc.binding.scope.space_id,
+                    object_id: doc.binding.scope.file_id,
+                    version_id: doc.binding.scope.version_id,
+                },
+                mailbox_id: mailbox.mailbox(),
+                company_id: 1,
+            };
+            let grant = Grant {
+                binding: AuditBinding {
+                    scope,
+                    actor,
+                    user_generation: user.generation(),
+                    mailbox_generation: mailbox.generation(),
+                },
+                expires_at_secs: 101,
+                source_sha256: digest(PDF),
+                signature: Signature::Unsigned,
+                can_wrap: false,
+                can_create_copy: true,
+            };
+            let plan = [Target {
+                object: 1,
+                probe: b"original",
+            }];
+            let stage = |audit: &StructuralAudit<'_>| {
+                let access = Access::authorize(&user, &mailbox, scope, Some(grant), 100)
+                    .map_err(|_| Error::Forbidden)?;
+                ProposedCopy::verify(access, &doc, &plan, Bytes::from_static(COPY), audit)
+            };
+            let mut audit = StructuralAudit {
+                binding: grant.binding,
+                source_sha256: grant.source_sha256,
+                report: clean(),
+                revision_count: 1,
+                burned: &plan,
+                extracted_text: "burned",
+                decoded_objects: b"burned",
+            };
+            assert!(stage(&audit).is_ok());
+            audit.revision_count = 2;
+            assert_eq!(stage(&audit).err(), Some(Error::AuditRequired));
+            audit.revision_count = 1;
+            audit.burned = &[];
+            assert_eq!(stage(&audit).err(), Some(Error::AuditRequired));
+            audit.burned = &plan;
+            audit.extracted_text = "original";
+            assert_eq!(stage(&audit).err(), Some(Error::AuditRequired));
+            audit.extracted_text = "burned";
+            audit.decoded_objects = b"original";
+            assert_eq!(stage(&audit).err(), Some(Error::AuditRequired));
+            audit.decoded_objects = b"burned";
+            audit.binding.user_generation.0 += 1;
+            assert_eq!(stage(&audit).err(), Some(Error::Forbidden));
+            Ok::<(), BoxError>(())
+        })
+        .await;
+        accounts::remove(&client, &account).await?;
+        result?
+    }
+
+    #[tokio::test]
+    async fn clean_audit_cannot_release_the_unchanged_source() -> Result<(), Error> {
+        let (adapter, mut doc) = fixture()?;
+        doc.source = Source::Unsigned(Bytes::from_static(COPY));
+        doc.binding.sha256 = digest(COPY);
+        doc.proposed_copy
+            .as_mut()
+            .ok_or(Error::AuditRequired)?
+            .source = doc.binding;
+        let runner = Runner {
+            evidence: Some(clean),
+            ..Runner::default()
+        };
+        assert_eq!(
+            adapter
+                .handle(save(), &doc, &runner, &CancellationToken::new())
+                .await
+                .err(),
+            Some(Error::AuditRequired)
+        );
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
         Ok(())
     }
 

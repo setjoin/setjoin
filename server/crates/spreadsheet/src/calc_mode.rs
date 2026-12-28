@@ -286,8 +286,9 @@ pub(crate) fn components(
     Ok(ordered)
 }
 
-/// Jacobi sweeps read a complete prior snapshot. Never initialize from
-/// visible caches, including those imported from an untrusted workbook.
+/// Sweep in workbook order. Each member sees earlier updates in this sweep
+/// and the previous values of later members. Only the caller's calculation
+/// overlay may supply starting values, never unverified XLSX display caches.
 pub(crate) fn iterate(
     cells: Vec<CellLocation>,
     settings: IterationSettings,
@@ -300,9 +301,11 @@ pub(crate) fn iterate(
 ) -> std::result::Result<IterationDiagnostic, crate::RecalcError> {
     let key = |cell: &CellLocation| (cell.sheet_index, cell.address);
     for cell in &cells {
-        overlay.insert(key(cell), CellValue::Number(0.0));
+        let seed = overlay.entry(key(cell)).or_insert(CellValue::Number(0.0));
+        if !matches!(seed, CellValue::Number(n) if n.is_finite()) {
+            *seed = CellValue::Number(0.0);
+        }
     }
-    let mut next = Vec::with_capacity(cells.len());
     let mut diagnostic = IterationDiagnostic {
         cells,
         iterations_run: 0,
@@ -326,9 +329,6 @@ pub(crate) fn iterate(
                     diagnostic.failure = Some(IterationFailure::NonNumericResult);
                 }
             }
-            next.push(value);
-        }
-        for (cell, value) in diagnostic.cells.iter().zip(next.drain(..)) {
             overlay.insert(key(cell), value);
         }
         diagnostic.iterations_run = sweep;
@@ -396,6 +396,69 @@ mod tests {
                 book.effective_value(0, output),
                 Some(&CellValue::Number(f64::from(year)))
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complementary_cycle_converges_in_workbook_order() -> Result<()> {
+        let mut book = Workbook::new();
+        let a = CellAddr::new(1, 1)?;
+        let b = CellAddr::new(1, 2)?;
+        let sum = CellAddr::new(1, 3)?;
+        book.set_iteration_settings(IterationSettings {
+            iterate: true,
+            ..Default::default()
+        })?;
+        book.set_formula(0, a, "1-B1")?;
+        book.set_formula(0, b, "1-A1")?;
+        book.set_formula(0, sum, "A1+B1")?;
+
+        let report = book.recalculate()?;
+        assert_eq!(report.iterations.len(), 1);
+        let cycle = &report.iterations[0];
+        assert_eq!(cycle.iterations_run, 2);
+        assert_eq!(cycle.max_delta_observed, 0.0);
+        assert!(cycle.converged);
+        assert_eq!(cycle.failure, None);
+        assert_eq!(book.effective_value(0, a), Some(&CellValue::Number(1.0)));
+        assert_eq!(book.effective_value(0, b), Some(&CellValue::Number(0.0)));
+        assert_eq!(book.effective_value(0, sum), Some(&CellValue::Number(1.0)));
+
+        // Trusting the saved pair as a seed would converge in just one sweep.
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(reopened.recalculate()?.iterations, report.iterations);
+        Ok(())
+    }
+
+    #[test]
+    fn single_sweep_continues_from_numeric_overlay_values() -> Result<()> {
+        let cell = CellLocation {
+            sheet_index: 0,
+            address: CellAddr::new(1, 1)?,
+        };
+        let key = (cell.sheet_index, cell.address);
+        let settings = IterationSettings {
+            iterate: true,
+            max_iterations: 1,
+            ..Default::default()
+        };
+        let mut overlay = crate::eval::ResultOverlay::new();
+        let mut remaining = 2;
+        for expected in [1.0, 2.0] {
+            let diagnostic = iterate(
+                vec![cell],
+                settings,
+                &mut remaining,
+                &mut overlay,
+                |_, values| {
+                    assert_eq!(values[&key], CellValue::Number(expected - 1.0));
+                    Ok(CellValue::Number(expected))
+                },
+            )?;
+            assert_eq!(overlay[&key], CellValue::Number(expected));
+            assert_eq!(diagnostic.max_delta_observed, 1.0);
+            assert_eq!(diagnostic.failure, Some(IterationFailure::IterationLimit));
         }
         Ok(())
     }

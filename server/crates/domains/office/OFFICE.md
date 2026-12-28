@@ -21,9 +21,14 @@ No add-in runs here. Isolated Windows Office verification remains pending.
 [`PdfSidecarService`](src/pdf_sidecar.rs) checks each input with
 [MIME admission](../../mime/DOX.md#pdfset-admission-p01) before dispatch to
 `PdfEngineSidecar`. Rejection blocks every operation. Read-only inputs allow
-info, rendering and redaction audits. Editing and combining require every
-input to be `SafeEditable`, so an `/ObjStm` in any input blocks both operations.
-No production route or Drive write is enabled.
+info, rendering and redaction audits. No production route or Drive write is enabled.
+
+Editing and combining require `with_signature_lookup`. For each canonical
+source path, the host must supply trusted `Signature::Unsigned` evidence
+with the SHA-256 digest of the exact bytes admitted by P01. Return `None`
+for missing, stale or inconclusive evidence. Every input must also be
+`SafeEditable` and free of signature markers. An `/ObjStm` in any input
+blocks both operations. P01 alone cannot establish unsigned status.
 
 Use a blocking worker and a private work root. The caller must keep inputs
 and directories immutable during the call and discard the workspace on
@@ -31,6 +36,12 @@ failure. Paths resolve under the canonical root. The resolved output parent
 must be a directory. Parent traversal, escaping symlinks and existing output
 names are refused. After the CLI exits, the canonical output path must still
 equal the admitted path and remain under the work root.
+
+After every edit or combine, the service checks the returned path against
+the admitted path and reopens the file for bounded P01 admission. Only a
+`SafeEditable` PDF without signature markers passes. Missing, rejected,
+read-only or signature-marked output fails with `MalformedOutput`. Oversized
+output fails with `OutputLimitExceeded`. Raster renders skip PDF admission.
 
 `PdfcraftCliSidecar` clears the inherited environment and requires a
 configured executable. It limits captured stdout (`max_stdout_bytes`, 64 KiB

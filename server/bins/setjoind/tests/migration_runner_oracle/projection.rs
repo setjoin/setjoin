@@ -30,7 +30,7 @@ pub fn verify(
     let instance =
         check::row_mut(&mut e.expected["instances"], "job_id", &json!(id))?["id"].clone();
     items.sort_by(|a, b| (a.kind, &a.key).cmp(&(b.kind, &b.key)));
-    for item in items {
+    for item in &items {
         let kind = match item.kind {
             "mail" => "message",
             "calendar" => "calendar_event",
@@ -45,8 +45,12 @@ pub fn verify(
             return Err("expected a version-5 operation id".into());
         }
         let created = e.timestamp(&receipt["created_at"])?;
+        let folder = match (label, item.kind) {
+            ("m365-contact-failure", "contact") => "book",
+            _ => item.folder.as_str(),
+        };
         let common = json!({"source_instance_id":instance,"object_type":item.kind,"source_object_id":item.key,
-            "source_version":item.version,"source_folder_id":item.folder,"target_kind":kind,"target_id":item.target,"content_hash":item.hash});
+            "source_version":item.version,"source_folder_id":folder,"target_kind":kind,"target_id":item.target,"content_hash":item.hash});
         let mut operation = common.clone();
         operation["operation_id"] = json!(uuid);
         operation["job_id"] = json!(id);
@@ -99,25 +103,33 @@ pub fn verify(
             "graph.microsoft.com"
         };
         let base = format!("https://{host}/v1.0");
+        // Listings persist a JSON string containing the expected source versions.
+        // Only folder deltas persist the provider's continuation URL.
+        let snapshot = |scope: &str, object_kind: &str| {
+            let versions = items
+                .iter()
+                .filter(|item| item.kind == object_kind)
+                .map(|item| (&item.key, &item.version))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let collection = format!("{base}/users/source-user/{scope}");
+            Value::String(json!({"collection": collection, "versions": versions}).to_string())
+        };
         let mut count = usize::from(label == "m365-contact-failure");
         let kind = "m365_delta_link";
-        checkpoint(
-            if china { "contacts" } else { "contacts:book" },
-            kind,
-            json!(format!("{base}/done/contacts")),
-            count,
-        )?;
+        if china {
+            checkpoint("contacts", kind, snapshot("contacts", "contact"), count)?;
+        } else {
+            checkpoint(
+                "contacts:book",
+                kind,
+                json!(format!("{base}/done/contacts")),
+                count,
+            )?;
+        }
         if matches!(label, "m365-contact-failure" | "m365-calendar-failure") {
             count += 1;
         }
-        checkpoint(
-            "events",
-            kind,
-            json!(format!(
-                "{base}/users/source-user/events?$select=id,changeKey,subject,iCalUId&$top=100"
-            )),
-            count,
-        )?;
+        checkpoint("events", kind, snapshot("events", "calendar"), count)?;
         for folder in ["deleteditems", "drafts", "inbox", "junkemail", "sentitems"] {
             if folder == "inbox" {
                 count += 1;
