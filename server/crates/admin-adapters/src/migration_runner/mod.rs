@@ -167,6 +167,22 @@ struct MailPayload<'a> {
 }
 
 impl SourceItem {
+    fn imap_folder_path(&self) -> Vec<String> {
+        // LIST maps special-use and localized folders to a canonical tag.
+        // Otherwise the connector's first tag is just a leaf, not a path.
+        let special = ["Sent", "Drafts", "Trash", "Spam", "Archive"];
+        let path = match self.tags.first() {
+            Some(tag) if self.folder_path.len() <= 1 || special.contains(&tag.as_str()) => {
+                std::slice::from_ref(tag)
+            }
+            _ => &self.folder_path[..],
+        };
+        // Reserve '/' for qualification even when LIST uses another delimiter.
+        path.iter()
+            .map(|segment| segment.replace('%', "%25").replace('/', "%2F"))
+            .collect()
+    }
+
     fn mail_payload<'a>(
         &self,
         fields: Option<&'a setjoin_mailboxes::mimeutil::ImportFields>,
@@ -504,11 +520,16 @@ fn hash_color(name: &str) -> String {
     format!("#{}", imap::hex(&Sha256::digest(name.as_bytes())[..3]))
 }
 
+// Only qualify an IMAP name when another parent already uses it.
+fn qualified_imap_name(path: &[String]) -> String {
+    match path {
+        [root] => format!("/{root}"),
+        _ => path.join("/"),
+    }
+}
+
 /// `migrationOperationID`: a version-5 UUID over the object identity.
 fn operation_id(job: i64, item: &SourceItem) -> String {
-    use sha2::{Digest, Sha256};
-    // uuid.NewSHA1(NameSpaceOID, key) is SHA-1; ring provides it.
-    let _ = Sha256::new();
     let key = format!(
         "{job}\0{}\0{}\0{}\0{}",
         item.kind.as_str(),
@@ -523,6 +544,12 @@ fn operation_id(job: i64, item: &SourceItem) -> String {
         0xc8,
     ]);
     context.update(key.as_bytes());
+    // Graph can omit the change key on a removal. A stale removal from
+    // the old folder must not consume the current folder's delete receipt.
+    if item.kind == ItemKind::Mail && item.change == Change::Delete && item.version.is_empty() {
+        context.update(b"\0");
+        context.update(item.folder_id.as_bytes());
+    }
     let digest = context.finish();
     let mut b = [0u8; 16];
     b.copy_from_slice(&digest.as_ref()[..16]);
@@ -1751,33 +1778,7 @@ impl Inner {
             .put(&reference, &item.raw, "message/rfc822")
             .await
             .map_err(|e| format!("minio upload: {e}"))?;
-        let mut tag: Option<i64> = None;
-        if item.flags.received_at.is_some() || item.flags.sent_at.is_some() {
-            let path = microsoft::tag_path(&item.folder_path);
-            tag = Some(self.ensure_folder(db, mailbox, &path).await?);
-        } else if let Some(name) = item.tags.first() {
-            let found = db
-                .query(
-                    "SELECT id FROM tags WHERE mailbox_id = $1 AND name = $2 LIMIT 1",
-                    &[(&mailbox, Type::INT8), (name, Type::TEXT)],
-                )
-                .await;
-            match found.as_deref() {
-                Ok([row, ..]) => {
-                    tag = Some(row.try_get(0).map_err(|e| e.to_string())?);
-                }
-                _ if !item.folder_path.is_empty() => {
-                    match self.ensure_folder(db, mailbox, &item.folder_path).await {
-                        Ok(t) => tag = Some(t),
-                        Err(e) => eprintln!(
-                            "migration: failed to create tag path path={:?} error={e}",
-                            item.folder_path
-                        ),
-                    }
-                }
-                _ => {}
-            }
-        }
+        let tag = Some(self.ensure_folder(db, mailbox, item).await?);
         let strings = Strings::of(&fields, &message_id)
             .ok_or_else(|| "invalid byte sequence for encoding \"UTF8\"".to_owned())?;
         let size = item.raw.len() as i64;
@@ -1940,12 +1941,11 @@ impl Inner {
         let mut ids = Vec::new();
         for category in mail_categories(tags) {
             let mut tag = self
-                .ensure_tag_path(tx, mailbox, std::slice::from_ref(&category))
+                .ensure_tag_path(tx, mailbox, std::slice::from_ref(&category), false)
                 .await?;
             if !tag.accepts_category {
-                tag = self
-                    .ensure_tag_path(tx, mailbox, &[format!("{CATEGORY_PREFIX}{category}")])
-                    .await?;
+                let escaped = [format!("{CATEGORY_PREFIX}{category}")];
+                tag = self.ensure_tag_path(tx, mailbox, &escaped, false).await?;
             }
             if Some(tag.id) != folder {
                 ids.push(tag.id);
@@ -1975,10 +1975,18 @@ impl Inner {
         Ok(())
     }
 
-    async fn ensure_folder(&self, db: &Db, mailbox: i64, path: &[String]) -> Result<i64, String> {
+    async fn ensure_folder(&self, db: &Db, mailbox: i64, item: &SourceItem) -> Result<i64, String> {
+        // Only IMAP supplies a nonzero UID. Microsoft names are already
+        // qualified at every level, including nested system-folder names.
+        let imap = item.uid != 0;
+        let path = if imap {
+            item.imap_folder_path()
+        } else {
+            microsoft::tag_path(&item.folder_path)
+        };
         let mut tx = db.begin().await?;
         let result = self
-            .ensure_tag_path(&mut tx, mailbox, path)
+            .ensure_tag_path(&mut tx, mailbox, &path, imap)
             .await
             .map(|tag| tag.id);
         Db::finish(tx, result).await
@@ -1989,26 +1997,38 @@ impl Inner {
         tx: &mut WorkerTx,
         mailbox: i64,
         path: &[String],
+        imap: bool,
     ) -> Result<MailTag, String> {
         let mut leaf: Option<MailTag> = None;
-        for segment in path {
+        'path: for (index, segment) in path.iter().enumerate() {
             if segment.is_empty() {
                 continue;
             }
-            let rows = tx
-                .query(
-                    "SELECT id, tag_type = 'user' AND exclusive_group IS NULL \
-                     FROM tags WHERE mailbox_id = $1 AND name = $2 LIMIT 1",
-                    &[(&mailbox, Type::INT8), (segment, Type::TEXT)],
-                )
-                .await
-                .map_err(format_pg_error)?;
-            if let Some(r) = rows.first() {
-                leaf = Some(MailTag::from_row(r)?);
-                continue;
-            }
             let parent = leaf.as_ref().map(|tag| tag.id);
-            let color = hash_color(segment);
+            let mut name = segment.clone();
+            loop {
+                let rows = tx
+                    .query(
+                        "SELECT id, tag_type = 'user' AND exclusive_group IS NULL, parent_id \
+                         FROM tags WHERE mailbox_id = $1 AND name = $2 LIMIT 1",
+                        &[(&mailbox, Type::INT8), (&name, Type::TEXT)],
+                    )
+                    .await
+                    .map_err(format_pg_error)?;
+                let Some(row) = rows.first() else {
+                    break;
+                };
+                let existing: Option<i64> = row.try_get(2).map_err(|e| e.to_string())?;
+                if !imap || existing == parent {
+                    leaf = Some(MailTag::from_row(row)?);
+                    continue 'path;
+                }
+                if name != *segment {
+                    return Err("IMAP folder path conflicts with another parent".into());
+                }
+                name = qualified_imap_name(&path[..=index]);
+            }
+            let color = hash_color(&name);
             let order = (path.len() * 10) as i32;
             let rows = tx
                 .query(
@@ -2016,13 +2036,16 @@ impl Inner {
                      VALUES ($1, $2, 'user', $3, $4, $5) \
                      ON CONFLICT (mailbox_id, name) DO UPDATE \
                      SET parent_id = COALESCE(tags.parent_id, EXCLUDED.parent_id) \
+                     WHERE tags.mailbox_id = $1 \
+                       AND (NOT $6 OR tags.parent_id IS NOT DISTINCT FROM EXCLUDED.parent_id) \
                      RETURNING id, tag_type = 'user' AND exclusive_group IS NULL",
                     &[
                         (&mailbox, Type::INT8),
-                        (segment, Type::TEXT),
+                        (&name, Type::TEXT),
                         (&parent, Type::INT8),
                         (&color, Type::TEXT),
                         (&order, Type::INT4),
+                        (&imap, Type::BOOL),
                     ],
                 )
                 .await
@@ -2156,6 +2179,64 @@ mod tests {
             operation_id(7, &item(1, "abc")),
             "3bea9c0a-8765-5172-b964-e99d25fd1869"
         );
+    }
+
+    #[test]
+    fn versionless_mail_removals_replay_only_in_the_same_folder() {
+        let mut removal = ews::empty(ItemKind::Mail);
+        removal.object_id = "immutable-message".into();
+        removal.change = Change::Delete;
+        removal.folder_id = "old-folder".into();
+        let mut current = removal.clone();
+        current.folder_id = "current-folder".into();
+        let page = dedupe(vec![removal.clone(), current.clone(), current.clone()]);
+        assert_eq!(page.len(), 2);
+        assert_ne!(operation_id(7, &page[0]), operation_id(7, &page[1]));
+        current.folder_path = vec!["Renamed".into()];
+        assert_eq!(operation_id(7, &page[1]), operation_id(7, &current));
+        assert_eq!(
+            operation_id(7, &current),
+            "ec9bfc7e-d106-55f8-b408-4b3cca7f2850"
+        );
+
+        // Existing versioned receipts and auxiliary objects keep their keys.
+        removal.version = "v1".into();
+        current.version = "v1".into();
+        assert_eq!(operation_id(7, &removal), operation_id(7, &current));
+        for source in [&mut removal, &mut current] {
+            source.kind = ItemKind::Contact;
+            source.version.clear();
+        }
+        assert_eq!(operation_id(7, &removal), operation_id(7, &current));
+    }
+
+    #[test]
+    fn imap_name_collisions_use_the_entire_source_path() {
+        let mut source = item(1, "v1");
+        for (folder, expected) in [
+            ("Customers.2025", "Customers/2025"),
+            ("Vendors.2025", "Vendors/2025"),
+            ("Vendors.EU.2025", "Vendors/EU/2025"),
+            ("Vendors/EU.2025", "Vendors%2FEU/2025"),
+            ("Vendors%2FEU.2025", "Vendors%252FEU/2025"),
+            ("2025", "/2025"),
+        ] {
+            source.folder_path = imap::folder_path(folder, ".");
+            source.tags = imap::folder_tags(folder, ".", &[]);
+            assert_eq!(source.tags, ["2025"]);
+            assert_eq!(qualified_imap_name(&source.imap_folder_path()), expected);
+        }
+    }
+
+    #[test]
+    fn imap_keeps_canonical_folder_mappings() {
+        let mut source = item(1, "v1");
+        source.folder_path = imap::folder_path("INBOX", "/");
+        source.tags = imap::folder_tags("INBOX", "/", &[]);
+        assert_eq!(source.imap_folder_path(), ["Inbox"]);
+        source.folder_path = imap::folder_path("Mail/Outgoing", "/");
+        source.tags = imap::folder_tags("Mail/Outgoing", "/", &["\\Sent".into()]);
+        assert_eq!(source.imap_folder_path(), ["Sent"]);
     }
 
     #[test]
