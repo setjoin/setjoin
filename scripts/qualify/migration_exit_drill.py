@@ -16,6 +16,8 @@ version and needs a replacement readback. The source is observed before
 revocation. Readers include explicit denials. Cutover and rollback replay
 the same freeze. Each change sequence, including edits and deletions, needs
 a verified result and verification of every file reference on that change.
+Created, edited and moved messages must be migrated or retained with approval.
+A verified delete is a tombstone and must be absent from the live inventory.
 H14 measures recovery from the H09 rollback stop.
 
 Action approvals bind the batch. Each final review binds evidence, comparison
@@ -410,7 +412,8 @@ def check_changes(batch, results):
         seq = change["seq"]
         positive(seq)
         require(seq <= batch["through_seq"], "change after freeze")
-        require(change["operation"] in ("create", "edit", "delete"), "unknown change")
+        operation = change["operation"]
+        require(operation in ("create", "edit", "move", "delete"), "unknown change")
         require(identifier(change["writer_id"]) in batch["writers"], "unknown writer")
         for key in ("channel_id", "message_id", "author_id", "membership_window_id"):
             identifier(change[key])
@@ -421,6 +424,12 @@ def check_changes(batch, results):
             and all(row[key] == change[key] for key in identity.split()),
             "unreconciled change",
         )
+        # H14 already reconciled sources with exports and migrated or retained IDs.
+        live = change["message_id"] in batch["sources"]
+        if operation == "delete":
+            require(not live, "deleted message in source inventory")
+        else:
+            require(live, "live message missing from source inventory")
         expected = ids(change["file_reference_ids"])
         files = row["files"]
         require(
@@ -862,6 +871,23 @@ def self_test():
         rebind=True,
         reason="unknown change",
     )
+    # The fileless change for "removed" has a matching result and fresh approvals.
+    change, result = changes + ".4.", results + ".4."
+    for operation in ("create", "edit", "move"):
+        edited(
+            {change + "operation": operation, result + "operation": operation},
+            "Fail",
+            rebind=True,
+            reason="live message missing from source inventory",
+        )
+    for message in ("first", "thread"):
+        live_id = {change + "message_id": message, result + "message_id": message}
+        edited(live_id, rebind=True, reason="deleted message in source inventory")
+        edited(
+            {**live_id, change + "operation": "move", result + "operation": "move"},
+            "Pass",
+            rebind=True,
+        )
     file_result = b'"ref-a":"verified"'
     check(
         raw.replace(file_result, file_result + b"," + file_result, 1),
