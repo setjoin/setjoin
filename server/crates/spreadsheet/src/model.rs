@@ -4,7 +4,7 @@
 //! plus public data fields on `Cell` so callers can inspect formulas and
 //! cached values without a separate query layer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -659,7 +659,66 @@ impl Workbook {
         ))
     }
 
+    /// Prepare all table identities before rewriting references between tables.
+    fn copied_tables(
+        &self,
+        source: usize,
+        names: &[names::DefinedNameEntry],
+    ) -> Result<(Vec<TableDef>, BTreeMap<String, String>)> {
+        let originals = self.tables.iter().filter(|t| t.sheet_index == source);
+        let count = originals.clone().count();
+        if count == 0 {
+            return Ok((Vec::new(), BTreeMap::new()));
+        }
+        if self.tables.len() + count > table::MAX_TABLES {
+            return Err(Error::LimitExceeded(
+                "too many tables after sheet copy".into(),
+            ));
+        }
+        let mut used_names: BTreeSet<_> = names.iter().map(|n| n.name.to_lowercase()).collect();
+        let mut used_ids = BTreeSet::new();
+        let mut used_parts = BTreeSet::new();
+        for table in &self.tables {
+            used_names.insert(table.name.to_lowercase());
+            used_names.insert(table.display_name.to_lowercase());
+            used_ids.insert(table.id);
+            used_parts.insert(table.part.as_str());
+        }
+        let mut copies = Vec::with_capacity(count);
+        let mut renames = BTreeMap::new();
+        let mut next_part = 1;
+        for original in originals {
+            let mut copy = original.clone();
+            copy.sheet_index = source + 1;
+            copy.id = table::allocate_next_u32_id(&used_ids, "table")?;
+            used_ids.insert(copy.id);
+            // Relationship IDs are scoped to the sheet, but parts are workbook-wide.
+            copy.part = loop {
+                let part = format!("xl/tables/table{next_part}.xml");
+                next_part += 1;
+                if !used_parts.contains(part.as_str()) {
+                    break part;
+                }
+            };
+            for number in 2.. {
+                let suffix = format!("_{number}");
+                let base: String = original.name.chars().take(255 - suffix.len()).collect();
+                let candidate = format!("{base}{suffix}");
+                if used_names.insert(candidate.to_lowercase()) {
+                    copy.name = candidate;
+                    break;
+                }
+            }
+            copy.display_name.clone_from(&copy.name);
+            renames.insert(original.name.to_lowercase(), copy.name.clone());
+            copies.push(copy);
+        }
+        table::validate_tables(&copies, self.sheets.len() + 1)?;
+        Ok((copies, renames))
+    }
+
     /// Copy worksheet `source`, inserting the copy immediately after it.
+    /// Tables get unique names and copied structured references follow them.
     ///
     /// `new_name` defaults to the Excel-style `"{name} (2)"`, incrementing as
     /// needed. The copy keeps styles, row attributes and preserved layout.
@@ -713,37 +772,55 @@ impl Workbook {
                 *xml = strip_attr_in_elements(xml, "sheetView", "tabSelected");
             }
         }
+        let insert_at = source + 1;
+        let shifted_names =
+            names::shift_defined_name_scopes(self.meta.defined_names.as_deref(), insert_at)?;
+        let mut name_entries = names::parse_defined_names(shifted_names.as_deref())?;
+        let (mut tables, renames) = self.copied_tables(source, &name_entries)?;
+        let rewrite = |formula: &mut String| -> Result<bool> {
+            let (mut text, _) = rewrite_sheet_references(formula, &source_name, &name)?;
+            if !renames.is_empty() && text.contains('[') {
+                text = rewrite_table_references(&text, &renames)?;
+            }
+            if text.chars().count() > MAX_FORMULA_CHARS {
+                return Err(Error::Conflict(format!(
+                    "copied formula exceeds {MAX_FORMULA_CHARS} characters"
+                )));
+            }
+            if text == *formula {
+                return Ok(false);
+            }
+            *formula = text;
+            Ok(true)
+        };
+        for column in tables.iter_mut().flat_map(|t| &mut t.columns) {
+            for formula in [
+                &mut column.calculated_column_formula,
+                &mut column.totals_row_formula,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                rewrite(formula)?;
+            }
+        }
         let mut rewritten_any = false;
         let mut copied_formula_cells: Vec<CellAddr> = Vec::new();
         for (row_index, row) in copy.rows.iter_mut() {
             for (column, cell) in row.cells.iter_mut() {
-                let Some(formula) = cell.formula.as_deref() else {
+                let Some(formula) = &mut cell.formula else {
                     continue;
                 };
-                if let Ok(address) = CellAddr::new(*row_index, *column) {
-                    copied_formula_cells.push(address);
-                }
-                let (rewritten, count) = rewrite_sheet_references(formula, &source_name, &name)?;
-                if rewritten.chars().count() > MAX_FORMULA_CHARS {
-                    let address = CellAddr::new(*row_index, *column)?;
-                    return Err(Error::Conflict(format!(
-                        "sheet {source_name:?} cell {address}: copied formula exceeds \
-                         {MAX_FORMULA_CHARS} characters"
-                    )));
-                }
-                if count > 0 {
-                    cell.formula = Some(rewritten);
+                let address = CellAddr::new(*row_index, *column)?;
+                copied_formula_cells.push(address);
+                if rewrite(formula).map_err(|error| {
+                    with_context(error, &format!("sheet {source_name:?} cell {address}"))
+                })? {
                     cell.cached = None;
                     rewritten_any = true;
                 }
             }
         }
-        let insert_at = source + 1;
-        let cloned_dv = self
-            .data_validations
-            .get(source)
-            .cloned()
-            .unwrap_or_default();
         let mut cloned_cf = self
             .conditional_formats
             .get(source)
@@ -752,23 +829,11 @@ impl Workbook {
         for rule in &mut cloned_cf {
             match &mut rule.kind {
                 conditional_format::CfRuleKind::Expression { formula } => {
-                    if let Ok((rewritten, count)) =
-                        rewrite_sheet_references(formula, &source_name, &name)
-                    {
-                        if count > 0 {
-                            *formula = rewritten;
-                        }
-                    }
+                    rewrite(formula)?;
                 }
                 conditional_format::CfRuleKind::CellIs { formulas, .. } => {
                     for formula in formulas {
-                        if let Ok((rewritten, count)) =
-                            rewrite_sheet_references(formula, &source_name, &name)
-                        {
-                            if count > 0 {
-                                *formula = rewritten;
-                            }
-                        }
+                        rewrite(formula)?;
                     }
                 }
                 conditional_format::CfRuleKind::ContainsText { .. }
@@ -777,26 +842,30 @@ impl Workbook {
                 | conditional_format::CfRuleKind::EndsWith { .. } => {}
             }
         }
-        let mut cloned_dv = cloned_dv;
+        let mut cloned_dv = self.data_validations(source).to_vec();
         for rule in &mut cloned_dv {
-            if let Some(formula) = &mut rule.formula1 {
-                if let Ok((rewritten, count)) =
-                    rewrite_sheet_references(formula, &source_name, &name)
-                {
-                    if count > 0 {
-                        *formula = rewritten;
-                    }
+            for formula in [&mut rule.formula1, &mut rule.formula2]
+                .into_iter()
+                .flatten()
+            {
+                if !validation::is_inline_list_literal(formula) {
+                    rewrite(formula)?;
                 }
             }
-            if let Some(formula) = &mut rule.formula2 {
-                if let Ok((rewritten, count)) =
-                    rewrite_sheet_references(formula, &source_name, &name)
-                {
-                    if count > 0 {
-                        *formula = rewritten;
-                    }
-                }
-            }
+        }
+        let source_locals: Vec<names::DefinedNameEntry> = name_entries
+            .iter()
+            .filter(|entry| entry.local_sheet_id == Some(source))
+            .cloned()
+            .collect();
+        for mut local in source_locals {
+            rewrite(&mut local.formula)?;
+            local.local_sheet_id = Some(insert_at);
+            local.attrs.retain(|(k, _)| k != "localSheetId");
+            local
+                .attrs
+                .push(("localSheetId".to_owned(), insert_at.to_string()));
+            name_entries.push(local);
         }
         self.sheets.insert(insert_at, copy);
         self.invalidate_pivots();
@@ -804,28 +873,9 @@ impl Workbook {
         self.data_validations.insert(insert_at, cloned_dv);
         self.conditional_formats.insert(insert_at, cloned_cf);
         table::shift_table_sheet_indices(&mut self.tables, insert_at);
-        let shifted_names =
-            names::shift_defined_name_scopes(self.meta.defined_names.as_deref(), insert_at)?;
-        let mut name_entries = names::parse_defined_names(shifted_names.as_deref())?;
-        let source_locals: Vec<names::DefinedNameEntry> = name_entries
-            .iter()
-            .filter(|entry| entry.local_sheet_id == Some(source))
-            .cloned()
-            .collect();
-        for mut local in source_locals {
-            if let Ok((rewritten, count)) =
-                rewrite_sheet_references(&local.formula, &source_name, &name)
-            {
-                if count > 0 {
-                    local.formula = rewritten;
-                }
-            }
-            local.local_sheet_id = Some(insert_at);
-            local.attrs.retain(|(k, _)| k != "localSheetId");
-            local
-                .attrs
-                .push(("localSheetId".to_owned(), insert_at.to_string()));
-            name_entries.push(local);
+        for table in tables {
+            self.calc.mark_table(&table.name);
+            self.tables.push(table);
         }
         self.meta.defined_names = names::serialize_defined_names(&name_entries);
         shift_dirty_sheet_indices(&mut self.calc, insert_at);
@@ -850,7 +900,7 @@ impl Workbook {
         if insert_at <= self.active {
             self.active += 1;
         }
-        if rewritten_any {
+        if rewritten_any || !renames.is_empty() {
             self.full_calc_on_load = true;
         }
         Ok(insert_at)
@@ -1586,29 +1636,20 @@ impl Workbook {
     /// Replace a cell with a plain (non-shared, non-array) formula.
     ///
     /// `formula` may include a leading `=`; the normalized text is stored
-    /// without it. Only sheet qualifiers are interpreted: 3D, external and
-    /// structured references, malformed string literals and references to
-    /// missing sheets are rejected. Manual edits retain the old display value.
+    /// without it. 3D and external references, malformed string literals and
+    /// references to missing sheets are rejected. Manual edits retain the old
+    /// display value.
     pub fn set_formula(&mut self, sheet_index: usize, addr: CellAddr, formula: &str) -> Result<()> {
         if self.calculates_on_edit() {
-            return self.automatic_edit(|book| book.set_formula(sheet_index, addr, formula));
+            return self.automatic_edit(|book| book.stage_formula(sheet_index, addr, formula));
         }
+        self.stage_formula(sheet_index, addr, formula)
+    }
+
+    fn stage_formula(&mut self, sheet_index: usize, addr: CellAddr, formula: &str) -> Result<()> {
         self.ensure_sheet_index(sheet_index)?;
         let normalized = normalize_formula(formula);
-        if normalized.is_empty() {
-            return Err(Error::Invalid("formula must not be empty".to_owned()));
-        }
-        if normalized.chars().count() > MAX_FORMULA_CHARS {
-            return Err(Error::Unsupported(format!(
-                "formula exceeds {MAX_FORMULA_CHARS} characters"
-            )));
-        }
-        if !is_xml_safe_text(normalized) {
-            return Err(Error::Unsupported(
-                "formula contains a character XML 1.0 cannot represent".to_owned(),
-            ));
-        }
-        self.validate_formula_references(normalized)?;
+        self.validate_formula(normalized)?;
         let manual = self.calc.mode == Some(crate::CalcMode::Manual);
         let existing_style = self.current_style(sheet_index, addr)?;
         let sheet = self
@@ -1656,7 +1697,20 @@ impl Workbook {
         Ok(())
     }
 
-    fn validate_formula_references(&self, formula: &str) -> Result<()> {
+    fn validate_formula(&self, formula: &str) -> Result<()> {
+        if formula.is_empty() {
+            return Err(Error::Invalid("formula must not be empty".to_owned()));
+        }
+        if formula.chars().count() > MAX_FORMULA_CHARS {
+            return Err(Error::Unsupported(format!(
+                "formula exceeds {MAX_FORMULA_CHARS} characters"
+            )));
+        }
+        if !is_xml_safe_text(formula) {
+            return Err(Error::Unsupported(
+                "formula contains a character XML 1.0 cannot represent".to_owned(),
+            ));
+        }
         for reference in scan_sheet_references(formula)? {
             if self.sheet_index(&reference.sheet).is_none() {
                 return Err(Error::Unsupported(format!(
@@ -2059,7 +2113,7 @@ impl Workbook {
         if let Some(sheet_index) = local_sheet_id {
             self.ensure_sheet_index(sheet_index)?;
         }
-        names::validate_defined_name(name)?;
+        crate::named_range_guard::validate_name(name)?;
         let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
         let normalized = names::validate_defined_name_formula(formula, &sheet_names)?;
         let mut entries = names::parse_defined_names(self.meta.defined_names.as_deref())?;
@@ -2330,42 +2384,59 @@ impl Workbook {
         Ok(())
     }
 
-    /// Set a calculated column formula template on a table column.
+    /// Set a first-data-row template and fill the entire column body atomically.
     pub fn set_table_calculated_column_formula(
         &mut self,
         table_name: &str,
         column_name: &str,
         formula: &str,
     ) -> Result<()> {
-        if self.calculates_on_edit() {
-            return self.automatic_edit(|book| {
-                book.set_table_calculated_column_formula(table_name, column_name, formula)
-            });
-        }
         let normalized = normalize_formula(formula);
-        if normalized.is_empty() {
-            return Err(Error::Invalid(
-                "calculated column formula must not be empty".to_owned(),
-            ));
-        }
-        self.validate_formula_references(normalized)?;
-        let Some(table) = self
+        self.validate_formula(normalized)?;
+        let Some(pos) = self
             .tables
-            .iter_mut()
-            .find(|table| sheet_names_equal(&table.name, table_name))
+            .iter()
+            .position(|table| sheet_names_equal(&table.name, table_name))
         else {
             return Err(Error::Conflict(format!("table {table_name:?} not found")));
         };
+        let table = &self.tables[pos];
         let Some(col_offset) = table.column_index(column_name) else {
             return Err(Error::Conflict(format!(
                 "column {column_name:?} not found in table {:?}",
                 table.name
             )));
         };
-        table.columns[col_offset].calculated_column_formula = Some(normalized.to_owned());
-        let name = table.name.clone();
-        self.calc.mark_table(&name);
-        self.invalidate_pivots();
+        let column = table
+            .worksheet_column(col_offset)
+            .ok_or_else(|| Error::Invalid("table column outside table range".to_owned()))?;
+        // A sparse table can span the grid. Bound expansion before materializing cells.
+        let limits = Limits::default();
+        let rows = table.data_row_count() as usize;
+        if rows > limits.max_cells || rows.saturating_mul(normalized.len()) > limits.max_part_bytes
+        {
+            return Err(Error::LimitExceeded(
+                "calculated column exceeds worksheet limits".into(),
+            ));
+        }
+        let mut candidate = self.clone_without_undo();
+        candidate.tables[pos].columns[col_offset].calculated_column_formula =
+            Some(normalized.to_owned());
+        if let (Some(first), Some(last)) = (table.data_start_row(), table.data_end_row()) {
+            for row in first..=last {
+                let shifted = shift_formula_references(normalized, i64::from(row - first), 0)?;
+                candidate.stage_formula(
+                    table.sheet_index,
+                    CellAddr::new(row, column)?,
+                    &shifted,
+                )?;
+            }
+        }
+        candidate.calc.mark_table(&table.name);
+        candidate.invalidate_pivots();
+        candidate.after_edit()?;
+        candidate.undo = std::mem::take(&mut self.undo);
+        *self = candidate;
         Ok(())
     }
 
@@ -2460,22 +2531,20 @@ impl Workbook {
             next_row
         };
         // Re-locate table after possible insert_rows.
-        let calc_formulas: Vec<Option<String>> = self
+        let table = self
             .table_by_name(table_name)
-            .map(|t| {
-                t.columns
-                    .iter()
-                    .map(|c| c.calculated_column_formula.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .ok_or_else(|| Error::Conflict("table missing after expansion".to_owned()))?;
+        let first = table
+            .data_start_row()
+            .filter(|&first| first <= new_row)
+            .ok_or_else(|| Error::Conflict("expanded table has no data rows".to_owned()))?;
         // Stage the entire new row (values + calculated column formulas) on a
         // probe clone BEFORE validating any column so cross-column
         // `CustomFormula` rules (e.g. col A referencing new col B) observe the
         // complete candidate row atomically.
         let mut staged = self.clone_without_undo();
         let mut candidate_values: Vec<CellValue> = Vec::with_capacity(col_count);
-        for offset in 0..col_count {
+        for (offset, column) in table.columns.iter().enumerate() {
             let addr = CellAddr::new(new_row, start_col + offset as u32)?;
             if let Some(value) = values.get(offset) {
                 if !value.is_empty() {
@@ -2484,15 +2553,16 @@ impl Workbook {
                     continue;
                 }
             }
-            if let Some(Some(formula)) = calc_formulas.get(offset) {
-                staged.set_formula(sheet_index, addr, formula)?;
+            if let Some(formula) = &column.calculated_column_formula {
+                let shifted = shift_formula_references(formula, i64::from(new_row - first), 0)?;
+                staged.set_formula(sheet_index, addr, &shifted)?;
             }
             candidate_values.push(CellValue::Empty);
         }
         for (offset, candidate_value) in candidate_values.iter().enumerate() {
             let addr = CellAddr::new(new_row, start_col + offset as u32)?;
             if candidate_value.is_empty()
-                && calc_formulas.get(offset).and_then(|f| f.as_ref()).is_some()
+                && table.columns[offset].calculated_column_formula.is_some()
             {
                 continue;
             }
@@ -2728,8 +2798,8 @@ impl Workbook {
     /// preserved, out-of-bounds shifted references become `#REF!`, and copied
     /// formula cells lose their cached results. Only explicit source and
     /// destination cells are visited, so a large empty range never allocates a
-    /// dense rectangle. The operation is atomic: any error leaves the workbook
-    /// unchanged.
+    /// dense rectangle. Validation is replaced inside the destination, even
+    /// when the source has none. Any error leaves the workbook unchanged.
     pub fn copy_cells(
         &mut self,
         source_sheet: usize,
@@ -2880,21 +2950,17 @@ impl Workbook {
         for address in dirty {
             candidate.calc.mark_cell(dest_sheet, address);
         }
-        // Copy and translate overlapping data validation & conditional formatting rules.
-        let src_dvs: Vec<DataValidationRule> = self
-            .data_validations
-            .get(source_sheet)
-            .cloned()
-            .unwrap_or_default();
-        let src_cfs: Vec<ConditionalFormatRule> = self
-            .conditional_formats
-            .get(source_sheet)
-            .cloned()
-            .unwrap_or_default();
-        if !src_dvs.is_empty() || !src_cfs.is_empty() {
-            candidate.ensure_sheet_rule_vecs_len(candidate.sheets.len());
+        // Full-cell paste replaces validation, including where the source has none.
+        // Read the original rules from self even when the rectangles overlap.
+        candidate.ensure_sheet_rule_vecs_len(candidate.sheets.len());
+        let dest_last = CellAddr::new(dest_last_row, dest_last_column)?;
+        for rule in std::mem::take(&mut candidate.data_validations[dest_sheet]) {
+            let remaining = subtract_sqref(&rule.sqref, dest_first, dest_last)?;
+            if !remaining.is_empty() {
+                candidate.add_data_validation(dest_sheet, reanchor_validation(rule, remaining)?)?;
+            }
         }
-        for rule in src_dvs {
+        for rule in self.data_validations(source_sheet) {
             let clipped = clip_and_shift_sqref(
                 &rule.sqref,
                 source_first,
@@ -2902,43 +2968,16 @@ impl Workbook {
                 row_offset,
                 column_offset,
             )?;
-            if clipped.is_empty() {
-                continue;
+            if !clipped.is_empty() {
+                candidate
+                    .add_data_validation(dest_sheet, reanchor_validation(rule.clone(), clipped)?)?;
             }
-            let (d_row, d_col) = match (rule.sqref.first(), clipped.first()) {
-                (Some((src_anchor, _)), Some((dst_anchor, _))) => (
-                    i64::from(dst_anchor.row()) - i64::from(src_anchor.row()),
-                    i64::from(dst_anchor.column()) - i64::from(src_anchor.column()),
-                ),
-                _ => (row_offset, column_offset),
-            };
-            let mut copied = rule;
-            copied.sqref = clipped;
-            if let Some(f1) = copied.formula1.take() {
-                copied.formula1 = Some(shift_copied_rule_formula(&f1, d_row, d_col, true)?);
-            }
-            if let Some(f2) = copied.formula2.take() {
-                copied.formula2 = Some(shift_copied_rule_formula(&f2, d_row, d_col, true)?);
-            }
-            copied.validate()?;
-            let list = &mut candidate.data_validations[dest_sheet];
-            if list.len() >= validation::MAX_VALIDATIONS_PER_SHEET {
-                return Err(Error::LimitExceeded(format!(
-                    "sheet {dest_sheet} exceeds {} data validation rules",
-                    validation::MAX_VALIDATIONS_PER_SHEET
-                )));
-            }
-            let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
-            if total_sqref.saturating_add(copied.sqref.len())
-                > validation::MAX_SQREF_RANGES_PER_SHEET
-            {
-                return Err(Error::LimitExceeded(format!(
-                    "sheet {dest_sheet} exceeds {} total data validation sqref ranges",
-                    validation::MAX_SQREF_RANGES_PER_SHEET
-                )));
-            }
-            list.push(copied);
         }
+        let src_cfs: Vec<ConditionalFormatRule> = self
+            .conditional_formats
+            .get(source_sheet)
+            .cloned()
+            .unwrap_or_default();
         for rule in src_cfs {
             let clipped = clip_and_shift_sqref(
                 &rule.sqref,
@@ -3045,6 +3084,102 @@ impl Workbook {
     }
 }
 
+/// Rename only table identifiers immediately before a structured selector.
+/// Consume complete selectors so escaped brackets and column names stay intact.
+fn rewrite_table_references(text: &str, renames: &BTreeMap<String, String>) -> Result<String> {
+    use crate::formula::{
+        identifier_run_end, is_unquoted_sheet_char, parse_quoted_qualifier, skip_double_quoted,
+    };
+
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut pos = 0;
+    while let Some(ch) = text[pos..].chars().next() {
+        match ch {
+            '"' => pos = skip_double_quoted(text, pos)?,
+            '\'' => pos = parse_quoted_qualifier(text, pos)?.1,
+            '[' => pos = table::parse_unqualified_structured_ref_at(text, pos)?.1,
+            _ if is_unquoted_sheet_char(ch) => {
+                let end = identifier_run_end(text, pos);
+                if text[end..].starts_with('[') {
+                    let name = &text[pos..end];
+                    if let Some(replacement) = renames.get(&name.to_lowercase()) {
+                        out.push_str(&text[start..pos]);
+                        out.push_str(replacement);
+                        start = end;
+                    }
+                    pos = table::parse_qualified_structured_ref(text, name, end)?.1;
+                } else {
+                    pos = end;
+                }
+            }
+            _ => pos += ch.len_utf8(),
+        }
+    }
+    out.push_str(&text[start..]);
+    Ok(out)
+}
+
+/// Keep the strips above and below each intersection and the two sides
+/// alongside it. No cell enumeration, even for whole-sheet validation.
+fn subtract_sqref(
+    sqref: &[(CellAddr, CellAddr)],
+    first: CellAddr,
+    last: CellAddr,
+) -> Result<Vec<(CellAddr, CellAddr)>> {
+    let mut remaining = Vec::new();
+    for &(start, end) in sqref {
+        let top = start.row().max(first.row());
+        let bottom = end.row().min(last.row());
+        let left = start.column().max(first.column());
+        let right = end.column().min(last.column());
+        if top > bottom || left > right {
+            remaining.push((start, end));
+            continue;
+        }
+        if start.row() < top {
+            remaining.push((start, CellAddr::new(top - 1, end.column())?));
+        }
+        if start.column() < left {
+            remaining.push((
+                CellAddr::new(top, start.column())?,
+                CellAddr::new(bottom, left - 1)?,
+            ));
+        }
+        if end.column() > right {
+            remaining.push((
+                CellAddr::new(top, right + 1)?,
+                CellAddr::new(bottom, end.column())?,
+            ));
+        }
+        if end.row() > bottom {
+            remaining.push((CellAddr::new(bottom + 1, start.column())?, end));
+        }
+    }
+    Ok(remaining)
+}
+
+/// Relative bounds are based on the first range, even for multi-range rules.
+fn reanchor_validation(
+    mut rule: DataValidationRule,
+    ranges: Vec<(CellAddr, CellAddr)>,
+) -> Result<DataValidationRule> {
+    if let (Some(&(old, _)), Some(&(new, _))) = (rule.sqref.first(), ranges.first()) {
+        if old != new {
+            let rows = i64::from(new.row()) - i64::from(old.row());
+            let cols = i64::from(new.column()) - i64::from(old.column());
+            for formula in [&mut rule.formula1, &mut rule.formula2]
+                .into_iter()
+                .flatten()
+            {
+                *formula = shift_copied_rule_formula(formula, rows, cols, true)?;
+            }
+        }
+    }
+    rule.sqref = ranges;
+    Ok(rule)
+}
+
 /// Clip `sqref` rectangles to `source_first..=source_last` and translate them
 /// by `(row_offset, column_offset)`.
 fn clip_and_shift_sqref(
@@ -3080,15 +3215,18 @@ fn shift_copied_rule_formula(
     formula: &str,
     row_offset: i64,
     column_offset: i64,
-    skip_inline_list: bool,
+    is_validation: bool,
 ) -> Result<String> {
-    if skip_inline_list && validation::is_inline_list_literal(formula) {
+    if is_validation && validation::is_inline_list_literal(formula) {
         return Ok(formula.to_owned());
     }
     let has_leading_eq = formula.trim_start().starts_with('=');
     let body = formula.trim().trim_start_matches('=');
     let shifted = match shift_formula_references(body, row_offset, column_offset) {
         Ok(s) => s,
+        // A validation bound must never be carried to a different anchor unchanged
+        // when its relative references could not be translated.
+        Err(error) if is_validation => return Err(error),
         Err(_) => return Ok(formula.to_owned()),
     };
     let out = if has_leading_eq {
@@ -3180,6 +3318,212 @@ mod tests {
 
     fn addr(a1: &str) -> CellAddr {
         CellAddr::from_a1(a1).unwrap_or_else(|error| panic!("bad test address: {error}"))
+    }
+
+    #[test]
+    fn calculated_column_fills_body_and_shifts_appends_from_first_row() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_cell_value(0, addr("A1"), CellValue::Text("Qty".into()))?;
+        book.set_cell_value(0, addr("C1"), CellValue::Text("Amount".into()))?;
+        for row in 2..=4 {
+            book.set_cell_value(0, CellAddr::new(row, 1)?, CellValue::Number(row.into()))?;
+        }
+        book.add_table(0, "Sales", addr("A1"), addr("C5"), 1, 1, true)?;
+        book.set_table_totals_function("Sales", "Amount", TotalsRowFunction::Sum)?;
+        book.set_table_calculated_column_formula("Sales", "Amount", "=[@Qty]*10")?;
+        for row in 2..=4 {
+            assert_eq!(
+                book.evaluate_cell(0, CellAddr::new(row, 3)?)?,
+                CellValue::Number(f64::from(row) * 10.0)
+            );
+        }
+        assert_eq!(book.evaluate_cell(0, addr("C5"))?, CellValue::Number(90.0));
+        book.set_table_calculated_column_formula("Sales", "Amount", "=A2*B2+$A2+B$2+$A$2")?;
+        assert_eq!(book.append_table_row("Sales", &[])?, 5);
+        for (at, expected) in [
+            ("C4", "A4*B4+$A4+B$2+$A$2"),
+            ("C5", "A5*B5+$A5+B$2+$A$2"),
+            ("C6", "SUBTOTAL(109,Sales[Amount])"),
+        ] {
+            assert_eq!(
+                book.cell(0, addr(at)).and_then(|c| c.formula.as_deref()),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn calculated_column_rolls_back_if_a_later_formula_grows_too_long() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_table(0, "Lines", addr("B8"), addr("B10"), 1, 0, false)?;
+        book.set_cell_value(0, addr("B9"), CellValue::Number(7.0))?;
+        let formula = format!("A9+\"{}\"", "x".repeat(MAX_FORMULA_CHARS - 5));
+        assert!(book
+            .set_table_calculated_column_formula("Lines", "Column1", &formula)
+            .is_err());
+        assert_eq!(book.evaluate_cell(0, addr("B9"))?, CellValue::Number(7.0));
+        assert!(book.tables()[0].columns[0]
+            .calculated_column_formula
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn copied_tables_own_their_formulas_and_references_after_reopen() -> Result<()> {
+        let mut book = Workbook::with_sheet_name("Orders")?;
+        book.add_sheet("Other")?;
+        book.set_cell_value(0, addr("A1"), CellValue::Text("Qty".into()))?;
+        book.set_cell_value(0, addr("A2"), CellValue::Number(2.0))?;
+        book.add_table(0, "Sales", addr("A1"), addr("B3"), 1, 1, true)?;
+        book.add_table(1, "Sales_2", addr("A1"), addr("A2"), 1, 0, false)?;
+        book.set_table_calculated_column_formula("Sales", "Column2", "Sales[@Qty]*10")?;
+        book.set_table_totals_function("Sales", "Column2", TotalsRowFunction::Sum)?;
+        book.set_formula(0, addr("D1"), "SUM(sALES[[#Data],[Qty]])")?;
+        book.set_formula(0, addr("D2"), r#""Sales[Qty]""#)?;
+        book.set_scoped_defined_name("LocalQty", "Sales[Qty]", Some(0))?;
+        book.set_defined_name("GlobalQty", "Sales[Qty]")?;
+        let copy = book.copy_sheet(0, Some("Backup"))?;
+        book.set_cell_value(copy, addr("A2"), CellValue::Number(7.0))?;
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        let sales = reopened.table_by_name("Sales").expect("original");
+        let backup = reopened.table_by_name("Sales_3").expect("copy");
+        assert_ne!(sales.id, backup.id);
+        assert_ne!(sales.part, backup.part);
+        assert_eq!(backup.sheet_index, copy);
+        assert_eq!(
+            reopened
+                .table_by_name("Sales_2")
+                .expect("other")
+                .sheet_index,
+            2
+        );
+        assert_eq!(
+            backup.columns[1].calculated_column_formula.as_deref(),
+            Some("Sales_3[@Qty]*10")
+        );
+        assert_eq!(
+            backup.columns[1].totals_row_formula.as_deref(),
+            Some("SUBTOTAL(109,Sales_3[Column2])")
+        );
+        assert_eq!(
+            reopened
+                .defined_name_in_scope("LocalQty", Some(copy))?
+                .as_deref(),
+            Some("Sales_3[Qty]")
+        );
+        assert_eq!(
+            reopened.defined_name("GlobalQty")?.as_deref(),
+            Some("Sales[Qty]")
+        );
+        assert_eq!(
+            reopened.evaluate_cell(0, addr("D1"))?,
+            CellValue::Number(2.0)
+        );
+        assert_eq!(
+            reopened.evaluate_cell(copy, addr("D1"))?,
+            CellValue::Number(7.0)
+        );
+        assert_eq!(
+            reopened.evaluate_cell(copy, addr("D2"))?,
+            CellValue::Text("Sales[Qty]".into())
+        );
+        assert_eq!(
+            reopened.evaluate_cell(copy, addr("B3"))?,
+            CellValue::Number(70.0)
+        );
+        Ok(())
+    }
+
+    fn whole_rule(first: &str, last: &str, low: &str, high: &str) -> DataValidationRule {
+        DataValidationRule {
+            sqref: vec![(addr(first), addr(last))],
+            kind: validation::ValidationType::Whole,
+            operator: validation::ValidationOperator::Between,
+            error_style: validation::ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some(low.into()),
+            formula2: Some(high.into()),
+            error_title: None,
+            error_message: None,
+            show_error_message: true,
+        }
+    }
+
+    #[test]
+    fn full_paste_replaces_validation_and_keeps_surrounding_cells() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_data_validation(0, whole_rule("A1", "A1", "1", "5"))?;
+        book.add_data_validation(0, whole_rule("B1", "D3", "10", "20"))?;
+        book.copy_cells(0, addr("A1"), addr("A1"), 0, addr("B1"))?;
+        let three = CellValue::Number(3.0);
+        assert_eq!(
+            book.validate_cell_input(0, addr("B1"), &three)?,
+            ValidationResult::Valid
+        );
+        assert!(matches!(
+            book.validate_cell_input(0, addr("B1"), &CellValue::Number(12.0))?,
+            ValidationResult::Rejected(_)
+        ));
+        book.copy_cells(0, addr("F1"), addr("F1"), 0, addr("C2"))?;
+        assert_eq!(
+            book.validate_cell_input(0, addr("C2"), &three)?,
+            ValidationResult::Valid
+        );
+        for cell in ["C1", "B2", "D2", "C3"] {
+            assert!(matches!(
+                book.validate_cell_input(0, addr(cell), &three)?,
+                ValidationResult::Rejected(_)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_paste_reanchors_both_validation_bounds() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_data_validation(0, whole_rule("B2", "B4", "=C2", "=$D2"))?;
+        book.copy_cells(0, addr("B3"), addr("B4"), 0, addr("B1"))?;
+        assert_eq!(
+            book.data_validations(0),
+            &[
+                whole_rule("B3", "B4", "=C3", "=$D3"),
+                whole_rule("B1", "B2", "=C1", "=$D1"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn validation_fragment_limit_rejects_paste_atomically() -> Result<()> {
+        let mut book = Workbook::new();
+        let mut rule = whole_rule("A1", "A3", "1", "5");
+        let width = validation::MAX_SQREF_RANGES_PER_RULE as u32;
+        for column in 2..=width {
+            rule.sqref
+                .push((CellAddr::new(1, column)?, CellAddr::new(3, column)?));
+        }
+        book.add_data_validation(0, rule.clone())?;
+        book.set_cell_value(0, addr("A2"), CellValue::Number(3.0))?;
+        assert!(matches!(
+            book.copy_cells(0, addr("A4"), CellAddr::new(4, width)?, 0, addr("A2")),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert_eq!(book.data_validations(0), &[rule]);
+        assert_eq!(book.evaluate_cell(0, addr("A2"))?, CellValue::Number(3.0));
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_reference_names_are_rejected_in_both_scopes() -> Result<()> {
+        let mut book = Workbook::new();
+        for name in ["R", "c", "RC", "r1C1", "R2c", "rc3"] {
+            assert!(book.set_defined_name(name, "1").is_err());
+            assert!(book.set_scoped_defined_name(name, "1", Some(0)).is_err());
+        }
+        assert!(book.all_defined_names()?.is_empty());
+        book.set_defined_name("RC_Total", "1")?;
+        Ok(())
     }
 
     #[test]
