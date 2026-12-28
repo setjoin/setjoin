@@ -25,6 +25,17 @@ describe('safe browser titles and recovery labels', () => {
 			expect(title, route).not.toMatch(/^\s*(?:·|$)/);
 			expect(pageTitle(route + '/'), route).toBe(title);
 		}
+		for (const [route, key] of [
+			['/admin/mail/accepted-domains', 'shell.page.admin_mail_accepted_domains'],
+			['/admin/directory/address-book-policies', 'shell.page.admin_directory_address_book_policies'],
+			['/admin/compliance/journaling', 'shell.page.admin_compliance_journaling'],
+			['/admin/compliance/recoverable-quotas', 'shell.page.admin_compliance_recoverable_quotas'],
+			['/admin/system/sidecars', 'shell.page.admin_system_sidecars']
+		] as const) {
+			expect(pageTitle(route)).toBe(t(key) + ' · ' + t('app.admin') + ' · Setjoin');
+		}
+		expect(pageTitle('/settings/quick-steps')).toBe(t('shell.page.settings_quick_steps') + ' · Setjoin');
+		expect(pageTitle('/drive/shared')).toBe(t('shell.page.drive_shared') + ' · Setjoin');
 		expect(pageTitle('/book/' + sample)).not.toBe(pageTitle('/book/confirm'));
 		expect(pageTitle('/settings')).not.toBe(pageTitle('/settings/security'));
 		expect(pageTitle('/settings/about').match(/Setjoin/g)).toHaveLength(1);
