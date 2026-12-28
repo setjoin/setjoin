@@ -1,0 +1,96 @@
+import { describe, expect, it } from 'vitest';
+import { balance, scope, snapshot } from './fixtures';
+import { validateConsolidationPreview, type IntercompanyBalance } from './preview';
+
+function check(...balances: IntercompanyBalance[]) {
+	return validateConsolidationPreview(true, scope, { ...snapshot, balances });
+}
+
+describe('validateConsolidationPreview', () => {
+	it('requires explicit enablement, a current grant and a report', () => {
+		expect(validateConsolidationPreview(false, scope, snapshot)).toEqual({ status: 'off' });
+		expect(validateConsolidationPreview(true, null, snapshot)).toEqual({ status: 'unavailable' });
+		expect(validateConsolidationPreview(true, scope, null)).toEqual({ status: 'unavailable' });
+	});
+
+	it.each([
+		{ role: 'admin' },
+		{ role: 'cfo' },
+		{ role: 'group_consolidation_write' },
+		{ role: 'group_consolidation ' },
+		{ readOnly: false },
+		{ scopeKey: 'group-v2' },
+		{ tenantId: 'tenant-b' },
+		{ activeCompanyId: 'West' },
+		{ companyIds: ['North'] },
+		{ companyIds: ['North', 'West'] },
+		{ companyIds: ['North', 'South', 'North'] },
+		{ companyIds: ['North', 'South', ' '] }
+	])('discloses no report fields for an invalid grant %o', change => {
+		expect(validateConsolidationPreview(true, { ...scope, ...change }, snapshot))
+			.toEqual({ status: 'unavailable' });
+	});
+
+	it('requires a nonblank binding and an authorized active company even with no rows', () => {
+		for (const change of [{ scopeKey: '' }, { tenantId: ' ' }, { activeCompanyId: 'East' }]) {
+			expect(validateConsolidationPreview(true, { ...scope, ...change }, {
+				...snapshot, ...change, balances: []
+			})).toEqual({ status: 'unavailable' });
+		}
+	});
+
+	it.each(['2027-02-29', '2028-02-30', '2028-2-9', '2028-02-29T00:00Z', '0000-01-01'])(
+		'rejects invalid or ambiguous reporting date %s', asOf => {
+			expect(validateConsolidationPreview(true, scope, { ...snapshot, asOf }))
+				.toEqual({ status: 'unavailable' });
+		}
+	);
+
+	it('requires a recognized reporting currency even when both sides agree', () => {
+		const currency = 'ZZZ';
+		expect(validateConsolidationPreview(true, scope, {
+			...snapshot, currency, balances: [{ ...balance, currency }]
+		})).toEqual({ status: 'unavailable' });
+	});
+
+	it.each([
+		{ tenantId: 'tenant-b' },
+		{ creditorId: 'East' },
+		{ debtorId: 'East' },
+		{ debtorId: 'North' },
+		{ currency: 'USD' },
+		{ reference: balance.reference },
+		{ reference: ' ' },
+		{ reference: 'IC-\u202e23' },
+		{ payableMinor: -1 },
+		{ receivableMinor: 1.5 },
+		{ payableMinor: Number.NaN },
+		{ receivableMinor: Number.POSITIVE_INFINITY },
+		{ payableMinor: Number.MAX_SAFE_INTEGER + 1 },
+		{ receivableMinor: 0, payableMinor: 0 }
+	])('withholds the entire report when a later balance is invalid %o', change => {
+		expect(check(balance, { ...balance, reference: 'IC-102', ...change }))
+			.toEqual({ status: 'unavailable' });
+	});
+
+	it('distinguishes empty, matched and unresolved balances without netting unrelated references', () => {
+		expect(check()).toMatchObject({ status: 'empty', rows: [], totalMinor: 0 });
+		const second = { ...balance, reference: 'IC-102', creditorId: 'West', receivableMinor: 1, payableMinor: 1 };
+		expect(check(balance, second)).toMatchObject({
+			status: 'matched', totalMinor: 123457, reviewCount: 0,
+			rows: [{ eliminationMinor: 123456 }, { eliminationMinor: 1 }]
+		});
+		const result = check(balance, { ...second, payableMinor: 0 },
+			{ ...second, reference: 'IC-103', receivableMinor: 0 });
+		expect(result).toMatchObject({
+			status: 'review', totalMinor: 123456, reviewCount: 2,
+			rows: [{ eliminationMinor: 123456 }, { eliminationMinor: null }, { eliminationMinor: null }]
+		});
+	});
+
+	it('rejects an unsafe total even if both individual amounts are safe', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		expect(check(balance, { ...balance, reference: 'IC-102', receivableMinor: max, payableMinor: max }))
+			.toEqual({ status: 'unavailable' });
+	});
+});
