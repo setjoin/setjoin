@@ -55,6 +55,7 @@ pub mod resource_conflict_window_guard;
 pub mod room_conflict_resolver;
 pub mod room_equipment_buffer;
 pub mod room_policy;
+pub mod room_resource_guard;
 pub mod rsvp_authority_guard;
 pub mod scheduling_engine;
 pub mod series_dst_verifier;
