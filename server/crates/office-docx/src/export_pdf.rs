@@ -284,7 +284,7 @@ pub enum PdfMarkupMode {
 pub struct PdfHyperlink {
     /// Zero-based paragraph index.
     pub paragraph_index: usize,
-    /// Visible link text to match on laid-out lines of that paragraph.
+    /// Visible link text to match across runs and soft wraps in that paragraph.
     pub text: String,
     /// Target URI (strictly validated: `http://`, `https://`, or `mailto:`).
     pub uri: String,
@@ -804,6 +804,7 @@ fn collect_markup_entries(
 struct PlacedLineAnchor {
     page_index: usize,
     line_index_on_page: usize,
+    byte_start: usize,
     char_start: usize,
     char_end: usize,
     y_twips: i32,
@@ -820,20 +821,20 @@ struct AnchoredMarkup<'a> {
 
 fn build_paragraph_line_spans(layout: &Layout) -> BTreeMap<usize, Vec<PlacedLineAnchor>> {
     let mut spans: BTreeMap<usize, Vec<PlacedLineAnchor>> = BTreeMap::new();
-    let mut cursor_by_para: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut cursor_by_para: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     for page in &layout.pages {
         for (line_idx_on_page, line) in page.lines.iter().enumerate() {
-            let cursor = cursor_by_para.entry(line.paragraph_index).or_insert(0);
-            let line_chars = line.text.chars().count();
-            let char_start = *cursor;
-            let char_end = char_start + line_chars;
-            *cursor = char_end;
+            let cursor = cursor_by_para.entry(line.paragraph_index).or_default();
+            let (byte_start, char_start) = *cursor;
+            let char_end = char_start + line.text.chars().count();
+            *cursor = (byte_start + line.text.len(), char_end);
             spans
                 .entry(line.paragraph_index)
                 .or_default()
                 .push(PlacedLineAnchor {
                     page_index: page.index,
                     line_index_on_page: line_idx_on_page,
+                    byte_start,
                     char_start,
                     char_end,
                     y_twips: line.y_twips,
@@ -942,8 +943,7 @@ fn export_layout_with_markup(
     options: &PdfExportOptions,
 ) -> Result<PdfExportResult, PdfExportError> {
     // Validate explicit hyperlinks before layout/export so failures are atomic.
-    let mut validated_links: Vec<(&PdfHyperlink, String)> =
-        Vec::with_capacity(options.hyperlinks.len());
+    let mut validated_links: BTreeMap<usize, Vec<(&str, String)>> = BTreeMap::new();
     for link in &options.hyperlinks {
         if link.text.is_empty() {
             return Err(PdfExportError::UnsafeHyperlinkUri {
@@ -952,9 +952,24 @@ fn export_layout_with_markup(
             });
         }
         let safe_uri = validate_hyperlink_uri(&link.uri)?;
-        validated_links.push((link, safe_uri));
+        validated_links
+            .entry(link.paragraph_index)
+            .or_default()
+            .push((&link.text, safe_uri));
     }
 
+    let links: Vec<_> = layout_doc
+        .paragraphs()
+        .iter()
+        .enumerate()
+        .map(|(index, paragraph)| {
+            let explicit = validated_links
+                .get(&index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            collect_paragraph_links(paragraph, options.auto_detect_links, explicit)
+        })
+        .collect();
     let layout: Layout = layout_doc.layout(&options.metrics, &options.layout_config)?;
     let total_pages = layout.page_count();
     let exported_pages = options.page_selection.resolve(total_pages)?;
@@ -984,8 +999,7 @@ fn export_layout_with_markup(
             page,
             &mut body,
             tab_stop_pt,
-            options.auto_detect_links,
-            &validated_links,
+            &links,
             page_markup,
             &mut unicode_glyphs,
         );
@@ -996,9 +1010,12 @@ fn export_layout_with_markup(
         // Emit printable continuation page(s) for any markup callout lines that
         // did not fit in the originating page's margin/strip area.
         if !overflow.is_empty() {
-            let cont_pages =
-                render_continuation_markup_pages(page, &overflow, tab_stop_pt, &mut unicode_glyphs);
-            rendered_pages.extend(cont_pages);
+            rendered_pages.extend(render_continuation_markup_pages(
+                page,
+                &overflow,
+                tab_stop_pt,
+                &mut unicode_glyphs,
+            )?);
         }
     }
 
@@ -1112,15 +1129,14 @@ struct RenderedPage {
 
 struct OverflowCallout {
     rgb: (f64, f64, f64),
-    lines: Vec<String>,
+    text: String,
 }
 
 fn render_page(
     page: &PageLayout,
     body: &mut BodyLayout<'_>,
     tab_stop_pt: f64,
-    auto_detect_links: bool,
-    explicit_links: &[(&PdfHyperlink, String)],
+    links: &[Vec<ParagraphLink>],
     markup_entries: &[AnchoredMarkup<'_>],
     unicode_glyphs: &mut BTreeSet<char>,
 ) -> (RenderedPage, Vec<OverflowCallout>) {
@@ -1168,17 +1184,25 @@ fn render_page(
             }
         }
 
-        // Collect link annotations on this line (explicit + auto-detected safe URIs).
-        let line_links = collect_line_links(
-            line,
-            &spans,
-            baseline_pt,
-            width_pt,
-            height_pt,
-            auto_detect_links,
-            explicit_links,
-        );
-        for (rect, uri) in line_links {
+        // Intersect logical links with this line, even on a partial page selection.
+        let start = body.lines[&line.paragraph_index][line.line_index].byte_start;
+        let paragraph_links = &links[line.paragraph_index];
+        let first = paragraph_links.partition_point(|link| link.end <= start);
+        for link in paragraph_links[first..]
+            .iter()
+            .take_while(|link| link.start < start + line.text.len())
+        {
+            let Some(rect) = span_rect(
+                &line.text,
+                link.start.saturating_sub(start),
+                (link.end - start).min(line.text.len()),
+                &spans,
+                baseline_pt,
+                width_pt,
+                height_pt,
+            ) else {
+                continue;
+            };
             // Subtle underline visual cue for clickable link.
             content.extend_from_slice(b"q\n0.5 w\n0.05 0.30 0.72 RG\n");
             push_num(&mut content, rect[0]);
@@ -1189,7 +1213,10 @@ fn render_page(
             content.push(b' ');
             push_num(&mut content, baseline_pt - 1.2);
             content.extend_from_slice(b" l S\nQ\n");
-            annotations.push(PdfAnnotation::Link { rect, uri });
+            annotations.push(PdfAnnotation::Link {
+                rect,
+                uri: link.uri.clone(),
+            });
             hyperlink_count += 1;
         }
     }
@@ -1229,44 +1256,43 @@ fn render_page(
             .unwrap_or(18.0);
         let (box_x, box_width, mut cursor_y) = if right_margin_pt >= 110.0 {
             let x = body_right_pt + 8.0;
-            let w = (width_pt - x - 6.0).max(80.0);
+            let w = width_pt - x - 6.0;
             let top = height_pt - page.body_rect.y_twips as f64 / TWIPS_PER_POINT;
-            (x, w, top)
+            (x, w, top - CALLOUT_FONT_PT)
         } else {
             let x = body_left_pt;
-            let w = (body_right_pt - body_left_pt).max(120.0);
-            let strip_top = (body_bottom_pt - 4.0).max(footer_top_pt + 16.0);
-            content.extend_from_slice(b"q\n0.4 w\n0.70 0.70 0.70 RG\n");
-            push_num(&mut content, x);
-            content.push(b' ');
-            push_num(&mut content, strip_top);
-            content.extend_from_slice(b" m ");
-            push_num(&mut content, x + w);
-            content.push(b' ');
-            push_num(&mut content, strip_top);
-            content.extend_from_slice(b" l S\nQ\n");
+            let w = body_right_pt - body_left_pt;
+            let strip_top = body_bottom_pt - 4.0;
+            if strip_top - CALLOUT_FONT_PT >= footer_top_pt + 2.0 {
+                content.extend_from_slice(b"q\n0.4 w\n0.70 0.70 0.70 RG\n");
+                push_num(&mut content, x);
+                content.push(b' ');
+                push_num(&mut content, strip_top);
+                content.extend_from_slice(b" m ");
+                push_num(&mut content, x + w);
+                content.push(b' ');
+                push_num(&mut content, strip_top);
+                content.extend_from_slice(b" l S\nQ\n");
+            }
             (x, w, strip_top - CALLOUT_FONT_PT)
         };
 
-        let max_chars = ((box_width - 8.0) / (CALLOUT_FONT_PT * 0.55)).max(16.0) as usize;
+        let width = box_width - 8.0;
         for (idx, anchored) in markup_entries.iter().enumerate() {
             let entry = anchored.entry;
             let (r, g, b) = entry.kind.rgb();
             let callout = entry.formatted_callout();
-            let wrapped = wrap_callout_lines(&callout, max_chars);
+            let mut remaining = callout.as_str();
             let callout_top = cursor_y;
-            let mut printed_any = false;
-            let mut remaining: Vec<String> = Vec::new();
-            for line_text in wrapped {
-                if cursor_y < footer_top_pt + 2.0 {
-                    remaining.push(line_text);
-                    continue;
-                }
+            while cursor_y >= footer_top_pt + 2.0 {
+                let Some(line) = take_callout_line(&mut remaining, width, CALLOUT_FONT_PT) else {
+                    break;
+                };
                 content.extend_from_slice(b"q\n");
                 push_rgb(&mut content, r, g, b, false);
                 emit_mixed_text_run(
                     &mut content,
-                    &line_text,
+                    line,
                     box_x + 4.0,
                     cursor_y,
                     CALLOUT_FONT_PT,
@@ -1275,9 +1301,8 @@ fn render_page(
                 );
                 content.extend_from_slice(b"Q\n");
                 cursor_y -= CALLOUT_LINE_HEIGHT_PT;
-                printed_any = true;
             }
-            if printed_any {
+            if cursor_y < callout_top {
                 content.extend_from_slice(b"q\n1.2 w\n");
                 push_rgb(&mut content, r, g, b, true);
                 push_num(&mut content, box_x);
@@ -1295,7 +1320,7 @@ fn render_page(
             if !remaining.is_empty() {
                 overflow_callouts.push(OverflowCallout {
                     rgb: (r, g, b),
-                    lines: remaining,
+                    text: remaining.to_owned(),
                 });
             }
             cursor_y -= 2.5;
@@ -1363,12 +1388,17 @@ fn render_continuation_markup_pages(
     overflow: &[OverflowCallout],
     tab_stop_pt: f64,
     unicode_glyphs: &mut BTreeSet<char>,
-) -> Vec<RenderedPage> {
+) -> Result<Vec<RenderedPage>, PdfExportError> {
     let width_pt = origin.page_size.width_twips as f64 / TWIPS_PER_POINT;
     let height_pt = origin.page_size.height_twips as f64 / TWIPS_PER_POINT;
-    let left_pt = (origin.body_rect.x_twips as f64 / TWIPS_PER_POINT).max(36.0);
-    let top_pt = (height_pt - 40.0).max(120.0);
-    let bottom_pt = 36.0;
+    // Keep room for markup even on custom paper or with a large body indent.
+    let left_pt = (origin.body_rect.x_twips as f64 / TWIPS_PER_POINT)
+        .max(36.0)
+        .min(width_pt / 4.0);
+    let right_pt = width_pt - 36.0_f64.min(width_pt / 4.0);
+    let text_x = left_pt + 6.0;
+    let top_pt = height_pt - (height_pt / 4.0).clamp(CHROME_FONT_PT, 40.0);
+    let bottom_pt = (height_pt / 4.0).clamp(2.0, 36.0);
     let line_h = 10.5;
     let font_pt = 8.0;
 
@@ -1376,30 +1406,37 @@ fn render_continuation_markup_pages(
     let mut part = 1usize;
     let mut content: Vec<u8> = Vec::new();
 
-    let start_page = |part_num: usize, out: &mut Vec<u8>, glyphs: &mut BTreeSet<char>| -> f64 {
+    let no_space = || PdfExportError::Pdf("page too small for printable review markup".into());
+    let start_page = |part_num: usize, out: &mut Vec<u8>, glyphs: &mut BTreeSet<char>| {
         out.clear();
         let hdr = format!(
             "Markup Continuation - Page {} (part {part_num})",
             origin.displayed_number
         );
         out.extend_from_slice(b"0.25 g\n");
-        emit_mixed_text_run(
-            out,
-            &hdr,
-            left_pt,
-            top_pt,
-            CHROME_FONT_PT,
-            tab_stop_pt,
-            glyphs,
-        );
-        top_pt - 18.0
+        let mut remaining = hdr.as_str();
+        let mut y = top_pt;
+        while !remaining.is_empty() {
+            let line = take_callout_line(&mut remaining, right_pt - left_pt, CHROME_FONT_PT)
+                .ok_or_else(no_space)?;
+            emit_mixed_text_run(out, line, left_pt, y, CHROME_FONT_PT, tab_stop_pt, glyphs);
+            y -= line_h;
+        }
+        y -= 7.5;
+        if y < bottom_pt {
+            return Err(no_space());
+        }
+        Ok(y)
     };
 
-    let mut cursor_y = start_page(part, &mut content, unicode_glyphs);
+    let mut cursor_y = start_page(part, &mut content, unicode_glyphs)?;
 
     for item in overflow {
         let (r, g, b) = item.rgb;
-        for line in &item.lines {
+        let mut remaining = item.text.as_str();
+        while !remaining.is_empty() {
+            let line = take_callout_line(&mut remaining, right_pt - text_x, font_pt)
+                .ok_or_else(no_space)?;
             if cursor_y < bottom_pt {
                 pages.push(RenderedPage {
                     width_pt,
@@ -1410,7 +1447,7 @@ fn render_continuation_markup_pages(
                     markup_annotation_count: 0,
                 });
                 part += 1;
-                cursor_y = start_page(part, &mut content, unicode_glyphs);
+                cursor_y = start_page(part, &mut content, unicode_glyphs)?;
             }
             content.extend_from_slice(b"q\n1.2 w\n");
             push_rgb(&mut content, r, g, b, true);
@@ -1426,7 +1463,7 @@ fn render_continuation_markup_pages(
             emit_mixed_text_run(
                 &mut content,
                 line,
-                left_pt + 6.0,
+                text_x,
                 cursor_y,
                 font_pt,
                 tab_stop_pt,
@@ -1448,27 +1485,30 @@ fn render_continuation_markup_pages(
             markup_annotation_count: 0,
         });
     }
-    pages
+    Ok(pages)
 }
 
-fn wrap_callout_lines(text: &str, max_width_units: usize) -> Vec<String> {
-    let limit = max_width_units.max(8);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let ch_width = if winansi_byte(ch).is_some() { 1 } else { 2 };
-        if used + ch_width > limit && !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-            used = 0;
+// Callout text already has tabs and newlines collapsed. Consume only the
+// prefix that fits, leaving the suffix intact for a different region or font.
+fn take_callout_line<'a>(text: &mut &'a str, width_pt: f64, font_pt: f64) -> Option<&'a str> {
+    let font = TextFont::regular(font_pt);
+    let mut used = 0.0;
+    let mut end = 0;
+    for (start, ch) in text.char_indices() {
+        if ch >= ' ' && ch != '\x7F' {
+            used += font.width(ch);
         }
-        current.push(ch);
-        used += ch_width;
+        if used > width_pt {
+            break;
+        }
+        end = start + ch.len_utf8();
     }
-    if !current.is_empty() {
-        lines.push(current);
+    if end == 0 {
+        return None;
     }
-    lines
+    let (line, rest) = text.split_at(end);
+    *text = rest;
+    Some(line)
 }
 
 fn rfc3339_to_pdf_date(ts: &str) -> String {
@@ -1480,63 +1520,70 @@ fn rfc3339_to_pdf_date(ts: &str) -> String {
     }
 }
 
-fn collect_line_links(
-    line: &PlacedLine,
-    spans: &[TextSpan],
-    baseline_pt: f64,
-    page_width_pt: f64,
-    page_height_pt: f64,
+// Sorted, disjoint UTF-8 byte ranges in the concatenated placed lines.
+struct ParagraphLink {
+    start: usize,
+    end: usize,
+    uri: String,
+}
+
+fn collect_paragraph_links(
+    paragraph: &LayoutParagraph,
     auto_detect: bool,
-    explicit_links: &[(&PdfHyperlink, String)],
-) -> Vec<([f64; 4], String)> {
-    let mut found: Vec<([f64; 4], String)> = Vec::new();
-    let mut covered: Vec<(usize, usize)> = Vec::new();
-    let link_rect = |start, end| {
-        span_rect(
-            &line.text,
-            start,
-            end,
-            spans,
-            baseline_pt,
-            page_width_pt,
-            page_height_pt,
-        )
-    };
-
-    // Explicit links targeting this paragraph.
-    for (link, safe_uri) in explicit_links {
-        if link.paragraph_index != line.paragraph_index {
-            continue;
-        }
-        let mut search_from = 0usize;
-        while let Some(rel) = line.text[search_from..].find(&link.text) {
-            let start = search_from + rel;
-            let end = start + link.text.len();
-            if !covered.iter().any(|&(s, e)| start < e && end > s) {
-                if let Some(rect) = link_rect(start, end) {
-                    found.push((rect, safe_uri.clone()));
-                    covered.push((start, end));
-                }
-            }
-            search_from = end;
-        }
+    explicit: &[(&str, String)],
+) -> Vec<ParagraphLink> {
+    let mut links = Vec::new();
+    if !auto_detect && explicit.is_empty() {
+        return links;
     }
-
-    if auto_detect {
-        for (start, end, raw_uri) in detect_safe_uris(&line.text) {
-            if covered.iter().any(|&(s, e)| start < e && end > s) {
-                continue;
-            }
-            if let Ok(safe_uri) = validate_hyperlink_uri(&raw_uri) {
-                if let Some(rect) = link_rect(start, end) {
-                    found.push((rect, safe_uri));
-                    covered.push((start, end));
+    let text: String = paragraph.runs.iter().map(|run| run.text.as_str()).collect();
+    let mut offset = 0;
+    // B02 omits hard breaks from placed text. Keep them as match boundaries
+    // while counting only the bytes that appear on visual lines.
+    for hard_line in text.split('\n') {
+        let mut labels = BTreeMap::new();
+        for (label, uri) in explicit {
+            for (start, _) in hard_line.match_indices(*label) {
+                let end = start + label.len();
+                if !overlaps_label(&labels, start, end) {
+                    labels.insert(start, (end, uri.as_str()));
                 }
             }
         }
+        if auto_detect {
+            for (start, end, raw_uri) in detect_safe_uris(hard_line) {
+                if overlaps_label(&labels, start, end) {
+                    continue;
+                }
+                if let Ok(uri) = validate_hyperlink_uri(&raw_uri) {
+                    links.push(ParagraphLink {
+                        start: offset + start,
+                        end: offset + end,
+                        uri,
+                    });
+                }
+            }
+        }
+        for (start, (end, uri)) in labels {
+            links.push(ParagraphLink {
+                start: offset + start,
+                end: offset + end,
+                uri: uri.to_owned(),
+            });
+        }
+        offset += hard_line.len();
     }
+    if !explicit.is_empty() {
+        links.sort_unstable_by_key(|link| link.start);
+    }
+    links
+}
 
-    found
+fn overlaps_label(labels: &BTreeMap<usize, (usize, &str)>, start: usize, end: usize) -> bool {
+    labels
+        .range(..end)
+        .next_back()
+        .is_some_and(|(_, &(label_end, _))| label_end > start)
 }
 
 fn scheme_prefix_len(bytes: &[u8]) -> Option<usize> {
@@ -1658,6 +1705,14 @@ struct TextFont {
 }
 
 impl TextFont {
+    fn regular(pt: f64) -> Self {
+        Self {
+            pt,
+            bold: false,
+            italic: false,
+        }
+    }
+
     fn width(self, ch: char) -> f64 {
         let units = winansi_byte(ch).map_or(1000, |b| helvetica_width_units(b, self.bold));
         f64::from(units) * self.pt / 1000.0
@@ -1797,11 +1852,7 @@ fn emit_mixed_text_run(
     tab_stop_pt: f64,
     unicode_glyphs: &mut BTreeSet<char>,
 ) {
-    let font = TextFont {
-        pt: font_pt,
-        bold: false,
-        italic: false,
-    };
+    let font = TextFont::regular(font_pt);
     for span in position_text(text, x_pt, tab_stop_pt, |_, ch| (font, font.width(ch))) {
         span.emit(out, text, baseline_pt, unicode_glyphs);
     }
@@ -2234,6 +2285,150 @@ mod tests {
         assert!(pdf.contains("/F3 10.500 Tf"));
         assert!(pdf.contains("144.000 700.800 Tm (end) Tj"));
         assert!(pdf.contains("/Subtype /Link /Rect [120.000 698.300 140.000 709.800]"));
+    }
+
+    #[test]
+    fn wrapped_url_uses_the_complete_target_on_each_selected_page() {
+        // A 100 by 15 pt body fits the host and slash, then the path on page 2.
+        let section = Section::letter().with_margins(Margins::new(7770, 5120, 7770, 5120));
+        let mut doc = LayoutDocument::new(section);
+        doc.append_paragraph(
+            LayoutParagraph::new(vec![
+                LayoutRun::plain("https://exam"),
+                LayoutRun::plain("ple.org/合同\nnext"),
+            ])
+            .with_widow_orphan_control(false),
+        );
+        let mut options = PdfExportOptions {
+            layout_config: LayoutConfig::default().with_default_font_size_half_points(20),
+            ..PdfExportOptions::default()
+        };
+        let target = "/URI (https://example.org/%E5%90%88%E5%90%8C)";
+        let full = export_layout_pdf(&doc, &options).expect("full");
+        let pdf = String::from_utf8_lossy(&full.bytes);
+        assert!(pdf.contains("(https://example.org/) Tj"));
+        assert_eq!(full.hyperlink_count, 2);
+        assert_eq!(pdf.matches(target).count(), 2);
+
+        options.page_selection = PdfPageSelection::Ranges(vec![PageRange::single(2)]);
+        let selected = export_layout_pdf(&doc, &options).expect("path only");
+        let pdf = String::from_utf8_lossy(&selected.bytes);
+        assert_eq!(selected.hyperlink_count, 1);
+        assert!(pdf.contains(target));
+        assert!(pdf.contains("/Subtype /Link /Rect [256.000 392.200 276.000 403.700]"));
+    }
+
+    #[test]
+    fn explicit_label_rectangles_exclude_surrounding_text_after_a_hard_break() {
+        let section = Section::letter().with_margins(Margins::new(1440, 5520, 1440, 5520));
+        let mut doc = LayoutDocument::new(section);
+        let mut terms = LayoutRun::plain("terms");
+        terms.style.bold = true;
+        doc.append_paragraph(LayoutParagraph::new(vec![
+            LayoutRun::plain("中\n前"),
+            LayoutRun::plain("contract "),
+            terms,
+            LayoutRun::plain(" end"),
+        ]));
+        let options = PdfExportOptions {
+            layout_config: LayoutConfig::default().with_default_font_size_half_points(20),
+            hyperlinks: vec![PdfHyperlink {
+                paragraph_index: 0,
+                text: "contract terms".into(),
+                uri: "https://example.org/terms".into(),
+            }],
+            auto_detect_links: false,
+            ..PdfExportOptions::default()
+        };
+        let result = export_layout_pdf(&doc, &options).expect("label");
+        let pdf = String::from_utf8_lossy(&result.bytes);
+        assert_eq!(result.hyperlink_count, 2);
+        assert_eq!(pdf.matches("/URI (https://example.org/terms)").count(), 2);
+        assert!(pdf.contains("/Subtype /Link /Rect [286.000 698.700 328.500 710.200]"));
+        assert!(pdf.contains("/Subtype /Link /Rect [276.000 688.700 304.000 700.200]"));
+    }
+
+    #[test]
+    fn explicit_label_suppresses_the_entire_overlapping_auto_link() {
+        let paragraph = LayoutParagraph::text("https://example.org/terms\nhttps://example.org/");
+        let links = collect_paragraph_links(
+            &paragraph,
+            true,
+            &[("terms", "https://example.org/other".into())],
+        );
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].uri, "https://example.org/other");
+        assert_eq!(links[1].uri, "https://example.org/");
+    }
+
+    #[test]
+    fn wide_comments_fit_each_print_region_without_losing_text() {
+        let mut review = ReviewDocument::from_text("body").expect("review");
+        let comment = "W".repeat(2000);
+        review
+            .add_comment(reviewer(1), &comment, 0, 0, 4)
+            .expect("comment");
+        // Helvetica W advances 6.136 pt in a callout and 7.552 pt on continuation.
+        // The strip has 460 pt, the side margin 98 pt and continuation 498 pt.
+        for (right, max_inline) in [(1440, 74), (2400, 15)] {
+            let options = PdfExportOptions {
+                section: Section::letter().with_margins(Margins::new(1440, right, 1440, 1440)),
+                markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+                ..PdfExportOptions::default()
+            };
+            let result = export_review_pdf(&review, &options).expect("printable markup");
+            let pdf = String::from_utf8_lossy(&result.bytes);
+            let mut printed = 0;
+            let mut longest = [0usize; 2];
+            let mut region = 0;
+            for line in pdf.lines() {
+                if line == "/F1 8.000 Tf" {
+                    region = 1;
+                }
+                if let Some((_, text)) = line.split_once(" Tm (") {
+                    let count = text.matches('W').count();
+                    printed += count;
+                    longest[region] = longest[region].max(count);
+                }
+            }
+            assert_eq!(longest, [max_inline, 65]);
+            assert_eq!(printed, comment.len());
+        }
+    }
+
+    #[test]
+    fn impossible_continuation_geometry_fails_closed() {
+        use crate::pagination::{Orientation, PaperSize};
+
+        let mut review = ReviewDocument::from_text("x").expect("review");
+        review
+            .add_comment(reviewer(1), "Too wide", 0, 0, 1)
+            .expect("comment");
+        let paper = PaperSize::Custom {
+            width_twips: 200,
+            height_twips: 800,
+        };
+        let options = PdfExportOptions {
+            section: Section::new(paper, Orientation::Portrait)
+                .with_margins(Margins::all(0))
+                .with_header_footer_heights(0, 0)
+                .with_header_footer_distances(0, 0),
+            markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+            ..PdfExportOptions::default()
+        };
+        assert!(matches!(
+            export_review_pdf(&review, &options),
+            Err(PdfExportError::Pdf(_))
+        ));
+    }
+
+    #[test]
+    fn callout_wrap_preserves_unicode_when_the_first_glyph_cannot_fit() {
+        let mut text = "i合𠀀";
+        assert_eq!(take_callout_line(&mut text, 8.0, 6.5), Some("i"));
+        assert_eq!(take_callout_line(&mut text, 6.0, 6.5), None);
+        assert_eq!(take_callout_line(&mut text, 16.0, 8.0), Some("合𠀀"));
+        assert!(text.is_empty());
     }
 
     #[test]

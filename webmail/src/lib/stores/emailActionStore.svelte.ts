@@ -16,11 +16,14 @@ import type { Email, Mailbox } from '$lib/types/jmap';
 import { httpRequest } from '$lib/http';
 import { captureMailLogin } from '$lib/offline/personalSession';
 import { checkAccount, confirmedEdit, createdItem, MailWriteIssue, pendingEdit, requireCurrent, type Current, type PendingEdit } from './mailWrite';
-import { isJmapMethodError, loadSession, emailSubmissionCancel, setMessageFocus } from '$lib/jmap/client';
+import { emailGet, emailSubmissionCancel, isJmapMethodError, loadSession, setMessageFocus, threadGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { applyQuickStep } from '$lib/jmap/quicksteps';
 import { messagePolicy } from '$lib/mail/sensitivity';
-import { stripLocationTags } from '$lib/stores/tagHelpers';
+import { LOCATION_ROLES, stripLocationTags } from '$lib/stores/tagHelpers';
+
+// Use the smaller of Setjoin's core maxObjectsInGet (256) and maxObjectsInSet (128).
+const THREAD_BATCH_SIZE = 128;
 
 /** Reactive thread bucket shape the host exposes (mirrors InboxStore.InboxThread). */
 interface HostThread {
@@ -79,12 +82,12 @@ export type EmailAction =
  * on the toast's Undo, calls `store.undo(snapshot)`.
  *
  * - `prevMailboxIds` set → undo restores the email's prior location set.
- * - For thread-wide mutes, `threadPatch` carries the per-email inverse.
+ * - For thread archives and mutes, `threadPatch` carries the per-email inverse.
  */
 export interface Snapshot {
 	emailId: string;
 	prevMailboxIds?: Record<string, boolean>;
-	/** Per-email inverse mailboxId patch for thread-wide actions (mute). */
+	/** Per-email inverse mailboxId patch for thread-wide actions. */
 	threadPatch?: Record<string, Record<string, boolean>>;
 }
 
@@ -193,7 +196,7 @@ export class EmailActionStore {
 		const mutation = action.type === 'followUp' ? 'star' : action.type;
 		const key = JSON.stringify([scope.account, mutation, id, tag]);
 		if (this.#active.get(key)?.()) {
-			if (action.type === 'cancelScheduled' || action.type === 'mute') return null;
+			if (action.type === 'mute') return null;
 			throw new MailWriteIssue('busy');
 		}
 		this.#active.set(key, scope.current);
@@ -260,7 +263,7 @@ export class EmailActionStore {
 			} else if (snap.prevMailboxIds) {
 				update[snap.emailId] = { mailboxIds: snap.prevMailboxIds };
 			}
-			if (Object.keys(update).length && await edit(scope, update)) {
+			if (Object.keys(update).length && await this.editBatches(scope, update)) {
 				if (scope.current()) return pendingEdit;
 				return;
 			}
@@ -284,31 +287,98 @@ export class EmailActionStore {
 
 	// ── Individual mutations ──
 
+	// Reconcile possible server-side changes without masking the original failure.
+	private async refreshAfterFailure(scope: Scope, error: unknown) {
+		if (scope.current() && !sharedWriteDenied(error)) {
+			await this.host.loadEmails().catch(() => undefined);
+		}
+	}
+
+	private async editBatches(scope: Scope, update: Record<string, unknown>): Promise<PendingEdit | null> {
+		const entries = Object.entries(update);
+		let pending: PendingEdit | null = null;
+		for (let i = 0; i < entries.length; i += THREAD_BATCH_SIZE) {
+			const batch = Object.fromEntries(entries.slice(i, i + THREAD_BATCH_SIZE));
+			try {
+				if (await edit(scope, batch)) pending = pendingEdit;
+			} catch (error) {
+				if (i > 0) await this.refreshAfterFailure(scope, error);
+				throw error;
+			}
+		}
+		return pending;
+	}
+
+	private async archiveThread(scope: Scope, email: Email, threadId: string): Promise<Snapshot | PendingEdit> {
+		// Thread/get spans folders. Only archive members in the initiating location.
+		const locations = this.host.mailboxes.filter(m => email.mailboxIds[m.id] === true &&
+			LOCATION_ROLES.some(role => role === m.role));
+		if (locations.length !== 1 || !locations[0].id.trim() || !threadId.trim() || email.threadId !== threadId) {
+			throw new MailWriteIssue('unknown');
+		}
+		const location = locations[0].id;
+		const visible = this.host.threads.get(threadId)?.emails.map(row => row.id) ?? [];
+		await loadSession();
+		requireCurrent(scope.current);
+		const options = { accountId: scope.account, errorPolicy: 'throw' } as const;
+		const threads = await threadGet([threadId], options);
+		requireCurrent(scope.current);
+		const ids = threads[0]?.emailIds;
+		if (threads.length !== 1 || threads[0]?.id !== threadId || !Array.isArray(ids) ||
+			!ids.every(id => typeof id === 'string' && id.trim())) throw new MailWriteIssue('unknown');
+		const members = new SvelteSet(ids);
+		if (members.size !== ids.length || !members.has(email.id) || visible.some(id => !members.has(id))) {
+			throw new MailWriteIssue('unknown');
+		}
+
+		// Validate the whole read before any writes. Email/get can omit vanished rows.
+		const previous: Record<string, Record<string, boolean>> = Object.create(null);
+		const update: Record<string, unknown> = Object.create(null);
+		for (let i = 0; i < ids.length; i += THREAD_BATCH_SIZE) {
+			const batch = ids.slice(i, i + THREAD_BATCH_SIZE);
+			const remaining = new SvelteSet(batch);
+			const rows = await emailGet(batch, ['id', 'threadId', 'mailboxIds'], undefined, options);
+			requireCurrent(scope.current);
+			for (const row of rows) {
+				const boxes = row?.mailboxIds;
+				if (!boxes || !remaining.delete(row.id) || row.threadId !== threadId ||
+					typeof boxes !== 'object' || Array.isArray(boxes) ||
+					!Object.values(boxes).every(value => value === true)) throw new MailWriteIssue('unknown');
+				if (boxes[location] !== true) continue;
+				previous[row.id] = { ...boxes };
+				// Remove only this location, preserving labels added since Email/get.
+				update[row.id] = { [`mailboxIds/${location}`]: null };
+			}
+			if (remaining.size) throw new MailWriteIssue('unknown');
+		}
+		if (!Object.hasOwn(update, email.id)) throw new MailWriteIssue('unknown');
+		if (await this.editBatches(scope, update)) return pendingEdit;
+		requireCurrent(scope.current);
+		const selected = this.host.selectedEmail;
+		if (selected && Object.hasOwn(update, selected.id)) this.clearIfSelected(selected.id);
+		await this.host.loadEmails();
+		return { emailId: email.id, threadPatch: previous };
+	}
+
 	private async archive(scope: Scope, email: Email, threadId?: string): Promise<Snapshot | PendingEdit | null> {
-		const locks = this.host.mutating;
-		const messages = threadId ? this.host.threads.get(threadId)?.emails : [email];
-		if (!messages?.length || (threadId && locks.has(threadId))) return null;
-		const update: Record<string, { mailboxIds: Record<string, boolean> }> = {};
-		const previous: Record<string, Record<string, boolean>> = {};
-		for (const message of messages) {
-			previous[message.id] = { ...message.mailboxIds };
-			update[message.id] = { mailboxIds: stripLocationTags(previous[message.id], this.host.mailboxes) };
+		if (threadId !== undefined) {
+			const locks = this.host.mutating;
+			if (locks.has(threadId)) return null;
+			locks.add(threadId);
+			try {
+				return await this.archiveThread(scope, email, threadId);
+			} finally {
+				locks.delete(threadId);
+			}
 		}
-		if (threadId) locks.add(threadId);
-		try {
-			await loadSession();
-			if (await edit(scope, update)) return pendingEdit;
-			requireCurrent(scope.current);
-			const selected = this.host.selectedEmail;
-			if (selected && Object.hasOwn(update, selected.id)) this.clearIfSelected(selected.id);
-			await this.host.loadEmails();
-			requireCurrent(scope.current);
-			return threadId
-				? { emailId: email.id, threadPatch: previous }
-				: { emailId: email.id, prevMailboxIds: previous[email.id] };
-		} finally {
-			if (threadId) locks.delete(threadId);
-		}
+		const prevMailboxIds = { ...email.mailboxIds };
+		const mailboxIds = stripLocationTags(prevMailboxIds, this.host.mailboxes);
+		await loadSession();
+		if (await edit(scope, { [email.id]: { mailboxIds } })) return pendingEdit;
+		requireCurrent(scope.current);
+		this.clearIfSelected(email.id);
+		await this.host.loadEmails();
+		return { emailId: email.id, prevMailboxIds };
 	}
 
 	private async trash(scope: Scope, email: Email): Promise<Snapshot | PendingEdit> {
@@ -354,12 +424,7 @@ export class EmailActionStore {
 		this.clearIfSelected(email.id);
 		await this.host.loadEmails();
 		requireCurrent(scope.current);
-		// Snooze undo moves the email back to Inbox (mirrors the prior page behavior).
-		const inboxMb = this.host.mailboxes.find((m) => m.role === 'inbox');
-		return {
-			emailId: email.id,
-			prevMailboxIds: inboxMb ? { [inboxMb.id]: true } : prevMailboxIds,
-		};
+		return { emailId: email.id, prevMailboxIds };
 	}
 
 	private async mute(scope: Scope, email: Email): Promise<Snapshot | null | PendingEdit> {
@@ -690,15 +755,28 @@ export class EmailActionStore {
 
 	private async cancelScheduled(scope: Scope, emailId: string): Promise<null> {
 		const locks = this.host.mutating;
-		if (locks.has(emailId)) return null;
+		if (locks.has(emailId)) throw new MailWriteIssue('busy');
+		if (!emailId.trim()) throw new MailWriteIssue('unknown');
 		locks.add(emailId);
 		try {
-			await loadSession();
+			const session = await loadSession();
 			requireCurrent(scope.current);
-			await emailSubmissionCancel(emailId, scope.account);
-			requireCurrent(scope.current);
+			try {
+				const receipt = await emailSubmissionCancel(emailId, scope.account);
+				requireCurrent(scope.current);
+				checkAccount(receipt, scope.account ?? session?.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? null);
+				if (receipt.type !== undefined || !('messageId' in receipt) || receipt.messageId !== emailId) {
+					throw new MailWriteIssue('unknown');
+				}
+				if (receipt.cancelled !== true) {
+					throw new MailWriteIssue(receipt.cancelled === false ? 'rejected' : 'unknown');
+				}
+			} catch (error) {
+				// Dispatch may already have won, even on a method-level success.
+				await this.refreshAfterFailure(scope, error);
+				throw error;
+			}
 			await this.host.loadEmails();
-			requireCurrent(scope.current);
 		} finally {
 			locks.delete(emailId);
 		}

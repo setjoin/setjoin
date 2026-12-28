@@ -5,7 +5,7 @@
 -- both bump calendar jmap_state scoped by the account; coincident ids would mask the bug where
 -- that bump (or the destroy itself) was scoped by user_id instead of mailbox_id.
 BEGIN;
-SELECT plan(70);
+SELECT plan(84);
 
 INSERT INTO domains (name, is_local) VALUES ('cal2.test', TRUE), ('cal2-sister.test', TRUE);
 -- ADR-004: the owner carries a sister-domain alias + a UPN; a delegate naming the
@@ -625,6 +625,96 @@ SELECT throws_ok(
   'BZ001', NULL,
   'caldav_create_calendar rejects unknown mailbox with BZ001 (#302)'
 );
+
+-- CalDAV sends a complete master, including null task fields and an empty roster.
+CREATE TEMP TABLE _dav_task AS
+  SELECT (jmap_calendar_event_set_create_with_replace(5301, 4301, 'owner@cal2.test',
+    '{"t":{"calendarId":5301,"uid":"dav-task","componentType":"VTODO",
+      "start":null,"end":null,"dueAt":"2033-02-02T10:00:00Z",
+      "completedAt":"2033-02-01T12:00:00Z","status":"completed",
+      "priority":2,"percentComplete":100,"attendees":[]}}', '{}') #>> '{created,t}')::BIGINT AS id;
+SELECT ok((SELECT component_type = 'VTODO' AND start_at IS NULL AND end_at IS NULL
+    AND due_at = '2033-02-02 10:00Z' AND completed_at = '2033-02-01 12:00Z'
+    AND priority = 2 AND percent_complete = 100 AND status = 'completed'
+    FROM calendar_events WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_task)),
+  'VTODO create stores completion and due fields without inventing an event interval');
+
+SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_task)::TEXT,
+  '{"componentType":"VTODO","start":"2033-02-03T10:00:00Z","end":null,
+    "dueAt":"2033-02-04T10:00:00Z","completedAt":null,"status":"in-progress",
+    "priority":0,"percentComplete":40}'::JSONB));
+SELECT ok((SELECT component_type = 'VTODO' AND start_at = '2033-02-03 10:00Z'
+    AND end_at IS NULL AND due_at = '2033-02-04 10:00Z' AND completed_at IS NULL
+    AND priority = 0 AND percent_complete = 40 AND status = 'in-progress'
+    FROM calendar_events WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_task)),
+  'VTODO replacement changes times, retains zero priority and clears completion');
+SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_task)::TEXT,
+  '{"start":null,"dueAt":null,"priority":null}'::JSONB));
+SELECT ok((SELECT start_at IS NULL AND due_at IS NULL AND priority IS NULL AND percent_complete = 40
+    FROM calendar_events WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_task)),
+  'Explicit task nulls clear fields while omitted properties survive');
+
+CREATE TEMP TABLE _dav_event AS
+  SELECT (jmap_calendar_event_set_create(5301, 4301, 'owner@cal2.test',
+    '{"e":{"calendarId":5301,"uid":"dav-dates","componentType":"VEVENT",
+      "start":"2033-03-01T09:00:00Z","end":"2033-03-01T10:00:00Z",
+      "rdate":["2033-03-05T09:00:00Z","2033-03-03T10:00:00+01:00"],
+      "attendees":[{"email":"old@example.test"}]}}') #>> '{created,e}')::BIGINT AS id;
+SELECT ok((SELECT rdate = ARRAY['2033-03-05 09:00Z','2033-03-03 09:00Z']::TIMESTAMPTZ[]
+    AND is_meeting FROM calendar_events WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_event)),
+  'RDATE-only series preserves input order and instants on create');
+SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+  '{"rdate":["2033-03-08T09:00:00Z"],"attendees":[{"email":"new@example.test","name":"Guest",
+    "role":"optional","participationStatus":"accepted","expectReply":false}]}'::JSONB));
+SELECT ok((SELECT count(*) = 1 AND bool_and(a.email = 'new@example.test' AND a.name = 'Guest'
+    AND a.role = 'optional' AND a.status = 'accepted' AND NOT a.rsvp)
+    FROM event_attendees a WHERE a.event_id = (SELECT id FROM _dav_event)),
+  'Roster replacement removes the old attendee and persists all invitation fields');
+SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+  '{"title":"Keep roster"}'::JSONB));
+SELECT ok((SELECT ce.rdate = ARRAY['2033-03-08 09:00Z']::TIMESTAMPTZ[] AND ce.is_meeting
+    AND EXISTS (SELECT 1 FROM event_attendees a WHERE a.event_id = ce.id AND a.email = 'new@example.test')
+    FROM calendar_events ce WHERE ce.calendar_id = 5301 AND ce.id = (SELECT id FROM _dav_event)),
+  'An unrelated patch preserves the replaced roster, meeting flag and RDATE');
+
+CREATE TEMP TABLE _dav_before AS
+  SELECT id, etag, jmap_state FROM calendar_events WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_event);
+SELECT is(jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+    '{"rdate":["2033-03-09T09:00:00Z",null]}'::JSONB))
+    ->'notUpdated'->((SELECT id FROM _dav_event)::TEXT)->>'type',
+  'invalidArguments', 'A null RDATE entry rejects the entire replacement');
+SELECT is(jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+    '{"attendees":{}}'::JSONB))->'notUpdated'->((SELECT id FROM _dav_event)::TEXT)->>'type',
+  'invalidArguments', 'A malformed roster cannot clear attendees');
+SELECT is(jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+    '{"title":"Rejected","attendees":[{"email":"bad@example.test","role":"invalid"}]}'::JSONB))
+    ->'notUpdated'->((SELECT id FROM _dav_event)::TEXT)->>'type',
+  'invalidArguments', 'Invalid roster fails the item');
+SELECT ok((SELECT ce.etag = b.etag AND ce.jmap_state = b.jmap_state AND ce.title = 'Keep roster'
+    AND EXISTS (SELECT 1 FROM event_attendees a WHERE a.event_id = ce.id AND a.email = 'new@example.test')
+    FROM calendar_events ce JOIN _dav_before b ON b.id = ce.id WHERE ce.calendar_id = 5301),
+  'Failed attendee insertion restores the prior roster, title, state and ETag');
+SELECT is(jmap_calendar_event_set_update(5302, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+    '{"attendees":[]}'::JSONB))->'notUpdated'->((SELECT id FROM _dav_event)::TEXT)->>'type',
+  'notFound', 'A different mailbox cannot replace the roster');
+SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+  '{"rdate":null,"attendees":[]}'::JSONB));
+SELECT ok((SELECT ce.rdate IS NULL AND NOT ce.is_meeting
+    AND NOT EXISTS (SELECT 1 FROM event_attendees a WHERE a.event_id = ce.id)
+    FROM calendar_events ce WHERE ce.calendar_id = 5301 AND ce.id = (SELECT id FROM _dav_event)),
+  'Explicit null RDATE and empty roster clear recurrence dates and the invitation flag');
+SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+  '{"attendees":[{"email":"added@example.test"}]}'::JSONB));
+SELECT ok((SELECT ce.is_meeting AND a.role = 'required' AND a.status = 'needs-action' AND a.rsvp
+    FROM calendar_events ce JOIN event_attendees a ON a.event_id = ce.id
+    WHERE ce.calendar_id = 5301 AND ce.id = (SELECT id FROM _dav_event)),
+  'Adding the first attendee enables the meeting flag and applies create defaults');
+UPDATE calendar_events SET meeting_url = '/meet/join/dav' WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_event);
+SELECT jmap_calendar_event_set_update(5301, jsonb_build_object((SELECT id FROM _dav_event)::TEXT,
+  '{"attendees":[]}'::JSONB));
+SELECT ok((SELECT is_meeting AND meeting_url = '/meet/join/dav'
+    FROM calendar_events WHERE calendar_id = 5301 AND id = (SELECT id FROM _dav_event)),
+  'Removing all attendees preserves an attached meeting');
 
 SELECT * FROM finish();
 ROLLBACK;

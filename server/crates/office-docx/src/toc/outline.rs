@@ -1,9 +1,9 @@
 use super::*;
 use std::collections::BTreeSet;
 
-struct Bookmarks<'a> {
-    reserved: BTreeSet<&'a str>,
-    duplicates: BTreeSet<&'a str>,
+struct Bookmarks {
+    reserved: BTreeSet<String>,
+    duplicates: BTreeSet<String>,
     used: BTreeSet<u32>,
     ends: BTreeMap<u32, usize>,
     next: u32,
@@ -13,8 +13,12 @@ fn id(n: Node<'_, '_>) -> Option<u32> {
     attr(n, "id")?.parse().ok()
 }
 
-impl<'a> Bookmarks<'a> {
-    fn collect(body: Node<'a, '_>, fields: &'a [Field]) -> Self {
+fn bookmark_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+impl Bookmarks {
+    fn collect(body: Node<'_, '_>, fields: &[Field]) -> Result<Self> {
         let mut result = Self {
             reserved: BTreeSet::new(),
             duplicates: BTreeSet::new(),
@@ -24,6 +28,7 @@ impl<'a> Bookmarks<'a> {
         };
         let mut repeated = BTreeSet::new();
         let mut links = Vec::new();
+        let mut instruction = String::new();
         for n in body
             .descendants()
             .filter(|n| n.tag_name().namespace() == Some(WML_NS))
@@ -31,8 +36,8 @@ impl<'a> Bookmarks<'a> {
             match n.tag_name().name() {
                 "bookmarkStart" => {
                     if let Some(name) = attr(n, "name") {
-                        if !result.reserved.insert(name) {
-                            result.duplicates.insert(name);
+                        if !result.reserved.insert(bookmark_key(name)) {
+                            result.duplicates.insert(bookmark_key(name));
                         }
                     }
                     if let Some(key) = id(n) {
@@ -48,7 +53,26 @@ impl<'a> Bookmarks<'a> {
                         }
                     }
                 }
-                "hyperlink" => links.extend(attr(n, "anchor")),
+                "hyperlink" => links.extend(attr(n, "anchor").map(bookmark_key)),
+                // fields::scan validates the markers but omits preserved fields.
+                // Join runs until the separator, or the end for an uncached REF.
+                "instrText" => {
+                    for part in n.children().filter(Node::is_text).filter_map(|t| t.text()) {
+                        if instruction.len() + part.len() > MAX_INSTRUCTION_BYTES {
+                            return Err(Error::Limit("instruction"));
+                        }
+                        instruction.push_str(part);
+                    }
+                }
+                "fldChar" => {
+                    let mut words = instruction.split_whitespace();
+                    if words.next().is_some_and(|s| s.eq_ignore_ascii_case("REF")) {
+                        if let Some(target) = words.next() {
+                            links.push(bookmark_key(target.trim_matches('"')));
+                        }
+                    }
+                    instruction.clear();
+                }
                 _ => {}
             }
         }
@@ -62,9 +86,9 @@ impl<'a> Bookmarks<'a> {
             fields
                 .iter()
                 .flat_map(|f| &f.entries)
-                .filter_map(|e| e.page_ref.as_deref()),
+                .filter_map(|e| e.page_ref.as_deref().map(bookmark_key)),
         );
-        result
+        Ok(result)
     }
 
     fn existing(&self, p: Node<'_, '_>, after: usize) -> Option<String> {
@@ -75,11 +99,13 @@ impl<'a> Bookmarks<'a> {
             if let (Some(name), Some(end)) =
                 (attr(n, "name"), id(n).and_then(|k| self.ends.get(&k)))
             {
-                if name.starts_with("_Toc")
+                if name
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("_Toc"))
                     && n.range().start >= after
                     && name.len() <= 40
                     && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && !self.duplicates.contains(name)
+                    && !self.duplicates.contains(&bookmark_key(name))
                     && *end > n.range().start
                     && *end < p.range().end
                 {
@@ -96,7 +122,7 @@ impl<'a> Bookmarks<'a> {
             let key = self.next;
             self.next += 1;
             let name = format!("_Toc{key}");
-            if !self.used.contains(&key) && !self.reserved.contains(name.as_str()) {
+            if !self.used.contains(&key) && !self.reserved.contains(&bookmark_key(&name)) {
                 return (key, name);
             }
         }
@@ -277,7 +303,33 @@ fn leading_break<'a, 'i>(p: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
         .last()
 }
 
-fn bookmark_xml(xml: &str, p: Node<'_, '_>, id: u32, name: &str) -> Result<String> {
+// A default namespace alone cannot qualify WordprocessingML attributes. Share
+// one body declaration where the fallback is free. If it is already bound to
+// another namespace, keep the declarations local to the generated elements.
+const FALLBACK_PREFIX: &str = "wToc";
+
+fn wml_prefix<'a>(scope: Node<'a, '_>, bind_fallback: &mut bool) -> Option<&'a str> {
+    if scope.lookup_namespace_uri(Some("w")) == Some(WML_NS) {
+        return Some("w");
+    }
+    let prefix = scope
+        .namespaces()
+        .filter(|ns| ns.uri() == WML_NS)
+        .find_map(|ns| ns.name());
+    if prefix.is_none() && scope.lookup_namespace_uri(Some(FALLBACK_PREFIX)).is_none() {
+        *bind_fallback = true;
+        return Some(FALLBACK_PREFIX);
+    }
+    prefix
+}
+
+fn bookmark_xml(
+    xml: &str,
+    p: Node<'_, '_>,
+    id: u32,
+    name: &str,
+    prefix: Option<&str>,
+) -> Result<String> {
     let raw = &xml[p.range()];
     let mut start = p
         .children()
@@ -309,13 +361,46 @@ fn bookmark_xml(xml: &str, p: Node<'_, '_>, id: u32, name: &str) -> Result<Strin
             start = run.range().end - p.range().start;
         }
     }
+    let (prefix, decl) = match prefix {
+        Some(prefix) => (prefix, String::new()),
+        None => ("w", format!(" xmlns:w=\"{WML_NS}\"")),
+    };
     Ok(format!(
-        "{}{close_run}<w:bookmarkStart xmlns:w=\"{WML_NS}\" w:id=\"{id}\" w:name=\"{name}\"/>\
-         {open_run}{}<w:bookmarkEnd xmlns:w=\"{WML_NS}\" w:id=\"{id}\"/>{}",
+        "{}{close_run}<{prefix}:bookmarkStart{decl} {prefix}:id=\"{id}\" {prefix}:name=\"{name}\"/>\
+         {open_run}{}<{prefix}:bookmarkEnd{decl} {prefix}:id=\"{id}\"/>{}",
         &raw[..start],
         &raw[start..end],
         &raw[end..]
     ))
+}
+
+// fields::render emits standalone paragraphs. Only their common parent survives
+// replacement, so a binding on the old first paragraph cannot be inherited.
+fn field_xml(parent: Node<'_, '_>, rendered: String, prefix: Option<&str>) -> Result<String> {
+    let Some(prefix) = prefix else {
+        return Ok(rendered);
+    };
+    let opening = format!("<w:p xmlns:w=\"{WML_NS}\">");
+    let xml = rendered.replace(&opening, "<w:p>");
+    if prefix == "w" {
+        return Ok(xml);
+    }
+
+    // Only generated tags contain qualified names. Escaped titles and field
+    // instructions can themselves contain literal "w:" and must stay intact.
+    let mut out = String::with_capacity(xml.len());
+    let qualified = format!("{prefix}:");
+    for fragment in xml.split('<').skip(1) {
+        let (tag, text) = fragment.split_once('>').ok_or(invalid(parent, "TOC tag"))?;
+        out.push('<');
+        out.push_str(&tag.replace("w:", &qualified));
+        out.push('>');
+        out.push_str(text);
+        if out.len() > MAX_XML_BYTES {
+            return Err(Error::Limit("rendered XML"));
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -366,8 +451,9 @@ pub(super) fn build(
             .filter(|n| n.has_tag_name((WML_NS, "sdt")))
             .find_map(|n| locks.get(&n.range().start).copied())
     };
-    let mut books = Bookmarks::collect(body, &fields);
+    let mut books = Bookmarks::collect(body, &fields)?;
     let mut changes = Changes::default();
+    let mut bind_fallback = false;
     let mut headings = Vec::new();
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
@@ -395,7 +481,8 @@ pub(super) fn build(
         let mut bookmark = books.existing(p, leading_break(p).map_or(0, |br| br.range().end));
         if write && bookmark.is_none() && content_lock(paragraph).is_none() {
             let (id, name) = books.allocate();
-            changes.replace(p.range(), bookmark_xml(&input.xml, p, id, &name)?)?;
+            let prefix = wml_prefix(p, &mut bind_fallback);
+            changes.replace(p.range(), bookmark_xml(&input.xml, p, id, &name, prefix)?)?;
             bookmark = Some(name);
         }
         headings.push(Heading {
@@ -435,10 +522,20 @@ pub(super) fn build(
             if count > MAX_ENTRIES {
                 return Err(Error::Limit("entries"));
             }
-            let start = paragraphs[field.paragraphs.start].range().start;
+            let first = paragraphs[field.paragraphs.start];
+            let parent = first.parent_element().ok_or(invalid(first, "TOC parent"))?;
             let end = paragraphs[field.paragraphs.end - 1].range().end;
-            changes.replace(start..end, fields::render(&field.instruction, &entries)?)?;
+            let rendered = fields::render(&field.instruction, &entries)?;
+            let prefix = wml_prefix(parent, &mut bind_fallback);
+            let replacement = field_xml(parent, rendered, prefix)?;
+            changes.replace(first.range().start..end, replacement)?;
         }
+    }
+    if bind_fallback {
+        let header =
+            crate::model::tag_header(&input.xml[body.range()]).ok_or(invalid(body, "body"))?;
+        let at = body.range().start + header.len();
+        changes.replace(at..at, format!(" xmlns:{FALLBACK_PREFIX}=\"{WML_NS}\""))?;
     }
     let report = Report {
         headings,
@@ -472,6 +569,134 @@ mod tests {
             xml: format!("<w:document xmlns:w='{WML_NS}'><w:body>{body}</w:body></w:document>"),
             styles: source::Styles::new(),
         }
+    }
+
+    #[test]
+    fn long_toc_reuses_bindings_with_header_and_footer() -> Result<()> {
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let links = format!(
+            "<Relationships xmlns='{}'>
+                <Relationship Id='h' Type='{rel}/header' Target='header1.xml'/>
+                <Relationship Id='f' Type='{rel}/footer' Target='footer1.xml'/>
+             </Relationships>",
+            package::PACKAGE_RELS_NS
+        );
+        let header = format!("<w:hdr xmlns:w='{WML_NS}'><w:p/></w:hdr>");
+        let footer = format!("<w:ftr xmlns:w='{WML_NS}'><w:p/></w:ftr>");
+        let section = format!(
+            "<w:sectPr xmlns:r='{rel}'><w:headerReference w:type='default' r:id='h'/>
+             <w:footerReference w:type='default' r:id='f'/></w:sectPr>"
+        );
+        let mut doc = input(&format!("{TOC}{}{section}", HEADING.repeat(120)));
+        let engine = Engine::default();
+        for _ in 0..MAX_PASSES {
+            let (report, next) = engine.pass(&doc, true)?;
+            if next == doc.xml {
+                assert_eq!(report.fields[0].entries.len(), 120);
+                assert!(report.diagnostics.is_empty());
+                assert_eq!(next.matches("xmlns:").count(), 2);
+                let parts = [
+                    ("word/header1.xml", header.as_str()),
+                    ("word/footer1.xml", footer.as_str()),
+                ];
+                let sections =
+                    crate::header_footer_sections::resolve(&next, None, Some(&links), &parts);
+                assert!(sections.is_ok(), "{sections:?}");
+                return Ok(());
+            }
+            doc.xml = next;
+        }
+        Err(Error::DidNotConverge)
+    }
+
+    #[test]
+    fn generated_names_use_the_surviving_scope_and_leave_text_alone() -> Result<()> {
+        let engine = Engine::default();
+        let mut doc = input("");
+        let heading = HEADING.replace("w:", "a:").replace("Title", "New w:title");
+        let field = TOC.replace("<w:p>", &format!("<w:p xmlns:w='{WML_NS}'>"));
+        doc.xml = format!(
+            "<w:document xmlns:w='{WML_NS}' xmlns:a='{WML_NS}'>
+             <a:body xmlns:w='urn:other'>{field}{heading}</a:body></w:document>"
+        );
+        doc.xml = engine.pass(&doc, true)?.1;
+        assert!(doc.xml.contains("<a:bookmarkStart a:id="));
+        assert!(doc.xml.contains("<a:fldChar a:fldCharType="));
+        assert_eq!(doc.xml.matches("xmlns:w=").count(), 2);
+        let (report, stable) = engine.pass(&doc, true)?;
+        assert_eq!(report.fields[0].entries[0].text, "New w:title");
+        assert_eq!(stable, doc.xml);
+        Ok(())
+    }
+
+    #[test]
+    fn default_namespace_shares_one_binding_without_overwriting_other_prefixes() -> Result<()> {
+        let engine = Engine::default();
+        let mut doc = input("");
+        let field = TOC.replace("<w:p>", &format!("<w:p xmlns:w='{WML_NS}'>"));
+        let heading = format!(
+            "<p><pPr><pStyle xmlns:a='{WML_NS}' a:val='Heading1'/></pPr>
+             <r><t>Title</t></r></p>"
+        );
+        for binding in ["", " xmlns:wToc='urn:other'"] {
+            doc.xml = format!(
+                "<document xmlns='{WML_NS}'><body{binding}>{field}{heading}{heading}\
+                 </body></document>"
+            );
+            doc.xml = engine.pass(&doc, true)?.1;
+            assert_eq!(doc.xml.matches("xmlns:wToc=").count(), 1);
+            if binding.is_empty() {
+                assert_eq!(doc.xml.matches("xmlns:").count(), 3);
+            } else {
+                assert!(doc.xml.contains(binding));
+            }
+            let (report, stable) = engine.pass(&doc, true)?;
+            assert_eq!(report.headings[0].bookmark.as_deref(), Some("_Toc1"));
+            assert_eq!(report.fields[0].entries.len(), 2);
+            assert!(report.diagnostics.is_empty());
+            assert_eq!(stable, doc.xml);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn later_preserved_refs_reserve_split_and_uncached_targets() -> Result<()> {
+        let refs = r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>
+            <w:r><w:instrText> REF _Toc1 </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r>
+            <w:r><w:fldChar w:fldCharType="begin" w:fldLock="1"/></w:r>
+            <w:r><w:instrText> rE</w:instrText></w:r>
+            <w:r><w:instrText>f "_To</w:instrText></w:r>
+            <w:r><w:instrText>C2" \h </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+            <w:r><w:t>REF _Toc3</w:t></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+        let engine = Engine::default();
+        let mut doc = input(&format!("{TOC}{HEADING}{refs}"));
+        doc.xml = engine.pass(&doc, true)?.1;
+        assert!(doc.xml.contains(refs));
+        let (report, stable) = engine.pass(&doc, true)?;
+        assert_eq!(report.headings[0].bookmark.as_deref(), Some("_Toc3"));
+        assert_eq!(
+            report.fields[0].entries[0].page_ref,
+            report.headings[0].bookmark
+        );
+        assert_eq!(stable, doc.xml);
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_names_anchors_and_page_refs_share_case_insensitive_keys() -> Result<()> {
+        let cached = "<w:r><w:fldChar w:fldCharType='begin'/></w:r>
+            <w:r><w:instrText> PAGEREF _TOC1 </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType='end'/></w:r>";
+        let toc = TOC.replace("<w:r><w:t>Cached</w:t></w:r>", cached);
+        let links = "<w:p><w:hyperlink w:anchor=' _toc2 '/>
+            <w:bookmarkStart w:id='9' w:name='_TOc3'/><w:bookmarkEnd w:id='9'/></w:p>";
+        let doc = input(&format!("{toc}{HEADING}{links}"));
+        let (report, _) = Engine::default().pass(&doc, true)?;
+        assert_eq!(report.headings[0].bookmark.as_deref(), Some("_Toc4"));
+        Ok(())
     }
 
     #[test]
