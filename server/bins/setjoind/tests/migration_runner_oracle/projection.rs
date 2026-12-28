@@ -45,8 +45,12 @@ pub fn verify(
             return Err("expected a version-5 operation id".into());
         }
         let created = e.timestamp(&receipt["created_at"])?;
+        let folder = match (label, item.kind) {
+            ("m365-contact-failure", "contact") => "book",
+            _ => item.folder.as_str(),
+        };
         let common = json!({"source_instance_id":instance,"object_type":item.kind,"source_object_id":item.key,
-            "source_version":item.version,"source_folder_id":item.folder,"target_kind":kind,"target_id":item.target,"content_hash":item.hash});
+            "source_version":item.version,"source_folder_id":folder,"target_kind":kind,"target_id":item.target,"content_hash":item.hash});
         let mut operation = common.clone();
         operation["operation_id"] = json!(uuid);
         operation["job_id"] = json!(id);

@@ -123,11 +123,24 @@ impl Peer {
                             } else if path.contains("/oauth2/v2.0/token") {
                                 if scenario == "token-error" {status=400; json!({"error":"invalid_client","error_description":"fixture rejected client"}).to_string()}
                                 else {json!({"access_token":"fixture-token","token_type":"Bearer","expires_in":3600}).to_string()}
-                            } else if scenario == "next-link" && path.contains("/contactFolders?") {
-                                // #536: a continuation pointing at another origin.
-                                json!({"value":[{"id":"book"}],"@odata.nextLink":"https://evil.example.test/v1.0/steal-next"}).to_string()
-                            } else if path.contains("/contactFolders?") {json!({"value":[{"id":"book"}]}).to_string()}
-                            else if path.ends_with("/$value") { MAIL.into() }
+                            } else if path.contains("/contactFolders?") {
+                                let mut page = json!({"value":[{"id":"book","displayName":"Contacts"}]});
+                                if scenario == "next-link" {
+                                    // #536: a continuation pointing at another origin.
+                                    page["@odata.nextLink"] = json!("https://evil.example.test/v1.0/steal-next");
+                                }
+                                page.to_string()
+                            } else if path.contains("/contactFolders/book/childFolders?") {
+                                json!({"value":[]}).to_string()
+                            } else if path.contains("/mailFolders?") {
+                                json!({"value":[
+                                    {"id":"deleteditems","displayName":"Deleted Items","childFolderCount":0},
+                                    {"id":"drafts","displayName":"Drafts","childFolderCount":0},
+                                    {"id":"inbox","displayName":"Inbox","childFolderCount":0},
+                                    {"id":"junkemail","displayName":"Junk Email","childFolderCount":0},
+                                    {"id":"sentitems","displayName":"Sent Items","childFolderCount":0}
+                                ]}).to_string()
+                            } else if path.ends_with("/$value") { MAIL.into() }
                             else if (path.contains("/contacts/delta") || path.contains("/contacts?")) && matches!(scenario.as_str(),"empty-contacts"|"mail-only") {json!({"value":[],"@odata.deltaLink":format!("{graph}/v1.0/done/contacts")}).to_string()}
                             else if path.contains("/contacts/delta") || path.contains("/contacts?") {
                                 json!({"value":[{"id":"contact-1","changeKey":"c1","displayName":"Graph contact","givenName":"Graph","surname":"Contact","emailAddresses":[{"address":"graph@example.test"}]}],"@odata.deltaLink":format!("{graph}/v1.0/done/contacts")}).to_string()
@@ -135,7 +148,13 @@ impl Peer {
                             else if path.contains("/events?") {
                                 json!({"value":[{"id":"event-1","changeKey":"e1","iCalUId":"graph-event","subject":"Graph event","start":{"dateTime":"2026-11-07T10:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-11-07T11:00:00","timeZone":"UTC"}}]}).to_string()
                             } else if path.contains("/messages/delta") {
-                                let value = if path.contains("/inbox/") {json!([{"id":"mail-1","changeKey":"m1","parentFolderId":"inbox"}])} else {json!([])};
+                                let value = if path.contains("/inbox/") {
+                                    json!([{
+                                        "id":"mail-1","changeKey":"m1","parentFolderId":"inbox",
+                                        "isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],
+                                        "receivedDateTime":"2026-11-07T09:00:00Z","sentDateTime":"2026-11-07T08:59:00Z"
+                                    }])
+                                } else {json!([])};
                                 json!({"value":value,"@odata.deltaLink":format!("{graph}/v1.0/done/messages")}).to_string()
                             } else if path.contains("/users?") {if scenario=="empty-users" {json!({"value":[]}).to_string()} else {json!({"value":[{"id":"source-user"}]}).to_string()}}
                             else {json!({"id":"source-user","mail":"source@example.test","userPrincipalName":"source@example.test"}).to_string()};
