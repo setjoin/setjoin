@@ -499,11 +499,22 @@ async fn exercise(
     let projected = check_get_item(client, base, &token, owner, own, foreign).await?;
     let read_subject = || ews_post(client, base, &token, &projected);
     let audits = get_audits(owner, own).await?;
-    denied(
-        ews_post(client, &disabled, &token, &projected),
-        StatusCode::NOT_FOUND,
-    )
-    .await?;
+    // The disabled mount is handled by the gateway's plain 404 before
+    // Exchange admission. It must reveal neither SOAP data nor a challenge.
+    let hidden = ews_post(client, &disabled, &token, &projected)
+        .header("x-request-id", "ews-disabled")
+        .send()
+        .await?;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert_eq!(hidden.headers()["x-request-id"], "ews-disabled");
+    assert_eq!(
+        hidden.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert!(!hidden.headers().contains_key("www-authenticate"));
+    assert!(!hidden.headers().contains_key("allow"));
+    assert_eq!(hidden.bytes().await?.as_ref(), b"404 page not found\n");
+    assert_eq!(get_audits(owner, own).await?, audits);
     denied(
         read_subject().header("x-anchormailbox", &other),
         StatusCode::FORBIDDEN,
