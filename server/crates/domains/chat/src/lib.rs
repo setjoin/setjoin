@@ -4,6 +4,7 @@
 pub mod bot_slash_cmd_guard;
 pub mod channel_export_plan;
 pub mod channel_federation_policy;
+pub mod channel_history_guard;
 pub mod channel_invite_link_guard;
 pub mod channel_membership_policy;
 pub mod channel_retention_guard;
