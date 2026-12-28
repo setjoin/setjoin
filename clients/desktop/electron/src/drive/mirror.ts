@@ -1613,8 +1613,10 @@ export class FolderMirror implements MirrorContentStore {
 		if (!relPath) throw new Error(`putLocal: no relPath known for node ${nodeId}`);
 
 		if (this.isInvalidForPlatform(relPath)) {
+			// Skip unsupported paths so one invalid name cannot block the sync batch.
+			// A failed replacement must reject to keep the previous mirror version.
 			await this.recordIssue('invalid-name', relPath, 'name is not valid on this platform — kept server-side only');
-			return; // swallow: engine has no try/catch around putLocal (see class doc)
+			return;
 		}
 		await this.deps.selection?.check(nodeId, relPath, plan);
 		if (!mirror) {
@@ -1713,12 +1715,12 @@ export class FolderMirror implements MirrorContentStore {
 			await fsp.unlink(tmp).catch(() => {});
 			throw new Error(`putLocal: whole-file sha mismatch for ${relPath}`);
 		}
-		await this.atomicRename(tmp, abs);
+		await this.atomicRename(tmp, abs, relPath);
 	}
 
 	/** Rule 2: reject after exhausting retries so the engine retains the
 	 *  previous disk digest, base version and content cursor. */
-	private async atomicRename(tmp: string, dest: string): Promise<void> {
+	private async atomicRename(tmp: string, dest: string, relPath: string): Promise<void> {
 		const renameFn = this.deps.renameFn ?? ((a: string, b: string) => fsp.rename(a, b));
 		const maxAttempts = this.deps.renameMaxAttempts ?? 5;
 		for (let attempt = 1; ; attempt++) {
@@ -1729,7 +1731,8 @@ export class FolderMirror implements MirrorContentStore {
 				if (attempt >= maxAttempts) {
 					await fsp.unlink(tmp).catch(() => {});
 					const failure = mirrorIoError(`Could not replace the local file after ${maxAttempts} attempts`, err);
-					await this.recordIssue('locked-file', this.relOf(dest), failure.message);
+					// The resolved destination may use a different spelling of the root.
+					await this.recordIssue('locked-file', relPath, failure.message);
 					throw failure;
 				}
 				await new Promise((r) => setTimeout(r, this.deps.renameRetryMs ?? 50));
