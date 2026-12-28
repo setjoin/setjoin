@@ -46,6 +46,7 @@
 </script>
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import { Badge, Button, Card } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import {
@@ -89,7 +90,7 @@
 		if (!scope) return;
 		let timer: number;
 		function refresh() {
-			const now = new Date();
+			const now = new SvelteDate(Date.now());
 			today = now.toISOString().slice(0, 10);
 			const midnight = now.setUTCHours(24, 0, 0, 0);
 			timer = window.setTimeout(refresh, Math.max(1, midnight - Date.now()));
