@@ -7,6 +7,7 @@
 use crate::abp_filter::AddressBookPolicy;
 use crate::address_list_eval::MAX_PAGE_SIZE;
 use crate::attr_redaction_acl::AclError;
+use crate::bind_throttle_guard::{Attempt, BindMethod, BindThrottleGuard, Scope};
 use crate::filter_ast_depth_guard::{FilterAstDepthGuard, SubstringIndexes};
 use crate::ldap_abp_gal_guard::{Binding, Entry, LdapAbpGalGuard, Live};
 use crate::search_base_scope_guard::{SearchBaseScopeGuard, SearchTarget};
@@ -14,6 +15,65 @@ use crate::search_timeout_guard::SearchPrincipal;
 use ldap3_proto::proto::{LdapSearchRequest, LdapSearchResultEntry, LdapSearchScope};
 use setjoin_authz::principals::UserPrincipal;
 use std::fmt;
+
+/// One reservation for the whole Bind exchange, including all SASL steps.
+#[must_use]
+pub struct PendingBind {
+    attempt: Attempt,
+    tenant_id: i64,
+    bind_id: u64,
+}
+
+impl fmt::Debug for PendingBind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingBind([redacted])")
+    }
+}
+
+/// Retain only for this authenticated Bind. Searches never spend another Bind slot.
+pub struct BindThrottleSnapshot {
+    tenant_id: i64,
+    bind_id: u64,
+    owner_id: i64,
+    auth_generation: u64,
+}
+
+impl fmt::Debug for BindThrottleSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BindThrottleSnapshot([redacted])")
+    }
+}
+
+impl PendingBind {
+    /// Settle on the same shared guard. Pass None on authentication failure.
+    pub fn finish(
+        self,
+        throttle: &mut BindThrottleGuard,
+        user: Option<&UserPrincipal>,
+        now: i64,
+    ) -> Result<BindThrottleSnapshot, AclError> {
+        let Some(user) = user.filter(|user| {
+            user.domain_id() == Some(self.tenant_id)
+                && !user.is_guest()
+                && user.impersonator().is_none()
+                && user.agent_grant_id().is_none()
+        }) else {
+            throttle
+                .record_failure(self.attempt, now)
+                .map_err(|_| AclError::InvalidScope)?;
+            return Err(AclError::InvalidScope);
+        };
+        throttle
+            .record_success(self.attempt, now)
+            .map_err(|_| AclError::InvalidScope)?;
+        Ok(BindThrottleSnapshot {
+            tenant_id: self.tenant_id,
+            bind_id: self.bind_id,
+            owner_id: user.user().get(),
+            auth_generation: user.generation().0,
+        })
+    }
+}
 
 /// Preserve the source binding even for an empty batch. Rows and group links
 /// retain their own visibility evidence for the existing projection guard.
@@ -42,9 +102,44 @@ impl fmt::Debug for LdapAbpGalFilterGuard {
 }
 
 impl LdapAbpGalFilterGuard {
+    /// Reserve before verification, using a fresh server-issued Bind ID.
+    /// Release the shared throttle lock while verifying credentials.
+    pub fn begin_bind(
+        throttle: &mut BindThrottleGuard,
+        scope: Scope,
+        bind_id: u64,
+        method: BindMethod,
+        tls_active: bool,
+        now: i64,
+    ) -> Result<PendingBind, AclError> {
+        if bind_id == 0 {
+            return Err(AclError::InvalidScope);
+        }
+        let attempt = throttle
+            .begin(scope, method, tls_active, now)
+            .map_err(|_| AclError::InvalidScope)?;
+        Ok(PendingBind {
+            attempt,
+            tenant_id: scope.tenant_id,
+            bind_id,
+        })
+    }
+
     /// Use the server's resolved assignment. A shared GAL never implies a shared ABP.
-    pub fn new(queued: Binding, policy: AddressBookPolicy) -> Result<Self, AclError> {
+    pub fn new(
+        queued: Binding,
+        policy: AddressBookPolicy,
+        snapshot: Option<&BindThrottleSnapshot>,
+    ) -> Result<Self, AclError> {
         LdapAbpGalGuard::new(queued)?;
+        let snapshot = snapshot.ok_or(AclError::InvalidScope)?;
+        if snapshot.tenant_id != queued.tenant_id
+            || snapshot.bind_id != queued.bind_id
+            || snapshot.owner_id != queued.owner_id
+            || snapshot.auth_generation != queued.auth_generation
+        {
+            return Err(AclError::InvalidScope);
+        }
         let room_list_id = policy.room_list_id;
         let book_id = policy.offline_address_book_id;
         let guard = Self {
@@ -84,6 +179,10 @@ impl LdapAbpGalFilterGuard {
         limit: usize,
     ) -> Result<Vec<LdapSearchResultEntry>, AclError> {
         let live = live.ok_or(AclError::InvalidScope)?;
+        // The projection also validates the filter, so check the full assignment first.
+        if !self.matches_policy(live.policy) {
+            return Err(AclError::InvalidScope);
+        }
         let project = |entries: &[Entry<'_>], remaining| {
             LdapAbpGalGuard::new(self.queued)?.search(user, Some(live), request, entries, remaining)
         };
@@ -162,11 +261,20 @@ impl LdapAbpGalFilterGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abp_filter::{Membership, Recipient};
+    use crate::address_list_eval::RecipientType;
     use crate::attr_filter_depth_guard::MAX_LEADING_WILDCARDS;
+    use crate::attr_redaction_acl::ReadGrants;
+    use crate::bind_throttle_guard::Policy;
     use crate::filter_ast_depth_guard::MAX_SUBSTRING_WILDCARDS;
     use crate::gal_filter::{MAX_DEPTH, MAX_WILDCARDS};
+    use crate::ldap_abp_gal_guard::ScopedRecipient;
     use crate::ldap_modify_dn_move_guard::State;
-    use ldap3_proto::proto::{LdapDerefAliases, LdapFilter, LdapSubstringFilter};
+    use ldap3_proto::proto::{
+        LdapDerefAliases, LdapFilter, LdapPartialAttribute, LdapSubstringFilter,
+    };
+    use setjoin_conformance::fixture;
+    use setjoin_conformance::harness::{request_tx, BoxError, Db};
     use AclError::{InvalidEntry, InvalidRequest, InvalidScope};
     use LdapFilter::{And, Equality, Not, Or, Present, Substring};
 
@@ -178,6 +286,12 @@ mod tests {
         directory_generation: 3,
         abp_id: 10,
         gal_id: 11,
+    };
+    const SNAPSHOT: BindThrottleSnapshot = BindThrottleSnapshot {
+        tenant_id: PIN.tenant_id,
+        bind_id: PIN.bind_id,
+        owner_id: PIN.owner_id,
+        auth_generation: PIN.auth_generation,
     };
     const POLICY: AddressBookPolicy = AddressBookPolicy {
         tenant_id: 7,
@@ -209,7 +323,7 @@ mod tests {
     }
 
     fn guard() -> Result<LdapAbpGalFilterGuard, AclError> {
-        LdapAbpGalFilterGuard::new(PIN, POLICY)
+        LdapAbpGalFilterGuard::new(PIN, POLICY, Some(&SNAPSHOT))
     }
 
     fn batch(binding: Binding) -> GalBatch<'static> {
@@ -217,6 +331,248 @@ mod tests {
             binding,
             entries: &[],
         }
+    }
+
+    fn throttle() -> BindThrottleGuard {
+        BindThrottleGuard::new(Policy {
+            capacity: 6,
+            max_per_tenant: 4,
+            max_per_peer: 3,
+            max_per_principal: 2,
+            window_seconds: 10,
+            require_tls_for_simple: true,
+        })
+        .unwrap()
+    }
+
+    fn scope(tenant_id: i64) -> Scope {
+        Scope {
+            tenant_id,
+            peer: [192, 0, 2, 1].into(),
+            principal_hash: [1; 32],
+        }
+    }
+
+    #[test]
+    fn bind_rejects_missing_id_plaintext_simple_and_invalid_clock() {
+        let mut throttle = throttle();
+        let key = scope(PIN.tenant_id);
+        for (id, tls, now) in [(0, true, 0), (1, false, 0), (2, true, -1)] {
+            let bind = LdapAbpGalFilterGuard::begin_bind(
+                &mut throttle,
+                key,
+                id,
+                BindMethod::Simple,
+                tls,
+                now,
+            );
+            assert_eq!(bind.unwrap_err(), InvalidScope);
+        }
+    }
+
+    #[test]
+    fn bind_limit_counts_pending_and_failed_until_exact_expiry() {
+        let mut throttle = throttle();
+        let begin = |throttle: &mut BindThrottleGuard, id, method, now| {
+            LdapAbpGalFilterGuard::begin_bind(throttle, scope(PIN.tenant_id), id, method, true, now)
+        };
+        let first = begin(&mut throttle, 1, BindMethod::Simple, 0).unwrap();
+        assert_eq!(format!("{first:?}"), "PendingBind([redacted])");
+        let _pending = begin(&mut throttle, 2, BindMethod::Sasl, 1).unwrap();
+        assert_eq!(
+            begin(&mut throttle, 3, BindMethod::Simple, 2).unwrap_err(),
+            InvalidScope
+        );
+        assert_eq!(
+            first.finish(&mut throttle, None, 3).unwrap_err(),
+            InvalidScope
+        );
+        // Failure expires at 13, pending at 11. Neither refusal slides the window.
+        assert_eq!(
+            begin(&mut throttle, 4, BindMethod::Sasl, 10).unwrap_err(),
+            InvalidScope
+        );
+        let _next = begin(&mut throttle, 5, BindMethod::Simple, 11).unwrap();
+        assert_eq!(
+            begin(&mut throttle, 6, BindMethod::Sasl, 12).unwrap_err(),
+            InvalidScope
+        );
+        let _last = begin(&mut throttle, 7, BindMethod::Sasl, 13).unwrap();
+    }
+
+    #[test]
+    fn missing_or_mismatched_bind_snapshot_denies_enqueue() {
+        assert_eq!(
+            LdapAbpGalFilterGuard::new(PIN, POLICY, None).unwrap_err(),
+            InvalidScope
+        );
+        for snapshot in [
+            BindThrottleSnapshot {
+                tenant_id: 8,
+                ..SNAPSHOT
+            },
+            BindThrottleSnapshot {
+                bind_id: 43,
+                ..SNAPSHOT
+            },
+            BindThrottleSnapshot {
+                owner_id: 24,
+                ..SNAPSHOT
+            },
+            BindThrottleSnapshot {
+                auth_generation: 3,
+                ..SNAPSHOT
+            },
+        ] {
+            assert_eq!(
+                LdapAbpGalFilterGuard::new(PIN, POLICY, Some(&snapshot)).unwrap_err(),
+                InvalidScope
+            );
+        }
+    }
+
+    // Use the listener's authorization path to obtain a sealed principal.
+    async fn authenticated_viewer() -> Result<UserPrincipal, BoxError> {
+        let db = Db::for_case("ldap_abp_gal_filter_guard")
+            .ok_or("LDAP tests require disposable PostgreSQL")?;
+        let factory = request_tx(db.app_dsn(), 1)?;
+        let owner = db.connect().await?;
+        let account = fixture::account(&owner, "gal-reader").await?;
+        let viewer: Result<_, BoxError> = async {
+            let auth = setjoin_authz::authorize_basic_member_on_pool(
+                factory.app_pool(),
+                account.user,
+                "gal-reader@example.test".into(),
+            )
+            .await
+            .map_err(|_| "fixture member refused")?;
+            factory
+                .mint_user_from_authorized(&auth, "192.0.2.1")
+                .await
+                .map_err(BoxError::from)
+        }
+        .await;
+        fixture::remove(&owner, &account).await?;
+        viewer
+    }
+
+    fn bind_snapshot(viewer: &UserPrincipal, pin: Binding) -> BindThrottleSnapshot {
+        let mut throttle = throttle();
+        let begin = |throttle: &mut BindThrottleGuard, id, now| {
+            LdapAbpGalFilterGuard::begin_bind(
+                throttle,
+                scope(pin.tenant_id),
+                id,
+                BindMethod::Simple,
+                true,
+                now,
+            )
+            .unwrap()
+        };
+        let stale = begin(&mut throttle, 1, 0);
+        assert_eq!(
+            stale.finish(&mut throttle, Some(viewer), 10).unwrap_err(),
+            InvalidScope
+        );
+        let pending = begin(&mut throttle, pin.bind_id, 10);
+        let snapshot = pending.finish(&mut throttle, Some(viewer), 11).unwrap();
+        assert_eq!(format!("{snapshot:?}"), "BindThrottleSnapshot([redacted])");
+        // Success released its reservation, leaving both slots available.
+        let _first = begin(&mut throttle, 2, 11);
+        let _second = begin(&mut throttle, 3, 11);
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn authenticated_search_checks_assignment_before_filter_and_projects_matches() {
+        let viewer = authenticated_viewer().await.unwrap();
+        let pin = Binding {
+            tenant_id: viewer.domain_id().unwrap(),
+            owner_id: viewer.user().get(),
+            auth_generation: viewer.generation().0,
+            ..PIN
+        };
+        let policy = AddressBookPolicy {
+            tenant_id: pin.tenant_id,
+            ..POLICY
+        };
+        let live = Live {
+            binding: pin,
+            policy,
+            ..LIVE
+        };
+        let snapshot = bind_snapshot(&viewer, pin);
+        let enqueue = || LdapAbpGalFilterGuard::new(pin, policy, Some(&snapshot)).unwrap();
+        let indexes = SubstringIndexes::default();
+        let invalid = LdapSearchRequest {
+            filter: Present("tenantId".into()),
+            ..request()
+        };
+        for (policy, error) in [
+            (policy, InvalidRequest),
+            (
+                AddressBookPolicy {
+                    room_list_id: 22,
+                    ..policy
+                },
+                InvalidScope,
+            ),
+            (
+                AddressBookPolicy {
+                    offline_address_book_id: 23,
+                    ..policy
+                },
+                InvalidScope,
+            ),
+        ] {
+            let current = Live { policy, ..live };
+            let source = std::iter::once(Err(InvalidEntry)).inspect(|_| unreachable!());
+            assert_eq!(
+                enqueue().search(Some(&viewer), Some(current), &invalid, indexes, source, 1),
+                Err(error)
+            );
+        }
+
+        let attributes = [LdapPartialAttribute {
+            atype: "cn".into(),
+            vals: vec![b"Ada".to_vec()],
+        }];
+        let entries = [Entry {
+            subject: ScopedRecipient {
+                binding: pin,
+                recipient: Recipient {
+                    tenant_id: pin.tenant_id,
+                    id: 1,
+                    abp_id: Some(pin.abp_id),
+                    dn: "cn=Ada,ou=People,dc=example,dc=test",
+                    hidden: false,
+                    kind: RecipientType::UserMailbox,
+                    membership: Membership {
+                        gal: Some(pin.gal_id),
+                        ..Default::default()
+                    },
+                },
+            },
+            attributes: &attributes,
+            grants: ReadGrants {
+                cn: true,
+                ..Default::default()
+            },
+            member_of: &[],
+        }];
+        let batches = [
+            Ok(batch(pin)),
+            Ok(GalBatch {
+                binding: pin,
+                entries: &entries,
+            }),
+        ];
+        let rows = enqueue()
+            .search(Some(&viewer), Some(live), &request(), indexes, batches, 1)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].dn, entries[0].subject.recipient.dn);
+        assert_eq!(rows[0].attributes, attributes);
     }
 
     #[test]
@@ -243,7 +599,7 @@ mod tests {
     fn invalid_ids_or_colliding_lists_cannot_be_pinned() {
         let deny = |pin, policy| {
             assert!(matches!(
-                LdapAbpGalFilterGuard::new(pin, policy),
+                LdapAbpGalFilterGuard::new(pin, policy, Some(&SNAPSHOT)),
                 Err(InvalidScope)
             ));
         };
