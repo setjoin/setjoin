@@ -1,6 +1,7 @@
 import { filesProblem } from './migrationChoices';
 import { httpRequest } from '$lib/http';
 import { parseLatestReceipt, type LatestReceipt } from './latestReceipt';
+import type { ReviewOwner } from './migrationStatus';
 
 const LATEST_RECEIPT_PATH = '/auth/me/migration?projection=latest';
 const MIGRATION_PATH = '/auth/me/migration';
@@ -47,7 +48,7 @@ function isPositiveDecimalInt64(value: string): boolean {
 	return value <= MAX_INT64_TEXT;
 }
 
-export async function readReceipt(signal: AbortSignal): Promise<LatestReceipt> {
+export async function readReceipt(signal: AbortSignal, owner?: ReviewOwner): Promise<LatestReceipt> {
 	const response = await httpRequest(LATEST_RECEIPT_PATH, {
 		method: 'GET',
 		cache: 'no-store',
@@ -57,7 +58,7 @@ export async function readReceipt(signal: AbortSignal): Promise<LatestReceipt> {
 		throw new Error('unexpected migration receipt status');
 	}
 	const value = await readJson(response);
-	const receipt = parseLatestReceipt(value);
+	const receipt = parseLatestReceipt(value, owner);
 	if (receipt === null) {
 		throw new Error('invalid migration receipt');
 	}

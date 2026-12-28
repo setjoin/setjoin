@@ -5,10 +5,24 @@
 	import AutoForwardLoopPanel from '$lib/components/mail/AutoForwardLoopPanel.svelte';
 	import { ListSkeleton } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
+	import type { AutoForwardLoopReport, ForwardingCheck } from '$lib/mail/autoForwardLoop';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
 
+	// Only an owner-scoped transport adapter can supply a report and a checked change.
+	// The personal settings route has no forwarding endpoint yet.
+	let { forwarding }: {
+		forwarding?: Readonly<{
+			userId: number;
+			authGeneration: number;
+			discoveryRevision: number;
+			login: AbortSignal;
+			report: AutoForwardLoopReport;
+			check?: ForwardingCheck;
+			onSave?: () => Promise<boolean>;
+		}>;
+	} = $props();
 	const uid = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const caps = $derived($jmapSession?.effectiveCapabilities);
@@ -26,6 +40,29 @@
 	let endedLogin = $state.raw<AbortSignal>();
 	const view = $derived(checking ? 'checking'
 		: owner && !owner.login.aborted && owner.login !== endedLogin ? owner : 'denied');
+	const scoped = $derived.by(() => {
+		const source = forwarding;
+		if (typeof view !== 'object' || !source || Array.isArray(source)
+			|| !['userId', 'authGeneration', 'discoveryRevision', 'login', 'report'].every(key => Object.hasOwn(source, key))
+			|| !Number.isSafeInteger(source.userId) || source.userId < 1 || source.userId !== view.user?.userId
+			|| source.authGeneration !== view.auth || source.discoveryRevision !== view.discovery
+			|| source.login !== view.login) return null;
+		return {
+			login: source.login, report: source.report,
+			check: Object.hasOwn(source, 'check') ? source.check : undefined,
+			onSave: Object.hasOwn(source, 'onSave') ? source.onSave : undefined
+		};
+	});
+	const save = $derived.by(() => {
+		const current = scoped;
+		const commit = current?.onSave;
+		if (!current || typeof commit !== 'function') return undefined;
+		return async () => {
+			// A login can end before Svelte removes the previous owner's controls.
+			if (current !== scoped || current.login.aborted) return false;
+			return commit();
+		};
+	});
 	$effect.pre(() => {
 		const login = owner?.login;
 		if (!login || login.aborted) return;
@@ -54,7 +91,7 @@
 					<ListSkeleton rows={3} label={t('shell.checking_access')} />
 				</div>
 			{:else if view !== 'denied'}
-				<AutoForwardLoopPanel report={null} />
+				<AutoForwardLoopPanel report={scoped?.report ?? null} check={scoped?.check} onSave={save} />
 				<a href="/settings">{t('settings.title')}</a>
 			{/if}
 		{/key}

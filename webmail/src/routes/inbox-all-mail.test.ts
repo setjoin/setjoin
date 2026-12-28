@@ -121,6 +121,10 @@ function gateway() {
 			await waiting.until;
 		}
 		switch (method) {
+			case 'Mailbox/query': {
+				const ids = accountId === '3' ? ['31'] : folders.map(folder => folder.id);
+				return [method, { accountId, ids, total: ids.length, position, state: '1' }, call];
+			}
 			case 'Mailbox/get':
 				return [method, {
 					accountId, state: '1', list: accountId === '3' ? [{ id: '31', role: 'inbox', name: 'Inbox' }] : folders,

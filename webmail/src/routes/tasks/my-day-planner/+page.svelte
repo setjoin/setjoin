@@ -8,9 +8,14 @@
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
+	import { myDaySnapshot } from '$lib/stores/tasks';
+	import { taskPrivacy } from '$lib/stores/tasksPrivacy.svelte';
 
 	// A blank account selects the planner's unavailable state without inventing a day.
-	const unavailable = { accountId: '', timeZone: '', day: '', sourceTasks: [], taskIds: [] };
+	const unavailable = {
+		planner: { accountId: '', timeZone: '', day: '', sourceTasks: [], taskIds: [] },
+		tasks: [], atMs: 0
+	};
 	const id = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const caps = $derived($jmapSession && Object.hasOwn($jmapSession, 'effectiveCapabilities')
@@ -18,6 +23,8 @@
 	const apps = $derived(caps && typeof caps === 'object' && !Array.isArray(caps) && Object.hasOwn(caps, 'apps')
 		? caps.apps : undefined);
 	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
+		&& Number.isSafeInteger($user.userId) && ($user.userId ?? 0) > 0
+		&& !taskPrivacy.locked && !taskPrivacy.needsCheck
 		&& !$isGuestSession && !$impersonating
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
 		&& apps && typeof apps === 'object' && !Array.isArray(apps) && Object.hasOwn(apps, 'tasks')
@@ -29,7 +36,8 @@
 	// A login can end before the stores publish its replacement.
 	let endedLogin = $state.raw<AbortSignal>();
 	const view = $derived(checking ? 'checking'
-		: owner && !owner.login.aborted && owner.login !== endedLogin ? owner : 'denied');
+		: owner && !owner.login.aborted && owner.login !== endedLogin
+			? { owner, snapshot: $myDaySnapshot } : 'denied');
 	$effect.pre(() => {
 		const login = owner?.login;
 		if (!login || login.aborted) return;
@@ -52,7 +60,10 @@
 	</h1>
 	<p id="{id}-status" role="status" aria-atomic="true">
 		{#if view === 'checking'}{t('shell.checking_access')}
-		{:else if view !== 'denied'}{t('shell.tasks_my_day_planner_hint')}{/if}
+		{:else if view !== 'denied'}
+			{#if view.snapshot}{view.snapshot.tasks.length ? t('tasks.title') : t('tasks.no_tasks')} · UTC
+			{:else}{t('shell.tasks_my_day_planner_hint')}{/if}
+		{/if}
 	</p>
 	<p id="{id}-denied" role="alert" aria-atomic="true">{#if view === 'denied'}{t('shell.page_access_denied')}{/if}</p>
 	<div bind:this={content} aria-busy={view === 'checking'}>
@@ -62,8 +73,9 @@
 					<ListSkeleton rows={3} label={t('shell.checking_access')} />
 				</div>
 			{:else if view !== 'denied'}
+				{@const snapshot = view.snapshot ?? unavailable}
 				<div lang="en">
-					<MyDayPlannerPanel planner={unavailable} tasks={[]} atMs={0} readOnly />
+					<MyDayPlannerPanel planner={snapshot.planner} tasks={snapshot.tasks} atMs={snapshot.atMs} readOnly />
 				</div>
 				<a href="/tasks">{t('shell.back_to_tasks')}</a>
 			{/if}

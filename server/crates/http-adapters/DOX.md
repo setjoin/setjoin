@@ -238,6 +238,47 @@ with no stale session leak. An explicit `client_observed: false`
 counts as a failed journey. Stage A performs no live probes and grants no
 release approval. The seven-journey release gate still applies.
 
+### ActiveSync mail, Ping and Search (#1561)
+
+The [dispatcher](src/eas_dispatch.rs) passes SmartReply and SmartForward to
+[`EasSmartReplyAdapter`](src/eas_smart_reply_adapter.rs). Supply a fresh
+`Session::send_grant` for the authenticated mailbox and sender. Dispatch
+replaces any incoming `SendGrant` extension with the session grant. A missing
+grant still permits device policy and remote wipe processing. The dispatcher
+uses the [command adapter](src/eas_command_adapter.rs) for opaque SendMail
+and GAL Search, and [EasHandler](src/eas_handler.rs) for host-managed Ping.
+The opaque SendMail callback must authorize the sender and submission.
+
+When invoking `EasSmartReplyAdapter` directly, supply the following request
+extensions from the live partnership. Missing authority returns HTTP 403
+before the adapter reads the command body.
+
+- **SendMail, SmartReply and SmartForward** require `SendGrant::authorize`
+  with a sealed mailbox principal, nonzero generation, positive tenant and
+  matching actor and mailbox. Owner and SendAs qualify. FullAccess, Read or
+  SendOnBehalf alone do not. Both SendMail paths reject tabs, bidi controls,
+  U+FFFE/U+FFFF and `=?` in headers and validate Content-Type with the MIME
+  parser. The smart adapter binds From, keeps Bcc only in the SMTP envelope
+  and skips source lookup for SendMail. Recheck authority and commit the
+  submission and device/mailbox ClientId receipt together. An identical
+  committed retry also returns an empty HTTP 200.
+- **Ping** requires an owner-bound `PingSubscription` with authorized folder
+  watches starting at the device's last observed state. Allow 60–3540 seconds
+  and at most 100 entries before deduplication. Report changed folders or
+  heartbeat expiry. Signal revocation independently of the partnership lock.
+  Sending `false` leaves Ping active. Sending `true` or closing the revocation
+  channel denies the request. Never reset a revoked subscription.
+- **Mailbox Search** requires `Arc<dyn MailboxSearch>`. Bind literal terms,
+  tenant and mailbox in the lookup and check live collection access. Every
+  alternative must constrain the search by text. Return ordered matches up
+  to the 101st row. The adapter rejects overflow above 100 with HTTP 503
+  and checks row scope and collection access before counting and paging.
+
+See the [wire limits](../http-wire/DOX.md#activesync-mail-search-and-ping).
+The adapter and dispatch unit tests cover command handling. The
+[`setjoind` library tests](../../bins/setjoind/tests/exchange_service_host.rs)
+exercise `SendGrant::authorize` with sealed owner and delegate principals.
+
 ### ActiveSync secondary commands (#1562)
 
 The [Settings and command adapter](src/eas_oof_settings_adapter.rs) binds

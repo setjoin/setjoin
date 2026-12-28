@@ -26,6 +26,36 @@ field selection. Apply the existing caps of 10 MiB for user CSV, 50 MiB
 for mailbox import, 64 MiB for migration, 2 MiB for recipient certificates
 and 5 MiB for personal certificates. Keep field selection in each adapter.
 
+## PST import batches (EX13-21 Stage B, #1569)
+
+[PST import](src/pst_import.rs) exposes a library entry point. Each batch
+requires a direct signed admin, live `users.create` and mailbox reach.
+The actor and mailbox domains must match the manifest tenant. Reach uses
+the proof's enforced domain or zero for an unrestricted admin, preserving
+the global grant check for ownerless shared mailboxes. Supply a fresh
+[decoded inventory](../domains/mailboxes/src/pst_import_manifest.rs) with
+independently measured archive identity on every call.
+
+Provision `Checkpoint::initial` once per tenant, mailbox and job. Protect the
+original SHA-256, BadItemLimit (default zero) and latest checkpoint head in
+trusted storage. Limit checkpoints to 16 MiB at provisioning, restore and
+save. Reject empty items and items over 50 MiB before decoding. Bound
+decoder output by the declared size and verify its length and digest
+before delivery. Size errors stop the batch without consuming BadItemLimit.
+
+Every backend call receives the batch's `AdminPermissionProof`. Serialize
+writers, recheck live authority on mutation, deduplicate delivery by scoped
+content digest and compare the head on save. The batch requests each digest
+once and rejects repeated receipts. Return the lowest committed message ID
+per digest, including deliveries whose reply was lost. Never recreate a
+missing job on resume.
+
+Dry-run is the default. It previews up to 50 pending keys without delivery
+or checkpoint writes. Apply records confirmed deliveries, duplicate receipts
+and corrupt keys with reasons. The first excess corrupt item is recorded
+and stops the job, including on replay. The caller supplies decoding and
+durable storage. No HTTP route or runner is enabled.
+
 ## Sidecar administration (#1536 Stage B)
 
 [SidecarAdminRoute](src/sidecar_admin.rs) is unmounted and defaults OFF.

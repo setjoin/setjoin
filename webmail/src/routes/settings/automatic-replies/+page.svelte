@@ -6,18 +6,20 @@
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { logger } from '$lib/logger';
+	import { oofCopy } from '$lib/mail/oofCopy';
+	import {
+		externalAudience, isIsoCalendarDate, replyIssue, validateDateWindow, type ExternalAudience
+	} from '$lib/mail/oofSchedule';
 	import { Card, Switch, Select, Input, Textarea, Button, showToast, Spinner } from '$lib/components/ui';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
-	// External-audience enum — mirrors the DB CHECK + set_vacation() BZ046 allowlist
-	// (all | contacts | none). Every value here is one the reducer accepts.
-	type ExternalAudience = 'all' | 'contacts' | 'none';
+	const messages = $derived(oofCopy[$locale]);
 	// "range" requires both dates and is the only mode that sends a date window;
 	// "indefinite" is an explicit long-term choice that sends null dates.
 	type Duration = '' | 'indefinite' | 'range';
 
-	// Wire shape for GET/PUT /user/automatic-replies (matches Go AutoReply). Identity
+	// Wire shape for GET/PUT /user/automatic-replies. Identity
 	// (which mailbox) is derived server-side from the JWT — never sent in this body.
 	interface AutoReplyWire {
 		enabled: boolean;
@@ -28,18 +30,7 @@
 		body_external_html: string;
 		start_date: string | null; // "2026-07-01" or null
 		end_date: string | null;
-		external_audience: string;
-	}
-
-	function isIsoCalendarDate(value: unknown): value is string {
-		if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-		const year = Number(value.slice(0, 4));
-		const month = Number(value.slice(5, 7));
-		const day = Number(value.slice(8, 10));
-		if (month < 1 || month > 12 || day < 1) return false;
-		const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-		const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-		return day <= days[month - 1];
+		external_audience: ExternalAudience;
 	}
 
 	function isAutoReplyWire(data: unknown): data is AutoReplyWire {
@@ -67,7 +58,9 @@
 	let bodyExternal = $state('');
 	let startDate = $state('');
 	let endDate = $state('');
-	let audience = $state<ExternalAudience>('all');
+	let audience = $state<ExternalAudience>('none');
+	let needsReview = $state(false);
+	let editor = $state<HTMLDivElement>();
 
 	let loading = $state(true);
 	let loaded = $state(false);
@@ -75,8 +68,10 @@
 	let loadError = $state('');
 	let saving = $state(false);
 	let error = $state('');
-	let startError = $state('');
-	let endError = $state('');
+	let showErrors = $state(false);
+	const bounds = $derived(duration === 'range' ? validateDateWindow(startDate, endDate) : null);
+	const internalIssue = $derived(enabled ? replyIssue(bodyInternal) : null);
+	const externalIssue = $derived(enabled && audience !== 'none' ? replyIssue(bodyExternal, bodyInternal) : null);
 	let savedSnapshot = $state<string | null>(null);
 	const lifecycle = new AbortController();
 
@@ -105,9 +100,9 @@
 	]);
 
 	const audienceOptions = $derived([
-		{ value: 'all', label: t('autoReply.audience_all') },
+		{ value: 'none', label: t('autoReply.audience_none') },
 		{ value: 'contacts', label: t('autoReply.audience_contacts') },
-		{ value: 'none', label: t('autoReply.audience_none') }
+		{ value: 'all', label: t('autoReply.audience_all') }
 	]);
 
 	// Complete effective-period summary shown before submitting. formatDate keeps
@@ -117,11 +112,7 @@
 		$locale;
 		if (!loaded) return '';
 		if (duration === 'indefinite') return t('autoReply.range_summary_indefinite');
-		if (
-			isIsoCalendarDate(startDate) &&
-			isIsoCalendarDate(endDate) &&
-			startDate <= endDate
-		) {
+		if (bounds?.valid) {
 			return t('autoReply.range_summary', {
 				start: formatDate(startDate),
 				end: formatDate(endDate)
@@ -130,8 +121,9 @@
 		return '';
 	});
 
-	function coerceAudience(v: string): ExternalAudience {
-		return v === 'all' || v === 'contacts' || v === 'none' ? v : 'all';
+	function selectAudience(value: string) {
+		audience = externalAudience(enabled, value);
+		if (audience === 'none') bodyExternal = '';
 	}
 
 	function coerceDuration(v: string): Duration {
@@ -145,8 +137,7 @@
 		loaded = false;
 		loadError = '';
 		error = '';
-		startError = '';
-		endError = '';
+		showErrors = false;
 		savedSnapshot = null;
 		try {
 			const raw = await typedFetch<unknown>('/api/user/automatic-replies', {
@@ -160,14 +151,16 @@
 				return;
 			}
 			const data = raw;
-			enabled = !!data.enabled;
-			subject = data.subject ?? '';
-			bodyInternal = data.body_internal ?? '';
-			bodyExternal = data.body_external ?? '';
+			enabled = data.enabled;
+			subject = data.subject;
+			bodyInternal = data.body_internal;
+			needsReview = enabled && data.external_audience !== 'none'
+				&& replyIssue(data.body_external, bodyInternal) !== null;
+			bodyExternal = data.body_external;
+			selectAudience(needsReview ? 'none' : data.external_audience);
 			startDate = data.start_date ?? '';
 			endDate = data.end_date ?? '';
 			duration = startDate || endDate ? 'range' : enabled ? 'indefinite' : '';
-			audience = coerceAudience(data.external_audience ?? 'all');
 			savedSnapshot = snapshot();
 			loaded = true;
 		} catch (e) {
@@ -187,45 +180,32 @@
 		return () => lifecycle.abort();
 	});
 
-	function validateDates(): boolean {
-		startError = '';
-		endError = '';
-		if (duration !== 'range') return true;
-		if (!startDate) startError = t('autoReply.start_date_required');
-		if (!endDate) endError = t('autoReply.end_date_required');
-		else if (startDate && startDate > endDate) endError = t('autoReply.date_range_error');
-		return !startError && !endError;
-	}
-
 	async function save() {
 		if (!loaded || loading || saving || (enabled && !duration)) return;
 		error = '';
 
-		// Client-side guards for the required/inverted range the reducer rejects (BZ047).
-		// The server stays the source of truth; each message names its own field and
-		// focus moves to the first invalid control so the error is announced.
-		if (!validateDates()) {
+		if ((bounds && !bounds.valid) || internalIssue || externalIssue) {
+			showErrors = true;
 			await tick();
-			const firstInvalid = startError
-				? document.getElementById('auto-reply-start-date')
-				: document.getElementById('auto-reply-end-date');
-			firstInvalid?.focus();
+			editor?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
 			return;
 		}
 
 		saving = true;
+		showErrors = false;
 		const submittedSnapshot = snapshot();
+		const target = externalAudience(enabled, audience);
 		const body: AutoReplyWire = {
 			enabled,
 			subject,
 			body_internal: bodyInternal,
 			body_internal_html: '',
-			body_external: bodyExternal,
+			body_external: target === 'none' ? '' : bodyExternal,
 			body_external_html: '',
 			// Dates only travel for the explicit range; otherwise null = indefinite.
 			start_date: duration === 'range' && startDate ? startDate : null,
 			end_date: duration === 'range' && endDate ? endDate : null,
-			external_audience: audience
+			external_audience: target
 		};
 		try {
 			await httpRequest('/api/user/automatic-replies', {
@@ -240,6 +220,7 @@
 			});
 			if (lifecycle.signal.aborted) return;
 			savedSnapshot = submittedSnapshot;
+			needsReview = false;
 			showToast(t('autoReply.saved'));
 		} catch (e) {
 			if (lifecycle.signal.aborted) return;
@@ -268,11 +249,14 @@
 				</div>
 			</div>
 		{:else}
-			<div class="sj-ar-stack">
+			<div class="sj-ar-stack" bind:this={editor}>
 				<Switch
 					label={t('autoReply.enable_label')}
-					description={t('autoReply.enable_desc')}
+					description={messages.loopPrevention}
 					bind:checked={enabled}
+					onchange={(event) => {
+						if (!event.currentTarget.checked) selectAudience('none');
+					}}
 				/>
 
 				<Select
@@ -281,8 +265,7 @@
 					value={duration}
 					onchange={(e) => {
 						duration = coerceDuration((e.currentTarget as HTMLSelectElement).value);
-						startError = '';
-						endError = '';
+						showErrors = false;
 					}}
 				/>
 
@@ -297,20 +280,15 @@
 							type="date"
 							label={t('autoReply.start_date')}
 							bind:value={startDate}
-							error={startError}
-							oninput={() => {
-								if (startError) startError = '';
-							}}
+							error={showErrors && bounds?.invalidStart ? t('autoReply.start_date_required') : ''}
 						/>
 						<Input
 							id="auto-reply-end-date"
 							type="date"
 							label={t('autoReply.end_date')}
 							bind:value={endDate}
-							error={endError}
-							oninput={() => {
-								if (endError) endError = '';
-							}}
+							error={!showErrors ? '' : bounds?.invalidEnd ? t('autoReply.end_date_required')
+								: bounds?.outOfOrder ? messages.dateOrder : ''}
 						/>
 					</div>
 				{/if}
@@ -324,6 +302,8 @@
 				<Textarea
 					label={t('autoReply.internal_label')}
 					placeholder={t('autoReply.internal_placeholder')}
+					required={enabled}
+					error={showErrors && internalIssue ? messages[internalIssue] : ''}
 					rows={4}
 					bind:value={bodyInternal}
 				/>
@@ -331,16 +311,21 @@
 				<Select
 					label={t('autoReply.external_audience_label')}
 					options={audienceOptions}
+					disabled={!enabled}
 					value={audience}
-					onchange={(e) => {
-						audience = coerceAudience((e.currentTarget as HTMLSelectElement).value);
-					}}
+					onchange={(e) => selectAudience(e.currentTarget.value)}
 				/>
 
-				{#if audience !== 'none'}
+				{#if needsReview}
+					<p class="sj-ar-summary-note" role="status">{messages.review}</p>
+				{/if}
+
+				{#if enabled && audience !== 'none'}
 					<Textarea
 						label={t('autoReply.external_label')}
 						placeholder={t('autoReply.external_placeholder')}
+						required
+						error={showErrors && externalIssue ? messages[externalIssue] : ''}
 						rows={4}
 						bind:value={bodyExternal}
 					/>

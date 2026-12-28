@@ -2,9 +2,12 @@
 
 <script lang="ts">
 	import { Button } from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import type { LatestReceipt } from './latestReceipt';
 	import { isTerminal, legalActions, type Action } from './migrationChoices';
+	import { canResume, migrationStatus } from './migrationStatus';
+	import { statusCopy } from './migrationStatusCopy';
+	import MigrationStatus from './MigrationStatus.svelte';
 
 	interface Props {
 		receipt: Exclude<LatestReceipt, { status: 'none' }>;
@@ -16,7 +19,9 @@
 	}
 	let { receipt, disabled, stale = false, onControl, onAnother, onRefresh }: Props = $props();
 
-	const heading = $derived(phaseHeading(receipt.status));
+	const status = $derived(migrationStatus(receipt, stale));
+	const heading = $derived(receipt.status === 'completed' && !status.complete
+		? statusCopy[$locale].review : phaseHeading(receipt.status));
 	const terminal = $derived(isTerminal(receipt.status));
 	const actions = $derived(legalActions(receipt.status));
 	const sources = $derived(receipt.sources);
@@ -52,6 +57,7 @@
 			case 'vcf': return t('settings.migration_receipt.source_vcf');
 			case 'ews': return t('settings.migration_receipt.source_ews');
 			case 'm365': return t('settings.migration_receipt.source_m365');
+			case 'pst': return 'PST';
 			default: return t('settings.migration_receipt.source_unknown');
 		}
 	}
@@ -140,9 +146,14 @@
 		</div>
 	{/if}
 
+	{#if !stale}
+		<MigrationStatus {status} review={receipt.progress.review} />
+	{/if}
+
 	<div class="receipt-actions">
 		{#each actions as action (action)}
-			<Button variant={actionVariant(action)} onclick={() => onControl(action)} disabled={disabled}>{actionLabel(action)}</Button>
+			<Button variant={actionVariant(action)} onclick={() => onControl(action)}
+				disabled={disabled || stale || (action === 'resume' && !canResume(receipt))}>{actionLabel(action)}</Button>
 		{/each}
 		{#if terminal}
 			<Button variant="primary" onclick={onAnother} disabled={disabled}>{t('settings.migration_receipt.start_another')}</Button>

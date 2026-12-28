@@ -192,6 +192,7 @@ export class ComposeStore {
 	#retire = () => {
 		this.teardown();
 		this.resetOwnedState();
+		this.primaryId = '';
 		this.mailboxes = [];
 		this.fromEmail = '';
 		this.signature = '';
@@ -260,6 +261,7 @@ export class ComposeStore {
 		return encryptionFailure(this.encryptionMode, this.certificates);
 	}
 	smimeSign = $state(false);
+	primaryId = $state('');
 	mailboxes = $state<Mailbox[]>([]);
 	/** #13 shared-mailbox use-surface: the delegated mailbox's accountId when
 	 *  composing FROM a shared-mailbox workspace (compose.ts opts.accountId).
@@ -356,15 +358,12 @@ export class ComposeStore {
 
 	// ── Mailbox lookups (read `mailboxes`) ──
 	#systemMailboxId(role: string): string | null {
-		const candidates = this.mailboxes.filter((m) => m.role === role);
-		// Mailbox/get intentionally includes delegated mailbox tags beside the
-		// personal account's tags. A delegated folder can sort first, which makes
-		// a personal draft target a foreign tag and fail as `mailboxIds empty`.
-		// The reducer marks send-capable delegated rows with maySubmit=true.
-		const preferred = this.sharedAccountId
-			? candidates.find((m) => m.myRights?.maySubmit === true)
-			: candidates.find((m) => m.myRights?.maySubmit !== true);
-		return preferred?.id ?? candidates[0]?.id ?? null;
+		// mailboxGet scopes the list before it reaches the editor. Never use
+		// submission rights or list order to break a tie between system tags.
+		const account = this.sharedAccountId ?? this.primaryId;
+		const candidates = this.mailboxes.filter(m => m.role === role &&
+			(m.accountId === account || (!this.primaryId && m.accountId === undefined)));
+		return candidates.length === 1 ? candidates[0].id : null;
 	}
 
 	getDraftsId(): string | null {

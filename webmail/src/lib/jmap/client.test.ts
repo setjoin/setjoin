@@ -964,6 +964,86 @@ describe('jmap client', () => {
 	});
 
 	describe('mailboxGet', () => {
+		const ownerRights = {
+			mayReadItems: true, mayAddItems: true, mayRemoveItems: true, maySetSeen: true, maySetKeywords: true,
+			mayCreateChild: true, mayRename: false, mayDelete: false, maySubmit: true,
+		};
+
+		it('scopes V025 personal tags by query IDs even when delegated rows sort first and share owner rights', async () => {
+			const sent = { id: '1', name: 'Sent', role: 'sent', myRights: ownerRights };
+			const drafts = { id: '2', name: 'Drafts', role: 'drafts', myRights: ownerRights };
+			const list = [
+				{ ...sent, id: '3', myRights: { ...ownerRights, maySubmit: false } }, // full_access
+				{ ...drafts, id: '4' }, // full_access + send_as
+				sent, drafts,
+			];
+			const accountId = '71';
+			const fetchMock = vi.fn().mockResolvedValue(Response.json({ methodResponses: [
+				['Mailbox/get', { accountId, state: '5', list }, '0'],
+				['Mailbox/query', { accountId, state: '5', ids: ['1', '2'], position: 0, total: 2 }, 'scope'],
+			] }));
+			vi.stubGlobal('fetch', fetchMock);
+			await expect(mailboxGet(undefined, { accountId, errorPolicy: 'throw', stillCurrent: () => true }))
+				.resolves.toEqual([{ ...sent, accountId }, { ...drafts, accountId }]);
+			expect(JSON.parse(fetchMock.mock.calls[0][1].body).methodCalls).toEqual([
+				['Mailbox/get', { accountId }, '0'],
+				['Mailbox/query', { accountId, position: 0, limit: 256 }, 'scope'],
+			]);
+		});
+
+		it('never falls back to a lone delegated Sent when personal ownership is unconfirmed', async () => {
+			const accountId = '71';
+			const list = [{ id: '3', name: 'Sent', role: 'sent', myRights: { ...ownerRights, maySubmit: false } }];
+			const get = ['Mailbox/get', { accountId, state: '5', list }, '0'];
+			const scope = { accountId, state: '5', position: 0, ids: [], total: 0 };
+			vi.stubGlobal('fetch', vi.fn()
+				.mockResolvedValueOnce(Response.json({ methodResponses: [get, ['Mailbox/query', scope, 'scope']] }))
+				.mockResolvedValueOnce(Response.json({ methodResponses: [get] })));
+			await expect(mailboxGet(undefined, accountId)).resolves.toEqual([]);
+			await expect(mailboxGet(undefined, accountId)).rejects.toThrow('Unconfirmed mailbox response');
+		});
+
+		it.each(['read', 'send_as', 'send_on_behalf', 'full_access'])('keeps delegated V025 %s folders', async grant => {
+			const manage = grant === 'full_access';
+			const submit = grant === 'send_as' || grant === 'send_on_behalf';
+			const folder = { id: '9', name: 'Drafts', role: 'drafts', myRights: {
+				...ownerRights, mayAddItems: manage || submit, mayRemoveItems: manage, mayCreateChild: manage,
+				maySetKeywords: manage || grant === 'send_as', maySubmit: submit,
+			} };
+			vi.stubGlobal('fetch', vi.fn()
+				.mockResolvedValueOnce(Response.json({
+					primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' },
+					accounts: { '71': { isPersonal: true }, '22': { isPersonal: false, isReadOnly: !manage,
+						accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: [grant] } },
+					} },
+				}))
+				.mockResolvedValueOnce(Response.json({ methodResponses: [
+					['Mailbox/get', { accountId: '22', list: [folder] }, '0'],
+				] })));
+			await loadSession();
+			await expect(mailboxGet(undefined, '22')).resolves.toEqual([{ ...folder, accountId: '22' }]);
+		});
+
+		it('checks the account and state across every page of personal IDs', async () => {
+			const accountId = '71';
+			const list = [{ id: '257', name: 'Sent', role: 'sent', myRights: ownerRights }];
+			const ids = Array.from({ length: 256 }, (_, i) => String(i + 1));
+			const page = { accountId, state: '5', ids, position: 0, total: 257 };
+			const last = { ...page, ids: ['257'], position: 256 };
+			for (const tail of [last, { ...last, accountId: '22' }, { ...last, state: '6' }, { ...last, ids: [] }]) {
+				const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ methodResponses: [
+					['Mailbox/get', { accountId, list, state: '5' }, '0'], ['Mailbox/query', page, 'scope'],
+				] })).mockResolvedValueOnce(Response.json({ methodResponses: [['Mailbox/query', tail, 'scope']] }));
+				vi.stubGlobal('fetch', fetchMock);
+				const result = mailboxGet(['257'], accountId);
+				if (tail === last) await expect(result).resolves.toEqual([{ ...list[0], accountId }]);
+				else await expect(result).rejects.toThrow();
+				expect(JSON.parse(fetchMock.mock.calls[1][1].body).methodCalls).toEqual([
+					['Mailbox/query', { accountId, position: 256, limit: 256 }, 'scope'],
+				]);
+			}
+		});
+
 		it('returns mailboxes', async () => {
 			const mockFetch = vi.fn()
 				.mockResolvedValueOnce({
@@ -980,7 +1060,8 @@ describe('jmap client', () => {
 								'Mailbox/get',
 								{ accountId: 'u1', list: [{ id: 'm1', name: 'Inbox' }] },
 								'0'
-							]
+							],
+							['Mailbox/query', { accountId: 'u1', ids: ['m1'], position: 0, total: 1 }, 'scope']
 						]
 					})
 				});

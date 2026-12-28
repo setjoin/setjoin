@@ -13,7 +13,7 @@ row contains:
 id, title, outcome, commands[]
 ```
 
-The Go implementation embeds its copy. The collector verifies the supplied file's
+Rust `mailctl` embeds [the v0 registry](../../../server/bins/mailctl/src/exchange_a0_registry_v0.json). The collector verifies the supplied file's
 schema, requires that every command is in the compiled ten-command read-only
 allowlist, and requires that every compiled command is represented. This prevents
 the registry from becoming a dynamic execution language.

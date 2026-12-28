@@ -40,6 +40,7 @@ pub mod platform_terms;
 pub mod platform_updates;
 pub mod platform_webhooks;
 mod problems;
+pub mod pst_import;
 pub mod rules;
 pub mod scim;
 pub mod sidecar_admin;

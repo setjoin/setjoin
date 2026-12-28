@@ -54,9 +54,10 @@ setjoin.exchange.a0.manifest/v0
 setjoin.exchange.a0.receipt/v0
 ```
 
-The collector version is `a0-v0`. Input files are bounded to 16 MiB by the Go
-validator, must be regular files, reject unknown JSON fields and duplicate JSON
-values, and must contain a canonical UTC `collectedAt`. Reports bind the input,
+The collector version is `a0-v0`. The [Rust A0 validator](../../../server/bins/mailctl/src/exchange_a0.rs)
+requires regular files up to 16 MiB and a canonical UTC `collectedAt`. It rejects
+unknown typed fields and duplicate capability IDs. Avoid duplicate JSON keys.
+The v0 decoder can keep the last value. Reports bind the input,
 registry, and ordered row-set digests. A0 receipts are limited to 0–3650 asserted
 retention days and carry:
 

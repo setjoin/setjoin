@@ -3,12 +3,13 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from '$app/state';
-import { getNodesMeta, type DriveNodeMeta } from '$lib/drive/api';
+import { getNodesMeta, listVersions, type DriveNodeMeta, type DriveVersion } from '$lib/drive/api';
 import {
 	exportOfficePdf, OfficeApiError, openOfficeDocument, saveOfficeVersion, type OfficeDocument, type OfficePdf
 } from '$lib/office/nativeOfficeApi';
 import { downloadBlob } from '$lib/utils/downloadBlob';
 import WordPage from './+page.svelte';
+import { versionProtection } from './wordCompatibility';
 
 const session = vi.hoisted(() => ({ login: new AbortController(), guest: false, drive: true }));
 vi.mock('$app/state', async () => {
@@ -17,11 +18,12 @@ vi.mock('$app/state', async () => {
 });
 vi.mock('$lib/stores/auth', async () => {
 	const { readable } = await import('svelte/store');
-	return { user: readable({ accountType: 'member' }) };
+	return { user: readable({ accountType: 'member' }), authGeneration: readable(1) };
 });
 vi.mock('$lib/stores/session', async () => {
 	const { readable } = await import('svelte/store');
 	return {
+		discoveryRevision: readable(1),
 		effectiveCaps: readable({}, set => set({ enabledApps: session.drive ? ['drive'] : [] })),
 		isGuestSession: readable(false, set => set(session.guest)),
 		sessionResolved: readable(true)
@@ -31,26 +33,39 @@ vi.mock('$lib/offline/mailLogin', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/offline/mailLogin')>(),
 	mailLoginSignal: () => session.login.signal
 }));
-vi.mock('$lib/drive/api', () => ({ getNodesMeta: vi.fn() }));
+vi.mock('$lib/drive/api', () => ({ getNodesMeta: vi.fn(), listVersions: vi.fn() }));
 vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob: vi.fn() }));
 vi.mock('$lib/office/nativeOfficeApi', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/office/nativeOfficeApi')>(),
 	openOfficeDocument: vi.fn(), exportOfficePdf: vi.fn(), saveOfficeVersion: vi.fn()
 }));
 
+const ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+const reviewParts = {
+	'word/footnotes.xml': `<w:footnotes ${ns}><w:footnote w:id="1"><w:p><w:r>
+		<w:t>Supporting evidence</w:t></w:r></w:p></w:footnote></w:footnotes>`,
+	'word/comments.xml': `<w:comments ${ns}><w:comment w:id="1" w:author="Sam" w:date="2026-01-05T12:00:00Z">
+		<w:p><w:r><w:t>Check the date</w:t></w:r></w:p></w:comment></w:comments>`
+};
+
 // Build a fixed ZIP fixture, including a deflated main part and stored metadata.
-function fixture(first = 'First paragraph') {
-	const ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+function fixture(first = 'First paragraph', body = '', extra: Record<string, string> = {}) {
 	const parts = {
+		'[Content_Types].xml': `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+			<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+			<Default Extension="xml" ContentType="application/xml"/>
+			<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+		</Types>`,
+		'_rels/.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+			<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+		</Relationships>`,
 		'word/document.xml': `<w:document ${ns}><w:body>
 			<w:p><w:r><w:t>${first}</w:t></w:r></w:p>
 			<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Next steps</w:t></w:r></w:p>
+			${body}
 		</w:body></w:document>`,
-		'word/footnotes.xml': `<w:footnotes ${ns}><w:footnote w:id="1"><w:p><w:r>
-			<w:t>Supporting evidence</w:t></w:r></w:p></w:footnote></w:footnotes>`,
-		'word/comments.xml': `<w:comments ${ns}><w:comment w:id="1" w:author="Sam" w:date="2026-01-05T12:00:00Z">
-			<w:p><w:r><w:t>Check the date</w:t></w:r></w:p></w:comment></w:comments>`,
-		'docProps/app.xml': '<Properties><Pages>1</Pages></Properties>'
+		'docProps/app.xml': '<Properties><Pages>1</Pages></Properties>',
+		...extra
 	};
 	const entries: Buffer[] = [];
 	const directory: Buffer[] = [];
@@ -91,17 +106,37 @@ const meta: DriveNodeMeta = {
 	capabilities: ['download', 'modify_content'], traverseOnly: false
 };
 const pin = { nodeId: 42, versionId: 7, family: 'docx' as const };
+const driveVersion: DriveVersion = {
+	id: 7, parentVersionId: null, conflictOf: null, sha256: 'a'.repeat(64), size: bytes.length,
+	author: 1, previewStatus: 'ready', createdAt: '2026-01-05T12:00:00Z', branchId: null, labels: [],
+	deleteProtected: false, legalHoldActive: false, wormActive: false, effectiveDeleteProtected: false
+};
 const version = { ...pin, versionToken: 'pinned-7' };
 const opened = { ...version, contentBase64: bytes.toString('base64') };
 const exported = { ...pin, pdfBase64: 'JVBERi0xLjc=' };
 const button = (name: string) => screen.getByRole('button', { name });
 const editor = () => screen.findByRole('region', { name: 'Word document editor' });
+const saveButton = () => within(screen.getByRole('toolbar', { name: 'Document actions' }))
+	.getByRole('button', { name: 'Save new version' });
+
+function openFixture(data: Buffer) {
+	vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: data.toString('base64') });
+	render(WordPage);
+	return editor();
+}
+
+function expectReadOnly() {
+	expect(screen.queryByLabelText('Save a new version from a file')).toBeNull();
+	expect(saveButton()).toBeDisabled();
+	expect(button('Export')).toBeEnabled();
+	expect(saveOfficeVersion).not.toHaveBeenCalled();
+}
 
 async function submitReplacement(data: Buffer) {
 	const replacement = new File([new Uint8Array(data)], 'Revision.docx');
 	await fireEvent.change(screen.getByLabelText('Save a new version from a file'), { target: { files: [replacement] } });
-	const actions = within(screen.getByRole('toolbar', { name: 'Document actions' }));
-	await fireEvent.click(actions.getByRole('button', { name: 'Save new version' }));
+	expect(saveButton()).toBeEnabled();
+	await fireEvent.click(saveButton());
 }
 
 beforeEach(() => {
@@ -111,8 +146,21 @@ beforeEach(() => {
 	session.drive = true;
 	page.url.search = '?fileId=42';
 	vi.mocked(getNodesMeta).mockResolvedValue([meta]);
+	vi.mocked(listVersions).mockResolvedValue([driveVersion]);
 	vi.mocked(openOfficeDocument).mockResolvedValue(opened);
 	vi.mocked(exportOfficePdf).mockResolvedValue(exported);
+});
+
+describe('Word version protection', () => {
+	it('requires an exact pin and explicit clearance of every protection flag', () => {
+		expect(versionProtection([driveVersion], 7)).toBe('clear');
+		expect(versionProtection([{ ...driveVersion, id: 0 }], 0)).toBe('unknown');
+		expect(versionProtection([{ ...driveVersion, id: 8 }], 7)).toBe('unknown');
+		for (const flag of ['deleteProtected', 'legalHoldActive', 'wormActive', 'effectiveDeleteProtected'] as const) {
+			expect(versionProtection([{ ...driveVersion, [flag]: undefined }], 7)).toBe('unknown');
+			expect(versionProtection([{ ...driveVersion, [flag]: true }], 7)).toBe('protected');
+		}
+	});
 });
 
 describe('/office/word', () => {
@@ -150,8 +198,8 @@ describe('/office/word', () => {
 
 	it('uses the Drive head, renders the document, and jumps to a real heading', async () => {
 		page.url.search = '?fileId=42&versionId=999';
-		render(WordPage);
-		const region = await editor();
+		const region = await openFixture(fixture(undefined, '', reviewParts));
+		expectReadOnly();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Word document (DOCX)');
 		expect(getNodesMeta).toHaveBeenCalledWith([42]);
 		expect(openOfficeDocument).toHaveBeenCalledWith(pin, expect.anything());
@@ -167,6 +215,151 @@ describe('/office/word', () => {
 		await fireEvent.click(button('Close'));
 		await fireEvent.click(button('Recipients'));
 		expect(screen.getByRole('dialog', { name: 'Mail merge' })).toHaveTextContent('No CSV or XLSX sources');
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('shows one fixed compatibility mode and keeps the plain text preview read-only', async () => {
+		vi.mocked(listVersions).mockResolvedValue([{ ...driveVersion, id: 6, deleteProtected: true }, driveVersion]);
+		const region = await openFixture(fixture(undefined, '', {
+			'word/settings.xml': `<w:settings ${ns}><w:trackRevisions w:val="0"/></w:settings>`
+		}));
+		expect(listVersions).toHaveBeenCalledWith(42);
+		expect(screen.getByText('Microsoft Word compatibility mode')).toBeVisible();
+		expect(screen.queryByRole('switch')).toBeNull();
+		expect(screen.queryByRole('button', { name: /compatibility/i })).toBeNull();
+		expect(screen.getByText('VBA macros never run')).toBeVisible();
+		expect(screen.queryByText(/OOXML structures/)).toBeNull();
+		expect(within(region).getByRole('textbox')).toHaveAttribute('readonly');
+		expect(screen.getByLabelText('Save a new version from a file')).toBeEnabled();
+		expect(saveButton()).toBeDisabled();
+	});
+
+	it.each([
+		'<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>',
+		'<w:p><w:ins><w:r><w:t>Revision</w:t></w:r></w:ins></w:p>',
+		'<w:p><w:r><w:drawing/></w:r></w:p>',
+		'<w:p><w:r><w:br w:type="page"/></w:r></w:p>',
+		'<w:p><w:r><w:t> ambiguous </w:t></w:r></w:p>',
+		'<other:p xmlns:other="urn:example"/>'
+	])('warns before editing and blocks replacement for unsupported OOXML %s', async body => {
+		const region = await openFixture(fixture(undefined, body));
+		const warning = screen.getByText(/Read-only.*OOXML structures/);
+		expect(warning).toBeVisible();
+		expect(warning.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(within(region).getByRole('textbox')).toHaveAttribute('readonly');
+		expect(within(region).getByRole('button', { name: 'Save new version' })).toBeDisabled();
+		expectReadOnly();
+	});
+
+	it.each([
+		{ path: 'word/settings.xml', xml: `<w:settings ${ns}><w:documentProtection w:enforcement="1"/></w:settings>` },
+		{ path: 'word/header1.xml', xml: `<w:hdr ${ns}/>` },
+		{ path: 'word/_rels/document.xml.rels', xml: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+			<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+				TargetMode="External" Target="styles.xml"/>
+		</Relationships>` }
+	])('blocks restricted or unsupported content in $path', async ({ path, xml }) => {
+		await openFixture(fixture(undefined, '', { [path]: xml }));
+		expect(screen.getByText(/Read-only.*OOXML structures/)).toBeVisible();
+		expectReadOnly();
+	});
+
+	it('never treats legacy VBA or a claimed URL mapping as an executable or equivalent action', async () => {
+		page.url.search = '?fileId=42&macro=native_action_equivalent&readOnly=false';
+		await openFixture(fixture(undefined, '', { 'word/vbaProject.bin': 'native_action_equivalent' }));
+		expect(screen.getByText('VBA macros never run')).toBeVisible();
+		expect(screen.queryByText(/native.action.equivalent|VBA compatib|supports VBA/i)).toBeNull();
+		expect(screen.getByText(/Read-only.*OOXML structures/)).toBeVisible();
+		expectReadOnly();
+	});
+
+	it('warns instead of showing a blank editor when no paragraph can be previewed', async () => {
+		const data = fixture(undefined, '', {
+			'word/document.xml': `<w:document ${ns}><w:body><w:altChunk/></w:body></w:document>`
+		});
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...opened, contentBase64: data.toString('base64') });
+		render(WordPage);
+		expect(await screen.findByText(/Read-only.*OOXML structures/)).toBeVisible();
+		expect(screen.getByText(/A preview is not available/)).toBeVisible();
+		expect(screen.queryByRole('region', { name: 'Word document editor' })).toBeNull();
+		expectReadOnly();
+	});
+
+	it.each(['deleteProtected', 'legalHoldActive', 'wormActive', 'effectiveDeleteProtected'] as const)(
+		'blocks replacement for %s on the pinned version even if other flags are false', async flag => {
+			vi.mocked(listVersions).mockResolvedValue([{ ...driveVersion, [flag]: true }]);
+			render(WordPage);
+			await editor();
+			expect(screen.getByText(/protected from deletion/)).toBeVisible();
+			expectReadOnly();
+		}
+	);
+
+	it.each([
+		{ versions: [] },
+		{ versions: [{ ...driveVersion, id: 8 }] },
+		{ versions: [driveVersion, driveVersion] },
+		{ versions: [{ ...driveVersion, effectiveDeleteProtected: undefined }] }
+	])('fails closed for missing or ambiguous version protection %#', async ({ versions }) => {
+		vi.mocked(listVersions).mockResolvedValue(versions);
+		render(WordPage);
+		await editor();
+		expect(screen.getByText(/Version protection could not be verified/)).toBeVisible();
+		expectReadOnly();
+	});
+
+	it('rechecks the pin after selection and drops the upload if protection changed', async () => {
+		render(WordPage);
+		await editor();
+		vi.mocked(listVersions).mockResolvedValue([{ ...driveVersion, deleteProtected: true, effectiveDeleteProtected: true }]);
+		await submitReplacement(bytes);
+		expect(await screen.findByText(/protected from deletion/)).toBeVisible();
+		expect(listVersions).toHaveBeenCalledTimes(2);
+		expect(screen.queryByText(/Could not confirm the save/)).toBeNull();
+		expectReadOnly();
+	});
+
+	it.each([{ spaceId: 4 }, { capabilities: ['download'] as DriveNodeMeta['capabilities'] }])(
+		'withdraws the original when its Drive scope changes before save %j', async change => {
+			render(WordPage);
+			await editor();
+			vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, ...change }]);
+			await submitReplacement(bytes);
+			expect(await screen.findByText(/You no longer have permission/)).toBeVisible();
+			expect(screen.queryByRole('region', { name: 'Office workspace' })).toBeNull();
+			expect(saveOfficeVersion).not.toHaveBeenCalled();
+		}
+	);
+
+	it('does not submit after a failed protection refresh', async () => {
+		render(WordPage);
+		await editor();
+		vi.mocked(listVersions).mockRejectedValue(new Error('lookup failed'));
+		await submitReplacement(bytes);
+		expect(await screen.findByText(/Could not load this file/)).toBeVisible();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('never rebases the selected package onto a different Drive head', async () => {
+		render(WordPage);
+		await editor();
+		vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, headVersionId: 8 }]);
+		await submitReplacement(bytes);
+		expect(await screen.findByText(/Version conflict/)).toBeVisible();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('discards a late protection refresh on logout', async () => {
+		render(WordPage);
+		await editor();
+		const pending = Promise.withResolvers<DriveVersion[]>();
+		vi.mocked(listVersions).mockReturnValueOnce(pending.promise);
+		await submitReplacement(bytes);
+		await waitFor(() => expect(listVersions).toHaveBeenCalledTimes(2));
+		session.login.abort();
+		pending.resolve([driveVersion]);
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission');
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
@@ -300,7 +493,8 @@ describe('/office/word', () => {
 		render(WordPage);
 		await editor();
 		const revised = fixture('Updated paragraph');
-		vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, headVersionId: 8 }]);
+		vi.mocked(getNodesMeta).mockResolvedValueOnce([meta]).mockResolvedValue([{ ...meta, headVersionId: 8 }]);
+		vi.mocked(listVersions).mockResolvedValueOnce([driveVersion]).mockResolvedValue([{ ...driveVersion, id: 8 }]);
 		vi.mocked(openOfficeDocument).mockResolvedValue({
 			...opened, versionId: 8, versionToken: 'next', contentBase64: revised.toString('base64')
 		});
@@ -319,7 +513,7 @@ describe('/office/word', () => {
 		await editor();
 		await submitReplacement(fixture('Conflicting edit'));
 		expect(await screen.findByText(/Version conflict/)).toBeVisible();
-		expect(getNodesMeta).toHaveBeenCalledOnce();
+		expect(getNodesMeta).toHaveBeenCalledTimes(2);
 		await fireEvent.click(button('Retry'));
 		await editor();
 		expect(openOfficeDocument).toHaveBeenCalledTimes(2);

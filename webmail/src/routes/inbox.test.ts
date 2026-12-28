@@ -137,6 +137,7 @@ function setupInboxTest(
 			...sessionResponse.accounts,
 			shared: {
 				name: 'shared@example.test',
+				isPersonal: false, isReadOnly: !grants.includes('full_access'),
 				accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: grants } },
 			},
 		},
@@ -181,6 +182,11 @@ function setupInboxTest(
 			for (const mc of methodCalls) {
 				const [name, _args, callId] = mc;
 				switch (name) {
+					case 'Mailbox/query': {
+						const ids = [...defaultMailboxes, ...extraFolders].map(folder => folder.id);
+						responses.push([name, { accountId: _args.accountId, ids, position: 0, total: ids.length, state: 's1' }, callId]);
+						break;
+					}
 					case 'Mailbox/get':
 						mailboxRequests.push(_args.accountId);
 						if (mailboxGetGates.length) await mailboxGetGates.shift();
@@ -1374,8 +1380,37 @@ describe('Inbox action receipts and lifetimes', () => {
 		},
 	);
 
-	it.each(['send_as', 'send_on_behalf', 'full_access'])('requires sender selection for a %s reply', async grant => {
-		await inbox('delegated-reply', 'inbox', grant);
+	it.each([false, true])('requires an explicit send grant to offer a shared read receipt (send_as = %s)', async sendAs => {
+		mailbox('shared');
+		const { mockFetch } = setupInboxTest(
+			[testEmail({ keywords: { $seen: true }, readReceiptRequested: true })],
+			sendAs ? ['full_access', 'send_as'] : ['full_access'],
+		);
+		const { container } = await renderInbox();
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('Full access'));
+		await open();
+		await tick();
+		const receipts = () => mockFetch.mock.calls.filter(([input]) => String(input).includes('/auth/me/read-receipt'));
+		if (sendAs) {
+			const prompt = await screen.findByRole('region', { name: 'Send a read receipt?' });
+			expect(prompt).toBeVisible();
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Send' }));
+			await waitFor(() => expect(receipts()).toHaveLength(1));
+		} else {
+			expect(screen.queryByRole('region', { name: 'Send a read receipt?' })).toBeNull();
+			expect(receipts()).toHaveLength(0);
+		}
+	});
+
+	it.each(['send_as', 'send_on_behalf', 'full_access'])('opens the full composer for a %s reply draft', async grant => {
+		const { container } = await inbox('delegated-reply', 'inbox', grant);
+		const strip = container.querySelector('.sj-inbox__shared-strip');
+		if (grant === 'full_access') {
+			expect(strip).toHaveTextContent('Full access');
+			expect(strip).not.toHaveTextContent(/Can send/);
+		} else {
+			expect(strip).toHaveTextContent(grant === 'send_as' ? 'Can send as' : 'Can send on behalf');
+		}
 		await open();
 		expect(document.querySelector('.sj-reading-body__reply textarea')).toBeNull();
 		expect(screen.getByRole('button', { name: 'Reply' })).toBeEnabled();

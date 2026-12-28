@@ -6,9 +6,13 @@
 	import { ListSkeleton } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
+	import { personalPrimary } from '$lib/offline/personalSession';
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
+	import { archiveQuery, MAX_RANGE_DAYS, resolveArchive, type ArchiveSnapshot } from './archiveSearch';
 
+	// No live archive provider yet. Never infer a grant from the primary mailbox.
+	let { archive = null }: { archive?: ArchiveSnapshot | null } = $props();
 	const id = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const caps = $derived($jmapSession && Object.hasOwn($jmapSession, 'effectiveCapabilities')
@@ -20,9 +24,14 @@
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
 		&& apps && typeof apps === 'object' && !Array.isArray(apps) && Object.hasOwn(apps, 'mail')
 		&& $effectiveCaps.enabledApps.includes('mail') && $user.hasMailbox === true);
-	const owner = $derived(!checking && allowed
-		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }
-		: null);
+	const owner = $derived.by(() => {
+		if (checking || !allowed) return null;
+		const primary = $jmapSession && Object.hasOwn($jmapSession, 'username') &&
+			typeof $user?.email === 'string' && $user.email.trim() && $jmapSession.username === $user.email
+			? personalPrimary($jmapSession) : null;
+		const identity = { userId: $user?.userId, primary, auth: $authGeneration, discovery: $discoveryRevision };
+		return { login: mailLoginSignal(), archive: resolveArchive(identity, archive) };
+	});
 
 	// A login can end before the stores publish its replacement.
 	let endedLogin = $state.raw<AbortSignal>();
@@ -36,11 +45,36 @@
 
 	let heading: HTMLHeadingElement;
 	let content: HTMLDivElement;
+	let validation = $state.raw<ReturnType<typeof archiveQuery> | null>(null);
 	$effect.pre(() => {
 		// Only the keyed subtree loses focus. A language change keeps the same view.
 		void view;
+		validation = null;
 		if (content?.contains(document.activeElement)) heading.focus();
 	});
+
+	// The shared panel owns the form, results and continuations. Check its
+	// search, inclusive From and exclusive Before controls before it submits.
+	function validate(event: Event) {
+		const form = event.target;
+		if (!(form instanceof HTMLFormElement) || view === 'denied' || view === 'checking' || !view.archive) {
+			event.preventDefault();
+			event.stopPropagation();
+			return;
+		}
+		const term = form.querySelector<HTMLInputElement>('input[type="search"]');
+		const dates = form.querySelectorAll<HTMLInputElement>('input[type="date"]');
+		const [from, before] = dates;
+		validation = !term || dates.length !== 2 || from.validity.badInput || before.validity.badInput
+			? { ok: false, reason: 'range' }
+			: archiveQuery(term.value, from.value, before.value);
+		if (!validation.ok) {
+			event.preventDefault();
+			event.stopPropagation();
+			const invalidDate = from?.value && !before?.value ? before : from;
+			(validation.reason === 'term' ? term : invalidDate)?.focus();
+		}
+	}
 </script>
 
 <div class="online-archive-search-page" lang={$locale}>
@@ -50,7 +84,7 @@
 	</h1>
 	<p id="{id}-status" role="status" aria-atomic="true">
 		{#if view === 'checking'}{t('shell.checking_access')}
-		{:else if view !== 'denied'}{t('shell.settings_online_archive_search_hint')}{/if}
+		{:else if view !== 'denied' && !view.archive}{t('shell.settings_online_archive_search_hint')}{/if}
 	</p>
 	<p id="{id}-denied" role="alert" aria-atomic="true">{#if view === 'denied'}{t('shell.page_access_denied')}{/if}</p>
 	<div bind:this={content} aria-busy={view === 'checking'}>
@@ -60,8 +94,31 @@
 					<ListSkeleton rows={3} label={t('shell.checking_access')} />
 				</div>
 			{:else if view !== 'denied'}
-				<div lang="en">
-					<OnlineArchiveSearchPanel session={null} batch={null} />
+				<div lang="en" onsubmitcapture={validate} oninput={() => validation = null}
+					onkeydowncapture={event => { if (event.key === 'Escape') validation = null; }}
+					onclickcapture={event => {
+						if (event.target instanceof HTMLButtonElement && event.target.type === 'button' &&
+							event.target.form) validation = null;
+					}}>
+					<p class="scope">The primary mailbox is excluded from archive searches.</p>
+					{#if view.archive}
+						<p class="scope">
+							{#if validation?.ok && validation.fromUtc && validation.beforeUtc}
+								From <time datetime={validation.fromUtc}>{validation.fromUtc.slice(0, 10)}</time>
+								up to but excluding <time datetime={validation.beforeUtc}>{validation.beforeUtc.slice(0, 10)}</time>
+								at midnight UTC.
+							{:else}
+								Both dates use midnight UTC. Include the start date and exclude the “Before” date.
+							{/if}
+						</p>
+						<p role="alert" aria-atomic="true">
+							{#if validation?.ok === false}
+								{#if validation.reason === 'term'}Enter a search term of 1 to 256 characters.
+								{:else}Leave both dates blank or choose a start date earlier than “Before”, up to {MAX_RANGE_DAYS} days apart.{/if}
+							{/if}
+						</p>
+					{/if}
+					<OnlineArchiveSearchPanel session={view.archive?.session ?? null} batch={view.archive?.batch ?? null} />
 				</div>
 				<a href="/settings">{t('shell.back_to_settings')}</a>
 			{/if}
@@ -96,6 +153,7 @@
 		overflow: visible;
 	}
 	p { margin: 0; }
+	.scope { color: var(--text-secondary); font-size: var(--text-sm); }
 	p:not(:empty) { margin-block-end: var(--space-3); }
 	p[role="alert"] { color: var(--danger-fg); }
 	a {

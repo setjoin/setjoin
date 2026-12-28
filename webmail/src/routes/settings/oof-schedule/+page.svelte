@@ -12,14 +12,17 @@
 	const copy = {
 		en: {
 			title: 'Automatic reply schedule',
+			byDate: 'Manage automatic replies by calendar date',
 			denied: 'These settings are unavailable for this account.'
 		},
 		zh: {
 			title: '自动回复时间安排',
+			byDate: '按日历日期管理自动回复',
 			denied: '此账户无法使用这些设置。'
 		},
 		de: {
 			title: 'Zeitplan für automatische Antworten',
+			byDate: 'Automatische Antworten nach Kalendertagen verwalten',
 			denied: 'Diese Einstellungen sind für dieses Konto nicht verfügbar.'
 		}
 	};
@@ -59,6 +62,7 @@
 				<!-- The automatic reply date range cannot supply Exchange's exact UTC times. -->
 				<ExchangeOofSchedulePanel settings={null} readOnly />
 			{/key}
+			<a class="by-date" href="/settings/automatic-replies">{text.byDate}</a>
 		</Card>
 	{/if}
 </div>
@@ -84,6 +88,7 @@
 		min-height: var(--touch-target-min);
 		margin-bottom: var(--space-2);
 	}
+	.by-date { margin-block: var(--space-3) 0; }
 	a:focus-visible {
 		outline: var(--space-0-5) solid var(--accent);
 		outline-offset: var(--space-0-5);
