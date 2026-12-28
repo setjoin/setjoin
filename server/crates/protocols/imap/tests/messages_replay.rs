@@ -69,14 +69,15 @@ async fn exercise(db: &Db, owner: &Client, name: &str, session: &Value) {
         if let Some(action) = step.get("action") {
             assert_eq!(action["kind"], "sql");
             let sql = action["sql"].as_str().unwrap();
-            owner.batch_execute(sql).await.unwrap();
-            if sql.contains("9344103") {
-                model.inserted_fixture(owner, 9344103).await;
+            let id = if sql.contains("9344103") {
+                9344103
             } else if sql.contains("9344104") {
-                model.inserted_fixture(owner, 9344104).await;
+                9344104
             } else {
-                assert!(sql.contains("feature.imap_membership_uid") && peer.is_none());
-            }
+                panic!("{at} unhandled fixture action");
+            };
+            owner.batch_execute(sql).await.unwrap();
+            model.inserted_fixture(owner, id).await;
             continue;
         }
         if peer.is_none() {
@@ -132,5 +133,5 @@ client_sessions! {
     cross_mailbox_isolation => 12;
     pipelined_and_mixed => 5;
     nullable_message_fields => 14;
-    membership_uid_mode => 12;
+    membership_uid_mode => 11;
 }

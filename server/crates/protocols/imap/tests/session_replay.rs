@@ -84,9 +84,6 @@ async fn fixture(owner: &Client, model: &mut Mailbox, action: &Value) {
     assert_eq!(action["kind"], "sql");
     let sql = action["sql"].as_str().unwrap();
     owner.batch_execute(sql).await.unwrap();
-    if sql.contains("feature.imap_membership_uid") {
-        return;
-    }
     if sql.contains("9345199") {
         model.inserted_fixture(owner, 9345199).await;
         return;
@@ -300,6 +297,7 @@ async fn exercise(db: &Db, owner: &Client, name: &str, session: &Value) {
         let idx = step["conn"].as_u64().unwrap_or(0) as usize;
         let conn = &mut connections[idx];
         if let Some(action) = step.get("action") {
+            assert!(conn.peer.is_some(), "{at} unexpected SQL setup");
             conn.swap(&mut model);
             fixture(owner, &mut model, action).await;
             conn.swap(&mut model);
@@ -346,7 +344,7 @@ client_sessions! {
     status_forms => 27;
     expunge_and_close => 28;
     expunge_other_folder_and_project => 11;
-    expunge_membership_uid => 8;
+    expunge_membership_uid => 7;
     create_delete_rename => 64;
     delete_and_rename_selected_folder => 18;
     copy_forms => 28;
@@ -354,12 +352,12 @@ client_sessions! {
     move_forms => 33;
     uid_move_forms => 17;
     copy_move_read_only_and_isolation => 25;
-    copy_move_membership_uid => 19;
+    copy_move_membership_uid => 18;
     copy_move_with_null_message_uid => 10;
     append_forms => 59;
     append_before_select_and_selected_elsewhere => 13;
     append_quota_and_isolation => 14;
-    append_membership_uid => 12;
+    append_membership_uid => 11;
     idle_forms => 30;
     idle_eof_ends_session => 5;
     idle_line_limit => 4;

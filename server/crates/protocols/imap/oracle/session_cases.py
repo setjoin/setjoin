@@ -42,12 +42,6 @@ def run(name, steps, **extra):
     return dict(name=name, transport="plain", steps=steps, **extra)
 
 
-MEMBERSHIP = sql(
-    "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) "
-    "ON CONFLICT (key) DO UPDATE SET enabled=true"
-)
-
-
 def build():
     s = []
     s.append(
@@ -240,7 +234,6 @@ def build():
         run(
             "expunge-membership-uid",
             [
-                MEMBERSHIP,
                 login(),
                 select(),
                 cmd("m1", "STORE 2,4 +FLAGS (\\Deleted)"),
@@ -518,7 +511,6 @@ def build():
         run(
             "copy-move-membership-uid",
             [
-                MEMBERSHIP,
                 login(),
                 select(),
                 cmd("g01", "COPY 1 Project"),
@@ -660,7 +652,6 @@ def build():
         run(
             "append-membership-uid",
             [
-                MEMBERSHIP,
                 login(),
                 *append("m1", "Inbox", "first"),
                 *append("m2", "Dup", "second"),

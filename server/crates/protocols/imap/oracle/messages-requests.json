@@ -856,12 +856,6 @@
   "transport": "plain",
   "steps": [
    {
-    "action": {
-     "kind": "sql",
-     "sql": "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) ON CONFLICT (key) DO UPDATE SET enabled=true"
-    }
-   },
-   {
     "request": "l1 LOGIN \"alice@imap2.test\" \"imap2-app-token-alice\"\r\n"
    },
    {

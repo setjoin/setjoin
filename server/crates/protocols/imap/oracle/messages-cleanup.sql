@@ -9,4 +9,3 @@ DELETE FROM tags WHERE mailbox_id BETWEEN 9344021 AND 9344029;
 DELETE FROM mailboxes WHERE id BETWEEN 9344021 AND 9344029;
 DELETE FROM users WHERE id BETWEEN 9344011 AND 9344019;
 DELETE FROM domains WHERE id = 9344001;
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.imap_membership_uid';

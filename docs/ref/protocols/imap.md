@@ -9,9 +9,9 @@
 - A non-loopback `IMAP_ADDR` is invalid unless both `TLS_CERT` and `TLS_KEY` are configured; loopback-only plaintext is reserved for explicit local development
 
 ### MANDATORY — SELECT/EXAMINE
-- When `feature.imap_membership_uid` is OFF, the legacy UID rail remains active.
-  When it is ON for a connection, the selected tag's `imap_folder_entries`
-  rows are the sole message-sequence/UID authority for that connection.
+- SELECT and EXAMINE check `imap_membership_uid_readiness` for the selected
+  tag. A ready folder uses `message_tags.imap_uid` for message addressing.
+  A folder that fails readiness uses `messages.imap_uid`.
 - UIDVALIDITY MUST use the selected tag's `imap_uid_validity`, never a mailbox
   or tag internal ID (§4.1).
 - UIDNEXT MUST be the selected tag's monotonic `imap_uid_next`, strictly greater
@@ -41,20 +41,21 @@
 - Do NOT advertise `LITERAL+` unless non-synchronizing literals are fully supported
 - Do NOT advertise `IDLE` unless server sends unsolicited responses
 - Do NOT use mailbox internal ID for UIDVALIDITY
-- Do NOT change UID interpretation mid-connection. The feature mode is pinned
-  when the authenticated session begins; an operator drains/reconnects clients
-  after changing the read mode.
+- Do NOT change UID interpretation while a folder remains selected.
+  Each new SELECT or EXAMINE checks the target folder's readiness again.
 - Do NOT report mailbox/tag IDs in COPYUID or MOVE response codes. The first
   value is the destination tag's UIDVALIDITY and the source/destination UID sets
   are paired in command order.
 
 ### Membership UID repair and cutover
 
-`imap_membership_uid_backfill_batch` is bounded and restart-safe. Run batches
-until `imap_membership_uid_readiness` reports no missing entries, duplicate live
-UIDs, invalid UID ranges, or UIDNEXT mismatch. Progressless batches fail the
-cutover rather than looping. Keep the feature OFF on any mismatch. A rollback
-changes only the read mode; membership evidence is retained for diagnosis.
+`imap_membership_uid_backfill_batch` repairs missing membership UIDs in
+bounded, restart-safe batches. Stop and investigate if a batch makes no
+progress while missing UIDs remain. Check `imap_membership_uid_readiness`
+for each tag. Membership UIDs must be present, positive and unique, active
+ledger entries must match memberships, and UIDNEXT must exceed the largest
+membership UID. A failed check leaves that folder on message UIDs at the
+next selection. Keep the ledger for diagnosis.
 
 ### Verification
 
