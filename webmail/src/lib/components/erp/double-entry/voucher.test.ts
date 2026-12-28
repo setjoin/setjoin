@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+import { previewReversal, validateVoucher, type Voucher } from './voucher';
+
+const amount = '9007199254740993';
+const debit = Object.freeze({ account: '1001', debit: amount, credit: '' });
+const credit = Object.freeze({ account: '4001', debit: '0', credit: amount });
+const posted: Voucher = Object.freeze({
+	reference: 'JV-12', date: '2026-01-01', currency: 'CNY', status: 'posted',
+	lines: Object.freeze([debit, credit])
+});
+
+describe('double-entry validation', () => {
+	it('sums split entries exactly above the safe integer range', () => {
+		const lines = [
+			debit,
+			{ ...credit, credit: '9007199254740992' },
+			{ ...credit, account: '4002', credit: '1' }
+		];
+		expect(validateVoucher(lines)).toEqual({
+			valid: true, issues: [null, null, null],
+			totals: { debit: 9007199254740993n, credit: 9007199254740993n }
+		});
+		expect(validateVoucher(lines.slice(0, 2))).toMatchObject({
+			valid: false, totals: { debit: 9007199254740993n, credit: 9007199254740992n }
+		});
+	});
+
+	it.each(['-1', '+1', '0.01', '1e2', '1,000', ' 1', '1 ', '1\n', '0x10', '１２', 'NaN'])(
+		'rejects malformed minor units %j even on both sides', value => {
+			expect(validateVoucher([
+				{ ...debit, debit: value }, { ...credit, credit: value }
+			])).toEqual({
+				valid: false, totals: null,
+				issues: [{ code: 'amount', fields: ['debit'] }, { code: 'amount', fields: ['credit'] }]
+			});
+		}
+	);
+
+	it('rejects empty, zero, two-sided, and unassigned lines even if the totals match', () => {
+		expect(validateVoucher([]).valid).toBe(false);
+		expect(validateVoucher([{ ...debit, credit: amount }]).valid).toBe(false);
+		const zero = { ...debit, debit: '', credit: '0' };
+		expect(validateVoucher([zero, zero]).valid).toBe(false);
+		expect(validateVoucher([debit, credit, zero])).toMatchObject({
+			valid: false, issues: [null, null, { code: 'empty' }]
+		});
+		expect(validateVoucher([{ ...debit, account: '  ' }, credit])).toMatchObject({
+			valid: false, issues: [{ code: 'missing' }, null]
+		});
+		expect(validateVoucher([{ ...debit, credit: '1' }, { ...credit, debit: '1' }]))
+			.toMatchObject({ valid: false, issues: [{ code: 'both' }, { code: 'both' }] });
+	});
+});
+
+describe('posted voucher reversals', () => {
+	it('negates amounts in place by column for red storno, without changing the source', () => {
+		const preview = previewReversal(posted, 'red-storno');
+		expect(preview).toEqual({
+			method: 'red-storno', originalReference: posted.reference,
+			lines: [
+				{ account: debit.account, debit: '-' + amount, credit: '0' },
+				{ account: credit.account, debit: '0', credit: '-' + amount }
+			],
+			totals: { debit: -9007199254740993n, credit: -9007199254740993n }
+		});
+		expect(validateVoucher(preview?.lines ?? []).valid).toBe(false);
+		expect(debit.credit).toBe('');
+	});
+
+	it('swaps sides for a credit note and preserves account order', () => {
+		expect(previewReversal(posted, 'credit-note')).toEqual({
+			method: 'credit-note', originalReference: posted.reference,
+			lines: [
+				{ account: debit.account, debit: '0', credit: amount },
+				{ account: credit.account, debit: amount, credit: '0' }
+			],
+			totals: { debit: 9007199254740993n, credit: 9007199254740993n }
+		});
+	});
+
+	it('does not reverse a draft or an invalid posting', () => {
+		expect(previewReversal({ ...posted, status: 'draft' }, 'red-storno')).toBeNull();
+		expect(previewReversal({ ...posted, lines: [debit] }, 'credit-note')).toBeNull();
+		expect(previewReversal({
+			...posted, lines: [debit, { ...credit, credit: '-1' }]
+		}, 'red-storno')).toBeNull();
+	});
+});
