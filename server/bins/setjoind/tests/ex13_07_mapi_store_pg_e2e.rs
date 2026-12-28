@@ -31,7 +31,7 @@ use setjoin_http_wire::{
 use sha2::{Digest, Sha256};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, NoTls, Transaction};
+use tokio_postgres::{Client, NoTls};
 
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const DN: &str = "/o=Store";
@@ -45,8 +45,9 @@ const CONTENTS: &[u8] = &[RopCode::GetContentsTable as u8, LOGON, 0, 1, 0];
 
 struct PgStore {
     app: Mutex<Client>,
-    worker: Mutex<Client>,
+    worker: Arc<Mutex<Client>>,
     submission: submit::MapiSubmitMessageAdapter,
+    address: String,
     recipient: String,
     digest: String,
     bytes: Mutex<Vec<u8>>,
@@ -60,28 +61,31 @@ impl ems::MailboxStore for PgStore {
         folder_id: u64,
         operation: StoreOperation<'a>,
     ) -> BoxFuture<'a, Result<StoreReply, StatusCode>> {
-        // Only the cross-mailbox submission reducer requires the worker.
-        let sending = matches!(operation, StoreOperation::SubmitMessage(_));
-        let client = if sending { &self.worker } else { &self.app };
+        let tenant = scope.context.tenant_id();
+        if let StoreOperation::SubmitMessage(target) = operation {
+            return Box::pin(async move {
+                if target.folder_id() != folder_id {
+                    return Err(DENIED);
+                }
+                self.submit(principal, tenant, target, &self.address).await
+            });
+        }
         Box::pin(async move {
             let mailbox = principal.mailbox().get();
             let actor = principal.actor().get();
-            let tenant = scope.context.tenant_id();
             let folder = i64::try_from(folder_id).map_err(|_| DENIED)?;
-            let mut conn = client.lock().await;
+            let mut conn = self.app.lock().await;
             let tx = conn.transaction().await.expect("begin store operation");
-            if !sending {
-                tx.query_one(
-                    "SELECT set_config('app.current_user_id',$1::bigint::text,true),
-                            set_config('app.current_mailbox_id',$2::bigint::text,true)",
-                    &[&actor, &mailbox],
-                )
-                .await
-                .expect("bind app scope");
-            }
+            tx.query_one(
+                "SELECT set_config('app.current_user_id',$1::bigint::text,true),
+                        set_config('app.current_mailbox_id',$2::bigint::text,true)",
+                &[&actor, &mailbox],
+            )
+            .await
+            .expect("bind app scope");
             let owner = tx
                 .query_opt(
-                    "SELECT mb.domain_id, mb.id, t.id, mb.email, t.name
+                    "SELECT mb.domain_id, mb.id, t.id, t.name
                    FROM mailboxes mb JOIN tags t ON t.mailbox_id=mb.id
                    JOIN users u ON u.id=mb.user_id AND u.enabled
                   WHERE mb.id=$1 AND mb.user_id=$2 AND mb.domain_id=$3 AND t.id=$4
@@ -99,12 +103,7 @@ impl ems::MailboxStore for PgStore {
                 data,
             };
             let data = match operation {
-                StoreOperation::SubmitMessage(target) => {
-                    return self
-                        .submit(tx, principal, tenant, target, owner.get(3))
-                        .await
-                        .map(reply);
-                }
+                StoreOperation::SubmitMessage(_) => unreachable!("handled before app transaction"),
                 StoreOperation::OpenFolder => StoreData::Folder { has_rules: false },
                 StoreOperation::GetContentsTable { binding, .. } => {
                     let values: Vec<_> = tx
@@ -163,7 +162,7 @@ impl ems::MailboxStore for PgStore {
                         recipient_count: u16::try_from(row.get::<_, i32>(2)).expect("count"),
                     }
                 }
-                StoreOperation::CreateMessage { .. } if owner.get::<_, String>(4) == "Drafts" => {
+                StoreOperation::CreateMessage { .. } if owner.get::<_, String>(3) == "Drafts" => {
                     let size = self.bytes.lock().await.len();
                     let create = json!({"draft": {
                         "mailboxIds": { (folder.to_string()): true },
@@ -199,46 +198,67 @@ impl ems::MailboxStore for PgStore {
 }
 
 impl PgStore {
-    async fn submit(
-        &self,
-        tx: Transaction<'_>,
-        principal: &MailboxPrincipal,
+    async fn submit<'a>(
+        &'a self,
+        principal: &'a MailboxPrincipal,
         tenant: i64,
         target: submit::SubmitTarget,
-        address: &str,
-    ) -> Result<StoreData, StatusCode> {
+        address: &'a str,
+    ) -> Result<StoreReply, StatusCode> {
         let mailbox = principal.mailbox().get();
         let actor = principal.actor().get();
         let folder = i64::try_from(target.folder_id()).map_err(|_| DENIED)?;
         let mid = i64::try_from(target.message_id()).map_err(|_| DENIED)?;
-        // Keep the exact draft and its attachment locked through the reducer.
-        let row = tx.query_opt(
-            "SELECT m.folder_id, m.id, m.from_addr, m.to_addrs #>> '{0,email}', m.raw_ref,
-                    a.filename, decode(a.blob_sha256,'hex'), substr(sha256(convert_to(m.message_id,'UTF8')),1,16),
-                    mail_submit_identity($4,m.mailbox_id,m.from_addr,'owner',false)::text,
-                    mail_source_fingerprint(m.mailbox_id,m.id,m.received_at)
-               FROM messages m JOIN message_attachments a
-                 ON (a.message_id,a.received_at)=(m.id,m.received_at)
-              WHERE m.mailbox_id=$1 AND m.folder_id=$2 AND m.id=$3 AND m.is_draft AND NOT m.is_deleted
-              FOR UPDATE OF m FOR SHARE OF a",
-            &[&mailbox, &folder, &mid, &actor],
-        ).await.expect("resolve submission").ok_or(DENIED)?;
-        let bytes = self.bytes.lock().await;
-        let files = [wire::StagedAttachment {
-            filename: row.get(5),
-            content: &bytes,
-            sha256: row.get::<_, &[u8]>(6).try_into().expect("SHA-256"),
-        }];
-        let to = [row.get::<_, &str>(3)];
-        let raw: &str = row.get(4);
+        // Resolve the live owner and draft in one statement, then release the worker.
+        let row = {
+            let conn = self.worker.lock().await;
+            conn.query_opt(
+                "SELECT m.folder_id, m.id, m.from_addr, m.to_addrs #>> '{0,email}', m.raw_ref,
+                        a.filename, decode(a.blob_sha256,'hex'),
+                        substr(sha256(convert_to(m.message_id,'UTF8')),1,16),
+                        mail_submit_identity($4,m.mailbox_id,m.from_addr,'owner',false)::text,
+                        mail_source_fingerprint(m.mailbox_id,m.id,m.received_at),
+                        mb.domain_id, mb.id
+                   FROM messages m JOIN message_attachments a
+                     ON (a.message_id,a.received_at)=(m.id,m.received_at)
+                   JOIN mailboxes mb ON mb.id=m.mailbox_id
+                   JOIN tags t ON t.mailbox_id=mb.id AND t.id=m.folder_id
+                   JOIN users u ON u.id=mb.user_id AND u.enabled
+                  WHERE m.mailbox_id=$1 AND m.folder_id=$2 AND m.id=$3
+                    AND m.is_draft AND NOT m.is_deleted
+                    AND mb.user_id=$4 AND mb.domain_id=$5 AND mb.email=$6
+                    AND mb.enabled AND mailbox_lifecycle_access_allowed(mb.id)",
+                &[&mailbox, &folder, &mid, &actor, &tenant, &address],
+            )
+            .await
+            .expect("resolve submission")
+            .ok_or(DENIED)?
+        };
+        let folder_id = row.get::<_, i64>(0) as u64;
+        let mid: i64 = row.get(1);
+        let from_addr: String = row.get(2);
+        let to_addr: String = row.get(3);
+        let raw: String = row.get(4);
+        let filename: String = row.get(5);
+        let sha256 = row.get::<_, &[u8]>(6).try_into().expect("SHA-256");
+        let stage_key = row.get::<_, &[u8]>(7).try_into().expect("stage key");
         let authority: Value = serde_json::from_str(row.get(8)).expect("sender authority");
-        let source: &str = row.get(9);
-        let snapshot = submit::StoreMessage {
-            folder_id: row.get::<_, i64>(0) as u64,
-            message_id: row.get::<_, i64>(1) as u64,
+        let source: String = row.get(9);
+        let tenant_id = row.get(10);
+        let owner = MailboxId::new(row.get(11)).expect("mailbox");
+        let bytes = self.bytes.lock().await.clone();
+        let files = [wire::StagedAttachment {
+            filename: &filename,
+            content: &bytes,
+            sha256,
+        }];
+        let to = [to_addr.as_str()];
+        let snapshot: submit::StoreMessage<'_> = submit::StoreMessage {
+            folder_id,
+            message_id: mid as u64,
             resolved: submit::ResolvedMessage {
                 key: submit::IdempotencyKey {
-                    id: row.get::<_, &[u8]>(7).try_into().expect("stage key"),
+                    id: stage_key,
                     scope: submit::SubmissionScope {
                         tenant_id: tenant,
                         actor_id: actor,
@@ -248,7 +268,7 @@ impl PgStore {
                 message: wire::Message {
                     represented_mailbox_id: mailbox,
                     mode: wire::SendMode::Owner,
-                    from: row.get(2),
+                    from: &from_addr,
                     sender: None,
                     to: &to,
                     cc: &[],
@@ -282,35 +302,20 @@ impl PgStore {
                 },
             },
         };
+        let worker = Arc::clone(&self.worker);
+        let raw_owned = raw.clone();
+        let source_owned = source.clone();
+        let authority_owned = authority.clone();
+        let address_owned = address.to_owned();
         let confirmed = self
-            .call_submit(
-                tx, principal, target, snapshot, mailbox, mid, raw, authority, source,
-            )
-            .await?;
-        Ok(StoreData::Submitted(confirmed))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn call_submit<'a>(
-        &self,
-        tx: Transaction<'_>,
-        principal: &MailboxPrincipal,
-        target: submit::SubmitTarget,
-        snapshot: submit::StoreMessage<'a>,
-        mailbox: i64,
-        mid: i64,
-        raw: &str,
-        authority: Value,
-        source: &str,
-    ) -> Result<submit::Confirmed, StatusCode> {
-        self.submission
+            .submission
             .submit_store(
                 principal,
                 target,
                 snapshot,
                 move |caps: submit::SendCapabilities,
-                      resolved: submit::ResolvedMessage<'a>,
-                      plan: wire::SubmitPlan| {
+                      resolved: submit::ResolvedMessage<'_>,
+                      plan: wire::SubmitPlan| -> BoxFuture<'static, Result<(), submit::DispatchError>> {
                     assert_eq!(plan.mode, wire::SendMode::Owner);
                     assert_eq!(plan.sent_mailbox_ids, [mailbox]);
                     assert_eq!(plan.recipient_count, 1);
@@ -319,7 +324,9 @@ impl PgStore {
                     let file = resolved.message.attachments[0];
                     // The fixture contains one ASCII text file. Supply the assembled
                     // wire in the reducer's processed-raw map, keyed by creation ID.
-                    let (headers, body) = raw.split_once("Content-Type: ").expect("draft MIME");
+                    let (headers, body) = raw_owned
+                        .split_once("Content-Type: ")
+                        .expect("draft MIME");
                     let content = STANDARD.encode(file.content);
                     let wire = format!(
                         "{headers}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=store\r\n\r\n\
@@ -328,39 +335,61 @@ impl PgStore {
                          Content-Disposition: attachment; filename=\"{}\"\r\n\r\n{content}\r\n--store--\r\n",
                         file.filename
                     );
-                    let processed = json!({"send": {
-                        "authority": authority, "source": source, "raw_ref": wire, "size": wire.len()
-                    }})
-                    .to_string();
-                    Self::commit_submission(tx, caps, mid, processed)
+                    // Only owned data enters the commit future, including the verified MIME.
+                    Box::pin(async move {
+                        let mailbox = caps.submit.mailbox().get();
+                        let actor = caps.submit.actor().get();
+                        let mut conn = worker.lock().await;
+                        let tx = conn.transaction().await.expect("begin submission");
+                        tx.query_opt(
+                            "SELECT m.id FROM messages m
+                               JOIN mailboxes mb ON mb.id=m.mailbox_id
+                               JOIN tags t ON t.mailbox_id=mb.id AND t.id=m.folder_id
+                               JOIN users u ON u.id=mb.user_id AND u.enabled
+                               JOIN message_attachments a
+                                 ON (a.message_id,a.received_at)=(m.id,m.received_at)
+                              WHERE m.mailbox_id=$1 AND m.folder_id=$2 AND m.id=$3
+                                AND m.is_draft AND NOT m.is_deleted
+                                AND mb.user_id=$4 AND mb.domain_id=$5 AND mb.email=$6
+                                AND mb.enabled AND mailbox_lifecycle_access_allowed(mb.id)
+                                AND mail_source_fingerprint(m.mailbox_id,m.id,m.received_at)=$7
+                              FOR UPDATE OF m FOR SHARE OF mb, a",
+                            &[&mailbox, &folder, &mid, &actor, &tenant, &address_owned, &source_owned],
+                        )
+                        .await
+                        .expect("re-lock submission")
+                        .ok_or(submit::DispatchError::Forbidden)?;
+                        let create = json!({"send": {"emailId": mid.to_string()}}).to_string();
+                        let processed = json!({"send": {
+                            "authority": authority_owned, "source": source_owned,
+                            "raw_ref": wire, "size": wire.len()
+                        }})
+                        .to_string();
+                        let reply = tx
+                            .query_one(
+                                "SELECT jmap_email_submission_set($1,$2,$3::text::jsonb,$4::text::jsonb,NULL)::text",
+                                &[&mailbox, &actor, &create, &processed],
+                            )
+                            .await
+                            .expect("submission reducer");
+                        let result: Value =
+                            serde_json::from_str(reply.get(0)).expect("submission result");
+                        assert_eq!(result["notCreated"], json!({}));
+                        assert_eq!(result["created"]["send"]["emailId"], mid.to_string());
+                        assert_eq!(result["created"]["send"]["heldForApproval"], false);
+                        tx.commit()
+                            .await
+                            .map_err(|_| submit::DispatchError::Unavailable)
+                    })
                 },
             )
-            .await
-    }
-
-    async fn commit_submission(
-        tx: Transaction<'_>,
-        caps: submit::SendCapabilities,
-        mid: i64,
-        processed: String,
-    ) -> Result<(), submit::DispatchError> {
-        let mailbox = caps.submit.mailbox().get();
-        let actor = caps.submit.actor().get();
-        let create = json!({"send": {"emailId": mid.to_string()}}).to_string();
-        let reply = tx
-            .query_one(
-                "SELECT jmap_email_submission_set($1,$2,$3::text::jsonb,$4::text::jsonb,NULL)::text",
-                &[&mailbox, &actor, &create, &processed],
-            )
-            .await
-            .expect("submission reducer");
-        let result: Value = serde_json::from_str(reply.get(0)).expect("submission result");
-        assert_eq!(result["notCreated"], json!({}));
-        assert_eq!(result["created"]["send"]["emailId"], mid.to_string());
-        assert_eq!(result["created"]["send"]["heldForApproval"], false);
-        tx.commit()
-            .await
-            .map_err(|_| submit::DispatchError::Unavailable)
+            .await?;
+        Ok(StoreReply {
+            tenant_id,
+            mailbox: owner,
+            folder_id,
+            data: StoreData::Submitted(confirmed),
+        })
     }
 }
 
@@ -667,13 +696,13 @@ async fn run(
             )
             .await?;
         assert_eq!(principal.mailbox().get(), sender.mailbox);
-        let drafts: i64 = owner
+        let drafts = owner
             .query_one(
-                "SELECT id FROM tags WHERE mailbox_id=$1 AND name='Drafts'",
-                &[&sender.mailbox],
+                "SELECT t.id, mb.email FROM tags t JOIN mailboxes mb ON mb.id=t.mailbox_id
+                  WHERE mb.id=$1 AND mb.user_id=$2 AND mb.domain_id=$3 AND t.name='Drafts'",
+                &[&sender.mailbox, &sender.user, &sender.domain],
             )
-            .await?
-            .get(0);
+            .await?;
         let recipient = owner
             .query_one(
                 "SELECT email FROM mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3",
@@ -698,8 +727,9 @@ async fn run(
         submission.enabled = true;
         let store = Arc::new(PgStore {
             app: Mutex::new(app),
-            worker: Mutex::new(worker),
+            worker: Arc::new(Mutex::new(worker)),
             submission,
+            address: drafts.get(1),
             recipient,
             digest: digest.clone(),
             bytes: Mutex::new(bytes),
@@ -710,7 +740,7 @@ async fn run(
             sender: &sender,
             other: &other,
             principal,
-            drafts: drafts.try_into()?,
+            drafts: drafts.get::<_, i64>(0).try_into()?,
             store,
         })
         .await
