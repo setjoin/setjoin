@@ -900,6 +900,75 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn oof_checks_mandatory_headers_before_the_generic_callback() -> Result<(), BoxError> {
+        for (name, operation) in [
+            ("GetUserOofSettings", Operation::GetUserOofSettings),
+            ("GetUserOofSettingsRequest", Operation::GetUserOofSettings),
+            ("SetUserOofSettings", Operation::SetUserOofSettings),
+            ("SetUserOofSettingsRequest", Operation::SetUserOofSettings),
+        ] {
+            let fields = if operation == Operation::SetUserOofSettings {
+                "<t:UserOofSettings><t:OofState>Disabled</t:OofState>\
+                 <t:ExternalAudience>None</t:ExternalAudience></t:UserOofSettings>"
+            } else {
+                ""
+            };
+            let request = |block: &str| {
+                format!(
+                    "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' \
+                     xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages' \
+                     xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+                     <s:Header xmlns:x='urn:ext'>{block}</s:Header><s:Body><m:{name}>\
+                     <t:Mailbox><t:Address>owner@example.test</t:Address></t:Mailbox>\
+                     {fields}</m:{name}></s:Body></s:Envelope>"
+                )
+            };
+            for block in [
+                "<x:Unknown s:mustUnderstand='1'/>",
+                "<x:Unknown s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/next'/>",
+                "<x:Unknown s:mustUnderstand='true'/>",
+                "<x:Unknown x:mustUnderstand='1'/>",
+                "<x:Unknown s:mustUnderstand='1' x:actor='urn:other'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:mustUnderstand='2'/>",
+            ] {
+                let reply = handle_authenticated(
+                    post(request(block)),
+                    &MailboxAuthority::Owner,
+                    MAILBOX_ID,
+                    &context(),
+                    REQUEST_ID,
+                    |_, _| async { panic!("rejected OOF header reached dispatch") },
+                )
+                .await;
+                assert_status(&reply, BAD);
+                assert_fault(reply, "ErrorSchemaValidation").await?;
+            }
+            for block in [
+                "<x:Optional s:mustUnderstand='0'/>",
+                "<x:Other s:actor='urn:other' s:mustUnderstand='1'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:mustUnderstand='1'/>",
+            ] {
+                let xml = request(block);
+                let reply = handle_authenticated(
+                    post(xml.clone()),
+                    &MailboxAuthority::Owner,
+                    MAILBOX_ID,
+                    &context(),
+                    REQUEST_ID,
+                    |op, body| async move {
+                        assert_eq!(operation, op);
+                        assert_eq!(body, xml.as_bytes());
+                        success(op)
+                    },
+                )
+                .await;
+                assert_status(&reply, StatusCode::OK);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn delegate_grants_are_checked_before_dispatch() -> Result<(), BoxError> {
         use setjoin_authz::principals::DelegatePermission::{
             FullAccess, ManageCalendar, Read, SendAs, SendOnBehalf,

@@ -145,6 +145,7 @@ pub enum SearchScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GetItemResult<'a> {
     Found(&'a item::ItemId),
+    Message(&'a item::ItemId),
     NotFound,
     InvalidChangeKey,
     AccessDenied,
@@ -789,7 +790,7 @@ mod read {
         let mut reply = Reply::new(Operation::GetItem);
         for (requested, result) in ids.iter().zip(results) {
             match result {
-                GetItemResult::Found(id) => {
+                GetItemResult::Found(id) | GetItemResult::Message(id) => {
                     if id.id != requested.id
                         || (requested.change_key.is_some() && id.change_key != requested.change_key)
                     {
@@ -797,7 +798,13 @@ mod read {
                     }
                     reply.message("Success", "NoError")?;
                     reply.push("<m:Items>")?;
-                    reply.item(id)?;
+                    if matches!(result, GetItemResult::Message(_)) {
+                        reply.push("<t:Message>")?;
+                        reply.id(id)?;
+                        reply.push("</t:Message>")?;
+                    } else {
+                        reply.item(id)?;
+                    }
                     reply.push("</m:Items>")?;
                 }
                 GetItemResult::NotFound => reply.message("Error", "ErrorItemNotFound")?,
@@ -1059,6 +1066,18 @@ mod tests {
         assert!(stale.contains("<m:ResponseCode>ErrorInvalidChangeKey</m:ResponseCode>"));
         assert!(!reply.contains("<m:Items>"));
         let batch = GetItemBatch::decode(xml.as_bytes()).unwrap();
+        let mixed = batch
+            .encode_response(&[GetItemResult::Message(&id), GetItemResult::Found(&other)])
+            .unwrap();
+        assert!(mixed.contains(r#"<t:Message><t:ItemId Id="aXRlbTE="/></t:Message>"#));
+        assert!(mixed.contains(r#"<t:Item><t:ItemId Id="b&amp;c" ChangeKey="v1"/></t:Item>"#));
+        assert_eq!(
+            batch.encode_response(&[
+                GetItemResult::Found(&id),
+                GetItemResult::Message(&missing_key),
+            ]),
+            Err(Error::InvalidReadResponse)
+        );
         assert_eq!(batch.ids(), [id, other]);
         assert_eq!(
             batch.encode_response(&[GetItemResult::AccessDenied, GetItemResult::InvalidChangeKey]),

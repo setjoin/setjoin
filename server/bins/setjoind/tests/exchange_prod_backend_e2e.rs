@@ -294,6 +294,14 @@ fn ews_post(client: &Client, base: &str, token: &str, xml: &str) -> RequestBuild
 }
 
 async fn ews_reply(request: RequestBuilder, status: StatusCode) -> Result<String, BoxError> {
+    operation_reply(request, status, ews_soap::Operation::GetItem).await
+}
+
+async fn operation_reply(
+    request: RequestBuilder,
+    status: StatusCode,
+    operation: ews_soap::Operation,
+) -> Result<String, BoxError> {
     let reply = request.send().await?;
     assert_eq!(reply.status(), status);
     assert_eq!(reply.headers()["content-type"], "text/xml; charset=utf-8");
@@ -301,7 +309,7 @@ async fn ews_reply(request: RequestBuilder, status: StatusCode) -> Result<String
     let xml = reply.text().await?;
     assert!(!xml.contains("private-body") && !xml.contains("oracle@example.test"));
     if status == StatusCode::OK {
-        ews_soap::validate_response(xml.as_bytes(), ews_soap::Operation::GetItem).unwrap();
+        ews_soap::validate_response(xml.as_bytes(), operation).unwrap();
     } else {
         assert!(xml.contains("<s:Fault>"));
         assert!(!xml.contains("NoError") && !xml.contains("<t:Subject>"));
@@ -349,9 +357,55 @@ async fn check_get_item(
     let post = |xml: &str| ews_post(client, base, token, xml);
     let audits = get_audits(owner, own).await?;
 
-    // The host rejects unsupported shapes. The adapter rejects expanded
-    // batches before splitting the ID list into individual audited reads.
+    // A bad trailing selector must not even audit the valid prefix. Opaque
+    // wire IDs are additionally checked as canonical integers by this host.
     for (xml, status, code) in [
+        (
+            get_item(&format!("{own_id}<t:ItemId Id='0'/>"), ""),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            get_item(&format!("{own_id}<t:ItemId Id='01'/>"), ""),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            get_item(&format!("{own_id}<t:ItemId Id='9223372036854775808'/>"), ""),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            get_item(&format!("{own_id}<t:ItemId Id='é'/>"), ""),
+            StatusCode::NOT_IMPLEMENTED,
+            "ErrorUnsupported",
+        ),
+        (
+            get_item(
+                &format!("{own_id}<t:ItemId Id='1' ChangeKey='{}'/>", "é".repeat(513)),
+                "",
+            ),
+            StatusCode::BAD_REQUEST,
+            "ErrorSchemaValidation",
+        ),
+        (
+            get_item(
+                &format!("{own_id}<t:ItemId Id='1' ChangeKey='x&#32;y'/>"),
+                "",
+            ),
+            StatusCode::BAD_REQUEST,
+            "ErrorSchemaValidation",
+        ),
+        (
+            get_item(&format!("{own_id}<t:ItemId Id='1' Other='x'/>"), ""),
+            StatusCode::BAD_REQUEST,
+            "ErrorSchemaValidation",
+        ),
+        (
+            get_item(&own_id.repeat(101), ""),
+            StatusCode::BAD_REQUEST,
+            "ErrorSchemaValidation",
+        ),
         (
             get_item("", SUBJECT),
             StatusCode::BAD_REQUEST,
@@ -400,6 +454,8 @@ async fn check_get_item(
     ] {
         let fault = ews_reply(post(&xml), status).await?;
         assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+        assert!(!fault.contains("GetItemResponseMessage"));
+        assert_eq!(get_audits(owner, own).await?, audits);
     }
     assert_eq!(get_audits(owner, own).await?, audits);
     let item = format!(r#"<t:ItemId Id="{id}" ChangeKey="{id}-{revision}"/>"#);
@@ -429,10 +485,12 @@ async fn check_get_item(
         assert!(!result.contains("<m:Items>") && !result.contains("Subject"));
     }
     let batch = get_item(&format!("{pair}{stale}"), "");
+    assert_eq!(get_audits(owner, own).await?, audits + 6);
     let xml = ews_reply(post(&batch), StatusCode::OK).await?;
+    assert_eq!(get_audits(owner, own).await?, audits + 7);
     let messages: Vec<_> = xml.split("<m:GetItemResponseMessage ").skip(1).collect();
     assert_eq!(messages.len(), 3);
-    assert!(messages[0].contains(&item));
+    assert!(messages[0].contains(&format!("<t:Message>{item}</t:Message>")));
     assert!(messages[1].contains("ErrorItemNotFound"));
     assert!(messages[2].contains("ErrorInvalidChangeKey"));
     assert!(!xml.contains("Subject"));
@@ -443,12 +501,148 @@ async fn check_get_item(
     )
     .await?;
     assert!(fault.contains("ErrorInternalServerError") && !fault.contains(&prefix));
-    // Two projected, one IdOnly, three per-item errors, three batch reads
+    // Two projected, one IdOnly, three per-item errors, one batch read
     // and the audited read whose stored subject exceeded the line limit.
-    assert_eq!(get_audits(owner, own).await?, audits + 10);
+    assert_eq!(get_audits(owner, own).await?, audits + 8);
+
+    let second = own.inbox_only;
+    let other_item = format!(r#"<t:ItemId Id="{second}" ChangeKey="{second}-{revision}"/>"#);
+    let boundary = format!("<t:ItemId Id='{id}' ChangeKey='{}'/>", "é".repeat(512));
+    for (delta, ids, expected) in [
+        (
+            9,
+            format!("{large_id}{own_id}"),
+            vec![other_item.as_str(), item.as_str()],
+        ),
+        (10, pair.clone(), vec![item.as_str(), "ErrorItemNotFound"]),
+        (
+            11,
+            format!("{stale}{foreign_id}{keyed}{foreign_id}{own_id}{boundary}"),
+            vec![
+                "ErrorInvalidChangeKey",
+                "ErrorItemNotFound",
+                item.as_str(),
+                "ErrorItemNotFound",
+                item.as_str(),
+                "ErrorInvalidChangeKey",
+            ],
+        ),
+        (12, own_id.repeat(100), vec![item.as_str(); 100]),
+    ] {
+        let xml = ews_reply(post(&get_item(&ids, "")), StatusCode::OK).await?;
+        let messages: Vec<_> = xml.split("<m:GetItemResponseMessage ").skip(1).collect();
+        assert_eq!(messages.len(), expected.len());
+        for (message, expected) in messages.iter().zip(expected) {
+            if expected.starts_with("Error") {
+                assert!(message.contains(&format!("<m:ResponseCode>{expected}</m:ResponseCode>")));
+                assert!(!message.contains("<m:Items>"));
+            } else {
+                assert!(message.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+                assert!(message.contains(&format!("<t:Message>{expected}</t:Message>")));
+            }
+        }
+        assert!(!xml.contains("Subject"));
+        assert_eq!(get_audits(owner, own).await?, audits + delta);
+    }
     assert_eq!(get_audits(owner, foreign).await?, 0);
     assert_eq!(fixture::snapshot(owner, own.mailbox).await?, before);
     Ok(projected)
+}
+
+async fn vacation_snapshot(owner: &Pg, own: &Account) -> Result<(Option<String>, i64), BoxError> {
+    let row = owner
+        .query_one(
+            "SELECT to_jsonb(v)::text,
+                (SELECT count(*) FROM mailbox_audit_log a
+                 WHERE a.mailbox_id = mb.id AND a.action = 'ews_oof_set')
+           FROM mailboxes mb LEFT JOIN vacation_settings v ON v.mailbox_id = mb.id
+          WHERE mb.id = $1 AND mb.user_id = $2",
+            &[&own.mailbox, &own.user],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+async fn check_oof_headers(
+    client: &Client,
+    base: &str,
+    token: &str,
+    owner: &Pg,
+    own: &Account,
+    address: &str,
+) -> Result<(), BoxError> {
+    use ews_soap::Operation::{GetUserOofSettings, SetUserOofSettings};
+    let post = |op: ews_soap::Operation, suffix: &str, block: &str, text: &str| {
+        let name = format!("{}{suffix}", op.name());
+        let fields = if op == SetUserOofSettings {
+            format!("<t:UserOofSettings><t:OofState>Enabled</t:OofState>\
+                <t:ExternalAudience>None</t:ExternalAudience>\
+                <t:InternalReply><t:Message>{text}</t:Message></t:InternalReply></t:UserOofSettings>")
+        } else {
+            String::new()
+        };
+        let xml = ews_xml(&format!(
+            "<m:{name}><t:Mailbox><t:Address>{address}</t:Address></t:Mailbox>{fields}</m:{name}>"
+        ))
+        .replace(
+            "<s:Body>",
+            &format!("<s:Header xmlns:x='urn:ext'>{block}</s:Header><s:Body>"),
+        );
+        ews_post(client, base, token, &xml)
+    };
+    let (_, mut audits) = vacation_snapshot(owner, own).await?;
+    for (suffix, text, header) in [
+        (
+            "Request",
+            "First reply",
+            "<t:RequestServerVersion s:mustUnderstand='1' Version='Exchange2016'/>",
+        ),
+        (
+            "",
+            "Second reply",
+            "<x:Remote s:actor='urn:other' s:mustUnderstand='1'/><x:Optional s:mustUnderstand='0'/>",
+        ),
+    ] {
+        let set = operation_reply(
+            post(SetUserOofSettings, suffix, header, text),
+            StatusCode::OK,
+            SetUserOofSettings,
+        )
+        .await?;
+        assert!(set.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+        assert!(!set.contains(text));
+        audits += 1;
+        let before = vacation_snapshot(owner, own).await?;
+        assert_eq!(before.1, audits);
+        assert!(before.0.as_deref().is_some_and(|row| row.contains(text)));
+        for op in [SetUserOofSettings, GetUserOofSettings] {
+            for invalid in [
+                "<x:Unknown s:mustUnderstand='1'/>",
+                "<x:Unknown s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/next'/>",
+                "<x:Unknown s:mustUnderstand='true'/>",
+                "<x:Unknown x:mustUnderstand='1'/>",
+            ] {
+                let fault = operation_reply(
+                    post(op, suffix, invalid, "Rejected reply"),
+                    StatusCode::BAD_REQUEST,
+                    op,
+                )
+                .await?;
+                assert!(fault.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+                assert!(!fault.contains("Rejected reply") && !fault.contains(text));
+                assert_eq!(vacation_snapshot(owner, own).await?, before);
+            }
+        }
+        let get = operation_reply(
+            post(GetUserOofSettings, suffix, header, ""),
+            StatusCode::OK,
+            GetUserOofSettings,
+        )
+        .await?;
+        assert!(get.contains(&format!("<t:Message>{text}</t:Message>")));
+        assert_eq!(vacation_snapshot(owner, own).await?, before);
+    }
+    Ok(())
 }
 
 async fn exercise(
@@ -497,6 +691,7 @@ async fn exercise(
     check_discovery(client, &disabled, &token, &address, &other, false).await?;
     check_discovery(client, base, &token, &address, &other, true).await?;
     let projected = check_get_item(client, base, &token, owner, own, foreign).await?;
+    check_oof_headers(client, base, &token, owner, own, &address).await?;
     let read_subject = || ews_post(client, base, &token, &projected);
     let audits = get_audits(owner, own).await?;
     // The disabled mount is handled by the gateway's plain 404 before

@@ -616,11 +616,19 @@ pub fn decode_request_with_buffers<'a>(
 fn decode<'a>(body: &'a [u8], replies: &'a mut [String]) -> Result<Request<'a>, Error> {
     let root = Reader::document(body, replies)?;
     let body = match root.container((SOAP, "Envelope"))? {
-        [body] => body,
-        [header, body]
+        [operation_body] => operation_body,
+        [header, operation_body]
             if header.name == (SOAP, "Header") && header.text.trim_ascii().is_empty() =>
         {
-            body
+            // Direct codec users share the gateways' targeted SOAP header,
+            // server-version and mailbox-identity rules.
+            if ews_soap::parse_envelope(body, MAX_DEPTH)
+                .map_err(Soap)?
+                .identity_override
+            {
+                return Err(InvalidRequest);
+            }
+            operation_body
         }
         _ => return Err(Soap(SoapError::InvalidEnvelope)),
     };
@@ -764,6 +772,69 @@ mod tests {
             "<m:ResponseCode>NoError</m:ResponseCode></m:ResponseMessage>\
             </m:SetUserOofSettingsResponse></s:Body></s:Envelope>"
         ));
+    }
+
+    #[test]
+    fn oof_headers_obey_soap_11_targets_and_expanded_names() {
+        use ews_soap::Operation::{GetUserOofSettings, SetUserOofSettings};
+        for (name, op) in [
+            ("GetUserOofSettings", GetUserOofSettings),
+            ("GetUserOofSettingsRequest", GetUserOofSettings),
+            ("SetUserOofSettings", SetUserOofSettings),
+            ("SetUserOofSettingsRequest", SetUserOofSettings),
+        ] {
+            let settings = if op == SetUserOofSettings {
+                "<t:UserOofSettings><t:OofState>Disabled</t:OofState>\
+                 <t:ExternalAudience>None</t:ExternalAudience></t:UserOofSettings>"
+            } else {
+                ""
+            };
+            let xml = |block: &str| {
+                envelope(
+                    &format!("<s:Header xmlns:x='urn:extension'>{block}</s:Header>"),
+                    &format!("<m:{name}>{MAILBOX}{settings}</m:{name}>"),
+                )
+            };
+            let plain = xml("");
+            let expected = parse(&plain).unwrap();
+            for block in [
+                "<t:MailboxCulture>en-US</t:MailboxCulture>",
+                "<x:Optional s:mustUnderstand='0'/>",
+                "<x:Outer><x:Nested s:mustUnderstand='1'/></x:Outer>",
+                "<x:Remote s:mustUnderstand='1' s:actor='urn:another-service'/>",
+                "<t:RequestServerVersion s:mustUnderstand='1' Version='Exchange2016'/>",
+                "<t:RequestServerVersion q:mustUnderstand='1' Version='Exchange2016' \
+                 q:actor='http://schemas.xmlsoap.org/soap/actor/next' \
+                 xmlns:q='http://schemas.xmlsoap.org/soap/envelope/'/>",
+            ] {
+                let text = xml(block);
+                assert_eq!(parse(&text), Ok(expected), "{block}");
+                assert_eq!(crate::ews_dispatch::classify(text.as_bytes()), Ok(op));
+            }
+            for block in [
+                "<x:Required s:mustUnderstand='1'/>",
+                "<t:MailboxCulture s:mustUnderstand='1'>en-US</t:MailboxCulture>",
+                "<x:Required s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/>",
+                "<x:Required s:mustUnderstand='1' x:actor='urn:elsewhere'/>",
+                "<x:Required s:mustUnderstand='1' s:actor=''/>",
+                "<x:Required s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/n&#101;xt'/>",
+                "<x:Required x:mustUnderstand='1'/>",
+                "<x:Required mustUnderstand='1'/>",
+                "<x:Required s:mustUnderstand='true'/>",
+                "<x:Required s:mustUnderstand='false'/>",
+                "<x:Required s:mustUnderstand='2'/>",
+                "<x:Required s:mustUnderstand=''/>",
+                "<x:Required s:mustUnderstand=' 1'/>",
+                "<t:RequestServerVersion s:mustUnderstand='x' Version='Exchange2016'/>",
+                "<x:RequestServerVersion s:mustUnderstand='1' Version='Exchange2016'/>",
+                "<t:RequestServerVersion s:mustUnderstand='1' Version='Exchange9999'/>",
+                "<t:RequestServerVersion Version='Exchange2016'/><x:Required s:mustUnderstand='1'/>",
+            ] {
+                let text = xml(block);
+                assert!(parse(&text).is_err(), "{block}");
+                assert!(crate::ews_dispatch::classify(text.as_bytes()).is_err(), "{block}");
+            }
+        }
     }
 
     #[test]

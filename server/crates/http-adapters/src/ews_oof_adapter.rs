@@ -764,6 +764,9 @@ mod tests {
         assert_eq!(reply.status(), StatusCode::OK);
         for invalid in [
             xml.replace("Exchange2016", "Exchange9999"),
+            xml.replace(" Version=", " s:mustUnderstand='true' Version="),
+            xml.replace("<t:MailboxCulture>", "<t:MailboxCulture s:mustUnderstand='1'>"),
+            xml.replace("</s:Header>", "<t:Unknown s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/></s:Header>"),
             xml.replace("</s:Header>", "<t:ExchangeImpersonation/></s:Header>"),
             xml.replace("t:Mailbox>", "m:Mailbox>"),
             xml.replace("m:SetUserOofSettingsRequest", "t:SetUserOofSettingsRequest"),

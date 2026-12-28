@@ -2032,18 +2032,20 @@ fn item_read(op: ews_soap::Operation, bytes: &[u8]) -> Option<ItemRead> {
         }
         let mut ids = Vec::new();
         for item in target.children().filter(|n| n.is_element()) {
+            let key = item.attribute("ChangeKey");
             if !item.has_tag_name((T, "ItemId"))
-                || item.first_element_child().is_some()
+                || item.first_child().is_some()
+                || key.is_some_and(|value| {
+                    !(1..=1024).contains(&value.len())
+                        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+                })
                 || item
                     .attributes()
                     .any(|a| a.namespace().is_some() || !matches!(a.name(), "Id" | "ChangeKey"))
             {
                 return None;
             }
-            ids.push((
-                positive_id(item.attribute("Id")?)?,
-                item.attribute("ChangeKey").map(str::to_owned),
-            ));
+            ids.push((positive_id(item.attribute("Id")?)?, key.map(str::to_owned)));
         }
         if !(1..=items::MAX_BATCH_ITEMS).contains(&ids.len())
             || (shape == GetItemShape::IdAndSubject && ids.len() != 1)
@@ -2179,7 +2181,10 @@ impl GetItemShape {
         let fault =
             |code| ews_soap::response_envelope(GetItem, code, None).map_err(|_| unavailable);
         // Either 100 decimal IDs or one JSON-escaped subject plus the envelope.
-        if text.len() > 8192 || (self == Self::IdAndSubject && items.len() != 1) {
+        if text.len() > 8192
+            || !(1..=items::MAX_BATCH_ITEMS).contains(&items.len())
+            || (self == Self::IdAndSubject && items.len() != 1)
+        {
             return Err(unavailable);
         }
         let data: Value = serde_json::from_str(text).map_err(|_| unavailable)?;
@@ -2194,6 +2199,7 @@ impl GetItemShape {
                 .and_then(positive_id)
                 .ok_or(unavailable)?;
             if !items.iter().any(|(requested, _)| *requested == id)
+                || (self == Self::IdOnly && row.as_object().ok_or(unavailable)?.len() != 1)
                 || found.insert(id, row).is_some()
             {
                 return Err(unavailable);
@@ -2211,21 +2217,33 @@ impl GetItemShape {
         }
         let mut messages = String::new();
         for (id, key) in items {
-            let Some(row) = found.get(id) else {
-                return fault("ErrorItemNotFound");
+            // The reducer returns one row per found ID, in storage order.
+            // Resolve each input separately against that single revision.
+            let error = match found.get(id) {
+                None => "ErrorItemNotFound",
+                Some(_)
+                    if key
+                        .as_ref()
+                        .is_some_and(|key| key != &format!("{id}-{revision}")) =>
+                {
+                    "ErrorInvalidChangeKey"
+                }
+                Some(row) => {
+                    let message = message_xml(*id, revision, self.subject(row)?);
+                    messages.push_str(&format!(
+                        r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{message}</m:Items></m:GetItemResponseMessage>"#
+                    ));
+                    continue;
+                }
             };
-            if key
-                .as_ref()
-                .is_some_and(|key| key != &format!("{id}-{revision}"))
-            {
-                return fault("ErrorInvalidChangeKey");
+            if items.len() == 1 {
+                return fault(error);
             }
-            messages.push_str(&message_xml(*id, revision, self.subject(row)?));
+            messages.push_str(&format!(
+                r#"<m:GetItemResponseMessage ResponseClass="Error"><m:ResponseCode>{error}</m:ResponseCode></m:GetItemResponseMessage>"#
+            ));
         }
-        Ok(item_response(
-            GetItem,
-            &format!("<m:Items>{messages}</m:Items>"),
-        ))
+        Ok(item_response_messages(GetItem, &messages))
     }
 }
 
@@ -2242,8 +2260,18 @@ fn item_sync_key(root: &[u8; 32], tag: i64, revision: i64) -> Option<[u8; 32]> {
 
 fn item_response(op: ews_soap::Operation, fields: &str) -> String {
     let name = op.name();
+    item_response_messages(
+        op,
+        &format!(
+            r#"<m:{name}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>{fields}</m:{name}ResponseMessage>"#
+        ),
+    )
+}
+
+fn item_response_messages(op: ews_soap::Operation, messages: &str) -> String {
+    let name = op.name();
     format!(
-        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:{name}Response><m:ResponseMessages><m:{name}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>{fields}</m:{name}ResponseMessage></m:ResponseMessages></m:{name}Response></s:Body></s:Envelope>"#
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body><m:{name}Response><m:ResponseMessages>{messages}</m:ResponseMessages></m:{name}Response></s:Body></s:Envelope>"#
     )
 }
 
@@ -2410,6 +2438,10 @@ impl EwsHost for AccountHost {
     async fn current_authority(&self, principal: &MailboxPrincipal) -> Option<AuthorityKey> {
         self.ews_backend()?;
         self.live_key(principal).await
+    }
+
+    fn supports_get_item_batch(&self) -> bool {
+        true
     }
 
     async fn read(
@@ -2920,6 +2952,52 @@ mod tests {
         let sync = soap(&format!("<m:SyncFolderItems>{shape}<m:SyncFolderId><t:FolderId Id='1'/></m:SyncFolderId><m:MaxChangesReturned>5</m:MaxChangesReturned></m:SyncFolderItems>"));
         assert!(item_read(FindItem, find.as_bytes()).is_none());
         assert!(item_read(SyncFolderItems, sync.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn get_item_batch_requires_exact_projection_and_missing_multiplicity() {
+        let items = [
+            (13, Some("13-7".into())),
+            (5, None),
+            (13, Some("13-6".into())),
+            (14, None),
+            (6, None),
+            (5, None),
+        ];
+        let render = |data: &Value| GetItemShape::IdOnly.response(3, &items, &data.to_string());
+        let valid = json!({
+            "accountId":"3", "state":"7", "list":[{"id":"14"}, {"id":"13"}],
+            "notFound":["5","6","5"]
+        });
+        let xml = render(&valid).unwrap();
+        ews_soap::validate_response(xml.as_bytes(), ews_soap::Operation::GetItem).unwrap();
+        let entries: Vec<_> = xml.split("<m:GetItemResponseMessage ").skip(1).collect();
+        assert_eq!(entries.len(), items.len());
+        for (entry, expected) in entries.iter().zip([
+            r#"<t:Message><t:ItemId Id="13" ChangeKey="13-7"/></t:Message>"#,
+            "ErrorItemNotFound",
+            "ErrorInvalidChangeKey",
+            r#"<t:Message><t:ItemId Id="14" ChangeKey="14-7"/></t:Message>"#,
+            "ErrorItemNotFound",
+            "ErrorItemNotFound",
+        ]) {
+            assert!(entry.contains(expected));
+        }
+        for (field, value) in [
+            ("accountId", json!("4")),
+            ("state", json!(null)),
+            ("list", json!([{"id":"13"},{"id":"14"},{"id":"14"}])),
+            ("list", json!([{"id":"13"},{"id":"14","subject":"hidden"}])),
+            ("list", json!([{"id":"13"},{"id":"14"},{"id":"15"}])),
+            ("notFound", json!(null)),
+            ("notFound", json!(["5", "6"])),
+            ("notFound", json!(["5", "5", "6"])),
+            ("notFound", json!(["5", "6", "5", "13"])),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            assert_eq!(render(&bad), Err(StatusCode::SERVICE_UNAVAILABLE));
+        }
     }
 
     #[test]

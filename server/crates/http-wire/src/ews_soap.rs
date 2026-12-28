@@ -180,6 +180,7 @@ struct StartTag<'a> {
     local: &'a str,
     empty: bool,
     version: Option<&'a str>,
+    valid_oof_header: bool,
 }
 
 struct Reader<'a> {
@@ -210,6 +211,7 @@ impl<'a> Reader<'a> {
         let mut body = false;
         let mut request_version = None;
         let mut duplicate_version = false;
+        let mut valid_oof_headers = true;
         let mut impersonation = false;
         let mut operation = None;
         let mut has_response_code = false;
@@ -229,7 +231,11 @@ impl<'a> Reader<'a> {
                     local,
                     empty,
                     version,
+                    valid_oof_header,
                 } = self.start_tag()?;
+                if !body && self.stack.len() == 3 {
+                    valid_oof_headers &= valid_oof_header;
+                }
                 self.identity_override |= identity_selector(local);
                 match (self.stack.len(), ns, local) {
                     (1, SOAP, "Envelope") => {}
@@ -277,6 +283,14 @@ impl<'a> Reader<'a> {
                     return Err(SoapError::InvalidXml);
                 }
                 let local = operation.ok_or(SoapError::InvalidEnvelope)?;
+                if !valid_oof_headers
+                    && matches!(
+                        Operation::from_element(local),
+                        Ok(Operation::GetUserOofSettings | Operation::SetUserOofSettings)
+                    )
+                {
+                    return Err(SoapError::InvalidEnvelope);
+                }
                 if let Some(schema) = request_version {
                     // Mailbox dispatch rejects identity overrides outright. The
                     // impersonation profile owns duplicate-header errors there.
@@ -337,7 +351,7 @@ impl<'a> Reader<'a> {
                 if key == "Version" {
                     version = Some(value);
                 }
-                attributes.push(key);
+                attributes.push((key, value));
                 continue;
             };
             if prefix == "xmlns"
@@ -357,7 +371,10 @@ impl<'a> Reader<'a> {
         self.stack.push(tag);
         let (ns, local) = self.expand(name)?;
         let mut seen = BTreeSet::new();
-        for key in attributes {
+        let mut valid_oof_header = true;
+        let mut mandatory = false;
+        let mut targeted = true;
+        for (key, value) in attributes {
             let expanded = if key.contains(':') {
                 self.expand(key)?
             } else {
@@ -370,12 +387,32 @@ impl<'a> Reader<'a> {
             if local == "RequestServerVersion" && expanded.1 == "Version" && key != "Version" {
                 return Err(SoapError::InvalidServerVersion);
             }
+            // SOAP 1.1 controls apply to immediate Header children. A
+            // different namespace must not disguise a required local block.
+            match (expanded, value) {
+                ((SOAP, "mustUnderstand"), "1") => mandatory = true,
+                ((SOAP, "mustUnderstand"), "0") => {}
+                ((SOAP, "actor"), actor)
+                    if !actor.is_empty()
+                        && !actor
+                            .chars()
+                            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '&') =>
+                {
+                    targeted = actor == "http://schemas.xmlsoap.org/soap/actor/next";
+                }
+                ((_, "actor" | "mustUnderstand"), _) => valid_oof_header = false,
+                _ => {}
+            }
+        }
+        if mandatory && targeted && (ns, local) != (TYPES, "RequestServerVersion") {
+            valid_oof_header = false;
         }
         Ok(StartTag {
             ns,
             local,
             empty,
             version,
+            valid_oof_header,
         })
     }
 
