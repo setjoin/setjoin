@@ -262,11 +262,13 @@ impl<'p> Device<'p> {
             let Ok(ProvisionResponse::PolicyOffer(offer)) =
                 self.reads.provision(Provision::RequestPolicy)
             else {
+                self.failed = true;
                 return Err(UNAVAILABLE);
             };
             let Ok(ProvisionResponse::Provisioned(key)) =
                 self.reads.provision(Provision::AckPolicy(offer))
             else {
+                self.failed = true;
                 return Err(UNAVAILABLE);
             };
             self.read_key = Some(key);
@@ -348,7 +350,10 @@ impl<'p> Device<'p> {
             }
             other => other,
         };
-        let bytes = wire.encode().map_err(|_| UNAVAILABLE)?;
+        let Ok(bytes) = wire.encode() else {
+            self.failed = true;
+            return Err(UNAVAILABLE);
+        };
         if wire == Response::RemoteWipe {
             self.wipe_delivered = true;
         }
@@ -668,13 +673,16 @@ impl Session<'_, '_> {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
         if route == Route::Provision {
-            if let Some(key) = header? {
-                if !pending && key != self.device.last_issued {
+            if self.device.provisioner.state() == provision::State::Active {
+                if header?.is_some_and(|key| key != self.device.last_issued) {
                     return Ok(handler::response(handler::policy_status(
                         tag,
                         PolicyStatus::InvalidKey,
                     )));
                 }
+            } else {
+                // Renewal may retain the old header. The ACK body carries the temporary key.
+                let _ = header?;
             }
             let bytes = handler::read_body(&mut request, provision::MAX_PROVISION_BYTES).await?;
             if !self.device.current() {
@@ -1357,6 +1365,71 @@ mod tests {
         )
         .await?;
         store.check(&["Ping"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renewal_checks_the_ack_body_with_the_previous_active_header() -> TestResult {
+        use provision::{PolicyStatus::Applied, Request::AckPolicy, Response::Provisioned};
+        let store = Store::default();
+        let ledger = Arc::new(Ledger::new(PartnershipState::ProvisionPending, 3));
+        let mut device = ledger.reload()?;
+        for (keys, status) in [(&["02"][..], 400), (&["2", "3"], 403)] {
+            let mut req = provision_post(AckPolicy(PolicyKey(3), Applied))?;
+            for &key in keys {
+                req.headers_mut()
+                    .append(POLICY_KEY, HeaderValue::from_static(key));
+            }
+            check(
+                ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                    .await,
+                status,
+            )
+            .await?;
+        }
+        for key in [2, 3] {
+            let mut req = provision_post(AckPolicy(PolicyKey(key), Applied))?;
+            req.headers_mut()
+                .insert(POLICY_KEY, HeaderValue::from_static("2"));
+            let reply = ON
+                .handle(req, verify, Some(store.session(&mut device)))
+                .await;
+            if key == 2 {
+                assert_status(reply, (14, 5), "144").await?;
+            } else {
+                assert_eq!(
+                    provision::Response::decode(&check(reply, 200).await?),
+                    Ok(Provisioned(PolicyKey(4)))
+                );
+            }
+        }
+        // Once active, the same header is stale and must fail before body access.
+        let stale = post("Provision", "")?;
+        let reply = ON
+            .handle(unread(stale), verify, Some(store.session(&mut device)))
+            .await;
+        assert_status(reply, (14, 5), "144").await?;
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_read_provision_leaves_the_offer_pending() -> TestResult {
+        use provision::{PolicyStatus::Applied, Request::AckPolicy};
+        let store = Store::default();
+        let ledger = Arc::new(Ledger::new(PartnershipState::ProvisionPending, 1));
+        let mut device = ledger.reload()?;
+        let saved = ledger.current().map(|(_, row)| row);
+        // Force the private read adapter to refuse activation after the wire ACK.
+        device.reads.request_wipe().map_err(|e| format!("{e:?}"))?;
+        let req = provision_post(AckPolicy(PolicyKey(1), Applied))?;
+        let reply = ON
+            .handle(req, verify, Some(store.session(&mut device)))
+            .await;
+        check(reply, 503).await?;
+        assert_eq!(device.persist(), Err(UNAVAILABLE));
+        assert_eq!(ledger.current().map(|(_, row)| row), saved);
+        store.check(&[]);
         Ok(())
     }
 

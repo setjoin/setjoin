@@ -146,6 +146,37 @@ with no stale session leak. An explicit `client_observed: false`
 counts as a failed journey. Stage A performs no live probes and grants no
 release approval. The seven-journey release gate still applies.
 
+## ActiveSync partnerships (#1559)
+
+The host authenticates the device and selects its enrollment independently of
+the query. [`EasDispatchService::handle`](src/eas_dispatch.rs) requires POST
+`DeviceId` to match that binding. The legacy [`EasHandler::handle`](src/eas_handler.rs)
+uses an exclusive host-supplied snapshot and refuses requests with `DeviceId`.
+
+For durable enrollments, `PartnershipStore::current` returns the live `Binding`
+and a `Checkpoint` containing partnership state, the last issued policy key
+and the wipe delivery flag. `Device::load` checks the binding, restores the
+negotiation and evaluates current evidence. Never fall back to `Device::new`
+for a missing or revoked row. Invalidate cached devices on policy replacement
+and preserve the key issuance floor and wipe state.
+
+The dispatcher calls `Device::persist` before returning a response, including
+on policy denial or a retry-limit wipe. Call it after trusted policy changes,
+administrative wipes and wipe completion too. `PartnershipStore::commit` must
+recheck the live grant and policy and atomically compare the full binding and
+previous checkpoint before replacing the row. Return false on conflict or
+uncertain outcome. Discard the device after commit failure, failed read adapter
+activation or response encoding failure. The latter two leave the previous
+checkpoint intact. Serialize mailbox effects and response publication with
+revocation.
+
+Provision rejects duplicate or malformed `X-MS-PolicyKey` headers. Only an
+active partnership checks a supplied nonzero header against the current key.
+During renewal the header may still carry the previous key. The WBXML
+acknowledgement must carry the temporary key. A [pending wipe](../http-wire/DOX.md#activesync-remote-wipe)
+blocks Ping and Sync with HTTP 403. Provision delivers the directive and
+accepts a successful acknowledgement only after committed delivery.
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the
