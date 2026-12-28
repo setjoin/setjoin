@@ -282,6 +282,60 @@ fn warn(what: &str, error: impl std::fmt::Display) {
     eprintln!("meet worker: {what}: {error}");
 }
 
+fn recording_filename(title: &str, started: &jiff::Zoned, id: i64) -> String {
+    const PREFIX: &str = "Recording \u{2014} ";
+    const MAX_NAME_CHARS: usize = 255;
+    let suffix = format!(
+        " \u{2014} {} (#{id}).mp4",
+        started.strftime("%Y-%m-%d %H:%M")
+    );
+    // Match Drive's character limit while reserving the entire recording suffix.
+    let title_limit = MAX_NAME_CHARS - PREFIX.chars().count() - suffix.chars().count();
+    let mut name = String::from(PREFIX);
+    name.extend(
+        title
+            .chars()
+            .take(title_limit)
+            .map(|c| if c == '/' { '-' } else { c }),
+    );
+    name.push_str(&suffix);
+    name
+}
+
+#[derive(Default)]
+struct BreakoutPresence {
+    rooms_by_identity: HashMap<String, Vec<String>>,
+    incomplete: bool,
+}
+
+impl BreakoutPresence {
+    fn observe(&mut self, room: &str, participants: Result<Vec<String>, ()>) {
+        match participants {
+            Ok(ids) => {
+                for id in ids {
+                    self.rooms_by_identity
+                        .entry(id)
+                        .or_default()
+                        .push(room.to_owned());
+                }
+            }
+            Err(()) => {
+                self.incomplete = true;
+                warn("breakout ListParticipants failed", room);
+            }
+        }
+    }
+
+    // A sighting always counts. Only a complete sweep can confirm an empty room list.
+    fn rooms_for(&self, identity: &str) -> Option<&[String]> {
+        match self.rooms_by_identity.get(identity) {
+            Some(rooms) => Some(rooms),
+            None if self.incomplete => None,
+            None => Some(&[]),
+        }
+    }
+}
+
 impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     pub fn new(db: DB, livekit: LiveKit, store: Option<S>) -> Self {
         Self {
@@ -557,10 +611,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         let started = jiff::Timestamp::from_microsecond(started_micros)
             .map_err(|_| "bad start time")?
             .to_zoned(jiff::tz::TimeZone::system());
-        let name = format!(
-            "Recording \u{2014} {title} \u{2014} {} (#{id}).mp4",
-            started.strftime("%Y-%m-%d %H:%M")
-        );
+        let name = recording_filename(title, &started, id);
         let whole_hex = hex(&whole.finalize());
         self.db
             .ingest_drive_version(
@@ -720,39 +771,31 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                 .push(r.room_name.clone());
             room_by_id.insert(r.id, r.room_name.clone());
         }
-        let mut presence: HashMap<i64, HashMap<String, Vec<String>>> = HashMap::new();
+        let mut presence = HashMap::new();
         let mut meetings: Vec<_> = main_room.iter().collect();
         meetings.sort();
         for (meeting, main) in meetings {
-            let mut p: HashMap<String, Vec<String>> = HashMap::new();
+            let mut p = BreakoutPresence::default();
             let mut rooms = vec![main.clone()];
             rooms.extend(kids.get(meeting).cloned().unwrap_or_default());
             for room in rooms {
-                match self.livekit.list_participants(&room).await {
-                    Ok(ids) => {
-                        for id in ids {
-                            p.entry(id).or_default().push(room.clone());
-                        }
-                    }
-                    Err(()) => warn("breakout ListParticipants failed", &room),
-                }
+                p.observe(&room, self.livekit.list_participants(&room).await);
             }
             presence.insert(*meeting, p);
         }
         for a in assignments {
             let assigned = match a.breakout_id {
-                None => main_room.get(&a.meeting_id).cloned().unwrap_or_default(),
-                Some(b) => match room_by_id.get(&b) {
-                    Some(r) => r.clone(),
-                    None => continue,
-                },
+                None => main_room.get(&a.meeting_id),
+                Some(b) => room_by_id.get(&b),
+            };
+            let Some(assigned) = assigned else { continue };
+            let Some(rooms) = presence
+                .get(&a.meeting_id)
+                .and_then(|p| p.rooms_for(&a.identity))
+            else {
+                continue;
             };
             let key = format!("{}/{}", a.meeting_id, a.identity);
-            let rooms = presence
-                .get(&a.meeting_id)
-                .and_then(|p| p.get(&a.identity))
-                .cloned()
-                .unwrap_or_default();
             if rooms.is_empty() {
                 self.mark_absent_or_stamp(key, a.meeting_id, a.identity)
                     .await;
@@ -766,11 +809,11 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                 if room != assigned
                     && self
                         .livekit
-                        .remove_participant(&room, &a.identity)
+                        .remove_participant(room, &a.identity)
                         .await
                         .is_err()
                 {
-                    warn("breakout presence-heal RemoveParticipant failed", &room);
+                    warn("breakout presence-heal RemoveParticipant failed", room);
                 }
             }
         }
@@ -936,4 +979,61 @@ fn now_secs() -> f64 {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_filename_replaces_slashes_and_preserves_valid_titles() {
+        let started = jiff::Timestamp::UNIX_EPOCH.to_zoned(jiff::tz::TimeZone::UTC);
+        assert_eq!(
+            recording_filename("Sales / Engineering", &started, 7),
+            "Recording — Sales - Engineering — 1970-01-01 00:00 (#7).mp4"
+        );
+        assert_eq!(
+            recording_filename("Standup", &started, 8),
+            "Recording — Standup — 1970-01-01 00:00 (#8).mp4"
+        );
+    }
+
+    #[test]
+    fn recording_filename_truncates_only_the_unicode_title() {
+        let started = jiff::Timestamp::UNIX_EPOCH.to_zoned(jiff::tz::TimeZone::UTC);
+        let name = recording_filename(&"会".repeat(300), &started, i64::MAX);
+        assert_eq!(name.chars().count(), 255);
+        assert!(name.starts_with("Recording — 会"));
+        assert!(name.ends_with(" — 1970-01-01 00:00 (#9223372036854775807).mp4"));
+    }
+
+    #[test]
+    fn absence_requires_successful_reads_of_main_and_all_children() {
+        for failed in ["main", "child", "sibling"] {
+            let mut presence = BreakoutPresence::default();
+            for room in ["main", "child", "sibling"] {
+                presence.observe(room, if room == failed { Err(()) } else { Ok(vec![]) });
+            }
+            assert!(presence.rooms_for("alex").is_none());
+        }
+
+        let mut complete = BreakoutPresence::default();
+        complete.observe("main", Ok(vec![]));
+        complete.observe("child", Ok(vec![]));
+        assert!(complete
+            .rooms_for("alex")
+            .is_some_and(|rooms| rooms.is_empty()));
+    }
+
+    #[test]
+    fn partial_sweep_still_reports_confirmed_presence() {
+        let mut presence = BreakoutPresence::default();
+        presence.observe("main", Err(()));
+        presence.observe("child", Ok(vec!["alex".into()]));
+        assert_eq!(
+            presence.rooms_for("alex"),
+            Some(["child".to_owned()].as_slice())
+        );
+        assert!(presence.rooms_for("blair").is_none());
+    }
 }

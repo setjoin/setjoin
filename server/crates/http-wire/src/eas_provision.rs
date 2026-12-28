@@ -25,6 +25,19 @@ const REMOTE_WIPE: u8 = 0x0c;
 const EAS_PROVISION_DOC: u8 = 0x0d;
 const TYPE: &str = "MS-EAS-Provisioning-WBXML";
 
+// MS-ASWBXML Settings tokens used by the initial Provision request.
+const SETTINGS_PAGE: u8 = 0x12;
+const SET: u8 = 0x08;
+const DEVICE_INFORMATION: u8 = 0x16;
+const MODEL: u8 = 0x17;
+const IMEI: u8 = 0x18;
+const FRIENDLY_NAME: u8 = 0x19;
+const OS: u8 = 0x1a;
+const OS_LANGUAGE: u8 = 0x1b;
+const PHONE_NUMBER: u8 = 0x1c;
+const USER_AGENT: u8 = 0x20;
+const MOBILE_OPERATOR: u8 = 0x22;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     TooLarge,
@@ -96,11 +109,75 @@ fn element<'a>(node: &'a Node<'a>, tag: u8) -> Result<&'a Element<'a>, Error> {
 }
 
 fn text<'a>(doc: &Document<'a>, node: &'a Node<'a>, tag: u8) -> Result<&'a str, Error> {
-    match element(node, tag)?.children.as_slice() {
+    scalar(doc, element(node, tag)?)
+}
+
+fn scalar<'a>(doc: &Document<'a>, field: &Element<'a>) -> Result<&'a str, Error> {
+    match field.children.as_slice() {
         [Node::Text(s)] => Ok(s),
         [Node::TableString(offset)] => doc.table_string(*offset).map_err(Error::Wire),
         _ => Err(Error::Malformed),
     }
+}
+
+// The Settings command requires an active key. Apply its inventory limits
+// here before enrollment, without treating client claims as trusted evidence.
+fn validate_device_information(doc: &Document<'_>, info: &Element<'_>) -> Result<(), Error> {
+    use crate::eas_oof_and_settings::{MAX_MODEL_BYTES, MAX_OS_BYTES, MAX_PHONE_BYTES};
+
+    let [Node::Element(set)] = info.children.as_slice() else {
+        return Err(Error::Malformed);
+    };
+    if (set.page, set.tag) != (SETTINGS_PAGE, SET) {
+        return Err(Error::Malformed);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for node in &set.children {
+        let Node::Element(field) = node else {
+            return Err(Error::Malformed);
+        };
+        if field.page != SETTINGS_PAGE || !seen.insert(field.tag) {
+            return Err(Error::Malformed);
+        }
+        let limit = match field.tag {
+            MODEL => MAX_MODEL_BYTES,
+            OS => MAX_OS_BYTES,
+            IMEI => 15,
+            FRIENDLY_NAME | USER_AGENT => 256,
+            OS_LANGUAGE => 35,
+            PHONE_NUMBER => MAX_PHONE_BYTES,
+            MOBILE_OPERATOR => 128,
+            _ => return Err(Error::Malformed),
+        };
+        let value = scalar(doc, field)?;
+        if value.is_empty()
+            || value.len() > limit
+            || value.trim() != value
+            || value.contains(|c: char| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'
+                            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
+        {
+            return Err(Error::Malformed);
+        }
+        if field.tag == IMEI && (value.len() != 15 || !value.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(Error::Malformed);
+        }
+        if field.tag == PHONE_NUMBER {
+            let digits = value.strip_prefix('+').unwrap_or(value);
+            if !(1..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::Malformed);
+            }
+        }
+    }
+    if !seen.contains(&MODEL) || !seen.contains(&OS) {
+        return Err(Error::Malformed);
+    }
+    Ok(())
 }
 
 fn policy_fields<'a>(doc: &Document<'a>, policies: &'a Node<'a>) -> Result<&'a [Node<'a>], Error> {
@@ -117,12 +194,22 @@ fn policy_fields<'a>(doc: &Document<'a>, policies: &'a Node<'a>) -> Result<&'a [
 }
 
 impl Request {
-    /// Require exactly one command. In particular, a mixed policy and wipe
-    /// message can never serve as a successful wipe acknowledgement.
+    /// Only the initial policy request may include DeviceInformation.
+    /// Policy and wipe acknowledgements must each stand alone.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let doc = decode(bytes)?;
-        let [command] = doc.root.children.as_slice() else {
-            return Err(Error::Malformed);
+        let command = match doc.root.children.as_slice() {
+            [command] => command,
+            [Node::Element(info), command] | [command, Node::Element(info)]
+                if (info.page, info.tag) == (SETTINGS_PAGE, DEVICE_INFORMATION) =>
+            {
+                if !policy_fields(&doc, command)?.is_empty() {
+                    return Err(Error::Malformed);
+                }
+                validate_device_information(&doc, info)?;
+                return Ok(Self::RequestPolicy);
+            }
+            _ => return Err(Error::Malformed),
         };
         if let Ok(wipe) = element(command, REMOTE_WIPE) {
             let [status] = wipe.children.as_slice() else {
@@ -640,6 +727,92 @@ mod tests {
             let bytes = response.encode().unwrap();
             assert_eq!(Response::decode(&bytes), Ok(response));
             assert!(Request::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn enrollment_with_device_information_negotiates_only_a_temporary_key() {
+        // Switch from Provision to Settings for DeviceInformation/Set, then back for Policies.
+        let bytes = b"\x03\x01\x6a\0\0\x0e\x45\0\x12\x56\x48\x57\x03phone\0\x01\
+                      \x5a\x03test\0\x01\x01\x01\0\x0e\x46\x47\x48\
+                      \x03MS-EAS-Provisioning-WBXML\0\x01\x01\x01\x01";
+        let request = Request::decode(bytes).unwrap();
+        assert_eq!(request, RequestPolicy);
+        let mut p = Provisioner::new(POLICY_CONFIG).unwrap();
+        let evidence = DeviceState {
+            os: Software {
+                id: "unknown",
+                ..SOFTWARE
+            },
+            ..DEVICE
+        };
+        assert_eq!(
+            p.handle(request, &evidence),
+            Ok(PolicyOffer(PolicyKey(1), DOC))
+        );
+        assert_eq!(p.state(), State::TempPolicyKey);
+        assert_eq!(p.handle(ACK, &evidence), Err(Error::Denied));
+    }
+
+    #[test]
+    fn device_information_requires_a_valid_report_and_an_initial_policy_request() {
+        fn setting(tag: u8, children: Vec<Node<'_>>) -> Node<'_> {
+            Node::Element(Element {
+                page: SETTINGS_PAGE,
+                tag,
+                children,
+            })
+        }
+        fn report(fields: Vec<Node<'_>>) -> Node<'_> {
+            setting(DEVICE_INFORMATION, vec![setting(SET, fields)])
+        }
+        let model = setting(MODEL, vec![Node::Text("phone")]);
+        let os = setting(OS, vec![Node::Text("test")]);
+        let info = report(vec![
+            model.clone(),
+            os.clone(),
+            setting(USER_AGENT, vec![Node::Text("agent")]),
+        ]);
+        let policy = policies(vec![value(POLICY_TYPE, TYPE)]);
+        let ack = policies(vec![
+            value(POLICY_TYPE, TYPE),
+            value(POLICY_KEY, "1"),
+            value(STATUS, "1"),
+        ]);
+        let wipe = node(REMOTE_WIPE, vec![value(STATUS, "1")]);
+        let long_os = "x".repeat(crate::eas_oof_and_settings::MAX_OS_BYTES + 1);
+        let oversized = setting(OS, vec![Node::Text(&long_os)]);
+        assert_eq!(
+            Request::decode(&encode(vec![policy.clone(), info.clone()]).unwrap()),
+            Ok(RequestPolicy)
+        );
+        for children in [
+            vec![info.clone()],
+            vec![info.clone(), info.clone(), policy.clone()],
+            vec![info.clone(), ack],
+            vec![wipe, info],
+            vec![setting(DEVICE_INFORMATION, vec![]), policy.clone()],
+            vec![report(vec![model.clone()]), policy.clone()],
+            vec![report(vec![os.clone()]), policy.clone()],
+            vec![report(vec![model.clone(), oversized]), policy.clone()],
+        ] {
+            assert_eq!(
+                Request::decode(&encode(children).unwrap()),
+                Err(Error::Malformed)
+            );
+        }
+        for bad in [
+            model.clone(),
+            value(USER_AGENT, "wrong page"),
+            setting(USER_AGENT, vec![Node::Opaque(b"agent")]),
+            setting(FRIENDLY_NAME, vec![Node::Text("a\u{202e}b")]),
+            setting(IMEI, vec![Node::Text("short")]),
+            setting(PHONE_NUMBER, vec![Node::Text("+")]),
+            setting(0x21, vec![Node::Text("1")]),
+        ] {
+            let info = report(vec![model.clone(), os.clone(), bad]);
+            let bytes = encode(vec![info, policy.clone()]).unwrap();
+            assert_eq!(Request::decode(&bytes), Err(Error::Malformed));
         }
     }
 

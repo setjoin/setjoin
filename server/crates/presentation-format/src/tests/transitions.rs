@@ -544,7 +544,7 @@ fn unknown_morph_and_alternate_content_are_preserved_verbatim() {
         Some(parsed)
     );
 
-    // `<mc:AlternateContent>` wrapping `<p14:reveal>` + `<p:fade>` fallback.
+    // Playback uses the supported reveal even though the fallback differs.
     let alt_xml = format!(
         "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition spd=\"slow\" advClick=\"0\" advTm=\"2500\" p14:dur=\"900\"><p14:reveal dir=\"r\" thruBlk=\"1\"/></p:transition></mc:Choice><mc:Fallback><p:transition spd=\"slow\"><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
     );
@@ -554,12 +554,17 @@ fn unknown_morph_and_alternate_content_are_preserved_verbatim() {
         .slide_transition(SlideId(256))
         .expect("read")
         .expect("alt transition");
-    assert!(alt_trans.is_unknown());
-    assert_eq!(alt_trans.speed, Some(TransitionSpeed::Slow));
-    assert_eq!(alt_trans.duration_ms, Some(900));
-    assert!(!alt_trans.advance_on_click);
-    assert_eq!(alt_trans.advance_after_ms, Some(2_500));
-    assert_eq!(alt_trans.to_xml().expect("verbatim"), alt_xml);
+    assert_eq!(
+        alt_trans,
+        SlideTransition::new(TransitionEffect::Reveal {
+            dir: RevealDirection::Right,
+            thru_blk: true,
+        })
+        .with_speed(TransitionSpeed::Slow)
+        .with_duration_ms(900)
+        .with_advance_on_click(false)
+        .with_advance_after_ms(2_500)
+    );
 
     // Duplicate preserves verbatim `<mc:AlternateContent>` too.
     let copy_id = alt_doc.duplicate_slide(SlideId(256)).expect("duplicate");
@@ -572,17 +577,17 @@ fn unknown_morph_and_alternate_content_are_preserved_verbatim() {
         alt_reopened.slide_transition(copy_id).expect("copy"),
         Some(alt_trans.clone())
     );
-    assert!(slide_xml(&alt_reopened, "ppt/slides/slide1.xml").contains(&alt_xml));
+    let original = slide_xml(&alt_reopened, "ppt/slides/slide1.xml");
+    assert!(original.contains(&alt_xml));
 
-    // Refuses silent overwrite/clear on `<mc:AlternateContent>`.
-    assert!(splice_slide_transition(
-        &slide_xml(&alt_reopened, "ppt/slides/slide1.xml"),
-        &SlideTransition::none(),
-        false
-    )
-    .is_err());
-    assert!(
-        remove_slide_transition(&slide_xml(&alt_reopened, "ppt/slides/slide1.xml"), false).is_err()
+    // Ordinary edits must preserve the fallback the writer cannot reproduce.
+    assert_eq!(
+        splice_slide_transition(&original, &SlideTransition::none(), false),
+        Err(TransitionError::UnknownOverwriteRefused)
+    );
+    assert_eq!(
+        remove_slide_transition(&original, false),
+        Err(TransitionError::UnknownOverwriteRefused)
     );
     assert!(matches!(
         alt_doc.apply_transition_to_all(SlideTransition::new(TransitionEffect::Fade {
@@ -590,20 +595,42 @@ fn unknown_morph_and_alternate_content_are_preserved_verbatim() {
         })),
         Err(EditError::InvalidEdit(_))
     ));
-    // Re-applying the exact same verbatim self-contained Unknown succeeds cleanly
-    // without rewriting Slide 1 or its duplicate (only slides 2, 3, 4 change).
+    // Applying the selected effect leaves both existing wrappers intact.
     let applied = alt_doc
         .apply_transition_to_all(alt_trans.clone())
-        .expect("apply exact verbatim AlternateContent to all");
+        .expect("apply reveal to all");
     assert_eq!(applied, 3);
-    assert_eq!(
-        alt_doc.slide_transition(SlideId(256)).expect("s1"),
-        Some(alt_trans.clone())
+    let saved = entries_of(&alt_doc);
+    for slide in alt_doc.snapshot().slides {
+        assert_eq!(slide.transition.as_ref(), Some(&alt_trans));
+        if slide.id == SlideId(256) || slide.id == copy_id {
+            assert_eq!(saved[&slide.part].as_slice(), original.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn unknown_choice_preserves_the_entire_wrapper_when_applied_to_all() {
+    let raw = format!(
+        r#"<mc:AlternateContent xmlns:mc="{MC_NS}">
+            <mc:Choice xmlns:p14="{P14_NS}" Requires="p14"><p:transition><p14:future/></p:transition></mc:Choice>
+            <mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback>
+        </mc:AlternateContent>"#
     );
-    assert_eq!(
-        alt_doc.slide_transition(SlideId(257)).expect("s2"),
-        Some(alt_trans)
-    );
+    let mut doc = editable(deck_with_transition_xml("ppt/slides/slide1.xml", &raw, ""));
+    let unknown = doc
+        .slide_transition(SlideId(256))
+        .expect("read")
+        .expect("transition");
+    assert!(unknown.is_unknown());
+    assert_eq!(unknown.to_xml().expect("verbatim"), raw);
+    assert_eq!(doc.apply_transition_to_all(unknown).expect("apply"), 3);
+    let reopened = editable(doc.to_bytes().expect("save"));
+    for slide in reopened.snapshot().slides {
+        let parsed = slide.transition.expect("transition");
+        assert!(parsed.is_unknown());
+        assert_eq!(parsed.to_xml().expect("verbatim"), raw);
+    }
 }
 
 #[test]
@@ -941,11 +968,21 @@ fn preview_and_actual_playback_share_exact_state_machine_and_ordering() {
     assert_eq!(click_blocked.current_slide, Some(1));
     assert!(click_blocked.audience_frames.is_empty());
 
-    // Jump to slide 0, overflow past slide 0 (1000+500=1500ms) AND slide 1
-    // (400+0=400ms) in one 2000ms tick -> residual time carries cleanly to slide 2!
+    // Slides 0 and 1 consume 1,500 ms and 400 ms, leaving 100 ms for the cut.
     let _ = controller.jump_to(0).expect("jump 0");
     let overflow = controller.tick(Duration::from_millis(2_000));
     assert_eq!(overflow.current_slide, Some(2));
+    assert_eq!(
+        controller.transition_state().status,
+        TransitionPlaybackStatus::Active {
+            slide_id: SlideId(258),
+            elapsed_ms: 100,
+            duration_ms: 500,
+            progress_per_mille: 200,
+        }
+    );
+    let finished = controller.tick(Duration::from_millis(400));
+    assert_eq!(finished.current_slide, Some(2));
     assert!(matches!(
         controller.transition_state().status,
         TransitionPlaybackStatus::Completed {
@@ -965,6 +1002,7 @@ fn preview_and_actual_playback_share_exact_state_machine_and_ordering() {
         .audience_frames
         .iter()
         .chain(overflow.audience_frames.iter())
+        .chain(finished.audience_frames.iter())
     {
         assert!(!format!("{frame:?}").contains(CANARY));
     }
