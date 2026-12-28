@@ -6,11 +6,11 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import {
 		matchesApproval, validateCycleCount,
-		type ApprovalReceipt, type ApproveAdjustment, type CycleCount, type InventoryAdjustment
+		type ApprovalReceipt, type ApproveAdjustment, type InventoryAdjustment, type StockLine
 	} from './cycleCount';
 	import { messages } from './messages';
 
-	let { count, onApprove }: { count: CycleCount; onApprove?: ApproveAdjustment } = $props();
+	let { count, onApprove }: { count: StockLine; onApprove?: ApproveAdjustment } = $props();
 
 	const uid = $props.id();
 	const copy = $derived(messages[$locale]);
@@ -32,6 +32,19 @@
 	let phase = $state<'editing' | 'reviewing' | 'pending' | 'approved' | 'unconfirmed'>('editing');
 	let status: HTMLParagraphElement;
 
+	// A restored callback starts a new review even if it is the same function as before.
+	const context = $derived({ count, onApprove });
+	let active: typeof context | null = null;
+	$effect.pre(() => {
+		active = context;
+		input = '';
+		reason = '';
+		request = null;
+		receipt = null;
+		phase = 'editing';
+		return () => { active = null; };
+	});
+
 	const result = $derived(validateCycleCount(count.expected, input, reason));
 	const delta = $derived(request?.delta ?? result.delta);
 	const variance = $derived(delta === null ? null : format.delta.format(delta));
@@ -42,7 +55,7 @@
 	});
 
 	async function review() {
-		if (phase !== 'editing' || result.kind !== 'ready') return;
+		if (active !== context || phase !== 'editing' || result.kind !== 'ready') return;
 		const { counted, delta, reason } = result;
 		request = Object.freeze({ ...count, counted, delta, reason });
 		phase = 'reviewing';
@@ -59,14 +72,16 @@
 	}
 
 	async function approve() {
-		if (phase !== 'reviewing' || !request || !onApprove) return;
+		const reviewed = context;
+		if (active !== reviewed || phase !== 'reviewing' || !request || !reviewed.onApprove) return;
 		const adjustment = request;
-		const submit = onApprove;
+		const submit = reviewed.onApprove;
 		phase = 'pending';
 		status.focus();
 		try {
 			const response = await submit(adjustment);
-			if (submit === onApprove && matchesApproval(adjustment, response)) {
+			if (active !== reviewed) return;
+			if (matchesApproval(adjustment, response)) {
 				receipt = { ...response };
 				phase = 'approved';
 			} else {
@@ -74,7 +89,7 @@
 			}
 		} catch {
 			// An interrupted response cannot tell us whether the adjustment was committed.
-			phase = 'unconfirmed';
+			if (active === reviewed) phase = 'unconfirmed';
 		}
 	}
 </script>

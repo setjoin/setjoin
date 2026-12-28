@@ -4,10 +4,12 @@ import {
 	type ApprovalReceipt, type CycleCount, type InventoryAdjustment
 } from './cycleCount';
 
-const count: CycleCount = {
+const access = { revoked: false, activeCompanyId: 'Company A', identityKey: 'Session A' } as const;
+const stock = {
 	countId: 'CC-7', warehouse: 'WH-2', bin: 'B-12', sku: 'P-4',
 	asOf: '2026-05-10T23:55:00Z', expected: 12
 };
+const count: CycleCount = { ...stock, companyId: access.activeCompanyId, identityKey: access.identityKey };
 
 describe('cycle count variance', () => {
 	it('keeps missing input distinct from an empty bin and a match', () => {
@@ -39,25 +41,37 @@ describe('cycle count variance', () => {
 	);
 
 	it.each([-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])('rejects invalid stock %s', expected => {
-		expect(stockSnapshot({ ...count, expected })).toBeNull();
+		expect(stockSnapshot({ ...count, expected }, access)).toBeNull();
 		expect(validateCycleCount(expected, '1', 'Recount').kind).toBe('invalidCount');
 	});
 });
 
 describe('stock and audit evidence', () => {
-	const request: InventoryAdjustment = { ...count, counted: 11, delta: -1, reason: 'Damaged' };
+	const request: InventoryAdjustment = { ...stock, counted: 11, delta: -1, reason: 'Damaged' };
 	const receipt: ApprovalReceipt = {
 		...request, auditId: 'ADJ-3', approvedBy: 'Reviewer A', approvedAt: '2026-05-11T00:01:03.123Z'
 	};
 
 	it('projects only the stock fields and rejects an incomplete or ambiguous snapshot', () => {
-		expect(stockSnapshot(receipt)).toEqual(count);
-		expect(stockSnapshot(null)).toBeNull();
+		const withReceipt = { ...count, ...receipt };
+		expect(stockSnapshot(withReceipt, access)).toEqual(stock);
+		expect(stockSnapshot(null, access)).toBeNull();
 		for (const change of [
 			{ countId: '' }, { warehouse: ' ' }, { bin: '' }, { sku: '' },
 			{ asOf: '2026-02-30T00:00:00Z' }, { asOf: '2026-05-10T23:55:00' }
 		]) {
-			expect(stockSnapshot({ ...count, ...change })).toBeNull();
+			expect(stockSnapshot({ ...count, ...change }, access)).toBeNull();
+		}
+	});
+
+	it('requires explicit live access and matching, nonempty company and identity keys', () => {
+		expect(stockSnapshot(count, null)).toBeNull();
+		expect(stockSnapshot(count, { revoked: true })).toBeNull();
+		expect(stockSnapshot({ ...count, companyId: 'Company B' }, access)).toBeNull();
+		expect(stockSnapshot({ ...count, identityKey: 'Session B' }, access)).toBeNull();
+		for (const blank of ['', ' ', '\u200b']) {
+			expect(stockSnapshot({ ...count, companyId: blank }, { ...access, activeCompanyId: blank })).toBeNull();
+			expect(stockSnapshot({ ...count, identityKey: blank }, { ...access, identityKey: blank })).toBeNull();
 		}
 	});
 

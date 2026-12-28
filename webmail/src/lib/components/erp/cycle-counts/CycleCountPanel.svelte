@@ -3,25 +3,28 @@
 <script lang="ts">
 	import { Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
-	import { stockSnapshot, type ApproveAdjustment, type CycleCount } from './cycleCount';
+	import { stockSnapshot, type ApproveAdjustment, type CycleCount, type CycleCountAccess } from './cycleCount';
 	import { messages } from './messages';
 	import AdjustmentReview from './AdjustmentReview.svelte';
 
 	let {
 		enabled = false,
+		access = null,
 		count = null,
 		onApprove
 	}: {
 		/** Effective capability from the host. The approval service must recheck authorization. */
 		enabled?: boolean;
-		/** Replace the snapshot on count or active-company changes, even for identical stock. */
+		/** Current authenticated scope. Missing or revoked access shows only an opaque tombstone. */
+		access?: CycleCountAccess | null;
+		/** Preserve the scope of the original read across session and company changes. */
 		count?: CycleCount | null;
 		/** Omit for local review without approval authority. */
 		onApprove?: ApproveAdjustment;
 	} = $props();
 
 	const copy = $derived(messages[$locale]);
-	const snapshot = $derived(enabled === true ? stockSnapshot(count) : null);
+	const snapshot = $derived(enabled === true ? stockSnapshot(count, access) : null);
 </script>
 
 {#if enabled === true}

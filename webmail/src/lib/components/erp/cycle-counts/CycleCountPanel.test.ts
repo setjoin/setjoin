@@ -5,12 +5,14 @@ import { localeCode, setLocale } from '$lib/i18n';
 import CycleCountPanel from './CycleCountPanel.svelte';
 import type { ApprovalReceipt, ApproveAdjustment, CycleCount } from './cycleCount';
 
-const count: CycleCount = {
+const access = { revoked: false, activeCompanyId: 'Company A', identityKey: 'Session A' } as const;
+const stock = {
 	countId: 'CC-41', warehouse: 'WH-3', bin: 'C-8', sku: 'PART-12',
 	expected: 1200, asOf: '2026-04-30T23:59:00Z'
 };
-const props = { enabled: true, count };
-const adjustment = { ...count, counted: 1198, delta: -2, reason: 'Damaged packaging' };
+const count: CycleCount = { ...stock, companyId: access.activeCompanyId, identityKey: access.identityKey };
+const props = { enabled: true, access, count };
+const adjustment = { ...stock, counted: 1198, delta: -2, reason: 'Damaged packaging' };
 const receipt: ApprovalReceipt = {
 	...adjustment, auditId: 'ADJ-25', approvedBy: 'Reviewer B', approvedAt: '2026-05-01T00:01:02Z'
 };
@@ -44,6 +46,27 @@ async function review() {
 	await fireEvent.click(button('Review adjustment'));
 }
 
+function expectTombstone(container: HTMLElement) {
+	expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+	expect(container.querySelector('input, textarea, button, dl, time')).toBeNull();
+	for (const value of [
+		count.companyId, count.identityKey, count.countId, count.warehouse, count.bin, count.sku,
+		count.asOf, '1,200', '1,198', adjustment.reason, receipt.auditId, receipt.approvedBy, receipt.approvedAt
+	]) {
+		expect(container.innerHTML).not.toContain(value);
+	}
+}
+
+function expectEmptyDraft() {
+	expect(screen.getByRole('status')).toHaveTextContent('Please enter');
+	expect(screen.getByLabelText('Counted quantity')).toHaveValue('');
+	expect(button('Review adjustment')).toBeDisabled();
+	expect(screen.queryByRole('button', { name: 'Approve adjustment' })).toBeNull();
+	expect(screen.queryByText(adjustment.reason)).toBeNull();
+	expect(screen.queryByText(receipt.auditId)).toBeNull();
+	expect(screen.queryByText(receipt.approvedBy)).toBeNull();
+}
+
 describe('warehouse cycle count', () => {
 	it('renders nothing by default and drops the draft when the capability is withdrawn', async () => {
 		const { container, rerender } = render(CycleCountPanel, { props: { count } });
@@ -57,12 +80,26 @@ describe('warehouse cycle count', () => {
 		expect(screen.queryByText(adjustment.reason)).toBeNull();
 	});
 
-	it('withholds stock details and actions for an unusable snapshot', () => {
-		render(CycleCountPanel, { props: { ...props, count: { ...count, expected: -1 } } });
-		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
-		expect(screen.queryByText(count.sku)).toBeNull();
-		expect(screen.queryByRole('textbox')).toBeNull();
-		expect(screen.queryByRole('button')).toBeNull();
+	it('withholds stock details and actions without live access or a usable snapshot', async () => {
+		const { container, rerender } = render(CycleCountPanel, { props: { enabled: true, count } });
+		expectTombstone(container);
+		await rerender({ access, count: { ...count, expected: -1 } });
+		expectTombstone(container);
+	});
+
+	it.each([
+		{ ...access, activeCompanyId: 'Company B' },
+		{ ...access, identityKey: 'Session B' }
+	] as const)('hides a retained snapshot on a scope change %# and requires a fresh review', async next => {
+		const onApprove = vi.fn<ApproveAdjustment>();
+		const { container, rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
+		await review();
+		expect(button('Approve adjustment')).toBeEnabled();
+		await rerender({ access: next });
+		expectTombstone(container);
+		await rerender({ count: { ...count, companyId: next.activeCompanyId, identityKey: next.identityKey } });
+		expectEmptyDraft();
+		expect(onApprove).not.toHaveBeenCalled();
 	});
 
 	it('announces invalid, matched, surplus and shortage states in one live region', async () => {
@@ -150,7 +187,7 @@ describe('warehouse cycle count', () => {
 		const pending = Promise.withResolvers<ApprovalReceipt>();
 		const onApprove = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
 		const extra = { ...count, approvedBy: 'Untrusted' };
-		render(CycleCountPanel, { props: { enabled: true, count: extra, onApprove } });
+		render(CycleCountPanel, { props: { ...props, count: extra, onApprove } });
 		const status = screen.getByRole('status');
 		await review();
 		expect(onApprove).not.toHaveBeenCalled();
@@ -185,16 +222,73 @@ describe('warehouse cycle count', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
-	it('withholds a pending receipt if approval access is withdrawn', async () => {
+	it('clears both draft fields when approval capability changes', async () => {
+		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove: vi.fn<ApproveAdjustment>() } });
+		await enter('Counted quantity', '1198');
+		await enter('Reason for adjustment', adjustment.reason);
+		await rerender({ onApprove: vi.fn<ApproveAdjustment>() });
+		expectEmptyDraft();
+		await enter('Counted quantity', '1198');
+		expect(screen.getByLabelText('Reason for adjustment')).toHaveValue('');
+	});
+
+	it.each(['preview', 'approval'])('requires fresh review when replacing %s authority', async mode => {
+		const original = vi.fn<ApproveAdjustment>();
+		const replacement = vi.fn<ApproveAdjustment>().mockResolvedValue(receipt);
+		const onApprove = mode === 'preview' ? undefined : original;
+		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
+		await review();
+		await rerender({ onApprove: replacement });
+		expectEmptyDraft();
+		expect(original).not.toHaveBeenCalled();
+		expect(replacement).not.toHaveBeenCalled();
+		await review();
+		await fireEvent.click(button('Approve adjustment'));
+		expect(replacement).toHaveBeenCalledExactlyOnceWith(adjustment);
+		expect(screen.getByText(receipt.auditId)).toBeVisible();
+	});
+
+	it('discards a confirmed receipt when approval authority is withdrawn or replaced', async () => {
+		const onApprove = vi.fn<ApproveAdjustment>().mockResolvedValue(receipt);
+		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
+		for (const next of [vi.fn<ApproveAdjustment>().mockResolvedValue(receipt), undefined]) {
+			await review();
+			await fireEvent.click(button('Approve adjustment'));
+			expect(screen.getByText(receipt.auditId)).toBeVisible();
+			await rerender({ onApprove: next });
+			expectEmptyDraft();
+		}
+	});
+
+	it('replaces confirmed stock and audit details with an opaque tombstone on revocation', async () => {
+		const onApprove = vi.fn<ApproveAdjustment>().mockResolvedValue(receipt);
+		const { container, rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
+		await review();
+		await fireEvent.click(button('Approve adjustment'));
+		expect(screen.getByText(receipt.approvedBy)).toBeVisible();
+		// Revocation wins even when the host retains matching scope fields.
+		const revoked = { ...access, revoked: true } as const;
+		await rerender({ access: revoked });
+		expectTombstone(container);
+		await rerender({ access: { ...access, identityKey: 'Renewed session' } });
+		expectTombstone(container);
+	});
+
+	it.each(['success', 'failure'])('ignores late %s after withdrawing and restoring approval', async outcome => {
 		const pending = Promise.withResolvers<ApprovalReceipt>();
 		const onApprove = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
 		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
 		await review();
 		await fireEvent.click(button('Approve adjustment'));
 		await rerender({ onApprove: undefined });
-		pending.resolve(receipt);
+		expectEmptyDraft();
+		await rerender({ onApprove });
+		await review();
+		if (outcome === 'success') pending.resolve(receipt);
+		else pending.reject(new Error('Interrupted'));
 		await tick();
-		expect(screen.getByRole('status')).toHaveTextContent('could not be verified');
+		expect(button('Approve adjustment')).toBeEnabled();
+		expect(onApprove).toHaveBeenCalledTimes(1);
 		expect(screen.queryByText(receipt.approvedBy)).toBeNull();
 	});
 

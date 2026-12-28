@@ -1,5 +1,9 @@
-/** One whole-unit stock line from the host's active company. */
-export interface CycleCount {
+/** Live session access, independent of any retained stock. Rotate identityKey on re-grant. */
+export type CycleCountAccess =
+	| { readonly revoked: true }
+	| { readonly revoked: false; readonly activeCompanyId: string; readonly identityKey: string };
+
+export interface StockLine {
 	readonly countId: string;
 	readonly warehouse: string;
 	readonly bin: string;
@@ -8,7 +12,13 @@ export interface CycleCount {
 	readonly expected: number;
 }
 
-export interface InventoryAdjustment extends CycleCount {
+/** Bind the stock to the company and tenant-scoped session identity at read time. */
+export interface CycleCount extends StockLine {
+	readonly companyId: string;
+	readonly identityKey: string;
+}
+
+export interface InventoryAdjustment extends StockLine {
 	readonly counted: number;
 	readonly delta: number;
 	readonly reason: string;
@@ -40,8 +50,13 @@ function isQuantity(value: number): boolean {
 }
 
 /** Project only stock fields. Never forward incidental host or identity properties. */
-export function stockSnapshot(count: CycleCount | null): CycleCount | null {
-	if (!count) return null;
+export function stockSnapshot(count: CycleCount | null, access: CycleCountAccess | null): StockLine | null {
+	if (!count || access?.revoked !== false) return null;
+	const { activeCompanyId, identityKey } = access;
+	if (!hasText(activeCompanyId) || !hasText(identityKey)
+		|| count.companyId !== activeCompanyId || count.identityKey !== identityKey) {
+		return null;
+	}
 	const { countId, warehouse, bin, sku, asOf, expected } = count;
 	if (![countId, warehouse, bin, sku].every(hasText) || !isQuantity(expected) || !isUtcInstant(asOf)) {
 		return null;
