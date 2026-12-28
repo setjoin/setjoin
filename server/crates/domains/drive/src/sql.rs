@@ -631,13 +631,35 @@ pub const UPLOAD_AUTHORITY_UNBOUND: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-// Reserve the authorized tree before taking the chunk advisory lock for promotion.
+// The lock statement's snapshot may predate a classification change. Only
+// CHUNK_BOUND_UPLOAD, issued after this statement completes, can supply the scope.
+pub const CHUNK_BOUND_TREE_LOCK: SqlContract = SqlContract {
+    id: "drive.chunk_bound_tree_lock",
+    domain: "drive",
+    sql: r#"SELECT drive_tree_lock(s.id)
+ FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id
+ JOIN drive_acl_generations g ON g.space_id=s.id
+ WHERE n.id=$3 AND n.space_id=$2 AND s.acl_mode='acl' AND g.epoch=$4
+ AND n.deleted_at IS NULL AND n.purged_at IS NULL AND NOT is_guest_account($1)
+ AND drive_runtime_has_node_capability($1,n.id,CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)"#,
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::VOID)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const CHUNK_BOUND_UPLOAD: SqlContract = SqlContract {
     id: "drive.chunk_bound_upload",
     domain: "drive",
-    sql: "SELECT CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END, drive_tree_lock(s.id) FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id JOIN drive_acl_generations g ON g.space_id=s.id WHERE n.id=$3 AND n.space_id=$2 AND s.acl_mode='acl' AND g.epoch=$4 AND drive_runtime_has_node_capability($1,n.id,CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)",
+    sql: r#"SELECT CASE WHEN s.classification='regular' THEN 'g' ELSE 's'||s.id END
+ FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id
+ JOIN drive_acl_generations g ON g.space_id=s.id
+ WHERE n.id=$3 AND n.space_id=$2 AND s.acl_mode='acl' AND g.epoch=$4
+ AND n.deleted_at IS NULL AND n.purged_at IS NULL AND NOT is_guest_account($1)
+ AND drive_runtime_has_node_capability($1,n.id,CASE WHEN n.kind='folder' THEN 'create_child' ELSE 'modify_content' END)"#,
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::VOID)],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -1646,6 +1668,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     HEAD_CHUNK,
     UPLOAD_AUTHORITY_BOUND,
     UPLOAD_AUTHORITY_UNBOUND,
+    CHUNK_BOUND_TREE_LOCK,
     CHUNK_BOUND_UPLOAD,
     CHUNK_UPLOAD_REQUIRE,
     CHUNK_ADVISORY_LOCK,
