@@ -97,14 +97,24 @@ impl ExchangeAuth<'_> {
         request: &Request<Body>,
         ctx: &RequestContext,
     ) -> Result<(i64, AuthorityKey), StatusCode> {
+        let transport = if ctx.identity.proto == "https" {
+            self.transport
+        } else {
+            Transport::PlaintextOrUnverified
+        };
+        // A challenge would invite credentials on a disallowed route or transport.
+        if self.profile.tenant_id <= 0
+            || !self.profile.tenant_enabled
+            || !self.profile.protocol_enabled
+            || self.profile.protocol != protocol
+            || transport != Transport::VerifiedTls12OrLater
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let input = AuthRequest {
             protocol,
             mechanism: mechanism(request).ok_or(StatusCode::UNAUTHORIZED)?,
-            transport: if ctx.identity.proto == "https" {
-                self.transport
-            } else {
-                Transport::PlaintextOrUnverified
-            },
+            transport,
         };
         let now = u64::try_from(jiff::Timestamp::now().as_second())
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -688,13 +698,24 @@ mod tests {
         status: StatusCode,
         evicted: bool,
     ) {
+        denied_in(&context(), protocol, request, auth, status, evicted).await;
+    }
+
+    async fn denied_in(
+        ctx: &RequestContext,
+        protocol: ExchangeProtocol,
+        request: Request<Body>,
+        auth: ExchangeAuth<'static>,
+        status: StatusCode,
+        evicted: bool,
+    ) {
         let mut host = Probe {
             protocol,
             auth: Some(auth),
             retained: true,
         };
         let reply = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL)
-            .dispatch(request, &context(), REQUEST_ID, &mut host)
+            .dispatch(request, ctx, REQUEST_ID, &mut host)
             .await;
         assert_eq!(reply.status(), status, "{protocol:?}");
         assert!(host.auth.is_none());
@@ -720,8 +741,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forbidden_routes_and_transports_never_challenge_anonymous_requests() {
+        let mut http = context();
+        http.identity.proto = "http";
+        for (uri, protocol) in EXCHANGE {
+            let req = || unread(Method::POST, uri);
+            let anonymous = || ExchangeAuth {
+                session: None,
+                live: None,
+                ..exchange_auth::bearer(protocol, 1, key(), "session")
+            };
+            denied(protocol, req(), anonymous(), StatusCode::UNAUTHORIZED, false).await;
+            denied_in(
+                &http,
+                protocol,
+                req(),
+                anonymous(),
+                StatusCode::FORBIDDEN,
+                false,
+            )
+            .await;
+            let changes: &[fn(&mut ExchangeAuth<'_>)] = &[
+                |a| a.transport = Transport::VerifiedBelowTls12,
+                |a| a.transport = Transport::PlaintextOrUnverified,
+                |a| a.profile.tenant_id = 0,
+                |a| a.profile.tenant_enabled = false,
+                |a| a.profile.protocol_enabled = false,
+                |a| a.profile.protocol = ExchangeProtocol::SmtpSubmission,
+            ];
+            for change in changes {
+                let mut auth = anonymous();
+                change(&mut auth);
+                denied(protocol, req(), auth, StatusCode::FORBIDDEN, false).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn each_surface_requires_its_own_mechanism_and_verified_tls() {
         use AuthMechanism::{BasicOverTls, NegotiateNtlm, OAuth2Bearer};
+        let mut http = context();
+        http.identity.proto = "http";
         for (uri, protocol) in EXCHANGE {
             for (header, mechanism) in [
                 ("Bearer opaque", OAuth2Bearer),
@@ -754,9 +814,23 @@ mod tests {
                     NegotiateNtlm => auth.profile.negotiate_ntlm = None,
                 }
                 denied(protocol, req(), auth, StatusCode::FORBIDDEN, false).await;
-                let mut auth = enabled();
-                auth.transport = Transport::PlaintextOrUnverified;
-                denied(protocol, req(), auth, StatusCode::FORBIDDEN, false).await;
+                for transport in [
+                    Transport::PlaintextOrUnverified,
+                    Transport::VerifiedBelowTls12,
+                ] {
+                    let mut auth = enabled();
+                    auth.transport = transport;
+                    denied(protocol, req(), auth, StatusCode::FORBIDDEN, false).await;
+                }
+                denied_in(
+                    &http,
+                    protocol,
+                    req(),
+                    enabled(),
+                    StatusCode::FORBIDDEN,
+                    false,
+                )
+                .await;
             }
         }
     }

@@ -11,7 +11,7 @@
 #[path = "support/exchange_auth.rs"]
 mod exchange_auth;
 // Same mount as exchange_se_conformance, without a server binary dependency.
-#[path = "../../../bins/setjoind/src/exchange_protocols.rs"]
+#[path = "../../../bins/setjoind/src/exchange_gateway.rs"]
 mod gateway;
 
 use std::collections::BTreeSet;

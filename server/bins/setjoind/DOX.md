@@ -64,6 +64,19 @@ each be unique and match the bound address. Only the DNS domain ignores ASCII
 case. The header-only introspection provider remains
 available to library callers and cannot authorize a mailbox from OAuth status.
 
+The [explicit gateway](src/exchange_gateway.rs) shares its admission and response
+code with the adapter conformance and GA journey tests. It accepts Bearer, Basic
+and Negotiate for provider verification. Standalone NTLM is excluded at this
+boundary. Only hosts that verify it directly can use the router's NTLM support.
+
+When mounted as an explicit provider, [ServiceExchangeHostProvider](src/exchange_service_host.rs)
+introspects one Bearer credential per request. Its backend must supply
+`ProtocolHost::exchange_auth` for the admitted service, including the original
+session ID, issuance and expiry, verified transport, trusted route policy and
+independent live session state. The gateway checks the service tenant and
+current grant and preserves the host's eviction callback. MAPI mailbox and
+NSPI requests use separate profiles. Missing evidence fails closed.
+
 Autodiscover uses the mailbox directory row and the configured `HOSTNAME` FQDN
 for HTTPS URLs. Startup checks those URLs with the Autodiscover wire validator.
 EWS and MAPI recheck the binding at dispatch. MAPI isolates

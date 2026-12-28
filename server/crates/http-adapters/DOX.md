@@ -87,7 +87,11 @@ single Authorization credential and a fresh live principal and grant.
 Apply the [identity policy](../domains/identity/DOX.md#exchange-authentication-profile-1552)
 before method disclosure, service lookup or body reads. Autodiscover, EWS,
 ActiveSync, MAPI/HTTP, NSPI and OAB each require their own mechanism listing.
-Basic also requires tenant opt-in. Route and TLS denials return 403.
+Basic also requires tenant opt-in. The router classifies both Negotiate and
+standalone NTLM for hosts that verify them. The setjoind gateway accepts only
+Negotiate for that mechanism. Check the tenant, protocol and TLS floor before
+classifying credentials. Denials at this step return 403 without
+`WWW-Authenticate`, even when Authorization is absent.
 Missing authentication, expiry, revocation and mismatched tenant, actor,
 session, mailbox or generation return 401. The host's eviction callback
 must discard the verified session's retained state on live denial.
