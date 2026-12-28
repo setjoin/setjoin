@@ -118,6 +118,7 @@
 	th:first-child { width: 44%; }
 	strong { display: block; }
 	.issue { color: var(--danger-fg); font-weight: var(--weight-semibold); }
+
 	@media (forced-colors: active) {
 		section { border-color: CanvasText; }
 		.issue { text-decoration: underline; }
