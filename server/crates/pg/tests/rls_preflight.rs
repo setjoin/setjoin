@@ -2,6 +2,7 @@
 //! - ARCH-018 scope-helper drift detection & repair before Pass 2
 //! - Worker-only SECURITY DEFINER carve-out preservation (`setjoin_app` denied)
 //! - Non-superuser `setjoin_owner` owner-safe pass (Pass 1 verify-only, zero `42501`)
+//! - Materialized view ownership repair without retaining worker schema CREATE
 //! - `pg_authid` privilege gating for non-superuser callers
 //!
 //! Runs strictly against a disposable database (`mailserver_e2e_545`) cloned
@@ -47,6 +48,20 @@ fn replace_dbname(dsn: &str, new_db: &str) -> String {
         Some(q) => format!("{}/{new_db}?{q}", &base[..slash]),
         None => format!("{}/{new_db}", &base[..slash]),
     }
+}
+
+async fn assert_contact_graph_owner(client: &tokio_postgres::Client, expected: &str) {
+    let row = client
+        .query_one(
+            "SELECT matviewowner::text, has_schema_privilege('setjoin_worker', 'public', 'CREATE')
+             FROM pg_catalog.pg_matviews
+             WHERE schemaname='public' AND matviewname='antiphish_contact_graph'",
+            &[],
+        )
+        .await
+        .expect("inspect contact graph ownership and worker schema privilege");
+    assert_eq!(row.get::<_, &str>(0), expected);
+    assert!(!row.get::<_, bool>(1), "worker retains schema CREATE");
 }
 
 #[tokio::test]
@@ -210,7 +225,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                     EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_owner', r.sig);
                   END LOOP;
                 END $$;
-                ALTER MATERIALIZED VIEW public.antiphish_contact_graph OWNER TO setjoin_worker;";
+                ALTER MATERIALIZED VIEW public.antiphish_contact_graph OWNER TO setjoin_owner;";
         super_client
             .batch_execute(&format!(
                 "{handover}
@@ -291,6 +306,8 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             locked
         };
 
+        // Pass 2 must transfer the drifted view after the helper repair grant expires.
+        assert_contact_graph_owner(&owner_client, "setjoin_owner").await;
         // Owner-safe pass: Pass 1 is verify-only (pass1_executed == false, no 42501!),
         // ARCH-018 helper repaired via apply_worker_ownership, Pass 2 grants + carve-outs succeed!
         let owner_prov = provision_roles_and_verify_client(&mut owner_client, None)
@@ -312,18 +329,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             .expect("check carve-out after owner pass")
             .get(0);
         assert!(!app_can_enqueue_after_owner);
-        let worker_has_create: bool = owner_client
-            .query_one(
-                "SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE')",
-                &[],
-            )
-            .await
-            .expect("check worker schema CREATE revoked")
-            .get(0);
-        assert!(
-            !worker_has_create,
-            "setjoin_worker must not retain CREATE on schema public after owner-safe pass"
-        );
+        assert_contact_graph_owner(&owner_client, "setjoin_worker").await;
 
         #[cfg(feature = "operator")]
         {
@@ -345,6 +351,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             assert!(locked.ledger().await.unwrap().pending.is_empty());
             locked.backup_upgrade_input().await.unwrap();
             locked.provision_and_verify().await.unwrap();
+            assert_contact_graph_owner(&owner_client, "setjoin_worker").await;
             assert_eq!(locked.backend_pid(), pid);
             owner_ledger::check_registry_admission(&locked, &super_client).await;
 

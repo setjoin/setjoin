@@ -590,10 +590,7 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
             .await
             .expect_err("progress with ewsFenceV2 without protected head must fail closed");
         assert!(
-            missing_err.to_string().contains("40001")
-                || missing_err
-                    .to_string()
-                    .contains("Missing or inconsistent protected EWS head"),
+            missing_err.ends_with("Missing or inconsistent protected EWS head (SQLSTATE 40001)"),
             "unexpected missing-head error: {missing_err}"
         );
         db.batch("ROLLBACK TO SAVEPOINT missing_ews_head; RELEASE SAVEPOINT missing_ews_head")
