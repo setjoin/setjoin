@@ -384,8 +384,7 @@
 		"width: min(30rem, 100%)"
 	],
 	"lib/components/ShareMailboxDialog.svelte": [
-		"height: 44px",
-		"min-width: 24rem"
+		"height: 44px"
 	],
 	"lib/components/SnoozePicker.svelte": [
 		"margin-top: 4px",
