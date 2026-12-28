@@ -783,7 +783,9 @@ $$ LANGUAGE sql;
 CREATE OR REPLACE FUNCTION jmap_calendar_event_set_update(
   p_mailbox_id BIGINT,
   p_updates    JSONB
-) RETURNS JSONB AS $$
+) RETURNS JSONB
+SET search_path = pg_catalog, public
+AS $$
 DECLARE
   v_id          BIGINT;
   v_patch       JSONB;
@@ -792,6 +794,8 @@ DECLARE
   v_old_state   BIGINT;
   v_new_state   BIGINT;
   v_event_cal_id BIGINT;
+  v_recurrence_override TIMESTAMPTZ;
+  v_rrule       TEXT;
   v_rrule_err   TEXT;
 BEGIN
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
@@ -811,8 +815,9 @@ BEGIN
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
   LOOP
     BEGIN
+      v_rrule := NULLIF(btrim(v_patch->>'recurrenceRule', E' \t\r\n'), '');
       IF v_patch ? 'recurrenceRule' THEN
-        v_rrule_err := validate_rrule(v_patch->>'recurrenceRule');
+        v_rrule_err := validate_rrule(v_rrule);
         IF v_rrule_err IS NOT NULL THEN
           v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
             jsonb_build_object('type', 'invalidArguments', 'description', v_rrule_err));
@@ -834,6 +839,23 @@ BEGIN
       IF v_event_cal_id IS NOT NULL THEN
         PERFORM 1 FROM calendars WHERE id = v_event_cal_id AND mailbox_id = p_mailbox_id FOR NO KEY UPDATE;
         IF FOUND THEN
+          SELECT ce.recurrence_override INTO v_recurrence_override
+          FROM calendar_events ce
+          WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id
+          FOR NO KEY UPDATE;
+
+          IF NOT FOUND THEN
+            v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+              jsonb_build_object('type', 'notFound'));
+            CONTINUE;
+          END IF;
+
+          IF v_recurrence_override IS NOT NULL AND v_rrule IS NOT NULL THEN
+            v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+              jsonb_build_object('type', 'invalidArguments', 'description', 'Detached occurrences cannot have a recurrence rule'));
+            CONTINUE;
+          END IF;
+
           UPDATE calendar_events ce SET
             title = COALESCE(v_patch->>'title', ce.title),
             description = COALESCE(v_patch->>'description', ce.description),
@@ -845,6 +867,8 @@ BEGIN
             timezone = CASE WHEN v_patch->>'timeZone' = '' THEN 'UTC'
                             ELSE COALESCE(v_patch->>'timeZone', ce.timezone) END,
             status = COALESCE(v_patch->>'status', ce.status),
+            -- Omission keeps the rule. Null and blank strings clear it.
+            rrule = CASE WHEN v_patch ? 'recurrenceRule' THEN v_rrule ELSE ce.rrule END,
             -- freeBusyStatus patch-present guard: only touch transp when the key is
             -- present (an unrelated update keeps the existing value). 'tentative' is
             -- driven by status, not transp, so it maps to OPAQUE here.
@@ -879,7 +903,9 @@ BEGIN
             updated_at = now(),
             jmap_state = ce.jmap_state + 1,
             etag = generate_etag()
-          WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id;
+          FROM calendars c
+          WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id
+            AND c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id;
 
           IF FOUND THEN
             PERFORM notify_calendar_state(p_mailbox_id, v_id, v_event_cal_id, 'event_updated');

@@ -413,16 +413,25 @@ mod tests {
         }
         for code in 1..=3 {
             b.response.user_response = code;
-            for (start, end) in [(Some(10), None), (None, Some(11)), (Some(10), Some(11))] {
+            for (start, end) in [
+                (Some(10), None),
+                (None, Some(11)),
+                (Some(10), Some(10)),
+                (Some(11), Some(10)),
+            ] {
                 b.response.proposed_start_ms = start;
                 b.response.proposed_end_ms = end;
                 assert_eq!(attempt(&mut g, &[a, b], 9), Err(Denial::InvalidRequest));
             }
         }
+        b.response.proposed_start_ms = Some(10);
+        b.response.proposed_end_ms = Some(11);
+        for code in [1, 3] {
+            b.response.user_response = code;
+            assert_eq!(attempt(&mut g, &[a, b], 9), Err(Denial::InvalidRequest));
+        }
         assert_eq!(g.last_now, 1);
         b.response.user_response = 2;
-        b.response.proposed_start_ms = None;
-        b.response.proposed_end_ms = None;
         assert_eq!(attempt(&mut g, &[a, b], 2), Ok(()));
         assert_eq!(g.last_now, 2);
     }

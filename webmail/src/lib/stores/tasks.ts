@@ -1,6 +1,6 @@
 import { derived, get, writable } from 'svelte/store';
 import { localeCode, t } from '$lib/i18n';
-import { taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
+import { jmapCall, JmapMethodError, taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
 import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { personalPrimary } from '$lib/offline/personalSession';
 import { myDayPreview, myDayScope } from '$lib/tasks/myDayPreview';
@@ -87,23 +87,75 @@ export async function fetchTasks(
 	isCurrent?: () => boolean,
 	acceptSession?: LoadTasksOptions['acceptSession']
 ): Promise<Task[]> {
-	const batch = await readTaskBatch(filter, isCurrent, acceptSession);
+	const batch = await readTaskBatch('standalone', filter, isCurrent, acceptSession);
 	return !batch || (isCurrent && !isCurrent()) ? [] : batch.list;
 }
 
+// Task/query resets larger limits to 50. Task/get accepts at most 256 IDs.
+const TASK_PAGE_SIZE = 256;
+
+// taskQuery returns only IDs and has no position argument. Keep the same
+// account, login and verified response checks when continuing a full page.
+async function nextTaskPage(
+	accountId: string, filter: Record<string, unknown>, position: number, login: AbortSignal
+) {
+	const args = { accountId, filter, position, limit: TASK_PAGE_SIZE };
+	const { methodResponses } = await jmapCall([['Task/query', args, '0']], undefined, login, () => !login.aborted);
+	if (methodResponses.length !== 1 || methodResponses[0][2] !== '0') throw new Error('Unexpected task reply');
+	const [name, page] = methodResponses[0];
+	if (typeof page.type === 'string') throw new JmapMethodError(page.type, page.description);
+	const { ids, total } = page;
+	if (name !== 'Task/query' || page.accountId !== accountId || page.position !== position ||
+		typeof total !== 'number' || !Number.isSafeInteger(total) || total < position ||
+		!Array.isArray(ids) || ids.length !== Math.min(TASK_PAGE_SIZE, total - position)) {
+		throw new Error('Invalid task page');
+	}
+	return { ids, total, state: page.state };
+}
+
 async function readTaskBatch(
+	source: 'board' | 'standalone',
 	filter?: Record<string, unknown>,
 	isCurrent?: () => boolean,
 	acceptSession?: LoadTasksOptions['acceptSession']
 ) {
-	if (isCurrent && !isCurrent()) return null;
+	const login = mailLoginSignal();
+	const current = () => !login.aborted && (!isCurrent || isCurrent());
+	if (!current()) return null;
 	const session = await loadSession();
-	if (isCurrent && !isCurrent()) return null;
+	if (!current()) return null;
 	if (acceptSession && !acceptSession(session)) throw new DOMException('Access changed', 'AbortError');
-	const f = filter || {};
-	const ids = await taskQuery(f, 500, { verify: true });
-	if (isCurrent && !isCurrent()) return null;
-	const list = ids.length > 0 ? await taskGet(ids, { verify: true }) : [];
+	const f = { ...filter };
+	// Keep the standalone Calendar request separate from full board refreshes.
+	const first = await taskQuery(f, source === 'board' ? TASK_PAGE_SIZE : 500, { verify: true });
+	if (!current()) return null;
+	const ids = [...first];
+	if (source === 'board' && first.length === TASK_PAGE_SIZE) {
+		const accountId = personalPrimary(session);
+		if (!accountId) throw new Error('Missing personal task account');
+		let previous: { total: number; state?: string } | undefined;
+		do {
+			const page = await nextTaskPage(accountId, f, ids.length, login);
+			if (!current()) return null;
+			if (previous && (page.total !== previous.total || page.state !== previous.state)) {
+				throw new Error('Task query changed');
+			}
+			ids.push(...page.ids);
+			previous = page;
+		} while (ids.length < previous.total);
+	}
+	if (ids.some(id => typeof id !== 'string' || !id) || new Set(ids).size !== ids.length) {
+		throw new Error('Invalid task IDs');
+	}
+	const list: Task[] = [];
+	for (let i = 0; i < ids.length; i += TASK_PAGE_SIZE) {
+		const batch = ids.slice(i, i + TASK_PAGE_SIZE);
+		const rows = await taskGet(batch, { verify: true });
+		if (!current()) return null;
+		const requested = new Set(batch);
+		if (rows.some(row => !requested.delete(row.id))) throw new Error('Unexpected task result');
+		list.push(...rows);
+	}
 	return { session, ids, list };
 }
 
@@ -121,7 +173,7 @@ export async function loadTasks(
 	preview.set(null);
 	const reader = Object.keys(filter ?? {}).length === 0 ? get(owner) : null;
 	try {
-		const batch = await readTaskBatch(filter, stillCurrent, opts?.acceptSession);
+		const batch = await readTaskBatch('board', filter, stillCurrent, opts?.acceptSession);
 		if (!batch || !stillCurrent()) return false;
 		const { list, ids, session } = batch;
 		const snapshot = reader && !reader.login.aborted && reader === get(owner)

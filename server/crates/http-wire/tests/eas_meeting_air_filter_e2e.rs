@@ -145,7 +145,7 @@ fn meeting_state_is_visible_only_for_the_exact_attendee_copy() {
 }
 
 #[test]
-fn meeting_ids_are_bounded_in_utf8_bytes_and_proposals_never_validate() {
+fn meeting_ids_are_bounded_in_utf8_bytes_and_only_tentative_can_propose_a_new_time() {
     use meeting::Error;
 
     let limit = "é".repeat(meeting::MAX_ID_BYTES / 2);
@@ -190,11 +190,23 @@ fn meeting_ids_are_bounded_in_utf8_bytes_and_proposals_never_validate() {
             Err(Error::InvalidUserResponse)
         );
     }
-    for (proposed_start_ms, proposed_end_ms) in
-        [(Some(0), None), (None, Some(1)), (Some(0), Some(1))]
-    {
+    let proposal = MeetingResponse {
+        proposed_start_ms: Some(0),
+        proposed_end_ms: Some(1),
+        ..reply
+    };
+    assert_eq!(validate(proposal), Ok(UserResponse::Tentative));
+    for (user_response, proposed_start_ms, proposed_end_ms) in [
+        (1, Some(0), Some(1)),
+        (3, Some(0), Some(1)),
+        (2, Some(0), None),
+        (2, None, Some(1)),
+        (2, Some(1), Some(1)),
+        (2, Some(1), Some(0)),
+    ] {
         assert_eq!(
             validate(MeetingResponse {
+                user_response,
                 proposed_start_ms,
                 proposed_end_ms,
                 ..reply
@@ -507,7 +519,7 @@ fn mailbox_search_counts_only_owned_rows_even_on_a_page_past_the_end() {
 }
 
 #[test]
-fn directory_search_at_the_last_allowed_index_still_counts_later_visible_rows() {
+fn directory_search_counts_visible_rows_across_the_first_window_boundary() {
     let grant = search::GalScope {
         tenant_id: SCOPE.tenant_id,
         abp_id: 31,
@@ -559,7 +571,15 @@ fn directory_search_at_the_last_allowed_index_still_counts_later_visible_rows() 
         Some("99-99"),
         "101",
     );
-    let over = search_wire("", "GAL", Node::Text("Lee"), "99-100");
+    let crossing = search_wire("", "GAL", Node::Text("Lee"), "99-100");
+    assert_eq!(
+        search::decode(&crossing, Some(grant)).unwrap().range(),
+        search::SearchRange {
+            start: 99,
+            end: 100
+        }
+    );
+    let over = search_wire("", "GAL", Node::Text("Lee"), "100-200");
     assert_eq!(
         search::decode(&over, Some(grant)),
         Err(search::Error::InvalidRange)
