@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { formatDate, locale } from '$lib/i18n';
+	import { locale, localeCode } from '$lib/i18n';
 	import type { AvailabilityWindow } from '$lib/types/jmap';
 	import { GRID_BUCKET_MINUTES } from '$lib/types/scheduling';
 	import { copy } from './copy';
@@ -20,11 +20,15 @@
 	const grid = $derived(buildFreeBusyGrid(availability, slotMinutes));
 	const days = $derived.by(() => {
 		void $locale;
-		return grid?.map(day => ({ ...day, label: formatDate(day.date, 'full') }));
+		const fmt = new Intl.DateTimeFormat(localeCode(), {
+			dateStyle: 'full',
+			timeZone: 'UTC'
+		});
+		return grid?.map(day => ({ ...day, label: fmt.format(Date.parse(day.date)) }));
 	});
 </script>
 
-<section aria-labelledby="{uid}-title">
+<section lang={$locale} aria-labelledby="{uid}-title">
 	<h2 id="{uid}-title">{labels.title}</h2>
 	{#if days}
 		<p>{labels.privacy}</p>
