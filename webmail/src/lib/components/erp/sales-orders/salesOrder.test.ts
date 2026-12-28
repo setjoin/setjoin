@@ -15,9 +15,23 @@ describe('sales order confirmation', () => {
 		const result = validateSalesOrder(draft);
 		expect(result.state).toBe('ready');
 		expect(result.review).toMatchObject({
-			revenueMinor: 4600, costMinor: 3400, marginMinor: 1200, belowCostLines: []
+			revenueMinor: 4600n, costMinor: 3400n, marginMinor: 1200n, belowCostLines: []
 		});
 		expect(result.request).toEqual({ orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5' });
+	});
+
+	it('keeps a two-cent loss exact when both totals exceed the safe integer range', () => {
+		const line = {
+			...order.lines[0], unitPriceMinor: Number.MAX_SAFE_INTEGER, unitCostMinor: Number.MAX_SAFE_INTEGER
+		};
+		const result = validateSalesOrder({ ...draft, order: { ...order, lines: [line, discounted.lines[1]] } });
+		expect(result).toMatchObject({
+			state: 'belowCost', request: null,
+			review: {
+				revenueMinor: 27_021_597_764_223_971n, costMinor: 27_021_597_764_223_973n,
+				marginMinor: -2n, belowCostLines: ['L-2']
+			}
+		});
 	});
 
 	it('allows delivery before invoicing without fabricating an invoice', () => {
@@ -31,7 +45,7 @@ describe('sales order confirmation', () => {
 		const result = validateSalesOrder({ ...draft, order: forged });
 		expect(result).toMatchObject({
 			state: 'belowCost', request: null,
-			review: { belowCostLines: ['L-2'], marginMinor: 1198 }
+			review: { belowCostLines: ['L-2'], marginMinor: 1198n }
 		});
 	});
 
@@ -42,7 +56,7 @@ describe('sales order confirmation', () => {
 			access: { ...access, canConfirmBelowCost: true }
 		};
 		expect(validateSalesOrder(input)).toMatchObject({
-			state: 'override', review: { marginMinor: -2 }, request: { deliveryId: 'DL-12' }
+			state: 'override', review: { marginMinor: -2n }, request: { deliveryId: 'DL-12' }
 		});
 		expect(validateSalesOrder({
 			...input, access: { ...input.access, canConfirm: false }
@@ -51,6 +65,12 @@ describe('sales order confirmation', () => {
 
 	it.each([
 		{ access: undefined },
+		{ access: { ...access, identityKey: ' ' } },
+		{ access: { ...access, sessionGeneration: -1 } },
+		{ access: { ...access, sessionGeneration: NaN } },
+		{ access: { ...access, revoked: true } },
+		{ order: { ...order, revoked: true } },
+		{ fulfillment: { ...fulfillment, revoked: true } },
 		{ access: { ...access, companyId: '' } },
 		{ access: { ...access, tenantId: 'other' } },
 		{ order: { ...order, companyId: 'other' } },
@@ -91,10 +111,11 @@ describe('sales order confirmation', () => {
 			{ quantity: 0 }, { quantity: -1 }, { quantity: 1.5 },
 			{ lineId: '' }, { unitPriceMinor: -1 }, { unitCostMinor: -1 },
 			{ unitPriceMinor: 0.5 }, { unitCostMinor: NaN }, { unitPriceMinor: Infinity },
-			{ unitCostMinor: Number.MAX_SAFE_INTEGER }
-		].map(change => ({ lines: [{ ...order.lines[0], ...change }] })),
-		{ lines: [{ ...order.lines[0], quantity: 1, unitPriceMinor: Number.MAX_SAFE_INTEGER }, order.lines[1]] }
-	])('never overrides malformed lines, currency or unsafe totals (%#)', change => {
+			{ unitCostMinor: Number.MAX_SAFE_INTEGER + 1 },
+			{ unitPriceMinor: Number.MAX_SAFE_INTEGER + 1 },
+			{ quantity: Number.MAX_SAFE_INTEGER + 1 }
+		].map(change => ({ lines: [{ ...order.lines[0], ...change }] }))
+	])('never overrides malformed lines, currency or unsafe inputs (%#)', change => {
 		expect(validateSalesOrder({
 			...draft,
 			access: { ...access, canConfirmBelowCost: true },

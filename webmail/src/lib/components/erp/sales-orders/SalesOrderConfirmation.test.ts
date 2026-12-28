@@ -56,6 +56,22 @@ describe('SalesOrderConfirmation', () => {
 		expect(screen.getByRole('button')).toBeEnabled();
 	});
 
+	it('displays exact sales, cost and margin even beyond the safe range in whole dollars', async () => {
+		const line = {
+			...order.lines[0], quantity: 1001,
+			unitPriceMinor: Number.MAX_SAFE_INTEGER, unitCostMinor: 4_503_599_627_370_492
+		};
+		const onConfirm = vi.fn();
+		render(SalesOrderConfirmation, { ...draft, order: { ...order, lines: [line, order.lines[1]] }, onConfirm });
+		expect(screen.getByText('USD 90,162,064,539,957,329.91')).toBeInTheDocument();
+		expect(screen.getByText('USD 45,081,032,269,978,634.92')).toBeInTheDocument();
+		expect(screen.getByText('USD 45,081,032,269,978,694.99')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
+			orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5'
+		});
+	});
+
 	it('blocks a loss, honors an explicit grant and removes it immediately on revocation', async () => {
 		const onConfirm = vi.fn();
 		const { rerender } = render(SalesOrderConfirmation, { ...draft, order: discounted, onConfirm });
@@ -117,10 +133,107 @@ describe('SalesOrderConfirmation', () => {
 		}
 	});
 
+	it('resets a local check on a company switch or a line edit with unchanged totals', async () => {
+		const { rerender } = render(SalesOrderConfirmation, draft);
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		const companyId = 'company-b';
+		await rerender({
+			access: { ...access, companyId },
+			order: { ...order, companyId },
+			fulfillment: { ...fulfillment, companyId }
+		});
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		const lines = order.lines.map(line => ({ ...line, lineId: line.lineId + '-new' }));
+		await rerender({ order: { ...order, companyId, lines } });
+		expect(button).toBeEnabled();
+		expect(screen.getByRole('status')).toHaveTextContent('All lines cover their cost');
+	});
+
+	it('keeps a single pending and completed request across equivalent snapshot refreshes', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onConfirm = vi.fn(() => pending.promise);
+		const { rerender } = render(SalesOrderConfirmation, { ...draft, onConfirm });
+		await fireEvent.click(screen.getByRole('button'));
+		for (const snapshot of [
+			{ access: { ...access, canConfirmBelowCost: false } },
+			{ order: { ...order, lines: order.lines.map(line => ({ ...line })) } },
+			{ fulfillment: { ...fulfillment } }
+		]) {
+			await rerender(snapshot);
+			expect(screen.getByRole('status')).toHaveTextContent('Requesting confirmation');
+			expect(screen.getByRole('button')).toBeDisabled();
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onConfirm).toHaveBeenCalledTimes(1);
+		}
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		await rerender({ access: { ...access }, order: { ...order } });
+		expect(screen.getByRole('status')).toHaveTextContent('Confirmation requested.');
+		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
+	it.each([
+		{ ...access, identityKey: 'user:b' },
+		{ ...access, sessionGeneration: 2 },
+		{ ...access, canConfirmBelowCost: true }
+	])('resets on a same-company identity, session or capability change (%#)', async nextAccess => {
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		const onConfirm = vi.fn<() => Promise<void>>()
+			.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const { rerender } = render(SalesOrderConfirmation, { ...draft, onConfirm });
+		const status = screen.getByRole('status');
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		await rerender({ access: nextAccess });
+		expect(status).toHaveTextContent('All lines cover their cost');
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(onConfirm).toHaveBeenCalledTimes(2);
+		first.resolve();
+		await first.promise;
+		await tick();
+		expect(status).toHaveTextContent('Requesting confirmation');
+		expect(button).toBeDisabled();
+		second.resolve();
+		await second.promise;
+		await tick();
+		expect(status).toHaveTextContent('Confirmation requested.');
+		await rerender({ access });
+		expect(status).toHaveTextContent('All lines cover their cost');
+		expect(button).toBeEnabled();
+	});
+
+	it.each([
+		{ access: { ...access, revoked: true } },
+		{ access: { ...access, canConfirm: false } },
+		{ access: { ...access, identityKey: '' } },
+		{ order: { ...order, revoked: true } },
+		{ fulfillment: { ...fulfillment, revoked: true } }
+	])('hides revoked data and ignores a stale failure after access returns (%#)', async change => {
+		const pending = Promise.withResolvers<void>();
+		const onConfirm = vi.fn(() => pending.promise);
+		const { container, rerender } = render(SalesOrderConfirmation, { ...draft, onConfirm });
+		await fireEvent.click(screen.getByRole('button'));
+		await rerender(change);
+		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+		expect(container.querySelector('dl')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender(draft);
+		pending.reject(new Error());
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('All lines cover their cost');
+		expect(screen.getByRole('button')).toBeEnabled();
+	});
+
 	it('prevents duplicate submissions and ignores late completion after a price change', async () => {
-		let finish!: () => void;
-		const pending = new Promise<void>(resolve => { finish = resolve; });
-		const onConfirm = vi.fn(() => pending);
+		const pending = Promise.withResolvers<void>();
+		const onConfirm = vi.fn(() => pending.promise);
 		const { rerender } = render(SalesOrderConfirmation, { ...draft, onConfirm });
 		const status = screen.getByRole('status');
 		const button = screen.getByRole('button');
@@ -135,8 +248,8 @@ describe('SalesOrderConfirmation', () => {
 		expect(button).toBeDisabled();
 		setLocale('en');
 		await rerender({ order: discounted });
-		finish();
-		await pending;
+		pending.resolve();
+		await pending.promise;
 		await tick();
 		expect(status).toHaveTextContent('Confirmation blocked');
 		expect(button).toBeDisabled();

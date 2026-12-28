@@ -14,7 +14,17 @@
 	let { enabled = false, access, order, fulfillment, onConfirm }: Props = $props();
 	const statusId = $props.id();
 	const view = $derived(validateSalesOrder({ enabled, access, order, fulfillment }));
-	const action = $derived(view.request && { request: view.request, send: onConfirm });
+	// Compare validated values so refreshing equivalent snapshots keeps the submission lock.
+	const confirmationKey = $derived.by(() => {
+		if (!view.request || !view.review || !access || !order) return null;
+		const { orderId, deliveryId, deliveryDate, invoiceId, currency } = view.review;
+		return JSON.stringify([
+			access.tenantId, access.companyId, access.identityKey, access.sessionGeneration,
+			access.canConfirmBelowCost === true, !!onConfirm,
+			orderId, deliveryId, deliveryDate, invoiceId, currency,
+			order.lines.map(line => [line.lineId, line.quantity, line.unitPriceMinor, line.unitCostMinor])
+		]);
+	});
 	const labels = $derived(copy[$locale]);
 	const display = $derived.by(() => {
 		const details = view.review;
@@ -26,12 +36,13 @@
 			style: 'currency', currency: details.currency, currencyDisplay: 'code'
 		});
 		const digits = currency.resolvedOptions().maximumFractionDigits ?? 0;
-		const scale = 10 ** digits;
+		const scale = 10n ** BigInt(digits);
 
-		// Keep the last minor unit exact even for totals near the safe integer limit.
-		function money(minor: number): string {
-			const fraction = String(Math.abs(minor % scale)).padStart(digits, '0');
-			return currency.formatToParts(Math.trunc(minor / scale))
+		function money(minor: bigint): string {
+			const whole = minor / scale;
+			const fraction = String((minor < 0n ? -minor : minor) % scale).padStart(digits, '0');
+			// BigInt has no negative zero. Let Intl place the sign for a subunit loss.
+			return currency.formatToParts(minor < 0n && whole === 0n ? -0 : whole)
 				.map(part => part.type === 'fraction' ? fraction : part.value).join('');
 		}
 
@@ -48,27 +59,32 @@
 
 	type Phase = 'checked' | 'pending' | 'requested' | 'failed';
 	let phase = $state<Phase | null>(null);
+	const canSubmit = $derived(!!view.request && (phase === null || phase === 'failed'));
 	const message = $derived(view.state === 'off' ? '' : labels[phase ?? view.state]);
+	let revision = 0;
 	$effect.pre(() => {
-		// A new order or permission snapshot invalidates the previous result.
-		void action;
+		// A restored grant or draft must not accept a completion from its previous lifetime.
+		void confirmationKey;
 		phase = null;
+		return () => { revision++; };
 	});
 
 	async function submit() {
-		const current = action;
-		if (!current || phase === 'pending' || phase === 'requested') return;
-		if (!current.send) {
+		const request = view.request;
+		const send = onConfirm;
+		if (!request || !canSubmit) return;
+		if (!send) {
 			phase = 'checked';
 			return;
 		}
 
+		const submittedRevision = revision;
 		phase = 'pending';
 		try {
-			await current.send(current.request);
-			if (current === action) phase = 'requested';
+			await send(request);
+			if (submittedRevision === revision) phase = 'requested';
 		} catch {
-			if (current === action) phase = 'failed';
+			if (submittedRevision === revision) phase = 'failed';
 		}
 	}
 </script>
@@ -105,13 +121,13 @@
 				{/if}
 				<div class="actions">
 					<p id={statusId} role="status" aria-live="polite" aria-atomic="true"
-						class:blocked={!action || phase === 'failed'}>
+						class:blocked={!view.request || phase === 'failed'}>
 						{message}
 					</p>
 					{#if display}
 						<Button
 							aria-describedby={statusId}
-							disabled={!action || phase === 'pending' || phase === 'requested' || phase === 'checked'}
+							disabled={!canSubmit}
 							onclick={() => void submit()}
 						>
 							{onConfirm ? labels.submit : labels.check}

@@ -1,8 +1,10 @@
 import type { FulfillmentLink, SalesAccess, SalesOrder } from './salesOrder';
 
-const scope = { tenantId: 'tenant-a', companyId: 'company-a' };
+const scope = { tenantId: 'tenant-a', companyId: 'company-a', revoked: false };
 
-export const access: SalesAccess = { ...scope, canConfirm: true };
+export const access: SalesAccess = {
+	...scope, identityKey: 'user:a', sessionGeneration: 1, canConfirm: true
+};
 
 export const order: SalesOrder = {
 	...scope,

@@ -1,10 +1,14 @@
 interface CompanyScope {
 	readonly tenantId: string;
 	readonly companyId: string;
+	readonly revoked: boolean;
 }
 
 /** Session-derived capabilities for the active company. Never read these from a draft. */
 export interface SalesAccess extends CompanyScope {
+	/** Supply authIdentity and authGeneration from the same session as the grant. */
+	readonly identityKey: string;
+	readonly sessionGeneration: number;
 	readonly canConfirm: boolean;
 	readonly canConfirmBelowCost?: boolean;
 }
@@ -63,8 +67,11 @@ function blocked(state: 'off' | 'unavailable' | 'notDraft' | 'unlinked' | 'inval
 export function validateSalesOrder({ enabled, access, order, fulfillment }: SalesOrderInput) {
 	if (enabled !== true) return blocked('off');
 	if (
-		access?.canConfirm !== true || !validId(access.tenantId) || !validId(access.companyId) ||
-		!order || !inScope(access, order) || !validId(order.orderId)
+		access?.canConfirm !== true || access.revoked !== false ||
+		!validId(access.tenantId) || !validId(access.companyId) || !validId(access.identityKey) ||
+		!Number.isSafeInteger(access.sessionGeneration) || access.sessionGeneration < 0 ||
+		!order || order.revoked !== false || !inScope(access, order) || !validId(order.orderId) ||
+		(fulfillment && fulfillment.revoked !== false)
 	) return blocked('unavailable');
 	if (order.status !== 'draft') return blocked('notDraft');
 	if (
@@ -80,8 +87,8 @@ export function validateSalesOrder({ enabled, access, order, fulfillment }: Sale
 
 	const seen = new Set<string>();
 	const belowCostLines: string[] = [];
-	let revenueMinor = 0;
-	let costMinor = 0;
+	let revenueMinor = 0n;
+	let costMinor = 0n;
 	for (const line of order.lines) {
 		if (
 			!line || !validId(line.lineId) || seen.has(line.lineId) ||
@@ -91,12 +98,12 @@ export function validateSalesOrder({ enabled, access, order, fulfillment }: Sale
 		) return blocked('invalid');
 
 		seen.add(line.lineId);
-		revenueMinor += line.quantity * line.unitPriceMinor;
-		costMinor += line.quantity * line.unitCostMinor;
-		if (!Number.isSafeInteger(revenueMinor) || !Number.isSafeInteger(costMinor)) {
-			return blocked('invalid');
-		}
-		if (line.unitPriceMinor < line.unitCostMinor) belowCostLines.push(line.lineId);
+		const quantity = BigInt(line.quantity);
+		const price = BigInt(line.unitPriceMinor);
+		const cost = BigInt(line.unitCostMinor);
+		revenueMinor += quantity * price;
+		costMinor += quantity * cost;
+		if (price < cost) belowCostLines.push(line.lineId);
 	}
 
 	const { orderId, deliveryId, deliveryDate, invoiceId } = fulfillment;
