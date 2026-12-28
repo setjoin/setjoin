@@ -11,6 +11,7 @@ use setjoin_authz::{
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId};
 use setjoin_mime::pdf::{inspect_pdf_package, PdfAdmissionLimits, PdfAdmissionOutcome};
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 
 const MAX_TARGETS: usize = 4096;
 const MAX_PROBE_BYTES: usize = 4096;
@@ -266,21 +267,152 @@ fn check_names(bytes: &[u8]) -> Option<()> {
     // P01 allows a prefix. Its bytes cannot open a string in the document.
     let header = bytes.windows(5).position(|part| part == b"%PDF-")?;
     let (prefix, mut bytes) = bytes.split_at(header);
-    check_opaque_names(prefix)?;
-    while !bytes.is_empty() {
-        let rest = scan_token(bytes)?;
-        let token = &bytes[..bytes.len() - rest.len()];
-        bytes = match token {
-            b"stream" => scan_stream(rest)?,
-            ENDSTREAM => return None,
-            _ => rest,
-        };
+    for tail in prefix.split(|&b| b == b'/').skip(1) {
+        if checked_name(tail)? == b"/Prev" {
+            return None;
+        }
+    }
+
+    // Length objects may follow their streams. Only index standalone integers
+    // seen outside streams, strings and comments, and bound auxiliary memory.
+    const MAX_LENGTHS: usize = 65_536;
+    let mut integers = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut length = Length::Missing;
+    loop {
+        let token = next_token(&mut bytes)?;
+        match token {
+            b"" => break,
+            b"trailer" => {
+                if next_token(&mut bytes)? != b"<<" {
+                    return None;
+                }
+                scan_dictionary(&mut bytes, true, 0)?;
+            }
+            b"<<" => {
+                length = scan_dictionary(&mut bytes, false, 0)?;
+                continue;
+            }
+            b"stream" => {
+                let payload = scan_stream(&mut bytes)?;
+                match length {
+                    Length::Direct(size) => check_extent(payload, size)?,
+                    Length::Indirect(id) if pending.len() < MAX_LENGTHS => {
+                        pending.push((id, payload));
+                    }
+                    _ => return None,
+                }
+            }
+            b"[" => scan_value(&mut bytes, token, 0)?,
+            // A stray /Prev has no dictionary context to establish its meaning.
+            b"/Prev" | b"]" | b">>" | ENDSTREAM => return None,
+            _ => {
+                if let Some((id, size)) = integer_object(token, bytes) {
+                    if integers.len() >= MAX_LENGTHS || integers.insert(id, size).is_some() {
+                        return None;
+                    }
+                }
+            }
+        }
+        length = Length::Missing;
+    }
+    for (id, payload) in pending {
+        check_extent(payload, *integers.get(&id)?)?;
     }
     Some(())
 }
 
-fn check_opaque_names(bytes: &[u8]) -> Option<()> {
-    (!bytes.split(|&b| b == b'/').skip(1).any(protected_name)).then_some(())
+type ObjectId = (usize, usize);
+
+enum Length {
+    Missing,
+    Direct(usize),
+    Indirect(ObjectId),
+}
+
+fn integer(token: &[u8]) -> Option<usize> {
+    std::str::from_utf8(token).ok()?.parse().ok()
+}
+
+fn integer_object(first: &[u8], mut rest: &[u8]) -> Option<(ObjectId, usize)> {
+    let id = (integer(first)?, integer(next_token(&mut rest)?)?);
+    if next_token(&mut rest)? != b"obj" {
+        return None;
+    }
+    let size = integer(next_token(&mut rest)?)?;
+    (next_token(&mut rest)? == b"endobj").then_some((id, size))
+}
+
+// In a dictionary a second integer can only start the rest of an indirect
+// reference. Leave the next key or closing delimiter for the caller.
+fn dictionary_integer(bytes: &mut &[u8], number: usize) -> Option<Length> {
+    let mut rest = *bytes;
+    let Some(generation) = integer(next_token(&mut rest)?) else {
+        return Some(Length::Direct(number));
+    };
+    if number == 0 || next_token(&mut rest)? != b"R" {
+        return None;
+    }
+    *bytes = rest;
+    Some(Length::Indirect((number, generation)))
+}
+
+// Keep keys local to their dictionary. /Prev is a revision offset only in a
+// trailer or /Type /XRef dictionary, regardless of the order of those keys.
+fn scan_dictionary(bytes: &mut &[u8], trailer: bool, depth: usize) -> Option<Length> {
+    let mut length = Length::Missing;
+    let mut xref = false;
+    let mut prev = false;
+    loop {
+        let key = next_token(bytes)?;
+        if key == b">>" {
+            return (!(prev && (trailer || xref))).then_some(length);
+        }
+        if !key.starts_with(b"/") {
+            return None;
+        }
+        let value = next_token(bytes)?;
+        let number = if let Some(number) = integer(value) {
+            dictionary_integer(bytes, number)?
+        } else {
+            scan_value(bytes, value, depth + 1)?;
+            Length::Missing
+        };
+        match key {
+            b"/Type" => xref |= value == b"/XRef",
+            b"/Prev" => prev = true,
+            b"/Length" => {
+                if !matches!(length, Length::Missing) || matches!(number, Length::Missing) {
+                    return None;
+                }
+                length = number;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_value(bytes: &mut &[u8], token: &[u8], depth: usize) -> Option<()> {
+    if depth > 64 {
+        return None;
+    }
+    match token {
+        b"<<" => {
+            scan_dictionary(bytes, false, depth)?;
+        }
+        b"[" => loop {
+            let item = next_token(bytes)?;
+            if item == b"]" {
+                break;
+            }
+            scan_value(bytes, item, depth + 1)?;
+        },
+        b"" | b"]" | b">>" | b"trailer" | b"stream" | ENDSTREAM | b"obj" | b"endobj" => {
+            return None;
+        }
+        _ => {}
+    }
+    Some(())
 }
 
 fn find_endstream(bytes: &[u8]) -> Option<usize> {
@@ -289,37 +421,49 @@ fn find_endstream(bytes: &[u8]) -> Option<usize> {
         .position(|part| part == ENDSTREAM)
 }
 
-// Isolate stream data so its parentheses cannot hide names in the trailer.
-fn scan_stream(bytes: &[u8]) -> Option<&[u8]> {
-    let data = bytes
+// The first marker and the declared length must agree. Never skip a second
+// possible boundary on the strength of an untrusted length alone.
+fn scan_stream<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let start = *bytes;
+    let data = start
         .strip_prefix(b"\r\n")
-        .or_else(|| bytes.strip_prefix(b"\n"))?;
+        .or_else(|| start.strip_prefix(b"\n"))?;
     let end = find_endstream(data)?;
-    let mut payload = &data[..end];
     let rest = &data[end + ENDSTREAM.len()..];
     if rest.first().is_some_and(|&b| !delimiter(b)) {
         return None;
     }
-    if payload.iter().any(|&b| !b.is_ascii() || b == 0) {
-        check_opaque_names(payload)?;
-    } else {
-        while !payload.is_empty() {
-            let next = scan_token(payload)?;
-            // Splitting at the first marker must not hide it inside a comment.
-            if next.is_empty() && payload.starts_with(b"%") {
-                return None;
-            }
-            payload = next;
-        }
-    }
-    Some(rest)
+    *bytes = rest;
+    Some(&data[..end])
+}
+
+// Stream bytes (including XMP and compressed data) are not PDF names. Both
+// the raw copy and decoded objects remain subject to the removal audit.
+fn check_extent(payload: &[u8], size: usize) -> Option<()> {
+    matches!(payload.get(size..)?, b"" | b"\n" | b"\r" | b"\r\n").then_some(())
 }
 
 fn delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace() || byte == 0 || b"()<>[]{}/%".contains(&byte)
 }
 
-// Return the remainder only when the token is unambiguous and unprotected.
+// An empty token denotes EOF. Keep the bytes after "stream" intact.
+fn next_token<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    while let Some(&byte) = bytes.first() {
+        let start = *bytes;
+        *bytes = scan_token(start)?;
+        if byte == b'%' || byte.is_ascii_whitespace() || byte == 0 {
+            continue;
+        }
+        let token = &start[..start.len() - bytes.len()];
+        return match token.strip_prefix(b"/") {
+            Some(name) => checked_name(name),
+            None => Some(token),
+        };
+    }
+    Some(b"")
+}
+
 fn scan_token(bytes: &[u8]) -> Option<&[u8]> {
     let (&byte, rest) = bytes.split_first()?;
     match byte {
@@ -339,7 +483,6 @@ fn scan_token(bytes: &[u8]) -> Option<&[u8]> {
                 .then_some(&rest[end + 1..])
         }
         b'>' => rest.strip_prefix(b">"),
-        b'/' if protected_name(rest) => None,
         _ if byte == b'/' || !delimiter(byte) => {
             let end = rest
                 .iter()
@@ -369,9 +512,9 @@ fn scan_literal(bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
-// P01 does not classify signatures. Also refuse incremental references even
-// when a purported full rewrite reports just one revision. Decode PDF #xx names.
-fn protected_name(tail: &[u8]) -> bool {
+// P01 does not classify signatures. Reject those names everywhere in PDF
+// syntax and normalize escaped dictionary names needed for structural checks.
+fn checked_name(tail: &[u8]) -> Option<&'static [u8]> {
     let mut raw = tail.iter().copied();
     let mut name = [0; 12];
     let mut len = 0;
@@ -381,26 +524,26 @@ fn protected_name(tail: &[u8]) -> bool {
         }
         let decoded = if byte == b'#' {
             let mut digit = || char::from(raw.next()?).to_digit(16);
-            let (Some(hi), Some(lo)) = (digit(), digit()) else {
-                return true;
-            };
-            (hi * 16 + lo) as u8
+            (digit()? * 16 + digit()?) as u8
         } else {
             byte
         };
         if decoded == 0 {
-            return true;
+            return None;
         }
         if let Some(slot) = name.get_mut(len) {
             *slot = decoded;
         }
         len += 1;
     }
-    len <= name.len()
-        && matches!(
-            &name[..len],
-            b"Sig" | b"ByteRange" | b"DocTimeStamp" | b"DocMDP" | b"Prev"
-        )
+    match name.get(..len) {
+        Some(b"Sig" | b"ByteRange" | b"DocTimeStamp" | b"DocMDP") => None,
+        Some(b"Prev") => Some(b"/Prev"),
+        Some(b"Type") => Some(b"/Type"),
+        Some(b"XRef") => Some(b"/XRef"),
+        Some(b"Length") => Some(b"/Length"),
+        _ => Some(b"/"),
+    }
 }
 
 #[cfg(test)]
@@ -705,15 +848,77 @@ mod tests {
     }
 
     #[test]
+    fn office_exports_with_xmp_and_outline_siblings_are_editable() {
+        assert!(editable(include_bytes!(
+            "../../../../../docs/verification/meet-m0-corpus/m0corpus-pdf-lo-docx12.pdf"
+        )));
+        assert!(editable(include_bytes!(
+            "../../../../../docs/verification/meet-m0-corpus/m0corpus-pdf-lo-xlsx3.pdf"
+        )));
+    }
+
+    #[test]
+    fn audited_streams_keep_raw_and_decoded_probe_checks() {
+        let copy = b"%PDF-1.7\n4 0 obj <</Type/Metadata/Subtype/XML/Length 69>>\nstream\n\
+            \xef\xbb\xbf<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>\n\
+            endstream\nendobj\n5 0 obj <</L#65ngth 6 0 R>>\nstream\r\n\
+            \xff/#zz(\0\r\nendstream\nendobj\n6 0 obj 7 endobj\n%%EOF";
+        let mut a = audit();
+        a.report.copy_sha256 = sha256(copy);
+        a.decoded_objects = copy;
+        assert_eq!(
+            access(grant()).verify_redacted_copy(SOURCE, TARGETS, copy, Some(&a)),
+            Ok(copy.as_slice())
+        );
+        a.decoded_objects = b"metadata\0alpha";
+        assert_eq!(
+            access(grant()).verify_redacted_copy(SOURCE, TARGETS, copy, Some(&a)),
+            Err(Error::UnverifiedCopy)
+        );
+        let leaked = b"%PDF-1.7\n4 0 obj <</Length 6>>\nstream\n\xffalpha\n\
+            endstream\nendobj\n%%EOF";
+        assert!(editable(leaked));
+        a.report.copy_sha256 = sha256(leaked);
+        a.decoded_objects = b"public";
+        assert_eq!(
+            access(grant()).verify_redacted_copy(SOURCE, TARGETS, leaked, Some(&a)),
+            Err(Error::UnverifiedCopy)
+        );
+    }
+
+    #[test]
+    fn outline_prev_is_local_to_its_dictionary() {
+        assert!(editable(
+            b"%PDF-1.7\n7 0 obj 1 endobj\n8 0 obj <</Type/XRef/Length 7 0 R>>\n\
+                stream\nx\nendstream\nendobj\n%%EOF"
+        ));
+        let copy = b"%PDF-1.7\n387 0 obj <</Count 0/Title(Second)/Dest[127 0 R/XYZ 0 792 0]\
+            /Parent 385 0 R/Pr#65v 386 0 R/Next 388 0 R>> endobj\n\
+            trailer <</Root 1 0 R/Info <</Title(Child)/Prev 2 0 R>>>>\n%%EOF";
+        let mut a = audit();
+        a.report.copy_sha256 = sha256(copy);
+        a.decoded_objects = copy;
+        assert_eq!(
+            access(grant()).verify_redacted_copy(SOURCE, TARGETS, copy, Some(&a)),
+            Ok(copy.as_slice())
+        );
+    }
+
+    #[test]
     fn literal_delimiters_respect_nesting_escapes_and_comments() {
         assert!(editable(
             b"%PDF-1.7\n% (\r<</Title(a (b) \\) /Sig \\( /#zz \\\\)/Other<ab12>>>\n%%EOF"
         ));
         assert!(editable(
-            b"%PDF-1.7\nstream\nBT (https://example.org/#section) Tj ET\nendstream\n%%EOF"
+            b"%PDF-1.7\n<</Length 39>>\nstream\nBT (https://example.org/#section) Tj ET\n\
+                endstream\n%%EOF"
         ));
-        assert!(editable(b"%PDF-1.7\nstream\n\xff(\nendstream\n%%EOF"));
-        assert!(editable(b"%PDF-1.7\nstream\n% comment\nendstream\n%%EOF"));
+        assert!(editable(
+            b"%PDF-1.7\n<</Length 2>>\nstream\n\xff(\nendstream\n%%EOF"
+        ));
+        assert!(editable(
+            b"%PDF-1.7\n<</Length 9>>\nstream\n% comment\nendstream\n%%EOF"
+        ));
     }
 
     #[test]
@@ -726,6 +931,19 @@ mod tests {
             b"%PDF-1.7\n/Byte#52ange[0 1]\n%%EOF",
             b"%PDF-1.7\n/Type/S#69g\n%%EOF",
             b"%PDF-1.7\n/Pr#65v 42\n%%EOF",
+            b"%PDF-1.7\ntrailer % comment\n<</Info <<>>/Pr#65v 42>>\n%%EOF",
+            b"%PDF-1.7\n<</Type/XRef/Prev 42/Length 1>>\nstream\nx\nendstream\n%%EOF",
+            b"%PDF-1.7\n<</Prev 42/T#79pe/X#52ef/Length 1>>\nstream\nx\nendstream\n%%EOF",
+            b"%PDF-1.7\n<<>>\nstream\nx\nendstream\n%%EOF",
+            b"%PDF-1.7\n<</Length 0>>\nstream\nx\nendstream\n%%EOF",
+            b"%PDF-1.7\n<</Length 3>>\nstream\nx\nendstream\n%%EOF",
+            b"%PDF-1.7\n<</Length 1/L#65ngth 1>>\nstream\nx\nendstream\n%%EOF",
+            b"%PDF-1.7\n<</Length 7 0 R>>\nstream\nx\nendstream\n(7 0 obj 1 endobj)\n%%EOF",
+            b"%PDF-1.7\n<</Length 7 0 R>>\nstream\nx\nendstream\n7 0 obj 9 endobj\n%%EOF",
+            b"%PDF-1.7\n<</Length 16>>\nstream\nx\nendstream\n/Sig\nendstream\n%%EOF",
+            b"%PDF-1.7\n<</Length 1>>\nstream\nx\nendstreamX\n%%EOF",
+            b"%PDF-1.7\n<</Length 1>>\nstream\nx\nendstream\n/Type/S#69g\n%%EOF",
+            b"%PDF-1.7\n<</Length 1>>\nstream\n\xff\nendstream\ntrailer <</Prev 42>>\n%%EOF",
             b"(%PDF-1.7\n/Type/Sig\n% )\n%%EOF",
             b"%PDF-1.7\n<</Title(ok)/Type/S#69g>>\n%%EOF",
             b"%PDF-1.7\n% (\r\n/DocMDP (text)\n%%EOF",
@@ -733,9 +951,9 @@ mod tests {
             b"%PDF-1.7\nstream\n\xff(\nendstream\n/Prev 42\n%%EOF",
             b"%PDF-1.7\nstream\n\xff/Sig\nendstream\n%%EOF",
             b"%PDF-1.7\nstream\n(unclosed\nendstream\n%%EOF",
-            b"%PDF-1.7\nstream\n\xff\nendstream\n(\nendstream\n/Prev 42\n)\n%%EOF",
-            b"%PDF-1.7\nstream\n\xff\nendstream\n% data endstream /Sig\n%%EOF",
-            b"%PDF-1.7\nstream\n\xff\nendstream\n(data endstream /Prev 42)\n%%EOF",
+            b"%PDF-1.7\n<</Length 1>>\nstream\n\xff\nendstream\n(\nendstream\n/Prev 42\n)\n%%EOF",
+            b"%PDF-1.7\n<</Length 1>>\nstream\n\xff\nendstream\n% data endstream /Sig\n%%EOF",
+            b"%PDF-1.7\n<</Length 1>>\nstream\n\xff\nendstream\n(data endstream /Prev 42)\n%%EOF",
             b"%PDF-1.7\nstream\n% data endstream\n%%EOF",
             b"%PDF-1.7\n<</Key/#section>>\n%%EOF",
             b"%PDF-1.7\n/LongerThanTwelve#zz\n%%EOF",

@@ -434,8 +434,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date(date)",
 			"new Date(date)",
 			"new Date(ms)",
-			"new Date(d.evStart)",
-			"new Map<string, any[]>()",
 			"new Map<string, Task[]>()"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."

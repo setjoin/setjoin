@@ -1438,9 +1438,31 @@ impl Workbook {
                 .collect(),
             _ => Vec::new(),
         };
+        // A deleted first data row must be copied to the first surviving
+        // original row before structural translation can turn refs into #REF!.
+        if let GridEdit::DeleteRows { at, .. } = edit {
+            for table in &mut self.tables {
+                let first = table.start.row() + table.header_row_count;
+                if table.sheet_index == sheet_index
+                    && (at..=edit.end()).contains(&first)
+                    && (at > table.start.row() || edit.end() < table.end.row())
+                {
+                    let offset = i64::from(edit.end() + 1 - first);
+                    for column in &mut table.columns {
+                        if let Some(text) = &mut column.calculated_column_formula {
+                            *text = shift_formula_references(text, offset, 0)?;
+                        }
+                    }
+                }
+            }
+        }
         let dirty_tables = table::apply_grid_edit_to_tables(&mut self.tables, sheet_index, edit)?;
         for table_name in dirty_tables {
             self.calc.mark_table(&table_name);
+        }
+        for table in &mut self.tables {
+            let formula_sheet = &sheet_names[table.sheet_index];
+            translate_table_formulas(table, formula_sheet, &edited_name, edit)?;
         }
         // Translate DV/CF rules across all sheets: only the edited sheet updates
         // `sqref` (and expands matching table data bands), while every sheet
@@ -1470,6 +1492,24 @@ impl Workbook {
         for (idx, rules) in self.conditional_formats.iter_mut().enumerate() {
             let formula_sheet = sheet_names[idx].as_str();
             let is_edited = idx == sheet_index;
+            if is_edited {
+                for rule in rules.iter_mut() {
+                    // Visual predicates are regenerated from the new anchor.
+                    if rule.visual_type().is_some() {
+                        continue;
+                    }
+                    let formulas = match &mut rule.kind {
+                        conditional_format::CfRuleKind::Expression { formula } => {
+                            std::slice::from_mut(formula)
+                        }
+                        conditional_format::CfRuleKind::CellIs { formulas, .. } => {
+                            formulas.as_mut_slice()
+                        }
+                        _ => continue,
+                    };
+                    validation::rebase_rule_for_deletion(&rule.sqref, edit, formulas)?;
+                }
+            }
             conditional_format::apply_grid_edit_to_cf(
                 rules,
                 formula_sheet,
@@ -2335,6 +2375,7 @@ impl Workbook {
 
     /// Configure a totals-row summary function on one column of a table and
     /// write its structured formula into the totals row (when present).
+    /// Disabling the function clears its generated subtotal and keeps the style.
     pub fn set_table_totals_function(
         &mut self,
         table_name: &str,
@@ -2353,34 +2394,41 @@ impl Workbook {
         else {
             return Err(Error::Conflict(format!("table {table_name:?} not found")));
         };
-        let (sheet_index, totals_row, col_addr, canonical_table, formula) = {
-            let table = &mut self.tables[pos];
-            let Some(col_offset) = table.column_index(column_name) else {
-                return Err(Error::Conflict(format!(
-                    "column {column_name:?} not found in table {:?}",
-                    table.name
-                )));
-            };
-            let canonical_col = table.columns[col_offset].name.clone();
-            let canonical_table = table.name.clone();
-            let formula = function.structured_formula(&canonical_table, &canonical_col);
-            table.columns[col_offset].totals_row_function = function;
-            table.columns[col_offset].totals_row_formula = formula.clone();
-            let ws_col = table
+        let table = &self.tables[pos];
+        let Some(col_offset) = table.column_index(column_name) else {
+            return Err(Error::Conflict(format!(
+                "column {column_name:?} not found in table {:?}",
+                table.name
+            )));
+        };
+        let column = &table.columns[col_offset];
+        let formula = function.structured_formula(&table.name, &column.name);
+        if let Some(row) = table.totals_row() {
+            let col = table
                 .worksheet_column(col_offset)
                 .ok_or_else(|| Error::Invalid("table column outside table range".to_owned()))?;
-            (
-                table.sheet_index,
-                table.totals_row(),
-                ws_col,
-                canonical_table,
-                formula,
-            )
-        };
-        if let (Some(row), Some(formula)) = (totals_row, formula) {
-            self.set_formula(sheet_index, CellAddr::new(row, col_addr)?, &formula)?;
+            let addr = CellAddr::new(row, col)?;
+            let sheet_index = table.sheet_index;
+            if let Some(text) = &formula {
+                self.set_formula(sheet_index, addr, text)?;
+            } else if function == TotalsRowFunction::None {
+                // Only remove the generated subtotal. The user may have replaced
+                // it with a label or a different formula since it was installed.
+                let generated = column
+                    .totals_row_function
+                    .structured_formula(&table.name, &column.name);
+                let current = self
+                    .cell(sheet_index, addr)
+                    .and_then(|c| c.formula.as_ref());
+                if generated.is_some() && current == generated.as_ref() {
+                    self.set_cell_value(sheet_index, addr, CellValue::Empty)?;
+                }
+            }
         }
-        self.calc.mark_table(&canonical_table);
+        let table = &mut self.tables[pos];
+        table.columns[col_offset].totals_row_function = function;
+        table.columns[col_offset].totals_row_formula = formula;
+        self.calc.mark_table(&table.name);
         self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
@@ -2447,9 +2495,8 @@ impl Workbook {
     /// auto-filter range and shifting any totals row down atomically. Returns
     /// the 1-based row number of the newly appended row.
     ///
-    /// Data validation `Stop` rules on the target cells are enforced
-    /// atomically: if any supplied value is rejected, the workbook is rolled
-    /// back unchanged and `Error::Conflict` is returned.
+    /// Surplus values or a `Stop` validation failure return `Error::Conflict`
+    /// and leave the workbook unchanged.
     pub fn append_table_row(&mut self, table_name: &str, values: &[CellValue]) -> Result<u32> {
         if self.calculates_on_edit() {
             return self.automatic_edit(|book| book.append_table_row(table_name, values));
@@ -2474,6 +2521,12 @@ impl Workbook {
         let has_totals = self.tables[pos].totals_row_count > 0;
         let start_col = self.tables[pos].start.column();
         let col_count = self.tables[pos].columns.len();
+        if values.len() > col_count {
+            return Err(Error::Conflict(format!(
+                "table {table_name:?} has {col_count} columns, got {} values",
+                values.len()
+            )));
+        }
         let new_row = if has_totals {
             let totals_row = self.tables[pos].end.row();
             self.insert_rows(sheet_index, totals_row, 1)?;
@@ -3087,6 +3140,49 @@ impl Workbook {
     }
 }
 
+/// Translate surviving templates in the owning sheet's context, even when
+/// the grid edit only affects a qualified reference to a different sheet.
+fn translate_table_formulas(
+    table: &mut TableDef,
+    formula_sheet: &str,
+    edited_sheet: &str,
+    edit: GridEdit,
+) -> Result<()> {
+    // Inserting immediately after a header moves the old first formula down
+    // but leaves the template anchored at the top of the expanded body.
+    let reanchor = match edit {
+        GridEdit::InsertRows { at, count }
+            if formula_sheet == edited_sheet
+                && table.header_row_count > 0
+                && table.data_start_row() == Some(at) =>
+        {
+            -i64::from(count)
+        }
+        _ => 0,
+    };
+    for column in &mut table.columns {
+        for (template, offset) in [
+            (&mut column.calculated_column_formula, reanchor),
+            (&mut column.totals_row_formula, 0),
+        ] {
+            let Some(text) = template else { continue };
+            let (mut translated, _) =
+                translate_formula_references(text, Some(formula_sheet), edited_sheet, edit)?;
+            if offset != 0 {
+                translated = shift_formula_references(&translated, offset, 0)?;
+            }
+            if translated.chars().count() > MAX_FORMULA_CHARS {
+                return Err(Error::Conflict(format!(
+                    "table {:?}: translated formula exceeds {MAX_FORMULA_CHARS} characters",
+                    table.name
+                )));
+            }
+            *text = translated;
+        }
+    }
+    Ok(())
+}
+
 /// Rename only table identifiers immediately before a structured selector.
 /// Consume complete selectors so escaped brackets and column names stay intact.
 fn rewrite_table_references(text: &str, renames: &BTreeMap<String, String>) -> Result<String> {
@@ -3379,6 +3475,119 @@ mod tests {
     }
 
     #[test]
+    fn grid_edits_translate_table_templates_before_append() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_sheet("Rates")?;
+        book.add_table(0, "Sales", addr("A1"), addr("C4"), 1, 1, true)?;
+        book.set_table_calculated_column_formula("Sales", "Column3", "A2*B2+Rates!$A$1")?;
+        let total = "SUM(A2:A3)+Rates!$A$1";
+        book.set_formula(0, addr("C4"), total)?;
+        let column = &mut book.tables[0].columns[2];
+        column.totals_row_function = TotalsRowFunction::Custom;
+        column.totals_row_formula = Some(total.into());
+
+        book.insert_rows(0, 1, 1)?;
+        book.insert_columns(1, 1, 1)?;
+        let mut book = Workbook::from_bytes(&book.to_bytes()?)?;
+        let column = &book.tables()[0].columns[2];
+        assert_eq!(
+            column.calculated_column_formula.as_deref(),
+            Some("A3*B3+Rates!$B$1")
+        );
+        assert_eq!(
+            column.totals_row_formula.as_deref(),
+            Some("SUM(A3:A4)+Rates!$B$1")
+        );
+        assert_eq!(book.append_table_row("Sales", &[])?, 5);
+        for (cell, expected) in [("C3", "A3*B3+Rates!$B$1"), ("C5", "A5*B5+Rates!$B$1")] {
+            assert_eq!(
+                book.cell(0, addr(cell)).and_then(|c| c.formula.as_deref()),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn calculated_template_stays_at_the_first_data_row_when_the_body_changes() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_table(0, "Sales", addr("A1"), addr("B4"), 1, 0, false)?;
+        book.set_table_calculated_column_formula("Sales", "Column2", "$A2+A$1")?;
+        book.insert_rows(0, 2, 1)?;
+        assert_eq!(
+            book.tables()[0].columns[1]
+                .calculated_column_formula
+                .as_deref(),
+            Some("$A2+A$1")
+        );
+        book.delete_rows(0, 2, 2)?;
+        assert_eq!(book.append_table_row("Sales", &[])?, 4);
+        assert_eq!(
+            book.cell(0, addr("B4")).and_then(|c| c.formula.as_deref()),
+            Some("$A4+A$1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grid_edit_rolls_back_when_an_unfilled_template_grows_too_long() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_table(0, "Lines", addr("B8"), addr("B8"), 1, 0, false)?;
+        let formula = format!("A9+\"{}\"", "x".repeat(MAX_FORMULA_CHARS - 5));
+        book.set_table_calculated_column_formula("Lines", "Column1", &formula)?;
+        let before = book.tables()[0].clone();
+        assert!(matches!(book.insert_rows(0, 1, 1), Err(Error::Conflict(_))));
+        assert_eq!(book.tables()[0], before);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_append_leaves_table_and_sheet_unchanged() -> Result<()> {
+        for totals in [0, 1] {
+            let mut book = Workbook::new();
+            book.add_table(0, "Sales", addr("A1"), addr("B3"), 1, totals, true)?;
+            book.set_cell_value(0, addr("D3"), CellValue::Number(7.0))?;
+            let before = book.tables()[0].clone();
+            let values = vec![CellValue::Number(2.0); 3];
+            assert!(matches!(
+                book.append_table_row("Sales", &values),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(book.tables()[0], before);
+            assert_eq!(book.evaluate_cell(0, addr("D3"))?, CellValue::Number(7.0));
+            assert!(book.cell(0, addr("A3")).is_none());
+            assert!(book.cell(0, addr("A4")).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_totals_clears_only_the_generated_formula_and_keeps_style() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_table(0, "Sales", addr("A1"), addr("B3"), 1, 1, false)?;
+        book.set_number_format(0, addr("B3"), "0.00")?;
+        let style = book.cell_format(0, addr("B3"));
+        for name in ["Column1", "Column2"] {
+            book.set_table_totals_function("Sales", name, TotalsRowFunction::Sum)?;
+        }
+        let label = CellValue::Text("Total".into());
+        book.set_cell_value(0, addr("A3"), label.clone())?;
+        book.recalculate()?;
+        for name in ["Column1", "Column2"] {
+            book.set_table_totals_function("Sales", name, TotalsRowFunction::None)?;
+        }
+        let book = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(book.evaluate_cell(0, addr("A3"))?, label);
+        assert_eq!(book.cell_format(0, addr("B3")), style);
+        let cell = book.cell(0, addr("B3")).expect("styled blank");
+        assert!(cell.formula.is_none() && cell.cached.is_none() && cell.value.is_empty());
+        let column = &book.tables()[0].columns[1];
+        assert_eq!(column.totals_row_function, TotalsRowFunction::None);
+        assert!(column.totals_row_formula.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn calculated_column_rolls_back_if_a_later_formula_grows_too_long() -> Result<()> {
         let mut book = Workbook::new();
         book.add_table(0, "Lines", addr("B8"), addr("B10"), 1, 0, false)?;
@@ -3473,6 +3682,98 @@ mod tests {
             error_message: None,
             show_error_message: true,
         }
+    }
+
+    #[test]
+    fn deleting_first_rule_row_preserves_relative_predicates() -> Result<()> {
+        use crate::conditional_format::{CfRuleKind, CfStyle};
+
+        let mut book = Workbook::new();
+        book.set_cell_value(0, addr("A3"), CellValue::Number(1.0))?;
+        book.set_cell_value(0, addr("A4"), CellValue::Number(-1.0))?;
+        let mut rule = whole_rule("B2", "B4", "=A2>0", "0");
+        rule.kind = validation::ValidationType::CustomFormula;
+        rule.formula2 = None;
+        book.add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                rule.sqref.clone(),
+                1,
+                false,
+                CfRuleKind::Expression {
+                    formula: "=A2>0".into(),
+                },
+                CfStyle::default(),
+            ),
+        )?;
+        book.add_data_validation(0, rule)?;
+        book.delete_rows(0, 2, 1)?;
+
+        let bounds = vec![(addr("B2"), addr("B3"))];
+        assert_eq!(book.data_validations(0)[0].sqref, bounds);
+        assert_eq!(book.conditional_formats(0)[0].sqref, bounds);
+        assert_eq!(
+            book.data_validations(0)[0].formula1.as_deref(),
+            Some("=A2>0")
+        );
+        for (target, accepted) in [("B2", true), ("B3", false)] {
+            let result = book.validate_cell_input(0, addr(target), &CellValue::Number(1.0))?;
+            assert_eq!(result.is_allowed(), accepted);
+            let format = book.evaluate_conditional_formatting(0, addr(target))?;
+            assert_eq!(!format.matched_rules.is_empty(), accepted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_first_range_rebases_both_bounds_at_next_original_target() -> Result<()> {
+        use crate::conditional_format::{CfOperator, CfRuleKind, CfStyle};
+
+        let mut book = Workbook::new();
+        let mut rule = whole_rule("B2", "B2", "=C2+$A2", "C$1");
+        rule.sqref.push((addr("D4"), addr("E5")));
+        book.add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                rule.sqref.clone(),
+                1,
+                false,
+                CfRuleKind::CellIs {
+                    operator: CfOperator::Between,
+                    formulas: vec!["=C2+$A2".into(), "C$1".into()],
+                },
+                CfStyle::default(),
+            ),
+        )?;
+        book.add_data_validation(0, rule)?;
+        book.delete_columns(0, 2, 1)?;
+        let rule = &book.data_validations(0)[0];
+        assert_eq!(rule.sqref, vec![(addr("C4"), addr("D5"))]);
+        assert_eq!(rule.formula1.as_deref(), Some("=D4+$A4"));
+        assert_eq!(rule.formula2.as_deref(), Some("D$1"));
+        assert_eq!(
+            book.conditional_formats(0)[0].kind,
+            CfRuleKind::CellIs {
+                operator: CfOperator::Between,
+                formulas: vec!["=D4+$A4".into(), "D$1".into()],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rule_rebase_rolls_back_the_grid_edit() -> Result<()> {
+        let mut book = Workbook::new();
+        let rule = whole_rule("B2", "B4", "A2", "SUM(C2:D2#)");
+        book.add_data_validation(0, rule.clone())?;
+        book.set_cell_value(0, addr("A2"), CellValue::Number(5.0))?;
+        assert!(matches!(
+            book.delete_rows(0, 2, 1),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(book.data_validations(0), &[rule]);
+        assert_eq!(book.evaluate_cell(0, addr("A2"))?, CellValue::Number(5.0));
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,31 @@
 import { describe, it, expect } from 'vitest';
-import { buildRrule, parseRrule, validateRrule } from './rrule';
+import { buildRrule, parseEditableRrule, parseRrule, validateRrule } from './rrule';
+
+describe('parseEditableRrule', () => {
+	it.each([
+		'FREQ=MONTHLY;BYDAY=MO;BYSETPOS=-1',
+		'FREQ=MONTHLY;BYDAY=MO',
+		'FREQ=WEEKLY;BYDAY=1TU',
+		'FREQ=WEEKLY;WKST=SU',
+		'FREQ=DAILY;X-CUSTOM=VALUE',
+		'FREQ=HOURLY;COUNT=3',
+		'FREQ=DAILY;COUNT=2;COUNT=4',
+		'FREQ=DAILY;INTERVAL=1;INTERVAL=2',
+		'FREQ=DAILY;UNTIL=20261231',
+		'FREQ=DAILY;UNTIL=20261231T000000',
+		'FREQ=DAILY;UNTIL=20261231T154523Z'
+	])('keeps %s out of the lossy editor', (rule) => {
+		expect(parseEditableRrule(rule)).toBeNull();
+	});
+
+	it('accepts reordered, prefixed and mixed-case clauses the editor can reproduce', () => {
+		expect(parseEditableRrule('rrule:byday=mo,we;freq=weekly;interval=1;until=20261231T000000Z'))
+			.toEqual({
+				freq: 'WEEKLY', interval: 1, byDay: ['MO', 'WE'],
+				end: { type: 'until', until: '2026-12-31' }
+			});
+	});
+});
 
 describe('buildRrule', () => {
 	it('weekly every 2 weeks on Mon/Wed until a date', () => {
