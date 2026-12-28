@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 const MAX_TARGETS: usize = 4096;
 const MAX_PROBE_BYTES: usize = 4096;
+const ENDSTREAM: &[u8] = b"endstream";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -271,7 +272,7 @@ fn check_names(bytes: &[u8]) -> Option<()> {
         let token = &bytes[..bytes.len() - rest.len()];
         bytes = match token {
             b"stream" => scan_stream(rest)?,
-            b"endstream" => return None,
+            ENDSTREAM => return None,
             _ => rest,
         };
     }
@@ -282,15 +283,20 @@ fn check_opaque_names(bytes: &[u8]) -> Option<()> {
     (!bytes.split(|&b| b == b'/').skip(1).any(protected_name)).then_some(())
 }
 
+fn find_endstream(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(ENDSTREAM.len())
+        .position(|part| part == ENDSTREAM)
+}
+
 // Isolate stream data so its parentheses cannot hide names in the trailer.
 fn scan_stream(bytes: &[u8]) -> Option<&[u8]> {
-    const END: &[u8] = b"endstream";
     let data = bytes
         .strip_prefix(b"\r\n")
         .or_else(|| bytes.strip_prefix(b"\n"))?;
-    let end = data.windows(END.len()).position(|part| part == END)?;
+    let end = find_endstream(data)?;
     let mut payload = &data[..end];
-    let rest = &data[end + END.len()..];
+    let rest = &data[end + ENDSTREAM.len()..];
     if rest.first().is_some_and(|&b| !delimiter(b)) {
         return None;
     }
@@ -298,7 +304,12 @@ fn scan_stream(bytes: &[u8]) -> Option<&[u8]> {
         check_opaque_names(payload)?;
     } else {
         while !payload.is_empty() {
-            payload = scan_token(payload)?;
+            let next = scan_token(payload)?;
+            // Splitting at the first marker must not hide it inside a comment.
+            if next.is_empty() && payload.starts_with(b"%") {
+                return None;
+            }
+            payload = next;
         }
     }
     Some(rest)
@@ -314,7 +325,8 @@ fn scan_token(bytes: &[u8]) -> Option<&[u8]> {
     match byte {
         b'%' => {
             let end = rest.iter().position(|&b| matches!(b, b'\r' | b'\n'));
-            Some(&rest[end.unwrap_or(rest.len())..])
+            let (comment, tail) = rest.split_at(end.unwrap_or(rest.len()));
+            find_endstream(comment).is_none().then_some(tail)
         }
         b'(' => scan_literal(rest),
         b')' => None,
@@ -344,9 +356,8 @@ fn scan_literal(bytes: &[u8]) -> Option<&[u8]> {
     let mut escaped = false;
     for (index, &byte) in bytes.iter().enumerate() {
         match byte {
-            // A second possible stream boundary makes the extent of a
-            // preceding payload ambiguous, even after a line continuation.
-            b'\r' | b'\n' if bytes[index + 1..].starts_with(b"endstream") => return None,
+            // A possible stream boundary is ambiguous even after an escape.
+            b'e' if bytes[index..].starts_with(ENDSTREAM) => return None,
             _ if escaped => escaped = false,
             b'\\' => escaped = true,
             b'(' => depth += 1,
@@ -702,6 +713,7 @@ mod tests {
             b"%PDF-1.7\nstream\nBT (https://example.org/#section) Tj ET\nendstream\n%%EOF"
         ));
         assert!(editable(b"%PDF-1.7\nstream\n\xff(\nendstream\n%%EOF"));
+        assert!(editable(b"%PDF-1.7\nstream\n% comment\nendstream\n%%EOF"));
     }
 
     #[test]
@@ -722,6 +734,9 @@ mod tests {
             b"%PDF-1.7\nstream\n\xff/Sig\nendstream\n%%EOF",
             b"%PDF-1.7\nstream\n(unclosed\nendstream\n%%EOF",
             b"%PDF-1.7\nstream\n\xff\nendstream\n(\nendstream\n/Prev 42\n)\n%%EOF",
+            b"%PDF-1.7\nstream\n\xff\nendstream\n% data endstream /Sig\n%%EOF",
+            b"%PDF-1.7\nstream\n\xff\nendstream\n(data endstream /Prev 42)\n%%EOF",
+            b"%PDF-1.7\nstream\n% data endstream\n%%EOF",
             b"%PDF-1.7\n<</Key/#section>>\n%%EOF",
             b"%PDF-1.7\n/LongerThanTwelve#zz\n%%EOF",
             b"%PDF-1.7\n/Name#00\n%%EOF",
