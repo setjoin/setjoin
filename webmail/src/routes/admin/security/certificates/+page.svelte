@@ -2,14 +2,17 @@
 
 <script lang="ts">
 	import { Badge, Select } from '$lib/components/ui';
-	import { locale } from '$lib/i18n';
+	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import { preview, snapshot, type CertificateFinding, type CrlFinding } from './preview';
 
 	const labels = $derived(copy[$locale]);
-	const date = $derived(new Intl.DateTimeFormat($locale, {
-		timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
-	}));
+	const date = $derived.by(() => {
+		void $locale;
+		return new Intl.DateTimeFormat(localeCode(), {
+			timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
+		});
+	});
 	const filters = ['all', 'review', 'denied', 'clear'] as const;
 	const options = $derived(filters.map(value => ({ value, label: labels[value] })));
 	let filter = $state('all');
