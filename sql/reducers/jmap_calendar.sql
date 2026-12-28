@@ -783,7 +783,9 @@ $$ LANGUAGE sql;
 CREATE OR REPLACE FUNCTION jmap_calendar_event_set_update(
   p_mailbox_id BIGINT,
   p_updates    JSONB
-) RETURNS JSONB AS $$
+) RETURNS JSONB
+SET search_path = pg_catalog, public
+AS $$
 DECLARE
   v_id          BIGINT;
   v_patch       JSONB;
@@ -845,6 +847,9 @@ BEGIN
             timezone = CASE WHEN v_patch->>'timeZone' = '' THEN 'UTC'
                             ELSE COALESCE(v_patch->>'timeZone', ce.timezone) END,
             status = COALESCE(v_patch->>'status', ce.status),
+            -- Omission keeps the rule. JMAP null and CalDAV's empty string clear it.
+            rrule = CASE WHEN v_patch ? 'recurrenceRule'
+              THEN NULLIF(v_patch->>'recurrenceRule', '') ELSE ce.rrule END,
             -- freeBusyStatus patch-present guard: only touch transp when the key is
             -- present (an unrelated update keeps the existing value). 'tentative' is
             -- driven by status, not transp, so it maps to OPAQUE here.
@@ -879,7 +884,9 @@ BEGIN
             updated_at = now(),
             jmap_state = ce.jmap_state + 1,
             etag = generate_etag()
-          WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id;
+          FROM calendars c
+          WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id
+            AND c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id;
 
           IF FOUND THEN
             PERFORM notify_calendar_state(p_mailbox_id, v_id, v_event_cal_id, 'event_updated');
