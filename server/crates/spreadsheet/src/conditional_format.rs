@@ -579,7 +579,7 @@ fn cell_matches_rule(
                     // a shifted #REF! never becomes a literal for notEqual.
                     let trimmed = raw.trim();
                     let first = match eval::parse_formula(trimmed) {
-                        Ok(eval::Expr::Text(literal)) => literal.to_lowercase(),
+                        Ok(eval::Expr::Text(ref literal)) => literal.to_lowercase(),
                         // Keep bare labels accepted by the in-memory API.
                         Ok(eval::Expr::Name(_)) if !trimmed.starts_with('=') => {
                             trimmed.to_lowercase()
