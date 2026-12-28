@@ -32,12 +32,15 @@ MIB = 1024 * 1024
 CRITICAL = "FailCriticalFauxRedaction"
 STATUS = ("Pass", "Pending", "Fail", CRITICAL)
 HEX_STRING = rb"<([0-9a-fA-F\s\x00]++)>"
+COMMENT_OR_IMAGE = rb"%[^\r\n]*|(?<![A-Za-z0-9/])BI(?=$|[\s/\[(<])"
 STRING_START_RAW = re.compile(HEX_STRING + rb"|\(")
-STRING_START_COMMENT = re.compile(HEX_STRING + rb"|\(|%[^\r\n]*")
+STRING_START_COMMENT = re.compile(STRING_START_RAW.pattern + b"|" + COMMENT_OR_IMAGE)
 FLAT_START_RAW = re.compile(HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
-FLAT_START_COMMENT = re.compile(
-    HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))|%[^\r\n]*", re.S
+FLAT_START_COMMENT = re.compile(FLAT_START_RAW.pattern + b"|" + COMMENT_OR_IMAGE, re.S)
+INLINE_DICT_TOKEN = re.compile(
+    rb"<<|<[^>]*+>|\(|%[^\r\n]*|(?<![A-Za-z0-9/])ID[\s\x00]"
 )
+INLINE_END = re.compile(rb"(?<=[\s\x00])EI(?=$|[\s\x00()<>\[\]{}/%])")
 LITERAL_MARK = re.compile(rb"\\([0-7]{1,3}|\r\n?|.)|[()]", re.S)
 Observation = tuple[list[list[int]], str, bytes]
 
@@ -104,21 +107,40 @@ def unescape(code: bytes) -> bytes:
     return escapes.get(code, code)
 
 
-def append_literal(data: bytes, pos: int, strings: bytearray) -> int | None:
-    """Decode after '(' and return the next offset, or None if unterminated."""
+def append_literal(data: bytes, pos: int, strings: bytearray | None) -> int | None:
+    """Scan after '(', optionally decoding, and return None if unterminated."""
     depth = 1
     for mark in LITERAL_MARK.finditer(data, pos):
-        strings.extend(data[pos : mark.start()])
+        if strings is not None:
+            strings.extend(data[pos : mark.start()])
         pos = mark.end()
         if mark[1] is not None:
-            strings.extend(unescape(mark[1]))
+            if strings is not None:
+                strings.extend(unescape(mark[1]))
             continue
         depth += 1 if mark[0] == b"(" else -1
         if depth == 0:
             return pos
         # Balanced parentheses inside the literal are part of its value.
-        strings.extend(mark[0])
-    strings.extend(data[pos:])
+        if strings is not None:
+            strings.extend(mark[0])
+    if strings is not None:
+        strings.extend(data[pos:])
+    return None
+
+
+def skip_inline_image(data: bytes, pos: int) -> int | None:
+    """Scan the dictionary after BI, then treat everything from ID to EI as raw."""
+    while match := INLINE_DICT_TOKEN.search(data, pos):
+        pos = match.end()
+        if data[match.start()] == ord("("):
+            end = append_literal(data, pos, None)
+            if end is None:
+                return None
+            pos = end
+        elif data[match.start()] == ord("I"):
+            marker = INLINE_END.search(data, pos)
+            return marker.end() if marker else None
     return None
 
 
@@ -136,6 +158,9 @@ def leaks_in_strings(
         while pos is not None and (match := pattern.search(data, pos)):
             pos = match.end()
             if data[match.start()] == ord("%"):
+                continue
+            if data[match.start()] == ord("B"):
+                pos = skip_inline_image(data, pos) or pos
                 continue
             if match[1] is None:
                 pos = append_literal(data, pos, strings)
@@ -155,7 +180,8 @@ def leaks(data: bytes, targets: tuple[bytes, ...]) -> bool:
     """Check decoded bytes and PDF string operands, including split TJ strings."""
     if any(token in data for token in targets):
         return True
-    # A '%' can be inline-image data, but real comments can hide unmatched '('.
+    # Keep a raw pass for malformed images. Only the second pass skips images
+    # and comments, so a '%' in image data cannot start a comment there.
     return leaks_in_strings(data, targets, STRING_START_RAW, FLAT_START_RAW) or (
         leaks_in_strings(data, targets, STRING_START_COMMENT, FLAT_START_COMMENT)
     )
@@ -449,6 +475,14 @@ def self_test() -> int:
             rb"BI /W 1 /H 1 /CS /G /BPC 8 ID % EI BT /F1 10 Tf [(t\141r) -20 (get)] TJ ET",
             CRITICAL,
         )
+        probe(
+            objects,
+            rb"BI /W 1 /H 1 /CS /G /BPC 8 ID % EI BT /F1 10 Tf [(t\141r) % (X)"
+            + b"\n"
+            + rb"-20 (get)] TJ ET",
+            CRITICAL,
+        )
+        probe(objects, rb"BI /W 1 ID (target) Tj", CRITICAL)
         probe(objects, b"% (\nBT [(t\\141r) -20 (get)] TJ ET\n% )", CRITICAL)
         probe(objects, b"% comment\nBT (target) Tj ET", CRITICAL)
         # Only the raw fallback should recover the token after this ambiguous '%'.
