@@ -12,9 +12,13 @@ use hyper::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_contracts::ids::MessageId;
 use setjoin_http_wire::{
-    eas_attachment_fetch::{self as fetch, Attachment, FetchPlan, FetchRequest},
-    eas_provision::parse_policy_key,
+    eas_attachment_fetch::{
+        self as fetch, Attachment, FetchPlan, FetchRequest, MailboxAccess, ResolvedAttachment,
+    },
+    eas_provision::{parse_policy_key, PolicyKey},
+    eas_smart_reply_mime::Owner,
     eas_sync::{DeviceState, MIN_HEARTBEAT_SECONDS},
     input, query,
     response::Body,
@@ -41,7 +45,92 @@ pub struct Session<'a> {
     pub max_transfer_bytes: u64,
 }
 
+/// Independent server-side binding for an issued opaque FileReference.
+/// Never derive actor or message from query parameters or token substrings.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub actor: Owner,
+    pub message_id: MessageId,
+}
+
+/// Metadata and reader must refer to the same immutable part of this message.
+pub struct MessageAttachment<'a, R> {
+    pub tenant_id: i64,
+    pub message_id: MessageId,
+    pub attachment: Attachment<'a>,
+    pub read: R,
+}
+
+struct Transfer<'a> {
+    plan: FetchPlan,
+    prefix: &'a [u8],
+    data: Bytes,
+}
+
 impl EasAttachmentFetchAdapter {
+    /// Resolve every chunk against the current message and mailbox grant.
+    /// Look up the issued reference independently of the stored part.
+    /// Read access independently of blob metadata before and after I/O, under the host's
+    /// revocation lock through publication. Missing grants never fall back
+    /// to personal access.
+    pub async fn handle_scoped<'a, R>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        session: Option<Session<'_>>,
+        actor: Owner,
+        issued_message: impl FnOnce(Owner, &str) -> Option<MessageId>,
+        resolve: impl FnOnce(Target, &str) -> Option<MessageAttachment<'a, R>>,
+        mut current: impl FnMut(Target, &str) -> Option<MailboxAccess>,
+    ) -> Response<Body>
+    where
+        R: FnOnce(&FetchPlan) -> Option<Bytes>,
+    {
+        self.handle_with(request, session, |session, key, fetch| {
+            if actor.mailbox_id != session.mailbox_id {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let mut authorized = None;
+            let plan = fetch
+                .plan_for(
+                    session.device,
+                    key,
+                    actor,
+                    session.max_transfer_bytes,
+                    |actor, reference| {
+                        let target = Target {
+                            actor,
+                            message_id: issued_message(actor, reference)?,
+                        };
+                        let part = resolve(target, reference)?;
+                        if part.message_id != target.message_id {
+                            return None;
+                        }
+                        let access = current(target, reference)?;
+                        authorized = Some((target, access, part.attachment.prefix, part.read));
+                        Some(ResolvedAttachment {
+                            tenant_id: part.tenant_id,
+                            access,
+                            attachment: part.attachment,
+                        })
+                    },
+                )
+                .map_err(refusal)?;
+            let (target, access, prefix, read) = authorized.ok_or(UNAVAILABLE)?;
+            let data = read(&plan);
+            if current(target, fetch.file_reference()) != Some(access) {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Ok(Transfer {
+                plan,
+                prefix,
+                data: data.ok_or(UNAVAILABLE)?,
+            })
+        })
+        .await
+    }
+
+    /// Compatibility entry point for hosts that already enforce the full
+    /// tenant, user, message and grant binding through response publication.
     /// Resolve only authorized references in the supplied mailbox. Bind the
     /// inspected metadata and the one-shot reader to the same immutable blob.
     /// The reader must return exactly the planned bytes, or None on failure.
@@ -54,12 +143,43 @@ impl EasAttachmentFetchAdapter {
     where
         R: FnOnce(&FetchPlan) -> Option<Bytes>,
     {
+        self.handle_with(request, session, |session, key, fetch| {
+            let (attachment, read) =
+                resolve(session.mailbox_id, fetch.file_reference()).ok_or(StatusCode::NOT_FOUND)?;
+            let plan = fetch
+                .plan(
+                    session.device,
+                    key,
+                    session.mailbox_id,
+                    &attachment,
+                    session.max_transfer_bytes,
+                )
+                .map_err(refusal)?;
+            let data = read(&plan).ok_or(UNAVAILABLE)?;
+            Ok(Transfer {
+                plan,
+                prefix: attachment.prefix,
+                data,
+            })
+        })
+        .await
+    }
+
+    async fn handle_with<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        session: Option<Session<'_>>,
+        transfer: impl FnOnce(&Session<'_>, PolicyKey, &FetchRequest<'_>) -> Result<Transfer<'a>>,
+    ) -> Response<Body> {
         let result = match session {
             _ if !self.enabled => Err(StatusCode::NOT_FOUND),
             None => Err(StatusCode::UNAUTHORIZED),
-            Some(session) => process(request, session, resolve).await,
+            Some(session) => process(request, session, transfer).await,
         };
-        result.unwrap_or_else(|status| response(status, Bytes::new()))
+        match result {
+            Ok(reply) => reply,
+            Err(status) => response(status, Bytes::new()),
+        }
     }
 }
 
@@ -141,14 +261,11 @@ fn command<B>(request: &Request<B>) -> Result<Command> {
     }
 }
 
-async fn process<'a, R>(
+async fn process<'a>(
     mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     session: Session<'_>,
-    resolve: impl FnOnce(i64, &str) -> Option<(Attachment<'a>, R)>,
-) -> Result<Response<Body>>
-where
-    R: FnOnce(&FetchPlan) -> Option<Bytes>,
-{
+    transfer: impl FnOnce(&Session<'_>, PolicyKey, &FetchRequest<'_>) -> Result<Transfer<'a>>,
+) -> Result<Response<Body>> {
     if request.headers().contains_key(CONTENT_ENCODING) {
         return Err(UNSUPPORTED);
     }
@@ -184,24 +301,13 @@ where
     }
     .map_err(refusal)?;
 
-    let (attachment, read) =
-        resolve(session.mailbox_id, fetch.file_reference()).ok_or(StatusCode::NOT_FOUND)?;
-    let plan = fetch
-        .plan(
-            session.device,
-            key,
-            session.mailbox_id,
-            &attachment,
-            session.max_transfer_bytes,
-        )
-        .map_err(refusal)?;
-    let data = read(&plan).ok_or(UNAVAILABLE)?;
+    let Transfer { plan, prefix, data } = transfer(&session, key, &fetch)?;
     if u64::try_from(data.len()) != Ok(plan.length) {
         return Err(UNAVAILABLE);
     }
     // Check any overlap with the inspected prefix before releasing bytes.
     let offset = usize::try_from(plan.offset).map_err(|_| UNAVAILABLE)?;
-    if let Some(prefix) = attachment.prefix.get(offset..) {
+    if let Some(prefix) = prefix.get(offset..) {
         let overlap = prefix
             .get(..data.len().min(prefix.len()))
             .ok_or(UNAVAILABLE)?;
@@ -321,7 +427,10 @@ fn item_response(plan: &FetchPlan, reference: &str, range: &str, data: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use setjoin_http_wire::eas_sync::{PolicyKey, Provision};
+    use setjoin_http_wire::eas_sync::Provision;
+    use std::cell::Cell;
+
+    type TestResult<T = ()> = std::result::Result<T, setjoin_http_wire::response::BoxError>;
 
     const ON: EasAttachmentFetchAdapter = EasAttachmentFetchAdapter { enabled: true };
     const ITEM: &[u8] = b"\x03\x01\x6a\0\0\x14\x45\x46\x47\x03Mailbox\0\x01\
@@ -330,10 +439,8 @@ mod tests {
 
     fn active() -> DeviceState {
         let mut device = DeviceState::default();
-        device.provision(Provision::RequestPolicy).unwrap();
-        device
-            .provision(Provision::AckPolicy(PolicyKey(1)))
-            .unwrap();
+        assert!(device.provision(Provision::RequestPolicy).is_ok());
+        assert!(device.provision(Provision::AckPolicy(PolicyKey(1))).is_ok());
         device
     }
 
@@ -356,34 +463,200 @@ mod tests {
         }
     }
 
-    fn unexpected(_: i64, _: &str) -> Option<(Attachment<'static>, Reader)> {
-        panic!("unexpected attachment lookup")
+    const ACTOR: Owner = Owner {
+        tenant_id: 2,
+        user_id: 9,
+        mailbox_id: 17,
+    };
+
+    fn target() -> TestResult<Target> {
+        Ok(Target {
+            actor: ACTOR,
+            message_id: MessageId::new(31).map_err(|_| "invalid message")?,
+        })
     }
 
-    fn no_read(_: &FetchPlan) -> Option<Bytes> {
-        panic!("unexpected blob read")
+    fn shared(revoked: bool) -> MailboxAccess {
+        MailboxAccess::Shared {
+            grant: Some(fetch::SharedGrant {
+                grantee: ACTOR,
+                can_read_attachments: true,
+                revoked,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_fetch_binds_each_part_before_reading() -> TestResult {
+        let device = active();
+        let target = target()?;
+        let other = MessageId::new(32).map_err(|_| "invalid message")?;
+        let id = target.message_id;
+        let live = shared(false);
+        let missing = MailboxAccess::Shared { grant: None };
+        let wrong_user = MailboxAccess::Shared {
+            grant: Some(fetch::SharedGrant {
+                grantee: Owner {
+                    user_id: 8,
+                    ..ACTOR
+                },
+                can_read_attachments: true,
+                revoked: false,
+            }),
+        };
+        for (tenant_id, mailbox_id, message_id, access, size_bytes, budget, status) in [
+            (3, 17, id, live, 5, 5, 404),
+            (2, 18, id, live, 5, 5, 404),
+            (2, 17, other, live, 5, 5, 404),
+            (2, 17, id, missing, 5, 5, 404),
+            (2, 17, id, wrong_user, 5, 5, 404),
+            (2, 17, id, shared(true), 5, 5, 404),
+            (2, 17, id, live, 3, 5, 416),
+            (2, 17, id, live, fetch::MAX_ATTACHMENT_BYTES + 1, 5, 413),
+            (2, 17, id, live, 5, 2, 413),
+        ] {
+            let read = Cell::new(false);
+            let mut context = session(&device);
+            context.max_transfer_bytes = budget;
+            let result = ON
+                .handle_scoped(
+                    item(ITEM),
+                    Some(context),
+                    target.actor,
+                    |_, _| Some(id),
+                    |_, _| {
+                        Some(MessageAttachment {
+                            tenant_id,
+                            message_id,
+                            attachment: Attachment {
+                                mailbox_id,
+                                size_bytes,
+                                ..attachment()
+                            },
+                            read: |_: &FetchPlan| {
+                                read.set(true);
+                                None
+                            },
+                        })
+                    },
+                    |_, _| Some(access),
+                )
+                .await;
+            check(result, status, b"").await?;
+            assert!(!read.get());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn item_range_over_wire_cap_or_reversed_never_resolves() -> TestResult {
+        let device = active();
+        let called = Cell::new(false);
+        for (range, status) in [
+            ("0-8388608", 413),
+            ("4-3", 416),
+            ("0-18446744073709551615", 416),
+        ] {
+            let body = std::str::from_utf8(ITEM)?.replace("1-3", range);
+            let reply = ON
+                .handle(item(body), Some(session(&device)), unexpected(&called))
+                .await;
+            check(reply, status, b"").await?;
+        }
+        assert!(!called.get());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_grant_is_checked_again_before_publication_and_on_retry() -> TestResult {
+        let device = active();
+        let target = target()?;
+        let revoked = Cell::new(false);
+        let reads = Cell::new(0);
+        for (revoke_during_read, expected_reads) in [(false, 1), (true, 2), (false, 2)] {
+            let reply = ON
+                .handle_scoped(
+                    item(ITEM),
+                    Some(session(&device)),
+                    target.actor,
+                    |actor, reference| {
+                        assert_eq!((actor, reference), (ACTOR, "part"));
+                        Some(target.message_id)
+                    },
+                    |bound, reference| {
+                        assert_eq!((bound.actor, reference), (ACTOR, "part"));
+                        Some(MessageAttachment {
+                            message_id: target.message_id,
+                            tenant_id: ACTOR.tenant_id,
+                            attachment: attachment(),
+                            read: |plan: &FetchPlan| {
+                                assert_eq!((plan.offset, plan.length), (1, 3));
+                                reads.set(reads.get() + 1);
+                                if revoke_during_read {
+                                    revoked.set(true);
+                                }
+                                Some(Bytes::from_static(b"ell"))
+                            },
+                        })
+                    },
+                    |bound, reference| {
+                        assert_eq!((bound.message_id, reference), (target.message_id, "part"));
+                        Some(shared(revoked.get()))
+                    },
+                )
+                .await;
+            if revoked.get() {
+                check(reply, 404, b"").await?;
+            } else {
+                assert_eq!(reply.status(), StatusCode::OK);
+                let data = reply.into_body().collect().await?.to_bytes();
+                assert!(data.windows(4).any(|w| w == b"ZWxs"));
+            }
+            assert_eq!(reads.get(), expected_reads);
+        }
+        Ok(())
+    }
+
+    fn unexpected(
+        called: &Cell<bool>,
+    ) -> impl FnOnce(i64, &str) -> Option<(Attachment<'static>, Reader)> + '_ {
+        move |_, _| {
+            called.set(true);
+            None
+        }
+    }
+
+    fn post(uri: &'static str, version: &'static str, data: Bytes) -> Request<Full<Bytes>> {
+        let mut request = Request::new(Full::new(data));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = hyper::Uri::from_static(uri);
+        let headers = request.headers_mut();
+        headers.insert("ms-asprotocolversion", HeaderValue::from_static(version));
+        headers.insert("x-ms-policykey", HeaderValue::from_static("2"));
+        request
     }
 
     fn legacy() -> Request<Full<Bytes>> {
-        Request::post(
+        post(
             "/Microsoft-Server-ActiveSync?Cmd=GetAttachment&AttachmentName=%70art&User=other",
+            "2.5",
+            Bytes::new(),
         )
-        .header("MS-ASProtocolVersion", "2.5")
-        .header("X-MS-PolicyKey", "2")
-        .body(Full::new(Bytes::new()))
-        .unwrap()
     }
 
     fn item(data: impl Into<Bytes>) -> Request<Full<Bytes>> {
-        Request::post("/Microsoft-Server-ActiveSync?Cmd=ItemOperations")
-            .header("MS-ASProtocolVersion", "16.1")
-            .header("X-MS-PolicyKey", "2")
-            .header(CONTENT_TYPE, WBXML)
-            .body(Full::new(data.into()))
-            .unwrap()
+        let mut request = post(
+            "/Microsoft-Server-ActiveSync?Cmd=ItemOperations",
+            "16.1",
+            data.into(),
+        );
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(WBXML));
+        request
     }
 
-    async fn check(reply: Response<Body>, status: u16, expected: &[u8]) {
+    async fn check(reply: Response<Body>, status: u16, expected: &[u8]) -> TestResult {
         assert_eq!(reply.status(), status);
         let headers = reply.headers();
         assert_eq!(headers[CACHE_CONTROL], "no-store");
@@ -401,14 +674,13 @@ mod tests {
             assert_eq!(headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
             assert_eq!(headers[CONTENT_LENGTH], expected.len().to_string());
         }
-        assert_eq!(
-            reply.into_body().collect().await.unwrap().to_bytes(),
-            expected
-        );
+        assert_eq!(reply.into_body().collect().await?.to_bytes(), expected);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn disabled_auth_and_encoding_precede_policy_and_input() {
+    async fn disabled_auth_and_encoding_precede_policy_and_input() -> TestResult {
+        let called = Cell::new(false);
         let encoded = |value| {
             let mut req = item("invalid");
             req.headers_mut().remove("x-ms-policykey");
@@ -418,29 +690,33 @@ mod tests {
         };
         let off = EasAttachmentFetchAdapter::default();
         check(
-            off.handle(encoded("gzip"), None, unexpected).await,
+            off.handle(encoded("gzip"), None, unexpected(&called)).await,
             404,
             b"",
         )
-        .await;
-        let reply = ON.handle(encoded("gzip"), None, unexpected).await;
+        .await?;
+        let reply = ON.handle(encoded("gzip"), None, unexpected(&called)).await;
         assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
-        check(reply, 401, b"").await;
+        check(reply, 401, b"").await?;
         let mut device = active();
-        device.request_wipe().unwrap();
+        assert!(device.request_wipe().is_ok());
         for value in ["gzip", "identity", ""] {
             check(
-                ON.handle(encoded(value), Some(session(&device)), unexpected)
+                ON.handle(encoded(value), Some(session(&device)), unexpected(&called))
                     .await,
                 415,
                 b"",
             )
-            .await;
+            .await?;
         }
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn stale_duplicate_and_noncanonical_keys_and_every_wipe_block_before_parsing() {
+    async fn stale_duplicate_and_noncanonical_keys_and_every_wipe_block_before_parsing(
+    ) -> TestResult {
+        let called = Cell::new(false);
         let mut device = active();
         for keys in [
             &[][..],
@@ -454,36 +730,40 @@ mod tests {
             let mut req = item("invalid");
             req.headers_mut().remove("x-ms-policykey");
             for key in keys {
-                req.headers_mut()
-                    .append("x-ms-policykey", key.parse().unwrap());
+                req.headers_mut().append("x-ms-policykey", key.parse()?);
             }
             check(
-                ON.handle(req, Some(session(&device)), unexpected).await,
+                ON.handle(req, Some(session(&device)), unexpected(&called))
+                    .await,
                 403,
                 b"",
             )
-            .await;
+            .await?;
         }
-        device.request_wipe().unwrap();
+        assert!(device.request_wipe().is_ok());
         for stage in 0..3 {
             if stage == 1 {
-                device.provision(Provision::AckRemoteWipe).unwrap();
+                assert!(device.provision(Provision::AckRemoteWipe).is_ok());
             } else if stage == 2 {
-                device.complete_wipe().unwrap();
+                assert!(device.complete_wipe().is_ok());
             }
             for req in [legacy(), item("invalid")] {
                 check(
-                    ON.handle(req, Some(session(&device)), unexpected).await,
+                    ON.handle(req, Some(session(&device)), unexpected(&called))
+                        .await,
                     403,
                     b"",
                 )
-                .await;
+                .await?;
             }
         }
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ambiguous_and_oversize_commands_never_resolve() {
+    async fn ambiguous_and_oversize_commands_never_resolve() -> TestResult {
+        let called = Cell::new(false);
         let device = active();
         for query in [
             "Cmd=GetAttachment&AttachmentName=a&AttachmentName=b",
@@ -493,13 +773,14 @@ mod tests {
             "Cmd=GetAttachment&User=part",
         ] {
             let mut req = legacy();
-            *req.uri_mut() = format!("/?{query}").parse().unwrap();
+            *req.uri_mut() = format!("/?{query}").parse()?;
             check(
-                ON.handle(req, Some(session(&device)), unexpected).await,
+                ON.handle(req, Some(session(&device)), unexpected(&called))
+                    .await,
                 400,
                 b"",
             )
-            .await;
+            .await?;
         }
         let mut get = legacy();
         *get.method_mut() = Method::GET;
@@ -523,16 +804,24 @@ mod tests {
             (item("invalid"), 400),
         ] {
             check(
-                ON.handle(req, Some(session(&device)), unexpected).await,
+                ON.handle(req, Some(session(&device)), unexpected(&called))
+                    .await,
                 status,
                 b"",
             )
-            .await;
+            .await?;
         }
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bad_or_duplicate_ranges_cannot_fall_back_to_full_download() {
+    async fn bad_or_duplicate_ranges_cannot_fall_back_to_full_download() -> TestResult {
+        let called = Cell::new(false);
+        let no_read = |_: &FetchPlan| {
+            called.set(true);
+            None
+        };
         let device = active();
         for value in [
             "",
@@ -551,11 +840,12 @@ mod tests {
                     .append(RANGE, HeaderValue::from_static(value));
             }
             check(
-                ON.handle(req, Some(session(&device)), unexpected).await,
+                ON.handle(req, Some(session(&device)), unexpected(&called))
+                    .await,
                 416,
                 b"",
             )
-            .await;
+            .await?;
         }
         let mut req = legacy();
         req.headers_mut()
@@ -565,11 +855,18 @@ mod tests {
                 Some((attachment(), no_read))
             })
             .await;
-        check(reply, 416, b"").await;
+        check(reply, 416, b"").await?;
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ownership_budget_and_inspection_fail_before_any_blob_read() {
+    async fn ownership_budget_and_inspection_fail_before_any_blob_read() -> TestResult {
+        let called = Cell::new(false);
+        let no_read = |_: &FetchPlan| {
+            called.set(true);
+            None
+        };
         let device = active();
         for (file, status) in [
             (
@@ -627,7 +924,7 @@ mod tests {
                     Some((file, no_read))
                 })
                 .await;
-            check(reply, status, b"").await;
+            check(reply, status, b"").await?;
         }
         let mut limited = session(&device);
         limited.max_transfer_bytes = 2;
@@ -636,28 +933,31 @@ mod tests {
                 Some((attachment(), no_read))
             })
             .await;
-        check(reply, 413, b"").await;
+        check(reply, 413, b"").await?;
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn missing_incomplete_or_inconsistent_results_never_publish_bytes() {
+    async fn missing_incomplete_or_inconsistent_results_never_publish_bytes() -> TestResult {
         let device = active();
         let reply = ON
             .handle(legacy(), Some(session(&device)), |_, _| None::<(_, Reader)>)
             .await;
-        check(reply, 404, b"").await;
+        check(reply, 404, b"").await?;
         for data in [None, Some("hell"), Some("hello!"), Some("other")] {
             let reply = ON
                 .handle(legacy(), Some(session(&device)), |_, _| {
                     Some((attachment(), |_: &FetchPlan| data.map(Bytes::from)))
                 })
                 .await;
-            check(reply, 503, b"").await;
+            check(reply, 503, b"").await?;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn legacy_returns_exact_full_or_partial_bytes_and_canonical_headers() {
+    async fn legacy_returns_exact_full_or_partial_bytes_and_canonical_headers() -> TestResult {
         let device = active();
         for (range, offset, expected, status) in [
             (None, 0, "hello", 200),
@@ -681,21 +981,24 @@ mod tests {
                 .await;
             assert_eq!(reply.headers()[CONTENT_TYPE], "text/plain");
             assert_eq!(reply.headers()[ACCEPT_RANGES], "bytes");
-            let content_range =
-                range.map(|r| format!("bytes {}/5", r.strip_prefix("bytes=").unwrap()));
+            let content_range = range
+                .and_then(|r| r.strip_prefix("bytes="))
+                .map(|r| format!("bytes {r}/5"));
             assert_eq!(
                 reply
                     .headers()
                     .get(CONTENT_RANGE)
-                    .map(|v| v.to_str().unwrap()),
+                    .map(|v| v.to_str())
+                    .transpose()?,
                 content_range.as_deref()
             );
-            check(reply, status, expected.as_bytes()).await;
+            check(reply, status, expected.as_bytes()).await?;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn item_range_and_base64_stay_inside_the_wbxml_response() {
+    async fn item_range_and_base64_stay_inside_the_wbxml_response() -> TestResult {
         let device = active();
         let reply = ON
             .handle(item(ITEM), Some(session(&device)), |mailbox, name| {
@@ -712,6 +1015,7 @@ mod tests {
         let expected = b"\x03\x01\x6a\0\0\x14\x45\x4d\x031\0\x01\x4e\x46\x4d\x031\0\x01\
             \0\x11\x51\x03part\0\x01\0\x14\x4b\0\x11\x57\x03text/plain\0\x01\
             \0\x14\x49\x031-3\0\x01\x4a\x035\0\x01\x4c\x03ZWxs\0\x01\x01\x01\x01\x01";
-        check(reply, 200, expected).await;
+        check(reply, 200, expected).await?;
+        Ok(())
     }
 }

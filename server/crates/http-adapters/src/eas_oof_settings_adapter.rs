@@ -1,8 +1,9 @@
-//! Unmounted ActiveSync Settings adapter for a single Oof Get or Set.
+//! ActiveSync Settings and mailbox authorization for MeetingResponse and SendMail.
 //! The host serializes access to the authenticated mailbox/device partnership
 //! and persists policy denials and wipe transitions even on failure.
 #![forbid(unsafe_code)]
 
+use crate::eas_command_adapter::{self as command, Command, Reply as CommandReply};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
@@ -10,15 +11,81 @@ use hyper::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_authz::principals::{DelegatePermission, MailboxAuthority};
+use setjoin_contracts::ids::ActorId;
 use setjoin_http_wire::{
-    eas_oof_and_settings as settings, eas_policy::DeviceState, eas_provision as provision, input,
-    query, response::Body,
+    eas_meeting_response::{Invitation, MeetingResponse},
+    eas_oof_and_settings as settings,
+    eas_policy::DeviceState,
+    eas_provision as provision,
+    eas_smart_reply_mime::Owner,
+    input, query,
+    response::Body,
 };
+use std::borrow::Cow;
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const MAX_QUERY_BYTES: usize = 4096;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+/// Fresh store evidence for the authenticated user in the represented mailbox.
+/// The mailbox owner, not the delegate, owns the attendee copy.
+pub struct MailboxGrant<'a> {
+    pub grantee: Owner,
+    pub owner_user_id: ActorId,
+    pub authority: &'a MailboxAuthority,
+    pub revoked: bool,
+}
+
+impl MailboxGrant<'_> {
+    fn owner_for(&self, actor: Owner, command: &Command<'_>) -> Option<Owner> {
+        if self.revoked
+            || self.grantee != actor
+            || self.authority.is_owner() != (self.owner_user_id.get() == actor.user_id)
+        {
+            return None;
+        }
+        let permitted = match command {
+            // Only the explicit calendar grant admits a delegate in this profile.
+            Command::MeetingResponse(_) => self.authority.has(DelegatePermission::ManageCalendar),
+            Command::SendMail { .. } => self.authority.can_send_as(),
+            _ => false,
+        };
+        permitted.then_some(Owner {
+            user_id: self.owner_user_id.get(),
+            ..actor
+        })
+    }
+}
+
+/// Use inside the dispatcher's Mailbox::command callback for these two writes.
+/// Serialize lookup and execution with revocation. The writer consumes the
+/// pending invitation or records the ClientId with the send in that transaction.
+/// SendMail here submits as the mailbox, never on behalf of another sender.
+pub fn execute_command<'a, 'store>(
+    actor: Owner,
+    command: Command<'a>,
+    mut live: impl FnMut(Owner) -> Option<MailboxGrant<'store>>,
+    invitation: impl FnOnce(Owner, MeetingResponse<'a>) -> Option<Invitation<'store>>,
+    execute: impl FnOnce(Owner, Command<'a>) -> Option<CommandReply<'store>>,
+) -> Option<CommandReply<'store>> {
+    if actor.tenant_id <= 0 || actor.mailbox_id <= 0 || actor.user_id <= 0 {
+        return None;
+    }
+    let owner = live(actor)?.owner_for(actor, &command)?;
+    if let Command::MeetingResponse(answer) = &command {
+        answer.validate().ok()?;
+        answer
+            .validate_for(owner, &invitation(owner, *answer)?)
+            .ok()?;
+        // The lookup may have crossed a grant change. Never switch owners.
+        if live(actor)?.owner_for(actor, &command)? != owner {
+            return None;
+        }
+    }
+    execute(owner, command)
+}
 
 #[derive(Default)]
 pub struct EasOofSettingsAdapter {
@@ -36,8 +103,176 @@ pub enum Reply<'a> {
     SetCommitted,
 }
 
+// Match the device OOF ceiling. Keep fractional seconds for the exclusive end.
+const MAX_WINDOW_NS: i128 = 366 * 86_400 * 1_000_000_000;
+
+fn valid_window(
+    duration: Option<settings::Duration<'_>>,
+    now: jiff::Timestamp,
+    scheduling: bool,
+) -> bool {
+    let Some(duration) = duration else {
+        return !scheduling;
+    };
+    let utc = |value: &str| {
+        if !value.ends_with('Z') {
+            return None;
+        }
+        input::time::parse_time(value)
+            .ok()
+            .map(|t| t.as_nanosecond())
+    };
+    let (Some(start), Some(end)) = (utc(duration.start), utc(duration.end)) else {
+        return false;
+    };
+    let now = now.as_nanosecond();
+    start >= 0
+        && start < end
+        && end - start <= MAX_WINDOW_NS
+        && end - now <= MAX_WINDOW_NS
+        && (!scheduling || end > now)
+}
+
+// Accept only the attribute-free formatting subset used by the device OOF
+// guard. Convert once to plain text and reject unknown markup and entities.
+fn plain_reply(reply: settings::Reply<'_>) -> Result<Cow<'_, str>, StatusCode> {
+    let (settings::Reply::Text(raw) | settings::Reply::HtmlNeedsSanitization(raw)) = reply;
+    if raw.len() > settings::MAX_REPLY_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if raw.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+    }) {
+        return Err(BAD);
+    }
+    if matches!(reply, settings::Reply::Text(_)) {
+        return if raw.contains('<') {
+            Err(BAD)
+        } else {
+            Ok(Cow::Borrowed(raw))
+        };
+    }
+    let mut text = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => {
+                let (tag, rest) = chars.as_str().split_once('>').ok_or(BAD)?;
+                match tag {
+                    "br" | "br/" | "br /" => text.push('\n'),
+                    "p" | "/p" | "div" | "/div" => {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                    }
+                    "b" | "/b" | "i" | "/i" | "em" | "/em" | "strong" | "/strong" => {}
+                    _ => return Err(BAD),
+                }
+                chars = rest.chars();
+            }
+            '&' => {
+                let (entity, rest) = chars.as_str().split_once(';').ok_or(BAD)?;
+                text.push(match entity {
+                    "amp" => '&',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    "nbsp" => ' ',
+                    _ => return Err(BAD),
+                });
+                chars = rest.chars();
+            }
+            _ => text.push(c),
+        }
+    }
+    Ok(Cow::Owned(text))
+}
+
+fn clean_message(
+    message: Option<settings::Message<'_>>,
+) -> Result<Option<Cow<'_, str>>, StatusCode> {
+    let Some(message) = message else {
+        return Ok(None);
+    };
+    let text = message.reply.map(plain_reply).transpose()?;
+    if message.enabled && text.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(BAD);
+    }
+    Ok(text)
+}
+
+fn plain_message<'a>(
+    slot: Option<settings::Message<'_>>,
+    text: Option<&'a str>,
+) -> Option<settings::Message<'a>> {
+    slot.map(|m| settings::Message {
+        enabled: m.enabled,
+        reply: text.map(settings::Reply::Text),
+    })
+}
+
+fn validate_get(reply: &settings::GetResponse<'_>) -> Result<(), StatusCode> {
+    let (stored, html) = match reply {
+        settings::GetResponse::Text(s) => (s, false),
+        settings::GetResponse::SanitizedHtml(s) => (s, true),
+        settings::GetResponse::UserInformation(_) => return Ok(()),
+    };
+    if !valid_window(stored.duration, jiff::Timestamp::now(), false) {
+        return Err(UNAVAILABLE);
+    }
+    for body in [stored.internal_reply, stored.external_reply]
+        .into_iter()
+        .flatten()
+    {
+        let reply = if html {
+            settings::Reply::HtmlNeedsSanitization(body.message)
+        } else {
+            settings::Reply::Text(body.message)
+        };
+        plain_reply(reply).map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
 impl EasOofSettingsAdapter {
-    /// The host must authorize the operation, sanitize HTML, and report
+    /// Use the existing WBXML command decoder and device policy checks. Only
+    /// the two authorized write commands may reach this mailbox callback.
+    pub async fn handle_command<'store>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        session: Option<(Owner, command::Session<'_, '_>)>,
+        live: impl FnMut(Owner) -> Option<MailboxGrant<'store>>,
+        invitation: impl FnOnce(Owner, MeetingResponse<'_>) -> Option<Invitation<'store>>,
+        execute: impl FnOnce(Owner, Command<'_>) -> Option<CommandReply<'store>>,
+    ) -> Response<Body> {
+        if !self.enabled {
+            return Self::response(Err(StatusCode::NOT_FOUND));
+        }
+        let Some((actor, session)) = session else {
+            return Self::response(Err(StatusCode::UNAUTHORIZED));
+        };
+        if let Err(status) = check_command(&request, &["MeetingResponse", "SendMail"]) {
+            return Self::response(Err(status));
+        }
+        let mut denied = false;
+        let response = command::EasCommandAdapter { enabled: true }
+            .handle(request, Some(session), |op| {
+                denied = true;
+                execute_command(actor, op, live, invitation, |owner, op| {
+                    denied = false;
+                    execute(owner, op)
+                })
+            })
+            .await;
+        if denied {
+            Self::response(Err(StatusCode::FORBIDDEN))
+        } else {
+            response
+        }
+    }
+
+    /// The host must authorize the operation, store replies as text, and report
     /// SetCommitted only after a known commit. Apply any intervening policy
     /// changes and refresh trusted evidence on the same session before returning.
     pub async fn handle<'a, 's, 'p>(
@@ -51,6 +286,10 @@ impl EasOofSettingsAdapter {
             None => Err(StatusCode::UNAUTHORIZED),
             Some(mut session) => session.process(request, execute).await,
         };
+        Self::response(result)
+    }
+
+    fn response(result: Result<Vec<u8>, StatusCode>) -> Response<Body> {
         let (status, bytes) = match result {
             Ok(bytes) => (StatusCode::OK, Bytes::from(bytes)),
             Err(status) => (status, Bytes::new()),
@@ -88,7 +327,7 @@ fn header<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
     value.to_str().ok()
 }
 
-fn check_command<B>(request: &Request<B>) -> Result<(), StatusCode> {
+fn check_command<B>(request: &Request<B>, allowed: &[&str]) -> Result<(), StatusCode> {
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -110,7 +349,8 @@ fn check_command<B>(request: &Request<B>) -> Result<(), StatusCode> {
     let (pairs, malformed) = query::parse_query(Some(raw));
     let mut commands = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Cmd"));
     let (name, value) = commands.next().ok_or(BAD)?;
-    if malformed || name != "Cmd" || value != "Settings" || commands.next().is_some() {
+    if malformed || name != "Cmd" || !allowed.contains(&value.as_str()) || commands.next().is_some()
+    {
         return Err(BAD);
     }
     Ok(())
@@ -122,12 +362,15 @@ impl Session<'_, '_> {
         mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
         execute: impl FnOnce(settings::Operation<'_>, &mut Self) -> Option<Reply<'a>>,
     ) -> Result<Vec<u8>, StatusCode> {
-        check_command(&request)?;
+        check_command(&request, &["Settings"])?;
         // Zero is never issued. Even a missing or ambiguous key must let
         // trusted telemetry trigger a wipe before polling the request body.
-        let key = header(&request, "x-ms-policykey")
+        let key = match header(&request, "x-ms-policykey")
             .and_then(|s| provision::parse_policy_key(s).ok())
-            .unwrap_or(provision::PolicyKey(0));
+        {
+            Some(key) => key,
+            None => provision::PolicyKey(0),
+        };
         if let Err(error) = self.provisioner.verify(key, &self.evidence) {
             return self.policy_error(error);
         }
@@ -147,10 +390,41 @@ impl Session<'_, '_> {
             Err(_) => return Err(BAD),
         };
 
+        // Wire decoding validates the original audience and byte lengths
+        // before conversion, including saved drafts in disabled slots.
+        let reply = match command.operation() {
+            settings::Operation::Set(set) => {
+                if !valid_window(
+                    set.duration,
+                    jiff::Timestamp::now(),
+                    set.state == settings::OofState::Scheduled,
+                ) {
+                    return Err(BAD);
+                }
+                let internal = clean_message(set.internal)?;
+                let known = clean_message(set.external_known)?;
+                let unknown = clean_message(set.external_unknown)?;
+                execute(
+                    settings::Operation::Set(settings::Set {
+                        internal: plain_message(set.internal, internal.as_deref()),
+                        external_known: plain_message(set.external_known, known.as_deref()),
+                        external_unknown: plain_message(set.external_unknown, unknown.as_deref()),
+                        ..set
+                    }),
+                    self,
+                )
+            }
+            other => execute(other, self),
+        }
+        .ok_or(UNAVAILABLE)?;
         // Both encoders consume the verified request, recheck its original
         // key and reject a mismatched operation or representation.
-        let encoded = match execute(command.operation(), self).ok_or(UNAVAILABLE)? {
+        let encoded = match reply {
             Reply::Get(reply) => {
+                if let Err(error) = self.provisioner.verify(key, &self.evidence) {
+                    return self.policy_error(error);
+                }
+                validate_get(&reply)?;
                 command.encode_get_response(self.provisioner, &self.evidence, reply)
             }
             Reply::SetCommitted => command.encode_set_response(self.provisioner, &self.evidence),
@@ -181,10 +455,14 @@ impl Session<'_, '_> {
 mod tests {
     use super::*;
     use setjoin_http_wire::{
+        eas_meeting_response::{InvitationState, MailCommand, MailEnvelope},
         eas_policy::{DevicePolicy, PinEvidence, ProvisionDoc, Software, Version, VersionRule},
         ews_oof_settings::{OofSettings, Reply as EwsReply},
     };
     use settings::{BodyType, GetResponse, OofState, Operation};
+    use std::cell::Cell;
+
+    type TestResult<T = ()> = Result<T, setjoin_http_wire::response::BoxError>;
 
     const ON: EasOofSettingsAdapter = EasOofSettingsAdapter { enabled: true };
     const GET: &[u8] = b"\x03\x01\x6a\0\0\x12\x45\x49\x47\x53\x03TEXT\0\x01\x01\x01\x01";
@@ -238,11 +516,11 @@ mod tests {
         app: SOFTWARE,
     };
 
-    fn active() -> provision::Provisioner<'static> {
-        let mut device = provision::Provisioner::new(POLICY).unwrap();
+    fn active() -> TestResult<provision::Provisioner<'static>> {
+        let mut device = provision::Provisioner::new(POLICY).map_err(|_| "invalid policy")?;
         device
             .handle(provision::Request::RequestPolicy, &EVIDENCE)
-            .unwrap();
+            .map_err(|_| "policy offer failed")?;
         let ack = provision::Request::AckPolicy(
             provision::PolicyKey(1),
             provision::PolicyStatus::Applied,
@@ -251,7 +529,7 @@ mod tests {
             device.handle(ack, &EVIDENCE),
             Ok(provision::Response::Provisioned(provision::PolicyKey(2)))
         );
-        device
+        Ok(device)
     }
 
     fn session<'a>(device: &'a mut provision::Provisioner<'static>) -> Session<'a, 'static> {
@@ -262,28 +540,37 @@ mod tests {
     }
 
     fn post(bytes: impl Into<Bytes>) -> Request<Full<Bytes>> {
-        Request::post("/Microsoft-Server-ActiveSync?Cmd=Settings&User=ignored&DeviceId=ignored")
-            .header("MS-ASProtocolVersion", "16.1")
-            .header(CONTENT_TYPE, MEDIA_TYPE)
-            .header("X-MS-PolicyKey", "2")
-            .body(Full::new(bytes.into()))
-            .unwrap()
+        let mut request = Request::new(Full::new(bytes.into()));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = hyper::Uri::from_static(
+            "/Microsoft-Server-ActiveSync?Cmd=Settings&User=ignored&DeviceId=ignored",
+        );
+        let headers = request.headers_mut();
+        headers.insert("ms-asprotocolversion", HeaderValue::from_static("16.1"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
+        headers.insert("x-ms-policykey", HeaderValue::from_static("2"));
+        request
     }
 
-    fn unread() -> Request<impl hyper::body::Body<Data = Bytes> + Unpin> {
-        post(GET).map(|body| body.inspect_frame(|_| panic!("unexpected body read")))
+    fn unread(called: &Cell<bool>) -> Request<impl hyper::body::Body<Data = Bytes> + Unpin + '_> {
+        post(GET).map(|body| body.inspect_frame(move |_| called.set(true)))
     }
 
-    fn unexpected(_: Operation<'_>, _: &mut Session<'_, '_>) -> Option<Reply<'static>> {
-        panic!("unexpected mailbox dispatch")
+    fn unexpected(
+        called: &Cell<bool>,
+    ) -> impl FnOnce(Operation<'_>, &mut Session<'_, '_>) -> Option<Reply<'static>> + '_ {
+        move |_, _| {
+            called.set(true);
+            None
+        }
     }
 
-    async fn check(response: Response<Body>, status: u16) -> Bytes {
+    async fn check(response: Response<Body>, status: u16) -> TestResult<Bytes> {
         assert_eq!(response.status(), status);
         let (parts, body) = response.into_parts();
         assert_eq!(parts.headers[CACHE_CONTROL], "no-store");
         assert_eq!(parts.headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
-        let bytes = body.collect().await.unwrap().to_bytes();
+        let bytes = body.collect().await?.to_bytes();
         if status == 200 {
             assert_eq!(parts.headers[CONTENT_TYPE], MEDIA_TYPE);
             assert!(!bytes.is_empty());
@@ -291,88 +578,379 @@ mod tests {
             assert!(bytes.is_empty());
             assert!(!parts.headers.contains_key(CONTENT_TYPE));
         }
-        bytes
+        Ok(bytes)
+    }
+
+    const OWNER: Owner = Owner {
+        tenant_id: 1,
+        user_id: 2,
+        mailbox_id: 3,
+    };
+    const DELEGATE: Owner = Owner {
+        user_id: 4,
+        ..OWNER
+    };
+    const ANSWER: MeetingResponse<'static> = MeetingResponse {
+        collection_id: "in",
+        request_id: "invite",
+        user_response: 1,
+        proposed_start_ms: None,
+        proposed_end_ms: None,
+    };
+    const PENDING: Invitation<'static> = Invitation {
+        owner: OWNER,
+        collection_id: "in",
+        request_id: "invite",
+        state: InvitationState::Pending,
+    };
+
+    fn grant(
+        actor: Owner,
+        authority: &MailboxAuthority,
+        revoked: bool,
+    ) -> Option<MailboxGrant<'_>> {
+        Some(MailboxGrant {
+            grantee: actor,
+            owner_user_id: ActorId::new(OWNER.user_id).ok()?,
+            authority,
+            revoked,
+        })
+    }
+
+    #[test]
+    fn meeting_requires_live_calendar_authority_and_exact_pending_copy() {
+        use DelegatePermission::{FullAccess, ManageCalendar, Read, SendAs};
+        let calendar = MailboxAuthority::Delegated([ManageCalendar].into());
+        let run = |actor, authority: &MailboxAuthority, revoked, stored: Invitation<'static>| {
+            let executed = Cell::new(false);
+            let result = execute_command(
+                actor,
+                Command::MeetingResponse(ANSWER),
+                |who| grant(who, authority, revoked),
+                |owner, answer| {
+                    assert_eq!((owner, answer), (OWNER, ANSWER));
+                    Some(stored)
+                },
+                |owner, _| {
+                    assert_eq!(owner, OWNER);
+                    executed.set(true);
+                    Some(CommandReply::MeetingResponse {
+                        calendar_id: Some("event"),
+                    })
+                },
+            );
+            assert_eq!(result.is_some(), executed.get());
+            executed.get()
+        };
+        assert!(run(OWNER, &MailboxAuthority::Owner, false, PENDING));
+        assert!(run(DELEGATE, &calendar, false, PENDING));
+        assert!(!run(DELEGATE, &calendar, true, PENDING));
+        assert!(!run(DELEGATE, &MailboxAuthority::Owner, false, PENDING));
+        for right in [Read, SendAs, FullAccess] {
+            assert!(!run(
+                DELEGATE,
+                &MailboxAuthority::Delegated([right].into()),
+                false,
+                PENDING
+            ));
+        }
+        for stored in [
+            Invitation {
+                owner: Owner {
+                    tenant_id: 8,
+                    ..OWNER
+                },
+                ..PENDING
+            },
+            Invitation {
+                owner: Owner {
+                    mailbox_id: 8,
+                    ..OWNER
+                },
+                ..PENDING
+            },
+            Invitation {
+                request_id: "other",
+                ..PENDING
+            },
+            Invitation {
+                state: InvitationState::Cancelled,
+                ..PENDING
+            },
+        ] {
+            assert!(!run(DELEGATE, &calendar, false, stored));
+        }
     }
 
     #[tokio::test]
-    async fn disabled_then_authentication_then_method_and_media_before_policy() {
+    async fn meeting_wbxml_rechecks_delegation_before_dispatch() -> TestResult {
+        use setjoin_http_wire::{eas_folder_sync::Folder, eas_sync::SyncKey};
+        const MEET: &[u8] = b"\x03\x01\x6a\0\0\x08\x47\x49\x4c\x031\0\x01\
+            \x46\x03in\0\x01\x48\x03invite\0\x01\x01\x01";
+        let mut device = active()?;
+        let authority = MailboxAuthority::Delegated([DelegatePermission::ManageCalendar].into());
+        let mut writes = 0;
+        for (revoked, revoke_on_lookup, status) in
+            [(false, false, 200), (false, true, 403), (true, false, 403)]
+        {
+            let revoked = Cell::new(revoked);
+            let mut request = post(MEET);
+            *request.uri_mut() = hyper::Uri::from_static("/?Cmd=MeetingResponse&User=ignored");
+            let session = command::Session {
+                provisioner: &mut device,
+                evidence: EVIDENCE,
+                folder_key: SyncKey(7),
+                folders: &[Folder {
+                    server_id: "in",
+                    parent_id: "0",
+                    display_name: "Inbox",
+                    folder_type: 2,
+                }],
+                gal_scope: None,
+            };
+            let reply = ON
+                .handle_command(
+                    request,
+                    Some((DELEGATE, session)),
+                    |who| grant(who, &authority, revoked.get()),
+                    |_, _| {
+                        revoked.set(revoke_on_lookup);
+                        Some(PENDING)
+                    },
+                    |_, op| {
+                        assert!(matches!(op, Command::MeetingResponse(answer) if answer == ANSWER));
+                        writes += 1;
+                        Some(CommandReply::MeetingResponse {
+                            calendar_id: Some("event"),
+                        })
+                    },
+                )
+                .await;
+            assert_eq!(reply.status(), status);
+            let bytes = reply.into_body().collect().await?.to_bytes();
+            assert_eq!(bytes.is_empty(), revoked.get());
+        }
+        assert_eq!(writes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_send_rechecks_send_as_even_for_the_same_client_id() -> TestResult {
+        let mail = MailEnvelope {
+            command: MailCommand::SendMail,
+            client_id: "send-1",
+            save_in_sent_items: false,
+            replace_mime: false,
+            source: None,
+            mime: b"To: a@example.org\r\nSubject: Test\r\n\r\nbody",
+        };
+        let client_id = mail.validate().map_err(|_| "invalid mail fixture")?;
+        let sent = Cell::new(0);
+        use DelegatePermission::{ManageCalendar, SendAs, SendOnBehalf};
+        for (right, revoked, allowed) in [
+            (SendAs, false, true),
+            (SendAs, true, false),
+            (ManageCalendar, false, false),
+            (SendOnBehalf, false, false),
+        ] {
+            let authority = MailboxAuthority::Delegated([right].into());
+            let reply = execute_command(
+                DELEGATE,
+                Command::SendMail {
+                    client_id,
+                    save_in_sent_items: false,
+                    mime: mail.mime,
+                },
+                |actor| grant(actor, &authority, revoked),
+                |_, _| None,
+                |owner, _| {
+                    assert_eq!(owner, OWNER);
+                    sent.set(sent.get() + 1);
+                    Some(CommandReply::Sent)
+                },
+            );
+            assert_eq!(matches!(reply, Some(CommandReply::Sent)), allowed);
+        }
+        assert_eq!(sent.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_window_is_utc_half_open_and_bounded_to_the_nanosecond() -> TestResult {
+        let now = input::time::parse_time("2028-01-01T00:00:00Z").map_err(|_| "invalid clock")?;
+        let accepts = |start: &str, end: &str| {
+            valid_window(Some(settings::Duration { start, end }), now, true)
+        };
+        let start = "2028-01-01T00:00:00Z";
+        assert!(accepts(start, "2029-01-01T00:00:00Z"));
+        assert!(accepts(start, "2028-01-01T00:00:00.000000001Z"));
+        assert!(!accepts(start, "2029-01-01T00:00:00.000000001Z"));
+        assert!(!accepts(start, "2028-01-01T00:00:00.000Z"));
+        assert!(!accepts(start, "2028-01-01T01:00:00+00:00"));
+        assert!(!accepts("2027-12-31T23:59:59Z", start));
+        assert!(!accepts("2027-12-31T23:59:59Z", "2029-01-01T00:00:00Z"));
+        assert!(!valid_window(None, now, true));
+        Ok(())
+    }
+
+    fn set_body(text: &str, kind: &str) -> Vec<u8> {
+        [
+            b"\x03\x01\x6a\0\0\x12\x45\x49\x48\x4a\x031\0\x01\x4d\x0e\x51\x031\0\x01\x52\x03"
+                .as_slice(),
+            text.as_bytes(),
+            b"\0\x01\x53\x03",
+            kind.as_bytes(),
+            b"\0\x01\x01\x01\x01\x01",
+        ]
+        .concat()
+    }
+
+    #[tokio::test]
+    async fn set_bounds_utf8_and_converts_only_safe_html_before_commit() -> TestResult {
+        let mut device = active()?;
+        let limit = "é".repeat(settings::MAX_REPLY_BYTES / 2);
+        for (text, kind, expected) in [
+            ("<b>Away</b><br>A &amp; B", "HTML", "Away\nA & B"),
+            (limit.as_str(), "TEXT", limit.as_str()),
+        ] {
+            let result = ON
+                .handle(
+                    post(set_body(text, kind)),
+                    Some(session(&mut device)),
+                    |op, _| {
+                        let Operation::Set(set) = op else { return None };
+                        assert_eq!(set.internal?.reply, Some(settings::Reply::Text(expected)));
+                        Some(Reply::SetCommitted)
+                    },
+                )
+                .await;
+            assert_eq!(check(result, 200).await?, SET_OK);
+        }
+        let called = Cell::new(false);
+        let over = format!("{limit}a");
+        for (text, kind, status) in [
+            (over.as_str(), "TEXT", 413),
+            ("<script>alert(1)</script>", "HTML", 400),
+            ("<b onclick='x'>hi</b>", "HTML", 400),
+            ("<b></b>", "HTML", 400),
+            ("away\u{202e}", "TEXT", 400),
+        ] {
+            let result = ON
+                .handle(
+                    post(set_body(text, kind)),
+                    Some(session(&mut device)),
+                    unexpected(&called),
+                )
+                .await;
+            check(result, status).await?;
+        }
+        assert!(!called.get());
+        let stored = OofSettings {
+            internal_reply: Some(EwsReply {
+                language: None,
+                message: "<img src=x>",
+            }),
+            ..STORED
+        };
+        let result = ON
+            .handle(post(HTML), Some(session(&mut device)), |_, _| {
+                Some(Reply::Get(GetResponse::SanitizedHtml(stored)))
+            })
+            .await;
+        check(result, 503).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_then_authentication_then_method_and_media_before_policy() -> TestResult {
+        let called = Cell::new(false);
         let invalid = || {
-            let mut request = unread();
+            let mut request = unread(&called);
             request.headers_mut().remove(CONTENT_TYPE);
             request
         };
         let off = EasOofSettingsAdapter::default();
-        check(off.handle(invalid(), None, unexpected).await, 404).await;
-        let response = ON.handle(invalid(), None, unexpected).await;
+        check(off.handle(invalid(), None, unexpected(&called)).await, 404).await?;
+        let response = ON.handle(invalid(), None, unexpected(&called)).await;
         assert!(response.headers().contains_key(WWW_AUTHENTICATE));
-        check(response, 401).await;
+        check(response, 401).await?;
 
-        let mut device = active();
-        let mut get = unread();
+        let mut device = active()?;
+        let mut get = unread(&called);
         *get.method_mut() = Method::GET;
-        let response = ON.handle(get, Some(session(&mut device)), unexpected).await;
+        let response = ON
+            .handle(get, Some(session(&mut device)), unexpected(&called))
+            .await;
         assert_eq!(response.headers()[ALLOW], "POST");
-        check(response, 405).await;
+        check(response, 405).await?;
 
-        let mut duplicate = unread();
+        let mut duplicate = unread(&called);
         duplicate
             .headers_mut()
             .append(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
-        let mut encoded = unread();
+        let mut encoded = unread(&called);
         encoded
             .headers_mut()
             .insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
         for request in [invalid(), duplicate, encoded] {
             let mut context = session(&mut device);
             context.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
-            check(ON.handle(request, Some(context), unexpected).await, 415).await;
+            check(
+                ON.handle(request, Some(context), unexpected(&called)).await,
+                415,
+            )
+            .await?;
             assert_eq!(device.state(), provision::State::Active);
         }
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn requires_unambiguous_settings_command_and_version() {
-        let mut device = active();
+    async fn requires_unambiguous_settings_command_and_version() -> TestResult {
+        let called = Cell::new(false);
+        let mut device = active()?;
         for query in [
             "Cmd=Provision",
             "cmd=Settings",
             "Cmd=Settings&%43md=Settings",
             "Cmd=Settings&bad=%zz",
         ] {
-            let mut request = unread();
-            *request.uri_mut() = format!("/?{query}").parse().unwrap();
+            let mut request = unread(&called);
+            *request.uri_mut() = format!("/?{query}").parse()?;
             check(
-                ON.handle(request, Some(session(&mut device)), unexpected)
+                ON.handle(request, Some(session(&mut device)), unexpected(&called))
                     .await,
                 400,
             )
-            .await;
+            .await?;
         }
-        let mut request = unread();
-        *request.uri_mut() = format!("/?Cmd=Settings&x={}", "x".repeat(MAX_QUERY_BYTES))
-            .parse()
-            .unwrap();
+        let mut request = unread(&called);
+        *request.uri_mut() = format!("/?Cmd=Settings&x={}", "x".repeat(MAX_QUERY_BYTES)).parse()?;
         check(
-            ON.handle(request, Some(session(&mut device)), unexpected)
+            ON.handle(request, Some(session(&mut device)), unexpected(&called))
                 .await,
             414,
         )
-        .await;
-        let mut request = unread();
+        .await?;
+        let mut request = unread(&called);
         request
             .headers_mut()
             .append("ms-asprotocolversion", HeaderValue::from_static("16.1"));
         check(
-            ON.handle(request, Some(session(&mut device)), unexpected)
+            ON.handle(request, Some(session(&mut device)), unexpected(&called))
                 .await,
             400,
         )
-        .await;
+        .await?;
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn only_one_canonical_final_key_admits_body_reads() {
-        let mut device = active();
+    async fn only_one_canonical_final_key_admits_body_reads() -> TestResult {
+        let called = Cell::new(false);
+        let mut device = active()?;
         for keys in [
             &[][..],
             &["0"],
@@ -382,7 +960,7 @@ mod tests {
             &["2,2"],
             &["2", "2"],
         ] {
-            let mut request = unread();
+            let mut request = unread(&called);
             request.headers_mut().remove("x-ms-policykey");
             for key in keys {
                 request
@@ -390,40 +968,48 @@ mod tests {
                     .append("x-ms-policykey", HeaderValue::from_static(key));
             }
             check(
-                ON.handle(request, Some(session(&mut device)), unexpected)
+                ON.handle(request, Some(session(&mut device)), unexpected(&called))
                     .await,
                 403,
             )
-            .await;
+            .await?;
         }
         let mut context = session(&mut device);
         context.evidence.encrypted = None;
-        check(ON.handle(unread(), Some(context), unexpected).await, 403).await;
+        check(
+            ON.handle(unread(&called), Some(context), unexpected(&called))
+                .await,
+            403,
+        )
+        .await?;
         assert_eq!(device.state(), provision::State::Denied);
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn wipe_preempts_missing_key_and_settings_cannot_ack_it() {
-        let mut device = active();
+    async fn wipe_preempts_missing_key_and_settings_cannot_ack_it() -> TestResult {
+        let called = Cell::new(false);
+        let mut device = active()?;
         let mut context = session(&mut device);
         context.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
-        let mut request = unread();
+        let mut request = unread(&called);
         request.headers_mut().remove("x-ms-policykey");
-        let response = ON.handle(request, Some(context), unexpected).await;
+        let response = ON.handle(request, Some(context), unexpected(&called)).await;
         assert_eq!(
-            provision::Response::decode(&check(response, 200).await),
+            provision::Response::decode(&check(response, 200).await?),
             Ok(provision::Response::RemoteWipe)
         );
         let ack = provision::Request::AckRemoteWipe { success: true };
         let response = ON
             .handle(
-                post(ack.encode().unwrap()),
+                post(ack.encode().map_err(|_| "wipe ack encoding failed")?),
                 Some(session(&mut device)),
-                unexpected,
+                unexpected(&called),
             )
             .await;
         assert_eq!(
-            provision::Response::decode(&check(response, 200).await),
+            provision::Response::decode(&check(response, 200).await?),
             Ok(provision::Response::RemoteWipe)
         );
         assert_eq!(device.state(), provision::State::WipePending);
@@ -432,16 +1018,23 @@ mod tests {
             Ok(provision::Response::WipeAcked)
         );
         check(
-            ON.handle(unread(), Some(session(&mut device)), unexpected)
-                .await,
+            ON.handle(
+                unread(&called),
+                Some(session(&mut device)),
+                unexpected(&called),
+            )
+            .await,
             403,
         )
-        .await;
+        .await?;
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_malformed_trailing_and_oversize_wbxml_without_dispatch() {
-        let mut device = active();
+    async fn rejects_malformed_trailing_and_oversize_wbxml_without_dispatch() -> TestResult {
+        let called = Cell::new(false);
+        let mut device = active()?;
         for (bytes, status) in [
             (Vec::new(), 400),
             ([GET, &[1]].concat(), 400),
@@ -449,17 +1042,19 @@ mod tests {
             (vec![0; settings::MAX_SETTINGS_BYTES + 1], 413),
         ] {
             check(
-                ON.handle(post(bytes), Some(session(&mut device)), unexpected)
+                ON.handle(post(bytes), Some(session(&mut device)), unexpected(&called))
                     .await,
                 status,
             )
-            .await;
+            .await?;
         }
+        assert!(!called.get());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn get_binds_representation_and_committed_set_returns_only_status() {
-        let mut device = active();
+    async fn get_binds_representation_and_committed_set_returns_only_status() -> TestResult {
+        let mut device = active()?;
         for (bytes, kind, result, marker) in [
             (GET, BodyType::Text, GetResponse::Text(STORED), b"TEXT"),
             (
@@ -475,7 +1070,7 @@ mod tests {
                     Some(Reply::Get(result))
                 })
                 .await;
-            let body = check(response, 200).await;
+            let body = check(response, 200).await?;
             assert!(body.windows(4).any(|w| w == marker));
             assert_eq!(body.windows(5).filter(|w| *w == b"staff").count(), 1);
         }
@@ -491,12 +1086,13 @@ mod tests {
                 Some(Reply::SetCommitted)
             })
             .await;
-        assert_eq!(check(response, 200).await, SET_OK);
+        assert_eq!(check(response, 200).await?, SET_OK);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn missing_mismatched_or_invalid_results_fail_closed() {
-        let mut device = active();
+    async fn missing_mismatched_or_invalid_results_fail_closed() -> TestResult {
+        let mut device = active()?;
         for (bytes, reply) in [
             (SET, None),
             (GET, Some(Reply::SetCommitted)),
@@ -515,36 +1111,37 @@ mod tests {
                     .await,
                 503,
             )
-            .await;
+            .await?;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rechecks_original_key_and_live_evidence_before_get_or_set_success() {
-        let mut device = active();
+    async fn rechecks_original_key_and_live_evidence_before_get_or_set_success() -> TestResult {
+        let mut device = active()?;
         let response = ON
             .handle(post(GET), Some(session(&mut device)), |_, context| {
                 context
                     .provisioner
                     .handle(provision::Request::RequestPolicy, &context.evidence)
-                    .unwrap();
+                    .ok()?;
                 Some(Reply::Get(GetResponse::Text(STORED)))
             })
             .await;
-        check(response, 403).await;
+        check(response, 403).await?;
         assert_eq!(device.state(), provision::State::TempPolicyKey);
 
-        let mut device = active();
+        let mut device = active()?;
         let response = ON
             .handle(post(SET), Some(session(&mut device)), |_, context| {
                 context.evidence.encrypted = Some(false);
                 Some(Reply::SetCommitted)
             })
             .await;
-        check(response, 403).await;
+        check(response, 403).await?;
         assert_eq!(device.state(), provision::State::Denied);
 
-        let mut device = active();
+        let mut device = active()?;
         let response = ON
             .handle(post(GET), Some(session(&mut device)), |_, context| {
                 context.provisioner.request_wipe();
@@ -552,9 +1149,10 @@ mod tests {
             })
             .await;
         assert_eq!(
-            provision::Response::decode(&check(response, 200).await),
+            provision::Response::decode(&check(response, 200).await?),
             Ok(provision::Response::RemoteWipe)
         );
         assert_eq!(device.state(), provision::State::WipePending);
+        Ok(())
     }
 }
