@@ -225,6 +225,16 @@
   ],
   "non_blob_digest": [
     {
+      "table": "erp_expense_claims",
+      "column": "receipt_sha256",
+      "reason": "Integrity digest of expense receipt evidence. Attachment retention belongs to the source application."
+    },
+    {
+      "table": "erp_cn_seal_logs",
+      "column": "contract_digest_sha256",
+      "reason": "Digest of the contract at seal use. The log stores no object key."
+    },
+    {
       "table": "pst_import_batches",
       "column": "source_sha256",
       "reason": "Digest identifying the original PST supplied by the importer."

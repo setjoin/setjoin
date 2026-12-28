@@ -801,7 +801,9 @@ const PROBES: &[TableProbe] = &[
               VALUES (900001,9300301,9300321,'WH','Main'), (900001,9300302,9300322,'WH','Main');
             INSERT INTO erp_products (tenant_id,company_id,product_id,sku,name,uom,cost_method,unit_cost_minor,track_lots)
               VALUES (900001,9300301,9300321,'A','Item','ea','fifo',100,true),
-                     (900001,9300302,9300322,'A','Item','ea','fifo',100,true);
+                     (900001,9300302,9300322,'A','Item','ea','fifo',100,true),
+                     (900001,9300301,9300331,'B','Part','ea','fifo',50,false),
+                     (900001,9300302,9300332,'B','Part','ea','fifo',50,false);
             INSERT INTO erp_lots (tenant_id,company_id,product_id,lot_id,lot_code)
               VALUES (900001,9300301,9300321,9300321,'L'), (900001,9300302,9300322,9300322,'L');
             INSERT INTO erp_sales_orders (tenant_id,company_id,order_id,order_number,party_id,currency_code,total_minor,margin_minor,created_by)
@@ -815,6 +817,24 @@ const PROBES: &[TableProbe] = &[
             INSERT INTO erp_stock_moves (tenant_id,company_id,product_id,warehouse_id,lot_id,move_kind,qty_milli,unit_cost_minor,reference_key,created_by)
               VALUES (900001,9300301,9300321,9300321,9300321,'receipt',1000,100,'matrix-32',910001),
                      (900001,9300302,9300322,9300322,9300322,'receipt',1000,100,'matrix-32',910001);
+            INSERT INTO erp_bom_edges (tenant_id,company_id,parent_product_id,component_product_id,qty_milli)
+              VALUES (900001,9300301,9300321,9300331,1000), (900001,9300302,9300322,9300332,1000);
+            INSERT INTO erp_expense_claims (tenant_id,company_id,employee_user_id,total_minor,currency_code,receipt_sha256)
+              SELECT 900001,c,910001,100,'CNY',repeat('a',64) FROM (VALUES (9300301),(9300302)) AS companies(c);
+            INSERT INTO erp_timesheets (tenant_id,company_id,employee_user_id,work_date,minutes)
+              VALUES (900001,9300301,910001,'2026-01-01',60), (900001,9300302,910001,'2026-01-01',60);
+            INSERT INTO erp_jurisdiction_packs (tenant_id,company_id,pack_code,pack_version)
+              VALUES (900001,9300301,'CN','1'), (900001,9300302,'CN','1');
+            INSERT INTO erp_bank_statements (tenant_id,company_id,external_ref,statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
+              SELECT tenant_id,company_id,'ref','2026-01-01',100,'CNY','csv',invoice_id FROM erp_invoices
+                WHERE tenant_id=900001 AND company_id IN (9300301,9300302) AND invoice_number='I';
+            INSERT INTO erp_subscriptions (tenant_id,company_id,party_id,plan_code,amount_minor,currency_code,cadence,next_bill_date)
+              SELECT 900001,c,1,'P',100,'CNY','monthly','2026-02-01' FROM (VALUES (9300301),(9300302)) AS companies(c);
+            INSERT INTO erp_cn_einvoices (tenant_id,company_id,invoice_id,fapiao_code,fapiao_number,vat_rate_bp,total_minor)
+              SELECT tenant_id,company_id,invoice_id,'CN','1',600,total_minor FROM erp_invoices
+                WHERE tenant_id=900001 AND company_id IN (9300301,9300302) AND invoice_number='I';
+            INSERT INTO erp_cn_seal_logs (tenant_id,company_id,seal_kind,contract_digest_sha256,requested_by,approved_by)
+              SELECT 900001,c,'contract',repeat('b',64),910001,910002 FROM (VALUES (9300301),(9300302)) AS companies(c);
         "#,
         where_a: "tenant_id=900001 AND company_id=9300301 AND user_id=910001",
         update_set: "role_key='company_admin'",
@@ -2946,6 +2966,8 @@ async fn cleanup_fixtures(owner: &Client) {
             .batch_execute(
                 "BEGIN; \
                  SET LOCAL session_replication_role = replica; \
+                 DELETE FROM public.erp_cn_seal_logs WHERE tenant_id=900001 AND company_id IN (9300301,9300302) \
+                   AND requested_by=910001 AND approved_by=910002 AND contract_digest_sha256=repeat('b',64); \
                  DELETE FROM public.erp_stock_moves WHERE tenant_id=900001 AND company_id IN (9300301,9300302) \
                    AND reference_key='matrix-32' AND created_by=910001; \
                  DELETE FROM public.notify_intents n USING public.journaling_envelopes e \
@@ -3453,7 +3475,7 @@ async fn check_private_exchange_tables(owner: &Client, app: &Client) {
 }
 
 // Organization tables share the membership probe's CompanyTx. Keep parents first.
-const ERP_COMPANY_TABLES: [&str; 14] = [
+const ERP_COMPANY_TABLES: [&str; 22] = [
     "erp_accounts",
     "erp_journals",
     "erp_fiscal_periods",
@@ -3468,6 +3490,14 @@ const ERP_COMPANY_TABLES: [&str; 14] = [
     "erp_purchase_orders",
     "erp_invoices",
     "erp_stock_moves",
+    "erp_bom_edges",
+    "erp_expense_claims",
+    "erp_timesheets",
+    "erp_jurisdiction_packs",
+    "erp_bank_statements",
+    "erp_subscriptions",
+    "erp_cn_einvoices",
+    "erp_cn_seal_logs",
 ];
 
 async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client) {
@@ -3545,7 +3575,12 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     .await
                     .expect("enter ERP company A");
                 for table in tables {
-                    assert_eq!(select_count_in_tx(app, table, "tenant_id=900001").await, 1);
+                    // Each BOM edge needs both a parent and a component.
+                    let expected = if table == "erp_products" { 2 } else { 1 };
+                    assert_eq!(
+                        select_count_in_tx(app, table, "tenant_id=900001").await,
+                        expected
+                    );
                 }
                 assert_eq!(select_count_in_tx(app, probe.table, probe.where_a).await, 1);
                 for table in ERP_COMPANY_TABLES {
@@ -3585,7 +3620,7 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     );
                     assert_eq!(
                         select_count_in_tx(app, table, "company_id=9300302").await,
-                        1
+                        if table == "erp_products" { 2 } else { 1 }
                     );
                 }
                 rollback_tx(app).await;

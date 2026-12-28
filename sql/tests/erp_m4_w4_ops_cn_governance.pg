@@ -1,0 +1,334 @@
+-- ERP M4-W4 (#1956-#1991). Run after role replay and shared fixtures.
+BEGIN;
+SET LOCAL timezone = 'UTC';
+SELECT plan(110);
+SELECT mk_account('erp33-stock') AS stock_box, mk_account('erp33-admin') AS admin_box,
+       mk_account('erp33-hr') AS hr_box, mk_account('erp33-book') AS book_box,
+       mk_account('erp33-approver') AS approver_box, mk_account('erp33-sales') AS sales_box,
+       mk_account('erp33-outside') AS outside_box \gset
+SELECT user_id AS stock,domain_id AS tenant FROM account_scope(:stock_box) \gset
+SELECT user_id AS admin FROM account_scope(:admin_box) \gset
+SELECT user_id AS hr FROM account_scope(:hr_box) \gset
+SELECT user_id AS book FROM account_scope(:book_box) \gset
+SELECT user_id AS approver FROM account_scope(:approver_box) \gset
+SELECT user_id AS sales FROM account_scope(:sales_box) \gset
+SELECT user_id AS outside FROM account_scope(:outside_box) \gset
+INSERT INTO domains (name) VALUES ('foreign33.test') RETURNING id AS other \gset
+INSERT INTO erp_tenant_settings VALUES (:tenant,true),(:other,true);
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'A','Alpha','CNY')
+  RETURNING company_id AS ca \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'B','Beta','CNY')
+  RETURNING company_id AS cb \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:other,'C','Foreign','CNY')
+  RETURNING company_id AS cc \gset
+INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (:tenant,:ca,:admin,'company_admin',:stock),(:tenant,:ca,:hr,'hr',:admin),
+         (:tenant,:ca,:approver,'approver',:admin),(:tenant,:ca,:book,'accountant',:admin),
+         (:tenant,:ca,:sales,'sales',:admin),(:tenant,:ca,:stock,'inventory',:admin),
+         (:tenant,:cb,:outside,'hr',:stock),(:tenant,:cb,:stock,'inventory',:admin);
+INSERT INTO erp_products (tenant_id,company_id,sku,name,uom,cost_method,unit_cost_minor)
+  VALUES (:tenant,:ca,'A','Assembly','ea','standard',100) RETURNING product_id AS assembly \gset
+INSERT INTO erp_products (tenant_id,company_id,sku,name,uom,cost_method,unit_cost_minor)
+  VALUES (:tenant,:ca,'B','Module','ea','standard',50) RETURNING product_id AS part \gset
+INSERT INTO erp_products (tenant_id,company_id,sku,name,uom,cost_method,unit_cost_minor)
+  VALUES (:tenant,:ca,'C','Chip','ea','standard',10) RETURNING product_id AS chip \gset
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:ca,'P','Customer',true,false,'CNY') RETURNING party_id AS party \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,state)
+  VALUES (:tenant,:ca,'I','customer_invoice',:party,'CNY',100,'posted') RETURNING invoice_id AS inv \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,state)
+  VALUES (:tenant,:ca,'R','customer_invoice',:party,'CNY',200,'reversed') RETURNING invoice_id AS rev \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,reversal_of_invoice_id)
+  VALUES (:tenant,:ca,'C','customer_credit_note',:party,'CNY',100,:inv) RETURNING invoice_id AS credit \gset
+INSERT INTO erp_subscriptions (tenant_id,company_id,party_id,plan_code,amount_minor,currency_code,cadence,next_bill_date)
+  VALUES (:tenant,:ca,:party,'S',100,'CNY','monthly','2026-03-01') RETURNING sub_id AS sub \gset
+
+-- Company B has a row in every table, including colliding business references.
+INSERT INTO erp_products (tenant_id,company_id,sku,name,uom,cost_method,unit_cost_minor)
+  VALUES (:tenant,:cb,'A','Assembly','ea','standard',100) RETURNING product_id AS ba \gset
+INSERT INTO erp_products (tenant_id,company_id,sku,name,uom,cost_method,unit_cost_minor)
+  VALUES (:tenant,:cb,'B','Module','ea','standard',50) RETURNING product_id AS bp \gset
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:cb,'P','Customer',true,false,'CNY') RETURNING party_id AS bparty \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor)
+  VALUES (:tenant,:cb,'I','customer_invoice',:bparty,'CNY',100) RETURNING invoice_id AS bi \gset
+INSERT INTO erp_bom_edges VALUES (:tenant,:cb,:ba,:bp,1000);
+INSERT INTO erp_expense_claims (tenant_id,company_id,employee_user_id,total_minor,currency_code,receipt_sha256,state)
+  VALUES (:tenant,:cb,:outside,100,'CNY',repeat('a',64),'submitted') RETURNING claim_id AS bclaim \gset
+INSERT INTO erp_timesheets (tenant_id,company_id,employee_user_id,work_date,minutes)
+  VALUES (:tenant,:cb,:outside,'2026-02-01',60);
+INSERT INTO erp_jurisdiction_packs (tenant_id,company_id,pack_code,pack_version) VALUES (:tenant,:cb,'CN','1');
+INSERT INTO erp_bank_statements (tenant_id,company_id,external_ref,statement_date,amount_minor,currency_code,format_kind)
+  VALUES (:tenant,:cb,'REF','2026-02-01',100,'CNY','csv');
+INSERT INTO erp_subscriptions (tenant_id,company_id,party_id,plan_code,amount_minor,currency_code,cadence,next_bill_date)
+  VALUES (:tenant,:cb,:bparty,'S',100,'CNY','annual','2026-03-01') RETURNING sub_id AS bsub \gset
+INSERT INTO erp_cn_einvoices (tenant_id,company_id,invoice_id,fapiao_code,fapiao_number,vat_rate_bp,total_minor)
+  VALUES (:tenant,:cb,:bi,'CN','001',600,100);
+INSERT INTO erp_cn_seal_logs (tenant_id,company_id,seal_kind,contract_digest_sha256,requested_by,approved_by)
+  VALUES (:tenant,:cb,'company',repeat('b',64),:stock,:outside);
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+  AND relname IN ('erp_bom_edges','erp_expense_claims','erp_timesheets','erp_jurisdiction_packs',
+                  'erp_bank_statements','erp_subscriptions','erp_cn_einvoices','erp_cn_seal_logs')
+  AND relrowsecurity AND relforcerowsecurity AND relowner='setjoin_owner'::regrole
+  AND has_table_privilege('setjoin_app',oid,'SELECT')
+  AND NOT has_any_column_privilege('setjoin_app',oid,'INSERT,UPDATE,REFERENCES')
+  AND NOT has_table_privilege('setjoin_app',oid,'DELETE,TRUNCATE,TRIGGER')
+  AND NOT has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+  AND NOT has_table_privilege('setjoin_worker',oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')),
+  8::bigint,'all eight tables force RLS with app SELECT and column-scoped worker writes');
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN ('erp_bom_edge_add','erp_expense_claim_submit','erp_expense_claim_approve','erp_timesheet_log',
+                  'erp_jurisdiction_pack_activate','erp_bank_statement_import','erp_subscription_transition',
+                  'erp_cn_einvoice_issue','erp_cn_seal_record')
+  AND proowner='setjoin_worker'::regrole AND prosecdef AND has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE')
+  AND 'search_path=pg_catalog, public, pg_temp'=ANY(proconfig)
+  AND EXISTS (SELECT 1 FROM unnest(proconfig) cfg WHERE lower(cfg)='timezone=utc')),
+  9::bigint,'worker owns all nine pinned entry points after replay');
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='S'
+  AND relname IN (
+    'erp_expense_claims_claim_id_seq',
+    'erp_timesheets_timesheet_id_seq',
+    'erp_bank_statements_statement_id_seq',
+    'erp_subscriptions_sub_id_seq',
+    'erp_cn_einvoices_einvoice_id_seq',
+    'erp_cn_seal_logs_seal_log_id_seq')
+  AND has_sequence_privilege('setjoin_worker',oid,'USAGE')
+  AND NOT has_sequence_privilege('setjoin_app',oid,'USAGE,SELECT,UPDATE')
+  AND NOT has_sequence_privilege('public',oid,'USAGE,SELECT,UPDATE')),
+  6::bigint,'all six sequences private to trusted writers');
+SELECT ok(NOT has_function_privilege('setjoin_app','erp_ops_member(bigint,bigint,text[],bigint)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','erp_cn_seal_guard()','EXECUTE')
+  AND NOT has_any_column_privilege('setjoin_worker','erp_cn_seal_logs','UPDATE')
+  AND NOT has_column_privilege('setjoin_worker','erp_cn_seal_logs','used_at','INSERT')
+  AND NOT has_column_privilege('setjoin_worker','erp_expense_claims','approved_by','INSERT')
+  AND NOT has_column_privilege('setjoin_worker','erp_subscriptions','party_id','UPDATE'),
+  'private helpers and restricted worker columns');
+SELECT throws_ok(format($$INSERT INTO erp_bom_edges VALUES (%s,%s,%s,%s,1)$$,:tenant,:ca,:assembly,:bp),
+  '23503',NULL,'component FK rejects B');
+SELECT throws_ok(format($$INSERT INTO erp_bom_edges VALUES (%s,%s,%s,%s,1)$$,:tenant,:ca,:ba,:part),
+  '23503',NULL,'parent FK rejects B');
+SELECT throws_ok(format($$UPDATE erp_subscriptions SET party_id=%s WHERE sub_id=%s$$,:bparty,:sub),
+  '23503',NULL,'subscription FK rejects B');
+SELECT throws_ok(format($$UPDATE erp_expense_claims SET approved_by=employee_user_id WHERE claim_id=%s$$,:bclaim),
+  '23514',NULL,'claim check rejects self approval even for owner');
+SELECT throws_ok(format($$INSERT INTO erp_cn_seal_logs
+  (tenant_id,company_id,seal_kind,contract_digest_sha256,requested_by,approved_by)
+  VALUES (%s,%s,'company',repeat('b',64),%s,%s)$$,:tenant,:ca,:admin,:admin),
+  '23514',NULL,'seal check rejects self approval even for owner');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:stock::text,true);
+SELECT throws_ok(format($$SELECT erp_bom_edge_add(%s,%s,%s,%s,1000)$$,:tenant,:ca,:assembly,:part),
+  '42501','ERP access denied','CompanyTx required');
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['inventory'],'inventory enters A');
+SELECT throws_ok(format($$SELECT erp_bom_edge_add(%s,%s,%s,%s,1000)$$,:tenant,:cb,:ba,:bp),
+  '42501','ERP access denied','dual member cannot write B from A');
+SELECT throws_ok(format($$SELECT erp_bom_edge_add(%s,%s,%s,%s,1000)$$,:other,:cc,:assembly,:part),
+  '42501','ERP access denied','foreign tenant denied');
+SELECT throws_ok($$INSERT INTO erp_bom_edges DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_bom_edges');
+SELECT throws_ok($$UPDATE erp_bom_edges SET tenant_id=0$$,'42501',NULL,'no direct update of erp_bom_edges');
+SELECT throws_ok($$DELETE FROM erp_bom_edges$$,'42501',NULL,'no direct delete from erp_bom_edges');
+SELECT throws_ok($$INSERT INTO erp_expense_claims DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_expense_claims');
+SELECT throws_ok($$UPDATE erp_expense_claims SET tenant_id=0$$,'42501',NULL,'no direct update of erp_expense_claims');
+SELECT throws_ok($$DELETE FROM erp_expense_claims$$,'42501',NULL,'no direct delete from erp_expense_claims');
+SELECT throws_ok($$INSERT INTO erp_timesheets DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_timesheets');
+SELECT throws_ok($$UPDATE erp_timesheets SET tenant_id=0$$,'42501',NULL,'no direct update of erp_timesheets');
+SELECT throws_ok($$DELETE FROM erp_timesheets$$,'42501',NULL,'no direct delete from erp_timesheets');
+SELECT throws_ok($$INSERT INTO erp_jurisdiction_packs DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_jurisdiction_packs');
+SELECT throws_ok($$UPDATE erp_jurisdiction_packs SET tenant_id=0$$,'42501',NULL,'no direct update of erp_jurisdiction_packs');
+SELECT throws_ok($$DELETE FROM erp_jurisdiction_packs$$,'42501',NULL,'no direct delete from erp_jurisdiction_packs');
+SELECT throws_ok($$INSERT INTO erp_bank_statements DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_bank_statements');
+SELECT throws_ok($$UPDATE erp_bank_statements SET tenant_id=0$$,'42501',NULL,'no direct update of erp_bank_statements');
+SELECT throws_ok($$DELETE FROM erp_bank_statements$$,'42501',NULL,'no direct delete from erp_bank_statements');
+SELECT throws_ok($$INSERT INTO erp_subscriptions DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_subscriptions');
+SELECT throws_ok($$UPDATE erp_subscriptions SET tenant_id=0$$,'42501',NULL,'no direct update of erp_subscriptions');
+SELECT throws_ok($$DELETE FROM erp_subscriptions$$,'42501',NULL,'no direct delete from erp_subscriptions');
+SELECT throws_ok($$INSERT INTO erp_cn_einvoices DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_cn_einvoices');
+SELECT throws_ok($$UPDATE erp_cn_einvoices SET tenant_id=0$$,'42501',NULL,'no direct update of erp_cn_einvoices');
+SELECT throws_ok($$DELETE FROM erp_cn_einvoices$$,'42501',NULL,'no direct delete from erp_cn_einvoices');
+SELECT throws_ok($$INSERT INTO erp_cn_seal_logs DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_cn_seal_logs');
+SELECT throws_ok($$UPDATE erp_cn_seal_logs SET tenant_id=0$$,'42501',NULL,'no direct update of erp_cn_seal_logs');
+SELECT throws_ok($$DELETE FROM erp_cn_seal_logs$$,'42501',NULL,'no direct delete from erp_cn_seal_logs');
+
+SELECT throws_ok(format($$SELECT erp_bom_edge_add(%s,%s,%s,%s,1)$$,:tenant,:ca,:assembly,:bp),
+  '42501','ERP access denied','foreign component opaque');
+SELECT throws_ok(format($$SELECT erp_bom_edge_add(%s,%s,%s,%s,1)$$,:tenant,:ca,:assembly,:assembly),
+  'BZ040','BOM cycle','direct BOM cycle rejected');
+SELECT throws_ok(format($$SELECT erp_bom_edge_add(%s,%s,%s,%s,0)$$,:tenant,:ca,:assembly,:part),
+  '23514',NULL,'zero component quantity rejected');
+SELECT set_config('app.core_audit_written','0',true);
+SELECT erp_bom_edge_add(:tenant,:ca,:assembly,:part,1000);
+SELECT is(current_setting('app.core_audit_written',true),'1','BOM write uses core audit_write');
+SELECT erp_bom_edge_add(:tenant,:ca,:part,:chip,500);
+SELECT throws_ok(format($$SELECT erp_bom_edge_add(%s,%s,%s,%s,1)$$,:tenant,:ca,:chip,:assembly),
+  'BZ040','BOM cycle','transitive BOM cycle rejected');
+SELECT is((SELECT sum(qty_milli) FROM erp_bom_edges),1500::numeric,'only valid edges survive');
+SELECT throws_ok(format($$SELECT erp_expense_claim_submit(%s,%s,100,'CNY',repeat('a',64))$$,:tenant,:ca),
+  '42501','ERP access denied','inventory cannot submit claims');
+SELECT throws_ok(format($$SELECT erp_timesheet_log(%s,%s,%s,'2026-02-01',60)$$,:tenant,:ca,:hr),
+  '42501','ERP access denied','inventory cannot log another employee');
+SELECT throws_ok(format($$SELECT erp_timesheet_log(%s,%s,%s,'2026-02-01',1441)$$,:tenant,:ca,:stock),
+  '23514',NULL,'reject more than one day');
+SELECT erp_timesheet_log(:tenant,:ca,:stock,'2026-02-01',60) AS sheet \gset
+SELECT ok((SELECT employee_user_id=:stock AND minutes=60 AND NOT billable FROM erp_timesheets WHERE timesheet_id=:sheet),
+  'matching employee logs own time');
+SELECT throws_ok(format($$SELECT erp_subscription_transition(%s,%s,%s,'paused')$$,:tenant,:ca,:sub),
+  '42501','ERP access denied','inventory cannot pause subscriptions');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'REF','2026-02-01',100,'CNY','csv')$$,:tenant,:ca),
+  '42501','ERP access denied','inventory cannot import statements');
+
+SELECT set_config('app.current_user_id',:hr::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_timesheet_log(%s,%s,%s,'2026-02-01',60)$$,:tenant,:ca,:outside),
+  '42501','ERP access denied','HR cannot log B employee');
+SELECT erp_timesheet_log(:tenant,:ca,:stock,'2026-02-02',1440,true,'note-1') AS delegated \gset
+SELECT ok((SELECT billable AND note_ref_id='note-1' AND employee_user_id=:stock FROM erp_timesheets
+  WHERE timesheet_id=:delegated),'HR logs another live member with note reference');
+SELECT throws_ok(format($$SELECT erp_expense_claim_submit(%s,%s,100,'CNY',repeat('A',64))$$,:tenant,:ca),
+  '23514',NULL,'receipt requires lowercase hex');
+SELECT erp_expense_claim_submit(:tenant,:ca,100,'CNY',repeat('a',64)) AS claim \gset
+SELECT ok((SELECT state='submitted' AND employee_user_id=:hr AND approved_by IS NULL
+  FROM erp_expense_claims WHERE claim_id=:claim),'claim submission binds employee to actor');
+SELECT throws_ok(format($$SELECT erp_expense_claim_approve(%s,%s,%s)$$,:tenant,:ca,:claim),
+  '42501','ERP access denied','no expense self approval');
+SELECT throws_ok(format($$SELECT erp_cn_seal_record(%s,%s,'finance',repeat('a',64),%s)$$,:tenant,:ca,:stock),
+  '42501','ERP access denied','HR cannot approve seals');
+
+SELECT set_config('app.current_user_id',:approver::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_expense_claim_approve(%s,%s,%s)$$,:tenant,:ca,:bclaim),
+  '42501','ERP access denied','B claim opaque');
+SELECT erp_expense_claim_approve(:tenant,:ca,:claim);
+SELECT ok((SELECT state='approved' AND approved_by=:approver FROM erp_expense_claims WHERE claim_id=:claim),
+  'independent approval recorded');
+SELECT throws_ok(format($$SELECT erp_expense_claim_approve(%s,%s,%s)$$,:tenant,:ca,:claim),
+  '42501','ERP access denied','no second approval');
+SELECT throws_ok(format($$SELECT erp_cn_seal_record(%s,%s,'company',repeat('b',64),%s)$$,:tenant,:ca,:approver),
+  '42501','ERP access denied','no seal self approval');
+SELECT throws_ok(format($$SELECT erp_cn_seal_record(%s,%s,'company',repeat('b',64),%s)$$,:tenant,:ca,:outside),
+  '42501','ERP access denied','B requester opaque');
+SELECT throws_ok(format($$SELECT erp_cn_seal_record(%s,%s,'company',repeat('b',63),%s)$$,:tenant,:ca,:hr),
+  '23514',NULL,'contract requires full digest');
+SELECT erp_cn_seal_record(:tenant,:ca,'contract',repeat('b',64),:hr) AS seal \gset
+SELECT ok((SELECT approved_by=:approver AND requested_by=:hr AND used_at IS NOT NULL
+  FROM erp_cn_seal_logs WHERE seal_log_id=:seal),'seal records requester and authenticated approver');
+
+SELECT set_config('app.current_user_id',:admin::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_cn_seal_record(%s,%s,'company',repeat('b',64),%s)$$,:tenant,:ca,:admin),
+  '42501','ERP access denied','admin cannot bypass seal separation');
+SELECT erp_jurisdiction_pack_activate(:tenant,:ca,'US','1');
+SELECT erp_jurisdiction_pack_activate(:tenant,:ca,'EU','1');
+SELECT erp_jurisdiction_pack_activate(:tenant,:ca,'CN','1');
+SELECT erp_jurisdiction_pack_activate(:tenant,:ca,'CN','2');
+SELECT is((SELECT count(*) FROM erp_jurisdiction_packs WHERE is_active AND activated_at IS NOT NULL),
+  3::bigint,'all three supported packs active');
+SELECT is((SELECT pack_version FROM erp_jurisdiction_packs WHERE pack_code='CN'),'2','refresh updates CN version');
+SELECT throws_ok(format($$SELECT erp_jurisdiction_pack_activate(%s,%s,'XX','1')$$,:tenant,:ca),
+  '23514',NULL,'unknown pack rejected');
+
+SELECT set_config('app.current_user_id',:sales::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_subscription_transition(%s,%s,%s,'paused')$$,:tenant,:ca,:bsub),
+  '42501','ERP access denied','B subscription opaque');
+SELECT erp_subscription_transition(:tenant,:ca,:sub,'paused');
+SELECT is((SELECT state FROM erp_subscriptions WHERE sub_id=:sub),'paused','sales can pause');
+SELECT throws_ok(format($$SELECT erp_cn_einvoice_issue(%s,%s,%s,'CN','001',600)$$,:tenant,:ca,:inv),
+  '42501','ERP access denied','sales cannot issue fapiao');
+
+SELECT set_config('app.current_user_id',:book::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT erp_subscription_transition(:tenant,:ca,:sub,'active');
+SELECT erp_subscription_transition(:tenant,:ca,:sub,'cancelled');
+SELECT throws_ok(format($$SELECT erp_subscription_transition(%s,%s,%s,'active')$$,:tenant,:ca,:sub),
+  '42501','ERP access denied','cancellation is terminal');
+SELECT throws_ok(format($$SELECT erp_jurisdiction_pack_activate(%s,%s,'CN','3')$$,:tenant,:ca),
+  '42501','ERP access denied','accountant cannot activate packs');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'REF','2026-02-01',100,'CNY','csv',%s)$$,
+  :tenant,:ca,:bi),'42501','ERP access denied','no reconciliation to B invoice');
+SELECT erp_bank_statement_import(:tenant,:ca,'REF','2026-02-01',100,'CNY','csv',:inv) AS stmt \gset
+SELECT is(erp_bank_statement_import(:tenant,:ca,'REF','2026-02-01',100,'CNY','csv',:inv),
+  :stmt::bigint,'exact bank replay returns same ID');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'REF','2026-02-01',101,'CNY','csv')$$,:tenant,:ca),
+  'BZ040','Conflicting bank reference','changed import cannot reuse reference');
+SELECT is((SELECT reconciled_invoice_id FROM erp_bank_statements WHERE external_ref='REF'),:inv::bigint,
+  'single reconciled statement retained');
+SELECT throws_ok(format($$SELECT erp_cn_einvoice_issue(%s,%s,%s,'CN','001',600)$$,:tenant,:ca,:bi),
+  '42501','ERP access denied','B invoice opaque');
+SELECT throws_ok(format($$SELECT erp_cn_einvoice_issue(%s,%s,%s,'CN','001',500)$$,:tenant,:ca,:inv),
+  '23514',NULL,'unsupported VAT rate rejected');
+SELECT throws_ok(format($$SELECT erp_cn_einvoice_issue(%s,%s,%s,'CN','001',600,true)$$,:tenant,:ca,:inv),
+  '42501','ERP access denied','ordinary invoice cannot be red letter');
+SELECT erp_cn_einvoice_issue(:tenant,:ca,:inv,'CN','001',600) AS issued \gset
+SELECT ok((SELECT total_minor=100 AND NOT is_red_letter AND invoice_id=:inv FROM erp_cn_einvoices
+  WHERE einvoice_id=:issued),'fapiao total comes from scoped invoice');
+SELECT throws_ok(format($$SELECT erp_cn_einvoice_issue(%s,%s,%s,'CN','001',600)$$,:tenant,:ca,:inv),
+  '23505',NULL,'duplicate fapiao blocked');
+SELECT throws_ok(format($$SELECT erp_cn_einvoice_issue(%s,%s,%s,'CN','002',900)$$,:tenant,:ca,:credit),
+  '42501','ERP access denied','credit note requires red letter');
+SELECT throws_ok(format($$SELECT erp_cn_einvoice_issue(%s,%s,%s,'CN','003',1300)$$,:tenant,:ca,:rev),
+  '42501','ERP access denied','reversed invoice requires red letter');
+SELECT erp_cn_einvoice_issue(:tenant,:ca,:credit,'CN','002',900,true);
+SELECT erp_cn_einvoice_issue(:tenant,:ca,:rev,'CN','003',1300,true);
+SELECT is((SELECT count(*) FROM erp_cn_einvoices WHERE is_red_letter),2::bigint,'credit and reversal accepted');
+
+SELECT set_config('app.current_user_id',:stock::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_bom_edges),ARRAY[:ca::bigint],'A sees only A in erp_bom_edges');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_expense_claims),ARRAY[:ca::bigint],'A sees only A in erp_expense_claims');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_timesheets),ARRAY[:ca::bigint],'A sees only A in erp_timesheets');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_jurisdiction_packs),ARRAY[:ca::bigint],'A sees only A in erp_jurisdiction_packs');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_bank_statements),ARRAY[:ca::bigint],'A sees only A in erp_bank_statements');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_subscriptions),ARRAY[:ca::bigint],'A sees only A in erp_subscriptions');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_cn_einvoices),ARRAY[:ca::bigint],'A sees only A in erp_cn_einvoices');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_cn_seal_logs),ARRAY[:ca::bigint],'A sees only A in erp_cn_seal_logs');
+SELECT set_config('app.current_tenant_id',:other::text,true);
+SELECT is((SELECT count(*) FROM erp_bom_edges),0::bigint,'foreign tenant hides erp_bom_edges');
+SELECT is((SELECT count(*) FROM erp_expense_claims),0::bigint,'foreign tenant hides erp_expense_claims');
+SELECT is((SELECT count(*) FROM erp_timesheets),0::bigint,'foreign tenant hides erp_timesheets');
+SELECT is((SELECT count(*) FROM erp_jurisdiction_packs),0::bigint,'foreign tenant hides erp_jurisdiction_packs');
+SELECT is((SELECT count(*) FROM erp_bank_statements),0::bigint,'foreign tenant hides erp_bank_statements');
+SELECT is((SELECT count(*) FROM erp_subscriptions),0::bigint,'foreign tenant hides erp_subscriptions');
+SELECT is((SELECT count(*) FROM erp_cn_einvoices),0::bigint,'foreign tenant hides erp_cn_einvoices');
+SELECT is((SELECT count(*) FROM erp_cn_seal_logs),0::bigint,'foreign tenant hides erp_cn_seal_logs');
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+RESET ROLE;
+UPDATE erp_company_memberships SET revoked_at=now()
+  WHERE tenant_id=:tenant AND company_id=:ca AND user_id=:stock AND role_key='inventory';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_timesheet_log(%s,%s,%s,'2026-02-02',60)$$,:tenant,:ca,:stock),
+  '42501','ERP access denied','revocation blocks self logging with existing binding');
+SELECT is((SELECT count(*) FROM erp_bom_edges),0::bigint,'revocation hides company data');
+RESET ROLE;
+
+SELECT throws_ok(format($$UPDATE erp_cn_seal_logs SET seal_kind='finance' WHERE seal_log_id=%s$$,:seal),
+  '42501','ERP access denied','seal trigger rejects privileged update');
+SELECT throws_ok(format($$DELETE FROM erp_cn_seal_logs WHERE seal_log_id=%s$$,:seal),
+  '42501','ERP access denied','seal trigger rejects privileged delete');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='erp.expense_claim.approve' AND target_id=:claim
+  AND user_id=:approver AND after_state->>'employee_user_id'=:hr::text
+  AND after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text),
+  1::bigint,'one scoped independent approval audit');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='erp.cn_seal.record' AND target_id=:seal
+  AND user_id=:approver AND after_state->>'requested_by'=:hr::text),1::bigint,'seal requester audited');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='erp.bank_statement.import'
+  AND target_id=:stmt AND user_id=:book),1::bigint,'bank replay creates no extra audit');
+SELECT is((SELECT count(DISTINCT action) FROM admin_audit_log
+  WHERE after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text
+    AND action IN ('erp.bom_edge.add','erp.expense_claim.submit','erp.expense_claim.approve',
+                   'erp.timesheet.log','erp.jurisdiction_pack.activate','erp.bank_statement.import',
+                   'erp.subscription.transition','erp.cn_einvoice.issue','erp.cn_seal.record')),
+  9::bigint,'all nine commands audit in the bound company');
+SELECT is((SELECT count(DISTINCT (payload::jsonb->>'event')) FROM notify_intents
+  WHERE channel='erp:' || :tenant || ':' || :ca),
+  9::bigint,'all nine commands notify the bound company');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','bank_statement.import','id',:stmt::bigint)::text),
+  1::bigint,'one bank notification including replay');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','cn_seal.record','id',:seal::bigint)::text),
+  1::bigint,'one seal notification on company channel');
+SELECT * FROM finish();
+ROLLBACK;

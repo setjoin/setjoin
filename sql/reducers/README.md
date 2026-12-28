@@ -4,6 +4,32 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## ERP operations and CN governance V033
+
+Enter [CompanyTx](#erp-companytx-v030) first. Supply tenant and company IDs
+before the arguments below. A live `company_admin` can run all nine
+[commands](erp_m4_w4_ops_cn_governance.sql) under the same separation rules.
+Authorization failures return `42501` with `ERP access denied`. BOM cycles
+and conflicting bank references use `BZ040` (`invalidArguments`). Duplicate
+fapiao raise `23505`. Each change audits and notifies under the
+[operations contract](../erp.DOX.md#erp-operations-and-cn-governance-v033).
+
+| Reducer | Role | Remaining arguments in order | Result |
+| --- | --- | --- | --- |
+| `erp_bom_edge_add` | inventory | Parent product ID, component product ID, quantity in thousandths | Void |
+| `erp_expense_claim_submit` | hr or approver | Total in minor units, currency, receipt SHA-256 | Submitted claim ID |
+| `erp_expense_claim_approve` | hr or approver | Another employee's submitted claim ID | Void |
+| `erp_timesheet_log` | hr, accountant or self with a membership other than group consolidation alone | Employee user ID, work date, minutes, optional billable flag (default false), optional note reference | Timesheet ID |
+| `erp_jurisdiction_pack_activate` | company_admin | Pack code, version | Void |
+| `erp_bank_statement_import` | accountant | External reference, statement date, signed amount in minor units, currency, format, optional invoice ID | Statement ID |
+| `erp_subscription_transition` | sales or accountant | Subscription ID, next state | Void |
+| `erp_cn_einvoice_issue` | accountant | Invoice ID, fapiao code, number, VAT in basis points, optional red-letter flag (default false) | E-invoice ID |
+| `erp_cn_seal_record` | approver | Seal kind, contract SHA-256, requester user ID | Seal log ID |
+
+The private invoker helper `erp_ops_member` selects an eligible role for
+V032 to revalidate and lock. The private trigger function `erp_cn_seal_guard`
+rejects changes to recorded seal uses.
+
 ## ERP trade and inventory V032
 
 Enter [CompanyTx](#erp-companytx-v030) first. Each [trade command](erp_m1_m3_trade_inventory.sql)
