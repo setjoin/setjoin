@@ -2113,7 +2113,10 @@ impl Workbook {
         if let Some(sheet_index) = local_sheet_id {
             self.ensure_sheet_index(sheet_index)?;
         }
-        crate::named_range_guard::validate_name(name)?;
+        // The workbook model also stores legacy R bindings and Excel's built-in names.
+        if !name.eq_ignore_ascii_case("R") && !is_builtin_defined_name(name) {
+            crate::named_range_guard::validate_name(name)?;
+        }
         let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
         let normalized = names::validate_defined_name_formula(formula, &sheet_names)?;
         let mut entries = names::parse_defined_names(self.meta.defined_names.as_deref())?;
@@ -3275,6 +3278,28 @@ fn row_has_no_attributes(open: &str) -> bool {
     inner.trim().is_empty()
 }
 
+/// SpreadsheetML built-ins (§18.2.5). Other names under _xlnm. stay reserved.
+fn is_builtin_defined_name(name: &str) -> bool {
+    [
+        "_xlnm.Consolidate_Area",
+        "_xlnm.Auto_Open",
+        "_xlnm.Auto_Close",
+        "_xlnm.Extract",
+        "_xlnm.Database",
+        "_xlnm.Criteria",
+        "_xlnm.Print_Area",
+        "_xlnm.Print_Titles",
+        "_xlnm.Recorder",
+        "_xlnm.Data_Form",
+        "_xlnm.Auto_Activate",
+        "_xlnm.Auto_Deactivate",
+        "_xlnm.Sheet_Title",
+        "_xlnm._FilterDatabase",
+    ]
+    .iter()
+    .any(|builtin| name.eq_ignore_ascii_case(builtin))
+}
+
 /// Validate a user-supplied worksheet name against Excel's rules.
 pub fn validate_sheet_name(name: &str) -> Result<()> {
     if name.is_empty() {
@@ -3515,11 +3540,61 @@ mod tests {
     }
 
     #[test]
-    fn reserved_reference_names_are_rejected_in_both_scopes() -> Result<()> {
+    fn standalone_r_remains_a_workbook_defined_name() -> Result<()> {
         let mut book = Workbook::new();
-        for name in ["R", "c", "RC", "r1C1", "R2c", "rc3"] {
-            assert!(book.set_defined_name(name, "1").is_err());
-            assert!(book.set_scoped_defined_name(name, "1", Some(0)).is_err());
+        book.set_defined_name("R", "=SUM(A1:B2)")?;
+        assert_eq!(book.defined_name("r")?.as_deref(), Some("SUM(A1:B2)"));
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_print_names_round_trip_in_sheet_scope() -> Result<()> {
+        let mut book = Workbook::with_sheet_name("Data")?;
+        let print_names = [
+            ("_xlnm.Print_Area", "Data!$A$1:$B$2"),
+            ("_xlnm.Print_Titles", "Data!$1:$1"),
+        ];
+        for (name, formula) in print_names {
+            book.set_scoped_defined_name(name, formula, Some(0))?;
+        }
+        assert!(matches!(
+            book.set_scoped_defined_name("_XLNM.Print_Area", "Missing!A1", Some(0)),
+            Err(Error::Unsupported(_))
+        ));
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        for (name, formula) in print_names {
+            assert_eq!(reopened.defined_name(name)?, None);
+            assert_eq!(
+                reopened.defined_name_in_scope(name, Some(0))?.as_deref(),
+                Some(formula)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_and_reserved_names_are_rejected_in_both_scopes() -> Result<()> {
+        let mut book = Workbook::new();
+        for name in [
+            "c",
+            "R1",
+            "C1",
+            "RC",
+            "R1C1",
+            "R2C3",
+            "r1C1",
+            "R2c",
+            "rc3",
+            "bad name",
+            "_xlnm.",
+            "_xlnm.Print_Area.extra",
+            "_xlfn.Sum",
+        ] {
+            assert!(book.set_defined_name(name, "1").is_err(), "{name}");
+            assert!(
+                book.set_scoped_defined_name(name, "1", Some(0)).is_err(),
+                "{name}"
+            );
         }
         assert!(book.all_defined_names()?.is_empty());
         book.set_defined_name("RC_Total", "1")?;
