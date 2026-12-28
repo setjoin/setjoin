@@ -36,3 +36,7 @@ workspace = true
 [[test]]
 name = "oab_delegation_e2e"
 path = "tests/oab_delegation_e2e.rs"
+
+[[test]]
+name = "mail_u12_online_archive_e2e"
+path = "tests/mail_u12_online_archive_e2e.rs"

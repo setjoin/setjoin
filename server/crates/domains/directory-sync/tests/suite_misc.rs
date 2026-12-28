@@ -6,3 +6,6 @@ mod ad_discovery;
 mod ldap_client;
 #[path = "abp_gal_oab_e2e.rs"]
 mod abp_gal_oab_e2e;
+
+#[path = "dir_h04_identity_mapping_e2e.rs"]
+mod dir_h04_identity_mapping_e2e;
