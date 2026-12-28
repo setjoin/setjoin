@@ -70,8 +70,8 @@ let pickDriveSpace: (() => void) | undefined;
 //     validation (r2 item 4): renderer input never widens the policy directly;
 //   - the chunk-transfer BEARER (token-owner pattern, C3/C14/C15): the token
 //     the renderer mints arrives via drive_mirror_refresh_token and is kept
-//     alive by MirrorService's native-token renewals, teed through the
-//     MirrorService fetchFn below. The bearer's LIFETIME is bound to the
+//     alive by MirrorService's native-token renewals. Only accepted changes
+//     reach onTokenChange below. The bearer's LIFETIME is bound to the
 //     admitted origin (r2 item 4): the owner only vouches for a token minted
 //     for the currently-admitted origin, so a re-configuration never sends the
 //     previous origin's bearer to the new one. Renderer-supplied bearers are
@@ -447,32 +447,17 @@ function createWindow(): void {
 			// (C3/C14/C15: the renderer mints a bearer token via
 			// POST /api/drive/native-token and hands it over through
 			// driveMirror.refreshToken; MirrorService slides it forward itself).
-			// The tee below keeps MAIN as the bearer owner (Astra item 3): every
-			// successful native-token renewal updates main's owned token so the
-			// chunk-transfer handlers always hold the same live credential as sync.
-			// The captured token is bound to the ADMITTED origin (r2 item 4) — the
-			// guard already pins the tee to `${driveServerOrigin}/...`, and the
-			// recorded origin is what getBearer() vouches against.
 			fetchFn: async (input, init) => {
 				if (process.platform === "win32" && !devServerUrl &&
 					new URL(input).origin !== enrolledGatewayOrigin(native)) throw new Error("Unpaired Drive origin");
-				const res = await fetch(input, { ...init, redirect: "error" });
-				try {
-					if (
-						driveServerOrigin !== "" &&
-						res.ok &&
-						input === `${driveServerOrigin}/api/drive/native-token`
-					) {
-						const body = (await res.clone().json()) as { token?: unknown };
-						if (typeof body.token === "string" && body.token) {
-							driveTokenValue = body.token;
-							driveTokenOrigin = driveServerOrigin;
-						}
-					}
-				} catch {
-					// the tee is best-effort — never break the underlying sync request
-				}
-				return res;
+				return fetch(input, { ...init, redirect: "error" });
+			},
+			// A raw response or a late IPC completion cannot authorize chunk
+			// transfers. MirrorService checks the session before publishing.
+			onTokenChange: (origin, token) => {
+				if (!driveServerOrigin || origin !== driveServerOrigin) return;
+				driveTokenValue = token;
+				driveTokenOrigin = token ? origin : "";
 			},
 			mirrorBase: mirrorBaseDir,
 			windowsRoots: process.platform === "win32" ? new WindowsRoots(userDataDir, rootDialogs(trayLocale)) : undefined,
@@ -525,18 +510,9 @@ function createWindow(): void {
 			},
 			drive_mirror_refresh_token: async (token: unknown, expiresAt: unknown) => {
 				if (process.platform === "win32" && !devServerUrl) throw new Error("Use paired Drive session");
+				if (typeof token !== "string" || !token || typeof expiresAt !== "string") throw new Error("Invalid Drive bearer");
 				const result = await mirrorHandlers.drive_mirror_refresh_token(token, expiresAt);
 				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
-				// Main takes ownership of the bearer the moment it crosses the IPC
-				// boundary; the renderer's copy is one hand-off, never the source.
-				// The captured token is bound to the CURRENTLY ADMITTED origin (r2
-				// item 4): a token handed over before any origin is admitted — or
-				// after a re-admission it was not minted for — can never credential a
-				// chunk transfer.
-				if (typeof token === "string" && token !== "" && driveServerOrigin !== "") {
-					driveTokenValue = token;
-					driveTokenOrigin = driveServerOrigin;
-				}
 				return result;
 			},
 		};

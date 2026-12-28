@@ -118,6 +118,8 @@ export interface MirrorServiceDeps {
 	busyRevocationRetryMs?: number;
 	/** Renewal margin before the token's expiresAt (default 30 min). */
 	renewMarginMs?: number;
+	/** Synchronously update main's chunk-transfer owner after admission or invalidation. */
+	onTokenChange?: (serverOrigin: string, token: string | null) => void;
 	openPath: (p: string) => Promise<void> | void;
 	localOffice?: LocalOfficeLauncher;
 	onStateChange?: (s: DriveMirrorStatus) => void;
@@ -188,6 +190,7 @@ export class MirrorService {
 	private token: string | null = null;
 	private accountId: number | string | null = null;
 	private tokenExpiresAt: number | null = null;
+	private tokenGeneration = 0;
 	private serverOrigin: string;
 	private pendingSpaces: MirrorSpaceConfig[] = [];
 	private rootQueue = Promise.resolve();
@@ -227,6 +230,7 @@ export class MirrorService {
 	// ── bridge-facing API ──────────────────────────────────────────────────
 
 	async configure(cfg: { serverOrigin: string; spaces: MirrorSpaceConfig[] }): Promise<void> {
+		this.shutdown.signal.throwIfAborted();
 		if (this.serverOrigin && this.serverOrigin !== cfg.serverOrigin) {
 			throw new Error('Drive origin changed');
 		}
@@ -234,7 +238,7 @@ export class MirrorService {
 		this.pendingSpaces = cfg.spaces;
 		// The SPA hands off a freshly minted Drive bearer immediately after
 		// configure. Never open a new Windows root using a previous login.
-		if (this.deps.windowsRoots) this.token = null;
+		if (this.deps.windowsRoots) this.replaceToken(null, null);
 		if (!(await this.ensureReady(true))) return; // vault-locked -- nothing else to do until unlocked
 		await this.reconcileSpaces();
 		this.startPollLoop();
@@ -264,6 +268,14 @@ export class MirrorService {
 		return Array.from(this.spaces.values(), (rt) => rt.root);
 	}
 
+	private replaceToken(token: string | null, expiresAt: number | null): void {
+		// A fresh handoff or renewal can return the same bearer bytes.
+		this.tokenGeneration++;
+		this.token = token;
+		this.tokenExpiresAt = expiresAt;
+		this.deps.onTokenChange?.(this.serverOrigin, token);
+	}
+
 	private checkAccount(token: string): void {
 		const id = this.selfUserId(token);
 		// An opaque bearer has no reusable account identity. Isolate it to
@@ -274,16 +286,21 @@ export class MirrorService {
 			return;
 		}
 		if (!id || !Number.isSafeInteger(id) || id < 1 || (this.accountId !== null && id !== this.accountId)) {
-			this.token = null;
+			this.replaceToken(null, null);
 			throw new Error('Drive account changed or unavailable');
 		}
 		this.accountId = id;
 	}
 
 	async refreshToken(token: string, expiresAt: string): Promise<void> {
+		this.shutdown.signal.throwIfAborted();
+		// Startup polling may precede configuration. The renderer sends a
+		// fresh bearer after configure. Never attach an unbound one later.
+		if (!this.serverOrigin) return;
+		const expiry = Date.parse(expiresAt);
+		if (!token || !(expiry > Date.now())) throw new Error('Invalid Drive bearer');
 		this.checkAccount(token);
-		this.token = token;
-		this.tokenExpiresAt = Date.parse(expiresAt);
+		this.replaceToken(token, expiry);
 		if (await this.ensureReady(true)) {
 			await this.reconcileSpaces();
 			this.startPollLoop();
@@ -651,6 +668,7 @@ export class MirrorService {
 
 	async stop(): Promise<void> {
 		this.shutdown.abort();
+		this.replaceToken(null, null);
 		this.running = false;
 		this.wakeupConnectedAll = false;
 		this.wakeupConnectedSpaces.clear();
@@ -949,7 +967,10 @@ export class MirrorService {
 				this.blockedSpaces.set(cfg.spaceId, { spaceId: cfg.spaceId, name });
 				continue;
 			}
-			const mirror = new FolderMirror({ root, selection, spaceId: cfg.spaceId, http, index: this.index, readdirFn: this.deps.mirrorReaddirFn });
+			const mirror = new FolderMirror({
+				root, selection, spaceId: cfg.spaceId, http, index: this.index,
+				readdirFn: this.deps.mirrorReaddirFn, downloadSignal: this.shutdown.signal,
+			});
 			await mirror.start();
 			if (!current()) {
 				await mirror.stop();
@@ -1221,6 +1242,7 @@ export class MirrorService {
 			this.notify();
 			return { processed: 0, bytesProcessed: 0, hasMore: false };
 		}
+		const generation = this.tokenGeneration;
 		rt.state = 'syncing';
 		this.notify();
 		let processed = 0;
@@ -1295,9 +1317,9 @@ export class MirrorService {
 			if (msg.includes('no such table') || msg.includes('not open')) {
 				await this.ensureReady(true);
 			}
-			if (err instanceof DriveApiError && err.status === 401) {
+			if (err instanceof DriveApiError && err.status === 401 && generation === this.tokenGeneration) {
 				rt.state = 'auth-expired';
-				this.token = null;
+				this.replaceToken(null, null);
 			} else {
 				rt.state = 'error';
 			}
@@ -1403,23 +1425,35 @@ export class MirrorService {
 	 *  revoked / token fully lapsed) drops the token; the next runPass then
 	 *  surfaces 'auth-expired' instead of retry-looping. */
 	private async maybeRenewToken(): Promise<void> {
-		if (!this.token || this.tokenExpiresAt == null) return;
+		const { token, tokenExpiresAt, tokenGeneration, accountId, serverOrigin } = this;
+		if (!token || tokenExpiresAt == null || !serverOrigin || this.shutdown.signal.aborted) return;
 		const margin = this.deps.renewMarginMs ?? 30 * 60 * 1000;
-		if (Date.now() < this.tokenExpiresAt - margin) return;
+		if (Date.now() < tokenExpiresAt - margin) return;
+		const current = () => !this.shutdown.signal.aborted && this.tokenGeneration === tokenGeneration &&
+			this.serverOrigin === serverOrigin && this.token === token && this.accountId === accountId;
 		try {
-			const res = await this.fetch(`${this.serverOrigin}/api/drive/native-token`, {
-				method: 'POST',
-				headers: { Authorization: `Bearer ${this.token}` },
+			const url = `${serverOrigin}/api/drive/native-token`;
+			const res = await this.fetch(url, {
+				method: 'POST', redirect: 'error',
+				headers: { Authorization: `Bearer ${token}` },
 			});
-			if (!res.ok) throw new Error(`native-token renewal failed: ${res.status}`);
-			const body = (await res.json()) as { token: string; expiresAt: string };
+			if (!current() || res.status !== 200 || res.redirected || (res.url && res.url !== url)) {
+				void res.body?.cancel().catch(() => {});
+				if (current()) this.replaceToken(null, null);
+				return;
+			}
+			const body = (await res.json()) as { token?: unknown; expiresAt?: unknown };
+			// checkAccount can itself retire the token. Test ownership again
+			// after reading the response, before any account or bearer change.
+			if (!current()) return;
+			const expiresAt = typeof body?.expiresAt === 'string' ? Date.parse(body.expiresAt) : NaN;
+			if (typeof body?.token !== 'string' || !body.token || !(expiresAt > Date.now())) {
+				throw new Error('Invalid Drive token renewal');
+			}
 			this.checkAccount(body.token);
-			this.token = body.token;
-			this.tokenExpiresAt = Date.parse(body.expiresAt);
+			this.replaceToken(body.token, expiresAt);
 		} catch {
-			if (this.shutdown.signal.aborted) return;
-			this.token = null;
-			this.tokenExpiresAt = null;
+			if (current()) this.replaceToken(null, null);
 		}
 	}
 

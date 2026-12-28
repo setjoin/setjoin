@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect, vi } from 'vitest';
-import type { FetchLike } from './types.js';
+import { CHUNK_SIZE, type FetchLike } from './types.js';
 import { DriveApiError, DriveHttp, withBackoff } from './protocol.js';
 
 function jsonRes(status: number, body: unknown, headers: Record<string, string> = {}): Response {
@@ -223,16 +223,118 @@ describe('DriveHttp chunk transport', () => {
 });
 
 describe('DriveHttp.contentRange', () => {
-	it('sends a Range header and returns the body bytes', async () => {
-		let seenInit: RequestInit | undefined;
-		const fetchFn: FetchLike = async (_url, init) => {
-			seenInit = init;
-			return new Response(new Uint8Array([9, 8, 7]), { status: 206 });
-		};
+	const headers = { 'Content-Range': 'bytes 10-12/21', 'Content-Length': '3' };
+
+	it('requests exactly one version range and returns its bytes across stream frames', async () => {
+		const fetchFn = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new Uint8Array([9]));
+				controller.enqueue(new Uint8Array([8, 7]));
+				controller.close();
+			},
+		}), { status: 206, headers }));
 		const http = new DriveHttp(fetchFn, '/api/drive');
-		const bytes = await http.contentRange(5, 10, 20);
-		expect((seenInit?.headers as Record<string, string>).Range).toBe('bytes=10-20');
+		const signal = new AbortController().signal;
+		const bytes = await http.contentRange(5, 10, 12, 21, signal);
+		expect(fetchFn).toHaveBeenCalledExactlyOnceWith('/api/drive/versions/5/content', {
+			headers: { Range: 'bytes=10-12' }, redirect: 'error', signal,
+		});
 		expect(Array.from(bytes)).toEqual([9, 8, 7]);
+	});
+
+	it.each([
+		[0, 0, 0, 1], [1, -1, 2, 3], [1, 2, 1, 3], [1, 0, 3, 3], [1, 0, 0, 0],
+		[1, 0, 1.5, 3], [1, 0, 1, Number.MAX_SAFE_INTEGER + 1], [1, 0, CHUNK_SIZE, CHUNK_SIZE + 1],
+	])('rejects invalid requests before fetch (%i, %i-%i/%i)', async (version, start, end, size) => {
+		const fetchFn = vi.fn(async () => new Response());
+		await expect(new DriveHttp(fetchFn, '').contentRange(version, start, end, size))
+			.rejects.toThrow('range request');
+		expect(fetchFn).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		[200, headers],
+		[206, { 'Content-Length': '3' }],
+		[206, { 'Content-Range': 'bytes 10-12/21' }],
+		[206, { ...headers, 'Content-Range': 'bytes 9-11/21' }],
+		[206, { ...headers, 'Content-Range': 'bytes 10-13/21' }],
+		[206, { ...headers, 'Content-Range': 'bytes 10-12/22' }],
+		[206, { ...headers, 'Content-Range': 'bytes 10-12/*' }],
+		[206, { ...headers, 'Content-Length': '4' }],
+		[206, { ...headers, 'Content-Length': '3e0' }],
+		[206, { ...headers, 'Content-Encoding': 'gzip' }],
+	] as const)('cancels a mismatched response before buffering (%i, %o)', async (status, actualHeaders) => {
+		const cancel = vi.fn();
+		const res = new Response(new ReadableStream<Uint8Array>({ cancel }), { status, headers: actualHeaders });
+		const http = new DriveHttp(async () => res, '');
+		await expect(http.contentRange(5, 10, 12, 21)).rejects.toThrow('range response');
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it.each([null, 0, 2, 4])('rejects a missing, short or long body despite correct headers (%s)', async (count) => {
+		const body = count === null ? null : new Uint8Array(count);
+		const http = new DriveHttp(async () => new Response(body, { status: 206, headers }), '');
+		await expect(http.contentRange(5, 10, 12, 21)).rejects.toThrow('Drive range');
+	});
+
+	it.each([0, 1])('stops on a zero-progress or excess frame without waiting for EOF (%i)', async (extra) => {
+		const cancel = vi.fn();
+		const res = new Response(new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new Uint8Array(3));
+				controller.enqueue(new Uint8Array(extra));
+			},
+			cancel,
+		}), { status: 206, headers });
+		await expect(new DriveHttp(async () => res, '').contentRange(5, 10, 12, 21))
+			.rejects.toThrow('range length');
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it.each([CHUNK_SIZE, 1])('accepts a %i-byte final range at the safe integer boundary', async (length) => {
+		const size = Number.MAX_SAFE_INTEGER;
+		const start = size - length;
+		const http = new DriveHttp(async () => new Response(new Uint8Array(length), {
+			status: 206,
+			headers: { 'Content-Range': `bytes ${start}-${size - 1}/${size}`, 'Content-Length': String(length) },
+		}), '');
+		expect((await http.contentRange(1, start, size - 1, size)).byteLength).toBe(length);
+	});
+
+	it('cancels a stalled body and never retries an aborted range', async () => {
+		const controller = new AbortController();
+		const cancel = vi.fn();
+		const stream = new ReadableStream<Uint8Array>({
+			pull() { controller.abort(); },
+			cancel,
+		}, { highWaterMark: 0 });
+		const fetchFn = vi.fn(async () => new Response(stream, { status: 206, headers }));
+		const http = new DriveHttp(fetchFn, '');
+		const sleep = vi.fn(async () => {});
+		const read = () => http.contentRange(5, 10, 12, 21, controller.signal);
+		await expect(withBackoff(read, { sleep })).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(read()).rejects.toMatchObject({ name: 'AbortError' });
+		expect(fetchFn).toHaveBeenCalledOnce();
+		expect(sleep).not.toHaveBeenCalled();
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(stream.locked).toBe(false);
+	});
+
+	it('leaves a short range to the caller’s bounded retry policy', async () => {
+		const fetchFn = vi.fn(async () => new Response(new Uint8Array(2), { status: 206, headers }));
+		const http = new DriveHttp(fetchFn, '');
+		const sleep = vi.fn(async () => {});
+		await expect(withBackoff(() => http.contentRange(5, 10, 12, 21), { sleep, maxRetries: 2 }))
+			.rejects.toThrow('range length');
+		expect(fetchFn).toHaveBeenCalledTimes(3);
+		expect(sleep).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([401, 403, 416])('preserves HTTP %i without retrying', async (status) => {
+		const fetchFn = vi.fn(async () => problemRes(status, 'about:blank'));
+		await expect(new DriveHttp(fetchFn, '').contentRange(5, 10, 12, 21))
+			.rejects.toMatchObject({ name: 'DriveApiError', status });
+		expect(fetchFn).toHaveBeenCalledOnce();
 	});
 });
 

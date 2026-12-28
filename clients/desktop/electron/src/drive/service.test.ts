@@ -169,6 +169,16 @@ async function flush(times = 3): Promise<void> {
 	for (let i = 0; i < times; i++) await new Promise((r) => setTimeout(r, 0));
 }
 
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (error: unknown) => void;
+	const promise = new Promise<T>((accept, refuse) => {
+		resolve = accept;
+		reject = refuse;
+	});
+	return { promise, resolve, reject };
+}
+
 describe('MirrorService', () => {
 	let mirrorBase: string;
 	let userDataDir: string;
@@ -263,6 +273,144 @@ describe('MirrorService', () => {
 		expect(s.perSpace[0].name).toBe('Team Space');
 		expect(s.perSpace[0].state).toBe('idle');
 		expect(s.running).toBe(true);
+	});
+
+	describe('Drive session renewal', () => {
+		const origin = 'https://drive.example.test';
+		const initial = fakeJwt(11);
+		const fresh = `${initial}-fresh`;
+		const renewed = `${initial}-renewed`;
+		const expires = () => new Date(Date.now() + 3_600_000).toISOString();
+		const soon = () => new Date(Date.now() + 60_000).toISOString();
+		const cfg = { serverOrigin: origin, spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] };
+		let svc: MirrorService;
+
+		afterEach(async () => { await svc.stop(); });
+
+		async function start(renew: FetchLike, delayPass?: FetchLike) {
+			const base = fakeFetchWithLocks([{ id: 1, name: 'Team' }], { locks: [] }, []);
+			const onTokenChange = vi.fn();
+			const requests: string[] = [];
+			const renewal = vi.fn(renew);
+			svc = new MirrorService({
+				native: fakeNative(), userDataDir, mirrorBase, deviceLabel: 'test', locale: 'en',
+				openPath: () => {}, pollMs: 10_000_000, onTokenChange,
+				fetchFn: (input, init) => {
+					const url = new URL(input);
+					if (url.pathname.endsWith('/native-token')) return renewal(input, init);
+					requests.push(new Headers(init?.headers).get('Authorization') ?? '');
+					if (delayPass && url.pathname.endsWith('/access-invalidations')) return delayPass(input, init);
+					return base(input, init);
+				},
+			});
+			// Only explicit resync drives renewal, independent of timers and watcher latency.
+			await svc.setPaused(true);
+			await svc.configure(cfg);
+			const handlers = makeDriveMirrorHandlers(svc);
+			const refresh = (token: string, expiry = expires()) => handlers.drive_mirror_refresh_token(token, expiry);
+			await refresh(initial, delayPass ? expires() : soon());
+			expect(requests).toEqual([`Bearer ${initial}`]);
+			requests.length = 0;
+			return { renewal, onTokenChange, requests, refresh };
+		}
+
+		it.each(['success', '401', 'network error', 'same bytes', 'account change'])(
+			'ignores a superseded renewal at fetch completion (%s)', async (outcome) => {
+				const request = deferred<Response>();
+				const entered = deferred<void>();
+				const { renewal, onTokenChange, requests, refresh } = await start(async () => {
+					entered.resolve();
+					return request.promise;
+				});
+				const pass = svc.resync(1);
+				await entered.promise;
+				const next = outcome === 'same bytes' ? initial : fresh;
+				if (outcome === 'account change') {
+					await expect(refresh(fakeJwt(12))).rejects.toThrow('account');
+				} else {
+					await refresh(next);
+				}
+				const cancel = vi.fn();
+				if (outcome === 'network error') request.reject(new Error('offline'));
+				else request.resolve(new Response(new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode(JSON.stringify({ token: renewed, expiresAt: expires() })));
+					},
+					cancel,
+				}), { status: outcome === '401' ? 401 : 200 }));
+				await pass;
+				if (outcome !== 'network error') expect(cancel).toHaveBeenCalledOnce();
+				expect(renewal).toHaveBeenCalledExactlyOnceWith(`${origin}/api/drive/native-token`, {
+					method: 'POST', headers: { Authorization: `Bearer ${initial}` }, redirect: 'error',
+					signal: expect.any(AbortSignal),
+				});
+				expect(onTokenChange.mock.calls).toEqual([[origin, initial], [origin, outcome === 'account change' ? null : next]]);
+				if (outcome === 'account change') {
+					expect(requests).toEqual([]);
+					expect((await svc.status()).perSpace[0].state).toBe('auth-expired');
+				} else {
+					expect(requests.length).toBeGreaterThan(1);
+					expect(new Set(requests)).toEqual(new Set([`Bearer ${next}`]));
+					expect((await svc.status()).perSpace[0].state).toBe('idle');
+				}
+			},
+		);
+
+		it.each(['valid', 'foreign account', 'parse failure', 'stop'])(
+			'rechecks ownership after the renewal body settles (%s)', async (outcome) => {
+				const body = deferred<unknown>();
+				const entered = deferred<void>();
+				const response = jsonResponse({});
+				vi.spyOn(response, 'json').mockImplementation(async () => {
+					entered.resolve();
+					return body.promise;
+				});
+				const { onTokenChange, refresh, renewal } = await start(async () => response);
+				const pass = svc.resync(1);
+				await entered.promise;
+				const stopping = outcome === 'stop' ? svc.stop() : undefined;
+				if (stopping) expect(renewal.mock.calls[0][1]?.signal?.aborted).toBe(true);
+				else await refresh(fresh);
+				if (outcome === 'parse failure') body.reject(new SyntaxError('truncated'));
+				else body.resolve({ token: outcome === 'foreign account' ? fakeJwt(12) : renewed, expiresAt: expires() });
+				await Promise.all([pass, stopping]);
+				expect(onTokenChange.mock.calls).toEqual([[origin, initial], [origin, stopping ? null : fresh]]);
+				if (stopping) await expect(refresh(fresh)).rejects.toMatchObject({ name: 'AbortError' });
+			},
+		);
+
+		it.each(['valid', '401', '206', 'foreign account', 'foreign origin', 'expired', 'missing expiry'])(
+			'publishes only an admitted renewal and retires invalid credentials (%s)', async (outcome) => {
+				const response = jsonResponse({
+					token: outcome === 'foreign account' ? fakeJwt(12) : renewed,
+					expiresAt: outcome === 'expired' ? new Date(0).toISOString() : outcome === 'missing expiry' ? null : expires(),
+				}, outcome === '401' ? 401 : outcome === '206' ? 206 : 200);
+				if (outcome === 'foreign origin') Object.defineProperty(response, 'url', { value: 'https://other.example.test/api/drive/native-token' });
+				const { renewal, onTokenChange, requests } = await start(async () => response);
+				await svc.resync(1);
+				await svc.resync(1);
+				expect(renewal).toHaveBeenCalledOnce();
+				expect(onTokenChange.mock.calls).toEqual([[origin, initial], [origin, outcome === 'valid' ? renewed : null]]);
+				expect(new Set(requests)).toEqual(new Set(outcome === 'valid' ? [`Bearer ${renewed}`] : []));
+				expect((await svc.status()).perSpace[0].state).toBe(outcome === 'valid' ? 'idle' : 'auth-expired');
+			},
+		);
+
+		it('a late 401 on a sync request cannot invalidate a new handoff', async () => {
+			const entered = deferred<void>();
+			const request = deferred<Response>();
+			const { onTokenChange, refresh } = await start(async () => jsonResponse({}, 401), async () => {
+				entered.resolve();
+				return request.promise;
+			});
+			const pass = svc.resync(1);
+			await entered.promise;
+			await refresh(fresh);
+			request.resolve(jsonResponse({}, 401));
+			await pass;
+			expect(onTokenChange.mock.calls).toEqual([[origin, initial], [origin, fresh]]);
+			expect((await svc.status()).perSpace[0].state).not.toBe('auth-expired');
+		});
 	});
 
 	it('keeps an ACL-mode FolderMirror policy-blocked until residual-copy risk is explicitly accepted', async () => {

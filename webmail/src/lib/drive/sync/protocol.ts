@@ -4,6 +4,7 @@
 // bearer-wrapping wrapper around it; tests pass fakes; P3's VaultStore passes
 // the renderer fetch. No retries happen inside these methods except via the
 // exported `withBackoff` — callers decide what is worth retrying.
+import { CHUNK_SIZE } from './types.js';
 import type {
 	AccessInvalidationPage,
 	BranchMeta,
@@ -374,12 +375,60 @@ export class DriveHttp {
 		return okJson<LockAcquireResult>(res);
 	}
 
-	async contentRange(versionId: number, start: number, endIncl: number): Promise<Uint8Array> {
+	/** One mirror chunk of a known version. Playback has an independent
+	 *  streaming contract in drive/api.ts and can request open-ended ranges. */
+	async contentRange(
+		versionId: number, start: number, endIncl: number, size: number, signal?: AbortSignal,
+	): Promise<Uint8Array> {
+		signal?.throwIfAborted();
+		if (!Number.isSafeInteger(versionId) || versionId < 1 ||
+			!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endIncl) ||
+			endIncl < start || !Number.isSafeInteger(size) || endIncl >= size || endIncl - start >= CHUNK_SIZE) {
+			throw new Error('Invalid Drive range request');
+		}
+		const length = endIncl - start + 1;
 		const res = await this.fetchFn(this.url(`/versions/${versionId}/content`), {
 			headers: { Range: `bytes=${start}-${endIncl}` },
+			redirect: 'error',
+			signal,
 		});
+		if (signal?.aborted) {
+			void res.body?.cancel().catch(() => {});
+			signal.throwIfAborted();
+		}
 		if (!res.ok) return throwProblem(res);
-		return new Uint8Array(await res.arrayBuffer());
+		if (res.status !== 206 || res.redirected ||
+			res.headers.get('Content-Range') !== `bytes ${start}-${endIncl}/${size}` ||
+			res.headers.get('Content-Length') !== String(length) ||
+			![null, 'identity'].includes(res.headers.get('Content-Encoding')) || !res.body) {
+			void res.body?.cancel().catch(() => {});
+			throw new Error('Invalid Drive range response');
+		}
+		// Bound allocation by the request. Even matching headers cannot prove
+		// that a stream ended at the requested byte or made progress.
+		const bytes = new Uint8Array(length);
+		const reader = res.body.getReader();
+		const cancel = () => { void reader.cancel().catch(() => {}); };
+		signal?.addEventListener('abort', cancel, { once: true });
+		let received = 0;
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				signal?.throwIfAborted();
+				if (done) break;
+				if (!value.byteLength || value.byteLength > length - received) {
+					cancel();
+					throw new Error('Invalid Drive range length');
+				}
+				bytes.set(value, received);
+				received += value.byteLength;
+			}
+		} finally {
+			signal?.removeEventListener('abort', cancel);
+			reader.releaseLock();
+		}
+		if (received !== length) throw new Error('Invalid Drive range length');
+		return bytes;
 	}
 
 	async createNode(
@@ -445,6 +494,7 @@ export async function withBackoff<T>(fn: () => Promise<T>, opts: BackoffOptions 
 		try {
 			return await fn();
 		} catch (err) {
+			if (err instanceof Error && err.name === 'AbortError') throw err;
 			const retryable = !(err instanceof DriveApiError) || err.status >= 500;
 			if (!retryable || attempt >= maxRetries) throw err;
 			const delay = Math.min(capDelayMs, baseDelayMs * 2 ** attempt) * (0.5 + Math.random() * 0.5);

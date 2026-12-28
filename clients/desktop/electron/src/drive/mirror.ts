@@ -34,7 +34,7 @@ import { isIgnoredMirrorName, MirrorWatcher } from './watcher.js';
 export interface MirrorHttp {
 	headChunk(spaceId: number, sha256: string): Promise<boolean>;
 	pushChunk(spaceId: number, sha256: string, bytes: Uint8Array): Promise<void>;
-	contentRange(versionId: number, start: number, endIncl: number): Promise<Uint8Array>;
+	contentRange(versionId: number, start: number, endIncl: number, size: number, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
 export interface FolderMirrorDeps {
@@ -42,6 +42,7 @@ export interface FolderMirrorDeps {
 	root: string;
 	spaceId: number;
 	http: MirrorHttp;
+	downloadSignal?: AbortSignal;
 	index: SqlMirrorIndex;
 	platform?: NodeJS.Platform;
 	renameFn?: (oldPath: string, newPath: string) => Promise<void>;
@@ -51,6 +52,7 @@ export interface FolderMirrorDeps {
 	readFileFn?: (targetPath: string, encoding: BufferEncoding) => Promise<string>;
 	readdirFn?: (dirPath: string) => Promise<fs.Dirent[]>;
 	writeFileFn?: (targetPath: string, data: string, options?: fs.WriteFileOptions) => Promise<void>;
+	writeRangeFn?: (file: fsp.FileHandle, bytes: Uint8Array, offset: number) => Promise<{ bytesWritten: number }>;
 	renameMaxAttempts?: number;
 	renameRetryMs?: number;
 	/** Move/rename pairing window (default 5s, spec's "within 5 s" test). */
@@ -80,6 +82,12 @@ interface LocalFile {
 
 function sameFile(a: fs.Stats, b: fs.Stats): boolean {
 	return b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+function checkDownloadPlan(versionId: number, size: number): void {
+	if (!Number.isSafeInteger(versionId) || versionId < 1 || !Number.isSafeInteger(size) || size < 0) {
+		throw new Error('Invalid Drive download plan');
+	}
 }
 
 // The engine can persist error messages in sync issues. Keep native paths
@@ -1642,6 +1650,8 @@ export class FolderMirror implements MirrorContentStore {
 		if (!('headVersionId' in plan)) {
 			throw new Error('FolderMirror.putLocal: only DownloadPlan is supported — this engine never downloads via a Manifest');
 		}
+		checkDownloadPlan(plan.headVersionId, plan.size);
+		this.deps.downloadSignal?.throwIfAborted();
 		// Bug found via the Task 13 convergence suite: resolveCollision must
 		// run ONLY the first time this node materializes at this path (an
 		// untracked-local-file-shares-the-name arrival, rule 6). A node
@@ -1661,6 +1671,7 @@ export class FolderMirror implements MirrorContentStore {
 		}
 		await this.deps.selection?.check(nodeId, relPath, plan);
 		let current = await this.hashIfPresent(this.absPath(relPath));
+		this.deps.downloadSignal?.throwIfAborted();
 		if (current && current.manifest.contentSha256 === plan.contentSha256 && current.manifest.size === plan.size) return;
 		if (current && !mirror) {
 			await this.resolveCollision(relPath);
@@ -1677,6 +1688,7 @@ export class FolderMirror implements MirrorContentStore {
 	 *  (an orphan local file with no server node_id of its own). */
 	async materializeVersion(versionId: number, relPath: string, contentSha256: string, size: number): Promise<void> {
 		if (this.deps.selection) throw new Error('Non-head version outside selected scope');
+		checkDownloadPlan(versionId, size);
 		// An open branch can refresh at the same path while its upload is retrying.
 		const current = await this.hashIfPresent(this.absPath(relPath));
 		if (current) {
@@ -1726,6 +1738,8 @@ export class FolderMirror implements MirrorContentStore {
 	 *  (C16: no per-chunk verification on the download leg -- the whole-file
 	 *  sha after assembly is the sole authority). */
 	private async writeDownload(relPath: string, plan: DownloadPlan, expected: LocalFile | null): Promise<void> {
+		const signal = this.deps.downloadSignal;
+		signal?.throwIfAborted();
 		const abs = this.absPath(relPath);
 		await fsp.mkdir(path.dirname(abs), { recursive: true });
 		const tmp = path.join(path.dirname(abs), `.setjoin-tmp-dl-${plan.headVersionId}`);
@@ -1742,15 +1756,30 @@ export class FolderMirror implements MirrorContentStore {
 		try {
 			while (offset < plan.size) {
 				const end = Math.min(offset + CHUNK_SIZE, plan.size) - 1;
-				const bytes = await this.deps.http.contentRange(plan.headVersionId, offset, end);
-				await fh.write(bytes, 0, bytes.length, offset);
-				offset += bytes.length;
+				const length = end - offset + 1;
+				const bytes = await this.deps.http.contentRange(plan.headVersionId, offset, end, plan.size, signal);
+				signal?.throwIfAborted();
+				if (bytes.byteLength !== length) throw new Error('Invalid Drive range length');
+				try {
+					const { bytesWritten } = this.deps.writeRangeFn
+						? await this.deps.writeRangeFn(fh, bytes, offset)
+						: await fh.write(bytes, 0, length, offset);
+					if (bytesWritten !== length) throw new Error('Incomplete Drive range write');
+				} catch (err) {
+					// The staging size is the next pass's resume offset. Keep only
+					// complete ranges when the disk accepted a prefix of this one.
+					await fh.truncate(offset);
+					throw err;
+				}
+				offset = end + 1;
 			}
 		} finally {
 			await fh.close();
 		}
 
+		signal?.throwIfAborted();
 		const manifest = await hashFile(tmp);
+		signal?.throwIfAborted();
 		if (manifest.contentSha256 !== plan.contentSha256 || manifest.size !== plan.size) {
 			await fsp.unlink(tmp).catch(() => {});
 			throw new Error(`putLocal: whole-file sha mismatch for ${relPath}`);
@@ -1769,6 +1798,7 @@ export class FolderMirror implements MirrorContentStore {
 			throw mirrorIoError('Could not stage download for exclusive publication', err);
 		}
 		try {
+			signal?.throwIfAborted();
 			await fsp.unlink(tmp);
 			await this.publishDownload(ready, relPath, expected, manifest.contentSha256);
 		} finally {

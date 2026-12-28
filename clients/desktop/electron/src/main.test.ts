@@ -2,6 +2,8 @@ import { describe, it, expect, vi, type Mock } from "vitest";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { buildBridge } from "./bridge";
+import type { MirrorServiceDeps } from "./drive/service";
+import type { DriveTokenOwner } from "./handlers/drive";
 import { fileURLToPath } from "node:url";
 
 // C6 (2026-07-11 codebase review): main.ts re-registered every IPC handler on
@@ -18,6 +20,9 @@ import { fileURLToPath } from "node:url";
 // process; ipc.ts is deliberately left real since it is what the bug lives in.
 
 const loadedFile = vi.hoisted(() => vi.fn());
+let mirrorDeps: MirrorServiceDeps;
+let chunkOwner: DriveTokenOwner;
+const handoff = vi.hoisted(() => vi.fn());
 const appListeners: Record<string, Array<(...args: unknown[]) => void>> = {};
 const mamOwner = vi.hoisted(() => ({
   start: vi.fn(),
@@ -92,7 +97,10 @@ vi.mock("./handlers/db", () => ({
   makeDbHandlers: () => ({ "db:open": () => {} }),
 }));
 vi.mock("./handlers/drive", () => ({
-  makeDriveHandlers: () => ({ "drive:import": () => {} }),
+  makeDriveHandlers: (_native: unknown, _policy: unknown, owner: DriveTokenOwner) => {
+    chunkOwner = owner;
+    return { "drive:import": () => {} };
+  },
 }));
 vi.mock("./handlers/os", () => ({
   makeOsHandlers: () => ({ "os:notify": () => {} }),
@@ -111,6 +119,7 @@ vi.mock("./security/session-lockdown", () => ({
 }));
 vi.mock("./drive/service", () => ({
   MirrorService: class {
+    constructor(deps: MirrorServiceDeps) { mirrorDeps = deps; }
     activeRoots() { return []; }
     isRunning(): boolean {
       return false;
@@ -132,7 +141,11 @@ vi.mock("./drive/service", () => ({
       quit: "",
     },
   },
-  makeDriveMirrorHandlers: () => ({ "drive-mirror:status": () => {} }),
+  makeDriveMirrorHandlers: () => ({
+    "drive-mirror:status": () => {},
+    drive_mirror_configure: async () => {},
+    drive_mirror_refresh_token: handoff,
+  }),
   normalizeLocale: () => "en",
 }));
 
@@ -194,6 +207,49 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
 // pin the REQUIRED wiring: the call is direct on the binding, and the real
 // composition root actually invokes it at mirror construction.
 describe("main.ts drive confinement composition (Astra r2 item 1)", () => {
+  it("uses only tokens accepted by the mirror for the admitted chunk origin", async () => {
+    vi.resetModules();
+    const origin = "https://drive.example.test";
+    vi.stubEnv("ELECTRON_DEV_SERVER_URL", origin);
+    const wire = vi.fn(async () => Response.json({ token: "superseded" }));
+    vi.stubGlobal("fetch", wire);
+    const { ipcMain } = await import("electron");
+    vi.mocked(ipcMain.handle).mockClear();
+    try {
+      await import("./main");
+      await flushMicrotasks();
+      const invoke = (channel: string, ...args: unknown[]) => {
+        const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === channel)?.[1];
+        if (!handler) throw new Error("missing IPC handler " + channel);
+        return handler({ senderFrame: { url: origin } } as Electron.IpcMainInvokeEvent, ...args);
+      };
+      const bridge = buildBridge(invoke).driveMirror;
+      mirrorDeps.onTokenChange?.(origin, "unbound");
+      await bridge.configure({ serverOrigin: origin, spaces: [] });
+      expect(await chunkOwner.getBearer()).toBeNull();
+
+      let finish!: () => void;
+      handoff.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+      const pending = bridge.refreshToken("first", new Date(Date.now() + 60_000).toISOString());
+      mirrorDeps.onTokenChange?.(origin, "fresh");
+      finish();
+      await pending;
+      expect(await chunkOwner.getBearer()).toBe("fresh");
+      const url = origin + "/api/drive/native-token";
+      const res = await mirrorDeps.fetchFn(url, { method: "POST" });
+      expect(wire).toHaveBeenCalledExactlyOnceWith(url, { method: "POST", redirect: "error" });
+      expect(await res.json()).toEqual({ token: "superseded" });
+      expect(await chunkOwner.getBearer()).toBe("fresh");
+      mirrorDeps.onTokenChange?.("https://other.example.test", "unrelated");
+      expect(await chunkOwner.getBearer()).toBe("fresh");
+      mirrorDeps.onTokenChange?.(origin, null);
+      expect(await chunkOwner.getBearer()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("installs the trusted policy natively through the required driveSetConfinement seam", async () => {
     vi.resetModules();
     for (const key of Object.keys(appListeners)) delete appListeners[key];

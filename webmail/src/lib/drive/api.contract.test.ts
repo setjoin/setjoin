@@ -153,6 +153,18 @@ describe('Drive REST helper endpoint contracts', () => {
 		expect(previewOpts.allowStatuses).toEqual([]);
 	});
 
+	it.each([200, 206])('leaves a playback stream unread for HTTP %i and allows open-ended seeks', async (status) => {
+		const data = new Uint8Array([7, 8, 9]);
+		const headers = new Headers({ 'Content-Type': 'video/mp4' });
+		if (status === 206) headers.set('Content-Range', 'bytes 10-12/13');
+		direct.mockResolvedValueOnce(new Response(data, { status, headers }));
+		const result = await drive.fetchVersionContent(9, status === 206 ? { headers: { Range: 'bytes=10-' } } : {});
+		expect(result.status).toBe(status);
+		expect(result.bodyUsed).toBe(false);
+		expect(new Uint8Array(await result.arrayBuffer())).toEqual(data);
+		if (status === 206) expect(direct.mock.calls[0][1].headers.Range).toBe('bytes=10-');
+	});
+
 	it('returns an unread Response body when non-2xx status is passed through via allowStatuses', async () => {
 		const pendingProblem = {
 			type: 'https://setjoin.com/problems/drive/preview-not-ready',

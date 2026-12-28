@@ -11,6 +11,7 @@ import { applySchema, SqlMirrorIndex } from '../../../../../webmail/src/lib/driv
 import { memDb } from '../../../../../webmail/src/lib/drive/sync/schema.test.js';
 import { hashFile } from './hash.js';
 import { FolderMirror, type MirrorHttp } from './mirror.js';
+import { FakeDriveServer } from './testing/fakeDriveServer.js';
 
 const SPACE = 1;
 
@@ -153,6 +154,143 @@ describe('FolderMirror', () => {
 		await mirror.putLocal(1, { contentSha256: whole.contentSha256, size: whole.size, headVersionId: 42 });
 		const written = await readFile(path.join(dir, 'a.txt'));
 		expect(written.equals(content)).toBe(true);
+		expect(calls).toBe(3);
+	});
+
+	it('publishes a zero-byte head without requesting a range', async () => {
+		await seedNode(index, { nodeId: 1, name: 'empty.txt' });
+		const contentRange = vi.fn(async () => new Uint8Array());
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, index, http: fakeHttp({ contentRange }) });
+		await mirror.putLocal(1, { headVersionId: 7, size: 0, contentSha256: SHA256_EMPTY });
+		expect(contentRange).not.toHaveBeenCalled();
+		expect((await stat(path.join(dir, 'empty.txt'))).size).toBe(0);
+		expect(await readdir(dir)).toEqual(['empty.txt']);
+	});
+
+	it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid size %s before collision handling', async (size) => {
+		await seedNode(index, { nodeId: 1, name: 'existing.txt' });
+		await writeFile(path.join(dir, 'existing.txt'), 'original');
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, index, http: fakeHttp() });
+		await expect(mirror.putLocal(1, { headVersionId: 7, size, contentSha256: SHA256_EMPTY }))
+			.rejects.toThrow('download plan');
+		expect(await readdir(dir)).toEqual(['existing.txt']);
+		expect(await readFile(path.join(dir, 'existing.txt'), 'utf8')).toBe('original');
+	});
+
+	it.each(['', 'ab', 'abcd', 'bad'])('rejects an invalid adapter payload %j without retrying or publishing', async (payload) => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const contentRange = vi.fn<MirrorHttp['contentRange']>(async () => { throw new Error('unexpected retry'); })
+			.mockImplementationOnce(async () => Buffer.from(payload));
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, index, http: fakeHttp({ contentRange }) });
+		const plan = { headVersionId: 7, size: 3, contentSha256: createHash('sha256').update('abc').digest('hex') };
+		await expect(mirror.putLocal(1, plan)).rejects.toThrow(payload === 'bad' ? 'sha mismatch' : 'range length');
+		expect(contentRange).toHaveBeenCalledExactlyOnceWith(7, 0, 2, 3, undefined);
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('base');
+		const tmp = path.join(dir, '.setjoin-tmp-dl-7');
+		if (payload === 'bad') await expect(stat(tmp)).rejects.toMatchObject({ code: 'ENOENT' });
+		else expect((await stat(tmp)).size).toBe(0);
+	});
+
+	it('discards bytes arriving after cancellation and resumes the checked prefix on restart', async () => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const tmp = path.join(dir, '.setjoin-tmp-dl-7');
+		await writeFile(tmp, 'a');
+		const controller = new AbortController();
+		const contentRange = vi.fn<MirrorHttp['contentRange']>(async () => Buffer.from('bc'))
+			.mockImplementationOnce(async () => {
+				controller.abort();
+				return Buffer.from('bc');
+			});
+		const deps = { root: dir, spaceId: SPACE, index, http: fakeHttp({ contentRange }) };
+		const plan = { headVersionId: 7, size: 3, contentSha256: createHash('sha256').update('abc').digest('hex') };
+		const first = new FolderMirror({ ...deps, downloadSignal: controller.signal });
+		await expect(first.putLocal(1, plan)).rejects.toMatchObject({ name: 'AbortError' });
+		expect(await readFile(tmp, 'utf8')).toBe('a');
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('base');
+		await new FolderMirror(deps).putLocal(1, plan);
+		expect(contentRange.mock.calls).toEqual([[7, 1, 2, 3, controller.signal], [7, 1, 2, 3, undefined]]);
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('abc');
+	});
+
+	it.each([0, 1])('rolls a short disk write (%i bytes) back to the previous resume offset', async (accepted) => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const tmp = path.join(dir, '.setjoin-tmp-dl-7');
+		await writeFile(tmp, 'a');
+		const http = fakeHttp({ contentRange: async () => Buffer.from('bc') });
+		const mirror = new FolderMirror({
+			root: dir, spaceId: SPACE, index, http,
+			writeRangeFn: (file, bytes, offset) => file.write(bytes, 0, accepted, offset),
+		});
+		const plan = { headVersionId: 7, size: 3, contentSha256: createHash('sha256').update('abc').digest('hex') };
+		await expect(mirror.putLocal(1, plan)).rejects.toThrow('range write');
+		expect(await readFile(tmp, 'utf8')).toBe('a');
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('base');
+	});
+
+	it.each([false, true])('resumes a failed second range on the next pass (concurrent edit: %s)', async (edit) => {
+		const server = new FakeDriveServer();
+		server.addSpace(SPACE, 'Team Space');
+		const dest = path.join(dir, 'memo.txt');
+		const requests: string[] = [];
+		const http = new DriveHttp(async (input, init) => {
+			const response = await server.fetch(input, init);
+			if (!input.endsWith('/content')) return response;
+			requests.push(new Headers(init?.headers).get('Range') ?? '');
+			if (requests.length === 2) {
+				await response.body?.cancel();
+				return new Response(new Uint8Array(), { status: 206, headers: response.headers });
+			}
+			if (requests.length === 3 && edit) await writeFile(dest, 'local edit');
+			return response;
+		}, '');
+		const nodeId = await http.createNode(SPACE, null, 'file', 'memo.txt');
+		const publish = async (data: Buffer, baseVersionId: number | null) => {
+			const manifest = [];
+			for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
+				const chunk = data.subarray(offset, offset + CHUNK_SIZE);
+				const sha256 = createHash('sha256').update(chunk).digest('hex');
+				await http.pushChunk(SPACE, sha256, chunk);
+				manifest.push({ sha256, size: chunk.length });
+			}
+			return http.putVersion(nodeId, {
+				size: data.length, contentSha256: createHash('sha256').update(data).digest('hex'), manifest, baseVersionId,
+			});
+		};
+		const sync = () => new SyncEngine({
+			http, store: new FolderMirror({ root: dir, spaceId: SPACE, http, index }),
+			index, spaceId: SPACE, deviceLabel: 'desktop', isExcluded: () => false,
+			todayYmd: () => '2026-01-01', now: Date.now,
+		}).syncOnce();
+		const first = await publish(Buffer.from('previous'), null);
+		await sync();
+		const before = await index.getMirror(nodeId);
+		expect(before?.baseVersionId).toBe(first.versionId);
+		const cursor = await index.getCursor(SPACE);
+		expect(cursor).toBe('2');
+		requests.length = 0;
+		const remote = Buffer.alloc(CHUNK_SIZE + 3, 5);
+		const next = await publish(remote, first.versionId);
+		const lastRange = `bytes=${CHUNK_SIZE}-${CHUNK_SIZE + 2}`;
+		await expect(sync()).rejects.toThrow('range length');
+		expect(requests).toEqual([`bytes=0-${CHUNK_SIZE - 1}`, lastRange]);
+		expect((await stat(path.join(dir, `.setjoin-tmp-dl-${next.versionId}`))).size).toBe(CHUNK_SIZE);
+		expect(await index.getMirror(nodeId)).toEqual(before);
+		expect(await index.getCursor(SPACE)).toBe(cursor);
+		expect(await readFile(dest, 'utf8')).toBe('previous');
+
+		if (edit) {
+			await expect(sync()).rejects.toThrow('changed during download');
+			expect(await readFile(dest, 'utf8')).toBe('local edit');
+			expect(await index.getMirror(nodeId)).toEqual(before);
+			expect(await index.getCursor(SPACE)).toBe(cursor);
+		} else {
+			await sync();
+			expect((await readFile(dest)).equals(remote)).toBe(true);
+			expect((await index.getMirror(nodeId))?.baseVersionId).toBe(next.versionId);
+			expect(await index.getCursor(SPACE)).toBe('3');
+		}
+		expect(requests).toEqual([`bytes=0-${CHUNK_SIZE - 1}`, lastRange, lastRange]);
+		expect(await readdir(dir)).toEqual(['memo.txt']);
 	});
 
 	it('retries a locked exclusive link and rejects with a locked-file issue after exhausting attempts', async () => {

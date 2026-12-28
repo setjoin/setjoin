@@ -362,12 +362,18 @@ export class FakeDriveServer {
 			const v = this.versions.get(Number(m[1]));
 			if (!v) return problem(404, 'https://setjoin.com/errors/not-found', 'BZ139');
 			const full = this.assemble(v);
-			const range = (init?.headers as Record<string, string> | undefined)?.Range ?? '';
-			const rm = range.match(/bytes=(\d+)-(\d+)/);
-			const [start, endIncl] = rm ? [Number(rm[1]), Number(rm[2])] : [0, full.length - 1];
+			const range = new Headers(init?.headers).get('Range');
+			const rm = range?.match(/^bytes=(\d+)-(\d+)$/);
+			const start = rm ? Number(rm[1]) : 0;
+			const endIncl = rm ? Math.min(Number(rm[2]), full.length - 1) : full.length - 1;
+			if (range !== null && (!rm || start > endIncl)) return problem(416, 'invalid range');
 			const slice = full.slice(start, endIncl + 1); // copy (not subarray) -- a plain Uint8Array is valid BodyInit
 			return new Response(slice, {
 				status: rm ? 206 : 200,
+				headers: {
+					'Content-Length': String(slice.byteLength),
+					...(rm ? { 'Content-Range': `bytes ${start}-${endIncl}/${full.length}` } : {}),
+				},
 			});
 		}
 
