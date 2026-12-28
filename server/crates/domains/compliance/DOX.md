@@ -166,6 +166,22 @@ Use [the HTTP cases](../../../tests/conformance/compliance/CASES.md) and
 routes, compare HTTP responses and database state, verify audit chains and
 notifications, and check committed effects after interrupted COMMITs.
 
+## External encryption and restricted evidence (Stage B)
+
+[`interop_evidence_guard`](src/interop_evidence_guard.rs) requires a direct
+tenant user and current server snapshots. Recheck at use and on every retry.
+
+- U15 (#1060) admits only mandatory OME with current provider confirmation
+  for the owner, message revision, final envelope and exact rights. Purview
+  templates and unknown methods are unsupported. Missing, stale or mismatched
+  confirmation is unavailable. Any refusal or encryption failure stops delivery.
+- G02 (#1043) checks one SP-0 approval per actor, generation, action and
+  evidence revision. Bind the context digest and current approval reference.
+  Owners may record or withdraw. A separate actor may review. Self-approval,
+  withdrawal and either exclusive expiry block access.
+
+These checks enable no provider, pilot, content access or export.
+
 ## Collaboration retention and case holds (G21 Stage A, #1153)
 
 [`collab_case_hold`](src/collab_case_hold.rs) evaluates a complete in-memory
