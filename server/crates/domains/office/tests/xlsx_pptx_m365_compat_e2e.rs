@@ -123,9 +123,12 @@ fn m365_offline_service_warning_survives_a_matching_error_capture() -> Result<()
     assert_eq!(warning.local, LocalResult::ReopenDifference);
     assert_eq!(warning.pending, PendingNative::Microsoft365);
     assert_eq!(warning.input, Some(sample.input));
-    cached.read_only = xlsx::ReadOnlyOpen::Refused;
+    let refused = xlsx::Capture {
+        read_only: xlsx::ReadOnlyOpen::Refused,
+        ..cached
+    };
     assert_eq!(
-        review(Some((&reference, &cached)))?.local,
+        review(Some((&reference, &refused)))?.local,
         LocalResult::ReadOnlyDifference
     );
     assert_eq!(
@@ -209,7 +212,8 @@ fn ltsc_formula_loss_is_critical_even_on_a_tie() -> Result<(), xlsx::Error> {
     let sample = f.normal;
     let cells = [CellValue::Number(4.0)];
     let reference = capture(sample.input, f.target, sample.reference_copy, &cells);
-    let wrong = [CellValue::Error("#N/A".into())];
+    let lookup_error = "#N/A";
+    let wrong = [CellValue::Error(lookup_error.into())];
     let mut candidate = capture(sample.input, CANDIDATE, sample.candidate_copy, &cells);
     candidate.reopened.cells = &wrong;
     let result = plan.review(
@@ -221,11 +225,9 @@ fn ltsc_formula_loss_is_critical_even_on_a_tie() -> Result<(), xlsx::Error> {
     )?;
     assert_eq!(result.local, LocalResult::ReopenDifference);
     assert_eq!(result.pending, PendingNative::Ltsc2024);
+    assert_eq!(result.entry.class, Classification::LtscBaseline);
 
-    let [CellValue::Error(error)] = candidate.reopened.cells else {
-        panic!("expected a lookup error after reopening");
-    };
-    let observed = [error.as_str()];
+    let observed = [lookup_error];
     let mut runs = GRADIENT.map(module);
     let formula = key(FixtureDimension::FormulaValues);
     runs[2].baseline.fixtures.insert(formula, &observed);
@@ -374,6 +376,7 @@ fn smooth_fade_edition_warnings_and_ltsc_rollback_are_independent() -> Result<()
     let observed = [baseline.candidate.observations[0].re_edit.unwrap()];
     runs[1].candidate.fixtures.insert(transitions, &observed);
     let reports = evaluate_gradient(&runs).unwrap();
+    assert_eq!(reports.len(), GRADIENT.len());
     assert!(reports
         .iter()
         .all(|r| r.decision == FallbackDecision::PromoteCandidate && r.metrics == Some(CLEAN)));
