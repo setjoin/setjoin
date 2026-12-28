@@ -100,7 +100,7 @@ pub struct SearchRange {
 }
 
 impl SearchRange {
-    /// Both ends are inclusive and within 0..=99.
+    /// Zero-based, inclusive indices spanning at most MAX_WINDOW results.
     pub fn parse(value: &str) -> Result<Self, Error> {
         fn index(s: &str) -> Result<u32, Error> {
             if !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
@@ -108,12 +108,12 @@ impl SearchRange {
             }
             s.parse().map_err(|_| Error::InvalidRange)
         }
-        if value.len() > "99-99".len() {
+        if value.len() > "4294967295-4294967295".len() {
             return Err(Error::InvalidRange);
         }
         let (start, end) = value.split_once('-').ok_or(Error::InvalidRange)?;
         let (start, end) = (index(start)?, index(end)?);
-        if start > end || end >= MAX_WINDOW {
+        if start > end || end - start >= MAX_WINDOW {
             return Err(Error::InvalidRange);
         }
         Ok(Self { start, end })
@@ -598,9 +598,11 @@ mod tests {
             "0-1 ",
             "2-1",
             "0-100",
-            "1-100",
-            "100-100",
+            "100-200",
+            "0-4294967295",
             "0-4294967296",
+            "4294967295-4294967296",
+            "4294967296-4294967296",
             "0-\u{ff19}",
         ] {
             assert_eq!(
@@ -609,10 +611,14 @@ mod tests {
                 "{range:?}"
             );
         }
-        assert_eq!(
-            SearchRange::parse("99-99"),
-            Ok(SearchRange { start: 99, end: 99 })
-        );
+        for (range, start, end) in [
+            ("99-99", 99, 99),
+            ("1-100", 1, 100),
+            ("100-100", 100, 100),
+            ("4294967196-4294967295", u32::MAX - 99, u32::MAX),
+        ] {
+            assert_eq!(SearchRange::parse(range), Ok(SearchRange { start, end }));
+        }
         for (name, term) in [
             ("GAL", Node::Text("A")),
             ("Mailbox", value(FREE_TEXT, "A")),
@@ -690,27 +696,33 @@ mod tests {
     }
 
     #[test]
-    fn result_window_stops_at_100_without_truncating_visible_total() {
-        let wire = search("GAL", Node::Text("Ada"), "0-99");
-        let bytes = decode(&wire, Some(VIEWER))
-            .unwrap()
-            .encode_response(Matches::Gal(&[ADA; 101]))
-            .unwrap();
-        let mut fields = vec![
-            node(
+    fn gal_pages_past_the_first_window_without_truncating_visible_total() {
+        let mut rows = [ADA; 151];
+        rows[99].hidden = true;
+        rows[101..121].fill(GalEntry {
+            display_name: "Ada Lee",
+            ..ADA
+        });
+        for (range, name, count) in [("0-99", "Ada", 100), ("100-119", "Ada Lee", 20)] {
+            let wire = search("GAL", Node::Text("Ada"), range);
+            let bytes = decode(&wire, Some(VIEWER))
+                .unwrap()
+                .encode_response(Matches::Gal(&rows))
+                .unwrap();
+            let result = node(
                 RESULT,
                 vec![node(
                     PROPERTIES,
                     vec![
-                        value(GAL_DISPLAY_NAME, ADA.display_name),
+                        value(GAL_DISPLAY_NAME, name),
                         value(GAL_EMAIL_ADDRESS, ADA.email_address),
-                    ]
-                )]
+                    ],
+                )],
             );
-            100
-        ];
-        fields.extend([value(RANGE, "0-99"), value(TOTAL, "101")]);
-        assert_response(&bytes, fields);
+            let mut fields = vec![result; count];
+            fields.extend([value(RANGE, range), value(TOTAL, "150")]);
+            assert_response(&bytes, fields);
+        }
     }
 
     #[test]

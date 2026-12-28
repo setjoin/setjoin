@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use roxmltree::Node;
+
 use crate::master_theme::{
     Diagnostic, InheritanceEngine, ResolvedBackground, ResolvedElement, Slide, SlideLayout,
     SlideMaster, Theme,
 };
 use crate::model::ro;
-use crate::ooxml::{child, children_named, is_el, parse_xml, A_NS, PM_NS};
+use crate::ooxml::{child, children_named, is_el, parse_xml, A_NS, MC_NS, PM_NS};
 use crate::{ReadOnlyCode, ReadOnlyReason, SlideId, SpeakerNotes};
 
 /// Slide, layout and master, counting the starting slide. The master owns
@@ -148,6 +150,51 @@ pub fn sanitize_notes(text: &str) -> Result<SpeakerNotes, ReadOnlyReason> {
     Ok(SpeakerNotes::new(output))
 }
 
+// Resolve every Requires prefix in the Choice's own scope. The notes reader
+// supports only core DrawingML and PresentationML.
+fn note_branch<'a, 'input>(wrapper: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    for choice in wrapper.children().filter(|n| is_el(*n, MC_NS, "Choice")) {
+        let requires = choice
+            .attribute("Requires")
+            .unwrap_or_default()
+            .trim_ascii();
+        if !requires.is_empty()
+            && requires.split_ascii_whitespace().all(|prefix| {
+                matches!(
+                    choice.lookup_namespace_uri(Some(prefix)),
+                    Some(A_NS | PM_NS)
+                )
+            })
+        {
+            return Some(choice);
+        }
+    }
+    child(wrapper, MC_NS, "Fallback")
+}
+
+fn append_note_runs(
+    parent: Node<'_, '_>,
+    append: &mut impl FnMut(&str) -> Result<(), ReadOnlyReason>,
+) -> Result<(), ReadOnlyReason> {
+    for run in parent.children() {
+        if is_el(run, A_NS, "br") {
+            append("\n")?;
+        } else if is_el(run, A_NS, "tab") {
+            append("\t")?;
+        } else if is_el(run, A_NS, "r") || is_el(run, A_NS, "fld") {
+            if let Some(value) = child(run, A_NS, "t").and_then(|node| node.text()) {
+                append(value)?;
+            }
+        } else if is_el(run, MC_NS, "AlternateContent") {
+            // parse_xml bounds nesting. Only the selected branch is inline.
+            if let Some(branch) = note_branch(run) {
+                append_note_runs(branch, append)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extract plain text from one `p:notes` XML part. Only body placeholders
 /// contribute text. Skip slide images, headers, dates, page numbers, unrelated
 /// shapes and extension data. A page without a body has empty notes.
@@ -194,17 +241,7 @@ pub fn extract_speaker_notes(xml: &str) -> Result<SpeakerNotes, ReadOnlyReason> 
                 append("\n")?;
             }
             first = false;
-            for run in paragraph.children() {
-                if is_el(run, A_NS, "br") {
-                    append("\n")?;
-                } else if is_el(run, A_NS, "tab") {
-                    append("\t")?;
-                } else if is_el(run, A_NS, "r") || is_el(run, A_NS, "fld") {
-                    if let Some(value) = child(run, A_NS, "t").and_then(|node| node.text()) {
-                        append(value)?;
-                    }
-                }
-            }
+            append_note_runs(paragraph, &mut append)?;
         }
     }
     sanitize_notes(&text)
@@ -455,6 +492,65 @@ mod tests {
         assert!(extract_speaker_notes(&xml.replace("\"body\"", "\"ftr\""))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn playback_returns_a_compatibility_wrapped_cue_once() {
+        use crate::deck_playback_facade::DeckPlayback;
+        use crate::ooxml::R_NS;
+        use crate::tests::fixture::Fixture;
+
+        let mut fixture = Fixture::standard();
+        fixture.replace(
+            "ppt/slides/_rels/slide1.xml.rels",
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="n7" Type="{R_NS}/notesSlide"
+                Target="../notesSlides/notesSlide7.xml"/></Relationships>"#
+            ),
+        );
+        let cue = "<a:r><a:t>Private cue</a:t></a:r>";
+        fixture.set(
+            "ppt/notesSlides/notesSlide7.xml",
+            notes_xml(&format!(
+                r#"<a:p><mc:AlternateContent xmlns:mc="{MC_NS}">
+                    <mc:Choice Requires="a">{cue}</mc:Choice>
+                    <mc:Fallback>{cue}</mc:Fallback>
+                </mc:AlternateContent></a:p>"#
+            )),
+        );
+        let deck = DeckPlayback::from_pptx(&fixture.bytes()).unwrap();
+        assert_eq!(
+            deck.presenter_notes(SlideId(256)).unwrap().as_str(),
+            "Private cue"
+        );
+    }
+
+    #[test]
+    fn selects_first_supported_choice_and_nested_fallback_in_run_order() {
+        let xml = notes_xml(&format!(
+            r#"<a:p xmlns:mc="{MC_NS}" xmlns:future="urn:future">
+                <a:r><a:t>before</a:t></a:r>
+                <mc:AlternateContent>
+                    <mc:Choice Requires="a future"><a:r><a:t>unsupported</a:t></a:r></mc:Choice>
+                    <mc:Choice xmlns:x="{A_NS}" Requires="x p">
+                        <a:tab/><a:fld><a:t>chosen</a:t></a:fld><a:br/>
+                        <mc:AlternateContent>
+                            <mc:Choice Requires="future"><a:r><a:t>unknown</a:t></a:r></mc:Choice>
+                            <mc:Fallback><a:r><a:t>fall&#x202e;back</a:t></a:r></mc:Fallback>
+                        </mc:AlternateContent>
+                        <a:extLst><a:r><a:t>ignore</a:t></a:r></a:extLst>
+                    </mc:Choice>
+                    <mc:Choice Requires="a"><a:r><a:t>later</a:t></a:r></mc:Choice>
+                    <mc:Fallback><a:r><a:t>unused</a:t></a:r></mc:Fallback>
+                </mc:AlternateContent>
+                <a:r><a:t> after</a:t></a:r>
+            </a:p>"#
+        ));
+        assert_eq!(
+            extract_speaker_notes(&xml).unwrap().as_str(),
+            "before\tchosen\nfallback after"
+        );
     }
 
     #[test]

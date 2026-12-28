@@ -613,7 +613,12 @@ mod tests {
     #[test]
     fn count_is_inclusive_and_never_clipped() {
         let mut guard = guard();
-        for (range, start, end) in [("0-0", 0, 0), ("97-99", 97, 99)] {
+        for (range, start, end) in [
+            ("0-0", 0, 0),
+            ("97-99", 97, 99),
+            ("99-100", 99, 100),
+            ("100-100", 100, 100),
+        ] {
             let bytes = search("Mailbox", free("a"), range);
             let plan = guard.admit(access(), POLICY, &bytes, 0).unwrap();
             assert_eq!(plan.mailbox_id(), access().mailbox_id);
@@ -623,7 +628,7 @@ mod tests {
             );
             assert_eq!(plan.request().range(), wire::SearchRange { start, end });
         }
-        for range in ["0-3", "96-99", "3-2", "99-100", "0-4294967295", "01-1"] {
+        for range in ["0-3", "96-99", "3-2", "100-200", "0-4294967295", "01-1"] {
             let bytes = search("Mailbox", free("a"), range);
             assert_eq!(
                 guard.admit(access(), POLICY, &bytes, 1).err(),

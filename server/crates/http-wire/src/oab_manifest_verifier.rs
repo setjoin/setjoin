@@ -404,7 +404,8 @@ impl<'a> Xml<'a> {
         if number(ver)? != VERSION {
             return Err(oab_binpatch::Error::InvalidVersion.into());
         }
-        if sha.len() != 64 || sha.bytes().any(|b| b.is_ascii_uppercase()) {
+        // Require SHA-256 here. The shared hex decoder also accepts legacy SHA-1.
+        if sha.len() != 64 {
             return Err(oab_binpatch::Error::InvalidDigest.into());
         }
         let sha = Digest::from_hex(sha)?;
@@ -702,11 +703,21 @@ mod tests {
     }
 
     #[test]
-    fn requires_literal_lowercase_sha256_on_every_entry() {
+    fn decodes_full_and_diff_sha256_independently_of_hex_case() {
+        let doc = xml(3, 48, &[3]);
+        let lowercase = verify(&doc).unwrap();
+        for hex in [SHA.to_ascii_uppercase(), SHA.replacen('a', "A", 1)] {
+            let book = verify(&doc.replace(SHA, &hex)).unwrap();
+            assert_eq!(book.full.sha, lowercase.full.sha);
+            assert_eq!(book.diffs[0].sha, lowercase.diffs[0].sha);
+        }
+    }
+
+    #[test]
+    fn requires_literal_sha256_on_every_entry() {
         let doc = xml(3, 48, &[3]);
         for bad in [
-            SHA.to_ascii_uppercase(),
-            SHA.replacen('a', "A", 1),
+            SHA.replacen('a', "G", 1),
             SHA.replacen('a', "g", 1),
             "a".repeat(40),
             "a".repeat(63),

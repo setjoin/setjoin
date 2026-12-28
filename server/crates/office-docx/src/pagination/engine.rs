@@ -43,7 +43,7 @@ pub struct LayoutConfig {
     /// built-in synthetic fallback is used. Missing fonts are always reported
     /// as diagnostics regardless of fallback.
     pub fallback_font: Option<String>,
-    /// Approximate advance of one `\t` glyph in twips.
+    /// Interval between default tab stops, measured from each visual line's origin.
     pub default_tab_stop_twips: i32,
 }
 
@@ -81,7 +81,7 @@ impl LayoutConfig {
         self
     }
 
-    /// Set the default tab advance in twips.
+    /// Set the default tab stop interval in twips.
     pub fn with_default_tab_stop_twips(mut self, twips: i32) -> Self {
         self.default_tab_stop_twips = twips;
         self
@@ -155,7 +155,7 @@ pub struct PageLayout {
     pub index: usize,
     /// Zero-based section index that owns this page.
     pub section_index: usize,
-    /// Displayed page number (respecting continuous/restarted numbering).
+    /// Displayed page number, which may restart at zero.
     pub displayed_number: u32,
     /// One-based page position within the owning section.
     pub section_page_number: u32,
@@ -414,6 +414,8 @@ impl<'a> ResolutionContext<'a> {
             .filter(|size| *size > 0)
             .unwrap_or(self.config.default_font_size_half_points);
         let advance_twips = if character == '\t' {
+            // The interval is also the maximum advance. The actual advance
+            // depends on where the visual line starts after wrapping.
             self.config.default_tab_stop_twips
         } else {
             scale_units(
@@ -495,6 +497,14 @@ struct LineBox {
 }
 
 impl LineBox {
+    fn gap_before(&self, previous: &Self) -> i64 {
+        if self.is_first_in_paragraph && previous.is_last_in_paragraph {
+            i64::from(previous.spacing_after_twips.max(self.spacing_before_twips))
+        } else {
+            0
+        }
+    }
+
     fn finish_paragraph_metadata(&mut self, line_index: usize, line_count: usize) {
         self.line_index = line_index;
         self.is_first_in_paragraph = line_index == 0;
@@ -594,6 +604,39 @@ pub(crate) fn compute_line_x(
     clamp_i32(left + offset)
 }
 
+fn choose_visual_line_end(
+    glyphs: &mut [Glyph],
+    available: i64,
+    kinsoku: bool,
+    tab_interval: Option<i32>,
+) -> usize {
+    let Some(interval) = tab_interval else {
+        return choose_line_end(glyphs, 0, available, kinsoku);
+    };
+    let mut x = 0i64;
+    let mut advance = |glyph: &mut Glyph| {
+        if glyph.ch == '\t' {
+            glyph.advance_twips = interval - (x % i64::from(interval)) as i32;
+        }
+        x = x.saturating_add(i64::from(glyph.advance_twips));
+        x
+    };
+
+    // Resolve only the prefix the breaker measures. Tabs beyond the chosen
+    // break will be measured again from the next visual line's origin.
+    let overflow = glyphs
+        .iter_mut()
+        .position(|glyph| advance(glyph) > available && !glyph.is_space);
+    let end = choose_line_end(glyphs, 0, available, kinsoku);
+    // Kinsoku can extend past the first overflowing glyph.
+    if let Some(index) = overflow {
+        for glyph in glyphs[..end].iter_mut().skip(index + 1) {
+            advance(glyph);
+        }
+    }
+    end
+}
+
 fn build_paragraph_lines(
     paragraph_index: usize,
     paragraph: &LayoutParagraph,
@@ -662,7 +705,7 @@ fn build_paragraph_lines(
     let mut lines: Vec<LineBox> = Vec::new();
     let mut is_first_visual_line = true;
 
-    for hard_line in hard_lines {
+    for mut hard_line in hard_lines {
         if hard_line.is_empty() {
             let height =
                 apply_line_spacing(empty_natural, paragraph.line_spacing, paragraph_index)?;
@@ -688,6 +731,10 @@ fn build_paragraph_lines(
             is_first_visual_line = false;
             continue;
         }
+        let tab_interval = hard_line
+            .iter()
+            .any(|glyph| glyph.ch == '\t')
+            .then_some(context.config.default_tab_stop_twips);
         let mut start = 0usize;
         while start < hard_line.len() {
             let available = if is_first_visual_line {
@@ -695,7 +742,13 @@ fn build_paragraph_lines(
             } else {
                 base_width
             };
-            let chosen = choose_line_end(&hard_line, start, available, paragraph.kinsoku);
+            let chosen = start
+                + choose_visual_line_end(
+                    &mut hard_line[start..],
+                    available,
+                    paragraph.kinsoku,
+                    tab_interval,
+                );
             let end = chosen.max(start + 1).min(hard_line.len());
             let raw_width = trimmed_width(&hard_line, start, end);
             let text = line_text(&hard_line, start, end);
@@ -860,12 +913,7 @@ fn select_page_end(
             if line.is_first_in_paragraph && line.page_break_before {
                 return index;
             }
-            let previous = &lines[index - 1];
-            if line.is_first_in_paragraph && previous.is_last_in_paragraph {
-                used = used
-                    .saturating_add(i64::from(previous.spacing_after_twips))
-                    .saturating_add(i64::from(line.spacing_before_twips));
-            }
+            used = used.saturating_add(line.gap_before(&lines[index - 1]));
         }
         let height = i64::from(lines[index].height_twips);
         if used.saturating_add(height) > body_height {
@@ -925,14 +973,6 @@ pub(crate) fn validate_section(
             section_index,
             detail: "header/footer distances and heights must not be negative".to_string(),
         });
-    }
-    if let PageNumberStart::StartAt(start) = section.page_numbering.start {
-        if start == 0 {
-            return Err(LayoutError::InvalidSection {
-                section_index,
-                detail: "restarted page numbering must start at 1 or more".to_string(),
-            });
-        }
     }
     let page_width = i64::from(page_size.width_twips);
     let page_height = i64::from(page_size.height_twips);
@@ -1087,13 +1127,8 @@ pub(crate) fn layout_document(
             let mut y = body_top;
             for index in cursor..end {
                 let line = &section_lines[index];
-                if index > cursor && line.is_first_in_paragraph {
-                    let previous = &section_lines[index - 1];
-                    if previous.is_last_in_paragraph {
-                        y = y
-                            .saturating_add(i64::from(previous.spacing_after_twips))
-                            .saturating_add(i64::from(line.spacing_before_twips));
-                    }
+                if index > cursor {
+                    y = y.saturating_add(line.gap_before(&section_lines[index - 1]));
                 }
                 let baseline = y.saturating_add(i64::from(line.ascent_twips));
                 placed_lines.push(PlacedLine {
@@ -1255,7 +1290,7 @@ mod tests {
     use crate::pagination::document::{LayoutDocument, LayoutParagraph, LineSpacing};
     use crate::pagination::font::FontMetricsTable;
     use crate::pagination::section::{
-        HeaderFooterBinding, HeaderFooterContent, PageField, Section,
+        HeaderFooterBinding, HeaderFooterContent, PageField, PageNumbering, PaperSize, Section,
     };
 
     #[test]
@@ -1306,8 +1341,10 @@ mod tests {
             })
         ));
         let mut section = Section::a4();
-        section.page_numbering = crate::pagination::section::PageNumbering::start_at(0);
-        let doc = LayoutDocument::new(section);
+        section.page_numbering = PageNumbering::start_at(u32::MAX);
+        let mut doc = LayoutDocument::new(section);
+        doc.append_paragraph(LayoutParagraph::text("first"));
+        doc.append_paragraph(LayoutParagraph::text("overflow").with_page_break_before(true));
         assert!(matches!(
             doc.layout(&metrics, &LayoutConfig::default()),
             Err(LayoutError::InvalidSection {
@@ -1395,6 +1432,93 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn portrait_page(width_twips: i32, height_twips: i32) -> Section {
+        Section::new(
+            PaperSize::Custom {
+                width_twips,
+                height_twips,
+            },
+            Orientation::Portrait,
+        )
+        .with_margins(Margins::all(0))
+        .with_header_footer_distances(0, 0)
+        .with_header_footer_heights(0, 0)
+    }
+
+    #[test]
+    fn paragraph_gap_uses_larger_spacing_for_fit_and_placement() {
+        for (after, before) in [(240, 240), (120, 240), (240, 120)] {
+            let mut doc = LayoutDocument::new(portrait_page(600, 640));
+            let line = LayoutParagraph::text("x").with_line_spacing(LineSpacing::ExactTwips(200));
+            doc.append_paragraph(line.clone().with_spacing(500, after));
+            doc.append_paragraph(line.with_spacing(before, 500));
+            let layout = doc
+                .layout(&FontMetricsTable::synthetic(), &LayoutConfig::default())
+                .expect("two lines and one gap exactly fit");
+            assert_eq!(layout.page_count(), 1);
+            assert_eq!(layout.pages[0].lines[0].y_twips, 0);
+            assert_eq!(layout.pages[0].lines[1].y_twips, 440);
+        }
+    }
+
+    #[test]
+    fn tabs_use_the_next_stop_from_each_visual_line_origin() {
+        let mut doc = LayoutDocument::new(portrait_page(1260, 1800));
+        doc.append_paragraph(LayoutParagraph::text("甲乙丙丁\t戊\n甲\t乙").with_indents(0, 630, 0));
+        doc.append_paragraph(LayoutParagraph::text("甲乙\t丙\n甲\t\t乙\n甲\t"));
+        let layout = doc
+            .layout(&FontMetricsTable::synthetic(), &LayoutConfig::default())
+            .expect("tabbed CJK layout");
+        let lines = &layout.pages[0].lines;
+        assert_eq!(lines[0].text, "甲乙丙");
+        assert_eq!(lines[1].text, "丁\t戊");
+        assert_eq!(lines[1].width_twips, 630);
+        assert_eq!(lines[2].width_twips, 630);
+        assert_eq!(lines[3].width_twips, 1050);
+        assert_eq!(lines[4].width_twips, 1050);
+        assert_eq!(lines[5].width_twips, 210);
+    }
+
+    #[test]
+    fn kinsoku_overflow_resolves_tabs_beyond_the_first_oversized_glyph() {
+        let mut doc = LayoutDocument::new(portrait_page(200, 800));
+        doc.append_paragraph(LayoutParagraph::text("（\t甲"));
+        let config = LayoutConfig::default().with_default_tab_stop_twips(500);
+        let layout = doc
+            .layout(&FontMetricsTable::synthetic(), &config)
+            .expect("opening punctuation stays with its text");
+        let line = &layout.pages[0].lines[0];
+        assert_eq!(line.text, "（\t甲");
+        assert_eq!(line.width_twips, 710);
+    }
+
+    #[test]
+    fn zero_restart_preserves_one_based_section_pages_and_continuation() {
+        let section = Section::a4()
+            .with_page_numbering(PageNumbering::start_at(0))
+            .with_different_first_page(true)
+            .with_footers(
+                HeaderFooterBinding::new()
+                    .with_odd(HeaderFooterContent::field(PageField::PageNumber)),
+            );
+        let mut doc = LayoutDocument::new(section);
+        doc.append_paragraph(LayoutParagraph::text("cover"));
+        doc.append_paragraph(LayoutParagraph::text("one").with_page_break_before(true));
+        doc.append_paragraph(LayoutParagraph::text("two").with_page_break_before(true));
+        doc.push_section(Section::a4());
+        let layout = doc
+            .layout(&FontMetricsTable::synthetic(), &LayoutConfig::default())
+            .expect("zero-based displayed numbers");
+        let numbers: Vec<_> = layout
+            .pages
+            .iter()
+            .map(|page| (page.displayed_number, page.section_page_number))
+            .collect();
+        assert_eq!(numbers, [(0, 1), (1, 2), (2, 3), (3, 1)]);
+        assert!(layout.pages[0].footer.is_none());
+        assert_eq!(layout.pages[1].footer.as_ref().expect("footer").text, "1");
     }
 
     #[test]

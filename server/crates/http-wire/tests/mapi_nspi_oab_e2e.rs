@@ -623,6 +623,13 @@ fn mailbox_floor_and_directory_authority_have_distinct_scopes() {
 }
 
 #[test]
+fn manifest_plans_match_for_uppercase_and_lowercase_sha256() {
+    let doc = xml().replace(FIRST_SHA, &FIRST_SHA.to_ascii_uppercase());
+    let uppercase = verify_manifest(doc.as_bytes(), DIRECTORY, ACTIVE).unwrap();
+    assert_eq!(plans(&uppercase), plans(&book()));
+}
+
+#[test]
 fn manifest_rejects_ambiguous_downloads_and_broken_history() {
     let doc = xml();
     for (invalid, expected) in [
@@ -642,7 +649,7 @@ fn manifest_rejects_ambiguous_downloads_and_broken_history() {
             PatchError::InvalidFilename.into(),
         ),
         (
-            doc.replace(FIRST_SHA, &FIRST_SHA.to_ascii_uppercase()),
+            doc.replace(FIRST_SHA, &FIRST_SHA[..40]),
             PatchError::InvalidDigest.into(),
         ),
         (

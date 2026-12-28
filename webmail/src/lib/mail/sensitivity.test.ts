@@ -107,8 +107,25 @@ describe('message reuse', () => {
 		const source: Email = { ...row, sensitivity: 'Confidential' };
 		const selectedEmail: Email = { ...unrelated, sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] } };
 		expect(resendPrefill(source)).toMatchObject({ sensitivity: 'confidential', body: row.bodyHTML });
-		expect(forwardPrefill(source)).toMatchObject({ sensitivity: 'confidential', body: row.preview });
+		expect(forwardPrefill(source)).toMatchObject({ sensitivity: 'confidential', body: row.bodyHTML });
 		expect(withReplySensitivity(reply, { selectedEmail, threadEmails: [], emails: [source] }))
 			.toEqual({ ...reply, sensitivity: 'confidential' });
+	});
+
+	it('sanitizes forwarded HTML while preserving safe markup', () => {
+		const bodyHTML = '<p onclick="bad()">Report</p><script>bad()</script>';
+		expect(forwardPrefill({ ...row, bodyHTML }).body).toBe('<p>Report</p>');
+	});
+
+	it('escapes the plain-text body when sanitization removes all forwarded HTML', () => {
+		const bodyHTML = '<script>bad()</script>';
+		const bodyText = '<b>Report</b> & notes\r\nNext line';
+		expect(forwardPrefill({ ...row, bodyHTML, bodyText }).body)
+			.toBe('&lt;b&gt;Report&lt;/b&gt; &amp; notes<br>Next line');
+	});
+
+	it('escapes the forwarded preview when both bodies are absent', () => {
+		const source: Email = { id: row.id, mailboxIds: {}, preview: '<img src="x">\nReport' };
+		expect(forwardPrefill(source).body).toBe('&lt;img src=&quot;x&quot;&gt;<br>Report');
 	});
 });
