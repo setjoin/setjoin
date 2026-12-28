@@ -831,21 +831,31 @@ BEGIN
         CONTINUE;
       END IF;
 
-      SELECT ce.calendar_id, ce.recurrence_override INTO v_event_cal_id, v_recurrence_override
+      SELECT ce.calendar_id INTO v_event_cal_id
       FROM calendar_events ce
       JOIN calendars c ON c.id = ce.calendar_id
-      WHERE ce.id = v_id AND c.mailbox_id = p_mailbox_id
-      FOR NO KEY UPDATE OF ce;
-
-      IF v_recurrence_override IS NOT NULL AND v_rrule IS NOT NULL THEN
-        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
-          jsonb_build_object('type', 'invalidArguments', 'description', 'Detached occurrences cannot have a recurrence rule'));
-        CONTINUE;
-      END IF;
+      WHERE ce.id = v_id AND c.mailbox_id = p_mailbox_id;
 
       IF v_event_cal_id IS NOT NULL THEN
         PERFORM 1 FROM calendars WHERE id = v_event_cal_id AND mailbox_id = p_mailbox_id FOR NO KEY UPDATE;
         IF FOUND THEN
+          SELECT ce.recurrence_override INTO v_recurrence_override
+          FROM calendar_events ce
+          WHERE ce.id = v_id AND ce.calendar_id = v_event_cal_id
+          FOR NO KEY UPDATE;
+
+          IF NOT FOUND THEN
+            v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+              jsonb_build_object('type', 'notFound'));
+            CONTINUE;
+          END IF;
+
+          IF v_recurrence_override IS NOT NULL AND v_rrule IS NOT NULL THEN
+            v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+              jsonb_build_object('type', 'invalidArguments', 'description', 'Detached occurrences cannot have a recurrence rule'));
+            CONTINUE;
+          END IF;
+
           UPDATE calendar_events ce SET
             title = COALESCE(v_patch->>'title', ce.title),
             description = COALESCE(v_patch->>'description', ce.description),
