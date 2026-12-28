@@ -432,9 +432,10 @@ mod tests {
     }
 
     // Use the listener's authorization path to obtain a sealed principal.
-    async fn authenticated_viewer() -> Result<UserPrincipal, BoxError> {
-        let db = Db::for_case("ldap_abp_gal_filter_guard")
-            .ok_or("LDAP tests require disposable PostgreSQL")?;
+    async fn authenticated_viewer() -> Result<Option<UserPrincipal>, BoxError> {
+        let Some(db) = Db::for_case("ldap_abp_gal_filter_guard") else {
+            return Ok(None);
+        };
         let factory = request_tx(db.app_dsn(), 1)?;
         let owner = db.connect().await?;
         let account = fixture::account(&owner, "gal-reader").await?;
@@ -453,7 +454,7 @@ mod tests {
         }
         .await;
         fixture::remove(&owner, &account).await?;
-        viewer
+        viewer.map(Some)
     }
 
     fn bind_snapshot(viewer: &UserPrincipal, pin: Binding) -> BindThrottleSnapshot {
@@ -485,7 +486,9 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_search_checks_assignment_before_filter_and_projects_matches() {
-        let viewer = authenticated_viewer().await.unwrap();
+        let Some(viewer) = authenticated_viewer().await.unwrap() else {
+            return;
+        };
         let pin = Binding {
             tenant_id: viewer.domain_id().unwrap(),
             owner_id: viewer.user().get(),
