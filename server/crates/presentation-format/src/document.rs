@@ -12,7 +12,9 @@ use crate::model::{
     ObjectId, PresentationSnapshot, PresentationState, ReadOnlyCode, ReadOnlyReason, SaveError,
     SlideId,
 };
-use crate::ooxml::{append_child_markup, parse_xml, part_text, replace_children};
+use crate::ooxml::{
+    append_child_markup, is_el, parse_xml, part_text, replace_children, replace_element_inner,
+};
 use crate::slide::{self, TextEditFailure};
 use crate::transition::{self, SlideTransition, TransitionEffect};
 
@@ -83,9 +85,9 @@ struct Revision {
 /// An editable presentation revision with complete-revision undo/redo.
 ///
 /// History snapshots hold the whole OPC part map, so undo and redo restore
-/// slide relationships, content types, section membership, slide order and
-/// object identity together. This is simple and verifiable for the narrow
-/// slice; it is not a memory strategy for huge decks.
+/// slide relationships, content types, section membership, slide order,
+/// extended property counts and object identity together. Whole-package
+/// snapshots are intended for small decks.
 pub struct PresentationDocument {
     original: Vec<u8>,
     original_sha256: String,
@@ -659,7 +661,7 @@ impl PresentationDocument {
         Ok(changed_count)
     }
 
-    /// Set or clear the hidden flag on one slide. Only `p:sld/@show` changes.
+    /// Set or clear `p:sld/@show` and refresh existing slide count properties.
     pub fn set_slide_hidden(&mut self, slide: SlideId, hidden: bool) -> Result<(), EditError> {
         let (mut entries, state, _) = self.editable_parts()?;
         let slide_state = state
@@ -764,10 +766,14 @@ impl PresentationDocument {
         Ok((revision.entries.clone(), &revision.state, presentation_xml))
     }
 
-    fn commit(&mut self, entries: Entries) -> Result<(), EditError> {
+    fn commit(&mut self, mut entries: Entries) -> Result<(), EditError> {
         archive::check_edit_budget(&entries).map_err(EditError::InvalidEdit)?;
-        let state =
-            parse_state(&entries).map_err(|reason| EditError::Integrity(reason.to_string()))?;
+        let state = parse_state(&entries).map_err(to_integrity)?;
+        let counts = slide_counts(&state);
+        if counts != slide_counts(&self.current()?.state) {
+            refresh_slide_counts(&mut entries, counts)?;
+            archive::check_edit_budget(&entries).map_err(EditError::InvalidEdit)?;
+        }
         self.history.truncate(self.cursor + 1);
         self.history.push(Revision { entries, state });
         self.cursor = self.history.len().saturating_sub(1);
@@ -895,6 +901,66 @@ pub fn open(bytes: Vec<u8>) -> OpenOutcome {
 
 fn to_integrity(reason: ReadOnlyReason) -> EditError {
     EditError::Integrity(reason.to_string())
+}
+
+fn slide_counts(state: &PresentationState) -> (usize, usize) {
+    let hidden = state.slides.iter().filter(|slide| slide.hidden).count();
+    (state.slides.len(), hidden)
+}
+
+/// The extended properties part and both count fields are optional. Preserve
+/// unrelated markup and reject ambiguous counts before changing history.
+fn refresh_slide_counts(
+    entries: &mut Entries,
+    (total, hidden): (usize, usize),
+) -> Result<(), EditError> {
+    const PART: &str = "docProps/app.xml";
+    const NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
+
+    if !entries.contains_key(PART) {
+        return Ok(());
+    }
+    let xml = part_text(entries, PART).map_err(to_integrity)?;
+    let doc = parse_xml(PART, xml).map_err(to_integrity)?;
+    let root = doc.root_element();
+    if !is_el(root, NS, "Properties") {
+        return Ok(());
+    }
+
+    // Walk backwards to keep byte ranges valid. Consume each count at most once.
+    let mut slides = Some(total);
+    let mut hidden_slides = Some(hidden);
+    let mut updated: Option<String> = None;
+    for node in root.children().rev() {
+        let count = if is_el(node, NS, "Slides") {
+            slides.take()
+        } else if is_el(node, NS, "HiddenSlides") {
+            hidden_slides.take()
+        } else {
+            continue;
+        };
+        let name = node.tag_name().name();
+        let count =
+            count.ok_or_else(|| EditError::Integrity(format!("{PART}: duplicate {name}")))?;
+        if node.children().any(|child| child.is_element()) {
+            return Err(EditError::Integrity(format!(
+                "{PART}: nested markup in {name}"
+            )));
+        }
+        if node.text().and_then(|s| s.trim().parse::<usize>().ok()) == Some(count) {
+            continue;
+        }
+        let current = updated.as_deref().unwrap_or(xml);
+        updated = Some(
+            replace_element_inner(current, node.range(), &count.to_string())
+                .ok_or_else(|| EditError::Integrity(format!("{PART}: invalid {name} range")))?,
+        );
+    }
+    if let Some(updated) = updated {
+        parse_xml(PART, &updated).map_err(to_integrity)?;
+        entries.insert(PART.into(), updated.into_bytes());
+    }
+    Ok(())
 }
 
 fn next_slide_id(state: &PresentationState) -> Result<SlideId, EditError> {
@@ -1035,7 +1101,8 @@ mod tests {
     use super::*;
     use crate::model::{ro, SectionState};
     use crate::ooxml::{P14_NS, PM_NS, R_NS, SECTION_EXT_URI};
-    use crate::tests::fixture::Fixture;
+    use crate::tests::fixture::{Fixture, APP_PART};
+    use crate::tests::{editable, entries_of};
 
     fn standard_document() -> PresentationDocument {
         match open(Fixture::standard().bytes()) {
@@ -1043,6 +1110,82 @@ mod tests {
             OpenOutcome::ReadOnly(read_only) => {
                 panic!("fixture must be editable: {:?}", read_only.reasons())
             }
+        }
+    }
+
+    #[test]
+    fn saved_slide_counts_follow_edits_and_history() {
+        let fixture = Fixture::standard();
+        let original = fixture.text(APP_PART);
+        let mut deck = editable(fixture.bytes());
+        let check = |deck: &PresentationDocument, total: usize, hidden: usize| {
+            let expected = original
+                .replace("<Slides>4</Slides>", &format!("<Slides>{total}</Slides>"))
+                .replace(
+                    "<HiddenSlides>1</HiddenSlides>",
+                    &format!("<HiddenSlides>{hidden}</HiddenSlides>"),
+                );
+            assert_eq!(entries_of(deck)[APP_PART], expected.as_bytes());
+        };
+
+        deck.duplicate_slide(SlideId(256))
+            .expect("copy visible slide");
+        check(&deck, 5, 1);
+        deck.set_slide_hidden(SlideId(258), true).expect("hide");
+        check(&deck, 5, 2);
+        assert!(deck.undo());
+        check(&deck, 5, 1);
+        assert!(deck.undo());
+        check(&deck, 4, 1);
+        assert!(deck.redo());
+        assert!(deck.redo());
+        check(&deck, 5, 2);
+
+        let mut reopened = editable(deck.to_bytes().expect("save"));
+        reopened
+            .duplicate_slide(SlideId(257))
+            .expect("copy hidden slide");
+        check(&reopened, 6, 3);
+        reopened
+            .set_slide_hidden(SlideId(257), false)
+            .expect("show");
+        reopened.add_slide().expect("add");
+        check(&reopened, 7, 2);
+    }
+
+    #[test]
+    fn slide_counts_only_replace_direct_extended_properties() {
+        let mut fixture = Fixture::standard();
+        let xml = r#"<ep:Properties xmlns:ep="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:x="urn:other">
+<ep:HiddenSlides>99</ep:HiddenSlides><x:Slides>8</x:Slides>
+<x:Extra><ep:Slides>7</ep:Slides></x:Extra><ep:Slides/>
+</ep:Properties>"#;
+        fixture.set(APP_PART, xml);
+        let mut deck = editable(fixture.bytes());
+        deck.move_slide(0, 1).expect("reorder");
+        assert_eq!(entries_of(&deck)[APP_PART], xml.as_bytes());
+        deck.duplicate_slide(SlideId(257))
+            .expect("copy hidden slide");
+        let expected = xml
+            .replace(">99<", ">2<")
+            .replace("<ep:Slides/>", "<ep:Slides>5</ep:Slides>");
+        assert_eq!(entries_of(&deck)[APP_PART], expected.as_bytes());
+    }
+
+    #[test]
+    fn ambiguous_slide_counts_refuse_edits_without_losing_redo() {
+        for replacement in [
+            "<Slides>4</Slides><Slides>4</Slides>",
+            "<Slides><Extra/></Slides>",
+        ] {
+            let mut fixture = Fixture::standard();
+            fixture.replace(APP_PART, "<Slides>4</Slides>", replacement);
+            let mut deck = editable(fixture.bytes());
+            deck.move_slide(0, 1).expect("reorder");
+            assert!(deck.undo());
+            assert!(matches!(deck.add_slide(), Err(EditError::Integrity(_))));
+            assert_eq!(entries_of(&deck), fixture.entries);
+            assert!(deck.redo());
         }
     }
 

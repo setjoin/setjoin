@@ -186,23 +186,22 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 function writeSnapshotSafely(snapshot: DraftRecoverySnapshot): boolean {
 	const storage = getStorage();
 	if (!storage) return false;
-	const candidate: DraftRecoverySnapshot = {
-		...snapshot,
-		drafts: [...snapshot.drafts]
-	};
-	while (candidate.drafts.length > 0) {
-		try {
-			const serialized = JSON.stringify(candidate);
-			if (utf8ByteLength(serialized) <= DRAFT_RECOVERY_MAX_BYTES) {
-				storage.setItem(DRAFT_RECOVERY_STORAGE_KEY, serialized);
-				return true;
-			}
-			candidate.drafts.pop();
-		} catch {
-			return false;
+	try {
+		const drafts: RecoveredDraft[] = [];
+		let serialized: string | null = null;
+		// Keep editor order and try later drafts even when one exceeds the remaining budget.
+		for (const draft of snapshot.drafts) {
+			const candidate = JSON.stringify({ ...snapshot, drafts: [...drafts, draft] });
+			if (utf8ByteLength(candidate) > DRAFT_RECOVERY_MAX_BYTES) continue;
+			drafts.push(draft);
+			serialized = candidate;
 		}
+		if (serialized === null) return false;
+		storage.setItem(DRAFT_RECOVERY_STORAGE_KEY, serialized);
+		return true;
+	} catch {
+		return false;
 	}
-	return false;
 }
 
 /** Removes any stored 401 draft recovery snapshot from sessionStorage. */

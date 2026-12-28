@@ -926,17 +926,16 @@ $$ LANGUAGE plpgsql STABLE;
 -- tombstones, seq > p_since_seq ascending. seq order == commit order by
 -- construction (send/edit/delete all re-stamp seq under the channel row
 -- lock), so this can never skip a late-committing or just-mutated row.
--- Guest G2 cursor contract: a visible post-floor reply whose parent is below
--- the caller's floor is replayed as a DETACHED row (`parentMessageId:null`,
--- `parentUnavailable:true`). The reply's own content and seq are visible,
--- while the parent id/thread remain undisclosed; critically, the client's
--- max-row cursor advances past the committed channel seq instead of polling
--- the same hidden edge forever.
+-- Guest G2: replay and replacement snapshots both show a visible reply to
+-- a hidden parent as a standalone row (`parentMessageId:null`,
+-- `parentUnavailable:true`). The client can advance its cursor using the
+-- reply's seq without learning the parent id or losing the reply on resync.
 -- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_messages_page(
     p_user_id bigint, p_channel_id bigint, p_since_seq bigint,
     p_limit bigint, p_max_bytes bigint
-) RETURNS TABLE(messages jsonb, replay_cursor bigint, has_more boolean) AS $$
+) RETURNS TABLE(messages jsonb, replay_cursor bigint, has_more boolean)
+SET search_path = pg_catalog, public AS $$
 DECLARE
     v_floor bigint;
     v_joined_at timestamptz;
@@ -959,10 +958,17 @@ BEGIN
     -- NULL selects the latest top-level timeline window for a replacement snapshot.
     -- Separate keyset scans keep both directions on the channel/seq index.
     IF p_since_seq IS NULL THEN
+        -- Exclude replies to visible parents before applying the page limit.
+        -- A reply to a hidden parent is a standalone timeline entry.
         OPEN v_rows FOR SELECT m.* FROM chat_messages m
-         WHERE m.channel_id = p_channel_id AND m.parent_message_id IS NULL
+         WHERE m.channel_id = p_channel_id
            AND m.seq > COALESCE(v_floor, 0)
            AND (v_floor IS NULL OR m.created_at >= v_joined_at)
+           AND (m.parent_message_id IS NULL OR NOT EXISTS (
+               SELECT 1 FROM chat_messages parent
+                WHERE parent.id = m.parent_message_id AND parent.channel_id = p_channel_id
+                  AND parent.seq > COALESCE(v_floor, 0)
+                  AND (v_floor IS NULL OR parent.created_at >= v_joined_at)))
          ORDER BY m.seq DESC LIMIT p_limit + 1;
     ELSE
         OPEN v_rows FOR SELECT m.* FROM chat_messages m
@@ -980,11 +986,12 @@ BEGIN
             EXIT;
         END IF;
         v_item := chat_message_to_json(v_row, p_user_id);
-        IF v_row.parent_message_id IS NOT NULL AND NOT EXISTS (
+        -- Snapshot replies are already known to have no visible parent.
+        IF v_row.parent_message_id IS NOT NULL AND (p_since_seq IS NULL OR NOT EXISTS (
             SELECT 1 FROM chat_messages parent
              WHERE parent.id = v_row.parent_message_id AND parent.channel_id = p_channel_id
                AND parent.seq > COALESCE(v_floor, 0)
-               AND (v_floor IS NULL OR parent.created_at >= v_joined_at)) THEN
+               AND (v_floor IS NULL OR parent.created_at >= v_joined_at))) THEN
             v_item := v_item || jsonb_build_object('parentMessageId', NULL, 'parentUnavailable', true);
         END IF;
         IF p_max_bytes IS NOT NULL THEN

@@ -554,6 +554,9 @@ fn add_slide_materializes_layout_content_placeholders() {
     assert_eq!(added.shapes[1].paragraphs[0].run_texts, text(""));
 
     let entries = entries_of(&deck);
+    let app = std::str::from_utf8(&entries[APP_PART]).expect("UTF-8");
+    assert!(app.contains("<Slides>4</Slides>"));
+    assert!(app.contains("<HiddenSlides>1</HiddenSlides>"));
     unseen_parts_are_untouched(
         &entries,
         &baseline,
@@ -562,7 +565,6 @@ fn add_slide_materializes_layout_content_placeholders() {
             MASTER_PART,
             LAYOUT_PART,
             CORE_PART,
-            APP_PART,
             "ppt/presProps.xml",
             "ppt/viewProps.xml",
             "ppt/tableStyles.xml",
@@ -782,10 +784,13 @@ fn placeholder_deck_duplicate_reorder_hide_and_undo_redo() {
     assert_eq!(deck.revision(), 5);
 
     let final_entries = entries_of(&deck);
+    let app = std::str::from_utf8(&final_entries[APP_PART]).expect("UTF-8");
+    assert!(app.contains("<Slides>4</Slides>"));
+    assert!(app.contains("<HiddenSlides>2</HiddenSlides>"));
     unseen_parts_are_untouched(
         &final_entries,
         &original_entries,
-        &[THEME_PART, MASTER_PART, LAYOUT_PART, CORE_PART, APP_PART],
+        &[THEME_PART, MASTER_PART, LAYOUT_PART, CORE_PART],
     );
     let reopened = editable(deck.to_bytes().expect("serialize"));
     assert_eq!(stable(reopened.snapshot()), stable(deck.snapshot()));

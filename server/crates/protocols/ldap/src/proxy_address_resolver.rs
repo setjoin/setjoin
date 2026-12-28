@@ -630,7 +630,7 @@ mod tests {
             "SIP:a@example.org\r\n",
             "smtp:a@x\0",
             "X400:unknown",
-            "X500:/o=A/cn=B",
+            "X500:/o=A//cn=B",
             "X500:/o=A/ou=B/cn=C\u{7f}",
             "X500:/o=A/ou=B/cn=C\tD",
             "smtp:IMCEAEX-bad@example.org",
@@ -651,6 +651,21 @@ mod tests {
             build(&[row]).err(),
             Some(Attributes(MapError::InvalidLegacyDn))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn two_segment_x500_and_imceaex_resolve_to_the_same_owner() -> Result<(), ResolveError> {
+        let x500 = "X500:/o=A/cn=B";
+        let address = "IMCEAEX-_o=A_cn=B@example.org";
+        let index = build(&[Recipient {
+            proxy_addresses: &["SMTP:ada@example.org", x500],
+            ..ADA
+        }])?;
+        assert_eq!(decode_imceaex(address)?, ("/o=A/cn=B".into(), DOMAIN));
+        for query in [x500, address] {
+            assert_eq!(index.resolve(query)?.map(|r| r.id), Some(ADA.id), "{query}");
+        }
         Ok(())
     }
 
@@ -688,7 +703,7 @@ mod tests {
         for address in [
             "",
             "IMCEAEX-@example.org",
-            "IMCEAEX-_o=A_cn=B@example.org",
+            "IMCEAEX-_o=A__cn=B@example.org",
             "IMCEAEX-_o=A_ou=B_cn=C",
             "IMCEAEX-_o=A_ou=B_cn=C@",
             "IMCEAX500-_o=A_ou=B_cn=C@example.org",
