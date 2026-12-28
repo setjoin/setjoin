@@ -1864,6 +1864,17 @@ upstream rates strictly below 5% for the same revision and fixture. Missing
 or unverified history leaves eligibility false. Run totals weight checks
 equally and require every selected stage to qualify for graduation.
 
+Use the [graduation gate](../../../../scripts/qualify/office_gradient_gate.py)
+with the same capture files and options when a job requires graduation.
+For example, run `python3 scripts/qualify/office_gradient_gate.py --captures DIR`.
+Only an eligible stage allows comparison of its successor. The gate still
+validates blocked captures. It reports UTC `evaluated_at` and the candidate
+`captured_at` for each measured stage. Exit 0 requires every selected stage
+to graduate. Invalid evidence or a failed threshold returns 1. Missing,
+stale or unverified evidence, gaps and revision changes return 2 (Pending)
+unless another check fails. Run `--self-test` alone for synthetic checks.
+No result changes engine ownership or activation.
+
 ## Pivot chart refresh (C07 Stage A, #1162)
 
 [`xlsx_pivot_chart_bind::verify_refresh`](src/xlsx_pivot_chart_bind.rs) checks

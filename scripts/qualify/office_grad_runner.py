@@ -346,19 +346,25 @@ def meets_fidelity(errors, sizes, critical):
     )
 
 
-def can_graduate(candidate, critical, hits, total):
+def graduation_status(candidate, critical, hits, total):
+    if hits is not None and hits * 100 >= UPSTREAM_LIMIT_PERCENT * total:
+        return "Fail", "current upstream hit rate is at least 5%"
     prior = candidate.get("previous_month")
-    if not prior or not prior["verified"] or hits is None:
-        return False
+    if not prior or not prior["verified"]:
+        return "Pending", "missing verified previous month"
     previous = candidate["captured_at"].date().replace(day=1) - timedelta(days=1)
+    if prior["month"] != previous.isoformat()[:7]:
+        return "Pending", "months are not consecutive"
+    if prior["engine_commit_sha"] != candidate["engine_commit_sha"]:
+        return "Pending", "candidate revision changed"
     prior_total = sum(prior["checks"].values())
-    return (
-        prior["month"] == previous.isoformat()[:7]
-        and prior["engine_commit_sha"] == candidate["engine_commit_sha"]
-        and hits * 100 < UPSTREAM_LIMIT_PERCENT * total
-        and prior["upstream_hits"] * 100 < UPSTREAM_LIMIT_PERCENT * prior_total
-        and meets_fidelity(prior["mismatches"], prior["checks"], critical)
-    )
+    if prior["upstream_hits"] * 100 >= UPSTREAM_LIMIT_PERCENT * prior_total:
+        return "Fail", "previous upstream hit rate is at least 5%"
+    if not meets_fidelity(prior["mismatches"], prior["checks"], critical):
+        return "Fail", "previous month failed fidelity"
+    if hits is None:
+        return "Pending", "missing verified current upstream hits"
+    return "Pass", None
 
 
 def scores(total, mismatches, hits, eligible):
@@ -370,7 +376,7 @@ def scores(total, mismatches, hits, eligible):
     }
 
 
-def measure(stage, golden, baseline, candidate):
+def measure(stage, golden, baseline, candidate, *, require_graduation=False):
     references = golden["fixtures"]
     diffs = {}
     critical = {k for k, ref in references.items() if ref["critical"] or k in CRITICAL}
@@ -395,18 +401,21 @@ def measure(stage, golden, baseline, candidate):
         candidate["upstream_hits"] if candidate.get("upstream_hits_verified") else None
     )
     failed = regressions > 0 or not meets_fidelity(errors, sizes, critical)
-    eligible = not failed and can_graduate(candidate, critical, hits, total)
+    if failed:
+        status, reason = "Fail", "current comparison failed"
+    else:
+        status, reason = graduation_status(candidate, critical, hits, total)
     layout = diffs["LayoutPagination"]
     base = baseline["engine_commit_sha"]
     head = candidate["engine_commit_sha"]
     decision = "KeepCurrent" if base == head else "PromoteCandidate"
-    return {
+    report = {
         "status": "Fail" if failed else "Pass",
         "decision": "RollbackToBaseline" if failed else decision,
         "ltsc_build_id": golden["ltsc_build_id"],
         "baseline": base,
         "candidate": head,
-        **scores(total, mismatches, hits, eligible),
+        **scores(total, mismatches, hits, status == "Pass"),
         "metrics": {
             "critical_failures": sum(errors[key] > 0 for key in critical),
             "regressed_fixtures": regressions,
@@ -418,9 +427,24 @@ def measure(stage, golden, baseline, candidate):
         "layout_over_limit": over_limit(layout["candidate"], layout["checks"]),
         "diffs": diffs,
     }
+    if require_graduation:
+        report["status"] = status
+        report["captured_at"] = candidate["captured_at"].isoformat()
+        if reason:
+            report["reason"] = reason
+            if not failed:
+                report["decision"] = "ContinueQualification"
+    return report
 
 
-def qualify(stages, fixtures, captures, max_age_hours=DEFAULT_AGE_HOURS):
+def qualify(
+    stages,
+    fixtures,
+    captures,
+    max_age_hours=DEFAULT_AGE_HOURS,
+    *,
+    require_graduation=False,
+):
     if not stages or tuple(stages) != GRADIENT[: len(stages)]:
         raise ValueError("expected a nonempty prefix of " + " -> ".join(GRADIENT))
     if type(max_age_hours) is not int or not 1 <= max_age_hours <= MAX_AGE_HOURS:
@@ -452,7 +476,8 @@ def qualify(stages, fixtures, captures, max_age_hours=DEFAULT_AGE_HOURS):
         try:
             inputs = observations(stage, captures, now, max_age)
             if status == "Pass":
-                report.update(measure(stage, *inputs))
+                result = measure(stage, *inputs, require_graduation=require_graduation)
+                report.update(result)
         except Pending as exc:
             report["reason"] = str(exc)
         except (ValueError, OSError) as exc:
@@ -753,9 +778,9 @@ def self_test():
             raise AssertionError("fixture digest")
 
 
-def main():
+def parse_args(description):
     parser = argparse.ArgumentParser(
-        description=__doc__,
+        description=description,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
@@ -770,9 +795,14 @@ def main():
         help=f"maximum capture age in hours (1-{MAX_AGE_HOURS}, default %(default)s)",
     )
     args = parser.parse_args()
+    if args.self_test and len(sys.argv) != 2:
+        parser.error("--self-test must be used alone")
+    return args
+
+
+def main():
+    args = parse_args(__doc__)
     if args.self_test:
-        if len(sys.argv) != 2:
-            parser.error("--self-test must be used alone")
         self_test()
         print("Office-Grad self-test passed (synthetic captures)")
         return 0
