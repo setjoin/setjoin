@@ -3,7 +3,7 @@
 <script module lang="ts">
 	import type { Locale } from '$lib/i18n';
 	import { forwardingGuard, MAX_FORWARD_HOPS, type AutoForwardLoopReport, type ForwardingCheck } from '$lib/mail/autoForwardLoop';
-	export type { AutoForwardLoopReport };
+	export type { AutoForwardLoopReport } from '$lib/mail/autoForwardLoop';
 
 	const loopVariants = {
 		unknown: 'warning', detected: 'danger', clear: 'success', blockedLoops: 'warning', noneReported: 'info'
