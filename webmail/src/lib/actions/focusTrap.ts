@@ -18,6 +18,12 @@ interface EscapeLayer {
 const activeTraps: ActiveTrap[] = [];
 const escapeStack: EscapeLayer[] = [];
 
+function canHandleEscape(e: KeyboardEvent, layer: EscapeLayer): boolean {
+	// Leave candidate cancellation to the IME, including when only keyCode 229 signals composition.
+	if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return false;
+	return escapeStack[escapeStack.length - 1] === layer;
+}
+
 /** Native keyboard handlers below the document listener must yield to its top layer. */
 export function hasActiveEscapeLayer(): boolean {
 	return escapeStack.length > 0;
@@ -33,8 +39,7 @@ export function registerEscapeLayer(onEscape: () => void): () => void {
 	escapeStack.push(layer);
 
 	function onKeydown(e: KeyboardEvent) {
-		if (e.key !== 'Escape') return;
-		if (escapeStack[escapeStack.length - 1] !== layer) return;
+		if (!canHandleEscape(e, layer)) return;
 		e.preventDefault();
 		e.stopPropagation();
 		layer.onEscape();
@@ -59,8 +64,7 @@ export function focusTrap(node: HTMLElement, params: FocusTrapParams = {}) {
 
 	function onKeydown(e: KeyboardEvent) {
 		if (activeTraps[activeTraps.length - 1] !== trap) return;
-		if (e.key === 'Escape') {
-			if (escapeStack[escapeStack.length - 1] !== layer) return;
+		if (canHandleEscape(e, layer)) {
 			e.preventDefault();
 			opts.onEscape?.();
 			return;
