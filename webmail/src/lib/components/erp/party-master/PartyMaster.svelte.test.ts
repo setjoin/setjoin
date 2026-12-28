@@ -1,0 +1,167 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { localeCode, setLocale } from '$lib/i18n';
+import PartyMaster from './PartyMaster.svelte';
+
+const party = {
+	companyId: 'north', name: 'Linden', taxId: 'DE123456789',
+	customer: true, vendor: false, employee: false
+};
+const sequence = {
+	companyId: 'north', series: 'INV', lastNumber: 41, asOfMs: Date.UTC(2026, 11, 31, 23, 55)
+};
+const props = { enabled: true, companyId: 'north', party, sequence };
+const request = vi.fn();
+
+beforeEach(() => {
+	request.mockClear();
+	vi.stubGlobal('fetch', request);
+	setLocale('en');
+});
+
+afterEach(() => {
+	cleanup();
+	setLocale('en');
+	vi.unstubAllGlobals();
+	expect(request).not.toHaveBeenCalled();
+});
+
+describe('PartyMaster', () => {
+	it('renders nothing until explicitly enabled and drops the draft on revocation', async () => {
+		const { container, rerender } = render(PartyMaster, { companyId: 'north', party, sequence });
+		expect(container).toBeEmptyDOMElement();
+		await rerender(props);
+		await fireEvent.input(screen.getByLabelText('Partner name'), { target: { value: 'Edited' } });
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-42');
+		await rerender({ ...props, enabled: false });
+		expect(container).toBeEmptyDOMElement();
+		await rerender(props);
+		expect(screen.getByLabelText('Partner name')).toHaveValue('Linden');
+		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
+	});
+
+	it('announces validation and increments without advancing on failed edits', async () => {
+		render(PartyMaster, props);
+		const status = screen.getByRole('status');
+		const button = screen.getByRole('button', { name: 'Preview next number' });
+		const tax = screen.getByLabelText('Tax ID (optional)');
+		expect(status).toHaveAttribute('aria-live', 'polite');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('INV-42');
+		await fireEvent.input(tax, { target: { value: '??' } });
+		expect(tax).toHaveAttribute('aria-invalid', 'true');
+		expect(tax).toHaveAccessibleDescription(/6–20/);
+		expect(status).toHaveTextContent('Please enter 6–20');
+		expect(button).toBeDisabled();
+		await fireEvent.click(button);
+		await fireEvent.input(tax, { target: { value: 'DE987654321' } });
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Customer' }));
+		expect(button).toBeDisabled();
+		expect(status).toHaveTextContent('Please select at least one partner role.');
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Vendor' }));
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Employee' }));
+		expect(screen.getByRole('checkbox', { name: 'Vendor' })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: 'Employee' })).toBeChecked();
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('INV-43');
+		expect(party.taxId).toBe('DE123456789');
+		expect(sequence.lastNumber).toBe(41);
+	});
+
+	it('never renders a mismatched party or sequence, even during a company switch', async () => {
+		const { container, rerender } = render(PartyMaster, props);
+		await fireEvent.input(screen.getByLabelText('Partner name'), { target: { value: 'Local draft' } });
+		await fireEvent.click(screen.getByRole('button'));
+		const south = { ...party, companyId: 'south', name: 'Cedar', taxId: '123456' };
+		const other = { ...sequence, companyId: 'south', series: 'PO', lastNumber: 0 };
+		for (const patch of [
+			{ party: south }, { sequence: other }, { companyId: '' }, { companyId: 'south' }
+		]) {
+			await rerender({ ...props, ...patch });
+			expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+			expect(screen.queryByRole('textbox')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+			expect(container.innerHTML).not.toMatch(/Linden|Cedar|Local draft|123456|INV-|PO-/);
+		}
+		await rerender({ ...props, companyId: 'south', party: south, sequence: other });
+		expect(screen.getByLabelText('Partner name')).toHaveValue('Cedar');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('PO-1');
+	});
+
+	it('clears the local counter when the company changes even with an identical series', async () => {
+		const { rerender } = render(PartyMaster, props);
+		await fireEvent.click(screen.getByRole('button'));
+		const companyId = 'south';
+		await rerender({
+			enabled: true, companyId, party: { ...party, companyId },
+			sequence: { ...sequence, companyId, lastNumber: 1 }
+		});
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('INV-2');
+	});
+
+	it('uses updated snapshots, blocks rollbacks and handles invalid dates without throwing', async () => {
+		const { rerender } = render(PartyMaster, props);
+		const button = screen.getByRole('button');
+		const status = screen.getByRole('status');
+		await fireEvent.click(button);
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 62 } });
+		await fireEvent.click(button);
+		expect(status).toHaveTextContent('INV-63');
+		await rerender(props);
+		expect(status).toHaveTextContent('The sequence has changed.');
+		expect(button).toBeDisabled();
+		await rerender({ ...props, sequence: { ...sequence, asOfMs: NaN } });
+		expect(status).toHaveTextContent('The document sequence is invalid.');
+		expect(button).toBeDisabled();
+	});
+
+	it('handles back-to-back clicks and leaves the final preview visible at the limit', async () => {
+		render(PartyMaster, {
+			...props, sequence: { ...sequence, lastNumber: Number.MAX_SAFE_INTEGER - 2 }
+		});
+		const button = screen.getByRole('button');
+		button.click();
+		button.click();
+		button.click();
+		await tick();
+		expect(button).toBeDisabled();
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(`INV-${Number.MAX_SAFE_INTEGER}`);
+		expect(status).toHaveTextContent('The sequence has reached its limit.');
+	});
+
+	it('updates language, validation and UTC time in place without resetting the preview', async () => {
+		render(PartyMaster, props);
+		const region = screen.getByRole('region', { name: 'Business partner' });
+		const status = screen.getByRole('status');
+		const name = screen.getByLabelText('Partner name');
+		expect(region).toHaveAttribute('lang', 'en');
+		await fireEvent.click(screen.getByRole('button'));
+		await fireEvent.input(name, { target: { value: ' ' } });
+		expect(status).toHaveTextContent('Please enter the partner’s name.');
+		for (const [language, heading, message] of [
+			['zh', '业务伙伴', '请您输入伙伴名称。'],
+			['de', 'Geschäftspartner', 'Bitte geben Sie den Namen des Geschäftspartners ein.']
+		] as const) {
+			setLocale(language);
+			await tick();
+			expect(region).toHaveAttribute('lang', language);
+			expect(screen.getByRole('heading', { name: heading })).toBeVisible();
+			expect(name).toHaveValue(' ');
+			expect(status).toHaveTextContent(message);
+			const timestamp = new Intl.DateTimeFormat(localeCode(), {
+				timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
+			}).format(sequence.asOfMs);
+			expect(region.textContent).toContain(`${timestamp} UTC`);
+		}
+		await fireEvent.input(name, { target: { value: 'Linde' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Nächste Nummer anzeigen' }));
+		expect(status).toHaveTextContent('Nummer in der Vorschau INV-43');
+	});
+});
