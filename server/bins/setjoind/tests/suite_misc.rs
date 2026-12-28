@@ -299,3 +299,5 @@ mod ex13_runtime_boot_failclosed_e2e;
 mod stage_b_mounts_failclosed_e2e;
 #[path = "ex13_07_mapi_store_pg_e2e.rs"]
 mod ex13_07_mapi_store_pg_e2e;
+#[path = "chat_g20_app_bot_actions_e2e.rs"]
+mod chat_g20_app_bot_actions_e2e;
