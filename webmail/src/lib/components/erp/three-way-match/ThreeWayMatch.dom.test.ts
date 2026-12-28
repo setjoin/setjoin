@@ -3,9 +3,20 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/sve
 import { tick } from 'svelte';
 import { localeCode, setLocale } from '$lib/i18n';
 import ThreeWayMatch from './ThreeWayMatch.svelte';
-import { documents } from './fixture';
+import { companyId, documents } from './fixture';
 
 const network = vi.fn();
+const active = { enabled: true, activeCompanyId: companyId };
+
+function expectTombstone() {
+	const section = screen.getByRole('region', { name: 'Three-way match' });
+	expect(section).toHaveAttribute('lang', 'en');
+	expect(section.firstElementChild).toHaveClass('card');
+	expect(screen.getByRole('status')).toHaveTextContent('This information is unavailable.');
+	expect(section).toHaveTextContent(/^Three-way match\s*This information is unavailable\.$/);
+	expect(section.innerHTML).not.toMatch(/C-17|PO-104|GR-8|B-37|V-31|2026-01-02|EUR/);
+	expect(section.querySelector('dl, time, table, button')).toBeNull();
+}
 
 beforeEach(() => {
 	network.mockClear();
@@ -27,7 +38,7 @@ describe('ThreeWayMatch', () => {
 	it('renders nothing by default and removes document details when disabled again', async () => {
 		const onRequestRelease = vi.fn();
 		const { container, rerender } = render(ThreeWayMatch, {
-			props: { match: documents(), onRequestRelease }
+			props: { activeCompanyId: companyId, match: documents(), onRequestRelease }
 		});
 		expect(container.textContent).toBe('');
 		expect(screen.queryByRole('button')).not.toBeInTheDocument();
@@ -40,10 +51,105 @@ describe('ThreeWayMatch', () => {
 		expect(onRequestRelease).not.toHaveBeenCalled();
 	});
 
-	it('updates the same live region and gates the request on the latest comparison', async () => {
+	it('hides the snapshot until its company is active and resets the request on switching away', async () => {
 		const onRequestRelease = vi.fn();
 		const { rerender } = render(ThreeWayMatch, {
-			props: { enabled: true, match: null, onRequestRelease }
+			props: { enabled: true, match: documents(), onRequestRelease }
+		});
+		expectTombstone();
+		await rerender({ activeCompanyId: 'C-18' });
+		expectTombstone();
+		expect(onRequestRelease).not.toHaveBeenCalled();
+
+		await rerender({ activeCompanyId: companyId });
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('Payment release requested');
+		await rerender({ activeCompanyId: 'C-18' });
+		expectTombstone();
+		await rerender({ activeCompanyId: companyId });
+		expect(screen.getByRole('status')).toHaveTextContent('All lines match');
+		expect(screen.getByRole('button')).toBeEnabled();
+		await rerender({ match: null });
+		expectTombstone();
+		expect(onRequestRelease).toHaveBeenCalledTimes(1);
+	});
+
+	it('replaces revoked data with the same opaque tombstone even when stale fields remain', async () => {
+		const match = documents();
+		const onRequestRelease = vi.fn();
+		const { rerender } = render(ThreeWayMatch, { props: { ...active, match, onRequestRelease } });
+		const request = screen.getByRole('button');
+		expect(request).toBeEnabled();
+		const revoked = { ...match, revoked: true } as const;
+		await rerender({ match: revoked });
+		expectTombstone();
+		await fireEvent.click(request);
+		expect(onRequestRelease).not.toHaveBeenCalled();
+
+		await rerender({ match });
+		await fireEvent.click(screen.getByRole('button'));
+		await rerender({ match: { revoked: true } });
+		expectTombstone();
+		setLocale('de');
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Diese Informationen sind nicht verfügbar.');
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('此信息不可用。');
+		await rerender({ match });
+		expect(screen.getByRole('button')).toBeEnabled();
+		expect(onRequestRelease).toHaveBeenCalledTimes(1);
+	});
+
+	it('clears the request when the same capability returns or its callback changes', async () => {
+		const onRequestRelease = vi.fn();
+		const { rerender } = render(ThreeWayMatch, {
+			props: { ...active, match: documents(), onRequestRelease }
+		});
+		const status = screen.getByRole('status');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(status).toHaveTextContent('Payment release requested');
+		await rerender({ onRequestRelease: undefined });
+		expect(screen.queryByRole('button')).not.toBeInTheDocument();
+		expect(status).toHaveTextContent('All lines match');
+		await rerender({ onRequestRelease });
+		expect(screen.getByRole('button')).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onRequestRelease).toHaveBeenCalledTimes(2);
+
+		const replacement = vi.fn();
+		await rerender({ onRequestRelease: replacement });
+		expect(status).toHaveTextContent('All lines match');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(replacement).toHaveBeenCalledWith('B-37');
+		expect(onRequestRelease).toHaveBeenCalledTimes(2);
+	});
+
+	it('resets the request on bill replacement and feature reactivation', async () => {
+		const onRequestRelease = vi.fn();
+		const { rerender } = render(ThreeWayMatch, {
+			props: { ...active, match: documents(), onRequestRelease }
+		});
+		await fireEvent.click(screen.getByRole('button'));
+		const next = documents();
+		next.vendorBill.id = 'B-38';
+		await rerender({ match: next });
+		expect(screen.getByRole('status')).toHaveTextContent('All lines match');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onRequestRelease.mock.calls).toEqual([['B-37'], ['B-38']]);
+		await rerender({ enabled: false });
+		expect(screen.queryByRole('region')).not.toBeInTheDocument();
+		await rerender({ enabled: true });
+		expect(screen.getByRole('button')).toBeEnabled();
+		expect(screen.getByRole('status')).toHaveTextContent('All lines match');
+	});
+
+	it('updates the same live region and gates the request on the latest comparison', async () => {
+		const onRequestRelease = vi.fn();
+		const invalid = documents();
+		invalid.vendorBill.issuedOn = '';
+		const { rerender } = render(ThreeWayMatch, {
+			props: { ...active, match: invalid, onRequestRelease }
 		});
 		const status = screen.getByRole('status');
 		const request = screen.getByRole('button', { name: 'Request payment release' });
@@ -89,7 +195,7 @@ describe('ThreeWayMatch', () => {
 
 	it('withdraws eligibility on an invalid tolerance and hides unrelated documents', async () => {
 		const { rerender } = render(ThreeWayMatch, {
-			props: { enabled: true, match: documents(), onRequestRelease: vi.fn() }
+			props: { ...active, match: documents(), onRequestRelease: vi.fn() }
 		});
 		const request = screen.getByRole('button');
 		expect(request).toBeEnabled();
@@ -108,7 +214,7 @@ describe('ThreeWayMatch', () => {
 	it('switches language, date, price and tolerance in place without resetting the request', async () => {
 		const onRequestRelease = vi.fn();
 		const { container } = render(ThreeWayMatch, {
-			props: { enabled: true, match: documents(), onRequestRelease }
+			props: { ...active, match: documents(), onRequestRelease }
 		});
 		const status = screen.getByRole('status');
 		const request = screen.getByRole('button');
@@ -127,6 +233,9 @@ describe('ThreeWayMatch', () => {
 			await tick();
 			const section = screen.getByRole('region', { name: heading });
 			expect(section).toHaveAttribute('lang', language);
+			expect(section.firstElementChild).toHaveClass('card');
+			expect(section.firstElementChild).toContainElement(screen.getByRole('table'));
+			expect(section.firstElementChild).toContainElement(request);
 			expect(screen.getByRole('heading', { name: heading })).toBeInTheDocument();
 			expect(screen.getByRole('button', { name: action })).toBe(request);
 			expect(request).toBeDisabled();
@@ -143,7 +252,7 @@ describe('ThreeWayMatch', () => {
 	});
 
 	it('shows a read-only assessment without a host action', () => {
-		render(ThreeWayMatch, { props: { enabled: true, match: documents() } });
+		render(ThreeWayMatch, { props: { ...active, match: documents() } });
 		expect(screen.getByRole('status')).toHaveTextContent('eligible');
 		expect(screen.queryByRole('button')).not.toBeInTheDocument();
 	});

@@ -1,32 +1,43 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Badge, Button, Table } from '$lib/components/ui';
+	import { Badge, Button, Card, Table } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
-	import { validateThreeWayMatch, type ThreeWayMatchInput, type ThreeWayMatchResult } from './threeWayMatch';
+	import { validateThreeWayMatch, type ThreeWayMatchInput } from './threeWayMatch';
 
 	let {
 		enabled = false,
+		activeCompanyId,
 		match,
 		onRequestRelease
 	}: {
 		enabled?: boolean;
+		activeCompanyId?: string | null;
 		match?: ThreeWayMatchInput | null;
 		/** Local intent only. The host owns authorization, revalidation and execution. */
 		onRequestRelease?: (billId: string) => void;
 	} = $props();
 
 	const labels = $derived(copy[$locale]);
-	const check = $derived(enabled === true ? validateThreeWayMatch(match) : null);
-	let requested = $state.raw<ThreeWayMatchResult | null>(null);
+	const check = $derived(enabled === true ? validateThreeWayMatch(match, activeCompanyId) : null);
+	const details = $derived(check?.rows.length && match?.revoked === false ? match : null);
+	let requested = $state(false);
+
+	$effect.pre(() => {
+		// Each enabled snapshot, company and release callback owns its own request state.
+		void check;
+		void onRequestRelease;
+		requested = false;
+	});
+
 	const columns = $derived(Object.entries(labels.columns).map(([key, label]) => ({ key, label })));
 
 	const formats = $derived.by(() => {
 		void $locale;
-		if (!check?.rows.length || !match) return null;
+		if (!details) return null;
 		const money = new Intl.NumberFormat(localeCode(), {
-			style: 'currency', currency: match.purchaseOrder.currency, currencyDisplay: 'code'
+			style: 'currency', currency: details.purchaseOrder.currency, currencyDisplay: 'code'
 		});
 		const digits = money.resolvedOptions().maximumFractionDigits ?? 0;
 		const scale = 10n ** BigInt(digits);
@@ -45,73 +56,78 @@
 	});
 
 	function requestRelease(): void {
-		if (!check?.canRelease || requested === check || !match || !onRequestRelease) return;
-		requested = check;
-		onRequestRelease(match.vendorBill.id);
+		const billId = details?.vendorBill.id;
+		if (!check?.canRelease || !billId || requested || typeof onRequestRelease !== 'function') return;
+		requested = true;
+		onRequestRelease(billId);
 	}
 </script>
 
 {#if check}
 	<section lang={$locale} aria-label={labels.title}>
-		<header>
-			<h2>{labels.title}</h2>
-			{#if formats && match}
-				<span>{labels.tolerance} ±{formats.percent.format(match.toleranceBps / 10_000)}</span>
-			{/if}
-		</header>
-
-		{#if formats && match}
-			<dl>
-				<div>
-					<dt>{labels.order}</dt>
-					<dd>{match.purchaseOrder.id}</dd>
-				</div>
-				<div>
-					<dt>{labels.receipt}</dt>
-					<dd>{match.receipt.id}</dd>
-				</div>
-				<div>
-					<dt>{labels.bill}</dt>
-					<dd>
-						{match.vendorBill.id}
-						<time datetime={match.vendorBill.issuedOn}>
-							{formats.date.format(Date.parse(match.vendorBill.issuedOn + 'T00:00:00Z'))}
-						</time>
-					</dd>
-				</div>
-			</dl>
-
-			<Table {columns} rows={check.rows} rowKey={(row) => row.lineId} scrollLabel={labels.table}>
-				{#snippet cell(row, column)}
-					{@const key = column.key}
-					{#if key === 'result'}
-						<Badge dot variant={row.result === 'matched' ? 'success' : 'warning'} label={labels.line[row.result]} />
-					{:else if key === 'orderPrice' || key === 'billPrice'}
-						<span class="number">{formats?.price(row[key])}</span>
-					{:else if key === 'ordered' || key === 'received' || key === 'billed'}
-						<span class="number">{formats?.quantity.format(row[key])}</span>
-					{:else}
-						{row.lineId}
+		<Card>
+			<div class="assessment">
+				<header>
+					<h2>{labels.title}</h2>
+					{#if formats && details}
+						<span>{labels.tolerance} ±{formats.percent.format(details.toleranceBps / 10_000)}</span>
 					{/if}
-				{/snippet}
-			</Table>
-		{/if}
+				</header>
 
-		<footer>
-			<p role="status" aria-live="polite" aria-atomic="true" class:blocked={!check.canRelease}>
-				{requested === check ? labels.requested : labels.status[check.result]}
-			</p>
-			{#if onRequestRelease}
-				<Button disabled={!check.canRelease || requested === check} onclick={requestRelease}>
-					{labels.request}
-				</Button>
-			{/if}
-		</footer>
+				{#if formats && details}
+					<dl>
+						<div>
+							<dt>{labels.order}</dt>
+							<dd>{details.purchaseOrder.id}</dd>
+						</div>
+						<div>
+							<dt>{labels.receipt}</dt>
+							<dd>{details.receipt.id}</dd>
+						</div>
+						<div>
+							<dt>{labels.bill}</dt>
+							<dd>
+								{details.vendorBill.id}
+								<time datetime={details.vendorBill.issuedOn}>
+									{formats.date.format(Date.parse(details.vendorBill.issuedOn + 'T00:00:00Z'))}
+								</time>
+							</dd>
+						</div>
+					</dl>
+
+					<Table {columns} rows={check.rows} rowKey={(row) => row.lineId} scrollLabel={labels.table}>
+						{#snippet cell(row, column)}
+							{@const key = column.key}
+							{#if key === 'result'}
+								<Badge dot variant={row.result === 'matched' ? 'success' : 'warning'} label={labels.line[row.result]} />
+							{:else if key === 'orderPrice' || key === 'billPrice'}
+								<span class="number">{formats?.price(row[key])}</span>
+							{:else if key === 'ordered' || key === 'received' || key === 'billed'}
+								<span class="number">{formats?.quantity.format(row[key])}</span>
+							{:else}
+								{row.lineId}
+							{/if}
+						{/snippet}
+					</Table>
+				{/if}
+
+				<footer>
+					<p role="status" aria-live="polite" aria-atomic="true" class:blocked={!check.canRelease}>
+						{requested ? labels.requested : labels.status[check.result]}
+					</p>
+					{#if check.result !== 'unavailable' && typeof onRequestRelease === 'function'}
+						<Button disabled={!check.canRelease || requested} onclick={requestRelease}>
+							{labels.request}
+						</Button>
+					{/if}
+				</footer>
+			</div>
+		</Card>
 	</section>
 {/if}
 
 <style>
-	section {
+	.assessment {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: var(--space-4);

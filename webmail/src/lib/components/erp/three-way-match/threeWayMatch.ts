@@ -8,7 +8,10 @@ type Document<T extends Line> = Readonly<{
 	lines: readonly T[];
 }>;
 
-export type ThreeWayMatchInput = Readonly<{
+/** A revoked snapshot needs no company or document metadata. */
+export type ThreeWayMatchInput = Readonly<{ revoked: true }> | Readonly<{
+	revoked: false;
+	companyId: string;
 	purchaseOrder: Document<PricedLine> & { readonly currency: string };
 	receipt: Document<Line> & { readonly orderId: string };
 	vendorBill: Document<PricedLine> & {
@@ -22,7 +25,7 @@ export type ThreeWayMatchInput = Readonly<{
 }>;
 
 export type LineResult = 'matched' | 'quantity' | 'price' | 'both';
-export type MatchResult = LineResult | 'invalid' | 'documents' | 'lines' | 'tolerance';
+export type MatchResult = LineResult | 'unavailable' | 'invalid' | 'documents' | 'lines' | 'tolerance';
 
 type Comparison = {
 	lineId: string;
@@ -76,8 +79,13 @@ function outcome(quantityMismatch: boolean, priceMismatch: boolean): LineResult 
 }
 
 /** Local eligibility only. The payment authority must independently verify the current documents. */
-export function validateThreeWayMatch(input?: ThreeWayMatchInput | null): ThreeWayMatchResult {
-	if (!input) return blocked('invalid');
+export function validateThreeWayMatch(
+	input?: ThreeWayMatchInput | null,
+	activeCompanyId?: string | null
+): ThreeWayMatchResult {
+	if (!activeCompanyId || !identifier(activeCompanyId) ||
+		input?.revoked !== false || input.companyId !== activeCompanyId) return blocked('unavailable');
+
 	const { purchaseOrder: order, receipt, vendorBill: bill, toleranceBps } = input;
 	if (!order || !receipt || !bill ||
 		![order.id, receipt.id, bill.id, order.vendorId].every(identifier) ||

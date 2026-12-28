@@ -29,6 +29,7 @@ export const copy: Record<Locale, Copy> = {
 		},
 		line: { matched: 'Matched', quantity: 'Quantity mismatch', price: 'Outside tolerance', both: 'Quantity and price mismatch' },
 		status: {
+			unavailable: 'This information is unavailable.',
 			matched: 'All lines match. The bill is eligible for payment release.',
 			quantity: 'Payment blocked. Please reconcile the ordered, received and billed quantities.',
 			price: 'Payment blocked. Please review unit prices outside the permitted tolerance.',
@@ -54,6 +55,7 @@ export const copy: Record<Locale, Copy> = {
 		},
 		line: { matched: '匹配', quantity: '数量不符', price: '单价超出允许偏差', both: '数量和单价均不符' },
 		status: {
+			unavailable: '此信息不可用。',
 			matched: '所有明细均匹配。您可以申请付款放行。',
 			quantity: '付款已暂停。请您核对订购、收货和开票数量。',
 			price: '付款已暂停。请您核对超出允许偏差的单价。',
@@ -79,6 +81,7 @@ export const copy: Record<Locale, Copy> = {
 		},
 		line: { matched: 'Stimmt überein', quantity: 'Mengenabweichung', price: 'Außerhalb der Toleranz', both: 'Mengen- und Preisabweichung' },
 		status: {
+			unavailable: 'Diese Informationen sind nicht verfügbar.',
 			matched: 'Alle Positionen stimmen überein. Sie können die Zahlungsfreigabe beantragen.',
 			quantity: 'Zahlung gesperrt. Bitte gleichen Sie die bestellten, erhaltenen und berechneten Mengen ab.',
 			price: 'Zahlung gesperrt. Bitte prüfen Sie die Stückpreise außerhalb der Toleranz.',

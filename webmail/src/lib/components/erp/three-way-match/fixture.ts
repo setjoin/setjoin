@@ -1,5 +1,7 @@
 import type { ThreeWayMatchInput } from './threeWayMatch';
 
+export const companyId = 'C-17';
+
 /** Fresh synthetic documents for the validator and DOM tests. */
 export function documents() {
 	const vendorId = 'V-31';
@@ -10,6 +12,8 @@ export function documents() {
 		{ lineId: 'B', quantity: 7, unitPriceMinor: 825 }
 	];
 	return {
+		companyId,
+		revoked: false,
 		purchaseOrder: { id: orderId, vendorId, currency, lines },
 		receipt: {
 			id: 'GR-8', orderId, vendorId,
