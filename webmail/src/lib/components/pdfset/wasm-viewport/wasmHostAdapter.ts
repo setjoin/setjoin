@@ -1,0 +1,135 @@
+import {
+	openWasmViewport, type Budget, type CopyAudit, type Point, type Render, type ViewportDocument
+} from '$lib/pdfset/wasmViewportBridge';
+import { pdfAdmissionState, type PdfAdmissionVersion } from '../../office/pdf-admission/admission';
+import { viewportModel, type Tile, type ViewportProps } from './viewportModel';
+
+const PAGE_BYTES = 65_536;
+const DENY_DIRECTIVES = new Set([
+	'default-src', 'connect-src', 'base-uri', 'object-src', 'frame-ancestors', 'form-action',
+	'script-src', 'worker-src', 'style-src', 'img-src', 'font-src', 'media-src', 'frame-src',
+	'manifest-src', 'child-src'
+]);
+
+export interface WasmHostOptions extends Omit<ViewportProps, 'redaction'> {
+	/** Current server facts for one authorized version, separate from renderer input. */
+	readonly document?: ViewportDocument & PdfAdmissionVersion;
+	readonly budget?: Budget;
+	/** Enforced policy of the isolated renderer, separate from the DOM shell CSP. */
+	readonly rendererCsp?: string;
+}
+
+export interface WasmRenderContext {
+	readonly request: ReturnType<ReturnType<typeof openWasmViewport>['begin']>;
+	readonly admission: 'SafeEditable' | 'ReadOnly';
+	readonly wasmPath: string;
+	readonly integrity: string;
+	readonly tile: Tile;
+	readonly memory: WebAssembly.Memory;
+	readonly signal: AbortSignal;
+}
+
+// Accept a deny-only policy for an isolated renderer with preloaded assets.
+// Reject duplicate directives, source exceptions and additional policies.
+function zeroEgress(policy: string | undefined): boolean {
+	if (typeof policy !== 'string' || /[^\t\x20-\x7e]/.test(policy)) return false;
+	const seen = new Set<string>();
+	for (const directive of policy.toLowerCase().split(';')) {
+		const value = directive.trim();
+		if (!value) continue;
+		const [name, source, extra] = value.split(/\s+/);
+		if (!DENY_DIRECTIVES.has(name) || seen.has(name) || source !== "'none'" || extra) return false;
+		seen.add(name);
+	}
+	return seen.has('default-src') && seen.has('connect-src');
+}
+
+/**
+ * Offline qualification only. The trusted dispatcher must bind this memory as
+ * the module's sole linear memory and terminate the isolated worker on abort.
+ * Close on grant, version or policy changes. No worker or asset is loaded here.
+ */
+export function createWasmHostAdapter(options: WasmHostOptions = { enabled: false }) {
+	if (Object.getOwnPropertyDescriptor(options, 'enabled')?.value !== true) throw new Error('Disabled');
+	if (!zeroEgress(options.rendererCsp)) throw new Error('InvalidCsp');
+	const { document, budget, wasmPath, integrity, tile, textLayer } = options;
+	const { admission } = pdfAdmissionState(document);
+	if (!document || admission === 'Rejected') throw new Error('Rejected');
+	const view = viewportModel({ enabled: true, wasmPath, integrity, tile, textLayer });
+	if (view.status !== 'ready' || !wasmPath || !integrity) throw new Error('InvalidViewport');
+	if (!budget) throw new Error('InvalidBudget');
+	const { memoryPages, timeoutMs } = budget;
+	const bridge = openWasmViewport({ ...document, admission }, { memoryPages, timeoutMs }, 'wasmQualification');
+	const size = Object.freeze(view.tile);
+	const initial = Math.ceil(size.width * size.height * 4 / PAGE_BYTES);
+	if (initial > memoryPages) throw new Error('OutOfMemory');
+	// Only shared memory can cross the worker boundary while the host observes
+	// its growth. Browser qualification therefore needs cross-origin isolation.
+	const memory = new WebAssembly.Memory({ initial, maximum: memoryPages, shared: true });
+	const assets = { wasmPath, integrity, admission, tile: size, memory } as const;
+	let closed = false;
+	let abortRender: ((error: Error) => void) | undefined;
+
+	function close(reason: 'Cancelled' | 'Timeout') {
+		closed = true;
+		abortRender?.(new Error(reason));
+	}
+
+	async function render(input: Render, extent: Point, dispatch: (job: WasmRenderContext) => Promise<unknown>) {
+		if (closed) throw new Error('Closed');
+		if (abortRender) throw new Error('Busy');
+		const request = Object.freeze(bridge.begin(input, extent));
+		const controller = new AbortController();
+		const { signal } = controller;
+		const start = performance.now();
+		const timer = setTimeout(() => close('Timeout'), timeoutMs);
+		try {
+			// Settle even if the worker never replies or ignores cancellation.
+			const reply = await new Promise<unknown>((resolve, reject) => {
+				abortRender = error => {
+					reject(error);
+					controller.abort(error);
+				};
+				dispatch({ ...assets, request, signal }).then(resolve, reject);
+			});
+			// A busy event loop can deliver the reply before an overdue timer.
+			const elapsedMs = Math.floor(performance.now() - start);
+			if (elapsedMs >= timeoutMs) close('Timeout');
+			if (signal.aborted) throw signal.reason;
+			const result = bridge.finish(reply, { elapsedMs, peakPages: memory.buffer.byteLength / PAGE_BYTES });
+			if (result.width !== size.width || result.height !== size.height) {
+				bridge.cancel(request.sequence);
+				throw new Error('InvalidTile');
+			}
+			return { sequence: request.sequence, tile: result };
+		} finally {
+			clearTimeout(timer);
+			abortRender = undefined;
+		}
+	}
+
+	function validate(message: unknown, serverAudit?: CopyAudit) {
+		if (closed) throw new Error('Closed');
+		bridge.validate(message, serverAudit);
+	}
+
+	return Object.freeze({ admission, render, validate, close: () => close('Cancelled') });
+}
+
+type ViewportKey = Pick<KeyboardEvent, 'key' | 'isComposing'> &
+	Partial<Pick<KeyboardEvent, 'keyCode' | 'defaultPrevented' | 'repeat' | 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey'>>;
+
+/** Focus and activation intents only. All edits still go through the P01 gate. */
+export function viewportKeyCommand(event: ViewportKey) {
+	if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.repeat ||
+		event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return null;
+	switch (event.key) {
+		case 'Enter': return 'Activate';
+		case 'Escape': return 'Cancel';
+		case 'ArrowLeft': case 'ArrowUp': return 'FocusPrevious';
+		case 'ArrowRight': case 'ArrowDown': return 'FocusNext';
+		case 'Home': return 'FocusFirst';
+		case 'End': return 'FocusLast';
+		default: return null;
+	}
+}
