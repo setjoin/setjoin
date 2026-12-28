@@ -4,6 +4,7 @@ import type { BidStatus } from './vendorRfq';
 const en = {
 	title: 'Request for quotation',
 	unavailable: 'The request is unavailable. Please check the active company and request details.',
+	revoked: 'Access has been revoked.',
 	guidance: 'Please review each bid. No contract is awarded automatically.',
 	asOf: 'Evaluated on',
 	search: 'Filter vendors by name, ID or contact',
@@ -34,6 +35,7 @@ export const copy = {
 	zh: {
 		title: '询价单',
 		unavailable: '无法显示询价单。请您核对当前公司和询价单信息。',
+		revoked: '访问权限已撤销。',
 		guidance: '请您逐一审核报价。系统不会自动定标。',
 		asOf: '评估日期',
 		search: '按供应商名称、编号或联系人筛选',
@@ -60,6 +62,7 @@ export const copy = {
 	de: {
 		title: 'Angebotsanfrage',
 		unavailable: 'Die Anfrage ist nicht verfügbar. Bitte prüfen Sie das aktive Unternehmen und die Anfragedaten.',
+		revoked: 'Der Zugriff wurde entzogen.'
 		guidance: 'Bitte prüfen Sie jedes Angebot. Der Zuschlag erfolgt nicht automatisch.',
 		asOf: 'Stichtag',
 		search: 'Lieferanten nach Name, ID oder Kontakt filtern',

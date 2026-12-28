@@ -3,13 +3,20 @@
 export type CompanyScope = {
 	tenantId: string;
 	companyId: string;
+	identityId: string;
+	capabilityId: string;
+	canReview: boolean;
+	revoked: boolean;
 };
+
+/** The host can revoke an RFQ or vendor without supplying any record details. */
+export type RevokedRecord = CompanyScope & { revoked: true };
 
 export type CatalogPrice = {
 	sku: string;
 	unit: string;
 	currency: string;
-	unitPriceMinor: number;
+	unitPriceMinor: bigint;
 	validFrom: string;
 	validThrough: string;
 };
@@ -40,7 +47,7 @@ export type VendorRfqSnapshot = CompanyScope & {
 	unit: string;
 	quantity: number;
 	currency: string;
-	vendors: readonly Vendor[];
+	vendors: readonly (Vendor | RevokedRecord)[];
 };
 
 type PriceStatus = 'current' | 'missing' | 'inactive' | 'incomplete' | 'mismatch' | 'future' | 'expired';
@@ -61,8 +68,9 @@ function day(value: unknown): value is string {
 	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
 }
 
-function sameCompany(scope: CompanyScope, record: CompanyScope) {
-	return scope.tenantId === record.tenantId && scope.companyId === record.companyId;
+function sameScope(scope: CompanyScope, record: CompanyScope) {
+	return scope.tenantId === record.tenantId && scope.companyId === record.companyId
+		&& scope.identityId === record.identityId && scope.capabilityId === record.capabilityId;
 }
 
 function checkPrice(
@@ -73,7 +81,7 @@ function checkPrice(
 	if (active !== true) return 'inactive';
 	if (!price) return 'missing';
 	if (!filled(price.sku) || !filled(price.unit) || !filled(price.currency)
-		|| !positive(price.unitPriceMinor) || !Number.isSafeInteger(price.unitPriceMinor * request.quantity)
+		|| typeof price.unitPriceMinor !== 'bigint' || price.unitPriceMinor <= 0n
 		|| !day(price.validFrom) || !day(price.validThrough) || price.validFrom > price.validThrough) {
 		return 'incomplete';
 	}
@@ -114,20 +122,27 @@ function evaluate(request: VendorRfqSnapshot, vendor: Vendor) {
 		bidMinor,
 		bidThrough: day(bid?.validThrough) ? bid.validThrough : null,
 		leadDays: bidStatus === 'current' ? bid?.leadDays ?? null : null,
-		totalMinor: bidMinor === null ? null : bidMinor * request.quantity,
+		totalMinor: bidMinor === null ? null : bidMinor * BigInt(request.quantity),
 		deltaMinor: bidMinor === null || catalogMinor === null ? null : bidMinor - catalogMinor
 	};
 }
 
 export type EvaluationRow = ReturnType<typeof evaluate>;
 
+const tombstone = Object.freeze({ revoked: true } as const);
+
 /** Preserve directory order, including ties. No ranking, award or write command. */
 export function validateVendorRfq(
 	scope: CompanyScope | undefined,
-	request: VendorRfqSnapshot | undefined
+	request: VendorRfqSnapshot | RevokedRecord | undefined
 ) {
 	if (!scope || !filled(scope.tenantId) || !filled(scope.companyId)
-		|| !request || !sameCompany(scope, request) || !filled(request.rfqId)
+		|| !filled(scope.identityId) || !filled(scope.capabilityId)) return null;
+	if (scope.revoked === true) return tombstone;
+	if (scope.revoked !== false || scope.canReview !== true
+		|| !request || !sameScope(scope, request)) return null;
+	if (request.revoked === true) return tombstone;
+	if (request.revoked !== false || request.canReview !== true || !filled(request.rfqId)
 		|| !positive(request.revision) || !day(request.asOf) || !filled(request.sku)
 		|| !filled(request.unit) || !positive(request.quantity)
 		|| !Intl.supportedValuesOf('currency').includes(request.currency)
@@ -135,13 +150,24 @@ export function validateVendorRfq(
 
 	const seen = new Set<string>();
 	const rows: EvaluationRow[] = [];
+	let hasRevokedVendors = false;
 	for (const vendor of request.vendors) {
-		if (!vendor || !sameCompany(scope, vendor)) continue;
-		if (!filled(vendor.id) || !filled(vendor.name) || seen.has(vendor.id)) return null;
-		seen.add(vendor.id);
+		if (!vendor || !sameScope(scope, vendor)) continue;
+		// An identified revocation or denial must also fence a stale copy in this snapshot.
+		if ('id' in vendor && filled(vendor.id)) {
+			if (seen.has(vendor.id)) return null;
+			seen.add(vendor.id);
+		}
+		if (vendor.revoked === true) {
+			hasRevokedVendors = true;
+			continue;
+		}
+		if (vendor.revoked !== false || vendor.canReview !== true) continue;
+		if (!filled(vendor.id) || !filled(vendor.name)) return null;
 		rows.push(evaluate(request, vendor));
 	}
 	return {
+		revoked: false as const, hasRevokedVendors,
 		rows, currency: request.currency, asOf: request.asOf, rfqId: request.rfqId,
 		sku: request.sku, quantity: request.quantity, unit: request.unit
 	};
