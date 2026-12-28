@@ -40,6 +40,17 @@ live digest. Check `Reconciliation::matches()` for missing and extra copies
 even when totals agree. This offline check has no storage or authorization
 side effects.
 
+## PST source manifest (EX13-21, #1569)
+
+The [guard](src/pst_source_manifest_guard.rs) verifies the full archive and
+the [V029](../../../../sql/DOX.md#exchange-retention-quotas-and-pst-import-v029)
+SHA-256 over the binary source digest followed by ordered record digests.
+Supply a fresh tenant, company, mailbox, owner, batch and grant generation
+binding on each call. Pass `None` on revocation or uncertainty. Resume from
+the committed receipt prefix. Exact replays preserve counts. Digest mismatches
+and invalid items count toward the job limit, including the first excess
+item that stops progress. The caller owns decoding, authorization and writes.
+
 ## Selection and admission
 
 Edge selects three F16 registrations. GET and PUT use `/api/blobs/{sha256}`.

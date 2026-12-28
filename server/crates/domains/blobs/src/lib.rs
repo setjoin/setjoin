@@ -7,6 +7,7 @@ pub mod gc;
 pub mod http;
 pub mod office_handoff;
 pub mod promotion;
+pub mod pst_source_manifest_guard;
 pub mod retention;
 pub mod sql;
 pub mod store;
