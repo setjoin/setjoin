@@ -100,12 +100,19 @@ describe('AccessPreview', () => {
 			consoles: ['mail', 'system'],
 			sources: [{ roleGroupId: 3, roleName: 'Reviewer', permissions }]
 		}));
+		const { container, unmount } = render(AccessPreview, { props: { userId: 7 } });
 		try {
-			const { container } = render(AccessPreview, { props: { userId: 7 } });
 			await within(container).findByText('View backup and recovery status');
 			for (const language of ['en', 'zh', 'de'] as const) {
-				setLocale(language);
-				await tick();
+				if (language !== 'en') {
+					setLocale(language);
+					await tick();
+				}
+				// The request reads localized defaults, so a language change can
+				// refresh permissions. Wait for the loaded summary in this preview.
+				await within(container).findByText(t('admin.access_preview.counts', {
+					consoles: 2, caps: permissions.length, total: CAPABILITIES.length
+				}));
 				const rows = [...container.querySelectorAll('.sj-ap-row')];
 				expect(rows).toHaveLength(CAPABILITIES.length);
 				const granted = rows.filter((row) => {
@@ -125,6 +132,7 @@ describe('AccessPreview', () => {
 				]);
 			}
 		} finally {
+			unmount();
 			setLocale('en');
 			vi.unstubAllGlobals();
 		}
