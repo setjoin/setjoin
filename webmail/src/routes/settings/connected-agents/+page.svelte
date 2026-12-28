@@ -34,9 +34,17 @@
 		Toast,
 		showToast,
 	} from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { formatDateTime, locale, t } from '$lib/i18n';
 	import { AGENT_SCOPES, agentScopeLabelKey } from '$lib/agent/scopes';
+	import type { GrantNarrowing } from '$lib/rules/mcpRuleProposalBridge';
+	import { confirmedNarrowing, previewRuleProposal, reviewGrant, type SmartRulesReview } from './smartRulesReview';
+	import { reviewCopy } from './reviewCopy';
 	import { validate, required, maxLength, normalize } from '$lib/validation';
+
+	// Independent, default-off Stage 0 input. Never infer review authority
+	// from agentAccess, pending payloads or the recent activity table.
+	let { smartRules }: { smartRules?: SmartRulesReview } = $props();
+	const copy = $derived(reviewCopy[$locale]);
 
 	type AgentGrantSummary = components['schemas']['Agent.AgentGrantSummary'];
 	type AgentPolicySummary = components['schemas']['Agent.AgentPolicySummary'];
@@ -104,6 +112,86 @@
 	let pageGeneration = 0;
 	let activeAbort: AbortController | null = null;
 	let auditAbort: AbortController | null = null;
+
+	let reviewNow = $state(Date.now());
+	const review = $derived(
+		enabled && !serverDisabled && !agentPendingStore.disabled && !loading && loadError === null
+			&& $authenticated && !$authInitializing
+			&& $user && $user.accountType !== 'guest' && smartRules?.bridgeEnabled === true
+			? smartRules : undefined,
+	);
+	const reviews = $derived.by(() => {
+		if (!review) return [];
+		const now = Math.max(reviewNow, Date.now());
+		return grants.map(grant => reviewGrant(review, $user?.userId, $authGeneration, grant, policy, now));
+	});
+
+	// Wake at the first deadline, including idle expiry, even without a sync event.
+	$effect(() => {
+		if (!review) return;
+		const deadlines = [review.validUntil];
+		for (const row of reviews) {
+			if (row) deadlines.push(row.validUntil);
+		}
+		for (const action of agentPendingStore.actions) {
+			if (action.toolName === 'rules_propose') deadlines.push(Date.parse(action.expiresAt));
+		}
+		const next = Math.min(...deadlines.filter(time => time > reviewNow));
+		if (!Number.isFinite(next)) return;
+		const timer = setTimeout(() => { reviewNow = Date.now(); }, Math.min(next - Date.now(), 2_147_483_647));
+		return () => clearTimeout(timer);
+	});
+
+	type Selection = { source: SmartRulesReview; grant: AgentGrantSummary; change: GrantNarrowing };
+	let selection = $state.raw<Selection | null>(null);
+	let approved = $state(false);
+	let verifying = $state(false);
+	let verificationFailed = $state(false);
+
+	function closeNarrowing() {
+		selection = null;
+		approved = false;
+		verifying = false;
+		verificationFailed = false;
+	}
+
+	function currentSelection(target: Selection) {
+		if (selection !== target || review !== target.source) return false;
+		const row = reviews[grants.indexOf(target.grant)];
+		const change = row?.advice?.narrowing;
+		return row && row.validUntil > Date.now() && change && change.revision === target.change.revision
+			&& change.key.domainId === target.change.key.domainId && change.key.ownerId === target.change.key.ownerId
+			&& change.key.grantId === target.change.key.grantId
+			&& change.keep.join() === target.change.keep.join() && change.remove.join() === target.change.remove.join();
+	}
+
+	$effect(() => {
+		if (selection && !currentSelection(selection)) closeNarrowing();
+	});
+
+	async function confirmNarrowing() {
+		const target = selection;
+		const handoff = target?.source.narrowing;
+		if (!target || !handoff || !approved || verifying || !currentSelection(target)) return;
+		const requestedAt = Date.now();
+		verifying = true;
+		verificationFailed = false;
+		try {
+			const proof = await handoff.stepUp(target.change);
+			if (!currentSelection(target)) return;
+			const intent = confirmedNarrowing(target.change, approved, proof, requestedAt, Date.now());
+			if (!intent) {
+				verificationFailed = true;
+				return;
+			}
+			handoff.onConfirmed(intent);
+			closeNarrowing();
+		} catch {
+			if (selection === target) verificationFailed = true;
+		} finally {
+			if (selection === target) verifying = false;
+		}
+	}
 
 	const availableScopes = $derived(
 		policy?.maxScopes?.length ? policy.maxScopes : [...DEFAULT_AVAILABLE_SCOPES],
@@ -175,6 +263,7 @@
 	});
 
 	onDestroy(() => {
+		closeNarrowing();
 		activeAbort?.abort();
 		activeAbort = null;
 		auditAbort?.abort();
@@ -743,27 +832,58 @@
 				{:else}
 					<div class="sj-agents-list">
 						{#each agentPendingStore.actions as action (action.actionId)}
+							{@const isRule = action.toolName === 'rules_propose' || action.payload?.tool === 'rules_propose'}
+							{@const preview = isRule && !agentPendingStore.loading && agentPendingStore.error === null
+								? previewRuleProposal(action, reviews.find(row => row?.grant.key.grantId === action.agentGrantId) ?? null,
+									Math.max(reviewNow, Date.now()))
+								: null}
 							<div class="sj-agent-item" data-testid="agent-pending-row-{action.actionId}">
 								<div class="sj-agent-item__main">
-									<div class="sj-agent-item__title-row">
-										<span class="sj-agent-item__name">{action.summary}</span>
-										<Badge variant="warning" label={action.requiredScope} />
-									</div>
-									<div class="sj-agent-item__meta">
-										<span>{action.grantName}</span>
-										<span class="sj-mono">{action.toolName}</span>
-										<span>{t('agent.settings.pending_expires', { date: formatTimestamp(action.expiresAt) })}</span>
-									</div>
+									{#if isRule}
+										<div class="sj-review">
+											<strong>{copy.proposal}</strong>
+											{#if !preview}
+												<span role="status">{copy.invalid}</span>
+											{:else if preview.status === 'expired'}
+												<span role="status">{copy.expired}</span>
+											{:else}
+												<span>{action.grantName} · <bdi>{preview.name}</bdi></span>
+												<span>{copy.add}</span>
+												<strong>{copy.conditions}</strong>
+												<pre>{preview.conditions}</pre>
+												<strong>{copy.actions}</strong>
+												<pre>{preview.actions}</pre>
+												<span>{copy.matches} · {preview.matchCount}</span>
+												<span>{copy.collisions} · {preview.hurtCount}</span>
+												<span>{copy.singleUse} {t('agent.settings.pending_expires', { date: formatDateTime(preview.expires) })}</span>
+												{#if preview.status === 'collision'}
+													<span role="status">{copy.blocked}</span>
+												{/if}
+											{/if}
+										</div>
+									{:else}
+										<div class="sj-agent-item__title-row">
+											<span class="sj-agent-item__name">{action.summary}</span>
+											<Badge variant="warning" label={action.requiredScope} />
+										</div>
+										<div class="sj-agent-item__meta">
+											<span>{action.grantName}</span>
+											<span class="sj-mono">{action.toolName}</span>
+											<span>{t('agent.settings.pending_expires', { date: formatTimestamp(action.expiresAt) })}</span>
+										</div>
+									{/if}
 								</div>
-								<div class="sj-agent-item__actions">
-									<a
-										class="sj-review-link"
-										href="/agent/confirm/{action.actionId}"
-										data-testid="agent-pending-review-{action.actionId}"
-									>
-										{t('agent.settings.pending_review')}
-									</a>
-								</div>
+								{#if !isRule || preview?.status === 'ready'}
+									<div class="sj-agent-item__actions">
+										<a
+											class="sj-review-link"
+											href="/agent/confirm/{action.actionId}"
+											data-testid="agent-pending-review-{action.actionId}"
+										>
+											{t('agent.settings.pending_review')}
+										</a>
+									</div>
+								{/if}
 							</div>
 						{/each}
 					</div>
@@ -866,8 +986,9 @@
 					<p class="sj-agents-empty">{t('agent.settings.grants_empty')}</p>
 				{:else}
 					<div class="sj-agents-list">
-						{#each grants as grant (grant.id)}
+						{#each grants as grant, index (grant.id)}
 							{@const st = grantStatus(grant)}
+							{@const advice = reviews[index]?.advice}
 							<div class="sj-agent-item" data-testid="agent-grant-row-{grant.id}">
 								<div class="sj-agent-item__main">
 									<div class="sj-agent-item__title-row">
@@ -897,6 +1018,31 @@
 											})}
 										</span>
 									</div>
+									{#if review && advice && (advice.narrowing || advice.signals.length)}
+										{@const change = advice.narrowing}
+										<div class="sj-review" data-testid="agent-advisor-{grant.id}">
+											<strong>{copy.advisor}</strong>
+											{#each advice.signals as signal (signal.scope)}
+												{#if signal.scopeDenials >= 2}
+													<span><code>{signal.scope}</code> · {copy.denials} · {signal.scopeDenials}</span>
+												{/if}
+												{#if signal.humanRejections >= 2}
+													<span><code>{signal.scope}</code> · {copy.rejections} · {signal.humanRejections}</span>
+												{/if}
+											{/each}
+											<span>{copy.explain}</span>
+											{#if change}
+												<span>{copy.unused} · <code>{change.remove.join(', ')}</code></span>
+												{#if review.narrowing}
+													<Button variant="secondary" size="sm" onclick={() => {
+														if (review?.narrowing) selection = { source: review, grant, change };
+													}}>{copy.review}</Button>
+												{:else}
+													<span>{copy.unavailable}</span>
+												{/if}
+											{/if}
+										</div>
+									{/if}
 								</div>
 								{#if !grant.revokedAt}
 									<div class="sj-agent-item__actions">
@@ -1004,6 +1150,26 @@
 		{/if}
 	</div>
 </div>
+
+<Dialog open={selection !== null} title={copy.advisor} onClose={closeNarrowing}>
+	{#if selection}
+		<div class="sj-dialog-body">
+			<p>{selection.grant.name} · {selection.grant.clientId} · <code>{selection.grant.id}</code></p>
+			<p>{copy.unused} · <code>{selection.change.remove.join(', ')}</code></p>
+			<p>{copy.keep} · <code>{selection.change.keep.join(', ')}</code></p>
+			<Checkbox bind:checked={approved} disabled={verifying} label={copy.confirm} />
+			{#if verificationFailed}
+				<p role="alert">{copy.failed}</p>
+			{/if}
+		</div>
+	{/if}
+	{#snippet footer()}
+		<Button variant="secondary" size="sm" onclick={closeNarrowing}>{t('agent.settings.edit_cancel')}</Button>
+		<Button variant="primary" size="sm" disabled={!approved || verifying} onclick={() => void confirmNarrowing()}>
+			{verifying ? t('common.loading') : copy.verify}
+		</Button>
+	{/snippet}
+</Dialog>
 
 <Dialog
 	open={editTarget !== null}
@@ -1379,6 +1545,44 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
+	}
+
+	.sj-review {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-2);
+		padding: var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		overflow-wrap: anywhere;
+	}
+
+	.sj-review pre {
+		margin: 0;
+		max-width: 100%;
+		white-space: pre-wrap;
+		font-family: var(--font-mono);
+	}
+
+	.sj-review :global(.sj-btn) {
+		max-width: 100%;
+		white-space: normal;
+		height: auto;
+		min-height: var(--control-height);
+	}
+
+	@media (max-width: 767px) {
+		.sj-agent-item {
+			flex-direction: column;
+		}
+
+		.sj-agent-item__main {
+			max-width: 100%;
+		}
 	}
 
 	.sj-review-link {
