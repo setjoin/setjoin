@@ -167,6 +167,7 @@
 	.blocked {
 		color: var(--danger-fg);
 	}
+
 	@media (forced-colors: active) {
 		li[aria-current] {
 			outline: thin solid Highlight;
