@@ -18,6 +18,9 @@ pub struct MediaController<'a> {
     clips: &'a BTreeMap<MediaId, MediaClip>,
     current: Option<usize>,
     positions: BTreeMap<MediaId, u64>,
+    // A loop can wrap between two milliseconds. Retain the fractional
+    // part in the clip's own units across advance calls and slide changes.
+    remainders: BTreeMap<MediaId, u32>,
     paused: bool,
     closed: bool,
 }
@@ -29,12 +32,13 @@ impl<'a> MediaController<'a> {
             clips,
             current: None,
             positions: BTreeMap::new(),
+            remainders: BTreeMap::new(),
             paused: false,
             closed: false,
         }
     }
 
-    /// Active positions in source milliseconds, including paused clips.
+    /// Active positions in completed source milliseconds, including paused clips.
     pub fn positions(&self) -> &BTreeMap<MediaId, u64> {
         &self.positions
     }
@@ -64,6 +68,8 @@ impl<'a> MediaController<'a> {
                     .position(|s| *s == id.slide)
                     .is_some_and(|origin| next < origin + self.clips[id].slide_span as usize)
             });
+            self.remainders
+                .retain(|id, _| self.positions.contains_key(id));
             self.paused &= !self.positions.is_empty();
         } else {
             self.stop_all();
@@ -85,6 +91,7 @@ impl<'a> MediaController<'a> {
         for (&id, clip) in self.clips {
             if id.slide == slide && clip.start == event {
                 self.positions.insert(id, clip.start_ms);
+                self.remainders.remove(&id);
             }
         }
     }
@@ -95,15 +102,21 @@ impl<'a> MediaController<'a> {
         }
         self.positions.retain(|id, position| {
             let clip = &self.clips[id];
-            let remaining = clip.end_ms - *position;
-            if elapsed_ms < remaining {
-                *position += elapsed_ms;
-            } else if clip.looping {
-                *position =
-                    clip.start_ms + (elapsed_ms - remaining) % (clip.end_ms - clip.start_ms);
-            } else {
-                return false;
+            let duration = clip.duration;
+            let start = duration.ms_units(clip.start_ms);
+            let end = duration.ms_units(clip.end_ms).min(duration.units());
+            let fraction = self.remainders.get(id).copied().unwrap_or(0);
+            let mut next =
+                duration.ms_units(*position) + u128::from(fraction) + duration.ms_units(elapsed_ms);
+            if next >= end {
+                if !clip.looping {
+                    return false;
+                }
+                next = start + (next - start) % (end - start);
+                self.remainders
+                    .insert(*id, (next % u128::from(duration.timescale)) as u32);
             }
+            *position = (next / u128::from(duration.timescale)) as u64;
             true
         });
     }
@@ -115,6 +128,7 @@ impl<'a> MediaController<'a> {
             return Err(PlaybackError::OutsideTrim);
         }
         *position = source_ms;
+        self.remainders.remove(&id);
         Ok(())
     }
 
@@ -128,6 +142,7 @@ impl<'a> MediaController<'a> {
 
     pub fn stop(&mut self, id: MediaId) {
         self.positions.remove(&id);
+        self.remainders.remove(&id);
         if self.positions.is_empty() {
             self.paused = false;
         }
@@ -135,6 +150,7 @@ impl<'a> MediaController<'a> {
 
     pub fn stop_all(&mut self) {
         self.positions.clear();
+        self.remainders.clear();
         self.paused = false;
     }
 
@@ -152,7 +168,7 @@ impl<'a> MediaController<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::Codec;
+    use crate::media::{Codec, SourceDuration};
 
     #[test]
     fn jumping_over_a_visible_slide_resets_audio_even_within_its_span() {
@@ -166,6 +182,7 @@ mod tests {
             part: "ppt/media/a.wav".into(),
             mime: "audio/wav".into(),
             codec: Codec::PcmWav,
+            duration: SourceDuration::new(1, 1).unwrap(),
             duration_ms: 1000,
             start_ms: 100,
             end_ms: 900,

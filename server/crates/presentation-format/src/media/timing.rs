@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use roxmltree::Node;
 
-use super::{MediaError, Start, MAX_MEDIA_ITEMS, MAX_TRIM_MS};
+use super::{MediaError, SourceDuration, Start, MAX_MEDIA_ITEMS, MAX_TRIM_MS};
 use crate::ooxml::{child, is_el, P14_NS, PM_NS};
 use crate::ObjectId;
 
@@ -143,26 +143,31 @@ fn decode(node: Option<Node<'_, '_>>, object: ObjectId) -> Result<Timing> {
     Ok(timing)
 }
 
-pub(super) fn trim(media: Node<'_, '_>, duration: u64) -> Result<(u64, u64)> {
+pub(super) fn trim(media: Node<'_, '_>, duration: SourceDuration) -> Result<(u64, u64)> {
     let mut trims = media.children().filter(|n| is_el(*n, P14_NS, "trim"));
     let trim = trims.next();
-    let bound = |attr, default| {
+    let bound = |attr| {
         trim.and_then(|n| n.attribute(attr))
-            .map_or(Ok(default), |value| {
-                value.parse::<u64>().map_err(|_| MediaError::InvalidTrim)
-            })
+            .map(str::parse::<u64>)
+            .transpose()
+            .map_err(|_| MediaError::InvalidTrim)
     };
     if trims.next().is_some() {
         return Err(MediaError::InvalidTrim);
     }
-    window(bound("st", 0)?, bound("end", duration)?, duration)
+    window(bound("st")?.unwrap_or(0), bound("end")?, duration)
 }
 
-pub(super) fn window(start: u64, end: u64, duration: u64) -> Result<(u64, u64)> {
-    if start >= end || end > duration || end - start > MAX_TRIM_MS {
+pub(super) fn window(start: u64, end: Option<u64>, duration: SourceDuration) -> Result<(u64, u64)> {
+    let start_units = duration.ms_units(start);
+    let end_units = end.map_or(duration.units(), |ms| duration.ms_units(ms));
+    if start_units >= end_units
+        || end_units > duration.units()
+        || end_units - start_units > duration.ms_units(MAX_TRIM_MS)
+    {
         return Err(MediaError::InvalidTrim);
     }
-    Ok((start, end))
+    Ok((start, end.unwrap_or_else(|| duration.ceil_ms())))
 }
 
 #[cfg(test)]
@@ -190,7 +195,20 @@ mod tests {
             r#"<p14:media xmlns:p14="{P14_NS}"><p14:trim st="100" end="900"/></p14:media>"#
         );
         let media = parse_xml("media", &media).unwrap();
-        assert_eq!(trim(media.root_element(), 1000), Ok((100, 900)));
+        let duration = SourceDuration::new(1, 1).unwrap();
+        assert_eq!(trim(media.root_element(), duration), Ok((100, 900)));
+    }
+
+    #[test]
+    fn fractional_excess_cannot_slip_past_the_window_limit() {
+        let duration = SourceDuration::new(MAX_TRIM_MS * 2 + 1, 2000).unwrap();
+        assert_eq!(window(0, None, duration), Err(MediaError::InvalidTrim));
+        assert_eq!(window(1, None, duration), Ok((1, MAX_TRIM_MS + 1)));
+        assert_eq!(window(0, Some(MAX_TRIM_MS), duration), Ok((0, MAX_TRIM_MS)));
+        assert_eq!(
+            window(1, Some(MAX_TRIM_MS + 1), duration),
+            Err(MediaError::InvalidTrim)
+        );
     }
 
     #[test]
