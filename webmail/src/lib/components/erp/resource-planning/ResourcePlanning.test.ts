@@ -65,7 +65,8 @@ function expectReset() {
 describe('ResourcePlanning', () => {
 	it('renders nothing by default, including when a schedule is present', () => {
 		const { container } = render(ResourcePlanning, { schedule });
-		expect(container).toBeEmptyDOMElement();
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
 	});
 
 	it('keeps unavailable and ambiguous schedules out of the editor', async () => {

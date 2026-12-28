@@ -191,6 +191,7 @@
 		min-height: var(--control-height);
 		white-space: normal;
 	}
+
 	@media (pointer: coarse), (max-width: 48rem) {
 		form :global(:is(button, input, select)) {
 			min-height: var(--touch-target-min);
