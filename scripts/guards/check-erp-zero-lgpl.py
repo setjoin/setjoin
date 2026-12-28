@@ -61,15 +61,16 @@ RUNTIME = re.compile(
     re.I,
 )
 # Consume "from ... import" first so imported names cannot become module roots.
-_WS = r"(?:[ \t]|\\\r?\n)+"
-_OWS = r"(?:[ \t]|\\\r?\n)*"
+_BOUNDARY = r"(?:\b|(?<=\\[nrt]))"
+_WS = r"(?:[ \t]|\\\r?\n|\\t)+"
+_OWS = r"(?:[ \t]|\\\r?\n|\\t)*"
 _IDENT = r"[^\W\d]\w*"
 _DOTTED = rf"{_IDENT}(?:{_OWS}\.{_OWS}{_IDENT})*"
-_FROM_MOD = rf"(?:\.+{_OWS}(?:{_DOTTED})?|{_DOTTED})"
 _IMPORT_ITEM = rf"{_DOTTED}(?:{_WS}as{_WS}{_IDENT})?"
 EMBEDDED_PY_IMPORT = re.compile(
-    rf"\bfrom{_WS}(?P<from_mod>{_FROM_MOD}){_WS}import\b"
-    rf"|\bimport{_WS}(?P<imp_list>{_IMPORT_ITEM}(?:{_OWS},{_OWS}{_IMPORT_ITEM})*)",
+    rf"{_BOUNDARY}from{_OWS}(?:\.{_OWS})+(?:{_DOTTED}{_WS})?import\b"
+    rf"|{_BOUNDARY}from{_WS}(?P<from_mod>{_DOTTED}){_WS}import\b"
+    rf"|{_BOUNDARY}import{_WS}(?P<imp_list>{_IMPORT_ITEM}(?:{_OWS},{_OWS}{_IMPORT_ITEM})*)",
     re.I,
 )
 MAX_SNIPPET_DEPTH = 8
@@ -86,17 +87,18 @@ def embedded_python_imports(
     findings = []
     for match in EMBEDDED_PY_IMPORT.finditer(snippet):
         from_mod = match.group("from_mod")
+        imp_list = match.group("imp_list")
         if from_mod is not None:
-            if from_mod.lstrip().startswith("."):
-                continue
-            from_mod = re.sub(r"\\\r?\n", " ", from_mod)
+            from_mod = re.sub(r"\\\r?\n|\\t", " ", from_mod)
             roots = [from_mod.split(".", 1)[0].strip()]
+        elif imp_list is not None:
+            roots = []
+            for item in imp_list.split(","):
+                item = re.sub(r"^(?:[ \t]|\\\r?\n|\\t)+", "", item)
+                if ident := re.match(_IDENT, item):
+                    roots.append(ident.group())
         else:
-            roots = [
-                ident.group()
-                for item in match.group("imp_list").split(",")
-                if (ident := re.match(_IDENT, item.lstrip(" \t\\\r\n")))
-            ]
+            continue  # Relative from-import.
         for root in roots:
             if re.fullmatch(ODOO_MODULE, root, re.I):
                 line = line_offset + snippet.count("\n", 0, match.start()) + 1
@@ -264,6 +266,29 @@ def self_test() -> tuple[int, list[str]]:
         ("erp/run.sh", "python3 -c 'from odoo import api'", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'import os, odoo'", "odoo-dependency"),
         ("erp/run.sh", r"python3 -c $'import odoo\nprint(42)'", "odoo-dependency"),
+        ("erp/run.sh", r"python3 -c $'import os\nimport odoo'", "odoo-dependency"),
+        (
+            "erp/run.sh",
+            r"python3 -c $'import os\nfrom odoo import api'",
+            "odoo-dependency",
+        ),
+        ("erp/run.sh", r"python3 -c $'import os\nfrom oracle import odoo'", ""),
+        ("erp/run.sh", r"python3 -c $'import\todoo'", "odoo-dependency"),
+        (
+            "erp/run.ts",
+            r'execFileSync("python3", ["-c", "import os\nimport odoo"])',
+            "odoo-dependency",
+        ),
+        (
+            "erp/run.ts",
+            r'execFileSync("python3", ["-c", "import os\nfrom oracle import odoo"])',
+            "",
+        ),
+        (
+            "erp/run.rs",
+            r'Command::new("python3").args(["-c", "import os\nfrom odoo import api"]);',
+            "odoo-dependency",
+        ),
         ("erp/run.sh", "python3 -c 'if True: import odoo'", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'try: import os, odoo'", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'import os, \\\n    odoo'", "odoo-dependency"),
@@ -271,6 +296,11 @@ def self_test() -> tuple[int, list[str]]:
         ("erp/run.sh", "python3 -c 'import os as 系统, odoo'", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'from oracle import odoo'", ""),
         ("erp/run.sh", "python3 -c 'from .oracle import odoo'", ""),
+        ("erp/run.sh", "python3 -c 'from.oracle import odoo'", ""),
+        ("erp/run.sh", "python3 -c 'from.import odoo'", ""),
+        ("erp/run.sh", "python3 -c 'from .import odoo'", ""),
+        ("erp/run.sh", "python3 -c 'from . . oracle import odoo'", ""),
+        ("erp/run.sh", "python3 -c 'from . . import odoo'", ""),
         ("erp/run.sh", "python3 -c 'from 本地 import odoo'", ""),
         ("erp/run.sh", "python3 -c 'from oracle . models import odoo'", ""),
         ("erp/run.sh", "python3 -c 'import os as odoo, openerp_oracle as oracle'", ""),
