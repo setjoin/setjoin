@@ -21,6 +21,10 @@
 	const uid = $props.id();
 	let pack = $state.raw<JurisdictionPack>(defaultPack);
 
+	$effect.pre(() => {
+		if (enabled !== true) pack = defaultPack;
+	});
+
 	// localeCode() reads the store synchronously. Track its subscription here as well.
 	const { copy, referenceDate, vatRates } = $derived.by(() => ({
 		copy: packCopy[$locale],

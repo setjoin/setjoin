@@ -18,17 +18,25 @@ describe('JurisdictionPackSelector', () => {
 		expect(network).not.toHaveBeenCalled();
 	});
 
-	it('renders nothing by default and removes the preview on capability loss', async () => {
+	it('renders nothing without access and resets the preview to CN after revocation', async () => {
 		const onchange = vi.fn();
 		const view = render(JurisdictionPackSelector, { onchange });
 		expect(view.container.childElementCount).toBe(0);
 		expect(view.container.textContent).toBe('');
+
 		await view.rerender({ enabled: true, onchange });
 		expect(screen.getByRole('radio', { name: 'China (CN)' })).toBeChecked();
+		await fireEvent.click(screen.getByRole('radio', { name: 'United States (US)' }));
+		expect(screen.getByRole('status')).toHaveTextContent('United States (US) · Standard baseline');
+
 		await view.rerender({ enabled: false, onchange });
 		expect(view.container.childElementCount).toBe(0);
 		expect(view.container.textContent).toBe('');
-		expect(onchange).not.toHaveBeenCalled();
+
+		await view.rerender({ enabled: true, onchange });
+		expect(screen.getByRole('radio', { checked: true })).toHaveAccessibleName('China (CN)');
+		expect(screen.getByRole('status')).toHaveTextContent('China (CN) · Enhanced pack');
+		expect(onchange.mock.calls).toEqual([['US']]);
 	});
 
 	it('shows the enhanced CN preview, reserved slots and public sources on opt-in', () => {
