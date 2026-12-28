@@ -112,7 +112,6 @@ fn p09_docx_tracked_changes_keep_their_reasons_through_edit_and_save_refusals() 
         r#"<w:p><w:ins w:id="1" w:author="Reviewer"><w:r><w:t>draft</w:t></w:r></w:ins></w:p>"#,
         None,
     );
-    let original = source.clone();
     let mut doc = Document::open(&source).unwrap();
     let reasons = doc.read_only_reasons().to_vec();
     assert!(reasons
@@ -126,7 +125,7 @@ fn p09_docx_tracked_changes_keep_their_reasons_through_edit_and_save_refusals() 
     );
     assert!(!doc.is_modified());
     assert_eq!(doc.save(), Err(SaveError::ReadOnly { reasons }));
-    assert_eq!(source, original);
+    assert!(doc.paragraphs().is_none());
 }
 
 fn workbook() -> Vec<u8> {
@@ -377,13 +376,12 @@ fn assert_read_only(
         version_id: base().version_id.get(),
         content_sha256: sha256(source),
     };
-    let downloaded = source.to_vec();
     let report = assess_office_open(&OfficePreflightRequest {
         original: &original,
         display_name: name,
         declared_mime: Some(mime),
         declared_size: Some(source.len() as u64),
-        bytes: &downloaded,
+        bytes: source,
         permissions: PermissionFacts {
             read: PermissionState::Allowed,
             edit,
@@ -395,6 +393,7 @@ fn assert_read_only(
     assert_eq!(report.reasons, [reason]);
     assert_eq!(report.fallbacks, [FallbackPath::ViewReadOnly]);
     assert_eq!(report.original, original);
+    assert_eq!(report.actual_bytes, source.len() as u64);
     assert_eq!(
         report.actual_sha256.as_ref(),
         Some(&original.content_sha256)
@@ -402,7 +401,6 @@ fn assert_read_only(
     assert_eq!(report.writeback.base_version_id, original.version_id);
     assert!(!report.writeback.permitted);
     assert!(!report.writeback.overwrite_original);
-    assert_eq!(downloaded, source);
 }
 
 #[test]
