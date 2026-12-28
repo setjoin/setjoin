@@ -13,13 +13,15 @@ use setjoin_admin_adapters::migration_cutover_verify::{
     RecoveryDrill, Snapshot,
 };
 use setjoin_admin_adapters::migration_runner::{
-    cutover_orchestrator::{CutoverError, Phase, Step},
-    delta_checkpoint::{CheckpointError, Cursor, DeltaCheckpoint, Progress},
+    cutover_orchestrator::{CutoverError, Phase, Step, StepKey},
+    delta_checkpoint::{
+        CheckpointError, Cursor, DeltaCheckpoint, Progress, Provider, ResumeDecision, Scope,
+    },
     ews_batch_plan::QuarantinedItem,
     ews_throttle_budget::{Policy, ThrottleBudget},
     exchange_migration_engine::{
-        BatchLimits, EngineError, ExchangeIo, ExchangeMigrationEngine, ItemOutcome, RequestError,
-        SyncPage, SyncStatus, SyncTotals,
+        BatchLimits, EngineError, ExchangeIo, ExchangeMigrationEngine, ItemOutcome,
+        MigrationReceipt, RequestError, SyncPage, SyncStatus, SyncTotals,
     },
     pst_export_plan::{ExportItem, ExportRequest},
 };
@@ -39,6 +41,12 @@ use setjoin_mailboxes::write_fence::{
 use sha2::{Digest, Sha256};
 
 const FOLDER: &str = "Inbox";
+const SCOPE: Scope<'static> = Scope {
+    provider: Provider::Ews,
+    tenant: "synthetic-tenant",
+    mailbox: "synthetic-mailbox",
+    folder: FOLDER,
+};
 const MAILBOX: i64 = 7;
 const BATCH: u64 = 1531;
 const RETRIED: i64 = 4;
@@ -92,7 +100,16 @@ fn inventory(mail: &[Mail]) -> Snapshot {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct PageReceipt {
+    key: StepKey,
+    items: Vec<(String, u64)>,
+    progress: Progress,
+    cursor: String,
+    checkpoint: String,
+}
+
+#[derive(Clone, Default)]
 struct Peer {
     source: Vec<Mail>,
     source_frozen: bool,
@@ -103,6 +120,9 @@ struct Peer {
     replay_initial: bool,
     interrupt_before_commit: bool,
     lose_ack: bool,
+    key: Option<StepKey>,
+    published: Vec<PageReceipt>,
+    reads: usize,
     commits: Vec<(String, String)>,
     fetches: Vec<i64>,
 }
@@ -124,7 +144,9 @@ impl ExchangeIo for Peer {
 
     fn cursor(&self, folder: &str) -> Cursor<'_> {
         assert_eq!(folder, FOLDER);
-        Cursor::Available(self.cursor.as_deref().unwrap())
+        self.cursor
+            .as_deref()
+            .map_or(Cursor::ExpiredToken, Cursor::Available)
     }
 
     fn sync_folder_items(
@@ -133,6 +155,7 @@ impl ExchangeIo for Peer {
         previous: Option<&str>,
     ) -> Result<SyncPage, RequestError> {
         assert_eq!(folder, FOLDER);
+        self.reads += 1;
         assert_eq!(previous, self.cursor.as_deref());
         // Each phase reads the append-only tail since the last committed offset.
         let (offset, end) = if std::mem::take(&mut self.replay_initial) {
@@ -194,6 +217,18 @@ impl ExchangeIo for Peer {
             assert_eq!(self.checkpoint, checkpoint.encode());
             return true;
         }
+        // Only a publication records a receipt, even if its ACK never arrives.
+        self.published.push(PageReceipt {
+            key: self.key.unwrap(),
+            items: self
+                .staged
+                .values()
+                .map(|m| (m.id.to_string(), m.size()))
+                .collect(),
+            progress: checkpoint.progress(),
+            cursor: sync_state.into(),
+            checkpoint: checkpoint.encode(),
+        });
         self.target
             .extend(std::mem::take(&mut self.staged).into_values());
         self.cursor = Some(sync_state.to_owned());
@@ -203,10 +238,7 @@ impl ExchangeIo for Peer {
     }
 }
 
-fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
-    use Phase::{Cutover, FinalSync, Freeze, IncrementalDelta, InitialSync};
-    use Step::AdvanceTo;
-
+fn new_engine() -> ExchangeMigrationEngine<'static> {
     let seed = Mail::new(1);
     let snapshot = [ExportItem {
         id: seed.id,
@@ -216,11 +248,10 @@ fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
         planned_bytes: seed.size(),
         content_sha256: seed.measure().content_sha256,
     }];
-    assert!(peer.deliver_to_source(seed));
-    let mut engine = ExchangeMigrationEngine::new(
+    ExchangeMigrationEngine::new(
         BATCH,
-        "synthetic-tenant",
-        "synthetic-mailbox",
+        SCOPE.tenant,
+        SCOPE.mailbox,
         &[FOLDER],
         BatchLimits {
             items: 2,
@@ -230,16 +261,37 @@ fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
         &ExportRequest::default(),
         &snapshot,
     )
-    .unwrap();
-    let mut budget = ThrottleBudget::new(Policy {
+    .unwrap()
+}
+
+fn new_budget() -> ThrottleBudget {
+    ThrottleBudget::new(Policy {
         per_mailbox: 1,
         per_tenant: 1,
         min_backoff_ms: 1,
         max_backoff_ms: 10,
     })
-    .unwrap();
+    .unwrap()
+}
 
+#[derive(Clone)]
+struct Frozen {
+    step: MigrationReceipt,
+    checkpoint: String,
+    cursor: Option<String>,
+}
+
+fn sync_until_lost_ack(
+    peer: &mut Peer,
+) -> (ExchangeMigrationEngine<'static>, ThrottleBudget, Frozen) {
+    use Phase::{Cutover, FinalSync, Freeze, IncrementalDelta, InitialSync};
+    use Step::AdvanceTo;
+
+    assert!(peer.deliver_to_source(Mail::new(1)));
+    let mut engine = new_engine();
+    let mut budget = new_budget();
     let mut poll = |engine: &mut ExchangeMigrationEngine<'_>, peer: &mut Peer| {
+        peer.key = Some(engine.current());
         engine.sync_next(engine.current(), FOLDER, &mut budget, peer)
     };
     let mut initial_cursor = None;
@@ -265,11 +317,15 @@ fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
     engine.apply(engine.current(), AdvanceTo(Freeze)).unwrap();
     peer.source_frozen = true;
     assert!(!peer.deliver_to_source(Mail::new(POST_MX)));
-    engine
-        .apply(engine.current(), AdvanceTo(FinalSync))
-        .unwrap();
+    let frozen = Frozen {
+        step: engine
+            .apply(engine.current(), AdvanceTo(FinalSync))
+            .unwrap(),
+        checkpoint: peer.checkpoint.clone(),
+        cursor: peer.cursor.clone(),
+    };
     let final_sync = engine.current();
-    let delta = peer.checkpoint.clone();
+    let delta = frozen.checkpoint.as_str();
     let current = std::mem::replace(&mut peer.cursor, initial_cursor);
     assert_eq!(
         poll(&mut engine, peer),
@@ -312,6 +368,16 @@ fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
     );
     peer.lose_ack = true;
     assert_eq!(poll(&mut engine, peer), Err(EngineError::CommitUnconfirmed));
+    (engine, budget, frozen)
+}
+
+fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
+    use Phase::Cutover;
+    use Step::AdvanceTo;
+
+    let (mut engine, mut budget, frozen) = sync_until_lost_ack(peer);
+    let final_sync = peer.published.last().unwrap().key;
+    let delta = frozen.checkpoint;
     assert_eq!(peer.cursor.as_deref(), Some("4"));
     assert_eq!(peer.target, peer.source);
     assert!(peer.staged.is_empty());
@@ -372,6 +438,134 @@ fn sync_to_cutover(peer: &mut Peer) -> ExchangeMigrationEngine<'static> {
         }
     );
     engine
+}
+
+// Local replay has no source, staging area or target. Acknowledging a page
+// only compares the reconstructed checkpoint with the publication receipt.
+struct Replay<'a> {
+    previous: Option<&'a str>,
+    page: &'a PageReceipt,
+}
+
+impl ExchangeIo for Replay<'_> {
+    fn now_ms(&self) -> u64 {
+        self.page.progress.sequence
+    }
+
+    fn cursor(&self, folder: &str) -> Cursor<'_> {
+        assert_eq!(folder, FOLDER);
+        self.previous
+            .map_or(Cursor::ExpiredToken, Cursor::Available)
+    }
+
+    fn sync_folder_items(
+        &mut self,
+        folder: &str,
+        previous: Option<&str>,
+    ) -> Result<SyncPage, RequestError> {
+        assert_eq!(folder, FOLDER);
+        assert_eq!(previous, self.previous);
+        Ok(SyncPage {
+            items: self.page.items.clone(),
+            progress: self.page.progress,
+            sync_state: self.page.cursor.clone(),
+            last: true,
+        })
+    }
+
+    fn get_items(
+        &mut self,
+        folder: &str,
+        ids: &[&str],
+    ) -> Result<BTreeMap<String, ItemOutcome>, RequestError> {
+        assert_eq!(folder, FOLDER);
+        let applied = self.page.items.iter().map(|(id, _)| id.as_str());
+        assert!(applied.eq(ids.iter().copied()));
+        Ok(self
+            .page
+            .items
+            .iter()
+            .map(|(id, _)| (id.clone(), ItemOutcome::Applied))
+            .collect())
+    }
+
+    fn commit_page(
+        &mut self,
+        folder: &str,
+        checkpoint: &DeltaCheckpoint,
+        sync_state: &str,
+        quarantined: &[QuarantinedItem<'_>],
+    ) -> bool {
+        assert_eq!(folder, FOLDER);
+        assert!(quarantined.is_empty());
+        sync_state == self.page.cursor && checkpoint.encode() == self.page.checkpoint
+    }
+}
+
+fn protected_checkpoint(
+    engine: &ExchangeMigrationEngine<'_>,
+    encoded: &str,
+) -> Result<DeltaCheckpoint, EngineError> {
+    let replayed = engine
+        .checkpoint(FOLDER)
+        .ok_or(EngineError::SyncIncomplete)?;
+    let saved = DeltaCheckpoint::decode(encoded, SCOPE, replayed.progress())
+        .map_err(EngineError::Checkpoint)?;
+    if &saved != replayed {
+        return Err(EngineError::Cutover(CutoverError::ReceiptConflict));
+    }
+    Ok(saved)
+}
+
+fn restart(peer: &Peer, frozen: &Frozen) -> Result<ExchangeMigrationEngine<'static>, EngineError> {
+    use Phase::{FinalSync, Freeze, IncrementalDelta, InitialSync};
+    use Step::AdvanceTo;
+
+    let [initial, delta, last] = peer.published.as_slice() else {
+        return Err(EngineError::SyncIncomplete);
+    };
+    let mut engine = new_engine();
+    let mut budget = new_budget();
+    for (phase, page, previous) in [
+        (InitialSync, initial, None),
+        (IncrementalDelta, delta, Some(initial.cursor.as_str())),
+        (FinalSync, last, frozen.cursor.as_deref()),
+    ] {
+        if phase == FinalSync {
+            engine.apply(engine.current(), AdvanceTo(Freeze))?;
+            protected_checkpoint(&engine, &frozen.checkpoint)?;
+            if !peer.source_frozen
+                || engine.apply(frozen.step.cutover.key, AdvanceTo(FinalSync))? != frozen.step
+            {
+                return Err(EngineError::Cutover(CutoverError::ReceiptConflict));
+            }
+        } else {
+            engine.apply(engine.current(), AdvanceTo(phase))?;
+        }
+        let mut io = Replay { previous, page };
+        let mut poll = || engine.sync_next(page.key, FOLDER, &mut budget, &mut io);
+        assert_eq!(poll()?, SyncStatus::Pending);
+        assert_eq!(poll()?, SyncStatus::Pending);
+        assert_eq!(
+            poll()?,
+            SyncStatus::Committed {
+                progress: page.progress,
+                last: true
+            }
+        );
+        assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), page.checkpoint);
+    }
+
+    // A terminal page has no next poll to validate the protected head.
+    let mut head = protected_checkpoint(&engine, &peer.checkpoint)?;
+    if head
+        .validate_resume(SCOPE, peer.cursor(FOLDER))
+        .map_err(EngineError::Checkpoint)?
+        != ResumeDecision::Resume
+    {
+        return Err(EngineError::Checkpoint(CheckpointError::FullResyncRequired));
+    }
+    Ok(engine)
 }
 
 // Both approvers use fresh, ephemeral keys.
@@ -652,6 +846,136 @@ fn stale_cursor_and_final_retry_preserve_pre_mx_rollback() {
     assert!(!rollback.cutover.mx_flip_confirmed);
     assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), peer.checkpoint);
     assert_eq!(peer.target, peer.source);
+}
+
+fn crash_after_publication() -> (Peer, Frozen) {
+    let mut peer = Peer::default();
+    let (engine, _, frozen) = sync_until_lost_ack(&mut peer);
+    drop(engine);
+    peer.key = None;
+    assert!(peer.source_frozen && peer.staged.is_empty());
+    assert_eq!(peer.cursor.as_deref(), Some("4"));
+    assert_ne!(peer.checkpoint, frozen.checkpoint);
+    assert_eq!(
+        peer.target,
+        (1..=RETRIED).map(Mail::new).collect::<Vec<_>>()
+    );
+    assert_eq!(peer.target, peer.source);
+    assert_eq!(peer.published.len(), 3);
+    (peer, frozen)
+}
+
+#[test]
+fn restart_after_lost_ack_replays_only_local_receipts_and_recovers_post_mx_mail() {
+    let (mut peer, frozen) = crash_after_publication();
+    let head = peer.checkpoint.clone();
+    let mut engine = restart(&peer, &frozen).unwrap();
+    assert_eq!(engine.receipt(frozen.step.cutover.key), Some(frozen.step));
+    assert_eq!(engine.current(), peer.published[2].key);
+    assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), head);
+    assert_eq!(
+        engine.sync_next(engine.current(), FOLDER, &mut new_budget(), &mut peer),
+        Err(EngineError::FolderClosed)
+    );
+    let cutover = engine
+        .apply(engine.current(), Step::AdvanceTo(Phase::Cutover))
+        .unwrap();
+    assert_eq!(
+        cutover.sync,
+        SyncTotals {
+            pages: 3,
+            applied: 4,
+            quarantined: 0
+        }
+    );
+    assert_eq!(peer.target, peer.source);
+
+    let result = recover_after_mx(&mut peer, &mut engine);
+    assert!(result.write_fencing_verified);
+    assert!(
+        verify_fidelity(&result.expected, &result.recovered, &Mapping::default()).allows_cutover()
+    );
+    let expected = (1..=POST_MX).map(Mail::new).collect::<Vec<_>>();
+    assert_eq!(peer.source, expected[..4]);
+    assert_eq!(peer.target, expected);
+    assert_eq!(peer.reads, 4); // initial, delta, stale page, final
+    assert_eq!(peer.fetches, [1, 2, 3, RETRIED]);
+    assert_eq!(peer.commits.len(), 4); // includes the pre-publication interruption
+    assert_eq!(peer.published.len(), 3);
+    assert!(peer.staged.is_empty());
+    assert_eq!(peer.cursor.as_deref(), Some("4"));
+    assert_eq!(peer.checkpoint, head);
+    assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), head);
+}
+
+#[test]
+fn restart_rejects_missing_or_foreign_receipts_and_invalid_protected_state_before_io() {
+    use EngineError::{Checkpoint, Cutover};
+    let (peer, frozen) = crash_after_publication();
+    let reject = |saved: &Peer, freeze: &Frozen, error| {
+        assert_eq!(restart(saved, freeze).err(), Some(error));
+        assert_eq!(saved.reads, 4);
+        assert_eq!(saved.fetches, [1, 2, 3, RETRIED]);
+        assert_eq!(saved.commits.len(), 4);
+        assert_eq!(saved.target, peer.source);
+        assert!(saved.staged.is_empty());
+    };
+
+    let mut bad = peer.clone();
+    bad.published.pop();
+    reject(&bad, &frozen, EngineError::SyncIncomplete);
+    bad.published.push(peer.published[1].clone());
+    reject(&bad, &frozen, Cutover(CutoverError::StaleStep));
+    bad.published[2] = peer.published[2].clone();
+    bad.published[2].key.batch_id += 1;
+    reject(&bad, &frozen, Cutover(CutoverError::WrongBatch));
+
+    let mut wrong = frozen.clone();
+    wrong.step.sync.applied += 1;
+    reject(&peer, &wrong, Cutover(CutoverError::ReceiptConflict));
+    // Even a later checkpoint from this same run cannot stand in for Freeze.
+    let mut advanced = frozen.clone();
+    advanced.checkpoint = peer.checkpoint.clone();
+    reject(&peer, &advanced, Cutover(CutoverError::ReceiptConflict));
+    let delta = &peer.published[1];
+    for scope in [
+        Scope {
+            tenant: "another-tenant",
+            ..SCOPE
+        },
+        Scope {
+            mailbox: "another-mailbox",
+            ..SCOPE
+        },
+        Scope {
+            folder: "another-folder",
+            ..SCOPE
+        },
+    ] {
+        let mut foreign = frozen.clone();
+        foreign.checkpoint = DeltaCheckpoint::new(scope, delta.progress, &delta.cursor)
+            .unwrap()
+            .encode();
+        reject(&peer, &foreign, Checkpoint(CheckpointError::ScopeMismatch));
+        let mut swapped = peer.clone();
+        swapped.published[1].checkpoint = foreign.checkpoint;
+        reject(&swapped, &frozen, EngineError::CommitUnconfirmed);
+    }
+
+    let mut stale = peer.clone();
+    stale.checkpoint = frozen.checkpoint.clone();
+    reject(&stale, &frozen, Checkpoint(CheckpointError::StaleProgress));
+    for (cursor, error) in [
+        (Some("1"), CheckpointError::CursorMismatch),
+        (None, CheckpointError::FullResyncRequired),
+    ] {
+        let mut prior = frozen.clone();
+        prior.cursor = cursor.map(str::to_owned);
+        reject(&peer, &prior, Checkpoint(error));
+        let mut head = peer.clone();
+        head.cursor = cursor.map(str::to_owned);
+        reject(&head, &frozen, Checkpoint(error));
+    }
 }
 
 #[test]
