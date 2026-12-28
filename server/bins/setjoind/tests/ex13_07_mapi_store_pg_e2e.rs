@@ -283,9 +283,7 @@ impl PgStore {
             },
         };
         // Finish reading the borrowed snapshot before constructing the reducer future.
-        let commit = move |caps: submit::SendCapabilities,
-                           resolved: submit::ResolvedMessage<'_>,
-                           plan: wire::SubmitPlan| {
+        let commit = move |caps, resolved, plan| {
             assert_eq!(plan.mode, wire::SendMode::Owner);
             assert_eq!(plan.sent_mailbox_ids, [mailbox]);
             assert_eq!(plan.recipient_count, 1);
@@ -313,7 +311,6 @@ impl PgStore {
         let confirmed = self
             .submission
             .submit_store(principal, target, snapshot, commit)
-            .boxed()
             .await?;
         Ok(StoreData::Submitted(confirmed))
     }
