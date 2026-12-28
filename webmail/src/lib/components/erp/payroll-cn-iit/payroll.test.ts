@@ -1,0 +1,137 @@
+import { describe, expect, it } from 'vitest';
+import { basic, insured, run, scope } from './fixtures';
+import { validatePayrollRun, type PayrollLine } from './payroll';
+
+function preview(employee: PayrollLine, period = run.period) {
+	return validatePayrollRun(scope, { ...run, period, employees: [employee] });
+}
+
+function calculate(employee: PayrollLine, period = run.period) {
+	const result = preview(employee, period);
+	if (result.status !== 'valid') throw new Error(result.status);
+	return result.payslips[0];
+}
+
+const prior = {
+	through: '2026-02', months: 2, grossFen: 4_000_000n, deductionsFen: 400_000n, withheldFen: 78_000n
+};
+
+describe('resident wage withholding in fen', () => {
+	it.each([
+		[3_600_000n, 3n, 10n, 108_000n],
+		[14_400_000n, 10n, 20n, 1_188_000n],
+		[30_000_000n, 20n, 25n, 4_308_000n],
+		[42_000_000n, 25n, 30n, 7_308_000n],
+		[66_000_000n, 30n, 35n, 14_508_000n],
+		[96_000_000n, 35n, 45n, 25_008_000n]
+	])('uses the lower rate through %s fen inclusive', (ceiling, rate, next, tax) => {
+		const grossFen = ceiling + 500_000n;
+		expect(calculate({ ...basic, grossFen })).toMatchObject({ ratePercent: rate, iitFen: tax });
+		expect(calculate({ ...basic, grossFen: grossFen + 1n })).toMatchObject({
+			ratePercent: next, iitFen: tax
+		});
+	});
+
+	it('applies the quick deduction once to cumulative income before subtracting prior tax', () => {
+		expect(calculate({ ...insured, prior }, '2026-03')).toMatchObject({
+			allowanceFen: 1_500_000n, taxableFen: 3_900_000n, ratePercent: 10n,
+			quickDeductionFen: 252_000n, cumulativeIitFen: 138_000n,
+			previouslyWithheldFen: 78_000n, iitFen: 60_000n, netFen: 1_765_000n
+		});
+	});
+
+	it('counts eligible months for a new hire and never refunds through monthly withholding', () => {
+		expect(calculate(insured, '2026-09').allowanceFen).toBe(500_000n);
+		expect(calculate({ ...basic, grossFen: 0n })).toMatchObject({ taxableFen: 0n, iitFen: 0n });
+		expect(calculate({ ...basic, prior, otherDeductionsFen: 1_000_000n }, '2026-03'))
+			.toMatchObject({ cumulativeIitFen: 48_000n, iitFen: 0n, netFen: 500_000n });
+	});
+
+	it('rounds half a fen up and preserves large integers exactly', () => {
+		expect(calculate({ ...basic, grossFen: 500_049n }).iitFen).toBe(1n);
+		expect(calculate({ ...basic, grossFen: 500_050n }).iitFen).toBe(2n);
+		expect(calculate({ ...basic, grossFen: 10_000_000_000_500_001n })).toMatchObject({
+			taxableFen: 10_000_000_000_000_001n, iitFen: 4_499_999_981_808_000n,
+			netFen: 5_500_000_018_692_001n
+		});
+	});
+});
+
+describe('payroll run validation', () => {
+	it('separates employer costs and sums individual payslips without pooling tax brackets', () => {
+		const result = validatePayrollRun(scope, run);
+		expect(result).toMatchObject({
+			status: 'valid',
+			totals: {
+				grossFen: 2_500_000n, employeeInsuranceFen: 105_000n, employerInsuranceFen: 255_000n,
+				employeeHousingFen: 70_000n, employerHousingFen: 70_000n, iitFen: 39_000n, netFen: 2_286_000n
+			}
+		});
+		expect(calculate(insured)).toMatchObject({ taxableFen: 1_300_000n, netFen: 1_786_000n });
+	});
+
+	it('rounds each insurance charge independently before summing', () => {
+		const small = { baseFen: 50n, employeeBps: 100n, employerBps: 99n };
+		expect(calculate({
+			...basic, contributions: { ...basic.contributions, pension: small, medical: small }
+		})).toMatchObject({ employeeInsuranceFen: 2n, employerInsuranceFen: 0n, netFen: 499_998n });
+	});
+
+	it('compares declared payroll amounts down to the fen', () => {
+		const reported = {
+			employeeInsuranceFen: 105_000n, employerInsuranceFen: 255_000n,
+			employeeHousingFen: 70_000n, employerHousingFen: 70_000n, iitFen: 39_000n, netFen: 1_786_000n
+		};
+		expect(preview({ ...insured, reported }).status).toBe('valid');
+		expect(preview({ ...insured, reported: { ...reported, iitFen: 39_001n } }))
+			.toEqual({ status: 'mismatch', line: 1 });
+	});
+
+	it('withholds all results and diagnostics for absent or mixed company scope', () => {
+		const unavailable = { status: 'unavailable' };
+		expect(validatePayrollRun(null, run)).toEqual(unavailable);
+		expect(validatePayrollRun(scope, null)).toEqual(unavailable);
+		expect(validatePayrollRun({ ...scope, companyId: ' ' }, run)).toEqual(unavailable);
+		for (const key of ['tenantId', 'companyId'] as const) {
+			expect(validatePayrollRun({ ...scope, [key]: 'other' }, run)).toEqual(unavailable);
+			expect(validatePayrollRun(scope, {
+				...run, employees: [{ ...basic, grossFen: -1n }, { ...insured, [key]: 'other' }]
+			})).toEqual(unavailable);
+		}
+	});
+
+	it('rejects malformed run headers, missing IDs and duplicate employees', () => {
+		for (const period of ['2018-12', '2026-00', '2026-13', '2026-1', '2026-01-01']) {
+			expect(preview(basic, period)).toEqual({ status: 'invalidPeriod' });
+		}
+		expect(validatePayrollRun(scope, { ...run, currency: 'USD' }))
+			.toEqual({ status: 'invalidCurrency' });
+		expect(validatePayrollRun(scope, { ...run, employees: [] })).toEqual({ status: 'empty' });
+		expect(preview({ ...basic, employeeId: ' ' })).toEqual({ status: 'invalidEmployee', line: 1 });
+		expect(validatePayrollRun(scope, { ...run, employees: [basic, basic] }))
+			.toEqual({ status: 'duplicate', line: 2 });
+	});
+
+	it('rejects stale, impossible or negative year-to-date input and requires a January reset', () => {
+		for (const change of [
+			{ through: '2025-02' }, { through: '2026-01' }, { months: 0 }, { months: 3 },
+			{ months: 1.5 }, { deductionsFen: -1n }, { grossFen: -1n }, { withheldFen: 4_000_001n }
+		]) {
+			expect(preview({ ...basic, prior: { ...prior, ...change } }, '2026-03'))
+				.toEqual({ status: 'invalidHistory', line: 1 });
+		}
+		expect(preview({ ...basic, prior: { ...prior, through: '2025-12' } }).status).toBe('invalidHistory');
+	});
+
+	it('rejects non-bigint or negative inputs, invalid shares and negative net pay', () => {
+		expect(preview({ ...basic, grossFen: 100 as unknown as bigint }).status).toBe('invalidAmount');
+		expect(preview({ ...basic, otherDeductionsFen: -1n }).status).toBe('invalidAmount');
+		expect(preview({ ...insured, grossFen: 100n }).status).toBe('negativeNet');
+		for (const change of [
+			{ baseFen: -1n }, { employeeBps: -1n }, { employerBps: 10_001n }, { employeeBps: 1n }
+		]) {
+			const contributions = { ...insured.contributions, workInjury: { ...insured.contributions.workInjury, ...change } };
+			expect(preview({ ...insured, contributions })).toEqual({ status: 'invalidContribution', line: 1 });
+		}
+	});
+});
