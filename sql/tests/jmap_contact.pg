@@ -241,7 +241,7 @@ SELECT is(jmap_contact_changes((SELECT mb FROM _cc), '0')->>'newState', '0',
 INSERT INTO contacts (id, addressbook_id, vcard_uid, display_name) VALUES
   (59101, 59100, 'a4u1', 'A4 C1'), (59102, 59100, 'a4u2', 'A4 C2');
 SELECT ok(
-  (jmap_contact_changes((SELECT mb FROM _cc), '0')->'created') @> '[59101, 59102]'::jsonb
+  (jmap_contact_changes((SELECT mb FROM _cc), '0')->'created') @> '["59101", "59102"]'::jsonb
   AND (jmap_contact_changes((SELECT mb FROM _cc), '0')->'destroyed') = '[]'::jsonb,
   'A4 ContactCard: two creates return both ids in created, none destroyed');
 
@@ -252,7 +252,7 @@ INSERT INTO _ccs4 VALUES ('s1', jmap_contact_changes((SELECT mb FROM _cc), '0')-
 -- this precisely.
 UPDATE contacts SET display_name = 'A4 C1x' WHERE id = 59101;
 SELECT ok(
-  (jmap_contact_changes((SELECT mb FROM _cc), (SELECT st FROM _ccs4 WHERE label='s1'))->'updated') = '[59101]'::jsonb
+  (jmap_contact_changes((SELECT mb FROM _cc), (SELECT st FROM _ccs4 WHERE label='s1'))->'updated') = '["59101"]'::jsonb
   AND (jmap_contact_changes((SELECT mb FROM _cc), (SELECT st FROM _ccs4 WHERE label='s1'))->'created') = '[]'::jsonb,
   'A4 ContactCard: a non-max-row update surfaces precisely');
 
@@ -261,14 +261,14 @@ INSERT INTO _ccs4 VALUES ('s2', jmap_contact_changes((SELECT mb FROM _cc), '0')-
 -- destroy c2 (AFTER DELETE → 'destroyed', addressbook still present so mailbox resolves)
 DELETE FROM contacts WHERE id = 59102;
 SELECT ok(
-  (jmap_contact_changes((SELECT mb FROM _cc), (SELECT st FROM _ccs4 WHERE label='s2'))->'destroyed') @> '[59102]'::jsonb,
+  (jmap_contact_changes((SELECT mb FROM _cc), (SELECT st FROM _ccs4 WHERE label='s2'))->'destroyed') @> '["59102"]'::jsonb,
   'A4 ContactCard: a destroy surfaces in destroyed (no ghost row)');
 
 -- from s0: c2 created AND destroyed in-window → collapses to noop; c1 stays created
 SELECT ok(
-  (jmap_contact_changes((SELECT mb FROM _cc), '0')->'created') @> '[59101]'::jsonb
-  AND NOT ((jmap_contact_changes((SELECT mb FROM _cc), '0')->'created') @> '[59102]'::jsonb)
-  AND NOT ((jmap_contact_changes((SELECT mb FROM _cc), '0')->'destroyed') @> '[59102]'::jsonb),
+  (jmap_contact_changes((SELECT mb FROM _cc), '0')->'created') @> '["59101"]'::jsonb
+  AND NOT ((jmap_contact_changes((SELECT mb FROM _cc), '0')->'created') @> '["59102"]'::jsonb)
+  AND NOT ((jmap_contact_changes((SELECT mb FROM _cc), '0')->'destroyed') @> '["59102"]'::jsonb),
   'A4 ContactCard: created+destroyed in one window collapses to noop (RFC 8620 §5.2)');
 
 -- up-to-date client (since == current) → empty delta
@@ -293,7 +293,7 @@ SELECT is(jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->>'newState', '0'
 INSERT INTO addressbooks (id, mailbox_id, name) VALUES
   (59201, (SELECT mb FROM _ab4), 'A4 AB1'), (59202, (SELECT mb FROM _ab4), 'A4 AB2');
 SELECT ok(
-  (jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'created') @> '[59201, 59202]'::jsonb
+  (jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'created') @> '["59201", "59202"]'::jsonb
   AND (jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'destroyed') = '[]'::jsonb,
   'A4 AddressBook: two creates return both ids in created, none destroyed');
 
@@ -302,7 +302,7 @@ INSERT INTO _abs4 VALUES ('s1', jmap_addressbook_changes((SELECT mb FROM _ab4), 
 -- update ab1 only (non-max row)
 UPDATE addressbooks SET name = 'A4 AB1x' WHERE id = 59201;
 SELECT ok(
-  (jmap_addressbook_changes((SELECT mb FROM _ab4), (SELECT st FROM _abs4 WHERE label='s1'))->'updated') = '[59201]'::jsonb
+  (jmap_addressbook_changes((SELECT mb FROM _ab4), (SELECT st FROM _abs4 WHERE label='s1'))->'updated') = '["59201"]'::jsonb
   AND (jmap_addressbook_changes((SELECT mb FROM _ab4), (SELECT st FROM _abs4 WHERE label='s1'))->'created') = '[]'::jsonb,
   'A4 AddressBook: a non-max-row update surfaces precisely');
 
@@ -311,14 +311,14 @@ INSERT INTO _abs4 VALUES ('s2', jmap_addressbook_changes((SELECT mb FROM _ab4), 
 -- destroy ab2
 DELETE FROM addressbooks WHERE id = 59202;
 SELECT ok(
-  (jmap_addressbook_changes((SELECT mb FROM _ab4), (SELECT st FROM _abs4 WHERE label='s2'))->'destroyed') @> '[59202]'::jsonb,
+  (jmap_addressbook_changes((SELECT mb FROM _ab4), (SELECT st FROM _abs4 WHERE label='s2'))->'destroyed') @> '["59202"]'::jsonb,
   'A4 AddressBook: a destroy surfaces in destroyed');
 
 -- from s0: ab2 created+destroyed collapses; ab1 stays created
 SELECT ok(
-  (jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'created') @> '[59201]'::jsonb
-  AND NOT ((jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'created') @> '[59202]'::jsonb)
-  AND NOT ((jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'destroyed') @> '[59202]'::jsonb),
+  (jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'created') @> '["59201"]'::jsonb
+  AND NOT ((jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'created') @> '["59202"]'::jsonb)
+  AND NOT ((jmap_addressbook_changes((SELECT mb FROM _ab4), '0')->'destroyed') @> '["59202"]'::jsonb),
   'A4 AddressBook: created+destroyed in one window collapses to noop (RFC 8620 §5.2)');
 
 -- up-to-date client → empty delta
@@ -354,8 +354,8 @@ INSERT INTO contacts (id, addressbook_id, vcard_uid, display_name) VALUES
 CREATE TEMP TABLE _mgs AS SELECT jmap_contact_changes((SELECT mb FROM _mg), '0')->>'newState' AS s0;
 SELECT contact_merge((SELECT mb FROM _mg), 59401, 59402);
 SELECT ok(
-  (jmap_contact_changes((SELECT mb FROM _mg), (SELECT s0 FROM _mgs))->'destroyed') @> '[59402]'::jsonb
-  AND (jmap_contact_changes((SELECT mb FROM _mg), (SELECT s0 FROM _mgs))->'updated') @> '[59401]'::jsonb,
+  (jmap_contact_changes((SELECT mb FROM _mg), (SELECT s0 FROM _mgs))->'destroyed') @> '["59402"]'::jsonb
+  AND (jmap_contact_changes((SELECT mb FROM _mg), (SELECT s0 FROM _mgs))->'updated') @> '["59401"]'::jsonb,
   'A4 merge: loser destroyed + keeper updated both surface via the row trigger');
 
 -- ── #304: jmap_contact_set_create preserves supplied displayName (FN) ─────────

@@ -210,7 +210,7 @@ impl From<GroupResolveError> for PrincipalError {
 }
 
 // ---------------------------------------------------------------------------
-// Mailbox authority lattice (Gate-aligned with jmap/family/mod.rs:81-104)
+// Mailbox authority lattice for sealed principals
 // ---------------------------------------------------------------------------
 
 /// Stored `mailbox_delegates.permission` values.
@@ -265,18 +265,9 @@ impl MailboxAuthority {
         }
     }
 
-    /// `Gate::Read`: `Owner | full_access | send_as | send_on_behalf | read`.
-    /// `manage_calendar` alone is refused on mail reads.
+    /// `Gate::Read`: mailbox contents require ownership, full access or read.
     pub fn can_read(&self) -> bool {
-        match self {
-            Self::Owner => true,
-            Self::Delegated(set) => {
-                set.contains(&DelegatePermission::FullAccess)
-                    || set.contains(&DelegatePermission::SendAs)
-                    || set.contains(&DelegatePermission::SendOnBehalf)
-                    || set.contains(&DelegatePermission::Read)
-            }
-        }
+        self.has(DelegatePermission::FullAccess) || self.has(DelegatePermission::Read)
     }
 
     /// `Gate::Mutate`: `Owner | full_access` ONLY.
@@ -353,11 +344,12 @@ impl OwnerCapability {
     }
 }
 
-/// Capability proof for `Gate::Read` (`Owner | full_access | send_as | send_on_behalf | read`).
-/// Can open `MailboxTx<ReadOnly>`, never `MailboxTx<ReadWrite>`.
+/// Only `Gate::Read` can open a general mailbox read transaction. Submission
+/// metadata is restricted to specific read-only contracts at the factory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadCapability {
     verified: VerifiedMailbox,
+    submission_metadata_only: bool,
 }
 
 impl ReadCapability {
@@ -367,8 +359,20 @@ impl ReadCapability {
     pub const fn mailbox(&self) -> MailboxId {
         self.verified.mailbox()
     }
-    pub(crate) fn verified(&self) -> &VerifiedMailbox {
-        &self.verified
+    fn verified_for(
+        &self,
+        contract: Option<&SqlContract>,
+    ) -> Result<&VerifiedMailbox, StatementFailure> {
+        // Interactive transactions, raw SQL and audited reads always require content access.
+        let metadata = contract.is_some_and(SubmitCapability::permits_metadata);
+        if !self.submission_metadata_only || metadata {
+            return Ok(&self.verified);
+        }
+        Err(StatementFailure {
+            sqlstate: Some("42501".into()),
+            hint: None,
+            message: "mailbox mail-read grant required".into(),
+        })
     }
 }
 
@@ -429,6 +433,33 @@ impl SubmitCapability {
     }
     pub const fn can_send_as(&self) -> bool {
         self.can_send_as
+    }
+
+    /// Contract IDs are public. Pin the statement as well as the name.
+    pub fn permits_metadata(contract: &SqlContract) -> bool {
+        if contract.scope != setjoin_pg::SqlScope::MailboxReadOnly {
+            return false;
+        }
+        matches!(
+            (contract.id, contract.sql),
+            ("jmap.mailbox_get", "SELECT jmap_mailbox_get($1,$2,$3)::text")
+                | (
+                    "jmap.submission_get",
+                    "SELECT jmap_email_submission_get($1,$2::bigint[])::text"
+                )
+                | (
+                    "jmap.submission_query",
+                    "SELECT jmap_email_submission_query($1,$2::text::jsonb,$3,$4)::text"
+                )
+        )
+    }
+
+    /// Access to Mailbox/get rights and EmailSubmission metadata only.
+    pub fn metadata_read(&self) -> ReadCapability {
+        ReadCapability {
+            verified: self.verified.clone(),
+            submission_metadata_only: true,
+        }
     }
     pub(crate) fn verified(&self) -> &VerifiedMailbox {
         &self.verified
@@ -571,11 +602,12 @@ impl MailboxPrincipal {
         }
     }
 
-    /// `Gate::Read`: requires `Owner | full_access | send_as | send_on_behalf | read`.
+    /// `Gate::Read`: requires `Owner | full_access | read`.
     pub fn require_read(&self) -> Result<ReadCapability, PrincipalError> {
         if self.authority.can_read() {
             Ok(ReadCapability {
                 verified: self.verified_mailbox(),
+                submission_metadata_only: false,
             })
         } else {
             Err(PrincipalError::Forbidden(
@@ -1785,7 +1817,7 @@ SELECT ra.role_group_id, \
         &self,
         cap: &ReadCapability,
     ) -> Result<MailboxTx<ReadOnly>, StatementFailure> {
-        self.pool.begin_mailbox_read(cap.verified()).await
+        self.pool.begin_mailbox_read(cap.verified_for(None)?).await
     }
 
     /// Begin a `REPEATABLE READ` `MailboxTx<ReadOnly>` from a verified [`ReadCapability`].
@@ -1794,7 +1826,7 @@ SELECT ra.role_group_id, \
         cap: &ReadCapability,
     ) -> Result<MailboxTx<ReadOnly>, StatementFailure> {
         self.pool
-            .begin_mailbox_read_repeatable(cap.verified())
+            .begin_mailbox_read_repeatable(cap.verified_for(None)?)
             .await
     }
 
@@ -1806,7 +1838,7 @@ SELECT ra.role_group_id, \
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
         self.pool
-            .run_mailbox_read_pipelined(cap.verified(), sql, params)
+            .run_mailbox_read_pipelined(cap.verified_for(None)?, sql, params)
             .await
     }
 
@@ -1817,8 +1849,9 @@ SELECT ra.role_group_id, \
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StatementFailure> {
+        let verified = cap.verified_for(Some(contract))?;
         self.pool
-            .run_mailbox_read_contract(cap.verified(), contract, values)
+            .run_mailbox_read_contract(verified, contract, values)
             .await
     }
 
@@ -1953,10 +1986,14 @@ SELECT ra.role_group_id, \
     where
         P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
     {
+        let verified = match cap.verified_for(None) {
+            Ok(verified) => verified,
+            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+        };
         self.pool
             .run_mailbox_audited_read_contract_pipelined(
                 envelope,
-                cap.verified(),
+                verified,
                 deadline,
                 contract,
                 values,
@@ -1973,10 +2010,14 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         message_id: i64,
     ) -> CommandOutcome<(), StatementFailure> {
+        let verified = match cap.verified_for(None) {
+            Ok(verified) => verified,
+            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+        };
         let mailbox_id = cap.mailbox().get();
         let actor_user_id = cap.actor().get();
         self.pool
-            .run_mailbox_write(envelope, cap.verified(), deadline, async move |tx| {
+            .run_mailbox_write(envelope, verified, deadline, async move |tx| {
                 tx.execute(
                     "INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id) \
                      VALUES ($1, $2, 'email_decrypt_read', $3)",
@@ -2883,7 +2924,25 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_authority_lattice_matches_jmap_gates() {
+    fn submission_metadata_cannot_open_a_general_read() -> Result<(), PrincipalError> {
+        use DelegatePermission::{Read, SendAs, SendOnBehalf};
+
+        for grant in [SendAs, SendOnBehalf] {
+            let sender = principal_with(MailboxAuthority::Delegated([grant].into()));
+            let metadata = sender.require_submit()?.metadata_read();
+            assert!(metadata.verified_for(None).is_err());
+            assert_eq!(metadata.actor(), sender.actor());
+            assert_eq!(metadata.mailbox(), sender.mailbox());
+
+            let reader = principal_with(MailboxAuthority::Delegated([grant, Read].into()));
+            assert!(reader.require_read()?.verified_for(None).is_ok());
+            assert!(reader.require_submit().is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mailbox_authority_separates_content_submission_and_collaboration() {
         let owner = principal_with(MailboxAuthority::Owner);
         assert!(owner.require_owner().is_ok());
         assert!(owner.require_read().is_ok());
@@ -2908,7 +2967,7 @@ mod tests {
             DelegatePermission::SendAs,
         ])));
         assert!(send_as.require_owner().is_err());
-        assert!(send_as.require_read().is_ok());
+        assert!(send_as.require_read().is_err());
         assert!(send_as.require_mutate().is_err());
         assert!(send_as.require_collaborate().is_ok());
         assert!(send_as.require_submit().unwrap().can_send_as());
@@ -2919,7 +2978,7 @@ mod tests {
             DelegatePermission::SendOnBehalf,
         ])));
         assert!(send_on_behalf.require_owner().is_err());
-        assert!(send_on_behalf.require_read().is_ok());
+        assert!(send_on_behalf.require_read().is_err());
         assert!(send_on_behalf.require_mutate().is_err());
         assert!(send_on_behalf.require_collaborate().is_ok());
         assert!(!send_on_behalf.require_submit().unwrap().can_send_as());
@@ -2930,6 +2989,7 @@ mod tests {
             DelegatePermission::FullAccess,
             DelegatePermission::SendOnBehalf,
         ])));
+        assert!(full_on_behalf.require_read().is_ok());
         assert!(full_on_behalf
             .require_submit()
             .is_ok_and(|cap| !cap.can_send_as()));

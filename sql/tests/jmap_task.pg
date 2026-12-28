@@ -366,7 +366,7 @@ INSERT INTO tasks (id, mailbox_id, title) VALUES
   (59001, (SELECT mb FROM _a4), 'A4 T1'), (59002, (SELECT mb FROM _a4), 'A4 T2');
 
 SELECT ok(
-  (jmap_task_changes((SELECT mb FROM _a4), '0')->'created') @> '[59001, 59002]'::jsonb
+  (jmap_task_changes((SELECT mb FROM _a4), '0')->'created') @> '["59001", "59002"]'::jsonb
   AND (jmap_task_changes((SELECT mb FROM _a4), '0')->'destroyed') = '[]'::jsonb,
   'A4 Task: two creates return both ids in created, none destroyed');
 
@@ -377,7 +377,7 @@ INSERT INTO _a4s VALUES ('s1', jmap_task_changes((SELECT mb FROM _a4), '0')->>'n
 -- asserts the F2 fix.
 UPDATE tasks SET title = 'A4 T1x' WHERE id = 59001;
 SELECT ok(
-  (jmap_task_changes((SELECT mb FROM _a4), (SELECT st FROM _a4s WHERE label='s1'))->'updated') = '[59001]'::jsonb
+  (jmap_task_changes((SELECT mb FROM _a4), (SELECT st FROM _a4s WHERE label='s1'))->'updated') = '["59001"]'::jsonb
   AND (jmap_task_changes((SELECT mb FROM _a4), (SELECT st FROM _a4s WHERE label='s1'))->'created') = '[]'::jsonb,
   'A4 Task: a non-max-row update surfaces precisely (MAX-token stuck-bug fixed)');
 
@@ -386,14 +386,14 @@ INSERT INTO _a4s VALUES ('s2', jmap_task_changes((SELECT mb FROM _a4), '0')->>'n
 -- destroy t2 (AFTER DELETE → 'destroyed')
 DELETE FROM tasks WHERE id = 59002;
 SELECT ok(
-  (jmap_task_changes((SELECT mb FROM _a4), (SELECT st FROM _a4s WHERE label='s2'))->'destroyed') @> '[59002]'::jsonb,
+  (jmap_task_changes((SELECT mb FROM _a4), (SELECT st FROM _a4s WHERE label='s2'))->'destroyed') @> '["59002"]'::jsonb,
   'A4 Task: a destroy surfaces in destroyed (no ghost row)');
 
 -- from s0, t2 was created AND destroyed in-window → collapses to noop; t1 stays created
 SELECT ok(
-  (jmap_task_changes((SELECT mb FROM _a4), '0')->'created') @> '[59001]'::jsonb
-  AND NOT ((jmap_task_changes((SELECT mb FROM _a4), '0')->'created') @> '[59002]'::jsonb)
-  AND NOT ((jmap_task_changes((SELECT mb FROM _a4), '0')->'destroyed') @> '[59002]'::jsonb),
+  (jmap_task_changes((SELECT mb FROM _a4), '0')->'created') @> '["59001"]'::jsonb
+  AND NOT ((jmap_task_changes((SELECT mb FROM _a4), '0')->'created') @> '["59002"]'::jsonb)
+  AND NOT ((jmap_task_changes((SELECT mb FROM _a4), '0')->'destroyed') @> '["59002"]'::jsonb),
   'A4 Task: created+destroyed in one window collapses to noop (RFC 8620 §5.2)');
 
 -- an up-to-date client (since==current) gets an empty delta, NOT BZ011

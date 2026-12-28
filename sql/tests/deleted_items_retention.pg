@@ -3,7 +3,7 @@
 -- All boundaries are relative to the transaction's single, fixed now().
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
-SELECT plan(48);
+SELECT plan(52);
 
 DO $$
 BEGIN
@@ -341,6 +341,27 @@ DROP TRIGGER ret922_hint ON orphaned_message_blobs;
 DROP FUNCTION ret922_fail_hint();
 SELECT is(purge_deleted_messages(), 2, 'retry after fault removal counts only real deletions');
 SELECT is(purge_deleted_messages(), 0, 'the successful retry is idempotent');
+
+-- A PST body that will not compress into a B-tree key must never reach the
+-- orphan queue. Short inline bodies catch accidental size-only filtering.
+SELECT string_agg(encode(sha256(int4send(n)), 'hex'), '' ORDER BY n) AS body
+FROM generate_series(1, 256) AS series(n) \gset
+SELECT pg_temp.queue_example('two', 'inline-lf', now() - interval '3 days',
+                             E'Subject: ret922-lf\n\n' || :'body');
+SELECT pg_temp.queue_example('two', 'inline-cr', now() - interval '3 days',
+                             E'Subject: ret922-cr\r\rshort');
+SELECT pg_temp.queue_example('two', 'object', now() - interval '3 days');
+SELECT is(purge_deleted_messages(), 3, 'scheduled purge counts both MIME rows and the object');
+SELECT is((SELECT array_agg(raw_ref) FROM orphaned_message_blobs
+           WHERE raw_ref = 'ret922-object' OR raw_ref LIKE 'Subject: ret922-%'),
+          ARRAY['ret922-object'], 'scheduled purge queues only the object');
+
+SELECT pg_temp.queue_example('two', 'manual-cr', now(), E'Subject: ret922-manual\r\r' || :'body') AS cr,
+       pg_temp.queue_example('two', 'manual-lf', now(), E'Subject: ret922-manual\n\nshort') AS lf \gset
+SELECT is(jsonb_array_length(jmap_email_purge(:scope_mailbox, ARRAY[:cr,:lf]::bigint[])->'purged'),
+          2, 'manual purge succeeds for both inline messages');
+SELECT ok(NOT EXISTS (SELECT FROM orphaned_message_blobs WHERE raw_ref LIKE 'Subject: ret922-%'),
+          'manual purge never queues inline MIME');
 
 -- More than one full batch of older held messages precedes the eligible rows.
 -- The first eligible ID is younger than its siblings, whose timestamps tie.

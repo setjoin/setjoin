@@ -13,7 +13,7 @@ BEGIN
       AND (mb.user_id = p_user_id OR EXISTS (
         SELECT 1 FROM public.mailbox_delegates md
         WHERE md.mailbox_id = mb.id AND md.user_id = p_user_id
-          AND md.permission IN ('read','send_as','send_on_behalf','full_access')
+          AND md.permission IN ('read', 'full_access')
       ))
   );
 END;
