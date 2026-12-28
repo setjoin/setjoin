@@ -230,6 +230,15 @@ credentials retain their existing contracts. The populated approval-list HTTP
 oracle and Office `put_file_acl_mode` exercise this through the constrained app
 credential with distinct actor and mailbox IDs.
 
+For ActiveSync, [authz](../authz/DOX.md) alone can call
+`MailboxTx<ReadWrite>::bind_eas_device` with its mint witness. On the
+`setjoin_app` transaction the fixed statement checks enabled primary ownership,
+tenant, device row and signed fingerprint under RLS. It sets
+`app.current_device_id` from that row once, transaction-locally. Missing
+matches and an existing setting refuse the binding. Caller SQL still cannot
+set GUCs. Verify commit and rollback on a single connection with
+`setjoind` suite_misc filter `ex13_12_13_eas_sync_push_pg_e2e::owner_provision`.
+
 ## Business error projection (#269)
 
 Treat `StatementFailure.message` and its optional `hint` as untrusted.

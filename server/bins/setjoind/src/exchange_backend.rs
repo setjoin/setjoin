@@ -391,6 +391,9 @@ macro_rules! owner_write {
     };
 }
 
+#[cfg(feature = "route-tests")]
+pub mod eas_provision;
+
 impl Session {
     fn binding(&self, principal: &MailboxPrincipal) -> Option<AuthorityKey> {
         let actor = self.evidence.actor();

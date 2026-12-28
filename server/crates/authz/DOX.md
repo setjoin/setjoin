@@ -86,6 +86,14 @@ state keeps its DB round trip. `AuthContext::auth_time()` is the signed `auth_ti
 claim (Go's `SessionAuthTime`, #292), `None` when unsigned. `Authorized::device_id()` is the signed
 `device.id` fingerprint (Go's `Claims.Device.ID`, #307), empty without a device claim.
 
+For the unmounted [ActiveSync Provision command](../../bins/setjoind/src/exchange_backend/eas_provision.rs),
+`GateAdmission::bind_eas_device` requires an HTTP bearer admission for the
+same actor, generation and primary mailbox as the write transaction. It
+refuses guests, blocked or limited sessions, impersonation and agent grants.
+Only authz can pass the mint witness and signed fingerprint to the
+[transaction binding](../pg/DOX.md#authenticated-user-scope). The host still
+checks the current session and independent enrollment before commit and delivery.
+
 ## Stored password formats (#342)
 
 `password::verify` dispatches stored bcrypt and `$sm3$` formats.

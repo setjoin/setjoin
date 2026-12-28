@@ -640,6 +640,45 @@ impl GateAdmission {
         &self.device_id
     }
 
+    /// Bind one independently enrolled ActiveSync device to its owner's
+    /// mailbox transaction. The signed device claim is a fingerprint. Only
+    /// the matching owner row may supply the database device identifier.
+    pub async fn bind_eas_device(
+        &self,
+        tx: &mut setjoin_pg::MailboxTx<setjoin_pg::ReadWrite>,
+        tenant: i64,
+        device: i64,
+    ) -> Result<bool, StatementFailure> {
+        use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
+
+        if self.surface != ProtocolSurface::Http
+            || self.auth_kind != AuthKind::JwtBearer
+            || self.is_guest
+            || self.limited_web
+            || self.mailbox_blocked
+            || self.impersonator.is_some()
+            || self.agent.is_some()
+            || self.primary_mailbox != Some(tx.mailbox())
+            || self.actor != tx.actor()
+            || self.device_id.trim().is_empty()
+        {
+            return Ok(false);
+        }
+        let key = AuthorityKey {
+            actor: self.actor,
+            scope: ResourceScope::Mailbox(tx.mailbox()),
+            generation: self.generation,
+        };
+        tx.bind_eas_device(
+            setjoin_pg_mint::AUTHORITY,
+            key,
+            tenant,
+            device,
+            &self.device_id,
+        )
+        .await
+    }
+
     pub const fn impersonator(&self) -> Option<ActorId> {
         self.impersonator
     }

@@ -908,11 +908,61 @@ impl MailboxTx<ReadWrite> {
         Ok(())
     }
 
-    async fn run_rw_stmt(
+    /// Bind the device for one authenticated EAS owner command. The authz
+    /// witness supplies the signed fingerprint. Only a matching devices row
+    /// can supply the value, once, under the existing mailbox transaction.
+    #[cfg(feature = "mint")]
+    pub async fn bind_eas_device(
         &mut self,
-        sql: &str,
-        params: &[Param<'_>],
-    ) -> Result<(Vec<Row>, u64), StatementFailure> {
+        _authority: setjoin_pg_mint::MintAuthority,
+        key: AuthorityKey,
+        tenant: i64,
+        device: i64,
+        fingerprint: &str,
+    ) -> Result<bool, StatementFailure> {
+        self.check_rw_authority()?;
+        if self.principal.authority() != key
+            || self.principal.agent_grant_id().is_some()
+            || tenant <= 0
+            || device <= 0
+            || fingerprint.is_empty()
+        {
+            return Ok(false);
+        }
+        let rows = self
+            .lease
+            .client()
+            .query_typed(
+                "SELECT pg_catalog.set_config('app.current_device_id', d.id::text, true)
+                   FROM public.devices d
+                   JOIN public.mailboxes m ON m.user_id = d.user_id
+                   JOIN public.users u ON u.id = m.user_id AND u.domain_id = m.domain_id
+                  WHERE d.user_id = $1 AND m.id = $2 AND m.domain_id = $3
+                    AND d.id = $4 AND d.fingerprint = $5
+                    AND u.enabled AND m.enabled AND m.is_primary
+                    AND current_user = 'setjoin_app' AND session_user = current_user
+                    AND pg_catalog.row_security_active('public.devices')
+                    AND pg_catalog.row_security_active('public.mailboxes')
+                    AND pg_catalog.current_setting('app.current_user_id',true) = $1::text
+                    AND pg_catalog.current_setting('app.current_mailbox_id',true) = $2::text
+                    AND pg_catalog.current_setting('app.current_tenant_id',true) = $3::text
+                    AND NULLIF(pg_catalog.current_setting('app.current_agent_grant_id',true),'') IS NULL
+                    AND NULLIF(pg_catalog.current_setting('app.current_impersonator_id',true),'') IS NULL
+                    AND NULLIF(pg_catalog.current_setting('app.current_device_id',true),'') IS NULL",
+                &[
+                    (&self.actor().get(), Type::INT8),
+                    (&self.mailbox().get(), Type::INT8),
+                    (&tenant, Type::INT8),
+                    (&device, Type::INT8),
+                    (&fingerprint, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|err| self.rw_failure(InteractiveStmtError::Driver(err)))?;
+        Ok(rows.len() == 1)
+    }
+
+    fn check_rw_authority(&mut self) -> Result<(), StatementFailure> {
         if let Some(prior) = &self.failure {
             return Err(match prior {
                 TxFailure::Statement(f) => f.clone(),
@@ -927,21 +977,31 @@ impl MailboxTx<ReadWrite> {
                 return Err(StatementFailure::refused("authority check failed"));
             }
         }
-        match run_interactive_statement(&self.lease, sql, params, false).await {
-            Ok(v) => Ok(v),
-            Err(err) => {
-                if err.is_transport_loss() || self.lease.is_closed() {
-                    if let Some(lc) = self.lifecycle.as_mut() {
-                        lc.connection_lost();
-                    }
-                }
-                let f = err.into_failure();
-                if self.failure.is_none() {
-                    self.failure = Some(TxFailure::Statement(f.clone()));
-                }
-                Err(f)
+        Ok(())
+    }
+
+    fn rw_failure(&mut self, err: InteractiveStmtError) -> StatementFailure {
+        if err.is_transport_loss() || self.lease.is_closed() {
+            if let Some(lc) = self.lifecycle.as_mut() {
+                lc.connection_lost();
             }
         }
+        let failure = err.into_failure();
+        if self.failure.is_none() {
+            self.failure = Some(TxFailure::Statement(failure.clone()));
+        }
+        failure
+    }
+
+    async fn run_rw_stmt(
+        &mut self,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> Result<(Vec<Row>, u64), StatementFailure> {
+        self.check_rw_authority()?;
+        run_interactive_statement(&self.lease, sql, params, false)
+            .await
+            .map_err(|err| self.rw_failure(err))
     }
 
     async fn finish_rw<T, E>(
