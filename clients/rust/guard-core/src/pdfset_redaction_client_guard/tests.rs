@@ -1,0 +1,301 @@
+use super::*;
+use Pdf::{Blocked, SafeEditable, VerifiedSigned};
+
+const SIGNED: &[u8] =
+    b"%PDF-2.0\r\n/Type/Sig /Contents <FF01>\r\n%%EOF\r\n/Prev 17 /Type/Sig\n%%EOF\n\0";
+const SOURCE: &[u8] = b"%PDF-1.7\n2 0 obj (orchid) endobj\n8 0 obj (iris) endobj\n%%EOF\n";
+const COPY: &[u8] = b"%PDF-1.7\n4 0 obj (public) endobj\n%%EOF\n";
+const TARGETS: &[Target<'static>] = &[
+    Target {
+        object: 2,
+        probe: b"orchid",
+    },
+    Target {
+        object: 8,
+        probe: b"iris",
+    },
+];
+
+fn clean_audit() -> RedactionAudit<'static> {
+    RedactionAudit {
+        source_sha256: sha256(SOURCE),
+        copy_sha256: sha256(COPY),
+        passed: true,
+        true_burn: true,
+        revision_count: 1,
+        faux_redaction_count: 0,
+        recoverable_text_count: 0,
+        burned: TARGETS,
+        extracted_text: "public",
+        decoded_objects: b"(public)",
+    }
+}
+
+fn release(audit: &RedactionAudit<'_>) -> Result<&'static [u8], Denial> {
+    verify_redacted_copy(
+        SafeEditable(SOURCE),
+        SafeEditable(COPY),
+        TARGETS,
+        Some(audit),
+    )
+}
+
+#[test]
+fn outer_envelope_returns_the_exact_authenticated_buffer() {
+    let opened = SIGNED.to_vec();
+    let result = verify_outer_envelope(VerifiedSigned(SIGNED), Some(&opened));
+    assert!(result.is_ok_and(|bytes| std::ptr::eq(bytes, opened.as_slice())));
+    assert_eq!(
+        verify_outer_envelope(VerifiedSigned(SIGNED), None),
+        Err(Denial::UnverifiedEnvelope)
+    );
+    for denied in [Blocked, SafeEditable(SOURCE)] {
+        assert_eq!(
+            verify_outer_envelope(denied, Some(SOURCE)),
+            Err(Denial::InvalidPdf)
+        );
+    }
+}
+
+#[test]
+fn any_changed_byte_truncation_or_append_breaks_the_envelope() {
+    let check = |bytes: &[u8]| {
+        assert_eq!(
+            verify_outer_envelope(VerifiedSigned(SIGNED), Some(bytes)),
+            Err(Denial::SignedBytesChanged)
+        );
+    };
+    for i in 0..SIGNED.len() {
+        let mut changed = SIGNED.to_vec();
+        changed[i] ^= 1;
+        check(&changed);
+        check(&SIGNED[..i]);
+    }
+    check(&[SIGNED, b"\n"].concat());
+}
+
+#[test]
+fn malformed_pdf_framing_blocks_even_matching_evidence() {
+    let bad: &[&[u8]] = &[
+        b"",
+        b"%%EOF",
+        b"%PDF-",
+        b"%PDF-1.7",
+        b"%PDF-1.8\n%%EOF",
+        b"%PDF-2.00\n%%EOF",
+        b"%%EOF\n%PDF-1.7\n",
+    ];
+    for &bytes in bad {
+        assert_eq!(
+            verify_outer_envelope(VerifiedSigned(bytes), Some(bytes)),
+            Err(Denial::InvalidPdf)
+        );
+        let audit = RedactionAudit {
+            copy_sha256: sha256(bytes),
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(SOURCE),
+                SafeEditable(bytes),
+                TARGETS,
+                Some(&audit)
+            ),
+            Err(Denial::InvalidPdf)
+        );
+    }
+}
+
+#[test]
+fn only_an_unsigned_copy_can_pass_the_redaction_gate() {
+    let audit = clean_audit();
+    assert_eq!(
+        hex::encode(audit.copy_sha256),
+        "2a41f03f7a51d04060f764dda0a3be0a0c9558e897d4af60c4f3e592e836e479"
+    );
+    assert_eq!(release(&audit), Ok(COPY));
+    for denied in [Blocked, VerifiedSigned(SIGNED)] {
+        assert_eq!(
+            verify_redacted_copy(denied, SafeEditable(COPY), TARGETS, Some(&audit)),
+            Err(Denial::InvalidPdf)
+        );
+        assert_eq!(
+            verify_redacted_copy(SafeEditable(SOURCE), denied, TARGETS, Some(&audit)),
+            Err(Denial::InvalidPdf)
+        );
+    }
+}
+
+#[test]
+fn audit_must_pass_and_match_both_complete_files() {
+    let audit = clean_audit();
+    let source = SafeEditable(SOURCE);
+    let copy = SafeEditable(COPY);
+    assert_eq!(
+        verify_redacted_copy(source, copy, TARGETS, None),
+        Err(Denial::MissingAudit)
+    );
+    assert_eq!(
+        release(&RedactionAudit {
+            passed: false,
+            ..clean_audit()
+        }),
+        Err(Denial::AuditMismatch)
+    );
+    let changed_source = [SOURCE, b" "].concat();
+    let changed_copy = [COPY, b" "].concat();
+    for (input, output) in [
+        (SafeEditable(&changed_source), copy),
+        (source, SafeEditable(&changed_copy)),
+    ] {
+        assert_eq!(
+            verify_redacted_copy(input, output, TARGETS, Some(&audit)),
+            Err(Denial::AuditMismatch)
+        );
+    }
+}
+
+#[test]
+fn passed_verdict_never_overrides_overlay_or_nonzero_counts() {
+    assert_eq!(
+        release(&RedactionAudit {
+            true_burn: false,
+            ..clean_audit()
+        }),
+        Err(Denial::FauxRedaction)
+    );
+    for count in [1, u64::MAX] {
+        let mut audit = clean_audit();
+        audit.faux_redaction_count = count;
+        assert_eq!(release(&audit), Err(Denial::FauxRedaction));
+        audit.faux_redaction_count = 0;
+        audit.recoverable_text_count = count;
+        assert_eq!(release(&audit), Err(Denial::RecoverableText));
+    }
+}
+
+#[test]
+fn unchanged_or_incremental_output_is_never_a_burn() {
+    for revision_count in [0, 2, u32::MAX] {
+        assert_eq!(
+            release(&RedactionAudit {
+                revision_count,
+                ..clean_audit()
+            }),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+    let appended = [SOURCE, b"/Prev 7\n%%EOF"].concat();
+    for bytes in [SOURCE, appended.as_slice()] {
+        let audit = RedactionAudit {
+            copy_sha256: sha256(bytes),
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(SOURCE),
+                SafeEditable(bytes),
+                TARGETS,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
+fn every_channel_can_contradict_zero_recoverable_text() {
+    let mut audit = clean_audit();
+    audit.extracted_text = "public iris";
+    assert_eq!(release(&audit), Err(Denial::RecoverableText));
+    audit.extracted_text = "";
+    audit.decoded_objects = b"\0orchid\xff";
+    assert_eq!(release(&audit), Err(Denial::RecoverableText));
+    audit.decoded_objects = b"";
+    assert_eq!(release(&audit), Ok(COPY));
+    let overlay = b"%PDF-1.7\n(iris) Tj 0 0 10 10 re f\n%%EOF";
+    audit.copy_sha256 = sha256(overlay);
+    assert_eq!(
+        verify_redacted_copy(
+            SafeEditable(SOURCE),
+            SafeEditable(overlay),
+            TARGETS,
+            Some(&audit)
+        ),
+        Err(Denial::RecoverableText)
+    );
+}
+
+#[test]
+fn missing_or_substituted_burns_block_release() {
+    let mut audit = clean_audit();
+    audit.burned = &TARGETS[..1];
+    assert_eq!(release(&audit), Err(Denial::IncompleteBurn));
+    let substituted = [
+        TARGETS[0],
+        Target {
+            object: 8,
+            probe: b"other",
+        },
+    ];
+    assert_eq!(
+        release(&RedactionAudit {
+            burned: &substituted,
+            ..clean_audit()
+        }),
+        Err(Denial::IncompleteBurn)
+    );
+}
+
+#[test]
+fn ambiguous_or_oversized_plans_fail_even_when_the_audit_agrees() {
+    let oversized = vec![TARGETS[0]; MAX_TARGETS + 1];
+    let invalid: &[&[Target<'_>]] = &[
+        &[],
+        &[Target {
+            object: 0,
+            probe: b"iris",
+        }],
+        &[Target {
+            object: 8,
+            probe: b"",
+        }],
+        &[Target {
+            object: 8,
+            probe: &[1; MAX_PROBE_BYTES + 1],
+        }],
+        &[TARGETS[0], TARGETS[0]],
+        &[TARGETS[1], TARGETS[0]],
+        &oversized,
+    ];
+    for &targets in invalid {
+        let audit = RedactionAudit {
+            burned: targets,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(SOURCE),
+                SafeEditable(COPY),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
+fn scan_budget_is_shared_and_never_wraps() {
+    let mut budget = 6;
+    assert_eq!(
+        check_probe(b"aaaa", b"ab", &mut budget),
+        Err(Denial::ScanLimit)
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(check_probe(b"x", b"x", &mut budget), Err(Denial::ScanLimit));
+    assert_eq!(
+        check_probe(b"x", b"", &mut budget),
+        Err(Denial::IncompleteBurn)
+    );
+}
