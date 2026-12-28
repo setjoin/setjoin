@@ -93,6 +93,14 @@ and returns `PendingSync` locally on success. Verify download ordering in the
 adapter tests and upload ordering and revocation in
 [`mapi_http_e2e`](tests/mapi_http_e2e.rs).
 
+## MAPI store, ICS and directory admission (#1555, #1557, #1558)
+
+The unmounted [guard](src/mapi_nspi_oab_admission.rs) checks the live transport
+grant and tenant, company and mailbox before store access or ICS download.
+It compares the checkpoint with the saved stream floor. Only NSPI unavailability
+allows independently authorized OAB planning. The host verifies downloads and
+rechecks access before delivery.
+
 ## Exchange requests
 
 Both EWS entry points use the [wire operation table](../http-wire/DOX.md#ews-soap-dispatch).
