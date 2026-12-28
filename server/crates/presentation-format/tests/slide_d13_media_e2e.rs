@@ -286,10 +286,19 @@ fn rejected_bindings_count_toward_the_deck_limit_even_when_parts_are_shared() {
     let blocked = inspect(&bytes);
     assert_eq!(
         blocked.diagnostics(),
-        &[MediaDiagnostic {
-            id: None,
-            error: MediaError::TooManyItems,
-        }]
+        &[
+            MediaDiagnostic {
+                id: Some(MediaId {
+                    object: ObjectId(7),
+                    ..AUDIO
+                }),
+                error: MediaError::InvalidTrim,
+            },
+            MediaDiagnostic {
+                id: None,
+                error: MediaError::TooManyItems,
+            },
+        ]
     );
     assert!(blocked.slides().is_empty());
     assert!(blocked.clips().is_empty());
