@@ -33,6 +33,7 @@ pub mod office_js_caps;
 pub mod office_js_sample;
 pub mod office_offline_journal;
 pub mod offline;
+pub mod ooxml_roundtrip;
 pub mod pdf_envelope_encryption;
 pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;

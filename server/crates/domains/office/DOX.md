@@ -3,6 +3,7 @@
 The Office domain uses foundation crates and three pure format libraries for
 [DOCX](#native-docx-version-handoff-1066), [XLSX](#pinned-xlsx-handoff-1067)
 and [PPTX](#pptx-version-handoff-1068) version handoffs.
+[Stage B](src/ooxml_roundtrip.rs) checks no-edit part fidelity in memory for #993, #994 and #996.
 All three formats take the same transaction advisory lock per Drive space
 before registering chunks. This orders saves across files so two writers
 cannot both hold a shared space lock while upgrading it to charge quota.
