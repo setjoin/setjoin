@@ -17,13 +17,17 @@
 
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
-	function edit(initial: GridPivotConfig) {
-		const draft = $state({ ...initial });
-		return draft;
-	}
-
 	// A replaced configuration starts a new edit. A refreshed workbook revalidates the draft.
-	const draft = $derived(edit(config));
+	let draft = $state<GridPivotConfig>({
+		source: '', output: '', row: '', column: '', grouping: 'none',
+		filter: '', value: '', aggregation: 'SUM', chartValues: '', chartCategories: ''
+	});
+	let lastConfig: GridPivotConfig | undefined;
+	$effect.pre(() => {
+		if (config === lastConfig) return;
+		lastConfig = config;
+		draft = { ...config };
+	});
 	const result = $derived(validateGridPivot(workbook, draft));
 	let submission = $state.raw<{
 		result: ValidationResult;
