@@ -76,7 +76,7 @@ Unsynchronized hypervisor rollback of a database VM is unsupported. Use
 `mailctl backup` and `mailctl restore` or PostgreSQL WAL/PITR with matching
 blobs, keys and configuration. Rehearse on an isolated target.
 `Recovery point created` records creation. `Restore proven` requires the rehearsal evidence.
-`Platform snapshot` records an operator attestation.
+`Platform snapshot` identifies the operator attestation or exact provider observation.
 
 `recovery::verify_for_context(store, keys, expected, now)` returns a
 `VerifiedSet` only after authenticating the ordered v2 HMAC envelope at
@@ -99,6 +99,34 @@ standalone CLI and locked schema job share this verifier. Unit tests in
 `recovery.py` restores the exported dump and tests separately generated recovery
 sets without database credentials or PostgreSQL executables on the verification
 path. Verify that no refusal registers evidence.
+
+### ARCH-042 restore drill guard (Stage B)
+
+`restore_drill_guard` is a library preflight. The host supplies the live
+authenticated actor with unconfined global `system.upgrade` authority, the
+current tenant, owner and generation, and the verified registration from
+trusted state. Keep these inputs independent of submitted evidence. The
+guard performs no writes and does not change CLI or package behavior.
+
+Pair the exact registered UUID, source context and lowercase SHA-256 digest
+with the `VerifiedSet` in `RegisteredPoint`. Call
+`authorize_destructive_upgrade` with a fresh trusted clock under the upgrade
+lock before stopping services. Missing evidence blocks the upgrade. Only
+the application's creation time and signed expiry govern freshness.
+
+`RegisteredPoint::status` reports historical evidence. Only a committed
+[isolated rehearsal](../../../docs/guides/RESTORE_REHEARSAL.md) for that
+scope, set and digest can establish restore proof. Supply observed cluster
+identifiers, counts and every target check. Proofs older than 90 days carry
+a stale warning. No proof refreshes a recovery point.
+
+`PlatformSnapshot::status` reports operator attestation alone unless a
+trusted adapter independently returns the same scope, provider, resource,
+snapshot ID and capture time. Conflicting observations fail closed. Neither
+snapshot label grants application recovery or upgrade authority.
+
+The tests in `src/restore_drill_guard/tests.rs` use the signed recovery
+fixture and cover clock boundaries, scope, substitution and isolation.
 
 ## Worker providers
 

@@ -56,12 +56,12 @@ pub struct Envelope {
 pub fn time(t: jiff::Timestamp) -> String {
     t.to_string()
 }
-fn digest_shape(s: &str) -> bool {
+pub(crate) fn digest_shape(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn stable(s: &str) -> bool {
+pub(crate) fn stable(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -562,4 +562,4 @@ pub async fn verify_for_context(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
