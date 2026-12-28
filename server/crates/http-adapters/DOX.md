@@ -51,17 +51,47 @@ Verify listener behavior through `setjoind` integration suites, including `suite
 
 ## MAPI ICS admission
 
-The unmounted [ICS adapter](src/mapi_ics_sync_adapter.rs) (#1557) defaults
-off. The host authorizes the tenant and folder, supplies a sealed mailbox
-principal and serializes each [checkpoint](../http-wire/DOX.md#mapi-ics-checkpoints)
-through delivery. An empty OST batch requires `require_read()`. Any edit or
-delete requires `require_mutate()` (owner or `full_access`). Read-only and
-send-only delegates receive 403 before the adapter reads the request body
-when they submit changes. Keep the original OST payloads and supply the offline
-base key plus independent saved and current item keys. The first conflict
-in batch order returns 409 with a local `ConflictDetected` error identifying
-the item and reason. Retain both versions for resolution. Reset and watermark
-errors also withhold `PendingSync`. Persist a successor only after delivery.
+[`MapiDispatchService::dispatch_ics`](src/mapi_dispatch.rs) (#1557) handles a
+server-local [checkpoint](../http-wire/DOX.md#mapi-ics-checkpoints) POST.
+It is unmounted and defaults off. The host authenticates a single credential
+and supplies the transport session, sealed mailbox principal and `SyncBatch`
+(authorized folder, configuration, page limit and offline changes). The
+[ICS adapter](src/mapi_ics_sync_adapter.rs) binds the tenant, mailbox, folder
+and configuration to the actor, generation, impersonator and grant in
+`SyncStream`. A zero generation or `Refusal::Revoked` revokes the session,
+evicts its handles and returns 403.
+
+`IcsHost` serializes each stream across transports through commit and delivery.
+Load the independent durable floor and fresh authority, check the submitted
+checkpoint against that floor and supply a bounded page with the latest
+pre-upload state of every OST target. Recheck live access at delivery.
+
+- Downloads require `require_read()`. Deliver the delta before saving the
+  checkpoint. An unchanged final page needs neither step. Downloads never push.
+- Edits and deletes require `require_mutate()` (owner or `full_access`) before
+  reading the body. `OstUpload` carries that capability and the changes. Keep
+  the original payloads. Compare offline base keys with independent saved and
+  current keys even when the remote page is unchanged. The first conflict in
+  batch order returns 409 with a local `ConflictDetected` item and reason.
+  Retain both versions for resolution.
+- In `IcsHost::compare_and_swap`, recheck authority, the full floor and item
+  keys in the write transaction. Apply the batch and call `SyncCommit::prepare`
+  before saving the resulting checkpoint in that transaction. Reserve page
+  capacity for the upload. Deleted IDs must leave IdsetGiven and enter the
+  retired set. Return the committed `PendingSync` with the entire delta from
+  the floor. Only committed mutations wake live registrations with
+  `ObjectModified` and `Properties::TooMany`. Then deliver the committed delta.
+  If delivery fails, retain the committed result for recovery without
+  reapplying the upload.
+
+Success returns 204 with a local `SyncReceipt` containing checkpoint bytes and
+the `more` flag. Failures withhold the receipt. `HostError::Revoked` maps to
+`Refusal::Revoked`, `HostError::Unavailable` (including an unknown commit
+outcome) to 503 and `HostError::Sync` to the typed checkpoint or conflict
+error. The standalone `MapiIcsSyncAdapter::handle` only previews a transition
+and returns `PendingSync` locally on success. Verify download ordering in the
+adapter tests and upload ordering and revocation in
+[`mapi_http_e2e`](tests/mapi_http_e2e.rs).
 
 ## Exchange requests
 
