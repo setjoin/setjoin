@@ -1,5 +1,21 @@
 import type { RuleConditionGroup, RuleConditionNode, RuleConditionProgram, RuleReplayResult } from '$lib/api/rules';
 
+// Check every branch, including ones the matcher could short-circuit. Whitespace
+// inside a nonblank string (especially a regex) must reach the server unchanged.
+export function completeOperands(program: RuleConditionProgram | null): boolean {
+	function complete(node: RuleConditionNode, depth: number): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if ('conditions' in node) {
+			return depth <= 8 && Array.isArray(node.conditions)
+				&& node.conditions.every(child => complete(child, depth + 1));
+		}
+		if (node.op === 'is_true') return true;
+		return typeof node.value === 'string' ? node.value.trim().length > 0
+			: typeof node.value === 'number' || typeof node.value === 'boolean';
+	}
+	return Array.isArray(program) ? program.every(node => complete(node, 1)) : !!program && complete(program, 1);
+}
+
 export function isException(node: RuleConditionNode): boolean {
 	if (!node || typeof node !== 'object' || !('conditions' in node)
 		|| node.operator !== 'NOT' || !Array.isArray(node.conditions)

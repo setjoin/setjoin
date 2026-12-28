@@ -2685,13 +2685,22 @@ verify live persistence or delivery.
 
 #### Personal rule preview
 
-`RulePreview.svelte` debounces complete action settings by 250 ms while
+`RulePreview.svelte` debounces complete conditions and actions by 250 ms while
 creating, editing and reviewing an existing rule for a sweep. Abort pending
 requests on later edits, dismissal or an authentication change. Show the
-result or a retryable error before allowing Save or Apply. Warnings and failed
+result or a retryable error for the current program before allowing Save or
+Apply. A previous result cannot authorize a changed draft. Warnings and failed
 checks remain advisory. Replace a rejected draft only after a confirmed
 write. A lost response leaves edits visible until Cancel reloads the list.
 A failed list read disables writes and provides Retry.
+
+Every comparison except `is_true` needs a value. Reject missing and whitespace-only
+operands across all branches before preview or save. Preserve significant spaces,
+numeric zero and boolean values. A rule with a blank operand can still be disabled
+or deleted with confirmation. It cannot be enabled, swept or recreated with Undo.
+Removing the last condition requires an explicit **All mail** choice before preview
+or save, including when a sweep edit removes the sole protected exception. Adding
+a condition clears that choice. The wire format for all mail is an empty array.
 
 `program.ts` appends the returned protected exception as a top-level AND term
 without changing nested groups. A saved exception reopens as a pressed button.

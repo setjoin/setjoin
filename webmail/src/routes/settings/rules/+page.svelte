@@ -23,7 +23,7 @@
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import RulePreview from './RulePreview.svelte';
-	import { exceptionOf, fitsConditions, isException, withException } from './program';
+	import { completeOperands, exceptionOf, fitsConditions, isException, withException } from './program';
 	import { reviewDecision, ruleReview, type RuleReviewSource, type Selection } from './hygiene';
 	import { reviewCopy } from './hygieneCopy';
 
@@ -75,10 +75,8 @@
 	}
 
 	function validConditionRow(cond: CondRow): boolean {
-		if (HEADER_FIELDS.has(cond.field)) {
-			return (HEADER_OPS as readonly string[]).includes(cond.op) && cond.value.trim().length > 0;
-		}
-		return (OPS as readonly string[]).includes(cond.op);
+		const allowed: readonly string[] = HEADER_FIELDS.has(cond.field) ? HEADER_OPS : OPS;
+		return allowed.includes(cond.op) && completeOperands(cond);
 	}
 
 	// ── Form model (a single param string per action row; mapped to params on save) ──
@@ -92,6 +90,7 @@
 		runOn: string; // Select binds a string; cast to RunOn on save
 		stopProcessing: boolean;
 		conditions: CondRow[];
+		allMail: boolean;
 		exception: RuleConditionGroup | null;
 		actions: ActionRow[];
 	};
@@ -104,12 +103,30 @@
 	let form = $state<FormModel | null>(null);
 	let formSnapshot = $state<string | null>(null);
 	let saving = $state(false);
-	let previewReady = $state(false);
+	let reviewed = $state.raw<RuleReplayInput | null>(null);
 	let applyDraft = $state<RuleConditionProgram | null>(null);
+	let applyAllMail = $state(false);
 	let applyRuleId = $state<number | null>(null);
 	let applyBusy = $state(false);
 	let deletePrompt = $state<{ rule: UserRule; trigger: HTMLElement | null } | null>(null);
 	let deleteError = $state('');
+
+	const actionsReady = $derived(!!form?.actions.length &&
+		form.actions.every(a => !paramKeyFor(a.type) || !!a.param.trim()));
+	// A settled preview belongs to this exact program. Recompute synchronously
+	// on a submit, even before the previous preview effect has been cleaned up.
+	const candidate = $derived.by((): RuleReplayInput | null => {
+		void $authGeneration;
+		if (form) return actionsReady ? previewInput(form) : null;
+		if (applyRuleId === null) return null;
+		const rule = rules.find(r => r.id === applyRuleId);
+		if (!rule) return null;
+		const conditions = applyDraft ?? rule.conditions;
+		if (Array.isArray(applyDraft) && !applyDraft.length && !applyAllMail) return null;
+		const actions = sweepActions(rule);
+		return conditions && actions.length ? { conditions, actions } : null;
+	});
+	const previewReady = $derived(candidate !== null && reviewed === candidate);
 
 	const isDirty = $derived(
 		applyDraft !== null || (form !== null && formSnapshot !== null && JSON.stringify(form) !== formSnapshot)
@@ -266,6 +283,7 @@
 			runOn: 'server',
 			stopProcessing: false,
 			conditions: [{ field: 'subject', op: 'contains', value: '' }],
+			allMail: false,
 			exception: null,
 			actions: [{ type: 'move_to', param: '' }]
 		};
@@ -326,13 +344,14 @@
 	// apply_action suppresses only the individual send-time actions on a sweep.
 	function sweepActions(r: UserRule): RuleReplayInput['actions'] {
 		if (!r.enabled || (r.runOn !== 'server' && r.runOn !== 'both')) return [];
+		if (!completeOperands(r.conditions)) return [];
 		if (!Array.isArray(r.actions) || r.actions.some(a => a?.type === 'forward_to')) return [];
 		return r.actions.filter(a => a && (ACTIONS as readonly string[]).includes(a.type));
 	}
 
 	function restoreInput(r: UserRule): RuleInput | null {
 		const { name, enabled, priority, runOn, stopProcessing, conditions, actions } = r;
-		if (!conditions || !actions || !canAuthorActions(r) || !name.trim()) return null;
+		if (!conditions || !completeOperands(conditions) || !actions || !canAuthorActions(r) || !name.trim()) return null;
 		const bytes = (text: string) => new TextEncoder().encode(text).length;
 		if (bytes(name) > 200 || actions.length > 20 || !fitsConditions(conditions)
 			|| bytes(JSON.stringify(actions)) > 16 * 1024) return null;
@@ -351,6 +370,7 @@
 			runOn: r.runOn,
 			stopProcessing: r.stopProcessing,
 			conditions,
+			allMail: false,
 			exception: exceptionOf(r.conditions),
 			actions: (Array.isArray(r.actions) ? r.actions : []).map((a) => {
 				const k = paramKeyFor(a.type);
@@ -363,6 +383,7 @@
 	}
 
 	function cancel() {
+		reviewed = null;
 		suggestedDraft = null;
 		form = null;
 		formSnapshot = null;
@@ -380,7 +401,9 @@
 	}
 
 	function addCondition() {
-		form?.conditions.push({ field: 'subject', op: 'contains', value: '' });
+		if (!form) return;
+		form.allMail = false;
+		form.conditions.push({ field: 'subject', op: 'contains', value: '' });
 	}
 	function removeCondition(i: number) {
 		form?.conditions.splice(i, 1);
@@ -393,17 +416,15 @@
 	}
 
 	function previewInput(f: FormModel): RuleReplayInput | null {
-		if (!f.actions.length || f.actions.some(a => paramKeyFor(a.type) && !a.param.trim())) return null;
-		if (f.conditions.some(c => !validConditionRow(c))) return null;
-		return program(f);
-	}
-
-	function program(f: FormModel): RuleReplayInput {
+		if (!f.conditions.length && !f.allMail) return null;
+		if (!f.conditions.every(validConditionRow)) return null;
 		const conditions: RuleConditionNode[] = f.conditions.map(({ field, op, value }) =>
 			op === 'is_true' ? { field, op } : { field, op, value }
 		);
+		const program = f.exception ? withException(conditions, f.exception) : conditions;
+		if (!fitsConditions(program)) return null;
 		return {
-			conditions: f.exception ? withException(conditions, f.exception) : conditions,
+			conditions: program,
 			actions: f.actions.map((a) => {
 				const k = paramKeyFor(a.type);
 				return k ? { type: a.type, params: { [k]: a.param } } : { type: a.type };
@@ -411,9 +432,9 @@
 		};
 	}
 
-	function toInput(f: FormModel): RuleInput {
+	function toInput(f: FormModel, preview: RuleReplayInput): RuleInput {
 		return {
-			...program(f),
+			...preview,
 			name: f.name.trim(),
 			enabled: f.enabled,
 			priority: parseInt(f.priority, 10) || 0,
@@ -460,12 +481,10 @@
 	}
 
 	async function save() {
-		if (!form || saving || uncertain || !previewReady) return;
+		if (!form || saving || uncertain || !candidate || !previewReady) return;
 		if (suggestedDraft && !reviewDecision(review, suggestedDraft, true)) return;
 		if (!form.name.trim()) { error = t('rules.needName'); return; }
-		if (form.actions.length === 0) { error = t('rules.needAction'); return; }
-		if (form.conditions.some(c => !validConditionRow(c))) { error = t('policyReplay.invalid'); return; }
-		const input = toInput(form);
+		const input = toInput(form, candidate);
 		const { id } = form;
 		await persist(
 			() => id === null ? createRule(input) : updateRule(id, input),
@@ -474,11 +493,12 @@
 	}
 
 	async function toggle(r: UserRule) {
+		if (!r.enabled && (!canAuthorActions(r) || !completeOperands(r.conditions))) return;
 		await persist(() => updateRule(r.id, { enabled: !r.enabled }));
 	}
 
 	function deleteReason(r: UserRule): string {
-		if (!Array.isArray(r.conditions) || !Array.isArray(r.actions) || !r.name.trim()) {
+		if (!Array.isArray(r.conditions) || !completeOperands(r.conditions) || !Array.isArray(r.actions) || !r.name.trim()) {
 			return t('rules.deleteReasonStored');
 		}
 		if (!canAuthorActions(r)) return t('rules.deleteReasonDelivery');
@@ -580,6 +600,7 @@
 	let applyRequest: AbortController | undefined;
 
 	function openApply(r: UserRule) {
+		reviewed = null;
 		applyRuleId = applyRuleId === r.id ? null : r.id;
 		applyDraft = null;
 		applyWindow = '90d';
@@ -590,6 +611,7 @@
 	// adds no group depth, even when the stored root is already eight levels deep.
 	function reviewException(r: UserRule, group: RuleConditionGroup | null) {
 		if (!r.conditions || saving || uncertain || applyBusy || (group && !isException(group))) return;
+		applyAllMail = false;
 		if (!!exceptionOf(r.conditions) === !!group) {
 			applyDraft = null;
 			return;
@@ -605,7 +627,7 @@
 	}
 
 	async function runApply(r: UserRule) {
-		if (applyBusy || saving || uncertain || applyDraft || !previewReady || applyMsg) return;
+		if (applyRuleId !== r.id || applyBusy || saving || uncertain || applyDraft || !previewReady || applyMsg) return;
 		applyRequest = new AbortController();
 		const { signal } = applyRequest;
 		applyBusy = true;
@@ -679,6 +701,7 @@
 				return p ? `${label} → ${p}` : label;
 			})
 			.join(', ');
+		if (Array.isArray(r.conditions) && !r.conditions.length) return `${t('rules.applyWindow.all')} · ${acts}`;
 		if (!conds) return acts;
 		return `${conds} · ${acts}`;
 	}
@@ -771,13 +794,17 @@
 							<Select aria-label={t('rules.preview.field')} options={fieldOptions} bind:value={cond.field} onchange={(e) => normalizeFieldOp(cond, e.currentTarget.value)} />
 							<Select aria-label={t('rules.preview.op')} options={opOptionsFor(cond.field)} bind:value={cond.op} />
 							{#if cond.op !== 'is_true'}
-								<Input aria-label={t('rules.value')} placeholder={t('rules.value')} bind:value={cond.value} />
+								<Input aria-label={t('rules.value')} placeholder={t('rules.value')} required
+									aria-invalid={actionsReady && !validConditionRow(cond)} bind:value={cond.value} />
 							{/if}
 							<IconButton label={t('rules.removeRow')} variant="ghost" size="sm" onclick={() => removeCondition(i)}>
 								<Icon name="X" size={14} strokeWidth={1.75} />
 							</IconButton>
 						</div>
 					{/each}
+					{#if !form.conditions.length}
+						<Checkbox label={t('rules.applyWindow.all')} bind:checked={form.allMail} />
+					{/if}
 					<Button variant="ghost" size="sm" onclick={addCondition}>
 						<Icon name="Plus" size={14} strokeWidth={1.75} />
 						{t('rules.addCondition')}
@@ -813,7 +840,8 @@
 				<Checkbox label={t('rules.stopProcessing')} checked={form.stopProcessing} onchange={(e) => (form!.stopProcessing = e.currentTarget.checked)} />
 
 				{#if suggestedDraft}<p class="sj-rules-delete-impact">{copy.requireClear}</p>{/if}
-				<RulePreview bind:ready={previewReady} requireClear={!!suggestedDraft} locked={saving || uncertain} candidate={previewInput(form)} excluded={!!form.exception}
+				<RulePreview bind:reviewed {candidate} requireClear={!!suggestedDraft} locked={saving || uncertain} excluded={!!form.exception}
+					incomplete={actionsReady ? undefined : form.actions.length ? t('rules.preview.incomplete') : t('rules.needAction')}
 					onexclude={(group) => { if (form && (!group || isException(group))) form.exception = group; }} />
 
 				<div class="sj-rules-form-footer">
@@ -834,11 +862,12 @@
 		<div class="sj-rules-list">
 			{#each rules as r (r.id)}
 				{@const actions = sweepActions(r)}
-				{@const readOnly = readOnlyReason(r)}
+				{@const complete = completeOperands(r.conditions)}
+				{@const readOnly = readOnlyReason(r) || (!complete ? t('policyReplay.invalid') : '')}
 				{@const reasonId = `rule-readonly-reason-${r.id}`}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
-						<Switch aria-label={ruleDisplayName(r)} aria-describedby={readOnly ? reasonId : undefined} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
+						<Switch aria-label={ruleDisplayName(r)} aria-describedby={readOnly ? reasonId : undefined} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && (!complete || !canAuthorActions(r)))} onchange={() => toggle(r)} />
 						<div class="sj-rules-item__body">
 							<span class="sj-rules-item__name">{ruleDisplayName(r)}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
@@ -868,7 +897,10 @@
 						<div class="sj-rules-apply">
 							<span class="sj-rules-apply__title">{t('rules.applyExisting')}</span>
 							{#if conditions && actions.length && !applyBusy && !applyMsg}
-								<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={{ conditions, actions }}
+								{#if Array.isArray(applyDraft) && !applyDraft.length}
+									<Checkbox label={t('rules.applyWindow.all')} bind:checked={applyAllMail} disabled={saving || uncertain} />
+								{/if}
+								<RulePreview bind:reviewed {candidate} locked={saving || uncertain}
 									excluded={!!exceptionOf(conditions)} onexclude={canAuthorActions(r) ? group => reviewException(r, group) : undefined} />
 							{/if}
 							{#if applyDraft}

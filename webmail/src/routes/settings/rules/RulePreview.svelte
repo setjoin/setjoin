@@ -8,10 +8,11 @@
 	import { fitsConditions, validPreview, withException } from './program';
 	import Icon from '$lib/components/Icon.svelte';
 
-	let { candidate, excluded, onexclude, locked, requireClear = false, ready = $bindable(false) }: {
+	let { candidate, excluded, onexclude, locked, requireClear = false, incomplete, reviewed = $bindable(null) }: {
 		candidate: RuleReplayInput | null;
 		requireClear?: boolean;
-		ready: boolean;
+		incomplete?: string;
+		reviewed: RuleReplayInput | null;
 		excluded: boolean;
 		locked: boolean;
 		onexclude?: (group: RuleConditionGroup | null) => void;
@@ -23,13 +24,14 @@
 		!fitsConditions(withException(candidate.conditions, result.suggestedException)));
 
 	$effect(() => {
-		const input = $state.snapshot(candidate);
+		const current = candidate;
+		const input = $state.snapshot(current);
 		const strict = requireClear;
 		void $authGeneration;
 		void retry;
 		result = null;
 		failed = false;
-		ready = false;
+		reviewed = null;
 		if (!input) return;
 		const request = new AbortController();
 		const timer = setTimeout(() => {
@@ -39,12 +41,13 @@
 					const valid = validPreview(data);
 					if (valid) result = data;
 					else failed = true;
-					ready = !strict || (valid && data.matchCount > 0 && data.hurtCount === 0);
+					const clear = valid && data.matchCount > 0 && data.hurtCount === 0;
+					reviewed = !strict || clear ? current : null;
 				},
 				() => {
 					if (request.signal.aborted) return;
 					failed = true;
-					ready = !strict;
+					reviewed = strict ? null : current;
 				}
 			);
 		}, 250);
@@ -60,7 +63,7 @@
 	<p>{t('rules.preview.scope')}</p>
 	<div aria-live="polite" aria-atomic="true">
 		{#if !candidate}
-			{t('rules.preview.incomplete')}
+			{incomplete ?? t('policyReplay.invalid')}
 		{:else if failed}
 			{t('rules.preview.failed')}
 			<Button variant="secondary" disabled={locked} onclick={() => retry++}>{t('common.retry')}</Button>
