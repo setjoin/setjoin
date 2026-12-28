@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest';
+import { companyMatrix, validateCompanyTx, type CompanyMembership } from './companyTx';
+
+const a: CompanyMembership = {
+	userId: 'user', companyId: 'a', companyName: 'Company A', status: 'active', roles: ['cfo'],
+};
+const b: CompanyMembership = { ...a, companyId: 'b', companyName: 'Company B', roles: ['sales'] };
+const group: CompanyMembership = { ...a, roles: ['cfo', 'group_consolidation'] };
+const request = {
+	enabled: true,
+	userId: 'user',
+	memberships: [a, b],
+	activeCompanyId: 'a',
+	targetCompanyId: 'a',
+	operation: 'read',
+} as const;
+
+describe('CompanyTx preflight', () => {
+	it('requires explicit enablement even with a valid membership', () => {
+		const off = { ...request, enabled: undefined };
+		expect(companyMatrix(off)).toEqual([]);
+		expect(validateCompanyTx(off)).toEqual({ tx: null, denial: 'disabled' });
+		expect(validateCompanyTx({ ...request, enabled: false }).tx).toBeNull();
+	});
+
+	it('keeps roles separate for the same user even after switching back', () => {
+		const first = validateCompanyTx(request);
+		const second = validateCompanyTx({ ...request, activeCompanyId: 'b', targetCompanyId: 'b' });
+		expect(first.tx?.roles).toEqual(['cfo']);
+		expect(second.tx?.roles).toEqual(['sales']);
+		expect(validateCompanyTx(request)).toEqual(first);
+		expect(validateCompanyTx({ ...request, operation: 'write' }).tx?.readOnly).toBe(false);
+	});
+
+	it('requires Group Consolidation in the active company, even if the target grants it', () => {
+		for (const memberships of [[a, b], [group, b]]) {
+			expect(validateCompanyTx({ ...request, memberships, activeCompanyId: 'b' }))
+				.toEqual({ tx: null, denial: 'groupRequired' });
+		}
+	});
+
+	it('exposes only the consolidation role across companies and denies writes', () => {
+		const cross = { ...request, memberships: [group, b], targetCompanyId: 'b' };
+		expect(validateCompanyTx(cross).tx).toEqual({
+			userId: 'user', activeCompanyId: 'a', targetCompanyId: 'b',
+			roles: ['group_consolidation'], readOnly: true,
+		});
+		expect(validateCompanyTx({ ...cross, operation: 'write' }))
+			.toEqual({ tx: null, denial: 'readOnly' });
+	});
+
+	it('does not turn consolidation alone into local write access', () => {
+		expect(validateCompanyTx({
+			...request, memberships: [{ ...a, roles: ['group_consolidation'] }], operation: 'write',
+		})).toEqual({ tx: null, denial: 'readOnly' });
+	});
+
+	it.each([null, '', ' ', 'missing', ' a '])('denies missing or invalid company %s on either side', (id) => {
+		const input = { ...request, memberships: [group, b] };
+		expect(validateCompanyTx({ ...input, activeCompanyId: id }).tx).toBeNull();
+		expect(validateCompanyTx({ ...input, targetCompanyId: id }).tx).toBeNull();
+	});
+
+	it('rejects revoked, ambiguous, roleless and other-user memberships without fallback', () => {
+		const revoked: CompanyMembership = { ...a, status: 'revoked' };
+		const cases: CompanyMembership[][] = [
+			[], [revoked], [a, revoked], [revoked, a], [a, group],
+			[{ ...a, roles: [] }], [{ ...a, userId: 'other' }],
+		];
+		for (const rows of cases) {
+			const input = { ...request, memberships: [...rows, b] };
+			expect(companyMatrix(input)).toEqual([b]);
+			expect(validateCompanyTx(input)).toEqual({ tx: null, denial: 'unavailable' });
+		}
+	});
+
+	it('requires a current target grant for the same user on every group read', () => {
+		const target: CompanyMembership = { ...b, status: 'revoked' };
+		for (const memberships of [[group], [group, target], [group, { ...b, userId: 'other' }]]) {
+			expect(validateCompanyTx({ ...request, memberships, targetCompanyId: 'b' }))
+				.toEqual({ tx: null, denial: 'unavailable' });
+		}
+	});
+});
