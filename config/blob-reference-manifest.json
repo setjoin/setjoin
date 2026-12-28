@@ -3,6 +3,18 @@
   "description": "Exhaustive classification of all blob, SHA-256, and object-reference columns across sql/dbschema/V*.sql (Issue #550).",
   "live_roots": [
     {
+      "table": "recoverable_item_versions",
+      "column": "raw_ref",
+      "predicate": "length(rv.raw_ref) = 64 AND rv.raw_ref ~ '^[0-9a-f]{64}$' AND rv.raw_ref = p_sha256",
+      "notes": "Raw MIME retained by a held version after the live message changes."
+    },
+    {
+      "table": "recoverable_item_versions",
+      "column": "attachment_blobs",
+      "predicate": "elem->>'sha256' = p_sha256",
+      "notes": "Attachment metadata and object keys captured with each held version."
+    },
+    {
       "table": "notes_page_attachments",
       "column": "blob_sha256",
       "predicate": "npa.blob_sha256 = p_sha256",
@@ -212,6 +224,26 @@
     }
   ],
   "non_blob_digest": [
+    {
+      "table": "pst_import_batches",
+      "column": "source_sha256",
+      "reason": "Digest identifying the original PST supplied by the importer."
+    },
+    {
+      "table": "pst_import_batches",
+      "column": "manifest_sha256",
+      "reason": "SHA-256 of the source digest followed by the ordered record digests."
+    },
+    {
+      "table": "pst_import_batches",
+      "column": "item_sha256",
+      "reason": "Ordered integrity digests of extracted PST records."
+    },
+    {
+      "table": "pst_import_items",
+      "column": "actual_sha256",
+      "reason": "Digest of the inline bytes examined at this import ordinal."
+    },
     {
       "table": "agent_pending_actions",
       "column": "payload_sha256",

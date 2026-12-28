@@ -2636,6 +2636,14 @@
       "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
+    "mailbox_quota_overrides": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "mailbox_retention_domains": {
       "owner": "mailboxes",
       "security_class": "system_only",
@@ -2934,6 +2942,14 @@
           "reason": "Message trace count/summary in platform monitoring."
         }
       ]
+    },
+    "message_tracking_events": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
     },
     "messages": {
       "owner": "jmap",
@@ -3296,6 +3312,22 @@
       "rls_scope_column": "user_id",
       "read_contracts": []
     },
+    "pst_import_batches": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "pst_import_items": {
+      "owner": "mailboxes",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "push_devices": {
       "owner": "identity",
       "security_class": "user_scoped",
@@ -3372,6 +3404,13 @@
           "reason": "JMAP looks up recipient certificates saved by the authenticated sender."
         }
       ]
+    },
+    "recoverable_item_versions": {
+      "owner": "compliance",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
     },
     "reminders": {
       "owner": "calendar",
@@ -3864,6 +3903,13 @@
       "security_class": "mailbox_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "mailbox_id",
+      "read_contracts": []
+    },
+    "tenant_quota_defaults": {
+      "owner": "mailboxes",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
       "read_contracts": []
     },
     "terms_of_use": {

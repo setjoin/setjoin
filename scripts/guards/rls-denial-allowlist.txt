@@ -434,3 +434,9 @@ address_book_policy_assignments	COVERED	ex13_17_18_19_routing_abp_journal.pg	for
 journaling_rules	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_rules	V028 denies foreign application access after seeding live rows.
 journaling_envelopes	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_envelopes	V028 denies foreign application access after seeding live rows.
 journaling_dead_letter	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_dead_letter	V028 denies foreign application access after seeding live rows.
+recoverable_item_versions	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read recoverable versions	V029 verifies cross-tenant isolation under FORCE RLS.
+tenant_quota_defaults	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read tenant defaults	V029 verifies cross-tenant isolation under FORCE RLS.
+mailbox_quota_overrides	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read quota overrides	V029 verifies cross-tenant isolation under FORCE RLS.
+message_tracking_events	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read tracking	V029 verifies cross-tenant isolation under FORCE RLS.
+pst_import_batches	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read PST manifest	V029 verifies cross-tenant isolation under FORCE RLS.
+pst_import_items	COVERED	ex13_20_21_recoverable_quotas_pst.pg	foreign tenant cannot read PST items	V029 verifies cross-tenant isolation under FORCE RLS.

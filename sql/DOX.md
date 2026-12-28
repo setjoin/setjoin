@@ -5,6 +5,38 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## Exchange retention, quotas and PST import V029
+
+[V029](dbschema/V029__ex13_20_21_recoverable_quotas_pst.sql) takes the shared
+migration gate and V019 operator gate in order. [Reducers](reducers/ex13_20_21_recoverable_quotas_pst.sql)
+bind positive transaction-local user, mailbox and tenant IDs to a live owner.
+Only workers append tracking and import records. Owners can read their
+records and effective limits. Hold evidence and tenant defaults stay private.
+
+Only the worker role can write retention policies and message retention tags
+at runtime. Role provisioning restores this restriction after broad grants.
+Message edits, soft deletion, recovery and attachment changes preserve
+preimages during mailbox, item or active retention holds. Physical deletion
+fails during a hold. Immutable history retains MIME and attachment objects
+through both GC readers. Release permits normal cleanup of the live message.
+V029 does not expire historical evidence.
+
+Tenant defaults require `domains.write`. A `users.create` administrator can
+override all three positive, strictly increasing byte limits or reset all three
+to NULL for live inheritance. Mixed domain restrictions veto both operations.
+Without a policy, legacy limits apply. The existing capacity cap remains
+independent. Warning fires on crossing. ProhibitSend blocks the first send
+of a new day even if the counter falls. A reset to zero remains allowed.
+Projected growth reaching ProhibitSendReceive fails. Cleanup stays possible.
+
+For [verification](tests/ex13_20_21_recoverable_quotas_pst.pg), replay roles,
+run the SQL and live RLS lanes and check [source parity](../scripts/guards/check-ex13-20-21-sql.sh).
+Run the guard with `--self-test` to verify it rejects missing retention revokes.
+A trusted decoder supplies the source digest and ordered record digests.
+Commit one item per transaction. Resume at checkpoint plus one. Reconcile
+imported, quarantined and pending against manifest length. PST decoding and
+export are outside this SQL contract.
+
 ## Exchange routing, address books and journaling V028
 
 [V028](dbschema/V028__ex13_17_18_19_accepted_domains_abp_journaling.sql)

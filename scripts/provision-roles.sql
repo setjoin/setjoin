@@ -636,6 +636,33 @@ BEGIN
     REVOKE ALL ON FUNCTION public.eas_mailbox_owner_guard() FROM PUBLIC, setjoin_app;
     REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) FROM PUBLIC, setjoin_app;
   END IF;
+  IF to_regclass('public.pst_import_batches') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.recoverable_item_versions, public.tenant_quota_defaults,
+      public.mailbox_quota_overrides, public.message_tracking_events, public.pst_import_batches,
+      public.pst_import_items FROM PUBLIC, setjoin_app, setjoin_worker;
+    REVOKE ALL ON SEQUENCE public.recoverable_item_versions_version_id_seq FROM PUBLIC, setjoin_app;
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.message_retention_tags, public.retention_policies FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.mailbox_quota_overrides, public.message_tracking_events,
+      public.pst_import_batches, public.pst_import_items TO setjoin_app;
+    GRANT SELECT, INSERT ON TABLE public.recoverable_item_versions, public.message_tracking_events,
+      public.pst_import_batches, public.pst_import_items TO setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.tenant_quota_defaults, public.mailbox_quota_overrides TO setjoin_worker;
+    REVOKE ALL ON FUNCTION public.ex13_bound_owner(bigint,text) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.recoverable_item_capture() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.message_tracking_append(bigint,uuid,text,integer,text,text) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.mailbox_quota_apply(bigint,text,bigint,bigint,bigint) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_quota_limits(public.mailboxes) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.mailbox_quota_status(bigint) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_quota_charge() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.pst_import_begin(bigint,bytea,bytea[]) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.pst_import_checkpoint(bigint,uuid) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.pst_import_item(bigint,uuid,integer,bytea) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_hold_authority() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_evidence_owner() FROM PUBLIC, setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.mailbox_quota_apply(bigint,text,bigint,bigint,bigint) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.mailbox_quota_status(bigint) TO setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.pst_import_checkpoint(bigint,uuid) TO setjoin_app;
+  END IF;
   IF to_regclass('public.accepted_domains') IS NOT NULL THEN
     REVOKE ALL ON TABLE
       public.accepted_domains, public.coexistence_connectors, public.address_book_lists,
