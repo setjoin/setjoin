@@ -1,0 +1,85 @@
+export interface Resource {
+	readonly id: string;
+	readonly name: string;
+	readonly capacity: number;
+}
+
+export interface Allocation {
+	readonly resourceId: string;
+	readonly startUtc: string;
+	readonly endUtc: string;
+	readonly units: number;
+}
+
+/** Immutable snapshot for one active CompanyTx. Only the server can authorize or commit bookings. */
+export interface Schedule {
+	readonly resources: readonly Resource[];
+	readonly allocations: readonly Allocation[];
+}
+
+export type CapacityCheck =
+	| { kind: 'invalidSchedule' | 'unknownResource' | 'invalidRange' | 'invalidUnits' }
+	| { kind: 'available'; available: number }
+	| { kind: 'conflict'; available: number; peakAt: number };
+
+function positiveInteger(value: number): boolean {
+	return Number.isSafeInteger(value) && value > 0;
+}
+
+// Require explicit UTC and reject dates that Date.parse would silently roll forward.
+function instant(value: string): number {
+	if (!/^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/.test(value)) return NaN;
+	const ms = Date.parse(value);
+	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 16) === value.slice(0, 16)
+		? ms : NaN;
+}
+
+export function validResources(resources: readonly Resource[]): boolean {
+	const ids = new Set<string>();
+	for (const resource of resources) {
+		if (!resource.id.trim() || ids.has(resource.id) || !resource.name.trim()
+			|| !positiveInteger(resource.capacity)) return false;
+		ids.add(resource.id);
+	}
+	return true;
+}
+
+/** Minimum free units across [start, end). Capacity one makes the resource exclusive. */
+export function validateAllocation(schedule: Schedule, request: Allocation): CapacityCheck {
+	if (!validResources(schedule.resources)) return { kind: 'invalidSchedule' };
+	const resource = schedule.resources.find((item) => item.id === request.resourceId);
+	if (!resource) return { kind: 'unknownResource' };
+	if (!positiveInteger(request.units)) return { kind: 'invalidUnits' };
+	const start = instant(request.startUtc);
+	const end = instant(request.endUtc);
+	if (!(start < end)) return { kind: 'invalidRange' };
+
+	const events: { at: number; delta: number }[] = [];
+	for (const booking of schedule.allocations) {
+		if (booking.resourceId !== resource.id) continue;
+		const from = instant(booking.startUtc);
+		const until = instant(booking.endUtc);
+		if (!(from < until) || !positiveInteger(booking.units)) return { kind: 'invalidSchedule' };
+		if (until <= start || from >= end) continue;
+		events.push({ at: Math.max(start, from), delta: booking.units });
+		if (until < end) events.push({ at: until, delta: -booking.units });
+	}
+
+	// Release units before taking them at the same instant, even with unsorted input.
+	events.sort((a, b) => a.at - b.at || a.delta - b.delta);
+	let used = 0;
+	let peak = 0;
+	let peakAt = start;
+	for (const { at, delta } of events) {
+		used += delta;
+		if (used > peak) {
+			peak = used;
+			peakAt = at;
+			if (peak >= resource.capacity) break;
+		}
+	}
+	const available = Math.max(0, resource.capacity - peak);
+	return request.units > available
+		? { kind: 'conflict', available, peakAt }
+		: { kind: 'available', available };
+}
