@@ -56,3 +56,15 @@ tokio = { version = "=1.54.1", features = ["test-util"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "exchange_journaling_deadletter_e2e"
+path = "tests/exchange_journaling_deadletter_e2e.rs"
+
+[[test]]
+name = "pst_import_restart_corrupt_e2e"
+path = "tests/pst_import_restart_corrupt_e2e.rs"
+
+[[test]]
+name = "erp_period_close_reopen_e2e"
+path = "tests/erp_period_close_reopen_e2e.rs"
