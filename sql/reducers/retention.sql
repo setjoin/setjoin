@@ -51,6 +51,8 @@ CREATE OR REPLACE FUNCTION enforce_retention(p_batch_size INT DEFAULT 1000) RETU
 SET search_path = pg_catalog, public AS $$
 DECLARE
   v_row             RECORD;
+  v_removed         RECORD;
+  v_refs            TEXT[] := ARRAY[]::TEXT[];
   v_new_email_state BIGINT;
   v_deleted         INT := 0;
 BEGIN
@@ -79,7 +81,7 @@ BEGIN
     SELECT * FROM (
       SELECT t.message_id, t.received_at, p.action,
              m.message_id AS rfc_msgid, m.from_addr, m.mailbox_id,
-             m.size_bytes, m.imap_uid, m.folder_id,
+             m.imap_uid, m.folder_id,
              (SELECT mt.tag_id FROM message_tags mt
                WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND mt.is_primary = TRUE
                LIMIT 1) AS primary_tag_id
@@ -104,7 +106,9 @@ BEGIN
       WHERE message_id = v_row.message_id AND received_at = v_row.received_at;
 
       DELETE FROM messages
-      WHERE id = v_row.message_id AND received_at = v_row.received_at;
+      WHERE id = v_row.message_id AND received_at = v_row.received_at
+        AND mailbox_id = v_row.mailbox_id
+      RETURNING is_deleted, size_bytes, raw_ref INTO v_removed;
       IF NOT FOUND THEN
         CONTINUE;
       END IF;
@@ -113,13 +117,14 @@ BEGIN
         NULL, jsonb_build_object('policy_action', 'delete',
                                  'mailbox_id', v_row.mailbox_id));
 
-      -- Free the mailbox quota + advance JMAP state with a precise 'destroyed'
+      -- Soft deletion already released quota. Advance JMAP with a precise 'destroyed'
       -- journal entry carrying (collection_id, imap_uid) so both JMAP Email/changes
       -- and IMAP QRESYNC VANISHED observe retention deletes incrementally (#554).
       -- The message_tags ON DELETE CASCADE counter trigger (trg_message_tags_counters)
       -- already decrements tags.total_count/unread_count for this message.
       UPDATE mailboxes
-      SET used_bytes         = GREATEST(0, used_bytes - v_row.size_bytes),
+      SET used_bytes         = CASE WHEN v_removed.is_deleted THEN used_bytes
+                                    ELSE GREATEST(0, used_bytes - v_removed.size_bytes) END,
           jmap_mailbox_state = jmap_mailbox_state + 1,
           jmap_email_state   = jmap_email_state + 1
       WHERE id = v_row.mailbox_id
@@ -129,8 +134,6 @@ BEGIN
         COALESCE(v_row.primary_tag_id, v_row.folder_id), v_row.imap_uid
       );
 
-      v_deleted := v_deleted + 1;
-
     EXCEPTION WHEN SQLSTATE 'BZ015' THEN
       -- ONLY the litigation-hold trigger (trg_messages_hold_check raises BZ015) is a
       -- "skip this row, keep going" outcome. Catching WHEN OTHERS silently miscounted
@@ -138,9 +141,27 @@ BEGIN
       -- litigation hold and reported apparent success. Let any non-BZ015 exception
       -- propagate so the enforcer fails loudly instead of lying. (Mirrors
       -- content_purge_messages, which had this exact hazard and was narrowed first.)
-      NULL;
+      CONTINUE;
     END;
+
+    v_deleted := v_deleted + 1;
+    -- Only SMTP delivery and submission keys belong here. Leave bare hashes
+    -- to mark-and-sweep and keep inline MIME out of the batch and queue.
+    IF octet_length(v_removed.raw_ref) <= 72
+       AND v_removed.raw_ref COLLATE "C" ~ '^(inbound|blobs)/[0-9a-f]{64}$' THEN
+      v_refs := array_append(v_refs, v_removed.raw_ref);
+    END IF;
   END LOOP;
+
+  -- As in V007, check all mailboxes after the last deletion. The object
+  -- worker rechecks live roots and holds under the per-key lock.
+  IF cardinality(v_refs) > 0 THEN
+    INSERT INTO public.orphaned_message_blobs(raw_ref)
+    SELECT DISTINCT r.ref FROM unnest(v_refs) AS r(ref)
+    WHERE NOT EXISTS (SELECT 1 FROM public.messages m WHERE m.raw_ref = r.ref)
+    ORDER BY r.ref
+    ON CONFLICT DO NOTHING;
+  END IF;
 
   RETURN v_deleted;
 END;

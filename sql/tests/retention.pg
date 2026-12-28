@@ -1,6 +1,6 @@
 -- pgTAP test for retention reducer
 BEGIN;
-SELECT plan(9);
+SELECT plan(14);
 
 DO $$
 DECLARE
@@ -35,7 +35,7 @@ BEGIN
   ) VALUES (
     v_mailbox_id, v_folder_id, '<retain-msg@test>', 'a@b.com', '[]'::JSONB,
     'retain@testretain.example',
-    'hello', now(), 100, TRUE, FALSE, '<retain-msg@test>', 'ref-retain-msg'
+    'hello', now(), 100, TRUE, FALSE, '<retain-msg@test>', 'inbound/' || repeat('c', 64)
   )
   RETURNING id INTO v_msg_id;
 
@@ -104,6 +104,7 @@ BEGIN
 
   PERFORM set_config('app.enf_msg', v_msg_id::TEXT, TRUE);
   PERFORM set_config('app.enf_mb', v_mailbox_id::TEXT, TRUE);
+  PERFORM set_config('app.enf_policy', v_policy_id::TEXT, TRUE);
   PERFORM set_config('app.enf_state0',
     (SELECT jmap_email_state FROM mailboxes WHERE id = v_mailbox_id)::TEXT, TRUE);
 END;
@@ -123,6 +124,59 @@ SELECT is(
    FROM mailboxes WHERE id = current_setting('app.enf_mb')::BIGINT),
   ARRAY[400::BIGINT, current_setting('app.enf_state0')::BIGINT + 1],
   'enforce_retention frees mailbox quota + bumps JMAP state exactly once (V077)');
+
+-- Only four rows still charge quota. Two rows share the same inbound key,
+-- and the unexpired message in another mailbox still references the c key.
+WITH expired AS (
+  INSERT INTO messages (mailbox_id, folder_id, message_id, from_addr, thread_id,
+                        received_at, size_bytes, is_deleted, deleted_at, raw_ref)
+  SELECT f.mailbox_id, f.id, v.label, 'sender@retention.test', v.label,
+         now() - interval '2 days', 25, v.deleted,
+         CASE WHEN v.deleted THEN now() - interval '1 day' END, v.ref
+  FROM folders f CROSS JOIN (VALUES
+    ('ret-inbound', FALSE, 'inbound/' || repeat('a', 64)),
+    ('ret-copy',    TRUE,  'inbound/' || repeat('a', 64)),
+    ('ret-sent',    TRUE,  'blobs/' || repeat('b', 64)),
+    ('ret-shared',  FALSE, 'inbound/' || repeat('c', 64)),
+    ('ret-bare',    FALSE, repeat('d', 64)),
+    ('ret-inline',  FALSE, E'Subject: retention\n\ninline')
+  ) AS v(label, deleted, ref)
+  WHERE f.mailbox_id = current_setting('app.enf_mb')::BIGINT AND f.role = 'inbox'
+  RETURNING id, received_at
+)
+INSERT INTO message_retention_tags (message_id, received_at, policy_id, expires_at)
+SELECT id, received_at, current_setting('app.enf_policy')::BIGINT, now() - interval '1 day'
+FROM expired;
+
+CREATE FUNCTION pg_temp.retention_hint_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'retention hint failed' USING ERRCODE = 'XX000';
+END;
+$$;
+CREATE TRIGGER retention_hint_fault BEFORE INSERT ON orphaned_message_blobs
+FOR EACH ROW WHEN (NEW.raw_ref = 'blobs/' || repeat('b', 64))
+EXECUTE FUNCTION pg_temp.retention_hint_fault();
+SELECT throws_ok('SELECT enforce_retention(100)', 'XX000', 'retention hint failed',
+                 'a queue failure aborts policy expiration');
+DROP TRIGGER retention_hint_fault ON orphaned_message_blobs;
+SELECT is(
+  (SELECT ARRAY[used_bytes, jmap_email_state]
+   FROM mailboxes WHERE id = current_setting('app.enf_mb')::BIGINT),
+  ARRAY[400::BIGINT, current_setting('app.enf_state0')::BIGINT + 1],
+  'failed cleanup rolls back quota and JMAP changes');
+
+SELECT is(enforce_retention(100), 6, 'retry expires all six messages including soft deletes');
+SELECT is(
+  (SELECT ARRAY[used_bytes, jmap_email_state]
+   FROM mailboxes WHERE id = current_setting('app.enf_mb')::BIGINT),
+  ARRAY[300::BIGINT, current_setting('app.enf_state0')::BIGINT + 7],
+  'only charged rows release quota while every removal advances JMAP state');
+SELECT is(
+  (SELECT array_agg(raw_ref ORDER BY raw_ref) FROM orphaned_message_blobs
+   WHERE raw_ref IN ('inbound/' || repeat('a', 64), 'blobs/' || repeat('b', 64),
+                     'inbound/' || repeat('c', 64), repeat('d', 64), E'Subject: retention\n\ninline')),
+  ARRAY['blobs/' || repeat('b', 64), 'inbound/' || repeat('a', 64)],
+  'queue only distinct SMTP keys with no surviving message in any mailbox');
 
 -- ── ADR-003: tag_retention resolves the mailbox's domain via account_scope() ──
 -- DIVERGENT ids by construction (mk_account: user_id ∈ 70000+, mailbox_id ∈

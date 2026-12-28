@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use roxmltree::Node;
 
 use crate::animation::{
-    MAX_ANIMATION_STEPS, MAX_DELAY_MS, MAX_DURATION_MS, MAX_REPEAT_COUNT, MAX_TIMING_BYTES,
-    MAX_TIMING_NODES,
+    TimingXml, MAX_ANIMATION_STEPS, MAX_DELAY_MS, MAX_DURATION_MS, MAX_REPEAT_COUNT,
+    MAX_TIMING_BYTES, MAX_TIMING_NODES,
 };
 use crate::ooxml::{child, is_el, parse_xml, PM_NS};
 use crate::{AnimationClass, AnimationError, AnimationStartMode, AnimationTimeline, ObjectId};
@@ -434,7 +434,7 @@ impl Planner {
                 let (target, duration) = self.behavior(ct, nested)?;
                 self.effect(target, kind, mode, start, duration)?
             } else {
-                if ct.has_attribute("repeatCount") {
+                if TimingXml::has_repetition(ct) {
                     return Err(UnsupportedTiming);
                 }
                 let before = self.effect_count;
@@ -461,13 +461,14 @@ impl Planner {
     }
 
     // A visibility set may precede the behavior. Both must target the same
-    // object. The preset's own timing takes precedence over behavior timing.
+    // object. A repeat rule on the leading set cannot be discarded.
     fn behavior(&mut self, ct: Node<'_, '_>, list: Node<'_, '_>) -> Result<(ObjectId, u64)> {
         let mut target = None;
         let mut timing = None;
         let mut allow_next = true;
         for behavior in children(list) {
             if !allow_next
+                || timing.is_some_and(TimingXml::has_repetition)
                 || !matches!(
                     behavior.tag_name().name(),
                     "set"
@@ -499,22 +500,8 @@ impl Planner {
             }
             timing = Some(time);
         }
-        let time = timing.ok_or(InvalidTiming)?;
-        let attr = |key| ct.attribute(key).or_else(|| time.attribute(key));
-        let duration = attr("dur")
-            .and_then(|v| v.parse().ok())
-            .ok_or(AnimationError::InvalidDuration)?;
-        let repeats = attr("repeatCount")
-            .unwrap_or("1000")
-            .parse::<u32>()
-            .map_err(|_| AnimationError::InvalidRepeat)?;
-        if !repeats.is_multiple_of(1000) {
-            return Err(AnimationError::InvalidRepeat);
-        }
-        Ok((
-            target.ok_or(InvalidTiming)?,
-            span_ms(duration, repeats / 1000)?,
-        ))
+        let (duration, repeats) = TimingXml::effect_timing(ct, timing.ok_or(InvalidTiming)?)?;
+        Ok((target.ok_or(InvalidTiming)?, span_ms(duration, repeats)?))
     }
 }
 
