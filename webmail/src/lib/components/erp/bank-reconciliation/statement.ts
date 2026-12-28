@@ -59,15 +59,6 @@ function amountMinor(text: string, currency: string, row: number): bigint {
 	return parts[1] === '-' ? -magnitude : magnitude;
 }
 
-interface RawLine {
-	id: string;
-	date: string;
-	amount: string;
-	currency: string;
-	reference: string;
-	description: string;
-}
-
 function csvRows(source: string): string[][] {
 	const rows: string[][] = [];
 	let row: string[] = [];
