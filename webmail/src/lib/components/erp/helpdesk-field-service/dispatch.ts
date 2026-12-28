@@ -116,7 +116,7 @@ export function validateDispatch(
 	const ticket = view.tickets.find((row) => row.id === ticketId);
 	const slot = view.slots.find((row) => row.id === slotId);
 	if (!ticket || ticket.assigned || ticket.proposed || !slot || slot.blocked ||
-		!Number.isFinite(nowMs) || slot.start < nowMs) {
+		!Number.isFinite(nowMs) || slot.start <= nowMs) {
 		return null;
 	}
 	return {

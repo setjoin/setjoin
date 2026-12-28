@@ -27,7 +27,7 @@
 	const selected = $derived(view?.tickets.find((ticket) => ticket.id === selectedId));
 	const pending = $derived(feedback === 'pending');
 	const overdue = $derived(view?.tickets.filter((ticket) => ticket.due < now).length ?? 0);
-	const available = $derived(view?.slots.some((slot) => !slot.blocked && slot.start >= now));
+	const available = $derived(view?.slots.some((slot) => !slot.blocked && slot.start > now));
 	const unassigned = $derived(view?.tickets.some((ticket) => !ticket.assigned && !ticket.proposed));
 	const ui = $derived({
 		text: copy[$locale],
@@ -57,21 +57,26 @@
 		feedback = null;
 	}
 
+	function checkVisit(ticketId: string, slotId: string) {
+		now = Date.now();
+		const visit = view && validateDispatch(view, ticketId, slotId, now);
+		if (!visit) feedback = 'expired';
+		return visit;
+	}
+
 	async function preview(slotId: string) {
 		const source = board;
-		if (pending || !source || !view || !selected) return;
-		const visit = validateDispatch(view, selected.id, slotId, Date.now());
-		if (!visit) {
-			now = Date.now();
-			feedback = 'expired';
-			return;
-		}
+		if (pending || !source || !selected) return;
+		const visit = checkVisit(selected.id, slotId);
+		if (!visit) return;
 
 		feedback = 'pending';
 		try {
 			await onPreview?.({ ...visit });
 			if (board !== source) return;
-			previews = [...previews, visit];
+			const confirmed = checkVisit(visit.ticketId, visit.slotId);
+			if (!confirmed) return;
+			previews = [...previews, confirmed];
 			selectedId = '';
 			feedback = 'success';
 		} catch {
@@ -168,7 +173,7 @@
 									<Badge dot variant="info" label={t.planned} />
 								{:else if slot.blocked}
 									<Badge dot variant="neutral" label={t.busy} />
-								{:else if slot.start < now}
+								{:else if slot.start <= now}
 									<span class="meta">{t.past}</span>
 								{:else}
 									<Button
@@ -245,6 +250,10 @@
 
 	.active {
 		background: var(--surface-selected);
+	}
+
+	.active .meta {
+		color: var(--text-secondary);
 	}
 
 	.details {

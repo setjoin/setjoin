@@ -70,6 +70,8 @@ describe('Calendar dispatch validation', () => {
 		expect(validateDispatch(view, 'missing', 'A', now)).toBeNull();
 		expect(validateDispatch(view, 'T1', 'missing', now)).toBeNull();
 		expect(validateDispatch(view, 'T1', 'A', NaN)).toBeNull();
+		expect(validateDispatch(view, 'T1', 'A', Date.parse(slot.startUtc) - 1)).not.toBeNull();
+		expect(validateDispatch(view, 'T1', 'A', Date.parse(slot.startUtc))).toBeNull();
 		expect(validateDispatch(view, 'T1', 'A', Date.parse(slot.startUtc) + 1)).toBeNull();
 	});
 

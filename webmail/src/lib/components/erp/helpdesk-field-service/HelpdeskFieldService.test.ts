@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svel
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import HelpdeskFieldService from './HelpdeskFieldService.svelte';
+import source from './HelpdeskFieldService.svelte?raw';
 import type { DispatchBoard, DispatchPreview } from './dispatch';
 
 const scopeKey = 'session-a';
@@ -73,6 +74,24 @@ describe('Helpdesk and field service preview', () => {
 		expect(status()).toBe(live);
 	});
 
+	it('uses secondary text for the deadline on the selected surface', async () => {
+		render(HelpdeskFieldService, { enabled: true, scopeKey, snapshot });
+		const deadline = screen.getByText('Deadline');
+		// Match the component's CSS rules against the DOM before theme variables resolve.
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const usesSecondary = () => Array.from(sheet.cssRules).some((rule) =>
+			rule instanceof CSSStyleRule && rule.style.color === 'var(--text-secondary)' &&
+			deadline.matches(rule.selectorText)
+		);
+		expect(usesSecondary()).toBe(false);
+		await fireEvent.click(select());
+		expect(usesSecondary()).toBe(true);
+		expect(deadline).toHaveTextContent('00:00:00 UTC');
+		await fireEvent.click(select());
+		expect(usesSecondary()).toBe(false);
+	});
+
 	it('switches language and UTC dates without remounting or losing the selection', async () => {
 		render(HelpdeskFieldService, { enabled: true, scopeKey, snapshot });
 		const tickets = screen.getByRole('region', { name: 'Helpdesk SLA deadlines' });
@@ -106,6 +125,25 @@ describe('Helpdesk and field service preview', () => {
 		expect(onPreview).not.toHaveBeenCalled();
 		expect(status()).toHaveTextContent('That slot has started.');
 		expect(select()).toBeDisabled();
+	});
+
+	it.each([0, 1])('expires a pending preview resolved %i ms after the slot starts', async (delay) => {
+		const result = Promise.withResolvers<void>();
+		render(HelpdeskFieldService, { enabled: true, scopeKey, snapshot, onPreview: () => result.promise });
+		await fireEvent.click(select());
+		await fireEvent.click(visit());
+		expect(status()).toHaveTextContent('Preparing the preview');
+
+		// Move the wall clock without firing the board's interval.
+		vi.setSystemTime(Date.parse(expected.startUtc) + delay);
+		result.resolve();
+		await tick();
+		expect(status()).toHaveTextContent('That slot has started.');
+		expect(screen.getByText('Started')).toBeInTheDocument();
+		expect(select()).toHaveAttribute('aria-pressed', 'true');
+		expect(select()).toBeDisabled();
+		expect(screen.queryByText('Preview')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Clear previews' })).toBeNull();
 	});
 
 	it('captures the selected ticket, blocks duplicate clicks and clears local previews', async () => {
@@ -163,6 +201,43 @@ describe('Helpdesk and field service preview', () => {
 		expect(screen.getByText(/Check valve/)).toBeInTheDocument();
 		expect(visit()).toBeDisabled();
 		expect(status()).toHaveTextContent('Please select a ticket');
+	});
+
+	it('forgets a completed preview on revocation even when the same board returns', async () => {
+		const { container, rerender } = render(HelpdeskFieldService, { enabled: true, scopeKey, snapshot });
+		await fireEvent.click(select());
+		await fireEvent.click(visit());
+		expect(status()).toHaveTextContent('Visit preview ready for ticket T7');
+		expect(screen.getAllByText('Preview')).toHaveLength(2);
+
+		await rerender({ scopeKey: null });
+		expect(status()).toHaveTextContent('The schedule is unavailable.');
+		expect(container.innerHTML).not.toMatch(/T7|Inspect pump|Lee|2026-12-29|Preview/);
+		expect(vi.getTimerCount()).toBe(0);
+
+		await rerender({ scopeKey });
+		expect(status()).toHaveTextContent('Please select a ticket');
+		expect(select()).toHaveAttribute('aria-pressed', 'false');
+		expect(visit()).toBeDisabled();
+		expect(screen.queryByText('Preview')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Clear previews' })).toBeNull();
+	});
+
+	it('keeps a busy Calendar slot but hides its linked ticket when withdrawn', async () => {
+		const slots = [{ ...snapshot.slots[0], busy: true, ticketId: 'T7' }];
+		const { container, rerender } = render(HelpdeskFieldService, {
+			enabled: true, scopeKey, snapshot: { ...snapshot, slots }
+		});
+		const calendar = () => screen.getByRole('region', { name: 'Field service calendar' });
+		expect(calendar()).toHaveTextContent('T7');
+		expect(screen.getByText('Scheduled')).toBeInTheDocument();
+
+		await rerender({ snapshot: { scopeKey, tickets: [], slots } });
+		expect(calendar()).toHaveTextContent('Lee');
+		expect(calendar()).toHaveTextContent(/00:30:00.*01:30:00 UTC/);
+		expect(calendar()).toHaveTextContent('Busy');
+		expect(container.innerHTML).not.toMatch(/T7|Inspect pump|Scheduled/);
+		expect(screen.queryByRole('button', { name: /^Preview visit/ })).toBeNull();
 	});
 
 	it('distinguishes empty projections from invalid or withdrawn data', async () => {

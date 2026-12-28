@@ -17,12 +17,14 @@ Deadlines and slot endpoints use UTC timestamps with seconds, an optional
 one to three fractional digits and a final `Z`. The clock shows elapsed or
 remaining time against the supplied SLA deadline. Selecting a ticket and
 a free slot proposes a visit. Intervals for the same technician may touch
-at their endpoints. A busy slot can omit the ticket reference.
+at their endpoints. A busy slot can omit the ticket reference. If the host
+withdraws a linked ticket, the Calendar keeps the slot busy and hides the ID.
 
 The optional `onPreview` callback receives a [DispatchPreview](dispatch.ts).
-Keep it side-effect free. Resolution adds the proposal to this view and
-rejection leaves the ticket selected for retry. A proposed visit leaves the
-SLA clock running and does not book a Calendar event.
+Keep it side-effect free. The slot must still be available and strictly in
+the future at selection and when the callback resolves. Expiry or rejection
+leaves the ticket selected for retry. A proposed visit leaves the SLA clock
+running and does not book a Calendar event.
 
 [Unit tests](dispatch.test.ts) cover time and assignment checks.
 [DOM tests](HelpdeskFieldService.test.ts) cover the gate, live feedback,
