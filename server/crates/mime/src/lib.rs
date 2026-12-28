@@ -42,6 +42,7 @@ pub mod pdf;
 mod rewrite;
 pub mod rfc2047_encoded_word_cap_guard;
 pub mod rfc2231_param_decode_guard;
+pub mod rfc5322_journal_guard;
 mod transfer;
 pub mod transfer_enc_smuggle_guard;
 mod walk;
@@ -352,7 +353,8 @@ mod tests {
 
         // Lossless QP preserves raw high bytes (0x80..=0xFF) so ISO-8859-1 charset decoding works.
         let mut raw_latin1 = Vec::from(
-            b"From: a@example.test\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf"
+            b"From: a@example.test\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\
+              Content-Transfer-Encoding: quoted-printable\r\n\r\nCaf"
                 .as_slice(),
         );
         raw_latin1.push(0xE9);
