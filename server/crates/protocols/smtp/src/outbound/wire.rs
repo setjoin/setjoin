@@ -1,11 +1,11 @@
-//! SMTP command sequencing with bounded command and DATA phases.
+//! SMTP command sequencing with bounded command and DATA/BDAT phases.
 use super::dane;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufStream},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream},
     net::TcpStream,
 };
 use tokio_rustls::rustls::{
@@ -71,8 +71,10 @@ impl From<String> for Failure {
     }
 }
 fn code(text: &str) -> i32 {
-    let b = text.as_bytes();
-    if b.len() >= 3 && b[..3].iter().all(u8::is_ascii_digit) {
+    if matches!(
+        text.as_bytes(),
+        [b'2'..=b'5', b'0'..=b'5', b'0'..=b'9', ..]
+    ) {
         text[..3].parse().unwrap_or(0)
     } else {
         0
@@ -86,8 +88,71 @@ fn refused(kind: &str, text: String, tls: bool) -> Failure {
         text,
     }
 }
+
+const MAX_REPLY_LINE: u64 = 512; // RFC 5321 §4.5.3.1.5, including CRLF.
+const MAX_REPLY_LINES: usize = 100;
+
+#[derive(Default)]
+struct Extensions {
+    starttls: bool,
+    chunking: bool,
+    binary_mime: bool,
+    smtp_utf8: bool,
+}
+
+struct Transfer {
+    binary: bool,
+    smtp_utf8: bool,
+}
+
+impl Transfer {
+    fn required(from: &str, to: &str, raw: &[u8]) -> Self {
+        // The queue supplies already signed bytes, without the original BODY
+        // parameter. Submission always supplies Date. Preserve even an otherwise
+        // printable submitted payload if DATA would change its line endings.
+        let mut preserve_endings = false;
+        let mut declared_binary = false;
+        let mut smtp_utf8 = !from.is_ascii() || !to.is_ascii();
+        let mut field: &[u8] = b"";
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            let value = if line.starts_with(b" ") || line.starts_with(b"\t") {
+                line.trim_ascii()
+            } else {
+                let Some(colon) = line.iter().position(|&b| b == b':') else {
+                    break;
+                };
+                field = &line[..colon];
+                line[colon + 1..].trim_ascii()
+            };
+            smtp_utf8 |= !value.is_ascii();
+            declared_binary |= field.eq_ignore_ascii_case(b"Content-Transfer-Encoding")
+                && value.eq_ignore_ascii_case(b"binary");
+            if field.eq_ignore_ascii_case(b"Content-Type") {
+                let media = value.split(|&b| b == b';').next().unwrap_or_default();
+                preserve_endings |= media
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"application/octet-stream");
+            }
+            preserve_endings |= field.eq_ignore_ascii_case(b"Date");
+        }
+        let binary = declared_binary
+            || raw.split_inclusive(|&b| b == b'\n').any(|line| {
+                if preserve_endings && !line.ends_with(b"\r\n") {
+                    return true;
+                }
+                let text = line
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| line.strip_suffix(b"\n"))
+                    .unwrap_or(line);
+                text.len() > 998 || text.contains(&0) || text.contains(&b'\r')
+            });
+        Self { binary, smtp_utf8 }
+    }
+}
+
 pub(super) struct Session {
     io: BufStream<BoxStream>,
+    extensions: Extensions,
     pub used: Instant,
     pub tls: bool,
     /// True only when a TLSA record matched this session's chain at handshake.
@@ -98,8 +163,12 @@ pub(super) struct Session {
 }
 impl Session {
     pub fn new(socket: TcpStream, timeouts: Timeouts) -> Self {
+        Self::with_stream(Box::new(socket), timeouts)
+    }
+    fn with_stream(stream: BoxStream, timeouts: Timeouts) -> Self {
         Self {
-            io: BufStream::new(Box::new(socket)),
+            io: BufStream::new(stream),
+            extensions: Extensions::default(),
             used: Instant::now(),
             tls: false,
             dane: false,
@@ -113,15 +182,44 @@ impl Session {
         self.data_timeout = timeouts.data;
     }
     pub async fn line(&mut self) -> Result<String, String> {
+        self.read_reply(|_, _| {}).await
+    }
+    /// Return only the terminal line, consuming the entire reply under one deadline.
+    async fn read_reply(&mut self, mut visit: impl FnMut(usize, &str)) -> Result<String, String> {
+        let mut status = None;
         let mut line = String::new();
-        let read = tokio::time::timeout_at(self.deadline, self.io.read_line(&mut line))
-            .await
-            .map_err(|_| "read timed out".to_owned())?
-            .map_err(|e| e.to_string())?;
-        if read == 0 {
-            return Err("EOF".into());
+        for index in 0..MAX_REPLY_LINES {
+            line.clear();
+            let mut limited = (&mut self.io).take(MAX_REPLY_LINE);
+            let read = tokio::time::timeout_at(self.deadline, limited.read_line(&mut line))
+                .await
+                .map_err(|_| "read timed out".to_owned())?
+                .map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Err("EOF".into());
+            }
+            let text = line
+                .strip_suffix("\r\n")
+                .ok_or("invalid SMTP reply framing")?;
+            let current = code(text);
+            if current == 0
+                || status.is_some_and(|first| first != current)
+                || text.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+            {
+                return Err("invalid SMTP reply".into());
+            }
+            let last = match text.as_bytes().get(3) {
+                None | Some(b' ') => true,
+                Some(b'-') => false,
+                _ => return Err("invalid SMTP reply separator".into()),
+            };
+            visit(index, text.get(4..).unwrap_or_default());
+            if last {
+                return Ok(text.to_owned());
+            }
+            status = Some(current);
         }
-        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+        Err("too many SMTP reply lines".into())
     }
     async fn write_command(&mut self, line: &str) -> Result<(), String> {
         let data = format!("{line}\r\n");
@@ -138,30 +236,32 @@ impl Session {
         self.line().await
     }
     pub async fn ehlo(&mut self, hostname: &str) -> Result<bool, String> {
+        // STARTTLS invalidates every extension from the plaintext EHLO.
+        self.extensions = Extensions::default();
         self.write_command(&format!("EHLO {hostname}"))
             .await
             .map_err(|e| format!("ehlo: {e}"))?;
-        let mut tls = false;
-        loop {
-            let line = self
-                .line()
-                .await
-                .map_err(|e| format!("ehlo response: {e}"))?;
-            // A multiline EHLO's final capability follows a space.
-            let (extension, last) = if let Some(capability) = line.strip_prefix("250-") {
-                (capability, false)
-            } else if let Some(capability) = line.strip_prefix("250 ") {
-                (capability, true)
-            } else if line == "250" {
-                return Ok(tls);
-            } else {
-                return Err(format!("ehlo rejected: {line}"));
-            };
-            tls |= extension.trim().eq_ignore_ascii_case("STARTTLS");
-            if last {
-                return Ok(tls);
-            }
+        let mut extensions = Extensions::default();
+        let line = self
+            .read_reply(|index, value| {
+                // Keep recognizing STARTTLS even on a one-line EHLO. Only
+                // extension lines after the greeting authorize MAIL parameters.
+                extensions.starttls |= value.trim_ascii().eq_ignore_ascii_case("STARTTLS");
+                if index == 0 {
+                    return;
+                }
+                let value = value.trim_ascii_end();
+                extensions.chunking |= value.eq_ignore_ascii_case("CHUNKING");
+                extensions.binary_mime |= value.eq_ignore_ascii_case("BINARYMIME");
+                extensions.smtp_utf8 |= value.eq_ignore_ascii_case("SMTPUTF8");
+            })
+            .await
+            .map_err(|e| format!("ehlo response: {e}"))?;
+        if code(&line) != 250 {
+            return Err(format!("ehlo rejected: {line}"));
         }
+        self.extensions = extensions;
+        Ok(self.extensions.starttls)
     }
     /// Whether the current TLSA records still match the chain this session proved.
     pub fn dane_still_matches(
@@ -202,7 +302,7 @@ impl Session {
         let line = self.line().await.map_err(|e| {
             UpgradeError::StarttlsRejected(format!("starttls response: {e}").into())
         })?;
-        if !line.starts_with("220") {
+        if code(&line) != 220 {
             return Err(UpgradeError::StarttlsRejected(
                 format!("starttls rejected: {line}").into(),
             ));
@@ -298,34 +398,60 @@ impl Session {
                 .into());
             }
         }
+        let transfer = Transfer::required(from, to, raw);
+        let mut mail = format!("MAIL FROM:<{from}>");
+        if transfer.smtp_utf8 {
+            if !self.extensions.smtp_utf8 {
+                return Err("mail from: peer does not offer SMTPUTF8".to_owned().into());
+            }
+            mail.push_str(" SMTPUTF8");
+        }
+        if transfer.binary {
+            if !(self.extensions.chunking && self.extensions.binary_mime) {
+                return Err("mail from: binary transfer requires CHUNKING and BINARYMIME"
+                    .to_owned()
+                    .into());
+            }
+            mail.push_str(" BODY=BINARYMIME");
+        }
         // Keep transport errors distinct from explicit SMTP refusals.
         let line = self
-            .command(&format!("MAIL FROM:<{from}>"))
+            .command(&mail)
             .await
             .map_err(|e| format!("mail from: {e}"))?;
-        if !line.starts_with("250") {
+        if code(&line) != 250 {
             return Err(refused("mail from rejected", line, self.tls));
         }
         let line = self
             .command(&format!("RCPT TO:<{to}>"))
             .await
             .map_err(|e| format!("rcpt to: {e}"))?;
-        if !line.starts_with("250") && !line.starts_with("251") {
+        if !matches!(code(&line), 250 | 251) {
             return Err(refused("rcpt to rejected", line, self.tls));
         }
         self.deadline = tokio::time::Instant::now() + self.data_timeout;
-        self.write_command("DATA")
-            .await
-            .map_err(|e| format!("data: {e}"))?;
-        let line = self
-            .line()
-            .await
-            .map_err(|e| format!("data response: {e}"))?;
-        if !line.starts_with("354") {
-            return Err(refused("data rejected", line, self.tls));
-        }
-        let body = crate::mail_auth::outbound_data_frame(raw);
-        tokio::time::timeout_at(self.deadline, self.io.write_all(&body))
+        let frame;
+        let body = if transfer.binary {
+            // RFC 3030: no 354 exchange, dot stuffing or trailing delimiter.
+            self.write_command(&format!("BDAT {} LAST", raw.len()))
+                .await
+                .map_err(|e| format!("bdat: {e}"))?;
+            raw
+        } else {
+            self.write_command("DATA")
+                .await
+                .map_err(|e| format!("data: {e}"))?;
+            let line = self
+                .line()
+                .await
+                .map_err(|e| format!("data response: {e}"))?;
+            if code(&line) != 354 {
+                return Err(refused("data rejected", line, self.tls));
+            }
+            frame = crate::mail_auth::outbound_data_frame(raw);
+            &frame
+        };
+        tokio::time::timeout_at(self.deadline, self.io.write_all(body))
             .await
             .map_err(|_| "write message body: write timed out".to_owned())?
             .map_err(|e| format!("write message body: {e}"))?;
@@ -337,7 +463,7 @@ impl Session {
             .line()
             .await
             .map_err(|e| format!("delivery response: {e}"))?;
-        if !line.starts_with("250") {
+        if code(&line) != 250 {
             return Err(refused("delivery rejected", line, self.tls));
         }
         Ok(Reply {
@@ -397,6 +523,189 @@ fn is_fallback_eligible_error(error: &std::io::Error, outcome: &dane::Outcome) -
 mod tests {
     use super::*;
     use tokio_rustls::rustls::{CertificateError, InvalidMessage};
+
+    async fn scripted(replies: &[u8]) -> (Session, tokio::io::DuplexStream) {
+        let (client, mut peer) = tokio::io::duplex(replies.len().max(4096));
+        peer.write_all(replies).await.unwrap();
+        peer.shutdown().await.unwrap();
+        (
+            Session::with_stream(Box::new(client), Timeouts::default()),
+            peer,
+        )
+    }
+
+    async fn sent(session: Session, mut peer: tokio::io::DuplexStream) -> Vec<u8> {
+        drop(session);
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    async fn binary_bdat_preserves_every_octet_and_waits_for_final_reply() {
+        let raw = b"Subject: test\r\n\r\n\0\xff\r\n.\r\nbare\ncr\rtail";
+        let (mut session, peer) = scripted(
+            b"250-mx\r\n250-sMtPuTf8\r\n250-chunking\r\n250 BinaryMime\r\n\
+              250 sender\r\n251 forwarded\r\n250-stored\r\n250 queued\r\n",
+        )
+        .await;
+        assert!(!session.ehlo("mail.test").await.unwrap());
+        let reply = session
+            .send("a@mail.test", "用户@mx.test", raw)
+            .await
+            .map_err(|e| e.error)
+            .unwrap();
+        assert_eq!(reply.text, "250 queued");
+        let mut expected = format!(
+            "EHLO mail.test\r\nMAIL FROM:<a@mail.test> SMTPUTF8 BODY=BINARYMIME\r\n\
+             RCPT TO:<用户@mx.test>\r\nBDAT {} LAST\r\n",
+            raw.len()
+        )
+        .into_bytes();
+        expected.extend_from_slice(raw);
+        assert_eq!(sent(session, peer).await, expected);
+    }
+
+    #[test]
+    fn binary_requirements_include_folded_encoding_and_noncanonical_submissions() {
+        for raw in [
+            &b"Content-Transfer-Encoding:\r\n\tBiNaRy\r\n\r\nplain\r\n"[..],
+            b"Date: Mon, 02 Jan 2023 10:00:00 +0000\r\n\r\none\ntwo\r\n",
+            b"Date: Mon, 02 Jan 2023 10:00:00 +0000\r\n\r\nno terminator",
+            b"Content-Type: application/octet-stream\r\n\r\nbytes\n",
+            b"\r\nbare\rcr\r\n",
+            b"\r\n\0\r\n",
+        ] {
+            assert!(Transfer::required("", "b@mx.test", raw).binary);
+        }
+        assert!(Transfer::required("", "b@mx.test", &[b'x'; 999]).binary);
+        assert!(!Transfer::required("", "b@mx.test", &[b'x'; 998]).binary);
+    }
+
+    #[tokio::test]
+    async fn binary_needs_both_extensions_before_mail() {
+        for capability in ["CHUNKING", "BINARYMIME", "XCHUNKING"] {
+            let replies = format!("250-mx\r\n250 {capability}\r\n");
+            let (mut session, peer) = scripted(replies.as_bytes()).await;
+            session.ehlo("mail.test").await.unwrap();
+            let result = session.send("", "b@mx.test", b"\r\n\0").await;
+            assert!(matches!(result, Err(e) if e.code == 0 && e.error.contains("BINARYMIME")));
+            assert_eq!(sent(session, peer).await, b"EHLO mail.test\r\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_bdat_reply_is_not_acceptance() {
+        let (mut session, _peer) = scripted(
+            b"250-mx\r\n250-CHUNKING\r\n250 BINARYMIME\r\n250 ok\r\n250 ok\r\n250-pending\r\n",
+        )
+        .await;
+        session.ehlo("mail.test").await.unwrap();
+        let result = session.send("", "b@mx.test", b"\r\n\0").await;
+        assert!(matches!(result, Err(e) if e.code == 0 && e.error == "delivery response: EOF"));
+    }
+
+    #[tokio::test]
+    async fn smtputf8_covers_either_path_and_raw_headers_only() {
+        for (from, to, raw, parameter) in [
+            ("é@mail.test", "b@mx.test", "\r\n", " SMTPUTF8"),
+            ("", "用户@mx.test", "\r\n", " SMTPUTF8"),
+            ("", "b@mx.test", "Subject: 确认\r\n\r\n", " SMTPUTF8"),
+            ("", "b@mx.test", "Subject: text\r\n\r\n确认\r\n", ""),
+        ] {
+            let (mut session, peer) = scripted(
+                b"250-mx\r\n250 SMTPUTF8\r\n250 ok\r\n250 ok\r\n354 go\r\n250 done\r\n",
+            )
+            .await;
+            session.ehlo("mail.test").await.unwrap();
+            session
+                .send(from, to, raw.as_bytes())
+                .await
+                .map_err(|e| e.error)
+                .unwrap();
+            let expected = format!(
+                "EHLO mail.test\r\nMAIL FROM:<{from}>{parameter}\r\nRCPT TO:<{to}>\r\n\
+                 DATA\r\n{raw}.\r\n"
+            );
+            assert_eq!(sent(session, peer).await, expected.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_ehlo_replaces_plaintext_extensions_before_mail() {
+        let (mut session, peer) = scripted(
+            b"250-mx\r\n250-SMTPUTF8\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250 STARTTLS\r\n\
+              250-mx\r\n250 SMTPUTF8X\r\n",
+        )
+        .await;
+        assert!(session.ehlo("mail.test").await.unwrap());
+        assert!(!session.ehlo("mail.test").await.unwrap());
+        let result = session.send("", "用户@mx.test", b"\r\n").await;
+        assert!(matches!(result, Err(e) if e.code == 0 && e.error.contains("SMTPUTF8")));
+        assert!(session.send("", "b@mx.test", b"\r\n\0").await.is_err());
+        assert_eq!(
+            sent(session, peer).await,
+            b"EHLO mail.test\r\nEHLO mail.test\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiline_replies_leave_the_next_command_aligned() {
+        let (mut session, peer) = scripted(
+            b"220-welcome\r\n220 ready\r\n250-mail\r\n250\r\n251-user\r\n251 forward\r\n\
+              354-data\r\n354 go\r\n250-stored\r\n250 queued\r\n250-reset\r\n250 clean\r\n",
+        )
+        .await;
+        assert_eq!(session.line().await.unwrap(), "220 ready");
+        let reply = session
+            .send("", "b@mx.test", b"Subject: text\r\n\r\n.dot\nlast")
+            .await
+            .map_err(|e| e.error)
+            .unwrap();
+        assert_eq!(reply.text, "250 queued");
+        assert_eq!(session.command("RSET").await.unwrap(), "250 clean");
+        assert_eq!(
+            sent(session, peer).await,
+            b"MAIL FROM:<>\r\nRCPT TO:<b@mx.test>\r\nDATA\r\n\
+              Subject: text\r\n\r\n..dot\r\nlast\r\n.\r\nRSET\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_malformed_delivery_reply_never_accepts_data() {
+        for last in [
+            "250",
+            "250 queued\r",
+            "250 queued\n",
+            "250 bad\rtext\r\n",
+            "250 bad\0text\r\n",
+            "2500 invalid\r\n",
+            "250\tinvalid\r\n",
+            "250-more\r\n",
+            "250-more\r\n250 partial",
+            "250-more\r\n550 refused\r\n",
+        ] {
+            let replies = format!("250 ok\r\n250 ok\r\n354 go\r\n{last}");
+            let (mut session, _peer) = scripted(replies.as_bytes()).await;
+            let result = session.send("", "b@mx.test", b"\r\n").await;
+            assert!(
+                matches!(result, Err(e) if e.code == 0 && e.error.starts_with("delivery response:"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_limits_include_crlf_and_the_terminal_line() {
+        let max = format!("250 {}\r\n", "x".repeat(506));
+        let (mut session, _peer) = scripted(max.as_bytes()).await;
+        assert_eq!(session.line().await.unwrap(), max.trim_end());
+        let large = format!("250 {}\r\n", "x".repeat(507));
+        let (mut session, _peer) = scripted(large.as_bytes()).await;
+        assert!(session.line().await.is_err());
+        let too_many = "250-more\r\n".repeat(MAX_REPLY_LINES) + "250 end\r\n";
+        let (mut session, _peer) = scripted(too_many.as_bytes()).await;
+        assert!(session.line().await.is_err());
+    }
 
     #[test]
     fn default_pqc_handshake_timeout_is_ten_seconds() {
