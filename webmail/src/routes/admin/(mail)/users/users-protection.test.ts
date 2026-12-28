@@ -10,7 +10,7 @@ import { tick } from 'svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { switchLocale } from '$lib/i18n';
-import { jmapSession } from '$lib/stores/session';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 
 import AdminUsers from './+page.svelte';
 
@@ -52,7 +52,7 @@ function mockFetch(users: unknown[]) {
 
 // All the admin permissions needed by the buttons on this page
 const ALL_PERMISSIONS = [
-	'users.create', 'users.suspend', 'users.delete', 'users.password_reset',
+	'users.read', 'users.create', 'users.suspend', 'users.delete', 'users.password_reset',
 	'users.impersonate', 'roles.manage'
 ];
 
@@ -76,6 +76,7 @@ async function renderUsers(users: unknown[]) {
 			}
 		}
 	} as any);
+	sessionResolved.set(true);
 	// Wait for the async onMount data fetch to complete
 	await new Promise((r) => setTimeout(r, 20));
 	return result;
@@ -90,6 +91,7 @@ describe('Admin Users — protection guard (Task 7)', () => {
 	});
 
 	afterEach(async () => {
+		sessionResolved.set(false);
 		vi.unstubAllGlobals();
 		await switchLocale('en');
 	});

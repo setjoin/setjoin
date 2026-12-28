@@ -2,8 +2,13 @@
 
 <script lang="ts">
 	import { onDestroy, onMount, untrack } from 'svelte';
+	import { derived } from 'svelte/store';
 	import { goto } from '$app/navigation';
-	import { impersonateUser, adminPermissions, authGeneration, authIdentity, hasPermission, user } from '$lib/stores/auth';
+	import {
+		adminConsoles, adminPermissions, authenticated, authGeneration, authIdentity, authInitializing,
+		hasPermission, impersonateUser, impersonating, user
+	} from '$lib/stores/auth';
+	import { discoveryRevision, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { formatBytes } from '$lib/utils/display';
 	import {
 		adminFetch,
@@ -31,7 +36,7 @@
 		type TreeNode
 	} from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
-	import { validate, required, maxLength, minLength, isEmail, isNumber, normalize } from '$lib/validation';
+	import { validate, required, maxLength, minLength, isEmail, normalize } from '$lib/validation';
 	import { t } from '$lib/i18n';
 	import AppAccessEditor from '$lib/components/admin/AppAccessEditor.svelte';
 	import {
@@ -96,7 +101,6 @@
 	let createServerError = $state('');
 	let pwdErrors = $state<Record<string, string>>({});
 	let aliasErrors = $state<Record<string, string>>({});
-	let quotaErrors = $state<Record<string, string>>({});
 	let editErrors = $state<Record<string, string>>({});
 	let importErrors = $state<Record<string, string>>({});
 
@@ -166,10 +170,28 @@
 	let aliasRemoveError = $state('');
 	let newAlias = $state('');
 
-	let quotaUser = $state<AdminUser | null>(null);
-	let quota = $state<Quota | null>(null);
-	let editQuotaBytes = $state(5368709120);
-	let editSendQuota = $state(500);
+	interface QuotaEditor {
+		readonly id: number;
+		readonly email: string;
+		quota: Quota | null;
+		quotaBytes: string;
+		sendQuota: string;
+		saving: symbol | null;
+		errors: Record<string, string>;
+	}
+	let quotaEditor = $state<QuotaEditor | null>(null);
+	// A new editor owns each read, including retries and returning to the same ID.
+	// Retire it synchronously even if access is restored before Svelte renders.
+	const quotaAccess = derived(
+		[authenticated, authInitializing, user, sessionResolved, isGuestSession, adminConsoles, adminPermissions,
+			authGeneration, discoveryRevision, impersonating],
+		([signedIn, initializing, profile, resolved, guest, consoles, grants]) => {
+			const read = signedIn && !initializing && resolved && profile?.isAdmin === true
+				&& profile.accountType !== 'guest' && !guest && consoles.includes('auth') && hasPermission(grants, 'users.read');
+			return { read, write: read && hasPermission(grants, 'users.create') };
+		}
+	);
+	onMount(() => quotaAccess.subscribe(closeQuota));
 
 	let apModalUser = $state<AdminUser | null>(null);
 	let apModalList = $state<AppPasswordRecord[]>([]);
@@ -575,9 +597,7 @@
 		aliasRemoveError = '';
 		newAlias = '';
 		aliasErrors = {};
-		quotaUser = null;
-		quota = null;
-		quotaErrors = {};
+		closeQuota();
 		apModalSeq += 1;
 		apModalUser = null;
 		apModalList = [];
@@ -1032,29 +1052,64 @@
 		}
 	}
 
-	async function loadQuota(u: AdminUser) {
-		quotaUser = u;
-		try {
-			quota = await adminUserQuota(u.id);
-			editQuotaBytes = quota.quotaBytes;
-			editSendQuota = quota.sendingQuotaDay;
-		} catch (e) { error = parseError(e).message; }
+	function closeQuota() {
+		quotaEditor = null;
 	}
 
-	async function saveQuota() {
-		if (!quotaUser) return;
-		quotaErrors = {};
-		const qResult = validate({
-			quotaBytes: [isNumber()],
-			sendQuota: [isNumber()],
-		}, { quotaBytes: String(editQuotaBytes), sendQuota: String(editSendQuota) });
-		if (!qResult.valid) { quotaErrors = qResult.errors; return; }
+	async function loadQuota({ id, email }: Pick<AdminUser, 'id' | 'email'>) {
+		if (!pageAlive || !$quotaAccess.read) return;
+		quotaEditor = { id, email, quota: null, quotaBytes: '', sendQuota: '', saving: null, errors: {} };
+		const editor = quotaEditor;
+		const stillCurrent = () => pageAlive && quotaEditor === editor && $quotaAccess.read
+			&& !editor.quota && !editor.errors.server;
 		try {
-			await adminUserSetQuota(quotaUser.id, { quotaBytes: editQuotaBytes, sendingQuotaDay: editSendQuota });
-			quotaUser = null;
-			quota = null;
+			const quota = await adminUserQuota(id, { stillCurrent });
+			if (!stillCurrent()) return;
+			editor.quotaBytes = String(quota.quotaBytes);
+			editor.sendQuota = String(quota.sendingQuotaDay);
+			editor.quota = quota;
+		} catch (e) {
+			if (stillCurrent()) editor.errors.server = parseError(e).message || t('errors.request_failed');
+		}
+	}
+
+	function retryQuota(editor: QuotaEditor) {
+		if (editor?.errors.server && !editor.quota && quotaEditor === editor) void loadQuota(editor);
+	}
+
+	// The quota endpoint accepts positive byte counts and an i32 daily limit.
+	const maxDailyQuota = 2147483647;
+	function quotaLimit(max: number) {
+		return (value: string) => {
+			const limit = Number(value);
+			return /^\d+$/.test(value) && limit > 0 && limit <= max
+				? null : `${t('admin.offline.invalid.id')} (≤ ${max})`;
+		};
+	}
+
+	async function saveQuota(editor: QuotaEditor) {
+		if (!pageAlive || !editor?.quota || editor !== quotaEditor || editor.saving || !$quotaAccess.write) return;
+		const result = validate({
+			quotaBytes: [quotaLimit(Number.MAX_SAFE_INTEGER)],
+			sendQuota: [quotaLimit(maxDailyQuota)],
+		}, { quotaBytes: editor.quotaBytes, sendQuota: editor.sendQuota });
+		if (!result.valid) { editor.errors = result.errors; return; }
+		editor.errors = {};
+		const attempt = Symbol();
+		editor.saving = attempt;
+		const stillCurrent = () => pageAlive && quotaEditor === editor && editor.saving === attempt && $quotaAccess.write;
+		try {
+			await adminUserSetQuota(editor.id, {
+				quotaBytes: Number(editor.quotaBytes), sendingQuotaDay: Number(editor.sendQuota)
+			}, { stillCurrent });
+			if (!stillCurrent()) return;
+			closeQuota();
 			await refreshUsers();
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) {
+			if (stillCurrent()) editor.errors.server = parseError(e).message || t('errors.request_failed');
+		} finally {
+			if (stillCurrent()) editor.saving = null;
+		}
 	}
 
 
@@ -1211,7 +1266,7 @@
 								<div class="sj-action-buttons">
 									<Button variant="ghost" size="sm" onclick={() => openEdit(u)} disabled={!canRename && !canAssign}>{t('admin.common.edit')}</Button>
 									<Button variant="ghost" size="sm" onclick={() => openAliases(u)}>Aliases</Button>
-									<Button variant="ghost" size="sm" onclick={() => loadQuota(u)}>Quota</Button>
+									<Button variant="ghost" size="sm" onclick={() => loadQuota(u)} disabled={!$quotaAccess.read}>{t('admin.transfer.quota')}</Button>
 								</div>
 							</div>
 							<div class="sj-action-group" role="group" aria-label={`${t('admin.users.action_group_access')}: ${userIdentity(u)}`}>
@@ -1424,33 +1479,44 @@
 	</Dialog>
 	{/if}
 
-	{#if quotaUser && quota}
-		{@const q = quota}
-		{@const showQuotaOpen = true}
-	<Dialog open={showQuotaOpen} title={'Quota — ' + (quotaUser as AdminUser).email} onClose={() => { quotaUser = null; quota = null; }}>
+	{#if quotaEditor}
+		{@const editor = quotaEditor}
+		{@const editable = $quotaAccess.write && !!editor.quota && !editor.saving}
+	<Dialog open title={t('admin.transfer.quota') + ' — ' + editor.email} onClose={closeQuota}>
 		{#snippet children()}
-			<div class="sj-quota-stats">
-				<div class="sj-quota-stat">
-					<span class="sj-quota-label">Storage</span>
-					<span class="sj-quota-value">{formatBytes(q.usedBytes)} <span class="sj-quota-total">/ {formatBytes(q.quotaBytes)}</span></span>
+			{#if editor.quota}
+				{@const q = editor.quota}
+				<div class="sj-quota-stats">
+					<div class="sj-quota-stat">
+						<span class="sj-quota-label">Storage</span>
+						<span class="sj-quota-value">{formatBytes(q.usedBytes)} <span class="sj-quota-total">/ {formatBytes(q.quotaBytes)}</span></span>
+					</div>
+					<div class="sj-quota-stat">
+						<span class="sj-quota-label">Sent today</span>
+						<span class="sj-quota-value">{q.sendingSentToday} <span class="sj-quota-total">/ {q.sendingQuotaDay}</span></span>
+					</div>
 				</div>
-				<div class="sj-quota-stat">
-					<span class="sj-quota-label">Sent today</span>
-					<span class="sj-quota-value">{q.sendingSentToday} <span class="sj-quota-total">/ {q.sendingQuotaDay}</span></span>
+				<Input label="Storage quota (bytes)" type="number" min={1} max={Number.MAX_SAFE_INTEGER}
+					bind:value={editor.quotaBytes} disabled={!editable} error={editor.errors.quotaBytes} />
+				<div class="form-group" style="margin-top:var(--space-2)">
+					<Input label="Daily send limit" type="number" min={1} max={maxDailyQuota}
+						bind:value={editor.sendQuota} disabled={!editable} error={editor.errors.sendQuota} />
 				</div>
-			</div>
-			<Input label="Storage quota (bytes)" type="number" value={String(editQuotaBytes)}
-				oninput={(e) => editQuotaBytes = parseInt((e.target as HTMLInputElement).value) || 0}
-				error={quotaErrors.quotaBytes} />
-			<div class="form-group" style="margin-top:8px">
-				<Input label="Daily send limit" type="number" value={String(editSendQuota)}
-					oninput={(e) => editSendQuota = parseInt((e.target as HTMLInputElement).value) || 0}
-					error={quotaErrors.sendQuota} />
-			</div>
+			{:else if !editor.errors.server}
+				<Spinner label={t('common.loading')} />
+			{/if}
+			{#if editor.errors.server}
+				<p class="sj-dialog-error" role="alert">{editor.errors.server}</p>
+				{#if !editor.quota}
+					<Button variant="secondary" onclick={() => retryQuota(editor)}>{t('common.retry')}</Button>
+				{/if}
+			{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" onclick={saveQuota} disabled={!hasPermission($adminPermissions, 'users.create')}>Save</Button>
-			<Button variant="ghost" onclick={() => { quotaUser = null; quota = null; }}>Cancel</Button>
+			<Button variant="primary" onclick={() => saveQuota(editor)} disabled={!editable}>
+				{editor.saving ? t('common.saving') : t('common.save')}
+			</Button>
+			<Button variant="ghost" onclick={closeQuota}>{editor.saving ? t('common.close') : t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 	{/if}

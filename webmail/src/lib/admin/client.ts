@@ -292,9 +292,13 @@ export interface Quota {
   sendingSentToday: number;
 }
 
-export async function adminUserQuota(id: number): Promise<Quota> {
-  const res = await adminFetch(`/admin/users/${id}/quota`);
-  return (await res.json()) as Quota;
+export async function adminUserQuota(id: number, request?: MailRequest): Promise<Quota> {
+  verifyReceipt(validId(id));
+  const quota = await mailJson<Quota>(`/admin/users/${id}/quota`, request, 200);
+  verifyReceipt(quota && [quota.quotaBytes, quota.usedBytes, quota.sendingQuotaDay, quota.sendingSentToday]
+    .every((value) => Number.isSafeInteger(value) && value >= 0)
+    && quota.sendingQuotaDay <= 2147483647 && quota.sendingSentToday <= 2147483647);
+  return quota;
 }
 
 export async function adminUserDelete(id: number): Promise<void> {
@@ -456,8 +460,10 @@ export async function adminUserImportCSV(file: File): Promise<{
 export async function adminUserSetQuota(
   id: number,
   patch: Partial<Quota>,
+  request?: MailRequest,
 ): Promise<void> {
-  await adminFetch(`/admin/users/${id}/quota`, {
+  verifyReceipt(validId(id));
+  await mailResponse(`/admin/users/${id}/quota`, request, 204, {
     method: "PUT",
     body: JSON.stringify(patch),
   });

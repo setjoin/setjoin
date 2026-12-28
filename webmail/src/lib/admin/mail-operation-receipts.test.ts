@@ -11,6 +11,8 @@ import {
   adminMailboxCreateFolder,
   adminMailboxList,
   adminUserList,
+  adminUserQuota,
+  adminUserSetQuota,
   type AdminMailbox,
   type AdminUser,
   adminCreateExchangeProject,
@@ -260,6 +262,54 @@ const negativeMailboxCounts: Array<[string, Partial<Record<keyof AdminMailbox, n
   ["quotaBytes", { quotaBytes: -1 }],
   ["usedBytes", { usedBytes: -1 }],
 ];
+
+describe("user quota requests", () => {
+  const quota = { quotaBytes: 8192, usedBytes: 1024, sendingQuotaDay: 50, sendingSentToday: 0 };
+
+  it("does not dispatch a read or write for a retired selection", async () => {
+    const fetchMock = stubFetch(wire(quota));
+    const retired = { stillCurrent: () => false };
+    await expect(adminUserQuota(5, retired)).rejects.toMatchObject({ name: "AbortError" });
+    await expect(adminUserSetQuota(5, { quotaBytes: 4096 }, retired)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rechecks write access at HTTP dispatch after the initial client check", async () => {
+    const fetchMock = stubFetch(new Response(null, { status: 204 }));
+    const stillCurrent = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    await expect(adminUserSetQuota(5, { sendingQuotaDay: 25 }, { stillCurrent })).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the selection after loading the response body", async () => {
+    const response = wire(quota);
+    let active = true;
+    vi.spyOn(response, "json").mockImplementation(async () => {
+      active = false;
+      return quota;
+    });
+    const fetchMock = stubFetch(response);
+    await expect(adminUserQuota(5, { stillCurrent: () => active })).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledWith("/api/admin/users/5/quota", expect.anything());
+  });
+
+  it.each([
+    null, {}, { ...quota, quotaBytes: Number.MAX_SAFE_INTEGER + 1 }, { ...quota, usedBytes: -1 },
+    { ...quota, sendingQuotaDay: 2147483648 }, { ...quota, sendingSentToday: "0" },
+  ])("does not expose malformed quota data %j", async (invalid) => {
+    stubFetch(wire(invalid));
+    await expect(adminUserQuota(5, liveRequest)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("requires a 204 response to confirm the exact quota update", async () => {
+    const fetchMock = stubFetch(wire({}));
+    const patch = { quotaBytes: 4096, sendingQuotaDay: 25 };
+    await expect(adminUserSetQuota(5, patch, liveRequest)).rejects.toThrow("Unconfirmed administration response");
+    expect(fetchMock).toHaveBeenCalledWith("/api/admin/users/5/quota", expect.objectContaining({
+      method: "PUT", body: JSON.stringify(patch),
+    }));
+  });
+});
 
 describe.each(requestModes)("adminUserList %s", (_mode, request) => {
   it("returns valid rows and preserves the GET request", async () => {
