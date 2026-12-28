@@ -85,6 +85,7 @@ SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_message public.messages%ROWTYPE;
   v_parent record;
+  v_mailbox_id bigint;
   v_message_id bigint;
   v_received_at timestamptz;
   v_writer xid;
@@ -104,23 +105,37 @@ BEGIN
       v_message_id := OLD.message_id;
       v_received_at := OLD.received_at;
     END IF;
-    SELECT m AS parent_row, m.xmin AS writer INTO v_parent FROM public.messages m
+    -- Discover the mailbox without locking the message. Recheck the exact
+    -- parent and caller scope after taking the mailbox lock (order 5 before 9).
+    SELECT m.mailbox_id INTO v_mailbox_id FROM public.messages m
       WHERE m.id = v_message_id AND m.received_at = v_received_at
-        AND (public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope(m.mailbox_id))
-      FOR UPDATE;
+        AND (public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope(m.mailbox_id));
     IF NOT FOUND THEN
       -- Only the FK cascade after an allowed message purge has no parent.
       IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN RETURN OLD; END IF;
       RAISE EXCEPTION 'Attachment parent unavailable' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
     END IF;
-    v_message := v_parent.parent_row;
   ELSE
+    v_mailbox_id := OLD.mailbox_id;
     v_message := OLD;
     IF TG_OP = 'UPDATE' AND NEW.is_deleted AND NOT OLD.is_deleted THEN
       v_folder := 'Deletions';
     END IF;
   END IF;
-  SELECT m.* INTO v_box FROM public.mailboxes m WHERE m.id = v_message.mailbox_id FOR SHARE;
+  SELECT m.* INTO v_box FROM public.mailboxes m WHERE m.id = v_mailbox_id FOR SHARE;
+  IF TG_TABLE_NAME = 'message_attachments' THEN
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Attachment mailbox unavailable' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
+    END IF;
+    SELECT m AS parent_row, m.xmin AS writer INTO v_parent FROM public.messages m
+      WHERE m.id = v_message_id AND m.received_at = v_received_at AND m.mailbox_id = v_mailbox_id
+        AND (public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope(m.mailbox_id))
+      FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Attachment parent unavailable' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
+    END IF;
+    v_message := v_parent.parent_row;
+  END IF;
   IF NOT (v_message.held OR coalesce(v_box.litigation_hold,false) OR EXISTS (
     SELECT 1 FROM public.message_retention_tags t
     LEFT JOIN public.retention_policies p ON p.id = t.policy_id
@@ -403,6 +418,7 @@ DECLARE
   v_same_owner boolean;
   v_has_delivery boolean;
   v_tag_id bigint;
+  v_tag_count bigint;
   v_tag_name text;
   v_extra_tags text[];
   v_bytes bigint;
@@ -524,24 +540,30 @@ BEGIN
   IF v_reason IS NULL AND NOT v_duplicate THEN
     -- Only a new delivery needs live tags. A rename after delivery cannot
     -- invalidate the original locator. Extra tags cannot evict a location.
-    SELECT t.id INTO v_tag_id FROM public.tags t
-      WHERE t.mailbox_id=p_mailbox_id AND t.name=v_payload->>'destination_tag'
-        AND t.tag_type <> 'smart' FOR UPDATE;
+    -- Take the lock needed by import_message and the quota charge before
+    -- locking any tag, including the destination.
+    PERFORM 1 FROM public.mailboxes m
+      WHERE m.id=p_mailbox_id AND m.domain_id=v_tenant AND m.user_id=v_owner FOR UPDATE;
     IF NOT FOUND THEN
+      RAISE EXCEPTION 'Exchange mailbox unavailable' USING ERRCODE='42501';
+    END IF;
+    v_extra_tags := ARRAY(
+      SELECT DISTINCT t.name FROM jsonb_array_elements_text(v_payload->'tags') AS t(name)
+      WHERE t.name <> v_payload->>'destination_tag' ORDER BY t.name
+    );
+    -- Names are unique per mailbox. Count only eligible rows from the
+    -- locked set so a missing or ineligible extra tag rejects the item.
+    SELECT max(locked.id) FILTER (WHERE locked.name=v_payload->>'destination_tag'), count(*)
+      INTO v_tag_id,v_tag_count
+    FROM (
+      SELECT t.id,t.name FROM public.tags t
+      WHERE t.mailbox_id=p_mailbox_id AND t.tag_type <> 'smart'
+        AND (t.name=v_payload->>'destination_tag'
+             OR (t.name=ANY(v_extra_tags) AND t.exclusive_group IS NULL))
+      ORDER BY t.id FOR SHARE
+    ) locked;
+    IF v_tag_id IS NULL OR v_tag_count <> 1 + cardinality(v_extra_tags) THEN
       v_reason := 'invalid_item';
-    ELSE
-      v_extra_tags := ARRAY(
-        SELECT DISTINCT t.name FROM jsonb_array_elements_text(v_payload->'tags') AS t(name)
-        WHERE t.name <> v_payload->>'destination_tag' ORDER BY t.name
-      );
-      FOREACH v_tag_name IN ARRAY v_extra_tags LOOP
-        PERFORM 1 FROM public.tags t WHERE t.mailbox_id=p_mailbox_id AND t.name=v_tag_name
-          AND t.tag_type <> 'smart' AND t.exclusive_group IS NULL FOR UPDATE;
-        IF NOT FOUND THEN
-          v_reason := 'invalid_item';
-          EXIT;
-        END IF;
-      END LOOP;
     END IF;
   END IF;
 
