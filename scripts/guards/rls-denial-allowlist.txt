@@ -473,3 +473,7 @@ erp_fixed_assets	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hi
 erp_payroll_runs	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_payroll_runs	V034 denies reads on tenant mismatch.
 erp_helpdesk_tickets	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_helpdesk_tickets	V034 denies reads on tenant mismatch.
 erp_custom_fields	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_custom_fields	V034 denies reads on tenant mismatch.
+pst_import_deliveries	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied pst_import_deliveries	V035 denies application SELECT on seeded worker evidence.
+pst_import_job_bindings	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied pst_import_job_bindings	V035 denies application SELECT on seeded worker evidence.
+ews_cutover_heads	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied ews_cutover_heads	V035 denies application SELECT on seeded worker evidence.
+ews_target_write_journal	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied ews_target_write_journal	V035 denies application SELECT on seeded worker evidence.

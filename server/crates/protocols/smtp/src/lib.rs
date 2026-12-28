@@ -19,6 +19,8 @@ pub mod chunking_bdat_size_guard;
 pub mod chunking_pipeline_guard;
 pub mod command_verb_rate_guard;
 mod delivery;
+// Compile the canonical, I/O-free engine here too. No second encoding of
+// checkpoints, signatures or journal links in the listener.
 pub mod dmarc_alignment_eval;
 pub mod dsn_delivery_status;
 pub mod dsn_generator;
@@ -92,7 +94,10 @@ pub mod tlsrpt_dispatch_budget;
 pub mod tnef_summary;
 pub mod verp_bounce_classifier;
 pub mod vrfy_expn_disable_guard;
-pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
+#[path = "../../../domains/mailboxes/src/write_fence.rs"]
+#[allow(dead_code)]
+mod write_fence;
+pub use delivery::{DeliveryEvents, DeliveryFeatures, EwsApproverKeys, RawBlobs};
 use envelope::Envelope;
 use std::{io, sync::Arc, time::Duration};
 pub use submission::Submission;
@@ -103,8 +108,8 @@ use tokio::{
     sync::watch,
 };
 
-/// Direct deliveries return message and optional publication subjects. A
-/// group expansion or durable hold has no single message and no publication.
+/// Submission's four-column contract. Inbound outcomes and evidence are
+/// decoded separately before the DATA receipt is recorded.
 struct DataResult {
     message: Option<i64>,
     subject_user: Option<i64>,
@@ -126,9 +131,6 @@ impl DataResult {
         {
             return None;
         }
-        // Submission has no inbound envelope. Inbound results are emitted in
-        // mailbox lock order, which need not match the original RCPT order.
-        let _ = INBOUND_PROXIES.try_with(|batch| batch.borrow_mut().record(&result));
         Some(result)
     }
 }
@@ -142,17 +144,6 @@ async fn accept_data(
     use ring::rand::SecureRandom;
     use setjoin_contracts::ids::OperationId;
     use setjoin_pg::CommandOutcome;
-
-    if effect == setjoin_pg::MailEffect::SmtpInbound {
-        let Ok(batch) = INBOUND_PROXIES.try_with(std::cell::RefCell::take) else {
-            let _ = tx.rollback().await;
-            return Err(());
-        };
-        if batch.verify(&mut tx).await.is_err() {
-            let _ = tx.rollback().await;
-            return Err(());
-        }
-    }
 
     let mut id = [0u8; 16];
     if ring::rand::SystemRandom::new().fill(&mut id).is_err() {
@@ -229,6 +220,7 @@ struct Effective {
 type RecipientProxyKey = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 pub struct Server {
+    ews_keys: Option<Arc<dyn EwsApproverKeys>>,
     proxy_routes: Option<Arc<proxy_rcpt::InboundRoutes>>,
     recipient_proxy_key: Option<Box<RecipientProxyKey>>,
     auth: Option<mail_auth::MailAuth>,
@@ -249,6 +241,7 @@ pub struct Server {
 impl Default for Server {
     fn default() -> Self {
         Self {
+            ews_keys: None,
             proxy_routes: None,
             recipient_proxy_key: None,
             auth: None,
@@ -269,6 +262,13 @@ impl Default for Server {
     }
 }
 impl Server {
+    /// Keys must come from the host's independent, role-bound trust store.
+    /// A missing resolver denies fenced mailboxes only.
+    pub fn with_ews_approver_keys(mut self, keys: Arc<dyn EwsApproverKeys>) -> Self {
+        self.ews_keys = Some(keys);
+        self
+    }
+
     /// Resolve each RCPT on a shared listener against the live accepted-domain
     /// and mailbox proxy tables. Return a lowercase V026 lookup key, or None
     /// to reject invalid input. The worker derives tenant and mailbox ownership
@@ -667,7 +667,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                         {
                             "450 Greylisted — please retry in a few minutes\r\n"
                         } else {
-                            if let Ok(Some(claim)) = route {
+                            if let Ok(Some(mut claim)) = route {
+                                claim.ordinal = envelope.to.len();
                                 proxies.claims.push(claim);
                             }
                             envelope.accept(recipient);
@@ -743,6 +744,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     Ok(mail) => {
                         let service = delivery::Delivery {
                             proxy_routes: server.proxy_routes.clone(),
+                            ews_keys: server.ews_keys.clone(),
                             auth: eff.auth.clone(),
                             flags: server.flags.clone(),
                             inbound: server.inbound.clone(),
@@ -755,11 +757,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                             blobs: server.blobs.clone(),
                         };
                         let result = if batch.current(service.db.as_ref()).await {
-                            INBOUND_PROXIES
-                                .scope(
-                                    std::cell::RefCell::new(batch),
-                                    service.deliver_all(&mail.from, &helo, &ip, &body.bytes),
-                                )
+                            service
+                                .deliver_all(&mail.from, &helo, &ip, &body.bytes, batch)
                                 .await
                         } else {
                             Err(delivery::Failure::Other)
@@ -885,8 +884,8 @@ enum Lookup {
 // A V028 exact domain policy supplies the tenant before V026 lookup, including
 // for a DN whose key contains no domain. Explicit aliases and direct addresses
 // take precedence over secondary SMTP proxies. The lateral join retains invalid
-// claims so they cannot fall through to a catch-all. At commit the same query
-// locks the live policies, claims and owner until the receipt.
+// claims so they cannot fall through to a catch-all. DATA locks the owner, policies
+// and proxies in separate ordered statements before reusing this projection.
 const PROXY_RECIPIENTS: &str = r#"
     SELECT q.ordinal, target.id, target.tenant_id, target.mailbox_id, src.revision,
            valid.user_id, valid.address_value, valid.revision, valid.id
@@ -916,15 +915,13 @@ const PROXY_RECIPIENTS: &str = r#"
           AND NOT EXISTS (SELECT 1 FROM public.mailboxes other
                           WHERE other.id <> m.id AND lower(other.email) = lower(m.email))
           AND NOT EXISTS (SELECT 1 FROM public.distribution_groups g WHERE g.mailbox_id = m.id)
-        FOR SHARE OF m, u, reply, dst
     ) valid ON true
     WHERE target.scheme <> 'smtp' OR (
         NOT EXISTS (SELECT 1 FROM public.aliases a
                     WHERE lower(a.email) = lower(target.address_value))
         AND NOT EXISTS (SELECT 1 FROM public.mailboxes direct
                         WHERE lower(direct.email) = lower(target.address_value)))
-    ORDER BY q.ordinal
-    FOR SHARE OF src, target"#;
+    ORDER BY q.ordinal"#;
 
 #[derive(PartialEq, Eq)]
 struct ProxyOwner {
@@ -970,35 +967,23 @@ impl ProxyOwner {
 }
 
 struct ProxyClaim {
+    ordinal: usize,
     domain: String,
     key: String,
     owner: ProxyOwner,
 }
 
-// Scope the RCPT evidence to one deliver_all future, including its reducer
-// results and commit. Never retain it on a listener, connection or worker.
-tokio::task_local! {
-    static INBOUND_PROXIES: std::cell::RefCell<ProxyBatch>;
-}
-
 #[derive(Default)]
 struct ProxyBatch {
     claims: Vec<ProxyClaim>,
-    messages: Vec<(i64, i64, i64)>,
 }
 
 impl ProxyBatch {
-    fn record(&mut self, result: &DataResult) {
-        if self.claims.is_empty() || !result.enrolled {
-            return;
-        }
-        if let (Some(id), Some(user), Some(mailbox)) =
-            (result.message, result.subject_user, result.subject_mailbox)
-        {
-            if id > 0 {
-                self.messages.push((id, user, mailbox));
-            }
-        }
+    fn claim(&self, ordinal: usize) -> Option<&ProxyClaim> {
+        self.claims
+            .binary_search_by_key(&ordinal, |c| c.ordinal)
+            .ok()
+            .map(|i| &self.claims[i])
     }
 
     fn keys(&self) -> (Vec<&str>, Vec<&str>) {
@@ -1041,13 +1026,59 @@ impl ProxyBatch {
         .is_ok_and(|rows| self.matches(&rows))
     }
 
-    async fn verify(self, tx: &mut setjoin_pg::WorkerTx) -> Result<(), ()> {
+    async fn prelock(&self, tx: &mut setjoin_pg::WorkerTx) -> Result<(), delivery::Failure> {
         use setjoin_pg::Type;
         if self.claims.is_empty() {
             return Ok(());
         }
-        if self.messages.len() < self.claims.len() {
-            return Err(());
+        let mut policies = std::collections::BTreeSet::new();
+        let mut proxies = std::collections::BTreeSet::new();
+        for c in &self.claims {
+            let owner = &c.owner;
+            let (_, primary_domain) = owner
+                .primary
+                .rsplit_once('@')
+                .ok_or(delivery::Failure::Other)?;
+            policies.insert((owner.tenant, c.domain.clone()));
+            policies.insert((owner.tenant, primary_domain.to_ascii_lowercase()));
+            proxies.insert((owner.mailbox, owner.target));
+            proxies.insert((owner.mailbox, owner.reply));
+        }
+        let (tenants, names): (Vec<_>, Vec<_>) = policies.into_iter().unzip();
+        let rows = tx
+            .query(
+                "SELECT d.tenant_id FROM public.accepted_domains d
+             JOIN unnest($1::bigint[],$2::text[]) k(tenant_id,name)
+               ON d.tenant_id=k.tenant_id AND d.domain_name=k.name
+             ORDER BY d.tenant_id,d.domain_name FOR SHARE OF d",
+                &[(&tenants, Type::INT8_ARRAY), (&names, Type::TEXT_ARRAY)],
+            )
+            .await
+            .map_err(delivery::Failure::Database)?;
+        if rows.len() != names.len() {
+            return Err(delivery::Failure::Other);
+        }
+        let (mailboxes, ids): (Vec<_>, Vec<_>) = proxies.into_iter().unzip();
+        let rows = tx
+            .query(
+                "SELECT p.id FROM public.mailbox_proxy_addresses p
+             JOIN unnest($1::bigint[],$2::bigint[]) k(mailbox_id,id)
+               ON p.mailbox_id=k.mailbox_id AND p.id=k.id
+             ORDER BY p.id FOR SHARE OF p",
+                &[(&mailboxes, Type::INT8_ARRAY), (&ids, Type::INT8_ARRAY)],
+            )
+            .await
+            .map_err(delivery::Failure::Database)?;
+        if rows.len() != ids.len() {
+            return Err(delivery::Failure::Other);
+        }
+        self.revalidate(tx).await
+    }
+
+    async fn revalidate(&self, tx: &mut setjoin_pg::WorkerTx) -> Result<(), delivery::Failure> {
+        use setjoin_pg::Type;
+        if self.claims.is_empty() {
+            return Ok(());
         }
         let (domains, keys) = self.keys();
         let rows = tx
@@ -1056,58 +1087,10 @@ impl ProxyBatch {
                 &[(&domains, Type::TEXT_ARRAY), (&keys, Type::TEXT_ARRAY)],
             )
             .await
-            .map_err(|_| ())?;
-        if !self.matches(&rows) {
-            return Err(());
-        }
-
-        // smtp_inbound_deliver publishes the actual envelope target alongside
-        // the reducer subjects. A different alias to the same mailbox must not
-        // satisfy a missing proxy delivery, nor may one result count twice.
-        let ids: Vec<_> = self.messages.iter().map(|m| m.0).collect();
-        let users: Vec<_> = self.messages.iter().map(|m| m.1).collect();
-        let mailboxes: Vec<_> = self.messages.iter().map(|m| m.2).collect();
-        let rows = tx
-            .query(
-                "SELECT DISTINCT r.id, r.owner_id, r.mailbox_id, w.payload->>'to' \
-                 FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) AS r(id, owner_id, mailbox_id) \
-                 JOIN public.webhook_publications w ON w.event_id = 'mail-received-' || r.id::text \
-                  AND w.subject_user_id = r.owner_id AND w.subject_mailbox_id = r.mailbox_id \
-                 WHERE w.event_type = 'mail.received' AND w.audience = 'mailbox'",
-                &[
-                    (&ids, Type::INT8_ARRAY),
-                    (&users, Type::INT8_ARRAY),
-                    (&mailboxes, Type::INT8_ARRAY),
-                ],
-            )
-            .await
-            .map_err(|_| ())?;
-        self.verify_subjects(rows.iter().map(|row| {
-            Ok((
-                row.try_get(1).map_err(|_| ())?,
-                row.try_get(2).map_err(|_| ())?,
-                row.try_get(3).map_err(|_| ())?,
-            ))
-        }))
-    }
-
-    fn verify_subjects<'a>(
-        &'a self,
-        subjects: impl Iterator<Item = Result<(i64, i64, &'a str), ()>>,
-    ) -> Result<(), ()> {
-        let mut delivered = std::collections::HashMap::new();
-        for subject in subjects {
-            let (user, mailbox, to) = subject?;
-            *delivered.entry((user, mailbox, to)).or_insert(0usize) += 1;
-        }
-        for claim in &self.claims {
-            let owner = &claim.owner;
-            let count = delivered
-                .get_mut(&(owner.user, owner.mailbox, owner.primary.as_str()))
-                .ok_or(())?;
-            *count = count.checked_sub(1).ok_or(())?;
-        }
-        Ok(())
+            .map_err(delivery::Failure::Database)?;
+        self.matches(&rows)
+            .then_some(())
+            .ok_or(delivery::Failure::Other)
     }
 }
 
@@ -1160,7 +1143,12 @@ async fn admit_recipient(
                 .map_err(|_| Lookup::Failed)?;
             if let Some(owner) = proxy_owner(&rows, reserved)? {
                 recipient.clone_from(&owner.primary);
-                return Ok(Some(ProxyClaim { domain, key, owner }));
+                return Ok(Some(ProxyClaim {
+                    ordinal: 0,
+                    domain,
+                    key,
+                    owner,
+                }));
             }
         } else if reserved
             || recipient.starts_with('/') && recipient.contains('=')
@@ -1324,6 +1312,7 @@ mod tests {
 
     fn claim(tenant: i64, user: i64, mailbox: i64, primary: &str) -> ProxyClaim {
         ProxyClaim {
+            ordinal: 0,
             domain: primary.split_once('@').unwrap().1.into(),
             key: "/cn=ada".into(),
             owner: ProxyOwner {
@@ -1344,7 +1333,6 @@ mod tests {
         let original = || claim(1, 7, 71, "ada@first.test");
         let batch = ProxyBatch {
             claims: vec![original()],
-            ..Default::default()
         };
         let matches = |live| batch.matches_owners(std::iter::once(live));
         assert!(matches(Ok(original().owner)));
@@ -1368,31 +1356,19 @@ mod tests {
     }
 
     #[test]
-    fn mixed_delivery_requires_a_distinct_matching_result_for_each_proxy() {
-        let first = (7, 71, "ada@first.test");
-        let second = (8, 81, "ada@second.test");
-        let ordinary = (7, 71, "alias@first.test");
+    fn duplicate_claims_remain_tied_to_original_rcpt_positions() {
+        let mut first = claim(1, 7, 71, "ada@first.test");
+        let mut second = claim(1, 7, 71, "ada@first.test");
+        first.ordinal = 1;
+        second.ordinal = 3;
         let batch = ProxyBatch {
-            claims: vec![
-                claim(1, first.0, first.1, first.2),
-                claim(2, second.0, second.1, second.2),
-                claim(1, first.0, first.1, first.2),
-            ],
-            ..Default::default()
+            claims: vec![first, second],
         };
-        let (domains, keys) = batch.keys();
-        assert_eq!(domains, ["first.test", "second.test", "first.test"]);
-        assert_eq!(keys, ["/cn=ada"; 3]);
-        let verify =
-            |results: &[(i64, i64, &str)]| batch.verify_subjects(results.iter().copied().map(Ok));
-        assert!(verify(&[second, ordinary, first, first]).is_ok());
-        assert!(verify(&[second, ordinary, first]).is_err());
-        assert!(verify(&[second, first, (8, 71, first.2)]).is_err());
-        assert!(verify(&[second, first, (7, 81, first.2)]).is_err());
-        assert!(verify(&[second, first, (7, 71, second.2)]).is_err());
-        assert!(batch
-            .verify_subjects([Ok(first), Ok(first), Ok(second), Err(())].into_iter())
-            .is_err());
+        assert!(batch.claim(0).is_none());
+        assert!(batch.claim(2).is_none());
+        assert_eq!(batch.claim(1).unwrap().ordinal, 1);
+        assert_eq!(batch.claim(3).unwrap().ordinal, 3);
+        assert_eq!(batch.keys().1, ["/cn=ada"; 2]);
     }
 
     #[tokio::test]

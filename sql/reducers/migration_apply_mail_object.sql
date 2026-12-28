@@ -1,5 +1,5 @@
 -- migration_apply_mail_object.sql: exactly-once mail projection for one source object.
-CREATE OR REPLACE FUNCTION migration_apply_mail_object(
+CREATE OR REPLACE FUNCTION public.migration_apply_mail_object(
   p_job_id bigint,
   p_operation_id uuid,
   p_source_object_id text,
@@ -25,10 +25,11 @@ CREATE OR REPLACE FUNCTION migration_apply_mail_object(
   p_raw_ref text,
   p_date timestamptz
 ) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_instance_id uuid;
   v_mailbox_id bigint;
+  v_user_id bigint;
   v_existing public.migration_source_objects%ROWTYPE;
   v_operation public.migration_object_operations%ROWTYPE;
   v_target_id bigint;
@@ -37,11 +38,28 @@ DECLARE
   v_had_existing boolean := false;
   v_outcome text;
 BEGIN
-  SELECT i.id, j.target_mailbox_id INTO v_instance_id, v_mailbox_id
-    FROM public.migration_source_instances i
-    JOIN public.migration_jobs j ON j.id = i.job_id
-   WHERE i.job_id = p_job_id FOR UPDATE OF i, j;
-  IF NOT FOUND OR v_mailbox_id IS NULL THEN
+  IF NOT public.rls_caller_is_privileged() THEN
+    RAISE insufficient_privilege USING MESSAGE='Migration worker required';
+  END IF;
+  -- Lock only the mailbox during discovery. Recheck the binding under the
+  -- job lock before locking the instance, matching migration_source_bind.
+  SELECT m.id, m.user_id INTO v_mailbox_id, v_user_id
+    FROM public.mailboxes m
+    JOIN public.migration_jobs j ON j.target_mailbox_id=m.id AND j.user_id=m.user_id
+   WHERE j.id=p_job_id FOR UPDATE OF m;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Migration target mailbox is missing'
+      USING ERRCODE='BZ270', HINT=jsonb_build_object('type','notFound','job_id',p_job_id)::text;
+  END IF;
+  PERFORM 1 FROM public.migration_jobs j
+   WHERE j.id=p_job_id AND j.target_mailbox_id=v_mailbox_id AND j.user_id=v_user_id
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE serialization_failure USING MESSAGE='Migration target binding changed';
+  END IF;
+  SELECT i.id INTO v_instance_id FROM public.migration_source_instances i
+   WHERE i.job_id=p_job_id FOR UPDATE;
+  IF NOT FOUND THEN
     RAISE EXCEPTION 'Migration source instance is not bound'
       USING ERRCODE='BZ265', HINT='Call migration_source_bind first';
   END IF;
@@ -59,8 +77,9 @@ BEGIN
   ON CONFLICT (operation_id) DO NOTHING;
 
   SELECT * INTO v_operation FROM public.migration_object_operations
-   WHERE operation_id = p_operation_id FOR UPDATE;
-  IF v_operation.job_id <> p_job_id
+   WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id
+   FOR UPDATE;
+  IF NOT FOUND OR v_operation.object_type <> 'mail'
      OR v_operation.source_object_id <> p_source_object_id
      OR v_operation.source_version <> COALESCE(p_source_version,'')
      OR v_operation.source_change <> p_source_change
@@ -83,7 +102,7 @@ BEGIN
            AND v_existing.source_folder_id=COALESCE(p_source_folder_id,''))) THEN
     UPDATE public.migration_object_operations SET state='completed',
       target_kind=v_existing.target_kind, target_id=v_existing.target_id,
-      completed_at=now() WHERE operation_id=p_operation_id;
+      completed_at=now() WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id;
     RETURN jsonb_build_object('replayed',true,'outcome','unchanged','targetKind',v_existing.target_kind,
       'targetId',v_existing.target_id);
   END IF;
@@ -98,7 +117,7 @@ BEGIN
      AND v_existing.source_folder_id<>p_source_folder_id THEN
     UPDATE public.migration_object_operations SET state='completed',
       target_kind=v_existing.target_kind,target_id=v_existing.target_id,completed_at=now()
-     WHERE operation_id=p_operation_id;
+     WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id;
     RETURN jsonb_build_object('replayed',false,'outcome','unchanged',
       'targetKind',v_existing.target_kind,'targetId',v_existing.target_id);
   END IF;
@@ -109,12 +128,6 @@ BEGIN
   END IF;
 
   IF v_had_existing AND v_existing.projection_state='applied' THEN
-    -- Lock the mailbox before the message, as in local delete and recovery.
-    PERFORM 1 FROM public.mailboxes WHERE id=v_mailbox_id FOR UPDATE;
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'Migration target mailbox is missing'
-        USING ERRCODE='BZ270', HINT=jsonb_build_object('type','notFound','job_id',p_job_id)::text;
-    END IF;
     SELECT received_at INTO v_target_received_at FROM public.messages
      WHERE id=v_existing.target_id AND mailbox_id=v_mailbox_id FOR UPDATE;
     IF FOUND THEN
@@ -182,7 +195,7 @@ BEGIN
   UPDATE public.migration_object_operations SET state='completed',
     target_kind=CASE WHEN p_source_change='delete' THEN NULL ELSE 'message' END,
     target_id=CASE WHEN p_source_change='delete' THEN NULL ELSE v_target_id END,
-    completed_at=now() WHERE operation_id=p_operation_id;
+    completed_at=now() WHERE operation_id=p_operation_id AND job_id=p_job_id AND source_instance_id=v_instance_id;
 
   v_outcome := CASE
     WHEN p_source_change='delete' THEN 'deleted'
@@ -197,4 +210,8 @@ BEGIN
 END;
 $$;
 
-SELECT public.apply_worker_ownership('migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)'::regprocedure);
+-- This definer calls the system import path. Preserve this exact worker-only
+-- signature in the post-provisioning exclusions from broad EXECUTE grants.
+ALTER FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) FROM PUBLIC, setjoin_app, setjoin_owner;
+GRANT EXECUTE ON FUNCTION public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz) TO setjoin_worker;

@@ -1,6 +1,6 @@
 -- EX13-20/21. Run after role replay and the shared test fixtures.
 BEGIN;
-SELECT plan(68);
+SELECT plan(74);
 SELECT mk_account('ex29-owner') AS a, mk_account('ex29-admin') AS b \gset
 SELECT user_id AS ua,domain_id AS tenant FROM account_scope(:a) \gset
 SELECT user_id AS ub FROM account_scope(:b) \gset
@@ -99,6 +99,10 @@ INSERT INTO public.blobs (sha256,minio_ref,size_bytes,content_type)
 INSERT INTO public.message_attachments (message_id,received_at,blob_sha256,filename,content_type,size_bytes)
   SELECT id,received_at,:'attachment','original.txt','text/plain',15 FROM public.messages
   WHERE mailbox_id=:a AND id=:mid;
+SELECT is((SELECT count(*) FROM recoverable_item_versions
+  WHERE mailbox_id=:a AND tenant_id=:tenant AND user_id=:ua AND message_id=:mid AND folder='Versions'
+    AND snapshot @> '{"is_deleted":true,"body_text":"edited"}'::jsonb AND attachment_blobs='[]'::jsonb),
+  1::bigint,'attachment INSERT preserves the held message before its first attachment');
 DELETE FROM public.message_attachments WHERE message_id=:mid AND blob_sha256=:'attachment';
 SELECT ok(blob_has_live_reference(:'attachment') AND EXISTS (
   SELECT 1 FROM public.blob_live_catalog() WHERE sha256=:'attachment'),
@@ -112,7 +116,7 @@ SELECT throws_ok(format('UPDATE messages SET held=false WHERE id=%s AND mailbox_
   '42501',NULL,'application cannot clear item hold');
 RESET ROLE;
 SELECT is((SELECT count(*) FROM recoverable_item_versions WHERE mailbox_id=:a AND message_id=:mid),
-  5::bigint,'restore and item-only hold preserve both preimages');
+  6::bigint,'attachment insert and removal, restore and item-only hold each preserve a preimage');
 SELECT throws_ok(format('DELETE FROM recoverable_item_versions WHERE mailbox_id=%s',:a),
   'BZ017',NULL,'history cannot be purged directly');
 
@@ -163,10 +167,25 @@ SELECT is((SELECT array_agg(outcome ORDER BY recipient,event_no) FROM message_tr
   ARRAY['receive','expand','redirect','retry','deliver','submit','fail'],'owner sees each recipient history exactly once');
 RESET ROLE;
 
-SELECT encode(convert_to(jsonb_build_object('message_id','<first@example.test>','from','from@example.test',
-  'subject','one','body','first','raw',E'From: from@example.test\r\n\r\nfirst')::text,'UTF8'),'hex') AS first_item,
-  encode(convert_to(jsonb_build_object('message_id','<last@example.test>','from','from@example.test',
-  'subject','two','body','last','raw',E'From: from@example.test\r\n\r\nlast')::text,'UTF8'),'hex') AS last_item \gset
+-- Use the provisioned current month and hash the exact MIME bytes independently
+-- of each envelope's manifest digest.
+WITH fixture AS (
+  SELECT jsonb_build_object('from','from@example.test','folder_path','Inbox','destination_tag','Inbox',
+    'received_at',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+    'is_read',true,'is_flagged',false) AS fields,
+    E'From: from@example.test\r\n\r\nfirst' AS first_raw, E'From: from@example.test\r\n\r\nlast' AS last_raw
+), items AS (
+  SELECT fields || jsonb_build_object('message_id','<first@example.test>','subject','one','body','first',
+      'tags',ARRAY['Important','Inbox','Important'],'raw',first_raw,
+      'content_sha256',encode(sha256(convert_to(first_raw,'UTF8')),'hex')) AS first_payload,
+    fields || jsonb_build_object('message_id','<last@example.test>','subject','two','body','last',
+      'raw',last_raw,'content_sha256',encode(sha256(convert_to(last_raw,'UTF8')),'hex')) AS last_payload
+  FROM fixture
+)
+SELECT encode(convert_to(first_payload::text,'UTF8'),'hex') AS first_item,
+  encode(convert_to(last_payload::text,'UTF8'),'hex') AS last_item,
+  encode(convert_to((first_payload || '{"folder_path":"Archive/Inbox"}'::jsonb)::text,'UTF8'),'hex') AS duplicate_item
+FROM items \gset
 SET LOCAL ROLE setjoin_worker;
 SELECT throws_ok(format($$SELECT pst_import_begin(%s,sha256('bad'),ARRAY['x'::bytea])$$,:a),
   '22023',NULL,'short item digests rejected');
@@ -185,7 +204,13 @@ RESET ROLE;
 SELECT throws_ok(format('UPDATE pst_import_batches SET source_sha256=sha256(''rewrite'') WHERE mailbox_id=%s',:a),
   'BZ017',NULL,'append-only trigger protects manifest from privileged changes');
 SET LOCAL ROLE setjoin_worker;
+SELECT used_bytes AS before_import FROM mailboxes WHERE id=:a AND domain_id=:tenant AND user_id=:ua \gset
 SELECT (pst_import_item(:a,:'batch',1,decode(:'first_item','hex'))).message_id AS imported_id \gset
+SELECT is((SELECT used_bytes - :before_import::bigint FROM mailboxes WHERE id=:a AND domain_id=:tenant AND user_id=:ua),
+  octet_length(E'From: from@example.test\r\n\r\nfirst')::bigint,'first delivery charges the raw MIME bytes once');
+SELECT is((SELECT array_agg(t.name ORDER BY t.name) FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
+  WHERE t.mailbox_id=:a AND mt.message_id=:imported_id AND mt.received_at=now()),
+  ARRAY['Important','Inbox'],'destination and repeated extra tags are each applied once');
 SELECT is((pst_import_item(:a,:'batch',2,'bad')).quarantine_reason,'digest_mismatch','quarantine digest mismatch');
 SELECT is((pst_import_item(:a,:'batch',3,'broken')).quarantine_reason,'invalid_item','quarantine malformed record');
 SELECT is(pst_import_begin(:a,sha256('source'),ARRAY[sha256(decode(:'first_item','hex')),sha256('expected'),
@@ -200,8 +225,22 @@ ROLLBACK TO interrupted;
 SELECT is((SELECT ARRAY[checkpoint,imported,quarantined,pending] FROM pst_import_checkpoint(:a,:'batch')),
   ARRAY[3,1,2,1],'interruption rolls back destination and checkpoint');
 SELECT pst_import_item(:a,:'batch',4,decode(:'last_item','hex'));
+-- A distinct source and envelope with the same raw MIME is a duplicate delivery,
+-- independent of the committed-ordinal replay above.
+SELECT used_bytes AS before_duplicate FROM mailboxes WHERE id=:a AND domain_id=:tenant AND user_id=:ua \gset
+SELECT pst_import_begin(:a,sha256('another source'),ARRAY[sha256(decode(:'duplicate_item','hex'))]) AS duplicate_batch \gset
+SELECT ok((SELECT d.is_duplicate AND d.message_id=i.message_id AND d.received_at=i.received_at
+    AND d.content_sha256=i.content_sha256 AND d.actual_sha256<>i.actual_sha256
+  FROM pst_import_item(:a,:'duplicate_batch',1,decode(:'duplicate_item','hex')) d
+  JOIN pst_import_items i ON i.mailbox_id=:a AND i.tenant_id=:tenant AND i.user_id=:ua
+    AND i.batch_id=:'batch' AND i.ordinal=1),'duplicate MIME reuses the original destination across batches');
+SELECT is((SELECT used_bytes FROM mailboxes WHERE id=:a AND domain_id=:tenant AND user_id=:ua),
+  :before_duplicate::bigint,'duplicate delivery incurs no additional mailbox charge');
 RESET ROLE;
 SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT ARRAY[total,checkpoint,imported,duplicates,quarantined,pending]
+  FROM pst_import_checkpoint_v2(:a,:'duplicate_batch')),ARRAY[1,1,0,1,0,0],
+  'owner sees the duplicate checkpoint without a new import');
 SELECT is((SELECT ARRAY[total,checkpoint,imported,quarantined,pending] FROM pst_import_checkpoint(:a,:'batch')),
   ARRAY[4,4,2,2,0],'owner reconciles imported and quarantined PST items');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:a AND message_id IN

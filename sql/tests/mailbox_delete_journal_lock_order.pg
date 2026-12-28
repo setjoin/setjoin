@@ -1,6 +1,6 @@
 -- pgTAP: Issue #481 — Mailbox delete vs journaled mutation lock ordering & cascade 23503 fix.
 BEGIN;
-SELECT plan(47);
+SELECT plan(48);
 
 -- ───────────────────────────────────────────────────────────────────────────
 -- Fixture: divergent user_id != mailbox_id accounts with populated calendars,
@@ -374,11 +374,19 @@ SELECT ok(
 -- 4. Review-round lock-upgrade (FOR UPDATE before check_quota/send) and
 --    calendar batch pre-lock assertions.
 -- ───────────────────────────────────────────────────────────────────────────
+WITH delivery AS (
+  SELECT pg_get_functiondef('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure) AS def
+)
 SELECT ok(
-  position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)) > 0
-  AND position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure))
-      < position('IF NOT check_quota(v_mailbox.id' IN pg_get_functiondef('mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)),
-  'mail_deliver_attributed pre-locks mailboxes FOR UPDATE before check_quota'
+  position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN def) > 0
+  AND position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN def)
+      < position('IF NOT check_quota(v_mailbox.id' IN def),
+  'mail_deliver_attributed_v2 pre-locks mailboxes FOR UPDATE before check_quota'
+) FROM delivery;
+
+SELECT ok(
+  position('v_result := public.mail_deliver_attributed_v2(' IN pg_get_functiondef('public.mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)) > 0,
+  'mail_deliver_attributed delegates to mail_deliver_attributed_v2'
 );
 
 SELECT ok(
@@ -414,10 +422,10 @@ SELECT ok(
 );
 
 SELECT ok(
-  position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)) > 0
-  AND position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure))
+  position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)) > 0
+  AND position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure))
       < position('FOR v_key, v_obj IN' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)),
-  'jmap_calendar_event_set_create_with_replace pre-locks distinct calendars ORDER BY id FOR NO KEY UPDATE before loop'
+  'jmap_calendar_event_set_create_with_replace pre-locks distinct calendars ORDER BY c.id FOR NO KEY UPDATE before loop'
 );
 
 SELECT ok(
@@ -427,10 +435,10 @@ SELECT ok(
 );
 
 SELECT ok(
-  position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure)) > 0
-  AND position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure))
+  position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure)) > 0
+  AND position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure))
       < position('FOR v_id, v_patch IN' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure)),
-  'jmap_calendar_event_set_update pre-locks distinct calendars ORDER BY id FOR NO KEY UPDATE before loop'
+  'jmap_calendar_event_set_update pre-locks distinct calendars ORDER BY c.id FOR NO KEY UPDATE before loop'
 );
 
 SELECT ok(

@@ -1900,6 +1900,20 @@
       "rls_scope_column": "event_id -> calendar_events.calendar_id -> calendars.mailbox_id",
       "read_contracts": []
     },
+    "ews_cutover_heads": {
+      "owner": "mailboxes",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "ews_target_write_journal": {
+      "owner": "mailboxes",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "exchange_assessment_artifacts": {
       "owner": "mailboxes",
       "security_class": "org_global",
@@ -3552,11 +3566,25 @@
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
+    "pst_import_deliveries": {
+      "owner": "mailboxes",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "pst_import_items": {
       "owner": "mailboxes",
       "security_class": "mailbox_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "pst_import_job_bindings": {
+      "owner": "mailboxes",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
       "tenant_column": "tenant_id",
       "read_contracts": []
     },

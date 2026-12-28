@@ -192,6 +192,10 @@ impl LockedSchema {
     }
 
     pub async fn verify_source(&self) -> Result<SchemaState, String> {
+        self.verify_schema(false).await
+    }
+
+    async fn verify_schema(&self, require_grants: bool) -> Result<SchemaState, String> {
         let state = self.ledger().await?;
         let failures = self.posture(None).await?.fail_closed_errors();
         if !failures.is_empty() {
@@ -200,12 +204,12 @@ impl LockedSchema {
                 failures.join("; ")
             ));
         }
-        self.verify_ownership().await?;
+        self.check_ownership(require_grants).await?;
         Ok(state)
     }
 
     pub async fn verify_target(&self) -> Result<(), String> {
-        if !self.verify_source().await?.pending.is_empty() {
+        if !self.verify_schema(true).await?.pending.is_empty() {
             return Err("database schema is behind the expected target".into());
         }
         if self.registry_digest().await? != COMPILED_REGISTRY_DIGEST {
@@ -236,11 +240,18 @@ impl LockedSchema {
     }
 
     pub async fn verify_ownership(&self) -> Result<(), String> {
+        self.check_ownership(false).await
+    }
+
+    async fn check_ownership(&self, require_grants: bool) -> Result<(), String> {
         self.check_lock().await?;
         let row = self
             .db
             .client
-            .query_typed_one(include_str!("schema/ownership.sql"), &[])
+            .query_typed_one(
+                include_str!("schema/ownership.sql"),
+                &[(&require_grants, Type::BOOL)],
+            )
             .await
             .map_err(error)?;
         for (column, finding) in [
@@ -248,6 +259,7 @@ impl LockedSchema {
             (1, "required extensions pgcrypto, pg_trgm and pg_stat_statements must be installed in public"),
             (2, "the migration ledger and Setjoin objects require dedicated DDL ownership"),
             (3, "app, worker and owner database roles must remain separate"),
+            (4, "V035 evidence and reducer privileges differ from the provisioned contract"),
         ] {
             if !row.try_get::<_, bool>(column).map_err(error)? {
                 return Err(finding.into());

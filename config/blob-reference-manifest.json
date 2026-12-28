@@ -235,6 +235,31 @@
       "reason": "Digest of the contract at seal use. The log stores no object key."
     },
     {
+      "table": "ews_cutover_heads",
+      "column": "journal_sha256",
+      "reason": "Digest of the current EWS target write journal head."
+    },
+    {
+      "table": "ews_cutover_heads",
+      "column": "version_sha256",
+      "reason": "Digest identifying the current EWS cutover version."
+    },
+    {
+      "table": "ews_target_write_journal",
+      "column": "after_sha256",
+      "reason": "Digest of the target object after the journaled write."
+    },
+    {
+      "table": "ews_target_write_journal",
+      "column": "before_sha256",
+      "reason": "Digest of the target object before the journaled write."
+    },
+    {
+      "table": "ews_target_write_journal",
+      "column": "head_sha256",
+      "reason": "Integrity digest of the EWS journal chain through this write."
+    },
+    {
       "table": "pst_import_batches",
       "column": "source_sha256",
       "reason": "Digest identifying the original PST supplied by the importer."
@@ -250,9 +275,29 @@
       "reason": "Ordered integrity digests of extracted PST records."
     },
     {
+      "table": "pst_import_deliveries",
+      "column": "content_sha256",
+      "reason": "Digest of inline MIME content used to deduplicate PST deliveries."
+    },
+    {
       "table": "pst_import_items",
       "column": "actual_sha256",
       "reason": "Digest of the inline bytes examined at this import ordinal."
+    },
+    {
+      "table": "pst_import_items",
+      "column": "content_sha256",
+      "reason": "Digest of the inline MIME content at this PST import ordinal."
+    },
+    {
+      "table": "pst_import_job_bindings",
+      "column": "checkpoint_sha256",
+      "reason": "Integrity digest of the inline PST import checkpoint."
+    },
+    {
+      "table": "pst_import_job_bindings",
+      "column": "source_manifest_sha256",
+      "reason": "Digest binding the PST import job to its source manifest."
     },
     {
       "table": "agent_pending_actions",
