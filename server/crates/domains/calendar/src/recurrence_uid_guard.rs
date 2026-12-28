@@ -10,7 +10,7 @@ use crate::freebusy_sharing_policy::{SharingLevel, MAX_QUERY_DAYS};
 use crate::ical_uid_dedup::MAX_UID_BYTES;
 use crate::meeting_series_exceptions::{EventTime, Exception, MeetingSeries};
 use crate::org_freebusy::BusyStatus;
-use crate::recurrence_dst::{resolve_local, DstPolicy, Occurrence, MAX_OCCURRENCES};
+use crate::recurrence_dst::{resolve_local, DstPolicy, GapPolicy, Occurrence, MAX_OCCURRENCES};
 use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -128,10 +128,22 @@ fn check_series<'a>(
 
     // The merger extends the scan to every original ID, EXDATE and move
     // destination. For validation alone, seed it with just the master start.
-    let start = instant(EventTime::Zoned(series.dtstart, series.zone), series.policy)?;
     let window = match query {
         Some(window) => window,
         None => {
+            let start = match resolve_local(series.zone, series.dtstart, series.policy)
+                .map_err(|_| Denial::InvalidSeries)?
+            {
+                Some(start) => start,
+                // Shift only the validation window. The merger still skips the gap.
+                None => instant(
+                    EventTime::Zoned(series.dtstart, series.zone),
+                    DstPolicy {
+                        gap: GapPolicy::ShiftForward,
+                        ..series.policy
+                    },
+                )?,
+            };
             let end = start
                 .checked_add(SignedDuration::from_nanos(1))
                 .map_err(|_| Denial::InvalidSeries)?;
@@ -192,8 +204,11 @@ pub fn project_free_busy(
     let viewer = viewer.ok_or(Denial::AccessDenied)?;
     let grant = grant.ok_or(Denial::AccessDenied)?;
     if viewer.actor_id <= 0
+        || viewer.tenant_id <= 0
         || viewer != grant.viewer
         || viewer.tenant_id != grant.series.calendar.tenant_id
+        || grant.series.calendar.owner_mailbox_id <= 0
+        || grant.series.calendar.calendar_id <= 0
         || grant.level == SharingLevel::None
     {
         return Err(Denial::AccessDenied);
@@ -229,7 +244,7 @@ pub fn project_free_busy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recurrence_dst::{FoldPolicy, GapPolicy};
+    use crate::recurrence_dst::FoldPolicy;
     use jiff::tz::TimeZone;
     use EventTime::{Utc, Zoned};
 
@@ -382,6 +397,33 @@ mod tests {
                 Some(Denial::OrphanInstance)
             );
         }
+    }
+
+    #[test]
+    fn skipped_dtstart_gap_preserves_the_first_valid_occurrence() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let mut event = master(&zone);
+        event.timing.dtstart = "2026-03-08T02:30".parse().unwrap();
+        event.timing.rrule = "FREQ=DAILY;COUNT=1";
+        event.timing.policy.gap = GapPolicy::Skip;
+        let source = snapshot(&event, &[]);
+        assert!(validate_series(Some(KEY), source).is_ok());
+
+        let access = Some(grant(SharingLevel::BusyOnly));
+        assert_eq!(
+            project_free_busy(Some(VIEWER), access, source, march()),
+            Ok(vec![Slot {
+                window: ts("2026-03-09T06:30Z")..ts("2026-03-09T07:30Z"),
+                status: BusyStatus::Busy,
+            }])
+        );
+
+        // The shifted validation start is not a member of the series.
+        let shifted = [detached(Utc(ts("2026-03-08T07:30Z")))];
+        assert_eq!(
+            validate_series(Some(KEY), snapshot(&event, &shifted)).err(),
+            Some(Denial::OrphanInstance)
+        );
     }
 
     #[test]
@@ -579,6 +621,45 @@ mod tests {
                 let rendered = format!("{slots:?}");
                 for hidden in [KEY.uid, event.subject, event.attendees[0], event.body] {
                     assert!(!rendered.contains(hidden));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nonpositive_scope_ids_deny_free_busy_before_window_checks() {
+        for id in [0, -1] {
+            for calendar in [
+                CalendarScope {
+                    tenant_id: id,
+                    ..KEY.calendar
+                },
+                CalendarScope {
+                    owner_mailbox_id: id,
+                    ..KEY.calendar
+                },
+                CalendarScope {
+                    calendar_id: id,
+                    ..KEY.calendar
+                },
+            ] {
+                let viewer = Actor {
+                    tenant_id: calendar.tenant_id,
+                    ..VIEWER
+                };
+                let mut event = master(&UTC);
+                event.calendar = calendar;
+                let source = snapshot(&event, &[]);
+                for query in [march(), march().end..ts("2026-04-02T00:00Z")] {
+                    let access = Grant {
+                        viewer,
+                        series: SeriesKey { calendar, ..KEY },
+                        ..grant(SharingLevel::BusyOnly)
+                    };
+                    assert_eq!(
+                        project_free_busy(Some(viewer), Some(access), source, query),
+                        Err(Denial::AccessDenied)
+                    );
                 }
             }
         }
