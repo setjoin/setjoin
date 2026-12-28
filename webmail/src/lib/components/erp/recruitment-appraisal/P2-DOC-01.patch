@@ -1,0 +1,28 @@
+diff --git a/webmail/DOX.md b/webmail/DOX.md
+--- a/webmail/DOX.md
++++ b/webmail/DOX.md
+@@ -4489,4 +4489,5 @@
+ ## 7. Child DOX Index
+
+ - [Notes pages and sharing](#notes-sharing) covers the editor, page hierarchy and live access changes.
++- [Recruitment and performance reviews](src/lib/components/erp/recruitment-appraisal/DOX.md) covers the preview, feedback visibility and draft handling.
+
+diff --git a/webmail/src/lib/components/erp/recruitment-appraisal/RecruitmentAppraisal.test.ts b/webmail/src/lib/components/erp/recruitment-appraisal/RecruitmentAppraisal.test.ts
+--- a/webmail/src/lib/components/erp/recruitment-appraisal/RecruitmentAppraisal.test.ts
++++ b/webmail/src/lib/components/erp/recruitment-appraisal/RecruitmentAppraisal.test.ts
+@@ -3,3 +3,4 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ import { localeCode, setLocale } from '$lib/i18n';
++import webmailDocs from '../../../../../DOX.md?raw';
+ import RecruitmentAppraisal from './RecruitmentAppraisal.svelte';
+@@ -46,2 +47,10 @@
+ describe('RecruitmentAppraisal preview', () => {
++	it('lists the preview by its accessible name in the Webmail Child DOX Index', () => {
++		render(RecruitmentAppraisal, props);
++		const title = screen.getByRole('region').getAttribute('aria-label');
++		const index = webmailDocs.split(/^## (?:\d+\. )?Child DOX Index$/m)[1]?.split(/^## /m)[0];
++		const guide = 'src/lib/components/erp/recruitment-appraisal/DOX.md';
++		expect(index).toContain(`[${title}](${guide})`);
++	});
++
+ 	it('renders nothing by default even with an authorized snapshot', () => {
