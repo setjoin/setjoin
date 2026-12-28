@@ -2,8 +2,11 @@
 //! The host serializes requests and persists Provisioner transitions (including
 //! denials and wipes) even on failure. Stage mailbox effects and cursor changes
 //! until the matching success response has been encoded, then commit together.
+//! Attach a trusted [SyncContext] to both FolderSync and Sync requests for
+//! the enrolled, bidirectional profile. Never derive it from HTTP parameters.
 #![forbid(unsafe_code)]
 
+use crate::eas_air_filter_adapter::{ItemCommit, ItemSnapshot};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
@@ -11,14 +14,15 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_http_wire::{
-    eas_folder_sync as folder, eas_meeting_response as meeting,
+    eas_activesync_air_filter as air, eas_folder_sync as folder, eas_meeting_response as meeting,
     eas_policy::DeviceState,
     eas_provision as provision, eas_search as search,
-    eas_sync::{PolicyKey, SyncKey},
+    eas_sync::{self as sync, DeviceBinding, PolicyKey, SyncKey},
     input, query,
     response::Body,
     wbxml::{self, Document, Element, Node},
 };
+use std::{collections::BTreeMap, sync::Arc};
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -29,6 +33,190 @@ const MAX_COMMAND_BYTES: usize = 8192;
 /// Fail closed above this many candidates to keep the reported Total exact.
 pub const MAX_GAL_MATCHES: usize = 4096;
 type Result<T> = std::result::Result<T, StatusCode>;
+
+/// Request extension supplied by the authenticated host. Change the grant
+/// generation on revocation, including changes to item visibility.
+#[derive(Clone)]
+pub struct SyncContext {
+    pub binding: DeviceBinding,
+    pub enrollment: u32,
+    pub grant_generation: u64,
+    pub store: Arc<dyn SyncStore>,
+}
+
+/// A serialized, authorized view of one partnership. Keep it live through
+/// publication. Load and reserve are side-effect free. Commit must recheck
+/// grants and compare the device-wide high-water mark, applying all writes,
+/// Add receipts, continuation and checkpoint atomically. False withholds
+/// the response, including when the commit outcome is unknown.
+pub trait SyncStore: Send + Sync {
+    fn checkpoint(&self) -> Option<SyncState>;
+    /// Resolve every target and case-sensitive ClientId within this grant.
+    /// Return an empty delta for key zero. Never use request IDs as grants.
+    fn collection(
+        &self,
+        request: sync::SyncRequest<'_>,
+        options: air::SyncOptions,
+    ) -> Option<ItemSnapshot<'_>>;
+    fn reserve_id(&self, collection: &str, client_id: &str) -> Option<String>;
+    fn commit(&self, expected: SyncKey, next: SyncState, items: Option<ItemCommit<'_>>) -> bool;
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FolderInfo {
+    parent: String,
+    name: String,
+    kind: u8,
+}
+
+/// Only the last committed exchange in each scope is replayable. Keep the
+/// original bytes, including string tables and option ordering.
+#[derive(Clone)]
+pub(crate) struct Receipt {
+    previous: SyncKey,
+    next: SyncKey,
+    generation: u64,
+    policy: PolicyKey,
+    version: String,
+    request: Bytes,
+    response: Bytes,
+    pub(crate) continuation: Option<(air::SyncOptions, air::UtcDateTime)>,
+}
+
+impl Receipt {
+    pub(crate) fn replay(&self, request: &Exchange<'_>) -> Option<Vec<u8>> {
+        (self.previous == request.previous
+            && self.generation == request.context.grant_generation
+            && self.policy == request.policy
+            && self.version == request.version
+            && self.request.as_ref() == request.bytes)
+            .then(|| self.response.to_vec())
+    }
+}
+
+pub(crate) struct Exchange<'a> {
+    pub context: &'a SyncContext,
+    pub previous: SyncKey,
+    pub version: &'a str,
+    pub policy: PolicyKey,
+    pub bytes: &'a [u8],
+}
+
+impl Exchange<'_> {
+    pub(crate) fn receipt(&self, next: SyncKey, response: &[u8]) -> Receipt {
+        Receipt {
+            previous: self.previous,
+            next,
+            generation: self.context.grant_generation,
+            policy: self.policy,
+            version: self.version.to_owned(),
+            request: Bytes::copy_from_slice(self.bytes),
+            response: Bytes::copy_from_slice(response),
+            continuation: None,
+        }
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<SyncState> {
+        let state = self.context.store.checkpoint().ok_or(UNAVAILABLE)?;
+        if state.binding != self.context.binding
+            || state.high_water.0 >> 32 != u64::from(self.context.enrollment)
+            || self.context.grant_generation == 0
+        {
+            return Err(DENIED);
+        }
+        Ok(state)
+    }
+}
+
+/// Host-owned checkpoint. The enrollment issuer survives device deletion.
+/// The private policy key is internal to the wire state machine. The live
+/// Provisioner still verifies every HTTP request, including retries.
+#[derive(Clone)]
+pub struct SyncState {
+    binding: DeviceBinding,
+    pub(crate) device: sync::DeviceState,
+    pub(crate) private_policy: PolicyKey,
+    pub(crate) high_water: SyncKey,
+    folders: BTreeMap<String, FolderInfo>,
+    hierarchy: Option<Receipt>,
+    pub(crate) items: BTreeMap<String, Receipt>,
+}
+
+impl SyncState {
+    pub fn enroll(
+        binding: DeviceBinding,
+        last_enrollment: &mut u32,
+    ) -> std::result::Result<Self, sync::Error> {
+        use sync::{Provision, ProvisionResponse};
+        let mut device = sync::DeviceState::enroll(binding, last_enrollment)?;
+        let ProvisionResponse::PolicyOffer(offer) = device.provision(Provision::RequestPolicy)?
+        else {
+            return Err(sync::Error::InvalidPolicyKey);
+        };
+        let ProvisionResponse::Provisioned(private_policy) =
+            device.provision(Provision::AckPolicy(offer))?
+        else {
+            return Err(sync::Error::InvalidPolicyKey);
+        };
+        Ok(Self {
+            binding,
+            device,
+            private_policy,
+            high_water: SyncKey(u64::from(*last_enrollment) << 32),
+            folders: BTreeMap::new(),
+            hierarchy: None,
+            items: BTreeMap::new(),
+        })
+    }
+
+    pub fn high_water(&self) -> SyncKey {
+        self.high_water
+    }
+
+    pub fn folder_key(&self) -> SyncKey {
+        self.hierarchy.as_ref().map_or(SyncKey(0), |r| r.next)
+    }
+
+    /// The exact membership to persist with folder_key. This is historical
+    /// synchronization state. Always obtain fresh grants for the next request.
+    pub fn folders(&self) -> impl Iterator<Item = folder::Folder<'_>> {
+        self.folders.iter().map(|(id, info)| folder::Folder {
+            server_id: id,
+            parent_id: &info.parent,
+            display_name: &info.name,
+            folder_type: info.kind,
+        })
+    }
+
+    pub fn item_key(&self, id: &str) -> SyncKey {
+        self.items.get(id).map_or(SyncKey(0), |r| r.next)
+    }
+
+    pub(crate) fn class(&self, id: &str) -> Option<sync::CollectionClass> {
+        use sync::CollectionClass::*;
+        match self.folders.get(id)?.kind {
+            1..=6 | 12 => Some(Mail),
+            8 | 13 => Some(Calendar),
+            9 | 14 => Some(Contacts),
+            _ => None,
+        }
+    }
+
+    /// Explicit host reset only. Invalid client keys never reset live state.
+    pub fn reset(&mut self, id: Option<&str>) {
+        self.device.reset_sync_key(id);
+        if let Some(id) = id {
+            self.items.remove(id);
+        } else {
+            for id in self.items.keys() {
+                self.device.reset_sync_key(Some(id));
+            }
+            self.items.clear();
+            self.folders.clear();
+            self.hierarchy = None;
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct EasCommandAdapter {
@@ -184,7 +372,7 @@ async fn process<'a>(
     } else {
         header(&request, "x-ms-policykey")
             .and_then(|s| provision::parse_policy_key(s).ok())
-            .unwrap_or(PolicyKey(0))
+            .map_or(PolicyKey(0), |key| key)
     };
     let device = session.provisioner;
     let evidence = &session.evidence;
@@ -261,6 +449,18 @@ async fn process<'a>(
             if cmd != expected {
                 return Err(BAD);
             }
+            if req.command == folder::Command::FolderSync {
+                if let Some(context) = request.extensions().get::<SyncContext>() {
+                    let exchange = Exchange {
+                        context,
+                        previous: req.sync_key,
+                        version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
+                        policy: key,
+                        bytes: &bytes,
+                    };
+                    return folder_sync(exchange, req, session.folder_key, session.folders);
+                }
+            }
             // Checks the cursor and authoritative types 2..=11 | 18 | 19,
             // including protected descendants of a deleted user folder.
             let validated = match req.validate(session.folder_key, session.folders) {
@@ -276,6 +476,88 @@ async fn process<'a>(
         }
         _ => Err(BAD),
     }
+}
+
+fn folder_sync(
+    exchange: Exchange<'_>,
+    req: folder::Request<'_>,
+    current: SyncKey,
+    folders: &[folder::Folder<'_>],
+) -> Result<Vec<u8>> {
+    let mut state = exchange.checkpoint()?;
+    let error = |e| req.encode_error(e).map_err(|_| UNAVAILABLE);
+    if current != state.folder_key() {
+        return error(folder::Error::InvalidSyncKey);
+    }
+    if req.sync_key != current {
+        let Some(bytes) = state.hierarchy.as_ref().and_then(|r| r.replay(&exchange)) else {
+            return error(folder::Error::InvalidSyncKey);
+        };
+        // Never disclose a cached response after access to a folder is lost.
+        if let Err(e) = folder::validate_hierarchy(folders) {
+            return error(e);
+        }
+        let authorized: BTreeMap<_, _> = folders
+            .iter()
+            .map(|f| (f.server_id, f.folder_type))
+            .collect();
+        if state
+            .folders
+            .iter()
+            .any(|(id, old)| authorized.get(id.as_str()) != Some(&old.kind))
+        {
+            return error(folder::Error::InvalidSyncKey);
+        }
+        return Ok(bytes);
+    }
+    // Check even disconnected branches before issuing a key. Validation
+    // also bounds the size of the index.
+    let validated = match req.validate(current, folders) {
+        Ok(validated) => validated,
+        Err(e) => return error(e),
+    };
+    let mut index = BTreeMap::new();
+    let mut changes = Vec::new();
+    for entry in folders {
+        let id = entry.server_id;
+        let info = FolderInfo {
+            parent: entry.parent_id.to_owned(),
+            name: entry.display_name.to_owned(),
+            kind: entry.folder_type,
+        };
+        match state.folders.get(id) {
+            None => changes.push(folder::Change::Add(id)),
+            Some(old) if old != &info => changes.push(folder::Change::Update(id)),
+            Some(_) => {}
+        }
+        index.insert(id.to_owned(), info);
+    }
+    for id in state.folders.keys() {
+        if !index.contains_key(id) {
+            changes.push(folder::Change::Delete(id));
+        }
+    }
+    let next = state
+        .device
+        .folder_sync(state.private_policy, current)
+        .map_err(|_| UNAVAILABLE)?;
+    let bytes = validated
+        .encode_success(next, folder::Success::Changes(&changes))
+        .map_err(|_| UNAVAILABLE)?;
+    // A removed or retyped folder cannot inherit the old collection cursor.
+    for (id, old) in &state.folders {
+        if index.get(id).is_none_or(|new| new.kind != old.kind) {
+            state.device.reset_sync_key(Some(id));
+            state.items.remove(id);
+        }
+    }
+    state.folders = index;
+    state.hierarchy = Some(exchange.receipt(next, &bytes));
+    let expected = std::mem::replace(&mut state.high_water, next);
+    if !exchange.context.store.commit(expected, state, None) {
+        return Err(UNAVAILABLE);
+    }
+    Ok(bytes)
 }
 
 // MS-ASWBXML MeetingResponse (page 8) and ComposeMail (page 21).
@@ -451,6 +733,14 @@ fn send_mail<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    type TestResult<T = ()> = std::result::Result<T, String>;
+    fn diagnostic(error: impl std::fmt::Debug) -> String {
+        format!("{error:?}")
+    }
+
+    // Tokio runs these tests on the current thread. Verify even callbacks
+    // whose return value would produce the expected HTTP error.
+    std::thread_local! { static UNEXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     use setjoin_http_wire::eas_policy::{
         DevicePolicy, PinEvidence, ProvisionDoc, Software, Version, VersionRule,
     };
@@ -508,13 +798,13 @@ mod tests {
     const MEET: &[u8] =
         b"\x03\x01\x6a\0\0\x08\x47\x49\x4c\x031\0\x01\x46\x03in\0\x01\x48\x03invite\0\x01\x01\x01";
 
-    fn active() -> provision::Provisioner<'static> {
-        let mut device = provision::Provisioner::new(POLICY).unwrap();
+    fn active() -> TestResult<provision::Provisioner<'static>> {
+        let mut device = provision::Provisioner::new(POLICY).map_err(diagnostic)?;
         device
             .handle(provision::Request::RequestPolicy, &EVIDENCE)
-            .unwrap();
-        device.handle(ACK, &EVIDENCE).unwrap();
-        device
+            .map_err(diagnostic)?;
+        device.handle(ACK, &EVIDENCE).map_err(diagnostic)?;
+        Ok(device)
     }
 
     fn session<'a>(device: &'a mut provision::Provisioner<'static>) -> Session<'a, 'static> {
@@ -527,61 +817,68 @@ mod tests {
         }
     }
 
-    fn post(cmd: &str, bytes: impl Into<Bytes>) -> Request<Full<Bytes>> {
+    fn post(cmd: &str, bytes: impl Into<Bytes>) -> TestResult<Request<Full<Bytes>>> {
         Request::post(format!("/Microsoft-Server-ActiveSync?Cmd={cmd}"))
             .header("MS-ASProtocolVersion", "16.1")
             .header(CONTENT_TYPE, MEDIA_TYPE)
             .header("X-MS-PolicyKey", "2")
             .body(Full::new(bytes.into()))
-            .unwrap()
+            .map_err(diagnostic)
     }
 
     fn unexpected(_: Command<'_>) -> Option<Reply<'static>> {
-        panic!("unexpected mailbox dispatch")
+        UNEXPECTED.with(|flag| flag.set(true));
+        None
     }
 
-    async fn body(reply: Response<Body>, status: u16) -> Bytes {
+    async fn body(reply: Response<Body>, status: u16) -> TestResult<Bytes> {
+        assert!(
+            !UNEXPECTED.with(|flag| flag.replace(false)),
+            "unexpected callback or body read"
+        );
         assert_eq!(reply.status(), status);
         assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
         let (parts, body) = reply.into_parts();
-        let bytes = body.collect().await.unwrap().to_bytes();
+        let bytes = body.collect().await.map_err(diagnostic)?.to_bytes();
         if !bytes.is_empty() {
             assert_eq!(status, 200);
             assert_eq!(parts.headers[CONTENT_TYPE], MEDIA_TYPE);
         }
-        bytes
+        Ok(bytes)
     }
 
     #[tokio::test]
-    async fn disabled_before_authentication_and_no_query_identity() {
+    async fn disabled_before_authentication_and_no_query_identity() -> TestResult {
         let request = || post("Search&User=alice&DeviceId=1", GAL);
         let off = EasCommandAdapter::default();
-        body(off.handle(request(), None, unexpected).await, 404).await;
-        let reply = ON.handle(request(), None, unexpected).await;
+        body(off.handle(request()?, None, unexpected).await, 404).await?;
+        let reply = ON.handle(request()?, None, unexpected).await;
         assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
-        body(reply, 401).await;
+        body(reply, 401).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_any_content_encoding_before_device_verification() {
-        let mut device = active();
+    async fn rejects_any_content_encoding_before_device_verification() -> TestResult {
+        let mut device = active()?;
         let before = device.state();
         for value in ["gzip", "identity", ""] {
-            let mut request = post("Search", GAL);
+            let mut request = post("Search", GAL)?;
             request
                 .headers_mut()
                 .insert(CONTENT_ENCODING, HeaderValue::from_static(value));
             let mut context = session(&mut device);
             context.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
             let reply = ON.handle(request, Some(context), unexpected).await;
-            assert!(body(reply, 415).await.is_empty());
+            assert!(body(reply, 415).await?.is_empty());
             assert_eq!(device.state(), before);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn provision_exchanges_temporary_and_final_keys() {
-        let mut device = provision::Provisioner::new(POLICY).unwrap();
+    async fn provision_exchanges_temporary_and_final_keys() -> TestResult {
+        let mut device = provision::Provisioner::new(POLICY).map_err(diagnostic)?;
         for (action, expected) in [
             (
                 provision::Request::RequestPolicy,
@@ -589,29 +886,30 @@ mod tests {
             ),
             (ACK, provision::Response::Provisioned(PolicyKey(2))),
         ] {
-            let mut request = post("Provision", action.encode().unwrap());
+            let mut request = post("Provision", action.encode().map_err(diagnostic)?)?;
             request.headers_mut().remove("x-ms-policykey");
             let reply = ON
                 .handle(request, Some(session(&mut device)), unexpected)
                 .await;
             assert_eq!(
-                provision::Response::decode(&body(reply, 200).await),
+                provision::Response::decode(&body(reply, 200).await?),
                 Ok(expected)
             );
         }
         assert_eq!(device.state(), provision::State::Active);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn wipe_preempts_missing_key_and_bad_body_until_explicit_ack() {
-        let mut device = active();
+    async fn wipe_preempts_missing_key_and_bad_body_until_explicit_ack() -> TestResult {
+        let mut device = active()?;
         let mut context = session(&mut device);
         context.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
-        let mut request = post("SendMail", "malformed");
+        let mut request = post("SendMail", "malformed")?;
         request.headers_mut().remove("x-ms-policykey");
         let reply = ON.handle(request, Some(context), unexpected).await;
         assert_eq!(
-            provision::Response::decode(&body(reply, 200).await),
+            provision::Response::decode(&body(reply, 200).await?),
             Ok(provision::Response::RemoteWipe)
         );
         for (success, expected) in [
@@ -620,60 +918,62 @@ mod tests {
         ] {
             let ack = provision::Request::AckRemoteWipe { success }
                 .encode()
-                .unwrap();
+                .map_err(diagnostic)?;
             let reply = ON
                 .handle(
-                    post("Provision", ack),
+                    post("Provision", ack)?,
                     Some(session(&mut device)),
                     unexpected,
                 )
                 .await;
             assert_eq!(
-                provision::Response::decode(&body(reply, 200).await),
+                provision::Response::decode(&body(reply, 200).await?),
                 Ok(expected)
             );
         }
         assert_eq!(device.state(), provision::State::WipeAcked);
         body(
-            ON.handle(post("Search", GAL), Some(session(&mut device)), unexpected)
+            ON.handle(post("Search", GAL)?, Some(session(&mut device)), unexpected)
                 .await,
             403,
         )
-        .await;
+        .await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn queued_wipe_cannot_be_skipped_by_an_early_or_mixed_ack() {
-        let mut device = active();
+    async fn queued_wipe_cannot_be_skipped_by_an_early_or_mixed_ack() -> TestResult {
+        let mut device = active()?;
         device.request_wipe();
         let ack = provision::Request::AckRemoteWipe { success: true }
             .encode()
-            .unwrap();
-        let mut mixed = wbxml::decode(&ack).unwrap();
+            .map_err(diagnostic)?;
+        let mut mixed = wbxml::decode(&ack).map_err(diagnostic)?;
         mixed.root.children.push(Node::Element(Element {
             page: 14,
             tag: 6,
             children: vec![],
         }));
-        for bytes in [ack.clone(), wbxml::encode(&mixed).unwrap()] {
+        for bytes in [ack.clone(), wbxml::encode(&mixed).map_err(diagnostic)?] {
             let reply = ON
                 .handle(
-                    post("Provision", bytes),
+                    post("Provision", bytes)?,
                     Some(session(&mut device)),
                     unexpected,
                 )
                 .await;
             assert_eq!(
-                provision::Response::decode(&body(reply, 200).await),
+                provision::Response::decode(&body(reply, 200).await?),
                 Ok(provision::Response::RemoteWipe)
             );
             assert_eq!(device.state(), provision::State::WipePending);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn policy_fence_precedes_body_and_preserves_denial() {
-        let mut device = active();
+    async fn policy_fence_precedes_body_and_preserves_denial() -> TestResult {
+        let mut device = active()?;
         for keys in [
             &[][..],
             &["1"],
@@ -683,32 +983,33 @@ mod tests {
             &["2,2"],
             &["2", "2"],
         ] {
-            let mut request = post("FolderDelete", "invalid");
+            let mut request = post("FolderDelete", "invalid")?;
             request.headers_mut().remove("x-ms-policykey");
             for key in keys {
                 request
                     .headers_mut()
-                    .append("x-ms-policykey", key.parse().unwrap());
+                    .append("x-ms-policykey", key.parse().map_err(diagnostic)?);
             }
             let reply = ON
                 .handle(request, Some(session(&mut device)), unexpected)
                 .await;
-            body(reply, 403).await;
+            body(reply, 403).await?;
         }
         let mut context = session(&mut device);
         context.evidence.encrypted = None;
         body(
-            ON.handle(post("Search", GAL), Some(context), unexpected)
+            ON.handle(post("Search", GAL)?, Some(context), unexpected)
                 .await,
             403,
         )
-        .await;
+        .await?;
         assert_eq!(device.state(), provision::State::Denied);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn system_folder_delete_returns_status_three_without_dispatch() {
-        let mut device = active();
+    async fn system_folder_delete_returns_status_three_without_dispatch() -> TestResult {
+        let mut device = active()?;
         let delete = folder::Request {
             sync_key: SyncKey(7),
             command: folder::Command::FolderDelete { server_id: "in" },
@@ -722,21 +1023,63 @@ mod tests {
             context.folders = &folders;
             let reply = ON
                 .handle(
-                    post("FolderDelete", delete.encode().unwrap()),
+                    post("FolderDelete", delete.encode().map_err(diagnostic)?)?,
                     Some(context),
                     unexpected,
                 )
                 .await;
             assert_eq!(
-                &body(reply, 200).await[..],
+                &body(reply, 200).await?[..],
                 b"\x03\x01\x6a\0\0\x07\x54\x4c\x033\0\x01\x01"
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn folder_sync_binds_query_and_snapshot_to_staged_result() {
-        let mut device = active();
+    async fn folder_sync_rejects_disconnected_cycles_before_dispatch() -> TestResult {
+        let mut device = active()?;
+        let sync = folder::Request {
+            sync_key: SyncKey(7),
+            command: folder::Command::FolderSync,
+        };
+        for parent in ["a", "b"] {
+            let folders = [
+                INBOX,
+                folder::Folder {
+                    server_id: "a",
+                    parent_id: parent,
+                    folder_type: 12,
+                    ..INBOX
+                },
+                folder::Folder {
+                    server_id: "b",
+                    parent_id: "a",
+                    folder_type: 12,
+                    ..INBOX
+                },
+            ];
+            let mut context = session(&mut device);
+            context.folders = &folders;
+            let reply = ON
+                .handle(
+                    post("FolderSync", sync.encode().map_err(diagnostic)?)?,
+                    Some(context),
+                    unexpected,
+                )
+                .await;
+            assert_eq!(
+                body(reply, 200).await?,
+                sync.encode_error(folder::Error::Cycle)
+                    .map_err(diagnostic)?
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_sync_binds_query_and_snapshot_to_staged_result() -> TestResult {
+        let mut device = active()?;
         let sync = folder::Request {
             sync_key: SyncKey(7),
             command: folder::Command::FolderSync,
@@ -745,27 +1088,28 @@ mod tests {
         context.folder_key = SyncKey(8);
         let stale = ON
             .handle(
-                post("FolderSync", sync.encode().unwrap()),
+                post("FolderSync", sync.encode().map_err(diagnostic)?)?,
                 Some(context),
                 unexpected,
             )
             .await;
         assert_eq!(
-            body(stale, 200).await,
-            sync.encode_error(folder::Error::InvalidSyncKey).unwrap()
+            body(stale, 200).await?,
+            sync.encode_error(folder::Error::InvalidSyncKey)
+                .map_err(diagnostic)?
         );
         let wrong = ON
             .handle(
-                post("FolderUpdate", sync.encode().unwrap()),
+                post("FolderUpdate", sync.encode().map_err(diagnostic)?)?,
                 Some(session(&mut device)),
                 unexpected,
             )
             .await;
-        body(wrong, 400).await;
+        body(wrong, 400).await?;
         let result = folder::Success::Changes(&[folder::Change::Update("in")]);
         let reply = ON
             .handle(
-                post("FolderSync", sync.encode().unwrap()),
+                post("FolderSync", sync.encode().map_err(diagnostic)?)?,
                 Some(session(&mut device)),
                 |command| {
                     assert!(matches!(command, Command::Folder(req) if req == sync));
@@ -778,23 +1122,24 @@ mod tests {
             .await;
         let expected = sync
             .validate(SyncKey(7), &[INBOX])
-            .unwrap()
+            .map_err(diagnostic)?
             .encode_success(SyncKey(9), result)
-            .unwrap();
-        assert_eq!(body(reply, 200).await, expected);
+            .map_err(diagnostic)?;
+        assert_eq!(body(reply, 200).await?, expected);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn directory_filters_before_paging_and_counting() {
-        let mut device = active();
+    async fn directory_filters_before_paging_and_counting() -> TestResult {
+        let mut device = active()?;
         let mut context = session(&mut device);
         context.gal_scope = None;
         body(
-            ON.handle(post("Search&abp_id=4", GAL), Some(context), unexpected)
+            ON.handle(post("Search&abp_id=4", GAL)?, Some(context), unexpected)
                 .await,
             403,
         )
-        .await;
+        .await?;
         let ada = search::GalEntry {
             tenant_id: 7,
             abp_id: 4,
@@ -820,7 +1165,7 @@ mod tests {
         ];
         let reply = ON
             .handle(
-                post("Search&abp_id=9", GAL),
+                post("Search&abp_id=9", GAL)?,
                 Some(session(&mut device)),
                 |command| {
                     assert!(matches!(
@@ -835,41 +1180,43 @@ mod tests {
             )
             .await;
         let expected = search::decode(GAL, Some(SCOPE))
-            .unwrap()
+            .map_err(diagnostic)?
             .encode_response(search::Matches::Gal(&[ada]))
-            .unwrap();
-        assert_eq!(body(reply, 200).await, expected);
+            .map_err(diagnostic)?;
+        assert_eq!(body(reply, 200).await?, expected);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn missing_or_mismatched_mailbox_result_fails_closed() {
-        let mut device = active();
+    async fn missing_or_mismatched_mailbox_result_fails_closed() -> TestResult {
+        let mut device = active()?;
         for result in [None, Some(Reply::Sent)] {
             let reply = ON
-                .handle(post("Search", GAL), Some(session(&mut device)), |_| result)
+                .handle(post("Search", GAL)?, Some(session(&mut device)), |_| result)
                 .await;
-            body(reply, 503).await;
+            body(reply, 503).await?;
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn meeting_checks_grant_and_returns_result_for_valid_request() {
-        let mut device = active();
+    async fn meeting_checks_grant_and_returns_result_for_valid_request() -> TestResult {
+        let mut device = active()?;
         let mut context = session(&mut device);
         context.folders = &[];
         body(
-            ON.handle(post("MeetingResponse", MEET), Some(context), unexpected)
+            ON.handle(post("MeetingResponse", MEET)?, Some(context), unexpected)
                 .await,
             403,
         )
-        .await;
+        .await?;
         let reply = ON
             .handle(
-                post("MeetingResponse", MEET),
+                post("MeetingResponse", MEET)?,
                 Some(session(&mut device)),
                 |command| {
                     let Command::MeetingResponse(req) = command else {
-                        panic!("wrong command")
+                        return None;
                     };
                     assert_eq!(req.request_id, "invite");
                     assert_eq!(req.user_response, 1);
@@ -881,10 +1228,11 @@ mod tests {
             .await;
         let expected = b"\x03\x01\x6a\0\0\x08\x47\x4a\x48\x03invite\0\x01\
                          \x4b\x031\0\x01\x45\x03event\0\x01\x01\x01";
-        assert_eq!(&body(reply, 200).await[..], expected);
+        assert_eq!(&body(reply, 200).await?[..], expected);
+        Ok(())
     }
 
-    fn mail(client: &str, mime: &[u8]) -> Vec<u8> {
+    fn mail(client: &str, mime: &[u8]) -> TestResult<Vec<u8>> {
         let field = |tag, children| {
             Node::Element(Element {
                 page: 21,
@@ -904,16 +1252,16 @@ mod tests {
                 ],
             },
         })
-        .unwrap()
+        .map_err(diagnostic)
     }
 
     #[tokio::test]
-    async fn send_mail_preserves_receipt_and_opaque_bytes() {
-        let mut device = active();
+    async fn send_mail_preserves_receipt_and_opaque_bytes() -> TestResult {
+        let mut device = active()?;
         let message = b"Subject: Hello\r\n\r\n\0\xff";
         let reply = ON
             .handle(
-                post("SendMail", mail("Ab9", message)),
+                post("SendMail", mail("Ab9", message)?)?,
                 Some(session(&mut device)),
                 |command| {
                     let Command::SendMail {
@@ -922,7 +1270,7 @@ mod tests {
                         mime,
                     } = command
                     else {
-                        panic!("wrong command")
+                        return None;
                     };
                     assert_eq!(client_id.as_str(), "Ab9");
                     assert!(save_in_sent_items);
@@ -931,15 +1279,16 @@ mod tests {
                 },
             )
             .await;
-        assert!(body(reply, 200).await.is_empty());
+        assert!(body(reply, 200).await?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn malformed_and_oversize_requests_never_dispatch() {
-        let mut device = active();
-        let mut invalid = wbxml::decode(MEET).unwrap();
-        let Node::Element(request) = &mut invalid.root.children[0] else {
-            panic!("bad fixture")
+    async fn malformed_and_oversize_requests_never_dispatch() -> TestResult {
+        let mut device = active()?;
+        let mut invalid = wbxml::decode(MEET).map_err(diagnostic)?;
+        let Some(Node::Element(request)) = invalid.root.children.first_mut() else {
+            return Err("invalid fixture".into());
         };
         request.children.push(Node::Element(Element {
             page: 8,
@@ -947,18 +1296,23 @@ mod tests {
             children: vec![Node::Text("2026-12-01T12:00:00Z")],
         }));
         for (cmd, bytes, status) in [
-            ("MeetingResponse", wbxml::encode(&invalid).unwrap(), 400),
+            (
+                "MeetingResponse",
+                wbxml::encode(&invalid).map_err(diagnostic)?,
+                400,
+            ),
             ("MeetingResponse", vec![0; MAX_COMMAND_BYTES + 1], 413),
             ("Search", vec![0; search::MAX_REQUEST_BYTES + 1], 413),
             ("Search&cmd=Search", GAL.to_vec(), 400),
-            ("SendMail", mail("bad id", b"Subject: Mail\r\n\r\n"), 400),
-            ("SendMail", mail("id", b"Subject: Mail\n\n"), 400),
+            ("SendMail", mail("bad id", b"Subject: Mail\r\n\r\n")?, 400),
+            ("SendMail", mail("id", b"Subject: Mail\n\n")?, 400),
             ("SendMail", MEET.to_vec(), 400),
         ] {
             let reply = ON
-                .handle(post(cmd, bytes), Some(session(&mut device)), unexpected)
+                .handle(post(cmd, bytes)?, Some(session(&mut device)), unexpected)
                 .await;
-            body(reply, status).await;
+            body(reply, status).await?;
         }
+        Ok(())
     }
 }
