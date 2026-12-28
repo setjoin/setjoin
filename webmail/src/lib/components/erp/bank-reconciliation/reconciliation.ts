@@ -1,16 +1,23 @@
 import { validDate, validId, type StatementLine, type StatementResult } from './statement';
 
-/** Host-provided CompanyTx snapshot. accountId is the bank identifier as printed on the statement. */
+/** Authenticated CompanyTx snapshot. Rotate capabilityKey whenever effective access changes. */
 export interface BankScope {
 	readonly tenantId: string;
 	readonly companyId: string;
+	readonly identityId: string;
+	readonly capabilityKey: string;
+	/** Bank identifier as printed on the statement. */
 	readonly accountId: string;
+	readonly revoked?: false;
 }
+
+/** Revocation replaces the snapshot without carrying protected identifiers. */
+export type BankAccess = BankScope | { readonly revoked: true } | null;
 
 export interface LedgerEntry extends BankScope {
 	readonly id: string;
 	readonly date: string;
-	readonly amountMinor: number;
+	readonly amountMinor: bigint;
 	readonly currency: string;
 	readonly reference: string;
 	readonly status: 'open' | 'reconciled';
@@ -33,12 +40,14 @@ export interface MatchRow {
 	kind: 'suggested' | 'review' | 'ambiguous' | 'unmatched';
 }
 
-export function hasScope(scope: BankScope | null): scope is BankScope {
-	return !!scope && validId(scope.tenantId) && validId(scope.companyId) && validId(scope.accountId);
+export function hasScope(scope: BankAccess): scope is BankScope {
+	return !!scope && !scope.revoked && validId(scope.tenantId) && validId(scope.companyId)
+		&& validId(scope.identityId) && validId(scope.capabilityKey) && validId(scope.accountId);
 }
 
 function sameScope(entry: LedgerEntry, scope: BankScope): boolean {
-	return entry.tenantId === scope.tenantId && entry.companyId === scope.companyId
+	return !entry.revoked && entry.tenantId === scope.tenantId && entry.companyId === scope.companyId
+		&& entry.identityId === scope.identityId && entry.capabilityKey === scope.capabilityKey
 		&& entry.accountId === scope.accountId;
 }
 
@@ -55,7 +64,7 @@ type Result = { ok: true; rows: MatchRow[] }
 
 /** Rank open entries only. Scores are evidence weights, never permission to post. */
 export function reconcile(
-	scope: BankScope,
+	scope: BankAccess,
 	statement: Extract<StatementResult, { ok: true }>,
 	ledger: readonly LedgerEntry[]
 ): Result {
@@ -69,7 +78,7 @@ export function reconcile(
 		if (!validId(entry.id) || ids.has(entry.id)) return { ok: false, error: 'ledger' };
 		ids.add(entry.id);
 		if (entry.status !== 'open') continue;
-		if (!validDate(entry.date) || !Number.isSafeInteger(entry.amountMinor)
+		if (!validDate(entry.date) || typeof entry.amountMinor !== 'bigint'
 			|| typeof entry.reference !== 'string') return { ok: false, error: 'ledger' };
 		const bucket = buckets.get(key(entry)) ?? [];
 		bucket.push(entry);

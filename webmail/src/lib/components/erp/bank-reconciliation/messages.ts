@@ -3,6 +3,7 @@ import type { Locale } from '$lib/i18n';
 const en = {
 	best: 'Highest confidence',
 	title: 'Bank reconciliation',
+	revoked: 'Access revoked.',
 	notice: 'Local preview only. Please review the matches before leaving this panel. No entries will be posted.',
 	format: 'Statement format', input: 'Bank statement', parse: 'Find matches', reset: 'Clear',
 	hints: {
@@ -35,6 +36,7 @@ export const messages = {
 	zh: {
 		best: '最高置信度',
 		title: '银行对账',
+		revoked: '访问权限已撤销。',
 		notice: '仅供本地预览。请您在离开此面板前核对匹配结果。系统不会过账。',
 		format: '对账单格式', input: '银行对账单', parse: '查找匹配项', reset: '清空',
 		hints: {
@@ -64,6 +66,7 @@ export const messages = {
 	de: {
 		best: 'Höchste Konfidenz',
 		title: 'Bankabstimmung',
+		revoked: 'Zugriff entzogen.',
 		notice: 'Nur lokale Vorschau. Bitte prüfen Sie die Zuordnungen vor dem Verlassen dieser Ansicht. Es werden keine Buchungen vorgenommen.',
 		format: 'Auszugsformat', input: 'Kontoauszug', parse: 'Zuordnungen suchen', reset: 'Leeren',
 		hints: {

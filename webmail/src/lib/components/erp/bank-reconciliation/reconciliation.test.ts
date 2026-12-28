@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { parseStatement } from './statement';
 import { hasScope, reconcile, validateSelection, type LedgerEntry } from './reconciliation';
 
-const scope = { tenantId: 'T', companyId: 'C', accountId: 'A' };
+const scope = { tenantId: 'T', companyId: 'C', accountId: 'A', identityId: 'U', capabilityKey: 'grant-1' };
 const ledger: LedgerEntry = {
-	...scope, id: 'L1', amountMinor: -1250, currency: 'USD', status: 'open',
+	...scope, id: 'L1', amountMinor: -1250n, currency: 'USD', status: 'open',
 	date: '2026-01-01', reference: 'R8'
 };
 
@@ -23,21 +23,26 @@ function rank(entries: readonly LedgerEntry[], extra = '') {
 describe('reconciliation preview', () => {
 	it('requires the complete active scope and refuses a different bank account', () => {
 		expect(hasScope(null)).toBe(false);
+		expect(hasScope({ revoked: true })).toBe(false);
+		expect(hasScope({ ...scope, identityId: '' })).toBe(false);
+		expect(hasScope({ ...scope, capabilityKey: ' ' })).toBe(false);
+		expect(reconcile({ revoked: true }, statement(), [ledger])).toEqual({ ok: false, error: 'scope' });
 		expect(hasScope({ ...scope, companyId: ' ' })).toBe(false);
 		expect(reconcile(scope, { ...statement(), accountId: 'B' }, [ledger]))
 			.toEqual({ ok: false, error: 'scope' });
 	});
 
-	it('excludes other tenants, companies and accounts before looking at ledger data', () => {
+	it('excludes other tenants, companies, identities, capabilities and accounts before looking at ledger data', () => {
 		const rows = rank([
 			{ ...ledger, tenantId: 'other' }, { ...ledger, companyId: 'other' },
+			{ ...ledger, identityId: 'other' }, { ...ledger, capabilityKey: 'other' },
 			{ ...ledger, accountId: 'other' }, ledger
 		]);
 		expect(rows[0].candidates).toEqual([{ entry: ledger, confidence: 100 }]);
 	});
 
 	it.each([
-		{ status: 'reconciled' as const }, { amountMinor: 1250 }, { amountMinor: -1249 },
+		{ status: 'reconciled' as const }, { amountMinor: 1250n }, { amountMinor: -1249n },
 		{ currency: 'EUR' }, { date: '2026-01-05' }, { date: '2025-12-28' }
 	])('requires an open exact signed amount and currency within three days %#', change => {
 		expect(rank([{ ...ledger, ...change }])[0]).toMatchObject({ kind: 'unmatched', candidates: [] });
@@ -73,8 +78,13 @@ describe('reconciliation preview', () => {
 	});
 
 	it('fails closed on duplicate or invalid in-scope ledger records', () => {
-		for (const entries of [[ledger, ledger], [{ ...ledger, amountMinor: 0.1 }], [{ ...ledger, date: '2026-11-31' }]]) {
+		for (const entries of [[ledger, ledger], [{ ...ledger, date: '2026-11-31' }]]) {
 			expect(reconcile(scope, statement(), entries)).toEqual({ ok: false, error: 'ledger' });
 		}
+	});
+
+	it.each([-1250, 0.1, '-1250'])('refuses non-bigint ledger amounts at runtime %#', amountMinor => {
+		const invalid = { ...ledger, amountMinor } as unknown as LedgerEntry;
+		expect(reconcile(scope, statement(), [invalid])).toEqual({ ok: false, error: 'ledger' });
 	});
 });

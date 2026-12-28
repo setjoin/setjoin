@@ -4,7 +4,7 @@ export type StatementError = 'empty' | 'limit' | 'structure' | 'date' | 'amount'
 export interface StatementLine {
 	id: string;
 	date: string;
-	amountMinor: number;
+	amountMinor: bigint;
 	currency: string;
 	reference: string;
 	description: string;
@@ -45,15 +45,17 @@ class InvalidStatement extends Error {
 }
 
 // Convert decimal text directly to minor units. Never round a bank amount.
-function amountMinor(text: string, currency: string, row: number): number {
+function amountMinor(text: string, currency: string, row: number): bigint {
 	const parts = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(text);
 	if (!parts) throw new InvalidStatement('amount', row);
 	const digits = fractionDigits(currency);
 	const fraction = parts[3] ?? '';
-	const magnitude = Number(parts[2] + fraction.slice(0, digits).padEnd(digits, '0'));
-	if (/[1-9]/.test(fraction.slice(digits)) || !magnitude || magnitude >= 1e15) {
+	// Keep the 15-digit import bound before constructing a potentially large BigInt.
+	const units = (parts[2] + fraction.slice(0, digits).padEnd(digits, '0')).replace(/^0+/, '');
+	if (/[1-9]/.test(fraction.slice(digits)) || !units || units.length > 15) {
 		throw new InvalidStatement('amount', row);
 	}
+	const magnitude = BigInt(units);
 	return parts[1] === '-' ? -magnitude : magnitude;
 }
 
@@ -205,7 +207,7 @@ function camt(source: string) {
 		}
 		const status = child(entry, 'Sts');
 		const code = status?.childElementCount ? value(status, 'Cd') : value(entry, 'Sts');
-		if (status && code !== 'BOOK') throw new InvalidStatement('structure', index + 1);
+		if (code !== 'BOOK') throw new InvalidStatement('structure', index + 1);
 		const text = value(entry, 'Amt');
 		if (!/^(CRDT|DBIT)$/.test(direction) || !/^\d/.test(text)) {
 			throw new InvalidStatement('amount', index + 1);

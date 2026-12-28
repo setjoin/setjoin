@@ -5,13 +5,18 @@ import { localeCode, setLocale } from '$lib/i18n';
 import Panel from './BankReconciliationPanel.svelte';
 import type { LedgerEntry } from './reconciliation';
 
-const scope = { tenantId: 'T', companyId: 'C', accountId: 'A' };
+const scope = { tenantId: 'T', companyId: 'C', accountId: 'A', identityId: 'U', capabilityKey: 'grant-1' };
 const entry: LedgerEntry = {
-	...scope, id: 'L1', currency: 'USD', amountMinor: -1250, date: '2026-01-01',
+	...scope, id: 'L1', currency: 'USD', amountMinor: -1250n, date: '2026-01-01',
 	reference: 'R8', status: 'open'
 };
 const props = { enabled: true, scope, ledger: [entry] };
 const csv = 'id,date,amount,currency,reference\nS1,2026-01-01,-12.50,USD,R8';
+const camt = `<Document><BkToCstmrStmt><Stmt><Ntry>
+	<NtryRef>S1</NtryRef><Amt Ccy="USD">12.50</Amt><CdtDbtInd>DBIT</CdtDbtInd>
+	<Sts>BOOK</Sts><BookgDt><Dt>2026-01-01</Dt></BookgDt>
+	<NtryDtls><TxDtls><Refs><EndToEndId>R8</EndToEndId></Refs></TxDtls></NtryDtls>
+</Ntry></Stmt></BkToCstmrStmt></Document>`;
 const network = vi.fn();
 
 beforeEach(() => {
@@ -45,6 +50,100 @@ describe('bank reconciliation preview', () => {
 		await rerender(props);
 		expect(screen.getByRole('textbox')).toHaveValue('');
 		expect(screen.queryByRole('list')).toBeNull();
+	});
+
+	it.each(['tenantId', 'companyId', 'accountId', 'identityId', 'capabilityKey'] as const)(
+		'discards the statement, format and completed review when %s changes', async field => {
+			const { rerender } = render(Panel, { props });
+			const textbox = screen.getByRole('textbox');
+			await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'CAMT' } });
+			await parse(camt);
+			await fireEvent.click(screen.getByRole('button', { name: 'Preview selection' }));
+			expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent('L1');
+
+			await rerender({ scope: { ...scope, [field]: 'changed' } });
+			expect(textbox).not.toBeInTheDocument();
+			expect(screen.getByRole('textbox')).toHaveValue('');
+			expect(screen.getByRole('combobox')).toHaveValue('CSV');
+			expect(screen.queryByRole('list')).toBeNull();
+			expect(screen.getByRole('status')).toHaveTextContent('Please paste');
+			await parse();
+			expect(screen.getByRole('status')).toHaveTextContent('Selected 0 · No match 1');
+			expect(screen.queryByText(/L1/)).toBeNull();
+		}
+	);
+
+	it('shows only an opaque tombstone and ignores a revoked preview after access returns', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onPreview = vi.fn(() => pending);
+		const { rerender } = render(Panel, { props: { ...props, onPreview } });
+		await parse();
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview selection' }));
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('Preparing preview');
+
+		await rerender({ scope: { revoked: true } });
+		expect(status).toHaveTextContent(/^Access revoked\.$/);
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.getByRole('region').innerHTML).not.toMatch(/S1|L1|R8|12\.50|grant-1/);
+
+		await rerender({ scope });
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		await parse();
+		finish();
+		await pending;
+		await tick();
+		expect(status).toHaveTextContent(/^Transactions 1 · Selected 1 · No match 0$/);
+		expect(screen.getByRole('button', { name: 'Preview selection' })).toBeEnabled();
+		expect(screen.queryByRole('list', { name: 'Selected' })).toBeNull();
+	});
+
+	it('fails closed when an identity or capability is withdrawn without a replacement', async () => {
+		const { rerender } = render(Panel, { props });
+		for (const withdrawn of [null, { ...scope, identityId: '' }, { ...scope, capabilityKey: '' }]) {
+			await parse();
+			await rerender({ scope: withdrawn });
+			expect(screen.queryByRole('textbox')).toBeNull();
+			expect(screen.queryByRole('list')).toBeNull();
+			await rerender({ scope });
+			expect(screen.getByRole('textbox')).toHaveValue('');
+		}
+	});
+
+	it('matches exact signed minor units and formats currency precision across locales', async () => {
+		const ledger = [
+			{ ...entry, amountMinor: -1n, currency: 'KWD' },
+			{ ...entry, id: 'near', amountMinor: -2n, currency: 'KWD' }
+		];
+		render(Panel, { props: { ...props, ledger } });
+		await parse('id,date,amount,currency,reference\nS1,2026-01-01,-0.001,KWD,R8'
+			+ '\nS2,2026-01-01,9999999999999.99,USD,R9\nS3,2026-01-01,15,JPY,R10');
+		expect(screen.getByRole('combobox', { name: 'Ledger entry for S1' })).toHaveValue('L1');
+		expect(screen.queryByRole('option', { name: /near/ })).toBeNull();
+		const rows = screen.getAllByRole('listitem');
+		expect(rows[0]).toHaveTextContent('-KWD 0.001');
+		expect(rows[1]).toHaveTextContent('USD 9,999,999,999,999.99');
+		expect(rows[2]).toHaveTextContent(/JPY 15(?![.,])/);
+		setLocale('de');
+		await tick();
+		expect(rows[0]).toHaveTextContent('-0,001 KWD');
+		expect(rows[1]).toHaveTextContent('9.999.999.999.999,99 USD');
+		expect(rows[2]).toHaveTextContent('15 JPY');
+	});
+
+	it('requires explicit BOOK status before a CAMT entry can be reviewed', async () => {
+		render(Panel, { props });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'CAMT' } });
+		await parse(camt.replace('<Sts>BOOK</Sts>', ''));
+		expect(screen.getByRole('status')).toHaveTextContent('Transaction 1 · Please check the format');
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Preview selection' })).toBeNull();
+		await parse(camt);
+		expect(screen.getByRole('status')).toHaveTextContent('Selected 1');
 	});
 
 	it('keeps one live region across parse, manual review and locale switches', async () => {

@@ -21,7 +21,7 @@ describe('statement parser', () => {
 			+ '2024-02-29,T1,USD,-12.30,"Books, ""paper""\nmore",R8\r\n';
 		expect(parseStatement('CSV', text)).toEqual({
 			ok: true, accountId: '', lines: [{
-				id: 'T1', date: '2024-02-29', currency: 'USD', amountMinor: -1230,
+				id: 'T1', date: '2024-02-29', currency: 'USD', amountMinor: -1230n,
 				description: 'Books, "paper"\nmore', reference: 'R8'
 			}]
 		});
@@ -29,7 +29,14 @@ describe('statement parser', () => {
 
 	it('uses the currency exponent without floating point rounding', () => {
 		const result = parseStatement('CSV', csv + '\nA,2026-01-01,1.15,USD\nB,2026-01-02,15,JPY\nC,2026-01-03,-1.005,KWD');
-		expect(result.ok && result.lines.map(line => line.amountMinor)).toEqual([115, 15, -1005]);
+		expect(result.ok && result.lines.map(line => line.amountMinor)).toEqual([115n, 15n, -1005n]);
+	});
+
+	it('applies the import bound to significant minor units', () => {
+		expect(parseStatement('CSV', csv + '\nA,2026-01-01,-009999999999999.990,USD'))
+			.toMatchObject({ ok: true, lines: [{ amountMinor: -999_999_999_999_999n }] });
+		expect(parseStatement('CSV', csv + '\nA,2026-01-01,10000000000000,USD'))
+			.toEqual({ ok: false, error: 'amount', row: 1 });
 	});
 
 	it.each([
@@ -60,7 +67,7 @@ describe('statement parser', () => {
 	it('reads SGML OFX without shifting the posted calendar date', () => {
 		expect(parseStatement('OFX', ofx)).toEqual({
 			ok: true, accountId: 'A1', lines: [{
-				id: 'T1', date: '2024-02-29', currency: 'USD', amountMinor: -1230,
+				id: 'T1', date: '2024-02-29', currency: 'USD', amountMinor: -1230n,
 				reference: 'R8', description: 'Books'
 			}]
 		});
@@ -72,7 +79,7 @@ describe('statement parser', () => {
 		const xml = `<?xml version="1.0"?><OFX><STMTRS><CURDEF>CNY</CURDEF><BANKTRANLIST>
 			<STMTTRN><DTPOSTED>20261201</DTPOSTED><TRNAMT>17</TRNAMT><FITID>A1</FITID></STMTTRN>
 		</BANKTRANLIST></STMTRS></OFX>`;
-		expect(parseStatement('OFX', xml)).toMatchObject({ ok: true, lines: [{ amountMinor: 1700 }] });
+		expect(parseStatement('OFX', xml)).toMatchObject({ ok: true, lines: [{ amountMinor: 1700n }] });
 		expect(parseStatement('OFX', xml.replace('</TRNAMT>', '</TRNAMT><TRNAMT>4</TRNAMT>')))
 			.toMatchObject({ ok: false, error: 'structure' });
 	});
@@ -82,14 +89,22 @@ describe('statement parser', () => {
 			.replace(/<DtTm>.*<\/DtTm>/, '<Dt>2024-03-01</Dt>');
 		expect(parseStatement('CAMT', camt.replace(entry, entry + credit))).toMatchObject({
 			ok: true, accountId: 'A1', lines: [
-				{ id: 'T1', currency: 'EUR', amountMinor: -1230, date: '2024-02-29', reference: 'R8', description: 'Books & paper' },
-				{ id: 'T2', amountMinor: 1230, date: '2024-03-01' }
+				{ id: 'T1', currency: 'EUR', amountMinor: -1230n, date: '2024-02-29', reference: 'R8', description: 'Books & paper' },
+				{ id: 'T2', amountMinor: 1230n, date: '2024-03-01' }
 			]
 		});
 	});
 
+	it.each(['', '<Sts/>', '<Sts>PDNG</Sts>', '<Sts><Cd>PDNG</Cd></Sts>'])(
+		'rejects the entire statement when the second entry lacks explicit BOOK status %#', status => {
+			const second = entry.replace('T1', 'T2').replace('<Sts><Cd>BOOK</Cd></Sts>', status);
+			expect(parseStatement('CAMT', camt.replace(entry, entry + second)))
+				.toEqual({ ok: false, error: 'structure', row: 2 });
+		}
+	);
+
 	it.each([
-		camt.replace('DBIT', 'OTHER'), camt.replace('12.30', '-12.30'), camt.replace('BOOK', 'PDNG'),
+		camt.replace('DBIT', 'OTHER'), camt.replace('12.30', '-12.30'),
 		camt.replace('</Stmt>', '</Stmt><Stmt/>'), camt.replace('</Ntry>', ''),
 		'<!DOCTYPE Document>' + camt, camt.replace('2024-02-29T23:55:00-05:00', '2024-01-01Tbad')
 	])('rejects unsupported or malformed XML case %#', input => {

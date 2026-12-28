@@ -4,28 +4,22 @@
 	import { Badge, Button, Card, Select, Textarea } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
-	import { fractionDigits, parseStatement, type StatementFormat, type StatementResult } from './statement';
+	import { parseStatement, type StatementFormat, type StatementResult } from './statement';
 	import {
 		hasScope, reconcile, validateSelection,
-		type BankScope, type LedgerEntry, type PreviewMatch
+		type BankAccess, type LedgerEntry, type PreviewMatch
 	} from './reconciliation';
 
 	interface Props {
 		enabled?: boolean;
-		/** Supplied by the authenticated host. Withdraw on loss of access. */
-		scope?: BankScope | null;
+		/** Supplied by the authenticated host. Replace with { revoked: true } on loss of access. */
+		scope?: BankAccess;
 		ledger?: readonly LedgerEntry[];
 		/** Local review only. No posting or authorization is performed here. */
 		onPreview?: (matches: readonly PreviewMatch[]) => void | Promise<void>;
 	}
 
 	let { enabled = false, scope = null, ledger = [], onPreview }: Props = $props();
-
-	class Draft {
-		format = $state<StatementFormat>('CSV');
-		source = $state('');
-		result = $state.raw<StatementResult>();
-	}
 
 	interface Selection {
 		selected: string[];
@@ -40,24 +34,39 @@
 		number: new Intl.NumberFormat(localeCode())
 	});
 
-	// Scope and gate changes discard the draft, including pending callback state.
-	const draft = $derived(enabled === true && hasScope(scope) ? new Draft() : null);
+	const active = $derived(enabled === true && hasScope(scope) ? scope : null);
+	const scopeKey = $derived(active && JSON.stringify([
+		active.tenantId, active.companyId, active.identityId, active.capabilityKey, active.accountId
+	]));
+	let owner: string | null = null;
+	let format = $state<StatementFormat>('CSV');
+	let source = $state('');
+	let parsed = $state.raw<StatementResult>();
+	let review = $state<Selection>({ selected: [] });
+
+	$effect.pre(() => {
+		if (owner === scopeKey) return;
+		owner = scopeKey;
+		format = 'CSV';
+		reset();
+	});
+
 	const result = $derived.by(() => {
-		const parsed = draft?.result;
-		if (!scope || !parsed) return null;
-		return parsed.ok ? reconcile(scope, parsed, ledger) : parsed;
+		if (!active || !parsed) return null;
+		return parsed.ok ? reconcile(active, parsed, ledger) : parsed;
 	});
 	const rows = $derived(result?.ok ? result.rows : []);
-	const review = $derived.by(() => {
-		const selection = $state<Selection>({
+	// A fresh selection also detaches any outstanding preview from the next review.
+	$effect.pre(() => {
+		review = {
 			selected: rows.map(row => row.kind === 'suggested' ? row.candidates[0].entry.id : '')
-		});
-		return selection;
+		};
 	});
 	const pairs = $derived(validateSelection(rows, review.selected));
 	const busy = $derived(review.phase === 'pending');
 	const status = $derived.by(() => {
-		if (!draft) return copy.errors.scope;
+		if (scope?.revoked) return copy.revoked;
+		if (!active) return copy.errors.scope;
 		if (result && !result.ok) {
 			const row = 'row' in result && result.row ? copy.row + ' ' + copy.number.format(result.row) + ' · ' : '';
 			return row + copy.errors[result.error];
@@ -74,13 +83,12 @@
 	});
 
 	function reset() {
-		if (!draft) return;
-		draft.source = '';
-		draft.result = undefined;
+		source = '';
+		parsed = undefined;
 	}
 
 	function parse() {
-		if (draft && !busy) draft.result = parseStatement(draft.format, draft.source);
+		if (active && !busy) parsed = parseStatement(format, source);
 	}
 
 	function choose(index: number, id: string) {
@@ -92,7 +100,7 @@
 	async function preview() {
 		const current = review;
 		const matches = pairs;
-		if (!matches?.length || busy || current.phase === 'done') return;
+		if (!active || !matches?.length || busy || current.phase === 'done') return;
 		current.phase = 'pending';
 		try {
 			await onPreview?.(matches);
@@ -102,9 +110,19 @@
 		}
 	}
 
-	function amount(language: string, minor: number, currency: string) {
-		return new Intl.NumberFormat(language, { style: 'currency', currency, currencyDisplay: 'code' })
-			.format(minor / 10 ** fractionDigits(currency));
+	function amount(minor: bigint, currency: string) {
+		const formatter = new Intl.NumberFormat(copy.language, { style: 'currency', currency, currencyDisplay: 'code' });
+		const digits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
+		const scale = 10n ** BigInt(digits);
+		const magnitude = minor < 0n ? -minor : minor;
+		const whole = copy.number.format(magnitude / scale);
+		const fraction = (magnitude % scale).toString().padStart(digits, '0');
+		// Let Intl place the sign and currency even for negative amounts below one unit.
+		return formatter.formatToParts(minor < 0n ? -1n : 1n).map(part => {
+			if (part.type === 'integer') return whole;
+			if (part.type === 'fraction') return fraction;
+			return part.value;
+		}).join('');
 	}
 </script>
 
@@ -112,28 +130,30 @@
 	<section lang={$locale} aria-label={copy.title}>
 		<Card title={copy.title}>
 			<div class="stack">
-				{#if draft}
+				{#if active}
 					<p>{copy.notice}</p>
-					<Select
-						label={copy.format}
-						options={['CSV', 'OFX', 'CAMT']}
-						bind:value={draft.format}
-						disabled={busy}
-						onchange={() => { if (draft) draft.result = undefined; }}
-					/>
-					<Textarea
-						label={copy.input}
-						hint={copy.hints[draft.format]}
-						rows={5}
-						bind:value={draft.source}
-						disabled={busy}
-						oninput={() => { if (draft) draft.result = undefined; }}
-					/>
+					{#key scopeKey}
+						<Select
+							label={copy.format}
+							options={['CSV', 'OFX', 'CAMT']}
+							bind:value={format}
+							disabled={busy}
+							onchange={() => { parsed = undefined; }}
+						/>
+						<Textarea
+							label={copy.input}
+							hint={copy.hints[format]}
+							rows={5}
+							bind:value={source}
+							disabled={busy}
+							oninput={() => { parsed = undefined; }}
+						/>
+					{/key}
 					<div class="line">
-						<Button variant={rows.length ? 'secondary' : 'primary'} disabled={busy || !draft.source.trim()} onclick={parse}>
+						<Button variant={rows.length ? 'secondary' : 'primary'} disabled={busy || !source.trim()} onclick={parse}>
 							{copy.parse}
 						</Button>
-						<Button variant="ghost" disabled={busy || !draft.source} onclick={reset}>{copy.reset}</Button>
+						<Button variant="ghost" disabled={busy || !source} onclick={reset}>{copy.reset}</Button>
 					</div>
 				{/if}
 
@@ -148,7 +168,7 @@
 								<div class="line">
 									<strong><bdi>{line.id}</bdi></strong>
 									<time datetime={line.date}>{copy.date.format(Date.parse(line.date))}</time>
-									<strong>{amount(copy.language, line.amountMinor, line.currency)}</strong>
+									<strong>{amount(line.amountMinor, line.currency)}</strong>
 									<Badge dot label={copy[row.kind]} variant={row.kind === 'suggested' ? 'success' : 'warning'} />
 									{#if row.candidates.length}
 										<span>{copy.best} {copy.percent.format(row.candidates[0].confidence / 100)}</span>
