@@ -815,6 +815,71 @@ pub(crate) fn parse_a1_range(text: &str, context: &str) -> Result<(CellAddr, Cel
     }
 }
 
+/// The filter container is regenerated on save and omitted from edit and
+/// evaluation wrappers. Keep its bindings on each preserved child, respecting
+/// any prefix the child rebinds and leaving sibling table elements untouched.
+fn auto_filter_children(
+    xml: &str,
+    part: &str,
+    root: Node<'_, '_>,
+    filter: Node<'_, '_>,
+) -> Result<Option<String>> {
+    let bindings: Vec<_> = filter
+        .namespaces()
+        .filter(|ns| match ns.name() {
+            Some(prefix) => root.lookup_namespace_uri(Some(prefix)) != Some(ns.uri()),
+            None => ns.uri() != MAIN_NS,
+        })
+        .collect();
+    let too_large = || {
+        Error::LimitExceeded(format!(
+            "{part}: autoFilter children exceed {MAX_TABLE_EXTRA_XML_BYTES} bytes"
+        ))
+    };
+    let mut inner = String::new();
+    for sub in filter.children().filter(Node::is_element) {
+        if sub.tag_name().namespace() != Some(MAIN_NS) {
+            return Err(Error::Unsupported(format!(
+                "{part}: unsupported namespace in autoFilter <{}>",
+                sub.tag_name().name()
+            )));
+        }
+        let slice = &xml[sub.range()];
+        if inner.len().saturating_add(slice.len()) > MAX_TABLE_EXTRA_XML_BYTES {
+            return Err(too_large());
+        }
+        if bindings.is_empty() {
+            inner.push_str(slice);
+            continue;
+        }
+        let start = crate::xml::start_tag_slice(slice, 0)
+            .ok_or_else(|| Error::Invalid(format!("{part}: invalid autoFilter child")))?;
+        let rest = &slice[start.len()..];
+        let mut tag = start.to_owned();
+        for ns in &bindings {
+            if sub.lookup_namespace_uri(ns.name()) != Some(ns.uri()) {
+                continue;
+            }
+            if ns.uri().len() > MAX_TABLE_EXTRA_XML_BYTES
+                || ns.name().is_some_and(|p| p.len() > MAX_TABLE_EXTRA_XML_BYTES)
+            {
+                return Err(too_large());
+            }
+            let name = match ns.name() {
+                Some(prefix) => format!("xmlns:{prefix}"),
+                None => "xmlns".to_owned(),
+            };
+            tag = crate::xml::set_attr(&tag, &name, ns.uri());
+            if inner.len() + tag.len() + rest.len() > MAX_TABLE_EXTRA_XML_BYTES {
+                return Err(too_large());
+            }
+        }
+        inner.push_str(&tag);
+        inner.push_str(rest);
+    }
+    Ok((!inner.is_empty()).then_some(inner))
+}
+
 /// Parse one `xl/tables/tableN.xml` part strictly.
 pub(crate) fn parse_table_xml(
     xml: &str,
@@ -881,25 +946,7 @@ pub(crate) fn parse_table_xml(
                     Error::Invalid(format!("{part}: autoFilter missing ref attribute"))
                 })?;
                 auto_filter_ref = Some(parse_a1_range(af_ref, part)?);
-                let mut inner = String::new();
-                for sub in child.children().filter(Node::is_element) {
-                    if sub.tag_name().namespace() != Some(MAIN_NS) {
-                        return Err(Error::Unsupported(format!(
-                            "{part}: unsupported namespace in autoFilter <{}>",
-                            sub.tag_name().name()
-                        )));
-                    }
-                    let slice = &xml[sub.range()];
-                    if inner.len().saturating_add(slice.len()) > MAX_TABLE_EXTRA_XML_BYTES {
-                        return Err(Error::LimitExceeded(format!(
-                            "{part}: autoFilter children exceed {MAX_TABLE_EXTRA_XML_BYTES} bytes"
-                        )));
-                    }
-                    inner.push_str(slice);
-                }
-                if !inner.is_empty() {
-                    auto_filter_inner_xml = Some(inner);
-                }
+                auto_filter_inner_xml = auto_filter_children(xml, part, root, child)?;
             }
             "tableColumns" => {
                 if !columns.is_empty() {
@@ -1615,6 +1662,70 @@ mod tests {
         assert_eq!(parsed.data_start_row(), Some(2));
         assert_eq!(parsed.data_end_row(), Some(3));
         assert_eq!(parsed.auto_filter_string().as_deref(), Some("A1:C3"));
+    }
+
+    #[test]
+    fn auto_filter_local_namespaces_survive_round_trip_and_column_edits() -> Result<()> {
+        let table = sample_table();
+        let xml = serialize_table_xml(&table)
+            .replace("<table xmlns=", r#"<table xmlns:f="urn:table" xmlns="#)
+            .replace(
+                r#"<autoFilter ref="A1:C3"/>"#,
+                &format!(
+                    r#"<autoFilter ref="A1:C3" xmlns:f="{MAIN_NS}" xmlns:v="{MAIN_NS}">
+                        <f:filterColumn colId="1">
+                            <v:filters><v:filter val="x"/></v:filters>
+                        </f:filterColumn>
+                        <v:filterColumn colId="2" xmlns:f="urn:child"/>
+                    </autoFilter>"#
+                ),
+            );
+        let mut tables = vec![parse_table_xml(&xml, &table.part, 0, &table.rel_id)?];
+        for (edit, ids) in [
+            (None, ["1", "2"]),
+            (Some(GridEdit::InsertColumns { at: 2, count: 1 }), ["2", "3"]),
+            (Some(GridEdit::DeleteColumns { at: 2, count: 1 }), ["1", "2"]),
+        ] {
+            if let Some(edit) = edit {
+                apply_grid_edit_to_tables(&mut tables, 0, edit)?;
+            }
+            let saved = serialize_table_xml(&tables[0]);
+            let reopened = parse_table_xml(&saved, &table.part, 0, &table.rel_id)?;
+            assert_eq!(reopened, tables[0]);
+            let doc = parse_xml(&saved, &table.part)?;
+            assert_eq!(
+                doc.root_element().lookup_namespace_uri(Some("f")),
+                Some("urn:table")
+            );
+            let columns: Vec<_> = doc
+                .descendants()
+                .filter(|node| node.has_tag_name((MAIN_NS, "filterColumn")))
+                .collect();
+            assert_eq!(columns.len(), 2);
+            assert_eq!(columns[0].attribute("colId"), Some(ids[0]));
+            assert_eq!(columns[1].attribute("colId"), Some(ids[1]));
+            assert_eq!(columns[1].lookup_namespace_uri(Some("f")), Some("urn:child"));
+            assert!(columns[0].descendants().any(|node| {
+                node.has_tag_name((MAIN_NS, "filter")) && node.attribute("val") == Some("x")
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_filter_namespace_declarations_count_toward_preserved_bytes() {
+        let table = sample_table();
+        let child = r#"<f:filterColumn colId="0"></f:filterColumn>"#;
+        let padding = " ".repeat(MAX_TABLE_EXTRA_XML_BYTES - child.len());
+        let padded = child.replace("><", &format!(">{padding}<"));
+        let xml = serialize_table_xml(&table).replace(
+            r#"<autoFilter ref="A1:C3"/>"#,
+            &format!(r#"<autoFilter ref="A1:C3" xmlns:f="{MAIN_NS}">{padded}</autoFilter>"#),
+        );
+        assert!(matches!(
+            parse_table_xml(&xml, &table.part, 0, &table.rel_id),
+            Err(Error::LimitExceeded(_))
+        ));
     }
 
     #[test]
