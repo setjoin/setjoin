@@ -153,10 +153,11 @@ BEGIN
         'subject_mailbox_id',v_mailbox_id,
         'publication_enrolled',v_publication_enrolled);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
--- Bulk recovery: mark orphaned non-terminal jobs failed on gateway restart; return
+-- Bulk recovery: mark orphaned active jobs failed on gateway restart; return
 -- their ids so the runtime can dispatch migration.failed webhooks AFTER commit.
+-- Paused jobs release their lease by design and must retain their checkpoints for resume.
 -- Fenced (#317 item 8): skips any job whose per-job session advisory lock
 -- ('migration-job:<id>') is currently held by a live worker process, so starting
 -- a peer process never fails another live process's active migration jobs.
@@ -170,7 +171,7 @@ BEGIN
     FOR v_row IN
         SELECT id, user_id, target_mailbox_id
           FROM migration_jobs
-         WHERE status IN ('fetching','importing','paused')
+         WHERE status IN ('fetching','importing')
          ORDER BY id
          FOR UPDATE SKIP LOCKED
     LOOP
@@ -182,7 +183,8 @@ BEGIN
                error_log = COALESCE(error_log,'[]'::jsonb)
                            || '["startup_recovery: gateway restart during migration"]'::jsonb
          WHERE id = v_row.id
-           AND status IN ('fetching','importing','paused');
+           AND user_id = v_row.user_id
+           AND status IN ('fetching','importing');
         IF NOT FOUND THEN
             CONTINUE;
         END IF;
@@ -198,4 +200,4 @@ BEGIN
     END LOOP;
     RETURN jsonb_build_object('ids', to_jsonb(v_ids), 'terminal_events',v_events);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
