@@ -33,6 +33,12 @@ canonical filename and raw SQL digest to `schema_migration_evidence` in the DDL
 transaction. Signed initial installation records V001 evidence with the baseline.
 Even a current target requires grant repair and verification. Provisioning checks
 exactly the owner, app and worker roles.
+The cluster pass grants `setjoin_owner` SET on the Drive protection and
+three SMTP parameters needed for function DDL. Before a V035 upgrade,
+follow the [existing-cluster procedure](../../../docs/guides/UPGRADE.md#function-settings-before-v036).
+The owner pass cannot grant cluster privileges and reports missing SMTP
+settings with SQLSTATE `42501`.
+
 The transient schema CREATE grant for ARCH-018 repair ends before the
 database-local pass. That pass brackets each new transfer, including the
 antiphish materialized view, and reapplies the [V036 matrix](../../../sql/DOX.md#mail-integrity-and-upgrade-v036)

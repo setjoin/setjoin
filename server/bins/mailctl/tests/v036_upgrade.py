@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 from backup_support import clean_dsn, exclusive_database, preserve_database, sql
 from direct_checks import CATALOG
 from schema_preimage import (
+    LOCAL_PASS,
+    ROOT,
     advisory_lock,
     check_catalog,
     load_owned_catalog,
@@ -28,6 +30,46 @@ from schema_preimage import (
 
 COPY = "public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])"
 RESERVE = "public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)"
+
+PARAMETER_ACL = """
+    SELECT p.parname, g.grantor, g.grantee, g.privilege_type, g.is_grantable
+      FROM pg_catalog.pg_parameter_acl p, LATERAL pg_catalog.aclexplode(p.paracl) g
+     WHERE p.parname IN ('app.drive_protection_write','app.smtp_moderation_replay',
+                         'app.smtp_submission_phase','app.smtp_vacation_creates')
+"""
+
+
+def check_parameter_bootstrap(dsn, owner):
+    # The normal cluster bootstrap runs before this fixture. Replay only
+    # its parameter grants inside a rollback, never its role/password DDL.
+    cluster = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8").split(LOCAL_PASS)[0]
+    start = cluster.index("-- Begin function parameter grants.")
+    grants = cluster[start:cluster.index("-- End function parameter grants.", start)]
+    sql(dsn, f"""
+        BEGIN;
+        CREATE TEMP TABLE prior_parameter_grants ON COMMIT DROP AS {PARAMETER_ACL};
+        {grants}
+        {grants}
+        DO $verify$
+        BEGIN
+            IF EXISTS (
+                (TABLE pg_temp.prior_parameter_grants EXCEPT {PARAMETER_ACL})
+                UNION ALL
+                ({PARAMETER_ACL} EXCEPT TABLE pg_temp.prior_parameter_grants)
+            ) THEN RAISE EXCEPTION 'cluster parameter grants changed on replay'; END IF;
+        END $verify$;
+        ROLLBACK;
+    """)
+    assert sql(owner, f"""
+        SELECT current_user=session_user AND current_user='setjoin_owner'
+          AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)
+          AND (SELECT count(DISTINCT parname)=4 FROM ({PARAMETER_ACL}) a
+                WHERE grantee=current_user::regrole AND privilege_type='SET')
+          AND NOT EXISTS (SELECT FROM ({PARAMETER_ACL}) a
+                WHERE grantee IN ('setjoin_app'::regrole::oid,'setjoin_worker'::regrole::oid,0::oid)
+                   OR (grantee=current_user::regrole AND (privilege_type<>'SET' OR is_grantable)))
+    """) == "t", "requires the dedicated owner-only function parameter grants"
+
 
 # Distinct MIME keys ensure no queue, message or attachment can mask a missing
 # approval root. Keep the protected run separate from the unfenced COPY probe.
@@ -472,6 +514,7 @@ def rehearse(binary, dsn, owner, app, worker):
             assert proc.returncode == 0, proc.stderr
         return proc.stdout
 
+    check_parameter_bootstrap(dsn, owner)
     load_owned_catalog(dsn, CATALOG[:35])
     sql(dsn, SEED)
     before = snapshot(dsn)
@@ -573,6 +616,7 @@ def rehearse(binary, dsn, owner, app, worker):
     assert snapshot(dsn) == with_claim
     assert live_claim(worker) == checkpoint
     check_state(dsn, worker, upgraded=True)
+    check_parameter_bootstrap(dsn, owner)
 
 
 def main(binary):

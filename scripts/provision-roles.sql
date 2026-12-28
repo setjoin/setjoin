@@ -133,6 +133,18 @@ ALTER ROLE setjoin_worker NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE;
 -- runtime pool uses setjoin_owner.
 GRANT setjoin_worker TO setjoin_owner;
 
+-- Begin function parameter grants. The DDL owner installs the V023 Drive
+-- helper and V036 SMTP wrappers, including on fixed-point reducer reload.
+-- These additive cluster grants never change another grantee or confer
+-- ALTER SYSTEM. The two runtime roles need no parameter grants.
+GRANT SET ON PARAMETER
+  "app.drive_protection_write",
+  "app.smtp_moderation_replay",
+  "app.smtp_submission_phase",
+  "app.smtp_vacation_creates"
+TO setjoin_owner;
+-- End function parameter grants.
+
 -- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ===
 -- ── Runtime GRANTs on the existing loaded schema (setjoin_app + setjoin_worker) ─
 -- Both runtime roles need the same data-plane privileges; setjoin_app is then
@@ -1486,12 +1498,23 @@ DO $v036_acl$
 DECLARE
   v_fn record;
   v_owner oid;
+  v_missing_settings text;
 BEGIN
   IF pg_catalog.to_regclass('public.schema_migrations') IS NULL THEN
     RETURN;
   END IF;
   IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 36) THEN
     RETURN;
+  END IF;
+  -- PostgreSQL checks a custom function SET clause separately from the
+  -- transaction-local set_config calls used by the runtime.
+  SELECT string_agg(setting, ', ' ORDER BY setting) INTO v_missing_settings
+    FROM unnest(ARRAY['app.smtp_moderation_replay','app.smtp_submission_phase',
+                      'app.smtp_vacation_creates']) AS required(setting)
+   WHERE pg_catalog.has_parameter_privilege('setjoin_owner', setting, 'SET') IS NOT TRUE;
+  IF v_missing_settings IS NOT NULL THEN
+    RAISE EXCEPTION 'V036 requires cluster GRANT SET ON PARAMETER % TO setjoin_owner before schema apply or repair',
+      v_missing_settings USING ERRCODE = '42501';
   END IF;
   SELECT relowner INTO STRICT v_owner FROM pg_catalog.pg_class
     WHERE oid = 'public.schema_migrations'::regclass;

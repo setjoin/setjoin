@@ -1,6 +1,8 @@
 -- V036 installs durable submission, independent IMAP copies and approval MIME roots.
 -- The migration runner owns the transaction and execution deadline.
 DO $preflight$
+DECLARE
+  v_missing_settings text;
 BEGIN
   IF current_user <> session_user OR (current_user <> 'setjoin_owner' AND NOT EXISTS (
        SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=current_user AND rolsuper))
@@ -38,6 +40,16 @@ BEGIN
      OR pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE')
      OR pg_catalog.has_schema_privilege('setjoin_app','public','CREATE') THEN
     RAISE EXCEPTION 'V036 requires isolated application and worker roles';
+  END IF;
+  -- PostgreSQL checks a custom function SET clause separately from the
+  -- transaction-local set_config calls used by the runtime.
+  SELECT string_agg(setting, ', ' ORDER BY setting) INTO v_missing_settings
+    FROM unnest(ARRAY['app.smtp_moderation_replay','app.smtp_submission_phase',
+                      'app.smtp_vacation_creates']) AS required(setting)
+   WHERE pg_catalog.has_parameter_privilege('setjoin_owner', setting, 'SET') IS NOT TRUE;
+  IF v_missing_settings IS NOT NULL THEN
+    RAISE EXCEPTION 'V036 requires cluster GRANT SET ON PARAMETER % TO setjoin_owner before schema apply or repair',
+      v_missing_settings USING ERRCODE = '42501';
   END IF;
 END;
 $preflight$;

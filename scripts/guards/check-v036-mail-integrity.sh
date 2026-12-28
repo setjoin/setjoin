@@ -21,7 +21,8 @@ ownership = "server/crates/pg/src/operator/schema/ownership.sql"
 worker = "server/crates/worker-adapters/src/blob_gc.rs"
 transfer = "server/crates/protocols/imap/src/transfer.rs"
 manifest = "config/blob-reference-manifest.json"
-inputs = {p: read(p) for p in (migration, provision, ownership, worker, transfer, manifest)}
+upgrade = "docs/guides/UPGRADE.md"
+inputs = {p: read(p) for p in (migration, provision, ownership, worker, transfer, manifest, upgrade)}
 source = re.compile(r"^-- Source: (sql/reducers/\w+\.sql)$", re.M)
 for path in source.findall(inputs[migration]):
     inputs[path] = read(path)
@@ -43,6 +44,20 @@ def between(text, start, end):
 
 def check(files):
     ddl = files[migration]
+    cluster, local = files[provision].split("-- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ===")
+    grant = between(cluster, "-- Begin function parameter grants.", "-- End function parameter grants.")
+    grant = grant[grant.index("GRANT SET ON PARAMETER"):].strip()
+    smtp = ["app.smtp_moderation_replay", "app.smtp_submission_phase", "app.smtp_vacation_creates"]
+    names = ["app.drive_protection_write", *smtp]
+    expected = "GRANT SET ON PARAMETER " + ", ".join(f'"{n}"' for n in names) + " TO setjoin_owner;"
+    require(" ".join(grant.split()) == expected and grant in files[upgrade], "owner parameter grants drifted")
+    require("GRANT SET ON PARAMETER" not in local.replace("requires cluster GRANT SET ON PARAMETER", ""),
+            "owner pass must not grant cluster parameters")
+    for script in (ddl, local):
+        gate = between(script, "SELECT string_agg(setting, ', ' ORDER BY setting)", "END IF;")
+        require(all(f"'{n}'" in gate for n in smtp)
+                and "has_parameter_privilege('setjoin_owner', setting, 'SET') IS NOT TRUE" in gate
+                and "ERRCODE = '42501'" in gate, "lost owner parameter precondition")
     ordered(ddl, "pg_try_advisory_xact_lock(21322, 21840)", "pg_try_advisory_xact_lock(21322, 21848)",
             "IS DISTINCT FROM ARRAY[" + ",".join(map(str, range(1, 36))) + "]",
             "LOCK TABLE public.outbound_queue_hot IN ACCESS EXCLUSIVE MODE",
@@ -190,6 +205,8 @@ count = check(inputs)
 if sys.argv[1:]:
     for path, before, after in [
         (migration, " SET LOGGED;", " SET UNLOGGED;"),
+        (provision, '"app.smtp_vacation_creates"\nTO setjoin_owner;',
+                    '"app.smtp_vacation_creates"\nTO setjoin_worker;'),
         (migration, "ON DELETE RESTRICT", "ON DELETE CASCADE"),
         (migration, "WHERE status IS NULL OR status NOT IN", "WHERE status IS NULL AND status NOT IN"),
         (ownership, "t.tgqual IS NULL AND t.tgattr::text = ''", "t.tgqual IS NULL"),

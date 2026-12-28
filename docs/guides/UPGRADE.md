@@ -84,6 +84,43 @@ Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Plan for
    Self-check (must return true):
    `SELECT regexp_replace(E'\u00A0\u3000==', '[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000=]', '', 'g') = '';`
 
+## Function settings before V036
+
+Fresh installations receive these grants in the cluster pass of
+[`provision-roles.sql`](../../scripts/provision-roles.sql). On an existing
+V035 cluster, arrange the same grant with the PostgreSQL administrator
+before stopping services or applying the candidate. PostgreSQL checks
+permission to store custom settings on functions separately from the
+transaction settings used by callers. The V023 Drive function also needs
+its setting during a complete owner-run reducer reload.
+
+Run only this additive statement on the verified Setjoin cluster if the
+owner lacks any listed parameter. Existing grants remain in place.
+
+```sql
+GRANT SET ON PARAMETER
+  "app.drive_protection_write",
+  "app.smtp_moderation_replay",
+  "app.smtp_submission_phase",
+  "app.smtp_vacation_creates"
+TO setjoin_owner;
+```
+
+Using the direct owner login, confirm this query returns no rows.
+
+```sql
+SELECT setting
+FROM unnest(ARRAY['app.drive_protection_write','app.smtp_moderation_replay',
+                  'app.smtp_submission_phase','app.smtp_vacation_creates']) AS required(setting)
+WHERE pg_catalog.has_parameter_privilege('setjoin_owner', setting, 'SET') IS NOT TRUE;
+```
+
+Keep the runtime roles and credentials unchanged. The operator needs
+neither `ALTER SYSTEM` nor a grant option. The owner-only provisioning pass
+cannot issue cluster grants. If V036 reports missing settings with SQLSTATE
+`42501`, keep the prior ledger and data intact, have the administrator
+restore the named grants, then retry through the same verified owner path.
+
 ## Install a verified package
 
 Authenticate APT metadata and package hashes, DNF repository and package

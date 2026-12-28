@@ -577,6 +577,10 @@ and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
 
 ### V036 upgrade
 
+First verify the [cluster parameter grants](../docs/guides/UPGRADE.md#function-settings-before-v036)
+for `setjoin_owner`. Keep function declarations, dispatch settings and
+runtime grants intact. An owner-only retry cannot issue a missing cluster grant.
+
 1. Pause submission, queue drains, scheduled release, Webcal fetches and
    destructive blob cleanup. Keep approval releases paused until all referenced
    MIME is available. Budget a maintenance window for exclusive queue locks,

@@ -50,6 +50,9 @@ Starting in **Release N+1** (`#547`):
   from the protected owner environment. Use `--write-dsns` only for planned
   credential changes and `--rotate-passwords` only for intentional rotation.
   Refresh the six service projections after credential changes.
+- Before an upgrade from V035, verify the [owner's function settings](UPGRADE.md#function-settings-before-v036).
+  The cluster administrator supplies the scoped parameter grants. The
+  owner-only database pass checks them before repairing SMTP settings.
 
 ## 1. What native RLS enforces
 
