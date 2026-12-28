@@ -344,21 +344,17 @@
 			onclose?.();
 			return;
 		}
-		if (e.key === 'ArrowDown') {
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
 			e.preventDefault();
-			if (filtered.length > 0) {
-				selectedIndex = Math.min(selectedIndex + 1, filtered.length - 1);
+			if (filtered.length === 0) return;
+			const step = e.key === 'ArrowDown' ? 1 : -1;
+			selectedIndex = Math.max(0, Math.min(selectedIndex + step, filtered.length - 1));
+			if (e.target instanceof HTMLButtonElement && activeOptionId) {
+				document.getElementById(activeOptionId)?.focus();
 			}
 			return;
 		}
-		if (e.key === 'ArrowUp') {
-			e.preventDefault();
-			if (filtered.length > 0) {
-				selectedIndex = Math.max(selectedIndex - 1, 0);
-			}
-			return;
-		}
-		if (e.key === 'Enter' && filtered[selectedIndex]) {
+		if (e.key === 'Enter' && e.target === inputEl && filtered[selectedIndex]) {
 			e.preventDefault();
 			selectAction(filtered[selectedIndex]);
 		}
@@ -441,7 +437,10 @@
 								class="action-item"
 								class:selected={item.index === selectedIndex}
 								onclick={() => selectAction(item.action)}
-								onmouseenter={() => (selectedIndex = item.index)}
+								onfocus={() => (selectedIndex = item.index)}
+								onmouseenter={() => {
+									if (document.activeElement === inputEl) selectedIndex = item.index;
+								}}
 								type="button"
 							>
 								<Icon name={item.action.icon} size={18} strokeWidth={1.75} />

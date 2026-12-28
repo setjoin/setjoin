@@ -15,7 +15,10 @@ export interface ViewportDocument {
 
 export type Budget = Readonly<{ memoryPages: number; timeoutMs: number }>;
 export type HostUsage = Readonly<{ peakPages: number; elapsedMs: number }>;
-export type CopyAudit = RedactionEvidence & { readonly copySha256: string };
+export type CopyAudit = RedactionEvidence & {
+	readonly copySha256: string;
+	readonly visualOnly?: boolean;
+};
 export type Render = Readonly<{ page: number; zoom: number; dpi: number }>;
 export type Point = Readonly<{ x: number; y: number }>;
 type Rect = Readonly<{ start: Point; end: Point }>;
@@ -226,7 +229,12 @@ export function openWasmViewport(
 				editable();
 				if (!exact(message, 'kind', 'sequence', 'copySha256')) throw new Error('AuditRequired');
 				const { copySha256 } = message;
-				if (!digest(copySha256) || serverAudit?.copySha256 !== copySha256
+				if (!digest(copySha256) || !serverAudit || serverAudit.copySha256 !== copySha256
+					|| ('visualOnly' in serverAudit && !dataProperty(serverAudit, 'visualOnly'))) {
+					throw new Error('AuditRequired');
+				}
+				const { visualOnly } = serverAudit;
+				if ((visualOnly !== undefined && visualOnly !== false)
 					|| redactionStatus(serverAudit) !== 'verified_zero_text') throw new Error('AuditRequired');
 				return;
 			}

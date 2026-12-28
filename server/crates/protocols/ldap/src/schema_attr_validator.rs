@@ -464,6 +464,7 @@ mod tests {
         let proxies = [
             PRIMARY,
             "x500:/o=Example/ou=Group/cn=Ada",
+            "X500:/o=x/cn=y",
             "sip:a@example.org",
         ];
         assert_eq!(
@@ -491,7 +492,7 @@ mod tests {
             "sip:a@@b",
             "x500:cn=a",
             "X500:cn=a",
-            "X500:/o=x/cn=y",
+            "X500:/o=x//cn=y",
         ] {
             assert_eq!(
                 validate_attributes(&[attr("proxyAddresses", &[PRIMARY, value])]),

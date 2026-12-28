@@ -124,12 +124,14 @@ fn add_slide_appends_to_last_section_and_round_trips() {
     assert!(snapshot.slides[4].shapes[0].paragraphs[0].editable);
 
     let entries = entries_of(&deck);
+    let app = std::str::from_utf8(&entries[APP_PART]).expect("UTF-8");
+    assert!(app.contains("<Slides>5</Slides>"));
+    assert!(app.contains("<HiddenSlides>1</HiddenSlides>"));
     for part in [
         THEME_PART,
         MASTER_PART,
         LAYOUT_PART,
         CORE_PART,
-        APP_PART,
         "ppt/presProps.xml",
         "ppt/viewProps.xml",
         "ppt/tableStyles.xml",
@@ -220,12 +222,14 @@ fn duplicate_slide_inserts_after_source_and_keeps_source_identity() {
         entries["ppt/slides/_rels/slide5.xml.rels"],
         baseline["ppt/slides/_rels/slide2.xml.rels"]
     );
+    let app = std::str::from_utf8(&entries[APP_PART]).expect("UTF-8");
+    assert!(app.contains("<Slides>5</Slides>"));
+    assert!(app.contains("<HiddenSlides>2</HiddenSlides>"));
     for part in [
         THEME_PART,
         MASTER_PART,
         LAYOUT_PART,
         CORE_PART,
-        APP_PART,
         "ppt/slides/slide1.xml",
         "ppt/slides/slide3.xml",
         "ppt/slides/slide4.xml",
@@ -741,7 +745,7 @@ fn unsupported_edits_fail_without_changing_bytes_or_history() {
 }
 
 #[test]
-fn theme_master_layout_and_document_properties_are_byte_identical_after_all_edits() {
+fn theme_master_layout_and_core_properties_are_byte_identical_after_all_edits() {
     let fixture = Fixture::standard();
     let baseline = fixture.entries.clone();
     let mut deck = editable(fixture.bytes());
@@ -758,12 +762,14 @@ fn theme_master_layout_and_document_properties_are_byte_identical_after_all_edit
         .expect("edit original");
 
     let entries = entries_of(&deck);
+    let app = std::str::from_utf8(&entries[APP_PART]).expect("UTF-8");
+    assert!(app.contains("<Slides>6</Slides>"));
+    assert!(app.contains("<HiddenSlides>2</HiddenSlides>"));
     for part in [
         THEME_PART,
         MASTER_PART,
         LAYOUT_PART,
         CORE_PART,
-        APP_PART,
         "ppt/presProps.xml",
         "ppt/viewProps.xml",
         "ppt/tableStyles.xml",
