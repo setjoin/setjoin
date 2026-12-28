@@ -32,6 +32,28 @@ requires at least `dm` scope.
 - `Receiver::apply_redacted_applied` sanitizes NUL bytes in `stanzaId`/`contentType` to U+FFFD before binding to PostgreSQL `TEXT`/`JSONB`, so NUL frames consume their sequence via the redacted stand-in and ack without closing the stream.
 - `stream::dial` shares a single `connect_timeout` deadline across TCP+TLS connect and the hello write/read exchange.
 
+## Shared-channel admission (Stage B, #1005 and #1189)
+
+[`shared_channel_guard`](src/shared_channel_guard.rs) checks message metadata in memory.
+Exporting it leaves the listener, feature flags, wire format and reducers unchanged.
+The caller supplies the authenticated owner and peer, fresh scoped author evidence,
+and both directional room grants for each hub and member pair. Resolve the sender
+organization independently from the address. Keep remote identities separate from
+local accounts. Follow [DES-012](../../../../docs/adr/DES-012-hub-relay-authority-and-room-residency.md)
+for hub and spoke attribution. A spoke checks the hub's mirrored roster for other origins.
+
+Apply withdrawals immediately, including while parked or disabled. Parking stops
+delivery but preserves authorship. Revocation blocks both. Retain the generation
+of each removed member and require a newer generation and fresh bilateral approval
+for re-entry. Record coverage gaps without backfill.
+
+Serialize verification and delivery with the live roster and durable peer cursor
+across rooms, reconnects and replicas. Only the exact next sequence can succeed.
+At the hub, call `Accepted::authorize_fanout` for each destination before enqueueing
+the accepted message. Persist observed revocations even on denial. The reducer
+still owns deduplication, poison handling, audit and commit. Keep denial reasons
+internal. Verify with `cargo test --locked -p setjoin-federation --lib shared_channel_guard`.
+
 ## Durable outbox acknowledgements (#779)
 
 The sender binds each peer sequence to the exact frame sent. The first ACK
