@@ -44,6 +44,7 @@ pub mod imap_namespace_acl_fence_guard;
 pub mod imap_quota_root_bound_guard;
 pub mod imap_quota_root_cap_guard;
 pub mod imap_quota_set_acl_guard;
+pub mod imap_recoverable_hold_guard;
 pub mod imap_search_cost_budget_guard;
 pub mod imap_search_cost_cap_guard;
 pub mod imap_sort_thread_depth_guard;

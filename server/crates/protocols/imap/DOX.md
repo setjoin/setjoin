@@ -44,6 +44,22 @@ Membership UIDs are per tag (#762). A ready folder uses the membership UID for m
 - IDLE requires authentication. `Server::with_mailbox_changes` enables IDLE advertisement and live updates. Before `+ idling`, `MailboxChanges::subscribe` receives the authenticated user, selected mailbox and tag IDs for a readable selection. The host supplies an ordered broadcast of committed `MailboxChange` events scoped to that folder. EXISTS carries the absolute count. EXPUNGE carries the one-based position before removal and the UID for QRESYNC VANISHED.
 - IDLE accepts a line containing only `DONE` after trimming ASCII whitespace, in any ASCII letter case, even without a selection or after the feed closes. Lag sends BYE and closes to prevent stale sequence numbers. An absolute 30-minute limit applies even during pushes. Revocation, timeout and disconnect release the session. An oversized line receives tagged BAD and its remainder is discarded before accepting a new command. A second overflow ends the session (#294, #449).
 
+## Recoverable Items preflight (#1568, EX13-20)
+
+The [Stage B guard](src/imap_recoverable_hold_guard.rs) is separate from the
+live listener path above. Pin the direct owner's generation at SELECT and
+recheck the writable selection, ACL and exact version of every target under
+the reducer's locks. Missing, incomplete or foreign hold evidence rejects
+the batch. EXPUNGE moves deleted memberships to Recoverable Items/Deletions.
+If the move would reach the hard quota, keep all originals in place.
+
+Permanent purge requires separate permission and expiry of both the stored
+and current retention windows. Legal Hold, Litigation Hold, matching In-Place
+Hold, WORM and Delete-Protected Version each veto purge at any usage level.
+Before commit, compare all removals, preserved versions, holds, deadlines
+and permanent deletions with the plan. Roll back every mismatch. Report
+success only after known commit. Verify with `imap_recoverable_hold_guard::tests`.
+
 ## Verification and interop
 
 From `server/` run `cargo test --locked -p setjoin-imap -- --test-threads=1` with the disposable PostgreSQL roles in the [verification guide](../../../../docs/guides/VERIFICATION_COMMANDS.md). The template and per-case clones also support the lane's nextest wrapper. Developer hosts need the pinned `setjoin-interop-imap:local` image from `scripts/build-interop-images.sh`. Docker and PostgreSQL are required. Tests launch only disposable clients and leave the image intact.
