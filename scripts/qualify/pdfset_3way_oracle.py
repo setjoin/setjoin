@@ -23,12 +23,14 @@ import sys
 import time
 from pathlib import Path
 
-# Isolated Python (-I) omits the script directory from the search path.
-_QUALIFY_DIR = str(Path(__file__).resolve().parent)
-if _QUALIFY_DIR not in sys.path:
-    sys.path.insert(0, _QUALIFY_DIR)
-
-import pdfset_oracle_runner as runner
+if __package__:
+    from . import pdfset_oracle_runner as runner
+else:
+    # Isolated Python (-I) omits the script directory from the search path.
+    _QUALIFY_DIR = str(Path(__file__).resolve().parent)
+    if _QUALIFY_DIR not in sys.path:
+        sys.path.insert(0, _QUALIFY_DIR)
+    import pdfset_oracle_runner as runner
 
 
 def capture(root, case, original, engine, now):
