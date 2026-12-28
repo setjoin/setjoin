@@ -235,11 +235,11 @@ fn caption_save_preserves_ninth_level_numbering_and_its_restart_override() -> Te
     );
     assert_eq!(numbering_part_guard::validate(xml)?.max_ilvl, Some(8));
     let mut plan = NumberingListPlan::parse(xml)?;
-    // Heading9 displays the list label 1.5. STYLEREF counts heading occurrences.
+    // Heading9 displays the list label 1.5; caption chapter numbering follows the level-8 startOverride (5).
     assert_eq!(plan.advance(7, 8)?.text, "1.5");
     let reopened = CaptionDocument::open(&copy)?;
     assert!(reopened.xml().contains(binding));
-    assert_eq!(reopened.resolve(target, Object).as_deref(), Ok("Table 1-1"));
+    assert_eq!(reopened.resolve(target, Object).as_deref(), Ok("Table 5-1"));
 
     assert_eq!(plan.advance(7, 9), Err(ListError::Invalid("ilvl")));
     assert_eq!(plan.advance(7, 8)?.text, "1.6");
