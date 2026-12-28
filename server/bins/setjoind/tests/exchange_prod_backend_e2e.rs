@@ -139,15 +139,152 @@ async fn revoke_during_discovery(
     Ok(())
 }
 
+async fn check_discovery(
+    client: &Client,
+    base: &str,
+    token: &str,
+    primary: &str,
+    foreign: &str,
+    ews: bool,
+) -> Result<(), BoxError> {
+    let (local, domain) = primary.split_once('@').ok_or("invalid fixture address")?;
+    let upper = domain.to_ascii_uppercase();
+    let root = format!("{base}/autodiscover/autodiscover");
+    let ews_url = "https://mail.exchange.test/EWS/Exchange.asmx";
+    for uri in [
+        format!("{root}.json?Email=sales+uk%40{upper}&Protocol="),
+        format!("{root}.json/v1.0/sales%2Buk%40{domain}?Protocol="),
+    ] {
+        let get = |protocol: &str| client.get(format!("{uri}{protocol}")).bearer_auth(token);
+        if ews {
+            let reply = get("EWS").send().await?;
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply.bytes().await?)?,
+                json!({"Protocol":"EWS", "Url":ews_url})
+            );
+        } else {
+            denied(get("EWS"), StatusCode::NOT_FOUND).await?;
+        }
+        let reply = get("AutodiscoverV1").send().await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.bytes().await?)?,
+            json!({"Protocol":"Autodiscoverv1", "Url":"https://mail.exchange.test/autodiscover/autodiscover.xml"})
+        );
+    }
+    let get = |address: &str, protocol: &str| {
+        client
+            .get(format!("{root}.json?Email={address}&Protocol={protocol}"))
+            .bearer_auth(token)
+    };
+    for protocol in ["MapiHttp", "OAB", "ActiveSync"] {
+        denied(get(primary, protocol), StatusCode::NOT_FOUND).await?;
+    }
+    if !ews {
+        denied(get(primary, "EWS"), StatusCode::NOT_FOUND).await?;
+    }
+    for address in [
+        format!("Sales+uk@{domain}"),
+        format!("{}@{domain}", local.to_ascii_uppercase()),
+    ] {
+        denied(get(&address, "AutodiscoverV1"), StatusCode::NOT_FOUND).await?;
+    }
+    let post = |extension: &str, xml: String| {
+        client
+            .post(format!("{root}.{extension}"))
+            .bearer_auth(token)
+            .header("content-type", "text/xml")
+            .body(xml)
+    };
+    let pox = format!(
+        "<Autodiscover><Request><EMailAddress>sales&#43;uk@{upper}</EMailAddress>\
+         <AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema>\
+         </Request></Autodiscover>"
+    );
+    let reply = post("xml", pox.clone()).send().await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = reply.text().await?;
+    assert!(body.contains(&format!(
+        "<AutoDiscoverSMTPAddress>{primary}</AutoDiscoverSMTPAddress>"
+    )));
+    assert!(!body.contains("/mapi/") && !body.contains("/OAB/"));
+    assert_eq!(body.contains("<Protocol"), ews);
+    for field in ["ASUrl", "EwsUrl"] {
+        assert_eq!(
+            body.matches(&format!("<{field}>{ews_url}</{field}>"))
+                .count(),
+            if ews { 2 } else { 0 }
+        );
+    }
+    let reply = post("xml", pox.replace("sales", "Sales")).send().await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = reply.text().await?;
+    assert!(body.contains("<ErrorCode>500</ErrorCode>") && !body.contains('@'));
+
+    let request = autodiscover::build_get_user_settings_request(
+        &format!("sales+uk@{upper}"),
+        "https://mail.exchange.test/autodiscover/autodiscover.svc",
+    )
+    .unwrap();
+    let users = format!(
+        "<User><Mailbox>{foreign}</Mailbox></User>\
+         <User><Mailbox>{local}@{upper}</Mailbox></User>\
+         <User><Mailbox>Sales+uk@{domain}</Mailbox></User>\
+         <User><Mailbox>team@{domain}</Mailbox></User>\
+         <User><Mailbox>sales+uk@{domain}</Mailbox></User>"
+    );
+    let batch = request.replace("</Users>", &format!("{users}</Users>"));
+    let reply = post("svc", batch).send().await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = reply.text().await?;
+    let responses: Vec<_> = body.split("<UserResponse>").skip(1).collect();
+    assert_eq!(responses.len(), 6);
+    assert!(!body.contains(foreign) && !body.contains("sales+uk") && !body.contains("team@"));
+    for (user, valid) in responses.iter().zip([true, false, true, false, true, true]) {
+        if !valid {
+            assert!(user.starts_with("<ErrorCode>InvalidUser</ErrorCode>"));
+            assert!(!user.contains("<Value>") && !user.contains("<SettingName>"));
+            continue;
+        }
+        assert!(user.starts_with("<ErrorCode>NoError</ErrorCode>"));
+        assert!(user.contains(&format!(
+            "<Name>AutoDiscoverSMTPAddress</Name><Value>{primary}</Value>"
+        )));
+        assert_eq!(
+            user.matches("<ErrorCode>InvalidSetting</ErrorCode>")
+                .count(),
+            if ews { 2 } else { 4 }
+        );
+        for side in ["Internal", "External"] {
+            assert_eq!(
+                user.contains(&format!(
+                    "<Name>{side}EwsUrl</Name><Value>{ews_url}</Value>"
+                )),
+                ews
+            );
+            assert_eq!(
+                user.contains(&format!("<SettingName>{side}EwsUrl</SettingName>")),
+                !ews
+            );
+            assert!(user.contains(&format!("<SettingName>{side}OABUrl</SettingName>")));
+        }
+    }
+    assert_eq!(body.contains("/EWS/"), ews);
+    assert!(!body.contains("/OAB/") && !body.contains("/mapi/"));
+    Ok(())
+}
+
 async fn exercise(
     client: &Client,
     base: &str,
-    addr: SocketAddr,
+    listeners: (SocketAddr, SocketAddr),
     cert: &rustls::pki_types::CertificateDer<'static>,
     owner: &Pg,
     own: &Account,
     foreign: &Account,
 ) -> Result<(), BoxError> {
+    let (addr, discovery_only) = listeners;
     let address = email(owner, own).await?;
     let other = email(owner, foreign).await?;
     assert_ne!(own.domain, foreign.domain);
@@ -172,6 +309,31 @@ async fn exercise(
     let authorized = || discover(&address).bearer_auth(&token);
     let (local, domain) = address.split_once('@').ok_or("invalid fixture address")?;
     let mixed = format!("{local}@{}", domain.to_ascii_uppercase());
+    let alias = format!("sales+uk@{domain}");
+    let team = format!("team@{domain}");
+    assert_eq!(
+        owner.execute(
+            "INSERT INTO aliases(mailbox_id, domain_id, email) VALUES ($1, $2, $3), ($1, $2, $4)",
+            &[&own.mailbox, &own.domain, &alias, &team],
+        ).await?, 2
+    );
+    let disabled = format!("https://localhost:{}", discovery_only.port());
+    check_discovery(client, &disabled, &token, &address, &other, false).await?;
+    check_discovery(client, base, &token, &address, &other, true).await?;
+    assert_eq!(
+        owner
+            .execute(
+                "DELETE FROM aliases WHERE mailbox_id = $1 AND domain_id = $2 AND email = $3",
+                &[&own.mailbox, &own.domain, &team],
+            )
+            .await?,
+        1
+    );
+    denied(discover(&team).bearer_auth(&token), StatusCode::NOT_FOUND).await?;
+    assert_eq!(
+        discover(&alias).bearer_auth(&token).send().await?.status(),
+        StatusCode::OK
+    );
     let reply = authorized()
         .header("x-request-id", "discovery-case")
         .header("x-anchormailbox", &mixed)
@@ -443,9 +605,13 @@ async fn exercise(
         .send()
         .await?;
     assert_eq!(soap.status(), StatusCode::OK);
+    let batch = xml.replace(
+        "</Users>",
+        &format!("<User><Mailbox>{alias}</Mailbox></User></Users>"),
+    );
     tokio::time::timeout(
         Duration::from_secs(20),
-        revoke_during_discovery(addr, cert, &token, &xml, owner, own.user, &family),
+        revoke_during_discovery(addr, cert, &token, &batch, owner, own.user, &family),
     )
     .await??;
     denied(authorized(), StatusCode::UNAUTHORIZED).await?;
@@ -576,6 +742,17 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     let boot = ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None)?
         .ok_or("production Exchange boot disabled")?;
     assert!(options.activated.https.is_none());
+    // The effective environment overrides the configured ews flag. Starting
+    // a second listener must leave the first listener's snapshot intact.
+    std::env::set_var("SETJOIN_EXCHANGE_PROTOCOLS", "autodiscover");
+    options.exchange_protocols.ews = true;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let discovery_only = listener.local_addr()?;
+    options.activated.https = Some(listener);
+    let discovery = ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None)?
+        .ok_or("Autodiscover boot disabled")?;
+    let discovery_task =
+        tokio::spawn(discovery.serve_until(gateway.clone(), stop.clone().cancelled_owned()));
     let task = tokio::spawn(boot.serve_until(gateway, stop.clone().cancelled_owned()));
     let own = fixture::account(&owner, "exchange-owner").await?;
     let foreign = fixture::account(&owner, "exchange-foreign").await?;
@@ -583,7 +760,7 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     let result = AssertUnwindSafe(exercise(
         &client,
         &base,
-        addr,
+        (addr, discovery_only),
         pair.cert.der(),
         &owner,
         &own,
@@ -594,6 +771,7 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     drop(client);
     stop.cancel();
     task.await?;
+    discovery_task.await?;
     fixture::remove(&owner, &foreign).await?;
     fixture::remove(&owner, &own).await?;
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))

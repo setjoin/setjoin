@@ -89,6 +89,13 @@ NSPI requests use separate profiles. Missing evidence fails closed.
 
 Autodiscover uses the mailbox directory row and the configured `HOSTNAME` FQDN
 for HTTPS URLs. Startup checks those URLs with the Autodiscover wire validator.
+Production publishes EWS only when the effective boot selection includes `ews`.
+Qualification does not publish OAB, MAPI or ActiveSync. The host resolves
+requested aliases under the authenticated mailbox and tenant after parsing
+the complete request. It checks every accepted alias again and rereads the
+live account and session before delivering the reply. A revoked alias
+withholds the entire reply. Verify both boot selections and a mid-request
+revocation with `exchange_prod_backend_e2e` on disposable PG17.
 EWS and MAPI recheck the binding at dispatch. MAPI isolates
 each request to its owner's mailbox and derives its DN from tenant and mailbox
 IDs. It grants no directory membership or persistent handles. Unsupported
@@ -103,7 +110,8 @@ and preserves the validated HTTP `X-Request-ID` separately from MAPI
 `X-RequestId`. Full-request dispatch routes Autodiscover through `AutodiscoverOabService`.
 Both it and the gateway accept POX and SOAP POSTs plus authenticated v2 JSON GETs at
 `/autodiscover/autodiscover.json` with `Email` or a `/v1.0/{mailbox}` suffix.
-One `Protocol` selects the authorized mailbox's external EWS, MapiHttp or OAB URL.
+One `Protocol` selects a published external URL or the `Autodiscoverv1` POX
+endpoint. Unavailable protocols return 404.
 
 `mapi_http` mounts `/mapi/emsmdb/` and `/mapi/nspi/` case-insensitively with
 an optional trailing slash. Both dispatch paths pass NSPI to `MapiDispatchService`

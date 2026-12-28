@@ -312,6 +312,17 @@ pub fn is_v2_path(path: &str) -> bool {
 
 /// Bind the v1.0 path or Email query to an independently authorized mailbox.
 pub fn parse_v2_request(path: &str, query: &str, email: &str) -> Result<Protocol, Error> {
+    let (address, protocol) = parse_v2_target(path, query)?;
+    autodiscover::validate_email(email).map_err(|_| InvalidMailbox)?;
+    if !autodiscover::same_mailbox(email, &address) {
+        return Err(OutOfScope);
+    }
+    Ok(protocol)
+}
+
+/// Parse the complete v2 selector before directory lookup. The decoded
+/// address is untrusted until matched to a verified mailbox or live alias.
+pub fn parse_v2_target(path: &str, query: &str) -> Result<(String, Protocol), Error> {
     // Include the '?' separating path and query in the request target.
     if path.len().saturating_add(query.len()) >= MAX_URL_BYTES || !is_v2_path(path) {
         return Err(InvalidUrl);
@@ -338,10 +349,9 @@ pub fn parse_v2_request(path: &str, query: &str, email: &str) -> Result<Protocol
             _ => return Err(InvalidUrl),
         }
     }
-    if mailbox(&address.ok_or(InvalidMailbox)?)?.0 != mailbox(email)?.0 {
-        return Err(OutOfScope);
-    }
-    protocol.ok_or(ProtocolMismatch)
+    let address = address.ok_or(InvalidMailbox)?;
+    autodiscover::validate_email(&address).map_err(|_| InvalidMailbox)?;
+    Ok((address, protocol.ok_or(ProtocolMismatch)?))
 }
 
 impl Source<'_> {
@@ -858,11 +868,21 @@ mod tests {
                 let raw = format!("Sam{plus}tag%40{}", domain.to_ascii_uppercase());
                 let path = format!("{JSON}/v1.0/{raw}");
                 let query = format!("Email={raw}&Protocol=EWS");
+                assert_eq!(
+                    parse_v2_target(JSON, &query),
+                    parse_v2_target(&path, "Protocol=EWS")
+                );
                 assert_eq!(parse_v2_request(JSON, &query, &email), Ok(Protocol::Ews));
                 assert_eq!(
                     parse_v2_request(&path, "Protocol=EWS", &email),
                     Ok(Protocol::Ews)
                 );
+                for (path, query) in [(JSON, query.as_str()), (path.as_str(), "Protocol=EWS")] {
+                    assert_eq!(
+                        parse_v2_request(path, query, &email.to_ascii_lowercase()),
+                        Err(OutOfScope)
+                    );
+                }
             }
         }
     }

@@ -64,10 +64,18 @@ and `ping_returns_retry_interval_or_delegates_wait`.
 
 ## Autodiscover
 
-POX settings and v2 requests share the SMTP mailbox validator. Compare local
-parts exactly and domains case-insensitively. Both v2 address forms preserve
-literal and percent-encoded plus signs. The offline transcript verifier applies
-additional host and public address checks to network destinations.
+POX, SOAP and v2 requests share the SMTP mailbox validator.
+[`same_mailbox`](src/autodiscover.rs) compares local parts exactly and ignores
+ASCII case only in the DNS domain. Both v2 address forms preserve literal
+and percent-encoded plus signs. [`parse_v2_target`](src/autodiscover_conformance.rs)
+decodes an untrusted address for directory resolution. Use `parse_v2_request`
+to bind it directly to a verified mailbox. The offline transcript verifier
+applies additional host and public address checks to network destinations.
+
+`build_pox_response_for` accepts the host's `PublishedProtocols`. EWS controls
+both `ASUrl` and `EwsUrl`. If neither EWS nor OAB is published, omit the
+EXCH and EXPR blocks. MAPI/HTTP has its own independent block. The complete
+escaped document must fit in 16 KiB.
 
 ## MAPI ICS checkpoints
 

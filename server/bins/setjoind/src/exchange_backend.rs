@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use http_body_util::{BodyExt as _, Full};
-use hyper::{header, Method, Request, Response, StatusCode};
+use http_body_util::BodyExt as _;
+use hyper::{header, Request, Response, StatusCode};
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use setjoin_authz::{
     auth_authority::AuthFuture,
     policy_gate::{AuthKind, GateAdmission, ProtocolSurface},
-    principals::{MailboxPrincipal, MutateCapability, TxFactory, UserPrincipal},
+    principals::{MailboxPrincipal, MutateCapability, ReadCapability, TxFactory, UserPrincipal},
 };
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
@@ -25,6 +25,7 @@ use setjoin_contracts::{
 };
 use setjoin_drive::{git_pack_index::ObjectId, git_smart_http::ObjectFormat};
 use setjoin_http_adapters::{
+    autodiscover_handler::{AliasDirectory, DiscoveryPolicy},
     autodiscover_oab_dispatch::MailboxSettings,
     autodiscover_scp_adapter,
     drive_git_repo_adapter::{Grant, Repository},
@@ -33,13 +34,13 @@ use setjoin_http_adapters::{
     ews_folder_perms_adapter as folder,
     ews_oof_adapter::{Delivery, DispatchError, EwsRequest, Folders, SubscriptionRequest},
     ews_streaming_notify_adapter as streaming,
-    exchange_protocol_router::{Endpoint, ProtocolHost},
+    exchange_protocol_router::{Endpoint, ProtocolHost, ProtocolSurfaceFlags},
     http_gate::HttpPolicyGate,
     mapi_dispatch as mapi, Body, RequestContext,
 };
 use setjoin_http_wire::{
-    autodiscover::{self, Endpoints, Settings},
-    autodiscover_conformance as v2, ews_availability as availability, ews_batch_item_ops as items,
+    autodiscover::{same_mailbox as same_smtp, Endpoints, PublishedProtocols, Settings},
+    ews_availability as availability, ews_batch_item_ops as items,
     ews_conversation::FolderId,
     ews_create_item as create, ews_delegate_ops as delegates, ews_oof_settings as oof, ews_soap,
     ews_streaming_notify as notify,
@@ -62,6 +63,7 @@ pub(crate) struct ProductionExchangeBackend {
 
 struct Discovery {
     server: String,
+    published: PublishedProtocols,
     ews: String,
     oab: String,
     store: String,
@@ -69,9 +71,15 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn configured(server: String) -> Result<Self, String> {
+    fn configured(server: String, flags: ProtocolSurfaceFlags) -> Result<Self, String> {
         input::domain(&server).map_err(|_| "invalid Autodiscover HOSTNAME")?;
         let discovery = Self {
+            // Qualification grants neither a published OAB nor a usable
+            // MAPI context. Only EWS is available for discovery here.
+            published: PublishedProtocols {
+                ews: flags.ews,
+                ..PublishedProtocols::default()
+            },
             ews: format!("https://{server}/EWS/Exchange.asmx"),
             oab: format!("https://{server}/OAB/"),
             store: format!("https://{server}/mapi/emsmdb/"),
@@ -108,7 +116,10 @@ impl ProductionExchangeBackend {
     // Boot preflights DB_DSN before creating this concrete factory. The
     // constructor is synchronous and cannot inspect a pooled connection.
     // Session::current checks the role again in the account read itself.
-    pub(crate) fn new(factory: &TxFactory, hostname: Option<String>) -> Result<Self, String> {
+    pub(crate) fn new(
+        factory: &TxFactory,
+        discovery: Option<(String, ProtocolSurfaceFlags)>,
+    ) -> Result<Self, String> {
         // Cursors survive individual HTTP requests. A restart requires a fresh sync.
         let mut hierarchy_key = [0; 32];
         SystemRandom::new()
@@ -123,8 +134,8 @@ impl ProductionExchangeBackend {
                 factory.app_pool().clone(),
                 factory.group_resolver().clone(),
             ),
-            discovery: hostname
-                .map(Discovery::configured)
+            discovery: discovery
+                .map(|(hostname, flags)| Discovery::configured(hostname, flags))
                 .transpose()?
                 .map(Arc::new),
         })
@@ -201,36 +212,12 @@ impl ProductionExchangeBackend {
                 &id,
             ));
         }
-        let alias = if endpoint == Endpoint::Autodiscover {
-            match grant.host.prepare_discovery(&mut request).await {
-                Ok(alias) => alias,
-                Err(status) => {
-                    return Ok(response::empty_response(status, ctx.identity.proto, &id))
-                }
-            }
-        } else {
-            None
-        };
-        let mut reply = grant.dispatch(endpoint, request, ctx, id).await?;
-        if endpoint == Endpoint::Autodiscover
-            && reply.status() == StatusCode::OK
-            && reply
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .is_some_and(|v| v == "text/xml; charset=utf-8")
-        {
-            // Only bounded, locally generated XML ever enters this projection.
-            let body = std::mem::take(reply.body_mut())
-                .collect()
-                .await
-                .map_err(|_| Forbidden)?
-                .to_bytes();
-            let xml = published_settings(&body).ok_or(Forbidden)?;
-            reply.headers_mut().remove(header::CONTENT_LENGTH);
-            *reply.body_mut() = Full::new(bytes::Bytes::from(xml))
-                .map_err(|never| match never {})
-                .boxed();
+        if endpoint == Endpoint::Autodiscover {
+            request
+                .extensions_mut()
+                .insert(grant.host.discovery_policy().ok_or(Forbidden)?);
         }
+        let reply = grant.dispatch(endpoint, request, ctx, id).await?;
         // Discovery can buffer an upload after taking its directory snapshot.
         // EWS and MAPI check live authority inside their operation callbacks.
         // MAPI maps a failed callback and a foreign DN to the same status.
@@ -240,11 +227,6 @@ impl ProductionExchangeBackend {
             || (recheck && grant.host.live_key(&grant.host.principal).await.is_none())
         {
             return Err(Unauthorized);
-        }
-        if let Some(alias) = alias {
-            if !grant.host.owns_alias(&alias).await.unwrap_or(false) {
-                return Err(Forbidden);
-            }
         }
         if reply.status() == StatusCode::OK {
             if let Service::Ews(ews) = &grant.host.service {
@@ -277,18 +259,6 @@ fn mailbox_guid(tenant: i64, mailbox: MailboxId) -> String {
         &hex[12..16],
         &hex[16..20],
         &hex[20..]
-    )
-}
-
-fn same_smtp(email: &str, hint: &str) -> bool {
-    email.split_once('@').zip(hint.split_once('@')).is_some_and(
-        |((local, domain), (user, host))| {
-            !local.is_empty()
-                && !domain.is_empty()
-                && !domain.contains('@')
-                && local == user
-                && domain.eq_ignore_ascii_case(host)
-        },
     )
 }
 
@@ -610,90 +580,42 @@ impl AccountHost {
     }
 }
 
-const DISCOVERY_NS: &str = "http://schemas.microsoft.com/exchange/2010/Autodiscover";
-
-// Only change one leaf text node. The existing adapter still validates the
-// entire protocol grammar, headers and requested settings after normalization.
-fn discovery_address(body: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
-    let text = std::str::from_utf8(body).ok()?;
-    if text.contains("<!") {
-        return None;
-    }
-    let document = bounded_xml::parse(text).ok()?;
-    bounded_xml::refuse_comments(&document).ok()?;
-    let pox = autodiscover::parse_pox_request(body).ok();
-    let mut targets = document.descendants().filter(|node| {
-        if pox.is_some() {
-            node.is_element() && node.tag_name().name() == "EMailAddress"
-        } else {
-            node.has_tag_name((DISCOVERY_NS, "Mailbox"))
-                && node
-                    .parent()
-                    .is_some_and(|parent| parent.has_tag_name((DISCOVERY_NS, "User")))
-        }
-    });
-    let target = targets.next()?;
-    let field = target.first_child()?;
-    if targets.next().is_some() || !field.is_text() || field.next_sibling().is_some() {
-        return None;
-    }
-    let address = field.text()?.trim_ascii();
-    if address.len() > 254 || pox.as_ref().is_some_and(|p| p.email != address) {
-        return None;
-    }
-    Some((address.to_owned(), field.range()))
+// Carry only the authenticated read capability and tenant into discovery.
+// Both initial resolution and the pre-delivery recheck share this exact scope.
+struct MailboxAliases {
+    factory: TxFactory,
+    read: ReadCapability,
+    tenant: i64,
 }
 
-// The wire settings type requires all URLs. Withhold the two services
-// known to be unavailable in this provider, without editing user text.
-fn published_settings(body: &[u8]) -> Option<String> {
-    const POX: &str =
-        "http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a";
-    if body.len() > autodiscover::MAX_BODY_BYTES {
-        return None;
+impl AliasDirectory for MailboxAliases {
+    fn lookup<'a>(&'a self, targets: &'a [String]) -> AuthFuture<'a, Option<Vec<String>>> {
+        Box::pin(async move {
+            // Match exact local parts here and in the adapter. Use C case
+            // folding for the validated ASCII DNS domains in every locale.
+            let rows = tokio::time::timeout(
+                setjoin_authz::precheck_timeout(),
+                self.factory.run_mailbox_read_pipelined(
+                    &self.read,
+                    r#"SELECT a.email FROM public.aliases a
+                         JOIN pg_catalog.unnest($3::text[]) AS requested(email)
+                           ON split_part(a.email, '@', 1) = split_part(requested.email, '@', 1)
+                          AND lower(split_part(a.email, '@', 2) COLLATE "C") =
+                              lower(split_part(requested.email, '@', 2) COLLATE "C")
+                        WHERE a.mailbox_id = $1 AND a.domain_id = $2"#,
+                    &[
+                        (&self.read.mailbox().get(), Type::INT8),
+                        (&self.tenant, Type::INT8),
+                        (&targets, Type::TEXT_ARRAY),
+                    ],
+                ),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            rows.iter().map(|row| row.try_get(0).ok()).collect()
+        })
     }
-    let text = std::str::from_utf8(body).ok()?;
-    let document = bounded_xml::parse(text).ok()?;
-    let mut result = String::with_capacity(text.len());
-    let mut offset = 0;
-    for node in document.descendants().filter(|node| node.is_element()) {
-        if node.has_tag_name((POX, "OABUrl"))
-            || (node.has_tag_name((POX, "Protocol")) && node.attribute("Type") == Some("mapiHttp"))
-            || (node.has_tag_name((DISCOVERY_NS, "UserSetting"))
-                && node.children().any(|child| {
-                    child.has_tag_name((DISCOVERY_NS, "Name"))
-                        && matches!(child.text(), Some("InternalOABUrl" | "ExternalOABUrl"))
-                }))
-        {
-            let range = node.range();
-            if range.start < offset {
-                // An enclosing element already removed this subtree.
-                continue;
-            }
-            result.push_str(text.get(offset..range.start)?);
-            offset = range.end;
-        }
-    }
-    result.push_str(text.get(offset..)?);
-    Some(result)
-}
-
-// Let the wire parser validate the complete query, including duplicate
-// selectors. A literal plus sign in a mailbox is data in both v2 forms.
-fn discovery_target(uri: &hyper::Uri) -> Option<(String, v2::Protocol)> {
-    let query = uri.query()?;
-    if uri.path().len().saturating_add(query.len()) >= v2::MAX_URL_BYTES {
-        return None;
-    }
-    let raw = query
-        .split('&')
-        .filter_map(|field| field.split_once('='))
-        .find(|(key, _)| key.eq_ignore_ascii_case("email"))
-        .map(|(_, value)| value)
-        .or_else(|| uri.path().rsplit_once('/').map(|(_, value)| value))?;
-    let address = query::decode_query_component(&raw.replace('+', "%2B"))?;
-    let protocol = v2::parse_v2_request(uri.path(), query, &address).ok()?;
-    Some((address, protocol))
 }
 
 impl AccountHost {
@@ -718,84 +640,19 @@ impl AccountHost {
         .map_err(|_| DispatchError::Unavailable)
     }
 
-    async fn owns_alias(&self, address: &str) -> Result<bool, StatusCode> {
-        let Some((local, domain)) = address.split_once('@') else {
-            return Ok(false);
+    fn discovery_policy(&self) -> Option<DiscoveryPolicy> {
+        let Service::Discovery(discovery) = &self.service else {
+            return None;
         };
-        let rows = self
-            .mailbox_rows(
-                "SELECT a.email FROM public.aliases a
-              WHERE a.mailbox_id = $1 AND a.domain_id = $2
-                AND split_part(a.email, '@', 1) = $3
-                AND lower(split_part(a.email, '@', 2)) = lower($4)
-              LIMIT 2",
-                &[
-                    (&self.principal.mailbox().get(), Type::INT8),
-                    (&self.account.tenant, Type::INT8),
-                    (&local, Type::TEXT),
-                    (&domain, Type::TEXT),
-                ],
-            )
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        match rows.as_slice() {
-            [row] => row
-                .try_get::<_, &str>(0)
-                .map(|stored| same_smtp(stored, address))
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
-            _ => Ok(false),
-        }
-    }
-
-    // Normalize only fully parsed, independently authorized aliases before
-    // ordinary service dispatch. Retain the alias for the publication check.
-    async fn prepare_discovery(
-        &self,
-        request: &mut Request<Body>,
-    ) -> Result<Option<String>, StatusCode> {
-        let primary = &self.account.email;
-        if v2::is_v2_path(request.uri().path()) {
-            if request.method() != Method::GET {
-                return Ok(None);
-            }
-            let Some((address, protocol)) = discovery_target(request.uri()) else {
-                return Ok(None);
-            };
-            let name = match protocol {
-                // This backend has no published OAB or usable MAPI context.
-                v2::Protocol::Oab | v2::Protocol::MapiHttp => return Err(StatusCode::NOT_FOUND),
-                v2::Protocol::Ews => "EWS",
-                v2::Protocol::AutodiscoverV1 => "Autodiscoverv1",
-                v2::Protocol::ActiveSync => return Ok(None),
-            };
-            if same_smtp(primary, &address) || !self.owns_alias(&address).await? {
-                return Ok(None);
-            }
-            let encoded: String = primary.bytes().map(|byte| format!("%{byte:02X}")).collect();
-            *request.uri_mut() =
-                format!("/autodiscover/autodiscover.json?Email={encoded}&Protocol={name}")
-                    .parse()
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            return Ok(Some(address));
-        }
-        if request.method() != Method::POST {
-            return Ok(None);
-        }
-        let mut body = input::read_body(request, autodiscover::MAX_BODY_BYTES)
-            .await
-            .map_err(|code| StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST))?;
-        let mut alias = None;
-        if let Some((address, range)) = discovery_address(&body) {
-            if !same_smtp(primary, &address) && self.owns_alias(&address).await? {
-                body.splice(range, xml_escape(primary).bytes());
-                request.headers_mut().remove(header::CONTENT_LENGTH);
-                alias = Some(address);
-            }
-        }
-        *request.body_mut() = Full::new(bytes::Bytes::from(body))
-            .map_err(|never| match never {})
-            .boxed();
-        Ok(alias)
+        Some(DiscoveryPolicy {
+            authority: self.account.key,
+            published: discovery.published,
+            aliases: Arc::new(MailboxAliases {
+                factory: self.session.factory.clone(),
+                read: self.mailbox()?.require_read().ok()?,
+                tenant: self.account.tenant,
+            }),
+        })
     }
 }
 
@@ -2491,10 +2348,7 @@ mod tests {
     use super::*;
     use crate::exchange_protocols::{dispatch, BoundProvider};
     use http_body_util::{BodyExt, Empty};
-    use setjoin_http_adapters::{
-        exchange_protocol_router::{ExchangeProtocolRouter, ProtocolSurfaceFlags},
-        ClientIdentity,
-    };
+    use setjoin_http_adapters::{exchange_protocol_router::ExchangeProtocolRouter, ClientIdentity};
 
     #[test]
     fn guid_selector_is_native_to_one_mailbox_and_never_replaces_an_anchor() {
@@ -2528,65 +2382,35 @@ mod tests {
     }
 
     #[test]
-    fn discovery_uses_an_unambiguous_mailbox_and_preserves_plus() {
-        for target in [
-            "/autodiscover/autodiscover.json?Email=sales+uk%40example.org&Protocol=EWS",
-            "/autodiscover/autodiscover.json/v1.0/sales%2Buk%40example.org?Protocol=EWS",
-        ] {
+    fn discovery_publishes_only_effective_ews_and_preserves_display_text() {
+        for ews in [false, true] {
+            let flags = ProtocolSurfaceFlags {
+                ews,
+                ..ProtocolSurfaceFlags::ALL
+            };
+            let discovery = Discovery::configured("mail.example.org".into(), flags).unwrap();
             assert_eq!(
-                discovery_target(&target.parse().unwrap()),
-                Some(("sales+uk@example.org".to_owned(), v2::Protocol::Ews))
+                discovery.published,
+                PublishedProtocols {
+                    ews,
+                    oab: false,
+                    mapi_http: false,
+                }
             );
+            let settings = discovery.settings("alice@example.org", "Alice <OABUrl>");
+            let xml = setjoin_http_wire::autodiscover::build_pox_response_for(
+                &settings,
+                discovery.published,
+            )
+            .unwrap();
+            assert!(bounded_xml::parse(&xml).is_ok());
+            assert!(xml.contains("Alice &lt;OABUrl&gt;"));
+            assert!(!xml.contains("/OAB/") && !xml.contains("/mapi/"));
+            assert_eq!(xml.contains("/EWS/Exchange.asmx"), ews);
+            assert_eq!(xml.matches("<ASUrl>").count(), if ews { 2 } else { 0 });
+            assert_eq!(xml.matches("<EwsUrl>").count(), if ews { 2 } else { 0 });
+            assert_eq!(xml.contains("<Protocol"), ews);
         }
-        let duplicate =
-            "/autodiscover/autodiscover.json?Email=a@example.org&Email=b@example.org&Protocol=EWS";
-        assert!(discovery_target(&duplicate.parse().unwrap()).is_none());
-        let soap = autodiscover::build_get_user_settings_request(
-            "sales@example.org",
-            "https://mail.example.org/autodiscover/autodiscover.svc",
-        )
-        .unwrap();
-        let pox = "<Autodiscover><Request><EMailAddress>sales@example.org</EMailAddress>\
-            <AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema>\
-            </Request></Autodiscover>";
-        for xml in [soap.as_str(), pox] {
-            let (address, range) = discovery_address(xml.as_bytes()).unwrap();
-            assert_eq!(address, "sales@example.org");
-            assert_eq!(&xml[range], address);
-        }
-        let multi = soap.replace(
-            "</Users>",
-            "<User><Mailbox>other@example.org</Mailbox></User></Users>",
-        );
-        assert!(discovery_address(multi.as_bytes()).is_none());
-    }
-
-    #[test]
-    fn discovery_withholds_unpublished_services_without_changing_display_text() {
-        let discovery = Discovery::configured("mail.example.org".into()).unwrap();
-        let settings = discovery.settings("alice@example.org", "Alice <OABUrl>");
-        for xml in [
-            autodiscover::build_pox_response(&settings).unwrap(),
-            autodiscover::build_get_user_settings_response(&settings).unwrap(),
-        ] {
-            let result = published_settings(xml.as_bytes()).unwrap();
-            assert!(bounded_xml::parse(&result).is_ok());
-            assert!(!result.contains("/OAB/") && !result.contains("/mapi/"));
-            assert!(result.contains("/EWS/Exchange.asmx"));
-            assert!(result.contains("Alice &lt;OABUrl&gt;"));
-        }
-    }
-
-    #[test]
-    fn discovery_skips_nested_unpublished_settings_once() {
-        let xml = concat!(
-            r#"<Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a">"#,
-            r#"<Protocol Type="mapiHttp"><OABUrl>hidden</OABUrl></Protocol>"#,
-            "<EwsUrl>visible</EwsUrl><OABUrl>hidden</OABUrl></Response>"
-        );
-        let result = published_settings(xml.as_bytes()).unwrap();
-        assert!(result.ends_with("><EwsUrl>visible</EwsUrl></Response>"));
-        assert!(!result.contains("hidden"));
     }
 
     #[test]
@@ -2808,12 +2632,21 @@ mod tests {
             runtime.group_resolver()
         ));
         assert!(backend.discovery.is_none());
+        let flags = ProtocolSurfaceFlags {
+            autodiscover: true,
+            ..ProtocolSurfaceFlags::default()
+        };
         for invalid in ["", "mail..test", "https://mail.example.org"] {
-            assert!(ProductionExchangeBackend::new(&runtime, Some(invalid.into())).is_err());
+            assert!(
+                ProductionExchangeBackend::new(&runtime, Some((invalid.into(), flags))).is_err()
+            );
         }
         let backend =
-            ProductionExchangeBackend::new(&runtime, Some("mail.example.org".into())).unwrap();
-        assert_eq!(backend.discovery.unwrap().server, "mail.example.org");
+            ProductionExchangeBackend::new(&runtime, Some(("mail.example.org".into(), flags)))
+                .unwrap();
+        let discovery = backend.discovery.unwrap();
+        assert_eq!(discovery.server, "mail.example.org");
+        assert!(!discovery.published.ews);
     }
 
     #[test]

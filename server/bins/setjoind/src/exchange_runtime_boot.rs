@@ -204,7 +204,8 @@ impl ExchangeRuntimeBoot {
                     .autodiscover
                     .then(|| get("HOSTNAME").map_err(|_| "Autodiscover requires HOSTNAME"))
                     .transpose()?;
-                let backend = ProductionExchangeBackend::new(factory, hostname)?;
+                let backend =
+                    ProductionExchangeBackend::new(factory, hostname.map(|host| (host, flags)))?;
                 (BoundProvider::Mailbox(Arc::new(backend)), None)
             }
         };

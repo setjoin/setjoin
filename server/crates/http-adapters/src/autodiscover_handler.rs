@@ -9,11 +9,46 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use quick_xml::events::{attributes::Attributes, Event};
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
-use setjoin_authz::principals::MailboxPrincipal;
-use setjoin_http_wire::autodiscover::{self, AutodiscoverError, Settings, MAX_BODY_BYTES};
+use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
+use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
+use setjoin_http_wire::autodiscover::{
+    self, same_mailbox, AutodiscoverError, PublishedProtocols, Settings, MAX_BODY_BYTES,
+};
 use setjoin_http_wire::autodiscover_conformance::{self as v2, Protocol};
 use setjoin_http_wire::input::read_body;
-use setjoin_http_wire::{query::decode_query_component, xml_escape};
+use setjoin_http_wire::xml_escape;
+use std::sync::Arc;
+
+/// One fresh, scoped read of the requested aliases. Return stored addresses
+/// for this principal's mailbox only, or None if the read did not complete.
+pub trait AliasDirectory: Send + Sync {
+    fn lookup<'a>(&'a self, targets: &'a [String]) -> AuthFuture<'a, Option<Vec<String>>>;
+}
+
+/// Trusted request extension supplied by the host after authenticating the
+/// mailbox. Hosts without this extension supply fully published Settings
+/// and support only the primary mailbox.
+#[derive(Clone)]
+pub struct DiscoveryPolicy {
+    pub authority: AuthorityKey,
+    pub published: PublishedProtocols,
+    pub aliases: Arc<dyn AliasDirectory>,
+}
+
+impl DiscoveryPolicy {
+    fn matches(&self, principal: &MailboxPrincipal) -> bool {
+        principal.generation().0 != 0
+            && principal.require_read().is_ok()
+            && self
+                .authority
+                .check_current(AuthorityKey {
+                    actor: principal.actor(),
+                    scope: ResourceScope::Mailbox(principal.mailbox()),
+                    generation: principal.generation(),
+                })
+                .is_ok()
+    }
+}
 
 #[derive(Default)]
 pub struct AutodiscoverHandler {
@@ -29,6 +64,12 @@ impl AutodiscoverHandler {
         principal: Option<&MailboxPrincipal>,
         settings: &Settings<'_>,
     ) -> Response<Body> {
+        let principal = principal.filter(|p| {
+            request
+                .extensions()
+                .get::<DiscoveryPolicy>()
+                .is_none_or(|policy| policy.matches(p))
+        });
         self.respond(request, principal.map(|_| settings)).await
     }
 
@@ -44,59 +85,124 @@ impl AutodiscoverHandler {
         let Some(settings) = authorized_settings else {
             return response(Err(StatusCode::UNAUTHORIZED), json);
         };
-        let result = if json {
-            if request.method() == Method::GET {
-                discovery_json(request.uri(), settings)
-            } else {
-                Err(StatusCode::METHOD_NOT_ALLOWED)
-            }
-        } else if request.method() != Method::POST {
+        let policy = request.extensions_mut().remove::<DiscoveryPolicy>();
+        let method = if json { Method::GET } else { Method::POST };
+        let parsed = if request.method() != method {
             Err(StatusCode::METHOD_NOT_ALLOWED)
+        } else if settings.validate().is_err() {
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        } else if json {
+            let uri = request.uri();
+            v2::parse_v2_target(uri.path(), uri.query().unwrap_or_default())
+                .map(|(email, protocol)| DiscoveryRequest::Json(email, protocol))
+                .map_err(|_| StatusCode::BAD_REQUEST)
         } else if !xml_content_type(request.headers()) {
             Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
         } else {
             match read_body(&mut request, MAX_BODY_BYTES).await {
-                Ok(body) => dispatch(&body, settings),
+                Ok(body) => parse_xml(&body),
                 Err(413) => Err(StatusCode::PAYLOAD_TOO_LARGE),
                 Err(_) => Err(StatusCode::BAD_REQUEST),
             }
+        };
+        let result = match parsed {
+            Ok(parsed) => parsed.reply(settings, policy.as_ref()).await,
+            Err(status) => Err(status),
         };
         response(result, json)
     }
 }
 
-fn json_protocol(uri: &hyper::Uri, email: &str) -> Result<Protocol, v2::Error> {
-    let path = uri.path();
-    let query = uri.query().unwrap_or_default();
-    let result = v2::parse_v2_request(path, query, email);
-    if result != Err(v2::Error::OutOfScope) {
-        return result;
-    }
-
-    // The wire parser compares local parts exactly. Retry only for a case
-    // variant of the bound mailbox, preserving literal '+' in both forms.
-    let raw = query
-        .split('&')
-        .filter_map(|field| field.split_once('='))
-        .find(|(key, _)| key.eq_ignore_ascii_case("email"))
-        .map(|(_, value)| value)
-        .or_else(|| path.rsplit_once('/').map(|(_, value)| value))
-        .ok_or(v2::Error::InvalidUrl)?;
-    let address = decode_query_component(&raw.replace('+', "%2B")).ok_or(v2::Error::InvalidUrl)?;
-    if !address.eq_ignore_ascii_case(email) {
-        return result;
-    }
-    v2::parse_v2_request(path, query, &address)
+enum DiscoveryRequest {
+    Json(String, Protocol),
+    Pox(String),
+    Soap(SoapRequest),
 }
 
-fn discovery_json(uri: &hyper::Uri, settings: &Settings<'_>) -> Result<String, StatusCode> {
-    settings
-        .validate()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let protocol = json_protocol(uri, settings.email).map_err(|error| match error {
-        v2::Error::OutOfScope => StatusCode::NOT_FOUND,
-        _ => StatusCode::BAD_REQUEST,
-    })?;
+impl DiscoveryRequest {
+    async fn reply(
+        &self,
+        settings: &Settings<'_>,
+        policy: Option<&DiscoveryPolicy>,
+    ) -> Result<String, StatusCode> {
+        let published = policy.map_or(PublishedProtocols::ALL, |policy| policy.published);
+        let targets = match self {
+            Self::Json(email, protocol) => {
+                let enabled = match protocol {
+                    Protocol::Ews => published.ews,
+                    Protocol::Oab => published.oab,
+                    Protocol::MapiHttp => published.mapi_http,
+                    Protocol::ActiveSync => false,
+                    Protocol::AutodiscoverV1 => true,
+                };
+                if !enabled {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                std::slice::from_ref(email)
+            }
+            Self::Pox(email) => std::slice::from_ref(email),
+            Self::Soap(request) => request.mailboxes.as_slice(),
+        };
+        // Keep every original position, including repeated users, while
+        // batching directory reads independently of the number of users.
+        let mut aliases = Vec::new();
+        if let Some(policy) = policy {
+            for target in targets {
+                if !same_mailbox(settings.email, target) && !contains_mailbox(&aliases, target) {
+                    aliases.push(target.clone());
+                }
+            }
+            if !aliases.is_empty() {
+                let stored = policy
+                    .aliases
+                    .lookup(&aliases)
+                    .await
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                aliases.retain(|target| matches_one(&stored, target));
+            }
+        }
+        let authorized = |target: &str| {
+            same_mailbox(settings.email, target) || contains_mailbox(&aliases, target)
+        };
+        let reply = match self {
+            Self::Json(email, protocol) if authorized(email) => {
+                discovery_json(*protocol, settings)?
+            }
+            Self::Json(..) => return Err(StatusCode::NOT_FOUND),
+            Self::Pox(email) if authorized(email) => {
+                autodiscover::build_pox_response_for(settings, published)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            }
+            Self::Pox(_) => unknown_pox_user(),
+            Self::Soap(request) => soap_response(request, settings, published, authorized)?,
+        };
+        if let Some(policy) = policy.filter(|_| !aliases.is_empty()) {
+            let current = policy
+                .aliases
+                .lookup(&aliases)
+                .await
+                .ok_or(StatusCode::FORBIDDEN)?;
+            if !aliases.iter().all(|target| matches_one(&current, target)) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        Ok(reply)
+    }
+}
+
+fn contains_mailbox(addresses: &[String], target: &str) -> bool {
+    addresses.iter().any(|stored| same_mailbox(stored, target))
+}
+
+// Ambiguous directory results cannot establish ownership.
+fn matches_one(addresses: &[String], target: &str) -> bool {
+    let mut matches = addresses
+        .iter()
+        .filter(|stored| same_mailbox(stored, target));
+    matches.next().is_some() && matches.next().is_none()
+}
+
+fn discovery_json(protocol: Protocol, settings: &Settings<'_>) -> Result<String, StatusCode> {
     let external = settings.external;
     let pox_url;
     let (name, url) = match protocol {
@@ -165,32 +271,31 @@ fn xml_content_type(headers: &HeaderMap) -> bool {
         })
 }
 
-fn dispatch(body: &[u8], settings: &Settings<'_>) -> Result<String, StatusCode> {
+fn parse_xml(body: &[u8]) -> Result<DiscoveryRequest, StatusCode> {
     // A SOAP envelope is outside the POX grammar. Never retry forbidden
     // markup, an unsupported POX schema or an invalid POX mailbox.
     match autodiscover::parse_pox_request(body) {
-        Ok(pox) if pox.email.eq_ignore_ascii_case(settings.email) => {
-            autodiscover::build_pox_response(settings)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        Ok(_) => {
-            // Use the common error schema, without echoing either mailbox.
-            let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
-            Ok(format!(
-                r#"<?xml version="1.0" encoding="utf-8"?>
-<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
-<Response><Error Time="{}" Id="0"><ErrorCode>500</ErrorCode><Message>The e-mail address cannot be found.</Message><DebugData/></Error></Response>
-</Autodiscover>"#,
-                now.strftime("%H:%M:%S")
-            ))
-        }
+        Ok(pox) => Ok(DiscoveryRequest::Pox(pox.email)),
         Err(AutodiscoverError::InvalidXml) => {
             let xml = std::str::from_utf8(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            let request = soap_request(xml).ok_or(StatusCode::BAD_REQUEST)?;
-            soap_response(&request, settings)
+            soap_request(xml)
+                .map(DiscoveryRequest::Soap)
+                .ok_or(StatusCode::BAD_REQUEST)
         }
         Err(_) => Err(StatusCode::BAD_REQUEST),
     }
+}
+
+fn unknown_pox_user() -> String {
+    // Use the common error schema, without echoing either mailbox.
+    let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
+<Response><Error Time="{}" Id="0"><ErrorCode>500</ErrorCode><Message>The e-mail address cannot be found.</Message><DebugData/></Error></Response>
+</Autodiscover>"#,
+        now.strftime("%H:%M:%S")
+    )
 }
 
 const SOAP: &[u8] = b"http://schemas.xmlsoap.org/soap/envelope/";
@@ -263,9 +368,7 @@ fn soap_request(xml: &str) -> Option<SoapRequest> {
             return None;
         }
         let mailbox = soap.field()?;
-        if !mailbox.contains('@') {
-            return None;
-        }
+        autodiscover::validate_email(&mailbox).ok()?;
         mailboxes.push(mailbox);
         soap.close()?; // User
     }
@@ -291,10 +394,12 @@ fn soap_request(xml: &str) -> Option<SoapRequest> {
 
 // The wire builder only supports one user requesting every setting. Keep that
 // response shape for each authorized user, including the shared XML size limit.
-fn soap_response(request: &SoapRequest, settings: &Settings<'_>) -> Result<String, StatusCode> {
-    settings
-        .validate()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+fn soap_response(
+    request: &SoapRequest,
+    settings: &Settings<'_>,
+    published: PublishedProtocols,
+    authorized: impl Fn(&str) -> bool,
+) -> Result<String, StatusCode> {
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns="{DISCOVERY_NS}">
@@ -304,9 +409,9 @@ fn soap_response(request: &SoapRequest, settings: &Settings<'_>) -> Result<Strin
 <UserResponses>"#
     );
     for mailbox in &request.mailboxes {
-        if mailbox.eq_ignore_ascii_case(settings.email) {
+        if authorized(mailbox) {
             xml.push_str("<UserResponse><ErrorCode>NoError</ErrorCode><ErrorMessage/>\n");
-            append_user_settings(&mut xml, &request.requested, settings)?;
+            append_user_settings(&mut xml, &request.requested, settings, published)?;
             xml.push_str("</UserResponse>");
         } else {
             xml.push_str(
@@ -332,6 +437,7 @@ fn append_user_settings(
     xml: &mut String,
     requested: &[String],
     settings: &Settings<'_>,
+    published: PublishedProtocols,
 ) -> Result<(), StatusCode> {
     let mut errors = String::new();
     let mut values = String::new();
@@ -341,10 +447,10 @@ fn append_user_settings(
             "AutoDiscoverSMTPAddress" => Some(settings.email),
             "InternalRpcClientServer" => Some(settings.internal.server),
             "ExternalMailboxServer" => Some(settings.external.server),
-            "InternalEwsUrl" => Some(settings.internal.ews_url),
-            "ExternalEwsUrl" => Some(settings.external.ews_url),
-            "InternalOABUrl" => Some(settings.internal.oab_url),
-            "ExternalOABUrl" => Some(settings.external.oab_url),
+            "InternalEwsUrl" if published.ews => Some(settings.internal.ews_url),
+            "ExternalEwsUrl" if published.ews => Some(settings.external.ews_url),
+            "InternalOABUrl" if published.oab => Some(settings.internal.oab_url),
+            "ExternalOABUrl" if published.oab => Some(settings.external.oab_url),
             _ => None,
         };
         if let Some(value) = value {
@@ -449,6 +555,8 @@ mod tests {
     use autodiscover::Endpoints;
     use http_body_util::StreamBody;
     use hyper::body::Frame;
+    use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+    use std::sync::Mutex;
 
     async fn authorized(
         request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
@@ -494,6 +602,46 @@ mod tests {
             .unwrap()
     }
 
+    fn get(uri: &str) -> Request<Full<Bytes>> {
+        Request::get(uri).body(Full::new(Bytes::new())).unwrap()
+    }
+
+    async fn success(response: Response<Body>) -> String {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    struct Directory {
+        reads: Mutex<Vec<Vec<String>>>,
+        snapshots: [Option<Vec<String>>; 2],
+    }
+
+    impl AliasDirectory for Directory {
+        fn lookup<'a>(&'a self, targets: &'a [String]) -> AuthFuture<'a, Option<Vec<String>>> {
+            let mut reads = self.reads.lock().unwrap();
+            let result = self.snapshots[reads.len()].clone();
+            reads.push(targets.to_vec());
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    fn policy(aliases: Arc<Directory>, ews: bool) -> DiscoveryPolicy {
+        DiscoveryPolicy {
+            authority: AuthorityKey {
+                actor: ActorId::new(5).unwrap(),
+                scope: ResourceScope::Mailbox(MailboxId::new(9).unwrap()),
+                generation: Generation(2),
+            },
+            published: PublishedProtocols {
+                ews,
+                ..PublishedProtocols::default()
+            },
+            aliases,
+        }
+    }
+
     async fn refused(response: Response<Body>, status: StatusCode) {
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
@@ -509,11 +657,13 @@ mod tests {
     #[tokio::test]
     async fn json_pox_transition_uses_only_the_bound_external_server() {
         let mut s = settings();
-        s.email = "alex+desk@example.org";
+        s.email = "Alex+Desk@example.org";
         s.internal.server = "office.example.org";
         for uri in [
             "/autodiscover/autodiscover.json/v1.0/Alex%2BDesk%40EXAMPLE.ORG?Protocol=Autodiscoverv1",
             "/autodiscover/autodiscover.json?Email=%41lex+Desk%40example.org&Protocol=AutodiscoverV1",
+            "/autodiscover/autodiscover.json/v1.0/Alex+Desk@example.org?Protocol=Autodiscoverv1",
+            "/autodiscover/autodiscover.json?Email=Alex%2bDesk%40EXAMPLE.ORG&Protocol=AutodiscoverV1",
         ] {
             let request = Request::get(uri)
                 .header("host", "other.example.net")
@@ -534,18 +684,14 @@ mod tests {
         }
         let path =
             "/autodiscover/autodiscover.json/v1.0/Alex%40example.org?Protocol=Autodiscoverv1";
-        assert_eq!(
-            discovery_json(&path.parse().unwrap(), &s),
-            Err(StatusCode::NOT_FOUND)
-        );
+        refused(authorized(get(path), &s).await, StatusCode::NOT_FOUND).await;
         s.email = "alex@example.org";
-        assert_eq!(
-            discovery_json(
-                &format!("{path}&Email=alex@example.org").parse().unwrap(),
-                &s
-            ),
-            Err(StatusCode::BAD_REQUEST)
-        );
+        refused(authorized(get(path), &s).await, StatusCode::NOT_FOUND).await;
+        refused(
+            authorized(get(&format!("{path}&Email=alex@example.org")), &s).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -571,6 +717,114 @@ mod tests {
             StatusCode::BAD_REQUEST,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_or_invalid_json_never_looks_up_an_alias() {
+        let directory = Arc::new(Directory {
+            reads: Mutex::default(),
+            snapshots: [None, None],
+        });
+        let long = format!("{}@example.org", "x".repeat(v2::MAX_URL_BYTES));
+        for (query, status) in [
+            ("Email=a@example.org&Protocol=EWS", StatusCode::NOT_FOUND),
+            ("Email=a@example.org&Protocol=OAB", StatusCode::NOT_FOUND),
+            (
+                "Email=a@example.org&Protocol=MapiHttp",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "Email=a@example.org&Protocol=ActiveSync",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "Email=a@example.org&Email=b@example.org&Protocol=EWS",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "Email=a@example.org&Protocol=EWS&Protocol=EWS",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "Email=a%GG@example.org&Protocol=EWS",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                &format!("Email={long}&Protocol=EWS"),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut request = get(&format!("/autodiscover/autodiscover.json?{query}"));
+            request
+                .extensions_mut()
+                .insert(policy(directory.clone(), false));
+            refused(authorized(request, &settings()).await, status).await;
+        }
+        assert!(directory.reads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn json_aliases_preserve_plus_and_recheck_the_exact_local_part() {
+        for path in [
+            "/autodiscover/autodiscover.json?Email=sales+uk%40EXAMPLE.ORG",
+            "/autodiscover/autodiscover.json/v1.0/sales%2Buk%40EXAMPLE.ORG",
+        ] {
+            for (protocol, ews, expected) in [
+                ("EWS", true, "https://mail.example.org/EWS/Exchange.asmx"),
+                (
+                    "Autodiscoverv1",
+                    false,
+                    "https://mail.example.org/autodiscover/autodiscover.xml",
+                ),
+            ] {
+                let stored = vec!["sales+uk@example.org".to_string()];
+                let directory = Arc::new(Directory {
+                    reads: Mutex::default(),
+                    snapshots: [Some(stored.clone()), Some(stored)],
+                });
+                let mut request = get(&format!("{path}&Protocol={protocol}"));
+                request
+                    .extensions_mut()
+                    .insert(policy(directory.clone(), ews));
+                let body = success(authorized(request, &settings()).await).await;
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"Protocol":protocol,"Url":expected})
+                );
+                assert_eq!(
+                    *directory.reads.lock().unwrap(),
+                    vec![vec!["sales+uk@EXAMPLE.ORG"]; 2]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn json_and_pox_withhold_alias_results_after_case_change_or_ambiguity() {
+        let alias = "sales+uk@example.org".to_string();
+        for current in [
+            vec!["Sales+uk@example.org".to_string()],
+            vec![alias.clone(), alias.clone()],
+        ] {
+            for mut request in [
+                get("/autodiscover/autodiscover.json?Email=sales+uk%40example.org&Protocol=EWS"),
+                post(POX.replace("Sam&amp;Co", "sales&#43;uk")),
+            ] {
+                let directory = Arc::new(Directory {
+                    reads: Mutex::default(),
+                    snapshots: [Some(vec![alias.clone()]), Some(current.clone())],
+                });
+                request
+                    .extensions_mut()
+                    .insert(policy(directory.clone(), true));
+                refused(
+                    authorized(request, &settings()).await,
+                    StatusCode::FORBIDDEN,
+                )
+                .await;
+                assert_eq!(directory.reads.lock().unwrap().len(), 2);
+            }
+        }
     }
 
     #[tokio::test]
@@ -617,16 +871,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn case_variants_match_the_full_wire_responses() {
+    async fn domain_case_variants_match_the_full_wire_responses() {
         let s = settings();
         for (xml, mime, expected) in [
             (
-                POX.replace("Sam", "sam"),
+                POX.to_owned(),
                 "Application/XML; charset=\"UTF-8\"",
                 autodiscover::build_pox_response(&s),
             ),
             (
-                soap().replace("Sam&amp;Co@example.org", "SAM&amp;co@EXAMPLE.ORG"),
+                soap().replace("Sam&amp;Co@example.org", "Sam&amp;Co@EXAMPLE.ORG"),
                 "text/xml; charset=utf-8",
                 autodiscover::build_get_user_settings_response(&s),
             ),
@@ -658,7 +912,12 @@ mod tests {
     #[tokio::test]
     async fn unavailable_recipients_get_protocol_errors_without_mailbox_data() {
         for (xml, code) in [(POX.to_owned(), "500"), (soap(), "InvalidUser")] {
-            for email in ["missing@example.org", "other@example.net"] {
+            for email in [
+                "missing@example.org",
+                "other@example.net",
+                "sam&amp;Co@example.org",
+                "SAM&amp;co@EXAMPLE.ORG",
+            ] {
                 let request = xml
                     .replace("EXAMPLE.ORG", "example.org")
                     .replace("Sam&amp;Co@example.org", email);
@@ -684,8 +943,8 @@ mod tests {
         xml
     }
 
-    #[test]
-    fn soap_reports_only_requested_settings_and_escapes_unsupported_names() {
+    #[tokio::test]
+    async fn soap_reports_only_requested_settings_and_escapes_unsupported_names() {
         let valid = "<Setting>ExternalEwsUrl</Setting>";
         let invalid = "<Setting>Bad&lt;Name&amp;</Setting>";
         for (names, supported, unsupported) in [
@@ -693,7 +952,7 @@ mod tests {
             (invalid.to_owned(), false, true),
             (format!("{invalid}{valid}"), true, true),
         ] {
-            let xml = dispatch(with_settings(&names).as_bytes(), &settings()).unwrap();
+            let xml = success(authorized(post(with_settings(&names)), &settings()).await).await;
             assert_eq!(xml.matches("<UserSetting ").count(), usize::from(supported));
             assert_eq!(
                 xml.contains("<Name>ExternalEwsUrl</Name><Value>https://mail.example.org/EWS/Exchange.asmx</Value>"),
@@ -711,13 +970,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn soap_authorizes_each_user_in_order_and_bounds_the_complete_reply() {
+    #[tokio::test]
+    async fn soap_authorizes_each_user_in_order_and_bounds_the_complete_reply() {
         let other = "<User><Mailbox>other@example.org</Mailbox></User>";
         let request = with_settings("<Setting>UserDisplayName</Setting>")
             .replace("<Users>", &format!("<Users>{other}"))
             .replace("</Users>", &format!("{other}</Users>"));
-        let xml = dispatch(request.as_bytes(), &settings()).unwrap();
+        let xml = success(authorized(post(request), &settings()).await).await;
         let users: Vec<_> = xml.split("<UserResponse>").skip(1).collect();
         assert_eq!(users.len(), 3);
         assert!(users[0].starts_with("<ErrorCode>InvalidUser</ErrorCode>"));
@@ -729,12 +988,150 @@ mod tests {
 
         let oversized = soap().replace("</Users>", &format!("{}</Users>", other.repeat(120)));
         assert!(oversized.len() < MAX_BODY_BYTES);
-        assert_eq!(
-            dispatch(oversized.as_bytes(), &settings()),
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        );
+        refused(
+            authorized(post(oversized), &settings()).await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
     }
 
+    #[tokio::test]
+    async fn soap_rechecks_all_accepted_aliases_and_withholds_a_revoked_batch() {
+        let users = concat!(
+            "<User><Mailbox>sales&#43;uk@EXAMPLE.ORG</Mailbox></User>",
+            "<User><Mailbox>Sales+uk@example.org</Mailbox></User>",
+            "<User><Mailbox>other@example.org</Mailbox></User>",
+            "<User><Mailbox>sales+uk@example.org</Mailbox></User>",
+            "<User><Mailbox>team@example.org</Mailbox></User>",
+        );
+        let batch = soap().replace("</Users>", &format!("{users}</Users>"));
+        let mut settings = settings();
+        settings.display_name = "Alice <OABUrl>";
+        let stored = vec![
+            "sales+uk@example.org".to_string(),
+            "team@example.org".to_string(),
+        ];
+        for (initial, current, status) in [
+            (None, None, StatusCode::SERVICE_UNAVAILABLE),
+            (Some(stored.clone()), None, StatusCode::FORBIDDEN),
+            (
+                Some(stored.clone()),
+                Some(vec![stored[0].clone()]),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(stored.clone()),
+                Some(vec![stored[1].clone()]),
+                StatusCode::FORBIDDEN,
+            ),
+            (Some(stored.clone()), Some(stored.clone()), StatusCode::OK),
+        ] {
+            let directory = Arc::new(Directory {
+                reads: Mutex::default(),
+                snapshots: [initial, current],
+            });
+            let mut request = post(batch.clone());
+            request
+                .extensions_mut()
+                .insert(policy(directory.clone(), false));
+            let reply = authorized(request, &settings).await;
+            if status == StatusCode::OK {
+                let body = success(reply).await;
+                let users: Vec<_> = body.split("<UserResponse>").skip(1).collect();
+                assert_eq!(users.len(), 6);
+                for (user, allowed) in users.iter().zip([true, true, false, false, true, true]) {
+                    assert_eq!(user.starts_with("<ErrorCode>NoError</ErrorCode>"), allowed);
+                    assert_eq!(
+                        user.starts_with("<ErrorCode>InvalidUser</ErrorCode>"),
+                        !allowed
+                    );
+                    assert_eq!(
+                        user.contains("<Value>Sam&amp;Co@example.org</Value>"),
+                        allowed
+                    );
+                    assert_eq!(
+                        user.contains("<Value>Alice &lt;OABUrl&gt;</Value>"),
+                        allowed
+                    );
+                    assert_eq!(
+                        user.matches("<ErrorCode>InvalidSetting</ErrorCode>")
+                            .count(),
+                        if allowed { 4 } else { 0 }
+                    );
+                    for name in [
+                        "InternalEwsUrl",
+                        "ExternalEwsUrl",
+                        "InternalOABUrl",
+                        "ExternalOABUrl",
+                    ] {
+                        assert_eq!(
+                            user.matches(&format!("<SettingName>{name}</SettingName>"))
+                                .count(),
+                            usize::from(allowed)
+                        );
+                    }
+                }
+                assert!(!body.contains("https://"));
+                assert!(
+                    !body.contains("sales+uk")
+                        && !body.contains("team@")
+                        && !body.contains("other@")
+                );
+            } else {
+                refused(reply, status).await;
+            }
+            let reads = directory.reads.lock().unwrap();
+            assert_eq!(
+                reads[0],
+                [
+                    "sales+uk@EXAMPLE.ORG",
+                    "Sales+uk@example.org",
+                    "other@example.org",
+                    "team@example.org"
+                ]
+            );
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(reads.len(), 1);
+            } else {
+                assert_eq!(reads[1], ["sales+uk@EXAMPLE.ORG", "team@example.org"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_or_oversized_soap_never_resolves_partial_aliases() {
+        let directory = Arc::new(Directory {
+            reads: Mutex::default(),
+            snapshots: [None, None],
+        });
+        let alias = soap().replace("Sam&amp;Co@", "team@");
+        let oversized = format!("{alias}{}", " ".repeat(MAX_BODY_BYTES));
+        for (xml, status) in [
+            (
+                alias.replace(
+                    "</Users>",
+                    "<User><Mailbox>x@@example.org</Mailbox></User></Users>",
+                ),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                alias.replace(
+                    "</Users>",
+                    "<User><Mailbox>bad@localhost</Mailbox></User></Users>",
+                ),
+                StatusCode::BAD_REQUEST,
+            ),
+            (alias.replace("</s:Envelope>", ""), StatusCode::BAD_REQUEST),
+            (oversized, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let mut request = post(xml);
+            request
+                .extensions_mut()
+                .insert(policy(directory.clone(), true));
+            refused(authorized(request, &settings()).await, status).await;
+        }
+        assert!(directory.reads.lock().unwrap().is_empty());
+    }
     #[tokio::test]
     async fn requires_one_xml_media_type_and_utf8() {
         for values in [

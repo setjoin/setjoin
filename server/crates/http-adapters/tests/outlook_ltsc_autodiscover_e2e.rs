@@ -8,18 +8,22 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use http_body_util::{BodyExt, Full};
 use hyper::{header, HeaderMap, Request, Response, StatusCode};
-use setjoin_authz::principals::MailboxPrincipal;
+use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_conformance::{fixture, harness};
-use setjoin_contracts::ids::{ActorId, MailboxId};
+use setjoin_contracts::{
+    authority::{AuthorityKey, ResourceScope},
+    ids::{ActorId, Generation, MailboxId},
+};
 use setjoin_http_adapters::{
+    autodiscover_handler::{AliasDirectory, DiscoveryPolicy},
     autodiscover_oab_dispatch::{AutodiscoverOabService, MailboxSettings, PublishedBook},
     autodiscover_scp_adapter::{Scope, Snapshot},
     Body, ClientIdentity, RequestContext,
 };
 use setjoin_http_wire::{
     autodiscover::{
-        build_get_user_settings_request, build_get_user_settings_response, Endpoints, Settings,
-        MAX_BODY_BYTES,
+        build_get_user_settings_request, build_get_user_settings_response, Endpoints,
+        PublishedProtocols, Settings, MAX_BODY_BYTES,
     },
     autodiscover_scp_plan::Scp,
     mapi_nspi::DirectoryPrincipal,
@@ -413,11 +417,50 @@ async fn invalid_documents_never_return_partial_settings() {
     .await;
 }
 
+struct UnexpectedLookup;
+
+impl AliasDirectory for UnexpectedLookup {
+    fn lookup<'a>(&'a self, _: &'a [String]) -> AuthFuture<'a, Option<Vec<String>>> {
+        panic!("a mismatched policy must not reach the alias directory")
+    }
+}
+
 #[tokio::test]
 async fn foreign_and_unknown_mailboxes_are_indistinguishable() {
     with_mailbox("reader", async |reader| {
         with_mailbox("foreign", async |foreign| {
             assert_ne!(reader.tenant, foreign.tenant);
+            let key = AuthorityKey {
+                actor: reader.principal.actor(),
+                scope: ResourceScope::Mailbox(reader.principal.mailbox()),
+                generation: reader.principal.generation(),
+            };
+            for authority in [
+                AuthorityKey {
+                    actor: foreign.principal.actor(),
+                    ..key
+                },
+                AuthorityKey {
+                    scope: ResourceScope::Mailbox(foreign.principal.mailbox()),
+                    ..key
+                },
+                AuthorityKey {
+                    generation: Generation(key.generation.0 ^ 1),
+                    ..key
+                },
+            ] {
+                let mut request = post(SOAP, soap(&foreign.email));
+                request.extensions_mut().insert(DiscoveryPolicy {
+                    authority,
+                    published: PublishedProtocols::ALL,
+                    aliases: std::sync::Arc::new(UnexpectedLookup),
+                });
+                refused(
+                    reader.send(request, reader.settings()).await,
+                    StatusCode::UNAUTHORIZED,
+                )
+                .await;
+            }
             let unknown = |email: &str| format!("missing@{}", email.split_once('@').unwrap().1);
             for path in [POX, SOAP, SCP] {
                 let request = |email: &str| {
