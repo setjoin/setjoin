@@ -49,6 +49,16 @@ Verify both paths with the `carddav` and `caldav` targets.
 
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
 
+## ERP HTTP
+
+[`ErpHttpRouter`](src/erp_http_router.rs) is unmounted and defaults OFF (404
+before host lookup or body reads). Only exact `POST /erp/{reducer}` paths
+from the 44-entry [catalog](../edge-contract/DOX.md#erp-reducer-contracts)
+dispatch. Unknown paths return 404 and other methods return 405.
+The host supplies fresh evidence. V030–V034 own validation and execution.
+The router requires direct users and checks V031–V034 admission before buffering. V032 binds the verified user before reading and checks the factory principal again.
+Errors use RFC 9457.
+
 ## MAPI ICS admission
 
 [`MapiDispatchService::dispatch_ics`](src/mapi_dispatch.rs) (#1557) handles a
