@@ -104,6 +104,16 @@ changed staged input, reference-engine token leak or explicit `encrypted: false`
 on an envelope grades `Fail`. Run `--self-test` alone for synthetic probes.
 Live engine qualification remains pending.
 
+For [offline replay](../../../../scripts/qualify/pdfset_3way_oracle.py), supply
+`--manifest FILE --manifest-sha256 PIN --captures DIR`. Obtain the P01 pin
+independently. The trusted collector must retain the raw adapter files under
+`DIR/<category>/<fixture_sha256>/<engine>/` after checking capture times.
+Replay reads these files without launching adapters. Only a pass on every
+fixture across all seven categories sets `oracle_approved` to true. Replay
+requires exact pixels and text against each reference, zero faux redactions
+and byte-identical signed PDFs after opening both envelope probes. Run
+`--self-test` alone to exercise the gate with synthetic evidence.
+
 ## Edit history and restore (#1061)
 
 [`office_history_restore::History`](src/office_history_restore.rs) models P03
@@ -1863,6 +1873,17 @@ immediately preceding month meet the fidelity gates and have verified
 upstream rates strictly below 5% for the same revision and fixture. Missing
 or unverified history leaves eligibility false. Run totals weight checks
 equally and require every selected stage to qualify for graduation.
+
+Use the [graduation gate](../../../../scripts/qualify/office_gradient_gate.py)
+with the same capture files and options when a job requires graduation.
+For example, run `python3 scripts/qualify/office_gradient_gate.py --captures DIR`.
+Only an eligible stage allows comparison of its successor. The gate still
+validates blocked captures. It reports UTC `evaluated_at` and the candidate
+`captured_at` for each measured stage. Exit 0 requires every selected stage
+to graduate. Invalid evidence or a failed threshold returns 1. Missing,
+stale or unverified evidence, gaps and revision changes return 2 (Pending)
+unless another check fails. Run `--self-test` alone for synthetic checks.
+No result changes engine ownership or activation.
 
 ## Pivot chart refresh (C07 Stage A, #1162)
 
