@@ -328,7 +328,7 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
                     json!({"id":uuid,"action_kind":"dsn","fire_at":time,"payload":{"queue_id":id},
                            "status":"pending","attempts":0,"locked_until":null,"locked_by":null,
                            "last_error":null,"dedup_key":dedup,"mailbox_id":mailbox,
-                           "created_at":time,"updated_at":time}));
+                           "created_at":time,"updated_at":time,"send_handed_off_at":null}));
             }
             Ok(Reply::empty(204))
         }

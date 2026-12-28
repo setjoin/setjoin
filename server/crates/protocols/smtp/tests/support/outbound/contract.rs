@@ -523,6 +523,12 @@ fn send(
         return Receipt::local(&session.host, "rcpt to: read timed out".into());
     }
     let host = session.host.clone();
+    if case["name"] == "malformed-reply" {
+        // The peer supplied no SMTP status. Pin the parser diagnostic for
+        // both the queue error and the attempt's text, with a NULL code.
+        assert_eq!(case["replies"][&rcpt], "garbage reply");
+        return Receipt::local(&host, "rcpt to: invalid SMTP reply".into());
+    }
     if let Some(line) = case["replies"][&rcpt]
         .as_str()
         .or_else(|| case["replies"][&host].as_str())
