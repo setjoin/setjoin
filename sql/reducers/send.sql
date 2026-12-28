@@ -8,7 +8,7 @@
 -- INPUT: p_from_addr (TEXT, REQUIRED) — verified against send_as delegation
 -- INPUT: p_to_addrs, p_cc_addrs, p_bcc_addrs (JSONB) — recipient arrays
 -- INPUT: p_subject, p_body_text, p_body_html (TEXT) — message content
--- INPUT: p_size_bytes (BIGINT) — checked against check_quota()
+-- INPUT: p_size_bytes (BIGINT) — charged to the mailbox for the saved Sent copy
 -- AUTHORIZATION: ownership or explicit send_as / send_on_behalf verified before dispatch
 -- deps: dlp_check_outbound
 CREATE OR REPLACE FUNCTION send(
@@ -42,6 +42,7 @@ CREATE OR REPLACE FUNCTION send(
 DECLARE
   v_mailbox       RECORD;
   v_sent_folder   BIGINT;
+  v_sent_bytes    BIGINT;
   v_message_id    BIGINT;
   v_rcpts         TEXT[];
   v_rcpt          TEXT;
@@ -115,6 +116,9 @@ BEGIN
   IF v_mailbox.sending_sent_today >= v_mailbox.sending_quota_day THEN
     RAISE EXCEPTION 'Daily sending quota reached'
       USING ERRCODE = 'BZ004', HINT = jsonb_build_object('type', 'sending_quota_exceeded', 'mailbox_id', p_mailbox_id)::TEXT;
+  END IF;
+  IF p_size_bytes IS NULL OR p_size_bytes < 0 THEN
+    RAISE EXCEPTION 'Invalid message size' USING ERRCODE = 'BZ301', HINT = '{"type":"invalidArguments"}';
   END IF;
 
   -- Resolve once, before an approval can park this submission. During replay
@@ -382,7 +386,7 @@ BEGIN
     -- sender's own copy (encrypt-to-self). Same flag that nulled the body above.
     CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE NULL END,
     v_mailbox.litigation_hold, now()
-  RETURNING id INTO v_message_id;
+  RETURNING id, size_bytes INTO v_message_id, v_sent_bytes;
 
   -- 4a. Add Sent tag (trigger handles location exclusivity and counters)
   PERFORM tag_message(v_message_id, now()::TIMESTAMPTZ, 'Sent', p_mailbox_id, 'send', TRUE);
@@ -398,7 +402,7 @@ BEGIN
     -- 5.2 Re-read rule-mutated recipient/body columns. apply_action has no
     -- return channel back into this function's locals — a bcc/append_footer/
     -- redirect rule action (rule_engine.sql) UPDATEs the Sent-copy `messages`
-    -- row directly. The recipient/content resolution below (steps 6-9) must
+    -- row directly. The recipient/content resolution below (steps 6-8) must
     -- see those mutations, not the stale pre-rule parameters, so the effect
     -- actually reaches the SMTP envelope / local deliver() fan-out. When no
     -- such action fired this is a no-op (re-reads back the same values).
@@ -409,6 +413,10 @@ BEGIN
            CASE WHEN p_is_encrypted THEN p_body_html ELSE body_html END
     INTO p_to_addrs, p_cc_addrs, p_bcc_addrs, p_body_text, p_body_html
     FROM messages WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
+    IF NOT FOUND THEN
+      -- A discard action removed the copy before it consumed storage.
+      v_sent_bytes := 0;
+    END IF;
   END IF;
 
   -- 5a. DLP check (skip if feature.dlp disabled or app.skip_dlp='true')
@@ -433,17 +441,22 @@ BEGIN
     END IF;
   END IF; -- v_dlp_enabled
 
-  -- 5b. Tag retention + enqueue journal copy per policy (no-op if none configured).
+  -- 5b. Charge once before local delivery. The quota trigger evaluates the
+  -- send and storage thresholds against the same projected mailbox usage.
+  UPDATE public.mailboxes
+     SET used_bytes = used_bytes + v_sent_bytes,
+         sending_sent_today = sending_sent_today + 1
+   WHERE id = p_mailbox_id AND enabled
+     AND user_id IS NOT DISTINCT FROM v_mailbox.user_id
+     AND v_sent_bytes BETWEEN 0 AND quota_bytes - used_bytes;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Destination quota exceeded'
+      USING ERRCODE = 'BZ004', HINT = jsonb_build_object('type', 'sending_quota_exceeded', 'mailbox_id', p_mailbox_id)::TEXT;
+  END IF;
+
+  -- 5c. Tag retention.
   IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true' THEN
     PERFORM tag_retention(v_message_id, now()::TIMESTAMPTZ, p_mailbox_id);
-  END IF;
-  IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
-    PERFORM journal_if_policy_matches(
-      p_message_id, p_from_addr,
-      -- Envelope recipient: use the first recipient if any, else the sender.
-      coalesce((p_to_addrs->0->>'email'), p_from_addr),
-      p_raw_ref, v_mailbox.domain_id, 'outbound'
-    );
   END IF;
 
   -- 6. Collect all recipient addresses into a flat array
@@ -456,6 +469,14 @@ BEGIN
     UNION ALL
     SELECT jsonb_array_elements(p_bcc_addrs)
   ) x;
+
+  -- The journal stores one envelope_to per row. Use the same post-rule
+  -- recipients as delivery, including Bcc-only submissions.
+  IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
+    PERFORM public.journal_if_policy_matches(
+      p_message_id, p_from_addr, r.addr, p_raw_ref, v_mailbox.domain_id, 'outbound'
+    ) FROM unnest(v_rcpts) AS r(addr);
+  END IF;
 
   -- 7. For local recipients, deliver directly via deliver() (avoids SMTP round-trip).
   --    We build a separate array of external recipients for the outbound queue.
@@ -505,7 +526,7 @@ BEGIN
           (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
       END IF;
     END IF;
-    -- The Sent copy is provisional until every recipient is handed off.
+    -- 9. The Sent copy is provisional until every recipient is handed off.
     -- A local-only send has no undoable queue row, even with a future date.
     IF cardinality(v_rcpts) > 0 AND
        (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
@@ -516,9 +537,6 @@ BEGIN
       END IF;
     END IF;
   END;
-
-  -- 9. Increment daily sending quota counter
-  UPDATE mailboxes SET sending_sent_today = sending_sent_today + 1 WHERE id = p_mailbox_id;
 
   -- 10. Notify clients: precise 'created' journal row for the Sent copy
   --     (offline #3, T8) + tag state bump + push on tag:{mailbox_id}.
@@ -1042,8 +1060,14 @@ BEGIN
     END IF;
   END IF;
   IF current_setting('app.skip_journaling',true) IS DISTINCT FROM 'true' THEN
-    PERFORM public.journal_if_policy_matches(p_message_id,v_identity->>'wire_from',v_rcpts[1],
-      v_snapshot->>'raw_ref',v_mailbox.domain_id,'outbound');
+    -- Transport forwards are queued separately from the normal delivery loop.
+    PERFORM public.journal_if_policy_matches(p_message_id,v_identity->>'wire_from',r.addr,
+      v_snapshot->>'raw_ref',v_mailbox.domain_id,'outbound')
+    FROM (
+      SELECT unnest(v_rcpts) AS addr
+      UNION ALL
+      SELECT jsonb_array_elements_text(v_snapshot->'forward')
+    ) r;
   END IF;
   FOREACH v_rcpt IN ARRAY v_rcpts LOOP
     v_ordinal := v_ordinal+1;
