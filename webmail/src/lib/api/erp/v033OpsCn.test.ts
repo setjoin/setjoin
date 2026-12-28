@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { httpRequest, problemFromResponse } from '$lib/http';
+import { httpRequest, ProblemError } from '$lib/http';
 import {
 	createV033OpsCnClient,
 	V033ProblemError,
@@ -79,7 +79,7 @@ describe('V033 reducer contracts', () => {
 		await expect(run({ ...enabled, signal, stillCurrent, idempotencyKey })).resolves.toBe(result);
 		expect(send).toHaveBeenCalledTimes(1);
 		expect(send).toHaveBeenCalledWith(routes[reducer], {
-			method: 'POST', cache: 'no-store', signal, stillCurrent, onError: problemFromResponse,
+			method: 'POST', cache: 'no-store', signal, stillCurrent, onError: expect.any(Function),
 			headers: {
 				'Content-Type': 'application/json',
 				'X-Tenant-Id': scope.tenantId,
@@ -195,14 +195,19 @@ describe('V033 responses and failures', () => {
 	});
 
 	it('exposes only redacted machine fields and preserves the original problem as cause', async () => {
-		const cause = await problemFromResponse(Response.json({
+		const response = Response.json({
 			status: 500, code: 'BZ040', detail: 'private diagnostic',
 			retryable: false, trace: 'private trace'
-		}, { status: 409 }));
-		send.mockRejectedValueOnce(cause);
+		}, { status: 409 });
+		let cause: unknown;
+		send.mockImplementationOnce(async (_, options) => {
+			cause = await options?.onError?.(response);
+			throw cause;
+		});
 		const error = await api.bankStatementImport(bank, enabled).catch((cause: unknown) => cause);
 		expect(error).toBeInstanceOf(V033ProblemError);
 		if (!(error instanceof V033ProblemError)) throw error;
+		expect(cause).toBeInstanceOf(ProblemError);
 		expect(error.cause).toBe(cause);
 		expect(error.message).toBe('ERP command failed');
 		expect(error.problem).toStrictEqual({ status: 409, code: 'BZ040', retryable: false });
@@ -216,6 +221,31 @@ describe('V033 responses and failures', () => {
 			await expect(api.cnSealRecord(seal, enabled)).rejects.toBe(cause);
 		}
 		expect(send).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([409, 500])('leaves a stale %i error unread after revocation', async status => {
+		let current = true;
+		const response = Response.json({ detail: 'private diagnostic' }, { status });
+		send.mockImplementationOnce(async (_, options) => {
+			current = false;
+			throw await options?.onError?.(response);
+		});
+		await expect(api.expenseClaimSubmit(expense, { ...enabled, stillCurrent: () => current }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('discards a parsed problem if the company changes before the request rejects', async () => {
+		let current = true;
+		const response = Response.json({ code: 'BZ040' }, { status: 409 });
+		send.mockImplementationOnce(async (_, options) => {
+			const problem = await options?.onError?.(response);
+			current = false;
+			throw problem;
+		});
+		await expect(api.expenseClaimSubmit(expense, { ...enabled, stillCurrent: () => current }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(true);
 	});
 
 	it('leaves the response unread if the session is revoked in flight', async () => {

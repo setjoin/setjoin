@@ -201,9 +201,14 @@ function bind<T extends CompanyRequest, R>(
 		try {
 			response = await httpRequest(path, {
 				method: 'POST', cache: 'no-store', headers, body: dto.body,
-				signal, stillCurrent, onError: problemFromResponse
+				signal, stillCurrent,
+				onError: res => {
+					requireCurrent();
+					return problemFromResponse(res);
+				}
 			});
 		} catch (cause) {
+			requireCurrent();
 			if (cause instanceof ProblemError) throw new V033ProblemError(cause);
 			throw cause;
 		}
