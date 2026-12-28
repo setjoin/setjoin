@@ -29,22 +29,6 @@ fn skip_or_fail(test: &str, reason: &str) {
     );
 }
 
-fn app_dsn(owner: &str) -> String {
-    if let Some(dsn) = std::env::var("DB_APP_DSN").ok().filter(|s| !s.is_empty()) {
-        return dsn;
-    }
-    if let Some((scheme, rest)) = owner.split_once("://") {
-        let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-        return format!("{scheme}://setjoin_app@{host}");
-    }
-    let mut parts: Vec<_> = owner
-        .split_whitespace()
-        .filter(|s| !s.starts_with("user="))
-        .collect();
-    parts.push("user=setjoin_app");
-    parts.join(" ")
-}
-
 struct Fixture {
     owner: Client,
     pool: AppPool,
@@ -86,17 +70,18 @@ async fn company(tx: &Transaction<'_>, tenant: i64, code: &str) -> i64 {
 }
 
 async fn with_fixture(test: &str, body: impl AsyncFnOnce(&Fixture)) {
-    let Some(dsn) = ["TEST_DB_DSN", "DB_DSN"]
-        .into_iter()
-        .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
-    else {
+    let dsn = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    let Some(owner_dsn) = dsn("TEST_DB_DSN").or_else(|| dsn("DB_DSN")) else {
         return skip_or_fail(test, "no-dsn");
     };
-    let Ok((mut owner, connection)) = tokio_postgres::connect(&dsn, NoTls).await else {
+    let Some(app_dsn) = dsn("DB_APP_DSN") else {
+        return skip_or_fail(test, "no-app-dsn");
+    };
+    let Ok((mut owner, connection)) = tokio_postgres::connect(&owner_dsn, NoTls).await else {
         return skip_or_fail(test, "owner-connect");
     };
     tokio::spawn(connection);
-    let pool = AppPool::from_dsn(&app_dsn(&dsn), 1).expect("app pool");
+    let pool = AppPool::from_dsn(&app_dsn, 1).expect("app pool");
     let roles = pool
         .run_public_read_pipelined(
             "SELECT current_user::text, rolsuper, rolbypassrls
