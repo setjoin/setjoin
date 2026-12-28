@@ -2,6 +2,7 @@ import { localeCode, type Locale } from '$lib/i18n';
 
 const en = {
 	title: 'Sales quotation',
+	unavailable: 'This quotation is unavailable.',
 	priceListLabel: 'Price list',
 	inclusive: 'Tax included',
 	exclusive: 'Tax excluded',
@@ -40,6 +41,7 @@ export const messages = {
 	en,
 	zh: {
 		title: '销售报价',
+		unavailable: '此报价不可用。',
 		priceListLabel: '价目表',
 		inclusive: '含税',
 		exclusive: '未税',
@@ -75,6 +77,7 @@ export const messages = {
 	},
 	de: {
 		title: 'Verkaufsangebot',
+		unavailable: 'Dieses Angebot ist nicht verfügbar.'
 		priceListLabel: 'Preisliste',
 		inclusive: 'Inklusive Steuer',
 		exclusive: 'Zuzüglich Steuer',

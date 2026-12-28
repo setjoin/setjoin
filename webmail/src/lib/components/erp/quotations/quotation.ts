@@ -17,9 +17,18 @@ export interface PriceList {
 	}[];
 }
 
-/** The host supplies a company-scoped snapshot and the salesperson's current limit. */
+/** Live session context supplied independently of the quotation snapshot. */
+export interface QuotationAccess {
+	readonly activeCompanyId: string;
+	readonly actorUserId: number;
+	readonly canQuote: boolean;
+	readonly revoked: boolean;
+}
+
+/** Prices and the discount limit belong to this company and salesperson. */
 export interface Quotation {
 	readonly companyId: string;
+	readonly actorUserId: number;
 	readonly quotationId: string;
 	readonly revision: number;
 	readonly customerId: string;
@@ -38,7 +47,9 @@ export interface DraftLine {
 
 /** Host projection of the current native Approvals request for these exact terms.
  * The comparison key is neither a credential nor proof of authorization. */
-export type DiscountApproval = Pick<ApprovalRequest, 'id' | 'status'> & { termsKey: string };
+export type DiscountApproval = Pick<ApprovalRequest,
+	'id' | 'status' | 'requesterUserId' | 'approverKind' | 'approverRef' | 'decidedByUserId'
+> & { termsKey: string };
 
 interface Amounts {
 	listMinor: bigint;
@@ -66,7 +77,7 @@ export interface DiscountRequest {
 	totals: Amounts;
 }
 
-type Issue = 'disabled' | 'quotation' | 'priceList' | 'empty' | 'product' | 'quantity' | 'discount';
+type Issue = 'disabled' | 'unavailable' | 'quotation' | 'priceList' | 'empty' | 'product' | 'quantity' | 'discount';
 type Gate = 'withinLimit' | 'required' | 'pending' | 'applied' | 'denied';
 
 export type QuotationResult =
@@ -81,6 +92,16 @@ function present(value: string): boolean {
 	return typeof value === 'string' && value.trim().length > 0;
 }
 
+function validId(value: number | undefined): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+export function hasQuotationAccess(quote: Quotation, access?: QuotationAccess): access is QuotationAccess {
+	return access?.canQuote === true && access.revoked === false
+		&& present(access.activeCompanyId) && access.activeCompanyId === quote?.companyId
+		&& validId(access.actorUserId) && access.actorUserId === quote.actorUserId;
+}
+
 function day(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
 	const time = Date.parse(value);
@@ -92,7 +113,7 @@ function rate(bps: number): boolean {
 }
 
 function validQuote(quote: Quotation): boolean {
-	return !!quote && present(quote.companyId) && present(quote.quotationId) && present(quote.customerId)
+	return present(quote.quotationId) && present(quote.customerId)
 		&& Number.isSafeInteger(quote.revision) && quote.revision > 0
 		&& typeof quote.currency === 'string' && /^[A-Z]{3}$/.test(quote.currency)
 		&& day(quote.asOf) && day(quote.validUntil) && quote.asOf <= quote.validUntil
@@ -122,9 +143,9 @@ function validProduct(product: PriceList['products'][number]): boolean {
 }
 
 /** Never offer prices from another company, currency or effective period. */
-export function availableLists(quote: Quotation): readonly PriceList[] {
-	if (!validQuote(quote)) return [];
-	const lists = quote.priceLists.filter(list => list && list.companyId === quote.companyId
+export function availableLists(quote: Quotation, access?: QuotationAccess): readonly PriceList[] {
+	if (!hasQuotationAccess(quote, access) || !validQuote(quote)) return [];
+	const lists = quote.priceLists.filter(list => list && list.companyId === access.activeCompanyId
 		&& list.currency === quote.currency && present(list.id) && present(list.name)
 		&& day(list.validFrom) && day(list.validUntil)
 		&& list.validFrom <= quote.asOf && quote.asOf <= list.validUntil
@@ -166,9 +187,18 @@ function priceLine(product: PriceList['products'][number], quantity: bigint,
 	};
 }
 
-function discountGate(approval: DiscountApproval | undefined, termsKey: string): Gate {
-	if (!approval || approval.termsKey !== termsKey || !Number.isSafeInteger(approval.id)
-		|| approval.id <= 0) return 'required';
+function discountGate(approval: DiscountApproval | undefined, termsKey: string, actorUserId: number): Gate {
+	if (!approval || approval.termsKey !== termsKey || !validId(approval.id)
+		|| approval.requesterUserId !== actorUserId || !validId(approval.approverRef)
+		|| (approval.approverKind !== 'user' && approval.approverKind !== 'role_group')
+		|| (approval.approverKind === 'user' && approval.approverRef === actorUserId)) return 'required';
+
+	// Native Approvals verifies group membership. A group reference is not a user ID.
+	if (approval.status !== 'pending' && (!validId(approval.decidedByUserId)
+		|| approval.decidedByUserId === actorUserId
+		|| (approval.approverKind === 'user' && approval.decidedByUserId !== approval.approverRef))) {
+		return 'required';
+	}
 	switch (approval.status) {
 		case 'applied': return 'applied';
 		case 'approved':
@@ -181,15 +211,17 @@ function discountGate(approval: DiscountApproval | undefined, termsKey: string):
 /** Preview only. The native reducer must reprice and check live authority on use. */
 export function validateQuotation(input: {
 	enabled?: boolean;
+	access?: QuotationAccess;
 	quote: Quotation;
 	priceListId: string;
 	lines: readonly DraftLine[];
 	approval?: DiscountApproval;
 }): QuotationResult {
 	if (input.enabled !== true) return invalid('disabled');
-	const { quote, priceListId, lines, approval } = input;
+	const { access, quote, priceListId, lines, approval } = input;
+	if (!hasQuotationAccess(quote, access)) return invalid('unavailable');
 	if (!validQuote(quote)) return invalid('quotation');
-	const list = availableLists(quote).find(item => item.id === priceListId);
+	const list = availableLists(quote, access).find(item => item.id === priceListId);
 	if (!list) return invalid('priceList');
 	if (!Array.isArray(lines) || !lines.length) return invalid('empty');
 
@@ -214,13 +246,13 @@ export function validateQuotation(input: {
 
 	const { companyId, quotationId, revision, customerId, currency, asOf, validUntil, maxDiscountBps } = quote;
 	const termsKey = JSON.stringify([
-		companyId, quotationId, revision, customerId, currency, asOf, validUntil, maxDiscountBps,
+		companyId, access.actorUserId, quotationId, revision, customerId, currency, asOf, validUntil, maxDiscountBps,
 		priceListId, list.taxMode, priced.map(line => [
 			line.sku, String(line.quantity), String(line.unitMinor), line.taxBps, line.discountBps
 		])
 	]);
 	const gate = priced.some(line => line.discountBps > maxDiscountBps)
-		? discountGate(approval, termsKey) : 'withinLimit';
+		? discountGate(approval, termsKey, access.actorUserId) : 'withinLimit';
 	return {
 		ok: true, gate, canProceed: gate === 'withinLimit' || gate === 'applied',
 		calculation: { quotationId, revision, priceListId, currency, termsKey, lines: priced, totals }

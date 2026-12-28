@@ -1,32 +1,32 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Button, Input, Select } from '$lib/components/ui';
+	import { Button, Card, Input, Select } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { messages, quotationFormat } from './copy';
 	import {
-		availableLists, validateQuotation,
-		type DiscountApproval, type DiscountRequest, type DraftLine, type Quotation
+		availableLists, hasQuotationAccess, validateQuotation,
+		type DiscountApproval, type DiscountRequest, type DraftLine, type Quotation, type QuotationAccess
 	} from './quotation';
 
 	interface Props {
 		enabled?: boolean;
+		access?: QuotationAccess;
 		quote: Quotation;
 		approval?: DiscountApproval;
 		/** Open native Approvals. Only the host's updated approval can clear the gate. */
 		onRequestApproval?: (request: DiscountRequest) => void | Promise<void>;
 	}
 
-	let { enabled = false, quote, approval, onRequestApproval }: Props = $props();
-	const uid = $props.id();
-	const lists = $derived(enabled === true ? availableLists(quote) : []);
-	const options = $derived(lists.map(list => ({ value: list.id, label: list.name })));
-	const scope = $derived(enabled === true && quote ? JSON.stringify([
-		quote.companyId, quote.customerId, quote.quotationId, quote.revision, quote.currency
+	let { enabled = false, access, quote, approval, onRequestApproval }: Props = $props();
+	const scope = $derived(enabled === true && hasQuotationAccess(quote, access) ? JSON.stringify([
+		access.activeCompanyId, access.actorUserId, quote.customerId, quote.quotationId, quote.revision, quote.currency
 	]) : undefined);
+	const lists = $derived(scope ? availableLists(quote, access) : []);
+	const options = $derived(lists.map(list => ({ value: list.id, label: list.name })));
 	const defaultListId = $derived(lists[0]?.id);
 	const initialSku = $derived(lists[0]?.products[0].sku);
-	let selectedId = $derived(scope && defaultListId ? defaultListId : '');
+	let selectedId = $state<string>();
 	const list = $derived(lists.find(item => item.id === selectedId) ?? lists[0]);
 	const products = $derived(list?.products.map(item => ({ value: item.sku, label: item.name })) ?? []);
 	const display = $derived({
@@ -43,14 +43,15 @@
 
 	// Keep the lines when comparing lists. An unavailable SKU requires
 	// explicit replacement and must never silently become a different product.
-	let rows = $derived(scope && initialSku ? [newRow(0, initialSku)] : []);
+	let editedRows = $state.raw<Row[]>();
+	const rows = $derived(editedRows ?? (initialSku ? [newRow(0, initialSku)] : []));
 	let nextKey = 1;
 	const result = $derived(validateQuotation({
-		enabled, quote, priceListId: list?.id ?? '', lines: rows, approval
+		enabled, access, quote, priceListId: list?.id ?? '', lines: rows, approval
 	}));
 
 	function edit(key: number, change: Partial<DraftLine>) {
-		rows = rows.map(row => row.key === key ? { ...row, ...change } : row);
+		editedRows = rows.map(row => row.key === key ? { ...row, ...change } : row);
 	}
 
 	type Notice = 'requesting' | 'requested' | 'failed';
@@ -63,8 +64,16 @@
 	const notice = $derived(result.ok && result.gate === 'required'
 		&& handoff?.key === result.calculation.termsKey ? handoff.notice : undefined);
 
-	// Forget the local handoff when the host takes over or revokes the scope.
-	$effect(() => {
+	// Capability loss and revocation both clear scope, even with the same quote.
+	// Drop edits and pending requests before rendering the next session.
+	$effect.pre(() => {
+		selectedId = scope ? defaultListId : undefined;
+		editedRows = undefined;
+		nextKey = 1;
+		handoff = undefined;
+	});
+
+	$effect.pre(() => {
 		if (handoff && (handoff.scope !== scope || !result.ok ||
 			result.gate !== 'required' || result.calculation.termsKey !== handoff.key)) {
 			handoff = undefined;
@@ -86,10 +95,24 @@
 	}
 </script>
 
-{#if scope !== undefined}
-	<section lang={$locale} aria-labelledby={uid}>
+{#if enabled === true}
+	<section lang={$locale} aria-label={copy.title}>
+		<Card>
+			{#if scope === undefined}
+				<div role="status" aria-live="polite" aria-atomic="true">{copy.unavailable}</div>
+			{:else}
+				{#key scope}
+					{@render calculator()}
+				{/key}
+			{/if}
+		</Card>
+	</section>
+{/if}
+
+{#snippet calculator()}
+	<div class="calculator">
 		<header>
-			<h2 id={uid}>{copy.title}</h2>
+			<h2>{copy.title}</h2>
 			{#if format}
 				<span>{copy.validUntil} <time datetime={quote.validUntil}>{format.day(quote.validUntil)}</time></span>
 			{/if}
@@ -146,7 +169,7 @@
 							<Button
 								variant="ghost"
 								aria-label={`${copy.remove} ${index + 1}`}
-								onclick={() => { rows = rows.filter(item => item.key !== row.key); }}
+								onclick={() => { editedRows = rows.filter(item => item.key !== row.key); }}
 							>{copy.remove}</Button>
 						{/if}
 					</div>
@@ -154,7 +177,7 @@
 			{/each}
 			<div>
 				<Button variant="secondary" onclick={() => {
-					rows = [...rows, newRow(nextKey++, products[0].value)];
+					editedRows = [...rows, newRow(nextKey++, products[0].value)];
 				}}>{copy.add}</Button>
 			</div>
 		{/if}
@@ -187,11 +210,11 @@
 				>{copy.request}</Button>
 			</div>
 		{/if}
-	</section>
-{/if}
+	</div>
+{/snippet}
 
 <style>
-	section {
+	.calculator {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: var(--space-4);

@@ -1,4 +1,8 @@
-import type { PriceList, Quotation } from './quotation';
+import type { PriceList, Quotation, QuotationAccess } from './quotation';
+
+export const access: QuotationAccess = {
+	activeCompanyId: 'north', actorUserId: 17, canQuote: true, revoked: false
+};
 
 export const standard: PriceList = {
 	id: 'standard', name: 'Standard', companyId: 'north', currency: 'CNY',
@@ -18,7 +22,7 @@ export const retail: PriceList = {
 };
 
 export const quote: Quotation = {
-	companyId: 'north', quotationId: 'Q-17', revision: 2, customerId: 'customer-a',
+	companyId: 'north', actorUserId: 17, quotationId: 'Q-17', revision: 2, customerId: 'customer-a',
 	asOf: '2026-12-01', validUntil: '2026-12-31', currency: 'CNY',
 	maxDiscountBps: 1000, priceLists: [standard, retail]
 };
