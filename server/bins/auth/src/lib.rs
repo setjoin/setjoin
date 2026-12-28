@@ -6,6 +6,7 @@ mod captcha;
 mod config;
 mod device;
 mod dpop;
+pub mod exchange_revocation_wiring;
 mod guest_invite;
 mod http_threat;
 mod ingress;

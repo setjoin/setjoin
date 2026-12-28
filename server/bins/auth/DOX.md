@@ -246,6 +246,19 @@ even on denial. Share one retry budget per tenant, owner, generation and policy
 window. Charge login and MFA separately before verification. The host owns
 window renewal, serialization and durable state.
 
+## Exchange revocation and qualification (#1552, #1530)
+
+[ExchangeRevocationGuard](src/exchange_revocation_wiring.rs) combines the
+[identity guard](../../crates/domains/identity/DOX.md#outlook-and-mobile-qualification-ex13-04-1552)
+with a local adapter for the [conditional access contract](../../crates/domains/conditional-access/src/exchange_auth_revocation.rs).
+It has no HTTP wiring. Bind once at verified issuance. For each operation,
+wake or heartbeat, supply current policy, one joined authority read and
+trusted UTC Unix seconds. Both feeds must cover issuance and be younger
+than the policy limit. Account cutoffs include the issue second.
+Keep only the returned guard. Denial or loss requires fresh sign-in.
+The host serializes each check and use with revocation, bounds waits at
+the original expiry and checks device grants separately.
+
 ## Factor routes
 
 The seven [TOTP registrations](../../crates/domains/identity/TOTP.md)
