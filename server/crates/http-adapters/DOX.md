@@ -78,11 +78,28 @@ results produce SOAP faults. Missing or revoked credentials retain the HTTP
 and `ews_handler` and the host boundary in `ews_dispatch_e2e`.
 
 [setjoind](../../bins/setjoind/DOX.md#exchange-http) selects exact raw paths
-for the optional Exchange and Drive Git router. The request host supplies a
+for the optional Exchange and Drive Git router. Disabled routes return 404.
+For explicit providers, [`ExchangeProtocolRouter::dispatch`](src/exchange_protocol_router.rs)
+requires `ProtocolHost::exchange_auth` on each enabled Exchange request (#1552).
+The gateway inserts the credential's original mailbox `AuthorityKey`. The host
+supplies the trusted tenant profile, verified TLS version, session for the
+single Authorization credential and a fresh live principal and grant.
+Apply the [identity policy](../domains/identity/DOX.md#exchange-authentication-profile-1552)
+before method disclosure, service lookup or body reads. Autodiscover, EWS,
+ActiveSync, MAPI/HTTP, NSPI and OAB each require their own mechanism listing.
+Basic also requires tenant opt-in. Route and TLS denials return 403.
+Missing authentication, expiry, revocation and mismatched tenant, actor,
+session, mailbox or generation return 401. The host's eviction callback
+must discard the verified session's retained state on live denial.
+Recheck at each heartbeat and bound waits by the original session expiry.
+Drive Git and setjoind's separate full-request service dispatch keep their
+own admission paths.
+
+The request host supplies a
 sealed mailbox principal for Autodiscover, EWS and MAPI, authorized device
 state for ActiveSync and a live address book policy for OAB. Check the policy
 against the validated publication before revealing allowed methods.
-For NSPI the host supplies a live grant and `MapiBinding`. The router passes
+For NSPI the router checks the live grant and `MapiBinding` tenant and passes
 the original request to `MapiDispatchService`, which checks session ownership
 and directory scope before calling `ProtocolHost::execute_nspi`.
 Bind each Git grant to the exact mount and gateway authority. Never read a

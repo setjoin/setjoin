@@ -8,6 +8,8 @@
 //! LTSC, Android Outlook, iOS Outlook and separate iOS Mail probe wire runs.
 #![forbid(unsafe_code)]
 
+#[path = "support/exchange_auth.rs"]
+mod exchange_auth;
 // Same mount as exchange_se_conformance, without a server binary dependency.
 #[path = "../../../bins/setjoind/src/exchange_protocols.rs"]
 mod gateway;
@@ -47,7 +49,9 @@ use setjoin_http_adapters::{
     exchange_ga_scorecard::{
         CellOutcome, ExchangeClient, ExchangeProtocol, Journey, Scorecard, ScorecardCell,
     },
-    exchange_protocol_router::{EasSession, Endpoint, ExchangeProtocolRouter, ProtocolHost},
+    exchange_protocol_router::{
+        EasSession, Endpoint, ExchangeAuth, ExchangeProtocolRouter, ProtocolHost,
+    },
     mapi_dispatch as transport,
     mapi_http_handler::ValidatedRequest,
     oab_handler::OabHandler,
@@ -375,6 +379,18 @@ struct Host {
 }
 
 impl ProtocolHost for Host {
+    fn exchange_auth(
+        &mut self,
+        protocol: setjoin_identity::exchange_auth_profile::ExchangeProtocol,
+    ) -> Option<ExchangeAuth<'_>> {
+        Some(exchange_auth::bearer(
+            protocol,
+            self.scope.context.tenant_id(),
+            authority(&self.p),
+            "lab-session",
+        ))
+    }
+
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
         Some(&self.p)
     }

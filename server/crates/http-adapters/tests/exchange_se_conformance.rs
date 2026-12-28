@@ -468,16 +468,15 @@ fn unread() -> Body {
 async fn router_hides_methods_and_never_buffers_anonymous_git_requests() {
     let context = context();
     let mailbox = Some(MAILBOX);
-    // Without gateway admission there is no device session or OAB policy.
-    // The inner router must hide those resources even with flags enabled.
+    // All enabled Exchange surfaces challenge before device or policy lookup.
     for (path, method, challenge) in [
         (XML, Method::POST, mailbox),
         ("/Autodiscover/Autodiscover.svc", Method::POST, mailbox),
         (EWS, Method::POST, mailbox),
-        (EAS, Method::POST, None),
+        (EAS, Method::POST, mailbox),
         (EMSMDB, Method::POST, mailbox),
         (NSPI, Method::POST, mailbox),
-        (OAB, Method::GET, None),
+        (OAB, Method::GET, mailbox),
         (
             "/git/team/app.git/info/refs?service=git-upload-pack",
             Method::GET,
