@@ -145,10 +145,12 @@ describe('BankFeedsPreview', () => {
 			expect(onPreview).toHaveBeenLastCalledWith({ scope: next, accountId: 'north', transactionIds: ['A1'] });
 			if (outcome === 'success') old.resolve();
 			else old.reject(new Error('old preview'));
+			await old.promise.catch(() => undefined);
 			await tick();
 			expect(screen.getByRole('status')).toHaveTextContent('Preparing preview');
 			expect(screen.getByRole('button')).toBeDisabled();
 			current.resolve();
+			await current.promise;
 			await tick();
 			expect(screen.getByRole('status')).toHaveTextContent('Import preview');
 		});
