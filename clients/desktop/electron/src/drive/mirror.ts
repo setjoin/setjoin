@@ -73,6 +73,13 @@ type MoveCandidate =
 
 class UnsafeMirrorPathError extends Error {}
 
+// The engine can persist error messages in sync issues. Keep native paths
+// out of those messages while preserving the errno for callers.
+function mirrorIoError(message: string, cause: unknown): Error {
+	const code = (cause as NodeJS.ErrnoException | null | undefined)?.code;
+	return Object.assign(new Error(code ? `${message} (${code})` : message, { cause }), { code });
+}
+
 export type RestoreOutcome =
 	| { kind: 'restored-original' }
 	| { kind: 'source-missing' }
@@ -1522,10 +1529,22 @@ export class FolderMirror implements MirrorContentStore {
 	 *  server node_id of its own (it shares the main file's), so a branch
 	 *  upload addresses it by relPath directly (via dc_branch_mirror). */
 	async readManifestAtPath(relPath: string): Promise<Manifest | null> {
+		return this.hashIfPresent(this.absPath(relPath));
+	}
+
+	private async hashIfPresent(abs: string): Promise<Manifest | null> {
+		// Only an absent entry can acknowledge a vanished upload. Once an entry
+		// exists, even a failed open during an editor's save must be retried.
+		const st = await fsp.lstat(abs).catch((err: NodeJS.ErrnoException) => {
+			if (err.code === 'ENOENT') return null;
+			throw mirrorIoError('Could not inspect local file', err);
+		});
+		if (!st) return null;
+		if (!st.isFile()) throw new UnsafeMirrorPathError('Expected a regular local file');
 		try {
-			return await hashFile(this.absPath(relPath));
-		} catch {
-			return null; // vanished locally between enqueue and drain
+			return await hashFile(abs);
+		} catch (err) {
+			throw mirrorIoError('Could not verify local file contents', err);
 		}
 	}
 
@@ -1589,8 +1608,8 @@ export class FolderMirror implements MirrorContentStore {
 		// update the engine already decided was safe to apply (echo/clean-
 		// remote-ahead) — treating its own prior (now-stale) content as a
 		// "foreign collision" every time renamed it aside on every update.
-		const alreadyTracked = (await this.deps.index.getMirror(nodeId)) !== null;
-		const relPath = await this.resolveDiskRelPath(nodeId);
+		const mirror = await this.deps.index.getMirror(nodeId);
+		const relPath = mirror?.relPath ?? (await this.deps.index.relPath(nodeId));
 		if (!relPath) throw new Error(`putLocal: no relPath known for node ${nodeId}`);
 
 		if (this.isInvalidForPlatform(relPath)) {
@@ -1598,8 +1617,14 @@ export class FolderMirror implements MirrorContentStore {
 			return; // swallow: engine has no try/catch around putLocal (see class doc)
 		}
 		await this.deps.selection?.check(nodeId, relPath, plan);
-		if (!alreadyTracked) {
+		if (!mirror) {
 			await this.resolveCollision(relPath, plan.contentSha256, plan.size);
+		} else if (mirror.diskSha256 === null) {
+			// A newly queued local create has no synced digest for the engine's dirty check.
+			const current = await this.readManifestAtPath(relPath);
+			if (current && current.contentSha256 !== plan.contentSha256) {
+				throw new Error('Cannot replace an unsynced local file');
+			}
 		}
 		this.clearSelfRemoved(relPath);
 		await this.writeDownload(relPath, plan);
@@ -1609,6 +1634,14 @@ export class FolderMirror implements MirrorContentStore {
 	 *  (an orphan local file with no server node_id of its own). */
 	async materializeVersion(versionId: number, relPath: string, contentSha256: string, size: number): Promise<void> {
 		if (this.deps.selection) throw new Error('Non-head version outside selected scope');
+		// An open branch can refresh at the same path while its upload is retrying.
+		const current = await this.readManifestAtPath(relPath);
+		if (current && current.contentSha256 !== contentSha256) {
+			const branch = await this.deps.index.findBranchMirrorByPath(this.deps.spaceId, relPath);
+			if (current.contentSha256 !== branch?.diskSha256) {
+				throw new Error('Cannot replace an unsynced local sibling');
+			}
+		}
 		await this.writeDownload(relPath, { contentSha256, size, headVersionId: versionId });
 	}
 
@@ -1633,12 +1666,8 @@ export class FolderMirror implements MirrorContentStore {
 	 *  always flags a mismatch instead — safer, slightly noisier.) */
 	private async resolveCollision(relPath: string, contentSha256: string, size: number): Promise<void> {
 		const abs = this.absPath(relPath);
-		let existing: Manifest;
-		try {
-			existing = await hashFile(abs);
-		} catch {
-			return; // nothing there yet
-		}
+		const existing = await this.hashIfPresent(abs);
+		if (!existing) return;
 		if (existing.contentSha256 === contentSha256 && existing.size === size) return;
 		const dir = path.dirname(relPath);
 		const base = path.basename(relPath);
@@ -1687,9 +1716,8 @@ export class FolderMirror implements MirrorContentStore {
 		await this.atomicRename(tmp, abs);
 	}
 
-	/** Rule 2: retries a locked-file rename with backoff; exhausting attempts
-	 *  cleans the temp file and records an issue rather than throwing (the
-	 *  engine has no try/catch around putLocal). */
+	/** Rule 2: reject after exhausting retries so the engine retains the
+	 *  previous disk digest, base version and content cursor. */
 	private async atomicRename(tmp: string, dest: string): Promise<void> {
 		const renameFn = this.deps.renameFn ?? ((a: string, b: string) => fsp.rename(a, b));
 		const maxAttempts = this.deps.renameMaxAttempts ?? 5;
@@ -1700,12 +1728,9 @@ export class FolderMirror implements MirrorContentStore {
 			} catch (err) {
 				if (attempt >= maxAttempts) {
 					await fsp.unlink(tmp).catch(() => {});
-					await this.recordIssue(
-						'locked-file',
-						this.relOf(dest),
-						`could not replace the local file after ${maxAttempts} attempts: ${String(err)}`
-					);
-					return;
+					const failure = mirrorIoError(`Could not replace the local file after ${maxAttempts} attempts`, err);
+					await this.recordIssue('locked-file', this.relOf(dest), failure.message);
+					throw failure;
 				}
 				await new Promise((r) => setTimeout(r, this.deps.renameRetryMs ?? 50));
 			}
@@ -1718,15 +1743,9 @@ export class FolderMirror implements MirrorContentStore {
 		const mirror = await this.deps.index.getMirror(nodeId);
 		if (!mirror) return;
 		const abs = this.absPath(mirror.relPath);
-		let dirty = false;
-		try {
-			const fresh = await hashFile(abs);
-			dirty = fresh.contentSha256 !== mirror.diskSha256;
-		} catch {
-			/* already gone -- nothing to remove */
-			return;
-		}
-		if (dirty) {
+		const fresh = await this.hashIfPresent(abs);
+		if (!fresh) return;
+		if (fresh.contentSha256 !== mirror.diskSha256) {
 			await this.recordIssue('unsynced-local-edit', mirror.relPath, 'kept a local edit instead of deleting');
 			return;
 		}
