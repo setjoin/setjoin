@@ -291,3 +291,9 @@ mod ex13_02_dispatch_startup_pg_e2e;
 mod ex13_10_nspi_oab_pg_e2e;
 #[path = "ex13_12_13_eas_sync_push_pg_e2e.rs"]
 mod ex13_12_13_eas_sync_push_pg_e2e;
+#[path = "ex13_gateway_dispatch_bounds_e2e.rs"]
+mod ex13_gateway_dispatch_bounds_e2e;
+#[path = "ex13_runtime_boot_failclosed_e2e.rs"]
+mod ex13_runtime_boot_failclosed_e2e;
+#[path = "stage_b_mounts_failclosed_e2e.rs"]
+mod stage_b_mounts_failclosed_e2e;
