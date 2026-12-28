@@ -6,6 +6,23 @@ The gateway injects the verified member and its `TxFactory`. Public lobby
 and webhook routes have a narrow `PublicMeetExecutor`. External services
 hold no authoritative state. Tests use loopback peers and disposable PostgreSQL.
 
+## Webinar admission and recap access (Stage B, #1198 and #1194)
+
+The [guard](src/webinar_recap_guard.rs) compares verified token claims with
+current tenant membership, principal, assigned role, meeting, owner and
+generation. Resolve revocation on every use. Deny on missing authority.
+Admission checks the requested role and its remaining seats. The owner alone
+can occupy the organizer seat outside the attendee and presenter pools.
+Serialize this check with the actual join and retain the
+[Stage A checks](src/webinar_policy.rs) for registration, lobby, recording
+notice and duplicates.
+
+For each recap source or search hit, load current source metadata and grants
+independently of the index. Require the exact operation and source token,
+the corresponding recap or search grant and [view access](src/artifact_authz.rs)
+to that recording or transcript. Recheck before exposing text, snippets or
+counts. The guard reserves no seats and enables no routes or features.
+
 ## External telephony, E911 and meeting rooms (#1044)
 
 [Stage 0](src/telephony_boundary.rs) reports every capability as `Unavailable`.
