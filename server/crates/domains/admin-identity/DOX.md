@@ -93,6 +93,26 @@ start, decisions and closure. Personal activation routes use the verified
 user and `admin_role_activate` or `admin_role_deactivate`. Keep approval
 columns intact when updating activation policy.
 
+### Mixed-role global actions and emergency revocation
+
+The [Stage B guard](src/admin_mixed_scope_guard.rs) checks a direct user
+and the live admin principal against a complete assignment snapshot. Supply
+the count independently and include each row once, with expiry and JIT
+activation resolved by the store. Bind the snapshot to the tenant, owner
+and current assignment generation. Advance that generation on permission,
+scope or membership changes. Check the session generation separately.
+
+Any active domain restriction or override vetoes global actions, even on
+an unrelated role. The exact permission must be global on the principal
+and present on an active assignment without object restrictions.
+
+Emergency role revocation requires global `roles.manage`, the exact active
+target assignment, tenant, owner and generation, and an explicit visible
+single-line reason of at most 1,024 UTF-8 bytes. The guard returns audit
+data bound to the verified actor and target. It performs no I/O. Recheck
+under lock on every attempt and commit the revoke, generation change
+and audit together.
+
 ## Identity sources and jobs (#369)
 
 `idv2.rs` parses list options for sources, people, conflicts, events and

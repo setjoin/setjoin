@@ -64,7 +64,7 @@ pub enum Denial {
     Expired,
 }
 
-fn valid_line(value: &str, limit: usize) -> bool {
+pub(crate) fn valid_line(value: &str, limit: usize) -> bool {
     if value.is_empty() || value.len() > limit {
         return false;
     }
