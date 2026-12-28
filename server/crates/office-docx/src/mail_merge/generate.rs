@@ -1,8 +1,8 @@
 //! B10 (#1131): pure-library per-recipient mail-merge generation of independent
 //! DOCX files, `CleanCopy` PDFs, and editable email draft payloads.
 //!
-//! This module builds directly on B01 [`Document`], B02 [`LayoutDocument`],
-//! B04 [`ReviewDocument`], B08 [`export_document_pdf`] / [`export_review_pdf`],
+//! This module builds directly on B01 [`Document`], B04 [`ReviewDocument`],
+//! B08 [`export_document_pdf`],
 //! and B09 [`DataTable`] / [`MergeMapping`]. It performs **no** outbound email
 //! delivery (sending belongs to B11/B12), opens no network sockets, touches no
 //! database or filesystem paths, and adds zero external crate dependencies.
@@ -38,15 +38,15 @@ use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::export_pdf::{export_document_pdf, export_review_pdf, PdfExportOptions, PdfMarkupMode};
+use crate::export_pdf::{export_document_pdf, PdfExportOptions, PdfMarkupMode};
 use crate::mail_merge::preview::{parse_template, TemplatePart};
 use crate::mail_merge::{
     sha256_hex, DataTable, MailMergeError, MergeMapping, PreviewOutcome, RowDiagnostic,
 };
+use crate::package::{parse_xml, WML_NS};
 use crate::review::ReviewDocument;
 use crate::Document;
 
-const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 pub(super) const MAX_FILENAME_BYTES: usize = 255;
 pub(super) const MAX_CONTENT_TYPE_BYTES: usize = 255;
 
@@ -631,7 +631,52 @@ impl From<BatchConfigError> for BatchError {
 #[derive(Debug, Clone)]
 enum TemplateSource {
     Docx(Document),
-    Review { accepted_paragraphs: Vec<String> },
+    Review { paragraph_layout: Vec<String> },
+}
+
+// Review properties can contain arbitrary Word elements. Only copy the direct
+// layout properties understood by pagination, never unrelated nodes, nested
+// content or revision metadata. The review model already canonicalizes to w:.
+fn accepted_layout_xml(properties: &str) -> Result<String, BatchConfigError> {
+    if properties.is_empty() {
+        return Ok(String::new());
+    }
+    let xml = format!(r#"<w:pPr xmlns:w="{WML_NS}">{properties}</w:pPr>"#);
+    let parsed = parse_xml("word/document.xml#pPr", &xml)
+        .map_err(|err| BatchConfigError::InvalidTemplate(err.to_string()))?;
+    let mut layout = String::new();
+    for child in parsed
+        .root_element()
+        .children()
+        .filter(roxmltree::Node::is_element)
+    {
+        let name = child.tag_name().name();
+        let attrs: &[&str] = match name {
+            "keepNext" | "keepLines" | "pageBreakBefore" | "widowControl" | "kinsoku" | "jc" => {
+                &["val"]
+            }
+            "spacing" => &["before", "after", "line", "lineRule"],
+            "ind" => &["left", "start", "right", "end", "firstLine", "hanging"],
+            _ => continue,
+        };
+        if layout.is_empty() {
+            layout.push_str("<w:pPr>");
+        }
+        layout.push_str("<w:");
+        layout.push_str(name);
+        for attr in child.attributes().filter(|a| attrs.contains(&a.name())) {
+            layout.push_str(" w:");
+            layout.push_str(attr.name());
+            layout.push_str("=\"");
+            crate::model::push_escaped_attr(&mut layout, attr.value());
+            layout.push('"');
+        }
+        layout.push_str("/>");
+    }
+    if !layout.is_empty() {
+        layout.push_str("</w:pPr>");
+    }
+    Ok(layout)
 }
 
 /// Validated Word template ready for per-recipient generation.
@@ -688,20 +733,21 @@ impl MailMergeTemplate {
 
         let mut accepted = review.clone();
         accepted.accept_all();
-        let mut accepted_paragraphs = Vec::with_capacity(accepted.paragraph_count());
+        let mut paragraph_layout = Vec::with_capacity(accepted.paragraph_count());
         let mut paragraph_parts = Vec::with_capacity(accepted.paragraph_count());
         for idx in 0..accepted.paragraph_count() {
             let text = accepted
                 .raw_paragraph_text(idx)
                 .map_err(|err| BatchConfigError::InvalidTemplate(err.to_string()))?;
             let parts = parse_template(&text).map_err(BatchConfigError::MalformedTemplate)?;
-            accepted_paragraphs.push(text);
+            let properties = accepted
+                .paragraph_properties(idx)
+                .map_err(|err| BatchConfigError::InvalidTemplate(err.to_string()))?;
+            paragraph_layout.push(accepted_layout_xml(properties)?);
             paragraph_parts.push(parts);
         }
         Ok(Self {
-            source: TemplateSource::Review {
-                accepted_paragraphs,
-            },
+            source: TemplateSource::Review { paragraph_layout },
             template_sha256,
             paragraph_parts,
         })
@@ -1524,7 +1570,7 @@ fn render_docx_and_clean_pdf(
     let max_doc_xml_bytes = crate::Limits::default().max_document_xml_bytes;
     let mut remaining_doc_bytes = max_doc_xml_bytes;
 
-    match &template.source {
+    let (docx_bytes, doc) = match &template.source {
         TemplateSource::Docx(base_doc) => {
             let mut doc = base_doc.clone();
             let para_count = doc.paragraphs().map_or(0, <[crate::Paragraph]>::len);
@@ -1589,55 +1635,45 @@ fn render_docx_and_clean_pdf(
                 .map_err(|err| BatchRowError::TemplateRenderError {
                     detail: err.to_string(),
                 })?;
-            let pdf_result = export_document_pdf(&doc, &clean_pdf_options).map_err(|err| {
-                BatchRowError::PdfExportError {
-                    detail: err.to_string(),
-                }
-            })?;
-            Ok((docx_bytes, pdf_result.bytes))
+            (docx_bytes, doc)
         }
-        TemplateSource::Review {
-            accepted_paragraphs,
-        } => {
-            let mut merged_paragraphs = Vec::with_capacity(accepted_paragraphs.len());
-            for (p_idx, raw_text) in accepted_paragraphs.iter().enumerate() {
-                let merged = if !raw_text.contains("{{") {
-                    if raw_text.len() > remaining_doc_bytes {
-                        return Err(BatchRowError::OutputBudgetExceeded {
-                            bytes: max_doc_xml_bytes
-                                .saturating_sub(remaining_doc_bytes)
-                                .saturating_add(raw_text.len()),
-                            limit: max_doc_xml_bytes,
-                        });
-                    }
-                    raw_text.clone()
-                } else {
-                    let parts = template.paragraph_parts.get(p_idx).ok_or_else(|| {
-                        BatchRowError::TemplateRenderError {
-                            detail: format!("paragraph {p_idx} missing parsed template"),
-                        }
-                    })?;
-                    render_single_pass(parts, fields, remaining_doc_bytes)
-                        .map_err(|err| err.into_row_error(max_doc_xml_bytes))?
-                };
-                remaining_doc_bytes = remaining_doc_bytes.saturating_sub(merged.len());
-                merged_paragraphs.push(merged.replace("\r\n", "\n").replace('\r', "\n"));
-            }
-            let docx_bytes = build_minimal_docx(&merged_paragraphs, max_doc_xml_bytes)?;
-            let clean_review =
-                ReviewDocument::from_paragraphs(merged_paragraphs.iter().map(String::as_str))
-                    .map_err(|err| BatchRowError::TemplateRenderError {
-                        detail: err.to_string(),
-                    })?;
-            let pdf_result =
-                export_review_pdf(&clean_review, &clean_pdf_options).map_err(|err| {
-                    BatchRowError::PdfExportError {
-                        detail: err.to_string(),
+        TemplateSource::Review { paragraph_layout } => {
+            let mut merged_paragraphs = Vec::with_capacity(paragraph_layout.len());
+            for (p_idx, layout) in paragraph_layout.iter().enumerate() {
+                let parts = template.paragraph_parts.get(p_idx).ok_or_else(|| {
+                    BatchRowError::TemplateRenderError {
+                        detail: format!("paragraph {p_idx} missing parsed template"),
                     }
                 })?;
-            Ok((docx_bytes, pdf_result.bytes))
+                remaining_doc_bytes =
+                    remaining_doc_bytes
+                        .checked_sub(layout.len())
+                        .ok_or_else(|| BatchRowError::OutputBudgetExceeded {
+                            bytes: (max_doc_xml_bytes - remaining_doc_bytes)
+                                .saturating_add(layout.len()),
+                            limit: max_doc_xml_bytes,
+                        })?;
+                let merged = render_single_pass(parts, fields, remaining_doc_bytes)
+                    .map_err(|err| err.into_row_error(max_doc_xml_bytes))?;
+                remaining_doc_bytes = remaining_doc_bytes.saturating_sub(merged.len());
+                merged_paragraphs.push((merged, layout.as_str()));
+            }
+            let docx_bytes = build_minimal_docx(&merged_paragraphs, max_doc_xml_bytes)?;
+            // Paginate the exact clean copy, including accepted paragraph
+            // formatting and normalized breaks, before applying page ranges.
+            let doc =
+                Document::open(&docx_bytes).map_err(|err| BatchRowError::TemplateRenderError {
+                    detail: err.to_string(),
+                })?;
+            (docx_bytes, doc)
         }
-    }
+    };
+    let pdf_result = export_document_pdf(&doc, &clean_pdf_options).map_err(|err| {
+        BatchRowError::PdfExportError {
+            detail: err.to_string(),
+        }
+    })?;
+    Ok((docx_bytes, pdf_result.bytes))
 }
 
 enum RenderSinglePassError {
@@ -2189,7 +2225,7 @@ pub(super) fn item_byte_size(item: &GeneratedRecipientItem) -> usize {
 }
 
 fn build_minimal_docx(
-    paragraphs: &[String],
+    paragraphs: &[(impl AsRef<str>, &str)],
     max_document_xml_bytes: usize,
 ) -> Result<Vec<u8>, BatchRowError> {
     let prefix = format!(
@@ -2206,15 +2242,21 @@ fn build_minimal_docx(
     }
     let body_budget = max_document_xml_bytes - framing_len;
     let mut body = String::new();
-    for para in paragraphs {
-        if body.len().saturating_add("<w:p><w:r></w:r></w:p>".len()) > body_budget {
+    for (para, layout) in paragraphs {
+        let projected = body
+            .len()
+            .saturating_add("<w:p><w:r></w:r></w:p>".len())
+            .saturating_add(layout.len());
+        if projected > body_budget {
             return Err(BatchRowError::OutputBudgetExceeded {
-                bytes: framing_len.saturating_add(body.len()),
+                bytes: framing_len.saturating_add(projected),
                 limit: max_document_xml_bytes,
             });
         }
-        body.push_str("<w:p><w:r>");
-        let normalized = para.replace("\r\n", "\n").replace('\r', "\n");
+        body.push_str("<w:p>");
+        body.push_str(layout);
+        body.push_str("<w:r>");
+        let normalized = para.as_ref().replace("\r\n", "\n").replace('\r', "\n");
         let mut segment = String::new();
         for ch in normalized.chars() {
             match ch {
@@ -2583,7 +2625,7 @@ mod tests {
     #[test]
     fn minimal_docx_handles_tabs_breaks_and_xml_escaping() {
         let bytes = build_minimal_docx(
-            &["A & B <C> > D\tE\nF\r\nG".to_string()],
+            &[("A & B <C> > D\tE\nF\r\nG", "")],
             crate::Limits::default().max_document_xml_bytes,
         )
         .expect("minimal docx");
@@ -2591,6 +2633,29 @@ mod tests {
         assert!(doc.is_editable());
         let text = doc.paragraphs().expect("paras")[0].text();
         assert_eq!(text, "A & B <C> > D\tE\nF\nG");
+    }
+
+    #[test]
+    fn review_paragraph_layout_counts_toward_exact_xml_byte_limit() {
+        let layout = "<w:pPr><w:pageBreakBefore/></w:pPr>";
+        let paragraphs = [("A&你", layout), ("", layout)];
+        let exact = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<w:document xmlns:w=\"{}\"><w:body>\
+<w:p>{layout}<w:r><w:t xml:space=\"preserve\">A&amp;你</w:t></w:r></w:p>\
+<w:p>{layout}<w:r></w:r></w:p></w:body></w:document>",
+            super::WML_NS
+        )
+        .len();
+        let bytes = build_minimal_docx(&paragraphs, exact).expect("fits exactly");
+        assert!(Document::open(&bytes).expect("reopen at cap").is_editable());
+        assert_eq!(
+            build_minimal_docx(&paragraphs, exact - 1),
+            Err(BatchRowError::OutputBudgetExceeded {
+                bytes: exact,
+                limit: exact - 1
+            })
+        );
     }
 
     #[test]
@@ -2665,7 +2730,7 @@ mod tests {
     fn template_rejects_malformed_or_invalid_docx() {
         assert!(MailMergeTemplate::from_docx_bytes(b"not-a-zip").is_err());
         let bad_docx = build_minimal_docx(
-            &["Hello {{unclosed".to_string()],
+            &[("Hello {{unclosed", "")],
             crate::Limits::default().max_document_xml_bytes,
         )
         .expect("docx");
@@ -2679,11 +2744,9 @@ mod tests {
     fn split_placeholder_keeps_the_bold_greeting_separate() {
         use crate::{CsvOptions, FieldMapping, RunDraft, RunStyle, SourceEncoding};
 
-        let bytes = build_minimal_docx(
-            &[String::new()],
-            crate::Limits::default().max_document_xml_bytes,
-        )
-        .expect("empty paragraph");
+        let bytes =
+            build_minimal_docx(&[("", "")], crate::Limits::default().max_document_xml_bytes)
+                .expect("empty paragraph");
         let mut doc = Document::open(&bytes).expect("open template");
         let bold = RunStyle {
             bold: true,
@@ -2806,7 +2869,7 @@ mod tests {
 
         // Cover run-scoped DOCX template missing placeholder error & cross-run uniform missing placeholder.
         let run_docx = build_minimal_docx(
-            &["Hi {{missing}}".to_string()],
+            &[("Hi {{missing}}", "")],
             crate::Limits::default().max_document_xml_bytes,
         )
         .expect("docx");
@@ -2827,29 +2890,29 @@ mod tests {
         )
         .len();
         assert!(matches!(
-            build_minimal_docx(&["hello".to_string()], framing - 1),
+            build_minimal_docx(&[("hello", "")], framing - 1),
             Err(BatchRowError::OutputBudgetExceeded { .. })
         ));
         assert!(matches!(
-            build_minimal_docx(&["hello world".to_string()], framing + 10),
+            build_minimal_docx(&[("hello world", "")], framing + 10),
             Err(BatchRowError::OutputBudgetExceeded { .. })
         ));
         // "<w:p><w:r>" (10) + "<w:t xml:space=\"preserve\">a</w:t>" (33) = 43; "<w:tab/>" = 8 -> 51
         assert!(matches!(
-            build_minimal_docx(&["a\tb".to_string()], framing + 45),
+            build_minimal_docx(&[("a\tb", "")], framing + 45),
             Err(BatchRowError::OutputBudgetExceeded { .. })
         ));
         assert!(matches!(
-            build_minimal_docx(&["a\nb".to_string()], framing + 45),
+            build_minimal_docx(&[("a\nb", "")], framing + 45),
             Err(BatchRowError::OutputBudgetExceeded { .. })
         ));
         assert!(matches!(
-            build_minimal_docx(&["a&<b>".to_string()], framing + 30),
+            build_minimal_docx(&[("a&<b>", "")], framing + 30),
             Err(BatchRowError::OutputBudgetExceeded { .. })
         ));
         // Empty paragraph: "<w:p><w:r>" (10) + "</w:r></w:p>" (11) = 21 -> fail at framing + 20? Needs >= 21 for start check.
         assert!(matches!(
-            build_minimal_docx(&["a".to_string(), "".to_string()], framing + 58),
+            build_minimal_docx(&[("a", ""), ("", "")], framing + 58),
             Err(BatchRowError::OutputBudgetExceeded { .. })
         ));
 
@@ -2866,7 +2929,7 @@ mod tests {
         )
         .expect("mapping");
         let tpl_bytes = build_minimal_docx(
-            &["Hi {{n}}".to_string()],
+            &[("Hi {{n}}", "")],
             crate::Limits::default().max_document_xml_bytes,
         )
         .expect("tpl");
@@ -3048,7 +3111,7 @@ mod tests {
         )
         .expect("mapping");
         let tpl_bytes = build_minimal_docx(
-            &["Hi {{n}}".to_string()],
+            &[("Hi {{n}}", "")],
             crate::Limits::default().max_document_xml_bytes,
         )
         .expect("docx");

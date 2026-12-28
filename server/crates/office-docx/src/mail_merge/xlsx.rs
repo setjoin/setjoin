@@ -2169,7 +2169,7 @@ fn try_format_zero_padded(
     } else {
         (false, raw)
     };
-    if !unsigned.contains(['e', 'E']) {
+    let Some((mantissa, exponent)) = unsigned.split_once(['e', 'E']) else {
         let (int_part, frac_part) = match unsigned.split_once('.') {
             Some((int_part, frac_part)) => (int_part, Some(frac_part)),
             None => (unsigned, None),
@@ -2190,31 +2190,52 @@ fn try_format_zero_padded(
         };
         return format_zero_padded_digits(is_negative, digits, width, row, column, limits)
             .map(Some);
-    }
-    let Ok(parsed) = raw.parse::<f64>() else {
+    };
+    let Some(integer) = exact_scientific_integer(mantissa, exponent) else {
         return Ok(None);
     };
-    if !parsed.is_finite() {
-        return Ok(None);
-    }
-    if parsed == 0.0 {
-        return format_zero_padded_digits(false, "0", width, row, column, limits).map(Some);
-    }
-    // Only convert scientific-notation values that are exact integers in f64.
-    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
-    if parsed.fract() != 0.0 || parsed.abs() > MAX_EXACT_F64_INT {
-        return Ok(None);
-    }
-    let digits = (parsed.abs() as u64).to_string();
     format_zero_padded_digits(
-        parsed.is_sign_negative(),
-        &digits,
+        negative && integer != 0,
+        &integer.to_string(),
         width,
         row,
         column,
         limits,
     )
     .map(Some)
+}
+
+// Preserve the existing 2^53 ceiling, but decide integrality and magnitude
+// from the original digits. A finite f64 can already have rounded to an
+// adjacent integer or underflowed to zero. Never expand an untrusted exponent.
+fn exact_scientific_integer(mantissa: &str, exponent: &str) -> Option<u64> {
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let point = i64::try_from(whole.len())
+        .ok()?
+        .checked_add(exponent.parse().ok()?)?;
+    let integer_len = usize::try_from(point.max(0)).ok()?;
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    let integer = digits
+        .by_ref()
+        .take(integer_len)
+        .try_fold(0u64, |n, digit| {
+            if !digit.is_ascii_digit() {
+                return None;
+            }
+            n.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        })?;
+    if !digits.all(|digit| digit == b'0') {
+        return None;
+    }
+    if integer == 0 {
+        return Some(0);
+    }
+    let zeros = integer_len.saturating_sub(whole.len() + fraction.len());
+    let scale = 10u64.checked_pow(u32::try_from(zeros).ok()?)?;
+    integer.checked_mul(scale).filter(|&value| value <= 1 << 53)
 }
 
 fn format_zero_padded_digits(

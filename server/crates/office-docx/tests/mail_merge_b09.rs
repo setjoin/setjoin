@@ -3336,6 +3336,87 @@ fn xlsx_resolves_shared_strings_and_styles_via_workbook_relationships() {
 }
 
 #[test]
+fn xlsx_zero_padded_scientific_values_keep_exact_literals_and_formula_caches() {
+    let styles = format!(
+        r#"<styleSheet xmlns="{SPREADSHEET_NS}">
+            <numFmts count="1"><numFmt numFmtId="164" formatCode="00000"/></numFmts>
+            <cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="49"/></cellXfs>
+        </styleSheet>"#
+    );
+    let cases = [
+        ("9007199254740993E0", None),
+        ("-9007199254740993e0", None),
+        ("9.007199254740992E+15", Some("9007199254740992")),
+        ("9007199254740991.9E0", None),
+        ("1.00000000000000001E0", None),
+        ("1E-999", None),
+        ("1E-99999999999999999999999", None),
+        ("1E20", None),
+        ("+1.20e1", Some("00012")),
+        ("-12300E-2", Some("-00123")),
+        ("-0.00E-999", Some("00000")),
+        (".5e+1", Some("00005")),
+        ("001200000000000000000000e-20", Some("00012")),
+        ("9007199254740993", Some("9007199254740993")),
+    ];
+    let mut rows = vec![row_xml(
+        1,
+        &[
+            inline_cell("A1", "email"),
+            inline_cell("B1", "literal"),
+            inline_cell("C1", "cached"),
+            inline_cell("D1", "text"),
+        ],
+    )];
+    for (offset, (raw, _)) in cases.iter().enumerate() {
+        let i = offset + 2;
+        rows.push(row_xml(
+            i,
+            &[
+                inline_cell(&format!("A{i}"), &format!("row{i}@example.org")),
+                format!(r#"<c r="B{i}" s="1"><v>{raw}</v></c>"#),
+                format!(r#"<c r="C{i}" s="1" t="n"><f>B{i}</f><v>{raw}</v></c>"#),
+                format!(r#"<c r="D{i}" s="2"><v>{raw}</v></c>"#),
+            ],
+        ));
+    }
+    let sheets = [("Recipients".into(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients")).expect("numeric identifiers");
+    let mapping = MergeMapping::new(
+        "{{literal}} {{cached}} {{text}}",
+        "email",
+        ["literal", "cached", "text"]
+            .into_iter()
+            .map(|name| FieldMapping::new(name, name, true))
+            .collect(),
+    )
+    .expect("mapping");
+    assert_eq!(table.rows.len(), cases.len());
+    for (row, (raw, padded)) in table.rows.iter().zip(cases) {
+        let display = padded.unwrap_or(raw);
+        let expected = match padded {
+            Some(value) => CellValue::Text(value.into()),
+            None => CellValue::Number { raw: raw.into() },
+        };
+        assert_eq!(row.cells[1].value, expected, "{raw}");
+        assert_eq!(row.cells[2].value, expected, "{raw}");
+        assert_eq!(
+            row.cells[2].formula,
+            FormulaStatus::ConfirmedValue {
+                formula: format!("B{}", row.row_index),
+                value: display.into(),
+            }
+        );
+        assert_eq!(row.cells[3].value, CellValue::Text(raw.into()));
+        let PreviewOutcome::Preview(preview) = mapping.preview_record(&table, row) else {
+            panic!("expected an isolated preview for {raw}");
+        };
+        assert_eq!(preview.rendered, format!("{display} {display} {raw}"));
+    }
+}
+
+#[test]
 fn xlsx_zero_padded_custom_number_formats_preserve_leading_zeros() {
     let styles = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><styleSheet xmlns=\"{SPREADSHEET_NS}\">\
