@@ -136,7 +136,6 @@ impl Tableau {
     }
 
     fn maximize(&mut self, costs: &[f64], budget: &mut Budget<'_>) -> Result<()> {
-        let cost_scale = max_abs(costs);
         loop {
             budget.charge((1 + self.rows.len()) * costs.len())?;
             // Zero is the upper bound for the phase-I objective. Stop here
@@ -155,7 +154,9 @@ impl Tableau {
             for (j, &cj) in costs.iter().enumerate() {
                 let mut sum = CompensatedSum::default();
                 sum.add(cj);
-                let mut col_scale = cj.abs().max(cost_scale);
+                // Only terms in this reduced cost can cancel. An unrelated
+                // large coefficient must not mask improvement along this axis.
+                let mut col_scale = cj.abs();
                 for row in &self.rows {
                     let term = finite(-costs[row.basic] * row.a[j])?;
                     col_scale = col_scale.max(term.abs());
@@ -291,5 +292,49 @@ pub(super) fn solve(
                 .collect();
             Ok((t, point))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_objective_coefficient_does_not_hide_an_independent_gain() -> crate::Result<()> {
+        let [a, b, output] = ["A1", "B1", "C1"].map(|addr| CellLocation {
+            sheet_index: 0,
+            address: crate::CellAddr::from_a1(addr).expect("fixture address"),
+        });
+        let mut book = Workbook::new();
+        for input in [a, b] {
+            book.set_cell_value(0, input.address, CellValue::Number(0.))?;
+        }
+        book.set_formula(0, output.address, "100000000000000*A1+B1")?;
+        let manager = ScenarioManager::new(&mut book, &[a, b]).expect("changing cells");
+        let model = Solver {
+            variables: vec![
+                Variable {
+                    input: a,
+                    lower: 0.,
+                    upper: 1.,
+                },
+                Variable {
+                    input: b,
+                    lower: 0.,
+                    upper: 1e14,
+                },
+            ],
+            output,
+            objective: Objective::Maximize,
+            constraints: vec![],
+            tolerance: 1e-9,
+        };
+        let outcome = manager.solve(&model, &RunLimits::default());
+        let SolveOutcome::Solved(solution) = outcome else {
+            panic!("expected a verified optimum, got {outcome:?}");
+        };
+        assert_eq!(solution.changes(), &[(a, 1.), (b, 1e14)]);
+        assert_eq!(solution.value(), 2e14);
+        Ok(())
     }
 }
