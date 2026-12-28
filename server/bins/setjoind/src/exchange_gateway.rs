@@ -12,6 +12,7 @@ use setjoin_http_adapters::exchange_protocol_router::{
 };
 use setjoin_http_adapters::{jmap, Body, RequestContext};
 use setjoin_http_wire::response::{empty_response, request_id};
+use setjoin_identity::exchange_auth_profile::AuthMechanism;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -41,8 +42,12 @@ pub fn parse_exchange_protocols(raw: Option<&str>) -> Result<ProtocolSurfaceFlag
     Ok(flags)
 }
 
+#[derive(Clone, Copy)]
 pub enum ExchangeDenial {
     Unauthorized,
+    /// Only for a verifier enabled by trusted tenant and TLS policy on this
+    /// route. The built-in Bearer backends must use plain Unauthorized.
+    UnauthorizedWithLegacyAuth(AuthMechanism),
     Forbidden,
 }
 
@@ -81,6 +86,14 @@ impl ExchangeSession {
 /// Verify the single explicit Authorization credential and resolve live grants on
 /// every call. Headers are cookie-free. No provider receives the body stream.
 pub trait ExchangeHostProvider: Send + Sync {
+    /// Report a working legacy verifier for this exact route (including
+    /// separate EMSMDB and NSPI policy). Require verified TLS 1.2+ and, for
+    /// Basic, explicit tenant opt-in. Never infer support from client headers.
+    /// The authenticated host must still enforce the live protocol profile.
+    fn legacy_auth(&self, _path: &str, _ctx: &RequestContext) -> Option<AuthMechanism> {
+        None
+    }
+
     fn authenticate<'a>(
         &'a self,
         endpoint: Endpoint<'a>,
@@ -137,21 +150,34 @@ impl ExchangeHostProvider for AuthAuthorityProtocolHost {
     }
 }
 
-// The gateway advertises Negotiate and accepts NTLM only within that handshake.
-// The lower-level router also supports hosts that verify standalone NTLM.
+// Syntax only. In particular, a standalone NTLM token still needs an opted-in
+// verifier and must never be sent to OAuth introspection.
 fn credential(headers: &HeaderMap) -> Option<(&str, &str)> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
     if values.next().is_some()
         || token.is_empty()
         || token.bytes().any(|b| b.is_ascii_whitespace() || b == b',')
-        || !["Bearer", "Basic", "Negotiate"]
+        || !["Bearer", "Basic", "Negotiate", "NTLM"]
             .iter()
             .any(|s| scheme.eq_ignore_ascii_case(s))
     {
         return None;
     }
     Some((scheme, token))
+}
+
+fn challenge(endpoint: Endpoint<'_>, legacy: Option<AuthMechanism>) -> HeaderValue {
+    use AuthMechanism::{BasicOverTls, NegotiateNtlm};
+    HeaderValue::from_static(match (endpoint, legacy) {
+        (Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_), _) => "Basic realm=\"setjoin-drive-git\"",
+        (Endpoint::Autodiscover | Endpoint::Ews, Some(BasicOverTls)) => {
+            "Basic realm=\"mailserver\", Bearer realm=\"mailserver\""
+        }
+        (Endpoint::Eas, Some(BasicOverTls)) => "Basic realm=\"mailserver\"",
+        (Endpoint::Mapi | Endpoint::Oab(_), Some(NegotiateNtlm)) => "NTLM",
+        _ => "Bearer realm=\"mailserver\"",
+    })
 }
 
 // Never let the policy gate and the service select different IDs from a
@@ -182,8 +208,28 @@ pub(super) async fn dispatch(
         ctx,
         false,
         |endpoint, mut req, id| async move {
-            credential(req.headers()).ok_or(ExchangeDenial::Unauthorized)?;
-            let mut session = provider.authenticate(endpoint, req.headers(), ctx).await?;
+            let legacy = if ctx.identity.proto == "https"
+                && !matches!(endpoint, Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_))
+            {
+                provider.legacy_auth(req.uri().path(), ctx)
+            } else {
+                None
+            };
+            let unauthorized = legacy.map_or(
+                ExchangeDenial::Unauthorized,
+                ExchangeDenial::UnauthorizedWithLegacyAuth,
+            );
+            let (scheme, _) = credential(req.headers()).ok_or(unauthorized)?;
+            if scheme.eq_ignore_ascii_case("NTLM")
+                && (!matches!(endpoint, Endpoint::Mapi | Endpoint::Oab(_))
+                    || legacy != Some(AuthMechanism::NegotiateNtlm))
+            {
+                return Err(unauthorized);
+            }
+            let mut session = match provider.authenticate(endpoint, req.headers(), ctx).await {
+                Err(ExchangeDenial::Unauthorized) => return Err(unauthorized),
+                result => result?,
+            };
             if !session.admits(endpoint) {
                 return Err(ExchangeDenial::Forbidden);
             }
@@ -201,7 +247,7 @@ pub(super) async fn dispatch_with<'a, F>(
     path: &'a str,
     mut req: Request<Body>,
     ctx: &RequestContext,
-    mailbox_backend: bool,
+    _mailbox_backend: bool,
     dispatch: impl FnOnce(Endpoint<'a>, Request<Body>, String) -> F + Send,
 ) -> Response<Body>
 where
@@ -224,25 +270,36 @@ where
     let Some(endpoint) = ExchangeProtocolRouter::recognize(path) else {
         return reject(StatusCode::NOT_FOUND);
     };
-    let challenge = HeaderValue::from_static(match endpoint {
-        Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => "Basic realm=\"setjoin-drive-git\"",
-        Endpoint::Eas if mailbox_backend => "Bearer realm=\"mailserver\"",
-        Endpoint::Eas => "Basic realm=\"mailserver\"",
-        _ => "Negotiate, Bearer realm=\"mailserver\"",
-    });
-    let mapi = matches!(endpoint, Endpoint::Mapi);
-    let mut reply = match dispatch(endpoint, req, id.clone()).await {
-        Ok(reply) => reply,
-        Err(ExchangeDenial::Unauthorized) => reject(StatusCode::UNAUTHORIZED),
-        Err(ExchangeDenial::Forbidden) => reject(StatusCode::FORBIDDEN),
+    // Backend selection alone says nothing about legacy authentication.
+    // Keep service-supplied challenges (including handshake continuations).
+    let https = ctx.identity.proto == "https";
+    let (mut reply, legacy) = match dispatch(endpoint, req, id.clone()).await {
+        Ok(reply) => (reply, None),
+        Err(ExchangeDenial::Unauthorized) => (reject(StatusCode::UNAUTHORIZED), None),
+        Err(ExchangeDenial::UnauthorizedWithLegacyAuth(mechanism)) => {
+            (reject(StatusCode::UNAUTHORIZED), https.then_some(mechanism))
+        }
+        Err(ExchangeDenial::Forbidden) => (reject(StatusCode::FORBIDDEN), None),
     };
     if reply.status() == StatusCode::UNAUTHORIZED {
         reply
             .headers_mut()
             .entry(WWW_AUTHENTICATE)
-            .or_insert(challenge);
+            .or_insert_with(|| challenge(endpoint, legacy));
     }
-    if mapi
+    if endpoint == Endpoint::Autodiscover
+        && https
+        && (reply.status().is_success() || reply.status() == StatusCode::UNAUTHORIZED)
+    {
+        // POX, SOAP and JSON share the same enabled discovery service.
+        for name in ["x-soap-enabled", "x-oauth-enabled"] {
+            reply
+                .headers_mut()
+                .entry(name)
+                .or_insert(HeaderValue::from_static("True"));
+        }
+    }
+    if endpoint == Endpoint::Mapi
         && matches!(
             reply.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -276,9 +333,166 @@ pub(crate) fn with_request_id(mut reply: Response<Body>, id: &str) -> Response<B
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::Method;
+    use setjoin_authz::clientip::ClientIdentity;
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const MAPI_ID: &str = "{12345678-9ABC-DEF0-1234-56789ABCDEF0}:23";
+    const BEARER: &str = r#"Bearer realm="mailserver""#;
+
+    fn context(proto: &'static str) -> RequestContext {
+        RequestContext {
+            identity: ClientIdentity {
+                client_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+                proto,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn https_challenges_require_a_route_verifier_and_preserve_mapi_denials() {
+        use AuthMechanism::{BasicOverTls, NegotiateNtlm};
+        const DISCOVERY: &str = r#"Basic realm="mailserver", Bearer realm="mailserver""#;
+        const BASIC: &str = r#"Basic realm="mailserver""#;
+        const EAS: &str = "/Microsoft-Server-ActiveSync";
+        const XML: &str = "/Autodiscover/Autodiscover.xml";
+        const SOAP: &str = "/autodiscover/autodiscover.svc";
+        const JSON: &str = "/autodiscover/autodiscover.json";
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+        for (method, path, mechanism, expected) in [
+            (Method::POST, XML, BasicOverTls, DISCOVERY),
+            (Method::POST, SOAP, BasicOverTls, DISCOVERY),
+            (Method::GET, JSON, BasicOverTls, DISCOVERY),
+            (Method::POST, "/EWS/Exchange.asmx", BasicOverTls, DISCOVERY),
+            (Method::OPTIONS, EAS, BasicOverTls, BASIC),
+            (Method::POST, EAS, BasicOverTls, BASIC),
+            (Method::POST, "/mapi/emsmdb/", NegotiateNtlm, "NTLM"),
+            (Method::POST, "/mapi/nspi/", NegotiateNtlm, "NTLM"),
+            (Method::GET, "/OAB/oab.xml", NegotiateNtlm, "NTLM"),
+        ] {
+            for enabled in [false, true] {
+                let req = Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .header("x-request-id", "probe")
+                    .body(Body::default())
+                    .unwrap();
+                let denial = if enabled {
+                    ExchangeDenial::UnauthorizedWithLegacyAuth(mechanism)
+                } else {
+                    ExchangeDenial::Unauthorized
+                };
+                let reply =
+                    dispatch_with(&router, path, req, &context("https"), true, |_, _, _| {
+                        std::future::ready(Err(denial))
+                    })
+                    .await;
+                assert_eq!(reply.status(), StatusCode::UNAUTHORIZED, "{path}");
+                let headers = reply.headers();
+                assert_eq!(headers["x-request-id"], "probe");
+                assert_eq!(headers.get_all(WWW_AUTHENTICATE).iter().count(), 1);
+                assert_eq!(
+                    headers[WWW_AUTHENTICATE],
+                    if enabled { expected } else { BEARER },
+                    "{path}"
+                );
+                assert_eq!(
+                    headers.get("x-responsecode").map(HeaderValue::as_bytes),
+                    path.starts_with("/mapi/").then_some(b"1".as_slice())
+                );
+                for name in ["x-soap-enabled", "x-oauth-enabled"] {
+                    assert_eq!(
+                        headers.get(name).map(HeaderValue::as_bytes),
+                        matches!(path, XML | SOAP | JSON).then_some(b"True".as_slice())
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_capabilities_preserve_service_headers_and_stay_off_disabled_routes() {
+        let path = "/autodiscover/autodiscover.json/v1.0/user%40example.org";
+        for enabled in [false, true] {
+            let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags {
+                autodiscover: enabled,
+                ..Default::default()
+            });
+            let req = Request::get(path).body(Body::default()).unwrap();
+            let reply = dispatch_with(&router, path, req, &context("https"), false, |_, _, _| {
+                assert!(enabled);
+                let mut reply = Response::new(Body::default());
+                reply
+                    .headers_mut()
+                    .insert("x-oauth-enabled", HeaderValue::from_static("False"));
+                std::future::ready(Ok(reply))
+            })
+            .await;
+            assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+            if enabled {
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert_eq!(reply.headers()["x-soap-enabled"], "True");
+                assert_eq!(reply.headers()["x-oauth-enabled"], "False");
+            } else {
+                assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+                assert!(!reply.headers().contains_key("x-soap-enabled"));
+                assert!(!reply.headers().contains_key("x-oauth-enabled"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_ntlm_requires_one_credential_and_an_enabled_https_verifier() {
+        struct Verifier(AtomicUsize);
+        impl ExchangeHostProvider for Verifier {
+            fn legacy_auth(&self, path: &str, _: &RequestContext) -> Option<AuthMechanism> {
+                (path == "/mapi/nspi/").then_some(AuthMechanism::NegotiateNtlm)
+            }
+
+            fn authenticate<'a>(
+                &'a self,
+                endpoint: Endpoint<'a>,
+                headers: &'a HeaderMap,
+                _: &'a RequestContext,
+            ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>> {
+                assert_eq!(endpoint, Endpoint::Mapi);
+                assert_eq!(headers[AUTHORIZATION], "nTlM opaque");
+                assert!(!headers.contains_key(COOKIE));
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err(ExchangeDenial::Unauthorized) })
+            }
+        }
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+        let provider = Verifier(AtomicUsize::new(0));
+        let nspi = "/mapi/nspi/";
+        for (proto, path, values, calls) in [
+            ("https", nspi, vec![], 0),
+            ("https", nspi, vec!["NTLM "], 0),
+            ("https", nspi, vec!["NTLM a, Bearer b"], 0),
+            ("https", nspi, vec!["NTLM a", "NTLM b"], 0),
+            ("http", nspi, vec!["NTLM opaque"], 0),
+            ("https", "/mapi/emsmdb/", vec!["NTLM opaque"], 0),
+            ("https", nspi, vec!["nTlM opaque"], 1),
+        ] {
+            let mut req = Request::post(path).header(COOKIE, "ignored");
+            for value in values {
+                req = req.header(AUTHORIZATION, value);
+            }
+            let req = req.body(Body::default()).unwrap();
+            let reply = dispatch(&router, &provider, req, &context(proto)).await;
+            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(provider.0.swap(0, Ordering::Relaxed), calls);
+            assert_eq!(
+                reply.headers()[WWW_AUTHENTICATE],
+                if proto == "https" && path == nspi {
+                    "NTLM"
+                } else {
+                    BEARER
+                }
+            );
+        }
+    }
 
     #[test]
     fn invalid_direct_service_id_keeps_the_existing_error_and_headers() {
