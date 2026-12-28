@@ -11,17 +11,21 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::pdfset_envelope_redaction_guard::Signature;
 use serde_json::Value;
+use setjoin_contracts::ids::Digest;
 use setjoin_contracts::json::parse_json;
 use setjoin_mime::pdf::{
     inspect_pdf_package, PdfAdmissionLimits, PdfAdmissionOutcome, PdfReadOnlyReason,
     PdfRejectionReason,
 };
+use sha2::{Digest as _, Sha256};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PdfSidecarError {
     AdmissionRejected(PdfRejectionReason),
     AdmissionReadOnly(Vec<PdfReadOnlyReason>),
+    UnsignedSourceRequired,
     PathOutsideRoot,
     Timeout,
     OutputLimitExceeded,
@@ -111,13 +115,17 @@ pub trait PdfEngineSidecar {
     fn audit_redactions(&self, request: &Admitted<PdfFileRequest>) -> PdfResult<PdfAuditResponse>;
 }
 
+type SignatureLookup = dyn Fn(&Path) -> Option<(Digest, Signature)> + Send + Sync;
+
 pub struct PdfSidecarService<E: PdfEngineSidecar> {
     engine: E,
     work_root: PathBuf,
     limits: PdfAdmissionLimits,
+    signature_lookup: Box<SignatureLookup>,
 }
 
 impl<E: PdfEngineSidecar> PdfSidecarService<E> {
+    /// Inspection only until the host supplies trusted signature evidence.
     pub fn new(engine: E, work_root: &Path, limits: PdfAdmissionLimits) -> PdfResult<Self> {
         let work_root = work_root.canonicalize()?;
         if !work_root.is_dir() {
@@ -127,7 +135,20 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
             engine,
             work_root,
             limits,
+            signature_lookup: Box::new(|_| None),
         })
+    }
+
+    /// Look up the trusted signature decision and SHA-256 for each canonical
+    /// source path. Never use request fields or infer unsigned status from P01.
+    /// Return None for missing, stale or inconclusive evidence.
+    #[must_use]
+    pub fn with_signature_lookup(
+        mut self,
+        lookup: impl Fn(&Path) -> Option<(Digest, Signature)> + Send + Sync + 'static,
+    ) -> Self {
+        self.signature_lookup = Box::new(lookup);
+        self
     }
 
     fn confined(&self, path: &Path) -> PdfResult<PathBuf> {
@@ -166,9 +187,8 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
         }
     }
 
-    fn input(&self, path: &Path, editing: bool) -> PdfResult<PathBuf> {
-        let path = self.resolve(path)?;
-        let metadata = path.metadata()?;
+    fn admit_pdf(&self, path: &Path, editing: bool) -> PdfResult<Vec<u8>> {
+        let metadata = path.symlink_metadata()?;
         if !metadata.is_file() {
             return Err(PdfSidecarError::PathOutsideRoot);
         }
@@ -179,18 +199,71 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
             ));
         }
         let mut bytes = Vec::new();
-        File::open(&path)?
+        File::open(path)?
             .take(max.saturating_add(1))
             .read_to_end(&mut bytes)?;
         match inspect_pdf_package(&bytes, self.limits).outcome {
             PdfAdmissionOutcome::Rejected(reason) => {
                 Err(PdfSidecarError::AdmissionRejected(reason))
             }
-            PdfAdmissionOutcome::SafeEditable => Ok(path),
-            PdfAdmissionOutcome::ReadOnly(_) if !editing => Ok(path),
-            PdfAdmissionOutcome::ReadOnly(reasons) => {
+            PdfAdmissionOutcome::ReadOnly(reasons) if editing => {
                 Err(PdfSidecarError::AdmissionReadOnly(reasons))
             }
+            PdfAdmissionOutcome::SafeEditable if editing && signature_marker(&bytes) => {
+                Err(PdfSidecarError::UnsignedSourceRequired)
+            }
+            PdfAdmissionOutcome::SafeEditable | PdfAdmissionOutcome::ReadOnly(_) => Ok(bytes),
+        }
+    }
+
+    fn read_only_input(&self, path: &Path) -> PdfResult<PathBuf> {
+        let path = self.resolve(path)?;
+        self.admit_pdf(&path, false)?;
+        Ok(path)
+    }
+
+    fn write_paths(&self, files: &mut [PathBuf], out: &Path) -> PdfResult<PathBuf> {
+        if files.is_empty() {
+            return Err(PdfSidecarError::AdmissionRejected(
+                PdfRejectionReason::Empty,
+            ));
+        }
+        // Finish local admission for the entire batch before consulting the
+        // host. Retain only digests of the exact bytes inspected by P01.
+        let mut digests = Vec::with_capacity(files.len());
+        for file in files.iter_mut() {
+            *file = self.resolve(file)?;
+            let bytes = self.admit_pdf(file, true)?;
+            digests.push(source_digest(&bytes));
+        }
+        let out = self.output(out)?;
+        for (file, digest) in files.iter().zip(digests) {
+            if (self.signature_lookup)(file) != Some((digest, Signature::Unsigned)) {
+                return Err(PdfSidecarError::UnsignedSourceRequired);
+            }
+        }
+        Ok(out)
+    }
+
+    // Apply the same bounded admission to every engine's PDF, never to raster output.
+    fn pdf_output(&self, expected: &Path, output: PdfOutput) -> PdfResult<PdfOutput> {
+        if output.path != expected {
+            return Err(PdfSidecarError::PathOutsideRoot);
+        }
+        let resolved = self.resolve(expected).map_err(|error| match error {
+            PdfSidecarError::Io(io::ErrorKind::NotFound) => PdfSidecarError::MalformedOutput,
+            other => other,
+        })?;
+        if resolved != expected {
+            return Err(PdfSidecarError::PathOutsideRoot);
+        }
+        match self.admit_pdf(expected, true) {
+            Ok(_) => Ok(output),
+            Err(PdfSidecarError::AdmissionRejected(PdfRejectionReason::Oversized)) => {
+                Err(PdfSidecarError::OutputLimitExceeded)
+            }
+            Err(PdfSidecarError::PathOutsideRoot) => Err(PdfSidecarError::PathOutsideRoot),
+            _ => Err(PdfSidecarError::MalformedOutput),
         }
     }
 
@@ -202,39 +275,74 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
     }
 
     pub fn info(&self, mut request: PdfFileRequest) -> PdfResult<PdfInfoResponse> {
-        request.file = self.input(&request.file, false)?;
+        request.file = self.read_only_input(&request.file)?;
         self.engine.info(&self.admitted(request))
     }
 
     pub fn render_page(&self, mut request: PdfRenderRequest) -> PdfResult<PdfOutput> {
-        request.file = self.input(&request.file, false)?;
+        request.file = self.read_only_input(&request.file)?;
         request.out = self.output(&request.out)?;
         self.engine.render_page(&self.admitted(request))
     }
 
     pub fn edit_pages(&self, mut request: PdfEditRequest) -> PdfResult<PdfOutput> {
-        request.file = self.input(&request.file, true)?;
-        request.out = self.output(&request.out)?;
-        self.engine.edit_pages(&self.admitted(request))
+        request.out = self.write_paths(std::slice::from_mut(&mut request.file), &request.out)?;
+        let admitted = self.admitted(request);
+        let output = self.engine.edit_pages(&admitted)?;
+        self.pdf_output(&admitted.request.out, output)
     }
 
     pub fn combine(&self, mut request: PdfCombineRequest) -> PdfResult<PdfOutput> {
-        if request.files.is_empty() {
-            return Err(PdfSidecarError::AdmissionRejected(
-                PdfRejectionReason::Empty,
-            ));
-        }
-        for file in &mut request.files {
-            *file = self.input(file, true)?;
-        }
-        request.out = self.output(&request.out)?;
-        self.engine.combine(&self.admitted(request))
+        request.out = self.write_paths(&mut request.files, &request.out)?;
+        let admitted = self.admitted(request);
+        let output = self.engine.combine(&admitted)?;
+        self.pdf_output(&admitted.request.out, output)
     }
 
     pub fn audit_redactions(&self, mut request: PdfFileRequest) -> PdfResult<PdfAuditResponse> {
-        request.file = self.input(&request.file, false)?;
+        request.file = self.read_only_input(&request.file)?;
         self.engine.audit_redactions(&self.admitted(request))
     }
+}
+
+fn source_digest(bytes: &[u8]) -> Digest {
+    Digest(Sha256::digest(bytes).into())
+}
+
+// Match the HTTP adapter's signature names, including PDF #xx escapes. This
+// scan can veto a conflicting verdict, never establish unsigned status.
+fn signature_marker(bytes: &[u8]) -> bool {
+    bytes.split(|&b| b == b'/').skip(1).any(|tail| {
+        let mut raw = tail.iter().copied();
+        let mut name = [0; b"DocTimeStamp".len()];
+        let mut len = 0;
+        while let Some(b) = raw.next() {
+            if b == 0 || b.is_ascii_whitespace() || b"()<>[]{}%".contains(&b) {
+                break;
+            }
+            let byte = if b == b'#' {
+                let mut digit = || char::from(raw.next()?).to_digit(16);
+                let (Some(hi), Some(lo)) = (digit(), digit()) else {
+                    return false;
+                };
+                (hi * 16 + lo) as u8
+            } else {
+                b
+            };
+            if byte == 0 {
+                break;
+            }
+            let Some(slot) = name.get_mut(len) else {
+                return false;
+            };
+            *slot = byte;
+            len += 1;
+        }
+        matches!(
+            &name[..len],
+            b"Sig" | b"ByteRange" | b"DocTimeStamp" | b"DocMDP"
+        )
+    })
 }
 
 /// The operator supplies a trusted executable. No PATH discovery when disabled.
@@ -412,3 +520,156 @@ impl PdfEngineSidecar for PdfcraftCliSidecar {
 
 #[cfg(test)]
 mod pdf_sidecar_tests;
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    const PDF: &[u8] = b"%PDF-1.7\n%%EOF";
+    const SIGNED: &[u8] = b"%PDF-1.7\r\n%\xe2\xe3\xcf\xd3\r\n\
+        1 0 obj\n<< /Type /Sig /ByteRange [0 70 82 19] /Contents <00fFAAbb> >>\n\
+        endobj\r\n%%EOF\r\n\x00";
+
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new(name: &str) -> io::Result<Self> {
+            let dir =
+                std::env::temp_dir().join(format!("setjoin-pdf-{name}-{}", std::process::id()));
+            fs::create_dir(&dir)?;
+            let workspace = Self(dir);
+            fs::write(workspace.0.join("first.pdf"), PDF)?;
+            fs::write(workspace.0.join("second.pdf"), PDF)?;
+            Ok(workspace)
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Writer(&'static [u8]);
+
+    impl Writer {
+        fn write(&self, out: &Path) -> PdfResult<PdfOutput> {
+            fs::write(out, self.0)?;
+            Ok(PdfOutput { path: out.into() })
+        }
+    }
+
+    impl PdfEngineSidecar for Writer {
+        fn info(&self, _: &Admitted<PdfFileRequest>) -> PdfResult<PdfInfoResponse> {
+            Ok(PdfInfoResponse { page_count: 1 })
+        }
+
+        fn render_page(&self, _: &Admitted<PdfRenderRequest>) -> PdfResult<PdfOutput> {
+            Err(PdfSidecarError::Disabled)
+        }
+
+        fn audit_redactions(&self, _: &Admitted<PdfFileRequest>) -> PdfResult<PdfAuditResponse> {
+            Err(PdfSidecarError::Disabled)
+        }
+
+        fn edit_pages(&self, req: &Admitted<PdfEditRequest>) -> PdfResult<PdfOutput> {
+            self.write(&req.request().out)
+        }
+
+        fn combine(&self, req: &Admitted<PdfCombineRequest>) -> PdfResult<PdfOutput> {
+            self.write(&req.request().out)
+        }
+    }
+
+    fn edit() -> PdfEditRequest {
+        PdfEditRequest {
+            file: "second.pdf".into(),
+            out: "edit.pdf".into(),
+            edits: vec![PdfPageEdit::RotateClockwise(NonZeroU32::MIN)],
+        }
+    }
+
+    fn combine() -> PdfCombineRequest {
+        PdfCombineRequest {
+            files: vec!["first.pdf".into(), "second.pdf".into()],
+            out: "combined.pdf".into(),
+        }
+    }
+
+    #[test]
+    fn every_source_requires_matching_unsigned_evidence_before_dispatch() -> PdfResult<()> {
+        let workspace = Workspace::new("evidence")?;
+        let service =
+            PdfSidecarService::new(Writer(PDF), &workspace.0, PdfAdmissionLimits::default())?;
+        assert_eq!(
+            service.edit_pages(edit()),
+            Err(PdfSidecarError::UnsignedSourceRequired)
+        );
+        for (bytes, evidence) in [
+            (PDF, None),
+            (PDF, Some((source_digest(PDF), Signature::VerifiedSigned))),
+            (PDF, Some((source_digest(SIGNED), Signature::Unsigned))),
+            (SIGNED, Some((source_digest(SIGNED), Signature::Unsigned))),
+        ] {
+            fs::write(workspace.0.join("second.pdf"), bytes)?;
+            let service =
+                PdfSidecarService::new(Writer(PDF), &workspace.0, PdfAdmissionLimits::default())?
+                    .with_signature_lookup(move |path| {
+                        if path.ends_with("first.pdf") {
+                            Some((source_digest(PDF), Signature::Unsigned))
+                        } else {
+                            evidence
+                        }
+                    });
+            assert_eq!(
+                service.edit_pages(edit()),
+                Err(PdfSidecarError::UnsignedSourceRequired)
+            );
+            assert_eq!(
+                service.combine(combine()),
+                Err(PdfSidecarError::UnsignedSourceRequired)
+            );
+            service.info(PdfFileRequest {
+                file: "second.pdf".into(),
+            })?;
+            assert!(!workspace.0.join("edit.pdf").try_exists()?);
+            assert!(!workspace.0.join("combined.pdf").try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_signature_names_only_downgrade_whole_names() {
+        for marker in ["S#69g", "Byte#52ange", "DocTimeStamp", "DocMDP#00suffix"] {
+            assert!(signature_marker(format!("<</Type/{marker}>>").as_bytes()));
+        }
+        assert!(!signature_marker(b"/Signal /ByteRanges /DocTimeStamps"));
+    }
+
+    #[test]
+    fn both_writes_reopen_and_admit_the_generated_file() -> PdfResult<()> {
+        let workspace = Workspace::new("outputs")?;
+        use PdfSidecarError::{MalformedOutput, OutputLimitExceeded};
+        for (bytes, max_bytes, expected) in [
+            (b"copy".as_slice(), PDF.len(), Err(MalformedOutput)),
+            (b"combined", PDF.len(), Err(MalformedOutput)),
+            (b"%PDF-1.7\n", PDF.len(), Err(MalformedOutput)),
+            (b"%PDF-1.7\n/JS\n%%EOF", SIGNED.len(), Err(MalformedOutput)),
+            (SIGNED, SIGNED.len(), Err(MalformedOutput)),
+            (b"%PDF-1.7\n%%EOF\n", PDF.len(), Err(OutputLimitExceeded)),
+            (PDF, PDF.len(), Ok(())),
+        ] {
+            let limits = PdfAdmissionLimits {
+                max_bytes,
+                ..PdfAdmissionLimits::default()
+            };
+            let service = PdfSidecarService::new(Writer(bytes), &workspace.0, limits)?
+                .with_signature_lookup(|_| Some((source_digest(PDF), Signature::Unsigned)));
+            assert_eq!(service.edit_pages(edit()).map(drop), expected);
+            assert_eq!(service.combine(combine()).map(drop), expected);
+            fs::remove_file(workspace.0.join("edit.pdf"))?;
+            fs::remove_file(workspace.0.join("combined.pdf"))?;
+        }
+        Ok(())
+    }
+}

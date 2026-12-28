@@ -10,7 +10,10 @@ type Result<T> = std::result::Result<T, MediaError>;
 
 pub(super) struct Timing {
     pub video: Option<bool>,
+    pub is_narration: bool,
     pub start: Start,
+    /// Elapsed time after the trigger, independent of the source trim.
+    pub delay_ms: u32,
     pub looping: bool,
     pub slide_span: u32,
     pub volume: u32,
@@ -21,6 +24,14 @@ fn number(node: Node<'_, '_>, attr: &str, default: u32) -> Result<u32> {
     node.attribute(attr).map_or(Ok(default), |v| {
         v.parse().map_err(|_| MediaError::InvalidTiming)
     })
+}
+
+fn flag(node: Node<'_, '_>, attr: &str) -> Result<bool> {
+    match node.attribute(attr) {
+        Some("1" | "true" | "on") => Ok(true),
+        Some("0" | "false" | "off") | None => Ok(false),
+        _ => Err(MediaError::InvalidTiming),
+    }
 }
 
 fn target(node: Node<'_, '_>) -> Result<ObjectId> {
@@ -52,9 +63,9 @@ pub(super) fn collect<'a, 'i>(root: Node<'a, 'i>) -> Result<BTreeMap<ObjectId, N
     Ok(by_object)
 }
 
-fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<Start> {
+fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<(Start, u32)> {
     let Some(list) = child(time, PM_NS, "stCondLst") else {
-        return Ok(Start::OnClick(Some(object)));
+        return Ok((Start::OnClick(Some(object)), 0));
     };
     let mut conditions = list.children().filter(Node::is_element);
     let cond = conditions.next().ok_or(MediaError::InvalidTiming)?;
@@ -65,25 +76,41 @@ fn start_condition(time: Node<'_, '_>, object: ObjectId) -> Result<Start> {
         cond.attribute("evt"),
         cond.attribute("delay").unwrap_or("0"),
     ) {
-        (None, "indefinite") => Ok(Start::OnClick(Some(object))),
-        (None, "0") if !cond.children().any(|c| c.is_element()) => Ok(Start::OnEnter),
+        (None, "indefinite") => Ok((Start::OnClick(Some(object)), 0)),
+        (None, delay) if !cond.children().any(|c| c.is_element()) => {
+            let delay_ms = delay.parse().map_err(|_| MediaError::InvalidTiming)?;
+            // Keep the existing immediate-start gate strict.
+            if delay.starts_with('+') || (delay_ms == 0 && delay != "0") {
+                return Err(MediaError::InvalidTiming);
+            }
+            Ok((Start::OnEnter, delay_ms))
+        }
         (Some("onClick"), "0") => {
             let on_slide =
                 child(cond, PM_NS, "tgtEl").is_none_or(|el| child(el, PM_NS, "sldTgt").is_some());
-            Ok(Start::OnClick(if on_slide {
-                None
-            } else {
-                Some(target(cond)?)
-            }))
+            let trigger = if on_slide { None } else { Some(target(cond)?) };
+            Ok((Start::OnClick(trigger), 0))
         }
         _ => Err(MediaError::InvalidTiming),
     }
 }
 
 pub(super) fn parse(node: Option<Node<'_, '_>>, object: ObjectId) -> Result<Timing> {
+    let timing = decode(node, object)?;
+    // MediaClip cannot represent delayed starts or distinguish narration
+    // from ordinary audio.
+    if timing.delay_ms != 0 || timing.is_narration {
+        return Err(MediaError::InvalidTiming);
+    }
+    Ok(timing)
+}
+
+fn decode(node: Option<Node<'_, '_>>, object: ObjectId) -> Result<Timing> {
     let mut timing = Timing {
         video: None,
+        is_narration: false,
         start: Start::OnClick(Some(object)),
+        delay_ms: 0,
         looping: false,
         slide_span: 1,
         volume: 100_000,
@@ -91,30 +118,27 @@ pub(super) fn parse(node: Option<Node<'_, '_>>, object: ObjectId) -> Result<Timi
     };
     let Some(node) = node else { return Ok(timing) };
     let parent = node.parent_element().ok_or(MediaError::InvalidTiming)?;
-    timing.video = Some(if is_el(parent, PM_NS, "audio") {
-        false
+    if is_el(parent, PM_NS, "audio") {
+        timing.video = Some(false);
+        timing.is_narration = flag(parent, "isNarration")?;
     } else if is_el(parent, PM_NS, "video") {
-        true
+        timing.video = Some(true);
     } else {
         return Err(MediaError::InvalidTiming);
-    });
+    }
     timing.slide_span = number(node, "numSld", 1)?;
     timing.volume = number(node, "vol", 100_000)?;
     if !(1..=1000).contains(&timing.slide_span) || timing.volume > 100_000 {
         return Err(MediaError::InvalidTiming);
     }
-    timing.muted = match node.attribute("mute") {
-        Some("1" | "true" | "on") => true,
-        Some("0" | "false" | "off") | None => false,
-        _ => return Err(MediaError::InvalidTiming),
-    };
+    timing.muted = flag(node, "mute")?;
     if let Some(time) = child(node, PM_NS, "cTn") {
         timing.looping = match time.attribute("repeatCount") {
             None | Some("1000") => false,
             Some("indefinite") => true,
             _ => return Err(MediaError::InvalidTiming),
         };
-        timing.start = start_condition(time, object)?;
+        (timing.start, timing.delay_ms) = start_condition(time, object)?;
     }
     Ok(timing)
 }
@@ -139,4 +163,75 @@ pub(super) fn window(start: u64, end: u64, duration: u64) -> Result<(u64, u64)> 
         return Err(MediaError::InvalidTrim);
     }
     Ok((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ooxml::parse_xml;
+
+    fn audio(attrs: &str, condition: &str) -> String {
+        format!(
+            r#"<p:audio xmlns:p="{PM_NS}" {attrs}><p:cMediaNode>
+                <p:cTn><p:stCondLst>{condition}</p:stCondLst></p:cTn>
+                <p:tgtEl><p:spTgt spid="2"/></p:tgtEl>
+            </p:cMediaNode></p:audio>"#
+        )
+    }
+
+    #[test]
+    fn entry_delay_is_separate_from_the_source_window() {
+        let xml = audio("", r#"<p:cond delay="500"/>"#);
+        let doc = parse_xml("audio", &xml).unwrap();
+        let node = child(doc.root_element(), PM_NS, "cMediaNode").unwrap();
+        let timing = decode(Some(node), ObjectId(2)).unwrap();
+        assert_eq!((timing.start, timing.delay_ms), (Start::OnEnter, 500));
+        let media = format!(
+            r#"<p14:media xmlns:p14="{P14_NS}"><p14:trim st="100" end="900"/></p14:media>"#
+        );
+        let media = parse_xml("media", &media).unwrap();
+        assert_eq!(trim(media.root_element(), 1000), Ok((100, 900)));
+    }
+
+    #[test]
+    fn invalid_delays_do_not_become_automatic_starts() {
+        for delay in ["", "-1", "+0", "00", "0.5", "4294967296"] {
+            let xml = audio("", &format!(r#"<p:cond delay="{delay}"/>"#));
+            let doc = parse_xml("audio", &xml).unwrap();
+            let node = child(doc.root_element(), PM_NS, "cMediaNode").unwrap();
+            assert!(matches!(
+                decode(Some(node), ObjectId(2)),
+                Err(MediaError::InvalidTiming)
+            ));
+        }
+    }
+
+    #[test]
+    fn narration_is_distinct_from_ordinary_audio_and_mute() {
+        for (attrs, expected) in [
+            ("", Ok(false)),
+            (r#"isNarration="0""#, Ok(false)),
+            (r#"isNarration="false""#, Ok(false)),
+            (r#"isNarration="off""#, Ok(false)),
+            (r#"isNarration="1""#, Ok(true)),
+            (r#"isNarration="true""#, Ok(true)),
+            (r#"isNarration="on""#, Ok(true)),
+            (r#"isNarration="maybe""#, Err(MediaError::InvalidTiming)),
+        ] {
+            let xml = audio(attrs, r#"<p:cond delay="0"/>"#);
+            let doc = parse_xml("audio", &xml).unwrap();
+            let node = child(doc.root_element(), PM_NS, "cMediaNode").unwrap();
+            let expected_start = match expected {
+                Ok(false) => Ok(Start::OnEnter),
+                _ => Err(MediaError::InvalidTiming),
+            };
+            let start = parse(Some(node), ObjectId(2)).map(|t| t.start);
+            assert_eq!(start, expected_start);
+            let timing = decode(Some(node), ObjectId(2));
+            assert_eq!(
+                timing.map(|t| (t.is_narration, t.muted, t.start)),
+                expected.map(|flag| (flag, false, Start::OnEnter))
+            );
+        }
+    }
 }

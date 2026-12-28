@@ -208,7 +208,7 @@ fn microsoft(tenant: &str, label: &str, worker: bool) -> Vec<Value> {
             &[("$select", "id,mail,userPrincipalName")],
             false,
         ));
-        let delta = |path: &str, select: &str| {
+        let page = |path: &str, select: &str| {
             graph(
                 &format!("/source-user/{path}"),
                 &[("$select", select), ("$top", "100")],
@@ -218,19 +218,27 @@ fn microsoft(tenant: &str, label: &str, worker: bool) -> Vec<Value> {
         let contacts = if label == "m365-china" {
             "contacts"
         } else {
-            calls.push(graph(
-                "/source-user/contactFolders",
-                &[("$select", "id"), ("$top", "100")],
-                false,
-            ));
+            for path in ["contactFolders", "contactFolders/book/childFolders"] {
+                calls.push(page(path, "id,displayName,parentFolderId"));
+            }
             "contactFolders/book/contacts/delta"
         };
-        calls.push(delta(contacts,"id,changeKey,displayName,givenName,surname,companyName,jobTitle,businessPhones,mobilePhone,homePhones,emailAddresses"));
-        calls.push(delta("events", "id,changeKey,subject,iCalUId"));
+        calls.push(page(
+            "mailFolders",
+            "id,displayName,parentFolderId,childFolderCount",
+        ));
+        calls.push(page(
+            contacts,
+            "id,changeKey,displayName,givenName,surname,companyName,jobTitle,businessPhones,mobilePhone,homePhones,emailAddresses",
+        ));
+        calls.push(page(
+            "events",
+            "id,changeKey,subject,iCalUId,start,end,body,location,isCancelled,isAllDay,type,recurrence,originalStartTimeZone",
+        ));
         for name in ["deleteditems", "drafts", "inbox", "junkemail", "sentitems"] {
-            calls.push(delta(
+            calls.push(page(
                 &format!("mailFolders/{name}/messages/delta"),
-                "id,changeKey,parentFolderId",
+                "id,changeKey,parentFolderId,isRead,flag,categories,receivedDateTime,sentDateTime",
             ));
             if name == "inbox" {
                 calls.push(graph("/source-user/messages/mail-1/$value", &[], true));

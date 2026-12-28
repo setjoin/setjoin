@@ -303,15 +303,58 @@ fn reveal_alternate_content_compatibility_emits_and_reopens_verbatim() {
         }
     }
 
-    // Non-canonical AlternateContent (extra attrs, 1 branch, mismatched
-    // Requires, non-reveal choice, non-fade fallback, or mismatched fallback
-    // fields) must still stay preserved verbatim as Unknown.
-    let non_canonical = [
+    // A standard fade needs no compatibility wrapper.
+    let fade = SlideTransition::new(TransitionEffect::Fade { thru_blk: true });
+    assert_eq!(
+        fade.to_alternate_content_xml().expect("alt"),
+        fade.to_xml().expect("plain")
+    );
+}
+
+#[test]
+fn alternate_content_plays_supported_choices_and_preserves_opaque_wrappers() {
+    // A supported choice wins even when the fallback is absent or differs.
+    let left = r#"<p14:reveal dir="l" thruBlk="0"/>"#;
+    let reveal_left = TransitionEffect::Reveal {
+        dir: RevealDirection::Left,
+        thru_blk: false,
+    };
+    let fade = "<mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback>";
+    let circle = "<mc:Fallback><p:transition><p:circle/></p:transition></mc:Fallback>";
+    for (choice, fallback, expected) in [
+        (left, "", reveal_left.clone()),
+        ("<p:circle/>", fade, TransitionEffect::Circle),
+        (left, circle, reveal_left),
+        (
+            r#"<p14:reveal dir="r" thruBlk="1"/>"#,
+            fade,
+            TransitionEffect::Reveal {
+                dir: RevealDirection::Right,
+                thru_blk: true,
+            },
+        ),
+    ] {
+        let raw = format!(
+            r#"<mc:AlternateContent xmlns:mc="{MC_NS}"><mc:Choice xmlns:p14="{P14_NS}" Requires="p14"><p:transition>{choice}</p:transition></mc:Choice>{fallback}</mc:AlternateContent>"#
+        );
+        let mut reopened = editable(deck_with_transition_xml("ppt/slides/slide1.xml", &raw));
+        assert_eq!(
+            reopened.slide_transition(SlideId(256)).expect("read"),
+            Some(SlideTransition::new(expected)),
+            "{raw}"
+        );
+        // Clearing would discard a wrapper the writer cannot reproduce.
+        assert!(matches!(
+            reopened.clear_slide_transition(SlideId(256)),
+            Err(crate::EditError::InvalidEdit(_))
+        ));
+    }
+
+    // Unknown wrapper attributes and unresolved or unsupported requirements
+    // preserve the complete XML, including the fallback.
+    let opaque = [
         format!(
             "<mc:AlternateContent xmlns:mc=\"{MC_NS}\" foo=\"1\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
-        ),
-        format!(
-            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice></mc:AlternateContent>"
         ),
         format!(
             "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p15\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
@@ -320,19 +363,10 @@ fn reveal_alternate_content_compatibility_emits_and_reopens_verbatim() {
             "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback foo=\"1\"><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
         ),
         format!(
-            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p:circle/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
-        ),
-        format!(
-            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:circle/></p:transition></mc:Fallback></mc:AlternateContent>"
-        ),
-        format!(
             "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"urn:other\" Requires=\"p14\"><p:transition><p14:reveal xmlns:p14=\"{P14_NS}\" dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
         ),
-        format!(
-            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"r\" thruBlk=\"1\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
-        ),
     ];
-    for raw in non_canonical {
+    for raw in opaque {
         let reopened = editable(deck_with_transition_xml("ppt/slides/slide1.xml", &raw));
         let parsed = reopened
             .slide_transition(SlideId(256))
@@ -341,13 +375,6 @@ fn reveal_alternate_content_compatibility_emits_and_reopens_verbatim() {
         assert!(parsed.is_unknown(), "expected Unknown for {raw}");
         assert_eq!(parsed.to_xml().expect("verbatim"), raw);
     }
-
-    // Non-p14 transitions match `to_xml()` directly.
-    let fade = SlideTransition::new(TransitionEffect::Fade { thru_blk: true });
-    assert_eq!(
-        fade.to_alternate_content_xml().expect("alt"),
-        fade.to_xml().expect("plain")
-    );
 }
 
 #[test]

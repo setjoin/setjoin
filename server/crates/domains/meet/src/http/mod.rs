@@ -722,6 +722,30 @@ struct Envelope {
     room_name: String,
 }
 
+async fn evict_ended_rooms(
+    parent: &str,
+    children: Result<Vec<String>, StatementFailure>,
+    mut delete: impl AsyncFnMut(&str) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let mut result = Ok(());
+    match children {
+        Ok(rooms) => {
+            for room in rooms {
+                if delete(&room).await.is_err() {
+                    eprintln!("meet: breakout child DeleteRoom at end failed: {room}");
+                    result = Err(());
+                }
+            }
+        }
+        Err(_) => {
+            eprintln!("meet: breakout child-room query at end failed");
+            result = Err(());
+        }
+    }
+    // Always attempt the parent, even when child cleanup was incomplete.
+    delete(parent).await.and(result)
+}
+
 impl Authed<'_> {
     pub(crate) fn problem(&self, status: u16, detail: &str) -> Response<Body> {
         problem(
@@ -853,6 +877,9 @@ impl Authed<'_> {
             }
             Kind::End => {
                 let meeting = meeting_id()?;
+                // meeting_end stamps left_at, after which RLS hides the children.
+                // Use these names only after the host-only reducer commits.
+                let children = crate::breakout_rooms(factory, user, meeting).await;
                 let room = self.commit(crate::end(factory, user, meeting, operation()?).await)?;
                 // Law 1: stop every in-flight recording before the room is deleted.
                 // Errors are logged, never fatal: the worker's stop leg retries.
@@ -868,19 +895,11 @@ impl Authed<'_> {
                         Err(_) => eprintln!("meet: stopping-recordings query at end failed"),
                     }
                 }
-                match crate::breakout_rooms(factory, user, meeting).await {
-                    Ok(children) => {
-                        for child in children {
-                            if livekit.delete_room(&child).await.is_err() {
-                                eprintln!("meet: breakout child DeleteRoom at end failed: {child}");
-                            }
-                        }
-                    }
-                    Err(_) => eprintln!("meet: breakout child-room query at end failed"),
-                }
-                if livekit.delete_room(&room).await.is_err() {
-                    return Err(self.plain(502, "ended, but eviction failed; will be retried"));
-                }
+                evict_ended_rooms(&room, children, async |name| {
+                    livekit.delete_room(name).await
+                })
+                .await
+                .map_err(|()| self.plain(502, "ended, but eviction failed; will be retried"))?;
                 Ok(empty_reply(204, self.scheme, self.id.clone()))
             }
             Kind::Knock => {
@@ -1452,9 +1471,40 @@ pub async fn handle_authorized(
 
 #[cfg(test)]
 mod tests {
-    use super::{api_mount_rejected, failure, StatementFailure};
+    use super::{api_mount_rejected, evict_ended_rooms, failure, StatementFailure};
     use http_body_util::BodyExt;
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn meeting_end_attempts_every_room_and_retains_any_failure() {
+        for failed in [Some("first"), Some("second"), Some("main"), None] {
+            let mut calls = Vec::new();
+            let children = Ok(vec!["first".into(), "second".into()]);
+            let result = evict_ended_rooms("main", children, async |room| {
+                calls.push(room.to_owned());
+                if Some(room) == failed {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+            assert_eq!(calls, ["first", "second", "main"]);
+            assert_eq!(result.is_err(), failed.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn meeting_end_still_evicts_parent_on_child_lookup_failure() {
+        let mut calls = Vec::new();
+        let result = evict_ended_rooms("main", Err(crate::invalid_result()), async |room| {
+            calls.push(room.to_owned());
+            Ok(())
+        })
+        .await;
+        assert_eq!(calls, ["main"]);
+        assert!(result.is_err());
+    }
 
     #[tokio::test]
     async fn unrecognized_meet_mount_stays_a_plain_not_found() {

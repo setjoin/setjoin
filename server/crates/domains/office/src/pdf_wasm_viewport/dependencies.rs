@@ -38,25 +38,29 @@ fn normalized(label: &str) -> Result<String, DependencyError> {
 }
 
 fn forbidden(name: &str) -> bool {
-    if FORBIDDEN_DEP_CLASSES.contains(&name)
-        || EXCLUDED_AGPL_APPS.contains(&name)
-        || EXCLUDED_NON_APP_REPOS.contains(&name)
-    {
-        return true;
-    }
-    let mut previous = "";
-    for segment in name.split('-') {
-        if matches!(segment, "egui" | "eframe" | "winit" | "cloud")
-            || matches!(
-                (previous, segment),
-                ("artcraft", "account") | ("suite", "account") | ("http", "server")
-            )
+    // Keep these exact non-app exceptions aligned with check-pdfset-wasm-deps.py.
+    let non_app_exception = matches!(name, "artcraft-accounting" | "craft-libs-extra");
+    let matches_any =
+        |families: &[&str]| families.iter().any(|family| contains_family(name, family));
+    matches_any(FORBIDDEN_DEP_CLASSES)
+        || matches_any(EXCLUDED_AGPL_APPS)
+        || (!non_app_exception && matches_any(EXCLUDED_NON_APP_REPOS))
+}
+
+// Try each segment start so a catalog family can span multiple segments.
+fn contains_family(mut name: &str, family: &str) -> bool {
+    loop {
+        if name
+            .strip_prefix(family)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
         {
             return true;
         }
-        previous = segment;
+        let Some((_, rest)) = name.split_once('-') else {
+            return false;
+        };
+        name = rest;
     }
-    false
 }
 
 // Match complete expressions under the Office sidecar MIT policy. This
@@ -112,4 +116,55 @@ pub fn validate_dependencies(
         }
     }
     Ok(ApprovedBuild(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_repositories_are_forbidden_in_packages_and_classes() {
+        const DEP: ResolvedDependency<'static> = ResolvedDependency {
+            name: "pdf-core",
+            spdx: "MIT",
+            classes: &[],
+        };
+        for name in [
+            "pdf-tokencraft-core",
+            "pdf-craft-libs-core",
+            " PDF_CRAFT_PR_REVIEW_TOOL_core ",
+            "autocraft-core",
+            "pdf-craft-wiki",
+            "pdf-artcraft-accounting",
+            "craft-libs-extra-core",
+        ] {
+            let graph = [ResolvedDependency { name, ..DEP }];
+            let classified = ResolvedDependency {
+                classes: &[name],
+                ..DEP
+            };
+            assert_eq!(
+                validate_dependencies(&[name], &graph),
+                Err(DependencyError::Forbidden),
+                "allowlisted package {name}"
+            );
+            assert_eq!(
+                validate_dependencies(&[DEP.name], &graph),
+                Err(DependencyError::Forbidden),
+                "graph name {name}"
+            );
+            assert_eq!(
+                validate_dependencies(&[DEP.name], &[classified]),
+                Err(DependencyError::Forbidden),
+                "class {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_fragments_inside_segments_are_allowed() {
+        for name in ["pdf-tokencraft2-core", "pdf-mycraft-libs", "craft-libset"] {
+            assert_eq!(normalized(name).as_deref(), Ok(name));
+        }
+    }
 }
