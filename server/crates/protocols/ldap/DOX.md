@@ -68,6 +68,14 @@ Group links must stay under the authorized root even outside the search window.
 Pass the decoded LDAP filter unchanged. The guard evaluates assertions as
 data within the authorized set and never builds a textual filter.
 
+For a search over multiple directory batches, use one
+[`LdapAbpGalFilterGuard`](src/ldap_abp_gal_filter_guard.rs). Pin the room
+list and offline book IDs along with the GAL. Supply trusted substring
+indexes for the current scope. The guard checks the decoded filter's depth
+and wildcard budgets before reading batches. Supply disjoint batches in
+directory order with each source binding intact. Visible matches share one
+result limit. A failed read or mismatched batch discards all buffered matches.
+
 Search and base-DN lookup share the public GAL scope guard and attribute ACL.
 Validate the filter, size and time limits and attribute bounds before checking
 the base DN. Violations return `AclError::InvalidRequest` for any base.
