@@ -705,6 +705,10 @@ async fn reduce(tx: &mut WorkerTx, p: &Prepared) -> Result<InboundResult, Failur
     InboundResult::decode(row)
 }
 
+#[path = "transaction_writer.rs"]
+mod transaction_writer;
+pub(super) use transaction_writer::current_writer;
+
 #[derive(serde::Serialize)]
 struct CopyProof<'a> {
     mailbox_id: i64,
@@ -724,7 +728,7 @@ async fn verify_copies(tx: &mut WorkerTx, proofs: &[CopyProof<'_>]) -> Result<()
     // A deleted row alone is never proof. Require the worker's exact rule
     // result and the corresponding destroyed delta from this transaction.
     let rows = tx.query(
-        "SELECT p.message_id
+        concat!("SELECT p.message_id
          FROM pg_catalog.jsonb_to_recordset($1::jsonb) p(mailbox_id bigint,user_id bigint,message_id bigint,
               received_at timestamptz,rule_id bigint,publication_to text,raw_ref text)
          LEFT JOIN public.messages m ON m.mailbox_id=p.mailbox_id AND m.id=p.message_id AND m.received_at=p.received_at
@@ -734,7 +738,7 @@ async fn verify_copies(tx: &mut WorkerTx, proofs: &[CopyProof<'_>]) -> Result<()
                SELECT 1 FROM public.jmap_changes_journal c
                WHERE c.mailbox_id=p.mailbox_id AND c.entity_id=p.message_id AND c.datatype='email'
                  AND c.op='destroyed' AND c.created_at=p.received_at
-                 AND pg_catalog.pg_xact_status(c.xmin::text::xid8) IN ('in progress','subcommitted'))
+                 AND ", current_writer!("c.xmin"), ")
              AND EXISTS (
                SELECT 1 FROM public.rules r WHERE r.id=p.rule_id AND r.enabled AND r.run_on IN ('server','both')
                  AND (r.mailbox_id=p.mailbox_id OR r.is_transport_rule)
@@ -747,7 +751,7 @@ async fn verify_copies(tx: &mut WorkerTx, proofs: &[CopyProof<'_>]) -> Result<()
                WHERE w.event_id='mail-received-'||p.message_id::text AND w.subject_user_id=p.user_id
                  AND w.subject_mailbox_id=p.mailbox_id AND w.event_type='mail.received'
                  AND w.audience='mailbox' AND w.payload->>'to'=p.publication_to))
-           END",
+           END"),
         &[(&data, Type::TEXT)]).await.map_err(Failure::Database)?;
     if rows.len() != proofs.len() {
         return Err(Failure::Other);
@@ -869,11 +873,15 @@ pub(super) async fn surviving_messages(
     ids: &[i64],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
     tx.query(
-        "SELECT m.mailbox_id,m.id,pg_catalog.to_jsonb(m.received_at)#>>'{}',m.raw_ref
+        concat!(
+            "SELECT m.mailbox_id,m.id,pg_catalog.to_jsonb(m.received_at)#>>'{}',m.raw_ref
          FROM public.messages m WHERE m.mailbox_id=ANY($1)
            AND m.received_at=pg_catalog.transaction_timestamp()
-           AND pg_catalog.pg_xact_status(m.xmin::text::xid8) IN ('in progress','subcommitted')
-         ORDER BY m.mailbox_id,m.id,m.received_at",
+           AND ",
+            current_writer!("m.xmin"),
+            "
+         ORDER BY m.mailbox_id,m.id,m.received_at"
+        ),
         &[(&ids, Type::INT8_ARRAY)],
     )
     .await

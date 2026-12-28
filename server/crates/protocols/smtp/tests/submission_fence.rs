@@ -412,6 +412,9 @@ async fn journal(db: &Client, expected: &[(i64, i64)]) {
     }
 }
 
+#[path = "support/transaction_writer.rs"]
+mod transaction_writer;
+
 async fn clean_backend(pool: &WorkerPool) -> i32 {
     let mut tx = pool
         .begin_read_committed_write_bounded(std::time::Duration::from_secs(10))
@@ -743,6 +746,33 @@ async fn approval(session: &mut Session<'_>, pool: &WorkerPool) {
              VALUES ('mail.external_send','smtp36-hold',1,'{"external":true}',true,
                      '{"kind":"named","user_id":9501012}');"#,
     ).await.unwrap();
+    // A new row from our own transaction still needs the exact time and
+    // the authorized mailbox. Both failures must undo the pending request.
+    session.db.batch_execute(
+        "CREATE FUNCTION public.smtp36_wrong_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.payload->>'p_message_id'='<stale-hold@smtp5.test>' THEN
+             NEW.created_at := NEW.created_at - interval '1 microsecond';
+           ELSE
+             NEW.payload := jsonb_set(NEW.payload,'{p_mailbox_id}','9501022'::jsonb);
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER smtp36_wrong_hold BEFORE INSERT ON public.approval_requests
+           FOR EACH ROW WHEN (NEW.requester_user_id=9501011 AND NEW.consumer_type='mail.external_send')
+           EXECUTE FUNCTION public.smtp36_wrong_hold();",
+    ).await.unwrap();
+    for name in ["stale-hold", "foreign-hold"] {
+        session.submit(name, ALICE, &[BOB, REMOTE], DEFER).await;
+    }
+    session
+        .db
+        .batch_execute(
+            "DROP TRIGGER smtp36_wrong_hold ON public.approval_requests;
+         DROP FUNCTION public.smtp36_wrong_hold();",
+        )
+        .await
+        .unwrap();
     session.submit("held", ALICE, &[BOB, REMOTE], OK).await;
     let row=session.db.query_one(
         "SELECT id,payload->>'p_raw_ref',
@@ -810,7 +840,7 @@ async fn approval(session: &mut Session<'_>, pool: &WorkerPool) {
     }
 }
 
-async fn fanout(session: &mut Session<'_>) {
+async fn fanout(session: &mut Session<'_>, pool: &WorkerPool) {
     session.protect(A, Proof::Valid, 16).await;
     session.protect(B, Proof::Valid, 16).await;
     session.db.batch_execute(
@@ -843,6 +873,8 @@ async fn fanout(session: &mut Session<'_>) {
     copies(session.db, "reroute", &[A, B]).await;
     session.submit("discard", ALICE, &[BOB], OK).await;
     copies(session.db, "discard", &[A]).await;
+    journal(session.db, &[(A, 4), (B, 3)]).await;
+    transaction_writer::discarded_copies(session, pool).await;
     journal(session.db, &[(A, 4), (B, 3)]).await;
     session
         .db
@@ -1002,7 +1034,11 @@ async fn cleanup(db: &Client) {
          DROP FUNCTION IF EXISTS public.smtp36_fault();
          DROP FUNCTION IF EXISTS public.smtp36_append_error();
          DROP SEQUENCE IF EXISTS public.smtp36_attempts;
-         DELETE FROM public.rules WHERE (mailbox_id IS NULL AND is_transport_rule AND name='smtp36-redirect')
+         DROP TRIGGER IF EXISTS smtp36_stale_delta ON public.jmap_changes_journal;
+         DROP FUNCTION IF EXISTS public.smtp36_stale_delta();
+         DROP TRIGGER IF EXISTS smtp36_wrong_hold ON public.approval_requests;
+         DROP FUNCTION IF EXISTS public.smtp36_wrong_hold();
+         DELETE FROM public.rules WHERE (mailbox_id IS NULL AND is_transport_rule AND name IN ('smtp36-redirect','smtp36-discard-sent'))
              OR (mailbox_id=9501022 AND name='smtp36-discard');
          DELETE FROM public.distribution_groups WHERE mailbox_id=9501023;
          DELETE FROM public.admin_role_assignments a USING public.admin_role_groups g
@@ -1098,7 +1134,7 @@ pub(crate) async fn run(db: &Db, factory: TxFactory, check: Check) {
             Check::Rollback => rollback(&mut session, &pool).await,
             Check::Retry => retry(&mut session).await,
             Check::Approval => approval(&mut session, &pool).await,
-            Check::Fanout => fanout(&mut session).await,
+            Check::Fanout => fanout(&mut session, &pool).await,
             Check::Delegation => delegation(&mut session, &pool).await,
             Check::Durability => {
                 session

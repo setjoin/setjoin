@@ -2,7 +2,8 @@
 //! SQL owns authorization, recursive route discovery and all prelocks through
 //! routing. Only a verified reservation can enter the shared EWS lock path.
 use crate::delivery::{
-    append_ews_write_in_tx, lock_ews_targets, surviving_messages, EwsTarget, Failure, LockedFence,
+    append_ews_write_in_tx, current_writer, lock_ews_targets, surviving_messages, EwsTarget,
+    Failure, LockedFence,
 };
 use crate::{DataResult, EwsApproverKeys};
 use setjoin_contracts::json::{parse_json, Object};
@@ -308,16 +309,19 @@ impl Outcome {
     async fn verify(self, tx: &mut WorkerTx, scope: &SubmissionScope<'_>) -> Result<(), Failure> {
         let rows = match self {
             Self::Sent => return Ok(()),
-            Self::Held => tx
-                .query(
-                    "SELECT a.id FROM public.approval_requests a
+            Self::Held => {
+                tx.query(
+                    concat!(
+                        "SELECT a.id FROM public.approval_requests a
                      WHERE a.requester_user_id=$1 AND a.consumer_type='mail.external_send'
                        AND a.status='pending' AND a.created_at=pg_catalog.transaction_timestamp()
                        AND a.payload->>'p_mailbox_id'=$2::text
                        AND a.payload->>'p_raw_ref'=$3
                        AND a.payload->>'p_webhook_origin'='smtp_submission'
                        AND a.payload->'p_webhook_envelope_rcpts'=$4::jsonb
-                       AND pg_catalog.pg_xact_status(a.xmin::text::xid8) IN ('in progress','subcommitted')",
+                       AND ",
+                        current_writer!("a.xmin")
+                    ),
                     &[
                         (&scope.actor, Type::INT8),
                         (&scope.mailbox, Type::INT8),
@@ -325,16 +329,21 @@ impl Outcome {
                         (&scope.envelope, Type::TEXT),
                     ],
                 )
-                .await,
-            Self::Discarded(sent) => tx
-                .query(
-                    "SELECT c.entity_id FROM public.jmap_changes_journal c
+                .await
+            }
+            Self::Discarded(sent) => {
+                tx.query(
+                    concat!(
+                        "SELECT c.entity_id FROM public.jmap_changes_journal c
                      WHERE c.mailbox_id=$1 AND c.entity_id=$2 AND c.datatype='email'
                        AND c.op='destroyed' AND c.created_at=pg_catalog.transaction_timestamp()
-                       AND pg_catalog.pg_xact_status(c.xmin::text::xid8) IN ('in progress','subcommitted')",
+                       AND ",
+                        current_writer!("c.xmin")
+                    ),
                     &[(&scope.mailbox, Type::INT8), (&sent, Type::INT8)],
                 )
-                .await,
+                .await
+            }
         }
         .map_err(Failure::FenceDatabase)?;
         (rows.len() == 1).then_some(()).ok_or(Failure::Fence)
