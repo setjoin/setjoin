@@ -514,6 +514,9 @@ impl<'a> Parser<'a> {
                     let name = lambda::identifier(&self.formula[self.pos..run_end], true);
                     self.pos = run_end + 1;
                     let mut args = self.parse_arguments()?;
+                    if let Some(spill) = stored_spill_reference(&name, &args) {
+                        return Ok(spill);
+                    }
                     if name.eq_ignore_ascii_case("SUMIF") {
                         functions_x01::align_sum_range(&mut args);
                     }
@@ -830,6 +833,34 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Excel stores A1# as a call. Give dependency collection and reference
+/// consumers the same node for either spelling, retaining the authored text.
+fn stored_spill_reference(name: &str, args: &[Expr]) -> Option<Expr> {
+    let [Expr::Reference(reference)] = args else {
+        return None;
+    };
+    let RefShape::Cells {
+        start_row,
+        start_column,
+        end_row,
+        end_column,
+    } = reference.shape
+    else {
+        return None;
+    };
+    if start_row != end_row
+        || start_column != end_column
+        || !name.eq_ignore_ascii_case("_xlfn.ANCHORARRAY")
+    {
+        return None;
+    }
+    Some(Expr::SpillRef {
+        sheet: reference.sheet.clone(),
+        row: start_row,
+        column: start_column,
+    })
+}
+
 /// Coordinates of a range reference kept alongside sparse items so
 /// aggregates stay sparse while dynamic-array/spill/implicit-intersection
 /// contexts can materialize the exact 2D rectangle (including blank cells).
@@ -991,8 +1022,17 @@ impl Value {
 fn format_number(number: f64) -> String {
     if number == 0.0 {
         "0".to_owned()
-    } else {
+    } else if number.fract() == 0.0 && number.abs() < 1e15 {
         number.to_string()
+    } else {
+        // Round only the text conversion to 15 significant digits. Parsing
+        // back keeps plain decimal notation and drops insignificant zeros.
+        format!("{number:.14e}")
+            .parse::<f64>()
+            .ok()
+            .filter(|rounded| rounded.is_finite())
+            .unwrap_or(number)
+            .to_string()
     }
 }
 
@@ -1083,7 +1123,7 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 pub(crate) struct EvalBudget {
     /// First unpublished dynamic target. The scheduler retries after it runs.
     pub(crate) pending_target: Option<(usize, CellAddr)>,
-    /// Top-level error handler array before X09 applies its scalar result rule.
+    /// Top-level error handler array extent for workbook comparison.
     pub(crate) branch_shape: Option<(u32, u32)>,
     pub(crate) dynamic_depth: usize,
     pub(crate) clock_sample: Option<f64>,
@@ -1511,7 +1551,7 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value, ctx: &mut EvalContex
             if base == 0.0 && exponent < 0.0 {
                 return Value::error(ERR_DIV0);
             }
-            if base < 0.0 && exponent.fract() != 0.0 {
+            if (base == 0.0 && exponent == 0.0) || (base < 0.0 && exponent.fract() != 0.0) {
                 return Value::error(ERR_NUM);
             }
             let result = base.powf(exponent);
@@ -1955,6 +1995,12 @@ fn apply_elementwise_unary(
     }
 }
 
+fn broadcast_index(rows: usize, cols: usize, row: usize, col: usize) -> Option<usize> {
+    let row = if rows == 1 { 0 } else { row };
+    let col = if cols == 1 { 0 } else { col };
+    (row < rows && col < cols).then_some(row * cols + col)
+}
+
 fn evaluate_binary_or_array(
     op: BinaryOp,
     left: Value,
@@ -2002,20 +2048,8 @@ fn evaluate_binary_or_array(
             if !ctx.charge(1) {
                 return Value::error(ERR_VALUE);
             }
-            let l_idx = match (lr, lc) {
-                (1, 1) => Some(0),
-                (1, _) if c < lc => Some(c),
-                (_, 1) if r < lr => Some(r),
-                _ if r < lr && c < lc => Some(r * lc + c),
-                _ => None,
-            };
-            let r_idx = match (rr, rc) {
-                (1, 1) => Some(0),
-                (1, _) if c < rc => Some(c),
-                (_, 1) if r < rr => Some(r),
-                _ if r < rr && c < rc => Some(r * rc + c),
-                _ => None,
-            };
+            let l_idx = broadcast_index(lr, lc, r, c);
+            let r_idx = broadcast_index(rr, rc, r, c);
             let (Some(li), Some(ri)) = (l_idx, r_idx) else {
                 out.push(Value::error(ERR_NA));
                 continue;
@@ -2247,6 +2281,177 @@ fn lookup_cell_value<'a>(
     Ok(&cell.value)
 }
 
+/// A selected branch is evaluated once, even when many cells select it.
+struct ArrayBranch {
+    rows: usize,
+    cols: usize,
+    values: Vec<Value>,
+}
+
+impl ArrayBranch {
+    fn new(value: Value, ctx: &mut EvalContext<'_>) -> Result<Self, Value> {
+        if ctx.truncated {
+            return Err(Value::error(ERR_VALUE));
+        }
+        if contains_cycle_error(&value) {
+            return Err(Value::error(ERR_CYCLE));
+        }
+        let (rows, cols, values, _) = materialize_value_to_array(value, ctx)?;
+        Ok(Self { rows, cols, values })
+    }
+
+    fn copy_at(&self, row: usize, col: usize, ctx: &mut EvalContext<'_>) -> Result<Value, Value> {
+        let Some(index) = broadcast_index(self.rows, self.cols, row, col) else {
+            return Ok(Value::error(ERR_NA));
+        };
+        let item = &self.values[index];
+        // A single large text result may be repeated across the entire spill.
+        if !ctx.charge(value_work_units(item)) {
+            return Err(Value::error(ERR_VALUE));
+        }
+        Ok(item.clone())
+    }
+}
+
+fn reserve_conditional_output(
+    rows: usize,
+    cols: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Vec<Value>, Value> {
+    // A column and a row can exceed the limit together even though both
+    // operands fit. Keep resource exhaustion outside IFERROR.
+    if rows.saturating_mul(cols) > MAX_SPILL_CELLS {
+        if check_shape_boundary(rows as u32, cols as u32, ctx) {
+            return Err(Value::error(ERR_SPILL));
+        }
+        ctx.truncated = true;
+        ctx.budget.mark_truncated();
+        return Err(Value::error(ERR_VALUE));
+    }
+    lambda::reserve(rows, cols, ctx)
+}
+
+fn evaluate_array_if<'a>(
+    test: Value,
+    yes: &'a Expr,
+    no: Option<&'a Expr>,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'a>,
+    depth: usize,
+) -> Result<Value, Value> {
+    let (rows, cols, mut tests, origin) = materialize_value_to_array(test, ctx)?;
+    if tests.is_empty() {
+        return Err(Value::error(ERR_CALC));
+    }
+    if !ctx.charge(tests.len()) {
+        return Err(Value::error(ERR_VALUE));
+    }
+    let mut need_yes = false;
+    let mut need_no = false;
+    for test in &mut tests {
+        *test = match std::mem::replace(test, Value::Empty).coerce_bool() {
+            Ok(flag) => {
+                need_yes |= flag;
+                need_no |= !flag;
+                Value::Bool(flag)
+            }
+            Err(error) if error == ERR_CYCLE => return Err(Value::Error(error)),
+            Err(error) => Value::Error(error),
+        };
+    }
+    let mut branch = |expr: Option<&'a Expr>| {
+        let value = match expr {
+            Some(expr) => evaluate_expr(expr, sheet_index, ctx, depth + 1),
+            None => Value::Bool(false),
+        };
+        ArrayBranch::new(value, ctx)
+    };
+    let yes = branch(need_yes.then_some(yes))?;
+    let no = branch(no.filter(|_| need_no))?;
+    let out_rows = rows.max(yes.rows).max(no.rows);
+    let out_cols = cols.max(yes.cols).max(no.cols);
+    let mut values = reserve_conditional_output(out_rows, out_cols, ctx)?;
+    for r in 0..out_rows {
+        for c in 0..out_cols {
+            let test = broadcast_index(rows, cols, r, c).map(|i| &tests[i]);
+            values.push(match test {
+                Some(Value::Bool(true)) => yes.copy_at(r, c, ctx)?,
+                Some(Value::Bool(false)) => no.copy_at(r, c, ctx)?,
+                Some(Value::Error(error)) => Value::Error(error.clone()),
+                _ => Value::error(ERR_NA),
+            });
+        }
+    }
+    Ok(Value::Array {
+        rows: out_rows,
+        cols: out_cols,
+        values,
+        origin: origin.filter(|_| rows == out_rows && cols == out_cols),
+    })
+}
+
+fn replace_array_errors<'a>(
+    value: Value,
+    fallback: &'a Expr,
+    catch_all: bool,
+    saved_boundary: Option<(u32, u32)>,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'a>,
+    depth: usize,
+) -> Result<Value, Value> {
+    let (rows, cols, mut values, origin) = materialize_value_to_array(value, ctx)?;
+    if !ctx.charge(values.len()) {
+        return Err(Value::error(ERR_VALUE));
+    }
+    let catches = |item: &Value| {
+        item.error_literal()
+            .is_some_and(|e| catch_all || e == ERR_NA)
+    };
+    let mut errors = values
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, item)| catches(item))
+        .peekable();
+    if errors.peek().is_some() {
+        // Only IFERROR consumes a boundary #SPILL!, even when IFNA replaces
+        // a different element. The fallback may raise its own diagnostic.
+        if catch_all {
+            ctx.boundary_overflow = saved_boundary;
+        }
+        let value = evaluate_expr(fallback, sheet_index, ctx, depth + 1);
+        let replacement = ArrayBranch::new(value, ctx)?;
+        let out_rows = rows.max(replacement.rows);
+        let out_cols = cols.max(replacement.cols);
+        if (out_rows, out_cols) != (rows, cols) {
+            let mut output = reserve_conditional_output(out_rows, out_cols, ctx)?;
+            let input = ArrayBranch { rows, cols, values };
+            for r in 0..out_rows {
+                for c in 0..out_cols {
+                    let replace = broadcast_index(rows, cols, r, c)
+                        .is_some_and(|i| catches(&input.values[i]));
+                    let branch = if replace { &replacement } else { &input };
+                    output.push(branch.copy_at(r, c, ctx)?);
+                }
+            }
+            return Ok(Value::Array {
+                rows: out_rows,
+                cols: out_cols,
+                values: output,
+                origin: None,
+            });
+        }
+        for (index, item) in errors {
+            *item = replacement.copy_at(index / cols, index % cols, ctx)?;
+        }
+    }
+    Ok(Value::Array {
+        rows,
+        cols,
+        values,
+        origin,
+    })
+}
+
 /// Leave results and later tests as expressions until their turn. The graph
 /// still tracks every argument so edits can change the selected branch.
 fn evaluate_conditional<'a>(
@@ -2257,7 +2462,22 @@ fn evaluate_conditional<'a>(
     depth: usize,
 ) -> Value {
     let (selector, branches) = match (name, args) {
-        ("IF", [_, _] | [_, _, _]) => (None, args),
+        ("IF", [test, yes, no @ ..]) if no.len() <= 1 => {
+            let test = evaluate_expr(test, sheet_index, ctx, depth + 1);
+            if is_array_like(&test) {
+                return evaluate_array_if(test, yes, no.first(), sheet_index, ctx, depth)
+                    .unwrap_or_else(|error| error);
+            }
+            let selected = match test.coerce_bool() {
+                Ok(true) => yes,
+                Ok(false) => match no.first() {
+                    Some(expr) => expr,
+                    None => return Value::Bool(false),
+                },
+                Err(error) => return Value::Error(error),
+            };
+            return evaluate_expr(selected, sheet_index, ctx, depth + 1).dereference();
+        }
         ("IFS", _) if (2..=254).contains(&args.len()) && args.len().is_multiple_of(2) => {
             (None, args)
         }
@@ -2286,7 +2506,6 @@ fn evaluate_conditional<'a>(
     }
     match default.first() {
         Some(expr) => evaluate_branch(expr, sheet_index, ctx, depth),
-        None if name == "IF" => Value::Bool(false),
         None => Value::error(ERR_NA),
     }
 }
@@ -2420,7 +2639,7 @@ fn evaluate_call<'a>(
             let (Some(value), Some(fallback)) = (args.first(), args.get(1)) else {
                 return Value::error(ERR_VALUE);
             };
-            let saved_boundary = ctx.boundary_overflow.take();
+            let saved_boundary = ctx.boundary_overflow;
             let value = evaluate_expr(value, sheet_index, ctx, depth + 1);
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
@@ -2428,18 +2647,27 @@ fn evaluate_call<'a>(
             if contains_cycle_error(&value) {
                 return Value::error(ERR_CYCLE);
             }
-            let should_fallback = match value.error_literal() {
-                Some(literal) => name == "IFERROR" || literal == ERR_NA,
-                None => false,
-            };
-            let selected = if should_fallback {
+            let array_input = is_array_like(&value);
+            let catch_all = name == "IFERROR";
+            let selected = if array_input {
+                replace_array_errors(
+                    value,
+                    fallback,
+                    catch_all,
+                    saved_boundary,
+                    sheet_index,
+                    ctx,
+                    depth,
+                )
+                .unwrap_or_else(|error| error)
+            } else if value
+                .error_literal()
+                .is_some_and(|e| catch_all || e == ERR_NA)
+            {
                 // A caught boundary error must not leak onto the fallback.
                 ctx.boundary_overflow = saved_boundary;
                 evaluate_expr(fallback, sheet_index, ctx, depth + 1)
             } else {
-                if ctx.boundary_overflow.is_none() {
-                    ctx.boundary_overflow = saved_boundary;
-                }
                 value
             };
             if depth == 0 {
@@ -2452,7 +2680,11 @@ fn evaluate_call<'a>(
                     _ => None,
                 };
             }
-            return branch_value(selected, ctx);
+            return if array_input {
+                selected
+            } else {
+                branch_value(selected, ctx)
+            };
         }
         None if lambda::is_bound(name, sheet_index, ctx) => {
             if !ctx.lambdas.enter(depth) {
@@ -3623,6 +3855,56 @@ mod tests {
     }
 
     #[test]
+    fn stored_spill_references_follow_anchor_edits() -> crate::Result<()> {
+        let mut book = workbook();
+        book.set_formula(1, addr("A1"), "=SEQUENCE(3)")?;
+        book.set_formula(1, addr("C1"), "=SUM(_xlfn.ANCHORARRAY(A1))")?;
+        book.set_formula(
+            0,
+            addr("B1"),
+            "=SUM(_XLFN.AnchorArray('Quoted Sheet'!$A$1))",
+        )?;
+        book.recalculate()?;
+        assert_eq!(
+            book.effective_value(1, addr("C1")),
+            Some(&CellValue::Number(6.0))
+        );
+        assert_eq!(
+            book.effective_value(0, addr("B1")),
+            Some(&CellValue::Number(6.0))
+        );
+
+        book.set_formula(1, addr("A1"), "=SEQUENCE(4)")?;
+        book.recalculate_incremental()?;
+        assert_eq!(
+            book.effective_value(0, addr("B1")),
+            Some(&CellValue::Number(10.0))
+        );
+        book.set_cell_value(1, addr("A1"), CellValue::Number(1.0))?;
+        book.recalculate_incremental()?;
+        assert_eq!(
+            book.effective_value(1, addr("C1")),
+            Some(&CellValue::Error(ERR_REF.into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn general_text_rounds_significant_digits_without_changing_arithmetic() {
+        let book = workbook();
+        for formula in [r#"(0.1+0.2)&"""#, r#"TEXT(0.1+0.2,"General")"#] {
+            assert_eq!(eval(&book, 0, formula), CellValue::Text("0.3".into()));
+        }
+        assert_eq!(eval(&book, 0, "0.1+0.2"), CellValue::Number(0.1 + 0.2));
+        assert_eq!(format_number(-0.0), "0");
+        assert_eq!(format_number(1.0 / 3.0), "0.333333333333333");
+        assert_eq!(
+            format_number(-1.234567890123456e-8),
+            "-0.0000000123456789012346"
+        );
+    }
+
+    #[test]
     fn operator_precedence_matches_the_documented_excel_order() {
         let workbook = workbook();
         let cases = [
@@ -3751,6 +4033,9 @@ mod tests {
         let cases = [
             ("1/0", CellValue::Error("#DIV/0!".to_owned())),
             ("0^-1", CellValue::Error("#DIV/0!".to_owned())),
+            ("0^0", CellValue::Error(ERR_NUM.to_owned())),
+            ("POWER(0,0)", CellValue::Error(ERR_NUM.to_owned())),
+            ("IFERROR(0^0,42)", CellValue::Number(42.0)),
             ("(-1)^0.5", CellValue::Error("#NUM!".to_owned())),
             ("1/0+5", CellValue::Error("#DIV/0!".to_owned())),
             ("\"x\"+1", CellValue::Error("#VALUE!".to_owned())),
@@ -3976,6 +4261,181 @@ mod tests {
                 "{formula}"
             );
         }
+    }
+
+    #[test]
+    fn if_spills_selected_arrays_and_broadcasts_conditions() -> crate::Result<()> {
+        use CellValue::{Error, Number};
+        let mut book = workbook();
+        book.set_formula(0, addr("A1"), "=IF(TRUE,SEQUENCE(3),0)")?;
+        book.set_formula(0, addr("B1"), "=IF({TRUE;FALSE},10,20)")?;
+        book.set_formula(0, addr("C1"), "=IF({TRUE;FALSE;#N/A},{1,2},9)")?;
+        book.recalculate()?;
+        for (cell, expected) in [
+            ("A1", Number(1.0)),
+            ("A2", Number(2.0)),
+            ("A3", Number(3.0)),
+            ("B1", Number(10.0)),
+            ("B2", Number(20.0)),
+            ("C1", Number(1.0)),
+            ("D1", Number(2.0)),
+            ("C2", Number(9.0)),
+            ("D2", Number(9.0)),
+            ("C3", Error(ERR_NA.into())),
+            ("D3", Error(ERR_NA.into())),
+        ] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&expected),
+                "{cell}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn error_handlers_replace_only_matching_array_elements() -> crate::Result<()> {
+        use CellValue::{Error, Number, Text};
+        let mut book = workbook();
+        book.set_formula(0, addr("A1"), r#"=IFNA(TEXTSPLIT("a,b;c",",",";"),"")"#)?;
+        book.set_formula(0, addr("C1"), r##"=_xlfn.IFNA({#N/A,"#N/A";#DIV/0!,4},7)"##)?;
+        book.set_formula(0, addr("E1"), "=IFERROR(C1#,{10;20})")?;
+        book.recalculate()?;
+        for (cell, expected) in [
+            ("A1", Text("a".into())),
+            ("B1", Text("b".into())),
+            ("A2", Text("c".into())),
+            ("B2", Text(String::new())),
+            ("C1", Number(7.0)),
+            ("D1", Text(ERR_NA.into())),
+            ("C2", Error(ERR_DIV0.into())),
+            ("D2", Number(4.0)),
+            ("E1", Number(7.0)),
+            ("F1", Text(ERR_NA.into())),
+            ("E2", Number(20.0)),
+            ("F2", Number(4.0)),
+        ] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&expected),
+                "{cell}"
+            );
+        }
+        Ok(())
+    }
+
+    fn eval_spill(formula: &str, anchor: &str) -> (EvalOutput, EvalBudget) {
+        let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+        let result = evaluate_for_spill_with_budget(
+            &parse_formula(formula).expect("parse"),
+            CellLocation {
+                sheet_index: 0,
+                address: addr(anchor),
+            },
+            &workbook(),
+            &ParsedNames::new(),
+            &ResultOverlay::new(),
+            None,
+            &SpillState::default(),
+            0,
+            &mut budget,
+        );
+        (result, budget)
+    }
+
+    #[test]
+    fn error_handlers_broadcast_both_inputs_to_the_selected_shape() {
+        use CellValue::Number;
+        for (formula, rows, values) in [
+            ("IFERROR({#N/A}, {1, 2})", 1, vec![1.0, 2.0]),
+            (
+                "IFERROR({#N/A; 5}, {10, 20})",
+                2,
+                vec![10.0, 20.0, 5.0, 5.0],
+            ),
+            ("IFNA({#N/A,5},{10;20})", 2, vec![10.0, 5.0, 20.0, 5.0]),
+        ] {
+            let (result, budget) = eval_spill(formula, "A1");
+            assert_eq!(budget.branch_shape, Some((rows, 2)), "{formula}");
+            assert_eq!(
+                result,
+                EvalOutput::Array {
+                    rows,
+                    cols: 2,
+                    values: values.into_iter().map(Number).collect(),
+                },
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn iferror_limits_the_broadcast_before_allocating() {
+        let formula = "IFERROR(SEQUENCE(257)/0,SEQUENCE(1,256))";
+        let (result, budget) = eval_spill(&format!("IFERROR({formula},42)"), "A1");
+        assert!(budget.is_truncated());
+        assert_eq!(
+            result,
+            EvalOutput::Scalar(CellValue::Error(ERR_VALUE.into()))
+        );
+
+        let (result, budget) = eval_spill(formula, "A1048576");
+        assert!(!budget.is_truncated());
+        assert_eq!(
+            result,
+            EvalOutput::BoundaryOverflow {
+                rows: 257,
+                cols: 256
+            }
+        );
+    }
+
+    #[test]
+    fn ifna_preserves_uncaught_array_boundary_overflow() {
+        // Intersect the array so the spill evaluator sees its first error.
+        for formula in [
+            "@IFNA({SEQUENCE(1048576)},42)",
+            "@IFNA({SEQUENCE(1048576),#N/A},42)",
+        ] {
+            assert_eq!(
+                eval_spill(formula, "B2").0,
+                EvalOutput::BoundaryOverflow {
+                    rows: CellAddr::MAX_ROW,
+                    cols: 1,
+                },
+                "{formula}"
+            );
+        }
+        // A literal fallback error must not inherit the caught diagnostic.
+        assert_eq!(
+            eval_spill("@IFERROR({SEQUENCE(1048576)},#SPILL!)", "B2").0,
+            EvalOutput::Scalar(CellValue::Error(ERR_SPILL.into()))
+        );
+    }
+
+    #[test]
+    fn array_conditionals_skip_unused_work_and_preserve_budget_failures() {
+        let book = workbook();
+        for formula in [
+            "SUM(IF({TRUE;TRUE},2,SEQUENCE(65537)))",
+            "SUM(IF({FALSE;FALSE},SEQUENCE(65537),2))",
+            "SUM(IFNA({1;3},SEQUENCE(65537)))",
+            "SUM(IFERROR({1;3},SEQUENCE(65537)))",
+        ] {
+            assert_eq!(eval(&book, 0, formula), CellValue::Number(4.0), "{formula}");
+        }
+        let expr = parse_formula("IFERROR(IF(SEQUENCE(257),SEQUENCE(1,256),0),42)").expect("parse");
+        let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+        let result = evaluate_to_cell_value_with_budget(
+            &expr,
+            0,
+            &book,
+            &ParsedNames::new(),
+            &ResultOverlay::new(),
+            &mut budget,
+        );
+        assert!(budget.is_truncated());
+        assert_eq!(result, CellValue::Error(ERR_VALUE.into()));
     }
 
     #[test]

@@ -76,8 +76,8 @@ pub struct ItemSnapshot<'a> {
     pub now: air::UtcDateTime,
 }
 
-/// ApplicationData children must be inline scalars on the collection's
-/// code page. For mail supply the received time, for calendar the event end.
+/// Supply inline ApplicationData (no string table), including any negotiated
+/// body prefix. For mail supply the received time, for calendar the event end.
 #[derive(Clone, Copy)]
 pub struct ServerChange<'a> {
     pub server_id: &'a str,
@@ -250,6 +250,10 @@ async fn process<'a>(
         // Status 3 asks the client to resync. Never rewind the live cursor.
         return encode(id, SyncKey(0), "3", Vec::new());
     }
+    if !batch.get_changes && previous != SyncKey(0) {
+        // No writes on this path. Leave the snapshot and any cursor untouched.
+        return encode(id, previous, "1", Vec::new());
+    }
     let snapshot = load(options).ok_or(UNAVAILABLE)?;
     if snapshot.next_key.0 <= previous.0
         || snapshot.changes.len() > air::MAX_CHANGES
@@ -287,12 +291,14 @@ const STATUS: u8 = 0x0e;
 const COLLECTION: u8 = 0x0f;
 const CLASS: u8 = 0x10;
 const COLLECTION_ID: u8 = 0x12;
+const GET_CHANGES: u8 = 0x13;
 const MORE_AVAILABLE: u8 = 0x14;
 const WINDOW_SIZE: u8 = 0x15;
 const COMMANDS: u8 = 0x16;
 const OPTIONS: u8 = 0x17;
 const COLLECTIONS: u8 = 0x1c;
 const APPLICATION_DATA: u8 = 0x1d;
+const DELETES_AS_MOVES: u8 = 0x1e;
 const SOFT_DELETE: u8 = 0x21;
 
 fn only<'d, 'a>(parent: &'d mut Element<'a>, tag: u8) -> Result<&'d mut Element<'a>> {
@@ -324,6 +330,14 @@ struct Batch<'a> {
     commands: Vec<SyncCommand<'a>>,
     options: air::SyncOptions,
     mail_options: bool,
+    get_changes: bool,
+}
+
+fn flag(doc: &Document<'_>, field: &Element<'_>) -> Result<bool> {
+    if field.children.is_empty() {
+        return Ok(true);
+    }
+    bit(text(doc, field)?)
 }
 
 fn decode(bytes: &[u8]) -> Result<Batch<'_>> {
@@ -332,12 +346,14 @@ fn decode(bytes: &[u8]) -> Result<Batch<'_>> {
         return Err(BAD);
     }
     let collection = only(only(&mut doc.root, COLLECTIONS)?, COLLECTION)?;
-    if collection.children.len() > 6 {
+    if collection.children.len() > 8 {
         return Err(BAD);
     }
     let mut id = None;
     let mut key = None;
     let mut class = None;
+    let mut get_changes = None;
+    let mut deletes_as_moves = None;
     let mut commands = Vec::new();
     let mut mail_options = false;
     let mut options = Vec::new();
@@ -371,6 +387,12 @@ fn decode(bytes: &[u8]) -> Result<Batch<'_>> {
                     _ => return Err(BAD),
                 });
             }
+            (0, GET_CHANGES) if get_changes.is_none() => {
+                get_changes = Some(flag(&doc, field)?);
+            }
+            (0, DELETES_AS_MOVES) if deletes_as_moves.is_none() => {
+                deletes_as_moves = Some(flag(&doc, field)?);
+            }
             (0, COMMANDS) if commands.is_empty() => {
                 if !(1..=sync::MAX_SYNC_COMMANDS).contains(&field.children.len()) {
                     return Err(BAD);
@@ -389,10 +411,27 @@ fn decode(bytes: &[u8]) -> Result<Batch<'_>> {
             _ => return Err(BAD),
         }
     }
+    let previous = key.ok_or(BAD)?;
+    if previous == SyncKey(0) && get_changes == Some(true) {
+        return Err(BAD);
+    }
+    // [MS-ASCMD] §2.2.3.42 defaults to moving to Deleted Items. SyncCommand
+    // cannot carry a destination, so require an explicit zero for deletion.
+    if deletes_as_moves.unwrap_or(true)
+        && commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                SyncCommand::Delete { .. } | SyncCommand::SoftDelete { .. }
+            )
+        })
+    {
+        return Err(BAD);
+    }
     let options = air::SyncOptions::from_wbxml(&doc, &options).map_err(|_| BAD)?;
     Ok(Batch {
         id: id.ok_or(BAD)?,
-        previous: key.ok_or(BAD)?,
+        previous,
+        get_changes: get_changes.unwrap_or(previous != SyncKey(0)),
         class,
         commands,
         options,
@@ -405,6 +444,13 @@ fn fields<'d, 'a, const N: usize>(
     page: u8,
     tags: [u8; N],
 ) -> Result<[Option<&'d Element<'a>>; N]> {
+    tagged_fields(nodes, tags.map(|tag| (page, tag)))
+}
+
+fn tagged_fields<'d, 'a, const N: usize>(
+    nodes: &'d [Node<'a>],
+    tags: [(u8, u8); N],
+) -> Result<[Option<&'d Element<'a>>; N]> {
     let mut slots = [None; N];
     if nodes.len() > N {
         return Err(BAD);
@@ -415,7 +461,7 @@ fn fields<'d, 'a, const N: usize>(
         };
         let slot = tags
             .iter()
-            .position(|tag| e.page == page && e.tag == *tag)
+            .position(|&tag| (e.page, e.tag) == tag)
             .and_then(|i| slots.get_mut(i))
             .ok_or(BAD)?;
         if slot.replace(e).is_some() {
@@ -442,11 +488,11 @@ fn decode_command<'a>(doc: &Document<'a>, cmd: &Node<'a>) -> Result<SyncCommand<
     match (e.page, e.tag, client, server, data) {
         (0, ADD, Some(id), None, Some(data)) => Ok(SyncCommand::Add {
             client_id: id,
-            data: application(Some(doc), &data.children, true)?,
+            data: application(doc, &data.children, true)?,
         }),
         (0, CHANGE, None, Some(id), Some(data)) => Ok(SyncCommand::Change {
             server_id: id,
-            data: application(Some(doc), &data.children, false)?,
+            data: application(doc, &data.children, false)?,
         }),
         (0, DELETE, None, Some(server_id), None) => Ok(SyncCommand::Delete { server_id }),
         (0, SOFT_DELETE, None, Some(server_id), None) => Ok(SyncCommand::SoftDelete { server_id }),
@@ -485,37 +531,53 @@ fn utc(value: &str) -> Result<air::UtcDateTime> {
     .map_err(|_| BAD)
 }
 
-// A missing document denotes server data, where table offsets are forbidden.
+fn checked_scalar(s: &str) -> Result<&str> {
+    if s.len() > 2048 || s.trim().is_empty() || s.contains(char::is_control) {
+        return Err(BAD);
+    }
+    Ok(s)
+}
+
+fn bit(s: &str) -> Result<bool> {
+    match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(BAD),
+    }
+}
+
+fn calendar_times(
+    start: Option<&str>,
+    end: Option<&str>,
+    adding: bool,
+) -> Result<Option<(air::UtcDateTime, air::UtcDateTime)>> {
+    match (start, end) {
+        (None, None) if !adding => Ok(None),
+        (Some(start), Some(end)) => {
+            let interval = (utc(start)?, utc(end)?);
+            if interval.0 >= interval.1 {
+                return Err(BAD);
+            }
+            Ok(Some(interval))
+        }
+        _ => Err(BAD),
+    }
+}
+
+// Only accept client fields that survive both mutation and Add receipt replay.
 fn application<'a>(
-    doc: Option<&Document<'a>>,
+    doc: &Document<'a>,
     nodes: &[Node<'a>],
     adding: bool,
 ) -> Result<ApplicationData<'a>> {
-    let scalar = |e: &Element<'a>| -> Result<&'a str> {
-        let s = match e.children.as_slice() {
-            [Node::Text(s)] => *s,
-            [Node::TableString(offset)] => {
-                doc.ok_or(BAD)?.table_string(*offset).map_err(|_| BAD)?
-            }
-            _ => return Err(BAD),
-        };
-        if s.len() > 2048 || s.trim().is_empty() || s.contains(char::is_control) {
-            return Err(BAD);
-        }
-        Ok(s)
-    };
+    let scalar = |e: &Element<'a>| checked_scalar(text(doc, e)?);
     let Some(Node::Element(first)) = nodes.first() else {
         return Err(BAD);
     };
     match first.page {
         2 => {
             let [subject, read] = fields(nodes, 2, [0x14, 0x15])?;
-            let read = match read.map(scalar).transpose()? {
-                Some("0") => Some(false),
-                Some("1") => Some(true),
-                None => None,
-                _ => return Err(BAD),
-            };
+            let read = read.map(scalar).transpose()?.map(bit).transpose()?;
             if adding && subject.is_none() {
                 return Err(BAD);
             }
@@ -526,17 +588,11 @@ fn application<'a>(
         }
         4 => {
             let [subject, start, end] = fields(nodes, 4, [0x26, 0x27, 0x12])?;
-            let times = match (start, end) {
-                (None, None) if !adding => None,
-                (Some(start), Some(end)) => {
-                    let interval = (utc(scalar(start)?)?, utc(scalar(end)?)?);
-                    if interval.0 >= interval.1 {
-                        return Err(BAD);
-                    }
-                    Some(interval)
-                }
-                _ => return Err(BAD),
-            };
+            let times = calendar_times(
+                start.map(scalar).transpose()?,
+                end.map(scalar).transpose()?,
+                adding,
+            )?;
             Ok(ApplicationData::Calendar {
                 subject: subject.map(scalar).transpose()?,
                 times,
@@ -621,6 +677,10 @@ fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Resu
     {
         return Err(UNAVAILABLE);
     }
+    if previous != SyncKey(0) && !batch.get_changes && batch.commands.is_empty() {
+        // The live collection grant has been checked. No exchange to publish.
+        return encode(id, previous, "1", Vec::new());
+    }
     let server = snapshot.server_changes(options, continuation.is_some())?;
     // Only an authorized tombstone proves an absent target belonged to this
     // collection. Leave unknown IDs and Add receipts to the live-target planner.
@@ -666,7 +726,7 @@ fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Resu
     };
     let next = plan.window.sync_key;
     let (bytes, commit) =
-        reconcile_page(exchange.context, &snapshot, plan, options, server, responses)?;
+        reconcile_page(exchange.context, &snapshot, plan, &batch, server, responses)?;
     let mut receipt = exchange.receipt(next, &bytes);
     if !commit.pending.is_empty() {
         receipt.continuation = Some((options, snapshot.now));
@@ -679,30 +739,249 @@ fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Resu
     Ok(bytes)
 }
 
+// Server fields are emitted unchanged. Validate them against their authorized
+// class without projecting them into the smaller client mutation types.
+fn inline<'a>(field: &Element<'a>) -> Result<&'a str> {
+    match field.children.as_slice() {
+        [Node::Text(s)] => checked_scalar(s),
+        _ => Err(BAD),
+    }
+}
+
+fn decimal(field: &Element<'_>) -> Result<u32> {
+    let s = inline(field)?;
+    if (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD);
+    }
+    s.parse().map_err(|_| BAD)
+}
+
+fn received_time(s: &str) -> Result<air::UtcDateTime> {
+    // MS-ASEMAIL DateReceived uses UTC with millisecond precision.
+    if !s.ends_with('Z') || !matches!(s.len(), 20 | 24) {
+        return Err(BAD);
+    }
+    let t = setjoin_contracts::rfc3339::parse_strict(s).ok_or(BAD)?;
+    let seconds = (t.hour as u32 * 60 + t.minute as u32) * 60 + t.second as u32;
+    air::UtcDateTime::new(
+        t.year as u16,
+        t.month as u8,
+        t.day as u8,
+        seconds * 1000 + t.nanosecond as u32 / 1_000_000,
+    )
+    .map_err(|_| BAD)
+}
+
+fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
+    // AirSyncBase Type, EstimatedDataSize, Truncated and Data. The enrolled
+    // store supplies the prefix, so verify its length before publication.
+    let [kind, size, truncated, data] = fields(&body.children, 17, [0x06, 0x0c, 0x0d, 0x0b])?;
+    let truncated = truncated
+        .map(|e| bit(inline(e)?))
+        .transpose()?
+        .unwrap_or(false);
+    let data = match data {
+        Some(field) => field.children.as_slice(),
+        None if truncated => &[],
+        None => return Err(BAD),
+    };
+    // ItemSnapshot has no trusted S/MIME classification.
+    let mime_allowed = options.mime_support == air::MimeSupport::All
+        && options.body_type != Some(air::BodyType::PlainText);
+    let len = match (inline(kind.ok_or(BAD)?)?, data) {
+        ("1", [Node::Text(s)]) if s.len() <= wbxml::MAX_BODY_BYTES && !s.contains('\0') => s.len(),
+        ("1", []) => 0,
+        ("4", [Node::Opaque(bytes)]) if mime_allowed => bytes.len(),
+        ("4", []) if truncated && mime_allowed => 0,
+        _ => return Err(BAD),
+    };
+    let len = u32::try_from(len).map_err(|_| BAD)?;
+    if len as usize > wbxml::MAX_BODY_BYTES
+        || options.truncation_size.is_some_and(|cap| len > cap)
+        || size
+            .map(decimal)
+            .transpose()?
+            .is_some_and(|total| total < len || (total > len) != truncated)
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+fn server_mail(
+    nodes: &[Node<'_>],
+    adding: bool,
+    received: air::UtcDateTime,
+    options: air::SyncOptions,
+) -> Result<()> {
+    let [subject, read, from, date, body] = tagged_fields(
+        nodes,
+        [(2, 0x14), (2, 0x15), (2, 0x18), (2, 0x0f), (17, 0x0a)],
+    )?;
+    if adding && subject.is_none() {
+        return Err(BAD);
+    }
+    for field in [subject, from].into_iter().flatten() {
+        inline(field)?;
+    }
+    if let Some(field) = read {
+        bit(inline(field)?)?;
+    }
+    if let Some(field) = date {
+        if received_time(inline(field)?)? != received {
+            return Err(BAD);
+        }
+    }
+    if let Some(body) = body {
+        server_body(body, options)?;
+    }
+    Ok(())
+}
+
+fn server_recurrence(recurrence: &Element<'_>) -> Result<()> {
+    // MS-ASCAL Recurrence. Keep each selector on the Calendar code page.
+    let [kind, until, occurrences, interval, days, day, week, month] = fields(
+        &recurrence.children,
+        4,
+        [0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23],
+    )?;
+    if let Some(until) = until {
+        utc(inline(until)?)?;
+        if occurrences.is_some() {
+            return Err(BAD);
+        }
+    }
+    for (field, limit) in [
+        (occurrences, 999),
+        (interval, 999),
+        (days, 127),
+        (day, 31),
+        (week, 5),
+        (month, 12),
+    ] {
+        if let Some(field) = field {
+            if !(1..=limit).contains(&decimal(field)?) {
+                return Err(BAD);
+            }
+        }
+    }
+    let valid = match decimal(kind.ok_or(BAD)?)? {
+        0 => day.is_none() && week.is_none() && month.is_none(),
+        1 => days.is_some() && day.is_none() && week.is_none() && month.is_none(),
+        kind @ (2 | 5) => {
+            days.is_none() && day.is_some() && week.is_none() && month.is_some() == (kind == 5)
+        }
+        kind @ (3 | 6) => {
+            days.is_some() && day.is_none() && week.is_some() && month.is_some() == (kind == 6)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+fn server_attendees(attendees: &Element<'_>) -> Result<()> {
+    if !(1..=500).contains(&attendees.children.len()) {
+        return Err(BAD);
+    }
+    for node in &attendees.children {
+        let Node::Element(attendee) = node else {
+            return Err(BAD);
+        };
+        if (attendee.page, attendee.tag) != (4, 0x08) {
+            return Err(BAD);
+        }
+        let [email, name, status, kind] = fields(&attendee.children, 4, [0x09, 0x0a, 0x29, 0x2a])?;
+        inline(email.ok_or(BAD)?)?;
+        if let Some(name) = name {
+            inline(name)?;
+        }
+        if status
+            .map(decimal)
+            .transpose()?
+            .is_some_and(|s| !matches!(s, 0 | 2..=5))
+            || kind
+                .map(decimal)
+                .transpose()?
+                .is_some_and(|k| !(1..=3).contains(&k))
+        {
+            return Err(BAD);
+        }
+    }
+    Ok(())
+}
+
+fn server_calendar(nodes: &[Node<'_>], adding: bool, end_time: air::UtcDateTime) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let [subject, start, end, uid, zone, all_day, recurrence, attendees] =
+        fields(nodes, 4, [0x26, 0x27, 0x12, 0x28, 0x05, 0x06, 0x1b, 0x07])?;
+    let times = calendar_times(
+        start.map(inline).transpose()?,
+        end.map(inline).transpose()?,
+        adding,
+    )?;
+    if times.is_some_and(|(_, actual)| actual != end_time) {
+        return Err(BAD);
+    }
+    for field in [subject, uid].into_iter().flatten() {
+        inline(field)?;
+    }
+    if let Some(zone) = zone {
+        // TimeZone is a base64-encoded 172-byte TIME_ZONE_INFORMATION.
+        if STANDARD.decode(inline(zone)?).map_err(|_| BAD)?.len() != 172 {
+            return Err(BAD);
+        }
+    }
+    if let Some(all_day) = all_day {
+        bit(inline(all_day)?)?;
+    }
+    if let Some(recurrence) = recurrence {
+        server_recurrence(recurrence)?;
+    }
+    if let Some(attendees) = attendees {
+        server_attendees(attendees)?;
+    }
+    Ok(())
+}
+
 impl<'a> ServerChange<'a> {
     fn eligible(
         &self,
         class: CollectionClass,
         now: air::UtcDateTime,
         cutoff: Option<air::UtcDateTime>,
+        options: air::SyncOptions,
     ) -> Result<bool> {
-        let fields = match self.command {
+        let nodes = match self.command {
             ServerCommand::Add(fields) | ServerCommand::Change(fields) => fields,
             ServerCommand::Delete | ServerCommand::SoftDelete => return Ok(true),
         };
-        let data = application(None, fields, matches!(self.command, ServerCommand::Add(_)))
-            .map_err(|_| UNAVAILABLE)?;
-        match (class, data, self.filter_time) {
-            (CollectionClass::Mail, ApplicationData::Mail { .. }, Some(received)) => {
+        if nodes.is_empty() {
+            return Err(UNAVAILABLE);
+        }
+        let adding = matches!(self.command, ServerCommand::Add(_));
+        match (class, self.filter_time) {
+            (CollectionClass::Mail, Some(received)) => {
+                server_mail(nodes, adding, received, options).map_err(|_| UNAVAILABLE)?;
                 Ok(received <= now && cutoff.is_none_or(|start| received >= start))
             }
-            (CollectionClass::Calendar, ApplicationData::Calendar { times, .. }, Some(end))
-                if times.is_none_or(|(_, actual)| actual == end) =>
-            {
+            (CollectionClass::Calendar, Some(end)) => {
+                server_calendar(nodes, adding, end).map_err(|_| UNAVAILABLE)?;
                 // An ongoing or future event still overlaps the calendar window.
                 Ok(cutoff.is_none_or(|start| end > start))
             }
-            (CollectionClass::Contacts, ApplicationData::Contacts { .. }, None) => Ok(true),
+            (CollectionClass::Contacts, None) => {
+                // FirstName, LastName, Email1Address, MobilePhoneNumber, CompanyName.
+                let contact =
+                    fields(nodes, 1, [0x1f, 0x29, 0x1b, 0x2b, 0x19]).map_err(|_| UNAVAILABLE)?;
+                for field in contact.into_iter().flatten() {
+                    inline(field).map_err(|_| UNAVAILABLE)?;
+                }
+                Ok(true)
+            }
             _ => Err(UNAVAILABLE),
         }
     }
@@ -743,7 +1022,7 @@ impl<'a> ItemSnapshot<'a> {
                 return Err(UNAVAILABLE);
             }
             // Validate pending data again, preserving eligibility for paged server wins.
-            let eligible = change.eligible(self.collection.class, self.now, cutoff)?;
+            let eligible = change.eligible(self.collection.class, self.now, cutoff, options)?;
             if server.insert(target, eligible || continuing).is_some() {
                 return Err(UNAVAILABLE);
             }
@@ -756,12 +1035,13 @@ fn reconcile_page<'a>(
     context: &SyncContext,
     snapshot: &ItemSnapshot<'a>,
     plan: sync::SyncPlan<'a>,
-    options: air::SyncOptions,
+    batch: &Batch<'_>,
     mut server: BTreeMap<&'a str, bool>,
     initial_responses: Vec<Node<'a>>,
 ) -> Result<(Vec<u8>, ItemCommit<'a>)> {
     let collection = &snapshot.collection;
     let id = collection.collection_id;
+    let options = batch.options;
     let mut commit = ItemCommit {
         collection_id: id,
         mutations: Vec::new(),
@@ -835,7 +1115,9 @@ fn reconcile_page<'a>(
         if server.get(change.server_id) != Some(&true) {
             continue;
         }
-        if commands.len() < plan.window.window_size as usize {
+        // GetChanges=0 can still carry writes. Keep all unsent winners in
+        // the same atomic continuation as the new key and Add receipts.
+        if batch.get_changes && commands.len() < plan.window.window_size as usize {
             commands.push(change.encode());
         } else {
             commit.pending.push(index);
@@ -845,7 +1127,7 @@ fn reconcile_page<'a>(
     if !responses.is_empty() {
         extra.push(node(0, RESPONSES, responses));
     }
-    if !commit.pending.is_empty() {
+    if batch.get_changes && !commit.pending.is_empty() {
         extra.push(node(0, MORE_AVAILABLE, Vec::new()));
     }
     if !commands.is_empty() {
@@ -1694,6 +1976,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collection_flags_are_singleton_bits() -> TestResult {
+        let (store, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let key = initialize(&ctx, "in").await?;
+        let loads = store.loads.load(Ordering::SeqCst);
+        for extras in [
+            vec![value(GET_CHANGES, "2")],
+            vec![value(GET_CHANGES, "1"), node(0, GET_CHANGES, vec![])],
+            vec![value(DELETES_AS_MOVES, "true")],
+            vec![value(DELETES_AS_MOVES, "0"); 2],
+        ] {
+            run(&ctx, "in", batch("in", key, extras)?, 400).await?;
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), loads);
+        assert_eq!(checkpoint(&ctx)?.item_key("in"), key);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_and_soft_delete_require_explicit_deletes_as_moves_zero() -> TestResult {
+        for tag in [DELETE, SOFT_DELETE] {
+            let (store, ctx) = fixture()?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, "in").await?;
+            let loads = store.loads.load(Ordering::SeqCst);
+            let delete = node(0, tag, vec![value(SERVER_ID, "other")]);
+            let commands = node(0, COMMANDS, vec![delete]);
+            for extras in [
+                vec![commands.clone()],
+                vec![commands.clone(), node(0, DELETES_AS_MOVES, vec![])],
+                vec![value(DELETES_AS_MOVES, "1"), commands.clone()],
+            ] {
+                run(&ctx, "in", batch("in", key, extras)?, 400).await?;
+            }
+            assert_eq!(store.loads.load(Ordering::SeqCst), loads);
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(checkpoint(&ctx)?.item_key("in"), key);
+            let extras = vec![
+                commands,
+                value(DELETES_AS_MOVES, "0"),
+                value(GET_CHANGES, "1"),
+            ];
+            run(&ctx, "in", batch("in", key, extras)?, 200).await?;
+            assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_changes_zero_preserves_unsent_changes_across_write_and_retry() -> TestResult {
+        let (store, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let key = initialize(&ctx, "in").await?;
+        let options = node(0, OPTIONS, vec![value(0x1b, "0")]);
+        let extras = vec![
+            options.clone(),
+            value(GET_CHANGES, "0"),
+            node(0, COMMANDS, vec![mark_read("shared")]),
+        ];
+        let request = batch("in", key, extras)?;
+        let reply = run(&ctx, "in", request.clone(), 200).await?;
+        let next = checkpoint(&ctx)?.item_key("in");
+        assert_eq!(reply, encode("in", next, "1", vec![]).map_err(diagnostic)?);
+        assert_eq!(run(&ctx, "in", request, 200).await?, reply);
+        let idle = batch("in", next, vec![options.clone(), value(GET_CHANGES, "0")])?;
+        assert_eq!(run(&ctx, "in", idle, 200).await?, reply);
+        assert_eq!(checkpoint(&ctx)?.item_key("in"), next);
+        let download = batch("in", next, vec![options, node(0, GET_CHANGES, vec![])])?;
+        let deletion = node(0, DELETE, vec![value(SERVER_ID, "gone")]);
+        let commands = node(0, COMMANDS, vec![deletion]);
+        assert_eq!(
+            run(&ctx, "in", download, 200).await?,
+            encode("in", SyncKey(next.0 + 1), "1", vec![commands]).map_err(diagnostic)?
+        );
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_only_get_changes_zero_does_not_consume_a_cursor() -> TestResult {
+        let mut device = active()?;
+        let key = SyncKey(7);
+        let bytes = batch("in", key, vec![value(GET_CHANGES, "0")])?;
+        let reply = ON
+            .handle(
+                post(bytes)?,
+                Some(session(&mut device)),
+                no_load,
+                no_publish,
+            )
+            .await;
+        assert_eq!(
+            response(reply, 200).await?,
+            encode("in", key, "1", vec![]).map_err(diagnostic)?
+        );
+        assert!(decode(&batch("in", SyncKey(0), vec![value(GET_CHANGES, "1")])?).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn server_wins_delivers_filtered_change_even_on_a_later_page() -> TestResult {
         for (id, tombstone) in [("in", DELETE), ("archive", SOFT_DELETE)] {
             let (store, ctx) = fixture()?;
@@ -1762,6 +2144,7 @@ mod tests {
                     (vec![command, mark_read("other")], 1)
                 };
                 let fields = vec![
+                    value(DELETES_AS_MOVES, "0"),
                     node(0, OPTIONS, vec![value(0x18, "1"), value(0x1b, "0")]),
                     node(0, COMMANDS, commands),
                 ];
@@ -1823,6 +2206,7 @@ mod tests {
                 "in",
                 key,
                 vec![
+                    value(DELETES_AS_MOVES, "0"),
                     value(WINDOW_SIZE, "1"),
                     node(0, OPTIONS, vec![value(0x1b, conflict)]),
                     node(0, COMMANDS, vec![edit, remove]),
@@ -1925,13 +2309,8 @@ mod tests {
             vec![delete.clone(); 2],
             vec![delete; sync::MAX_SYNC_COMMANDS + 1],
         ] {
-            run(
-                &ctx,
-                "people",
-                batch("people", people, vec![node(0, COMMANDS, commands)])?,
-                400,
-            )
-            .await?;
+            let fields = vec![value(DELETES_AS_MOVES, "0"), node(0, COMMANDS, commands)];
+            run(&ctx, "people", batch("people", people, fields)?, 400).await?;
         }
         assert_eq!(checkpoint(&ctx)?.high_water(), people);
         assert_eq!(store.writes.load(Ordering::SeqCst), 0);
@@ -1975,8 +2354,205 @@ mod tests {
         Ok(())
     }
 
+    fn property(page: u8, tag: u8, s: &str) -> Node<'_> {
+        node(page, tag, vec![Node::Text(s)])
+    }
+
+    #[test]
+    fn truncated_mime_can_omit_data_for_a_zero_byte_prefix() {
+        let body = |truncated| Element {
+            page: 17,
+            tag: 0x0a,
+            children: vec![
+                property(17, 0x06, "4"),
+                property(17, 0x0c, "64"),
+                property(17, 0x0d, truncated),
+            ],
+        };
+        let mut options = air::SyncOptions {
+            mime_support: air::MimeSupport::All,
+            body_type: Some(air::BodyType::Mime),
+            truncation_size: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(server_body(&body("1"), options), Ok(()));
+        assert_eq!(server_body(&body("0"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::PlainText);
+        assert_eq!(server_body(&body("1"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::Mime);
+        options.mime_support = air::MimeSupport::SmimeOnly;
+        assert_eq!(server_body(&body("1"), options), Err(BAD));
+    }
+
+    #[test]
+    fn server_adds_and_changes_keep_rich_fields_out_of_client_writes() -> TestResult {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let zone = STANDARD.encode([0u8; 172]);
+        let now = utc("20261228T000000Z").map_err(diagnostic)?;
+        let mail = vec![
+            property(2, 0x18, "Sender <sender@example.org>"),
+            property(2, 0x0f, "2026-12-28T00:00:00.000Z"),
+            property(2, 0x14, "Message"),
+            property(2, 0x15, "0"),
+            node(
+                17,
+                0x0a,
+                vec![
+                    property(17, 0x06, "1"),
+                    property(17, 0x0c, "11"),
+                    property(17, 0x0d, "0"),
+                    property(17, 0x0b, "Hello\nworld"),
+                ],
+            ),
+        ];
+        let attendee = node(
+            4,
+            0x08,
+            vec![
+                property(4, 0x09, "ada@example.org"),
+                property(4, 0x0a, "Ada"),
+                property(4, 0x2a, "1"),
+            ],
+        );
+        let calendar = vec![
+            property(4, 0x28, "event-1"),
+            property(4, 0x26, "Meeting"),
+            property(4, 0x27, "20261227T230000Z"),
+            property(4, 0x12, "20261228T000000Z"),
+            property(4, 0x05, &zone),
+            property(4, 0x06, "0"),
+            node(
+                4,
+                0x1b,
+                vec![property(4, 0x1c, "1"), property(4, 0x20, "2")],
+            ),
+            node(4, 0x07, vec![attendee]),
+        ];
+        let contact = vec![
+            property(1, 0x1f, "Ada"),
+            property(1, 0x29, "Lovelace"),
+            property(1, 0x1b, "ada@example.org"),
+            property(1, 0x2b, "+1 202 555 0100"),
+            property(1, 0x19, "Example"),
+        ];
+        let doc = wbxml::decode(SYNC_REQUEST).map_err(diagnostic)?;
+        for (class, filter_time, data) in [
+            (CollectionClass::Mail, Some(now), mail),
+            (CollectionClass::Calendar, Some(now), calendar),
+            (CollectionClass::Contacts, None, contact),
+        ] {
+            for (tag, command) in [
+                (ADD, ServerCommand::Add(&data)),
+                (CHANGE, ServerCommand::Change(&data)),
+            ] {
+                let change = ServerChange {
+                    server_id: "item",
+                    command,
+                    filter_time,
+                };
+                assert_eq!(
+                    change.eligible(class, now, None, air::SyncOptions::default()),
+                    Ok(true)
+                );
+                let extra = vec![node(0, COMMANDS, vec![change.encode()])];
+                let bytes = encode("folder", SyncKey(2), "1", extra).map_err(diagnostic)?;
+                let mut reply = wbxml::decode(&bytes).map_err(diagnostic)?;
+                let collection = only(
+                    only(&mut reply.root, COLLECTIONS).map_err(diagnostic)?,
+                    COLLECTION,
+                )
+                .map_err(diagnostic)?;
+                let expected = node(
+                    0,
+                    tag,
+                    vec![
+                        value(SERVER_ID, "item"),
+                        node(0, APPLICATION_DATA, data.clone()),
+                    ],
+                );
+                assert_eq!(
+                    collection.children.last(),
+                    Some(&node(0, COMMANDS, vec![expected]))
+                );
+                assert_eq!(application(&doc, &data, tag == ADD), Err(BAD));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_server_properties_fail_before_publication() -> TestResult {
+        let now = utc("20261228T000000Z").map_err(diagnostic)?;
+        let options = air::SyncOptions {
+            truncation_size: Some(1),
+            ..Default::default()
+        };
+        let body = |data| node(17, 0x0a, vec![property(17, 0x06, "1"), data]);
+        for (class, filter_time, fields) in [
+            (
+                CollectionClass::Mail,
+                Some(now),
+                vec![property(2, 0x18, "sender"); 2],
+            ),
+            (
+                CollectionClass::Mail,
+                Some(now),
+                vec![property(2, 0x0f, "2026-12-27T00:00:00.000Z")],
+            ),
+            (
+                CollectionClass::Mail,
+                Some(now),
+                vec![body(property(17, 0x0b, "ab"))],
+            ),
+            (
+                CollectionClass::Mail,
+                Some(now),
+                vec![body(node(17, 0x0b, vec![Node::TableString(0)]))],
+            ),
+            (
+                CollectionClass::Mail,
+                Some(now),
+                vec![body(property(2, 0x0b, "a"))],
+            ),
+            (
+                CollectionClass::Calendar,
+                Some(now),
+                vec![property(4, 0x05, "bad")],
+            ),
+            (
+                CollectionClass::Calendar,
+                Some(now),
+                vec![node(4, 0x1b, vec![property(4, 0x1c, "1")])],
+            ),
+            (
+                CollectionClass::Calendar,
+                Some(now),
+                vec![node(4, 0x07, vec![property(4, 0x09, "email")])],
+            ),
+            (
+                CollectionClass::Contacts,
+                None,
+                vec![property(1, 0x2b, "phone"); 2],
+            ),
+            (
+                CollectionClass::Contacts,
+                None,
+                vec![property(1, 0x19, "bad\nname")],
+            ),
+        ] {
+            let change = ServerChange {
+                server_id: "item",
+                command: ServerCommand::Change(&fields),
+                filter_time,
+            };
+            assert_eq!(change.eligible(class, now, None, options), Err(UNAVAILABLE));
+        }
+        Ok(())
+    }
+
     #[test]
     fn strict_application_fields_and_calendar_overlap() -> TestResult {
+        let doc = wbxml::decode(SYNC_REQUEST).map_err(diagnostic)?;
         let long = "x".repeat(2049);
         for fields in [
             vec![node(2, 0x15, vec![Node::Text("2")])],
@@ -1988,7 +2564,7 @@ mod tests {
                 node(4, 0x12, vec![Node::Text("20261228T110000Z")]),
             ],
         ] {
-            assert_eq!(application(None, &fields, false), Err(BAD));
+            assert_eq!(application(&doc, &fields, false), Err(BAD));
         }
         let now = utc("20261228T000000Z").map_err(diagnostic)?;
         let cutoff = air::FilterType::TwoWeeks.cutoff(now);
@@ -2004,7 +2580,12 @@ mod tests {
                 filter_time: Some(utc(end).map_err(diagnostic)?),
             };
             assert_eq!(
-                change.eligible(CollectionClass::Calendar, now, cutoff),
+                change.eligible(
+                    CollectionClass::Calendar,
+                    now,
+                    cutoff,
+                    air::SyncOptions::default()
+                ),
                 Ok(visible)
             );
         }

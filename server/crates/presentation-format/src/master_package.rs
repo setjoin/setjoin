@@ -10,9 +10,9 @@
 //!
 //! The bridge reads the D02 subset (twelve-slot color scheme, major/minor
 //! Latin/East Asian/Complex Script fonts, text placeholder roles, geometry,
-//! first-run text styles and slide-to-layout relationships) into the
-//! [`InheritanceEngine`] model and writes targeted XML splices that preserve
-//! every untouched byte of the surrounding parts.
+//! first-run text styles at the paragraph's list level and slide-to-layout
+//! relationships) into the [`InheritanceEngine`] model. Targeted XML splices
+//! preserve every untouched byte of the surrounding parts.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,11 +20,11 @@ use roxmltree::Node;
 
 use crate::archive::Entries;
 use crate::master_theme::{
-    validate_font_family, Background, ColorRef, ColorScheme, ColorTransform, DefaultTextStyles,
-    FontChoice, FontOverride, FontRole, FontScheme, FontScript, FontSet, Geometry,
-    InheritanceEngine, LayoutId, LayoutPlaceholder, MasterId, MasterPlaceholder, ObjectId,
-    PlaceholderId, PlaceholderKind, PlaceholderRef, RgbColor, Slide, SlideElement, SlideLayout,
-    SlideMaster, TextStyle, Theme, ThemeColorSlot, ThemeId,
+    validate_font_family, Background, ColorRef, ColorScheme, ColorSource, ColorTransform,
+    DefaultTextStyles, FontChoice, FontOverride, FontRole, FontScheme, FontScript, FontSet,
+    Geometry, InheritanceEngine, LayoutId, LayoutPlaceholder, MasterId, MasterPlaceholder,
+    ObjectId, PlaceholderId, PlaceholderKind, PlaceholderRef, RgbColor, Slide, SlideElement,
+    SlideLayout, SlideMaster, TextStyle, TextStyleSlot, Theme, ThemeColorSlot, ThemeId,
 };
 use crate::model::{
     is_allowed_part, numbered_part, parse_state, EditError, SlideState, RT_SLIDE_LAYOUT,
@@ -35,6 +35,7 @@ use crate::ooxml::{
     replace_element_inner, splice, xml_escape_attr, A_NS, PKG_REL_NS, PM_NS,
 };
 use crate::slide;
+use crate::theme_color_resolve::{apply_transforms, ColorTransform as DrawingTransform};
 
 fn invalid_edit(detail: impl Into<String>) -> EditError {
     EditError::InvalidEdit(detail.into())
@@ -203,7 +204,8 @@ fn parse_bool_attribute(raw: &str) -> Option<bool> {
 }
 
 #[derive(Clone, Copy)]
-struct ColorMap {
+struct ColorMap<'a> {
+    theme: Option<&'a PackageTheme<'a>>,
     bg1: ThemeColorSlot,
     tx1: ThemeColorSlot,
     bg2: ThemeColorSlot,
@@ -218,9 +220,10 @@ struct ColorMap {
     fol_hlink: ThemeColorSlot,
 }
 
-impl Default for ColorMap {
+impl Default for ColorMap<'_> {
     fn default() -> Self {
         Self {
+            theme: None,
             bg1: ThemeColorSlot::Lt1,
             tx1: ThemeColorSlot::Dk1,
             bg2: ThemeColorSlot::Lt2,
@@ -237,7 +240,7 @@ impl Default for ColorMap {
     }
 }
 
-impl ColorMap {
+impl ColorMap<'_> {
     fn apply_attrs(&mut self, node: Node<'_, '_>) {
         let set = |attr: &str, target: &mut ThemeColorSlot| {
             if let Some(raw) = node.attribute(attr) {
@@ -297,85 +300,120 @@ impl ColorMap {
     }
 }
 
-fn parse_scheme_slot(raw: &str, color_map: &ColorMap) -> Option<ThemeColorSlot> {
-    color_map.resolve(raw)
-}
-
 fn parse_color_element(
     element: Node<'_, '_>,
-    color_map: &ColorMap,
+    color_map: &ColorMap<'_>,
 ) -> Result<Option<ColorRef>, EditError> {
-    let Some(color_node) = element_children(element).into_iter().next() else {
+    parse_fill_color(element, color_map, None)
+}
+
+fn parse_fill_color(
+    element: Node<'_, '_>,
+    color_map: &ColorMap<'_>,
+    reference: Option<Node<'_, '_>>,
+) -> Result<Option<ColorRef>, EditError> {
+    let Some(fill) = element.first_element_child() else {
         return Ok(None);
     };
-    let local = color_node.tag_name().name();
-    if color_node.tag_name().namespace() != Some(A_NS) {
+    let placeholder = is_el(fill, A_NS, "schemeClr") && fill.attribute("val") == Some("phClr");
+    let base = if placeholder {
+        reference
+            .and_then(|node| node.first_element_child())
+            .ok_or_else(|| invalid_edit("missing phClr reference color"))?
+    } else {
+        fill
+    };
+    if base.tag_name().namespace() != Some(A_NS) {
         return Ok(None);
     }
-    let source = match local {
-        "srgbClr" => {
-            let Some(raw) = color_node.attribute("val") else {
+    let source = match base.tag_name().name() {
+        "srgbClr" | "sysClr" => {
+            let attr = if is_el(base, A_NS, "sysClr") {
+                "lastClr"
+            } else {
+                "val"
+            };
+            let Some(raw) = base.attribute(attr) else {
                 return Ok(None);
             };
-            crate::master_theme::ColorSource::Rgb(
-                RgbColor::parse_hex(raw)
-                    .map_err(|diagnostic| invalid_edit(diagnostic.to_string()))?,
-            )
+            ColorSource::Rgb(RgbColor::parse_hex(raw).map_err(|err| invalid_edit(err.to_string()))?)
         }
         "schemeClr" => {
-            let Some(raw) = color_node.attribute("val") else {
+            let Some(slot) = base.attribute("val").and_then(|raw| color_map.resolve(raw)) else {
                 return Ok(None);
             };
-            let Some(slot) = parse_scheme_slot(raw, color_map) else {
-                return Ok(None);
-            };
-            crate::master_theme::ColorSource::Scheme(slot)
-        }
-        "sysClr" => {
-            let Some(raw) = color_node.attribute("lastClr") else {
-                return Ok(None);
-            };
-            crate::master_theme::ColorSource::Rgb(
-                RgbColor::parse_hex(raw)
-                    .map_err(|diagnostic| invalid_edit(diagnostic.to_string()))?,
-            )
+            ColorSource::Scheme(slot)
         }
         _ => return Ok(None),
     };
-    let mut transforms = Vec::new();
-    for transform_node in element_children(color_node) {
-        if transform_node.tag_name().namespace() != Some(A_NS) {
-            continue;
+    let mut color = ColorRef {
+        source,
+        transforms: Vec::new(),
+    };
+    let mut rgb_ops = Vec::new();
+    let mut has_hsl = false;
+    // A phClr fill operates on the reference *after* its own transforms.
+    for parent in std::iter::once(base).chain(placeholder.then_some(fill)) {
+        for node in parent.children().filter(Node::is_element) {
+            let name = node.tag_name().name();
+            if node.tag_name().namespace() != Some(A_NS)
+                || !matches!(
+                    name,
+                    "tint" | "shade" | "alpha" | "alphaMod" | "lumMod" | "lumOff" | "satMod"
+                )
+            {
+                continue;
+            }
+            let val = node
+                .attribute("val")
+                .and_then(|v| v.parse::<i32>().ok())
+                .ok_or_else(|| {
+                    invalid_edit(format!(
+                        "a:{name} color transform has missing or invalid val"
+                    ))
+                })?;
+            if matches!(name, "lumMod" | "lumOff" | "satMod") {
+                has_hsl = true;
+            } else {
+                if !(0..=100_000).contains(&val) {
+                    return Err(invalid_edit(format!(
+                        "a:{name} color transform val {val} outside 0..=100000"
+                    )));
+                }
+                color.transforms.push(match name {
+                    "tint" => ColorTransform::Tint(val as u32),
+                    "shade" => ColorTransform::Shade(val as u32),
+                    "alpha" => ColorTransform::Alpha(val as u32),
+                    _ => ColorTransform::AlphaMod(val as u32),
+                });
+            }
+            if let Some(op) = DrawingTransform::parse(name, val) {
+                rgb_ops.push(op);
+            }
         }
-        let transform_name = transform_node.tag_name().name();
-        let constructor: fn(u32) -> ColorTransform = match transform_name {
-            "tint" => ColorTransform::Tint,
-            "shade" => ColorTransform::Shade,
-            "alpha" => ColorTransform::Alpha,
-            "alphaMod" => ColorTransform::AlphaMod,
-            _ => continue,
-        };
-        let raw = transform_node.attribute("val").ok_or_else(|| {
-            invalid_edit(format!("a:{transform_name} color transform is missing val"))
-        })?;
-        let value = raw.parse::<u32>().map_err(|_| {
-            invalid_edit(format!(
-                "a:{transform_name} color transform val {raw:?} is not a non-negative integer"
-            ))
-        })?;
-        if value > 100_000 {
-            return Err(invalid_edit(format!(
-                "a:{transform_name} color transform val {value} exceeds 100000"
-            )));
-        }
-        transforms.push(constructor(value));
     }
-    Ok(Some(ColorRef { source, transforms }))
+    if has_hsl {
+        // ColorRef has no HSL variants. Evaluate the ordered RGB sequence
+        // against this revision's theme, retaining the independent opacity
+        // operations for the engine. Theme slots themselves must be literals.
+        let theme = color_map
+            .theme
+            .ok_or_else(|| invalid_edit("color transform requires a theme"))?;
+        let rgb = match source {
+            ColorSource::Rgb(rgb) => rgb,
+            ColorSource::Scheme(slot) => theme.model.color_scheme.get(slot),
+        };
+        color.source = ColorSource::Rgb(apply_transforms(rgb, &rgb_ops).to_rgb());
+        color
+            .transforms
+            .retain(|op| matches!(op, ColorTransform::Alpha(_) | ColorTransform::AlphaMod(_)));
+    }
+    Ok(Some(color))
 }
 
 fn parse_color_from_container(
     container: Node<'_, '_>,
-    color_map: &ColorMap,
+    color_map: &ColorMap<'_>,
 ) -> Result<Option<ColorRef>, EditError> {
     let Some(solid_fill) = child(container, A_NS, "solidFill") else {
         return Ok(None);
@@ -402,7 +440,7 @@ fn parse_typeface(typeface: &str) -> Option<FontChoice> {
 
 fn parse_text_style_from_rpr(
     rpr: Node<'_, '_>,
-    color_map: &ColorMap,
+    color_map: &ColorMap<'_>,
 ) -> Result<TextStyle, EditError> {
     let mut style = TextStyle::new();
     if let Some(size) = rpr.attribute("sz").and_then(|raw| raw.parse::<u32>().ok()) {
@@ -442,17 +480,71 @@ fn parse_text_style_from_rpr(
     Ok(style)
 }
 
-fn parse_lst_style(container: Node<'_, '_>, color_map: &ColorMap) -> Result<TextStyle, EditError> {
-    let Some(list_style) = child(container, A_NS, "lstStyle") else {
-        return Ok(TextStyle::new());
-    };
-    let Some(level) = child(list_style, A_NS, "lvl1pPr") else {
-        return Ok(TextStyle::new());
-    };
-    let Some(def_rpr) = child(level, A_NS, "defRPr") else {
-        return Ok(TextStyle::new());
-    };
-    parse_text_style_from_rpr(def_rpr, color_map)
+// Earlier layers take precedence independently for each property and script.
+fn inherit(style: &mut TextStyle, parent: &TextStyle) {
+    style.bold = style.bold.or(parent.bold);
+    style.italic = style.italic.or(parent.italic);
+    style.size_hundredths_pt = style.size_hundredths_pt.or(parent.size_hundredths_pt);
+    if style.color.is_none() {
+        style.color.clone_from(&parent.color);
+    }
+    let fonts = &mut style.font_overrides;
+    if fonts.latin.is_none() {
+        fonts.latin = parent.font_for_script(FontScript::Latin).cloned();
+    }
+    if fonts.east_asian.is_none() {
+        fonts.east_asian = parent.font_for_script(FontScript::EastAsian).cloned();
+    }
+    if fonts.complex_script.is_none() {
+        fonts.complex_script = parent.font_for_script(FontScript::ComplexScript).cloned();
+    }
+}
+
+const LEVELS: [&str; 9] = [
+    "lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr",
+    "lvl9pPr",
+];
+
+fn paragraph_level(paragraph: Node<'_, '_>) -> Result<usize, EditError> {
+    child(paragraph, A_NS, "pPr")
+        .and_then(|p| p.attribute("lvl"))
+        .unwrap_or("0")
+        .parse::<usize>()
+        .ok()
+        .filter(|lvl| *lvl < LEVELS.len())
+        .ok_or_else(|| invalid_edit("paragraph level outside 0..=8"))
+}
+
+#[derive(Default)]
+struct TextLevels {
+    default: TextStyle,
+    levels: BTreeMap<usize, TextStyle>,
+}
+
+impl TextLevels {
+    fn parse(list: Option<Node<'_, '_>>, map: &ColorMap<'_>) -> Result<Self, EditError> {
+        let mut result = Self::default();
+        let Some(list) = list else { return Ok(result) };
+        for node in list.children().filter(Node::is_element) {
+            let Some(rpr) = child(node, A_NS, "defRPr") else {
+                continue;
+            };
+            if is_el(node, A_NS, "defPPr") {
+                result.default = parse_text_style_from_rpr(rpr, map)?;
+            } else if let Some(level) = LEVELS.iter().position(|name| is_el(node, A_NS, name)) {
+                result
+                    .levels
+                    .insert(level, parse_text_style_from_rpr(rpr, map)?);
+            }
+        }
+        Ok(result)
+    }
+
+    fn at(&self, level: usize) -> TextStyle {
+        let mut style = self.levels.get(&level).cloned().unwrap_or_default();
+        inherit(&mut style, &self.default);
+        style
+    }
 }
 
 fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, EditError> {
@@ -483,7 +575,7 @@ fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, Ed
 
 fn parse_background(
     root: Node<'_, '_>,
-    color_map: &ColorMap,
+    color_map: &ColorMap<'_>,
 ) -> Result<Option<Background>, EditError> {
     let Some(c_sld) = child(root, PM_NS, "cSld") else {
         return Ok(None);
@@ -492,9 +584,36 @@ fn parse_background(
         return Ok(None);
     };
     if let Some(bg_ref) = child(bg, PM_NS, "bgRef") {
-        if let Some(color) = parse_color_element(bg_ref, color_map)? {
-            return Ok(Some(Background::solid(color)));
+        let idx = bg_ref
+            .attribute("idx")
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .ok_or_else(|| invalid_edit("invalid background style index"))?;
+        let (list, index) = match idx {
+            0 | 1000 => return Ok(None),
+            1..=999 => ("fillStyleLst", idx - 1),
+            _ => ("bgFillStyleLst", idx - 1001),
+        };
+        let styles = color_map
+            .theme
+            .and_then(|theme| theme.elements())
+            .and_then(|elements| child(elements, A_NS, "fmtScheme"))
+            .and_then(|scheme| child(scheme, A_NS, list));
+        if let Some(styles) = styles {
+            let fill = styles
+                .children()
+                .filter(|node| node.is_element() && node.tag_name().namespace() == Some(A_NS))
+                .nth(index as usize)
+                .ok_or_else(|| invalid_edit(format!("missing background style {idx}")))?;
+            if !is_el(fill, A_NS, "solidFill") {
+                return Err(invalid_edit(format!("unsupported background style {idx}")));
+            }
+            return Ok(parse_fill_color(fill, color_map, Some(bg_ref))?.map(Background::solid));
         }
+        // Minimal themes may omit the format lists for the identity fill.
+        if index != 0 {
+            return Err(invalid_edit(format!("missing background style {idx}")));
+        }
+        return Ok(parse_color_element(bg_ref, color_map)?.map(Background::solid));
     }
     if let Some(bg_pr) = child(bg, PM_NS, "bgPr") {
         if let Some(color) = parse_color_from_container(bg_pr, color_map)? {
@@ -508,7 +627,7 @@ struct ParsedPlaceholderShape {
     idx: u32,
     kind: PlaceholderKind,
     geometry: Option<Geometry>,
-    text_style: TextStyle,
+    styles: TextLevels,
 }
 
 /// Effective placeholder role: an omitted `type` defaults to `obj` per OOXML
@@ -552,41 +671,39 @@ fn placeholder_kinds_compatible(a: PlaceholderKind, b: PlaceholderKind) -> bool 
     }
 }
 
+fn placeholder_nodes<'a, 'input>(
+    root: Node<'a, 'input>,
+) -> impl Iterator<Item = (Node<'a, 'input>, Node<'a, 'input>)> {
+    child(root, PM_NS, "cSld")
+        .and_then(|c| child(c, PM_NS, "spTree"))
+        .into_iter()
+        .flat_map(|tree| tree.children())
+        .filter(|shape| is_el(*shape, PM_NS, "sp"))
+        .filter_map(|shape| {
+            let nv = child(shape, PM_NS, "nvSpPr")?;
+            let ph = child(child(nv, PM_NS, "nvPr")?, PM_NS, "ph")?;
+            Some((shape, ph))
+        })
+}
+
 fn parse_placeholder_shapes(
-    xml: &str,
+    root: Node<'_, '_>,
     part: &str,
-    color_map: &ColorMap,
+    color_map: &ColorMap<'_>,
 ) -> Result<Vec<ParsedPlaceholderShape>, EditError> {
-    let doc = parse_xml(part, xml).map_err(integrity_reason)?;
-    let root = doc.root_element();
-    let Some(sp_tree) = child(root, PM_NS, "cSld").and_then(|c| child(c, PM_NS, "spTree")) else {
-        return Ok(Vec::new());
-    };
     let mut placeholders = Vec::new();
-    for candidate in element_children(sp_tree) {
-        if !is_el(candidate, PM_NS, "sp") {
-            continue;
-        }
-        let Some(ph) = child(candidate, PM_NS, "nvSpPr")
-            .and_then(|nv| child(nv, PM_NS, "nvPr"))
-            .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
-        else {
-            continue;
-        };
+    for (candidate, ph) in placeholder_nodes(root) {
         let idx = parse_placeholder_idx(ph, part)?;
         let Some(kind) = effective_placeholder_kind(ph) else {
             continue;
         };
         let geometry = parse_geometry_from_shape(candidate)?;
-        let text_style = child(candidate, PM_NS, "txBody")
-            .map(|body| parse_lst_style(body, color_map))
-            .transpose()?
-            .unwrap_or_default();
+        let list = child(candidate, PM_NS, "txBody").and_then(|body| child(body, A_NS, "lstStyle"));
         placeholders.push(ParsedPlaceholderShape {
             idx,
             kind,
             geometry,
-            text_style,
+            styles: TextLevels::parse(list, color_map)?,
         });
     }
     Ok(placeholders)
@@ -605,10 +722,50 @@ fn parse_font_set(element: Node<'_, '_>) -> FontSet {
     FontSet::new(latin, east_asian, complex_script)
 }
 
-fn parse_theme(entries: &Entries, part: &str, id: u32) -> Result<Theme, EditError> {
-    let xml = require_part_root(entries, part, A_NS, "theme")?;
-    let doc = parse_xml(part, &xml).map_err(integrity_reason)?;
+struct PackageTheme<'input> {
+    model: Theme,
+    xml: roxmltree::Document<'input>,
+}
+
+impl PackageTheme<'_> {
+    fn elements(&self) -> Option<Node<'_, '_>> {
+        child(self.xml.root_element(), A_NS, "themeElements")
+    }
+
+    fn supplemental_font(&self, role: FontRole, script: &str) -> Option<&str> {
+        let scheme = child(self.elements()?, A_NS, "fontScheme")?;
+        let set = child(
+            scheme,
+            A_NS,
+            match role {
+                FontRole::Major => "majorFont",
+                FontRole::Minor => "minorFont",
+            },
+        )?;
+        if child(set, A_NS, "ea")
+            .and_then(|ea| ea.attribute("typeface"))
+            .is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        set.children()
+            .find(|n| is_el(*n, A_NS, "font") && n.attribute("script") == Some(script))?
+            .attribute("typeface")
+            .filter(|s| !s.is_empty())
+    }
+}
+
+fn parse_theme<'a>(
+    entries: &'a Entries,
+    part: &str,
+    id: u32,
+) -> Result<PackageTheme<'a>, EditError> {
+    let xml = part_text(entries, part).map_err(integrity_reason)?;
+    let doc = parse_xml(part, xml).map_err(integrity_reason)?;
     let root = doc.root_element();
+    if !is_el(root, A_NS, "theme") {
+        return Err(invalid_edit(format!("{part}: invalid theme root")));
+    }
     let name = root
         .attribute("name")
         .filter(|value| {
@@ -631,7 +788,7 @@ fn parse_theme(entries: &Entries, part: &str, id: u32) -> Result<Theme, EditErro
         let color = parse_color_element(slot_element, &ColorMap::default())?.ok_or_else(|| {
             invalid_edit(format!("{part}: color slot {} is empty", slot.as_str()))
         })?;
-        let crate::master_theme::ColorSource::Rgb(rgb) = color.source else {
+        let ColorSource::Rgb(rgb) = color.source else {
             return Err(invalid_edit(format!(
                 "{part}: color slot {} is not a literal RGB color",
                 slot.as_str()
@@ -651,45 +808,171 @@ fn parse_theme(entries: &Entries, part: &str, id: u32) -> Result<Theme, EditErro
         .ok_or_else(|| invalid_edit(format!("{part}: missing a:majorFont")))?;
     let minor_font = child(font_scheme_element, A_NS, "minorFont")
         .ok_or_else(|| invalid_edit(format!("{part}: missing a:minorFont")))?;
-    Ok(Theme::new(
+    let model = Theme::new(
         ThemeId(id),
         name,
         ColorScheme::from_array(slots),
         FontScheme::new(parse_font_set(major_font), parse_font_set(minor_font)),
-    ))
+    );
+    Ok(PackageTheme { model, xml: doc })
 }
 
-fn parse_default_text_style(
-    element: Option<Node<'_, '_>>,
-    color_map: &ColorMap,
+#[derive(Default)]
+struct PartStyles {
+    shapes: Vec<ParsedPlaceholderShape>,
+    defaults: BTreeMap<TextStyleSlot, TextLevels>,
+}
+
+impl PartStyles {
+    fn parse(root: Node<'_, '_>, part: &str, map: &ColorMap<'_>) -> Result<Self, EditError> {
+        let shapes = parse_placeholder_shapes(root, part, map)?;
+        let mut defaults = BTreeMap::new();
+        if let Some(tx) = child(root, PM_NS, "txStyles") {
+            for slot in TextStyleSlot::ALL {
+                let list = child(tx, PM_NS, &format!("{}Style", slot.as_str()));
+                defaults.insert(slot, TextLevels::parse(list, map)?);
+            }
+        }
+        Ok(Self { shapes, defaults })
+    }
+
+    fn first_level(&self) -> DefaultTextStyles {
+        let mut result = DefaultTextStyles::new();
+        for (slot, styles) in &self.defaults {
+            *result.get_mut(*slot) = styles.at(0);
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StyleChain<'a> {
+    layout: Option<&'a PartStyles>,
+    master: Option<&'a PartStyles>,
+}
+
+struct BoundStyles<'a> {
+    layout: Option<&'a ParsedPlaceholderShape>,
+    master: Option<&'a ParsedPlaceholderShape>,
+    defaults: Option<&'a TextLevels>,
+    slot: TextStyleSlot,
+}
+
+impl<'a> StyleChain<'a> {
+    fn bind(self, binding: Option<PlaceholderRef>) -> BoundStyles<'a> {
+        let idx = binding.and_then(|ph| ph.idx).unwrap_or(0);
+        let kind = binding.and_then(|ph| ph.kind);
+        let layout = binding.and(self.layout).and_then(|part| {
+            part.shapes.iter().find(|p| {
+                p.idx == idx && kind.is_none_or(|k| placeholder_kinds_compatible(p.kind, k))
+            })
+        });
+        let role = layout.map(|p| p.kind).or(kind);
+        let slot = role
+            .map(TextStyleSlot::for_placeholder)
+            .unwrap_or(TextStyleSlot::Other);
+        let master = binding.and(self.master).and_then(|part| {
+            part.shapes
+                .iter()
+                .find(|p| {
+                    p.idx == idx && role.is_none_or(|k| placeholder_kinds_compatible(p.kind, k))
+                })
+                .or_else(|| {
+                    let kind = role?;
+                    let mut matches = part.shapes.iter().filter(|p| p.kind == kind);
+                    let first = matches.next()?;
+                    (!kind.is_content() || matches.next().is_none()).then_some(first)
+                })
+        });
+        BoundStyles {
+            layout,
+            master,
+            slot,
+            defaults: self.master.and_then(|part| part.defaults.get(&slot)),
+        }
+    }
+}
+
+impl BoundStyles<'_> {
+    fn inherited(&self, level: usize) -> TextStyle {
+        let mut result = TextStyle::new();
+        for styles in [
+            self.layout.map(|p| &p.styles),
+            self.master.map(|p| &p.styles),
+            self.defaults,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            inherit(&mut result, &styles.at(level));
+        }
+        result
+    }
+
+    fn font_role(&self) -> FontRole {
+        if self.slot == TextStyleSlot::Title {
+            FontRole::Major
+        } else {
+            FontRole::Minor
+        }
+    }
+}
+
+fn east_asian_script(lang: &str) -> Option<&'static str> {
+    let tag = lang.to_ascii_lowercase();
+    let mut parts = tag.split('-');
+    match parts.next()? {
+        "ja" => Some("Jpan"),
+        "ko" => Some("Hang"),
+        "zh" => match parts.next()? {
+            "hans" | "cn" | "sg" | "my" => Some("Hans"),
+            "hant" | "tw" | "hk" | "mo" => Some("Hant"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn paragraph_style(
+    body: Node<'_, '_>,
+    paragraph: Node<'_, '_>,
+    map: &ColorMap<'_>,
+    bound: &BoundStyles<'_>,
 ) -> Result<TextStyle, EditError> {
-    let Some(element) = element else {
-        return Ok(TextStyle::new());
-    };
-    let Some(level) = child(element, A_NS, "lvl1pPr") else {
-        return Ok(TextStyle::new());
-    };
-    let Some(def_rpr) = child(level, A_NS, "defRPr") else {
-        return Ok(TextStyle::new());
-    };
-    parse_text_style_from_rpr(def_rpr, color_map)
-}
-
-fn parse_master_default_styles(
-    xml: &str,
-    part: &str,
-    color_map: &ColorMap,
-) -> Result<DefaultTextStyles, EditError> {
-    let doc = parse_xml(part, xml).map_err(integrity_reason)?;
-    let root = doc.root_element();
-    let Some(tx_styles) = child(root, PM_NS, "txStyles") else {
-        return Ok(DefaultTextStyles::new());
-    };
-    Ok(DefaultTextStyles {
-        title: parse_default_text_style(child(tx_styles, PM_NS, "titleStyle"), color_map)?,
-        body: parse_default_text_style(child(tx_styles, PM_NS, "bodyStyle"), color_map)?,
-        other: parse_default_text_style(child(tx_styles, PM_NS, "otherStyle"), color_map)?,
-    })
+    let level = paragraph_level(paragraph)?;
+    let run = child(paragraph, A_NS, "r").and_then(|r| child(r, A_NS, "rPr"));
+    let default = child(paragraph, A_NS, "pPr").and_then(|p| child(p, A_NS, "defRPr"));
+    let mut style = TextStyle::new();
+    for rpr in [run, default].into_iter().flatten() {
+        inherit(&mut style, &parse_text_style_from_rpr(rpr, map)?);
+    }
+    let list = TextLevels::parse(child(body, A_NS, "lstStyle"), map)?;
+    inherit(&mut style, &list.at(level));
+    // The public model stores one default per role. Keep its normal cascade
+    // for level one and project the selected deeper level for this element.
+    if level != 0 {
+        inherit(&mut style, &bound.inherited(level));
+    }
+    let script = [run, default]
+        .into_iter()
+        .flatten()
+        .find_map(|rpr| rpr.attribute("lang"))
+        .and_then(east_asian_script);
+    if let (Some(theme), Some(script)) = (map.theme, script) {
+        let inherited = bound.inherited(level);
+        let role = style
+            .font_for_script(FontScript::EastAsian)
+            .or_else(|| inherited.font_for_script(FontScript::EastAsian));
+        let role = match role {
+            Some(FontChoice::Named(_)) => return Ok(style),
+            Some(FontChoice::Theme(role)) => *role,
+            None => bound.font_role(),
+        };
+        if let Some(family) = theme.supplemental_font(role, script) {
+            style.font_overrides.east_asian = Some(FontChoice::named(family));
+        }
+    }
+    Ok(style)
 }
 
 struct MasterDraft {
@@ -707,13 +990,19 @@ struct ChromeRekey {
 #[cfg(test)]
 fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, EditError> {
     let doc = parse_xml(part, xml).map_err(integrity_reason)?;
-    parse_slide_elements_from_root(doc.root_element(), part, &ColorMap::default())
+    parse_slide_elements_from_root(
+        doc.root_element(),
+        part,
+        &ColorMap::default(),
+        StyleChain::default(),
+    )
 }
 
 fn parse_slide_elements_from_root(
     root: Node<'_, '_>,
     part: &str,
-    color_map: &ColorMap,
+    color_map: &ColorMap<'_>,
+    chain: StyleChain<'_>,
 ) -> Result<Vec<SlideElement>, EditError> {
     let Some(sp_tree) = child(root, PM_NS, "cSld").and_then(|c| child(c, PM_NS, "spTree")) else {
         return Ok(Vec::new());
@@ -755,10 +1044,10 @@ fn parse_slide_elements_from_root(
             };
         let geometry = parse_geometry_from_shape(candidate)?;
         let text_style = child(candidate, PM_NS, "txBody")
-            .and_then(|body| child(body, A_NS, "p"))
-            .and_then(|paragraph| child(paragraph, A_NS, "r"))
-            .and_then(|run| child(run, A_NS, "rPr"))
-            .map(|rpr| parse_text_style_from_rpr(rpr, color_map))
+            .and_then(|body| child(body, A_NS, "p").map(|paragraph| (body, paragraph)))
+            .map(|(body, paragraph)| {
+                paragraph_style(body, paragraph, color_map, &chain.bind(placeholder))
+            })
             .transpose()?
             .unwrap_or_default();
         let mut element = SlideElement::new(ObjectId(id), name);
@@ -801,19 +1090,23 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
     }
 
     let mut engine = InheritanceEngine::new();
+    let mut themes = BTreeMap::new();
     for part in &theme_parts {
         let Some(id) = part_number(part, "ppt/theme/theme", ".xml") else {
             continue;
         };
         let theme = parse_theme(entries, part, id)?;
         engine
-            .insert_theme(theme)
+            .insert_theme(theme.model.clone())
             .map_err(|diagnostic| invalid_edit(diagnostic.to_string()))?;
+        themes.insert(ThemeId(id), theme);
     }
 
+    let mut master_styles = BTreeMap::new();
+    let mut layout_styles = BTreeMap::new();
     let mut master_drafts: Vec<MasterDraft> = Vec::new();
-    let mut master_color_maps: BTreeMap<MasterId, ColorMap> = BTreeMap::new();
-    let mut layout_color_maps: BTreeMap<LayoutId, ColorMap> = BTreeMap::new();
+    let mut master_color_maps = BTreeMap::new();
+    let mut layout_color_maps = BTreeMap::new();
     let mut layout_drafts: Vec<SlideLayout> = Vec::new();
     let mut chrome_rekeys: Vec<ChromeRekey> = Vec::new();
     let mut synthetic_ids_by_layout: BTreeMap<LayoutId, BTreeSet<u32>> = BTreeMap::new();
@@ -842,17 +1135,17 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             .and_then(|c_sld| c_sld.attribute("name"))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Master {id}"));
-        let color_map = ColorMap::from_master(root);
+        let mut color_map = ColorMap::from_master(root);
+        color_map.theme = themes.get(&ThemeId(theme_id));
         master_color_maps.insert(MasterId(id), color_map);
         let background = parse_background(root, &color_map)?;
-        let parsed_placeholders = parse_placeholder_shapes(&xml, part, &color_map)?;
-        let default_text_styles = parse_master_default_styles(&xml, part, &color_map)?;
+        let styles = PartStyles::parse(root, part, &color_map)?;
         let mut master = SlideMaster::new(MasterId(id), name, ThemeId(theme_id))
-            .with_default_text_styles(default_text_styles);
+            .with_default_text_styles(styles.first_level());
         if let Some(background) = background {
             master = master.with_background(background);
         }
-        for placeholder in parsed_placeholders {
+        for placeholder in &styles.shapes {
             master = master.with_placeholder(
                 MasterPlaceholder::new(
                     PlaceholderId(placeholder.idx),
@@ -861,9 +1154,10 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         Geometry::new(0, 0, state.slide_width, state.slide_height)
                     }),
                 )
-                .with_text_style(placeholder.text_style),
+                .with_text_style(placeholder.styles.at(0)),
             );
         }
+        master_styles.insert(master.id, styles);
         master_drafts.push(MasterDraft {
             id: MasterId(id),
             master,
@@ -909,21 +1203,22 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         if let Some(background) = background {
             layout = layout.with_background(background);
         }
-        let parsed_placeholders = parse_placeholder_shapes(&xml, part, &color_map)?;
-        for placeholder in parsed_placeholders {
+        let styles = PartStyles::parse(root, part, &color_map)?;
+        for placeholder in &styles.shapes {
             let mut layout_placeholder =
                 LayoutPlaceholder::new(PlaceholderId(placeholder.idx), placeholder.kind)
-                    .with_text_style(placeholder.text_style);
+                    .with_text_style(placeholder.styles.at(0));
             if let Some(geometry) = placeholder.geometry {
                 layout_placeholder = layout_placeholder.with_geometry(geometry);
             }
             layout = layout.with_placeholder(layout_placeholder);
         }
+        layout_styles.insert(layout.id, styles);
         layout_drafts.push(layout);
     }
 
     // Reconcile layout placeholders with their master. Content roles bind by
-    // idx and compatible family (title vs body); missing master content
+    // idx and compatible family, then by unique exact role. Missing content
     // placeholders are synthesized at each idx with an empty text style and
     // default slide-bounds geometry so no sibling layout's local overrides leak
     // across layouts, while genuinely incompatible roles are left for the
@@ -968,14 +1263,25 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         placeholder.kind = canonical.kind;
                     }
                 } else {
-                    final_master.insert(
-                        idx,
-                        MasterPlaceholder::new(
+                    // Search only real master shapes. A previously generated
+                    // alias must not make a unique role ambiguous.
+                    let mut matches = original.iter().filter(|p| p.kind == placeholder.kind);
+                    let bound = match (matches.next(), matches.next()) {
+                        (Some(template), None) => MasterPlaceholder {
+                            id: placeholder.id,
+                            ..template.clone()
+                        },
+                        (None, _) => MasterPlaceholder::new(
                             placeholder.id,
                             placeholder.kind,
                             Geometry::new(0, 0, state.slide_width, state.slide_height),
                         ),
-                    );
+                        _ => return Err(invalid_edit(format!(
+                            "ambiguous-placeholder: master {} has multiple {} placeholders for idx {idx}",
+                            draft.id, placeholder.kind.as_str()
+                        ))),
+                    };
+                    final_master.insert(idx, bound);
                 }
             }
         }
@@ -1190,8 +1496,14 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             .unwrap_or_default()
             .with_override(slide_root);
         let background = parse_background(slide_root, &color_map)?;
+        let chain = StyleChain {
+            layout: layout_styles.get(&layout_key),
+            master: engine
+                .layout(layout_key)
+                .and_then(|layout| master_styles.get(&layout.master)),
+        };
         let mut elements =
-            parse_slide_elements_from_root(slide_root, &slide_state.part, &color_map)?;
+            parse_slide_elements_from_root(slide_root, &slide_state.part, &color_map, chain)?;
         for element in &mut elements {
             let element_id = element.id;
             let Some(reference) = element.placeholder.as_mut() else {
@@ -1309,21 +1621,7 @@ fn collect_slide_raw_placeholder_ids(entries: &Entries, slides: &[SlideState]) -
         let Ok(doc) = parse_xml(&slide_state.part, xml) else {
             continue;
         };
-        let root = doc.root_element();
-        let Some(sp_tree) = child(root, PM_NS, "cSld").and_then(|c| child(c, PM_NS, "spTree"))
-        else {
-            continue;
-        };
-        for candidate in element_children(sp_tree) {
-            if !is_el(candidate, PM_NS, "sp") {
-                continue;
-            }
-            let Some(ph) = child(candidate, PM_NS, "nvSpPr")
-                .and_then(|nv| child(nv, PM_NS, "nvPr"))
-                .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
-            else {
-                continue;
-            };
+        for (_, ph) in placeholder_nodes(doc.root_element()) {
             if let Ok(idx) = parse_placeholder_idx(ph, &slide_state.part) {
                 ids.insert(idx);
             }
@@ -1339,22 +1637,6 @@ fn ensure_unique_layout_placeholder_ids(layout: &SlideLayout) -> Result<(), Edit
             return Err(invalid_edit(format!(
                 "layout {} defines duplicate placeholder id {}",
                 layout.id, placeholder.id
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn ensure_unique_raw_layout_placeholder_ids(
-    layout_part: &str,
-    placeholders: &[ParsedPlaceholderShape],
-) -> Result<(), EditError> {
-    let mut seen = BTreeSet::new();
-    for placeholder in placeholders {
-        if !seen.insert(placeholder.idx) {
-            return Err(invalid_edit(format!(
-                "layout {layout_part} defines duplicate placeholder id {}",
-                PlaceholderId(placeholder.idx)
             )));
         }
     }
@@ -1385,7 +1667,14 @@ pub(crate) fn set_theme_color(
         .ok_or_else(|| invalid_edit(format!("{theme_part}: missing a:clrScheme")))?;
     let slot_element = child(clr_scheme, A_NS, slot.as_str())
         .ok_or_else(|| invalid_edit(format!("{theme_part}: missing color slot {slot}")))?;
-    let replacement = format!("<a:srgbClr val=\"{}\"/>", color.to_hex());
+    // The slot's own prefix (including the default namespace) is known to
+    // resolve to DrawingML here, even when a producer has rebound "a".
+    let name = crate::ooxml::qname_of(&xml[slot_element.range()])
+        .ok_or_else(|| invalid_edit(format!("{theme_part}: malformed color slot")))?;
+    let prefix = name
+        .strip_suffix(slot.as_str())
+        .ok_or_else(|| invalid_edit(format!("{theme_part}: unexpected color slot name")))?;
+    let replacement = format!("<{prefix}srgbClr val=\"{}\"/>", color.to_hex());
     let updated = replace_element_inner(&xml, slot_element.range(), &replacement)
         .ok_or_else(|| invalid_edit(format!("{theme_part}: could not rewrite slot {slot}")))?;
     if updated == xml {
@@ -1598,7 +1887,7 @@ fn slide_binding_matches(
 
 enum PlaceholderRewrite {
     RebindIndex(u32),
-    Unbind { geometry: Geometry },
+    Unbind(PlaceholderRef),
 }
 
 fn find_slide_shape_node<'a, 'input>(
@@ -1774,11 +2063,157 @@ fn complete_xfrm_inner(
     }
 }
 
+// Insert the inherited defaults below the runs. A run's own properties
+// (including explicit false values) therefore continue to win independently.
+fn materialize_defaults(
+    xml: &str,
+    paragraph: Node<'_, '_>,
+    mut style: TextStyle,
+    role: FontRole,
+    theme: &PackageTheme<'_>,
+) -> Result<String, EditError> {
+    let props = child(paragraph, A_NS, "pPr");
+    let defaults = props.and_then(|node| child(node, A_NS, "defRPr"));
+    let parent = defaults.or(props).unwrap_or(paragraph);
+    let ns = if parent.lookup_namespace_uri(Some("a")) == Some(A_NS) {
+        String::new()
+    } else {
+        format!(r#" xmlns:a="{A_NS}""#)
+    };
+    let mut attrs = String::new();
+    for (key, value) in [
+        ("sz", style.size_hundredths_pt),
+        ("b", Some(u32::from(style.bold.unwrap_or(false)))),
+        ("i", Some(u32::from(style.italic.unwrap_or(false)))),
+    ] {
+        if let Some(value) = value {
+            if defaults.is_none_or(|node| !node.has_attribute(key)) {
+                attrs.push_str(&format!(r#" {key}="{value}""#));
+            }
+        }
+    }
+    let mut added = Vec::new();
+    let color = style
+        .color
+        .take()
+        .unwrap_or_else(|| ColorRef::scheme(ThemeColorSlot::Dk1));
+    let color = theme
+        .model
+        .resolve_color(&color)
+        .map_err(|e| invalid_edit(e.to_string()))?;
+    let alpha = if color.is_opaque() {
+        String::new()
+    } else {
+        let val = (u32::from(color.alpha) * 100_000 + 127) / 255;
+        format!(r#"<a:alpha val="{val}"/>"#)
+    };
+    added.push((
+        1,
+        format!(
+            r#"<a:solidFill{ns}><a:srgbClr val="{}">{alpha}</a:srgbClr></a:solidFill>"#,
+            color.to_hex_rgb()
+        ),
+    ));
+    let script = paragraph
+        .children()
+        .find_map(|run| child(run, A_NS, "rPr").and_then(|r| r.attribute("lang")))
+        .or_else(|| defaults.and_then(|r| r.attribute("lang")))
+        .and_then(east_asian_script);
+    for (position, tag, font_script) in [
+        (3, "latin", FontScript::Latin),
+        (4, "ea", FontScript::EastAsian),
+        (5, "cs", FontScript::ComplexScript),
+    ] {
+        let family = match style.font_for_script(font_script) {
+            Some(FontChoice::Named(name)) => name.as_str(),
+            choice => {
+                let role = match choice {
+                    Some(FontChoice::Theme(role)) => *role,
+                    _ => role,
+                };
+                let supplemental = if font_script == FontScript::EastAsian {
+                    script.and_then(|s| theme.supplemental_font(role, s))
+                } else {
+                    None
+                };
+                supplemental.unwrap_or_else(|| theme.model.font_scheme.family(role, font_script))
+            }
+        };
+        let family = escape_family(family)?;
+        added.push((position, format!(r#"<a:{tag}{ns} typeface="{family}"/>"#)));
+    }
+
+    // Keep existing children verbatim and insert only missing properties in
+    // CT_TextCharacterProperties order, including around effects and links.
+    let mut inner = String::new();
+    let mut added = added.into_iter().peekable();
+    if let Some(node) = defaults {
+        for item in node.children() {
+            if !item.is_element() || item.tag_name().namespace() != Some(A_NS) {
+                inner.push_str(&xml[item.range()]);
+                continue;
+            }
+            let position = match item.tag_name().name() {
+                "ln" => 0,
+                "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill" => 1,
+                "effectLst" | "effectDag" | "highlight" | "uLnTx" | "uLn" | "uFillTx" | "uFill" => {
+                    2
+                }
+                "latin" => 3,
+                "ea" => 4,
+                "cs" => 5,
+                _ => 6,
+            };
+            while let Some((rank, markup)) = added.next_if(|(rank, _)| *rank <= position) {
+                if rank != position {
+                    inner.push_str(&markup);
+                }
+            }
+            inner.push_str(&xml[item.range()]);
+        }
+    }
+    for (_, markup) in added {
+        inner.push_str(&markup);
+    }
+    let malformed = || invalid_edit("cannot write paragraph defaults");
+    let range = paragraph.range();
+    let raw = &xml[range.clone()];
+    let relative = |node: Node<'_, '_>| {
+        let r = node.range();
+        (r.start - range.start)..(r.end - range.start)
+    };
+    if let Some(node) = defaults {
+        let r = relative(node);
+        let mut updated = replace_element_inner(raw, r.clone(), &inner).ok_or_else(malformed)?;
+        if !attrs.is_empty() {
+            updated = insert_attr(&updated, r.start..updated.len(), attrs.trim())
+                .ok_or_else(malformed)?;
+        }
+        return Ok(updated);
+    }
+    let markup = format!("<a:defRPr{ns}{attrs}>{inner}</a:defRPr>");
+    if let Some(props) = props {
+        if let Some(ext) = child(props, A_NS, "extLst") {
+            let at = relative(ext).start;
+            return splice(raw, at, at, &markup).ok_or_else(malformed);
+        }
+        return append_child_markup(raw, relative(props), &markup).ok_or_else(malformed);
+    }
+    let markup = format!("<a:pPr{ns}>{markup}</a:pPr>");
+    if let Some(first) = paragraph.children().find(Node::is_element) {
+        let at = relative(first).start;
+        return splice(raw, at, at, &markup).ok_or_else(malformed);
+    }
+    replace_element_inner(raw, 0..raw.len(), &markup).ok_or_else(malformed)
+}
+
 fn unbind_shape_placeholder(
     slide_part: &str,
     slide_xml: &str,
     shape_id: u32,
     geometry: Geometry,
+    styles: &BoundStyles<'_>,
+    map: &ColorMap<'_>,
 ) -> Result<String, EditError> {
     let doc = parse_xml(slide_part, slide_xml).map_err(integrity_reason)?;
     let root = doc.root_element();
@@ -1791,83 +2226,59 @@ fn unbind_shape_placeholder(
         .and_then(|nv| child(nv, PM_NS, "nvPr"))
         .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
         .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} has no p:ph")))?;
+    let theme = map
+        .theme
+        .ok_or_else(|| invalid_edit("missing previous theme"))?;
     let range = ph.range();
-    let removed = splice(slide_xml, range.start, range.end, "")
-        .ok_or_else(|| invalid_edit(format!("{slide_part}: could not remove p:ph")))?;
-    ensure_slide_shape_geometry(slide_part, &removed, shape_id, geometry)
+    let Some(body) = child(shape, PM_NS, "txBody") else {
+        let removed = splice(slide_xml, range.start, range.end, "")
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: could not remove p:ph")))?;
+        return ensure_slide_shape_geometry(slide_part, &removed, shape_id, geometry);
+    };
+    if range.end > body.range().start {
+        return Err(invalid_edit("placeholder follows text body"));
+    }
+    let list = TextLevels::parse(child(body, A_NS, "lstStyle"), map)?;
+    let mut updated = slide_xml[..range.start].to_owned();
+    let mut cursor = range.end;
+    for paragraph in body.children().filter(|n| is_el(*n, A_NS, "p")) {
+        let level = paragraph_level(paragraph)?;
+        let mut style = list.at(level);
+        inherit(&mut style, &styles.inherited(level));
+        if level != 0 {
+            // Match the engine's fallback for sparse deeper-level styles.
+            inherit(&mut style, &styles.inherited(0));
+        }
+        updated.push_str(&slide_xml[cursor..paragraph.range().start]);
+        updated.push_str(&materialize_defaults(
+            slide_xml,
+            paragraph,
+            style,
+            styles.font_role(),
+            theme,
+        )?);
+        if updated.len() > crate::ooxml::MAX_XML_BYTES {
+            return Err(invalid_edit("unbound slide exceeds XML size limit"));
+        }
+        cursor = paragraph.range().end;
+    }
+    updated.push_str(&slide_xml[cursor..]);
+    ensure_slide_shape_geometry(slide_part, &updated, shape_id, geometry)
 }
 
-fn placeholder_kind_for_idx(
-    entries: &Entries,
-    part: Option<&str>,
-    idx: u32,
-) -> Result<Option<PlaceholderKind>, EditError> {
-    let Some(part) = part else {
-        return Ok(None);
-    };
-    if !entries.contains_key(part) {
-        return Ok(None);
-    }
-    let xml = part_text(entries, part)
-        .map_err(integrity_reason)?
-        .to_owned();
-    let shapes = parse_placeholder_shapes(&xml, part, &ColorMap::default())?;
-    Ok(shapes
+fn related_part(entries: &Entries, part: &str, kind: &str) -> Result<String, EditError> {
+    parse_rels(entries, &rels_part_for(part)?, part)?
         .into_iter()
-        .find(|placeholder| placeholder.idx == idx)
-        .map(|placeholder| placeholder.kind))
+        .find(|rel| rel.kind == kind)
+        .map(|rel| rel.resolved)
+        .ok_or_else(|| invalid_edit(format!("{part}: missing relationship {kind}")))
 }
 
-fn placeholder_geometry_for_kind(
-    entries: &Entries,
-    part: Option<&str>,
-    kind: PlaceholderKind,
-) -> Result<Option<Geometry>, EditError> {
-    let Some(part) = part else {
-        return Ok(None);
-    };
-    if !entries.contains_key(part) {
-        return Ok(None);
-    }
-    let xml = part_text(entries, part)
-        .map_err(integrity_reason)?
-        .to_owned();
-    let shapes = parse_placeholder_shapes(&xml, part, &ColorMap::default())?;
-    Ok(shapes
-        .iter()
-        .find(|placeholder| placeholder.kind == kind && placeholder.geometry.is_some())
-        .or_else(|| {
-            shapes.iter().find(|placeholder| {
-                placeholder_kinds_compatible(placeholder.kind, kind)
-                    && placeholder.geometry.is_some()
-            })
-        })
-        .and_then(|placeholder| placeholder.geometry))
-}
-
-fn placeholder_geometry_for_binding(
-    entries: &Entries,
-    part: Option<&str>,
-    idx: u32,
-    kind: Option<PlaceholderKind>,
-) -> Result<Option<Geometry>, EditError> {
-    let Some(part) = part else {
-        return Ok(None);
-    };
-    if !entries.contains_key(part) {
-        return Ok(None);
-    }
-    let xml = part_text(entries, part)
-        .map_err(integrity_reason)?
-        .to_owned();
-    let shapes = parse_placeholder_shapes(&xml, part, &ColorMap::default())?;
-    Ok(shapes
-        .into_iter()
-        .find(|placeholder| {
-            placeholder.idx == idx
-                && kind.is_none_or(|kind| placeholder_kinds_compatible(placeholder.kind, kind))
-        })
-        .and_then(|placeholder| placeholder.geometry))
+fn part_document<'a>(
+    entries: &'a Entries,
+    part: &str,
+) -> Result<roxmltree::Document<'a>, EditError> {
+    parse_xml(part, part_text(entries, part).map_err(integrity_reason)?).map_err(integrity_reason)
 }
 
 /// Reapply a layout to one slide purely through standard OOXML parts:
@@ -1876,8 +2287,8 @@ fn placeholder_geometry_for_binding(
 ///   layout part;
 /// * content placeholders exposed by the target layout and absent from the
 ///   slide are materialized as empty structured `p:sp` placeholder shapes;
-/// * existing slide shapes are preserved byte-for-byte, keeping user text,
-///   local formatting/geometry overrides and compatible placeholder bindings;
+/// * compatible bindings are preserved byte-for-byte. Unbinding materializes
+///   the old text defaults beneath the existing runs and local overrides;
 /// * a slide content placeholder whose effective `idx` collides with an
 ///   incompatible target-layout placeholder kind fails closed as
 ///   `placeholder-kind-mismatch` (matching `inheritance_engine()`), including
@@ -1913,9 +2324,16 @@ pub(crate) fn reapply_layout(
         )));
     }
     let layout_xml = require_part_root(entries, target_layout_part, PM_NS, "sldLayout")?;
-    let raw_layout_placeholders =
-        parse_placeholder_shapes(&layout_xml, target_layout_part, &ColorMap::default())?;
-    ensure_unique_raw_layout_placeholder_ids(target_layout_part, &raw_layout_placeholders)?;
+    let target_doc = parse_xml(target_layout_part, &layout_xml).map_err(integrity_reason)?;
+    let mut seen = BTreeSet::new();
+    for (_, ph) in placeholder_nodes(target_doc.root_element()) {
+        let idx = parse_placeholder_idx(ph, target_layout_part)?;
+        if effective_placeholder_kind(ph).is_some() && !seen.insert(idx) {
+            return Err(invalid_edit(format!(
+                "layout {target_layout_part} defines duplicate placeholder id {idx}"
+            )));
+        }
+    }
     let seeds = slide::layout_text_placeholders(&layout_xml)
         .map_err(|reason| invalid_edit(format!("{target_layout_part}: {}", reason.detail)))?;
     let layout_chrome_seeds: Vec<(PlaceholderKind, u32)> = seeds
@@ -1932,23 +2350,24 @@ pub(crate) fn reapply_layout(
     let rels_xml = part_text(entries, &rels_part)
         .map_err(integrity_reason)?
         .to_owned();
-    let previous_layout_part = parse_rels(entries, &rels_part, &slide.part)?
-        .into_iter()
-        .find(|rel| rel.kind == RT_SLIDE_LAYOUT)
-        .map(|rel| rel.resolved);
-    let previous_master_part = match previous_layout_part.as_deref() {
-        Some(layout_part) if entries.contains_key(layout_part) => {
-            let layout_rels_part = rels_part_for(layout_part)?;
-            if entries.contains_key(&layout_rels_part) {
-                parse_rels(entries, &layout_rels_part, layout_part)?
-                    .into_iter()
-                    .find(|rel| rel.kind == RT_SLIDE_MASTER)
-                    .map(|rel| rel.resolved)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let previous_layout_part = related_part(entries, &slide.part, RT_SLIDE_LAYOUT)?;
+    let previous_master_part = related_part(entries, &previous_layout_part, RT_SLIDE_MASTER)?;
+    let theme_part = related_part(entries, &previous_master_part, RT_THEME)?;
+    let theme_id = part_number(&theme_part, "ppt/theme/theme", ".xml")
+        .ok_or_else(|| invalid_edit("unexpected theme target"))?;
+    let theme = parse_theme(entries, &theme_part, theme_id)?;
+    let master_doc = part_document(entries, &previous_master_part)?;
+    let layout_doc = part_document(entries, &previous_layout_part)?;
+    let slide_doc = part_document(entries, &slide.part)?;
+    let mut map = ColorMap::from_master(master_doc.root_element());
+    map.theme = Some(&theme);
+    let master = PartStyles::parse(master_doc.root_element(), &previous_master_part, &map)?;
+    let map = map.with_override(layout_doc.root_element());
+    let layout = PartStyles::parse(layout_doc.root_element(), &previous_layout_part, &map)?;
+    let map = map.with_override(slide_doc.root_element());
+    let chain = StyleChain {
+        layout: Some(&layout),
+        master: Some(&master),
     };
     let state = parse_state(entries).map_err(integrity_reason)?;
     let slide_bounds = Geometry::new(0, 0, state.slide_width, state.slide_height);
@@ -1964,83 +2383,12 @@ pub(crate) fn reapply_layout(
             .filter(|seed| seed.idx.unwrap_or(0) == binding_idx)
             .map(|seed| seed.effective_kind())
             .collect();
-        let Some(binding_kind) = binding.kind else {
-            // An omitted slide `type` inherits the matched layout placeholder
-            // role at this `idx`. When no such target placeholder exists there
-            // is nothing to inherit; resolve geometry from the previous layout
-            // by `idx` alone, then fall back to the previous master before
-            // slide bounds so inherited title or chrome placeholders keep
-            // their geometry when unbound.
+        let Some(binding_kind) = binding.kind.filter(|k| !k.is_content()) else {
             if seeds_at_idx.is_empty() {
-                let mut geometry = placeholder_geometry_for_binding(
-                    entries,
-                    previous_layout_part.as_deref(),
-                    binding_idx,
-                    None,
-                )?;
-                if geometry.is_none() {
-                    let effective_kind = placeholder_kind_for_idx(
-                        entries,
-                        previous_layout_part.as_deref(),
-                        binding_idx,
-                    )?;
-                    geometry = placeholder_geometry_for_binding(
-                        entries,
-                        previous_master_part.as_deref(),
-                        binding_idx,
-                        effective_kind,
-                    )?;
-                    if geometry.is_none() {
-                        if let Some(kind) = effective_kind {
-                            geometry = placeholder_geometry_for_kind(
-                                entries,
-                                previous_master_part.as_deref(),
-                                kind,
-                            )?;
-                        }
-                    }
-                }
-                rewrites.insert(
-                    shape.id,
-                    PlaceholderRewrite::Unbind {
-                        geometry: geometry.unwrap_or(slide_bounds),
-                    },
-                );
+                rewrites.insert(shape.id, PlaceholderRewrite::Unbind(binding));
             }
             continue;
         };
-        if binding_kind.is_content() {
-            if seeds_at_idx.is_empty() {
-                let mut geometry = placeholder_geometry_for_binding(
-                    entries,
-                    previous_layout_part.as_deref(),
-                    binding_idx,
-                    Some(binding_kind),
-                )?;
-                if geometry.is_none() {
-                    geometry = placeholder_geometry_for_binding(
-                        entries,
-                        previous_master_part.as_deref(),
-                        binding_idx,
-                        Some(binding_kind),
-                    )?;
-                }
-                if geometry.is_none() {
-                    geometry = placeholder_geometry_for_kind(
-                        entries,
-                        previous_master_part.as_deref(),
-                        binding_kind,
-                    )?;
-                }
-                rewrites.insert(
-                    shape.id,
-                    PlaceholderRewrite::Unbind {
-                        geometry: geometry.unwrap_or(slide_bounds),
-                    },
-                );
-            }
-            continue;
-        }
         if seeds_at_idx
             .iter()
             .any(|kind| placeholder_kinds_compatible(binding_kind, *kind))
@@ -2065,49 +2413,20 @@ pub(crate) fn reapply_layout(
                 claimed_chrome_targets.insert(target_idx);
                 PlaceholderRewrite::RebindIndex(target_idx)
             }
-            None => {
-                let mut geometry = placeholder_geometry_for_binding(
-                    entries,
-                    previous_layout_part.as_deref(),
-                    binding_idx,
-                    Some(binding_kind),
-                )?;
-                if geometry.is_none() {
-                    geometry = placeholder_geometry_for_binding(
-                        entries,
-                        previous_master_part.as_deref(),
-                        binding_idx,
-                        Some(binding_kind),
-                    )?;
-                }
-                if geometry.is_none() {
-                    geometry = placeholder_geometry_for_kind(
-                        entries,
-                        previous_master_part.as_deref(),
-                        binding_kind,
-                    )?;
-                }
-                if geometry.is_none() {
-                    geometry = placeholder_geometry_for_kind(
-                        entries,
-                        previous_layout_part.as_deref(),
-                        binding_kind,
-                    )?;
-                }
-                PlaceholderRewrite::Unbind {
-                    geometry: geometry.unwrap_or(slide_bounds),
-                }
-            }
+            None => PlaceholderRewrite::Unbind(binding),
         };
         rewrites.insert(shape.id, rewrite);
     }
-    let mut next_id = parsed
-        .shapes
-        .iter()
-        .map(|shape| shape.id)
-        .max()
-        .unwrap_or(1)
-        .saturating_add(1);
+    // ParsedSlide omits the root group, which shares the drawing id space.
+    let used_ids: BTreeSet<u32> = slide_doc
+        .descendants()
+        .filter(|node| is_el(*node, PM_NS, "cNvPr"))
+        .filter_map(|node| node.attribute("id")?.parse().ok())
+        .collect();
+    let first = used_ids.last().copied().unwrap_or(1).saturating_add(1);
+    let mut available = (first..=2_147_483_647)
+        .chain(2..first.min(2_147_483_648))
+        .filter(|id| !used_ids.contains(id));
     let mut new_shapes: Vec<String> = Vec::new();
     for seed in &seeds {
         let kind = seed.effective_kind();
@@ -2139,11 +2458,7 @@ pub(crate) fn reapply_layout(
         if !kind.is_content() || present {
             continue;
         }
-        if next_id == 0 || next_id > 2_147_483_647 {
-            return Err(EditError::SlideIdSpaceExhausted);
-        }
-        let id = next_id;
-        next_id = next_id.saturating_add(1);
+        let id = available.next().ok_or(EditError::SlideIdSpaceExhausted)?;
         let name = format!("{} {}", seed.label(), id.saturating_sub(1));
         new_shapes.push(format!(
             "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>",
@@ -2157,8 +2472,39 @@ pub(crate) fn reapply_layout(
             PlaceholderRewrite::RebindIndex(new_idx) => {
                 rewrite_shape_placeholder_idx(&slide.part, &updated_slide, shape_id, new_idx)?
             }
-            PlaceholderRewrite::Unbind { geometry } => {
-                unbind_shape_placeholder(&slide.part, &updated_slide, shape_id, geometry)?
+            PlaceholderRewrite::Unbind(binding) => {
+                let styles = chain.bind(Some(binding));
+                let geometry = styles
+                    .layout
+                    .and_then(|p| p.geometry)
+                    .or_else(|| styles.master.and_then(|p| p.geometry))
+                    .or_else(|| {
+                        // An orphan may have no previous layout binding. Keep
+                        // the geometry fallback within its original family.
+                        let kind = styles.layout.map(|p| p.kind).or(binding.kind)?;
+                        master
+                            .shapes
+                            .iter()
+                            .filter(|p| placeholder_kinds_compatible(p.kind, kind))
+                            .find_map(|p| p.geometry)
+                    })
+                    .or_else(|| {
+                        let kind = binding.kind.filter(|k| !k.is_content())?;
+                        layout
+                            .shapes
+                            .iter()
+                            .filter(|p| p.kind == kind)
+                            .find_map(|p| p.geometry)
+                    })
+                    .unwrap_or(slide_bounds);
+                unbind_shape_placeholder(
+                    &slide.part,
+                    &updated_slide,
+                    shape_id,
+                    geometry,
+                    &styles,
+                    &map,
+                )?
             }
         };
     }
@@ -2250,6 +2596,16 @@ fn rewrite_slide_layout_relationship(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::master_theme::{ResolutionSource, SlideId};
+    use crate::tests::editable;
+    use crate::tests::fixture::{
+        Fixture, CONTENT_TYPES_PART, LAYOUT_PART, MASTER_PART, THEME_PART,
+    };
+
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+    const BLANK: &str = "ppt/slideLayouts/slideLayout2.xml";
+    const FIRST: SlideId = SlideId(256);
+    const BODY: &str = r#"<p:ph type="body" idx="7"/>"#;
 
     const NAMESPACES: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
 
@@ -2264,6 +2620,246 @@ mod tests {
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld {NAMESPACES}><p:cSld><p:spTree>{}</p:spTree></p:cSld></p:sld>",
             shapes.join("")
         )
+    }
+
+    fn one_shape(ph: &str, paragraphs: &str) -> String {
+        let group = r#"<p:nvGrpSpPr><p:cNvPr id="3" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#;
+        let shape = slide_shape(2, ph).replace(
+            "</p:sp>",
+            &format!("<p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp>"),
+        );
+        slide_xml(&[group.to_owned(), shape])
+    }
+
+    fn add_shape(deck: &mut Fixture, part: &str, shape: &str) {
+        deck.replace(part, "</p:spTree>", &format!("{shape}</p:spTree>"));
+    }
+
+    #[test]
+    fn theme_color_round_trips_with_alternate_and_default_namespaces() {
+        for (prefix, declaration) in [
+            ("d:", "xmlns:d"),
+            ("d:", r#"xmlns:a="urn:extension" xmlns:d"#),
+            ("", "xmlns"),
+        ] {
+            let mut deck = Fixture::standard();
+            let xml = deck
+                .text(THEME_PART)
+                .replace("a:", prefix)
+                .replace("xmlns:a=", &format!("{declaration}="));
+            deck.set(THEME_PART, xml);
+            let mut doc = editable(deck.bytes());
+            let color = RgbColor::new(12, 34, 56);
+            doc.set_theme_color(THEME_PART, ThemeColorSlot::Accent1, color)
+                .expect("edit");
+            let reopened = editable(doc.to_bytes().expect("save"));
+            let engine = reopened.inheritance_engine().expect("read edited color");
+            assert_eq!(
+                engine
+                    .theme(ThemeId(1))
+                    .expect("theme")
+                    .color_scheme
+                    .accent1,
+                color
+            );
+        }
+    }
+
+    #[test]
+    fn unique_master_body_inherits_at_layout_index() {
+        let mut deck = Fixture::standard();
+        let master = slide_shape(2, r#"<p:ph type="body" idx="1"/>"#).replace(
+            "<p:spPr/>",
+            r#"<p:spPr><a:xfrm><a:off x="11" y="22"/><a:ext cx="333" cy="444"/></a:xfrm></p:spPr>
+            <p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p/></p:txBody>"#,
+        );
+        add_shape(&mut deck, MASTER_PART, &master);
+        add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+        deck.set(
+            SLIDE,
+            one_shape(BODY, "<a:p><a:r><a:t>Body</a:t></a:r></a:p>"),
+        );
+        let doc = editable(deck.bytes());
+        let body = doc.resolve_slide_element(FIRST, ObjectId(2)).expect("body");
+        assert_eq!(body.placeholder, Some(PlaceholderId(7)));
+        assert_eq!(body.geometry, Geometry::new(11, 22, 333, 444));
+        assert_eq!(body.color.to_hex_rgb(), "112233");
+        assert_eq!(body.color_source, ResolutionSource::MasterPlaceholder);
+        add_shape(
+            &mut deck,
+            MASTER_PART,
+            &slide_shape(3, r#"<p:ph type="body" idx="2"/>"#),
+        );
+        assert!(extract_engine(&deck.entries).is_err());
+    }
+
+    #[test]
+    fn paragraph_depth_and_local_defaults_resolve_per_property() {
+        let mut deck = Fixture::standard();
+        add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+        deck.replace(
+            MASTER_PART,
+            "</p:sldMaster>",
+            r#"<p:txStyles><p:bodyStyle>
+            <a:lvl1pPr><a:defRPr sz="3200"/></a:lvl1pPr>
+            <a:lvl2pPr><a:defRPr sz="2400" b="1"/></a:lvl2pPr>
+            </p:bodyStyle></p:txStyles></p:sldMaster>"#,
+        );
+        deck.set(SLIDE, one_shape(BODY, r#"<a:p><a:pPr lvl="1"><a:defRPr i="1"/></a:pPr><a:r><a:rPr b="0"/><a:t>Indented</a:t></a:r></a:p>"#));
+        let body = editable(deck.bytes())
+            .resolve_slide_element(FIRST, ObjectId(2))
+            .expect("level two");
+        assert_eq!(body.size_hundredths_pt, Some(2400));
+        assert!(body.italic && !body.bold);
+        deck.replace(
+            SLIDE,
+            "<a:lstStyle/>",
+            r#"<a:lstStyle><a:lvl2pPr><a:defRPr sz="2200"/></a:lvl2pPr></a:lstStyle>"#,
+        );
+        let body = editable(deck.bytes())
+            .resolve_slide_element(FIRST, ObjectId(2))
+            .expect("local list");
+        assert_eq!(body.size_hundredths_pt, Some(2200));
+        deck.replace(SLIDE, r#"lvl="1""#, r#"lvl="9""#);
+        assert!(extract_engine(&deck.entries).is_err());
+    }
+
+    #[test]
+    fn unbinding_keeps_inherited_title_style_and_local_runs_on_reopen() {
+        let mut deck = Fixture::standard();
+        deck.set(BLANK, deck.text(LAYOUT_PART));
+        deck.set(
+            "ppt/slideLayouts/_rels/slideLayout2.xml.rels",
+            deck.text("ppt/slideLayouts/_rels/slideLayout1.xml.rels"),
+        );
+        deck.replace(CONTENT_TYPES_PART, "</Types>", r#"<Override PartName="/ppt/slideLayouts/slideLayout2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/></Types>"#);
+        let title = r#"<p:ph type="title"/>"#;
+        let layout = slide_shape(2, title).replace("</p:sp>", r#"<p:txBody><a:bodyPr/><a:lstStyle>
+          <a:lvl1pPr><a:defRPr sz="3600" b="1" i="1"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+          <a:latin typeface="A &amp; B"/></a:defRPr></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>"#);
+        add_shape(&mut deck, LAYOUT_PART, &layout);
+        let local = r#"<a:r><a:rPr b="0" sz="1200"/><a:t>local</a:t></a:r>"#;
+        deck.set(
+            SLIDE,
+            one_shape(
+                title,
+                &format!(
+                    r#"<a:p><a:r><a:t>Heading</a:t></a:r>{local}</a:p>
+            <a:p><a:pPr><a:defRPr i="0"><a:latin typeface="Keep"/></a:defRPr></a:pPr>{local}</a:p>"#
+                ),
+            ),
+        );
+        let mut doc = editable(deck.bytes());
+        doc.reapply_layout(FIRST, BLANK).expect("unbind");
+        let bytes = doc.to_bytes().expect("save");
+        let entries = crate::tests::unzip(&bytes);
+        let xml = part_text(&entries, SLIDE).expect("slide");
+        assert_eq!(xml.matches(local).count(), 2);
+        assert!(xml.contains(r#"<a:latin typeface="Keep"/>"#));
+        let title = editable(bytes)
+            .resolve_slide_element(FIRST, ObjectId(2))
+            .expect("title");
+        assert_eq!(title.placeholder, None);
+        assert_eq!(title.size_hundredths_pt, Some(3600));
+        assert_eq!(title.color.to_hex_rgb(), "FF0000");
+        assert_eq!(title.fonts.latin, "A & B");
+        assert!(title.bold && title.italic);
+    }
+
+    #[test]
+    fn ordered_hsl_operations_and_indexed_background_fills() {
+        for (idx, color, ops, expected) in [
+            (1001, "lt1", r#"<a:lumMod val="50000"/>"#, "808080"),
+            (
+                1001,
+                "dk1",
+                r#"<a:lumOff val="50000"/><a:lumMod val="50000"/>"#,
+                "404040",
+            ),
+            (
+                1001,
+                "dk1",
+                r#"<a:lumMod val="50000"/><a:lumOff val="50000"/>"#,
+                "808080",
+            ),
+            (1001, "accent2", r#"<a:satMod val="0"/>"#, "818181"),
+            (1002, "dk1", "", "808080"),
+            (1003, "lt1", "", "808080"),
+            (1003, "dk1", r#"<a:tint val="50000"/>"#, "404040"),
+        ] {
+            let mut deck = Fixture::standard();
+            deck.replace(
+                MASTER_PART,
+                r#"<p:bgRef idx="1001"><a:schemeClr val="bg1"/>"#,
+                &format!(r#"<p:bgRef idx="{idx}"><a:schemeClr val="{color}">{ops}</a:schemeClr>"#),
+            );
+            let engine = extract_engine(&deck.entries).expect("background");
+            assert_eq!(
+                engine
+                    .resolve_background(FIRST)
+                    .expect("color")
+                    .color
+                    .to_hex_rgb(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_background_index_or_transform_is_rejected() {
+        for replacement in [
+            r#"<p:bgRef idx="1004"><a:schemeClr val="bg1"/>"#,
+            r#"<p:bgRef idx="1001"><a:schemeClr val="bg1"><a:lumMod/></a:schemeClr>"#,
+        ] {
+            let mut deck = Fixture::standard();
+            deck.replace(
+                MASTER_PART,
+                r#"<p:bgRef idx="1001"><a:schemeClr val="bg1"/>"#,
+                replacement,
+            );
+            assert!(matches!(
+                extract_engine(&deck.entries),
+                Err(EditError::InvalidEdit(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_ea_uses_the_run_language_and_font_role() {
+        let mut deck = Fixture::standard();
+        deck.replace(THEME_PART, r#"<a:minorFont><a:latin typeface="Aptos"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/>"#,
+            r#"<a:minorFont><a:latin typeface="Aptos"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Hant" typeface="Ming"/><a:font script="Hans" typeface="Microsoft YaHei"/>"#);
+        add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+        for (lang, family) in [("zh-CN", "Microsoft YaHei"), ("zh-Hant", "Ming")] {
+            deck.set(SLIDE, one_shape(BODY, &format!(r#"<a:p><a:r><a:rPr lang="{lang}"><a:ea typeface="+mn-ea"/></a:rPr><a:t>中文</a:t></a:r></a:p>"#)));
+            let body = editable(deck.bytes())
+                .resolve_slide_element(FIRST, ObjectId(2))
+                .expect("font");
+            assert_eq!(body.fonts.east_asian, family);
+            assert_eq!(body.fonts.latin, "Aptos");
+        }
+    }
+
+    #[test]
+    fn reapply_reserves_root_group_id_and_wraps_at_the_drawing_limit() {
+        for group in [3, 2_147_483_647] {
+            let mut deck = Fixture::standard();
+            add_shape(&mut deck, LAYOUT_PART, &slide_shape(2, BODY));
+            add_shape(
+                &mut deck,
+                LAYOUT_PART,
+                &slide_shape(3, r#"<p:ph type="title"/>"#),
+            );
+            let slide = one_shape(BODY, "<a:p/>").replace(r#"id="3""#, &format!(r#"id="{group}""#));
+            deck.set(SLIDE, slide);
+            let mut doc = editable(deck.bytes());
+            doc.reapply_layout(FIRST, LAYOUT_PART).expect("add title");
+            let snapshot = editable(doc.to_bytes().expect("save")).snapshot();
+            let shapes = &snapshot.slides[0].shapes;
+            assert_eq!(shapes.len(), 2);
+            assert_ne!(shapes[1].id, ObjectId(group));
+            assert_ne!(shapes[1].id, ObjectId(2));
+        }
     }
 
     #[test]
