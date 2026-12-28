@@ -563,6 +563,13 @@ pub(crate) fn inspect(
     })
 }
 
+// roxmltree's bare attribute lookup matches the local name in any namespace.
+// OPC binding attributes must be unqualified, even on prefixed elements.
+fn qualified_binding(node: Node<'_, '_>, names: &[&str]) -> bool {
+    node.attributes()
+        .any(|attr| attr.namespace().is_some() && names.contains(&attr.name()))
+}
+
 pub(crate) fn inspect_content_types(
     document: &XmlDocument<'_>,
     reasons: &mut Vec<ReadOnlyReason>,
@@ -579,6 +586,12 @@ pub(crate) fn inspect_content_types(
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
             continue;
+        }
+        if qualified_binding(child, &["PartName", "ContentType", "Extension"]) {
+            return Err(OpenError::InvalidXml {
+                part: CONTENT_TYPES_PART.into(),
+                detail: "content type attributes must be unqualified".into(),
+            });
         }
         let (part_name, content_type) = match child.tag_name().name() {
             "Override" => (
@@ -689,6 +702,15 @@ fn inspect_relationships(
                 ReadOnlyReason::UnsupportedStructure(format!(
                     "{rels_part}: unexpected relationship element {}",
                     child.tag_name().name()
+                )),
+            );
+            continue;
+        }
+        if qualified_binding(child, &["Id", "Type", "Target", "TargetMode"]) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: relationship attributes must be unqualified"
                 )),
             );
             continue;

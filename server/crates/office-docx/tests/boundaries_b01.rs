@@ -14,12 +14,23 @@ use support::{
 };
 
 fn assert_read_only(package: &[u8], expected_code: &str, detail_fragment: &str) -> Document {
+    assert_read_only_case(detail_fragment, package, expected_code, detail_fragment)
+}
+
+fn assert_read_only_case(
+    case: &str,
+    package: &[u8],
+    expected_code: &str,
+    detail_fragment: &str,
+) -> Document {
     let before = package.to_vec();
     let mut document = match Document::open(package) {
         Ok(document) => document,
-        Err(error) => panic!("expected a valid DOCX to open read-only, got open error: {error}"),
+        Err(error) => {
+            panic!("{case}: expected a valid DOCX to open read-only, got open error: {error}")
+        }
     };
-    assert!(!document.is_editable());
+    assert!(!document.is_editable(), "{case}: package remained editable");
     assert!(
         document.paragraphs().is_none(),
         "read-only documents expose no partial model"
@@ -30,7 +41,7 @@ fn assert_read_only(package: &[u8], expected_code: &str, detail_fragment: &str) 
             .iter()
             .any(|reason| reason.code() == expected_code
                 && reason.detail().contains(detail_fragment)),
-        "expected {expected_code} containing {detail_fragment:?}, got {reasons:?}"
+        "{case}: expected {expected_code} containing {detail_fragment:?}, got {reasons:?}"
     );
     assert!(!reasons.is_empty());
 
@@ -502,38 +513,87 @@ fn package_main_relationship_requires_one_internal_binding_and_unique_ids() {
     );
     let second = main.replace(r#"Id="main""#, r#"Id="second""#);
     let wrong = main.replace("word/document.xml", "word/styles.xml");
-    for links in [
-        String::new(),
-        format!("{main}{second}"),
-        wrong.clone(),
-        format!("{wrong}{second}"),
-        main.replace("word/document.xml", "//word/document.xml"),
-        main.replace("word/document.xml", r"\\word\document.xml"),
-        main.replace(
-            "word/document.xml",
-            "https://example.test/word/document.xml",
+    let valid = package_with_root_links(&main);
+    let doc = Document::open(&valid).unwrap();
+    assert!(
+        doc.is_editable(),
+        "unqualified attributes on a prefixed relationship"
+    );
+    assert_eq!(doc.save().unwrap(), valid);
+    for (case, links) in [
+        ("absent", String::new()),
+        ("duplicate", format!("{main}{second}")),
+        ("wrong part", wrong.clone()),
+        ("conflicting parts", format!("{wrong}{second}")),
+        (
+            "network path",
+            main.replace("word/document.xml", "//word/document.xml"),
         ),
-        main.replace("r:Relationship", "Relationship"),
-        main.replace(r#"Id="main""#, ""),
-        main.replace(r#"Id="main""#, r#"r:Id="main""#),
-        main.replace(r#"Id="main""#, r#"Id=" ""#),
-        main.replace(r#"Id="main""#, r#"Id="props""#),
-        main.replace("/>", r#" TargetMode="unknown"/>"#),
+        (
+            "UNC path",
+            main.replace("word/document.xml", r"\\word\document.xml"),
+        ),
+        (
+            "absolute URL",
+            main.replace(
+                "word/document.xml",
+                "https://example.test/word/document.xml",
+            ),
+        ),
+        (
+            "wrong element namespace",
+            main.replace("r:Relationship", "Relationship"),
+        ),
+        ("missing Id", main.replace(r#"Id="main""#, "")),
+        ("qualified Id", main.replace("Id=", "r:Id=")),
+        ("qualified Type", main.replace("Type=", "r:Type=")),
+        ("qualified Target", main.replace("Target=", "r:Target=")),
+        (
+            "qualified TargetMode",
+            main.replace("/>", r#" r:TargetMode="Internal"/>"#),
+        ),
+        (
+            "shadowed TargetMode",
+            main.replace("/>", r#" r:TargetMode="Internal" TargetMode="External"/>"#),
+        ),
+        (
+            "foreign Id next to Id",
+            main.replace("Id=", r#"xmlns:x="urn:other" x:Id="other" Id="#),
+        ),
+        ("blank Id", main.replace(r#"Id="main""#, r#"Id=" ""#)),
+        (
+            "duplicate Id",
+            main.replace(r#"Id="main""#, r#"Id="props""#),
+        ),
+        (
+            "unknown mode",
+            main.replace("/>", r#" TargetMode="unknown"/>"#),
+        ),
     ] {
         let bytes = package_with_root_links(&links);
-        assert_read_only(&bytes, "unsupported_structure", "_rels/.rels");
-        assert!(matches!(
-            setjoin_office_docx::flow::FlowDocument::open(&bytes),
-            Err(setjoin_office_docx::flow::FlowError::ReadOnly(_))
-        ));
-        assert!(matches!(
-            setjoin_office_docx::toc::Engine::default().refresh(&bytes),
-            Err(setjoin_office_docx::toc::Error::ReadOnly(_))
-        ));
+        assert_read_only_case(case, &bytes, "unsupported_structure", "_rels/.rels");
+        assert!(
+            matches!(
+                setjoin_office_docx::flow::FlowDocument::open(&bytes),
+                Err(setjoin_office_docx::flow::FlowError::ReadOnly(_))
+            ),
+            "{case}: flow admission"
+        );
+        assert!(
+            matches!(
+                setjoin_office_docx::toc::Engine::default().refresh(&bytes),
+                Err(setjoin_office_docx::toc::Error::ReadOnly(_))
+            ),
+            "{case}: TOC admission"
+        );
     }
     let external = main.replace("/>", r#" TargetMode="External"/>"#);
-    for links in [external.clone(), format!("{second}{external}")] {
-        assert_read_only(
+    for (case, links) in [
+        ("external", external.clone()),
+        ("internal and external", format!("{second}{external}")),
+    ] {
+        assert_read_only_case(
+            case,
             &package_with_root_links(&links),
             "external_relationship",
             "officeDocument",
@@ -571,6 +631,43 @@ fn package_requires_manifest_attributes_on_their_declaring_elements() {
             Document::open(&bytes),
             Err(OpenError::InvalidXml { part, .. }) if part == "[Content_Types].xml"
         ));
+    }
+}
+
+#[test]
+fn package_main_override_requires_unqualified_attributes() {
+    let binding = r#"PartName="/word/document.xml" ContentType="#;
+    let build = |attrs: &str| {
+        let types = content_types().replace(
+            binding,
+            &format!(
+                r#"xmlns:c="http://schemas.openxmlformats.org/package/2006/content-types" {attrs}"#
+            ),
+        );
+        package_with_parts("<w:p/>", &[("[Content_Types].xml", types.as_bytes())])
+    };
+    let valid = build(binding);
+    assert!(Document::open(&valid).unwrap().is_editable());
+    for (case, attrs) in [
+        ("qualified PartName", format!("c:{binding}")),
+        (
+            "qualified ContentType",
+            binding.replace("ContentType=", "c:ContentType="),
+        ),
+        (
+            "shadowed PartName",
+            format!(r#"c:PartName="/word/styles.xml" {binding}"#),
+        ),
+    ] {
+        let bytes = build(&attrs);
+        assert!(
+            matches!(
+                Document::open(&bytes),
+                Err(OpenError::InvalidXml { part, detail })
+                    if part == "[Content_Types].xml" && detail.contains("unqualified")
+            ),
+            "{case}"
+        );
     }
 }
 
