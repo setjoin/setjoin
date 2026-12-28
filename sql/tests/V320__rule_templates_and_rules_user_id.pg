@@ -100,8 +100,9 @@ SELECT t.name, pg_temp.instantiate(t, :actor, :owner_mailbox, jsonb_build_object
 FROM rule_templates AS t WHERE t.is_system;
 SELECT is((SELECT count(*) FROM instantiated_rules), 10::bigint, 'all ten system templates instantiate');
 
--- Deliver real mail, then apply exactly the instantiated rule for each case.
+-- Match delivery order: apply only the selected rule, then tag surviving mail for retention.
 SET LOCAL app.skip_rules = 'true';
+SET LOCAL app.skip_retention = 'true';
 CREATE FUNCTION pg_temp.apply_template(
     p_name TEXT, p_mailbox BIGINT, p_case TEXT, p_spam REAL DEFAULT 0.0,
     p_list_id TEXT DEFAULT NULL, p_to JSONB DEFAULT '[]', p_cc JSONB DEFAULT '[]',
@@ -125,6 +126,9 @@ BEGIN
         PERFORM tag_message(v_message, now(), 'Work', p_mailbox, 'user', FALSE);
     END IF;
     PERFORM apply_rules(v_message, now(), p_mailbox, 'server', FALSE, v_rule);
+    IF EXISTS (SELECT 1 FROM messages WHERE id = v_message AND mailbox_id = p_mailbox AND received_at = now()) THEN
+        PERFORM tag_retention(v_message, now(), p_mailbox);
+    END IF;
     RETURN v_message;
 END;
 $$;
