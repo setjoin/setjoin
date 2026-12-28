@@ -85,7 +85,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl MeetingResponse<'_> {
-    /// Wire syntax only. This profile does not support proposing a new time.
+    /// The adapter gates proposed times on EAS 16.1 before decoding them.
     pub fn validate(&self) -> Result<UserResponse, Error> {
         if !valid_id(self.collection_id) {
             return Err(Error::InvalidCollectionId);
@@ -94,10 +94,11 @@ impl MeetingResponse<'_> {
             return Err(Error::InvalidRequestId);
         }
         let response = UserResponse::try_from(self.user_response)?;
-        if self.proposed_start_ms.is_some() || self.proposed_end_ms.is_some() {
-            return Err(Error::InvalidProposedTime);
+        match (response, self.proposed_start_ms, self.proposed_end_ms) {
+            (_, None, None) => Ok(response),
+            (UserResponse::Tentative, Some(start), Some(end)) if start < end => Ok(response),
+            _ => Err(Error::InvalidProposedTime),
         }
-        Ok(response)
     }
 
     /// Check the authenticated mailbox before revealing invitation state.
@@ -298,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn proposals_are_rejected_even_for_tentative_and_decline() {
+    fn only_tentative_responses_can_propose_an_ordered_pair() {
         let proposal = |user_response, proposed_start_ms, proposed_end_ms| {
             MeetingResponse {
                 user_response,
@@ -314,8 +315,10 @@ mod tests {
             assert_eq!(proposal(code, Some(1), None), invalid);
             assert_eq!(proposal(code, Some(1), Some(1)), invalid);
             assert_eq!(proposal(code, Some(2), Some(1)), invalid);
-            assert_eq!(proposal(code, Some(1), Some(2)), invalid);
         }
+        assert_eq!(proposal(1, Some(1), Some(2)), invalid);
+        assert_eq!(proposal(2, Some(1), Some(2)), Ok(UserResponse::Tentative));
+        assert_eq!(proposal(3, Some(1), Some(2)), invalid);
     }
 
     const ACTOR: Owner = Owner {
@@ -329,6 +332,36 @@ mod tests {
         request_id: MEETING.request_id,
         state: InvitationState::Pending,
     };
+
+    #[test]
+    fn tentative_proposal_requires_the_owners_pending_invitation() {
+        let proposal = MeetingResponse {
+            user_response: 2,
+            proposed_start_ms: Some(1_800_000_000_000),
+            proposed_end_ms: Some(1_800_001_800_000),
+            ..MEETING
+        };
+        assert_eq!(
+            proposal.validate_for(ACTOR, &INVITATION),
+            Ok(UserResponse::Tentative)
+        );
+        let other = Owner {
+            mailbox_id: 18,
+            ..ACTOR
+        };
+        assert_eq!(
+            proposal.validate_for(other, &INVITATION),
+            Err(Error::AccessDenied)
+        );
+        let closed = Invitation {
+            state: InvitationState::Cancelled,
+            ..INVITATION
+        };
+        assert_eq!(
+            proposal.validate_for(ACTOR, &closed),
+            Err(Error::InvalidTransition)
+        );
+    }
 
     #[test]
     fn only_the_exact_attendee_copy_can_be_answered() {
