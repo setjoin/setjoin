@@ -77,6 +77,17 @@ results produce SOAP faults. Missing or revoked credentials retain the HTTP
 401 challenge. Verify the operation manifest and refusals in `ews_dispatch`
 and `ews_handler` and the host boundary in `ews_dispatch_e2e`.
 
+The [EX13-20 mailbox adapter](src/exchange_deletion.rs) (#1568) takes the
+authorized `MailboxScope` separately from live mailbox and message rows.
+Any legal, litigation, In-Place or version protection blocks a purge,
+including a move into Purges. Incomplete protection evidence also blocks it.
+`QuotaSnapshot` checks projected bytes against inclusive IssueWarningQuota,
+ProhibitSendQuota and ProhibitSendReceiveQuota limits. An admitted submission
+tracks one attempt per envelope ordinal. Recheck authority and live state in
+the owning transaction. These in-memory checks run independently of the
+[assessment artifact worker](../domains/mailboxes/RUNNER_EXCHANGE.md#exchange-replacement-294).
+Verify with `exchange_deletion::mailbox_tests`.
+
 [setjoind](../../bins/setjoind/DOX.md#exchange-http) selects exact raw paths
 for the optional Exchange and Drive Git router. The request host supplies a
 sealed mailbox principal for Autodiscover, EWS and MAPI, authorized device
