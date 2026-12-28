@@ -218,15 +218,20 @@ fn both_snapshots_must_meet_bounds_even_for_unselected_fields() -> Result<(), Er
 }
 
 #[test]
-fn a_fold_that_would_drop_a_space_only_blocks_sharing_that_field() -> Result<(), Error> {
-    // The space after the first 75 bytes would be stripped as continuation padding.
+fn company_space_after_the_fold_marker_survives_only_when_selected() -> Result<(), Error> {
+    // ORG plus its colon and 71 letters occupy the first 75 bytes.
     let card = VCard {
         org: "a".repeat(71) + " Lab",
         ..contact()
     };
+    let company = prepare(SCOPE, snapshot(&card), &[Company])?;
+    let folded = format!("ORG:{}\r\n  Lab\r\n", "a".repeat(71));
+    assert!(company.vcard().contains(&folded));
+    let decoded = parse(company.vcard()).expect("read folded company");
+    assert_eq!(decoded.org, card.org);
     assert_eq!(
-        prepare(SCOPE, snapshot(&card), &[Company]).err(),
-        Some(Error::RoundTripLoss)
+        company.plan_import(SCOPE, Some(snapshot(&decoded)), &[])?,
+        ImportPlan::Unchanged
     );
     let name = prepare(SCOPE, snapshot(&card), &[Name])?;
     assert!(!name.vcard().contains("ORG:"));

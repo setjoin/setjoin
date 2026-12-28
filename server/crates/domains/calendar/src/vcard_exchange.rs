@@ -214,11 +214,21 @@ pub fn prepare<'a>(
     }
     let uid = source.card.uid.as_str();
     let wire = render(uid, &fields);
+    verify_round_trip(uid, &fields, &wire)?;
+    Ok(Exchange {
+        scope,
+        uid,
+        fields,
+        wire,
+    })
+}
+
+fn verify_round_trip(uid: &str, fields: &Fields<'_>, wire: &str) -> Result<(), Error> {
     if wire.len() > MAX_WIRE_BYTES {
         return Err(Error::RoundTripLoss);
     }
     // Folding and escaping must be lossless through the actual contacts reader.
-    let decoded = vcard::parse(&wire).map_err(|_| Error::RoundTripLoss)?;
+    let decoded = vcard::parse(wire).map_err(|_| Error::RoundTripLoss)?;
     if decoded.uid != uid
         || !decoded.note.is_empty()
         || fields
@@ -227,12 +237,7 @@ pub fn prepare<'a>(
     {
         return Err(Error::RoundTripLoss);
     }
-    Ok(Exchange {
-        scope,
-        uid,
-        fields,
-        wire,
-    })
+    Ok(())
 }
 
 fn render(uid: &str, fields: &Fields<'_>) -> String {
@@ -676,7 +681,13 @@ mod tests {
                 Some(Error::InvalidUid)
             );
         }
-        for org in ["Acme\r\nNOTE:secret", "Lab\u{2028}next", "Acme\0", " "] {
+        for org in [
+            "Acme\r\nNOTE:secret",
+            "Lab\u{2028}next",
+            "Lab\north",
+            "Acme\0",
+            " ",
+        ] {
             assert_eq!(
                 reject(VCard {
                     org: org.into(),
@@ -709,13 +720,26 @@ mod tests {
                 Some(Error::InvalidPhones)
             );
         }
-        // The shared decoder interprets a literal backslash followed by n as a newline.
+        let card = VCard {
+            org: r"Lab\north".into(),
+            ..sample()
+        };
+        let exchange = prepare(SCOPE, snapshot(&card), &ALL).unwrap();
+        assert!(exchange.vcard().contains("ORG:Lab\\\\north\r\n"));
+        let decoded = vcard::parse(exchange.vcard()).unwrap();
+        assert_eq!(decoded.org, card.org);
         assert_eq!(
-            reject(VCard {
-                org: r"Lab\north".into(),
-                ..sample()
-            }),
-            Some(Error::RoundTripLoss)
+            exchange.plan_import(SCOPE, Some(snapshot(&decoded)), &[]),
+            Ok(ImportPlan::Unchanged)
+        );
+
+        // Losing one backslash changes literal text into a newline. The
+        // same check used by prepare must still reject the altered wire.
+        let damaged = exchange.vcard().replace(r"Lab\\north", r"Lab\north");
+        assert_eq!(vcard::parse(&damaged).unwrap().org, "Lab\north");
+        assert_eq!(
+            verify_round_trip(exchange.uid, &exchange.fields, &damaged),
+            Err(Error::RoundTripLoss)
         );
     }
 }
