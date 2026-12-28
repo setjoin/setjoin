@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::error::ReviewError;
+use super::ooxml::MAX_REVIEW_NESTING_DEPTH;
 use super::types::{
     is_valid_text_char, validate_comment_body, validate_move_name, validate_text, ApplyOutcome,
     Attribution, Author, Comment, CommentAnchor, CommentId, FormatChangeTarget, MoveRange,
@@ -1836,6 +1837,14 @@ impl ReviewDocument {
                         if !is_valid_text_char(*ch) {
                             return Err(ReviewError::InvalidXmlCharacter { character: *ch });
                         }
+                        // For nested or disjoint spans, each annotation in these
+                        // two sets adds one OOXML wrapper around this character.
+                        let depth = insertions.len().saturating_add(deletions.len());
+                        if depth > MAX_REVIEW_NESTING_DEPTH {
+                            return Err(ReviewError::RevisionNestingTooDeep {
+                                limit: MAX_REVIEW_NESTING_DEPTH,
+                            });
+                        }
                         for id in insertions {
                             let Some(revision) = self.revisions.get(id) else {
                                 return Err(ReviewError::RevisionNotFound(*id));
@@ -2459,4 +2468,41 @@ fn comment_start_offset(tokens: &[Token], comment_id: CommentId) -> Option<usize
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attribution, ReviewError, MAX_REVIEW_NESTING_DEPTH};
+    use crate::tracked_changes::{Error, TrackedChanges};
+
+    #[test]
+    fn excessive_revision_nesting_preserves_document_and_next_id() -> Result<(), Error> {
+        let limit = MAX_REVIEW_NESTING_DEPTH;
+        let alice = |id| Attribution::parse(id, "Alice", "2024-06-15T09:00:00Z");
+        let mut edits = TrackedChanges::from_text("ab")?;
+        for offset in 1..=limit {
+            let id = edits.next_revision_id().expect("available revision ID");
+            edits.track_insertion(0, offset, "XY", alice(id)?)?;
+        }
+
+        let before = edits.clone();
+        let fragments = edits.to_ooxml_fragments()?;
+        let next = edits.next_revision_id().expect("available revision ID");
+        let too_deep = Error::Review(ReviewError::RevisionNestingTooDeep { limit });
+        assert_eq!(
+            edits.track_insertion(0, limit + 1, "XY", alice(next)?),
+            Err(too_deep.clone())
+        );
+        assert_eq!(edits, before);
+        assert_eq!(
+            edits.track_deletion(0, limit, limit + 1, alice(next)?),
+            Err(too_deep)
+        );
+        assert_eq!(edits, before);
+        assert_eq!(edits.to_ooxml_fragments()?, fragments);
+
+        edits.track_insertion(0, 0, "Z", alice(next)?)?;
+        assert_eq!(edits.last_revision_id(), Some(next));
+        Ok(())
+    }
 }
