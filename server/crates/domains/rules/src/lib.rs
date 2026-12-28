@@ -40,6 +40,7 @@ pub mod redirect_chain_cap_guard;
 pub mod redirect_recipient_cap_guard;
 pub mod rule_action_throttle;
 pub mod rule_eval_budget;
+pub mod rule_health;
 pub mod sender_domain_block_guard;
 pub mod sender_domain_guard;
 pub mod sender_domain_spoof_guard;
