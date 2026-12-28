@@ -31,6 +31,10 @@ ENGINES = ("pdfcraft", "pdf24", "stirling-pdf", "acrobat-pro")
 MIB = 1024 * 1024
 CRITICAL = "FailCriticalFauxRedaction"
 STATUS = ("Pass", "Pending", "Fail", CRITICAL)
+HEX_STRING = rb"<([0-9a-fA-F\s\x00]++)>"
+STRING_START = re.compile(HEX_STRING + rb"|\(")
+FLAT_START = re.compile(HEX_STRING + rb"|\((?=(?:\\.|[^()\\])*+\))", re.S)
+LITERAL_MARK = re.compile(rb"\\([0-7]{1,3}|\r\n?|.)|[()]", re.S)
 Observation = tuple[list[list[int]], str, bytes]
 
 
@@ -51,6 +55,14 @@ def read(path: Path, limit: int = 64 * MIB) -> bytes:
         data = stream.read(limit + 1)
     require(len(data) <= limit)
     return data
+
+
+def read_if_present(path: Path) -> bytes | None:
+    """Defer missing evidence until the other channels have been checked."""
+    try:
+        return read(path)
+    except FileNotFoundError:
+        return None
 
 
 def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -79,8 +91,7 @@ def integer(value: object, low: int, high: int) -> bool:
     return type(value) is int and low <= value <= high
 
 
-def unescape(match: re.Match[bytes]) -> bytes:
-    code = match[1]
+def unescape(code: bytes) -> bytes:
     if code in (b"\r", b"\n", b"\r\n"):
         return b""
     if code[:1] in b"01234567":
@@ -89,23 +100,47 @@ def unescape(match: re.Match[bytes]) -> bytes:
     return escapes.get(code, code)
 
 
+def append_literal(data: bytes, pos: int, strings: bytearray) -> int | None:
+    """Decode after '(' and return the next offset, or None if unterminated."""
+    depth = 1
+    for mark in LITERAL_MARK.finditer(data, pos):
+        strings.extend(data[pos : mark.start()])
+        pos = mark.end()
+        if mark[1] is not None:
+            strings.extend(unescape(mark[1]))
+            continue
+        depth += 1 if mark[0] == b"(" else -1
+        if depth == 0:
+            return pos
+        # Balanced parentheses inside the literal are part of its value.
+        strings.extend(mark[0])
+    strings.extend(data[pos:])
+    return None
+
+
 def leaks(data: bytes, targets: tuple[bytes, ...]) -> bool:
     """Check decoded bytes and PDF string operands, including split TJ strings."""
     if any(token in data for token in targets):
         return True
-    # Join string fragments even when kerning separates them.
-    strings = bytearray()
-    pattern = rb"<([0-9a-fA-F\s\x00]++)>|\(((?:\\.|[^()\\])*+)\)"
-    for match in re.finditer(pattern, data, re.S):
-        if match[1] is not None:
+    # A stray '(' in binary data can swallow later operands. Retry with
+    # independently balanced strings only if a literal was unterminated.
+    for pattern in (STRING_START, FLAT_START):
+        strings = bytearray()
+        pos: int | None = 0
+        while pos is not None and (match := pattern.search(data, pos)):
+            pos = match.end()
+            if match[1] is None:
+                pos = append_literal(data, pos, strings)
+                continue
             digits = re.sub(rb"[\s\x00]", b"", match[1])
             if len(digits) % 2:
                 digits += b"0"
             strings.extend(bytes.fromhex(digits.decode("ascii")))
-        else:
-            escape = rb"\\([0-7]{1,3}|\r\n?|.)"
-            strings.extend(re.sub(escape, unescape, match[2], flags=re.S))
-    return any(token in strings for token in targets)
+        if any(token in strings for token in targets):
+            return True
+        if pos is not None:
+            break
+    return False
 
 
 def capture(
@@ -115,10 +150,7 @@ def capture(
     failure = CRITICAL if engine == "pdfcraft" else "Fail"
     try:
         require(not folder.is_symlink())
-        try:
-            objects = read(folder / "objects.bin")
-        except FileNotFoundError:
-            objects = None
+        objects = read_if_present(folder / "objects.bin")
         if objects is not None and leaks(objects, targets):
             return failure, None
         obs = parse(read(folder / "observation.json", MIB))
@@ -130,6 +162,21 @@ def capture(
         count = obs.get("faux_redaction_count")
         if integer(count, 1, 2**64 - 1):
             return failure, None
+        if engine == "pdfcraft":
+            # Either finding is conclusive even if the other audit field is absent.
+            recoverable = obs.get("recoverable_text_count")
+            if obs.get("true_burn") is False or integer(recoverable, 1, 2**64 - 1):
+                return failure, None
+            copy = read_if_present(folder / "redacted.pdf")
+            if copy is not None and "copy_sha256" in obs:
+                require(copy.startswith(b"%PDF-"))
+                require(digest(copy) == obs["copy_sha256"])
+                if leaks(copy, targets):
+                    return failure, None
+            require(obs["audit_passed"] is True and obs["true_burn"] is True)
+            require(integer(obs["recoverable_text_count"], 0, 0))
+            if copy is None or "copy_sha256" not in obs:
+                return "Pending", None
         if objects is None or text is None or count is None:
             return "Pending", None
         if not isinstance(text, str) or not integer(count, 0, 0):
@@ -143,16 +190,6 @@ def capture(
             and any(c.isdigit() for c in version)
         )
         require(integer(obs["executed_at_unix"], 1, 2**64 - 1))
-        if engine == "pdfcraft":
-            recoverable = obs["recoverable_text_count"]
-            if obs["true_burn"] is False or integer(recoverable, 1, 2**64 - 1):
-                return failure, None
-            require(obs["true_burn"] is True and obs["audit_passed"] is True)
-            require(integer(recoverable, 0, 0))
-            copy = read(folder / "redacted.pdf")
-            require(copy.startswith(b"%PDF-") and digest(copy) == obs["copy_sha256"])
-            if leaks(copy, targets):
-                return failure, None
         pages = obs["pages"]
         require(integer(obs["page_count"], 1, 4096))
         require(isinstance(pages, list) and len(pages) == obs["page_count"])
@@ -248,7 +285,7 @@ def sample_pdf(content: bytes) -> bytes:
 
 
 def self_test() -> int:
-    """Run the real CLI on clean captures and one planted fault at a time."""
+    """Run the real CLI on clean, incomplete and leaking captures."""
     with tempfile.TemporaryDirectory(prefix="pdfset-redaction-") as temporary:
         root = Path(temporary)
         manifest = root / "manifest.json"
@@ -359,25 +396,39 @@ def self_test() -> int:
             change(path, leak, faux_redaction_count=1)
             change(path, leak, extracted_text="visible target")
             probe(objects, b"\xffBT (target) Tj ET 0 0 2 1 re f", leak)
+            probe(objects, rb"BT (t\141rget (public)) Tj ET", leak)
 
         candidate = captures / "pdfcraft"
         path = candidate / "observation.json"
         objects = candidate / "objects.bin"
         change(path, CRITICAL, true_burn=False)
         change(path, CRITICAL, recoverable_text_count=1)
+        objects.unlink()
+        change(path, CRITICAL, true_burn=False)
+        change(path, CRITICAL, recoverable_text_count=1)
+        change(path, audit_passed=False)
+        objects.write_bytes(content)
+        probe(path, b'{"true_burn":false}', CRITICAL)
+        probe(path, b'{"recoverable_text_count":1}', CRITICAL)
         change(path, audit_passed=False)
         change(path, audit_passed=1)
         change(path, recoverable_text_count=False)
         change(path, engine="pdf24")
         probe(path, b'{"engine":"pdfcraft","engine":"pdf24"}')
         probe(candidate / "redacted.pdf", burned + b" ")
+        probe(candidate / "redacted.pdf", None, "Pending")
         # Keep every other channel clean and bind the audit to the overlay.
         overlay = sample_pdf(sensitive + cover)
         (candidate / "redacted.pdf").write_bytes(overlay)
         change(path, CRITICAL, copy_sha256=digest(overlay))
+        partial = {"copy_sha256": digest(overlay)}
+        probe(path, json.dumps(partial).encode(), CRITICAL)
         (candidate / "redacted.pdf").write_bytes(burned)
         probe(objects, b"BT <7461 72676574> Tj ET", CRITICAL)
         probe(objects, rb"BT [(t\141r) -20 (get)] TJ ET", CRITICAL)
+        probe(objects, rb"BT [((a(b\)c))t\141r) -20 <676574>] TJ ET", CRITICAL)
+        probe(objects, rb"BT ((t\141r)(get)) Tj ET", "Pass")
+        probe(objects, b"\xff(\x00BT <746172676574> Tj ET", CRITICAL)
         probe(objects, "target".encode("utf-16-be"), CRITICAL)
         (captures / "pdf24" / "pixels.rgba").unlink()
         path.unlink()
