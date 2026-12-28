@@ -2,7 +2,7 @@
 //! The host serializes requests and persists Provisioner transitions (including
 //! denials and wipes) even on failure. Stage mailbox effects and cursor changes
 //! until the matching success response has been encoded, then commit together.
-//! Attach a trusted [SyncContext] to both FolderSync and Sync requests for
+//! Attach a trusted [SyncContext] to Sync and all hierarchy requests for
 //! the enrolled, bidirectional profile. Never derive it from HTTP parameters.
 #![forbid(unsafe_code)]
 
@@ -22,7 +22,13 @@ use setjoin_http_wire::{
     response::Body,
     wbxml::{self, Document, Element, Node},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -60,6 +66,29 @@ pub trait SyncStore: Send + Sync {
     ) -> Option<ItemSnapshot<'_>>;
     fn reserve_id(&self, collection: &str, client_id: &str) -> Option<String>;
     fn commit(&self, expected: SyncKey, next: SyncState, items: Option<ItemCommit<'_>>) -> bool;
+
+    /// Return a writer only for the live mailbox owner, including on retries.
+    /// A collection grant alone never authorizes hierarchy changes.
+    fn folder_writer(&self) -> Option<&dyn FolderWriter> {
+        None
+    }
+}
+
+/// Bound to the same serialized partnership and hierarchy as the SyncStore.
+pub trait FolderWriter {
+    /// Side-effect-free reservation of a fresh server ID for FolderCreate.
+    fn reserve_folder_id(&self) -> Option<String>;
+
+    /// Recheck owner access, the source hierarchy and the expected high-water
+    /// mark. Commit the mutation (including descendants), checkpoint and replay
+    /// receipt atomically. Return false on conflict or an uncertain outcome.
+    fn commit_folder(
+        &self,
+        expected: SyncKey,
+        next: SyncState,
+        command: folder::Command<'_>,
+        created_id: Option<&str>,
+    ) -> bool;
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -139,6 +168,10 @@ pub struct SyncState {
     pub(crate) high_water: SyncKey,
     folders: BTreeMap<String, FolderInfo>,
     hierarchy: Option<Receipt>,
+    // A Status 9 hint shared only by snapshots of this hierarchy key. It
+    // permits a subsequent zero baseline without rewinding any live cursor.
+    // Losing the hint on reload costs one more Status 9.
+    hierarchy_reset: Arc<AtomicBool>,
     pub(crate) items: BTreeMap<String, Receipt>,
 }
 
@@ -165,6 +198,7 @@ impl SyncState {
             high_water: SyncKey(u64::from(*last_enrollment) << 32),
             folders: BTreeMap::new(),
             hierarchy: None,
+            hierarchy_reset: Arc::default(),
             items: BTreeMap::new(),
         })
     }
@@ -202,7 +236,8 @@ impl SyncState {
         }
     }
 
-    /// Explicit host reset only. Invalid client keys never reset live state.
+    /// Explicit host reset. Unlike a client hierarchy refresh, a full host
+    /// reset also discards all collection checkpoints.
     pub fn reset(&mut self, id: Option<&str>) {
         self.device.reset_sync_key(id);
         if let Some(id) = id {
@@ -214,6 +249,7 @@ impl SyncState {
             self.items.clear();
             self.folders.clear();
             self.hierarchy = None;
+            self.hierarchy_reset = Arc::default();
         }
     }
 }
@@ -450,10 +486,6 @@ async fn process<'a>(
                 return Err(BAD);
             }
             if let Some(context) = request.extensions().get::<SyncContext>() {
-                // The legacy callback cannot advance the enrolled hierarchy checkpoint.
-                if req.command != folder::Command::FolderSync {
-                    return Err(DENIED);
-                }
                 let exchange = Exchange {
                     context,
                     previous: req.sync_key,
@@ -461,7 +493,7 @@ async fn process<'a>(
                     policy: key,
                     bytes: &bytes,
                 };
-                return folder_sync(exchange, req, session.folder_key, session.folders);
+                return enrolled_folder(exchange, req, session.folder_key, session.folders);
             }
             // Checks the cursor and authoritative types 2..=11 | 18 | 19,
             // including protected descendants of a deleted user folder.
@@ -480,18 +512,32 @@ async fn process<'a>(
     }
 }
 
-fn folder_sync(
+fn enrolled_folder(
     exchange: Exchange<'_>,
     req: folder::Request<'_>,
     current: SyncKey,
     folders: &[folder::Folder<'_>],
 ) -> Result<Vec<u8>> {
     let mut state = exchange.checkpoint()?;
-    let error = |e| req.encode_error(e).map_err(|_| UNAVAILABLE);
+    let writer = match req.command {
+        folder::Command::FolderSync => None,
+        _ => Some(exchange.context.store.folder_writer().ok_or(DENIED)?),
+    };
+    let error = |e| {
+        let bytes = req.encode_error(e).map_err(|_| UNAVAILABLE)?;
+        if e == folder::Error::InvalidSyncKey {
+            state.hierarchy_reset.store(true, Ordering::Relaxed);
+        }
+        Ok(bytes)
+    };
     if current != state.folder_key() {
         return error(folder::Error::InvalidSyncKey);
     }
-    if req.sync_key != current {
+    let refresh = writer.is_none()
+        && req.sync_key == SyncKey(0)
+        && state.hierarchy_reset.load(Ordering::Relaxed);
+    let baseline = if refresh { SyncKey(0) } else { current };
+    if req.sync_key != baseline {
         let Some(bytes) = state.hierarchy.as_ref().and_then(|r| r.replay(&exchange)) else {
             return error(folder::Error::InvalidSyncKey);
         };
@@ -514,7 +560,7 @@ fn folder_sync(
     }
     // Check even disconnected branches before issuing a key. Validation
     // also bounds the size of the index.
-    let validated = match req.validate(current, folders) {
+    let validated = match req.validate(baseline, folders) {
         Ok(validated) => validated,
         Err(e) => return error(e),
     };
@@ -527,25 +573,40 @@ fn folder_sync(
             name: entry.display_name.to_owned(),
             kind: entry.folder_type,
         };
-        match state.folders.get(id) {
+        match state.folders.get(id).filter(|_| baseline != SyncKey(0)) {
             None => changes.push(folder::Change::Add(id)),
             Some(old) if old != &info => changes.push(folder::Change::Update(id)),
             Some(_) => {}
         }
         index.insert(id.to_owned(), info);
     }
-    for id in state.folders.keys() {
-        if !index.contains_key(id) {
-            changes.push(folder::Change::Delete(id));
+    if baseline != SyncKey(0) {
+        for id in state.folders.keys() {
+            if !index.contains_key(id) {
+                changes.push(folder::Change::Delete(id));
+            }
         }
+    }
+    // A mutation response cannot carry unrelated changes. Never acknowledge
+    // server changes the device has yet to see.
+    if writer.is_some() && !changes.is_empty() {
+        return error(folder::Error::InvalidSyncKey);
+    }
+    if refresh {
+        state.device.reset_sync_key(None);
     }
     let next = state
         .device
-        .folder_sync(state.private_policy, current)
+        .folder_sync(state.private_policy, baseline)
         .map_err(|_| UNAVAILABLE)?;
-    let bytes = validated
-        .encode_success(next, folder::Success::Changes(&changes))
-        .map_err(|_| UNAVAILABLE)?;
+    let (bytes, created_id) = if let Some(writer) = writer {
+        stage_mutation(writer, req.command, validated, next, &mut index)?
+    } else {
+        let bytes = validated
+            .encode_success(next, folder::Success::Changes(&changes))
+            .map_err(|_| UNAVAILABLE)?;
+        (bytes, None)
+    };
     // A removed or retyped folder cannot inherit the old collection cursor.
     for (id, old) in &state.folders {
         if index.get(id).is_none_or(|new| new.kind != old.kind) {
@@ -555,11 +616,80 @@ fn folder_sync(
     }
     state.folders = index;
     state.hierarchy = Some(exchange.receipt(next, &bytes));
+    state.hierarchy_reset = Arc::default();
     let expected = std::mem::replace(&mut state.high_water, next);
-    if !exchange.context.store.commit(expected, state, None) {
+    let committed = match writer {
+        Some(writer) => writer.commit_folder(expected, state, req.command, created_id.as_deref()),
+        None => exchange.context.store.commit(expected, state, None),
+    };
+    if !committed {
         return Err(UNAVAILABLE);
     }
     Ok(bytes)
+}
+
+fn stage_mutation(
+    writer: &dyn FolderWriter,
+    command: folder::Command<'_>,
+    validated: folder::Validated<'_>,
+    next: SyncKey,
+    index: &mut BTreeMap<String, FolderInfo>,
+) -> Result<(Vec<u8>, Option<String>)> {
+    use folder::Command::*;
+    match command {
+        FolderCreate {
+            parent_id,
+            display_name,
+            folder_type,
+        } => {
+            let id = writer.reserve_folder_id().ok_or(UNAVAILABLE)?;
+            // The encoder checks ID syntax and uniqueness against the snapshot.
+            let bytes = validated
+                .encode_success(next, folder::Success::Created(&id))
+                .map_err(|_| UNAVAILABLE)?;
+            index.insert(
+                id.clone(),
+                FolderInfo {
+                    parent: parent_id.to_owned(),
+                    name: display_name.to_owned(),
+                    kind: folder_type,
+                },
+            );
+            return Ok((bytes, Some(id)));
+        }
+        FolderUpdate {
+            server_id,
+            parent_id,
+            display_name,
+        } => {
+            let info = index.get_mut(server_id).ok_or(UNAVAILABLE)?;
+            info.parent = parent_id.to_owned();
+            info.name = display_name.to_owned();
+        }
+        FolderDelete { server_id } => {
+            // Validation already bounded every path and ruled out cycles
+            // and protected descendants. Examine paths before removing any.
+            let mut removed = Vec::new();
+            for id in index.keys() {
+                let mut ancestor = id.as_str();
+                while ancestor != "0" {
+                    if ancestor == server_id {
+                        removed.push(id.clone());
+                        break;
+                    }
+                    ancestor = &index.get(ancestor).ok_or(UNAVAILABLE)?.parent;
+                }
+            }
+            for id in removed {
+                index.remove(&id);
+            }
+        }
+        FolderSync => return Err(UNAVAILABLE),
+    }
+    let bytes = validated
+        .encode_success(next, folder::Success::Done)
+        .map_err(|_| UNAVAILABLE)?;
+    Ok((bytes, None))
 }
 
 // MS-ASWBXML MeetingResponse (page 8) and ComposeMail (page 21).
@@ -1129,6 +1259,260 @@ mod tests {
             .encode_success(SyncKey(9), result)
             .map_err(diagnostic)?;
         assert_eq!(body(reply, 200).await?, expected);
+        Ok(())
+    }
+
+    struct FolderStore {
+        state: std::sync::Mutex<SyncState>,
+        owner: AtomicBool,
+        fail: AtomicBool,
+    }
+
+    impl SyncStore for FolderStore {
+        fn checkpoint(&self) -> Option<SyncState> {
+            Some(self.state.lock().ok()?.clone())
+        }
+
+        fn collection(
+            &self,
+            _: sync::SyncRequest<'_>,
+            _: air::SyncOptions,
+        ) -> Option<ItemSnapshot<'_>> {
+            None
+        }
+
+        fn reserve_id(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        fn folder_writer(&self) -> Option<&dyn FolderWriter> {
+            self.owner.load(Ordering::Relaxed).then_some(self)
+        }
+
+        fn commit(
+            &self,
+            expected: SyncKey,
+            next: SyncState,
+            items: Option<ItemCommit<'_>>,
+        ) -> bool {
+            assert!(items.is_none());
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            assert_eq!(state.high_water(), expected);
+            assert_eq!(next.high_water().0, expected.0 + 1);
+            if self.fail.load(Ordering::Relaxed) {
+                return false;
+            }
+            *state = next;
+            true
+        }
+    }
+
+    impl FolderWriter for FolderStore {
+        fn reserve_folder_id(&self) -> Option<String> {
+            Some("new".to_owned())
+        }
+
+        fn commit_folder(
+            &self,
+            expected: SyncKey,
+            next: SyncState,
+            command: folder::Command<'_>,
+            created_id: Option<&str>,
+        ) -> bool {
+            assert!(self.owner.load(Ordering::Relaxed));
+            assert!(!matches!(command, folder::Command::FolderSync));
+            if matches!(command, folder::Command::FolderCreate { .. }) {
+                assert_eq!(created_id, Some("new"));
+            } else {
+                assert_eq!(created_id, None);
+            }
+            self.commit(expected, next, None)
+        }
+    }
+
+    impl FolderStore {
+        fn fixture() -> TestResult<Arc<Self>> {
+            let binding = DeviceBinding {
+                tenant_id: 7,
+                mailbox_id: 12,
+                device_id: 4,
+            };
+            let mut enrollment = 0;
+            let state = SyncState::enroll(binding, &mut enrollment).map_err(diagnostic)?;
+            Ok(Arc::new(Self {
+                state: std::sync::Mutex::new(state),
+                owner: AtomicBool::new(true),
+                fail: AtomicBool::new(false),
+            }))
+        }
+
+        fn saved(&self) -> TestResult<SyncState> {
+            self.checkpoint().ok_or_else(|| "missing state".to_owned())
+        }
+
+        async fn run(
+            self: &Arc<Self>,
+            req: folder::Request<'_>,
+            folders: &[folder::Folder<'_>],
+            status: u16,
+        ) -> TestResult<Bytes> {
+            let state = self.saved()?;
+            let name = match req.command {
+                folder::Command::FolderSync => "FolderSync",
+                folder::Command::FolderCreate { .. } => "FolderCreate",
+                folder::Command::FolderUpdate { .. } => "FolderUpdate",
+                folder::Command::FolderDelete { .. } => "FolderDelete",
+            };
+            let mut request = post(name, req.encode().map_err(diagnostic)?)?;
+            request.extensions_mut().insert(SyncContext {
+                binding: state.binding,
+                enrollment: 1,
+                grant_generation: 1,
+                store: self.clone(),
+            });
+            let mut device = active()?;
+            let mut context = session(&mut device);
+            context.folder_key = state.folder_key();
+            context.folders = folders;
+            body(ON.handle(request, Some(context), unexpected).await, status).await
+        }
+    }
+
+    const INITIAL: folder::Request<'static> = folder::Request {
+        sync_key: SyncKey(0),
+        command: folder::Command::FolderSync,
+    };
+
+    #[tokio::test]
+    async fn hierarchy_status_nine_allows_a_fresh_full_baseline_and_retry() -> TestResult {
+        let store = FolderStore::fixture()?;
+        store.run(INITIAL, &[INBOX], 200).await?;
+        let delta = folder::Request {
+            sync_key: store.saved()?.folder_key(),
+            ..INITIAL
+        };
+        store.run(delta, &[INBOX], 200).await?;
+        let current = store.saved()?.folder_key();
+        assert_eq!(current.0, delta.sync_key.0 + 1);
+        let invalid = folder::Request {
+            sync_key: SyncKey(current.0 + 10),
+            ..INITIAL
+        };
+        assert_eq!(
+            store.run(invalid, &[INBOX], 200).await?,
+            invalid
+                .encode_error(folder::Error::InvalidSyncKey)
+                .map_err(diagnostic)?
+        );
+        store.fail.store(true, Ordering::Relaxed);
+        assert!(store.run(INITIAL, &[INBOX], 503).await?.is_empty());
+        assert_eq!(store.saved()?.high_water(), current);
+        store.fail.store(false, Ordering::Relaxed);
+        let full = store.run(INITIAL, &[INBOX], 200).await?;
+        let next = SyncKey(current.0 + 1);
+        let expected = INITIAL
+            .validate(SyncKey(0), &[INBOX])
+            .map_err(diagnostic)?
+            .encode_success(next, folder::Success::Changes(&[folder::Change::Add("in")]))
+            .map_err(diagnostic)?;
+        assert_eq!(full, expected);
+        assert_eq!(store.run(INITIAL, &[INBOX], 200).await?, full);
+        assert_eq!(store.saved()?.folder_key(), next);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enrolled_owner_mutations_commit_once_and_remove_descendants() -> TestResult {
+        let store = FolderStore::fixture()?;
+        let archive = folder::Folder {
+            server_id: "archive",
+            display_name: "Archive",
+            folder_type: 12,
+            ..INBOX
+        };
+        let original = [INBOX, archive];
+        store.run(INITIAL, &original, 200).await?;
+        let create = folder::Request {
+            sync_key: store.saved()?.folder_key(),
+            command: folder::Command::FolderCreate {
+                parent_id: "0",
+                display_name: "New",
+                folder_type: 12,
+            },
+        };
+        store.fail.store(true, Ordering::Relaxed);
+        store.run(create, &original, 503).await?;
+        assert_eq!(store.saved()?.folder_key(), create.sync_key);
+        store.fail.store(false, Ordering::Relaxed);
+        let created = store.run(create, &original, 200).await?;
+        let key = SyncKey(create.sync_key.0 + 1);
+        assert_eq!(
+            created,
+            create
+                .validate(create.sync_key, &original)
+                .map_err(diagnostic)?
+                .encode_success(key, folder::Success::Created("new"))
+                .map_err(diagnostic)?
+        );
+        let new = folder::Folder {
+            server_id: "new",
+            display_name: "New",
+            ..archive
+        };
+        let added = [INBOX, archive, new];
+        assert_eq!(store.run(create, &added, 200).await?, created);
+        store.owner.store(false, Ordering::Relaxed);
+        store.run(create, &added, 403).await?;
+        store.owner.store(true, Ordering::Relaxed);
+        let protected = folder::Request {
+            sync_key: key,
+            command: folder::Command::FolderDelete { server_id: "in" },
+        };
+        assert_eq!(
+            store.run(protected, &added, 200).await?,
+            protected
+                .encode_error(folder::Error::ProtectedFolder)
+                .map_err(diagnostic)?
+        );
+        assert_eq!(store.saved()?.high_water(), key);
+        let update = folder::Request {
+            sync_key: key,
+            command: folder::Command::FolderUpdate {
+                server_id: "new",
+                parent_id: "archive",
+                display_name: "Moved",
+            },
+        };
+        let renamed = folder::Folder {
+            display_name: "Changed elsewhere",
+            ..archive
+        };
+        assert_eq!(
+            store.run(update, &[INBOX, renamed, new], 200).await?,
+            update
+                .encode_error(folder::Error::InvalidSyncKey)
+                .map_err(diagnostic)?
+        );
+        assert_eq!(store.saved()?.folder_key(), key);
+        store.run(update, &added, 200).await?;
+        let moved = folder::Folder {
+            parent_id: "archive",
+            display_name: "Moved",
+            ..new
+        };
+        assert!(store.saved()?.folders().any(|folder| folder == moved));
+        let delete = folder::Request {
+            sync_key: SyncKey(key.0 + 1),
+            command: folder::Command::FolderDelete {
+                server_id: "archive",
+            },
+        };
+        store.run(delete, &[INBOX, archive, moved], 200).await?;
+        let saved = store.saved()?;
+        assert_eq!(saved.folder_key(), SyncKey(key.0 + 2));
+        assert_eq!(saved.folders().collect::<Vec<_>>(), [INBOX]);
         Ok(())
     }
 
