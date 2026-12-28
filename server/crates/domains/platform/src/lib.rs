@@ -31,6 +31,7 @@ pub mod monitor;
 mod registry_data;
 pub mod secevents;
 pub mod setup_control;
+pub mod sidecar_license_admission_gate;
 pub mod sod;
 pub mod sql;
 pub mod storage;

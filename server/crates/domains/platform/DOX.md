@@ -113,6 +113,10 @@ owner and generations, and the current positive revision. Changes require
 all hard dependencies. Emergency disable also cuts transitive dependents
 in one revision. Live defaults and routes stay unchanged.
 
+## Sidecar admission (#1536)
+
+[License checks](src/sidecar_license_admission_gate.rs) default OFF and never launch engines.
+
 ## Slice map
 
 | Slice | Routes | State |
