@@ -210,6 +210,20 @@ describe('SidecarControlPanel', () => {
 		expect(onToggle).toHaveBeenCalledTimes(1);
 	});
 
+	it('hides the assessed verdict, commit and enabled state when admin proof is revoked', async () => {
+		const props = { ...access, snapshot: { entries: [{ ...pdf, enabled: true }] } };
+		const { rerender } = render(SidecarControlPanel, props);
+		expect(control('pdfcraft')).toBeChecked();
+		expect(control('pdfcraft')).toHaveAccessibleDescription(/Approved.*Commit a{12}/);
+
+		await rerender({ ...props, adminProof: false });
+		expect(control('pdfcraft')).toBeDisabled();
+		expect(control('pdfcraft')).not.toBeChecked();
+		expect(control('pdfcraft')).toHaveAccessibleDescription(/Release approval required/);
+		expect(screen.queryByText(/Approved/)).not.toBeInTheDocument();
+		expect(screen.queryByText(/a{12}/)).not.toBeInTheDocument();
+	});
+
 	it('retires previews on revocation and reassessment, and localizes the new block', async () => {
 		const onToggle = vi.fn();
 		const props = { ...access, snapshot, onToggle };

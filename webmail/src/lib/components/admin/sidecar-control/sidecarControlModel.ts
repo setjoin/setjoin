@@ -38,10 +38,12 @@ export function sidecarControlModel(
 ) {
 	const blocked = accessBlock(access);
 	const rows = defaultSidecarPolicy().entries.map(({ appId, tier, serverEligible }) => {
+		if (blocked === 'adminRequired' || !serverEligible) {
+			const verdict: QualificationVerdict | 'desktopOnly' = serverEligible ? 'BlockedUnqualified' : 'desktopOnly';
+			return { appId, tier, verdict, commit: undefined, enabled: false, disabled: true };
+		}
 		const candidate = candidateFor(snapshot, appId);
-		let verdict: QualificationVerdict | 'desktopOnly' = 'BlockedUnqualified';
-		if (!serverEligible) verdict = 'desktopOnly';
-		else if (candidate) verdict = validateSidecar(candidate);
+		const verdict = candidate ? validateSidecar(candidate) : 'BlockedUnqualified';
 		return {
 			appId,
 			tier,
