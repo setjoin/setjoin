@@ -443,8 +443,13 @@ BEGIN
 
     IF v_attendees IS NOT NULL AND jsonb_array_length(v_attendees) > 0 THEN
       IF p_scope = 'series' THEN
-        -- A detached instance can have a newer SEQUENCE than the master.
-        SELECT max(ce.sequence) INTO v_next_seq
+        -- Cancelled instances can outlive their event rows in the audit log.
+        SELECT greatest(max(ce.sequence), (
+          SELECT max((a.details->>'sequence')::integer)
+            FROM public.mailbox_audit_log a
+           WHERE a.mailbox_id = v_owner_mbox AND a.action = 'calendar_occurrence_cancelled'
+             AND a.details @> jsonb_build_object('calendarId', v_calendar_id, 'masterId', p_master_id)
+        )) INTO v_next_seq
           FROM public.calendar_events ce
          WHERE ce.calendar_id = v_calendar_id AND ce.uid = v_master.uid;
         IF v_next_seq >= 2147483647 THEN
