@@ -192,6 +192,62 @@ $$ LANGUAGE plpgsql;
 -- (#481). This serializes parent validation, reparenting and destruction
 -- without upgrading a shared mailbox lock after taking tag locks.
 
+-- Called after the mailbox lock, only for a non-null proposed parent.
+-- A create has no child id yet. For a move, exclude the edge being replaced
+-- and charge the entire moved subtree against the JMAP/FolderSync depth cap.
+CREATE OR REPLACE FUNCTION public.jmap_mailbox_parent_valid(
+  p_mailbox_id BIGINT,
+  p_parent_id  BIGINT,
+  p_child_id   BIGINT
+) RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_max_depth CONSTANT INT := 64; -- eas_folder_sync::MAX_DEPTH, top level is 1
+  v_parent_depth INT;
+BEGIN
+  -- Require a root. A missing or foreign hop, a repeated id, the child
+  -- itself or exhaustion of the depth budget all terminate short of one.
+  WITH RECURSIVE ancestors(parent_id, visited) AS (
+    SELECT t.parent_id, ARRAY[t.id]
+      FROM public.tags t
+     WHERE t.mailbox_id = p_mailbox_id AND t.id = p_parent_id
+       AND t.id IS DISTINCT FROM p_child_id
+    UNION ALL
+    SELECT t.parent_id, a.visited || t.id
+      FROM ancestors a JOIN public.tags t ON t.id = a.parent_id
+     WHERE t.mailbox_id = p_mailbox_id AND t.id IS DISTINCT FROM p_child_id
+       AND t.id <> ALL(a.visited) AND cardinality(a.visited) < v_max_depth - 1
+  )
+  SELECT cardinality(visited) INTO v_parent_depth FROM ancestors WHERE parent_id IS NULL;
+  IF NOT FOUND THEN
+    RETURN FALSE;
+  END IF;
+  IF p_child_id IS NULL THEN
+    RETURN TRUE;
+  END IF;
+
+  -- Each tag has a single parent. The only possible back edge in this
+  -- downward walk is the moved tag's old edge, which we must ignore.
+  RETURN NOT EXISTS (
+    WITH RECURSIVE subtree(id, depth) AS (
+      SELECT t.id, v_parent_depth + 1
+        FROM public.tags t
+       WHERE t.mailbox_id = p_mailbox_id AND t.id = p_child_id
+      UNION ALL
+      SELECT t.id, s.depth + 1
+        FROM subtree s JOIN public.tags t ON t.parent_id = s.id
+       WHERE t.mailbox_id = p_mailbox_id AND t.id <> p_child_id
+         AND s.depth <= v_max_depth
+    )
+    SELECT 1 FROM subtree WHERE depth > v_max_depth
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.jmap_mailbox_parent_valid(bigint,bigint,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_mailbox_parent_valid(bigint,bigint,bigint) TO setjoin_app, setjoin_worker;
+
 -- jmap_mailbox_set_create: create new user mailboxes (tags). A "mailbox" in this
 -- system is a TAG (a folder is a tag); creating one inserts a user tag
 -- (tag_type='user', imap_expose=TRUE) so it surfaces over IMAP + JMAP. System
@@ -249,11 +305,11 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- parentId, if given, must be an existing tag in the SAME mailbox (R3).
+      -- Check the entire chain even for a brand new leaf.
       v_parent_id := NULL;
       IF v_obj ? 'parentId' AND v_obj->>'parentId' IS NOT NULL THEN
         v_parent_id := (v_obj->>'parentId')::BIGINT;
-        IF NOT EXISTS (SELECT 1 FROM tags WHERE id = v_parent_id AND mailbox_id = p_mailbox_id) THEN
+        IF NOT public.jmap_mailbox_parent_valid(p_mailbox_id, v_parent_id, NULL) THEN
           v_notCreated := v_notCreated || jsonb_build_object(v_key,
             jsonb_build_object('type', 'invalidProperties',
               'properties', jsonb_build_array('parentId'),
@@ -409,10 +465,11 @@ DECLARE
   v_patch       JSONB;
   v_updated     JSONB := '[]'::JSONB;
   v_notUpdated  JSONB := '{}'::JSONB;
+  v_old_state   BIGINT;
   v_new_state   BIGINT;
   v_new_parent  BIGINT;
 BEGIN
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  SELECT jmap_mailbox_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
   LOOP
@@ -426,26 +483,11 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- Validate parentId when the patch sets it. set_create only checks
-      -- same-mailbox existence (a fresh tag has no descendants); set_update must
-      -- ALSO reject self-parent and cycles, since reparenting an existing tag
-      -- under its own descendant would form a loop a recursive client tree-builder
-      -- could spin on. Without this, the bare COALESCE accepted ANY parentId value
-      -- (incl. a foreign mailbox's tag id).
+      -- An explicit null detaches the tag, including from a corrupt chain.
+      -- An absent parentId leaves the existing edge alone.
       IF v_patch ? 'parentId' AND v_patch->>'parentId' IS NOT NULL THEN
         v_new_parent := (v_patch->>'parentId')::BIGINT;
-        IF v_new_parent = v_id
-           OR NOT EXISTS (SELECT 1 FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id)
-           OR EXISTS (
-             WITH RECURSIVE anc(id, parent_id) AS (
-               SELECT id, parent_id FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id
-               UNION ALL
-               SELECT t.id, t.parent_id FROM tags t
-                 JOIN anc ON t.id = anc.parent_id
-                WHERE t.mailbox_id = p_mailbox_id
-             )
-             SELECT 1 FROM anc WHERE id = v_id
-           ) THEN
+        IF NOT public.jmap_mailbox_parent_valid(p_mailbox_id, v_new_parent, v_id) THEN
           v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
             jsonb_build_object('type', 'invalidProperties',
               'properties', jsonb_build_array('parentId'),
@@ -478,16 +520,16 @@ BEGIN
     END;
   END LOOP;
 
-  -- Bump the mailbox/tag-level state and push on the canonical
-  -- 'tag:{mailbox_id}' channel (the channel the WS/IMAP consumers subscribe
-  -- to). The legacy 'mailbox:{id}' channel had NO subscriber, so Mailbox/set
-  -- (folder rename/reparent/subscribe) never reached the webmail. The push
-  -- payload carries 'state' so the consumer wakes and re-reads jmap_mailbox_state.
-  v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
+  -- Like create and destroy, publish exactly once for a successful phase.
+  -- A rejected move must leave the locked state and tag channel untouched.
+  v_new_state := v_old_state;
+  IF jsonb_array_length(v_updated) > 0 THEN
+    v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
+  END IF;
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
-    'oldState', (v_new_state - 1)::TEXT,
+    'oldState', v_old_state::TEXT,
     'newState', v_new_state::TEXT,
     'updated', v_updated,
     'notUpdated', v_notUpdated
