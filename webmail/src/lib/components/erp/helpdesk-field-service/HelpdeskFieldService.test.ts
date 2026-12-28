@@ -137,6 +137,7 @@ describe('Helpdesk and field service preview', () => {
 		// Move the wall clock without firing the board's interval.
 		vi.setSystemTime(Date.parse(expected.startUtc) + delay);
 		result.resolve();
+		await result.promise;
 		await tick();
 		expect(status()).toHaveTextContent('That slot has started.');
 		expect(screen.getByText('Started')).toBeInTheDocument();
@@ -159,6 +160,7 @@ describe('Helpdesk and field service preview', () => {
 		await fireEvent.click(visit());
 		expect(onPreview).toHaveBeenCalledExactlyOnceWith(expected);
 		result.resolve();
+		await result.promise;
 		await tick();
 		expect(status()).toHaveTextContent('Visit preview ready for ticket T7');
 		expect(screen.getAllByText('Preview')).toHaveLength(2);
@@ -196,6 +198,7 @@ describe('Helpdesk and field service preview', () => {
 		};
 		await rerender({ snapshot: replacement });
 		result.resolve();
+		await result.promise;
 		await tick();
 		expect(screen.queryByText(/Inspect pump/)).toBeNull();
 		expect(screen.getByText(/Check valve/)).toBeInTheDocument();
