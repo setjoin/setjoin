@@ -79,3 +79,7 @@ path = "tests/exchange_ga_journey_7_e2e.rs"
 [[test]]
 name = "ad_lifecycle_interop"
 path = "tests/ad_lifecycle_interop.rs"
+
+[[test]]
+name = "migration_preflight_onedrive_teams_e2e"
+path = "tests/migration_preflight_onedrive_teams_e2e.rs"

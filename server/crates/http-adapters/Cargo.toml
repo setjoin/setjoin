@@ -112,3 +112,15 @@ path = "tests/mapi_http_e2e.rs"
 [[test]]
 name = "drive_git_e2e"
 path = "tests/drive_git_e2e.rs"
+
+[[test]]
+name = "autodiscover_oab_dispatch_bounds_e2e"
+path = "tests/autodiscover_oab_dispatch_bounds_e2e.rs"
+
+[[test]]
+name = "eas_secondary_commands_bounds_e2e"
+path = "tests/eas_secondary_commands_bounds_e2e.rs"
+
+[[test]]
+name = "ews_inner_dispatch_bounds_e2e"
+path = "tests/ews_inner_dispatch_bounds_e2e.rs"
