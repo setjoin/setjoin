@@ -21,8 +21,10 @@
 	const text = $derived(copy[$locale]);
 	const options = $derived(schemes.map(value => ({ value, label: text[value] })));
 
+	type Draft = { rows: (ProxyAddress & { id: number })[]; history: string[]; nextId: number };
+
 	// Only new X500 rows are editable. Keep all existing names across primary changes.
-	function editor(source: ProxyAddresses | null) {
+	function buildDraft(source: ProxyAddresses | null): Draft | null {
 		if (!source || !Array.isArray(source.addresses) || !Array.isArray(source.legacyExchangeDNs)
 			|| source.addresses.length + source.legacyExchangeDNs.length > maxAddresses) return null;
 		const history: string[] = [...source.legacyExchangeDNs];
@@ -32,11 +34,16 @@
 			if (address.scheme === 'X500') history.push(address.value);
 			else rows.push({ id: rows.length, scheme: address.scheme, value: address.value });
 		}
-		const state = $state({ rows, history, nextId: rows.length });
-		return state;
+		return { rows, history, nextId: rows.length };
 	}
 
-	const draft = $derived(editor(snapshot));
+	let draft = $state<Draft | null>(null);
+	let lastSnapshot: ProxyAddresses | null | undefined;
+	$effect.pre(() => {
+		if (snapshot === lastSnapshot) return;
+		lastSnapshot = snapshot;
+		draft = buildDraft(snapshot);
+	});
 	const preview = $derived(draft && validateProxyAddresses({
 		addresses: draft.rows, legacyExchangeDNs: draft.history
 	}, conflicts));
