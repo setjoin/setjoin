@@ -19,7 +19,8 @@ Exit 77 for an unavailable tool. On success write observation.json, e.g.
    "fixture_sha256":"<observed input digest>","page_count":1,
    "pages":[[612,792]],"extracted_text":"public","faux_redaction_count":0}
 
-Report the actual engine version and capture time. Write pixels.rgba as
+Report the actual engine version and capture time in Unix seconds within
+the adapter invocation, allowing 60 seconds of clock skew. Write pixels.rgba as
 packed RGBA8 pages in order at 72 DPI, dimensions [width,height] in pixels.
 TextExtraction needs only these common observations. Other categories require
   TrueRedaction: objects.bin (decoded object streams, even when empty).
@@ -34,7 +35,7 @@ Each invocation has 5 seconds. Limit the corpus to 64 cases and 256 MiB,
 each PDF and binary capture to 64 MiB and each JSON file to 1 MiB. Pixel
 tolerance is per page, 0 (default) to 1000 parts per million inclusive.
 Only normalized evidence goes to stdout. Exit 0 for Pass, 2 for Pending
-(Stage A Incomplete), 1 for failure. Run --self-test without any PDF tools.
+(Stage A Incomplete), 1 for failure. Run --self-test alone without any PDF tools.
 """
 
 import argparse
@@ -42,9 +43,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 
 ENGINES = ("pdfcraft", "pdf24", "stirling-pdf", "acrobat-pro")
@@ -91,8 +94,13 @@ def sha256(data):
 
 def read(path, limit=MAX_BYTES):
     require(not path.is_symlink() and path.is_file(), "missing or unsafe file")
-    require(path.stat().st_size <= limit, "file size limit")
-    with path.open("rb") as stream:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    # Avoid blocking on a FIFO swapped in after the path check.
+    fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), "missing or unsafe file")
+        require(st.st_size <= limit, "file size limit")
         data = stream.read(limit + 1)
     require(len(data) <= limit, "file size limit")
     return data
@@ -119,6 +127,7 @@ def source(root, case):
 
 
 def verify(manifest, pin):
+    root = manifest.parent.resolve()
     raw = read(manifest, MIB)
     require(sha256(raw) == pin, "manifest digest mismatch")
     corpus = parse(raw)
@@ -156,12 +165,13 @@ def verify(manifest, pin):
                 ),
                 "invalid redaction targets",
             )
-        total += len(source(manifest.parent, case))
+        total += len(source(root, case))
         require(total <= 256 * MIB, "corpus size limit")
     return cases
 
 
 def launch(adapter, engine, category, work):
+    adapter = adapter.resolve()
     command = [str(adapter)]
     if adapter.suffix.lower() == ".py":
         command = [sys.executable, "-I", "-S", "-B", str(adapter)]
@@ -204,16 +214,16 @@ def dimensions(pages, count, geometry=False):
 
 
 def read_observation(path, limit=MAX_BYTES):
-    if not path.exists():
+    if not path.is_symlink() and not path.exists():
         raise Incomplete
     return read(path, limit)
 
 
-def audit_capture(work, case, entry):
+def audit_capture(work, case, entry, started, finished):
     targets = case["tokens"] if case["category"] == "TrueRedaction" else []
     tokens = [t.encode() for t in targets]
     objects = work / "objects.bin"
-    streams_available = not tokens or objects.exists()
+    streams_available = not tokens or objects.is_symlink() or objects.exists()
     # A leak in either channel is conclusive even without the other channel.
     if tokens and streams_available:
         decoded = read(objects)
@@ -244,19 +254,28 @@ def audit_capture(work, case, entry):
     entry["oracle_version"] = version
     require(obs["fixture_sha256"] == case["sha256"], "input digest mismatch")
     entry["fixture_sha256"] = case["sha256"]
-    require(uint(obs["executed_at_unix"], 2**64 - 1, 1), "invalid timestamp")
-    entry["executed_at_unix"] = obs["executed_at_unix"]
-    if text is None or audit is None or not streams_available:
+    executed = obs["executed_at_unix"]
+    require(
+        uint(executed, 2**64 - 1, 1) and started - 60 <= executed <= finished + 60,
+        "invalid timestamp",
+    )
+    entry["executed_at_unix"] = executed
+    if not streams_available:
         raise Incomplete
-    require(uint(audit, 2**64 - 1), "invalid audit")
-    require(isinstance(text, str), "invalid text")
-    entry.setdefault("zero_faux_redactions", True)
     return obs
 
 
-def observe(work, case, original, entry):
-    obs = audit_capture(work, case, entry)
+def observe(work, case, original, entry, started, finished):
     category = case["category"]
+    obs = audit_capture(work, case, entry, started, finished)
+    if category in ENVELOPES and "encrypted" in obs:
+        entry["encrypted"] = obs["encrypted"] is True
+    if obs.get("extracted_text") is None or obs.get("faux_redaction_count") is None:
+        raise Incomplete
+    require(uint(obs["faux_redaction_count"], 2**64 - 1), "invalid audit")
+    require(isinstance(obs["extracted_text"], str), "invalid text")
+    entry.setdefault("zero_faux_redactions", True)
+
     count = obs["page_count"]
     require(uint(count, 4096, 1), "invalid page count")
     entry["page_count"] = count
@@ -266,7 +285,8 @@ def observe(work, case, original, entry):
         digest = sha256(inner)
         entry["inner_sha256"] = digest
         entry["signed_bytes_preserved"] = digest == case["sha256"] and inner == original
-        entry["encrypted"] = obs["encrypted"] is True
+        if "encrypted" not in obs:
+            raise Incomplete
     elif category == "PageGeometry":
         dimensions(obs["geometry"], count, geometry=True)
     elif category == "FormFields":
@@ -304,13 +324,15 @@ def capture(adapter, case, original, entry):
             pdf.write_bytes(original)
             if case["category"] == "TrueRedaction":
                 (work / "tokens.json").write_bytes(json.dumps(case["tokens"]).encode())
+            started = int(time.time())
             code = launch(adapter, entry["engine"], case["category"], work)
+            finished = int(time.time())
             require(sha256(read(pdf)) == case["sha256"], "staged input changed")
             if code == 77:
                 entry.update(availability="missing", status="Pending")
                 return None
             require(code == 0, "adapter failed")
-            result = observe(work, case, original, entry)
+            result = observe(work, case, original, entry, started, finished)
         entry["status"] = "Pass"
         return result
     except (Incomplete, KeyError):
@@ -417,6 +439,7 @@ def grade(case, original, adapters, tolerance):
 
 def qualify(manifest, pin, adapters, tolerance):
     require(uint(tolerance, 1000), "pixel tolerance outside 0..1000")
+    manifest = manifest.parent.resolve() / manifest.name
     cases = verify(manifest, pin)
     rows = []
     score = dict.fromkeys(COUNTERS.values(), 0)
@@ -443,6 +466,9 @@ def self_test():
     from unittest.mock import patch
 
     check = TestCase()
+    with patch.object(sys, "stderr"), check.assertRaises(SystemExit) as error:
+        parse_args(["--self-test", "--pixel-tolerance-ppm", "0"])
+    check.assertEqual(error.exception.code, 2)
     with TemporaryDirectory(prefix="pdfset-self-test-") as directory:
         root = Path(directory).resolve()
         manifest = root / "manifest.json"
@@ -480,16 +506,17 @@ def self_test():
         # Exercise the real subprocess boundary with spaces and shell metacharacters.
         adapter = root / "probe & (literal) $value.py"
         probe = """
-import hashlib, json, sys
+import hashlib, json, sys, time
 from pathlib import Path
 _, flag, engine, kind, category, option, filename = sys.argv
 if (flag, kind, option, filename) != ("--engine", "--category", "--input", "input.pdf"):
     sys.exit(3)
 data = Path(filename).read_bytes()
-obs = dict(engine=engine, oracle_version="1.2.3", executed_at_unix=1800000000,
+obs = dict(engine=engine, oracle_version="1.2.3", executed_at_unix=int(time.time()),
            fixture_sha256=hashlib.sha256(data).hexdigest(), page_count=1,
            pages=[[100, 10]], extracted_text="public", faux_redaction_count=0,
-           encrypted=True)
+           geometry=[[100000, 10000, 0]], form_fields=[["name", "value"]],
+           annotations=["first", "second"], encrypted=True)
 Path("pixels.rgba").write_bytes(bytes(4000))
 Path("objects.bin").write_bytes(b"")
 Path("inner.pdf").write_bytes(data)
@@ -511,6 +538,41 @@ Path("inner.pdf").write_bytes(data)
         check.assertEqual(clean["status"], "Pass")
         check.assertEqual(clean["scorecard"]["pass"], 1)
         check.assertNotIn("private", json.dumps(clean))
+        previous = Path.cwd()
+        try:
+            os.chdir(root)
+            relative = Path(manifest.name)
+            check.assertEqual(verify(relative, pin), [case])
+            adapters = dict.fromkeys(ENGINES, Path(adapter.name))
+            check.assertEqual(qualify(relative, pin, adapters, 0)["status"], "Pass")
+        finally:
+            os.chdir(previous)
+
+        def rejected(extra, reason):
+            result = run(extra, ENGINES[:1])
+            check.assertEqual(result["status"], "Fail")
+            check.assertEqual(result["fixtures"][0]["entries"][0]["reason"], reason)
+
+        rejected('obs["executed_at_unix"] = 1', "invalid timestamp")
+        rejected('obs["executed_at_unix"] += 3600', "invalid timestamp")
+        rejected('Path(filename).write_bytes(b"changed")', "staged input changed")
+        is_link = Path.is_symlink
+        for name in ("pixels.rgba", "objects.bin"):
+            remove = f'Path("{name}").unlink()'
+            if os.name == "nt":
+                # Windows may require privileges to create a real symlink.
+                with patch.object(
+                    Path,
+                    "is_symlink",
+                    lambda p, target=name: p.name == target or is_link(p),
+                ):
+                    rejected(remove, "missing or unsafe file")
+            else:
+                rejected(
+                    remove + f'\nPath("{name}").symlink_to("absent")',
+                    "missing or unsafe file",
+                )
+
         change = (
             'if engine == "acrobat-pro": '
             'Path("pixels.rgba").write_bytes(b"x" + bytes(3999))'
@@ -536,9 +598,40 @@ Path("inner.pdf").write_bytes(data)
             failed = run(leak, ENGINES[:1])
             check.assertEqual(failed["status"], "FailCriticalFauxRedaction")
             check.assertEqual(failed["scorecard"]["critical_fail"], 1)
+        leaked = run('Path("objects.bin").write_bytes(b"private")', ("pdf24",))
+        check.assertEqual(leaked["status"], "Fail")
+        check.assertEqual(leaked["scorecard"]["critical_fail"], 0)
+        check.assertFalse(leaked["fixtures"][0]["entries"][1]["zero_faux_redactions"])
+
+        del case["tokens"]
+        for category, mismatch in (
+            ("PageGeometry", 'obs["geometry"][0][2] = 90'),
+            ("FormFields", 'obs["form_fields"][0][1] = "other"'),
+            ("AnnotationRoundTrip", 'obs["annotations"].reverse()'),
+        ):
+            case["category"] = category
+            pin = freeze()
+            check.assertEqual(run()["status"], "Pass")
+            changed = run(f'if engine == "pdf24": {mismatch}', ENGINES[:2])
+            check.assertEqual(changed["status"], "Fail")
+            check.assertFalse(changed["fixtures"][0]["entries"][1]["category_match"])
+
+        case["category"] = "EncryptionEnvelope"
+        pin = freeze()
+        check.assertEqual(run()["status"], "Pass")
+        for missing in (
+            "",
+            'Path("inner.pdf").unlink()',
+            'del obs["pages"]',
+            'del obs["faux_redaction_count"]',
+        ):
+            failed = run('obs["encrypted"] = False\n' + missing, ENGINES[:1])
+            check.assertEqual(failed["status"], "Fail")
+            check.assertIs(failed["fixtures"][0]["entries"][0]["encrypted"], False)
+        unknown = run('del obs["encrypted"]', ENGINES[:1])
+        check.assertEqual(unknown["fixtures"][0]["entries"][0]["status"], "Pending")
 
         case["category"] = "SignedBytePreservation"
-        del case["tokens"]
         pin = freeze()
         check.assertEqual(run()["status"], "Pass")
         mutated = run('Path("inner.pdf").write_bytes(data + b"x")')
@@ -564,9 +657,11 @@ def local_path(value):
     return Path(value).absolute()
 
 
-def main():
+def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--manifest", type=local_path)
@@ -574,18 +669,24 @@ def main():
     parser.add_argument("--pixel-tolerance-ppm", type=int, default=0)
     for engine in ENGINES:
         parser.add_argument("--" + engine, type=local_path, metavar="ADAPTER")
-    args = parser.parse_args()
+    if "--self-test" in argv and len(argv) != 1:
+        parser.error("--self-test must be used alone")
+    args = parser.parse_args(argv)
+    if not args.self_test and (not args.manifest or not args.manifest_sha256):
+        parser.error("--manifest and --manifest-sha256 are required")
+    return args
+
+
+def main():
+    args = parse_args(sys.argv[1:])
     if args.self_test:
         self_test()
         print("PdfSet-Oracle self-test: PASS")
         return 0
-    if not args.manifest or not args.manifest_sha256:
-        parser.error("--manifest and --manifest-sha256 are required")
     adapters = {name: getattr(args, name.replace("-", "_")) for name in ENGINES}
     try:
-        manifest = args.manifest.parent.resolve() / args.manifest.name
         result = qualify(
-            manifest, args.manifest_sha256, adapters, args.pixel_tolerance_ppm
+            args.manifest, args.manifest_sha256, adapters, args.pixel_tolerance_ppm
         )
     except InvalidEvidence as error:
         result = {"status": "Fail", "reason": str(error)}

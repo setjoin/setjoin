@@ -118,7 +118,13 @@ token leak in extracted text or decoded object streams always grades
 and its SHA-256 with the original signed PDF. Record each verdict once with
 `Scorecard::record` and export the counts with `to_json`.
 
-The unit tests use synthetic observations. Live engine qualification remains pending.
+The [offline runner](../../../../scripts/qualify/pdfset_oracle_runner.py)
+checks each adapter's capture time against its launch and return times with
+60 seconds of clock skew allowed on either side. Missing captures grade
+`Pending` unless evidence already establishes failure. A dangling symlink,
+changed staged input, reference-engine token leak or explicit `encrypted: false`
+on an envelope grades `Fail`. Run `--self-test` alone for synthetic probes.
+Live engine qualification remains pending.
 
 ## Edit history and restore (#1061)
 
