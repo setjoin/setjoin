@@ -102,51 +102,14 @@ pub trait PartnershipStore: Send + Sync {
     fn commit(&self, binding: Binding<'_>, previous: Checkpoint, next: Checkpoint) -> bool;
 }
 
-struct Persistence<'p> {
+struct Persistence {
     store: Arc<dyn PartnershipStore>,
     saved: Checkpoint,
-    policy: DevicePolicy<'p>,
 }
 
-impl<'p> Persistence<'p> {
+impl Persistence {
     fn current(&self, binding: Binding<'_>) -> bool {
         self.store.current() == Some((binding, self.saved))
-    }
-
-    // Enrolled adapters verify the header again and also put it in their
-    // receipts. Use the same local key before and after recovery.
-    fn sync_verifier(
-        &self,
-        context: &mut command::SyncContext,
-        wire: PolicyKey,
-        local: PolicyKey,
-        evidence: &Evidence<'_>,
-    ) -> Result<Option<Provisioner<'p>>, StatusCode> {
-        use provision::{PolicyStatus::Applied, Request::*, Response::*};
-        // Both counters only advance within an enrollment. Their sum must
-        // change on either a grant bump or a new wire key. Keep the original
-        // generation for the first activation and never wrap or admit zero.
-        let offset = wire.0.checked_sub(RESTORED_KEY.0).ok_or(DENIED)?;
-        if context.grant_generation == 0 {
-            return Err(DENIED);
-        }
-        context.grant_generation = context
-            .grant_generation
-            .checked_add(u64::from(offset))
-            .ok_or(DENIED)?;
-        if local == RESTORED_KEY {
-            return Ok(None);
-        }
-        // Reproduce load's single negotiation without replacing the live
-        // issuer or advancing the durable issuance floor.
-        let mut verifier = Provisioner::new(self.policy).map_err(|_| UNAVAILABLE)?;
-        let Ok(PolicyOffer(offer, _)) = verifier.handle(RequestPolicy, evidence) else {
-            return Err(DENIED);
-        };
-        if verifier.handle(AckPolicy(offer, Applied), evidence) != Ok(Provisioned(RESTORED_KEY)) {
-            return Err(DENIED);
-        }
-        Ok(Some(verifier))
     }
 }
 
@@ -160,7 +123,7 @@ pub struct Device<'p> {
     offset: u32,
     last_issued: PolicyKey,
     wipe_delivered: bool,
-    persistence: Option<Persistence<'p>>,
+    persistence: Option<Persistence>,
     failed: bool,
 }
 
@@ -199,11 +162,7 @@ impl<'p> Device<'p> {
             return Err(DENIED);
         }
         let mut device = Self::new(binding, policy).map_err(|_| UNAVAILABLE)?;
-        device.persistence = Some(Persistence {
-            store,
-            saved,
-            policy,
-        });
+        device.persistence = Some(Persistence { store, saved });
         device.last_issued = saved.last_issued;
         device.offset = saved.last_issued.0;
         if saved.wipe_delivered && saved.state != WipePending {
@@ -901,18 +860,21 @@ impl Session<'_, '_> {
             }
             _ => false,
         };
-        let mut sync_verifier = match (
-            &self.device.persistence,
-            request.extensions_mut().get_mut::<command::SyncContext>(),
-        ) {
-            (Some(p), Some(context)) if route == Route::Sync || tag.0 == 7 => {
-                p.sync_verifier(context, supplied.ok_or(DENIED)?, key, &evidence)?
+        let binding = self.device.binding;
+        if route == Route::Sync || tag.0 == 7 {
+            if let Some(context) = request.extensions().get::<command::SyncContext>() {
+                // An exhausted grant cannot be advanced on revocation. Keep the
+                // grant and policy namespaces independent even at their limits.
+                if matches!(context.grant_generation, 0 | u64::MAX)
+                    || context.binding.tenant_id != binding.owner.tenant_id
+                    || context.binding.mailbox_id != binding.owner.mailbox_id
+                    || u64::from(context.enrollment) != binding.enrollment_generation.0
+                {
+                    return Err(DENIED);
+                }
             }
-            _ => None,
-        };
-        let downstream = if sync_verifier.is_some() {
-            RESTORED_KEY
-        } else if matches!(route, Route::Ping | Route::Items | Route::Legacy) {
+        }
+        let downstream = if matches!(route, Route::Ping | Route::Items | Route::Legacy) {
             let read_key = self.device.read_key.ok_or(DENIED)?;
             // The async Ping adapter verifies the provisioner, while the
             // host-managed read path verifies the private read key.
@@ -928,13 +890,14 @@ impl Session<'_, '_> {
             .headers_mut()
             .insert(POLICY_KEY, HeaderValue::from(downstream.0));
         let mailbox = self.mailbox;
-        let binding = self.device.binding;
         let owner = binding.owner;
         let persistence = &self.device.persistence;
         let current = || persistence.as_ref().is_none_or(|p| p.current(binding));
-        let provisioner = sync_verifier
-            .as_mut()
-            .unwrap_or(&mut self.device.provisioner);
+        // The adapters verify the process-local key again. After the body
+        // read, recheck the partnership and bind receipts to the exact wire
+        // key admitted above. Never infer a saved key from today's offset.
+        let receipt_policy = |local| supplied.filter(|_| local == key && current());
+        let provisioner = &mut self.device.provisioner;
         let response = match route {
             Route::Provision => return Err(DENIED),
             Route::Command => {
@@ -946,7 +909,7 @@ impl Session<'_, '_> {
                     gal_scope: self.gal_scope,
                 };
                 command::EasCommandAdapter { enabled: true }
-                    .handle(request, Some(session), |op| {
+                    .handle_with_receipt_policy(request, Some(session), receipt_policy, |op| {
                         current().then(|| mailbox.command(op)).flatten()
                     })
                     .await
@@ -963,9 +926,10 @@ impl Session<'_, '_> {
                     sync_key: self.sync_key,
                 };
                 filter::EasAirFilterAdapter { enabled: true }
-                    .handle(
+                    .handle_with_receipt_policy(
                         request,
                         Some(session),
+                        receipt_policy,
                         |options| current().then(|| mailbox.snapshot(options)).flatten(),
                         |next, cursor| current() && mailbox.publish(next, cursor),
                     )
@@ -1270,7 +1234,10 @@ mod tests {
         eas_policy::{PinEvidence, ProvisionDoc, Software, Version, VersionRule},
         eas_sync::{self as sync, ItemOperation},
     };
-    use std::sync::Mutex;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
 
     type TestResult<T = ()> = Result<T, String>;
     const ON: EasDispatchService = EasDispatchService { enabled: true };
@@ -1685,11 +1652,37 @@ mod tests {
         device_id: 7,
     };
 
-    struct SyncLedger(Mutex<command::SyncState>);
+    struct SyncLedger {
+        state: Mutex<command::SyncState>,
+        writes: AtomicUsize,
+    }
+
+    impl SyncLedger {
+        fn restore(state: command::SyncState) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(state),
+                writes: AtomicUsize::new(0),
+            })
+        }
+
+        fn context() -> TestResult<(Arc<Self>, command::SyncContext)> {
+            let mut enrollment = 3;
+            let state = command::SyncState::enroll(SYNC_BINDING, &mut enrollment)
+                .map_err(|e| format!("{e:?}"))?;
+            let store = Self::restore(state);
+            let context = command::SyncContext {
+                binding: SYNC_BINDING,
+                enrollment,
+                grant_generation: 9,
+                store: store.clone(),
+            };
+            Ok((store, context))
+        }
+    }
 
     impl command::SyncStore for SyncLedger {
         fn checkpoint(&self) -> Option<command::SyncState> {
-            Some(self.0.lock().ok()?.clone())
+            Some(self.state.lock().ok()?.clone())
         }
 
         fn collection(
@@ -1703,7 +1696,7 @@ mod tests {
                     binding: SYNC_BINDING,
                     collection_id: "in",
                     class: sync::CollectionClass::Mail,
-                    server_ids: Default::default(),
+                    server_ids: ["message"].into(),
                     receipts: Default::default(),
                 },
                 changes: Vec::new(),
@@ -1719,12 +1712,17 @@ mod tests {
             &self,
             expected: SyncKey,
             next: command::SyncState,
-            _: Option<filter::ItemCommit<'_>>,
+            items: Option<filter::ItemCommit<'_>>,
         ) -> bool {
-            let Ok(mut state) = self.0.lock() else {
+            let Ok(mut state) = self.state.lock() else {
                 return false;
             };
             assert_eq!(state.high_water(), expected);
+            assert_eq!(next.high_water().0, expected.0 + 1);
+            if let Some(items) = items {
+                self.writes
+                    .fetch_add(items.mutations.len(), Ordering::SeqCst);
+            }
             *state = next;
             true
         }
@@ -1838,21 +1836,47 @@ mod tests {
         Ok(())
     }
 
+    const FOLDER_ZERO: &[u8] = b"\x03\x01\x6a\0\0\x07\x56\x52\x030\0\x01\x01";
+    const SYNC_ZERO: &[u8] =
+        b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03in\0\x01\x01\x01\x01";
+    const RESET_FOLDER: &[u8] = b"\x03\x01\x6a\0\0\x07\x56\x4c\x039\0\x01\x52\x030\0\x01\x01";
+    const RESET_SYNC: &[u8] =
+        b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03in\0\x01\x4e\x033\0\x01\x01\x01\x01";
+
+    fn enrolled_request(
+        context: &command::SyncContext,
+        cmd: &str,
+        policy: PolicyKey,
+        body: impl Into<Bytes>,
+    ) -> TestResult<Req> {
+        let mut req = post(cmd, body)?;
+        req.headers_mut()
+            .insert(POLICY_KEY, HeaderValue::from(policy.0));
+        req.extensions_mut().insert(context.clone());
+        Ok(req)
+    }
+
     async fn enrolled_sync(
         store: &Store,
         device: &mut Device<'static>,
         context: &command::SyncContext,
         cmd: &str,
     ) -> TestResult<Bytes> {
-        let body: &'static [u8] = match cmd {
-            "FolderSync" => b"\x03\x01\x6a\0\0\x07\x56\x52\x030\0\x01\x01",
-            "Sync" => b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03in\0\x01\x01\x01\x01",
+        let body = match cmd {
+            "FolderSync" => FOLDER_ZERO,
+            "Sync" => SYNC_ZERO,
             _ => return Err("unexpected sync command".into()),
         };
-        let mut req = post(cmd, body)?;
-        req.headers_mut()
-            .insert(POLICY_KEY, HeaderValue::from(device.last_issued.0));
-        req.extensions_mut().insert(context.clone());
+        let req = enrolled_request(context, cmd, device.last_issued, body)?;
+        enrolled_reply(store, device, context, req).await
+    }
+
+    async fn enrolled_reply(
+        store: &Store,
+        device: &mut Device<'static>,
+        context: &command::SyncContext,
+        req: Req,
+    ) -> TestResult<Bytes> {
         let state = context
             .store
             .checkpoint()
@@ -1869,15 +1893,7 @@ mod tests {
         let ledger = Arc::new(Ledger::new(PartnershipState::Active, 2));
         let mut device = ledger.reload()?;
         activate(&store, &mut device, 3).await?;
-        let mut enrollment = 3;
-        let state = command::SyncState::enroll(SYNC_BINDING, &mut enrollment)
-            .map_err(|e| format!("{e:?}"))?;
-        let context = command::SyncContext {
-            binding: SYNC_BINDING,
-            enrollment,
-            grant_generation: 9,
-            store: Arc::new(SyncLedger(Mutex::new(state))),
-        };
+        let (_, context) = SyncLedger::context()?;
         let folders = enrolled_sync(&store, &mut device, &context, "FolderSync").await?;
         let items = enrolled_sync(&store, &mut device, &context, "Sync").await?;
         let checkpoint = || context.store.checkpoint().ok_or("missing sync checkpoint");
@@ -1894,33 +1910,278 @@ mod tests {
             enrolled_sync(&store, &mut device, &context, "Sync").await?,
             items
         );
-        for grant_generation in [0, u64::MAX] {
-            let mut req = post("Sync", "")?;
-            req.headers_mut()
-                .insert(POLICY_KEY, HeaderValue::from_static("4"));
-            req.extensions_mut().insert(command::SyncContext {
+        for cmd in ["Sync", "FolderSync"] {
+            for grant_generation in [0, u64::MAX] {
+                let invalid = command::SyncContext {
+                    grant_generation,
+                    ..context.clone()
+                };
+                let req = enrolled_request(&invalid, cmd, device.last_issued, "")?;
+                check(
+                    ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                        .await,
+                    403,
+                )
+                .await?;
+            }
+        }
+        for grant_generation in [8, 10] {
+            let changed = command::SyncContext {
                 grant_generation,
                 ..context.clone()
-            });
-            check(
-                ON.handle(unread(req), verify, Some(store.session(&mut device)))
-                    .await,
-                403,
-            )
-            .await?;
+            };
+            for (cmd, reset, original) in [
+                ("FolderSync", RESET_FOLDER, &folders),
+                ("Sync", RESET_SYNC, &items),
+            ] {
+                assert_eq!(
+                    enrolled_sync(&store, &mut device, &changed, cmd)
+                        .await?
+                        .as_ref(),
+                    reset
+                );
+                // A different grant's reset hint cannot force a second commit.
+                assert_eq!(
+                    &enrolled_sync(&store, &mut device, &context, cmd).await?,
+                    original
+                );
+            }
         }
-        let mut changed = context.clone();
-        changed.grant_generation += 1;
-        assert_ne!(
-            enrolled_sync(&store, &mut device, &changed, "FolderSync").await?,
+        activate(&store, &mut device, 5).await?;
+        let mut device = ledger.reload()?;
+        // The pairs (4,9) and (6,7) have the same sum but different authority.
+        for grant_generation in [7, 9] {
+            let changed = command::SyncContext {
+                grant_generation,
+                ..context.clone()
+            };
+            for (cmd, reset) in [("FolderSync", RESET_FOLDER), ("Sync", RESET_SYNC)] {
+                assert_eq!(
+                    enrolled_sync(&store, &mut device, &changed, cmd)
+                        .await?
+                        .as_ref(),
+                    reset
+                );
+            }
+        }
+        assert_eq!(checkpoint()?.high_water(), committed.high_water());
+        assert_eq!(checkpoint()?.item_key("in"), committed.item_key("in"));
+        assert_eq!(checkpoint()?.folder_key(), committed.folder_key());
+        assert_eq!(
+            ledger.current().map(|(_, row)| row.last_issued),
+            Some(PolicyKey(6))
+        );
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_upgrade_receipts_require_an_exact_wire_key_and_grant() -> TestResult {
+        let store = Store::default();
+        for (saved_policy, saved_grant, can_replay) in
+            [(4, 9, true), (2, 9, false), (2, 11, false), (4, 8, false)]
+        {
+            // The old adapter persisted its local policy key and unmodified
+            // grant. Reproduce those receipts independently of the live row.
+            let mut prior = Device::new(GRANT, POLICY).map_err(|e| format!("{e:?}"))?;
+            activate(&store, &mut prior, 1).await?;
+            if saved_policy == 4 {
+                activate(&store, &mut prior, 3).await?;
+            }
+            let (old, mut context) = SyncLedger::context()?;
+            context.grant_generation = saved_grant;
+            let folders = enrolled_sync(&store, &mut prior, &context, "FolderSync").await?;
+            enrolled_sync(&store, &mut prior, &context, "Sync").await?;
+            let state = context
+                .store
+                .checkpoint()
+                .ok_or("missing sync checkpoint")?;
+            let key = state.item_key("in").0.to_string();
+            // Change Email:Read on one authorized item.
+            let change = [
+                &b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x03"[..],
+                key.as_bytes(),
+                b"\0\x01\x52\x03in\0\x01\x56\x48\x4d\x03message\0\x01\x5d\0\x02\x55\x031\0\x01\x01\x01\x01\x01\x01\x01",
+            ].concat();
+            let req = enrolled_request(&context, "Sync", prior.last_issued, change.clone())?;
+            let items = enrolled_reply(&store, &mut prior, &context, req).await?;
+            assert_eq!(old.writes.load(Ordering::SeqCst), 1);
+            let saved = context
+                .store
+                .checkpoint()
+                .ok_or("missing sync checkpoint")?;
+            let high_water = saved.high_water();
+            let restored = SyncLedger::restore(saved);
+            context.store = restored.clone();
+            context.grant_generation = 9;
+            let ledger = Arc::new(Ledger::new(PartnershipState::Active, 4));
+            let mut device = ledger.reload()?;
+            assert_eq!(
+                enrolled_sync(&store, &mut device, &context, "FolderSync")
+                    .await?
+                    .as_ref(),
+                if can_replay {
+                    folders.as_ref()
+                } else {
+                    RESET_FOLDER
+                },
+            );
+            let req = enrolled_request(&context, "Sync", device.last_issued, change)?;
+            assert_eq!(
+                enrolled_reply(&store, &mut device, &context, req)
+                    .await?
+                    .as_ref(),
+                if can_replay {
+                    items.as_ref()
+                } else {
+                    RESET_SYNC
+                },
+            );
+            assert_eq!(restored.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                context.store.checkpoint().map(|s| s.high_water()),
+                Some(high_water)
+            );
+            activate(&store, &mut device, 5).await?;
+            assert_eq!(ledger.reload()?.last_issued, PolicyKey(6));
+        }
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_with_large_independent_counters_preserves_wipe_and_issuance_floor() -> TestResult
+    {
+        let store = Store::default();
+        let ledger = Arc::new(Ledger::new(PartnershipState::Unprovisioned, u32::MAX - 2));
+        let mut device = ledger.reload()?;
+        activate(&store, &mut device, u32::MAX - 1).await?;
+        let (_, mut context) = SyncLedger::context()?;
+        context.grant_generation = u64::MAX - 1;
+        let folders = enrolled_sync(&store, &mut device, &context, "FolderSync").await?;
+        let items = enrolled_sync(&store, &mut device, &context, "Sync").await?;
+        let saved = context
+            .store
+            .checkpoint()
+            .ok_or("missing sync checkpoint")?;
+        let mut device = ledger.reload()?;
+        assert_eq!(
+            enrolled_sync(&store, &mut device, &context, "FolderSync").await?,
             folders
         );
-        activate(&store, &mut device, 5).await?;
-        assert_ne!(
+        assert_eq!(
             enrolled_sync(&store, &mut device, &context, "Sync").await?,
             items
         );
-        assert_eq!(checkpoint()?.high_water(), committed.high_water());
+        check(
+            ON.handle(
+                provision_post(provision::Request::RequestPolicy)?,
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await,
+            503,
+        )
+        .await?;
+        for cmd in ["Sync", "FolderSync"] {
+            let mut device = ledger.reload()?;
+            let req = enrolled_request(&context, cmd, device.last_issued, "")?;
+            let mut session = store.session(&mut device);
+            if cmd == "Sync" {
+                session.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
+            }
+            check(ON.handle(unread(req), verify, Some(session)).await, 403).await?;
+        }
+        let mut device = ledger.reload()?;
+        let reply = ON
+            .handle(
+                provision_post(provision::Request::RequestPolicy)?,
+                verify,
+                Some(store.session(&mut device)),
+            )
+            .await;
+        assert_eq!(
+            provision::Response::decode(&check(reply, 200).await?),
+            Ok(provision::Response::RemoteWipe)
+        );
+        assert_eq!(ledger.reload()?.last_issued, PolicyKey(u32::MAX));
+        assert_eq!(
+            ledger.current().map(|(_, row)| row),
+            Some(Checkpoint {
+                state: PartnershipState::WipePending,
+                last_issued: PolicyKey(u32::MAX),
+                wipe_delivered: true,
+            })
+        );
+        assert_eq!(
+            context.store.checkpoint().map(|s| s.high_water()),
+            Some(saved.high_water())
+        );
+        store.check(&[]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enrolled_dispatch_rechecks_authority_before_each_checkpoint() -> TestResult {
+        let store = Store::default();
+        for (cmd, body) in [("FolderSync", FOLDER_ZERO), ("Sync", SYNC_ZERO)] {
+            let ledger = Arc::new(Ledger::new(PartnershipState::Active, 4));
+            let mut device = ledger.reload()?;
+            let (_, context) = SyncLedger::context()?;
+            if cmd == "Sync" {
+                enrolled_sync(&store, &mut device, &context, "FolderSync").await?;
+            }
+            let saved = context
+                .store
+                .checkpoint()
+                .ok_or("missing sync checkpoint")?;
+            for (binding, enrollment) in [
+                (
+                    sync::DeviceBinding {
+                        mailbox_id: 7,
+                        ..SYNC_BINDING
+                    },
+                    context.enrollment,
+                ),
+                (
+                    sync::DeviceBinding {
+                        tenant_id: 7,
+                        ..SYNC_BINDING
+                    },
+                    context.enrollment,
+                ),
+                (SYNC_BINDING, context.enrollment - 1),
+            ] {
+                let foreign = command::SyncContext {
+                    binding,
+                    enrollment,
+                    ..context.clone()
+                };
+                let req = enrolled_request(&foreign, cmd, device.last_issued, "")?;
+                check(
+                    ON.handle(unread(req), verify, Some(store.session(&mut device)))
+                        .await,
+                    403,
+                )
+                .await?;
+            }
+            let req = enrolled_request(&context, cmd, device.last_issued, body)?;
+            let req = req.map(|body| {
+                body.inspect_frame(|_| {
+                    if let Ok(mut row) = ledger.row.lock() {
+                        *row = None;
+                    }
+                })
+            });
+            let mut session = store.session(&mut device);
+            session.folder_key = saved.folder_key();
+            session.sync_key = saved.item_key("in");
+            check(ON.handle(req, verify, Some(session)).await, 403).await?;
+            assert_eq!(
+                context.store.checkpoint().map(|s| s.high_water()),
+                Some(saved.high_water())
+            );
+        }
         store.check(&[]);
         Ok(())
     }
