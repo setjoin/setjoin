@@ -31,7 +31,6 @@ DECLARE
   v_to jsonb;
   v_cc jsonb;
   v_bcc jsonb;
-  v_domain_id bigint;
   v_recipient text;
   v_ordinal bigint;
   v_publication record;
@@ -61,7 +60,9 @@ BEGIN
     SELECT DISTINCT ON (lower(btrim(item->>'email')))
       lower(btrim(item->>'email')) AS email, priority, item
     FROM (VALUES (1,p_to_addrs),(2,p_cc_addrs),(3,p_bcc_addrs)) AS h(priority,addrs)
-    CROSS JOIN LATERAL jsonb_array_elements(addrs) WITH ORDINALITY AS a(item,n)
+    CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(addrs) = 'array' THEN addrs ELSE '[]'::jsonb END
+    ) WITH ORDINALITY AS a(item,n)
     ORDER BY lower(btrim(item->>'email')), priority, n
   ), resolved AS (
     SELECT r.ord, COALESCE(h.priority,3) AS priority,
@@ -85,26 +86,12 @@ BEGIN
     RETURN;
   END IF;
 
-  SELECT s.user_id,s.domain_id INTO STRICT v_subject_user_id,v_domain_id
+  SELECT s.user_id INTO STRICT v_subject_user_id
     FROM public.account_scope(p_mailbox_id) s;
   IF v_subject_user_id IS DISTINCT FROM p_user_id THEN
     -- The extended dispatch has already published against the submitting mailbox.
     RETURN QUERY SELECT v_message_id,v_subject_user_id,p_mailbox_id,v_subject_user_id IS NOT NULL;
     RETURN;
-  END IF;
-
-  -- send() journals the first To (or the sender). Journal the remaining
-  -- destinations from the Sent copy so transport redirects are respected.
-  IF current_setting('app.skip_journaling',true) IS DISTINCT FROM 'true' THEN
-    PERFORM public.journal_if_policy_matches(
-      p_message_id,p_from_addr,r.email,p_raw_ref,v_domain_id,'outbound')
-    FROM (
-      SELECT DISTINCT a.item->>'email' AS email
-      FROM public.messages m
-      CROSS JOIN LATERAL jsonb_array_elements(m.to_addrs || m.cc_addrs || m.bcc_addrs) AS a(item)
-      WHERE m.mailbox_id=p_mailbox_id AND m.id=v_message_id AND m.received_at=now()
-        AND a.item->>'email' <> COALESCE(m.to_addrs->0->>'email',p_from_addr)
-    ) r;
   END IF;
 
   FOR v_recipient,v_ordinal IN
