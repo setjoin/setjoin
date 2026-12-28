@@ -3,7 +3,10 @@
 //! Only committed destination receipts can settle an import or a duplicate.
 #![forbid(unsafe_code)]
 
-use setjoin_authz::{principals::TxFactory, Authorized};
+use setjoin_authz::{
+    principals::{AdminPermissionProof, TxFactory},
+    Authorized,
+};
 use setjoin_mailboxes::{
     import_export::{reach, Reach},
     mailboxes::domain_of,
@@ -14,9 +17,11 @@ use setjoin_mailboxes::{
     USERS_CREATE,
 };
 use sha2::{Digest as _, Sha256};
-use std::future::Future;
+use std::{collections::HashSet, future::Future};
 
 pub const MAX_BATCH_SIZE: usize = 50;
+pub const MAX_ITEM_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -65,6 +70,8 @@ pub struct Checkpoint {
 pub enum Error {
     Forbidden,
     InvalidBatchSize,
+    InvalidItemSize,
+    CheckpointTooLarge,
     SourceMismatch,
     InvalidProgress,
     InvalidReceipt,
@@ -83,22 +90,37 @@ impl From<ManifestError> for Error {
     }
 }
 
-fn source_pin(source: &Manifest) -> Result<[u8; 32], Error> {
-    if source
-        .items()
-        .values()
-        .any(|row| row.state != ItemState::Pending)
-    {
-        return Err(Error::SourceMismatch);
+fn check_checkpoint_size(bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > MAX_CHECKPOINT_BYTES {
+        return Err(Error::CheckpointTooLarge);
     }
-    Ok(source.digest()?)
+    Ok(())
+}
+
+fn checkpoint_bytes(ledger: &Manifest) -> Result<Vec<u8>, Error> {
+    let bytes = ledger.canonical_bytes()?;
+    check_checkpoint_size(&bytes)?;
+    Ok(bytes)
+}
+
+fn source_bytes(source: &Manifest) -> Result<Vec<u8>, Error> {
+    for row in source.items().values() {
+        if row.state != ItemState::Pending {
+            return Err(Error::SourceMismatch);
+        }
+        if !(1..=MAX_ITEM_BYTES).contains(&row.source.size_bytes) {
+            return Err(Error::InvalidItemSize);
+        }
+    }
+    checkpoint_bytes(source)
 }
 
 impl Checkpoint {
     /// Provision once from the approved all-pending inventory. A missing job
     /// on resume must fail closed, even if the caller has a fresh inventory.
     pub fn initial(source: &Manifest, bad_item_limit: BadItemLimit) -> Result<Self, Error> {
-        let pin = source_pin(source)?;
+        let bytes = source_bytes(source)?;
+        let pin = Sha256::digest(&bytes).into();
         Ok(Self {
             head: Head {
                 source_manifest_sha256: pin,
@@ -106,12 +128,14 @@ impl Checkpoint {
                 checkpoint_sha256: pin,
                 settled: 0,
             },
-            bytes: source.canonical_bytes()?,
+            bytes,
         })
     }
 
     fn restore(&self, source: &Manifest) -> Result<(Manifest, Counts), Error> {
-        if source_pin(source)? != self.head.source_manifest_sha256 {
+        check_checkpoint_size(&self.bytes)?;
+        let pin: [u8; 32] = Sha256::digest(source_bytes(source)?).into();
+        if pin != self.head.source_manifest_sha256 {
             return Err(Error::SourceMismatch);
         }
         let ledger = Manifest::restore(source.header(), &self.bytes, self.head.checkpoint_sha256)?;
@@ -145,23 +169,32 @@ pub enum Decoded {
     },
 }
 
-/// Bind all operations to the same authorized job. Serialize writers and
+/// `run_batch` always supplies the sealed AdminPermissionProof. Bind every
+/// operation to that proof and the same authorized job. Serialize writers and
 /// recheck live mailbox authority and the expected head at each mutation.
 /// Return an error on missing state, incomplete reads or uncertain commits.
-pub trait Backend {
-    fn load(&mut self, scope: Scope) -> impl Future<Output = Result<Checkpoint, Error>> + Send;
+pub trait Backend<P = AdminPermissionProof> {
+    /// Bound reads by MAX_CHECKPOINT_BYTES before buffering the checkpoint.
+    fn load(
+        &mut self,
+        proof: &P,
+        scope: Scope,
+    ) -> impl Future<Output = Result<Checkpoint, Error>> + Send;
 
     /// Return at most one receipt per requested digest (lowest committed ID),
     /// including deliveries committed before an interrupted checkpoint save.
     fn committed(
         &mut self,
+        proof: &P,
         scope: Scope,
         digests: &[[u8; 32]],
     ) -> impl Future<Output = Result<Vec<MailboxMessage>, Error>> + Send;
 
-    /// Read from the measured archive. Never mutate the job during decoding.
+    /// Limit output to item.size_bytes while decoding the measured archive.
+    /// Never mutate the job during decoding.
     fn decode(
         &mut self,
+        proof: &P,
         scope: Scope,
         key: &str,
         item: &SourceItem,
@@ -171,6 +204,7 @@ pub trait Backend {
     /// the confirmed receipt even if the previous attempt lost its reply.
     fn import_once(
         &mut self,
+        proof: &P,
         scope: Scope,
         expected: Head,
         key: &str,
@@ -182,6 +216,7 @@ pub trait Backend {
     /// current head equals expected. Reject stale writers with Error::StaleHead.
     fn save(
         &mut self,
+        proof: &P,
         scope: Scope,
         expected: Head,
         next: Checkpoint,
@@ -223,6 +258,15 @@ fn actor_tenant(
     Ok(tenant)
 }
 
+#[derive(Clone, Copy)]
+struct BatchActor {
+    actor_id: i64,
+    domain_id: Option<i64>,
+    signed_admin: bool,
+    guest: bool,
+    impersonated: bool,
+}
+
 /// Require the same signed admin and live users.create grant as mailbox import.
 /// Supply the complete, independently remeasured inventory on every call.
 pub async fn run_batch(
@@ -232,23 +276,49 @@ pub async fn run_batch(
     job_id: i64,
     source: &Manifest,
     options: Options,
-    backend: &mut impl Backend,
+    backend: &mut impl Backend<AdminPermissionProof>,
 ) -> Result<Report, Error> {
+    if job_id <= 0 {
+        return Err(Error::Forbidden);
+    }
     let user = factory
         .mint_user_from_authorized(auth, client_ip)
         .await
         .map_err(|_| Error::Forbidden)?;
-    let proof =
-        if auth.context().signed_admin() && !user.is_guest() && user.impersonator().is_none() {
-            factory
-                .mint_admin_from_authorized(auth, client_ip)
-                .await
-                .ok()
-                .and_then(|admin| admin.require_any_permission(&USERS_CREATE).ok())
-        } else {
-            None
-        };
-    let Some(proof) = proof else {
+    let actor = BatchActor {
+        actor_id: user.user().get(),
+        domain_id: user.domain_id(),
+        signed_admin: auth.context().signed_admin(),
+        guest: user.is_guest(),
+        impersonated: user.impersonator().is_some(),
+    };
+    let grant = async |required: &[&str]| {
+        let admin = factory
+            .mint_admin_from_authorized(auth, client_ip)
+            .await
+            .ok()?;
+        let proof = admin.require_any_permission(required).ok()?;
+        if proof.actor() != user.user() || proof.generation() != user.generation() {
+            return None;
+        }
+        let restriction = proof.enforced_domain_scope();
+        Some((proof, restriction))
+    };
+    let check_mailbox = async |proof: &AdminPermissionProof, scope: Scope, scope_id: i64| {
+        let mailbox = scope.mailbox_id;
+        let domain = domain_of(factory, proof, mailbox)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if domain != Some(scope.tenant_id) {
+            return Err(Error::Forbidden);
+        }
+        reach(factory, proof, scope_id, mailbox)
+            .await
+            .map_err(|_| Error::Unavailable)
+    };
+    let result =
+        run_batch_with(actor, grant, check_mailbox, job_id, source, options, backend).await;
+    if result == Err(Error::Forbidden) {
         if let Some(operation) = crate::jmap::random() {
             let _ = setjoin_mailboxes::console_denied(
                 factory,
@@ -259,42 +329,48 @@ pub async fn run_batch(
             )
             .await;
         }
-        return Err(Error::Forbidden);
-    };
-    if proof.actor() != user.user() || proof.generation() != user.generation() || job_id <= 0 {
-        return Err(Error::Forbidden);
     }
-    let header = source.header();
-    let tenant_id = actor_tenant(header, user.domain_id(), proof.enforced_domain_scope())?;
-    let mailbox = header.target_mailbox_id;
-    let domain = domain_of(factory, &proof, mailbox)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-    if domain != Some(tenant_id)
-        || reach(factory, &proof, tenant_id, mailbox)
-            .await
-            .map_err(|_| Error::Unavailable)?
-            != Reach::Allowed
-    {
-        return Err(Error::Forbidden);
-    }
-    let scope = Scope {
-        tenant_id,
-        mailbox_id: mailbox,
-        actor_id: proof.actor().get(),
-        job_id,
-    };
-    process(scope, source, options, backend).await
+    result
 }
 
-async fn import_item(
-    backend: &mut impl Backend,
+// Keep the live lookups injectable only inside this module. The public entry
+// point fixes P to the sealed proof minted for this actor and generation.
+async fn run_batch_with<P>(
+    actor: BatchActor,
+    grant: impl AsyncFnOnce(&[&str]) -> Option<(P, Option<i64>)>,
+    check_mailbox: impl AsyncFnOnce(&P, Scope, i64) -> Result<Reach, Error>,
+    job_id: i64,
+    source: &Manifest,
+    options: Options,
+    backend: &mut impl Backend<P>,
+) -> Result<Report, Error> {
+    if !actor.signed_admin || actor.guest || actor.impersonated {
+        return Err(Error::Forbidden);
+    }
+    let (proof, restriction) = grant(&USERS_CREATE).await.ok_or(Error::Forbidden)?;
+    let header = source.header();
+    let scope = Scope {
+        tenant_id: actor_tenant(header, actor.domain_id, restriction)?,
+        mailbox_id: header.target_mailbox_id,
+        actor_id: actor.actor_id,
+        job_id,
+    };
+    let scope_id = restriction.unwrap_or(0);
+    if check_mailbox(&proof, scope, scope_id).await? != Reach::Allowed {
+        return Err(Error::Forbidden);
+    }
+    process(&proof, scope, source, options, backend).await
+}
+
+async fn import_item<P>(
+    backend: &mut impl Backend<P>,
+    proof: &P,
     scope: Scope,
     report: &mut Report,
     key: &str,
     item: &SourceItem,
 ) -> Result<Option<ItemState>, Error> {
-    let bytes = match backend.decode(scope, key, item).await? {
+    let bytes = match backend.decode(proof, scope, key, item).await? {
         Decoded::Message(bytes) => bytes,
         Decoded::Corrupt {
             reason_code,
@@ -310,8 +386,15 @@ async fn import_item(
             }));
         }
     };
+    let size = bytes.len() as u64;
+    if !(1..=MAX_ITEM_BYTES).contains(&size) {
+        return Err(Error::InvalidItemSize);
+    }
+    if size != item.size_bytes {
+        return Err(Error::SourceMismatch);
+    }
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    if bytes.len() as u64 != item.size_bytes || digest != item.content_sha256 {
+    if digest != item.content_sha256 {
         return Err(Error::SourceMismatch);
     }
     if let Some(preview) = &mut report.preview {
@@ -319,7 +402,7 @@ async fn import_item(
         return Ok(None);
     }
     let receipt = backend
-        .import_once(scope, report.head, key, item, bytes)
+        .import_once(proof, scope, report.head, key, item, bytes)
         .await?;
     if receipt.tenant_id != scope.tenant_id
         || receipt.mailbox_id != scope.mailbox_id
@@ -333,11 +416,12 @@ async fn import_item(
     }))
 }
 
-async fn process(
+async fn process<P>(
+    proof: &P,
     scope: Scope,
     source: &Manifest,
     options: Options,
-    backend: &mut impl Backend,
+    backend: &mut impl Backend<P>,
 ) -> Result<Report, Error> {
     if !(1..=MAX_BATCH_SIZE).contains(&options.batch_size) {
         return Err(Error::InvalidBatchSize);
@@ -346,7 +430,7 @@ async fn process(
     if scope.tenant_id != header.tenant_id || scope.mailbox_id != header.target_mailbox_id {
         return Err(Error::Forbidden);
     }
-    let saved = backend.load(scope).await?;
+    let saved = backend.load(proof, scope).await?;
     let (mut ledger, counts) = saved.restore(source)?;
     let head = saved.head;
     drop(saved);
@@ -359,19 +443,23 @@ async fn process(
         return Ok(report);
     }
 
+    let mut requested = HashSet::new();
     let digests: Vec<_> = ledger
         .items()
         .values()
         .filter(|row| row.state == ItemState::Pending)
         .take(options.batch_size)
         .map(|row| row.source.content_sha256)
+        .filter(|digest| requested.insert(*digest))
         .collect();
-    let existing = backend.committed(scope, &digests).await?;
+    let existing = backend.committed(proof, scope, &digests).await?;
+    // Consume each requested digest once. A repeated receipt is invalid even
+    // if other requested digests have no corresponding delivery.
     if existing.len() > digests.len()
         || existing.iter().any(|message| {
             message.tenant_id != scope.tenant_id
                 || message.mailbox_id != scope.mailbox_id
-                || !digests.contains(&message.content_sha256)
+                || !requested.remove(&message.content_sha256)
         })
     {
         return Err(Error::InvalidReceipt);
@@ -396,7 +484,7 @@ async fn process(
             ResumeAction::Import => {
                 let row = source.items().get(&key).ok_or(Error::SourceMismatch)?;
                 let Some(outcome) =
-                    import_item(backend, scope, &mut report, &key, &row.source).await?
+                    import_item(backend, proof, scope, &mut report, &key, &row.source).await?
                 else {
                     continue;
                 };
@@ -421,7 +509,7 @@ async fn process(
         if settled <= head.settled {
             return Err(Error::InvalidProgress);
         }
-        let bytes = ledger.canonical_bytes()?;
+        let bytes = checkpoint_bytes(&ledger)?;
         report.head = Head {
             settled,
             checkpoint_sha256: Sha256::digest(&bytes).into(),
@@ -429,6 +517,7 @@ async fn process(
         };
         backend
             .save(
+                proof,
                 scope,
                 head,
                 Checkpoint {
@@ -452,6 +541,18 @@ mod tests {
         actor_id: 29,
         job_id: 1,
     };
+    const ADMIN: BatchActor = BatchActor {
+        actor_id: SCOPE.actor_id,
+        domain_id: Some(SCOPE.tenant_id),
+        signed_admin: true,
+        guest: false,
+        impersonated: false,
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TestProof(i64);
+
+    const PROOF: TestProof = TestProof(SCOPE.actor_id);
     const HEADER: Header = Header {
         tenant_id: SCOPE.tenant_id,
         target_mailbox_id: SCOPE.mailbox_id,
@@ -492,6 +593,8 @@ mod tests {
         messages: Vec<MailboxMessage>,
         corrupt: Vec<&'static str>,
         decoded: Vec<String>,
+        decoded_size: Option<usize>,
+        loads: usize,
         saves: usize,
         fail_save: bool,
     }
@@ -503,25 +606,32 @@ mod tests {
                 messages: Vec::new(),
                 corrupt: Vec::new(),
                 decoded: Vec::new(),
+                decoded_size: None,
+                loads: 0,
                 saves: 0,
                 fail_save: false,
             })
         }
     }
 
-    impl Backend for Memory {
-        async fn load(&mut self, scope: Scope) -> Result<Checkpoint, Error> {
+    impl Backend<TestProof> for Memory {
+        async fn load(&mut self, proof: &TestProof, scope: Scope) -> Result<Checkpoint, Error> {
+            assert_eq!(*proof, PROOF);
             assert_eq!(scope, SCOPE);
+            self.loads += 1;
             Ok(self.saved.clone())
         }
 
         async fn committed(
             &mut self,
+            proof: &TestProof,
             scope: Scope,
             digests: &[[u8; 32]],
         ) -> Result<Vec<MailboxMessage>, Error> {
+            assert_eq!(*proof, PROOF);
             assert_eq!(scope, SCOPE);
             assert!(digests.len() <= MAX_BATCH_SIZE);
+            assert_eq!(digests.iter().collect::<HashSet<_>>().len(), digests.len());
             Ok(self
                 .messages
                 .iter()
@@ -532,13 +642,17 @@ mod tests {
 
         async fn decode(
             &mut self,
+            proof: &TestProof,
             scope: Scope,
             key: &str,
             _: &SourceItem,
         ) -> Result<Decoded, Error> {
+            assert_eq!(*proof, PROOF);
             assert_eq!(scope, SCOPE);
             self.decoded.push(key.into());
-            if self.corrupt.contains(&key) {
+            if let Some(size) = self.decoded_size {
+                Ok(Decoded::Message(vec![0; size]))
+            } else if self.corrupt.contains(&key) {
                 Ok(Decoded::Corrupt {
                     reason_code: "BAD_CRC".into(),
                     detail: "block".into(),
@@ -550,12 +664,14 @@ mod tests {
 
         async fn import_once(
             &mut self,
+            proof: &TestProof,
             scope: Scope,
             expected: Head,
             key: &str,
             item: &SourceItem,
             bytes: Vec<u8>,
         ) -> Result<MailboxMessage, Error> {
+            assert_eq!(*proof, PROOF);
             assert_eq!(scope, SCOPE);
             assert_eq!(expected, self.saved.head);
             assert_eq!(bytes, key.as_bytes());
@@ -576,11 +692,14 @@ mod tests {
 
         async fn save(
             &mut self,
+            proof: &TestProof,
             scope: Scope,
             expected: Head,
             next: Checkpoint,
         ) -> Result<(), Error> {
+            assert_eq!(*proof, PROOF);
             assert_eq!(scope, SCOPE);
+            assert!(next.bytes.len() <= MAX_CHECKPOINT_BYTES);
             if self.saved.head != expected {
                 return Err(Error::StaleHead);
             }
@@ -600,11 +719,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_batch_denies_before_loading_the_job() -> Result<(), Error> {
+        let source = inventory()?;
+        let mut store = Memory::new(&source)?;
+        let unsigned = BatchActor {
+            signed_admin: false,
+            ..ADMIN
+        };
+        let guest = BatchActor {
+            guest: true,
+            ..ADMIN
+        };
+        let impersonated = BatchActor {
+            impersonated: true,
+            ..ADMIN
+        };
+        for (actor, granted, restriction, reach) in [
+            (unsigned, true, None, Reach::Allowed),
+            (guest, true, None, Reach::Allowed),
+            (impersonated, true, None, Reach::Allowed),
+            (ADMIN, false, None, Reach::Allowed),
+            (ADMIN, true, Some(8), Reach::Allowed),
+            (ADMIN, true, None, Reach::OutOfScope),
+            (ADMIN, true, Some(7), Reach::NotFound),
+        ] {
+            let grant = async |required: &[&str]| {
+                assert!(actor.signed_admin && !actor.guest && !actor.impersonated);
+                assert_eq!(required, ["users.create"]);
+                granted.then_some((PROOF, restriction))
+            };
+            let check = async |proof: &TestProof, scope: Scope, _: i64| {
+                assert_eq!(*proof, PROOF);
+                assert_eq!(scope, SCOPE);
+                assert!(granted && restriction != Some(8));
+                Ok(reach)
+            };
+            assert_eq!(
+                run_batch_with(actor, grant, check, SCOPE.job_id, &source, APPLY, &mut store).await,
+                Err(Error::Forbidden)
+            );
+        }
+        assert_eq!(store.loads, 0);
+        assert!(store.messages.is_empty());
+        assert_eq!(store.saves, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_batch_keeps_reach_scope_separate_from_tenant() -> Result<(), Error> {
+        let source = inventory()?;
+        for (restriction, expected) in [(None, 0), (Some(SCOPE.tenant_id), SCOPE.tenant_id)] {
+            let mut store = Memory::new(&source)?;
+            let grant = async |_: &[&str]| Some((PROOF, restriction));
+            let check = async |_: &TestProof, scope: Scope, scope_id: i64| {
+                assert_eq!(scope, SCOPE);
+                assert_eq!(scope_id, expected);
+                Ok(Reach::Allowed)
+            };
+            let report =
+                run_batch_with(ADMIN, grant, check, SCOPE.job_id, &source, ONE, &mut store).await?;
+            assert_eq!(report.counts.imported, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_declared_sizes_fail_before_decode() -> Result<(), Error> {
+        let mut store = Memory::new(&inventory()?)?;
+        for size_bytes in [0, MAX_ITEM_BYTES + 1, u64::MAX] {
+            let (key, mut row) = item("a", "a");
+            row.size_bytes = size_bytes;
+            let source = Manifest::new(HEADER, 1, [(key, row)])?;
+            assert!(matches!(
+                Checkpoint::initial(&source, BadItemLimit(0)),
+                Err(Error::InvalidItemSize)
+            ));
+            // A job provisioned before the size check must also fail on resume.
+            let pin = source.digest()?;
+            store.saved.head.source_manifest_sha256 = pin;
+            store.saved.head.checkpoint_sha256 = pin;
+            store.saved.bytes = source.canonical_bytes()?;
+            assert_eq!(
+                process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+                Err(Error::InvalidItemSize)
+            );
+        }
+        assert!(store.decoded.is_empty());
+        assert!(store.messages.is_empty());
+        assert_eq!(store.saves, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_decoded_sizes_fail_before_delivery() -> Result<(), Error> {
+        let source = inventory()?;
+        let mut store = Memory::new(&source)?;
+        for size in [0, MAX_ITEM_BYTES as usize + 1] {
+            store.decoded_size = Some(size);
+            assert_eq!(
+                process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+                Err(Error::InvalidItemSize)
+            );
+        }
+        assert!(store.messages.is_empty());
+        assert_eq!(store.saves, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_checkpoint_fails_before_restore_or_save() -> Result<(), Error> {
+        let source = inventory()?;
+        let mut store = Memory::new(&source)?;
+        store.saved.bytes.resize(MAX_CHECKPOINT_BYTES + 1, 0);
+        assert_eq!(
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+            Err(Error::CheckpointTooLarge)
+        );
+        assert!(store.decoded.is_empty());
+        assert_eq!(store.saves, 0);
+        drop(store);
+
+        // A pending row fits exactly. Its quarantine evidence pushes it over.
+        let (key, mut row) = item("a", "a");
+        let small = Manifest::new(HEADER, 1, [(key.clone(), row.clone())])?;
+        let padding = MAX_CHECKPOINT_BYTES - small.canonical_bytes()?.len();
+        row.folder_path.push_str(&"x".repeat(padding));
+        let source = Manifest::new(HEADER, 1, [(key, row)])?;
+        let mut store = Memory::new(&source)?;
+        assert_eq!(store.saved.bytes.len(), MAX_CHECKPOINT_BYTES);
+        store.corrupt.push("a");
+        assert_eq!(
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+            Err(Error::CheckpointTooLarge)
+        );
+        assert_eq!(store.decoded, ["a"]);
+        assert_eq!(store.saves, 0);
+        assert_eq!(store.saved.head.settled, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_receipts_cannot_stand_in_for_distinct_digests() -> Result<(), Error> {
+        let source = Manifest::new(
+            HEADER,
+            3,
+            [item("a", "a"), item("b", "a"), item("c", "c")],
+        )?;
+        let mut store = Memory::new(&source)?;
+        for dest_message_id in [100, 101] {
+            store.messages.push(MailboxMessage {
+                tenant_id: SCOPE.tenant_id,
+                mailbox_id: SCOPE.mailbox_id,
+                content_sha256: item("a", "a").1.content_sha256,
+                dest_message_id,
+            });
+        }
+        assert_eq!(
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
+            Err(Error::InvalidReceipt)
+        );
+        assert!(store.decoded.is_empty());
+        assert_eq!(store.saves, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dry_run_then_clean_import_and_completed_replay() -> Result<(), Error> {
         let source = inventory()?;
         let mut store = Memory::new(&source)?;
         let initial = store.saved.head;
-        let preview = process(SCOPE, &source, Options::default(), &mut store).await?;
+        let preview = process(&PROOF, SCOPE, &source, Options::default(), &mut store).await?;
         assert_eq!(
             preview.preview,
             Some(Preview {
@@ -617,7 +901,7 @@ mod tests {
         assert!(store.messages.is_empty());
         assert_eq!(store.saves, 0);
 
-        let done = process(SCOPE, &source, APPLY, &mut store).await?;
+        let done = process(&PROOF, SCOPE, &source, APPLY, &mut store).await?;
         assert_eq!(
             done.counts,
             Counts {
@@ -628,7 +912,7 @@ mod tests {
         assert_eq!(done.head.settled, 3);
         assert_eq!(done.head.source_manifest_sha256, source.digest()?);
         assert_ne!(done.head.checkpoint_sha256, initial.checkpoint_sha256);
-        assert_eq!(process(SCOPE, &source, APPLY, &mut store).await?, done);
+        assert_eq!(process(&PROOF, SCOPE, &source, APPLY, &mut store).await?, done);
         assert_eq!(store.messages.len(), 3);
         assert_eq!(store.saves, 1);
         Ok(())
@@ -647,20 +931,20 @@ mod tests {
             ],
         )?;
         let mut store = Memory::new(&source)?;
-        let first = process(SCOPE, &source, ONE, &mut store).await?;
+        let first = process(&PROOF, SCOPE, &source, ONE, &mut store).await?;
         assert_eq!(first.head.settled, 1);
         store.fail_save = true;
         assert_eq!(
-            process(SCOPE, &source, ONE, &mut store).await,
+            process(&PROOF, SCOPE, &source, ONE, &mut store).await,
             Err(Error::Unavailable)
         );
         assert_eq!(store.saved.head, first.head);
         assert_eq!(store.messages.len(), 2);
         store.fail_save = false;
-        let resumed = process(SCOPE, &source, APPLY, &mut store).await?;
+        let resumed = process(&PROOF, SCOPE, &source, APPLY, &mut store).await?;
         assert_eq!(resumed.head.settled, 3);
         assert_eq!(resumed.counts.pending, 1);
-        let done = process(SCOPE, &source, APPLY, &mut store).await?;
+        let done = process(&PROOF, SCOPE, &source, APPLY, &mut store).await?;
         assert_eq!(
             done.counts,
             Counts {
@@ -679,7 +963,7 @@ mod tests {
     async fn rejects_changed_archive_inventory_checkpoint_and_progress() -> Result<(), Error> {
         let source = inventory()?;
         let mut store = Memory::new(&source)?;
-        let first = process(SCOPE, &source, ONE, &mut store).await?;
+        let first = process(&PROOF, SCOPE, &source, ONE, &mut store).await?;
         let changed = Manifest::new(
             Header {
                 source_archive_sha256: [8; 32],
@@ -693,19 +977,19 @@ mod tests {
         let relocated = Manifest::new(HEADER, 3, [(key, moved), item("b", "b"), item("c", "c")])?;
         for altered in [&changed, &relocated] {
             assert_eq!(
-                process(SCOPE, altered, APPLY, &mut store).await,
+                process(&PROOF, SCOPE, altered, APPLY, &mut store).await,
                 Err(Error::SourceMismatch)
             );
         }
         store.saved.head.settled = 0;
         assert_eq!(
-            process(SCOPE, &source, APPLY, &mut store).await,
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
             Err(Error::InvalidProgress)
         );
         store.saved.head = first.head;
         store.saved.bytes.push(b' ');
         assert_eq!(
-            process(SCOPE, &source, APPLY, &mut store).await,
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
             Err(Error::Manifest(ManifestError::DigestMismatch))
         );
         assert_eq!(store.decoded, ["a"]);
@@ -718,7 +1002,7 @@ mod tests {
         let source = Manifest::new(HEADER, 1, [item("a", "x")])?;
         let mut store = Memory::new(&source)?;
         assert_eq!(
-            process(SCOPE, &source, APPLY, &mut store).await,
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
             Err(Error::SourceMismatch)
         );
         assert!(store.messages.is_empty());
@@ -732,7 +1016,7 @@ mod tests {
         let mut store = Memory::new(&source)?;
         store.corrupt = vec!["a", "b"];
         assert_eq!(
-            process(SCOPE, &source, Options::default(), &mut store).await,
+            process(&PROOF, SCOPE, &source, Options::default(), &mut store).await,
             Err(Error::BadItemLimitExceeded {
                 quarantined: 1,
                 limit: BadItemLimit(0)
@@ -742,12 +1026,12 @@ mod tests {
         assert!(store.messages.is_empty());
 
         store.saved = Checkpoint::initial(&source, BadItemLimit(1))?;
-        let first = process(SCOPE, &source, ONE, &mut store).await?;
+        let first = process(&PROOF, SCOPE, &source, ONE, &mut store).await?;
         assert_eq!(first.counts.quarantined_corrupt, 1);
         assert_eq!(first.counts.pending, 2);
         for _ in 0..2 {
             assert_eq!(
-                process(SCOPE, &source, APPLY, &mut store).await,
+                process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
                 Err(Error::BadItemLimitExceeded {
                     quarantined: 2,
                     limit: BadItemLimit(1)
@@ -794,7 +1078,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                process(scope, &source, APPLY, &mut store).await,
+                process(&PROOF, scope, &source, APPLY, &mut store).await,
                 Err(Error::Forbidden)
             );
         }
@@ -805,7 +1089,7 @@ mod tests {
             dest_message_id: 100,
         });
         assert_eq!(
-            process(SCOPE, &source, APPLY, &mut store).await,
+            process(&PROOF, SCOPE, &source, APPLY, &mut store).await,
             Err(Error::InvalidReceipt)
         );
         assert!(store.decoded.is_empty());
@@ -820,6 +1104,7 @@ mod tests {
         for batch_size in [0, MAX_BATCH_SIZE + 1, usize::MAX] {
             assert_eq!(
                 process(
+                    &PROOF,
                     SCOPE,
                     &source,
                     Options {
@@ -834,7 +1119,7 @@ mod tests {
         }
         assert!(store.decoded.is_empty());
         assert_eq!(store.saves, 0);
-        let first = process(SCOPE, &source, ONE, &mut store).await?;
+        let first = process(&PROOF, SCOPE, &source, ONE, &mut store).await?;
         assert_eq!(first.counts.pending, 2);
         assert_eq!(store.decoded, ["a"]);
         assert_eq!(store.messages.len(), 1);
