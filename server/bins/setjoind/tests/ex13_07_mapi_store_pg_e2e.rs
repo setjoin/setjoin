@@ -759,6 +759,12 @@ async fn run(
                 &[&account.mailbox],
             )
             .await?;
+        owner
+            .execute(
+                "DELETE FROM message_retention_tags t USING messages m                  WHERE t.message_id = m.id AND t.received_at = m.received_at AND m.mailbox_id = $1",
+                &[&account.mailbox],
+            )
+            .await?;
     }
     owner
         .execute(
