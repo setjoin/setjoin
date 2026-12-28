@@ -1,7 +1,11 @@
 // #1981, ARCH-049. The host supplies a single CompanyTx read model from the
 // authenticated session. This preview has no authority to grant access or persist links.
 type Scope = Readonly<{ tenantId: string; companyId: string }>;
-export type CompanyTx = Scope & Readonly<{ canBind: boolean }>;
+export type CompanyTx = Scope & Readonly<{
+	/** Opaque host key that changes with the authenticated identity or session. */
+	identityKey: string;
+	canBind: boolean;
+}>;
 
 type Reference = Scope & Readonly<{ id: string }>;
 type Granted = Readonly<{ access: 'granted'; title: string }>;
@@ -64,7 +68,9 @@ export function validateProjectKnowledge(
 	tx: CompanyTx | null,
 	snapshot: ProjectKnowledge | null
 ): KnowledgeView | null {
-	if (!tx || !validId(tx.tenantId) || !validId(tx.companyId) || !snapshot) return null;
+	if (!tx || !snapshot || !validId(tx.identityKey) || !validId(tx.tenantId) || !validId(tx.companyId)) {
+		return null;
+	}
 	const { project, milestones, pages } = snapshot;
 	if (!Array.isArray(snapshot.milestones) || !Array.isArray(snapshot.pages)) return null;
 	if (!inScope(tx, project) || !readable(project)) return null;

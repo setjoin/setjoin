@@ -23,13 +23,21 @@
 	});
 	const text = $derived(ui.text);
 
-	// Overriding this derived value stages links until the host changes scope,
-	// access, or data. Locale switches only change presentation.
-	let preview = $derived({
-		view: enabled === true ? validateProjectKnowledge(tx, snapshot) : null,
+	// Each validated projection belongs to one identity, company, capability and snapshot.
+	// Locale changes leave that projection intact.
+	const source = $derived(enabled === true ? validateProjectKnowledge(tx, snapshot) : null);
+	const initial = $derived({
+		source,
+		view: source,
 		milestoneId: '',
 		pageId: '',
 		linked: false
+	});
+	let draft = $state.raw<typeof initial>();
+	// Ignore stale drafts immediately, even before the pre-effect releases them.
+	const preview = $derived(draft && draft.source === source ? draft : initial);
+	$effect.pre(() => {
+		if (draft && draft.source !== source) draft = undefined;
 	});
 	const view = $derived(preview.view);
 	const unbound = $derived(view?.milestones.flatMap(row =>
@@ -57,11 +65,11 @@
 	});
 
 	function chooseMilestone(milestoneId: string) {
-		preview = { ...preview, milestoneId, linked: false };
+		draft = { ...preview, milestoneId, linked: false };
 	}
 
 	function choosePage(pageId: string) {
-		preview = { ...preview, pageId, linked: false };
+		draft = { ...preview, pageId, linked: false };
 	}
 
 	function linkPage() {
@@ -72,7 +80,7 @@
 		const milestones = view.milestones.map(row =>
 			row.kind === 'milestone' && row.id === link.milestoneId ? { ...row, page } : row
 		);
-		preview = { view: { ...view, milestones }, milestoneId: '', pageId: '', linked: true };
+		draft = { ...initial, view: { ...view, milestones }, linked: true };
 		onBind?.(link);
 	}
 </script>

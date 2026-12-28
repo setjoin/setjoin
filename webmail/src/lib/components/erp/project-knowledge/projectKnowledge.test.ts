@@ -4,7 +4,7 @@ import {
 } from './projectKnowledge';
 
 const scope = { tenantId: 'tenant-a', companyId: 'company-a' };
-const tx = { ...scope, canBind: true };
+const tx = { ...scope, identityKey: 'member-a', canBind: true };
 const project = { ...scope, id: 'launch', title: 'Launch', access: 'granted' } as const;
 const page = { ...scope, id: 'brief', title: 'Brief', access: 'granted' } as const;
 const milestone = {
@@ -14,10 +14,11 @@ const milestone = {
 const snapshot: ProjectKnowledge = { project, milestones: [milestone], pages: [page] };
 
 describe('Project knowledge projection', () => {
-	it('accepts only the active company and an explicitly readable project', () => {
+	it('requires an identity, the active company and an explicitly readable project', () => {
 		expect(validateProjectKnowledge(null, snapshot)).toBeNull();
 		expect(validateProjectKnowledge(tx, null)).toBeNull();
 		for (const other of [
+			{ ...tx, identityKey: ' ' },
 			{ ...tx, companyId: 'company-b' },
 			{ ...tx, tenantId: 'tenant-b' },
 			{ ...tx, tenantId: '' }

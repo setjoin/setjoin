@@ -1,12 +1,13 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { locale } from '$lib/i18n';
 import ProjectKnowledgePreview from './ProjectKnowledgePreview.svelte';
 import type { PageBinding, ProjectKnowledge } from './projectKnowledge';
 
 const scope = { tenantId: 'north', companyId: 'studio' };
-const tx = { ...scope, canBind: true };
+const tx = { ...scope, identityKey: 'member-a', canBind: true };
 const project = { ...scope, id: 'release', title: 'Spring release', access: 'granted' } as const;
 const review = {
 	...scope, projectId: project.id, id: 'review', title: 'Design review',
@@ -30,13 +31,43 @@ afterEach(() => {
 	expect(fetchSpy).not.toHaveBeenCalled();
 });
 
-async function selectLink() {
+function inScope(next: typeof scope) {
+	return {
+		tx: { ...tx, ...next },
+		snapshot: {
+			project: { ...project, ...next },
+			milestones: [{ ...review, ...next }, { ...handover, ...next }],
+			pages: [{ ...page, ...next }]
+		}
+	};
+}
+
+async function selectLink(milestoneId: string = review.id) {
 	await fireEvent.change(screen.getByRole('combobox', { name: 'Milestone' }), {
-		target: { value: review.id }
+		target: { value: milestoneId }
 	});
 	await fireEvent.change(screen.getByRole('combobox', { name: 'NoteSet page' }), {
 		target: { value: page.id }
 	});
+}
+
+async function stageAndSelectNext() {
+	await selectLink();
+	await fireEvent.click(screen.getByRole('button'));
+	expect(screen.getAllByRole('listitem')[0]).toHaveTextContent(page.title);
+	await selectLink(handover.id);
+	expect(screen.getByRole('button')).toBeEnabled();
+}
+
+async function expectClearedDraft() {
+	expect(screen.getAllByRole('listitem')[0]).toHaveTextContent('No page linked');
+	expect(screen.getByRole('option', { name: handover.title })).toHaveValue(handover.id);
+	expect(screen.getByRole('option', { name: page.title })).toHaveValue(page.id);
+	expect(screen.getByRole('combobox', { name: 'Milestone' })).toHaveValue('');
+	expect(screen.getByRole('combobox', { name: 'NoteSet page' })).toHaveValue('');
+	const button = screen.getByRole('button');
+	expect(button).toBeDisabled();
+	await fireEvent.click(button);
 }
 
 describe('Project knowledge preview', () => {
@@ -152,9 +183,39 @@ describe('Project knowledge preview', () => {
 		expect(container.innerHTML).not.toMatch(/Spring release|Agenda|Design review/);
 	});
 
+	it('clears both drafts when only the authenticated identity changes', async () => {
+		const identity = fromStore(writable(tx.identityKey));
+		const onBind = vi.fn();
+		render(ProjectKnowledgePreview, {
+			...props, onBind,
+			tx: { ...tx, get identityKey() { return identity.current; } }
+		});
+		await stageAndSelectNext();
+		expect(onBind).toHaveBeenCalledTimes(1);
+		identity.current = 'member-b';
+		await tick();
+		await expectClearedDraft();
+		expect(onBind).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		{ change: 'company', next: inScope({ ...scope, companyId: 'elsewhere' }) },
+		{ change: 'tenant', next: inScope({ ...scope, tenantId: 'south' }) }
+	])('drops staged and pending links on a valid $change switch with identical IDs', async ({ next }) => {
+		const onBind = vi.fn();
+		const { rerender } = render(ProjectKnowledgePreview, { ...props, onBind });
+		await stageAndSelectNext();
+		expect(onBind).toHaveBeenCalledTimes(1);
+		await rerender(next);
+		await expectClearedDraft();
+		expect(onBind).toHaveBeenCalledTimes(1);
+	});
+
 	it('returns focus when binding access is withdrawn and clears the draft', async () => {
-		const { rerender } = render(ProjectKnowledgePreview, props);
-		await selectLink();
+		const onBind = vi.fn();
+		const { rerender } = render(ProjectKnowledgePreview, { ...props, onBind });
+		await stageAndSelectNext();
+		expect(onBind).toHaveBeenCalledTimes(1);
 		screen.getByRole('button').focus();
 		await rerender({ tx: { ...tx, canBind: false } });
 		expect(screen.getByRole('region')).toHaveFocus();
@@ -162,7 +223,8 @@ describe('Project knowledge preview', () => {
 		expect(screen.queryByRole('combobox')).toBeNull();
 		expect(screen.queryByText(page.title)).toBeNull();
 		await rerender({ tx });
-		expect(screen.getByRole('button')).toBeDisabled();
+		await expectClearedDraft();
+		expect(onBind).toHaveBeenCalledTimes(1);
 	});
 
 	it('distinguishes an empty project from an unavailable one', async () => {
