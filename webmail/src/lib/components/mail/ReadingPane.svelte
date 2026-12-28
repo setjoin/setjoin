@@ -3,6 +3,7 @@
 	import { onDestroy } from 'svelte';
 	import { captureMailLogin } from '$lib/offline/personalSession';
 	import { composeStore } from '$lib/stores/compose';
+	import { ignoreComposeShortcut } from '$lib/stores/composeStore.svelte';
 	import { beginSend, sendBlocked, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import {
 		IconButton,
@@ -487,7 +488,7 @@
 	// Textarea owns ordinary Enter. The shortcut and the button use one lock.
 	function replyShortcut(node: HTMLElement) {
 		const keydown = (event: KeyboardEvent) => {
-			if (!(event.target instanceof HTMLTextAreaElement) || event.isComposing || event.repeat ||
+			if (!(event.target instanceof HTMLTextAreaElement) || ignoreComposeShortcut(event) || event.repeat ||
 				event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
 			event.preventDefault();
 			void handleSendReply();
@@ -498,12 +499,13 @@
 
 	function handleScheduleReply() {
 		if (composeDisabled || replyBusy) return;
-		const text = replyText.trim();
+		const text = replyText;
 		const existingIds = $composeStore.sessions.map((session) => session.id);
 		onScheduleReply(text);
 		// The callback returns void. Only a newly opened composer confirms the handoff.
 		const opened = $composeStore.sessions.some(({ id, opts }) =>
-			!existingIds.includes(id) && opts.replyTo === email.id && opts.body === text
+			!existingIds.includes(id) && opts.expanded && opts.replyTo === email.id && opts.body === text &&
+			(!opts.accountId || opts.accountId === accountId)
 		);
 		if (!opened) return;
 		replySuggestions = [];

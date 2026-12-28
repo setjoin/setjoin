@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, within } from '@testing-library/svelte/svelte5';
 import ReadingPane, { type ReadingPaneActions } from './ReadingPane.svelte';
+import { composeStore } from '$lib/stores/compose';
 import type { Email, Mailbox } from '$lib/types/jmap';
 
 // Control isNative() so watermark tests can enable the native path.
@@ -1364,6 +1365,40 @@ describe('#756 inline reply outcomes', () => {
 			}
 		},
 	);
+
+	it('hands off verbatim plain text only when an expanded reply session opens', async () => {
+		const text = '  <b>literal</b>\nsecond line  ';
+		const schedule = vi.fn<(body: string) => void>();
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onScheduleReply: schedule }),
+		});
+		const input = view.container.querySelector('textarea')!;
+		const button = view.getByRole('button', { name: 'Schedule send' });
+		try {
+			await fireEvent.input(input, { target: { value: text } });
+			await fireEvent.click(button);
+			expect(input.value).toBe(text);
+			schedule.mockImplementation(body => { composeStore.open({ replyTo: 'e1', expanded: true, body }); });
+			await fireEvent.click(button);
+			expect(schedule).toHaveBeenLastCalledWith(text);
+			expect(input.value).toBe('');
+		} finally {
+			composeStore.reset();
+		}
+	});
+
+	it('ignores IME fallback and consumed inline send shortcuts', async () => {
+		const reply = vi.fn(async () => 'accepted' as const);
+		const { input } = open('ime', reply);
+		await fireEvent.input(input, { target: { value: 'draft' } });
+		await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229, metaKey: true });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true, ctrlKey: true });
+		const consumed = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		input.dispatchEvent(consumed);
+		expect(reply).not.toHaveBeenCalled();
+		expect(input.value).toBe('draft');
+	});
 
 	it('shares one synchronous guard between Ctrl+Enter and click and preserves newer edits', async () => {
 		let finish!: (v: 'accepted') => void;
