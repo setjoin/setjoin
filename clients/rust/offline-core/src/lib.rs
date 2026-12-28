@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod a01;
 pub mod a02;
 pub mod blob;
@@ -7,6 +9,7 @@ pub mod diagnostics;
 pub mod drive;
 pub mod migrations;
 pub mod multi_space;
+pub mod offline_edit;
 pub mod on_demand;
 pub mod restore;
 pub mod schema;
@@ -97,17 +100,15 @@ impl OfflineCore {
         let managed = self.registered && app_key == "mail";
         // Idempotent if the same app_key is already open with the same profile.
         // A profile flip may reset only an unmanaged store.
-        if stores.contains_key(&app_key) {
-            let same_profile = {
-                let (conn, _) = stores.get(&app_key).unwrap();
-                conn.query_row(
+        if let Some((conn, _)) = stores.get(&app_key) {
+            let same_profile = conn
+                .query_row(
                     "SELECT value FROM oc_meta WHERE key = 'cryptoProfile'",
                     [],
                     |r| r.get::<_, String>(0),
                 )
                 .map(|p| p == profile)
-                .unwrap_or(false)
-            };
+                .unwrap_or(false);
             if same_profile {
                 return Ok(());
             }
