@@ -1474,12 +1474,15 @@ async fn check_routes(lab: &Lab) {
                 ));
             }
             ExchangeProtocol::Nspi => {
-                // [MS-OXNSPI] one PidTagDisplayName column and one UTF-16 row.
+                // [MS-OXCMAPIHTTP] NSPI QueryRows with PidTagDisplayName.
                 assert_eq!(
                     bytes.strip_prefix(b"DONE\r\n\r\n").unwrap(),
                     &[
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, 1, 0, 0, 0,
-                        0, b'A', 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, // success, no STAT
+                        0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, // row set, one Unicode column
+                        1, 0, 0, 0, 0, // one standard row
+                        1, b'A', 0, 0, 0, // HasValue, UTF-16LE display name and terminator
+                        0, 0, 0, 0, // no auxiliary data
                     ]
                 );
             }
