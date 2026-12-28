@@ -1,11 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 import { SvelteDate } from 'svelte/reactivity';
+import type { JmapResponse } from '$lib/types/jmap';
 
 // Mock the JMAP client so the store actions can be asserted against the right helpers.
 vi.mock('$lib/jmap/client', () => ({
 	resetJmapAuthContext: vi.fn(),
-	loadSession: vi.fn(async () => ({})),
+	getAccountId: vi.fn(async () => '71'),
+	jmapCall: vi.fn(),
+	loadSession: vi.fn(async () => ({
+		username: 'owner@example.test',
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': '71', 'urn:ietf:params:jmap:calendars': '71' },
+		accounts: { '71': { name: 'Owner', isPersonal: true, accountCapabilities: {} } }
+	})),
 	calendarGet: vi.fn(async () => []),
 	calendarEventQuery: vi.fn(async () => []),
 	calendarEventGet: vi.fn(async () => []),
@@ -57,6 +64,26 @@ describe('calendar store — A3 actions', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		reset();
+		vi.mocked(client.jmapCall).mockImplementation(async ([[method, request, id]]): Promise<JmapResponse> => {
+			const args = request as {
+				accountId: string; filter: Record<string, unknown>; limit: number; position: number;
+				ids: string[]; ownerEmail: string; after: string; before: string;
+			};
+			const scope = { accountId: args.accountId, state: 's1' };
+			if (method === 'CalendarEvent/query') {
+				const ids = await client.calendarEventQuery(args.filter, args.limit);
+				return { methodResponses: [[method, { ...scope, ids, total: ids.length, position: args.position }, id]] };
+			}
+			if (method === 'CalendarEvent/get') {
+				return { methodResponses: [[method, { ...scope, list: await client.calendarEventGet(args.ids) }, id]] };
+			}
+			if (method === 'CalendarEvent/getShared') {
+				const list = await client.calendarEventGetShared(args.ownerEmail, args.after, args.before);
+				const body = { accountId: '97', ownerEmail: args.ownerEmail, list };
+				return { methodResponses: [[method, body, id]] };
+			}
+			throw new Error(`Unexpected ${method}`);
+		});
 	});
 
 	it('shareCalendar calls calendarShareSet with a grant and no revokes', async () => {
@@ -202,6 +229,7 @@ describe('calendar store — A3 actions', () => {
 		vi.mocked(client.calendarEventGet).mockResolvedValueOnce([{ id: 'personal', calendarId: 'mine', start }]);
 		vi.mocked(client.calendarEventGetShared).mockResolvedValueOnce([{ id: 'other', calendarId: 'b', start }]);
 		const loading = calendarEvents.load(new SvelteDate('2026-06-01'), new SvelteDate('2026-07-01'));
+		await vi.waitFor(() => expect(client.calendarEventQuery).toHaveBeenCalledTimes(2));
 		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
 		await openSharedCalendar(owner);
 		release();

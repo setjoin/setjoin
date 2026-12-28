@@ -9,21 +9,99 @@
 import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import { get, writable } from 'svelte/store';
 import { parseEditableRrule, WEEKDAYS } from '$lib/calendar/rrule';
-import {
-	calendarEventQuery, calendarEventGet, calendarEventGetShared, getAccountId, jmapCall, JmapMethodError
-} from '$lib/jmap/client';
+import { getAccountId, jmapCall, JmapMethodError, loadSession } from '$lib/jmap/client';
+import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { personalPrimary } from '$lib/offline/personalSession';
-import type { CalendarEvent } from '$lib/types/jmap';
-import { jmapSession } from './session';
+import type { CalendarEvent, JmapMethodResponse, JmapSession } from '$lib/types/jmap';
+import { user } from './auth';
+import { discoveryRevision, jmapSession } from './session';
 
 const PAGE_SIZE = 256;
 const DAY = 86_400_000;
 // Same maximum span as expand_recurrence_tz. Personal query filters stored
 // timestamps only, so the left edge must include earlier series masters.
 const MAX_SERIES_DAYS = 36_600;
+const CALENDAR = 'urn:ietf:params:jmap:calendars';
 
 type WindowBounds = { after: string; before: string };
+
+type WindowRead = {
+	accountId: string;
+	viewerId?: number;
+	login: AbortSignal;
+	current: () => boolean;
+};
+
+function validId(value: unknown): value is string {
+	return typeof value === 'string' && value.trim() !== '' && value === value.trim();
+}
+
+function personalCalendar(session: JmapSession, email?: string) {
+	const primary = personalPrimary(session);
+	const calendar = session?.primaryAccounts?.[CALENDAR];
+	if (!primary || (calendar !== undefined && calendar !== primary) ||
+		!validId(session.username) || (email && session.username !== email) ||
+		session.isGuest || session.effectiveCapabilities?.apps?.calendar === false) return null;
+	return primary;
+}
+
+function eventTime(value: unknown): number {
+	// Date.parse alone accepts numbers and normalizes impossible dates such as February 30.
+	const date = typeof value === 'string' &&
+		/^(\d{4})-(\d{2})-(\d{2})(?:T(?:[01]\d|2[0-3]):\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(value);
+	if (!date || (+date[3] > 28 && +date[3] > new SvelteDate(Date.UTC(+date[1], +date[2], 0)).getUTCDate())) {
+		throw new Error('Invalid calendar event date');
+	}
+	const instant = Date.parse(date[0]);
+	if (!Number.isFinite(instant)) throw new Error('Invalid calendar event date');
+	return instant;
+}
+
+function checkedEvents(body: JmapMethodResponse): CalendarEvent[] {
+	const missing = 'notFound' in body ? body.notFound : null;
+	if (!Array.isArray(body.list) || (missing != null && (!Array.isArray(missing) || missing.length))) {
+		throw new Error('Incomplete calendar result');
+	}
+	const events = body.list as CalendarEvent[];
+	for (const event of events) {
+		if (!event || !validId(event.id) || !validId(event.calendarId) ||
+			(event.recurrenceRule != null && typeof event.recurrenceRule !== 'string') ||
+			(event.recurrenceOverrides != null && (typeof event.recurrenceOverrides !== 'object' ||
+				Array.isArray(event.recurrenceOverrides)))) throw new Error('Unexpected calendar event');
+		const start = eventTime(event.start);
+		if (event.end !== undefined && eventTime(event.end) < start) throw new Error('Invalid calendar event end');
+	}
+	return events;
+}
+
+// The legacy array helpers deliberately tolerate absent collections. A window
+// needs the original envelope, including metadata even on a short or empty page.
+async function readWindow(
+	scope: WindowRead,
+	method: 'CalendarEvent/query' | 'CalendarEvent/get' | 'CalendarEvent/getShared',
+	args: Record<string, unknown>
+) {
+	const { accountId, login, current } = scope;
+	const { methodResponses } = await jmapCall([[method, { accountId, ...args }, '0']], undefined, login, current);
+	if (methodResponses.length !== 1 || methodResponses[0][2] !== '0') throw new Error('Unexpected calendar reply');
+	const [name, body] = methodResponses[0];
+	if ('type' in body) {
+		if (!validId(body.type)) throw new Error('Invalid calendar error');
+		throw new JmapMethodError(body.type, body.description);
+	}
+	if (name !== method || Array.isArray(body)) throw new Error('Invalid calendar reply');
+	if (method === 'CalendarEvent/getShared') {
+		// The sharing reducer echoes the authenticated viewer's user id, which
+		// can differ from their personal mailbox id, and has no state field.
+		if (!isPositiveBigIntId(body.accountId) ||
+			(scope.viewerId !== undefined && body.accountId !== String(scope.viewerId)) ||
+			!('ownerEmail' in body) || body.ownerEmail !== args.ownerEmail) throw new Error('Invalid shared calendar reply');
+	} else if (body.accountId !== accountId || !validId(body.state)) {
+		throw new Error('Invalid calendar reply');
+	}
+	return body;
+}
 
 // Only remember which earlier rows were masters. Re-read their details, and
 // discard the index on any change to the login, mailbox or CalendarEvent state.
@@ -126,66 +204,29 @@ function projectEvent(event: CalendarEvent, after: number, before: number): Cale
 }
 
 async function readPersonalEvents(
-	window: WindowBounds, login: AbortSignal, current: () => boolean, previous?: SeriesIndex
+	window: WindowBounds, scope: WindowRead, published: boolean, previous?: SeriesIndex
 ): Promise<{ events: CalendarEvent[]; index?: SeriesIndex } | undefined> {
-	const session = get(jmapSession);
-	const primary = session && personalPrimary(session);
-	const calendar = session?.primaryAccounts?.['urn:ietf:params:jmap:calendars'];
-	if (session && (!primary || (calendar !== undefined && calendar !== primary))) {
-		throw new Error('Missing personal calendar account');
-	}
-	if (!session) {
-		// The calendar client can finish discovery before the app session is
-		// published. Keep that read confined to the requested dates. A full
-		// page needs a fresh query from position zero to retain its state.
-		const ids = await calendarEventQuery(window, PAGE_SIZE);
-		if (!current()) return;
-		const requested = new SvelteSet(ids);
-		if (requested.size !== ids.length || ids.some(id => typeof id !== 'string' || !id)) {
-			throw new Error('Invalid calendar event IDs');
-		}
-		if (ids.length < PAGE_SIZE) {
-			const events = ids.length ? await calendarEventGet(ids) : [];
-			if (!current()) return;
-			if (events.some(event => !requested.has(event.id)) || new SvelteSet(events.map(e => e.id)).size !== ids.length) {
-				throw new Error('Incomplete calendar result');
-			}
-			return { events };
-		}
-	}
-
-	const accountId = await getAccountId();
-	if (!current()) return;
-	if (!accountId || (primary && primary !== accountId)) throw new Error('Calendar account changed');
+	const { accountId, login, current } = scope;
 	const after = Date.parse(window.after);
-	const historyStart = primary ? new SvelteDate(after - MAX_SERIES_DAYS * DAY).toISOString() : window.after;
-	let cached = primary && previous?.login === login && previous.accountId === accountId &&
+	// Until UI discovery confirms the personal account, confine every page
+	// to the requested dates and never read or retain a historical index.
+	const historyStart = published ? new SvelteDate(after - MAX_SERIES_DAYS * DAY).toISOString() : window.after;
+	let cached = published && previous?.login === login && previous.accountId === accountId &&
 		previous.through <= after ? previous : undefined;
-	const read = async (method: 'CalendarEvent/query' | 'CalendarEvent/get', args: object) => {
-		const { methodResponses } = await jmapCall([[method, { accountId, ...args }, '0']], undefined, login, current);
-		if (methodResponses.length !== 1 || methodResponses[0][2] !== '0') throw new Error('Unexpected calendar reply');
-		const [name, body] = methodResponses[0];
-		if (body.type) throw new JmapMethodError(body.type, body.description);
-		if (name !== method || body.accountId !== accountId || typeof body.state !== 'string' || !body.state) {
-			throw new Error('Invalid calendar reply');
-		}
-		return body;
-	};
 
 	const events: CalendarEvent[] = [];
 	const masters: string[] = [];
 	const fetchRows = async (ids: string[], state: string) => {
-		const result = await read('CalendarEvent/get', { ids });
+		const result = await readWindow(scope, 'CalendarEvent/get', { ids });
 		if (!current()) return;
-		if (result.state !== state || !Array.isArray(result.list) || result.list.length !== ids.length) {
+		const list = checkedEvents(result);
+		if (result.state !== state || list.length !== ids.length) {
 			throw new Error('Incomplete calendar result');
 		}
 		const pending = new SvelteSet(ids);
-		for (const event of result.list as CalendarEvent[]) {
-			if (!event || !pending.delete(event.id) || typeof event.calendarId !== 'string' || !event.calendarId ||
-				!Number.isFinite(Date.parse(event.start))) throw new Error('Unexpected calendar event');
+		for (const event of list) {
+			if (!pending.delete(event.id)) throw new Error('Unexpected calendar event');
 			const end = Date.parse(event.end ?? event.start);
-			if (!Number.isFinite(end)) throw new Error('Invalid calendar event end');
 			// The reducer uses a strict end > after predicate.
 			if (end <= after && event.recurrenceRule) masters.push(event.id);
 			if (end < after && !event.recurrenceRule) continue;
@@ -198,25 +239,27 @@ async function readPersonalEvents(
 	do {
 		const position = seen.size;
 		const filter = { after: cached ? new SvelteDate(cached.through).toISOString() : historyStart, before: window.before };
-		const page = await read('CalendarEvent/query', { filter, position, limit: PAGE_SIZE });
+		const page = await readWindow(scope, 'CalendarEvent/query', { filter, position, limit: PAGE_SIZE });
 		if (!current()) return;
 		const { ids, state, total } = page;
 		if (page.position !== position || typeof total !== 'number' || !Number.isSafeInteger(total) ||
+			total < position || total > 2_147_483_647 ||
 			!state || !Array.isArray(ids) || ids.length !== Math.min(PAGE_SIZE, total - position)) {
 			throw new Error('Invalid calendar page');
+		}
+		for (const id of ids) {
+			if (!validId(id) || seen.has(id)) throw new Error('Invalid calendar event IDs');
+			seen.add(id);
 		}
 		if (!snapshot && cached && cached.state !== state) {
 			// A new or edited master may now precede the cached boundary.
 			cached = undefined;
+			seen.clear();
 			continue;
 		}
 		snapshot ??= { state, total };
 		if (state !== snapshot.state || total !== snapshot.total) throw new Error('Calendar query changed');
 		if (!ids.length) break;
-		for (const id of ids) {
-			if (typeof id !== 'string' || !id || seen.has(id)) throw new Error('Invalid calendar event IDs');
-			seen.add(id);
-		}
 		await fetchRows(ids, state);
 		if (!current()) return;
 	} while (!snapshot || seen.size < snapshot.total);
@@ -228,7 +271,7 @@ async function readPersonalEvents(
 			if (!current()) return;
 		}
 	}
-	const index = primary ? { login, accountId, state: snapshot.state, through: after, ids: masters } : undefined;
+	const index = published ? { login, accountId, state: snapshot.state, through: after, ids: masters } : undefined;
 	return { events, index };
 }
 
@@ -253,6 +296,9 @@ export class CalendarEventsStore {
 	#lastRange: { start: Date; end: Date } | null = null;
 	#loadedRangeKey: string | null = null;
 	#seriesIndex?: SeriesIndex;
+	#sameSession?: () => boolean;
+	#stopWatching?: () => void;
+	#loadedAccount?: string;
 	#lastIsActive: (() => boolean) | undefined = undefined;
 	#occurrenceTokens = new WeakMap<CalendarEvent, symbol>();
 
@@ -273,42 +319,86 @@ export class CalendarEventsStore {
 		return tok;
 	}
 
-	/** Load the events overlapping [startDate, endDate). Session must be loaded by the caller. */
+	/** Load events overlapping [startDate, endDate) for one login and discovery. */
 	async load(startDate: Date, endDate: Date, opts?: { isActive?: () => boolean }): Promise<void> {
-		this.#lastRange = { start: startDate, end: endDate };
+		if (this.#sameSession && !this.#sameSession()) this.reset();
+		if (!(startDate.getTime() < endDate.getTime())) throw new Error('Invalid calendar range');
+		const filter = { after: startDate.toISOString(), before: endDate.toISOString() };
+		this.#lastRange = { start: new SvelteDate(filter.after), end: new SvelteDate(filter.before) };
 		this.#lastIsActive = opts?.isActive;
-		const rangeKey = `${startDate.toISOString()}..${endDate.toISOString()}`;
+		const rangeKey = `${filter.after}..${filter.before}`;
 		const seq = ++this.#loadSeq;
 		const login = mailLoginSignal();
 		const session = get(jmapSession);
-		const isCurrent = () => !login.aborted && seq === this.#loadSeq &&
-			(!session || session === get(jmapSession)) && (opts?.isActive?.() ?? true);
+		const revision = get(discoveryRevision);
+		const username = session?.username;
+		const viewerId = get(user)?.userId;
+		const email = get(user)?.email;
+		const primary = session && personalCalendar(session, email);
+		const sameLogin = () => !login.aborted && login === mailLoginSignal() &&
+			viewerId === get(user)?.userId && email === get(user)?.email;
+		const sameSession = () => sameLogin() && session === get(jmapSession) &&
+			revision === get(discoveryRevision) && username === session?.username &&
+			primary === (session && personalCalendar(session, email));
+		this.#sameSession = sameSession;
+		// Retire visible rows immediately, including while an overlay or a
+		// provider which ignores cancellation is still pending.
+		if (!this.#stopWatching) {
+			const expire = () => {
+				if (!this.#sameSession || this.#sameSession()) return;
+				const next = get(jmapSession);
+				// A rediscovery of this mailbox can reload the same dates. A
+				// previous user's callbacks must never refresh a different mailbox.
+				if (sameLogin() && primary && next && next.username === username &&
+					personalCalendar(next, email) === primary) this.#clearWindow();
+				else this.reset();
+			};
+			const offSession = jmapSession.subscribe(expire);
+			const offUser = user.subscribe(expire);
+			this.#stopWatching = () => { offSession(); offUser(); };
+		}
+		const isCurrent = () => seq === this.#loadSeq && sameSession() && (opts?.isActive?.() ?? true);
+		this.#invalidatedCalendars.clear();
 		if (this.#loadedRangeKey !== null && this.#loadedRangeKey !== rangeKey) {
 			this.events = [];
 			this.#loadedRangeKey = null;
 		}
 		this.loading = true;
+		let accountChanged = false;
 		try {
-			const filter = {
-				after: startDate.toISOString(),
-				before: endDate.toISOString()
-			};
-			const result = await readPersonalEvents(filter, login, isCurrent, this.#seriesIndex);
+			if (!isCurrent()) return;
+			if (session && !primary) throw new Error('Missing personal calendar account');
+			// Without a published identity, a cached mailbox alone cannot prove
+			// ownership. A failed bootstrap read must not use stale discovery.
+			const accountId = session ? await getAccountId() : personalCalendar(
+				await loadSession({ fresh: true, signal: login, stillCurrent: isCurrent }), email
+			);
+			if (!isCurrent()) return;
+			if (!isPositiveBigIntId(accountId) || (primary && primary !== accountId) ||
+				(this.#loadedAccount && this.#loadedAccount !== accountId)) {
+				accountChanged = true;
+				throw new Error('Calendar account changed');
+			}
+			const scope = { accountId, login, current: isCurrent, viewerId };
+			const result = await readPersonalEvents(filter, scope, !!session, this.#seriesIndex);
 			if (!result || !isCurrent()) return;
 			const after = Date.parse(filter.after);
 			const before = Date.parse(filter.before);
 			this.events = result.events.flatMap((event) => projectEvent(event, after, before));
 			this.#seriesIndex = result.index;
+			this.#loadedAccount = accountId;
 			this.#loadedRangeKey = rangeKey;
 			this.#dataVersion += 1;
 			// Both bounds are required for server-side occurrence expansion. Replace
 			// the previous overlay even when the new window is empty or revoked.
 			const owners = get(this.sharedOwners);
 			if (owners.length) {
-				this.#invalidatedCalendars.clear();
-				const windows = await Promise.allSettled(owners.map((owner) =>
-					calendarEventGetShared(owner, filter.after, filter.before)
-				));
+				const windows = await Promise.allSettled(owners.map(async (ownerEmail) => {
+					const body = await readWindow(scope, 'CalendarEvent/getShared', { ownerEmail, ...filter });
+					// Shared occurrences are already expanded by the server.
+					return checkedEvents(body).filter(event => event.status !== 'cancelled' &&
+						Date.parse(event.start) < before && (event.end ? Date.parse(event.end) > after : Date.parse(event.start) >= after));
+				}));
 				if (!isCurrent()) return;
 				const active = get(this.sharedOwners);
 				const current = windows.filter((_, index) => active.includes(owners[index]));
@@ -324,7 +414,8 @@ export class CalendarEventsStore {
 			throw err;
 		} finally {
 			if (seq === this.#loadSeq) {
-				this.loading = false;
+				if (accountChanged || !sameSession()) this.reset();
+				else this.loading = false;
 			}
 		}
 	}
@@ -397,17 +488,25 @@ export class CalendarEventsStore {
 		this.events = this.events.filter((event) => !ids.has(event.calendarId));
 	}
 
-	reset(): void {
+	#clearWindow(): void {
 		this.#loadSeq++; // invalidate any in-flight load so it can't resurrect cleared events
+		this.#stopWatching?.();
+		this.#stopWatching = undefined;
 		this.sharedOwners.set([]);
 		this.#invalidatedCalendars.clear();
 		this.#dataVersion++;
-		this.#lastRange = null;
 		this.#seriesIndex = undefined;
+		this.#sameSession = undefined;
+		this.#loadedAccount = undefined;
 		this.#loadedRangeKey = null;
-		this.#lastIsActive = undefined;
 		this.events = [];
 		this.loading = false;
+	}
+
+	reset(): void {
+		this.#lastRange = null;
+		this.#lastIsActive = undefined;
+		this.#clearWindow();
 	}
 }
 

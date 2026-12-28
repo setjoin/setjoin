@@ -192,11 +192,11 @@ function createHarness() {
 				downloadUrl: '/blobs',
 				uploadUrl: '/blobs',
 				username: 'alice@test.local',
-				accounts: { a1: { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
+				accounts: { '71': { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
 				primaryAccounts: {
-					'urn:ietf:params:jmap:mail': 'a1',
-					'urn:ietf:params:jmap:calendar': 'a1',
-					'urn:ietf:params:jmap:tasks': 'a1',
+					'urn:ietf:params:jmap:mail': '71',
+					'urn:ietf:params:jmap:calendars': '71',
+					'urn:ietf:params:jmap:tasks': '71',
 				},
 				capabilities: { 'urn:ietf:params:jmap:core': {} },
 			});
@@ -222,11 +222,12 @@ function createHarness() {
 					responses.push([name, { list: [], state: 'tl1' }, callId]);
 				} else if (name === 'CalendarEvent/query') {
 					const filter = (args.filter ?? {}) as Record<string, unknown>;
+					const page = { accountId: '71', state: 'ce1', position: args.position };
 					recordedEventQueries.push(filter);
 					const auto = autoEventHandler?.(filter) ?? null;
 					if (auto !== null) {
 						indexEvents(auto);
-						responses.push([name, { ids: auto.map((e) => e.id), total: auto.length }, callId]);
+						responses.push([name, { ...page, ids: auto.map((e) => e.id), total: auto.length }, callId]);
 					} else {
 						const deferred = createDeferred<CalendarEvent[]>();
 						pendingEventQueries.push({
@@ -236,12 +237,12 @@ function createHarness() {
 						});
 						const list = await deferred.promise;
 						indexEvents(list);
-						responses.push([name, { ids: list.map((e) => e.id), total: list.length }, callId]);
+						responses.push([name, { ...page, ids: list.map((e) => e.id), total: list.length }, callId]);
 					}
 				} else if (name === 'CalendarEvent/get') {
 					const ids = (args.ids as string[]) || [];
 					const list = ids.map((id) => eventsById.get(id)).filter((e): e is CalendarEvent => Boolean(e));
-					responses.push([name, { list, state: 'ce1' }, callId]);
+					responses.push([name, { accountId: '71', list, state: 'ce1' }, callId]);
 				} else if (name === 'CalendarEvent/set') {
 					const res = eventSetHandler
 						? eventSetHandler(args)
