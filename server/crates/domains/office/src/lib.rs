@@ -39,6 +39,7 @@ pub mod pdf_envelope_encryption;
 pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;
 pub mod pdf_wasm_viewport;
+pub mod pdfset_envelope_redaction_guard;
 pub mod pptx_3d_transition;
 pub mod pptx_animation_timeline;
 pub mod pptx_basic_transition;
