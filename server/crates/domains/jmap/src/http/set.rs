@@ -1,28 +1,34 @@
 //! General `Email/set` served by Rust (#315, #356 Wave 2a): Go's `emailSet`.
 //!
-//! [`classify_call`] accepts `Email/set` with Go struct arguments
+//! [`classify_locked_call`] accepts `Email/set` with Go struct arguments
 //! (`accountId`, `ifInState`, `create`, `update`, `destroy`, exact keys,
-//! extra keys ignored) for any combination of phases:
+//! extra keys ignored). Compare opaque state tokens under the mailbox lock.
 //! - `create`: JSON object (non-objects skipped like Go `jsonIsObject`);
 //!   attachments undergo an R1-scoped `owned_blob_set` ownership gate before
 //!   the main transaction.
-//! - `update`: JSON object partitioned into `snoozeUntil` (non-null string
-//!   parsing as RFC3339Nano, run per-message via `message_snooze`) and ordinary
-//!   patches (run via `jmap_email_set_update` when non-empty).
+//! - `update`: standalone `snoozeUntil` patches run via `message_snooze`.
+//!   Other patches run via `jmap_email_set_update`. A snooze cannot be
+//!   combined with other changes to the same message.
 //! - `destroy`: non-empty string array of any length (`[]` / `null` / absent
 //!   skips `jmap_email_set_destroy`; non-empty arrays pass valid `i64`s to the
 //!   reducer and fold malformed IDs into `notDestroyed`).
-//! - zero-phase (`{accountId}` / `update: {}` / `destroy: []`): still writes
-//!   one `email_set` audit row carrying `details.operation` inside the capability transaction.
+//! - Snooze-only and empty requests use an empty update to read the locked
+//!   state and record the usual `email_set` audit row.
 use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
 
 use crate::ports::Worker;
+use crate::{sql, EmailSet, SetBatch, TxFactory};
 use serde_json::value::RawValue;
 use serde_json::Value;
+use setjoin_authz::principals::MutateCapability;
+use setjoin_contracts::command::CommandEnvelope;
+use setjoin_contracts::ids::{Digest, OperationId};
+use setjoin_pg::{operation_hex, CommandOutcome, Rejection, Row, StatementFailure};
 
 use super::envelope::{string_array_field, string_field, struct_arguments};
 use super::get::parse_id;
-use super::reply::marshal_sorted;
+use super::reply::{self, marshal_sorted};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetArgs {
@@ -30,7 +36,7 @@ pub enum SetArgs {
         raw_account_id: String,
         /// Present when `create` is a JSON object (including `{}`).
         create: Option<String>,
-        /// Present when ordinary `update` has >= 1 entry (sorted JSON object).
+        /// Sorted patches, or `{}` when no other phase can return state.
         ordinary_update: Option<String>,
         /// `(message_id_str, snooze_until_rfc3339)` pairs for `message_snooze`.
         snooze_updates: Vec<(String, String)>,
@@ -43,6 +49,7 @@ pub enum SetArgs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetRequest {
     pub client_id: String,
+    pub if_in_state: Option<String>,
     pub args: SetArgs,
 }
 
@@ -56,45 +63,43 @@ fn json_is_object(raw: &str) -> bool {
         .starts_with('{')
 }
 
-/// Mirror Go's `parseSnoozeUntil` (`mail.go:53-65`): returns `Some(rfc3339)`
-/// only when `snoozeUntil` (case-folded) is a non-null string parsing as
-/// `time.RFC3339Nano`.
-fn parse_snooze_until(patch_raw: &str) -> Option<String> {
-    let Value::Object(map) = serde_json::from_str::<Value>(patch_raw).ok()? else {
-        return None;
-    };
-    let mut found: Option<&Value> = None;
-    for (k, v) in &map {
-        if k == "snoozeUntil" {
-            found = Some(v);
-        }
-    }
-    let Value::String(s) = found? else {
-        return None;
-    };
-    if s.len() < 20 || s.as_bytes().get(10) != Some(&b'T') || s.ends_with('z') {
-        return None;
-    }
-    s.parse::<jiff::Timestamp>().ok()?;
-    Some(s.clone())
+/// The legacy dispatcher has no state argument and commits snoozes separately.
+/// Never hand it a write that requires the locked executor.
+pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
+    classify_locked_call(raw_args, client_id).filter(|request| !request.requires_locked_execution())
 }
 
-pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
+pub(super) fn parse_if_in_state(raw: Option<&RawValue>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => {
+            string_field(raw.get()).map_err(|_| "ifInState must be a string or null".into())
+        }
+    }
+}
+
+pub fn classify_locked_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
     let fields = struct_arguments(
         raw_args,
         &["accountId", "ifInState", "create", "update", "destroy"],
     )?;
+    let invalid = |detail| {
+        Some(SetRequest {
+            client_id: client_id.to_owned(),
+            if_in_state: None,
+            args: SetArgs::Invalid(detail),
+        })
+    };
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
         Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
-            Err(detail) => {
-                return Some(SetRequest {
-                    client_id: client_id.to_owned(),
-                    args: SetArgs::Invalid(detail),
-                })
-            }
+            Err(detail) => return invalid(detail),
         },
+    };
+    let if_in_state = match parse_if_in_state(fields.get("ifInState").map(Box::as_ref)) {
+        Ok(state) => state,
+        Err(detail) => return invalid(detail),
     };
     let destroy = match fields.get("destroy") {
         None => None,
@@ -111,12 +116,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
                 }
                 Some((ids, bad))
             }
-            Err(detail) => {
-                return Some(SetRequest {
-                    client_id: client_id.to_owned(),
-                    args: SetArgs::Invalid(detail),
-                })
-            }
+            Err(detail) => return invalid(detail),
         },
     };
     let create = match fields.get("create") {
@@ -125,14 +125,29 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
         Some(raw) => Some(raw.get().to_owned()),
     };
     let mut snooze_updates = Vec::new();
-    let ordinary_update = match fields.get("update") {
+    let mut ordinary_update = match fields.get("update") {
         None => None,
         Some(raw) if raw.get().trim() == "null" || !json_is_object(raw.get()) => None,
         Some(raw) => {
             let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get()).ok()?;
             let mut ordinary: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
             for (id, patch) in map {
-                if let Ok(Value::Object(fields)) = serde_json::from_str(patch.get()) {
+                if let Value::Object(fields) = serde_json::from_str(patch.get()).ok()? {
+                    if let Some(until) = fields.get("snoozeUntil").filter(|v| !v.is_null()) {
+                        if fields.len() != 1 {
+                            return invalid(
+                                "snoozeUntil cannot be combined with other properties".into(),
+                            );
+                        }
+                        let Some(until) = until
+                            .as_str()
+                            .filter(|s| setjoin_contracts::rfc3339::is_strict(s))
+                        else {
+                            return invalid("snoozeUntil must be RFC 3339".into());
+                        };
+                        snooze_updates.push((id, until.to_owned()));
+                        continue;
+                    }
                     for name in ["flagDueAt", "flagReminderAt"] {
                         if let Some(date) = fields.get(name).filter(|date| !date.is_null()) {
                             if date
@@ -140,19 +155,12 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
                                 .and_then(super::family::seam::parse_rfc3339)
                                 .is_none()
                             {
-                                return Some(SetRequest {
-                                    client_id: client_id.to_owned(),
-                                    args: SetArgs::Invalid(format!("{name} must be RFC 3339")),
-                                });
+                                return invalid(format!("{name} must be RFC 3339"));
                             }
                         }
                     }
                 }
-                if let Some(until) = parse_snooze_until(patch.get()) {
-                    snooze_updates.push((id, until));
-                } else {
-                    ordinary.insert(id, patch);
-                }
+                ordinary.insert(id, patch);
             }
             if ordinary.is_empty() {
                 None
@@ -161,8 +169,15 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
             }
         }
     };
+    // An empty patch map returns the mailbox's state without bumping it.
+    if create.is_none() && ordinary_update.is_none() && destroy.is_none() {
+        ordinary_update = Some("{}".into());
+    }
+    // Match the update reducer's numeric message lock order.
+    snooze_updates.sort_by_cached_key(|(id, _)| parse_id(id));
     Some(SetRequest {
         client_id: client_id.to_owned(),
+        if_in_state,
         args: SetArgs::Valid {
             raw_account_id,
             create,
@@ -280,6 +295,278 @@ pub(super) async fn gate_attachment_blob_ownership(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SetError {
+    StateMismatch,
+    ServerFail,
+}
+
+impl From<StatementFailure> for SetError {
+    fn from(_: StatementFailure) -> Self {
+        // MailboxTx retains the original statement error for classification.
+        Self::ServerFail
+    }
+}
+
+pub(super) fn check_state(expected: Option<&str>, actual: &str) -> Result<(), SetError> {
+    if expected.is_some_and(|state| state != actual) {
+        return Err(SetError::StateMismatch);
+    }
+    Ok(())
+}
+
+pub(super) fn result_text(rows: &[Row]) -> Result<String, SetError> {
+    let [row] = rows else {
+        return Err(SetError::ServerFail);
+    };
+    row.try_get(0).map_err(|_| SetError::ServerFail)
+}
+
+pub(super) fn set_response(
+    method: &str,
+    outcome: CommandOutcome<String, SetError>,
+) -> (String, String) {
+    let error = match outcome {
+        CommandOutcome::Committed(result) => return (method.into(), result),
+        CommandOutcome::RolledBack(Rejection::Body(SetError::StateMismatch)) => {
+            reply::jmap_error_json("stateMismatch", 400, "ifInState does not match current state")
+        }
+        CommandOutcome::RolledBack(Rejection::Statement(failure)) => {
+            reply::failure_or_server_fail(crate::classify_failure(&failure))
+        }
+        CommandOutcome::RolledBack(_) => super::ws_request::server_fail(),
+        CommandOutcome::Unknown { .. } => {
+            reply::jmap_error_json("serverFail", 500, "commit outcome unknown")
+        }
+    };
+    ("error".into(), error)
+}
+
+pub(super) async fn resolve_mutation<C>(
+    factory: &TxFactory,
+    authorized: &setjoin_authz::Authorized,
+    client_ip: &str,
+    account: &str,
+    operation: [u8; 16],
+    digest: Digest,
+    command: C,
+) -> Result<(MutateCapability, CommandEnvelope<C>), String> {
+    let resolved = super::account::resolve_principal(
+        factory,
+        authorized,
+        account,
+        super::family::Gate::Mutate,
+        client_ip,
+    )
+    .await
+    .map_err(|error| error.json())?;
+    let mutate = resolved
+        .principal
+        .require_mutate()
+        .map_err(|_| super::ws_request::server_fail())?;
+    let envelope = CommandEnvelope {
+        operation: OperationId(operation),
+        authority: resolved.auth.authority(),
+        binding: setjoin_db::lifecycle::accepted_contract(),
+        payload_digest: digest,
+        command,
+    };
+    Ok((mutate, envelope))
+}
+
+impl SetRequest {
+    pub fn requires_locked_execution(&self) -> bool {
+        self.if_in_state.is_some()
+            || matches!(
+                &self.args,
+                SetArgs::Valid { snooze_updates, .. } if !snooze_updates.is_empty()
+            )
+    }
+
+    pub async fn execute_locked(
+        self,
+        commands: &super::JmapCommands,
+        authorized: &setjoin_authz::Authorized,
+        client_ip: &str,
+        operation: [u8; 16],
+        digest: Digest,
+    ) -> (String, String) {
+        let (raw_account_id, create, ordinary_update, snooze_updates, destroy) = match self.args {
+            SetArgs::Invalid(msg) => {
+                return (
+                    "error".into(),
+                    reply::jmap_error_json("invalidArguments", 400, &msg),
+                );
+            }
+            SetArgs::Valid {
+                raw_account_id,
+                create,
+                ordinary_update,
+                snooze_updates,
+                destroy,
+            } => (
+                raw_account_id,
+                create,
+                ordinary_update,
+                snooze_updates,
+                destroy,
+            ),
+        };
+        let factory = &commands.tx_factory;
+        let (mutate, envelope) = match resolve_mutation(
+            factory,
+            authorized,
+            client_ip,
+            &raw_account_id,
+            operation,
+            digest,
+            EmailSet,
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return ("error".into(), error),
+        };
+        let mut denied = BTreeMap::new();
+        let create = if let Some(raw) = create {
+            let worker = commands
+                .services
+                .as_ref()
+                .map(|services| &services.worker)
+                .or(commands.worker.as_ref());
+            let Ok(gated) = gate_attachment_blob_ownership(
+                worker,
+                mutate.actor().get(),
+                mutate.mailbox().get(),
+                &raw,
+            )
+            .await
+            else {
+                return ("error".into(), super::ws_request::server_fail());
+            };
+            denied = gated.denied;
+            Some(gated.filtered_json)
+        } else {
+            None
+        };
+        let input = LockedBatch {
+            if_in_state: self.if_in_state,
+            batch: SetBatch {
+                create: create.as_deref(),
+                update: ordinary_update.as_deref(),
+                destroy: destroy.as_ref().map(|(ids, _)| ids.as_slice()),
+            },
+            snooze_updates,
+            denied_created: &denied,
+            bad_destroy: destroy.as_ref().map_or(&[][..], |(_, bad)| bad.as_slice()),
+        };
+        run_locked_batch(factory, &envelope, &mutate, input).await
+    }
+}
+
+struct LockedBatch<'a> {
+    if_in_state: Option<String>,
+    batch: SetBatch<'a>,
+    snooze_updates: Vec<(String, String)>,
+    denied_created: &'a BTreeMap<String, String>,
+    bad_destroy: &'a [String],
+}
+
+fn email_snapshot(raw: &str, mailbox: i64) -> Result<String, SetError> {
+    let result: Value = serde_json::from_str(raw).map_err(|_| SetError::ServerFail)?;
+    let state = result["oldState"].as_str().ok_or(SetError::ServerFail)?;
+    if result["accountId"] != mailbox.to_string() || result["newState"] != state {
+        return Err(SetError::ServerFail);
+    }
+    Ok(state.to_owned())
+}
+
+/// Use the same phase contracts as email_set_batch. Its pipelined shortcuts
+/// cannot run a precondition or a snooze inside their transaction.
+async fn run_locked_batch(
+    factory: &TxFactory,
+    envelope: &CommandEnvelope<EmailSet>,
+    mutate: &MutateCapability,
+    input: LockedBatch<'_>,
+) -> (String, String) {
+    let mailbox = mutate.mailbox().get();
+    let actor = mutate.actor().get();
+    let operation = operation_hex(envelope.operation);
+    let deadline = Instant::now() + super::COMMAND_DEADLINE;
+    let outcome = factory
+        .run_mailbox_locked_tx(mutate, envelope, deadline, async move |tx| {
+            tx.prelock_mailbox_hierarchy().await?;
+            // Empty updates lock and return the current Email state without
+            // touching a message, bumping state, notifying or writing audit.
+            let rows = tx
+                .query_contract(&sql::EMAIL_SET_UPDATE_PHASE, &[&mailbox, &"{}"])
+                .await?;
+            let initial = email_snapshot(&result_text(&rows)?, mailbox)?;
+            check_state(input.if_in_state.as_deref(), &initial)?;
+
+            let mut updated = Vec::new();
+            let mut failed = Vec::new();
+            for (id, until) in input.snooze_updates {
+                let Some(message) = parse_id(&id) else {
+                    failed.push((
+                        id,
+                        r#"{"description":"invalid message id","type":"invalidArguments"}"#
+                            .to_owned(),
+                    ));
+                    continue;
+                };
+                let rows = tx
+                    .query_contract(&sql::EMAIL_SNOOZE, &[&mailbox, &message, &until])
+                    .await?;
+                let result: Value = serde_json::from_str(&result_text(&rows)?)
+                    .map_err(|_| SetError::ServerFail)?;
+                if result["snoozed"] != true || result["messageId"] != message.to_string() {
+                    return Err(SetError::ServerFail);
+                }
+                updated.push(id);
+            }
+
+            let mut parts = Vec::new();
+            if let Some(create) = input.batch.create {
+                let rows = tx
+                    .query_contract(&sql::EMAIL_SET_CREATE_PHASE, &[&mailbox, &create])
+                    .await?;
+                parts.push(result_text(&rows)?);
+            }
+            if let Some(update) = input.batch.update {
+                let rows = tx
+                    .query_contract(&sql::EMAIL_SET_UPDATE_PHASE, &[&mailbox, &update])
+                    .await?;
+                parts.push(result_text(&rows)?);
+            }
+            if let Some(ids) = input.batch.destroy {
+                let rows = tx
+                    .query_contract(&sql::EMAIL_SET_DESTROY_PHASE, &[&mailbox, &ids])
+                    .await?;
+                parts.push(result_text(&rows)?);
+            }
+            let result = merge_phases(
+                &parts,
+                input.denied_created,
+                input.bad_destroy,
+                input.batch.update.is_some(),
+                &updated,
+                &failed,
+                Some((mailbox, &initial)),
+            )
+            .ok_or(SetError::ServerFail)?;
+            let audited = tx
+                .execute_contract(&sql::EMAIL_SET_AUDIT, &[&mailbox, &actor, &operation])
+                .await?;
+            if audited != 1 {
+                return Err(SetError::ServerFail);
+            }
+            Ok(result)
+        })
+        .await;
+    set_response("Email/set", outcome)
+}
+
 /// Go's `mergeSetResults` for one phase: the object re-marshalled with sorted
 /// keys. `None` when `raw` is not a JSON object.
 pub fn merged(raw: &str) -> Option<String> {
@@ -341,11 +628,61 @@ pub(super) fn merge_response(
     snooze_updated: &[String],
     snooze_not_updated: &[(String, String)],
 ) -> Option<String> {
+    merge_phases(
+        parts,
+        denied_created,
+        bad_destroy,
+        had_ordinary_update,
+        snooze_updated,
+        snooze_not_updated,
+        None,
+    )
+}
+
+fn merge_phases(
+    parts: &[String],
+    denied_created: &BTreeMap<String, String>,
+    bad_destroy: &[String],
+    had_ordinary_update: bool,
+    snooze_updated: &[String],
+    snooze_not_updated: &[(String, String)],
+    snapshot: Option<(i64, &str)>,
+) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
     let mut root: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
     for part in parts {
-        if let Ok(obj) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(part) {
-            root.extend(obj);
+        let mut phase: BTreeMap<String, Box<RawValue>> = serde_json::from_str(part).ok()?;
+        for key in ["accountId", "oldState", "newState"] {
+            serde_json::from_str::<&str>(phase.get(key)?.get()).ok()?;
         }
+        // The locked phases form one transition from the first oldState
+        // to the last newState. Never splice unrelated results together.
+        if !root.is_empty() {
+            let account = phase.remove("accountId")?;
+            let old_state = phase.remove("oldState")?;
+            if account.get() != root.get("accountId")?.get()
+                || old_state.get() != root.get("newState")?.get()
+            {
+                return None;
+            }
+        }
+        root.extend(phase);
+    }
+    if let Some((mailbox, initial)) = snapshot {
+        let account: &str = serde_json::from_str(root.get("accountId")?.get()).ok()?;
+        let old: &str = serde_json::from_str(root.get("oldState")?.get()).ok()?;
+        if account != mailbox.to_string() || (snooze_updated.is_empty() && old != initial) {
+            return None;
+        }
+        // The first ordinary phase starts *after* all successful snoozes.
+        root.insert(
+            "oldState".into(),
+            serde_json::value::to_raw_value(initial).ok()?,
+        );
+    } else if !snooze_updated.is_empty() {
+        return None;
     }
     if !denied_created.is_empty() {
         merge_error_map(
@@ -413,12 +750,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn widened_set_handles_empty_update_empty_destroy_if_in_state_and_over_256() {
+    fn conditional_writes_preserve_the_token_and_bypass_mark_read() {
+        for raw in [
+            r#"{"accountId":"12","ifInState":"0","create":{"c":{}}}"#,
+            r#"{"accountId":"12","ifInState":"0","update":{"5":{"keywords":{"$seen":true}}}}"#,
+            r#"{"accountId":"12","ifInState":"0","update":{"5":{"snoozeUntil":"2030-02-03T10:30:00Z"}}}"#,
+            r#"{"accountId":"12","ifInState":"0","destroy":["5"]}"#,
+        ] {
+            assert!(crate::http::seen::classify_call("Email/set", raw, "c1").is_none());
+            let request = classify_locked_call(raw, "c1").unwrap();
+            assert!(request.requires_locked_execution());
+            assert!(matches!(request.args, SetArgs::Valid { .. }));
+            assert_eq!(request.if_in_state.as_deref(), Some("0"));
+            assert_eq!(check_state(request.if_in_state.as_deref(), "0"), Ok(()));
+        }
+        let bad = classify_call(r#"{"accountId":"12","ifInState":1}"#, "c1").unwrap();
+        assert_eq!(
+            bad.args,
+            SetArgs::Invalid("ifInState must be a string or null".into())
+        );
+    }
+
+    #[test]
+    fn opaque_preconditions_only_match_exactly_and_report_method_errors() {
+        let initial =
+            email_snapshot(r#"{"accountId":"12","oldState":"0","newState":"0"}"#, 12).unwrap();
+        assert_eq!(check_state(None, &initial), Ok(()));
+        for stale in ["", "00", " 0", "1"] {
+            assert_eq!(
+                check_state(Some(stale), &initial),
+                Err(SetError::StateMismatch)
+            );
+        }
+        for method in ["Email/set", "Mailbox/set"] {
+            let (name, raw) = set_response(
+                method,
+                CommandOutcome::RolledBack(Rejection::Body(SetError::StateMismatch)),
+            );
+            assert_eq!(name, "error");
+            let error: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(error["type"], "urn:ietf:params:jmap:error:stateMismatch");
+        }
+        for raw in [
+            r#"{"accountId":"13","oldState":"0","newState":"0"}"#,
+            r#"{"accountId":"12","oldState":null,"newState":"0"}"#,
+            r#"{"accountId":"12","oldState":"0","newState":"1"}"#,
+        ] {
+            assert_eq!(email_snapshot(raw, 12), Err(SetError::ServerFail));
+        }
+    }
+
+    #[test]
+    fn widened_set_handles_empty_update_empty_destroy_null_if_in_state_and_over_256() {
         let r = classify_call(
-            r#"{"accountId":"0012","ifInState":"1","create":null,"update":{"+20":{"keywords":{"$seen":true}},"003":{"mailboxIds":{"9":true}}},"destroy":[],"extra":1}"#,
+            r#"{"accountId":"0012","ifInState":null,"create":null,"update":{"+20":{"keywords":{"$seen":true}},"003":{"mailboxIds":{"9":true}}},"destroy":[],"extra":1}"#,
             "c1",
         )
         .unwrap();
+        assert_eq!(r.if_in_state, None);
         assert_eq!(
             r.args,
             SetArgs::Valid {
@@ -438,7 +827,7 @@ mod tests {
             SetArgs::Valid {
                 raw_account_id: "12".into(),
                 create: None,
-                ordinary_update: None,
+                ordinary_update: Some("{}".into()),
                 snooze_updates: Vec::new(),
                 destroy: None,
             }
@@ -473,8 +862,38 @@ mod tests {
     }
 
     #[test]
+    fn snooze_rejects_sibling_properties_before_dispatch() {
+        for mut patch in [
+            serde_json::json!({"keywords": {"$seen": true}}),
+            serde_json::json!({"mailboxIds": {"9": true}}),
+            serde_json::json!({"keywords/$flagged": null}),
+            serde_json::json!({"flagDueAt": "2030-02-04T10:30:00Z"}),
+        ] {
+            patch["snoozeUntil"] = "2030-02-03T10:30:00Z".into();
+            let raw = serde_json::json!({"accountId": "12", "update": {"5": patch}});
+            assert_eq!(
+                classify_call(&raw.to_string(), "c1").unwrap().args,
+                SetArgs::Invalid("snoozeUntil cannot be combined with other properties".into())
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_snooze_cannot_fall_through_to_ordinary_update() {
+        let request = classify_call(
+            r#"{"accountId":"12","update":{"5":{"snoozeUntil":"2030-02-03T10:30:00"}}}"#,
+            "c1",
+        )
+        .unwrap();
+        assert_eq!(
+            request.args,
+            SetArgs::Invalid("snoozeUntil must be RFC 3339".into())
+        );
+    }
+
+    #[test]
     fn wave2a_claims_create_snooze_mixed_and_zero_phase() {
-        let r = classify_call(
+        let r = classify_locked_call(
             r#"{"accountId":"12","create":{"a":{}},"update":{"1":{"snoozeUntil":"2026-12-01T08:00:00.000Z"},"2":{"snoozeUntil":null},"3":{"keywords":{"$seen":true}}},"destroy":["4","bad"]}"#,
             "c1",
         )
@@ -498,7 +917,7 @@ mod tests {
             SetArgs::Valid {
                 raw_account_id: "12".into(),
                 create: None,
-                ordinary_update: None,
+                ordinary_update: Some("{}".into()),
                 snooze_updates: Vec::new(),
                 destroy: None,
             }
@@ -512,10 +931,65 @@ mod tests {
             SetArgs::Valid {
                 raw_account_id: "12".into(),
                 create: None,
-                ordinary_update: None,
+                ordinary_update: Some("{}".into()),
                 snooze_updates: Vec::new(),
                 destroy: None,
             }
+        );
+    }
+
+    #[test]
+    fn merge_preserves_first_and_last_states_across_all_phases() {
+        let parts = [
+            r#"{"accountId":"12","oldState":"1","newState":"2","created":{"c":{"id":"5"}}}"#.into(),
+            r#"{"accountId":"12","oldState":"2","newState":"3","updated":{"6":null}}"#.into(),
+            r#"{"accountId":"12","oldState":"3","newState":"4","destroyed":["7"]}"#.into(),
+        ];
+        let result = merge_response(&parts, &BTreeMap::new(), &[], true, &[], &[]).unwrap();
+        assert_eq!(
+            result,
+            r#"{"accountId":"12","created":{"c":{"id":"5"}},"destroyed":["7"],"newState":"4","oldState":"1","updated":{"6":null}}"#
+        );
+    }
+
+    #[test]
+    fn merge_rejects_missing_or_inconsistent_state() {
+        let denied = BTreeMap::new();
+        let merge = |parts: &[String]| merge_response(parts, &denied, &[], false, &[], &[]);
+        assert!(merge(&[]).is_none());
+        for bad in [
+            r#"{"accountId":"12","oldState":"2"}"#,
+            r#"{"accountId":"12","oldState":"2","newState":null}"#,
+            r#"{"accountId":"13","oldState":"2","newState":"3"}"#,
+            r#"{"accountId":"12","oldState":"9","newState":"10"}"#,
+        ] {
+            let first = r#"{"accountId":"12","oldState":"1","newState":"2"}"#;
+            assert!(merge(&[first.into(), bad.into()]).is_none());
+        }
+    }
+
+    #[test]
+    fn snoozes_need_a_locked_snapshot_and_use_numeric_message_order() {
+        let request = classify_locked_call(
+            r#"{"accountId":"12","update":{"10":{"snoozeUntil":"2030-02-03T10:30:00Z"},"2":{"snoozeUntil":"2030-02-03T10:30:00Z"}}}"#,
+            "s",
+        )
+        .unwrap();
+        assert!(request.requires_locked_execution());
+        assert!(matches!(
+            request.args,
+            SetArgs::Valid { snooze_updates, .. }
+                if snooze_updates.iter().map(|(id, _)| id.as_str()).eq(["2", "10"])
+        ));
+        let parts = [r#"{"accountId":"12","oldState":"2","newState":"2"}"#.into()];
+        let denied = BTreeMap::new();
+        let updated = ["2".into(), "10".into()];
+        let merge = |snapshot| merge_phases(&parts, &denied, &[], true, &updated, &[], snapshot);
+        assert!(merge(None).is_none());
+        assert!(merge(Some((13, "0"))).is_none());
+        assert_eq!(
+            merge(Some((12, "0"))).unwrap(),
+            r#"{"accountId":"12","newState":"2","oldState":"0","updated":{"10":null,"2":null}}"#
         );
     }
 
@@ -553,15 +1027,48 @@ mod tests {
             .unwrap(),
             r#"{"accountId":"12","newState":"2","notUpdated":{"bad":{"description":"invalid message id","type":"invalidArguments"}},"oldState":"1","updated":{"10":null}}"#
         );
-        // 3. Pure snooze -> object map
+        // 3. Pure snooze -> empty update supplies the post-snooze state.
+        let snooze = classify_locked_call(
+            r#"{"accountId":"12","update":{"5":{"snoozeUntil":"2030-02-03T10:30:00Z"}}}"#,
+            "c1",
+        )
+        .unwrap();
+        assert!(matches!(
+            snooze.args,
+            SetArgs::Valid {
+                ordinary_update: Some(update),
+                snooze_updates,
+                ..
+            } if update == "{}" && snooze_updates.len() == 1
+        ));
+        let snapshot =
+            r#"{"accountId":"12","oldState":"2","newState":"2","updated":{},"notUpdated":{}}"#;
         assert_eq!(
-            merge_response(&[], &BTreeMap::new(), &[], false, &["5".into()], &[]).unwrap(),
-            r#"{"updated":{"5":null}}"#
+            merge_phases(
+                &[snapshot.into()],
+                &BTreeMap::new(),
+                &[],
+                true,
+                &["5".into()],
+                &[],
+                Some((12, "1")),
+            )
+            .unwrap(),
+            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"1","updated":{"5":null}}"#
         );
         // 4. Mixed ordinary + >=1 successful snooze -> object map preserving both
         assert_eq!(
-            merge_response(&[ord], &BTreeMap::new(), &[], true, &["5".into()], &[]).unwrap(),
-            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"1","updated":{"10":null,"5":null}}"#
+            merge_phases(
+                &[ord],
+                &BTreeMap::new(),
+                &[],
+                true,
+                &["5".into()],
+                &[],
+                Some((12, "0")),
+            )
+            .unwrap(),
+            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"0","updated":{"10":null,"5":null}}"#
         );
     }
 
