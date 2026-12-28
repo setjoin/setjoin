@@ -1058,30 +1058,37 @@ mod exchange_report_tests {
                 true,
             )
             .await;
+            let headers = response.headers();
             if method == Method::GET {
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-                assert!(response
-                    .headers()
-                    .contains_key(hyper::header::WWW_AUTHENTICATE));
+                assert_eq!(
+                    headers[hyper::header::WWW_AUTHENTICATE],
+                    r#"Negotiate, Bearer realm="mailserver""#
+                );
+                assert!(!headers.contains_key(hyper::header::ALLOW));
             } else {
                 assert_eq!(
                     response.status(),
                     StatusCode::METHOD_NOT_ALLOWED,
                     "{method}"
                 );
-                assert_eq!(response.headers()[hyper::header::ALLOW], "GET");
-                assert_eq!(
-                    response.headers()["content-type"],
-                    "application/problem+json"
-                );
-                assert_eq!(response.headers()["cache-control"], "no-store");
-                assert_eq!(response.headers()["x-request-id"], "exchange-test");
-                assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-                assert_eq!(response.headers()["x-frame-options"], "DENY");
-                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(headers[hyper::header::ALLOW], "GET");
+                assert!(!headers.contains_key(hyper::header::WWW_AUTHENTICATE));
+            }
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert_eq!(headers["cache-control"], "no-store");
+            assert_eq!(headers["x-request-id"], "exchange-test");
+            assert_eq!(headers["x-content-type-options"], "nosniff");
+            assert_eq!(headers["x-frame-options"], "DENY");
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            if method == Method::HEAD {
+                assert!(bytes.is_empty());
+            } else {
                 let problem: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(problem["status"], 405);
+                assert_eq!(problem["status"], status.as_u16());
                 assert_eq!(problem["instance"], "/admin/exchange-protocols");
+                assert!(problem.get("surfaces").is_none());
             }
         }
         // Allow for a minute rollover. Even split across two windows, at least
