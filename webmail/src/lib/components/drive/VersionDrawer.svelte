@@ -464,9 +464,10 @@
 
 	let protectionBusy = $state<number | null>(null);
 	let protectionRequest: symbol | undefined;
+	// Keep the request alive across list refreshes for the same open file.
+	const protectionFileId = $derived(open ? fileId : null);
 	$effect(() => {
-		void fileId;
-		void open;
+		void protectionFileId;
 		protectionBusy = null;
 		return () => { protectionRequest = undefined; };
 	});
