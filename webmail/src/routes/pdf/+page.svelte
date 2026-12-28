@@ -32,8 +32,10 @@
 	}
 
 	let { data }: { data?: PdfPageData } = $props();
-	const phaseAEnabled = $derived(data?.pdfPhaseAEnabled === true && Object.hasOwn(data, 'pdfPhaseAEnabled'));
-	const wasmEnabled = $derived(data?.pdfWasmEnabled === true && Object.hasOwn(data, 'pdfWasmEnabled'));
+	const phaseAEnabled = $derived(data != null && Object.hasOwn(data, 'pdfPhaseAEnabled') &&
+		data.pdfPhaseAEnabled === true);
+	const wasmEnabled = $derived(data != null && Object.hasOwn(data, 'pdfWasmEnabled') &&
+		data.pdfWasmEnabled === true);
 	const copy = $derived(pageLabels[$locale]);
 	const actions: PdfAction[] = ['exportCopy', 'commitCopy', 'overwrite', 'deleteVersion'];
 
@@ -70,7 +72,12 @@
 		}
 	}
 
-	let viewport = $state.raw<ViewportProps>({});
+	const previewUnavailable = $derived({
+		en: 'PDF preview unavailable.',
+		zh: 'PDF 预览不可用。',
+		de: 'PDF-Vorschau nicht verfügbar.'
+	}[$locale]);
+	let viewport = $state.raw<ViewportProps>();
 	$effect.pre(() => {
 		if (!wasmEnabled || viewer.kind !== 'document' || !data?.pdf?.wasm) return;
 		const { version, wasm } = data.pdf;
@@ -101,7 +108,7 @@
 		};
 		return () => {
 			host.close();
-			viewport = {};
+			viewport = undefined;
 		};
 	});
 
@@ -170,16 +177,20 @@
 					{#if phaseAEnabled || wasmEnabled}
 						<div class="pdf-tools">
 							{#if phaseAEnabled}
-								<PdfEnvelopeStatus featureEnabled={phaseAEnabled}
-									evidence={viewer.signed ? data.pdf.envelopeEvidence : undefined} />
+								{#if viewer.signed}
+									<PdfEnvelopeStatus featureEnabled={phaseAEnabled}
+										evidence={data.pdf.envelopeEvidence} />
+								{/if}
 								<PdfRedactionAuditGate
 									currentRevision={data.pdf.version.copySha256 ?? ''}
 									audit={saveAudit(data.pdf.version)}
 									onSave={saveRedactedCopy}
 								/>
 							{/if}
-							{#if wasmEnabled}
+							{#if wasmEnabled && viewport}
 								<PdfWasmViewport {...viewport} enabled={wasmEnabled} />
+							{:else if wasmEnabled}
+								{@render notice(previewUnavailable)}
 							{/if}
 						</div>
 					{/if}

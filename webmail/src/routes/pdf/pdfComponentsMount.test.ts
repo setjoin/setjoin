@@ -45,6 +45,17 @@ function context(): PdfPageContext & { wasm: typeof wasm } {
 	};
 }
 
+function verifiedContext() {
+	const pdf = context();
+	const copySha256 = 'a'.repeat(64);
+	pdf.version.copySha256 = copySha256;
+	pdf.version.redaction = {
+		method: 'true_burn',
+		audit: { copySha256, passed: true, fauxRedactionCount: 0, recoverableTextCount: 0 }
+	};
+	return pdf;
+}
+
 function expectNoExtras(container: HTMLElement) {
 	expect(container.querySelector('[data-envelope-status], canvas, iframe, object, embed')).toBeNull();
 	expect(screen.queryByRole('button', { name: 'Save redacted copy' })).toBeNull();
@@ -80,6 +91,25 @@ describe('PDF page component opt-ins', () => {
 		expectNoExtras(container);
 	});
 
+	it.each(['pdfPhaseAEnabled', 'pdfWasmEnabled'])('never reads an inherited %s getter', flag => {
+		const readFlag = vi.fn(() => { throw new Error('Inherited flag read'); });
+		const data = { pdf: context() };
+		Object.setPrototypeOf(data, Object.defineProperty({}, flag, { get: readFlag }));
+		const { container } = render(Page, { data });
+		expect(readFlag).not.toHaveBeenCalled();
+		expect(screen.getByText('Version details')).toBeVisible();
+		expect(screen.getAllByRole('button')).toHaveLength(4);
+		expectNoExtras(container);
+	});
+
+	it('shows the audit gate without signature warnings for an unsigned PDF', () => {
+		const { container } = render(Page, { data: { pdf: verifiedContext(), pdfPhaseAEnabled: true } });
+		expect(screen.getByRole('button', { name: 'Save redacted copy' })).toBeEnabled();
+		expect(container.querySelector('[data-envelope-status]')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Export signed PDF' })).toBeNull();
+		expect(screen.queryByText(/Export blocked/)).toBeNull();
+	});
+
 	it('mounts the real status, blocked gate and offline viewport only for the current version', async () => {
 		const pdf = context();
 		pdf.version.signed = true;
@@ -103,13 +133,7 @@ describe('PDF page component opt-ins', () => {
 	});
 
 	it('requires the current copy and its granted save handler independently of WASM', async () => {
-		const pdf = context();
-		const copySha256 = 'a'.repeat(64);
-		pdf.version.copySha256 = copySha256;
-		pdf.version.redaction = {
-			method: 'true_burn',
-			audit: { copySha256, passed: true, fauxRedactionCount: 0, recoverableTextCount: 0 }
-		};
+		const pdf = verifiedContext();
 		const data = { pdf, pdfPhaseAEnabled: true };
 		const { container, rerender } = render(Page, { data });
 		expect(container.querySelector('canvas')).toBeNull();
@@ -123,6 +147,19 @@ describe('PDF page component opt-ins', () => {
 		const version = { ...pdf.version, copySha256: 'b'.repeat(64) };
 		await rerender({ data: { ...data, pdf: { ...pdf, version } } });
 		expect(save).toBeDisabled();
+	});
+
+	it('reports only preview failure when an audited copy can still be exported', async () => {
+		const pdf = verifiedContext();
+		pdf.wasm = { ...wasm, rendererCsp: '' };
+		const { container } = render(Page, { data: { pdf, ...enabled } });
+		expect(screen.getByText('PDF preview unavailable.')).toBeVisible();
+		expect(container.querySelector('canvas')).toBeNull();
+		expect(screen.queryByText(/Download and export are blocked/)).toBeNull();
+		const exportCopy = screen.getByRole('button', { name: 'Export copy' });
+		expect(exportCopy).toBeEnabled();
+		await fireEvent.click(exportCopy);
+		expect(pdf.request?.exportCopy).toHaveBeenCalledOnce();
 	});
 
 	it('retires the WASM preview on a policy change and clears the warning on opt-out', async () => {
