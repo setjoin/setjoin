@@ -38,6 +38,10 @@ Room lists admit only rooms. OPATH and literal country and custom attribute
 filters can narrow membership. Check each OAB candidate against the trusted
 publication's tenant, policy and book ID.
 
+### [GAL guard](src/abp_gal_segmentation_guard.rs)
+
+Missing or revoked ABPs deny access.
+
 ## Authority
 
 Resolve permissions and domain scope from current `admin_role_assignments`
