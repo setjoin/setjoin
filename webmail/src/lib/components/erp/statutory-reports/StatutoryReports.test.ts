@@ -3,6 +3,8 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import StatutoryReports from './StatutoryReports.svelte';
+import * as preview from './preview';
+import { validateBalanceSheet } from './validator';
 
 describe('StatutoryReports', () => {
 	beforeEach(() => {
@@ -15,6 +17,7 @@ describe('StatutoryReports', () => {
 			cleanup();
 			expect(globalThis.fetch).not.toHaveBeenCalled();
 		} finally {
+			vi.restoreAllMocks();
 			vi.unstubAllGlobals();
 			setLocale('en');
 		}
@@ -29,6 +32,48 @@ describe('StatutoryReports', () => {
 		await rerender({ enabled: false });
 		expect(container.childElementCount).toBe(0);
 		expect(container.textContent).toBe('');
+	});
+
+	it('resets the report and simulated discrepancy after capability loss', async () => {
+		const { rerender } = render(StatutoryReports, { enabled: true });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'trialBalance' } });
+		await fireEvent.click(screen.getByRole('checkbox'));
+		expect(screen.getByRole('combobox')).toHaveDisplayValue('Trial balance');
+		expect(screen.getByRole('checkbox')).toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent('Difference 0.01');
+
+		await rerender({ enabled: false });
+		expect(screen.queryByRole('region', { name: 'Statutory reports' })).toBeNull();
+		await rerender({ enabled: true });
+		expect(screen.getByRole('combobox')).toHaveDisplayValue('Balance sheet');
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent('Balanced');
+		expect(screen.getByRole('status')).toHaveTextContent('Difference 0.00');
+		expect(screen.getByRole('row', { name: 'Total equity 53,000.00' })).toBeInTheDocument();
+	});
+
+	it('distinguishes adjacent fen at the safe integer boundary in the localized equation', async () => {
+		const sample = preview.previewReports(false);
+		const balance = {
+			assets: 9_007_199_254_740_990n,
+			liabilities: 9_007_199_254_740_991n,
+			equity: 0n
+		};
+		vi.spyOn(preview, 'previewReports').mockReturnValue({
+			...sample,
+			balance,
+			check: validateBalanceSheet(balance)
+		});
+
+		render(StatutoryReports, { enabled: true });
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('90,071,992,547,409.90 ≠ 90,071,992,547,409.91 + 0.00');
+		expect(status).toHaveTextContent('Difference -0.01');
+
+		setLocale('de');
+		await tick();
+		expect(status).toHaveTextContent('90.071.992.547.409,90 ≠ 90.071.992.547.409,91 + 0,00');
+		expect(status).toHaveTextContent('Differenz -0,01');
 	});
 
 	it('shows each report with its period, amounts and named scroll region', async () => {

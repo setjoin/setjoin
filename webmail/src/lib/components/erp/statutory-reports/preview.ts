@@ -7,25 +7,25 @@ export type ReportId = (typeof reportIds)[number];
 // identity or consolidation. Live reports would require a server-side CompanyTx.
 export function previewReports(omitCredit: boolean) {
 	const aging = [
-		['current', 600_000, 400_000],
-		['days1to30', 300_000, 150_000],
-		['days31to60', 150_000, 100_000],
-		['days61to90', 100_000, 30_000],
-		['over90', 50_000, 20_000]
+		['current', 600_000n, 400_000n],
+		['days1to30', 300_000n, 150_000n],
+		['days31to60', 150_000n, 100_000n],
+		['days61to90', 100_000n, 30_000n],
+		['over90', 50_000n, 20_000n]
 	] as const;
-	const receivables = aging.reduce((total, row) => total + row[1], 0);
-	const payables = aging.reduce((total, row) => total + row[2], 0);
-	const revenue = 8_000_000;
-	const expenses = 5_200_000;
+	const receivables = aging.reduce((total, row) => total + row[1], 0n);
+	const payables = aging.reduce((total, row) => total + row[2], 0n);
+	const revenue = 8_000_000n;
+	const expenses = 5_200_000n;
 	const profit = revenue - expenses;
-	const equipment = 1_500_000;
-	const loan = 1_000_000;
-	const openingCash = 2_500_000;
+	const equipment = 1_500_000n;
+	const loan = 1_000_000n;
+	const openingCash = 2_500_000n;
 	const operating = profit - receivables + payables;
 	const cash = openingCash + operating - equipment + loan;
 
 	// Removing only the credit leaves the cash debit intact.
-	const capital = openingCash - (omitCredit ? 1 : 0);
+	const capital = openingCash - (omitCredit ? 1n : 0n);
 	const assets = cash + receivables + equipment;
 	const liabilities = payables + loan;
 	const equity = capital + profit;
@@ -58,14 +58,14 @@ export function previewReports(omitCredit: boolean) {
 			['closingCash', cash]
 		],
 		trialBalance: [
-			['cash', cash, 0],
-			['receivables', receivables, 0],
-			['equipment', equipment, 0],
-			['expenses', expenses, 0],
-			['payables', 0, payables],
-			['loan', 0, loan],
-			['capital', 0, capital],
-			['revenue', 0, revenue],
+			['cash', cash, 0n],
+			['receivables', receivables, 0n],
+			['equipment', equipment, 0n],
+			['expenses', expenses, 0n],
+			['payables', 0n, payables],
+			['loan', 0n, loan],
+			['capital', 0n, capital],
+			['revenue', 0n, revenue],
 			['total', assets + expenses, liabilities + capital + revenue]
 		],
 		aging: [...aging, ['total', receivables, payables]]

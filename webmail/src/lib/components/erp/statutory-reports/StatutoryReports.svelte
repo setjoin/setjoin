@@ -10,6 +10,13 @@
 	let selected = $state<ReportId>('balanceSheet');
 	let omitCredit = $state(false);
 
+	$effect.pre(() => {
+		if (enabled !== true) {
+			selected = 'balanceSheet';
+			omitCredit = false;
+		}
+	});
+
 	const sample = $derived(previewReports(omitCredit));
 	// localeCode() reads the store synchronously. Subscribe here so the formats
 	// change with the labels without remounting the controls.
@@ -19,15 +26,24 @@
 			timeZone: 'UTC',
 			dateStyle: 'medium'
 		});
-		const number = new Intl.NumberFormat(localeCode(), {
+		const currency = new Intl.NumberFormat(localeCode(), {
 			minimumFractionDigits: 2,
 			maximumFractionDigits: 2
 		});
+		function amount(fen: bigint) {
+			// Split the magnitude so even a negative amount below one yuan keeps its sign.
+			const magnitude = fen < 0n ? -fen : fen;
+			const fraction = (magnitude % 100n).toString().padStart(2, '0');
+			const formatted = currency.formatToParts(magnitude / 100n)
+				.map((part) => part.type === 'fraction' ? fraction : part.value)
+				.join('');
+			return fen < 0n ? `-${formatted}` : formatted;
+		}
 		return {
 			labels,
 			start: date.format(Date.UTC(2026, 0, 1)),
 			end: date.format(Date.UTC(2026, 11, 31)),
-			amount: (fen: number) => number.format(fen / 100)
+			amount
 		};
 	});
 
