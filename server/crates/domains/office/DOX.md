@@ -24,6 +24,20 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## COM add-in comparison (I12 Stage A, #1125)
+
+[`com_addin::review`](src/com_addin.rs) checks two independent synthetic
+copies against an approved procedure, scope, distinct builds, sample, original
+package, CLSID and bitness. Each trace covers startup, discovery, load, one command,
+one object's calls, properties and ordered events, release and unload. The
+limits are 64 steps and 96 bytes per identifier. After failure only required
+cleanup may follow. The review compares HRESULTs, outputs and final sessions
+and distinguishes matching failures from successful operations.
+
+Missing prerequisites stay pending. Crashes, overreach, Office.js and rewrites
+block comparison. The [unit tests](src/com_addin/tests.rs) use synthetic traces.
+No add-in runs here. Isolated Windows Office verification remains pending.
+
 ## PdfSet sidecar (P01)
 
 [`PdfSidecarService`](src/pdf_sidecar.rs) checks each input with
@@ -52,6 +66,46 @@ fitting `u32`. Audit requires an unsigned `faux_redaction_count` fitting
 The [service and Unix fixture tests](src/pdf_sidecar/pdf_sidecar_tests.rs)
 cover admission, confinement, argv, timeouts, limits and malformed replies.
 Compatibility with a real pdfcraft-cli release remains unverified.
+
+## PdfSet Phase B viewport (#1521)
+
+The [Stage A Rust contract](src/pdf_wasm_viewport.rs) defaults to
+`ViewportFlag::PhaseASidecar`. Explicit `WasmQualification` permits offline
+checks only. Phase A keeps rendering until [ARCH-048](../../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md)
+graduation and rollout approval. No browser worker, build hook or save route runs here.
+
+Pass an independently reviewed allowlist and the complete resolved WASM graph
+to [`validate_dependencies`](src/pdf_wasm_viewport/dependencies.rs) before opening
+a viewport. Each list allows 1–512 entries and each package allows up to 16
+classes. After trimming, names and classes must consist of nonempty ASCII
+alphanumeric segments separated by `-` or `_`. Compare in lowercase with
+`_` mapped to `-`. Reject exact matches for [catalog](#third-party-sidecar-catalog)
+forbidden classes, excluded AGPL apps and non-app repositories. Also reject
+`egui`, `eframe`, `winit` or `cloud` as any segment and `artcraft-account`,
+`suite-account` or `http-server` as any adjacent pair.
+Only MIT and MIT/Apache-2.0 dual expressions pass. Keep the approval with the
+exact build whose inventory the host verified.
+
+Use one isolated, network-free channel per authorized version. Discard it on
+authority changes. The host enforces at most 4,096 linear memory pages (256 MiB)
+and terminates renders at the deadline (at most 5 seconds). `begin` takes a
+one-based page, 10–800% zoom, 36–600 DPI and trusted page dimensions in points.
+Echo its sequence on every reply and interaction. Cancellation, failure or a
+new render retires the token. Only a completed tile accepts page-local hit
+tests, overlay and CJK IME rectangles, and [editor focus bindings](#editor-keyboard-navigation-p07-stage-a-1064).
+
+The [P01 sidecar](#pdfset-sidecar-p01) remains authoritative. Rejected files
+cannot open. Signed and read-only files cannot be edited. The client cannot
+replace or delete originals or change [Drive envelope and version protections](../drive/DOX.md#pdfset-envelopes-1532).
+Only a server audit of the exact burned copy with zero faux redactions and
+zero recoverable text satisfies the [redaction gate](../../../../webmail/DOX.md#pdfset).
+
+For [tile parity](src/pdf_wasm_viewport/parity.rs), pair matching Phase A and B
+captures for CJK, rotated pages, annotations and vector paths. Every group
+needs 1–4,096 tiles. Each RGBA8 tile must match dimensions (1–4,096 per axis)
+and SHA-256 equality must agree with zero changed pixels. The per-tile limit
+is 0–1,000 parts per million. [Unit tests](src/pdf_wasm_viewport/tests.rs)
+use synthetic captures. Live corpus qualification remains pending.
 
 ## PdfSet oracle qualification (#1534)
 
@@ -115,18 +169,26 @@ for confirmed read, download, desktop edit and lock ownership. Resolve the
 installed suite, editor family, file identity and path containment in trusted
 code. Treat unknown classification as `UnclassifiedRestricted`. Only controlled
 destinations qualify for restricted, sensitive or unclassified-restricted files.
-The projection, grant and mirror must agree on the actor, space, node and base.
-Check the observed lock digest and expiry, name, size and SHA-256. Both legs
-require an editable [P01 package](../../mime/DOX.md#office-package-preflight-992)
+Resolve the launch tenant from authentication. Match the grant, mirror and
+Drive head to that tenant, space, node and base. Check the actor, lock digest
+and expiry, size and SHA-256. Reject Windows device names and filenames
+longer than 255 UTF-16 units. Both legs require at most 32 projection fields
+and an editable [P01 package](../../mime/DOX.md#office-package-preflight-992)
 whose bytes, MIME and extension agree on DOCX, XLSX or PPTX.
 
-Retain the original `Handoff`. Call `verify_return` with fresh facts and the
-digest captured with the returned bytes. A changed head, concurrent online
-edits, revoked grant, changed session or fence, or expired lock refuses the
-return. Both outcomes record the original binding, observed head and SHA-256
-of the source, local copy and actual returned bytes. Preserve refused edits
-for recovery. A verified result still requires an atomic authority and base
-check before saving a new version. Never overwrite the original.
+### Desktop return plan (P04 Stage A)
+
+Retain the original `Handoff`. Before launch, use `open_evidence` to compare
+server and local SHA-256 values for the selected version, editor and family.
+[`plan_return`](src/desktop_handoff/return_plan.rs) calls `verify_return`
+with fresh facts. Preserve edits on refusal, including a changed head, online
+edits, revocation, session or fence changes, clock rollback or an expired or
+changed lock. Receipts omit the returned digest above P01's 20 MiB limit.
+
+Unchanged copies need no write. Only changed, verified bytes yield an append
+candidate. Drive must recheck authority and base atomically. Compare trusted
+commit evidence with `Candidate::confirm` for the actor, scoped child version,
+parent, size and digest. An unknown outcome remains unconfirmed.
 
 Run `cargo test --locked -p setjoin-office --lib desktop_handoff` from `server/`.
 
@@ -175,19 +237,56 @@ exact expiry and policies must match the original pin. Reject expired locks,
 unauthorized Save As and empty or oversized files. The limit cannot exceed
 the WOPI 200 MiB bound. The saved size may change and must match at close.
 
-For each new session check `ProviderState::effective_enabled` with current
-facts for that provider revision. Only admin enablement, unexpired qualification
-and confirmed health together admit sessions. Supply `None` for a lost or
-revoked qualification. Never write the effective result back to `admin_enabled`.
-Reevaluate `active_session` for each active user on changes and at expiry.
-Writers may flush and close under fresh authority. Force read-only on loss of
-write access and evict on revoked or unknown read access. The host must enforce
-these decisions and recheck authority before any save.
+Provider IDs follow the 2–64 byte configuration grammar. Locks contain
+1–4,096 UTF-8 characters. Hash their exact bytes. See the
+[channel guard](#external-editor-channel-guard-p05-stage-a) for session checks.
 
 Run `cargo test --locked -p setjoin-office --lib external_editor` from `server/`.
 The [tests](src/external_editor/external_editor_tests.rs) use synthetic callbacks.
 No SQL or runtime wiring changes. Real WOPI provider and native Office LTSC 2024
 channel parity remain **pending**.
+
+## Legacy extension inventory (I03 Stage A, #1007)
+
+[`office_addon_inventory::inventory`](src/office_addon_inventory.rs) compares
+decoded VBA, XLM, Office Scripts, COM, VSTO and Office.js metadata in memory.
+The caller verifies the tenant, manifest revision, synthetic approvals, sample
+hashes and static records. Limits are 128 extensions, 32 labels per list and
+160 UTF-8 bytes per label. Reports list host, version and workflow differences
+and flag each unknown capability. Missing approval or evidence leaves a row
+pending. Native rebuild candidates and original retention advice are separate.
+The verifier never runs sample code or loads plug-ins. Compatibility stays untested.
+
+From `server/`, the focused synthetic lane is
+`cargo test --locked -p setjoin-office --lib office_addon_inventory`.
+### External editor channel guard (P05 Stage A)
+
+[`external_editor::channel`](src/external_editor/channel.rs) checks one
+existing provider in memory. Supply independently trusted facts for the
+tenant and configuration. `Channel::admission` requires the selected passed
+qualification from the generation before activation and fresh, available
+health for the active generation. Use `None` for missing or revoked evidence.
+Disablement and draining block opens without changing the admin switch.
+
+Use `Session::open` and `verify_callback` for one base, at most one proposed
+save and a close. Call `review` on changes and expiry. A draining writer can
+only flush the original. Lost write access forces read-only. Revocation,
+scope changes and invalid evidence evict. Recovery requires a fresh launch.
+The host still enforces routing, entitlement and atomic write authority.
+## Windows COM and VSTO boundary (I11 Stage A, #1051)
+
+[`com_vsto_boundary::plan_trial`](src/com_vsto_boundary.rs) checks one isolated
+synthetic run against live approval for the original sample, tenant and user.
+It hashes up to 64 MiB and checks package version, Office app, build, process
+bitness, per-user registration, runtime versions and copy access. Supply trusted
+host observations of Authenticode for native COM or both signed manifests for
+VSTO. Refusals stop at inventory.
+
+Keep the plan for `verify_exit` on every exit. It checks the same run and sample,
+process shutdown, scratch cleanup, restoration to the pinned profile digest and
+confirmation that production was untouched. [Synthetic tests](src/com_vsto_boundary/tests.rs)
+exercise only the in-memory checks. Native signature verification, Windows
+execution, restoration and Office comparison remain pending. No runtime is enabled.
 
 ## Editor keyboard navigation (P07 Stage A, #1064)
 
@@ -203,6 +302,20 @@ the command and announces its original plain-text label (1–256 UTF-8 bytes,
 no blank labels or control characters). The module tests cover conflicts, exits,
 reserved keys and label boundaries. Browser focus and screen-reader integration
 remain pending.
+
+## Office.js host capabilities (I07 Stage A, #1124)
+
+[`office_js_caps::inspect`](src/office_js_caps.rs) compares a decoded original
+with a trusted Word, Excel, PowerPoint or Outlook build profile. Numeric minima
+apply to host and requirement versions. Only an exact build and a full match
+allow approval. Partial reviews list matched entries and individual gaps.
+
+The shell pins the original ID, HTTPS source, version and digest, supplies live
+tenant, account, generation and exact grants, and advances the generation on
+replacement or authority changes. Refresh on disable, revocation or uninstall
+to close all handles. Recheck before reads and event delivery.
+[Synthetic tests](src/office_js_caps/tests.rs) exercise the in-memory guard.
+No plugin runs or substitutes for the original. Desktop parity remains unverified.
 
 ## Offline recovery (#1065)
 
@@ -1296,6 +1409,21 @@ and within ±2⁵³. Decimal draws exclude the upper bound unless both bounds
 are equal. The verifier returns `#VALUE!` for zero dimensions or invalid
 arguments and `#CALC!` for overflow, excess cells, allocation failure or
 non-finite results. It never opens or modifies a workbook.
+
+## XLSX automation review (I15 Stage A, #1052)
+
+[`xlsx_automation_review`](src/xlsx_automation_review.rs) classifies each
+script, cloud connector or Python calculation as workbook-only, dependent on
+a tenant service ID or unsupported. Supply fresh approval for the actor,
+workbook revision, item and synthetic sample. Pin independent copies, builds,
+workbook and operation digests, role, language, region and settings.
+
+Keep the redacted captures with the trigger, input, typed output, retry,
+offline, replay and revocation differences. Missing approval, evidence or
+required service keeps the original tool. Transfers and system access fail
+review. Stage A executes nothing. Matches apply only to the synthetic sample.
+Native and service verification remain pending.
+
 ## External refresh policy (C11 Stage A, #1134)
 
 [`xlsx_external_refresh`](src/xlsx_external_refresh.rs) is an in-memory gate
@@ -1651,6 +1779,50 @@ time index or target vector. Verification compares ordered numeric results
 within `1e-10 * max(1, abs(expected))` and requires exact error literals.
 The module's unit tests use synthetic data. Workbook recalculation, spill
 placement and native Excel qualification remain separate.
+
+## VBA and legacy macro audit (I05 Stage A, #1049)
+
+[`vba_macro_audit::audit`](src/vba_macro_audit.rs) inventories syntax, object
+model, UDF and cross-process dependencies for up to 64 named samples per
+tenant and review. Supply redacted labels, a trusted scope and separate
+approvals. Only isolated Windows Excel or Word and candidate captures on
+distinct copies of the approved synthetic input qualify for comparison.
+Both must match the pinned SHA-256, steps, lab, builds, role, language,
+region and configuration. The collector attests provenance and isolation.
+
+Findings retain ordered arguments, returns, triggers and differences.
+An exception must cite a decision covering the exact pair. Missing evidence,
+unknown scope, unexplained differences and outstanding cross-process, server,
+second-device, peripheral or license dependencies keep the original environment.
+User submissions stay inventory-only. The [synthetic tests](src/vba_macro_audit/tests.rs)
+run no macros. Native comparison and end-to-end qualification remain pending.
+## VSTO runtime evidence (I13 Stage A, #1126)
+
+[`vsto_runtime::Plan::compare`](src/vsto_runtime.rs) checks independent synthetic
+copies against a trusted approval, scope, original package, Windows Office and
+managed runtime setup, builds and procedure. It compares initialization, open,
+up to 128 ordered callbacks and close by result digest. Identifiers are limited
+to 96 bytes and the versioned dependency list to 32 entries.
+
+Missing dependencies, capability denials and abnormal exits require distinct
+fallbacks with an unchanged document and usable host. Each uninstall must
+restore its own baseline, remove registration and restart cleanly. Missing
+probes stay pending. COM, Office.js and rewrites cannot substitute for VSTO.
+No add-in runs here. Native acceptance remains pending.
+Run `cargo test --locked -p setjoin-office --lib vsto_runtime` from `server/`.
+## Office.js sample (I08 Stage A, #1155)
+
+Retain one [`office_js_sample::Comparison`](src/office_js_sample.rs) per approved
+isolated original package, host and build pair. The collector supplies independent
+synthetic copies, matching input, script and environment, and fresh permissions.
+`prepare` checks selection, read, edit and trigger order for a Word range, Excel
+area or PowerPoint shape. It reserves one save per copy. Failed receipts close
+the attempt and unknown outcomes keep the reservation. `settle` checks the next
+revision, live file and reopened object. `review` compares both records exactly.
+
+The [unit tests](src/office_js_sample/tests.rs) cover this in-memory guard only.
+Native add-in runs, service and second-device checks, and licensing remain
+unverified. There is no runtime write path or API compatibility claim.
 
 ## MS Compatibility gradient (#1535)
 

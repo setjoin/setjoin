@@ -124,6 +124,28 @@ calendar reducers, and simulates a client restart. The LDAP disable reducer
 revokes the session before replay on six gateway routes. Real Windows and
 mobile client runs, AD integration and migration evidence remain separate.
 
+### Exchange GA-2 Stage A
+
+For #1530, [`exchange_ga2::verify`](src/exchange_ga2.rs) grades sanitized
+black-box observations for [ARCH-048 journeys 1–6](../../../docs/adr/ARCH-048-ten-app-suite-sidecar-engines-and-exchange-clean-room.md#5-exchange-clean-room-ga-exit-gate)
+in memory. Supply a trusted positive tenant ID, run ID, 40-character lowercase
+commit SHA and an independently pinned SHA-256 per client and journey. Each
+JSON object (up to 4096 bytes) carries the same run, its client, an
+`observation` keyed by journey, `no_binary_decompilation: true` and an `open_spec` citation
+from the ARCH-048 list. See the [fixtures](src/exchange_ga2/tests.rs) for
+the required observations. Run and test IDs use up to 64 ASCII letters,
+digits, underscores or hyphens and start with a letter or digit.
+
+Record all 24 cells once. All 18 Outlook cells must pass. Ordinary failures
+carry a `gap` with an isolated `failing_test_id` and positive `tracking_issue`
+number. iOS Mail (`IosMail` or `IosMailProbe`) failures remain visible without
+blocking readiness. Invalid evidence and sends allowed after revocation
+reject the run for any client. Journey 6 requires AD disable and six distinct
+same-run protocol rows, each allowed before disable and denied afterward
+with no stale session leak. An explicit `client_observed: false`
+counts as a failed journey. Stage A performs no live probes and grants no
+release approval. The seven-journey release gate still applies.
+
 ## Request and error contracts (#760)
 
 `RequestContext::problem` passes the listener scheme and request ID to the
@@ -142,8 +164,9 @@ representation and evaluates its validators before using the
 
 ## JMAP calendar delivery
 
-[The adapter](src/jmap/imip.rs) preserves the verified sender check before
-upload. It passes revision identifiers to the [queue reducer](../../../sql/reducers/calendar_enqueue_imip.sql)
+Before upload, [the adapter](src/jmap/imip.rs) requires the verified actor to
+own the sender identity or hold `send_as` on its primary mailbox (V025).
+It passes revision identifiers to the [queue reducer](../../../sql/reducers/calendar_enqueue_imip.sql)
 under a fresh user transaction. The verified actor mailbox scopes the queue
 lookup. A downgraded shared writer cannot enqueue. Errors log the rejection category and SQLSTATE when available.
 Agent Access keeps its existing queue path. Booking mail is separate.

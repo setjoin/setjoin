@@ -6,6 +6,8 @@
 //! separate write authority and an atomic recheck of retention and holds.
 #![forbid(unsafe_code)]
 
+pub mod policy;
+
 pub use crate::archive_stub_resolver::Mailbox;
 pub use crate::custodian_bundle::ItemDigest;
 pub use crate::ediscovery_export_manifest::{MAX_EXPORT_BYTES, MAX_ITEMS, MAX_ITEM_BYTES};
@@ -35,6 +37,27 @@ pub struct ArchiveItem<'a> {
     /// Includes all applicable mailbox and item protections. None means
     /// incomplete coverage, even if no individual hold was observed.
     pub holds: Option<Holds>,
+}
+
+/// Trusted metadata for one complete message, including MIME attachments.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Record {
+    pub mailbox: Mailbox,
+    /// Original retention start for archive planning, archive time for export.
+    pub timestamp_us: i64,
+    pub content: ItemDigest,
+    pub holds: Option<Holds>,
+}
+
+impl ArchiveItem<'_> {
+    fn record(&self) -> Record {
+        Record {
+            mailbox: self.mailbox,
+            timestamp_us: self.archived_at_us,
+            content: self.content,
+            holds: self.holds,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -105,23 +128,10 @@ impl ExportGuard {
         scope: ExportScope,
         now_us: i64,
     ) -> Result<Self, Error> {
-        if !has_global(&["audit.export"])
-            || scope.mailbox.tenant_id <= 0
-            || tenant != Some(scope.mailbox.tenant_id)
-            || scope.mailbox.mailbox_id <= 0
-        {
+        if !has_global(&["audit.export"]) {
             return Err(Error::Forbidden);
         }
-        if now_us < 0
-            || scope.start_us < 0
-            || scope.end_us > now_us
-            || !scope
-                .end_us
-                .checked_sub(scope.start_us)
-                .is_some_and(|width| (1..=MAX_WINDOW_US).contains(&width))
-        {
-            return Err(Error::InvalidWindow);
-        }
+        scope.validate(tenant, now_us)?;
         Ok(Self { scope })
     }
 
@@ -141,42 +151,14 @@ impl ExportGuard {
     }
 
     fn check_batch(&self, items: &[ArchiveItem<'_>]) -> Result<u64, Error> {
-        let scope = self.scope;
-        if !(1..=MAX_ITEMS).contains(&items.len()) {
-            return Err(Error::InvalidCount);
+        let total = self.scope.check_records(items, ArchiveItem::record)?;
+        if items
+            .iter()
+            .any(|item| u64::try_from(item.bytes.len()) != Ok(item.content.byte_count))
+        {
+            return Err(Error::IntegrityMismatch);
         }
-        let mut seen = HashSet::new();
-        seen.try_reserve(items.len())
-            .map_err(|_| Error::AllocationFailed)?;
-        let mut previous = None;
-        let mut total_bytes = 0;
-        for item in items {
-            if item.mailbox != scope.mailbox {
-                return Err(Error::Forbidden);
-            }
-            let id = item.content.item_id;
-            if id <= 0 || !seen.insert(id) {
-                return Err(Error::InvalidItem);
-            }
-            let key = (item.archived_at_us, id);
-            if !(scope.start_us..scope.end_us).contains(&item.archived_at_us)
-                || previous.is_some_and(|last| last >= key)
-            {
-                return Err(Error::InvalidOrder);
-            }
-            previous = Some(key);
-            let holds = item.holds.ok_or(Error::IncompleteHolds)?;
-            if scope.purge_on_export && (holds.litigation || holds.in_place || holds.retention_lock)
-            {
-                return Err(Error::HoldActive);
-            }
-            total_bytes = add_bytes(total_bytes, item.content.byte_count)?;
-            if u64::try_from(item.bytes.len()) != Ok(item.content.byte_count) {
-                return Err(Error::IntegrityMismatch);
-            }
-        }
-
-        Ok(total_bytes)
+        Ok(total)
     }
 
     // V1 uses big-endian 64-bit integers, one byte per boolean and raw
@@ -241,6 +223,62 @@ impl ExportGuard {
             || ct(actual.chain_sha256) != ct(pin)
         {
             return Err(Error::IntegrityMismatch);
+        }
+        Ok(())
+    }
+}
+
+impl ExportScope {
+    fn check_records<T>(self, items: &[T], record: impl Fn(&T) -> Record) -> Result<u64, Error> {
+        if !(1..=MAX_ITEMS).contains(&items.len()) {
+            return Err(Error::InvalidCount);
+        }
+        let mut seen = HashSet::new();
+        seen.try_reserve(items.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        let mut previous = None;
+        let mut total_bytes = 0;
+        for item in items.iter().map(record) {
+            if item.mailbox != self.mailbox {
+                return Err(Error::Forbidden);
+            }
+            let id = item.content.item_id;
+            if id <= 0 || !seen.insert(id) {
+                return Err(Error::InvalidItem);
+            }
+            let key = (item.timestamp_us, id);
+            if !(self.start_us..self.end_us).contains(&item.timestamp_us)
+                || previous.is_some_and(|last| last >= key)
+            {
+                return Err(Error::InvalidOrder);
+            }
+            previous = Some(key);
+            let holds = item.holds.ok_or(Error::IncompleteHolds)?;
+            if self.purge_on_export && (holds.litigation || holds.in_place || holds.retention_lock)
+            {
+                return Err(Error::HoldActive);
+            }
+            total_bytes = add_bytes(total_bytes, item.content.byte_count)?;
+        }
+        Ok(total_bytes)
+    }
+
+    fn validate(self, tenant: Option<i64>, now_us: i64) -> Result<(), Error> {
+        if self.mailbox.tenant_id <= 0
+            || tenant != Some(self.mailbox.tenant_id)
+            || self.mailbox.mailbox_id <= 0
+        {
+            return Err(Error::Forbidden);
+        }
+        if now_us < 0
+            || self.start_us < 0
+            || self.end_us > now_us
+            || !self
+                .end_us
+                .checked_sub(self.start_us)
+                .is_some_and(|width| (1..=MAX_WINDOW_US).contains(&width))
+        {
+            return Err(Error::InvalidWindow);
         }
         Ok(())
     }

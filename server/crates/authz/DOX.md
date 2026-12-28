@@ -138,10 +138,16 @@ Live mailbox minting checks enablement and lifecycle for the selected mailbox. S
 - **`principals` (`crates/authz/src/principals.rs`)** defines sealed
   `MailboxPrincipal`, `UserPrincipal`, `AdminPrincipal`, and `TxFactory`
   (privately wrapping `#540`'s `AppPool`). `MailboxPrincipal` enforces the
-  `Gate`-aligned `MailboxAuthority` lattice (`Owner | Delegated`), returning a
-  distinct `SubmitCapability` for `send_as`/`send_on_behalf` that cannot
-  satisfy `Gate::Mutate` (`TxFactory::run_mailbox_write`). `AdminPrincipal`
-  rejects guests and `act` impersonation, keeps narrowest non-NULL
+  `Gate`-aligned `MailboxAuthority` lattice (`Owner | Delegated`). Under V025,
+  `require_submit()` issues a `SubmitCapability` to owners and delegates with
+  `send_as` or `send_on_behalf`. Only owners and `send_as` delegates can obtain
+  a `SendAsCapability` from `require_send_as()`. `FullAccess` alone grants
+  read, mutation and calendar access without either send proof.
+  `require_collaborate()` issues a distinct `CollaborateCapability` to owners
+  and delegates with `full_access`, `send_as` or `send_on_behalf` for shared
+  drafts and `mail_work`. Neither collaboration nor submission satisfies
+  `Gate::Mutate` (`TxFactory::run_mailbox_write`).
+  `AdminPrincipal` rejects guests and `act` impersonation, keeps narrowest non-NULL
   `enforced_domain_scope` (never widened by `broadest_scope`), enforces JIT and
   `dengbao.sod_mode`, and never falls back to JWT claims on DB error.
 - **`policy_gate::PolicyGate` (`crates/authz/src/policy_gate.rs`)** enforces a
@@ -488,8 +494,11 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
 - `TxFactory` exposes distinct capability-typed helpers (`run_mailbox_effect_write(&MutateCapability)`,
   `run_mailbox_submit_effect_write(&SubmitCapability)`, `run_calendar_locked_tx(&CalendarCapability)`,
   `run_mailbox_locked_tx(&MutateCapability)`, `run_user_effect_write(&UserPrincipal)`,
-  `lookup_submission(&SubmitCapability, OperationId)`). Only current submit
-  authority can look up a JMAP submission. Ordinary mutations retain principal
+  `lookup_submission(&SubmitCapability, OperationId)`). JMAP `Gate::Collaborate`
+  uses `run_mailbox_collaborate_pipelined` and `run_mailbox_collaborate_effect_write`
+  with a `CollaborateCapability`. Agent draft edits use the same proof with
+  `run_mailbox_collaborate_contract_pipelined`. All `run_mailbox_submit*` methods and
+  `lookup_submission` require a `SubmitCapability`. Ordinary mutations retain principal
   validation, operation locks and audit requirements without a receipt input.
 - A `pub(crate)` pre-auth credential-proof seam
   (`begin_pre_auth_read` / `run_pre_auth_read_contract`) is exposed strictly on `PolicyGate`

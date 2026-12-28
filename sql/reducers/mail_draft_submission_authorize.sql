@@ -3,7 +3,7 @@ CREATE OR REPLACE FUNCTION mail_draft_submission_authorize(
   p_mailbox_id bigint,p_actor_user_id bigint,p_draft_session_id uuid,
   p_expected_epoch bigint,p_expected_revision bigint,p_message_id bigint,p_received_at timestamptz
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path=pg_catalog,public AS $$
+SET search_path=pg_catalog,public SET timezone = 'UTC' AS $$
 DECLARE v_draft mail_draft_collaboration%ROWTYPE;
 BEGIN
   -- Canonical #481 lock order: acquire mailboxes lock before draft/message rows.
@@ -17,9 +17,12 @@ BEGIN
     RAISE EXCEPTION 'shared draft submission lease or revision is stale' USING ERRCODE='BZ304';
   END IF;
   IF NOT EXISTS(SELECT 1 FROM mailbox_delegates d WHERE d.mailbox_id=p_mailbox_id
-      AND d.user_id=p_actor_user_id AND d.permission IN ('send_as','send_on_behalf','full_access')) THEN
+      AND d.user_id=p_actor_user_id AND d.permission IN ('send_as','send_on_behalf') FOR SHARE) THEN
     RAISE EXCEPTION 'shared draft send permission was revoked' USING ERRCODE='BZ005';
   END IF;
+  -- A lease may have been handed to a delegate with different sending rights.
+  -- Validate its selector before consuming it. Dispatch locks the wire identity.
+  PERFORM public.mail_submit_identity(p_actor_user_id,p_mailbox_id,v_draft.final_sender_address,NULL,false);
   UPDATE mail_draft_collaboration SET state='submitted',lease_holder_user_id=NULL,lease_expires_at=NULL,
     generation=generation+1,updated_at=statement_timestamp() WHERE draft_session_id=p_draft_session_id AND mailbox_id=p_mailbox_id
     AND lease_holder_user_id=p_actor_user_id AND message_id=p_message_id AND received_at=p_received_at;

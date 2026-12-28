@@ -39,6 +39,7 @@ pub mod idv2_writes;
 pub mod just_in_time_approval_guard;
 pub mod lifecycle;
 pub mod mfa_exemption_policy_guard;
+pub mod migration_identity_disposition;
 pub mod org_policies;
 pub mod password_policy_floor_guard;
 pub mod privilege_escalation_guard;

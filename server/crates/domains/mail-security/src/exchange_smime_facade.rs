@@ -276,7 +276,7 @@ fn check_leaf(mailbox: Mailbox<'_>, purpose: Purpose, now: i64) -> Result<(), Ce
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
@@ -299,7 +299,7 @@ mod tests {
 
     // Public test leaf only. The path and OCSP verifier are simulated, while
     // DER admission, SAN, EKU, key usage and time checks run against real fields.
-    fn leaf() -> Vec<u8> {
+    pub(crate) fn leaf() -> Vec<u8> {
         STANDARD
             .decode(concat!(
                 "MIIDBjCCAe6gAwIBAgIBATANBgkqhkiG9w0BAQsFADAPMQ0wCwYDVQQDDARUZXN0",
@@ -323,7 +323,7 @@ mod tests {
             .unwrap()
     }
 
-    fn resolved(der: &[u8]) -> Mailbox<'_> {
+    pub(crate) fn resolved(der: &[u8]) -> Mailbox<'_> {
         Mailbox {
             certificate: Some(Certificate {
                 der,

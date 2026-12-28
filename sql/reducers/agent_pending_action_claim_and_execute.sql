@@ -7,6 +7,8 @@ CREATE OR REPLACE FUNCTION agent_pending_action_claim_and_execute(
 LANGUAGE plpgsql
 VOLATILE
 SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+SET timezone = 'UTC'
 AS $$
 DECLARE
   v_enabled BOOLEAN;
@@ -303,8 +305,12 @@ BEGIN
           v_src_id, v_src_rec
         );
 
-        -- send() returns the canonical id. D-only evidence belongs to D.
-        IF v_is_owner OR v_mb_row.delegated_sent_policy<>'delegate_only' THEN
+        -- Only expose the canonical id if the target actually retained it.
+        IF v_is_owner OR EXISTS (
+          SELECT 1 FROM public.messages m
+          WHERE m.mailbox_id=v_mb_id AND m.id=v_sent_id AND m.received_at=now()
+            AND m.submission_handed_off
+        ) THEN
           v_shared_id := v_sent_id;
         END IF;
         IF v_sent_id IS NULL THEN
@@ -473,6 +479,7 @@ BEGIN
         v_cal_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'calendarId', '')), '')::BIGINT;
         v_ev_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'eventId', '')), '')::BIGINT;
         v_delegated_from TEXT := NULLIF(btrim(COALESCE(v_payload->>'delegatedFrom', '')), '');
+        v_delegator_id BIGINT;
         v_cal_mb_id BIGINT := v_mb_id;
         v_cal_audit_mb_id BIGINT := v_mb_id;
         v_cal_owner_uid BIGINT;
@@ -544,6 +551,34 @@ BEGIN
             ) THEN
               RAISE EXCEPTION 'calendar write permission denied' USING ERRCODE = 'BZ330';
             END IF;
+          END IF;
+        END IF;
+
+        -- Calendar write access alone never grants the organizer's identity.
+        IF v_delegated_from IS NOT NULL THEN
+          -- Under application RLS the delegate can read the primary mailbox,
+          -- while the delegator's users row may be invisible.
+          SELECT ri.user_id, COALESCE(u.display_name, mb.display_name, '')
+            INTO v_delegator_id, v_org_name
+            FROM public.resolve_identity(v_delegated_from) ri
+            JOIN public.mailboxes mb ON mb.id = ri.primary_mailbox
+              AND mb.user_id = ri.user_id AND mb.is_primary AND mb.enabled
+            LEFT JOIN public.users u ON u.id = ri.user_id
+           WHERE ri.user_id = p_user_id OR EXISTS (
+             SELECT 1 FROM public.mailbox_delegates d
+              WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = p_user_id
+                AND d.permission = 'send_as'
+           );
+          IF NOT FOUND THEN
+            RAISE EXCEPTION 'Organizer identity unavailable'
+              USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+          END IF;
+          -- An organizer patch must not override the verified identity.
+          v_payload := v_payload - 'organizer';
+          IF v_cal_action = 'create' AND v_delegator_id = p_user_id THEN
+            -- JMAP treats delegatedFrom as a request for a third-party grant.
+            v_payload := (v_payload - 'delegatedFrom') || jsonb_build_object(
+              'organizer', jsonb_build_object('email', v_org_email, 'name', v_org_name));
           END IF;
         END IF;
 
@@ -1113,3 +1148,6 @@ BEGIN
   ));
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.agent_pending_action_claim_and_execute(bigint,uuid,inet) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.agent_pending_action_claim_and_execute(bigint,uuid,inet) TO setjoin_app, setjoin_worker;

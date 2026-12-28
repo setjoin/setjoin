@@ -159,6 +159,20 @@ file supplies the original parent. Summaries, thumbnails and previews share
 one preview check. Synthetic unit cases cover the planner only. Live wiring
 and OneDrive comparisons remain unverified. Downloaded plaintext is outside
 revocation control.
+## Retention and holds (F14 Stage A, #1003)
+
+[`retention_hold`](src/retention_hold.rs) previews one subject's rights in
+memory. Bind the `drive.view` reviewer and subject to fresh grants for each
+file and version. Trash keeps versions. Pruning and post-grace disposal
+require eligible, unprotected revisions. Restore preserves the source and
+respects the recovery deadline. A hold requires investigation authority for
+export. One denied item blocks the entire export plan (1–256 versions).
+
+Audit previews contain actor and target IDs, action and outcome only.
+Retirement requires verified coverage of the same source inventory.
+Recheck grants and protection in the [reducers](#sub-router-b-275) before
+acting. Plans neither certify destruction nor recall downloaded plaintext.
+The unit cases use synthetic inputs. OneDrive comparison remains pending.
 
 ## Sync diagnostics (F16 Stage A, #1121)
 
@@ -398,6 +412,28 @@ performs no I/O and cannot make a lock reread and unlock atomic.
 Guest admission requires live guest proof and route approval. A mailbox-less
 guest uses the principal's user scope. Keep mirror, node and space checks in
 force. A preview lookup alone confers no S3 grant. Members keep mailbox scope.
+
+## OneDrive preflight (H02, #1045)
+
+Pass [`preflight`](src/onedrive_preflight.rs) a trusted tenant, drive,
+approved subtree and snapshot ID. The caller authenticates the source,
+resolves aliases to canonical decoded absolute paths and supplies complete
+oldest-first histories, source SHA-256 digests and effective grants including
+inherited access. Current and previous paths must stay inside the subtree.
+Use opaque grant IDs and keep link secrets out of the inventory.
+
+Start with no request cursor and follow each continuation to a terminal
+page. Exact retries and matching overlapping objects produce one row per
+stable ID. A gap, cycle, changed retry, conflicting record or exceeded limit
+fails the whole scan. Retries count toward the page and observation limits.
+Never substitute empty results for failed or partial source reads.
+
+The desktop set includes visible placeholders. Undownloaded and blocked
+files remain live in the cloud inventory. Only explicit source tombstones
+mark deletion. Review unknown protection, external link grants and retention
+or hold conflicts independently. The `onedrive_preflight::tests` fixtures
+exercise Stage A in memory. Live enumeration, content hashing, permission
+resolution and migration writes are outside this verifier.
 
 ## Quarantine batch resume (H05, #1123)
 

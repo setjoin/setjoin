@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use setjoin_authz::{
     policy_gate::GateAdmission,
     principals::{
-        AgentPrincipal, MailboxPrincipal, MutateCapability, ReadCapability, SubmitCapability,
+        AgentPrincipal, CollaborateCapability, MailboxPrincipal, MutateCapability, ReadCapability,
         TxFactory,
     },
 };
@@ -117,7 +117,7 @@ pub(crate) async fn resolve_mail_read_cap(
         .map_err(|_| AgentError::Forbidden("mailbox read permission denied".into()))
 }
 
-async fn resolve_mail_submit_cap(
+async fn resolve_mail_collaborate_cap(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
@@ -125,7 +125,7 @@ async fn resolve_mail_submit_cap(
     tool_name: &str,
     client_ip: &str,
     transport: &str,
-) -> Result<SubmitCapability, AgentError> {
+) -> Result<CollaborateCapability, AgentError> {
     let mb_principal = resolve_mail_principal(
         tx,
         admission,
@@ -139,8 +139,8 @@ async fn resolve_mail_submit_cap(
     .await?;
 
     mb_principal
-        .require_submit()
-        .map_err(|_| AgentError::Forbidden("mailbox submit permission denied".into()))
+        .require_collaborate()
+        .map_err(|_| AgentError::Forbidden("mailbox collaboration permission denied".into()))
 }
 
 async fn resolve_mail_mutate_cap(
@@ -656,7 +656,7 @@ pub async fn mail_upsert_draft(
     transport: &str,
     req: AgentMailUpsertDraftRequest,
 ) -> Result<AgentMailUpsertDraftResponse, AgentError> {
-    let submit_cap = resolve_mail_submit_cap(
+    let collaborate_cap = resolve_mail_collaborate_cap(
         tx,
         admission,
         agent,
@@ -712,17 +712,17 @@ pub async fn mail_upsert_draft(
 
     let payload_json = Value::Object(draft_obj).to_string();
     let uid = agent.user().get();
-    let mb_id = submit_cap.mailbox().get();
+    let mb_id = collaborate_cap.mailbox().get();
     let env = mailbox_envelope(
         agent.user(),
-        submit_cap.mailbox(),
+        collaborate_cap.mailbox(),
         &format!("mail-draft:{}:{}", agent.grant_id(), mb_id),
         &payload_json,
     );
 
     let outcome = tx
-        .run_mailbox_submit_contract_pipelined(
-            &submit_cap,
+        .run_mailbox_collaborate_contract_pipelined(
+            &collaborate_cap,
             &env,
             deadline(),
             &sql::MAIL_UPSERT_DRAFT,

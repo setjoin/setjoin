@@ -2,10 +2,9 @@
 //! Map one resolved mailbox and trustee at a time, after evaluating inheritance,
 //! group membership and denies. Never pass raw allow rows from an unresolved ACL.
 //!
-//! Keep production callers on [`plan_permissions`] ([`map_permissions`]) until the
-//! V025 SQL cutover. `sql/reducers/mail_submit_identity.sql:60` still accepts
-//! FullAccess for Send As. Switch to [`plan_permissions_decoupled`] only when
-//! send rights also cease to confer attachment reads and draft edits.
+//! V025 separates FullAccess from Send As and Send on Behalf.
+//! [`plan_permissions_decoupled`] maps explicit send rights independently.
+//! [`plan_permissions`] ([`map_permissions`]) retains the legacy access checks.
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,7 +65,7 @@ enum Target {
     Decoupled,
 }
 
-/// Plan only the subset supported by the current reducers. IDs are mapped
+/// Plan only the subset supported by legacy targets. IDs are mapped
 /// Setjoin IDs. The caller must bind each calendar to the source folder.
 /// Supply one entry per right, including unknown rights and sharing flags.
 pub fn map_permissions<'a>(
@@ -122,7 +121,7 @@ fn plan_for_target<'a>(
                 report.withheld_send_grants.insert(grant);
                 review(
                     "Verify independent mailbox access before enabling this send mode. \
-                        Setjoin also permits attachment reads and draft edits.",
+                        Legacy targets also permit attachment reads and draft edits.",
                 );
             } else {
                 report.mailbox_grants.insert(grant);
@@ -135,7 +134,7 @@ fn plan_for_target<'a>(
                 review(match target {
                     Target::Legacy => {
                         "Review mailbox edits separately. Only read is mapped because \
-                        full_access also permits Send As and calendar responses."
+                        pre-V025 targets may grant extra send and calendar rights."
                     }
                     Target::Decoupled => {
                         "Review mailbox edits separately to avoid granting calendar responses."

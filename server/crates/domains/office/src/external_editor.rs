@@ -7,8 +7,32 @@ use std::time::SystemTime;
 use setjoin_contracts::ids::{ActorId, Digest, Generation, NodeId, SpaceId, VersionId};
 use sha2::{Digest as _, Sha256};
 
+pub mod channel;
+
 /// Same upper bound as WOPI PutFile. A provider may have a lower limit.
 pub const MAX_FILE_BYTES: u64 = 200 << 20;
+
+// Match office_provider_configure and office_wopi_lock_apply. Bound bytes
+// before scanning UTF-8 and hash the original lock without normalization.
+fn valid_provider(id: &str) -> bool {
+    (2..=64).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+fn valid_lock(bytes: &[u8]) -> bool {
+    (1..=16_384).contains(&bytes.len())
+        && std::str::from_utf8(bytes).is_ok_and(|value| {
+            value.chars().count() <= 4096
+                && value.bytes().all(|b| b == b'\t' || !b.is_ascii_control())
+        })
+}
+
+fn valid_generation(generation: Generation) -> bool {
+    generation.0 != 0 && i64::try_from(generation.0).is_ok()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Environment {
@@ -82,8 +106,8 @@ impl Binding<'_> {
     pub fn verify_callback(&self, observation: &Observation<'_>) -> Result<(), Refusal> {
         let callback = &observation.callback;
         let seen = callback.binding;
-        if self.provider.trim().is_empty()
-            || self.generation.0 == 0
+        if !valid_provider(self.provider)
+            || !valid_generation(self.generation)
             || seen.provider != self.provider
             || seen.generation != self.generation
         {
@@ -95,7 +119,7 @@ impl Binding<'_> {
         if seen.version != self.version || observation.head != self.version {
             return Err(Refusal::StaleVersion);
         }
-        if self.lock_id == [0; 16] || seen.lock_id != self.lock_id || callback.lock.is_empty() {
+        if self.lock_id == [0; 16] || seen.lock_id != self.lock_id || !valid_lock(callback.lock) {
             return Err(Refusal::LockMismatch);
         }
         if seen.lock_sha256 != self.lock_sha256
@@ -223,10 +247,16 @@ impl ProviderState {
     /// Recheck access before flushing. Loss of access takes precedence even
     /// when the provider is healthy or a graceful exit is already in progress.
     pub fn active_session(&self, now: SystemTime, access: Access) -> Disposition {
+        Disposition::decide(self.effective_enabled(now), access)
+    }
+}
+
+impl Disposition {
+    fn decide(enabled: bool, access: Access) -> Self {
         match access {
             Access::Revoked => Disposition::Evict,
             Access::ReadOnly => Disposition::ForceReadOnly,
-            Access::Write if self.effective_enabled(now) => Disposition::Continue,
+            Access::Write if enabled => Disposition::Continue,
             Access::Write => Disposition::FlushAndClose,
         }
     }

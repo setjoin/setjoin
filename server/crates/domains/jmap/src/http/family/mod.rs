@@ -80,7 +80,7 @@ pub(crate) enum Gate {
 }
 
 impl Gate {
-    /// Go's `gateClass.allows` (handler.go:242).
+    /// Check delegated grants with V025's explicit send permissions.
     pub(crate) fn allows(self, grants: &[String]) -> bool {
         grants.iter().any(|grant| match self {
             Gate::Personal => false,
@@ -89,7 +89,8 @@ impl Gate {
                 "read" | "send_as" | "send_on_behalf" | "full_access"
             ),
             Gate::Mutate => grant == "full_access",
-            Gate::Submit | Gate::Collaborate => {
+            Gate::Submit => matches!(grant.as_str(), "send_as" | "send_on_behalf"),
+            Gate::Collaborate => {
                 matches!(grant.as_str(), "send_as" | "send_on_behalf" | "full_access")
             }
         })
@@ -461,6 +462,10 @@ mod tests {
         assert!(Gate::Mutate.allows(&grants(&["full_access"])));
         assert!(!Gate::Mutate.allows(&grants(&["send_as"])));
         assert!(Gate::Collaborate.allows(&grants(&["send_on_behalf"])));
+        assert!(Gate::Collaborate.allows(&grants(&["full_access"])));
+        assert!(!Gate::Submit.allows(&grants(&["full_access"])));
+        assert!(Gate::Submit.allows(&grants(&["send_as"])));
+        assert!(Gate::Submit.allows(&grants(&["send_on_behalf"])));
         assert!(!Gate::Submit.allows(&grants(&["read"])));
         assert_eq!(error_status("notFound"), 500);
         assert_eq!(error_status("forbidden"), 500);

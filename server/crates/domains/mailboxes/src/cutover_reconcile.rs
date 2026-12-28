@@ -1,0 +1,367 @@
+//! Offline Journey 7 reconciliation for one controlled mailbox (#1531).
+//! Supply independently measured, complete inventories, trusted approvers and
+//! the current durable fence version. No persistence, routing or authority changes.
+#![forbid(unsafe_code)]
+
+use crate::write_fence::{
+    FenceCheckpoint, FenceError, FenceScope, FenceVersion, JournalRecord, MailboxFence, Protocol,
+    Sha256Digest, SignedCutover,
+};
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_MESSAGES: usize = 10_000;
+pub const MAX_ATTACHMENTS: usize = 128;
+pub const MAX_ATTEMPTS: usize = 4096;
+pub const MAX_PAGE_ITEMS: usize = 256;
+pub const MAX_ID_BYTES: usize = 512;
+
+pub type DeliveryId = [u8; 16];
+
+/// One logical delivery after identity and folder mapping. Use canonical
+/// Message-ID, envelope identities and flags, and MIME order for attachments.
+/// Preserve repeated parts. The slice length is the measured attachment count.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct Message<'a> {
+    pub scope: FenceScope,
+    pub delivery_id: DeliveryId,
+    pub message_id: &'a str,
+    pub sender: &'a str,
+    pub recipient: &'a str,
+    pub folder_id: i64,
+    pub flags: u32,
+    pub content_sha256: Sha256Digest,
+    pub attachments: &'a [Sha256Digest],
+}
+
+/// A local page ordinal starts at one. The opaque provider cursor is compared
+/// by digest only. Each page lists exactly the deliveries it introduces.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct Page<'a> {
+    pub scope: FenceScope,
+    pub fence_epoch: u64,
+    pub sequence: u64,
+    pub cursor_sha256: Sha256Digest,
+    pub deliveries: &'a [DeliveryId],
+    pub last: bool,
+}
+
+/// Durable effects observed after one attempt, even when its reply was lost.
+#[derive(Clone, Copy, Serialize)]
+pub struct Attempt<'a> {
+    pub page: Page<'a>,
+    pub checkpoint: u64,
+    pub inserted: usize,
+    pub acknowledged: bool,
+}
+
+pub struct Evidence<'a> {
+    pub source: &'a [Message<'a>],
+    pub attempts: &'a [Attempt<'a>],
+    pub saved: FenceCheckpoint,
+    pub signed: SignedCutover<'a>,
+    pub ledger: &'a [JournalRecord],
+    /// Independently captured SMTP acceptances in journal order.
+    pub delta: &'a [Message<'a>],
+    pub destination: &'a [Message<'a>],
+}
+
+/// Measure the restored source again under the frozen target fence.
+pub struct Rollback<'a> {
+    pub version: FenceVersion,
+    pub source: &'a [Message<'a>],
+    pub now_unix: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub struct Report {
+    pub pre_cutover: usize,
+    pub post_cutover: usize,
+    pub rollback_permitted: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Limit,
+    Scope,
+    InvalidMessage,
+    ZeroDigest,
+    DuplicateDelivery,
+    DuplicateMessageId,
+    Missing,
+    Unexpected,
+    MessageMismatch,
+    Epoch,
+    InvalidPage,
+    InvalidReplay,
+    IncompleteTrace,
+    CheckpointMismatch,
+    LedgerMismatch,
+    Fence(FenceError),
+    Encoding,
+}
+
+fn digest(value: &impl Serialize) -> Result<Sha256Digest, Error> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value).map_err(|_| Error::Encoding)?;
+    Ok(hash.finalize().into())
+}
+
+fn validate_scope(scope: FenceScope) -> Result<(), Error> {
+    if scope.tenant_id <= 0 || scope.mailbox_id <= 0 || scope.run_id <= 0 || scope.holder_id <= 0 {
+        return Err(Error::Scope);
+    }
+    Ok(())
+}
+
+impl Message<'_> {
+    fn validate(&self, scope: FenceScope) -> Result<(), Error> {
+        if self.scope != scope {
+            return Err(Error::Scope);
+        }
+        if self.attachments.len() > MAX_ATTACHMENTS {
+            return Err(Error::Limit);
+        }
+        if self.delivery_id == [0; 16] || self.folder_id <= 0 {
+            return Err(Error::InvalidMessage);
+        }
+        for id in [self.message_id, self.sender, self.recipient] {
+            if id.len() > MAX_ID_BYTES {
+                return Err(Error::Limit);
+            }
+            if id.is_empty() || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(Error::InvalidMessage);
+            }
+        }
+        if self.content_sha256 == [0; 32] || self.attachments.contains(&[0; 32]) {
+            return Err(Error::ZeroDigest);
+        }
+        Ok(())
+    }
+
+    /// Use as the SMTP create's TargetWrite.after. Retain the compact JSON
+    /// tuple `("setjoin.exchange.delivery/v1", message)` in field declaration
+    /// order and the content and parts it references for the rollback window.
+    pub fn image_sha256(&self) -> Result<Sha256Digest, Error> {
+        validate_scope(self.scope)?;
+        self.validate(self.scope)?;
+        digest(&("setjoin.exchange.delivery/v1", self))
+    }
+}
+
+type Inventory<'a> = BTreeMap<DeliveryId, &'a Message<'a>>;
+
+fn inventory<'a>(
+    scope: FenceScope,
+    messages: impl Iterator<Item = &'a Message<'a>>,
+) -> Result<Inventory<'a>, Error> {
+    let mut by_delivery = BTreeMap::new();
+    let mut headers = BTreeSet::new();
+    for message in messages {
+        if by_delivery.len() >= MAX_MESSAGES {
+            return Err(Error::Limit);
+        }
+        message.validate(scope)?;
+        if by_delivery.insert(message.delivery_id, message).is_some() {
+            return Err(Error::DuplicateDelivery);
+        }
+        if !headers.insert(message.message_id) {
+            return Err(Error::DuplicateMessageId);
+        }
+    }
+    Ok(by_delivery)
+}
+
+fn compare(
+    scope: FenceScope,
+    expected: &Inventory<'_>,
+    actual: &[Message<'_>],
+) -> Result<(), Error> {
+    let measured = inventory(scope, actual.iter())?;
+    for (id, message) in expected {
+        let found = measured.get(id).ok_or(Error::Missing)?;
+        if found != message {
+            return Err(Error::MessageMismatch);
+        }
+    }
+    if measured.len() != expected.len() {
+        return Err(Error::Unexpected);
+    }
+    Ok(())
+}
+
+fn verify_trace(
+    scope: FenceScope,
+    epoch: u64,
+    source: &Inventory<'_>,
+    attempts: &[Attempt<'_>],
+) -> Result<(), Error> {
+    if attempts.len() > MAX_ATTEMPTS {
+        return Err(Error::Limit);
+    }
+    let mut committed = BTreeMap::<Sha256Digest, &Page<'_>>::new();
+    let mut seen = BTreeSet::new();
+    let mut head = 0_u64;
+    let mut pending: Option<&Page<'_>> = None;
+    let mut complete = false;
+    for attempt in attempts {
+        let page = &attempt.page;
+        if page.scope != scope {
+            return Err(Error::Scope);
+        }
+        if page.fence_epoch != epoch {
+            return Err(Error::Epoch);
+        }
+        if page.deliveries.len() > MAX_PAGE_ITEMS {
+            return Err(Error::Limit);
+        }
+        if page.cursor_sha256 == [0; 32] {
+            return Err(Error::ZeroDigest);
+        }
+        if pending.is_some_and(|prior| prior != page) {
+            return Err(Error::InvalidReplay);
+        }
+        pending = (!attempt.acknowledged).then_some(page);
+
+        if let Some(previous) = committed.get(&page.cursor_sha256) {
+            // Replaying an older page must leave the current head intact.
+            if *previous != page || attempt.inserted != 0 || attempt.checkpoint != head {
+                return Err(Error::InvalidReplay);
+            }
+            continue;
+        }
+        if complete || head.checked_add(1) != Some(page.sequence) {
+            return Err(Error::InvalidPage);
+        }
+        if !attempt.acknowledged && attempt.checkpoint == head && attempt.inserted == 0 {
+            // Interrupted before the atomic commit. Only this page can retry.
+            continue;
+        }
+        if attempt.checkpoint != page.sequence || attempt.inserted != page.deliveries.len() {
+            return Err(Error::InvalidPage);
+        }
+        for id in page.deliveries {
+            if !source.contains_key(id) || !seen.insert(*id) {
+                return Err(Error::InvalidPage);
+            }
+        }
+        committed.insert(page.cursor_sha256, page);
+        head = page.sequence;
+        complete = page.last;
+    }
+    if pending.is_some() || !complete || seen.len() != source.len() {
+        return Err(Error::IncompleteTrace);
+    }
+    Ok(())
+}
+
+/// Compute SignedCutover.evidence_sha256 before binding it to the frozen
+/// mailbox. Source row order is immaterial. Attempt order is part of the proof.
+pub fn source_checkpoint(
+    scope: FenceScope,
+    frozen_epoch: u64,
+    source: &[Message<'_>],
+    attempts: &[Attempt<'_>],
+) -> Result<Sha256Digest, Error> {
+    validate_scope(scope)?;
+    if source.len() > MAX_MESSAGES {
+        return Err(Error::Limit);
+    }
+    if frozen_epoch == 0 {
+        return Err(Error::Epoch);
+    }
+    let source = inventory(scope, source.iter())?;
+    verify_trace(scope, frozen_epoch, &source, attempts)?;
+    let ordered: Vec<_> = source.values().collect();
+    digest(&(
+        "setjoin.exchange.source/v1",
+        scope,
+        frozen_epoch,
+        ordered,
+        attempts,
+    ))
+}
+
+/// Verify the entire cutover at an independently pinned version. Requesting
+/// rollback additionally requires a lossless restored source and an admissible
+/// inverse plan. A successful report grants no live write permission.
+pub fn verify(
+    expected: FenceVersion,
+    evidence: &Evidence<'_>,
+    rollback: Option<Rollback<'_>>,
+) -> Result<Report, Error> {
+    let saved = evidence.saved;
+    if saved.scope != expected.scope {
+        return Err(Error::Scope);
+    }
+    if saved.fence_epoch != expected.fence_epoch || saved.rolled_back_at_unix.is_some() {
+        return Err(Error::Epoch);
+    }
+    if evidence
+        .source
+        .len()
+        .checked_add(evidence.delta.len())
+        .is_none_or(|n| n > MAX_MESSAGES)
+        || evidence.destination.len() > MAX_MESSAGES
+        || evidence.ledger.len() > MAX_MESSAGES
+        || rollback
+            .as_ref()
+            .is_some_and(|proof| proof.source.len() > MAX_MESSAGES)
+    {
+        return Err(Error::Limit);
+    }
+    // Cutover and, optionally, target freeze each invalidate the prior epoch.
+    let edges = if saved.frozen_at_unix.is_some() { 2 } else { 1 };
+    let frozen_epoch = expected
+        .fence_epoch
+        .checked_sub(edges)
+        .ok_or(Error::Epoch)?;
+    let checkpoint = source_checkpoint(
+        expected.scope,
+        frozen_epoch,
+        evidence.source,
+        evidence.attempts,
+    )?;
+    if checkpoint != evidence.signed.evidence_sha256 {
+        return Err(Error::CheckpointMismatch);
+    }
+    if evidence.ledger.len() != evidence.delta.len() {
+        return Err(Error::LedgerMismatch);
+    }
+    // Restore checks both signatures, transition order, head and every link.
+    let fence = MailboxFence::restore(saved, expected, Some(evidence.signed), evidence.ledger)
+        .map_err(Error::Fence)?;
+    let messages = inventory(expected.scope, evidence.source.iter().chain(evidence.delta))?;
+    for (record, message) in evidence.ledger.iter().zip(evidence.delta) {
+        let write = record.write;
+        if write.protocol != Protocol::Smtp
+            || write.before.is_some()
+            || write.object_id != message.delivery_id
+            || write.after != Some(message.image_sha256()?)
+        {
+            return Err(Error::LedgerMismatch);
+        }
+    }
+    compare(expected.scope, &messages, evidence.destination)?;
+    let rollback_permitted = rollback.is_some();
+    if let Some(proof) = rollback {
+        if proof.version != expected {
+            return Err(Error::CheckpointMismatch);
+        }
+        compare(expected.scope, &messages, proof.source)?;
+        let head = saved.head.ok_or(Error::LedgerMismatch)?;
+        fence
+            .rollback_plan(expected, head, proof.now_unix, true, MAX_MESSAGES)
+            .map_err(Error::Fence)?;
+    }
+    Ok(Report {
+        pre_cutover: evidence.source.len(),
+        post_cutover: evidence.delta.len(),
+        rollback_permitted,
+    })
+}
+
+#[cfg(test)]
+mod tests;

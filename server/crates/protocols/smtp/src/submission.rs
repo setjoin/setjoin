@@ -22,7 +22,10 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use setjoin_authz::{
     policy_gate::{self, GateDenial, ProtocolSurface},
-    principals::{PrincipalError, SubmitCapability, TxFactory, UserPrincipal},
+    principals::{
+        DelegatePermission, MailboxPrincipal, PrincipalError, SubmitCapability, TxFactory,
+        UserPrincipal,
+    },
     Authorized, Refusal,
 };
 use setjoin_mime as mime;
@@ -817,8 +820,7 @@ impl Submission {
                 .reply(553, "Envelope-from address not authorized for this user")
                 .await;
         };
-        // Re-verify live MailboxPrincipal and mint SubmitCapability
-        // (`Owner | full_access | send_as | send_on_behalf` + lifecycle check).
+        // Recheck the primary mailbox lifecycle and mint its SubmitCapability.
         let Ok(mb_principal) = tx_factory
             .mint_primary_mailbox_from_authorized(authorized, &c.ip)
             .await
@@ -982,7 +984,7 @@ impl Submission {
             .mint_mailbox_from_authorized(authorized, target, &c.ip)
             .await
             .ok()
-            .and_then(|mb| mb.require_submit().ok())
+            .and_then(|mb| submission_capability(&mb, &mode))
         else {
             c.reply(550, "5.7.1 Sender not authorized").await?;
             return Ok(false);
@@ -1178,6 +1180,17 @@ trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for T {}
 type BoxStream = Box<dyn Stream>;
 
+// The target's grants can change between address lookup and DATA admission.
+fn submission_capability(mb: &MailboxPrincipal, mode: &str) -> Option<SubmitCapability> {
+    let cap = mb.require_submit().ok()?;
+    match mode {
+        "owner" if mb.authority().is_owner() => Some(cap),
+        "send_as" if cap.can_send_as() => Some(cap),
+        "send_on_behalf" if mb.authority().has(DelegatePermission::SendOnBehalf) => Some(cap),
+        _ => None,
+    }
+}
+
 async fn submission_address(
     tx: &TxFactory,
     principal: &UserPrincipal,
@@ -1189,10 +1202,9 @@ async fn submission_address(
             principal,
             "SELECT mb.id,u.email,CASE WHEN mb.user_id=$2 THEN 'owner' ELSE g.permission END,g.instance \
              FROM public.mailboxes mb JOIN public.users u ON u.id=$2 AND u.enabled \
-             LEFT JOIN LATERAL (SELECT CASE WHEN d.permission='send_on_behalf' THEN d.permission ELSE 'send_as' END permission, \
-                 d.grant_instance::text AS instance FROM public.mailbox_delegates d \
-                 WHERE d.mailbox_id=mb.id AND d.user_id=$2 AND d.permission IN ('send_as','full_access','send_on_behalf') \
-                 ORDER BY CASE d.permission WHEN 'send_as' THEN 1 WHEN 'full_access' THEN 2 ELSE 3 END LIMIT 1) g ON true \
+             LEFT JOIN LATERAL (SELECT d.permission, d.grant_instance::text AS instance FROM public.mailbox_delegates d \
+                 WHERE d.mailbox_id=mb.id AND d.user_id=$2 AND d.permission IN ('send_as','send_on_behalf') \
+                 ORDER BY CASE d.permission WHEN 'send_as' THEN 1 ELSE 2 END LIMIT 1) g ON true \
              WHERE (mb.user_id=$2 OR g.permission IS NOT NULL) AND mb.enabled AND mailbox_lifecycle_access_allowed(mb.id) \
              AND (lower(mb.email)=lower($1) OR EXISTS (SELECT 1 FROM aliases a WHERE a.mailbox_id=mb.id AND lower(a.email)=lower($1)))",
             &[(&address, Type::TEXT), (&user, Type::INT8)],
@@ -1337,6 +1349,84 @@ fn local_hostname() -> String {
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
+
+    #[tokio::test]
+    async fn full_access_never_supplies_smtp_send_as() {
+        use futures_util::FutureExt;
+        use setjoin_conformance::{fixture, harness::Db};
+        use setjoin_contracts::ids::MailboxId;
+
+        let Some(db) = Db::for_case("full_access_never_supplies_smtp_send_as") else {
+            return;
+        };
+        let owner = db.connect().await.unwrap();
+        let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
+        let tx = TxFactory::new(pool);
+        let actor = fixture::account(&owner, "smtp-delegate").await.unwrap();
+        let target = fixture::account(&owner, "smtp-target").await.unwrap();
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let email = async |mailbox: i64| {
+                owner
+                    .query_one("SELECT email FROM mailboxes WHERE id = $1", &[&mailbox])
+                    .await
+                    .unwrap()
+                    .get::<_, String>(0)
+            };
+            let auth = setjoin_authz::authorize_basic_member_on_pool(
+                tx.app_pool(),
+                actor.user,
+                email(actor.mailbox).await,
+            )
+            .await
+            .unwrap();
+            let ip = "127.0.0.1";
+            let user = tx.mint_user_from_authorized(&auth, ip).await.unwrap();
+            let address = email(target.mailbox).await;
+            let mailbox = MailboxId::new(target.mailbox).unwrap();
+
+            // Grants accumulate. Check the lookup and independently try the
+            // send-as wire mode against the freshly minted target principal.
+            for (permission, expected_mode, can_send_as, can_send_on_behalf) in [
+                ("full_access", None, false, false),
+                ("send_on_behalf", Some("send_on_behalf"), false, true),
+                ("send_as", Some("send_as"), true, true),
+            ] {
+                owner
+                    .execute(
+                        "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) \
+                         VALUES ($1, $2, $3, $4)",
+                        &[&target.mailbox, &actor.user, &permission, &target.user],
+                    )
+                    .await
+                    .unwrap();
+                let selected = submission_address(&tx, &user, actor.user, &address).await;
+                assert_eq!(selected.as_ref().map(|row| row.2.as_str()), expected_mode);
+                let mb = tx
+                    .mint_mailbox_from_authorized(&auth, mailbox, ip)
+                    .await
+                    .unwrap();
+                assert_eq!(submission_capability(&mb, "send_as").is_some(), can_send_as);
+                assert_eq!(
+                    submission_capability(&mb, "send_on_behalf").is_some(),
+                    can_send_on_behalf
+                );
+            }
+        })
+        .catch_unwind()
+        .await;
+        owner
+            .execute(
+                "DELETE FROM mailbox_delegates WHERE mailbox_id = $1 AND user_id = $2",
+                &[&target.mailbox, &actor.user],
+            )
+            .await
+            .unwrap();
+        fixture::remove(&owner, &target).await.unwrap();
+        fixture::remove(&owner, &actor).await.unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
 
     #[tokio::test]
     async fn bearer_failure_waits_for_one_ack_before_535() {

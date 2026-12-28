@@ -187,7 +187,8 @@ pub(crate) async fn resolve_principal(
         Gate::Personal => principal.require_owner().is_ok(),
         Gate::Read => principal.require_read().is_ok(),
         Gate::Mutate => principal.require_mutate().is_ok(),
-        Gate::Submit | Gate::Collaborate => principal.require_submit().is_ok(),
+        Gate::Submit => principal.require_submit().is_ok(),
+        Gate::Collaborate => principal.require_collaborate().is_ok(),
     };
     if !gate_ok {
         return Err(AccountError {

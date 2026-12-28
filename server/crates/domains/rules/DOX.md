@@ -77,6 +77,17 @@ that excludes protected messages. A rule with this exception cannot prove
 an earlier stop because protection can change during delivery. Other operators
 supply no proof. Dismissed rules still stop later rules.
 
+## Rule Health cleanup
+
+The [Stage A planner for #804](src/health/cleanup.rs) extends
+[personal rule diagnostics](#personal-rule-diagnostics) in
+`setjoin-rules`. It proposes narrowing a High-Regret rule or excluding
+protected messages, disabling or deleting a Dead rule, and reordering or
+merging a Shadowed rule. Confirmation must match the live tenant, owner,
+mailbox, revision, finding, blocker and action. Reloading a scoped dismissal
+hides that rule's findings while preserving its stop. Plans are in memory
+only. Storage, rule edits, HTTP and Webmail integration remain pending.
+
 ## Inbox hygiene review
 
 Triage counts three distinct messages filed the same way within 14 days
@@ -195,6 +206,22 @@ batch ID and recipient hash. Call `check_release` with current policy and batch
 facts before use. Any observed change retires the gate. This preflight has no
 delivery effects. [Document approval](../../office-docx/DOX.md#mail-merge-approval-b11--1160)
 separately covers the generated drafts and artifacts.
+
+## Server rule delivery
+
+The [A07 Stage A planner (#978)](src/server_delivery.rs) belongs to
+`setjoin-rules`. It orders up to 100 personal rules by priority and ID for
+1–64 synthetic attempts in one tenant and mailbox. Literal ASCII subject
+matches and exceptions determine categories, flags, read state and stops.
+Review all client-only IDs, including disabled rules. Missing classification
+blocks the plan. See the [migration contract](#offline-a07-contract-checks).
+
+Within a batch, exact retries preserve classification without another stored
+forward, vacation reply or `rule.match` event. Audit details contain only
+`rule_id`. Eligible new mail shares a 24-hour reply window per sender.
+[Unit cases](src/server_delivery/tests.rs) mirror the
+[synthetic fixture](../../../../sql/tests/rules_a07.pg). No runtime wiring,
+persistence or delivery. Outlook Classic comparison remains unverified.
 
 ## Offline A07 contract checks
 

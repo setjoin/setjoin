@@ -57,10 +57,10 @@ BEGIN
     END IF;
     SELECT * INTO v_grant FROM public.mailbox_delegates d
     WHERE d.mailbox_id=p_mailbox_id AND d.user_id=p_user_id
-      AND ((v_mode='send_as' AND v_shared IS NOT NULL AND d.permission IN ('send_as','full_access'))
-        OR (v_mode='send_on_behalf' AND v_behalf AND d.permission='send_on_behalf'))
-    ORDER BY (d.permission=v_mode) DESC LIMIT 1;
-    IF v_grant.grant_instance IS NULL OR (v_personal IS NULL AND v_box.delegated_sent_policy <> 'shared_only') THEN
+      AND d.permission=v_mode
+      AND ((v_mode='send_as' AND v_shared IS NOT NULL)
+        OR (v_mode='send_on_behalf' AND v_behalf AND v_shared IS NULL));
+    IF v_grant.grant_instance IS NULL OR (v_personal IS NULL AND public.mail_sent_policy(v_box,v_mode) <> 'shared_only') THEN
       RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
     END IF;
   END IF;

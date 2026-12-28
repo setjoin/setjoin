@@ -9,7 +9,7 @@
 -- INPUT: p_to_addrs, p_cc_addrs, p_bcc_addrs (JSONB) — recipient arrays
 -- INPUT: p_subject, p_body_text, p_body_html (TEXT) — message content
 -- INPUT: p_size_bytes (BIGINT) — checked against check_quota()
--- AUTHORIZATION: mailbox ownership + send_as delegation verified before dispatch
+-- AUTHORIZATION: ownership or explicit send_as / send_on_behalf verified before dispatch
 -- deps: dlp_check_outbound
 CREATE OR REPLACE FUNCTION send(
   p_user_id         BIGINT,
@@ -89,7 +89,7 @@ BEGIN
   IF p_user_id IS NOT NULL AND NOT v_is_owner THEN
     IF NOT public.rls_caller_is_privileged() OR p_skip_approval OR NOT EXISTS (
         SELECT 1 FROM public.mailbox_delegates WHERE mailbox_id=p_mailbox_id
-        AND user_id=p_user_id AND permission IN ('send_as','send_on_behalf','full_access')) THEN
+        AND user_id=p_user_id AND permission IN ('send_as','send_on_behalf')) THEN
       RAISE EXCEPTION 'User cannot send from this mailbox' USING ERRCODE='BZ002';
     END IF;
     RETURN public.send(p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,p_to_addrs,
@@ -726,7 +726,7 @@ BEGIN
     v_dlp_attachments := COALESCE(p_context->'dlp_attachments',
       NULLIF(current_setting('app.smtp_dlp_attachments',true),'')::jsonb);
   END IF;
-  IF v_delegated AND v_mailbox.delegated_sent_policy='delegate_only'
+  IF v_delegated AND public.mail_sent_policy(v_mailbox,v_identity->>'mode')='delegate_only'
      AND public.mail_submission_held(p_mailbox_id,p_source_message_id,p_source_received_at) THEN
     RAISE EXCEPTION 'Shared copy required by hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;

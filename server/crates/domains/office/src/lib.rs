@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod coauthor;
+pub mod com_addin;
+pub mod com_vsto_boundary;
 pub mod craft_sidecar_catalog;
 pub mod desktop_handoff;
 pub mod docx_caption_xref;
@@ -23,12 +25,16 @@ pub mod docx_table_pagination;
 pub mod docx_toc_outline;
 pub mod external_editor;
 pub mod office_a11y_keymap;
+pub mod office_addon_inventory;
 pub mod office_compat_oracle;
 pub mod office_history_restore;
+pub mod office_js_caps;
+pub mod office_js_sample;
 pub mod office_offline_journal;
 pub mod offline;
 pub mod pdf_oracle_harness;
 pub mod pdf_sidecar;
+pub mod pdf_wasm_viewport;
 pub mod pptx_3d_transition;
 pub mod pptx_animation_timeline;
 pub mod pptx_basic_transition;
@@ -49,8 +55,11 @@ pub mod pptx_transition_timing;
 pub mod pptx_zoom_nav;
 pub mod sidecar_admin_policy;
 pub mod sql;
+pub mod vba_macro_audit;
 pub mod version_relay;
+pub mod vsto_runtime;
 pub mod xlsx_array_stack;
+pub mod xlsx_automation_review;
 pub mod xlsx_calc_mode;
 pub mod xlsx_coauthor_policy;
 pub mod xlsx_cross_sheet_recalc;

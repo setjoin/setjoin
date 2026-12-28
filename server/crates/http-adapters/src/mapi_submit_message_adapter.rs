@@ -327,8 +327,7 @@ async fn authenticated<'a>(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    // The general submit and send-as gates admit FullAccess. Intersect the
-    // exact delegation bits with the live grant before wire validation.
+    // Intersect the exact delegation bits with the live grant before wire validation.
     context.rights.send_as &= send_as;
     context.rights.send_on_behalf &= send_on_behalf;
     let plan = mapi_submit_message::validate_submit_message(&bytes, &resolved.message, context)

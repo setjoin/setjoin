@@ -37,7 +37,10 @@ pub mod invite_flood_guard;
 pub mod invite_rsvp_scope_guard;
 pub mod meeting_forward_guard;
 pub mod meeting_series_exceptions;
+pub mod org_address_map;
 pub mod org_freebusy;
+#[path = "../../mail/src/personal_sync.rs"]
+pub mod personal_sync;
 pub mod recurrence_depth_cap;
 pub mod recurrence_dst;
 pub mod recurrence_expansion_cap;
@@ -57,6 +60,7 @@ pub mod sql;
 pub mod sync_token_guard;
 pub mod task_dependency_dag;
 pub mod tz_cache_guard;
+pub mod vcard_exchange;
 pub mod vcard_merge;
 pub mod vtimezone_validator;
 pub mod worker;

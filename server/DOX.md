@@ -1214,10 +1214,10 @@ See the listener contract for Groups, Resources, TLS and paging.
 - [Unsaved transport and DLP policy previews](crates/domains/rules/DOX.md#admin-policy-replay) require live global grants and commit access audit before reading up to 1,000 messages.
 - End-user own-rule CRUD at `/settings/rules*` (`user/user_rules.go`, non-transport, own-mailbox-scoped)
 - **Rule rescue (#767).** Inbound delivery and sweeps record personal rule applications. A qualifying Inbox return or accepted user reply protects the message and sender in replay for the rest of the 168-hour window. See the [SQL contract](../sql/DOX.md#rule-attribution-and-rescue).
-- [Rule Health cleanup (#804)](crates/domains/mail/DOX.md#rule-health-cleanup) checks owner scope, per-rule dismissals and explicit confirmation in memory in `setjoin-rules`.
+- [Rule Health cleanup (#804)](crates/domains/rules/DOX.md#rule-health-cleanup) checks owner scope, per-rule dismissals and explicit confirmation in memory in `setjoin-rules`.
 - **Preview a personal rule (#766).** `POST /api/settings/rules/replay` checks the admitted owner's primary mailbox in a read-only transaction. See [preview and protection](crates/domains/rules/DOX.md#personal-rule-preview).
-- [Server rule delivery (A07 Stage A, #978)](crates/domains/mail/DOX.md#server-rule-delivery) plans synthetic classifications, retries and vacation replies in `setjoin-rules`.
-- [Smart Rules agent bridge (#770)](crates/domains/mail/DOX.md#smart-rules-agent-bridge) models replay, single-use human confirmation and grant narrowing in memory in `setjoin-agent`. No tools are registered.
+- [Server rule delivery (A07 Stage A, #978)](crates/domains/rules/DOX.md#server-rule-delivery) plans synthetic classifications, retries and vacation replies in `setjoin-rules`.
+- [Smart Rules agent bridge (#770)](crates/domains/agent/DOX.md#smart-rules-agent-bridge) models replay, single-use human confirmation and grant narrowing in memory in `setjoin-agent`. No tools are registered.
 - [Inbox hygiene review (#768)](crates/domains/rules/DOX.md#inbox-hygiene-review) checks triage and cleanup evidence and plans confirmed actions in memory. No rule, dismissal or unsubscribe request is issued.
 - **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
@@ -1293,7 +1293,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 - Gated by `feature.email_address_policy` toggle (DEFAULT OFF); per-recipient opt-out via `users.address_policy_enabled`
 
 **Feature toggles**
-- The Admin Portal reads `GET /api/admin/switches` and updates registered switches with `PUT /api/admin/switches/{key}`. The [platform contract](crates/domains/platform/DOX.md#groups-added-by-443-all-27-system-features-routes-are-on) covers authorization, readiness and audit.
+- The Admin Portal reads `GET /api/admin/switches` and updates registered switches with `PUT /api/admin/switches/{key}`. The [platform contract](crates/domains/platform/admin.DOX.md#groups-added-by-443-all-27-system-features-routes-are-on) covers authorization, readiness and audit.
 - `GET /admin/features`, `PUT /admin/features/{key}`; changes propagated via `config_changed` NOTIFY. Each list row additively projects the shared operator semantics (`changeMode`, `disableBehavior`, non-null `dependencies`, `confirmationRequired`) without changing the behavior registry digest or generated SQL. Unknown/unannotated keys project no warning semantics. Webmail and mailctl consume this server-owned metadata rather than maintaining key-name heuristics.
 - **Exception — `dengbao.sod_mode` (等保三级 SoD):** the generic `PUT /admin/features/{key}` **refuses** this key (4xx). It is flipped only via the dedicated gated route `PUT /admin/dengbao/sod-mode` (`admin.SodModeHandler`, gated on `security.write` not a role), which runs `admin_sod_precheck()` + the toggle UPDATE in **one transaction** — any precheck violation rolls back and returns 409 (toggle stays OFF); a clean precheck commits + writes an `admin_audit_log` row. Turning OFF is unconditional + audited. (Historical note: the legacy `is_admin`→`AllPermissions` bridge and the SSO `users.admin_role` write path the SoD gate once tightened are both GONE — the RBAC cut-over deleted the bridge and `V017` dropped `users.admin_role`; authorization is now pure permission-set membership, and SSO group→role writes target governed `admin_role_assignments`.) Toggle key constant: `toggle.FeatureDengbaoSodMode` / `admin.SodModeToggleKey` (DEFAULT OFF).
 
@@ -1455,9 +1455,9 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
     (`recover(CommitObservation)`). No database driver is linked here.
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and supervised cleanup. See [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
-    - The [organization template planner](crates/domains/mail/DOX.md#organization-templates-u02-stage-a-986) (#986) checks scoped saves and builds insert, reply and plain-text previews in memory.
-    - [A18 notifications and accessibility](crates/domains/mail/DOX.md#cross-terminal-notifications-and-accessibility) (#984) checks synthetic keyboard paths, preview privacy, duplicate delivery and click access in memory.
-    - [Mail follow-up tasks (A08, #979)](crates/domains/mail/DOX.md#mail-follow-up-tasks) model task and calendar views, owner-only mail references and reminder retries in memory.
+    - The [organization template planner](crates/domains/jmap/DOX.md#organization-templates-u02-stage-a-986) (#986) checks scoped saves and builds insert, reply and plain-text previews in memory.
+    - [A18 notifications and accessibility](crates/domains/jmap/DOX.md#cross-terminal-notifications-and-accessibility) (#984) checks synthetic keyboard paths, preview privacy, duplicate delivery and click access in memory.
+    - [Mail follow-up tasks (A08, #979)](crates/domains/jmap/DOX.md#mail-follow-up-tasks) model task and calendar views, owner-only mail references and reminder retries in memory.
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface, bundled API reader and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — [recording publication](crates/domains/recording/DOX.md)
     over injected trusted stores and [slide narration export validation](crates/domains/recording/DOX.md#slide-narration-export-1147-d17-stage-a).
@@ -1523,18 +1523,20 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership. See the [contract](crates/domains/compliance/DOX.md) and [collaboration retention and case holds](crates/domains/compliance/DOX.md#collaboration-retention-and-case-holds-g21-stage-a-1153).
-  - [Mail retention review](crates/domains/mail/DOX.md#mail-retention-review) (A17 Stage A, #983) compares recovery and hold evidence and checks each exported item against its grant and audit receipt in memory.
+  - [Mail retention review](crates/domains/compliance/DOX.md#mail-retention-review) (A17 Stage A, #983) compares recovery and hold evidence and checks each exported item against its grant and audit receipt in memory.
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, [link notices](crates/domains/mail-security/DOX.md#link-notices), scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - [Mail sensitivity labels](crates/domains/mail-security/DOX.md#mail-sensitivity-labels) (U01 Stage A, #985) distinguish advisory labels from enforced restrictions and check recipient grants in memory.
-  - The [attachment and receipt guard](crates/domains/mail/DOX.md#attachments-and-receipts) (A16 Stage A, #982) checks preview access, file integrity and signature policy in memory. It keeps delivery and read reports separate.
+  - The [attachment and receipt guard](crates/domains/mail-security/DOX.md#attachments-and-receipts) (A16 Stage A, #982) checks preview access, file integrity and signature policy in memory. It keeps delivery and read reports separate.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
-  - [Feature flags and external integrations](crates/domains/mail/DOX.md#feature-flags-and-external-integrations) (#913, W23 Stage A) checks switch previews, Office activation and webhook receipts in memory.
+  - [Feature flags and external integrations](crates/domains/platform/DOX.md#feature-flags-and-external-integrations) (#913, W23 Stage A) checks switch previews, Office activation and webhook receipts in memory.
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
-  - [Quick commands](crates/domains/mail/DOX.md#quick-commands) (U13 Stage A, #991) plan personal pin edits in memory and check current access on activation.
-  - [Webmail 15 Stage A](crates/domains/mail/DOX.md#webmail-15-stage-a-905) checks draft protection, rule recovery, signature fidelity and welcome mail receipts in memory.
+  - [Quick commands](crates/domains/user-settings/DOX.md#quick-commands) (U13 Stage A, #991) plan personal pin edits in memory and check current access on activation.
+  - [Webmail 15 Stage A](crates/domains/user-settings/DOX.md#webmail-15-stage-a-905) checks draft protection, rule recovery, signature fidelity and welcome mail receipts in memory.
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk, console operations and the [Web collaboration pilot](crates/domains/conditional-access/DOX.md#web-collaboration-pilot-1152-g04-stage-a).
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, [collaboration accessibility](crates/domains/user-settings/DOX.md#collaboration-accessibility), synchronization, profile and native `suite_settings` checks.
+- [Twelve-round candidate audit](crates/domains/conditional-access/DOX.md#twelve-round-candidate-audit) cross-checks 65 candidates and 17 downgrade proposals for J02 Stage A (#1011).
 - The [collaboration authorization matrix](crates/domains/conditional-access/DOX.md#collaboration-authorization-matrix) checks synthetic Stage 0 expectations for six entry families in memory (#1005).
+- [Restricted collaboration pilot approval](crates/domains/conditional-access/DOX.md#restricted-collaboration-pilot-approval) checks independent SP-0 and SP-A decisions, evidence and operation scope (G02 Stage A, #1043).
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk, console operations and [DM migration isolation](crates/domains/conditional-access/DOX.md#dm-migration-isolation).
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk, console operations and the [Stage 0 collaboration evidence ledger](crates/domains/conditional-access/DOX.md#collaboration-acceptance-evidence-g03-stage-0-1122).
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk, console operations and the [Stage 0 collaboration evidence ledger and its limits](crates/domains/conditional-access/DOX.md#collaboration-acceptance-evidence-g03-stage-0-1122).
@@ -1575,6 +1577,10 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 
 Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
+- [VBA and legacy macro audit](crates/domains/office/DOX.md#vba-and-legacy-macro-audit-i05-stage-a-1049) inventories dependencies and compares approved synthetic captures in memory without running macros.
+- [Windows COM and VSTO boundary](crates/domains/office/DOX.md#windows-com-and-vsto-boundary-i11-stage-a-1051) checks isolated original add-in eligibility and exit evidence in memory.
+- [VSTO runtime evidence](crates/domains/office/DOX.md#vsto-runtime-evidence-i13-stage-a-1126) compares synthetic lifecycle, isolation and uninstall observations in memory.
+- [I12 COM add-in comparison](crates/domains/office/DOX.md#com-add-in-comparison-i12-stage-a-1125) checks synthetic lifecycle traces and post-failure sessions in memory.
 - [DOCX Drive handoff guard](crates/domains/office/DOX.md#docx-drive-handoff-guard-p09-stage-a) checks immutable version advances in memory.
 - [Office DOCX slice](crates/office-docx/DOX.md) (`setjoin-office-docx`, #993) — paragraph/run/whitespace round trip, insertion, deletion and explicit mixed-run rewrites. Unsupported content opens read-only. Copy saves enforce compressed and expanded sizes. No runtime wiring. Native Word reopen unverified.
 - [DOCX contract pagination](crates/domains/office/DOX.md#docx-contract-pagination-b02-stage-a-1024) checks synthetic CJK/Latin reflow, paragraph placement and physical print ranges in memory.
@@ -1618,6 +1624,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX lexical evaluation](crates/domains/office/DOX.md#xlsx-lexical-evaluation-x10-stage-a-1138) covers bounded numeric expressions and array callbacks in memory.
 - [XLSX array verifier](crates/domains/office/DOX.md#xlsx-array-verifier-x08-stage-a-1137) checks captured slicing, stacking and wrapping results in memory.
 - [X05 array verifier](crates/domains/office/DOX.md#xlsx-array-verifier-x05-stage-a-1135) compares decoded SEQUENCE and seeded RANDARRAY results in memory.
+- [XLSX automation review](crates/domains/office/DOX.md#xlsx-automation-review-i15-stage-a-1052) compares synthetic script, cloud connector and Python behavior in memory and reports data destinations.
 - [XLSX external refresh policy](crates/domains/office/DOX.md#external-refresh-policy-c11-stage-a-1134) checks manual source approvals, limits and DNS answers in memory. Refresh defaults OFF.
 - [Monthly pivot validation](crates/domains/office/DOX.md#monthly-pivot-validation-c06-stage-a-1133) checks internal C06 refreshes, slicers and cache consistency in memory.
 - [X07 dynamic array verifier](crates/domains/office/DOX.md#dynamic-array-verifier-x07-stage-a-1136) computes bounded reference spills from decoded cells in memory.
@@ -1656,14 +1663,20 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - [XLSX tables, names and validation](crates/domains/office/DOX.md#xlsx-tables-names-and-validation-c05-stage-a-1077) checks decoded declarations and candidate values in memory.
 - [X16 forecast verifier](crates/domains/office/DOX.md#x16-forecast-verifier-1090-stage-a) checks single-predictor regression and forecast results in memory.
 - [PdfSet sidecar](crates/domains/office/DOX.md#pdfset-sidecar-p01) gates engine calls on [P01 PDF admission](crates/mime/DOX.md#pdfset-admission-p01). The CLI stays disabled without a configured executable.
+- [PdfSet Phase B viewport](crates/domains/office/DOX.md#pdfset-phase-b-viewport-1521) checks WASM dependencies, worker limits, DOM messages and tile parity (default-OFF).
 - [PdfSet oracle qualification](crates/domains/office/DOX.md#pdfset-oracle-qualification-1534) grades captured pdfcraft results against PDF24, Stirling PDF and Acrobat Pro offline.
 - [Office version relay](crates/domains/office/DOX.md#current-version-relay-p02-stage-a-1023) verifies P02 opens, locks, replay receipts and conflict branches in memory.
 - [Offline Office recovery](crates/domains/office/DOX.md#offline-recovery-1065) models grant checks, local writes and reconnect conflicts against P02 projections. No desktop integration.
 - [Edit history and restore](crates/domains/office/DOX.md#edit-history-and-restore-1061) pins Office comparisons and guards append-only restores in memory.
 - [Editor keyboard navigation](crates/domains/office/DOX.md#editor-keyboard-navigation-p07-stage-a-1064) validates focus shortcuts, toolbar and modal exits, and screen-reader announcements in memory.
+- [Office.js host capabilities](crates/domains/office/DOX.md#officejs-host-capabilities-i07-stage-a-1124) checks original manifests against exact host builds and guards entries and events in memory.
 - [Offline edit journal](crates/domains/office/DOX.md#offline-edit-journal-p08-stage-a) verifies ordered local edits and preserves the verified prefix and conflict branches.
-- [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
+- [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages and live grants. The [P04 return plan](crates/domains/office/DOX.md#desktop-return-plan-p04-stage-a) compares scoped versions and save evidence in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
 - [External editor qualification and exit](crates/domains/office/DOX.md#external-editor-qualification-and-exit-1063) keeps isolated receipts out of production and preserves the admin toggle during outages. Real WOPI provider and native Office LTSC 2024 channel parity remain pending.
+- [Legacy extension inventory](crates/domains/office/DOX.md#legacy-extension-inventory-i03-stage-a-1007) compares approved synthetic metadata without running macros or loading plug-ins.
+- [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated. [Office copy inspection](bins/mailctl/DOX.md#office-copy-inspection-992) runs offline.
+- [External editor channel guard](crates/domains/office/DOX.md#external-editor-channel-guard-p05-stage-a) (#1063) checks provider evidence and plans launch-bound exits in memory. Real WOPI and native Office parity remain pending.
+- [Office.js sample](crates/domains/office/DOX.md#officejs-sample-i08-stage-a-1155) checks synthetic host events, save retries and reopened objects per add-in and host.
 - [MS Compatibility gradient](crates/domains/office/DOX.md#ms-compatibility-gradient-1535) compares WordSet, SlideSet and GridSet revisions against supplied Office 2024 LTSC captures in memory.
 - [PPTX Morph transition](crates/domains/office/DOX.md#pptx-morph-transition-1145) matches slide objects and interpolates transforms in memory.
 - [PPTX transition validation](crates/domains/office/DOX.md#pptx-transition-validation-1143) checks D08 geometry and timing and resolves reduced motion for Dynamic Content and 3D presets.
@@ -1672,18 +1685,39 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 - Setjoin spreadsheet slice: `cargo test --locked --offline -p setjoin-spreadsheet` in `server/`; see [contract](crates/spreadsheet/DOX.md#verification).
 
 ## Stage A feature index
+- [First-round candidate audit](crates/domains/conditional-access/DOX.md#first-round-candidate-audit) checks provenance for 68 supplemental candidates and preserves Classic lifecycle dates (J01, #1010).
+
+- [Admin applicability](crates/domains/conditional-access/DOX.md#admin-applicability) (J04, #1013) checks tenant access and reports five independent evidence conclusions per app, platform, version and workflow in memory.
+- [Self-hosted extension approval](crates/domains/conditional-access/DOX.md#self-hosted-extension-approval) (#1050, I06) checks package, session and object permissions in memory and closes stale or revoked reviews.
 
 ### Mail and channel history
 
+  - [Organization address map review](crates/domains/calendar/DOX.md#organization-address-maps) covers U06 (#1019) destination disclosure, copy fallback and confirmation checks in memory.
+  - [Classic directory, delegation and calendar](crates/domains/mail/DOX.md#classic-directory-delegation-and-calendar) checks synthetic A11 (#1057) observations and scopes proposed availability reads in memory.
   - [Monthly report PDF draft](crates/domains/mail-security/DOX.md#monthly-report-pdf-draft) covers offline approval and duplicate checks for I01 Stage A.
+- [Shared mailbox offline access](crates/domains/mail/DOX.md#shared-mailbox-offline-access) covers A13 (#1015) grant expiry, residual copies and reconnect checks in memory.
+- [Personal address book and calendar sync](crates/domains/calendar/DOX.md#personal-address-book-and-calendar-sync) checks synthetic projections, offline conflicts, deletion and account removal in memory (A15, #1016).
+- [Policy archive and controlled export](crates/domains/compliance/DOX.md#policy-archive-and-controlled-export) covers U04 (#1017) server copy previews, hold checks and scoped manifest verification in memory.
+- [vCard exchange](crates/domains/calendar/DOX.md#vcard-exchange-u05-stage-a-1018) checks bilingual previews, selected fields and import conflicts in memory.
+- [Native My Day](crates/domains/jmap/DOX.md#native-my-day-u07-stage-a-1020) plans ordered task references, original-task completion and local-date rollover in memory.
+- [Online archive (U12, #1021)](crates/domains/mail/DOX.md#online-archive-u12-stage-a-1021) checks owner-scoped search results, revocation and restore plans in memory.
+- [Protected mail](crates/domains/mail-security/DOX.md#protected-mail-u14-stage-a-1022) checks S/MIME and OME send plans and identity-bound content release in memory.
+- [Outlook Web add-in guard](crates/domains/conditional-access/DOX.md#outlook-web-add-in-guard) rechecks mailbox capabilities, host events and send approval in memory (#1156, I09).
+- [Classic incremental sync](crates/domains/mail/DOX.md#classic-incremental-sync-a10-1014) checks paired mailbox traces, reconnect positions and send retries offline for A10.
+- [Exchange GA-2 Stage A](crates/http-adapters/DOX.md#exchange-ga-2-stage-a) grades journeys 1–6 and checks AD revocation across all six protocols in memory (#1530).
+- [Migration project authorization](crates/domains/platform/DOX.md#migration-project-authorization) isolates read-only Files and Teams inventory by owner, source and run (H01, #1006).
+- [Teams preflight](crates/domains/platform/DOX.md#teams-preflight) inventories membership periods, channel history and restricted file references in memory (H03, #1046).
 - [Channel history import](crates/domains/platform/DOX.md#channel-history-import) checks scope, sequence, retries and notification suppression in memory.
+- [Journey 7 cutover reconciliation](crates/domains/mailboxes/DOX.md#journey-7-cutover-reconciliation) verifies exactly-once mail recovery and rollback evidence in memory (#1531).
 - [Mail merge dispatch](crates/domains/rules/DOX.md#mail-merge-dispatch) models B12 confirmation and pause/resume in memory.
 - [Journal delivery policy](crates/domains/compliance/DOX.md#journal-delivery-failures) covers Stage A dead letters, alerts, participant checks and mailbox-specific replay receipts.
 - [Mail merge batch approval](crates/domains/rules/DOX.md#mail-merge-batch-approval) checks tenant limits and dual review in memory before release.
 
 ### Drive and sync
 
+  - [Retention and holds](crates/domains/drive/DOX.md#retention-and-holds-f14-stage-a-1003) cover per-version lifecycle decisions, export grants and source governance checks in memory.
   - [Files-On-Demand](crates/domains/drive/DOX.md#files-on-demand-f08-stage-a-1151) models verified hydration, pinning and local eviction in memory.
+  - [OneDrive preflight](crates/domains/drive/DOX.md#onedrive-preflight-h02-1045) checks scoped cloud histories, desktop visibility, effective shares and cursor retries in memory.
   - [Quarantine batch resume](crates/domains/drive/DOX.md#quarantine-batch-resume-h05-1123) verifies isolated file histories and receipts in memory.
   - [Sync diagnostics](crates/domains/drive/DOX.md#sync-diagnostics-f16-stage-a-1121) scope reports to one managed root and reserve recovery planning for its owner.
   - [Collaborative saves](crates/domains/drive/DOX.md#collaborative-saves-f13-stage-a-1120) model session locks and conflict copies in memory.
@@ -1693,6 +1727,7 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ### Notes and imports
 
+  - [Migration identity and disposition](crates/domains/admin-identity/DOX.md#migration-identity-and-disposition) checks H04 identity approvals, item decisions and read-only custody before cutover.
   - [Protected page recovery](crates/domains/notes/DOX.md#page-recovery-and-protected-sections-e10-1113) checks the session unlock and live grants on each in-memory history operation.
   - [Offline page edits](crates/domains/notes/DOX.md#offline-page-edits-e06-1110) require fresh permission and session checks before in-memory replay or conflict recovery.
   - [Sticky note sharing](crates/domains/notes/DOX.md#sticky-note-sharing-e05-1109) plans a new shared page in memory and keeps source provenance private.
@@ -1702,6 +1737,9 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ### Server feature links
 
+- [Assistant processing governance](crates/domains/conditional-access/DOX.md#assistant-processing-governance) (#1008, I16 Stage A) checks consent, live scope and human confirmation in memory.
+- [Platform comparison](crates/domains/conditional-access/DOX.md#platform-comparison) (J05 Stage A, #1055) checks synthetic deployment, offline and accessibility evidence per device in memory.
+- [Rolling candidate audit](crates/domains/conditional-access/DOX.md#rolling-candidate-audit) checks provenance and source classes for 68 slots and keeps the last two rounds observation only (J03 Stage A, #1012).
 - [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), workers, [PPTX version handoff](crates/domains/office/DOX.md#pptx-version-handoff-1068), Exchange, [MAPI ICS checkpoints](crates/http-wire/DOX.md#mapi-ics-checkpoints) and [OST permissions and conflicts](crates/http-adapters/DOX.md#mapi-ics-admission), and conformance.
 - [Office offline edit journal](crates/domains/office/DOX.md#offline-edit-journal-p08-stage-a) — scoped recovery and reconnect checks under [Server](AGENTS.md).
 - [Server](AGENTS.md) — Rust server (`setjoind`, `mailctl`, `asrbotd`), Edge routing, protocols, authz, [JMAP method and push entitlements](crates/domains/jmap/DOX.md#http-push-and-synchronization-685), [screen sharing and remote control](crates/domains/recording/DOX.md#screen-sharing-and-remote-control), workers, Exchange, and conformance.

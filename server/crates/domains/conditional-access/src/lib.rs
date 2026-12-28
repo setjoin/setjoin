@@ -8,6 +8,8 @@
 //! Responses render in `encoding/json` field order (structs) or sorted key order (maps),
 //! HTML-escaped, with the trailing newline of Go's `Encoder`.
 #![forbid(unsafe_code)]
+pub mod admin_applicability;
+pub mod ai_assist;
 pub mod ca_browser_persistence_ttl_guard;
 pub mod ca_country_geo_block_guard;
 pub mod ca_device_compliance_floor_guard;
@@ -27,6 +29,7 @@ pub mod ca_token_replay_jti_guard;
 mod cmd;
 pub mod collab_authz_matrix;
 pub mod collab_evidence_ledger;
+pub mod collab_pilot_gate;
 pub mod compliant_device_grace_guard;
 pub mod console;
 pub mod continuous_access_eval_guard;
@@ -34,17 +37,23 @@ pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;
 pub mod dm_migration_boundary;
 pub mod exchange;
+pub mod extension_approval;
+pub mod first_round_candidate_audit;
 pub mod impossible_travel_guard;
 pub mod ip_geo_fence_guard;
+pub mod j02_candidate_audit;
 pub mod legacy_auth_block_guard;
 pub mod location_named_range_guard;
 pub mod locations;
 pub mod mam_policy_floor_guard;
+pub mod outlook_addin_guard;
+pub mod platform_comparison;
 pub mod policies;
 pub mod policy;
 pub mod risk;
 pub mod risk_score_policy_guard;
 pub mod risk_signin_stepup_guard;
+pub mod rolling_candidate_audit;
 pub mod session_lifetime_cap_guard;
 pub mod signin_freq_window_guard;
 pub mod sql;
