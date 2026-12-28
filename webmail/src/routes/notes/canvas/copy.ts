@@ -131,7 +131,7 @@ export const copy = {
 		mm: 'mm',
 		print: 'Seite drucken',
 		blank: 'Fügen Sie eine private Seite hinzu, um sie hier zu prüfen, zu kopieren oder zu drucken.',
-		overflow: 'Die Notiz benötigt eventuell mehrere Blätter. Prüfen Sie vor dem Drucken die Seitenumbrüche.'
+		overflow: 'Die Notiz benötigt eventuell mehrere Blätter. Prüfen Sie vor dem Drucken die Seitenumbrüche.',
 		recovery: 'Offlineänderungen wiederherstellen',
 		simulate: 'Bearbeiten Sie zwei Versionen zum Vergleich. Das Original bleibt erhalten.',
 		offline: 'Offlineentwurf',

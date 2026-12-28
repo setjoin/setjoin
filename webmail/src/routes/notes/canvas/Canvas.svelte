@@ -117,7 +117,7 @@
 		<form class="stack" novalidate onsubmit={addPage}>
 			<h2>{labels.capture}</h2>
 			<Textarea label={labels.text} bind:value={body} rows={4} required
-				error={attempted && capture.kind === 'empty' ? labels.empty : ''} />
+				error={attempted && !body.trim() ? labels.empty : ''} />
 			<Input label={labels.task} bind:value={task} hint={labels.taskHint} mono
 				error={capture.kind === 'invalidTask' ? labels.invalidTask : ''} />
 			<Button type="submit">{labels.add}</Button>

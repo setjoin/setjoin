@@ -13,10 +13,10 @@ export type Note = Readonly<{
 // A task reference is an opaque JMAP ID. Never interpret input as a URL or
 // infer task visibility from a syntactically valid ID.
 export function quickCapture(body: string, taskId: string) {
-	if (!body.trim()) return { kind: 'empty' } as const;
 	if (taskId !== '' && !/^[A-Za-z0-9_-]{1,255}$/.test(taskId)) {
 		return { kind: 'invalidTask' } as const;
 	}
+	if (!body.trim()) return { kind: 'empty' } as const;
 	return { kind: 'ready', body, taskId: taskId || null } as const;
 }
 

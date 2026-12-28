@@ -26,6 +26,7 @@ describe('quick capture', () => {
 		' ', ' task', 'task ', 'task\n', 'a b', 'a/b', '../task', 'a%2fb', 'a?b', '#ref',
 		'https://example.invalid/tasks', 'javascript:void(0)', 'a\u200bb', 'a\u202eb', 'X'.repeat(256)
 	])('rejects an invalid task link %j without producing a page', taskId => {
+		expect(quickCapture(' \n\t', taskId)).toStrictEqual({ kind: 'invalidTask' });
 		expect(quickCapture(note.body, taskId)).toStrictEqual({ kind: 'invalidTask' });
 	});
 });
