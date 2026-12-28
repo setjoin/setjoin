@@ -122,7 +122,7 @@ describe('/settings/sessions', () => {
 		vi.spyOn(login, 'mailLoginSignal').mockReturnValue(controller.signal);
 		sessionResolved.set(false);
 		await openPage();
-		expect(screen.getByText('Checking access…')).toBeVisible();
+		expect(screen.getByText('Checking access…', { selector: 'p' })).toBeVisible();
 		expect(screen.queryByRole('button')).toBeNull();
 		sessionResolved.set(true);
 		await tick();
