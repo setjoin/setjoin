@@ -29,6 +29,7 @@ pub mod screenshare_control;
 pub mod segment_crypto_meta;
 pub mod slide_narration_export;
 pub mod slide_overlay_plan;
+pub mod split_migration_manifest_guard;
 pub mod thumbnail_acl_guard;
 pub mod thumbnail_scrub_budget;
 pub mod transcript_cue_order_guard;
