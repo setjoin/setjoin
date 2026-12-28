@@ -13,10 +13,8 @@
 --     retired UIDs are never reused);
 --   * misaligned arrays are rejected (BZ285); a foreign mailbox cannot resolve
 --     the destination tag (BZ019) and nothing moves;
---   * the set-based non-location dest INSERT (the statement imap.go issues)
---     allocates in ordinal order too, SKIPS another mailbox's message ids via
---     the ownership join (R1), and rejects duplicates at MUTATION time via the
---     message_tags primary key (23505) — no separate EXISTS read;
+--   * COPY pairs independent identities with exact source ordinals across
+--     both combinations of legacy and membership UID readiness;
 --   * a mid-batch invariant violation (BZ035) rolls back the WHOLE batch —
 --     all-or-nothing, matching the gateway's per-command transaction. This
 --     corrupt fixture runs LAST: it deliberately breaks the membership-UID
@@ -25,7 +23,7 @@
 -- Runs inside one transaction; every effect rolls back.
 
 BEGIN;
-SELECT plan(26);
+SELECT plan(29);
 
 SELECT mk_account('imap-batch-uid') AS mailbox_id \gset
 SELECT id AS src_tag FROM tags WHERE mailbox_id = :mailbox_id AND name = 'Inbox' \gset
@@ -125,9 +123,8 @@ SELECT throws_ok(
     'another mailbox''s destination tag cannot be resolved (BZ019)');
 SELECT is(count(*)::int, 0, 'the failed cross-mailbox batch tagged nothing into the foreign tag') FROM message_tags WHERE tag_id = :foreign_tag;
 
--- ── 4. The set-based non-location dest INSERT (the statement imap.go issues):
--- ordinal-ordered allocation, ownership join skips foreign ids, mutation-time
--- duplicate rejection. ──
+-- ── 4. A membership-ready source and a legacy destination. The destination
+-- has a visible UID above both UIDNEXT and the ledger high-water mark.
 INSERT INTO messages(mailbox_id, folder_id, imap_uid, message_id, subject, from_addr, to_addrs, thread_id, raw_ref, size_bytes, received_at)
 VALUES (:mailbox_id, :bsrc_tag, 980, 'batch-uid-p3', 'p3', 'a@test', '[]', 't7', 'r7', 10, '2026-09-01T10:00:00Z'::timestamptz)
 RETURNING id AS p_high \gset
@@ -141,41 +138,58 @@ INSERT INTO messages(mailbox_id, folder_id, imap_uid, message_id, subject, from_
 VALUES (:foreign_mb, (SELECT id FROM tags WHERE mailbox_id = :foreign_mb AND name = 'Inbox'), 5, 'batch-uid-foreign', 'foreign', 'a@test', '[]', 'tf', 'rf', 10, '2026-09-05T10:00:00Z'::timestamptz)
 RETURNING id AS p_foreign \gset
 
+INSERT INTO message_tags(message_id, received_at, tag_id, is_primary, imap_uid) VALUES
+  (:p_high, '2026-09-01T10:00:00Z', :bsrc_tag, true, 930),
+  (:p_mid,  '2026-09-05T10:00:00Z', :bsrc_tag, true, 920),
+  (:p_low,  '2026-09-05T10:00:00Z', :bsrc_tag, true, 910);
+INSERT INTO messages(mailbox_id, folder_id, imap_uid, message_id, from_addr, thread_id, raw_ref, size_bytes, received_at)
+VALUES (:mailbox_id, :plain_tag, 3000, 'legacy', 'a@test', 'legacy', 'legacy', 10, '2026-09-05T10:00:00Z')
+RETURNING id AS legacy_id \gset
+INSERT INTO message_tags(message_id, received_at, tag_id, is_primary, imap_uid)
+VALUES (:legacy_id, '2026-09-05T10:00:00Z', :plain_tag, true, 1);
+-- An orphan ledger entry forces legacy mode without disabling any triggers.
+INSERT INTO imap_membership_uid_ledger(tag_id, imap_uid, message_id, received_at, active)
+VALUES (:plain_tag, 2, :p_high, '2026-09-01T10:00:00Z', true);
+SELECT set_config('app.current_user_id', user_id::text, true),
+       set_config('app.current_tenant_id', domain_id::text, true),
+       set_config('app.current_mailbox_id', mailbox_id::text, true)
+FROM account_scope(:mailbox_id);
+
+SELECT ok((imap_membership_uid_readiness(:bsrc_tag)->>'ready')::boolean
+          AND NOT (imap_membership_uid_readiness(:plain_tag)->>'ready')::boolean,
+          'COPY fixture has opposite readiness modes');
 CREATE TEMP TABLE plain_out AS
-WITH input AS (
-    SELECT u.mid, u.rat, u.ord
-      FROM unnest(ARRAY[:p_low, :p_mid, :p_high, :p_foreign]::bigint[],
-                  ARRAY['2026-09-05T10:00:00Z', '2026-09-05T10:00:00Z', '2026-09-01T10:00:00Z', '2026-09-05T10:00:00Z']::timestamptz[])
-           WITH ORDINALITY AS u(mid, rat, ord)
-), inserted AS (
-    INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
-    SELECT i.mid, i.rat, :plain_tag, 'imap', TRUE
-      FROM input i
-      JOIN messages m ON m.id = i.mid AND m.received_at = i.rat
-      WHERE m.mailbox_id = :mailbox_id
-      ORDER BY i.ord
-      RETURNING message_id, received_at, imap_uid
-)
-SELECT ins.message_id, ins.received_at, ins.imap_uid, row_number() OVER () AS ord
-  FROM inserted ins
-  JOIN input i ON i.mid = ins.message_id AND i.rat = ins.received_at
- ORDER BY i.ord;
+SELECT * FROM public.imap_batch_copy(:mailbox_id, :bsrc_tag, :plain_tag,
+    ARRAY[:p_low, :p_mid, :p_high]::bigint[],
+    ARRAY['2026-09-05T10:00:00Z', '2026-09-05T10:00:00Z', '2026-09-01T10:00:00Z']::timestamptz[],
+    ARRAY[910,920,930]::bigint[]) WITH ORDINALITY;
 
-SELECT is(count(*)::int, 3, 'set-based dest INSERT skips the FOREIGN mailbox id via the ownership join (R1)') FROM plain_out;
-SELECT is(message_id, :p_low::bigint,  'non-location INSERT ordinal 1 echoes first owned input') FROM plain_out WHERE ord = 1;
-SELECT is(message_id, :p_high::bigint, 'non-location INSERT ordinal 3 echoes the reversed-id input (kept its partition)') FROM plain_out WHERE ord = 3;
-SELECT is(count(*)::int, 0, 'non-location dest UIDs also allocate in input-ordinal order')
-FROM (SELECT imap_uid, lead(imap_uid) OVER (ORDER BY ord) AS nxt FROM plain_out) p
-WHERE nxt IS NOT NULL AND imap_uid >= nxt;
-SELECT is(count(*)::int, 0, 'the foreign message gained NO membership in our dest tag')
-FROM message_tags WHERE message_id = :p_foreign AND tag_id = :plain_tag;
+SELECT ok(count(*)=3 AND bool_and(ordinal=ordinality), 'one ordered row per ordinal') FROM plain_out;
+SELECT is(array_agg(source_id ORDER BY ordinal), ARRAY[:p_low,:p_mid,:p_high]::bigint[],
+          'COPY order follows source UIDs despite reversed message IDs') FROM plain_out;
+SELECT is(array_agg(destination_uid ORDER BY ordinal), ARRAY[3001,3002,3003]::bigint[],
+          'legacy destination advances past visible UIDs, allocating exactly once') FROM plain_out;
+SELECT is(count(*)::int, 3, 'each new locator and UID matches both message and membership')
+FROM plain_out o JOIN messages m ON (m.id,m.received_at)=(o.destination_id,o.destination_received_at)
+JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+WHERE m.mailbox_id=:mailbox_id AND mt.tag_id=:plain_tag AND mt.is_primary
+  AND m.id<>o.source_id AND m.received_at=o.source_received_at
+  AND m.imap_uid=o.destination_uid AND mt.imap_uid=o.destination_uid
+  AND o.source_uid=900+10*o.ordinal;
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,ARRAY[%s,%s]::bigint[],
+    ARRAY['2026-09-05T10:00:00Z','2026-09-05T10:00:00Z']::timestamptz[],ARRAY[910,5]::bigint[])$$,
+    :mailbox_id,:bsrc_tag,:plain_tag,:p_low,:p_foreign),
+    'BZ021', 'IMAP COPY source unavailable', 'a foreign locator aborts the entire selection');
+SELECT is(count(*)::int, 4, 'failed batch left no partial copy') FROM message_tags WHERE tag_id=:plain_tag;
 
--- Mutation-time duplicate rejection: the same statement again violates the
--- message_tags PRIMARY KEY (23505) — no separate EXISTS read.
-SELECT throws_ok(
-    format('WITH input AS (SELECT u.mid, u.rat, u.ord FROM unnest(ARRAY[%s::bigint], ARRAY[''2026-09-05T10:00:00Z''::timestamptz]) WITH ORDINALITY AS u(mid, rat, ord)) , inserted AS (INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary) SELECT i.mid, i.rat, %s, ''imap'', TRUE FROM input i JOIN messages m ON m.id = i.mid AND m.received_at = i.rat WHERE m.mailbox_id = %s ORDER BY i.ord RETURNING message_id, received_at, imap_uid) SELECT 1 FROM inserted',
-           :p_low, :plain_tag, :mailbox_id),
-    '23505', NULL, 'duplicate COPY rejected at mutation time by the primary key');
+-- Reverse the modes. The visible source UID is 3000, not membership UID 1.
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],
+    ARRAY['2026-09-05T10:00:00Z']::timestamptz[],ARRAY[1]::bigint[])$$,
+    :mailbox_id,:plain_tag,:bsrc_tag,:legacy_id),
+    'BZ021', 'Stale IMAP COPY source UID', 'legacy source rejects its inactive UID namespace');
+SELECT is((SELECT destination_uid FROM public.imap_batch_copy(:mailbox_id,:plain_tag,:bsrc_tag,
+    ARRAY[:legacy_id]::bigint[],ARRAY['2026-09-05T10:00:00Z']::timestamptz[],ARRAY[3000]::bigint[])),
+    931::bigint, 'legacy source copies to an independently allocated membership UID');
 
 -- ── 5. Allocator/ledger integrity after all batches. ──
 SELECT is((imap_membership_uid_readiness(:loc_tag) ->> 'ready')::boolean, true, 'dest tag stays readiness-clean after batched allocation');
