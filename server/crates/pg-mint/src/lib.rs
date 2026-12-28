@@ -3,6 +3,7 @@
 //! even when another workspace dependency enables the pg `mint` feature.
 #![forbid(unsafe_code)]
 
+pub mod erp_scope_mint;
 pub mod fixture_isolation;
 
 pub struct MintAuthority(());
