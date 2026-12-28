@@ -542,6 +542,10 @@ fn invalid_styles() -> LayoutError {
 }
 
 fn layout_styles(document: &Document) -> Result<Option<StyleCascade>, LayoutError> {
+    // Only synthetic documents lack a package. Document::open rejects empty input.
+    if document.original.is_empty() {
+        return Ok(None);
+    }
     // The style-aware inspection shares the document's actual decompression
     // budget across the body, metadata and optional style sheet.
     let parts = package::inspect(
@@ -923,6 +927,21 @@ mod tests {
             zip.write_all(part.as_bytes()).expect("write part");
         }
         Document::open(&zip.finish().expect("package").into_inner()).expect("open DOCX")
+    }
+
+    #[test]
+    fn layout_styles_accepts_absent_package_but_rejects_malformed_bytes() {
+        assert!(Document::open(&[]).is_err());
+        let xml = format!("<w:document xmlns:w='{WML_NS}'><w:body><w:p/></w:body></w:document>");
+        let mut doc = body_document(&xml, "");
+        doc.original.clear();
+        assert!(matches!(layout_styles(&doc), Ok(None)));
+
+        doc.original.push(0);
+        assert!(matches!(
+            layout_styles(&doc),
+            Err(LayoutError::InvalidConfig { .. })
+        ));
     }
 
     #[test]
