@@ -45,10 +45,61 @@ fn items(list: &mut Value) -> Result<&mut Vec<Value>, BoxError> {
         .ok_or_else(|| "expected database row array".into())
 }
 
+// A changing occurrence runs as the worker-owned SECURITY DEFINER. Its
+// triggers journal the master's EXDATE update, any detached row change,
+// then the calendar bump. Journal defaults share the validated SQL now().
+pub(super) fn occurrence_journal(
+    expected: &mut Value,
+    mailbox: i64,
+    master: i64,
+    uid: &str,
+    stamp: &Value,
+    detached: Option<(i64, &str)>,
+) -> Result<(), BoxError> {
+    let mut changes = vec![("CalendarEvent", master, "updated")];
+    if let Some((id, op)) = detached {
+        changes.push(("CalendarEvent", id, op));
+    }
+    changes.push(("Calendar", CAL, "updated"));
+    for (datatype, entity, op) in changes {
+        let counters = items(&mut expected["states"])?;
+        let key = |row: &Value| row["mailbox_id"] == mailbox && row["datatype"] == datatype;
+        // On creation the invoker's master insert can leave the first
+        // CalendarEvent counter for bump_entity_state to initialize.
+        if datatype == "CalendarEvent"
+            && matches!(detached, Some((_, "created")))
+            && !counters.iter().any(key)
+        {
+            counters.push(json!({"mailbox_id":mailbox, "datatype":datatype, "seq":0}));
+            counters.sort_by_key(|row| (row["mailbox_id"].as_i64(), row["datatype"].to_string()));
+        }
+        let counter = counters
+            .iter_mut()
+            .find(|row| key(row))
+            .ok_or_else(|| format!("missing seeded {datatype} counter"))?;
+        let seq = increment(&mut counter["seq"])?;
+        let event = datatype == "CalendarEvent";
+        items(&mut expected["journal"])?.push(json!({
+            "mailbox_id":mailbox, "datatype":datatype, "state_seq":seq,
+            "entity_id":entity, "op":op, "created_at":stamp,
+            "collection_id":event.then_some(CAL), "resource_uid":event.then_some(uid),
+            "imap_uid":null
+        }));
+    }
+    items(&mut expected["journal"])?.sort_by_key(|row| {
+        (
+            row["mailbox_id"].as_i64(),
+            row["datatype"].to_string(),
+            row["state_seq"].as_i64(),
+            row["entity_id"].as_i64(),
+        )
+    });
+    Ok(())
+}
+
 impl Call<'_> {
-    /// Event commands run in user scope. The mailbox-scoped journal skips
-    /// those deltas under journal_op. The calendar counter and wakes still
-    /// change, and the comparison includes every prior journal row.
+    /// Master commands and occurrence changes both advance the calendar
+    /// counter and wake subscribers. Only the latter also journal here.
     fn changed(
         &self,
         state: &mut Value,
@@ -156,9 +207,18 @@ impl Call<'_> {
             event["updated_at"] = self.window.stamp(&new["updated_at"])?;
             event["exdate"] = json!([instant]);
             self.changed(state, delta, ex_id, "event_updated")?;
+            occurrence_journal(
+                state,
+                self.a.mailbox,
+                id,
+                uid,
+                &stamp,
+                Some((ex_id, "created")),
+            )?;
             if self.label == "recurring" {
                 event["exdate"] = json!([instant, "2100-01-04T10:00:00+00:00"]);
                 self.changed(state, delta, id, "event_destroyed")?;
+                occurrence_journal(state, self.a.mailbox, id, uid, &stamp, None)?;
             }
             items(&mut state["events"])?.extend([event, exception]);
         } else {
