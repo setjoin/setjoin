@@ -68,7 +68,7 @@ impl<'a> ExchangeSidecarAdmin<'a> {
             || user.is_guest()
             || user.impersonator().is_some()
             || user.agent_grant_id().is_some()
-            || now_utc.as_second() < 0
+            || now_utc < Timestamp::UNIX_EPOCH
         {
             return Err(Denial::Forbidden);
         }
@@ -123,7 +123,20 @@ impl<'a> ExchangeSidecarAdmin<'a> {
         expires_utc: Timestamp,
         inventory: &dyn ReleaseInventory,
     ) -> Result<(), Denial> {
-        check_review(
+        let reviewer = self
+            .admin
+            .require_any_permission(&APPS_MANAGE)
+            .ok()
+            .map(|proof| Reviewer {
+                actor_id: proof.actor().get(),
+                generation: proof.generation().0,
+                domain: proof.enforced_domain_scope(),
+                unconfined: self.admin.is_unconfined(),
+                global: self.admin.global_any(&APPS_MANAGE),
+                role_count: self.admin.role_group_ids().len(),
+            });
+        authorize_review(
+            reviewer,
             self.sidecars,
             self.target,
             self.now_utc,
@@ -131,20 +144,6 @@ impl<'a> ExchangeSidecarAdmin<'a> {
             valid_from_utc,
             expires_utc,
         )?;
-        let proof = self
-            .admin
-            .require_any_permission(&APPS_MANAGE)
-            .map_err(|_| Denial::Forbidden)?;
-        let domain = proof.enforced_domain_scope();
-        if proof.actor().get() != approval.actor_id
-            || proof.generation().0 != approval.generation
-            || domain.is_some_and(|id| id != self.target.tenant_id)
-            || !self.admin.is_unconfined()
-            || !(self.admin.global_any(&APPS_MANAGE)
-                || (domain.is_some() && self.admin.role_group_ids().len() == 1))
-        {
-            return Err(Denial::Forbidden);
-        }
         let artifact = inventory
             .approved(self.target.tenant_id, approval.pin.app_id)
             .ok_or(Denial::Unqualified)?;
@@ -501,6 +500,37 @@ impl JournalRule {
     }
 }
 
+// Only a live apps.manage proof supplies these facts. Deny before inspecting the app ID.
+struct Reviewer {
+    actor_id: i64,
+    generation: u64,
+    domain: Option<i64>,
+    unconfined: bool,
+    global: bool,
+    role_count: usize,
+}
+
+fn authorize_review(
+    reviewer: Option<Reviewer>,
+    gate: AdmissionGate,
+    target: Scope,
+    now_utc: Timestamp,
+    approval: &Approval<'_>,
+    valid_from_utc: Timestamp,
+    expires_utc: Timestamp,
+) -> Result<(), Denial> {
+    let reviewer = reviewer.ok_or(Denial::Forbidden)?;
+    if reviewer.actor_id != approval.actor_id
+        || reviewer.generation != approval.generation
+        || reviewer.domain.is_some_and(|id| id != target.tenant_id)
+        || !reviewer.unconfined
+        || !(reviewer.global || (reviewer.domain.is_some() && reviewer.role_count == 1))
+    {
+        return Err(Denial::Forbidden);
+    }
+    check_review(gate, target, now_utc, approval, valid_from_utc, expires_utc)
+}
+
 fn check_review(
     gate: AdmissionGate,
     target: Scope,
@@ -509,6 +539,14 @@ fn check_review(
     valid_from_utc: Timestamp,
     expires_utc: Timestamp,
 ) -> Result<(), Denial> {
+    // Compare full timestamps so the last fractional second before 1970 is rejected too.
+    if now_utc < Timestamp::UNIX_EPOCH
+        || valid_from_utc < Timestamp::UNIX_EPOCH
+        || expires_utc < Timestamp::UNIX_EPOCH
+        || valid_from_utc >= expires_utc
+    {
+        return Err(Denial::Forbidden);
+    }
     if gate != AdmissionGate::Review {
         return Err(Denial::Disabled);
     }
@@ -1164,6 +1202,84 @@ mod tests {
             generation: 5,
             revoked: false,
             pin: PIN,
+        }
+    }
+
+    #[test]
+    fn unauthorized_reviewers_cannot_distinguish_unknown_apps() {
+        const REVIEWER: Reviewer = Reviewer {
+            actor_id: 4,
+            generation: 5,
+            domain: Some(TARGET.tenant_id),
+            unconfined: true,
+            global: false,
+            role_count: 1,
+        };
+        for app_id in [PIN.app_id, "unknown", ""] {
+            let mut request = approval();
+            request.pin.app_id = app_id;
+            let review = |reviewer| {
+                authorize_review(
+                    reviewer,
+                    AdmissionGate::Review,
+                    TARGET,
+                    utc(55),
+                    &request,
+                    utc(50),
+                    utc(60),
+                )
+            };
+            assert_eq!(review(None), Err(Denial::Forbidden));
+            for denied in [
+                Reviewer {
+                    actor_id: 9,
+                    ..REVIEWER
+                },
+                Reviewer {
+                    generation: 6,
+                    ..REVIEWER
+                },
+                Reviewer {
+                    domain: Some(9),
+                    global: true,
+                    ..REVIEWER
+                },
+                Reviewer {
+                    unconfined: false,
+                    ..REVIEWER
+                },
+                Reviewer {
+                    role_count: 2,
+                    ..REVIEWER
+                },
+            ] {
+                assert_eq!(review(Some(denied)), Err(Denial::Forbidden));
+            }
+            let expected = if app_id == PIN.app_id {
+                Ok(())
+            } else {
+                Err(Denial::Unqualified)
+            };
+            assert_eq!(review(Some(REVIEWER)), expected);
+        }
+    }
+
+    #[test]
+    fn sidecar_review_rejects_pre_epoch_times_and_empty_or_inverted_windows() {
+        let check = |now, start, end| {
+            check_review(AdmissionGate::Review, TARGET, now, &approval(), start, end)
+        };
+        assert_eq!(check(utc(0), utc(0), utc(1)), Ok(()));
+        for (now, start, end) in [
+            (utc(-1), utc(-2), utc(1)),
+            (utc(0), utc(-1), utc(1)),
+            (utc(0), Timestamp::new(0, -1).unwrap(), utc(1)),
+            (utc(0), utc(0), utc(-1)),
+            (utc(-2), utc(-3), utc(-1)),
+            (utc(50), utc(50), utc(50)),
+            (utc(55), utc(60), utc(50)),
+        ] {
+            assert_eq!(check(now, start, end), Err(Denial::Forbidden));
         }
     }
 
