@@ -1,6 +1,5 @@
-//! Per-command reducer authority. Every publishing statement rechecks the
-//! verified actor's current collection owner. Recurrence calls stay independent
-//! best-effort transactions. Uncertain commits never claim success.
+//! Publish a PUT's master and occurrences in one user transaction. Every
+//! reducer call rechecks collection ownership. Uncertain commits never claim success.
 use super::super::{random_operation, Body, RequestContext};
 use super::{read_body, reply, MOUNT};
 use hyper::{Request, Response};
@@ -8,8 +7,8 @@ use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_http_wire::response::request_id;
 use setjoin_http_wire::response::status_problem;
-use setjoin_pg::CommandOutcome;
-use std::collections::{HashMap, HashSet};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
+use std::collections::BTreeMap;
 
 fn timestamp(unix: Option<i64>) -> String {
     jiff::Timestamp::from_second(unix.unwrap_or(-62_135_596_800))
@@ -46,6 +45,104 @@ fn object(event: &setjoin_calendar_format::Event) -> Value {
     }
     obj
 }
+
+fn occurrence_patches(
+    master: &setjoin_calendar_format::Event,
+    objects: &[setjoin_calendar_format::Event],
+) -> BTreeMap<i64, Value> {
+    let mut patches = BTreeMap::new();
+    if master.rrule.is_empty() {
+        return patches;
+    }
+    for &instant in &master.exdates {
+        patches.insert(instant, json!({"excluded": true}));
+    }
+    // A detached instance takes precedence over its backing EXDATE.
+    for event in objects {
+        if let Some(instant) = event.recurrence_id {
+            patches.insert(
+                instant,
+                json!({
+                    "title": event.title,
+                    "description": event.description,
+                    "location": event.location,
+                    "start": timestamp(event.start),
+                    "end": timestamp(event.end),
+                    "isAllDay": event.all_day,
+                }),
+            );
+        }
+    }
+    patches
+}
+
+fn covers(patches: &BTreeMap<i64, Value>, instant: jiff::Timestamp) -> bool {
+    instant.subsec_nanosecond() == 0 && patches.contains_key(&instant.as_second())
+}
+
+fn retains_exdates(
+    master: &Value,
+    patches: &BTreeMap<i64, Value>,
+) -> Result<bool, StatementFailure> {
+    match master.get("exdate") {
+        Some(Value::Null) => Ok(true),
+        Some(Value::Array(dates)) => {
+            for date in dates {
+                let (_, _, instant) = date
+                    .as_str()
+                    .and_then(setjoin_contracts::go_time::parse_rfc3339_jiff)
+                    .ok_or_else(crate::invalid)?;
+                if !covers(patches, instant) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Err(crate::invalid()),
+    }
+}
+
+fn one_result(rows: &[Row]) -> Result<Value, StatementFailure> {
+    let [row] = rows else {
+        return Err(crate::invalid());
+    };
+    let raw: &str = row.try_get(0).map_err(|_| crate::invalid())?;
+    serde_json::from_str(raw).map_err(|_| crate::invalid())
+}
+
+fn master_id(result: &Value, existing: Option<i64>) -> Result<i64, StatementFailure> {
+    let id = if let Some(id) = existing {
+        (result["updated"] == json!([id]) && result["notUpdated"] == json!({})).then_some(id)
+    } else {
+        result["created"]["k1"]
+            .as_str()
+            .and_then(|id| id.parse::<i64>().ok())
+            .filter(|_| result["notCreated"] == json!({}))
+    };
+    id.filter(|id| *id > 0).ok_or_else(crate::invalid)
+}
+
+fn check_occurrence(result: &Value) -> Result<(), StatementFailure> {
+    // Both a no-op and a change acknowledge this scope. A successful SQL
+    // statement alone can also carry invalidArguments or an ignored patch.
+    if result["ok"].as_bool() != Some(true)
+        || result["scope"] != "this"
+        || result.get("type").is_some()
+        || result.get("ignored").is_some()
+        || result["eventId"]
+            .as_str()
+            .and_then(|id| id.parse::<i64>().ok())
+            .is_none_or(|id| id <= 0)
+        || result["newState"]
+            .as_str()
+            .and_then(|state| state.parse::<i64>().ok())
+            .is_none_or(|state| state < 0)
+    {
+        return Err(crate::invalid());
+    }
+    Ok(())
+}
+
 pub(super) async fn put(
     tx: &TxFactory,
     user: &UserPrincipal,
@@ -93,7 +190,9 @@ pub(super) async fn put(
             id,
         );
     }
-    let event = &objects[0];
+    let Some(event) = objects.iter().find(|event| event.recurrence_id.is_none()) else {
+        return reply(400, String::new(), None, c.scheme, id);
+    };
     if let Err(msg) = setjoin_calendar_format::validate_rrule(&event.rrule) {
         let escaped = super::xml::escape(&msg);
         let body = format!(
@@ -107,8 +206,14 @@ pub(super) async fn put(
             id,
         );
     }
-    if event.uid != uid {
+    if objects
+        .iter()
+        .any(|item| item.uid != uid || item.component != event.component)
+    {
         return reply(403, String::new(), None, c.scheme, id);
+    }
+    if event.rrule.is_empty() && objects.iter().any(|item| item.recurrence_id.is_some()) {
+        return reply(400, String::new(), None, c.scheme, id);
     }
     let Ok(existing) = crate::dav::event(tx, user, calendar, uid).await else {
         return write_failed(&r, &c, id);
@@ -136,89 +241,109 @@ pub(super) async fn put(
     let Some(operation) = random_operation() else {
         return status_problem(503, "service unavailable", c.scheme, &id);
     };
-    // A failed occurrence lookup must not leave a changed series master.
-    let overrides = if existing.is_some() && !event.rrule.is_empty() {
-        let Ok(overrides) = crate::dav::overrides(tx, user, calendar, uid).await else {
-            return write_failed(&r, &c, id);
-        };
-        overrides
-    } else {
-        vec![]
-    };
+    let patches = occurrence_patches(event, &objects);
     let mut value = object(event);
-    let outcome = if let Some(existing) = &existing {
+    let (existing_id, payload) = if let Some(existing) = &existing {
         let Some(event_id) = existing["id"].as_i64() else {
             return write_failed(&r, &c, id);
         };
-        let payload = json!({event_id.to_string():value}).to_string();
-        crate::dav::update(tx, user, calendar, event_id, &payload, operation).await
+        if !event.rrule.is_empty() || existing["rrule"].as_str().is_some_and(|s| !s.is_empty()) {
+            let Ok(overrides) = crate::dav::overrides(tx, user, calendar, uid).await else {
+                return write_failed(&r, &c, id);
+            };
+            let Ok(retained) = retains_exdates(existing, &patches) else {
+                return write_failed(&r, &c, id);
+            };
+            // The "this" reducer only adds EXDATEs. Until it can remove one
+            // and its override together, reject a restore without cancelling it.
+            if !retained
+                || overrides
+                    .iter()
+                    .any(|ov| !covers(&patches, ov.recurrence_id))
+            {
+                return reply(409, String::new(), None, c.scheme, id);
+            }
+        }
+        (
+            Some(event_id),
+            json!({event_id.to_string(): value}).to_string(),
+        )
     } else {
         value["calendarId"] = json!(calendar);
-        crate::dav::create(
-            tx,
-            user,
-            email,
-            calendar,
-            &json!({"k1":value}).to_string(),
-            operation,
-        )
-        .await
+        (None, json!({"k1": value}).to_string())
     };
-    let crate::dav::SavedEvent {
-        id: master,
-        mut etag,
-    } = match outcome {
-        CommandOutcome::Committed(Some(saved)) => saved,
-        CommandOutcome::Committed(None) => return write_failed(&r, &c, id),
+
+    let actor = user.user().get();
+    let env = crate::user_envelope(
+        user,
+        setjoin_contracts::ids::OperationId(operation),
+        &format!("put:{calendar}:{text}"),
+    );
+    let outcome = tx
+        .run_user_write(user, &env, crate::deadline(), async |tx| {
+            let rows = if let Some(event_id) = existing_id {
+                tx.query_contract(
+                    &crate::sql::DAV_UPDATE,
+                    &[&actor, &calendar, &event_id, &payload],
+                )
+                .await?
+            } else {
+                tx.query_contract(
+                    &crate::sql::DAV_CREATE,
+                    &[&actor, &calendar, &email, &payload],
+                )
+                .await?
+            };
+            let master = master_id(&one_result(&rows)?, existing_id)?;
+            for (&instant, patch) in &patches {
+                let instant = timestamp(Some(instant));
+                let patch = patch.to_string();
+                let rows = tx
+                    .query_contract(
+                        &crate::sql::DAV_OCCURRENCE,
+                        &[&actor, &calendar, &master, &instant, &patch],
+                    )
+                    .await?;
+                check_occurrence(&one_result(&rows)?)?;
+            }
+
+            // Resolve the final version by the owned URI while the reducer's
+            // lock is held. Catch exclusions added since the preflight, too.
+            let rows = tx
+                .query_contract(&crate::sql::DAV_EVENT, &[&calendar, &uid, &actor])
+                .await?;
+            let saved = one_result(&rows)?;
+            if saved["id"].as_i64() != Some(master)
+                || saved["rrule"].as_str().unwrap_or_default() != event.rrule
+                || !retains_exdates(&saved, &patches)?
+            {
+                return Err(crate::invalid());
+            }
+            let etag = saved["etag"]
+                .as_str()
+                .filter(|tag| !tag.is_empty())
+                .ok_or_else(crate::invalid)?;
+            format!("\"{etag}\"")
+                .parse::<hyper::header::HeaderValue>()
+                .map_err(|_| crate::invalid())
+        })
+        .await;
+    let etag = match outcome {
+        CommandOutcome::Committed(etag) => etag,
         CommandOutcome::Unknown { .. } => return crate::http::unknown_outcome(c.scheme, &id),
+        CommandOutcome::RolledBack(Rejection::Statement(err))
+            if err.sqlstate.as_deref() == Some("BZ123") =>
+        {
+            return dav_xml_error(
+                400,
+                "valid-calendar-data",
+                "recurrence ID is outside the series",
+                &c,
+                id,
+            );
+        }
         CommandOutcome::RolledBack(_) => return write_failed(&r, &c, id),
     };
-    if !event.rrule.is_empty() {
-        let mut exceptions = HashMap::new();
-        for exception in objects.iter().skip(1) {
-            if let Some(instant) = exception.recurrence_id.filter(|v| *v != -62_135_596_800) {
-                exceptions.insert(instant, exception);
-            }
-        }
-        let exclusions: HashSet<i64> = event.exdates.iter().copied().collect();
-        let mut patches = vec![];
-        for ov in overrides {
-            let instant = ov.recurrence_id.as_second();
-            if !exceptions.contains_key(&instant) && !exclusions.contains(&instant) {
-                patches.push((instant, json!({"excluded":true})));
-            }
-        }
-        for (&instant, exception) in &exceptions {
-            patches.push((instant,json!({"title":exception.title,"description":exception.description,"location":exception.location,"start":timestamp(exception.start),"end":timestamp(exception.end),"isAllDay":exception.all_day})));
-        }
-        for &instant in &exclusions {
-            if !exceptions.contains_key(&instant) {
-                patches.push((instant, json!({"excluded":true})));
-            }
-        }
-        for (instant, patch) in patches {
-            let Some(operation) = random_operation() else {
-                return status_problem(503, "service unavailable", c.scheme, &id);
-            };
-            match crate::dav::occurrence(
-                tx,
-                user,
-                calendar,
-                master,
-                &timestamp(Some(instant)),
-                &patch.to_string(),
-                operation,
-            )
-            .await
-            {
-                CommandOutcome::Committed(version) => etag = version,
-                CommandOutcome::RolledBack(_) => {}
-                CommandOutcome::Unknown { .. } => {
-                    return crate::http::unknown_outcome(c.scheme, &id);
-                }
-            }
-        }
-    }
     let mut response = reply(
         if existing.is_some() { 204 } else { 201 },
         String::new(),
@@ -226,9 +351,7 @@ pub(super) async fn put(
         c.scheme,
         id,
     );
-    if let Ok(value) = format!("\"{etag}\"").parse() {
-        response.headers_mut().insert("etag", value);
-    }
+    response.headers_mut().insert("etag", etag);
     response
 }
 
@@ -495,5 +618,71 @@ pub(super) async fn mkcalendar(
             &c,
             id,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_move_or_cancellation_is_not_a_delete_patch() {
+        let mut master = setjoin_calendar_format::Event {
+            rrule: "FREQ=WEEKLY;COUNT=3".into(),
+            ..Default::default()
+        };
+        let second = 7 * 86_400;
+        let stored = json!({"exdate": ["1970-01-08T01:00:00+01:00"]});
+        let replacement = occurrence_patches(&master, &[]);
+        assert!(replacement.is_empty());
+        assert_eq!(retains_exdates(&stored, &replacement), Ok(false));
+
+        master.exdates.push(second);
+        let cancellation = occurrence_patches(&master, &[]);
+        assert_eq!(cancellation[&second], json!({"excluded": true}));
+        assert_eq!(retains_exdates(&stored, &cancellation), Ok(true));
+
+        let moved = setjoin_calendar_format::Event {
+            recurrence_id: Some(second),
+            start: Some(second + 3600),
+            end: Some(second + 7200),
+            ..Default::default()
+        };
+        let patches = occurrence_patches(&master, &[moved]);
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[&second]["start"], "1970-01-08T01:00:00Z");
+        assert!(patches[&second].get("excluded").is_none());
+        assert_eq!(retains_exdates(&stored, &patches), Ok(true));
+        assert!(retains_exdates(&json!({"exdate": ["infinity"]}), &patches).is_err());
+    }
+
+    #[test]
+    fn master_requires_the_requested_item_and_no_rejections() {
+        let created = json!({"created": {"k1": "42"}, "notCreated": {}});
+        assert_eq!(master_id(&created, None), Ok(42));
+        assert!(master_id(&created, Some(42)).is_err());
+        let mut updated = json!({"updated": [42], "notUpdated": {}});
+        assert_eq!(master_id(&updated, Some(42)), Ok(42));
+        assert!(master_id(&updated, Some(43)).is_err());
+        updated["notUpdated"] = json!({"42": {"type": "invalidArguments"}});
+        assert!(master_id(&updated, Some(42)).is_err());
+    }
+
+    #[test]
+    fn occurrence_rejects_refusals_and_incomplete_acknowledgements() {
+        let accepted = json!({"ok": true, "scope": "this", "eventId": "42", "newState": "3"});
+        assert!(check_occurrence(&accepted).is_ok());
+        for rejected in [
+            json!({"type": "invalidArguments", "description": "Invalid occurrence timing"}),
+            json!({"ignored": true, "reason": "stale_sequence"}),
+            json!({"ok": true, "scope": "series", "eventId": "42", "newState": "3"}),
+            json!({"ok": true, "scope": "this", "eventId": "0", "newState": "3"}),
+            json!({"ok": true, "scope": "this", "eventId": "42"}),
+            json!({"ok": true, "scope": "this", "eventId": "42", "newState": "3", "type": "invalidArguments"}),
+            Value::Null,
+        ] {
+            assert!(check_occurrence(&rejected).is_err());
+        }
+        assert!(one_result(&[]).is_err());
     }
 }
