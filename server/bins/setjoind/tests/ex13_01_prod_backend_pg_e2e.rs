@@ -247,11 +247,38 @@ async fn account_binding(
     let fault = reply.text().await?;
     assert!(fault.contains("<s:Fault>"));
     assert!(fault.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
-    denied(
-        api.discover(&b.email).bearer_auth(&a.token),
-        StatusCode::NOT_FOUND,
-    )
-    .await?;
+    // SOAP reports per-user errors, while JSON hides the target with 404.
+    // A case-only local-part mismatch must look like the foreign mailbox.
+    let (local, domain) = a.email.split_once('@').ok_or("invalid fixture address")?;
+    let wrong_case = format!("{}@{domain}", local.to_ascii_uppercase());
+    assert_ne!(wrong_case, a.email);
+    for target in [&b.email, &wrong_case] {
+        let reply = api.discover(target).bearer_auth(&a.token).send().await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["x-request-id"], "ex13-01");
+        assert_eq!(reply.headers()["content-type"], "text/xml; charset=utf-8");
+        assert!(!reply.headers().contains_key("www-authenticate"));
+        let body = reply.text().await?;
+        assert!(body.contains(
+            "<UserResponses><UserResponse><ErrorCode>InvalidUser</ErrorCode>\
+             <ErrorMessage>The e-mail address cannot be found.</ErrorMessage>\
+             <UserSettingErrors/><UserSettings/></UserResponse></UserResponses>"
+        ));
+        assert!(
+            !body.contains('@')
+                && !body.contains("<Value>")
+                && !body.contains("mail.exchange.test")
+        );
+        denied(
+            api.client
+                .get(format!("{}/autodiscover/autodiscover.json", api.base))
+                .query(&[("Email", target.as_str()), ("Protocol", "EWS")])
+                .header("x-request-id", "ex13-01")
+                .bearer_auth(&a.token),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+    }
     denied(
         api.folders(&a).header("x-anchormailbox", &b.email),
         StatusCode::FORBIDDEN,

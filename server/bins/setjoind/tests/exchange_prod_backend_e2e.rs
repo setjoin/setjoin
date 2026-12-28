@@ -731,8 +731,9 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
     options.exchange_host_provider = Some(Arc::new(AuthAuthorityProtocolHost::new(None)));
     assert!(matches!(
         ExchangeRuntimeBoot::prepare(&mut options, Some(&frontend), None),
-        Err(reason) if reason.contains("production Exchange backend")
+        Err(reason) if reason.contains("header-only provider")
     ));
+    assert!(options.exchange_host_provider.is_some());
     options.exchange_host_provider = None;
     assert_eq!(
         options.activated.https.as_ref().unwrap().local_addr()?,
