@@ -263,3 +263,6 @@ mailbox_quota_overrides	COVERED	ex13_20_21_recoverable_quotas_pst.pg	admin sets 
 message_tracking_events	COVERED	ex13_20_21_recoverable_quotas_pst.pg	owner sees each recipient history exactly once	V029 verifies authorized operations under FORCE RLS.
 pst_import_batches	COVERED	ex13_20_21_recoverable_quotas_pst.pg	resume immutable PST manifest	V029 verifies authorized operations under FORCE RLS.
 pst_import_items	COVERED	ex13_20_21_recoverable_quotas_pst.pg	owner reconciles imported and quarantined PST items	V029 verifies authorized operations under FORCE RLS.
+erp_tenant_settings	COVERED	erp_m0_company_tx_rls.pg	only active tenant settings visible	V030 admits active members of enabled tenants.
+erp_companies	COVERED	erp_m0_company_tx_rls.pg	dual admin sees only A	V030 admits the selected company after creation.
+erp_company_memberships	COVERED	erp_m0_company_tx_rls.pg	admin grants A read role	V030 admits company admin grants through the reducer.

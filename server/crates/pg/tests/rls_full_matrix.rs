@@ -343,6 +343,8 @@ enum GucMode {
     /// Policy keys on `app.current_user_id`: swapped `(USER_B, MAILBOX_A)` MUST deny;
     /// `(USER_A, MAILBOX_B)` sees Tenant A's row.
     UserOnly,
+    /// ERP requires an authenticated user in a live tenant and company.
+    CompanyTx,
     /// Policy requires BOTH `app.current_mailbox_id = MAILBOX_A` AND `app.current_user_id = USER_A`
     /// (e.g. `migration_checkpoints` and `migration_source_instances`):
     /// BOTH swapped pairs `(USER_A, MAILBOX_B)` and `(USER_B, MAILBOX_A)` MUST deny.
@@ -764,6 +766,23 @@ const PROBES: &[TableProbe] = &[
         where_a: "tenant_id = 900001 AND mailbox_id = 920001 AND user_id = 910001",
         update_set: "generation = generation + 1",
         insert_a_sql: "INSERT INTO address_book_policy_assignments (tenant_id,mailbox_id,user_id,policy_id) VALUES (900001,920002,910002,28)",
+    },
+    TableProbe {
+        table: "erp_company_memberships",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::CompanyTx,
+        seed_sql: r#"
+            INSERT INTO erp_tenant_settings (tenant_id,erp_enabled) VALUES (900001,true);
+            INSERT INTO erp_companies (tenant_id,company_id,code,name,currency_code)
+              VALUES (900001,9300301,'matrix-a','Matrix A','CNY'),
+                     (900001,9300302,'matrix-b','Matrix B','CNY');
+            INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+              VALUES (900001,9300301,910001,'viewer',910002),
+                     (900001,9300302,910001,'sales',910002);
+        "#,
+        where_a: "tenant_id=900001 AND company_id=9300301 AND user_id=910001",
+        update_set: "role_key='company_admin'",
+        insert_a_sql: "INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by) VALUES (900001,9300301,910001,'company_admin',910002)",
     },
     TableProbe {
         table: "mailbox_quota_overrides",
@@ -2943,6 +2962,9 @@ async fn cleanup_fixtures(owner: &Client) {
         }
     }
     for stmt in [
+        "DELETE FROM public.erp_company_memberships WHERE tenant_id=900001 AND company_id=9300302 AND user_id=910001",
+        "DELETE FROM public.erp_companies WHERE tenant_id=900001 AND company_id IN (9300301,9300302)",
+        "DELETE FROM public.erp_tenant_settings WHERE tenant_id=900001",
         "DELETE FROM public.notify_intents WHERE channel = 'exchange:900001'",
         "DELETE FROM public.tenant_quota_defaults WHERE tenant_id = 900001",
         "DELETE FROM public.journaling_rules WHERE tenant_id = 900001 AND rule_id = 28",
@@ -3066,6 +3088,12 @@ async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
             }
             _ => {}
         }
+    }
+    for table in ["erp_tenant_settings", "erp_companies"] {
+        let spec = tables_obj[table].as_obj().expect("ERP table");
+        assert_eq!(spec["security_class"].as_str(), Some("org_global"));
+        assert_eq!(spec["rls_posture"].as_str(), Some("enforced"));
+        assert_eq!(spec["tenant_column"].as_str(), Some("tenant_id"));
     }
     for (table, _) in PRIVATE_EXCHANGE_TABLES {
         let spec = tables_obj[table].as_obj().expect("Exchange table");
@@ -3440,6 +3468,40 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
 
         // (2) Swapped-GUC / Divergent-ID proof (USER_A != MAILBOX_A, USER_B != MAILBOX_B).
         match probe.guc_mode {
+            GucMode::CompanyTx => {
+                set_scope(app, Some(USER_A), Some(MAILBOX_B)).await;
+                let tables = ["erp_tenant_settings", "erp_companies", probe.table];
+                for table in tables {
+                    assert_eq!(select_count_in_tx(app, table, "tenant_id=900001").await, 0);
+                }
+                app.batch_execute("SELECT erp_company_tx_enter(900001,9300301)")
+                    .await
+                    .expect("enter ERP company A");
+                for table in tables {
+                    assert_eq!(select_count_in_tx(app, table, "tenant_id=900001").await, 1);
+                }
+                assert_eq!(select_count_in_tx(app, probe.table, probe.where_a).await, 1);
+                assert_update_denied(app, probe, "ERP member").await;
+                assert_delete_denied(app, probe, "ERP member").await;
+                assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, "ERP member")
+                    .await;
+                rollback_tx(app).await;
+                set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
+                app.batch_execute("SELECT erp_company_tx_enter(900001,9300302)")
+                    .await
+                    .expect("enter ERP company B");
+                for table in ["erp_companies", probe.table] {
+                    assert_eq!(
+                        select_count_in_tx(app, table, "company_id=9300301").await,
+                        0
+                    );
+                    assert_eq!(
+                        select_count_in_tx(app, table, "company_id=9300302").await,
+                        1
+                    );
+                }
+                rollback_tx(app).await;
+            }
             GucMode::MailboxOnly => {
                 // (USER_A, MAILBOX_B): matching user_id must NOT unlock mailbox_scoped table!
                 set_scope(app, Some(USER_A), Some(MAILBOX_B)).await;

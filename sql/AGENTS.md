@@ -4,6 +4,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 
 ## DOX sections
 
+- [ERP CompanyTx V030](DOX.md#erp-companytx-v030) covers default-OFF tenant settings, company isolation and revocation. Run [pgTAP](tests/erp_m0_company_tx_rls.pg) after provisioning and [the guard](../scripts/guards/check-erp-company-tx-sql.sh) with `--self-test`.
 - [Exchange retention, quotas and PST import V029](DOX.md#exchange-retention-quotas-and-pst-import-v029) covers holds, mailbox quotas and import checkpoints.
 - [Exchange policies V028](DOX.md#exchange-routing-address-books-and-journaling-v028) covers accepted domains, address book assignments and journal failure evidence.
 - [V017 delegated send](DOX.md#delegated-send-v017) covers grant identity, delivery, approval, scheduled handoff, cancellation, RLS and PG17 checks.
