@@ -75,6 +75,7 @@
     "starttls_reply": "",
     "tls_final": false,
     "name": "unwrap-edge-binary-plain",
+    "extensions": ["8BITMIME"],
     "sql": "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\nINSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) VALUES (9350001,9348021,9350021,'thread-smtp3','\u003coutbound@smtp3.test\u003e',now(),'Outbound','sender@smtp3.test','fixture');\nINSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk,forward_unwrap_links) VALUES (9350011,'\u003coutbound@smtp3.test\u003e','sender@smtp3.test',ARRAY['one@dest.test'],'blobs/forward-raw',0,9348021,9350001,true);",
     "mx": {
       "dest.test": [
@@ -107,6 +108,7 @@
     "starttls_reply": "",
     "tls_final": false,
     "name": "unwrap-edge-binary-unknown",
+    "extensions": ["SMTPUTF8"],
     "sql": "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\nINSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) VALUES (9350001,9348021,9350021,'thread-smtp3','\u003coutbound@smtp3.test\u003e',now(),'Outbound','sender@smtp3.test','fixture');\nINSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk,forward_unwrap_links) VALUES (9350011,'\u003coutbound@smtp3.test\u003e','sender@smtp3.test',ARRAY['one@dest.test'],'blobs/forward-raw',0,9348021,9350001,true);",
     "mx": {
       "dest.test": [

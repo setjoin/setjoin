@@ -31,7 +31,7 @@ use setjoin_pg::WorkerPool;
 use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{watch, Mutex},
     task::JoinSet,
@@ -466,6 +466,17 @@ async fn serve_mta(
     let mut io = BufReader::new(Box::new(socket) as BoxStream);
     let mut commands = vec![];
     let mut data = vec![];
+    let mut extensions = String::new();
+    if let Some(offered) = case.get("extensions") {
+        for keyword in offered.as_array().expect("peer EHLO extensions") {
+            let keyword = keyword.as_str().unwrap();
+            assert!(matches!(
+                keyword,
+                "8BITMIME" | "SMTPUTF8" | "CHUNKING" | "BINARYMIME"
+            ));
+            extensions.push_str(&format!("250-{keyword}\r\n"));
+        }
+    }
     let default = |key: &str, value: &str| {
         case[key]
             .as_str()
@@ -503,6 +514,7 @@ async fn serve_mta(
                 ready.await;
             }
             "250-fake\r\n".to_owned()
+                + &extensions
                 + if case["advertise_tls"] == true {
                     "250-STARTTLS\r\n"
                 } else {
@@ -535,6 +547,30 @@ async fn serve_mta(
                 .or_else(|| case["replies"][&host].as_str())
                 .unwrap_or("250 recipient ok")
                 .to_owned()
+        } else if let Some(chunk) = line.strip_prefix("BDAT ") {
+            // RFC 3030 has no intermediate 354. A dot line can occur in the
+            // payload, and there may be no newline after the last octet.
+            assert!(extensions.contains("250-CHUNKING\r\n"));
+            assert!(extensions.contains("250-BINARYMIME\r\n"));
+            let size: usize = chunk
+                .strip_suffix(" LAST")
+                .expect("one final chunk")
+                .parse()
+                .unwrap();
+            assert!(
+                size <= 1024 * 1024,
+                "unexpected fixture chunk length {size}"
+            );
+            let mut body = vec![0; size];
+            tokio::time::timeout(std::time::Duration::from_secs(5), io.read_exact(&mut body))
+                .await
+                .expect("incomplete BDAT payload")
+                .unwrap();
+            data.push(body);
+            if case["hang_at"] == "final" {
+                continue;
+            }
+            default("final_reply", "250 queued")
         } else if line == "DATA" {
             let reply = default("data_reply", "354 send body");
             io.write_all(format!("{reply}\r\n").as_bytes())

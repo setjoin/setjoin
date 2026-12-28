@@ -313,11 +313,46 @@ async fn forwarded_links_are_unwrapped_before_signing() {
 }
 #[tokio::test]
 async fn forwarded_binary_and_unknown_mime_contexts_preserve_bytes() {
-    preparation(
-        include_str!(
-            "../../../crates/protocols/smtp/oracle/outbound-preparation-edge-requests.json"
-        ),
-        6,
-    )
-    .await
+    preparation(FORWARD_EDGES, 6).await
+}
+
+const FORWARD_EDGES: &str =
+    include_str!("../../../crates/protocols/smtp/oracle/outbound-preparation-edge-requests.json");
+
+#[tokio::test]
+async fn forwarded_transfer_requires_matching_extensions() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+    let examples = outbound_oracle::cases(FORWARD_EDGES, 6);
+    let seed = |name: &str| examples.iter().find(|c| c["name"] == name).unwrap().clone();
+    let plain = seed("unwrap-edge-binary-plain");
+    let unknown = seed("unwrap-edge-binary-unknown");
+    // Keep the original protected link in both leaves. Only the plain text
+    // leaf may change. NUL, a dot line and an unterminated epilogue must all
+    // survive the binary handoff exactly.
+    let mut binary = plain.clone();
+    let object = &mut binary["blobs"]["blobs/forward-raw"];
+    let original = STANDARD.decode(object.as_str().unwrap()).unwrap();
+    let mut message = b"From: sender@smtp3.test\r\nContent-Type: multipart/mixed; boundary=part\r\n\r\n--part\r\n".to_vec();
+    message.extend_from_slice(&original);
+    message.extend_from_slice(
+        b"--part\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n\0\xff\r\n.\r\n",
+    );
+    message.extend_from_slice(&original);
+    message.extend_from_slice(b"--part--\r\nepilogue");
+    *object = json!(STANDARD.encode(message));
+    let mut variants = vec![];
+    for (source, name, offers) in [
+        (&plain, "unwrap-no-8bitmime", json!(["SMTPUTF8"])),
+        (&unknown, "unwrap-no-smtputf8", json!(["8BITMIME"])),
+        (&binary, "unwrap-no-chunking", json!(["BINARYMIME"])),
+        (&binary, "unwrap-no-binarymime", json!(["CHUNKING"])),
+        (&binary, "unwrap-bdat", json!(["CHUNKING", "BINARYMIME"])),
+    ] {
+        let mut case = source.clone();
+        case["name"] = json!(name);
+        case["extensions"] = offers;
+        variants.push(case);
+    }
+    preparation(&serde_json::to_string(&variants).unwrap(), 5).await;
 }

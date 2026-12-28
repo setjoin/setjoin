@@ -98,6 +98,23 @@ pub(super) async fn observe(owner: &Client, case: &Value) -> Value {
         .unwrap()
         .get(0);
     observed["settlements"] = json!(receipts);
+    if case["name"]
+        .as_str()
+        .is_some_and(|n| n.starts_with("unwrap-"))
+    {
+        // A refusal before MAIL has no wire body to compare. The exact
+        // original MIME or object key must still be available for retry.
+        let source: String = owner
+            .query_one(
+                "SELECT raw_ref FROM public.outbound_queue
+             WHERE id=9350011 AND mailbox_id=9348021 AND message_pk=9350001",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        observed["forward_source"] = Value::String(source);
+    }
     observed
 }
 
@@ -403,6 +420,12 @@ impl Plan {
     ) {
         wire::compare(name, wire, self.sessions);
         assert_eq!(objects, self.objects, "{name}: object-store I/O");
+        if name.starts_with("unwrap-") {
+            assert_eq!(
+                observed["forward_source"], self.prior["forward_source"],
+                "{name}: forwarding must preserve the queued source"
+            );
+        }
         if name == "future-backlog-alert" {
             assert_eq!(alerts.len(), 1);
             assert_eq!(
@@ -514,7 +537,39 @@ fn send(
     tls: bool,
 ) -> Receipt {
     let rcpt = format!("RCPT TO:<{address}>");
-    session.commands.push(format!("MAIL FROM:<{}>", job.from));
+    // The fixture specifies the peer's offers. The message contract below
+    // independently pins each required extension and pre-MAIL failure.
+    let name = case["name"].as_str().unwrap();
+    let suffix = match name {
+        "unwrap-edge-binary-plain" => " BODY=8BITMIME",
+        "unwrap-edge-binary-unknown" => " SMTPUTF8",
+        "unwrap-bdat" => " BODY=BINARYMIME",
+        "unwrap-broken-multipart" => {
+            return Receipt::local(&session.host, "mail from: incomplete MIME multipart".into())
+        }
+        "unwrap-no-8bitmime" => {
+            return Receipt::local(
+                &session.host,
+                "mail from: peer does not offer 8BITMIME".into(),
+            )
+        }
+        "unwrap-no-smtputf8" => {
+            return Receipt::local(
+                &session.host,
+                "mail from: peer does not offer SMTPUTF8".into(),
+            )
+        }
+        "unwrap-no-chunking" | "unwrap-no-binarymime" => {
+            return Receipt::local(
+                &session.host,
+                "mail from: binary transfer requires CHUNKING and BINARYMIME".into(),
+            )
+        }
+        _ => "",
+    };
+    session
+        .commands
+        .push(format!("MAIL FROM:<{}>{suffix}", job.from));
     if case["hang_at"] == "mail" {
         return Receipt::local(&session.host, "mail from: read timed out".into());
     }
@@ -537,14 +592,19 @@ fn send(
             return Receipt::remote(&host, tls, line, Some("rcpt to"));
         }
     }
-    session.commands.push("DATA".into());
-    if case["hang_at"] == "data" {
-        return Receipt::local(&host, "data response: read timed out".into());
+    if name == "unwrap-bdat" {
+        session.commands.push(format!("BDAT {} LAST", raw.len()));
+        session.data.push(raw.to_vec());
+    } else {
+        session.commands.push("DATA".into());
+        if case["hang_at"] == "data" {
+            return Receipt::local(&host, "data response: read timed out".into());
+        }
+        if let Some(line) = case["data_reply"].as_str().filter(|s| !s.is_empty()) {
+            return Receipt::remote(&host, tls, line, Some("data"));
+        }
+        session.data(raw);
     }
-    if let Some(line) = case["data_reply"].as_str().filter(|s| !s.is_empty()) {
-        return Receipt::remote(&host, tls, line, Some("data"));
-    }
-    session.data(raw);
     if case["hang_at"] == "final" {
         return Receipt::local(&host, "delivery response: read timed out".into());
     }
