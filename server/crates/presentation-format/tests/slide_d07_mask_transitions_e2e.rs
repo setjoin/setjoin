@@ -114,14 +114,14 @@ fn seeking_every_mask_reconstructs_opaque_pixels_from_the_selected_page() {
 }
 
 #[test]
-fn newsflash_quarter_turn_samples_the_zoomed_page_inside_the_disk() {
+fn newsflash_half_turn_samples_the_zoomed_page_inside_the_disk() {
     let pixels = render(evaluate_transition_frame(
         &TransitionEffect::Newsflash,
         0.375,
     ));
-    // The disk is centered at (8, 8) with radius 3. The four off-axis
-    // pixel centers map back through a quarter turn at 3/8 scale.
-    for (x, y, sx, sy) in [(10, 8, 9, 1), (5, 8, 9, 14), (8, 5, 1, 6), (8, 10, 14, 6)] {
+    // The disk is centered at (8, 8) with radius 3. At t=0.375 the angle
+    // is a half turn (pi) at 3/8 scale.
+    for (x, y, sx, sy) in [(10, 8, 1, 6), (5, 8, 14, 6), (8, 5, 6, 14), (8, 10, 6, 1)] {
         assert_eq!(pixels[index(x, y)], incoming(index(sx, sy)));
     }
     for (x, y) in [(5, 5), (10, 5), (5, 10), (10, 10)] {
