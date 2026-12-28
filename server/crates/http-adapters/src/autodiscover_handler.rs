@@ -760,14 +760,27 @@ mod tests {
                 .insert(policy(directory.clone(), false));
             refused(authorized(request, &settings()).await, status).await;
         }
+        // Without a '?' the protocol suffix is part of the mailbox path.
+        let mut request =
+            get("/autodiscover/autodiscover.json/v1.0/sales%2Buk%40EXAMPLE.ORG&Protocol=EWS");
+        request
+            .extensions_mut()
+            .insert(policy(directory.clone(), true));
+        refused(
+            authorized(request, &settings()).await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
         assert!(directory.reads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn json_aliases_preserve_plus_and_recheck_the_exact_local_part() {
-        for path in [
-            "/autodiscover/autodiscover.json?Email=sales+uk%40EXAMPLE.ORG",
-            "/autodiscover/autodiscover.json/v1.0/sales%2Buk%40EXAMPLE.ORG",
+        for prefix in [
+            "/autodiscover/autodiscover.json?Email=sales+uk%40EXAMPLE.ORG&Protocol=",
+            "/autodiscover/autodiscover.json?Email=sales%2Buk%40EXAMPLE.ORG&Protocol=",
+            "/autodiscover/autodiscover.json/v1.0/sales+uk%40EXAMPLE.ORG?Protocol=",
+            "/autodiscover/autodiscover.json/v1.0/sales%2Buk%40EXAMPLE.ORG?Protocol=",
         ] {
             for (protocol, ews, expected) in [
                 ("EWS", true, "https://mail.example.org/EWS/Exchange.asmx"),
@@ -782,7 +795,7 @@ mod tests {
                     reads: Mutex::default(),
                     snapshots: [Some(stored.clone()), Some(stored)],
                 });
-                let mut request = get(&format!("{path}&Protocol={protocol}"));
+                let mut request = get(&format!("{prefix}{protocol}"));
                 request
                     .extensions_mut()
                     .insert(policy(directory.clone(), ews));
