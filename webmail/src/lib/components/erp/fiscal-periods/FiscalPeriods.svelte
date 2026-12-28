@@ -202,8 +202,12 @@
 		font-variant-numeric: tabular-nums;
 	}
 
-	p, time {
+	p {
 		color: var(--text-secondary);
+	}
+
+	time {
+		color: var(--text-caption);
 	}
 
 	.warning {
