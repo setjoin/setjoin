@@ -13,6 +13,7 @@ use tokio_postgres::Client;
 mod checks;
 mod effects;
 mod inputs;
+mod roundtrip;
 mod session;
 pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const CAL: i64 = 994261;
@@ -139,7 +140,7 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
     owner.batch_execute(&format!("UPDATE feature_toggles SET enabled=true WHERE key='feature.caldav'; DELETE FROM calendars WHERE mailbox_id IN ({},{}); INSERT INTO calendars(id,mailbox_id,name,timezone) VALUES({CAL},{},'CAL4 Owner','UTC'),({OTHER},{},'CAL4 Other','UTC'); SELECT setval(pg_get_serial_sequence('calendars','id'),greatest(995000,(SELECT last_value FROM calendars_id_seq)))",a.mailbox,b.mailbox,a.mailbox,b.mailbox)).await?;
     if matches!(
         route,
-        "put" | "delete" | "mkcalendar" | "session" | "executable"
+        "put" | "delete" | "mkcalendar" | "session" | "executable" | "roundtrip"
     ) {
         owner.batch_execute("SELECT setval(pg_get_serial_sequence('calendar_events','id'),greatest(9942700,(SELECT last_value FROM calendar_events_id_seq)))").await?;
     }
@@ -338,8 +339,12 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             b: &b,
             address,
         };
-        if matches!(route, "session" | "executable") {
-            let result = session::drive(&driver).await;
+        if matches!(route, "session" | "executable" | "roundtrip") {
+            let result = if route == "roundtrip" {
+                roundtrip::drive(&driver, label).await
+            } else {
+                session::drive(&driver).await
+            };
             if let Some(server) = server {
                 server.abort();
                 let _ = server.await;

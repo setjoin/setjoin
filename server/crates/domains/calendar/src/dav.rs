@@ -138,19 +138,19 @@ pub async fn overrides(
             &[&calendar, &uid, &user_id],
         )
         .await?;
-    rows.iter()
-        .map(|row| {
-            let event = decode_event(row)?;
-            let (_, _, recurrence_id) = event["recurrence_override"]
-                .as_str()
-                .and_then(setjoin_contracts::go_time::parse_rfc3339_jiff)
-                .ok_or_else(invalid)?;
-            Ok(DetachedOccurrence {
-                event,
-                recurrence_id,
-            })
-        })
-        .collect()
+    rows.iter().map(decode_override).collect()
+}
+
+pub(crate) fn decode_override(row: &Row) -> Result<DetachedOccurrence, StatementFailure> {
+    let event = decode_event(row)?;
+    let (_, _, recurrence_id) = event["recurrence_override"]
+        .as_str()
+        .and_then(setjoin_contracts::go_time::parse_rfc3339_jiff)
+        .ok_or_else(invalid)?;
+    Ok(DetachedOccurrence {
+        event,
+        recurrence_id,
+    })
 }
 
 /// Master resources in start order with an optional PROPFIND limit.

@@ -12,9 +12,12 @@ Calendar entitlement denial produces 403 and a best-effort audit.
 
 GET selects the owned master. Detached occurrences share its URI.
 `src/http/caldav/ical.rs` renders VEVENT, VTODO and stored VJOURNAL, including
-all-day values, timezone data, folded UTF-8 and detached occurrences.
-The projection includes organizer, attendees and VTODO priority, completion
-and due fields when present. REPORT accepts calendar-query and
+all-day values, timezone data and folded UTF-8. Both VEVENT and VTODO
+include stored RDATE and EXDATE values. Only a VEVENT with an RRULE
+projects detached occurrences. A timed zero-length event omits DTEND.
+The projection includes organizer, attendees with explicit RSVP preferences,
+resource roles as NON-PARTICIPANT and VTODO priority, completion and due
+fields when present. REPORT accepts calendar-query and
 calendar-multiget for owned masters. Sync uses `caldav_changes` with the collection owner's mailbox GUC.
 Free/busy returns VFREEBUSY for the owned target under the caller's primary
 mailbox. The complete interval list must decode before rendering. Foreign
@@ -47,15 +50,29 @@ user scope. With no mailbox GUC, `journal_op` skips the
 mailbox journal. Calendar state and notifications still advance. A committed
 command must explicitly acknowledge the requested master ID or creation key,
 with no per-item failure. Rejection or missing accounting returns a 500
-Problem. PUT validates existing exceptions before changing a series. It
-locks the owned version and applies the master, attendee roster and occurrence
-patches in one transaction. It verifies the saved master, each occurrence
-receipt and the final ETag before COMMIT. Failure rolls back the entire PUT.
+Problem. PUT locks the owned version and reads the current master and detached
+rows under the same locks before any mutation. It applies the master,
+attendee roster and occurrence patches in one transaction. Before COMMIT
+it verifies the saved master, each occurrence receipt, all required exclusions,
+the exact detached slots and the final ETag. Unexpected exclusions or any
+other failure roll back the entire PUT.
 An unsatisfied conditional write returns 412. A conflicting unconditional
 write or a replacement that would drop existing exceptions returns 409.
 PUT accepts RDATE values, resolves DURATION to an event end or task due
 time and preserves task priority, progress and completion time.
 An uncertain COMMIT returns 503 without an operation ID.
+
+An unchanged EXDATE without a detached row survives the master update
+without an occurrence call. This preserves cancellations even for tasks
+without a duration. A new exclusion needs a positive occurrence interval.
+A moved occurrence requires its detached component on PUT. A bare EXDATE
+cannot cancel it. Send the original RECURRENCE-ID with `STATUS:CANCELLED`
+to cancel a visible move. PUT returns 409 if a stored or incoming move
+would be hidden by the current or replacement projection, including a
+VTODO or RDATE-only VEVENT. The [mounted round trips](../../../bins/setjoind/tests/caldav_oracle/roundtrip.rs)
+exercise these cases, conditional writes and owner isolation. Run
+`cargo test --locked -p setjoind --test caldav -- --test-threads=1 caldav_oracle::roundtrip::`
+from `server/` on the disposable database.
 
 `MKCALENDAR` creates one collection directly under the calendar home. It
 requires mailbox mutation authority and calls `caldav_create_calendar`.

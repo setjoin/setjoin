@@ -9,7 +9,7 @@ pub(super) struct Spec {
     pub wanted: u16,
 }
 pub(super) fn spec(route: &str, label: &str) -> Spec {
-    if matches!(route, "session" | "executable") {
+    if matches!(route, "session" | "executable" | "roundtrip") {
         return spec("options", "success");
     }
     if route == "entitlement" {

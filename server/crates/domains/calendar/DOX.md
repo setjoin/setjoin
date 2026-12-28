@@ -210,7 +210,8 @@ feed. `booking_expiry_startup::` and `subscription_sync_startup::` run in
 ## CalDAV HTTP slice (#426)
 
 The [CalDAV contract](caldav.DOX.md#caldav-http-slice-426) covers request validation,
-collection changes, transaction outcomes and live-client tests.
+collection changes, locked recurrence updates, detached occurrence limits,
+transaction outcomes and mounted GET-to-PUT tests.
 
 ## CardDAV HTTP slice (#427)
 

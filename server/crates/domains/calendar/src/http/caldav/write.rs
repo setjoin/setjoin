@@ -377,61 +377,183 @@ fn object(event: &Event) -> Value {
     obj
 }
 
-fn occurrence_patches(master: &Event, objects: &[Event]) -> BTreeMap<i64, Value> {
+// An EXDATE can be the backing slot for a move. Only a detached STATUS:CANCELLED
+// explicitly asks to replace such a move with a cancellation.
+#[derive(Debug)]
+enum Occurrence<'a> {
+    Exdate,
+    Cancel,
+    Move(&'a Event),
+}
+
+impl Occurrence<'_> {
+    fn patch(&self) -> Value {
+        match self {
+            Self::Exdate | Self::Cancel => json!({"excluded": true}),
+            Self::Move(event) => json!({
+                "title": event.title,
+                "description": event.description,
+                "location": event.location,
+                "start": event.start.and_then(timestamp),
+                "end": event.end.and_then(timestamp),
+                "status": event.status,
+                "isAllDay": event.all_day,
+            }),
+        }
+    }
+}
+
+type Patches<'a> = BTreeMap<i64, Occurrence<'a>>;
+
+fn occurrence_patches<'a>(master: &Event, objects: &'a [Event]) -> Patches<'a> {
     let mut patches = BTreeMap::new();
     if master.rrule.is_empty() && !master.migration.contains_key("rdate") {
         return patches;
     }
     for &instant in &master.exdates {
-        patches.insert(instant, json!({"excluded": true}));
+        patches.insert(instant, Occurrence::Exdate);
     }
     // A detached instance takes precedence over its backing EXDATE.
     for event in objects {
         if let Some(instant) = event.recurrence_id {
-            if event.status == "cancelled" {
-                patches.insert(instant, json!({"excluded": true}));
-                continue;
-            }
-            patches.insert(
-                instant,
-                json!({
-                    "title": event.title,
-                    "description": event.description,
-                    "location": event.location,
-                    "start": event.start.and_then(timestamp),
-                    "end": event.end.and_then(timestamp),
-                    "status": event.status,
-                    "isAllDay": event.all_day,
-                }),
-            );
+            let patch = if event.status == "cancelled" {
+                Occurrence::Cancel
+            } else {
+                Occurrence::Move(event)
+            };
+            patches.insert(instant, patch);
         }
     }
     patches
 }
 
-fn covers(patches: &BTreeMap<i64, Value>, instant: jiff::Timestamp) -> bool {
-    instant.subsec_nanosecond() == 0 && patches.contains_key(&instant.as_second())
+fn whole_second(instant: jiff::Timestamp) -> Result<i64, WriteError> {
+    (instant.subsec_nanosecond() == 0)
+        .then_some(instant.as_second())
+        .ok_or(WriteError::Incomplete)
 }
 
-fn retains_exdates(
-    master: &Value,
-    patches: &BTreeMap<i64, Value>,
-) -> Result<bool, StatementFailure> {
+fn exdates(master: &Value) -> Result<BTreeSet<i64>, WriteError> {
     match master.get("exdate") {
-        Some(Value::Null) => Ok(true),
-        Some(Value::Array(dates)) => {
-            for date in dates {
+        Some(Value::Null) => Ok(BTreeSet::new()),
+        Some(Value::Array(dates)) => dates
+            .iter()
+            .map(|date| {
                 let (_, _, instant) = date
                     .as_str()
                     .and_then(setjoin_contracts::go_time::parse_rfc3339_jiff)
                     .ok_or_else(crate::invalid)?;
-                if !covers(patches, instant) {
-                    return Ok(false);
-                }
+                whole_second(instant)
+            })
+            .collect(),
+        _ => Err(WriteError::Invalid),
+    }
+}
+
+#[derive(Default)]
+struct Exceptions {
+    exdates: BTreeSet<i64>,
+    overrides: BTreeSet<i64>,
+}
+
+impl Exceptions {
+    async fn read(
+        tx: &mut UserTx<ReadWrite>,
+        calendar: i64,
+        uid: &str,
+        actor: i64,
+        master: Option<&Value>,
+    ) -> Result<Self, WriteError> {
+        let rows = tx
+            .query_contract(&crate::sql::DAV_OVERRIDES, &[&calendar, &uid, &actor])
+            .await?;
+        let mut overrides = BTreeSet::new();
+        for row in &rows {
+            let instant = crate::dav::decode_override(row)?.recurrence_id;
+            if !overrides.insert(whole_second(instant)?) {
+                return Err(WriteError::Invalid);
             }
-            Ok(true)
         }
-        _ => Err(crate::invalid()),
+        Ok(Self {
+            exdates: master.map(exdates).transpose()?.unwrap_or_default(),
+            overrides,
+        })
+    }
+
+    // DAV_UPDATE leaves EXDATE intact. A pure cancellation needs no
+    // occurrence call, even for a task with no duration to validate.
+    fn preserved(&self, slot: &i64, patch: &Occurrence<'_>) -> bool {
+        !matches!(patch, Occurrence::Move(_))
+            && self.exdates.contains(slot)
+            && !self.overrides.contains(slot)
+    }
+
+    fn validate(
+        &self,
+        current: Option<&Value>,
+        event: &Event,
+        patches: &Patches<'_>,
+    ) -> Result<(), WriteError> {
+        // GET projects detached components only for RRULE VEVENTs.
+        // Check both sides of a conversion, including a newly submitted move.
+        let visible = event.component == "VEVENT" && !event.rrule.is_empty();
+        if !self.overrides.is_empty()
+            && (!visible
+                || !current.is_some_and(|row| {
+                    row["component_type"] == "VEVENT"
+                        && row["rrule"].as_str().is_some_and(|s| !s.is_empty())
+                }))
+        {
+            return Err(WriteError::Incomplete);
+        }
+        if self.exdates.iter().any(|slot| !patches.contains_key(slot))
+            || self
+                .overrides
+                .iter()
+                .any(|slot| matches!(patches.get(slot), None | Some(Occurrence::Exdate)))
+        {
+            return Err(WriteError::Incomplete);
+        }
+        for (slot, patch) in patches {
+            if self.preserved(slot, patch) {
+                continue;
+            }
+            // A new exclusion uses the master interval. Cancelling a
+            // detached occurrence uses that instance's own interval.
+            let supported = match patch {
+                Occurrence::Move(_) => visible,
+                _ => {
+                    self.overrides.contains(slot)
+                        || matches!((event.start, event.end), (Some(start), Some(end)) if end > start)
+                }
+            };
+            if !supported {
+                return Err(WriteError::Incomplete);
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_saved(&self, saved: &Self, event: &Event, patches: &Patches<'_>) -> bool {
+        self.exdates.is_subset(&saved.exdates)
+            && event
+                .exdates
+                .iter()
+                .all(|slot| saved.exdates.contains(slot))
+            && saved.exdates.iter().all(|slot| patches.contains_key(slot))
+            && saved
+                .overrides
+                .iter()
+                .all(|slot| patches.contains_key(slot))
+            && patches.iter().all(|(slot, patch)| match patch {
+                // An imported detached row can already suppress its original
+                // slot without an EXDATE. An unchanged move can be a no-op.
+                Occurrence::Move(_) => {
+                    saved.overrides.contains(slot)
+                        && (saved.exdates.contains(slot) || self.overrides.contains(slot))
+                }
+                _ => saved.exdates.contains(slot) && !saved.overrides.contains(slot),
+            })
     }
 }
 
@@ -569,27 +691,6 @@ pub(super) async fn put(
         let Some(event_id) = existing["id"].as_i64() else {
             return write_failed(&r, &c, id);
         };
-        if !event.rrule.is_empty()
-            || event.migration.contains_key("rdate")
-            || existing["rrule"].as_str().is_some_and(|s| !s.is_empty())
-            || existing["rdate"].is_array()
-        {
-            let Ok(overrides) = crate::dav::overrides(tx, user, calendar, uid).await else {
-                return write_failed(&r, &c, id);
-            };
-            let Ok(retained) = retains_exdates(existing, &patches) else {
-                return write_failed(&r, &c, id);
-            };
-            // The "this" reducer only adds EXDATEs. Until it can remove one
-            // and its override together, reject a restore without cancelling it.
-            if !retained
-                || overrides
-                    .iter()
-                    .any(|ov| !covers(&patches, ov.recurrence_id))
-            {
-                return reply(409, String::new(), None, c.scheme, id);
-            }
-        }
         (
             Some(event_id),
             json!({event_id.to_string(): value}).to_string(),
@@ -608,6 +709,22 @@ pub(super) async fn put(
     let outcome = tx
         .run_user_write(user, &env, crate::deadline(), async |tx| {
             lock_version(tx, actor, &collection, uid, existing.as_ref()).await?;
+            // The shared reducer lock order now protects both the master and
+            // the UID's siblings. Never infer a cancellation from preflight.
+            let locked = if let Some(event_id) = existing_id {
+                let rows = tx
+                    .query_contract(&crate::sql::DAV_EVENT, &[&calendar, &uid, &actor])
+                    .await?;
+                let current = one_result(&rows)?;
+                if current["id"].as_i64() != Some(event_id) {
+                    return Err(WriteError::Changed);
+                }
+                Some(current)
+            } else {
+                None
+            };
+            let before = Exceptions::read(tx, calendar, uid, actor, locked.as_ref()).await?;
+            before.validate(locked.as_ref(), event, &patches)?;
             let rows = if let Some(event_id) = existing_id {
                 tx.query_contract(
                     &crate::sql::DAV_UPDATE,
@@ -635,8 +752,11 @@ pub(super) async fn put(
                 return Err(WriteError::Incomplete);
             }
             for (&instant, patch) in &patches {
+                if before.preserved(&instant, patch) {
+                    continue;
+                }
                 let instant = timestamp(instant).ok_or(WriteError::Invalid)?;
-                let patch = patch.to_string();
+                let patch = patch.patch().to_string();
                 let rows = tx
                     .query_contract(
                         &crate::sql::DAV_OCCURRENCE,
@@ -647,14 +767,15 @@ pub(super) async fn put(
             }
 
             // Resolve the final version by the owned URI while the reducer's
-            // lock is held. Catch exclusions added since the preflight, too.
+            // lock is held. Verify skipped exclusions as well as reducer calls.
             let rows = tx
                 .query_contract(&crate::sql::DAV_EVENT, &[&calendar, &uid, &actor])
                 .await?;
             let saved = one_result(&rows)?;
+            let after = Exceptions::read(tx, calendar, uid, actor, Some(&saved)).await?;
             if saved["id"].as_i64() != Some(master)
                 || saved["rrule"].as_str().unwrap_or_default() != event.rrule
-                || !retains_exdates(&saved, &patches)?
+                || !before.matches_saved(&after, event, &patches)
             {
                 return Err(WriteError::Invalid);
             }
@@ -1107,10 +1228,10 @@ mod tests {
             assert!(task["dueAt"].is_null() && task["end"].is_null());
             assert_eq!(task["rdate"], row["rdate"]);
             let cancelled = at(2).parse::<jiff::Timestamp>().unwrap().as_second();
-            assert_eq!(
-                occurrence_patches(&events[0], &events),
-                BTreeMap::from([(cancelled, json!({"excluded":true}))])
-            );
+            let patches = occurrence_patches(&events[0], &events);
+            assert_eq!(patches.len(), 1);
+            assert!(matches!(patches[&cancelled], Occurrence::Exdate));
+            assert_eq!(patches[&cancelled].patch(), json!({"excluded":true}));
         }
     }
 
@@ -1224,7 +1345,8 @@ mod tests {
         let patches = occurrence_patches(&events[0], &events);
         assert_eq!(patches.len(), 2);
         for patch in patches.values() {
-            assert_eq!(patch, &json!({"excluded": true}));
+            assert!(matches!(patch, Occurrence::Cancel));
+            assert_eq!(patch.patch(), json!({"excluded": true}));
         }
     }
 
@@ -1252,7 +1374,7 @@ mod tests {
         .unwrap();
         let event = &events[0];
         assert_eq!(
-            occurrence_patches(event, &events)[&event.exdates[0]],
+            occurrence_patches(event, &events)[&event.exdates[0]].patch(),
             json!({"excluded": true})
         );
     }
@@ -1275,32 +1397,91 @@ mod tests {
     #[test]
     fn omitted_move_or_cancellation_is_not_a_delete_patch() {
         let mut master = setjoin_calendar_format::Event {
+            component: "VEVENT".into(),
             rrule: "FREQ=WEEKLY;COUNT=3".into(),
             ..Default::default()
         };
         let second = 7 * 86_400;
-        let stored = json!({"exdate": ["1970-01-08T01:00:00+01:00"]});
+        let stored = json!({"component_type":"VEVENT", "rrule":master.rrule,
+                            "exdate": ["1970-01-08T01:00:00+01:00"]});
+        let mut before = Exceptions {
+            exdates: exdates(&stored).unwrap(),
+            overrides: BTreeSet::new(),
+        };
         let replacement = occurrence_patches(&master, &[]);
         assert!(replacement.is_empty());
-        assert_eq!(retains_exdates(&stored, &replacement), Ok(false));
+        assert_eq!(
+            before.validate(Some(&stored), &master, &replacement),
+            Err(WriteError::Incomplete)
+        );
 
         master.exdates.push(second);
         let cancellation = occurrence_patches(&master, &[]);
-        assert_eq!(cancellation[&second], json!({"excluded": true}));
-        assert_eq!(retains_exdates(&stored, &cancellation), Ok(true));
+        assert_eq!(cancellation[&second].patch(), json!({"excluded": true}));
+        assert!(before.preserved(&second, &cancellation[&second]));
+        assert_eq!(
+            before.validate(Some(&stored), &master, &cancellation),
+            Ok(())
+        );
+        before.overrides.insert(second);
+        assert!(!before.preserved(&second, &cancellation[&second]));
+        assert_eq!(
+            before.validate(Some(&stored), &master, &cancellation),
+            Err(WriteError::Incomplete)
+        );
 
-        let moved = setjoin_calendar_format::Event {
+        let moved = [Event {
             recurrence_id: Some(second),
             start: Some(second + 3600),
             end: Some(second + 7200),
             ..Default::default()
-        };
-        let patches = occurrence_patches(&master, &[moved]);
+        }];
+        let patches = occurrence_patches(&master, &moved);
         assert_eq!(patches.len(), 1);
-        assert_eq!(patches[&second]["start"], "1970-01-08T01:00:00Z");
-        assert!(patches[&second].get("excluded").is_none());
-        assert_eq!(retains_exdates(&stored, &patches), Ok(true));
-        assert!(retains_exdates(&json!({"exdate": ["infinity"]}), &patches).is_err());
+        assert_eq!(patches[&second].patch()["start"], "1970-01-08T01:00:00Z");
+        assert!(patches[&second].patch().get("excluded").is_none());
+        assert_eq!(before.validate(Some(&stored), &master, &patches), Ok(()));
+        assert!(before.matches_saved(&before, &master, &patches));
+        // A detached row imported without a backing EXDATE can stay
+        // unchanged. Losing that row would restore the original occurrence.
+        master.exdates.clear();
+        before.exdates.clear();
+        assert!(before.matches_saved(&before, &master, &patches));
+        assert!(!before.matches_saved(&Exceptions::default(), &master, &patches));
+        assert!(exdates(&json!({"exdate": ["infinity"]})).is_err());
+    }
+
+    #[test]
+    fn saved_exceptions_require_both_preserved_and_new_exclusions() {
+        let master = Event {
+            component: "VEVENT".into(),
+            rrule: "FREQ=DAILY;COUNT=3".into(),
+            start: Some(0),
+            end: Some(3600),
+            exdates: vec![86_400, 172_800],
+            ..Default::default()
+        };
+        let patches = occurrence_patches(&master, &[]);
+        let before = Exceptions {
+            exdates: BTreeSet::from([86_400]),
+            ..Default::default()
+        };
+        assert!(before.preserved(&86_400, &patches[&86_400]));
+        assert!(!before.preserved(&172_800, &patches[&172_800]));
+        let mut saved = Exceptions::default();
+        for slots in [
+            vec![],
+            vec![86_400],
+            vec![172_800],
+            vec![0, 86_400, 172_800],
+        ] {
+            saved.exdates = slots.into_iter().collect();
+            assert!(!before.matches_saved(&saved, &master, &patches));
+        }
+        saved.exdates = BTreeSet::from([86_400, 172_800]);
+        assert!(before.matches_saved(&saved, &master, &patches));
+        saved.overrides.insert(86_400);
+        assert!(!before.matches_saved(&saved, &master, &patches));
     }
 
     #[test]
