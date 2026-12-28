@@ -41,7 +41,8 @@ describe('CN seal ledger preview', () => {
 
 	it('renders nothing by default and distinguishes an empty ledger from denied access', async () => {
 		const view = render(CnSealContracts, { companyContext: context, snapshot });
-		expect(view.container).toBeEmptyDOMElement();
+		expect(view.container.childElementCount).toBe(0);
+		expect(view.container.textContent).toBe('');
 		await view.rerender({ ...props, snapshot: { ...snapshot, entries: [] } });
 		expect(status()).toHaveTextContent('No seal requests for this company.');
 		await view.rerender({ ...props, snapshot: tombstone });
@@ -163,7 +164,8 @@ describe('CN seal ledger preview', () => {
 		expectBlankDraft();
 		await edit();
 		await view.rerender({ ...props, enabled: false });
-		expect(view.container).toBeEmptyDOMElement();
+		expect(view.container.childElementCount).toBe(0);
+		expect(view.container.textContent).toBe('');
 		await view.rerender(props);
 		expectBlankDraft();
 	});
