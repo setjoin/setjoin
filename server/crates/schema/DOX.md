@@ -6,12 +6,14 @@ by `mailctl schema` and `setjoind`. The build embeds every
 `V001__baseline.sql`. It rejects redirected files, duplicates and gaps.
 The two role-provisioning passes come from `scripts/provision-roles.sql`.
 
-[ERP schema invariants](src/erp_schema_invariants.rs) compare ordered table
-observations against V030's three CompanyTx tables and the 22 business tables
-in V031 through V033. Unit tests check the embedded migrations against the SQL
-files, including forced RLS, the exact read policies, transaction binding and
-the stock move and seal log guards. Live enforcement and revocation tests
-remain in the [CompanyTx matrix](../pg/tests/rls_full_matrix.rs).
+[ERP schema invariants](src/erp_schema_invariants.rs) check 33 tables in order,
+covering V030's three CompanyTx tables and the 30 business tables in V031 through V034.
+Unit tests compare embedded migrations with SQL files and check forced RLS,
+exact read policies, transaction binding and unconditional append-only guards
+for stock moves, seal logs and `erp_intercompany_eliminations`. The
+[CompanyTx matrix](../pg/tests/rls_full_matrix.rs) verifies company isolation
+and direct write denial. The [V034 pgTAP test](../../../sql/tests/erp_phase2_migration_consolidation.pg)
+asserts that membership revocation blocks reads and writes.
 
 `BUILD_VERSION` comes from the workspace package version. `0.0.0` denotes an
 unpublished build. `parse_calver` accepts canonical `YYYY.M.P` release strings
