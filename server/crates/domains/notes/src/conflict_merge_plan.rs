@@ -162,7 +162,7 @@ fn authorize(
 }
 
 impl PageFields<'_> {
-    fn decode(self) -> Result<PlannedPage, NotesError> {
+    pub(crate) fn decode(self) -> Result<PlannedPage, NotesError> {
         if self.content_json.len() > CONTENT_BYTES_MAX
             || self.title.len() > TITLE_MAX * 4
             || self.categories.len() > CATEGORY_MAX
@@ -762,7 +762,12 @@ mod tests {
     #[test]
     fn checklist_items_count_toward_the_inclusive_block_limit() {
         let item = json!({"type":"taskItem","content":[{"type":"paragraph"}]});
-        let checklist = |count| json!({"type":"doc","content":[{"type":"taskList","content":vec![item.clone();count]}]});
+        let checklist = |count| {
+            json!({
+                "type": "doc",
+                "content": [{"type": "taskList", "content": vec![item.clone(); count]}]
+            })
+        };
         assert_eq!(blocks(&checklist(MAX_BLOCKS - 1)), Some(MAX_BLOCKS));
         let beyond = checklist(MAX_BLOCKS).to_string();
         assert!(matches!(
