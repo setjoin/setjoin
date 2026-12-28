@@ -2,7 +2,7 @@
 
 <script module lang="ts">
 	import type { Locale } from '$lib/i18n';
-	import { forwardingGuard, MAX_FORWARD_HOPS, type AutoForwardLoopReport, type ForwardingCheck } from '$lib/mail/autoForwardLoop';
+	import { forwardingGuard, MAX_FORWARD_HOPS, type AutoForwardLoopReport as Report, type ForwardingCheck } from '$lib/mail/autoForwardLoop';
 	export type { AutoForwardLoopReport } from '$lib/mail/autoForwardLoop';
 
 	const loopVariants = {
@@ -98,7 +98,7 @@
 
 	let { report, check, onSave, onRefresh }: {
 		/** Replace the snapshot on scope changes. Null withdraws both data and actions. */
-		report: AutoForwardLoopReport | null;
+		report: Report | null;
 		check?: ForwardingCheck;
 		/** Bound to the checked change. Return true only for a confirmed commit. */
 		onSave?: () => Promise<boolean>;

@@ -174,6 +174,7 @@ describe(path, () => {
 		expect(save).toHaveAttribute('aria-busy', 'true');
 		receipt.resolve(true);
 		await receipt.promise;
+		await Promise.resolve();
 		await tick();
 		expect(panel()).toHaveTextContent('Forwarding changes saved.');
 		expect(save).toHaveAttribute('aria-disabled', 'true');
@@ -201,6 +202,7 @@ describe(path, () => {
 		await tick();
 		receipt.resolve(true);
 		await receipt.promise;
+		await Promise.resolve();
 		await tick();
 		expect(screen.queryByRole('checkbox')).toBeNull();
 		expect(panel()).toHaveTextContent('Loop check unavailable');
