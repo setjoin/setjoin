@@ -197,8 +197,7 @@
 	}
 
 	.panel :global(.sj-check) {
-		align-self: end;
-		justify-self: start;
+		place-self: end start;
 		min-height: var(--control-height);
 	}
 
