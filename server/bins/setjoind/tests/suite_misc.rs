@@ -319,3 +319,9 @@ mod erp_v034_gateway_pg_e2e;
 
 #[path = "comp_j04_evidence_expiry_e2e.rs"]
 mod comp_j04_evidence_expiry_e2e;
+
+#[path = "exchange_ga2_cross_protocol_revocation_e2e.rs"]
+mod exchange_ga2_cross_protocol_revocation_e2e;
+
+#[path = "exchange_ga3_cutover_zero_loss_e2e.rs"]
+mod exchange_ga3_cutover_zero_loss_e2e;

@@ -9,3 +9,6 @@ mod abp_gal_oab_e2e;
 
 #[path = "dir_h04_identity_mapping_e2e.rs"]
 mod dir_h04_identity_mapping_e2e;
+
+#[path = "exchange_t06_ad_revocation_e2e.rs"]
+mod exchange_t06_ad_revocation_e2e;

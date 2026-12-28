@@ -23,3 +23,15 @@ mod mail_a08_task_followup_e2e;
 
 #[path = "mail_a14_std_client_exchange_e2e.rs"]
 mod mail_a14_std_client_exchange_e2e;
+
+#[path = "exchange_t04_win_cache_continuity_e2e.rs"]
+mod exchange_t04_win_cache_continuity_e2e;
+
+#[path = "exchange_t05_mac_cache_continuity_e2e.rs"]
+mod exchange_t05_mac_cache_continuity_e2e;
+
+#[path = "exchange_t08_mailbox_reconcile_e2e.rs"]
+mod exchange_t08_mailbox_reconcile_e2e;
+
+#[path = "exchange_t09_post_cutover_recovery_e2e.rs"]
+mod exchange_t09_post_cutover_recovery_e2e;
