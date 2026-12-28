@@ -48,6 +48,8 @@ vi.mock('$lib/stores/auth', async (importOriginal) => {
 import { jmapSession } from '$lib/stores/session';
 import { agentPendingStore } from '$lib/stores/agentPending.svelte';
 import { clearToasts, toasts } from '$lib/components/ui';
+import { runRuleTool, type GrantHistory, type GrantSnapshot } from '$lib/rules/mcpRuleProposalBridge';
+import { confirmedNarrowing, previewRuleProposal, reviewGrant, type SmartRulesReview } from './smartRulesReview';
 import ConnectedAgentsPage from './+page.svelte';
 
 const POLICY = {
@@ -125,6 +127,144 @@ function jsonResponse(body: unknown, status = 200): Response {
 		headers: { 'content-type': status >= 400 ? 'application/problem+json' : 'application/json' },
 	});
 }
+
+const now = Date.parse('2026-12-16T12:00:00Z');
+const start = now - 14 * 86_400_000;
+const key = { grantId: ACTIVE_GRANT.id, ownerId: 101, domainId: 9 };
+const grant: GrantSnapshot = {
+	key, revision: 3, createdAt: Date.parse(ACTIVE_GRANT.createdAt), lastUsedAt: now,
+	expiresAt: Date.parse(ACTIVE_GRANT.expiresAt), latestScopeAddition: start,
+	storedScopes: ['mail:read', 'mail:act', 'calendar:read'], idleTtlSeconds: POLICY.grantIdleTtlSeconds,
+	agentAccess: true, ownerActive: true, revoked: false,
+};
+const current = { ...ACTIVE_GRANT, lastUsedAt: new Date(now).toISOString(), scopes: [...grant.storedScopes] };
+const used = { key, source: 'audit', scope: 'mail:read', outcome: 'success', id: 1, at: start } as const;
+const requested = { ...used, scope: 'mail:act', outcome: 'confirmation_required', id: 2, at: now } as const;
+const denied = { ...used, scope: 'drive:read', outcome: 'scope_denied_BZ330', id: 3 } as const;
+const rejected = {
+	...requested, source: 'pending', outcome: 'human_rejection', id: '93000200-0000-4000-8000-00000000b002',
+} as const;
+const history: GrantHistory = {
+	from: start, through: now, complete: true,
+	events: [used, requested, denied, { ...denied, id: 4 }, rejected,
+		{ ...rejected, id: '93000200-0000-4000-8000-00000000b003' }],
+};
+const evidence = { grant, history, policyGateAllowed: true };
+const review: SmartRulesReview = {
+	bridgeEnabled: true, authGeneration: 1, ownerId: 101, domainId: 9,
+	asOf: now, validUntil: now + 1_800_000, grants: [evidence],
+};
+const proof = { interactiveHuman: true, freshStepUp: true, policyGateAllowed: true, grant, history };
+
+function proposal(collision = false) {
+	const result = runRuleTool({
+		key, now, agentAccess: true, policyGateAllowed: true, scopes: grant.storedScopes, bridgeEnabled: true,
+	}, {
+		tool: 'rules_propose', actionId: PENDING_ACTION.actionId,
+		replay: {
+			rule: {
+				name: 'Newsletters',
+				conditions: [{ field: 'subject', op: 'contains', value: '<em>New</em>' }],
+				actions: [{ type: 'archive' }, { type: 'mark_read' }],
+			},
+			matches: [{ messageId: 1, receivedAt: now, hurtReasons: collision ? ['trusted', 'marked'] : [] }],
+		},
+	});
+	if (result.status !== 'confirmation_required') throw new Error('Expected staged rule');
+	return {
+		...PENDING_ACTION, toolName: result.pending.tool, summary: 'Review proposed mail rule',
+		createdAt: new Date(now).toISOString(), expiresAt: new Date(result.pending.expiresAt).toISOString(),
+		payload: result.pending,
+	};
+}
+
+function mockReviewReads(action = proposal()) {
+	vi.spyOn(Date, 'now').mockReturnValue(now);
+	mocks.httpRequest.mockImplementation(async (path: string, options?: { method?: string }) => {
+		if ((options?.method ?? 'GET') !== 'GET') return jsonResponse({}, 405);
+		if (path.startsWith('/api/v1/agent/grants')) return jsonResponse({ grants: [current], policy: POLICY });
+		if (path.startsWith('/api/v1/agent/actions')) return jsonResponse({ actions: [action], pendingCount: 1 });
+		if (path.startsWith('/api/v1/agent/audit')) return jsonResponse({ entries: [] });
+		return jsonResponse({}, 404);
+	});
+}
+
+describe('Smart Rules review projections', () => {
+	function row(input = review) {
+		return reviewGrant(input, 101, 1, current, POLICY, now);
+	}
+
+	it('requires two distinct denials or human rejections per scope and a full 14 days', () => {
+		const advice = row()?.advice;
+		expect(advice?.signals).toEqual([
+			{ scope: 'drive:read', scopeDenials: 2, humanRejections: 0 },
+			{ scope: 'mail:act', scopeDenials: 0, humanRejections: 2 },
+		]);
+		expect(advice?.narrowing).toEqual({
+			key, revision: 3, keep: ['mail:read', 'mail:act'], remove: ['calendar:read'], requiresHumanStepUp: true,
+		});
+		const events = [used, denied, denied, { ...denied, id: 4, at: start - 1 }, rejected, rejected];
+		expect(row({ ...review, grants: [{ ...evidence, history: { ...history, events } }] })?.advice?.signals).toEqual([]);
+		for (const changes of [{ complete: false }, { from: start + 1 }, { through: now - 1 }]) {
+			expect(row({ ...review, grants: [{ ...evidence, history: { ...history, ...changes } }] })?.advice).toBeNull();
+		}
+		expect(row({ ...review, grants: [{ ...evidence, history: { ...history, events: [] } }] })?.advice?.narrowing).toBeNull();
+	});
+
+	it('allows only the reviewed subset after explicit approval and fresh, revision-bound human verification', () => {
+		const change = row()?.advice?.narrowing;
+		if (!change) throw new Error('Expected advice');
+		expect(confirmedNarrowing(change, false, proof, now, now)).toBeNull();
+		for (const deniedProof of [
+			null, { ...proof, interactiveHuman: false }, { ...proof, freshStepUp: false },
+			{ ...proof, policyGateAllowed: false },
+			{ ...proof, grant: { ...grant, revision: 4 } }, { ...proof, grant: { ...grant, revoked: true } },
+			{ ...proof, history: { ...history, events: [used] } },
+		]) {
+			expect(confirmedNarrowing(change, true, deniedProof, now, now)).toBeNull();
+		}
+		expect(confirmedNarrowing(change, true, proof, now + 1, now + 1)).toBeNull();
+		expect(confirmedNarrowing(change, true, proof, now, now)).toBe(change);
+		expect(current.scopes).toEqual(['mail:read', 'mail:act', 'calendar:read']);
+	});
+
+	it('withdraws both views when the current grant or authorized session cannot be matched', () => {
+		for (const patch of [
+			{ bridgeEnabled: false }, { ownerId: 102 }, { domainId: 10 }, { authGeneration: 2 },
+			{ validUntil: now }, { grants: [] }, { grants: [evidence, evidence] },
+			{ grants: [{ ...evidence, policyGateAllowed: false }] },
+		]) expect(row({ ...review, ...patch })).toBeNull();
+		expect(reviewGrant(review, 101, 1, undefined, POLICY, now)).toBeNull();
+		expect(reviewGrant(review, 101, 1, current, null, now)).toBeNull();
+		expect(reviewGrant(review, 101, 1, { ...current, revokedAt: current.lastUsedAt }, POLICY, now)).toBeNull();
+		expect(reviewGrant(review, 101, 1, { ...current, scopes: ['mail:read'] }, POLICY, now)).toBeNull();
+		expect(previewRuleProposal(proposal(), null, now)).toBeNull();
+	});
+
+	it('blocks replay at the exact expiry and rejects malformed, consumed or foreign previews', () => {
+		const action = proposal();
+		const { payload } = action;
+		const { after } = payload.diff;
+		expect(previewRuleProposal(action, row(), payload.expiresAt - 1)?.status).toBe('ready');
+		expect(previewRuleProposal(action, row(), payload.expiresAt)).toEqual({ status: 'expired' });
+		expect(previewRuleProposal({ ...action, status: 'expired' }, row(), now)).toEqual({ status: 'expired' });
+		for (const patch of [
+			{ status: 'executed' }, { grantRevoked: true }, { agentAccessEnabled: false },
+			{ clientId: 'other' }, { payloadSha256: '' }, { decidedAt: action.createdAt },
+			{ payload: { ...payload, activate: true } },
+			{ actionId: '../other' }, { expiresAt: 'invalid' }, { payload: {} },
+			{ payload: { ...payload, key: { ...key, domainId: 10 } } },
+			{ payload: { ...payload, diff: { before: after.rule, after } } },
+		]) expect(previewRuleProposal({ ...action, ...patch }, row(), now)).toBeNull();
+		for (const patch of [
+			{ hurtCount: undefined }, { hurtCount: 2 }, { hurtWarning: true }, { matchCount: -1 },
+			{ windowDays: 89 }, { rule: { ...after.rule, enabled: true } }, { rule: { ...after.rule, actions: [] } },
+		]) {
+			const diff = { before: null, after: { ...after, ...patch } };
+			expect(previewRuleProposal({ ...action, payload: { ...payload, diff } }, row(), now)).toBeNull();
+		}
+	});
+});
 
 const ONE_TIME_TOKEN = 'sja_secret_one_time_token_value';
 
@@ -244,6 +384,121 @@ describe('Settings -> Connected Agents page', () => {
 		// Personal agent_audit_log viewer is strictly read-only: zero delete/purge buttons.
 		const auditSection = screen.getByTestId('agent-audit-section');
 		expect(within(auditSection).queryByRole('button', { name: /delete|clear|purge|remove/i })).toBeNull();
+	});
+
+	it('does not infer review authority from pending payloads or the agent access switch', async () => {
+		mockReviewReads();
+		render(ConnectedAgentsPage);
+		await screen.findByTestId(`agent-grant-row-${grant.key.grantId}`);
+		expect(screen.queryByTestId(`agent-advisor-${grant.key.grantId}`)).toBeNull();
+		const pending = screen.getByTestId(`agent-pending-row-${PENDING_ACTION.actionId}`);
+		expect(pending.textContent).toContain('Cannot verify');
+		expect(pending.textContent).not.toContain('Newsletters');
+		expect(within(pending).queryByRole('link')).toBeNull();
+	});
+
+	it('shows exact changes as text and offers only a separate human review for a clean proposal', async () => {
+		const action = proposal();
+		mockReviewReads(action);
+		render(ConnectedAgentsPage, { props: { smartRules: review } });
+		const link = await screen.findByTestId(`agent-pending-review-${action.actionId}`);
+		expect(link.getAttribute('href')).toBe(`/agent/confirm/${action.actionId}`);
+		const pending = screen.getByTestId(`agent-pending-row-${action.actionId}`);
+		const { rule } = action.payload.diff.after;
+		expect(Array.from(pending.querySelectorAll('pre'), node => node.textContent)).toEqual([
+			JSON.stringify(rule.conditions, null, 2), JSON.stringify(rule.actions, null, 2),
+		]);
+		expect(pending.querySelector('em')).toBeNull();
+		expect(pending.textContent).toContain('Single use only');
+		expect(pending.textContent).toContain('HURT collisions · 0');
+		expect(within(pending).queryByRole('button')).toBeNull();
+		expect(screen.getByTestId(`agent-advisor-${grant.key.grantId}`).textContent).toContain('unavailable');
+		expect(mocks.httpRequest.mock.calls.every(([, opts]) => (opts?.method ?? 'GET') === 'GET')).toBe(true);
+	});
+
+	it('shows one collision across overlapping HURT reasons and removes the review link', async () => {
+		mockReviewReads(proposal(true));
+		render(ConnectedAgentsPage, { props: { smartRules: review } });
+		await screen.findByText(/Approval is blocked/);
+		const pending = screen.getByTestId(`agent-pending-row-${PENDING_ACTION.actionId}`);
+		expect(pending.textContent).toContain('Inbox matches in 90 days · 1');
+		expect(pending.textContent).toContain('HURT collisions · 1');
+		expect(within(pending).queryByRole('link')).toBeNull();
+	});
+
+	it('hides the rule and link at expiry without another network read', async () => {
+		const action = proposal();
+		mockReviewReads(action);
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			render(ConnectedAgentsPage, { props: { smartRules: review } });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(screen.getByTestId(`agent-pending-review-${action.actionId}`)).toBeTruthy();
+			const reads = mocks.httpRequest.mock.calls.length;
+			vi.mocked(Date.now).mockReturnValue(action.payload.expiresAt);
+			await vi.advanceTimersByTimeAsync(action.payload.expiresAt - now);
+			const pending = screen.getByTestId(`agent-pending-row-${action.actionId}`);
+			expect(pending.textContent).toContain('has expired');
+			expect(pending.textContent).not.toContain('Newsletters');
+			expect(within(pending).queryByRole('link')).toBeNull();
+			expect(mocks.httpRequest).toHaveBeenCalledTimes(reads);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('never narrows on display or on failed verification and hands off only the confirmed subset', async () => {
+		mockReviewReads();
+		const stepUp = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(proof);
+		const onConfirmed = vi.fn();
+		render(ConnectedAgentsPage, { props: { smartRules: { ...review, narrowing: { stepUp, onConfirmed } } } });
+		const panel = await screen.findByTestId(`agent-advisor-${grant.key.grantId}`);
+		expect(panel.textContent).toContain('Unused in the last 14 days · calendar:read');
+		expect(panel.textContent).toContain('drive:read · Scope denials (BZ330) · 2');
+		expect(panel.textContent).toContain('mail:act · Actions rejected by a person · 2');
+		await fireEvent.click(within(panel).getByRole('button'));
+		const dialog = within(screen.getByRole('dialog'));
+		const verify = dialog.getByRole('button', { name: /Verify identity/ });
+		expect(verify).toBeDisabled();
+		expect(stepUp).not.toHaveBeenCalled();
+		await fireEvent.click(dialog.getByRole('checkbox'));
+		await fireEvent.click(verify);
+		await dialog.findByRole('alert');
+		expect(onConfirmed).not.toHaveBeenCalled();
+		await fireEvent.click(verify);
+		await waitFor(() => expect(onConfirmed).toHaveBeenCalledTimes(1));
+		expect(onConfirmed).toHaveBeenCalledWith({
+			key, revision: grant.revision, remove: ['calendar:read'], keep: ['mail:read', 'mail:act'],
+			requiresHumanStepUp: true,
+		});
+		expect(mocks.httpRequest.mock.calls.every(([, opts]) => (opts?.method ?? 'GET') === 'GET')).toBe(true);
+	});
+
+	it.each(['cancel', 'rotate'])('discards a delayed step-up after %s', async (reason) => {
+		mockReviewReads();
+		let finish!: (value: typeof proof) => void;
+		const pending = new Promise<typeof proof>(resolve => { finish = resolve; });
+		const stepUp = vi.fn(() => pending);
+		const onConfirmed = vi.fn();
+		render(ConnectedAgentsPage, { props: { smartRules: { ...review, narrowing: { stepUp, onConfirmed } } } });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Review unused scopes' }));
+		const dialog = within(screen.getByRole('dialog'));
+		await fireEvent.click(dialog.getByRole('checkbox'));
+		const verify = dialog.getByRole('button', { name: /Verify identity/ });
+		await fireEvent.click(verify);
+		expect(verify).toBeDisabled();
+		await fireEvent.click(verify);
+		expect(stepUp).toHaveBeenCalledTimes(1);
+		if (reason === 'rotate') mocks.authGeneration.set(2);
+		else await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		finish(proof);
+		await pending;
+		expect(onConfirmed).not.toHaveBeenCalled();
+		if (reason === 'rotate') {
+			expect(screen.queryByText('Newsletters')).toBeNull();
+			expect(screen.queryByTestId(`agent-advisor-${grant.key.grantId}`)).toBeNull();
+		}
 	});
 
 	it('creates a grant via MfaReauthHandoff defaulting to read-only scopes, reveals sja_ once, and clears on authGeneration change', async () => {
