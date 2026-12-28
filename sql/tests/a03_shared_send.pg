@@ -2,6 +2,12 @@ BEGIN;
 SELECT plan(22);
 \ir _a03_shared.sql
 
+-- V035 defaults new mailboxes to delegate-only copies. This case exercises
+-- both Sent destinations and the shared copy as the queue's canonical source.
+SELECT mail_delegation_policy_set(:reviewer,:s,
+  '{"policy":"both","messageCopyForSentAsEnabled":true,"messageCopyForSendOnBehalfEnabled":true}',
+  'A03 shared and delegate Sent copies for both sending modes');
+
 SELECT throws_ok(format('SELECT send(%s,%s,''raw'',''<bypass>'',%L,''[]'',''[]'',''[]'',''x'',NULL,NULL,NULL,NULL,1,false)',
   :actor,:d,:'shared'),'BZ003',NULL,'personal slot cannot submit a delegated identity');
 SELECT is(jmap_email_submission_set(:d,:actor,'{"x":{"identityId":"d1","emailId":"1"}}')#>>'{notCreated,x,type}',
