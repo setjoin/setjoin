@@ -16,8 +16,10 @@ INSERT INTO mailboxes (id, user_id, domain_id, email, display_name, type, is_pri
 INSERT INTO mailboxes (id, user_id, domain_id, email, display_name, type, is_primary) VALUES (5302, 4302, (SELECT id FROM domains WHERE name='cal2.test'), 'delegate@cal2.test', 'Delegate', 'personal', TRUE);
 INSERT INTO aliases (mailbox_id, email, domain_id, is_primary) VALUES (5301, 'owner.exec@cal2-sister.test', (SELECT id FROM domains WHERE name='cal2-sister.test'), FALSE);
 INSERT INTO calendars (id, mailbox_id, name) VALUES (5301, 5301, 'Default');
--- The delegate holds a send_as grant on the owner's mailbox (calendar delegation).
-INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) VALUES (5301, 4302, 'send_as', 4301);
+-- Delegated invitations require both calendar and sending authority on the owner's mailbox.
+INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) VALUES
+  (5301, 4302, 'send_as', 4301),
+  (5301, 4302, 'manage_calendar', 4301);
 
 -- Test 1: create event succeeds (p_account_id = MAILBOX 5301, p_actor_id = USER 4301).
 SELECT ok(

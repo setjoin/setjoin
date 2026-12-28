@@ -30,7 +30,9 @@ SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('held',:'item':
 DELETE FROM retention_policies WHERE name='A03 retain' AND domain_id=:domain;
 SELECT throws_ok(format('SELECT send(%s,%s,''opaque'',''<opaque>'',%L,''[]'',''[]'',''[]'',''x'',NULL,NULL,NULL,NULL,1,false)',
   :actor,:s,:'shared'),'BZ003',NULL,'unverified object key rejected');
-SELECT mail_delegation_policy_set(:reviewer,:s,'shared_only','new policy');
+SELECT mail_delegation_policy_set(:reviewer,:s,
+  '{"policy":"shared_only","messageCopyForSentAsEnabled":true,"messageCopyForSendOnBehalfEnabled":true}',
+  'new policy');
 SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('y',:'item'::jsonb))->'notCreated',
   '{}'::jsonb,'shared-only succeeds');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:d),1::bigint,'shared-only adds no personal copy');

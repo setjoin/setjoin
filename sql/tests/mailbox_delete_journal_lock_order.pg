@@ -422,10 +422,10 @@ SELECT ok(
 );
 
 SELECT ok(
-  position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)) > 0
-  AND position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure))
+  position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)) > 0
+  AND position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure))
       < position('FOR v_key, v_obj IN' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)),
-  'jmap_calendar_event_set_create_with_replace pre-locks distinct calendars ORDER BY id FOR NO KEY UPDATE before loop'
+  'jmap_calendar_event_set_create_with_replace pre-locks distinct calendars ORDER BY c.id FOR NO KEY UPDATE before loop'
 );
 
 SELECT ok(
@@ -435,10 +435,10 @@ SELECT ok(
 );
 
 SELECT ok(
-  position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure)) > 0
-  AND position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure))
+  position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure)) > 0
+  AND position('ORDER BY c.id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure))
       < position('FOR v_id, v_patch IN' IN pg_get_functiondef('jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure)),
-  'jmap_calendar_event_set_update pre-locks distinct calendars ORDER BY id FOR NO KEY UPDATE before loop'
+  'jmap_calendar_event_set_update pre-locks distinct calendars ORDER BY c.id FOR NO KEY UPDATE before loop'
 );
 
 SELECT ok(

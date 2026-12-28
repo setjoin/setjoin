@@ -39,7 +39,10 @@ SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id=:mb),(SELECT jmap_ema
 SELECT mk_account('smtp6-group') AS group_mb \gset
 INSERT INTO distribution_groups(mailbox_id,allow_external_senders) VALUES(:group_mb,true) RETURNING id AS group_id \gset
 INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES(:group_id,:mb),(:group_id,:other);
-SELECT throws_ok(format($q$ SELECT * FROM rust_smtp_inbound_security(%L::jsonb,'sender@remote.test',%L,true,'smtp6-fault') $q$,(SELECT jsonb_set(params,'{p_message_id}','"<smtp6-group-fault@test>"')::text FROM smtp6_params),(SELECT email FROM mailboxes WHERE id=:group_mb)),'P0001','smtp6 fixture quarantine failure','member quarantine fault aborts the whole group expansion');
+SELECT throws_ok(format($q$ SELECT * FROM rust_smtp_inbound_security(%L::jsonb,'sender@remote.test',%L,true,'smtp6-fault') $q$,
+  (SELECT jsonb_set(jsonb_set(params,'{p_message_id}','"<smtp6-group-fault@test>"'),
+                    '{p_rcpt_addr}',to_jsonb(email))::text FROM smtp6_params CROSS JOIN mailboxes WHERE id=:group_mb),
+  (SELECT email FROM mailboxes WHERE id=:group_mb)),'P0001','smtp6 fixture quarantine failure','member quarantine fault aborts the whole group expansion');
 SELECT is((SELECT count(*)::int FROM messages WHERE mailbox_id IN (:mb,:other) AND message_id='<smtp6-group-fault@test>'),0,'failed group call leaves no member copy');
 SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id=:mb),(SELECT jmap_email_state+2 FROM smtp6_previous WHERE id=:mb),'failed group call rolls back first member state');
 SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id=:other),(SELECT jmap_email_state FROM smtp6_previous WHERE id=:other),'failed group call rolls back other tenant member state');

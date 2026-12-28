@@ -2541,6 +2541,7 @@ $$;
 REVOKE ALL ON FUNCTION public.jmap_calendar_event_set_create_with_replace(bigint, bigint, text, jsonb, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.jmap_calendar_event_set_create_with_replace(bigint, bigint, text, jsonb, jsonb) TO setjoin_app, setjoin_worker;
 
+-- Source: sql/reducers/calendar_finalize_create_invites.sql
 -- V035 replacements for the JMAP invitation path. Install these together
 -- with the create reducer so the queue sees the same delegation evidence.
 -- Finalize each creation from its own stored organizer and delegate evidence.
@@ -2592,6 +2593,7 @@ $$;
 REVOKE ALL ON FUNCTION public.calendar_finalize_create_invites(bigint,bigint[],text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.calendar_finalize_create_invites(bigint,bigint[],text,text) TO setjoin_app, setjoin_worker;
 
+-- Source: sql/reducers/calendar_enqueue_imip.sql
 -- JMAP only. The request actor is bound again in the detached transaction.
 -- Lock the live grant until the queue insert commits. A booking page never
 -- calls this function and retains its own message and queue identity.
@@ -2756,6 +2758,7 @@ ALTER FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) 
 REVOKE ALL ON FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.calendar_enqueue_imip(bigint,text,text,text[],text,jsonb) TO setjoin_app, setjoin_worker;
 
+-- Source: sql/reducers/jmap_calendar.sql
 -- jmap_calendar_event_set_create: insert new events (thin wrapper with no replacement plan).
 CREATE OR REPLACE FUNCTION public.jmap_calendar_event_set_create(
   p_mailbox_id  BIGINT,

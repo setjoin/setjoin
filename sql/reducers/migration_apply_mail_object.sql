@@ -25,7 +25,7 @@ CREATE OR REPLACE FUNCTION public.migration_apply_mail_object(
   p_raw_ref text,
   p_date timestamptz
 ) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_instance_id uuid;
   v_mailbox_id bigint;

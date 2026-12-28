@@ -1,125 +1,50 @@
--- calendar_finalize_create_invites: build the iMIP REQUEST payload for each freshly-created
--- CalendarEvent/set event that has invitees, reading the decision from the STORED rows.
---
--- This is the reducer half of the CalendarEvent/set *create* invite side-effect that used
--- to live in the Go gateway (`sendInvitesForCreatedEvents`): the recipient set (the event's
--- attendees) and the event fields are now read from the persisted event/attendee rows
--- instead of re-parsed from the raw client `create` JSON. The Go gateway is left with pure
--- byte-serialization + egress (serializeAndEnqueueInvite: BuildIMip → blob → outbound_queue).
---
--- Per event (in the order given), returns one payload row when the event is owned by
--- p_mailbox_id AND has at least one attendee other than the organizer address; events with
--- no such recipient are SKIPPED (no row), exactly as the old Go path skipped events with
--- len(attendees)==0. NOTE this is the CREATE contract: it does NOT gate on
--- calendar_events.is_meeting (jmap_calendar_event_set_create never sets it — a created
--- event is is_meeting=FALSE — so a calendar_send_invite-style is_meeting gate here would
--- suppress every create-path invite, a regression). is_meeting gating stays the
--- sendUpdate path's behavior (calendar_send_invite, used by jmap_calendar_event_send_update).
---
--- The organizer address is supplied by the caller (p_organizer_email / p_organizer_name) —
--- the SAME value the gateway used before (user.Email, or the delegatedFrom override) —
--- because a normally-created event stores organizer_email = NULL (set only on the delegated
--- path). This preserves the exact organizer the old Go path put on the wire.
---
--- Payload shape (one element per emitted event) — the serializeAndEnqueueInvite worker
--- contract: { uid, title, description, location, start, end, allDay, timezone, status,
--- rrule, organizerEmail, organizerName,
---             attendees:[{email,name,role,participationStatus,expectReply}] }.
--- start/end are emitted as Z-normalized RFC3339 (to_char … AT TIME ZONE 'UTC') so the Go
--- worker's time.Parse yields the same instant/zone the client sent (a raw timestamptz JSON
--- carries the session offset and would shift the rendered wall-clock). attendees are ALL
--- stored attendees in insertion order (id) — including the organizer-role and resource
--- rows — matching the old Go path (which serialized every client attendee and excluded the
--- organizer only from the recipient envelope, done in the worker).
---
--- CREATE-PATH ATTENDEE PARTSTAT/RSVP — carries the STORED participation status (RFC 5546
--- §3.2.2). Each attendee emits the persisted event_attendees.status / .rsvp under the JMAP
--- keys participationStatus / expectReply — the ONE canonical iMIP attendee wire shape that
--- the JSON-tagged caldav.Attendee reads and that calendar_send_invite (sendUpdate) already
--- speaks. A new-meeting REQUEST to a fresh invitee therefore carries
--- ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE (the create reducer's stored default per
--- jmap_calendar.sql:165-166), so the invitee's client knows it must respond. The organizer's
--- own row carries whatever it stored (e.g. accepted) and is included in the VEVENT body
--- (excluded only from the recipient envelope, in the worker). This REVERTS the wave-6
--- byte-preservation blanking (which emitted status=''/rsvp=FALSE to match HEAD's tag-less
--- caldav.Attendee unmarshal that dropped participationStatus/expectReply); both the create
--- and the sendUpdate path now emit PARTSTAT/RSVP — one coherent wire shape, two callers.
-CREATE OR REPLACE FUNCTION calendar_finalize_create_invites(
-  p_mailbox_id        BIGINT,
-  p_created_event_ids BIGINT[],
-  p_organizer_email   TEXT,
-  p_organizer_name    TEXT DEFAULT ''
-) RETURNS SETOF JSONB AS $$
-DECLARE
-  v_event_id  BIGINT;
-  v_event     RECORD;
-  v_attendees JSONB;
-  v_payload   JSONB;
-BEGIN
-  IF p_created_event_ids IS NULL OR array_length(p_created_event_ids, 1) IS NULL THEN
-    RETURN;
-  END IF;
-
-  FOREACH v_event_id IN ARRAY p_created_event_ids
-  LOOP
-    -- Ownership (R1): only events on a calendar owned by p_mailbox_id are eligible.
-    SELECT ce.*, c.mailbox_id AS cal_mailbox_id INTO v_event
-    FROM calendar_events ce
-    JOIN calendars c ON c.id = ce.calendar_id
-    WHERE ce.id = v_event_id AND c.mailbox_id = p_mailbox_id;
-
-    IF NOT FOUND THEN
-      CONTINUE;
-    END IF;
-
-    -- All stored attendees, in insertion (client array) order, under the canonical JMAP
-    -- attendee wire keys (participationStatus/expectReply — what the JSON-tagged
-    -- caldav.Attendee reads). Mirrors the old Go path: every attendee is serialized; the
-    -- organizer is excluded from the recipient envelope by the worker, not here. The stored
-    -- participation status/rsvp ride the wire so the ATTENDEE line carries PARTSTAT/RSVP
-    -- (RFC 5546 §3.2.2) — see the CREATE-PATH ATTENDEE note in the header.
+-- V035 replacements for the JMAP invitation path. Install these together
+-- with the create reducer so the queue sees the same delegation evidence.
+-- Finalize each creation from its own stored organizer and delegate evidence.
+-- The two organizer parameters remain for callers using the original signature.
+CREATE OR REPLACE FUNCTION public.calendar_finalize_create_invites(
+  p_mailbox_id bigint, p_created_event_ids bigint[],
+  p_organizer_email text, p_organizer_name text DEFAULT ''
+) RETURNS SETOF jsonb LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT jsonb_build_object(
+    'eventId', e.id::text, 'calendarId', c.id::text, 'uid', e.uid,
+    'title', e.title, 'description', e.description, 'location', e.location,
+    'start', to_char(e.start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'end', to_char(e.end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'allDay', e.all_day, 'timezone', e.timezone, 'status', e.status,
+    'sequence', e.sequence, 'rrule', e.rrule, 'method', 'REQUEST',
+    'organizerEmail', e.organizer_email, 'organizerName', COALESCE(e.organizer_name,''),
+    'sentBy', delegation.details->>'sentBy', 'attendees', roster.attendees)
+  FROM unnest(p_created_event_ids) WITH ORDINALITY AS created(id, ord)
+  JOIN public.calendar_events e ON e.id = created.id
+  JOIN public.calendars c ON c.id = e.calendar_id AND c.mailbox_id = p_mailbox_id
+  JOIN public.mailboxes m ON m.id = c.mailbox_id AND m.enabled
+  LEFT JOIN LATERAL (
+    SELECT l.details FROM public.mailbox_audit_log l
+     WHERE l.mailbox_id = p_mailbox_id AND l.occurred_at >= e.created_at
+       AND l.action = 'calendar_delegated_create'
+       AND (l.actor_user_id = NULLIF(current_setting('app.current_user_id',true),'')::bigint
+            OR (public.rls_caller_is_privileged() AND NULLIF(current_setting('app.current_user_id',true),'') IS NULL))
+       AND l.details @> jsonb_build_object('calendarId', c.id, 'eventId', e.id,
+                                         'organizerEmail', e.organizer_email)
+     ORDER BY l.occurred_at DESC, l.id DESC LIMIT 1
+  ) delegation ON true
+  CROSS JOIN LATERAL (
     SELECT jsonb_agg(jsonb_build_object(
-      'email', ea.email,
-      'name',  ea.name,
-      'role',  ea.role,
-      'participationStatus', ea.status,
-      'expectReply',         ea.rsvp
-    ) ORDER BY ea.id) INTO v_attendees
-    FROM event_attendees ea
-    WHERE ea.event_id = v_event_id;
+      'email', a.email, 'name', a.name, 'role', a.role,
+      'participationStatus', a.status, 'expectReply', a.rsvp
+    ) ORDER BY a.id) AS attendees
+    FROM public.event_attendees a WHERE a.event_id = e.id
+    HAVING bool_or(lower(a.email) <> lower(e.organizer_email))
+  ) roster
+  WHERE e.is_meeting AND e.recurrence_override IS NULL
+    AND (delegation.details IS NOT NULL OR (
+      lower(e.organizer_email) = lower(m.email)
+      AND (m.user_id = NULLIF(current_setting('app.current_user_id',true),'')::bigint
+           OR public.rls_caller_is_privileged())))
+  ORDER BY created.ord;
+$$;
 
-    -- Skip events with no recipient other than the organizer address — the old Go path's
-    -- "len(attendees)==0 → continue", generalized to "no non-organizer attendee".
-    IF v_attendees IS NULL OR NOT EXISTS (
-      SELECT 1 FROM event_attendees ea
-      WHERE ea.event_id = v_event_id
-        AND ea.email IS NOT NULL
-        AND ea.email <> p_organizer_email
-    ) THEN
-      CONTINUE;
-    END IF;
-
-    v_payload := jsonb_build_object(
-      'eventId',        v_event_id::TEXT,
-      'uid',            v_event.uid,
-      'title',          v_event.title,
-      'description',    v_event.description,
-      'location',       v_event.location,
-      'start',          to_char(v_event.start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-      'end',            to_char(v_event.end_at   AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-      'allDay',         v_event.all_day,
-      'timezone',       v_event.timezone,
-      'status',         v_event.status,
-      'sequence',       v_event.sequence,
-      'rrule',          v_event.rrule,
-      'organizerEmail', p_organizer_email,
-      'organizerName',  COALESCE(p_organizer_name, ''),
-      'attendees',      v_attendees
-    );
-
-    RETURN NEXT v_payload;
-  END LOOP;
-
-  RETURN;
-END;
-$$ LANGUAGE plpgsql;
+REVOKE ALL ON FUNCTION public.calendar_finalize_create_invites(bigint,bigint[],text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_finalize_create_invites(bigint,bigint[],text,text) TO setjoin_app, setjoin_worker;
