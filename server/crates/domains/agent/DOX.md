@@ -120,6 +120,17 @@ scopes qualify for removal after human step-up and revision checks.
 Bridge and [planner tests](src/mail/smart_rules/tests.rs) use fixed inputs.
 No routes, UI, storage or mutations are enabled.
 
+## Connected agent access
+
+The [Stage B guard](src/agent_connected_access_guard.rs) (#1008, #1013)
+checks read, mutation and external egress grants independently against live
+policy and PolicyGate scopes. Egress and other `*:act` calls require the
+direct owner's claimed approval for the exact request. Serialize dispatch
+and revocation per tenant. Session revocation removes one connection.
+Generation revocation removes every matching owner session immediately.
+Restore only live sessions on restart. Unit tests cover this in-memory guard.
+No runtime path is enabled.
+
 ## Security Invariants
 
 1. Zero `AppPool`, `WorkerPool`, `ScopedExecutor`, `::mint`, or raw pool imports — all DB I/O runs through `TxFactory` with sealed `UserPrincipal` / `AgentPrincipal` / `MailboxPrincipal` (`ReadCapability` / `CollaborateCapability` / `SubmitCapability` / `MutateCapability` / `CalendarCapability`).

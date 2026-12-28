@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod admin;
+pub mod agent_connected_access_guard;
 pub mod agent_cost_token_budget_guard;
 pub mod agent_delegated_scope_cap_guard;
 pub mod agent_delegation_depth_guard;
