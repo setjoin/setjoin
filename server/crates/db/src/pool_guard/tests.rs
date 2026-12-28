@@ -1,0 +1,262 @@
+use super::*;
+use Pool::{Direct, Request, Worker};
+
+const LOGINS: [&str; 3] = ["setjoin_app", "listener", "setjoin_worker"];
+const POOLS: [Pool; 3] = [Request, Direct, Worker];
+
+fn guard(logins: [&str; 3], tags: [u8; 3]) -> Result<PoolGuard<'_>, GuardError> {
+    let credential = |i: usize| Credential {
+        login: logins[i],
+        tag: Digest([tags[i]; 32]),
+    };
+    PoolGuard::new(credential(0), credential(1), credential(2))
+}
+
+fn session(pool: Pool) -> SessionPosture<'static> {
+    let (login, tag) = match pool {
+        Request => (LOGINS[0], 1),
+        Direct => (LOGINS[1], 2),
+        Worker => (LOGINS[2], 3),
+    };
+    SessionPosture {
+        credential_tag: Digest([tag; 32]),
+        session_user: login,
+        current_user: login,
+        superuser: false,
+        bypass_rls: pool == Worker,
+        owns_forced_rls_tables: false,
+        default_transaction_read_only: Some(true),
+        transaction_read_only: Some(true),
+        time_zone: Some("UTC"),
+    }
+}
+
+fn statement(pool: Pool) -> &'static str {
+    match pool {
+        Request | Worker => "  SeLeCt $1::text AS role_name;  ",
+        Direct => r#"LISTEN "events:v1.0-a";"#,
+    }
+}
+
+#[test]
+fn requires_three_distinct_resolved_credentials() {
+    for (tags, first, second) in [
+        ([1, 1, 3], Request, Direct),
+        ([1, 2, 1], Request, Worker),
+        ([1, 2, 2], Direct, Worker),
+    ] {
+        assert_eq!(
+            guard(LOGINS, tags).err(),
+            Some(GuardError::ReusedCredential(first, second))
+        );
+    }
+    for (i, pool) in POOLS.into_iter().enumerate() {
+        let mut tags = [1, 2, 3];
+        tags[i] = 0;
+        assert_eq!(
+            guard(LOGINS, tags).err(),
+            Some(GuardError::MissingCredential(pool))
+        );
+    }
+}
+
+#[test]
+fn distinct_tags_do_not_excuse_missing_shared_or_misassigned_logins() {
+    for (i, pool) in POOLS.into_iter().enumerate() {
+        for login in [
+            "",
+            " ",
+            "setjoin_owner",
+            "postgres",
+            "pg_read_all_data",
+            "LISTENER",
+        ]
+        .into_iter()
+        .chain(LOGINS)
+        .filter(|name| *name != LOGINS[i])
+        {
+            let mut logins = LOGINS;
+            logins[i] = login;
+            assert_eq!(
+                guard(logins, [1, 2, 3]).err(),
+                Some(GuardError::InvalidLogin(pool))
+            );
+        }
+    }
+}
+
+#[test]
+fn session_and_effective_roles_must_both_match_the_selected_pool() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in POOLS {
+        let expected = session(pool);
+        guard.check_query(pool, &expected, statement(pool))?;
+        for other in POOLS.into_iter().filter(|other| *other != pool) {
+            let wrong = session(other);
+            for observed in [
+                wrong,
+                SessionPosture {
+                    current_user: wrong.current_user,
+                    ..expected
+                },
+                SessionPosture {
+                    session_user: wrong.session_user,
+                    ..expected
+                },
+            ] {
+                assert_eq!(
+                    guard.check_query(pool, &observed, statement(pool)),
+                    Err(GuardError::SessionRole(pool))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_stale_connections_after_rotation_even_with_matching_roles() -> Result<(), GuardError> {
+    let rotated = guard(LOGINS, [4, 5, 6])?;
+    for pool in POOLS {
+        assert_eq!(
+            rotated.check_query(pool, &session(pool), statement(pool)),
+            Err(GuardError::CredentialMismatch(pool))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_privilege_drift_even_on_an_expected_login() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in POOLS {
+        let good = session(pool);
+        for observed in [
+            SessionPosture {
+                superuser: true,
+                ..good
+            },
+            SessionPosture {
+                owns_forced_rls_tables: true,
+                ..good
+            },
+            SessionPosture {
+                bypass_rls: !good.bypass_rls,
+                ..good
+            },
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, statement(pool)),
+                Err(GuardError::Privileges(pool))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn requires_positive_read_only_and_utc_evidence_on_every_dispatch() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in POOLS {
+        let good = session(pool);
+        guard.check_query(pool, &good, statement(pool))?;
+        for setting in [None, Some(false)] {
+            for observed in [
+                SessionPosture {
+                    default_transaction_read_only: setting,
+                    ..good
+                },
+                SessionPosture {
+                    transaction_read_only: setting,
+                    ..good
+                },
+            ] {
+                assert_eq!(
+                    guard.check_query(pool, &observed, statement(pool)),
+                    Err(GuardError::ReadOnlyRequired(pool))
+                );
+            }
+        }
+        for time_zone in [None, Some(""), Some("UTC "), Some("Europe/Berlin")] {
+            let observed = SessionPosture { time_zone, ..good };
+            assert_eq!(
+                guard.check_query(pool, &observed, statement(pool)),
+                Err(GuardError::UtcRequired(pool))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_role_and_session_control_everywhere() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for sql in [
+        "SET ROLE setjoin_worker",
+        "sEt\tLoCaL\nRoLe setjoin_app",
+        "SET/**/SESSION/**/ROLE NONE",
+        "RESET ROLE",
+        "SET SESSION AUTHORIZATION DEFAULT",
+        "SELECT 1; SET ROLE setjoin_worker",
+        "LISTEN events; SET ROLE setjoin_app",
+        "SELECT 'SET ROLE x'",
+        "SELECT $$set\nrole x$$",
+        "SELECT 1 -- SET ROLE x",
+        "SELECT 1 /* outer /* SET ROLE x */ */",
+        "SELECT pg_catalog.SeT_CoNfIg($1, $2, false)",
+        r#"SELECT "set_config"('role', $1, true)"#,
+        "SET TIME ZONE DEFAULT",
+        "SET TRANSACTION READ WRITE",
+        "SELECT 1\0",
+        "",
+    ] {
+        for pool in POOLS {
+            assert_eq!(
+                guard.check_query(pool, &session(pool), sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn separates_reads_from_direct_notifications() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for sql in ["LISTEN events", "unlisten events;", "NOTIFY events"] {
+        guard.check_query(Direct, &session(Direct), sql)?;
+        for pool in [Request, Worker] {
+            assert_eq!(
+                guard.check_query(pool, &session(pool), sql),
+                Err(GuardError::QueryRefused(pool))
+            );
+        }
+    }
+    for sql in [
+        "SELECT 1",
+        "LISTEN",
+        "LISTEN a b",
+        r#"NOTIFY "bad channel""#,
+    ] {
+        assert_eq!(
+            guard.check_query(Direct, &session(Direct), sql),
+            Err(GuardError::QueryRefused(Direct))
+        );
+    }
+    for sql in [
+        "SELECT 1 INTO scratch",
+        "SELECT 1 FOR UPDATE",
+        "DELETE FROM scratch",
+        "SELECT pg_notify($1, $2)",
+        "SELECT 1; SELECT 2",
+    ] {
+        for pool in [Request, Worker] {
+            assert_eq!(
+                guard.check_query(pool, &session(pool), sql),
+                Err(GuardError::QueryRefused(pool))
+            );
+        }
+    }
+    Ok(())
+}
