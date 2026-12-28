@@ -189,18 +189,23 @@
 
 	const gridVisible = $derived(!loading && virtualItems.length > 0);
 
-	// Keep measured rows across pagination and sorting, even when the store
-	// rebuilds thread wrappers. A new message can reuse an old virtual key.
+	// InboxStore rebuilds every thread wrapper on append. The first email
+	// supplies the header's subject and survives equivalent rebuilds.
 	function measurementOwner(item: VirtualItem) {
 		if ('email' in item) return item.email;
-		return item.kind === 'thread-header' ? item.thread : item;
+		return item.kind === 'thread-header' ? item.thread.emails[0] : item;
 	}
 
+	type CachedHeight = { key: string; height: number };
 	const heightCache = $derived.by(() => {
 		void gridVisible;
 		void activeDensity;
 		void viewportWidth;
-		return new WeakMap<object, { key: string; height: number }>();
+		// A header and its first expanded child share one email. Keep at most
+		// one measurement per role per owner, each checked against its virtual key.
+		const headers = new WeakMap<object, CachedHeight>();
+		const rows = new WeakMap<object, CachedHeight>();
+		return (item: VirtualItem) => item.kind === 'thread-header' ? headers : rows;
 	});
 
 	const measurements = $derived(createMeasurements(virtualItems, heightCache, activeDensity));
@@ -281,7 +286,7 @@
 	function createMeasurements(items: VirtualItem[], cache: typeof heightCache, density: VirtualDensity) {
 		const heights = new Map<string, number>();
 		for (const item of items) {
-			const cached = cache.get(measurementOwner(item));
+			const cached = cache(item).get(measurementOwner(item));
 			if (cached?.key === item.key) heights.set(item.key, cached.height);
 		}
 
@@ -300,7 +305,7 @@
 				const height = pending.get(item.key);
 				if (height === undefined) continue;
 				heights.set(item.key, height);
-				cache.set(measurementOwner(item), { key: item.key, height });
+				cache(item).set(measurementOwner(item), { key: item.key, height });
 				changed = true;
 			}
 			pending.clear();

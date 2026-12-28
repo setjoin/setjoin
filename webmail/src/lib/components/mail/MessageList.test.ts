@@ -966,6 +966,50 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		expect(grid.scrollTop).toBe(4 * 84 + 18);
 	});
 
+	it.each([false, true])('keeps an offscreen header across rebuilt thread wrappers (expanded=%s)', async (expanded) => {
+		const observed = installResizeObserverStub();
+		const all = makeLargeList(60);
+		const thread = all[0];
+		thread.expanded = expanded;
+		thread.emails.push(makeEmail({ id: 'older', threadId: thread.id }));
+		const props = { ...baseProps, threads: all.slice(0, 40), viewMode: 'threaded' as const, overscan: 2 };
+		const { component, container, rerender } = render(MessageList, props);
+		const grid = container.querySelector<HTMLElement>('[role="grid"]')!;
+		await setListViewport(container, observed, 252, 0);
+		const header = rowAt(grid, 0);
+		const callback = observed.get(header)!;
+		reportHeights(callback, [header, 71]);
+		if (expanded) reportHeights(callback, [rowAt(grid, 1), 107]);
+		await tick();
+
+		const childDelta = expanded ? 107 - 84 : 0;
+		component.scrollToIndex(15, 'start');
+		await tick();
+		expect(header.isConnected).toBe(false);
+		expect(grid.scrollTop).toBe(71 + 14 * 84 + childDelta);
+
+		// Pagination recreates both the wrapper and its emails array.
+		const appended = all.map((t) => ({ ...t, emails: [...t.emails] }));
+		await rerender({ ...props, threads: appended });
+		reportHeights(callback, [header, 190]);
+		await tick();
+		expect(grid.scrollTop).toBe(71 + 14 * 84 + childDelta);
+		component.scrollToIndex(20, 'start');
+		await tick();
+		expect(grid.scrollTop).toBe(71 + 19 * 84 + childDelta);
+
+		// The same thread key now represents the other message. The measured
+		// child, if present, moves with its own email independently of the header.
+		const changed = { ...thread, emails: [...thread.emails].reverse() };
+		await rerender({ ...props, threads: [changed, ...appended.slice(1)] });
+		expect(grid.scrollTop).toBe(42 + 19 * 84 + childDelta);
+
+		await rerender({ ...props, loading: true });
+		await rerender(props);
+		component.scrollToIndex(15, 'start');
+		expect(container.querySelector<HTMLElement>('[role="grid"]')!.scrollTop).toBe(42 + 14 * 84);
+	});
+
 	it.each(['loading', 'empty'])('retires rows and the viewport across a %s account transition', async (phase) => {
 		const observed = installResizeObserverStub();
 		const props = { ...baseProps, threads: makeLargeList(80) };
