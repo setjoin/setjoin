@@ -260,17 +260,37 @@ describe('FolderMirror', () => {
 		expect(await readdir(dir)).toEqual(['other.txt']);
 	});
 
-	it.each(['before link', 'after link', 'after link with a competing save'])('preserves an open-handle edit %s', async (scenario) => {
+	it.each([
+		['before link', null],
+		['after link', null],
+		['after link with a competing save', 'competing save'],
+		['with restored mtime', 'edited'],
+		['after rollback hash', 'late edit'],
+		['on rollback EIO', 'remote'],
+	] as const)('preserves an open-handle edit %s', async (scenario, saved) => {
 		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
 		const dest = path.join(dir, 'local.txt');
 		const original = await stat(dest);
 		const before = await index.getMirror(1);
+		// Resume a complete download with an exactly reproducible timestamp.
+		const tmp = path.join(dir, '.setjoin-tmp-dl-8');
+		const timestamp = new Date('2026-01-01T00:00:00Z');
+		await writeFile(tmp, 'remote');
+		await utimes(tmp, timestamp, timestamp);
+		const plan = { headVersionId: 8, contentSha256: createHash('sha256').update('remote').digest('hex'), size: 6 };
 		const editor = await open(dest, 'r+');
 		let published = false;
-		const competingSave = scenario === 'after link with a competing save';
+		let rollbackCapture: string | undefined;
+		let checked = false;
+		const competingSave = saved !== null;
 		const mirror = new FolderMirror({
 			root: dir, spaceId: SPACE, http: fakeHttp(), index,
 			lstatFn: async (file) => {
+				if (file === rollbackCapture && !checked) {
+					checked = true;
+					if (scenario === 'after rollback hash') await writeFile(file, 'late edit');
+					if (scenario === 'on rollback EIO') throw Object.assign(new Error('stat failed'), { code: 'EIO' });
+				}
 				if (scenario === 'before link' && !published && path.basename(file).startsWith('.setjoin-tmp-mv-')) {
 					await editor.writeFile('open-handle edit');
 				}
@@ -284,22 +304,27 @@ describe('FolderMirror', () => {
 				}
 			},
 			renameFn: async (source, target) => {
-				if (published && competingSave) {
+				if (published && scenario === 'after link with a competing save') {
 					// Swap the destination after publication was verified, just
 					// before rollback takes it aside for the final identity check.
 					const save = path.join(dir, 'save.tmp');
 					await writeFile(save, 'competing save');
 					await rename(save, source);
 				}
+				if (published && scenario === 'with restored mtime') {
+					await writeFile(source, 'edited');
+					await utimes(source, timestamp, timestamp);
+				}
 				await rename(source, target);
+				if (published) rollbackCapture = target;
 			},
 		});
 		try {
-			await expect(mirror.putLocal(1, { headVersionId: 8, contentSha256: SHA256_EMPTY, size: 0 }))
-				.rejects.toThrow('changed during download');
+			await expect(mirror.putLocal(1, plan)).rejects.toThrow('changed during download');
 		} finally {
 			await editor.close();
 		}
+		if (scenario === 'after rollback hash' || scenario === 'on rollback EIO') expect(checked).toBe(true);
 		expect(published).toBe(scenario !== 'before link');
 		expect(await index.getMirror(1)).toEqual(before);
 		expect(await index.listMoveJournals(SPACE, dir)).toEqual([]);
@@ -307,7 +332,7 @@ describe('FolderMirror', () => {
 		const editedPath = competingSave ? path.join(dir, 'local -2.txt') : dest;
 		expect(await stat(editedPath)).toMatchObject({ dev: original.dev, ino: original.ino });
 		expect(await readFile(editedPath, 'utf8')).toBe('open-handle edit');
-		if (competingSave) expect(await readFile(dest, 'utf8')).toBe('competing save');
+		if (competingSave) expect(await readFile(dest, 'utf8')).toBe(saved);
 		expect((await readdir(dir)).sort()).toEqual(competingSave ? ['local -2.txt', 'local.txt'] : ['local.txt']);
 	});
 

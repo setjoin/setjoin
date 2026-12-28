@@ -1770,7 +1770,7 @@ export class FolderMirror implements MirrorContentStore {
 		}
 		try {
 			await fsp.unlink(tmp);
-			await this.publishDownload(ready, relPath, expected);
+			await this.publishDownload(ready, relPath, expected, manifest.contentSha256);
 		} finally {
 			await fsp.unlink(ready).catch(() => {});
 			this.activeMoveIds.delete(stageId);
@@ -1780,7 +1780,7 @@ export class FolderMirror implements MirrorContentStore {
 	/** Capture an existing destination under the move journal before testing
 	 *  its bytes. A save before capture is restored on mismatch. A save after
 	 *  capture wins the exclusive link and rollback preserves both files. */
-	private async publishDownload(ready: string, relPath: string, expected: LocalFile | null): Promise<void> {
+	private async publishDownload(ready: string, relPath: string, expected: LocalFile | null, downloadSha256: string): Promise<void> {
 		const link = this.deps.linkFn ?? fsp.link;
 		const lstat = this.deps.lstatFn ?? ((file: string) => fsp.lstat(file));
 		const staged = await fsp.lstat(ready);
@@ -1813,7 +1813,17 @@ export class FolderMirror implements MirrorContentStore {
 				// Free the original path for the edited capture. Journal a second
 				// rename so a racing save is restored if it replaced our link.
 				await this.captureAndPlace(relPath, relPath, published.nlink, true, null, async (tmp) => {
-					if (!sameFile(staged, await fsp.lstat(tmp))) throw conflict;
+					// An in-place save can retain the staged inode, size and mtime.
+					// Restore the capture unless it still contains the download.
+					try {
+						const before = await fsp.lstat(tmp);
+						if (sameFile(staged, before)
+							&& (await hashFile(tmp)).contentSha256 === downloadSha256
+							&& !(await captureChanged(tmp, before))) return;
+					} catch {
+						// Verification failed. Preserve both files as for a racing save.
+					}
+					throw conflict;
 				});
 				throw conflict;
 			}
