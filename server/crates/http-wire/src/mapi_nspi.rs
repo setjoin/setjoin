@@ -213,9 +213,12 @@ pub enum Request {
 pub enum Value {
     Integer32(i32),
     Boolean(bool),
+    /// HasValue is zero, distinct from an empty payload or a flagged row's Unavailable.
+    Absent,
     Unicode(String),
     Binary(Vec<u8>),
-    MultipleUnicode(Vec<String>),
+    /// Each element has its own HasValue byte and retains its position when absent.
+    MultipleUnicode(Vec<Option<String>>),
     Unavailable,
     Error(u32),
 }
@@ -344,6 +347,11 @@ pub enum Response<'a> {
     },
 }
 
+// [MS-OXCMAPIHTTP] 2.2.1.2.1 AddressBookPropertyValue, after any row flag.
+fn has_value_flag(property_type: u32) -> bool {
+    matches!(property_type, 0x001f | 0x0102 | 0x101f)
+}
+
 fn bounded(value: u32, max: usize) -> Result<usize, Error> {
     usize::try_from(value)
         .ok()
@@ -432,7 +440,11 @@ impl<'a> Reader<'a> {
                 _ => return Err(Error::InvalidRow),
             }
         }
-        Ok(match tag & 0xffff {
+        let property_type = tag & 0xffff;
+        if has_value_flag(property_type) && !self.present()? {
+            return Ok(Value::Absent);
+        }
+        Ok(match property_type {
             0x0003 => Value::Integer32(i32::from_le_bytes(self.array()?)),
             0x000a => Value::Error(self.dword()?),
             0x000b => Value::Boolean(self.present()?),
@@ -446,7 +458,7 @@ impl<'a> Reader<'a> {
             0x101f => {
                 let count = bounded(self.dword()?, MAX_MULTI_VALUES)?;
                 let values = (0..count)
-                    .map(|_| self.unicode())
+                    .map(|_| self.present()?.then(|| self.unicode()).transpose())
                     .collect::<Result<_, _>>()?;
                 Value::MultipleUnicode(values)
             }
@@ -793,7 +805,14 @@ impl Writer {
                 _ => self.put(&[0])?,
             }
         }
-        match (tag & 0xffff, value) {
+        let property_type = tag & 0xffff;
+        if has_value_flag(property_type) {
+            if matches!(value, Value::Absent) {
+                return self.put(&[0]);
+            }
+            self.put(&[1])?;
+        }
+        match (property_type, value) {
             (0x0003, Value::Integer32(n)) => self.put(&n.to_le_bytes()),
             (0x000a, Value::Error(code)) => self.dword(*code),
             (0x000b, Value::Boolean(b)) => self.put(&[u8::from(*b)]),
@@ -805,7 +824,10 @@ impl Writer {
             (0x101f, Value::MultipleUnicode(values)) => {
                 self.count(values.len(), MAX_MULTI_VALUES)?;
                 for s in values {
-                    self.unicode(s)?;
+                    self.put(&[u8::from(s.is_some())])?;
+                    if let Some(s) = s {
+                        self.unicode(s)?;
+                    }
                 }
                 Ok(())
             }
@@ -1530,7 +1552,7 @@ mod tests {
     const QUERY_REPLY: &[u8] = &[
         0, 0, 0, 0, 0, 0, 0, 0, 0, // success, no STAT
         0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, // column
-        1, 0, 0, 0, 0, b'A', 0, 0, 0, // one standard row
+        1, 0, 0, 0, 0, 1, b'A', 0, 0, 0, // one standard row, present display name
         0, 0, 0, 0,
     ];
     const RESOLVE_REPLY: &[u8] = &[
@@ -1813,7 +1835,7 @@ mod tests {
             let mut person = entry(7, 11, false);
             person.row.values.extend([
                 Value::Binary(vec![0, 255, 0]),
-                Value::MultipleUnicode(vec!["X".into(), "Y".into()]),
+                Value::MultipleUnicode(vec![Some("X".into()), None, Some("Y".into())]),
                 Value::Unavailable,
                 Value::Error(0x8004_010f),
             ]);
@@ -1825,9 +1847,12 @@ mod tests {
         assert_eq!(
             &wire[38..],
             &[
-                1, 0, b'A', 0, 0, 0, // flagged row and display name
-                0, 3, 0, 0, 0, 0, 255, 0, 0, 2, 0, 0, 0, b'X', 0, 0, 0, b'Y', 0, 0, 0, 1, 0x0a,
-                0x0f, 1, 4, 0x80, 0, 0, 0, 0,
+                1, 0, 1, b'A', 0, 0, 0, // flagged row and present display name
+                0, 1, 3, 0, 0, 0, 0, 255, 0, // present binary
+                0, 1, 3, 0, 0, 0, // present array, three entries
+                1, b'X', 0, 0, 0, 0, 1, b'Y', 0, 0, 0, // X, absent, Y
+                1, 0x0a, 0x0f, 1, 4, 0x80, // unavailable and error
+                0, 0, 0, 0,
             ]
         );
         for len in 38..wire.len() {
@@ -1847,16 +1872,80 @@ mod tests {
     }
 
     #[test]
+    fn property_has_value_distinguishes_absent_empty_and_present() {
+        for (tag, value, wire) in [
+            (0x3001_001f, Value::Absent, &[0][..]),
+            (0x0fff_0102, Value::Absent, &[0]),
+            (0x800f_101f, Value::Absent, &[0]),
+            (0x3001_001f, Value::Unicode(String::new()), &[1, 0, 0]),
+            (0x0fff_0102, Value::Binary(vec![]), &[1, 0, 0, 0, 0]),
+            (
+                0x800f_101f,
+                Value::MultipleUnicode(vec![]),
+                &[1, 0, 0, 0, 0],
+            ),
+            (0x3001_001f, Value::Unicode("A".into()), &[1, b'A', 0, 0, 0]),
+            (0x0fff_0102, Value::Binary(vec![42]), &[1, 1, 0, 0, 0, 42]),
+            (
+                0x800f_101f,
+                Value::MultipleUnicode(vec![None, Some(String::new()), Some("A".into())]),
+                &[1, 3, 0, 0, 0, 0, 1, 0, 0, 1, b'A', 0, 0, 0],
+            ),
+        ] {
+            let mut writer = Writer::default();
+            writer.value(tag, &value, false).unwrap();
+            assert_eq!(writer.0, wire);
+            let mut reader = Reader(wire);
+            assert_eq!(reader.value(tag, false).unwrap(), value);
+            assert!(reader.0.is_empty());
+            if wire[0] == 1 {
+                let mut alternate = wire.to_vec();
+                alternate[0] = 0xff;
+                assert_eq!(Reader(&alternate).value(tag, false).unwrap(), value);
+            }
+        }
+        assert_eq!(
+            Reader(&[1, 2, 0, 0, 0, 0xff, b'A', 0, 0, 0, 0]).value(0x101f, false),
+            Ok(Value::MultipleUnicode(vec![Some("A".into()), None]))
+        );
+    }
+
+    #[test]
+    fn property_has_value_is_separate_from_row_flags_and_rejects_invalid_bytes() {
+        for tag in [0x001f, 0x0102, 0x101f] {
+            let mut writer = Writer::default();
+            writer.value(tag, &Value::Absent, true).unwrap();
+            assert_eq!(writer.0, [0, 0]);
+            assert_eq!(Reader(&[0, 0]).value(tag, true), Ok(Value::Absent));
+            assert_eq!(Reader(&[1]).value(tag, true), Ok(Value::Unavailable));
+            assert_eq!(Reader(&[]).value(tag, false), Err(Error::Truncated));
+            assert_eq!(Reader(&[2]).value(tag, false), Err(Error::InvalidPresence));
+        }
+        assert_eq!(
+            Reader(&[1, 1, 0, 0, 0]).value(0x101f, false),
+            Err(Error::Truncated)
+        );
+        assert_eq!(
+            Reader(&[1, 1, 0, 0, 0, 2]).value(0x101f, false),
+            Err(Error::InvalidPresence)
+        );
+        assert_eq!(
+            Writer::default().value(0x0003, &Value::Absent, false),
+            Err(Error::InvalidRow)
+        );
+    }
+
+    #[test]
     fn variable_property_bounds_apply_before_copying_or_reading_elements() {
         for (tag, value) in [
             (0x0fff_0102, Value::Binary(vec![0; MAX_BINARY_BYTES + 1])),
             (
                 0x800f_101f,
-                Value::MultipleUnicode(vec![String::new(); MAX_MULTI_VALUES + 1]),
+                Value::MultipleUnicode(vec![None; MAX_MULTI_VALUES + 1]),
             ),
         ] {
             assert_eq!(
-                Reader(&[255; 4]).value(tag, false),
+                Reader(&[255; 5]).value(tag, false),
                 Err(Error::LimitExceeded)
             );
             assert_eq!(
@@ -1865,11 +1954,11 @@ mod tests {
             );
         }
         assert_eq!(
-            Reader(&[2, 0, 0, 0, 1]).value(0x0102, false),
+            Reader(&[1, 2, 0, 0, 0, 1]).value(0x0102, false),
             Err(Error::Truncated)
         );
         assert_eq!(
-            Reader(&[1, 0, 0, 0, 0, 0xd8, 0, 0]).value(0x101f, false),
+            Reader(&[1, 1, 0, 0, 0, 1, 0, 0xd8, 0, 0]).value(0x101f, false),
             Err(Error::InvalidString)
         );
         assert_eq!(
@@ -1951,7 +2040,10 @@ mod tests {
                 &[
                     0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, 0xff, 4, 0, 0, 0, 0xff, 1, 0, 0,
                     0, // version and one container
-                    1, 0, 0, 0, 0x03, 0, 0xfd, 0xff, 42, 0, 0, 0, // container ID
+                    3, 0, 0, 0, // three tagged properties
+                    0x1f, 0, 1, 0x30, 0, // absent display name
+                    2, 1, 0xff, 0x0f, 1, 2, 0, 0, 0, 0, 42, // present EntryID
+                    0x03, 0, 0xfd, 0xff, 42, 0, 0, 0, // container ID
                     0, 0, 0, 0,
                 ],
             ),
@@ -1965,7 +2057,7 @@ mod tests {
             (
                 "SeekEntries",
                 &[
-                    0, 0, 0, 0, 0, 0xff, 0x1f, 0, 1, 0x30, b'A', 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0xff, 0x1f, 0, 1, 0x30, 1, b'A', 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 ],
                 QUERY_REPLY,
             ),
@@ -1974,7 +2066,7 @@ mod tests {
                 &[
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 4, 4, 0x1f, 0, 0x0c,
                     0x36, // property restriction, equal, ANR
-                    0x1f, 0, 0x0c, 0x36, b'A', 0, 0, 0, 0, 1, 0, 0, 0,
+                    0x1f, 0, 0x0c, 0x36, 1, b'A', 0, 0, 0, 0, 1, 0, 0, 0,
                     0, // no property name, one match, default columns
                     0, 0, 0, 0,
                 ],
@@ -1988,8 +2080,9 @@ mod tests {
                     0, 0, 0, 0, 0, 0xff, 1, 0, 0, 0, 2, 1, 0xff, 0x0f, 0, 0, 0, 0,
                 ],
                 &[
-                    0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, 0xff, 1, 0, 0, 0, 2, 1, 0xff, 0x0f, 3,
-                    0, 0, 0, 0, 1, 2, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, 0xff, 1, 0, 0, 0, // one property
+                    2, 1, 0xff, 0x0f, 1, 3, 0, 0, 0, 0, 1, 2, // present EntryID
+                    0, 0, 0, 0,
                 ],
             ),
             ("QueryRows", QUERY, QUERY_REPLY),
@@ -2396,7 +2489,8 @@ mod tests {
             (&[1, 0, 0, 0, 2], Error::UnsupportedProperty),
             (&[1, 0, 0, 0, 1, 2], Error::InvalidRow),
             (&[1, 0, 0, 0, 1, 0x0a, 1], Error::Truncated),
-            (&[1, 0, 0, 0, 0, 0, 0xd8, 0, 0], Error::InvalidString),
+            (&[1, 0, 0, 0, 0, 2], Error::InvalidPresence),
+            (&[1, 0, 0, 0, 0, 1, 0, 0xd8, 0, 0], Error::InvalidString),
         ] {
             let input = [head, tail, &[0; 4]].concat();
             assert_eq!(client.parse_response(ctx, &input), Err(error));
