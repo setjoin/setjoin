@@ -5247,6 +5247,8 @@ const de: Record<string, string> = {
   "admin.access_preview.cannot": "kann nicht",
   "admin.access_preview.via": "über {role}",
   "admin.access_preview.not_granted": "nicht gewährt",
+  "admin.access_preview.mam_read": "Compliance- und Quarantänestatus von Mobilgeräten anzeigen",
+  "admin.access_preview.backup_read": "Sicherungs- und Wiederherstellungsstatus anzeigen",
   "admin.access_preview.raw": "{n} rohe Berechtigungen",
   "admin.access_preview.tab": "Zugriffsvorschau",
   "admin.access_preview.preview_action": "Zugriff anzeigen",

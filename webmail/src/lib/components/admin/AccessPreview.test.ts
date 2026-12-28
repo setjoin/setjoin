@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 import { CAPABILITIES } from '$lib/admin/capabilityCatalog';
+import { setLocale, t } from '$lib/i18n';
+import { tick } from 'svelte';
 
 // ── fetch mock helpers ────────────────────────────────────────────────────────
 //
@@ -88,6 +90,36 @@ describe('AccessPreview', () => {
 		// a11y: never color-alone — each mark has a non-empty aria-label
 		expect(marks.every((m) => (m.getAttribute('aria-label') ?? '').length > 0)).toBe(true);
 		vi.unstubAllGlobals();
+	});
+
+	it('groups and translates device and backup reads without granting write access', async () => {
+		const permissions = ['mam.read', 'backup.read'];
+		vi.stubGlobal('fetch', mockFetch({
+			permissions,
+			domainScope: null,
+			consoles: ['mail', 'system'],
+			sources: [{ roleGroupId: 3, roleName: 'Reviewer', permissions }]
+		}));
+		try {
+			const { container, findByText } = render(AccessPreview, { props: { userId: 7 } });
+			await findByText('View backup and recovery status');
+			for (const language of ['en', 'zh', 'de'] as const) {
+				setLocale(language);
+				await tick();
+				const granted = [...container.querySelectorAll('.sj-ap-mark.granted')].map((mark) => [
+					mark.closest('.sj-ap-group')?.querySelector('h4')?.textContent,
+					mark.parentElement?.querySelector('.sj-ap-perm')?.textContent,
+					mark.parentElement?.querySelector('.sj-ap-label')?.textContent
+				]);
+				expect(granted).toEqual([
+					[t('admin.console.mail'), 'mam.read', t('admin.access_preview.mam_read')],
+					[t('admin.console.system'), 'backup.read', t('admin.access_preview.backup_read')]
+				]);
+			}
+		} finally {
+			setLocale('en');
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it('mixed user: granted cap shows "via User Admin" inline; denied cap shows "not granted"', async () => {

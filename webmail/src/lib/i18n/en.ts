@@ -5204,6 +5204,8 @@ const en: Record<string, string> = {
   "admin.access_preview.cannot": "cannot",
   "admin.access_preview.via": "via {role}",
   "admin.access_preview.not_granted": "not granted",
+  "admin.access_preview.mam_read": "View mobile device compliance and quarantine status",
+  "admin.access_preview.backup_read": "View backup and recovery status",
   "admin.access_preview.raw": "{n} raw permissions",
   "admin.access_preview.tab": "Access preview",
   "admin.access_preview.preview_action": "Preview access",

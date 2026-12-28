@@ -5017,6 +5017,8 @@ const zh: Record<string, string> = {
   "admin.access_preview.cannot": "不可以",
   "admin.access_preview.via": "通过 {role}",
   "admin.access_preview.not_granted": "未授权",
+  "admin.access_preview.mam_read": "查看移动设备合规性和隔离状态",
+  "admin.access_preview.backup_read": "查看备份和恢复状态",
   "admin.access_preview.raw": "{n} 条原始权限",
   "admin.access_preview.tab": "访问预览",
   "admin.access_preview.preview_action": "查看访问权限",
