@@ -1,5 +1,13 @@
 # HTTP wire representations
 
+## Exchange gateway dispatch (#1550, #1551)
+
+The [classifier](src/exchange_gateway_dispatch_codec.rs) matches raw paths.
+Dispatch requires a live service grant matching the authenticated actor, tenant,
+company, mailbox and generation. It checks the EWS SOAP operation, modern
+ActiveSync command and WBXML root, or exact OAB publication name. The host
+owns protocol enablement, HTTP headers, field decoding and final authorization.
+
 ## EWS SOAP dispatch
 
 The [operation table](src/ews_dispatch.rs) owns all SOAP Body names, aliases,

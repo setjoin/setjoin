@@ -34,6 +34,7 @@ pub mod ews_soap;
 pub mod ews_streaming_notify;
 pub mod ews_subscription;
 pub mod ews_sync_hierarchy;
+pub mod exchange_gateway_dispatch_codec;
 #[cfg(feature = "wire")]
 pub mod input;
 pub mod mapi_emsmdb_rop_table;
