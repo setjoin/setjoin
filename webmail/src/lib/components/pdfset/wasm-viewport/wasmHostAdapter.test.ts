@@ -150,15 +150,18 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it('checks elapsed time when the timer has not yet had a turn', async () => {
+	it.each(['fulfills', 'rejects', 'throws'])('enforces the deadline when dispatch %s before the timer runs', async action => {
 		const host = createWasmHostAdapter(options);
 		const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
 		const dispatch = vi.fn((job: WasmRenderContext) => {
-			clock.mockReturnValue(150);
+			clock.mockReturnValue(100 + options.budget.timeoutMs);
+			if (action === 'throws') throw new Error('Trap');
+			if (action === 'rejects') return Promise.reject(new Error('Failed'));
 			return success(job);
 		});
 		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Timeout');
 		expect(dispatch.mock.calls[0][0].signal.aborted).toBe(true);
+		await expect(host.render(input, extent, success)).rejects.toThrow('Closed');
 		expect(vi.getTimerCount()).toBe(0);
 	});
 

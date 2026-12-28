@@ -85,18 +85,19 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		const timer = setTimeout(() => close('Timeout'), timeoutMs);
 		try {
 			// Settle even if the worker never replies or ignores cancellation.
-			const reply = await new Promise<unknown>((resolve, reject) => {
+			const outcome = await new Promise<unknown>((resolve, reject) => {
 				abortRender = error => {
 					reject(error);
 					controller.abort(error);
 				};
 				dispatch({ ...assets, request, signal }).then(resolve, reject);
-			});
-			// A busy event loop can deliver the reply before an overdue timer.
+			}).then(reply => ({ reply }), (error: unknown) => ({ error }));
+			// A busy event loop can deliver a reply or failure before an overdue timer.
 			const elapsedMs = Math.floor(performance.now() - start);
 			if (elapsedMs >= timeoutMs) close('Timeout');
 			if (signal.aborted) throw signal.reason;
-			const result = bridge.finish(reply, { elapsedMs, peakPages: memory.buffer.byteLength / PAGE_BYTES });
+			if ('error' in outcome) throw outcome.error;
+			const result = bridge.finish(outcome.reply, { elapsedMs, peakPages: memory.buffer.byteLength / PAGE_BYTES });
 			if (result.width !== size.width || result.height !== size.height) {
 				bridge.cancel(request.sequence);
 				throw new Error('InvalidTile');
