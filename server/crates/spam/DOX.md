@@ -23,3 +23,21 @@ and the HTTP spam dashboard. Tests can supply independent counters through
 The [SMTP tests](../protocols/smtp/tests) exercise scoring and batch reuse
 at the socket boundary. The [mail-security tests](../domains/mail-security/tests/spam_model.rs)
 exercise the public re-export with all 15 tokenizer and training inputs.
+
+## Stage B inbound quarantine
+
+[`inbound_quarantine_guard::classify`](src/inbound_quarantine_guard.rs) is an
+in-memory preflight. The receiving worker supplies a fresh grant for the
+resolved tenant, owner, mailbox, server-assigned message ID and generation.
+Supply no grant on failed authorization or lookup. A denial stops processing.
+Bind local sender and scanner evidence to the same delivery and exact bytes.
+
+Only a complete clean scan, verified sender, single From mailbox and valid
+header provenance can clear this check. Map scanner failures to `Error` before
+any fail-open conversion. Missing and unrecognized results quarantine as
+`scanner_unknown`. Scanner reasons take precedence over sender and header
+findings. Record `QuarantineReason::code()` separately from the original bytes.
+
+Use the original slice for forensic storage. Strip external assertions and
+apply warnings only on a separate delivery copy. Clear cannot release a hold
+or override other filters. This module has no SMTP or persistence side effects.
