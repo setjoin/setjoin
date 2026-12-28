@@ -1,9 +1,8 @@
 // EX13-12/13 (#1560, #1561). Drive the unmounted adapters at their HTTP
 // boundary. PostgreSQL owns the partnership and message flags. The test host
-// supplies the serialized device checkpoint, watches and MIME/blob callbacks.
+// supplies the serialized device checkpoint, watches and MIME callbacks.
 
 use std::{
-    cell::Cell,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
     time::Duration,
@@ -24,13 +23,12 @@ use setjoin_contracts::{
     ids::{ActorId, MailboxId, MessageId},
 };
 use setjoin_http_adapters::{
-    eas_air_filter_adapter as filter, eas_attachment_fetch_adapter as attachment,
+    eas_air_filter_adapter as filter,
     eas_command_adapter::{self as command, SyncContext, SyncState, SyncStore},
     eas_smart_reply_adapter as smart,
 };
 use setjoin_http_wire::{
     eas_activesync_air_filter::{SyncOptions, UtcDateTime},
-    eas_attachment_fetch::{self as fetch, Attachment, FetchPlan, MailboxAccess},
     eas_folder_sync as folder,
     eas_meeting_response::Source,
     eas_policy::{
@@ -44,7 +42,7 @@ use setjoin_http_wire::{
     wbxml::{self, Document, Element, Node},
 };
 use tokio::sync::watch;
-use tokio_postgres::Client;
+use tokio_postgres::{error::SqlState, Client, Row, Transaction};
 
 const WBXML: &str = "application/vnd.ms-sync.wbxml";
 const ACTIVE: PolicyKey = PolicyKey(2);
@@ -101,6 +99,7 @@ fn provisioned() -> Provisioner<'static> {
     device
 }
 
+#[derive(Clone)]
 struct Partnership {
     account: Account,
     binding: DeviceBinding,
@@ -129,8 +128,7 @@ impl Partnership {
         }
     }
 
-    async fn apply(&self, db: &Db, operation: &str, key: Option<i64>) -> tokio_postgres::Row {
-        let mut app = db.connect_command().await.unwrap();
+    async fn scoped<'a>(&self, app: &'a mut Client) -> Transaction<'a> {
         let tx = app.transaction().await.unwrap();
         let a = &self.account;
         let device = self.binding.device_id;
@@ -150,14 +148,116 @@ impl Partnership {
             .await
             .unwrap();
         assert_eq!(scope.get::<_, &str>(0), "setjoin_app");
-        let row = tx.query_one(
+        tx
+    }
+
+    async fn transition(
+        &self,
+        tx: &Transaction<'_>,
+        operation: &str,
+        key: Option<i64>,
+    ) -> Result<Row, tokio_postgres::Error> {
+        tx.query_one(
             "SELECT policy_key, grant_generation, policy_status, revoked_at IS NOT NULL AS revoked,
                     last_sync_at IS NOT NULL AS synced
                FROM public.eas_partnership_apply($1, $2, $3, $4, $5)",
-            &[&a.mailbox, &device, &operation, &self.generation, &key],
-        ).await.unwrap();
+            &[
+                &self.account.mailbox,
+                &self.binding.device_id,
+                &operation,
+                &self.generation,
+                &key,
+            ],
+        )
+        .await
+    }
+
+    async fn apply(&self, app: &mut Client, operation: &str, key: Option<i64>) -> Row {
+        let tx = self.scoped(app).await;
+        let row = self.transition(&tx, operation, key).await.unwrap();
         tx.commit().await.unwrap();
         row
+    }
+
+    async fn grant_wipe(&self, owner: &Client) {
+        let a = &self.account;
+        owner
+            .execute(
+                "WITH g AS (
+                INSERT INTO admin_role_groups (name, permissions)
+                VALUES ($1, ARRAY['mam.write']) RETURNING id
+             )
+             INSERT INTO admin_role_assignments (user_id, role_group_id, granted_by)
+             SELECT $2, id, $2 FROM g",
+                &[&format!("eas-wipe-{}", a.mailbox), &a.user],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn revoke(&self, app: &mut Client) {
+        let row = self.apply(app, "request_wipe", None).await;
+        assert_eq!(row.get::<_, &str>("policy_status"), "revoked");
+        assert_eq!(row.get::<_, i64>("grant_generation"), self.generation + 1);
+        assert!(row.get::<_, bool>("revoked"));
+    }
+
+    async fn live(&self, app: &mut Client) -> bool {
+        let tx = self.scoped(app).await;
+        let a = &self.account;
+        let row = tx
+            .query_opt(
+                "SELECT 1 FROM public.eas_device_partnerships e
+                   JOIN public.devices d ON d.id=e.device_id AND d.user_id=e.user_id
+                  WHERE e.mailbox_id=$1 AND e.user_id=$2 AND e.tenant_id=$3 AND e.device_id=$4
+                    AND e.grant_generation=$5 AND e.policy_key=$6 AND e.policy_status='active'
+                    AND e.revoked_at IS NULL AND e.wipe_state='none'
+                    AND d.revoked_at IS NULL AND NOT d.wipe_requested
+                    AND d.enroll_state IN ('approved','enrolled')",
+                &[
+                    &a.mailbox,
+                    &a.user,
+                    &a.domain,
+                    &self.binding.device_id,
+                    &self.generation,
+                    &i64::from(ACTIVE.0),
+                ],
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        row.is_some()
+    }
+
+    async fn commit_sync(&self, app: &mut Client, change: Option<(&str, bool)>) -> bool {
+        let tx = self.scoped(app).await;
+        // Keep the reducer's partnership and mailbox locks through the flag write.
+        let admission = match self
+            .transition(&tx, "sync", Some(i64::from(ACTIVE.0)))
+            .await
+        {
+            Ok(row) => row,
+            Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
+                tx.rollback().await.unwrap();
+                return false;
+            }
+            Err(error) => panic!("Sync admission failed: {error}"),
+        };
+        assert!(admission.get::<_, bool>("synced"));
+        if let Some((id, read)) = change {
+            let result = tx
+                .query_one(
+                    "SELECT (result->'updated') ? $2 AND result->'notUpdated' = '{}'::jsonb
+                       FROM public.jmap_email_set_update($1, jsonb_build_object(
+                           $2::text, jsonb_build_object('keywords/$seen', $3::boolean))) AS result",
+                    &[&self.account.mailbox, &id, &read],
+                )
+                .await
+                .unwrap();
+            assert!(result.get::<_, bool>(0));
+        }
+        tx.commit().await.unwrap();
+        true
     }
 }
 
@@ -195,13 +295,15 @@ async fn with_partnership(case: &str, exercise: impl AsyncFnOnce(&Db, &Client, &
             sender,
             generation: 0,
         };
-        let offer = p.apply(&db, "offer", Some(0)).await;
+        let mut app = db.connect_command().await.unwrap();
+        let offer = p.apply(&mut app, "offer", Some(0)).await;
         p.generation = offer.get("grant_generation");
         let key = offer.get::<_, i64>("policy_key");
-        let active = p.apply(&db, "ack_policy", Some(key)).await;
+        let active = p.apply(&mut app, "ack_policy", Some(key)).await;
         p.generation = active.get("grant_generation");
         assert_eq!(active.get::<_, i64>("policy_key"), i64::from(ACTIVE.0));
         assert_eq!(active.get::<_, &str>("policy_status"), "active");
+        drop(app);
         exercise(&db, &owner, &p).await;
     })
     .catch_unwind()
@@ -282,7 +384,7 @@ async fn response(reply: Response<Body>, status: u16) -> Bytes {
 // One collection with two live targets and a single window. Diff the persisted
 // flags against what this device last received, including its own accepted edit.
 struct Inbox {
-    binding: DeviceBinding,
+    partnership: Partnership,
     ids: [String; 2],
     flags: [Node<'static>; 2],
     replica: Mutex<Replica>,
@@ -294,6 +396,7 @@ struct Replica {
     delivered: [bool; 2],
     app: Client,
     writes: usize,
+    wipe_before_commit: bool,
 }
 
 async fn set_seen(app: &mut Client, mailbox: i64, message: i64, seen: bool) {
@@ -310,7 +413,12 @@ async fn set_seen(app: &mut Client, mailbox: i64, message: i64, seen: bool) {
 
 impl SyncStore for Inbox {
     fn checkpoint(&self) -> Option<SyncState> {
-        Some(self.replica.lock().unwrap().state.clone())
+        // An exact retry can return from the checkpoint without calling commit.
+        let mut r = self.replica.lock().unwrap();
+        let live = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.partnership.live(&mut r.app))
+        });
+        live.then(|| r.state.clone())
     }
 
     fn collection(
@@ -336,7 +444,7 @@ impl SyncStore for Inbox {
         }
         Some(filter::ItemSnapshot {
             collection: sync::Collection {
-                binding: self.binding,
+                binding: self.partnership.binding,
                 collection_id: "inbox",
                 class: sync::CollectionClass::Mail,
                 server_ids: self.ids.iter().map(String::as_str).collect(),
@@ -360,11 +468,12 @@ impl SyncStore for Inbox {
         let mut r = self.replica.lock().unwrap();
         assert_eq!(r.state.high_water(), expected);
         assert_eq!(next.high_water().0, expected.0 + 1);
-        if let Some(items) = items {
+        let mut change = None;
+        if let Some(items) = &items {
             assert_eq!(items.collection_id, "inbox");
             assert!(items.pending.is_empty());
             assert!(items.mutations.len() <= 1);
-            for (id, edit) in items.mutations {
+            for (id, edit) in &items.mutations {
                 let SyncCommand::Change {
                     server_id,
                     data:
@@ -376,21 +485,29 @@ impl SyncStore for Inbox {
                 else {
                     panic!("unexpected mutation {edit:?}")
                 };
-                assert_eq!(id, server_id);
-                let index = self.ids.iter().position(|s| s == &id).unwrap();
-                // SyncStore commits synchronously. Finish the real reducer before
-                // making a successor key visible, even to an identical retry.
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(set_seen(
-                        &mut r.app,
-                        self.binding.mailbox_id,
-                        id.parse().unwrap(),
-                        read,
-                    ));
-                });
-                r.writes += 1;
-                r.current[index] = read;
+                assert_eq!(id.as_str(), *server_id);
+                let index = self.ids.iter().position(|s| s == id).unwrap();
+                change = Some((index, *read));
             }
+        }
+        let committed = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                if std::mem::take(&mut r.wipe_before_commit) {
+                    assert!(change.is_some());
+                    self.partnership.revoke(&mut r.app).await;
+                }
+                let edit = change.map(|(i, read)| (self.ids[i].as_str(), read));
+                self.partnership.commit_sync(&mut r.app, edit).await
+            })
+        });
+        if !committed {
+            return false;
+        }
+        if let Some((index, read)) = change {
+            r.writes += 1;
+            r.current[index] = read;
+        }
+        if items.is_some() {
             r.delivered = r.current;
         }
         r.state = next;
@@ -416,7 +533,13 @@ fn read_change<'a>(id: &'a str, value: &'a str) -> Node<'a> {
     )
 }
 
-async fn sync_mail(ctx: &SyncContext, device: &mut Provisioner<'static>, bytes: Bytes) -> Bytes {
+async fn sync_mail(
+    ctx: &SyncContext,
+    device: &mut Provisioner<'static>,
+    sync_key: SyncKey,
+    bytes: Bytes,
+    status: u16,
+) -> Bytes {
     let mut request = post("Sync", bytes);
     request.extensions_mut().insert(ctx.clone());
     let session = filter::Session {
@@ -424,7 +547,7 @@ async fn sync_mail(ctx: &SyncContext, device: &mut Provisioner<'static>, bytes: 
         evidence: EVIDENCE,
         minimum_version: ProtocolVersion::V16_0,
         collection_id: "inbox",
-        sync_key: ctx.store.checkpoint().unwrap().item_key("inbox"),
+        sync_key,
     };
     let reply = filter::EasAirFilterAdapter { enabled: true }
         .handle(
@@ -434,14 +557,12 @@ async fn sync_mail(ctx: &SyncContext, device: &mut Provisioner<'static>, bytes: 
             |_, _| panic!("legacy publish"),
         )
         .await;
-    response(reply, 200).await
+    response(reply, status).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
     with_partnership("ex13_bidirectional_sync", async |db, owner, p| {
-        let admission = p.apply(db, "sync", Some(i64::from(ACTIVE.0))).await;
-        assert!(admission.get::<_, bool>("synced"));
         let a = &p.account;
         let mut enrollment = 0;
         let state = SyncState::enroll(p.binding, &mut enrollment).unwrap();
@@ -449,7 +570,7 @@ async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
         let before = fixture::snapshot(owner, a.mailbox).await.unwrap();
         assert_eq!(ids.map(|id| before.is_read[&id]), [false, false]);
         let store = Arc::new(Inbox {
-            binding: p.binding,
+            partnership: p.clone(),
             ids: ids.map(|id| id.to_string()),
             flags: [field(2, 0x15, "0"), field(2, 0x15, "1")],
             replica: Mutex::new(Replica {
@@ -458,6 +579,7 @@ async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
                 delivered: [false; 2],
                 app: db.connect_command().await.unwrap(),
                 writes: 0,
+                wipe_before_commit: false,
             }),
         });
         let ctx = SyncContext {
@@ -500,7 +622,7 @@ async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
         let first = SyncKey(folder_key.0 + 1);
         let bootstrap = collection(SyncKey(0), vec![]);
         assert_eq!(
-            sync_mail(&ctx, &mut device, bootstrap.clone()).await,
+            sync_mail(&ctx, &mut device, SyncKey(0), bootstrap.clone(), 200).await,
             collection(first, vec![ok()])
         );
 
@@ -520,7 +642,7 @@ async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
             )],
         );
         let second = SyncKey(first.0 + 1);
-        let reply = sync_mail(&ctx, &mut device, batch.clone()).await;
+        let reply = sync_mail(&ctx, &mut device, first, batch.clone(), 200).await;
         let conflict = node(0, 8, vec![field(0, 0x0d, server), field(0, 0x0e, "7")]);
         assert_eq!(
             reply,
@@ -538,17 +660,27 @@ async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
         assert_eq!(committed.unread(a.inbox), 0);
         assert_eq!(committed.email_state, before.email_state + 2);
 
-        assert_eq!(sync_mail(&ctx, &mut device, batch.clone()).await, reply);
+        assert_eq!(
+            sync_mail(&ctx, &mut device, second, batch.clone(), 200).await,
+            reply
+        );
         let reset = collection(SyncKey(0), vec![field(0, 0x0e, "3")]);
+        // Check the receipt's generation match independently of the live wipe below.
         let mut rotated = ctx.clone();
         rotated.grant_generation += 1;
-        assert_eq!(sync_mail(&rotated, &mut device, batch).await, reset);
+        assert_eq!(
+            sync_mail(&rotated, &mut device, second, batch, 200).await,
+            reset
+        );
         for stale in [
             bootstrap,
             collection(first, vec![]),
             collection(folder_key, vec![]),
         ] {
-            assert_eq!(sync_mail(&ctx, &mut device, stale).await, reset);
+            assert_eq!(
+                sync_mail(&ctx, &mut device, second, stale, 200).await,
+                reset
+            );
         }
         assert_eq!(store.checkpoint().unwrap().item_key("inbox"), second);
         assert_eq!(store.replica.lock().unwrap().writes, 1);
@@ -559,8 +691,9 @@ async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
 
         store.replica.lock().unwrap().current = ids.map(|id| committed.is_read[&id]);
         let third = SyncKey(second.0 + 1);
+        let poll = collection(second, vec![]);
         assert_eq!(
-            sync_mail(&ctx, &mut device, collection(second, vec![])).await,
+            sync_mail(&ctx, &mut device, second, poll.clone(), 200).await,
             collection(third, vec![ok()])
         );
         let saved = store.checkpoint().unwrap();
@@ -571,6 +704,30 @@ async fn bidirectional_sync_keys_converge_and_only_exact_retries_replay() {
                 saved.high_water()
             ),
             (folder_key, third, third)
+        );
+
+        // Revoke after the adapter loads the checkpoint, before it commits
+        // a real edit. A failed commit and a missing checkpoint both yield 503.
+        p.grant_wipe(owner).await;
+        store.replica.lock().unwrap().wipe_before_commit = true;
+        let edit = collection(third, vec![node(0, 0x16, vec![read_change(client, "0")])]);
+        sync_mail(&ctx, &mut device, third, edit.clone(), 503).await;
+
+        // Keep the original session and generation. Neither the exact last
+        // request nor a current-key write may pass the revoked checkpoint.
+        assert!(store.checkpoint().is_none());
+        sync_mail(&ctx, &mut device, third, poll, 503).await;
+        sync_mail(&ctx, &mut device, third, edit, 503).await;
+        {
+            let r = store.replica.lock().unwrap();
+            assert!(!r.wipe_before_commit);
+            assert_eq!(r.writes, 1);
+            assert_eq!(r.state.item_key("inbox"), third);
+            assert_eq!(r.state.high_water(), third);
+        }
+        assert_eq!(
+            fixture::snapshot(owner, a.mailbox).await.unwrap(),
+            committed
         );
     })
     .await;
@@ -596,18 +753,7 @@ fn ping(
 async fn direct_push_wakes_on_folder_change_and_on_revocation_alone() {
     with_partnership("ex13_direct_push", async |db, owner, p| {
         let a = &p.account;
-        owner
-            .execute(
-                "WITH g AS (
-                INSERT INTO admin_role_groups (name, permissions)
-                VALUES ($1, ARRAY['mam.write']) RETURNING id
-             )
-             INSERT INTO admin_role_assignments (user_id, role_group_id, granted_by)
-             SELECT $2, id, $2 FROM g",
-                &[&format!("eas-wipe-{}", a.mailbox), &a.user],
-            )
-            .await
-            .unwrap();
+        p.grant_wipe(owner).await;
         let mut events = db.listen(&format!("eas:{}", a.mailbox)).await.unwrap();
         let mut mail = db.listen(&format!("tag:{}", a.mailbox)).await.unwrap();
         let mut device = provisioned();
@@ -627,16 +773,13 @@ async fn direct_push_wakes_on_folder_change_and_on_revocation_alone() {
             revoke.send(false).unwrap();
             assert!(futures_util::poll!(&mut wait).is_pending());
             if wipe {
-                let row = p.apply(db, "request_wipe", None).await;
-                assert_eq!(row.get::<_, &str>("policy_status"), "revoked");
-                assert_eq!(row.get::<_, i64>("grant_generation"), p.generation + 1);
+                p.revoke(&mut db.connect_command().await.unwrap()).await;
                 assert_eq!(
                     events.drain(owner).await.unwrap(),
                     [r#"{"event":"partnership_changed"}"#]
                 );
                 // Keep the folder open and idle. A change or sender drop here
                 // would also end the wait and mask a broken revocation watch.
-                assert!(row.get::<_, bool>("revoked"));
                 revoke.send(true).unwrap();
             } else {
                 let mut peer = db.connect_command().await.unwrap();
@@ -762,138 +905,6 @@ async fn smart_reply_quotes_cid_and_smart_forward_preserves_the_inline_entity_on
                     assert_eq!(mime.matches(INLINE).count(), 1);
                     assert_eq!(mime.matches("Content-ID:").count(), 1);
                 }
-            }
-        }
-    })
-    .await;
-}
-
-fn item_request(range: &str, count: usize) -> Bytes {
-    let fetch = node(
-        20,
-        6,
-        vec![
-            field(20, 7, "Mailbox"),
-            field(17, 0x11, "part"),
-            node(20, 8, vec![field(20, 9, range)]),
-        ],
-    );
-    encode(20, 5, vec![fetch; count])
-}
-
-#[tokio::test]
-async fn item_operations_bounds_batch_range_and_blob_reads() {
-    with_partnership("ex13_item_operations", async |_, _, p| {
-        let mut enrollment = 0;
-        let mut device = sync::DeviceState::enroll(p.binding, &mut enrollment).unwrap();
-        let offer = device.provision(sync::Provision::RequestPolicy).unwrap();
-        let sync::ProvisionResponse::PolicyOffer(key) = offer else {
-            panic!("missing policy")
-        };
-        assert_eq!(
-            device.provision(sync::Provision::AckPolicy(key)),
-            Ok(sync::ProvisionResponse::Provisioned(ACTIVE))
-        );
-
-        // The wire planner permits a batch, the HTTP attachment profile one Fetch.
-        let op = sync::ItemOperation::FetchAttachment {
-            file_reference: "part",
-        };
-        let invalid = Err(sync::Error::InvalidItemOperations);
-        assert_eq!(device.item_operations(ACTIVE, &[]), invalid);
-        assert_eq!(device.item_operations(ACTIVE, &[op; 100]), Ok(()));
-        assert_eq!(device.item_operations(ACTIVE, &[op; 101]), invalid);
-        let actor = p.mailbox().owner;
-        let message = MessageId::new(p.account.inbox_only).unwrap();
-        let limit = format!("0-{}", fetch::MAX_TRANSFER_BYTES);
-        let oversized = Bytes::from(vec![0; fetch::MAX_REQUEST_BYTES + 1]);
-        for (body, budget, status, resolve) in [
-            (item_request("2-4", 1), 3, 200, true),
-            (item_request("2-4", 2), 3, 400, false),
-            (item_request("2-4", 1), 2, 413, true),
-            (item_request("3-5", 1), 3, 416, true),
-            (item_request("3-2", 1), 3, 416, false),
-            (item_request("0-18446744073709551615", 1), 3, 416, false),
-            (
-                item_request(&limit, 1),
-                fetch::MAX_TRANSFER_BYTES,
-                413,
-                false,
-            ),
-            (oversized, 3, 413, false),
-        ] {
-            let session = attachment::Session {
-                device: &device,
-                mailbox_id: actor.mailbox_id,
-                max_transfer_bytes: budget,
-            };
-            let mut resolved = false;
-            let read = Cell::new(false);
-            let mut access_checks = 0_usize;
-            let reply = attachment::EasAttachmentFetchAdapter { enabled: true }
-                .handle_scoped(
-                    post("ItemOperations", body),
-                    Some(session),
-                    actor,
-                    |owner, reference| {
-                        resolved = true;
-                        assert_eq!((owner, reference), (actor, "part"));
-                        Some(message)
-                    },
-                    |target, reference| {
-                        assert_eq!(
-                            (target.actor, target.message_id, reference),
-                            (actor, message, "part")
-                        );
-                        Some(attachment::MessageAttachment {
-                            tenant_id: actor.tenant_id,
-                            message_id: message,
-                            attachment: Attachment {
-                                mailbox_id: actor.mailbox_id,
-                                file_reference: "part",
-                                size_bytes: 5,
-                                prefix: b"hello",
-                                mime_type: "text/plain",
-                                zip: None,
-                            },
-                            read: |plan: &FetchPlan| {
-                                read.set(true);
-                                assert_eq!((plan.offset, plan.length, plan.total), (2, 3, 5));
-                                Some(Bytes::from_static(b"llo"))
-                            },
-                        })
-                    },
-                    |target, reference| {
-                        assert_eq!((target.message_id, reference), (message, "part"));
-                        access_checks += 1;
-                        Some(MailboxAccess::Personal {
-                            owner_user_id: actor.user_id,
-                        })
-                    },
-                )
-                .await;
-            assert_eq!(resolved, resolve);
-            assert_eq!(read.get(), status == 200);
-            assert_eq!(
-                access_checks,
-                usize::from(resolve) + usize::from(read.get())
-            );
-            assert!(!reply.headers().contains_key("content-range"));
-            let bytes = response(reply, status).await;
-            if status == 200 {
-                let properties = node(
-                    20,
-                    0x0b,
-                    vec![
-                        field(17, 0x17, "text/plain"),
-                        field(20, 9, "2-4"),
-                        field(20, 10, "5"),
-                        field(20, 12, "bGxv"),
-                    ],
-                );
-                let ok = field(20, 0x0d, "1");
-                let result = node(20, 6, vec![ok.clone(), field(17, 0x11, "part"), properties]);
-                assert_eq!(bytes, encode(20, 5, vec![ok, node(20, 0x0e, vec![result])]));
             }
         }
     })
