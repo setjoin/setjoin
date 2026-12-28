@@ -57,6 +57,35 @@ pub(super) fn note_id(node: Node<'_, '_>) -> Result<(i32, Range<usize>)> {
     Ok((id, range))
 }
 
+fn run_whitespace(node: Node<'_, '_>) -> bool {
+    node.is_text() && node.text().is_none_or(|s| s.trim().is_empty())
+}
+
+/// Moves and deletions share one contiguous span. Never guess where a custom
+/// mark ends if it shares a text element with other characters.
+fn marker_range(reference: Node<'_, '_>) -> Result<Range<usize>> {
+    match reference.attribute((W, "customMarkFollows")) {
+        None | Some("0" | "false" | "off") => return Ok(reference.range()),
+        Some("1" | "true" | "on") => {}
+        _ => return Err(Error::Invalid("custom note mark flag")),
+    }
+    let mark = reference
+        .next_siblings()
+        .skip(1)
+        .find(|n| !run_whitespace(*n))
+        .ok_or(Error::Invalid("missing custom note mark"))?;
+    let text = mark.has_tag_name((W, "t"))
+        && mark.children().all(|n| n.is_text())
+        && mark.text().is_some_and(|s| s.chars().count() == 1);
+    let symbol = mark.has_tag_name((W, "sym"))
+        && !mark.has_children()
+        && mark.attribute((W, "char")).is_some_and(|s| !s.is_empty());
+    if !text && !symbol {
+        return Err(Error::Unsupported("custom note mark"));
+    }
+    Ok(reference.range().start..mark.range().end)
+}
+
 fn paragraph_index(node: Node<'_, '_>, paragraphs: &[Range<usize>]) -> Result<usize> {
     let start = node.range().start;
     let index = paragraphs.partition_point(|p| p.end <= start);
@@ -109,7 +138,7 @@ impl Body {
                         kind,
                         id,
                         value,
-                        remove: n.range(),
+                        remove: marker_range(n)?,
                         paragraph: paragraph_index(run, &out.paragraphs)?,
                     });
                 }
@@ -237,13 +266,16 @@ pub(super) fn insert(xml: &str, paragraph: usize, markup: String) -> Result<Patc
 }
 
 /// Keep the original marker, its run properties and any custom attributes.
-/// When sharing a run with text, move only the marker and copy the formatting.
+/// When sharing a run with text, move the reference and its mark together.
 pub(super) fn move_marker(xml: &str, a: &Anchor, paragraph: usize) -> Result<Vec<Patch>> {
     let doc = parse(xml, W, "document")?;
     let marker = doc
         .descendants()
-        .find(|n| n.range() == a.remove && n.is_element())
+        .find(|n| n.is_element() && n.range().start == a.remove.start)
         .ok_or(Error::Index)?;
+    if marker_range(marker)? != a.remove {
+        return Err(Error::Index);
+    }
     let run = marker.parent().ok_or(Error::Invalid("marker run"))?;
     let dest = doc
         .root_element()
@@ -264,9 +296,9 @@ pub(super) fn move_marker(xml: &str, a: &Anchor, paragraph: usize) -> Result<Vec
         return Err(Error::Unsupported("conflicting marker namespace bindings"));
     }
     let (remove, markup) = if run.children().all(|child| {
-        child == marker
+        a.remove.contains(&child.range().start)
             || child.has_tag_name((W, "rPr"))
-            || child.is_text() && child.text().is_none_or(|s| s.trim().is_empty())
+            || run_whitespace(child)
     }) {
         (run.range(), xml[run.range()].to_owned())
     } else {
@@ -404,4 +436,104 @@ pub(super) fn edit_citation(
         .into_iter()
         .map(|n| super::xml::replace_contents(xml, n, std::mem::take(&mut text)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::DOCUMENT_PART;
+    use crate::references::{opc, ReferenceDocument, Snapshot};
+
+    fn document(body: &str) -> String {
+        format!(r#"<w:document xmlns:w="{W}"><w:body>{body}</w:body></w:document>"#)
+    }
+
+    #[test]
+    fn custom_marks_move_and_delete_with_their_references() -> Result<()> {
+        for (name, part, flag, mark) in [
+            ("footnote", opc::FOOT, "1", "<w:t>*</w:t>"),
+            (
+                "endnote",
+                opc::END,
+                "true",
+                r#" <w:t xml:space="preserve">&#x2020;</w:t>"#,
+            ),
+            (
+                "footnote",
+                opc::FOOT,
+                "on",
+                r#"<w:sym w:font="Symbol" w:char="F02A"/>"#,
+            ),
+        ] {
+            let props = "<w:rPr><w:i/></w:rPr>";
+            let marker = |id: i32| {
+                format!(r#"<w:{name}Reference w:id="{id}" w:customMarkFollows="{flag}"/>{mark}"#)
+            };
+            let mut parts = opc::Parts::new();
+            opc::put(
+                &mut parts,
+                DOCUMENT_PART,
+                document(&format!(
+                    "<w:p><w:r>{props}<w:t>left</w:t>{}<w:t>right</w:t></w:r></w:p><w:p/>",
+                    marker(7)
+                )),
+            );
+            opc::put(
+                &mut parts,
+                part,
+                format!(r#"<w:{name}s xmlns:w="{W}"><w:{name} w:id="7"/></w:{name}s>"#),
+            );
+            let state = Snapshot::build(&mut parts, None, false)?;
+            let mut doc = ReferenceDocument {
+                original: Vec::new(),
+                initial: parts.clone(),
+                parts,
+                state,
+            };
+            doc.move_note(0, 1)?;
+            let source = format!("<w:p><w:r>{props}<w:t>left</w:t><w:t>right</w:t></w:r></w:p>");
+            assert_eq!(
+                opc::get(&doc.parts, DOCUMENT_PART)?,
+                document(&format!(
+                    "{source}<w:p><w:r>{props}{}</w:r></w:p>",
+                    marker(1)
+                ))
+            );
+            doc.delete_note(0)?;
+            let xml = opc::get(&doc.parts, DOCUMENT_PART)?;
+            assert!(xml.contains(&source));
+            assert!(!xml.contains(mark.trim()) && !xml.contains("customMarkFollows"));
+            assert!(doc.notes().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_references_leave_following_text_alone() -> Result<()> {
+        for flag in [
+            "",
+            r#" w:customMarkFollows="off""#,
+            r#" w:customMarkFollows="0""#,
+        ] {
+            let reference = format!(r#"<w:footnoteReference w:id="7"{flag}/>"#);
+            let xml = document(&format!("<w:p><w:r>{reference}<w:t>*</w:t></w:r></w:p>"));
+            let body = Body::scan(&xml)?;
+            assert_eq!(&xml[body.anchors[0].remove.clone()], reference);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn custom_marks_never_consume_ambiguous_text_or_cross_runs() {
+        for tail in [
+            "<w:t>*prose</w:t>",
+            "<w:tab/><w:t>*</w:t>",
+            "</w:r><w:r><w:t>*</w:t>",
+        ] {
+            let xml = document(&format!(
+                r#"<w:p><w:r><w:endnoteReference w:id="7" w:customMarkFollows="1"/>{tail}</w:r></w:p>"#
+            ));
+            assert!(Body::scan(&xml).is_err());
+        }
+    }
 }

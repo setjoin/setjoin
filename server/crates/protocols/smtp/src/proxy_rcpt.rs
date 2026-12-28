@@ -125,6 +125,17 @@ impl InboundRoutes {
         let live = (self.current)().ok_or(Failed)?;
         match self.router.route(live, target, None) {
             Ok(RcptRoute::Local { owner, primary }) => Ok((owner, primary)),
+            // An internal relay miss needs a verified outbound hop. This
+            // listener cannot provide one, so defer without accepting mail
+            // or claiming the recipient does not exist at the smart host.
+            Err(Error::Routing(Rejection::TlsRequired))
+                if rcpt_domain(target).is_ok_and(|domain| {
+                    self.router.domains.enabled_kind(live.tenant_id, domain)
+                        == Ok(DomainKind::InternalRelay)
+                }) =>
+            {
+                Err(Failed)
+            }
             Err(Error::InvalidBinding)
             | Err(Error::Lookup(
                 LookupError::InvalidSnapshot
@@ -257,6 +268,69 @@ mod tests {
                 routes.route(LIVE, unknown, None),
                 Err(Error::Routing(denial))
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_listener_defers_internal_relay_misses_without_admitting_them() -> Result<(), Error> {
+        use crate::accepted_domains::CoexistenceConnector;
+        use crate::outbound::tls_connector_profile::{TlsConnectorProfile, TlsMode};
+        use crate::Lookup::{Failed, Missing};
+
+        const fn connected(pattern: &'static str, kind: DomainKind) -> DomainRule<'static> {
+            let mut entry = rule(pattern, kind);
+            entry.domain.connector_id = Some(42);
+            entry
+        }
+        const POLICY: &[DomainRule<'static>] = &[
+            RULES[0],
+            RULES[1],
+            connected("*.shared.example", InternalRelay),
+            connected("external.shared.example", ExternalRelay),
+        ];
+        const HOST: &str = "mx.partner.example";
+        const CONNECTORS: &[CoexistenceConnector<'static>] = &[CoexistenceConnector {
+            tenant_id: LIVE.tenant_id,
+            connector_id: 42,
+            destination: "*.shared.example",
+            smart_hosts: &[HOST],
+            require_tls: true,
+            min_tls_version: 0x0304,
+            tls_profile: TlsConnectorProfile {
+                mode: TlsMode::DomainValidation { reference: HOST },
+                certificate_pin: Some([1; 32]),
+            },
+            allow_local_hosts: false,
+        }];
+        let alias = "sales@branch.shared.example";
+        let entries = [("SMTP", PRIMARY), ("smtp", alias)];
+        let rows = [(7, 11, Some(PRIMARY), entries.into_iter())];
+        let directory =
+            ProxyAddressLookup::build(7, rows.into_iter(), || Ok(|_, _: &str| Ok(None)))
+                .map_err(Error::Lookup)?;
+        let routes = InboundRoutes {
+            router: ProxyRcptRouter::new(
+                LIVE,
+                AcceptedDomainsRouter::new(POLICY, CONNECTORS),
+                directory,
+            )?,
+            current: Box::new(|| Some(LIVE)),
+        };
+        assert!(matches!(routes.local(alias), Ok((11, PRIMARY))));
+        let miss = "missing@Branch.Shared.Example";
+        assert_eq!(
+            routes.router.route(LIVE, miss, None),
+            Err(Error::Routing(Rejection::TlsRequired))
+        );
+        assert!(matches!(routes.local(miss), Err(Failed)));
+        for target in [
+            "missing@local.example",
+            "missing@shared.example",
+            "missing@external.shared.example",
+            "missing@foreign.example",
+        ] {
+            assert!(matches!(routes.local(target), Err(Missing)));
         }
         Ok(())
     }

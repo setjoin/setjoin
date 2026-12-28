@@ -95,7 +95,13 @@ fn check_envelope(bytes: &[u8], limits: PdfAdmissionLimits) -> Result<(), PdfRej
         .len()
         .saturating_sub(limits.trailer_window)
         .max(start + 8);
-    if !bytes[trailer..].windows(5).any(|w| w == b"%%EOF") {
+    // Include one byte of context so a window starting mid-line cannot
+    // turn a suffix into a standalone marker. The header precedes the window.
+    let has_eof = bytes[trailer - 1..]
+        .split(|&b| matches!(b, b'\r' | b'\n'))
+        .skip(1)
+        .any(|line| line == b"%%EOF");
+    if !has_eof {
         return Err(MissingEof);
     }
     Ok(())
@@ -220,6 +226,19 @@ mod tests {
     }
 
     #[test]
+    fn eof_must_occupy_its_own_line() {
+        assert_eq!(
+            inspect(b"%PDF-1.7\n1 0 obj (literal %%EOF text) endobj\n"),
+            Rejected(MissingEof)
+        );
+        assert_eq!(inspect(b"%PDF-1.7\n%%EOFF\n"), Rejected(MissingEof));
+        assert_eq!(inspect(b"%PDF-1.7\n%%EOF text\n"), Rejected(MissingEof));
+        assert_eq!(inspect(b"%PDF-1.7\nendobj %%EOF"), Rejected(MissingEof));
+        assert_eq!(inspect(b"%PDF-1.7\r%%EOF\r"), SafeEditable);
+        assert_eq!(inspect(b"%PDF-1.7\r\n%%EOF\r\n\0\xff"), SafeEditable);
+    }
+
+    #[test]
     fn windows_and_size_are_inclusive_and_bounded() {
         let bytes = b"\xffjunk%PDF-2.0\n%%EOF\n";
         let limits = PdfAdmissionLimits {
@@ -228,6 +247,10 @@ mod tests {
             trailer_window: 6,
         };
         assert_eq!(inspect_pdf_package(bytes, limits).outcome, SafeEditable);
+        assert_eq!(
+            inspect_pdf_package(b"%PDF-2.0\nx%%EOF\n", limits).outcome,
+            Rejected(MissingEof)
+        );
         for (limits, reason) in [
             (
                 PdfAdmissionLimits {

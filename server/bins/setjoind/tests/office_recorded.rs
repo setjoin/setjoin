@@ -1285,8 +1285,10 @@ async fn put_file_stale_base_branches() -> Result<(), BoxError> {
             .header("x-request-id", "p02-stale-put")
             .header("x-setjoin-operation-key", "p02-stale-op")
             .body(common::full(Bytes::from_static(b"stale cohort save")))?;
-        let (status, body) = json_body(common::send(srv.address, put_req).await).await?;
-        assert_eq!(status, 200, "stale put failed: {body}");
+        let put_resp = common::send(srv.address, put_req).await;
+        assert!(!put_resp.headers().contains_key("x-wopi-itemversion"));
+        let (status, body) = json_body(put_resp).await?;
+        assert_eq!(status, 409, "stale put must return a conflict: {body}");
         assert_eq!(body["conflict"], true);
         assert_eq!(body["responseClass"], "branched");
         let branch_id = body["branchId"].as_i64().ok_or("conflict branchId")?;

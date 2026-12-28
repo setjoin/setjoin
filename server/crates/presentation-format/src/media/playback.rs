@@ -148,3 +148,44 @@ impl<'a> MediaController<'a> {
         self.closed = true;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::Codec;
+
+    #[test]
+    fn jumping_over_a_visible_slide_resets_audio_even_within_its_span() {
+        let slides = [SlideId(300), SlideId(256), SlideId(257)];
+        let audio = MediaId {
+            slide: slides[0],
+            object: ObjectId(2),
+        };
+        let clip = MediaClip {
+            relationship_id: "sound".into(),
+            part: "ppt/media/a.wav".into(),
+            mime: "audio/wav".into(),
+            codec: Codec::PcmWav,
+            duration_ms: 1000,
+            start_ms: 100,
+            end_ms: 900,
+            looping: true,
+            slide_span: 3,
+            volume: 100_000,
+            muted: false,
+            start: Start::OnEnter,
+        };
+        let clips = BTreeMap::from([(audio, clip)]);
+        let mut player = MediaController::new(&slides, &clips);
+        player.enter_slide(slides[0]).unwrap();
+        player.advance(250);
+        player.enter_slide(slides[1]).unwrap();
+        player.enter_slide(slides[2]).unwrap();
+        assert_eq!(player.positions().get(&audio), Some(&350));
+
+        player.enter_slide(slides[0]).unwrap();
+        player.advance(250);
+        player.enter_slide(slides[2]).unwrap();
+        assert!(player.positions().is_empty());
+    }
+}

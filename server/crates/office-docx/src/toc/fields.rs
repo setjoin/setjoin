@@ -7,6 +7,7 @@ struct Pending {
     depth: usize,
     instruction: String,
     separated: bool,
+    preserve: bool,
     locked: bool,
     dirty: bool,
     page_ref: String,
@@ -32,6 +33,20 @@ fn append(code: &mut String, n: Node<'_, '_>) -> Result<()> {
         code.push_str(part);
     }
     Ok(())
+}
+
+// These outer fields keep their original XML and cached text. Classify only
+// after joining all instruction runs, never by a prefix or a TOC parse error.
+fn preserve_outer(code: &str) -> bool {
+    let Some(name) = code.split_whitespace().next() else {
+        return false;
+    };
+    ["DATE", "REF", "SEQ"]
+        .iter()
+        .any(|kind| name.eq_ignore_ascii_case(kind))
+        && !code
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
 }
 
 fn entry(p: Node<'_, '_>, paragraph: usize, reference: &str) -> Result<Option<Entry>> {
@@ -75,6 +90,15 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>]) -> Result<Vec<Field>> {
     let mut pending = Pending::default();
     let mut count = 0;
     for (i, &p) in paragraphs.iter().enumerate() {
+        if pending.depth != 0
+            && (p.parent() != paragraphs[pending.start].parent()
+                || p.prev_sibling_element() != Some(paragraphs[i - 1]))
+        {
+            return Err(invalid(
+                p,
+                "field must occupy consecutive dedicated paragraphs",
+            ));
+        }
         let mut closed = false;
         let mut outside = false;
         pending.page_ref.clear();
@@ -84,20 +108,38 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>]) -> Result<Vec<Field>> {
         {
             match n.tag_name().name() {
                 "fldChar" => {
-                    match attr(n, "fldCharType") {
-                        Some("begin") if pending.depth == 0 && !outside && !closed => {
+                    let marker = attr(n, "fldCharType");
+                    if pending.depth == 1
+                        && !pending.separated
+                        && matches!(marker, Some("separate" | "end"))
+                    {
+                        pending.preserve = preserve_outer(&pending.instruction);
+                    }
+                    match marker {
+                        Some("begin") if pending.depth == 0 && !closed => {
                             pending.start = i;
                             pending.depth = 1;
                             pending.dirty = flag(n, "dirty");
                         }
                         Some("begin") if pending.depth == 1 && pending.separated => {
-                            pending.depth = 2
+                            // Never append a sibling instruction to a PAGEREF.
+                            if pending.preserve || !pending.page_ref.is_empty() {
+                                return Err(invalid(n, "unsupported nested field"));
+                            }
+                            pending.depth = 2;
                         }
                         Some("separate") if pending.depth == 1 && !pending.separated => {
                             pending.separated = true
                         }
                         Some("separate") if pending.depth == 2 => {}
                         Some("end") if pending.depth == 2 => pending.depth = 1,
+                        Some("end") if pending.depth == 1 && pending.preserve => {
+                            // A later TOC must never replace this paragraph, even
+                            // if the preserved field has no visible result.
+                            outside = true;
+                            pending = Pending::default();
+                            continue;
+                        }
                         Some("end") if pending.depth == 1 => {
                             pending.depth = 0;
                             closed = true;
@@ -131,14 +173,10 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>]) -> Result<Vec<Field>> {
                 _ => {}
             }
         }
-        if pending.depth == 0 && !closed {
+        if (pending.depth == 0 && !closed) || pending.preserve {
             continue;
         }
-        if outside
-            || pending.depth == 2
-            || p.parent() != paragraphs[pending.start].parent()
-            || (i > pending.start && p.prev_sibling_element() != Some(paragraphs[i - 1]))
-        {
+        if outside || pending.depth == 2 {
             return Err(invalid(
                 p,
                 "field must occupy consecutive dedicated paragraphs",
@@ -215,4 +253,82 @@ pub(super) fn render(instruction: &Instruction, entries: &[(u8, &Heading)]) -> R
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(body: &str) -> Input {
+        Input {
+            xml: format!("<w:document xmlns:w='{WML_NS}'><w:body>{body}</w:body></w:document>"),
+            styles: source::Styles::new(),
+        }
+    }
+
+    fn field(code: &str, cached: &str) -> String {
+        format!(
+            "<w:r><w:fldChar w:fldCharType='begin'/></w:r>\
+             <w:r><w:instrText>{code}</w:instrText></w:r>\
+             <w:r><w:fldChar w:fldCharType='separate'/></w:r>{cached}\
+             <w:r><w:fldChar w:fldCharType='end'/></w:r>"
+        )
+    }
+
+    #[test]
+    fn refresh_preserves_standalone_and_inline_fields_and_their_caches() -> Result<()> {
+        let date = field(
+            r#" dA</w:instrText></w:r><w:r><w:instrText>Te \@ "yyyy" "#,
+            "<w:r><w:t>2025</w:t></w:r>",
+        )
+        .replace("'begin'", "'begin' w:fldLock='1' w:dirty='1'");
+        let toc = field(" TOC ", "<w:r><w:t>Old</w:t></w:r>");
+        let reference = field(r"REF Target \h", "<w:r><w:t>Appendix</w:t></w:r>");
+        let sequence = field(r"SEQ Figure \* ARABIC", "<w:r><w:t>7</w:t></w:r>");
+        let inline = format!(
+            "<w:p><w:r><w:t>See </w:t></w:r>{reference}<w:r><w:t> Fig. </w:t></w:r>{sequence}</w:p>"
+        );
+        let mut doc = input(&format!(
+            "<w:p>{date}</w:p><w:p>{toc}</w:p>{inline}\
+             <w:p><w:pPr><w:pStyle w:val='Heading1'/></w:pPr><w:r><w:t>New</w:t></w:r></w:p>"
+        ));
+        let engine = Engine::default();
+        let (before, _) = engine.pass(&doc, false)?;
+        assert_eq!(before.fields.len(), 1);
+        let field = &before.fields[0];
+        assert_eq!(field.paragraphs, 1..2);
+        assert!(!field.locked && !field.dirty);
+        assert_eq!(field.entries[0].text, "Old");
+
+        doc.xml = engine.pass(&doc, true)?.1;
+        assert!(doc.xml.contains(&date));
+        assert!(doc.xml.contains(&inline));
+        let (after, next) = engine.pass(&doc, true)?;
+        assert_eq!(next, doc.xml);
+        assert_eq!(after.fields.len(), 1);
+        assert_eq!(after.fields[0].entries[0].text, "New");
+        assert!(after.diagnostics.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_fields_cannot_be_replaced_with_a_toc_or_hide_invalid_markup() {
+        let engine = Engine::default();
+        let date = field("DATE", "");
+        let toc = field("TOC", "");
+        let page = field("PAGEREF Target ", "<w:r><w:t>1</w:t></w:r>");
+        for runs in [
+            format!("{date}{toc}"),
+            format!("{toc}{date}"),
+            field("TOC", &date),
+            field("TOC", &format!("{page}{date}")),
+            field("DATE", &toc),
+            field("DATEVALUE", ""),
+            field(r"TOC \x", ""),
+            date.replace("<w:r><w:fldChar w:fldCharType='end'/></w:r>", ""),
+        ] {
+            let doc = input(&format!("<w:p>{runs}</w:p>"));
+            assert!(engine.pass(&doc, true).is_err(), "{runs}");
+        }
+    }
 }
