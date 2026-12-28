@@ -1,0 +1,345 @@
+-- ERP Phase 2 (#1992). Run after role replay and shared fixtures.
+BEGIN;
+SET LOCAL timezone = 'UTC';
+SELECT plan(118);
+SELECT mk_account('erp34-admin') AS admin_box, mk_account('erp34-book') AS book_box,
+       mk_account('erp34-reader') AS reader_box, mk_account('erp34-approver') AS approver_box,
+       mk_account('erp34-other') AS outside_box \gset
+SELECT user_id AS admin,domain_id AS tenant FROM account_scope(:admin_box) \gset
+SELECT user_id AS book FROM account_scope(:book_box) \gset
+SELECT user_id AS reader FROM account_scope(:reader_box) \gset
+SELECT user_id AS approver FROM account_scope(:approver_box) \gset
+SELECT user_id AS outside FROM account_scope(:outside_box) \gset
+INSERT INTO domains (name) VALUES ('foreign34.test') RETURNING id AS other \gset
+INSERT INTO erp_tenant_settings VALUES (:tenant,true),(:other,true);
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'A','Alpha','CNY')
+  RETURNING company_id AS ca \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'B','Beta','CNY')
+  RETURNING company_id AS cb \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:other,'C','Foreign','CNY')
+  RETURNING company_id AS cc \gset
+INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (:tenant,:ca,:admin,'company_admin',:book),(:tenant,:cb,:admin,'company_admin',:book),
+         (:tenant,:ca,:reader,'group_consolidation_readonly',:admin),
+         (:tenant,:cb,:reader,'group_consolidation_readonly',:admin),
+         (:tenant,:ca,:approver,'approver',:admin),(:tenant,:ca,:book,'accountant',:admin),
+         (:tenant,:cb,:outside,'sales',:admin);
+
+-- Colliding references in B must stay invisible to the same actor in A.
+INSERT INTO erp_migration_batches (tenant_id,company_id,source_ref,created_by)
+  VALUES (:tenant,:cb,'legacy',:admin) RETURNING batch_id AS bb \gset
+INSERT INTO erp_migration_mappings (tenant_id,company_id,batch_id,entity_kind,legacy_id,target_id)
+  VALUES (:tenant,:cb,:bb,'party','P',1);
+INSERT INTO erp_consolidation_groups (tenant_id,company_id,group_code,currency_code,owner_user_id)
+  VALUES (:tenant,:cb,'G','CNY',:admin) RETURNING group_id AS bg \gset
+INSERT INTO erp_intercompany_eliminations
+  (tenant_id,company_id,group_id,counterparty_company_id,reference_key,debit_minor,credit_minor,created_by)
+  VALUES (:tenant,:cb,:bg,:ca,'E',70,70,:admin);
+INSERT INTO erp_fixed_assets
+  (tenant_id,company_id,asset_code,acquisition_cost_minor,salvage_value_minor,useful_life_months,depreciation_method)
+  VALUES (:tenant,:cb,'M',1000,100,3,'straight_line');
+INSERT INTO erp_payroll_runs
+  (tenant_id,company_id,period_start,period_end,gross_minor,social_minor,tax_minor,net_minor,prepared_by)
+  VALUES (:tenant,:cb,'2026-01-01','2026-01-31',100,10,5,85,:outside) RETURNING run_id AS br \gset
+INSERT INTO erp_helpdesk_tickets (tenant_id,company_id,subject,priority,due_at,assignee_user_id)
+  VALUES (:tenant,:cb,'Login','high','2026-01-31 08:00+08',:outside) RETURNING ticket_id AS bt \gset
+INSERT INTO erp_custom_fields (tenant_id,company_id,entity_kind,field_key,field_type)
+  VALUES (:tenant,:cb,'party','region','text');
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+  AND relname IN ('erp_migration_batches','erp_migration_mappings','erp_consolidation_groups','erp_intercompany_eliminations',
+                  'erp_fixed_assets','erp_payroll_runs','erp_helpdesk_tickets','erp_custom_fields')
+  AND relrowsecurity AND relforcerowsecurity AND relowner='setjoin_owner'::regrole
+  AND has_table_privilege('setjoin_app',oid,'SELECT')
+  AND NOT has_any_column_privilege('setjoin_app',oid,'INSERT,UPDATE,REFERENCES')
+  AND NOT has_table_privilege('setjoin_app',oid,'DELETE,TRUNCATE,TRIGGER')
+  AND NOT has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+  AND NOT has_table_privilege('setjoin_worker',oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')),
+  8::bigint,'all eight tables force RLS with app SELECT and column-scoped worker writes');
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN (
+    'erp_migration_batch_create',
+    'erp_migration_mapping_add',
+    'erp_migration_batch_transition',
+    'erp_consolidation_group_create',
+    'erp_intercompany_elimination_post',
+    'erp_group_consolidation_totals',
+    'erp_fixed_asset_register',
+    'erp_fixed_asset_depreciate',
+    'erp_payroll_run_prepare',
+    'erp_payroll_run_approve',
+    'erp_helpdesk_ticket_create',
+    'erp_helpdesk_ticket_transition',
+    'erp_custom_field_define')
+  AND proowner='setjoin_worker'::regrole AND prosecdef AND has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE')
+  AND 'search_path=pg_catalog, public, pg_temp'=ANY(proconfig)
+  AND EXISTS (SELECT 1 FROM unnest(proconfig) cfg WHERE lower(cfg)='timezone=utc')),
+  13::bigint,'worker owns all pinned entry points after role replay');
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='S'
+  AND relname IN (
+    'erp_migration_batches_batch_id_seq',
+    'erp_migration_mappings_mapping_id_seq',
+    'erp_consolidation_groups_group_id_seq',
+    'erp_intercompany_eliminations_elimination_id_seq',
+    'erp_fixed_assets_asset_id_seq',
+    'erp_payroll_runs_run_id_seq',
+    'erp_helpdesk_tickets_ticket_id_seq',
+    'erp_custom_fields_field_id_seq')
+  AND has_sequence_privilege('setjoin_worker',oid,'USAGE')
+  AND NOT has_sequence_privilege('setjoin_app',oid,'USAGE,SELECT,UPDATE')
+  AND NOT has_sequence_privilege('public',oid,'USAGE,SELECT,UPDATE')),
+  8::bigint,'all eight sequences private to trusted writers');
+SELECT ok(NOT has_function_privilege('setjoin_app','public.erp_phase2_member(bigint,bigint,text)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','public.erp_migration_batch_guard()','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','public.erp_migration_mapping_guard()','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','public.erp_intercompany_elimination_guard()','EXECUTE')
+  AND NOT has_any_column_privilege('setjoin_worker','erp_intercompany_eliminations','UPDATE')
+  AND NOT has_any_column_privilege('setjoin_worker','erp_migration_mappings','UPDATE')
+  AND NOT has_column_privilege('setjoin_worker','erp_migration_batches','state','INSERT')
+  AND NOT has_column_privilege('setjoin_worker','erp_payroll_runs','approved_by','INSERT')
+  AND NOT has_column_privilege('setjoin_worker','erp_payroll_runs','prepared_by','UPDATE'),
+  'private helpers and restricted worker columns');
+SELECT throws_ok(format($$INSERT INTO erp_intercompany_eliminations
+  (tenant_id,company_id,group_id,counterparty_company_id,reference_key,debit_minor,credit_minor,created_by)
+  VALUES (%s,%s,%s,%s,'other',1,1,%s)$$,:tenant,:ca,:bg,:cb,:admin),
+  '23503',NULL,'group FK rejects company B');
+SELECT throws_ok(format($$INSERT INTO erp_intercompany_eliminations
+  (tenant_id,company_id,group_id,counterparty_company_id,reference_key,debit_minor,credit_minor,created_by)
+  VALUES (%s,%s,%s,%s,'other',1,1,%s)$$,:tenant,:cb,:bg,:cc,:admin),
+  '23503',NULL,'counterparty FK rejects foreign tenant');
+SELECT throws_ok(format($$UPDATE erp_payroll_runs SET state='approved',approved_by=prepared_by WHERE run_id=%s$$,:br),
+  '23514',NULL,'payroll check rejects self approval even for owner');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:admin::text,true);
+SELECT throws_ok(format($$SELECT erp_migration_batch_create(%s,%s,'legacy')$$,:tenant,:ca),
+  '42501','ERP access denied','CompanyTx required');
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['company_admin'],'admin enters A');
+SELECT set_config('app.current_user_id','invalid',true);
+SELECT throws_ok(format($$SELECT erp_migration_batch_create(%s,%s,'other')$$,:tenant,:ca),
+  '42501','ERP access denied','malformed actor fails closed');
+SELECT set_config('app.current_user_id',:admin::text,true);
+SELECT throws_ok(format($$SELECT erp_migration_batch_create(%s,%s,'other')$$,:tenant,:cb),
+  '42501','ERP access denied','dual member cannot write B from A');
+SELECT throws_ok(format($$SELECT erp_migration_batch_create(%s,%s,'other')$$,:other,:cc),
+  '42501','ERP access denied','foreign tenant denied');
+SELECT throws_ok($$INSERT INTO erp_migration_batches DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_migration_batches');
+SELECT throws_ok($$UPDATE erp_migration_batches SET tenant_id=0$$,'42501',NULL,'no direct update of erp_migration_batches');
+SELECT throws_ok($$DELETE FROM erp_migration_batches$$,'42501',NULL,'no direct delete from erp_migration_batches');
+SELECT throws_ok($$INSERT INTO erp_migration_mappings DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_migration_mappings');
+SELECT throws_ok($$UPDATE erp_migration_mappings SET tenant_id=0$$,'42501',NULL,'no direct update of erp_migration_mappings');
+SELECT throws_ok($$DELETE FROM erp_migration_mappings$$,'42501',NULL,'no direct delete from erp_migration_mappings');
+SELECT throws_ok($$INSERT INTO erp_consolidation_groups DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_consolidation_groups');
+SELECT throws_ok($$UPDATE erp_consolidation_groups SET tenant_id=0$$,'42501',NULL,'no direct update of erp_consolidation_groups');
+SELECT throws_ok($$DELETE FROM erp_consolidation_groups$$,'42501',NULL,'no direct delete from erp_consolidation_groups');
+SELECT throws_ok($$INSERT INTO erp_intercompany_eliminations DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_intercompany_eliminations');
+SELECT throws_ok($$UPDATE erp_intercompany_eliminations SET tenant_id=0$$,'42501',NULL,'no direct update of erp_intercompany_eliminations');
+SELECT throws_ok($$DELETE FROM erp_intercompany_eliminations$$,'42501',NULL,'no direct delete from erp_intercompany_eliminations');
+SELECT throws_ok($$INSERT INTO erp_fixed_assets DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_fixed_assets');
+SELECT throws_ok($$UPDATE erp_fixed_assets SET tenant_id=0$$,'42501',NULL,'no direct update of erp_fixed_assets');
+SELECT throws_ok($$DELETE FROM erp_fixed_assets$$,'42501',NULL,'no direct delete from erp_fixed_assets');
+SELECT throws_ok($$INSERT INTO erp_payroll_runs DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_payroll_runs');
+SELECT throws_ok($$UPDATE erp_payroll_runs SET tenant_id=0$$,'42501',NULL,'no direct update of erp_payroll_runs');
+SELECT throws_ok($$DELETE FROM erp_payroll_runs$$,'42501',NULL,'no direct delete from erp_payroll_runs');
+SELECT throws_ok($$INSERT INTO erp_helpdesk_tickets DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_helpdesk_tickets');
+SELECT throws_ok($$UPDATE erp_helpdesk_tickets SET tenant_id=0$$,'42501',NULL,'no direct update of erp_helpdesk_tickets');
+SELECT throws_ok($$DELETE FROM erp_helpdesk_tickets$$,'42501',NULL,'no direct delete from erp_helpdesk_tickets');
+SELECT throws_ok($$INSERT INTO erp_custom_fields DEFAULT VALUES$$,'42501',NULL,'no direct insert into erp_custom_fields');
+SELECT throws_ok($$UPDATE erp_custom_fields SET tenant_id=0$$,'42501',NULL,'no direct update of erp_custom_fields');
+SELECT throws_ok($$DELETE FROM erp_custom_fields$$,'42501',NULL,'no direct delete from erp_custom_fields');
+
+SELECT erp_migration_batch_create(:tenant,:ca,'legacy') AS batch \gset
+SELECT ok((SELECT state='staging' AND NOT write_fenced AND created_by=:admin FROM erp_migration_batches
+  WHERE batch_id=:batch),'new batch accepts mappings');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','P',1)$$,:tenant,:ca,:bb),
+  '42501','ERP access denied','foreign batch opaque');
+SELECT erp_migration_mapping_add(:tenant,:ca,:batch,'party','P',1) AS mapping \gset
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','P',2)$$,:tenant,:ca,:batch),
+  '23505',NULL,'legacy ID cannot map to a second target');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','Q',1)$$,:tenant,:ca,:batch),
+  '23505',NULL,'target ID cannot map to a second legacy ID');
+SELECT lives_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'product','P',1)$$,:tenant,:ca,:batch),
+  'bijection scoped by entity kind');
+SELECT throws_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'cutover')$$,:tenant,:ca,:batch),
+  '42501','ERP access denied','cannot skip freeze');
+SELECT erp_migration_batch_transition(:tenant,:ca,:batch,'frozen');
+SELECT ok((SELECT state='frozen' AND write_fenced FROM erp_migration_batches WHERE batch_id=:batch),'freeze fences writes');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','Q',2)$$,:tenant,:ca,:batch),
+  '42501','ERP access denied','freeze blocks late mapping');
+SELECT erp_migration_batch_transition(:tenant,:ca,:batch,'cutover');
+SELECT ok((SELECT state='cutover' AND write_fenced FROM erp_migration_batches WHERE batch_id=:batch),'cutover retains fence');
+SELECT erp_migration_batch_transition(:tenant,:ca,:batch,'rolled_back');
+SELECT throws_ok(format($$SELECT erp_migration_batch_transition(%s,%s,%s,'staging')$$,:tenant,:ca,:batch),
+  '42501','ERP access denied','rollback is terminal');
+SELECT throws_ok(format($$SELECT erp_migration_mapping_add(%s,%s,%s,'party','Q',2)$$,:tenant,:ca,:batch),
+  '42501','ERP access denied','rollback retains fence');
+SELECT is((SELECT count(*) FROM erp_migration_mappings),2::bigint,'rollback preserves both mappings');
+
+SELECT erp_consolidation_group_create(:tenant,:ca,'G','CNY') AS ga \gset
+SELECT ok((SELECT owner_user_id=:admin AND currency_code='CNY' FROM erp_consolidation_groups WHERE group_id=:ga),
+  'group owner comes from authority');
+SELECT throws_ok(format($$SELECT * FROM erp_group_consolidation_totals(%s,%s,%s)$$,:tenant,:ca,:ga),
+  '42501','ERP access denied','company admin cannot aggregate');
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'E',30,30)$$,:tenant,:ca,:bg,:cb),
+  '42501','ERP access denied','B group opaque');
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'E',30,30)$$,:tenant,:ca,:ga,:cc),
+  '42501','ERP access denied','foreign counterparty opaque');
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'E',30,29)$$,:tenant,:ca,:ga,:cb),
+  '23514',NULL,'unbalanced elimination rejected');
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'E',0,0)$$,:tenant,:ca,:ga,:cb),
+  '23514',NULL,'zero elimination rejected');
+
+SELECT throws_ok(format($$SELECT erp_payroll_run_prepare(%s,%s,'2026-01-01','2026-01-31',100,-1,5,96)$$,:tenant,:ca),
+  '23514',NULL,'negative social contribution rejected despite balanced net');
+SELECT throws_ok(format($$SELECT erp_payroll_run_prepare(%s,%s,'2026-01-01','2026-01-31',100,10,5,84)$$,:tenant,:ca),
+  '23514',NULL,'inconsistent net rejected');
+SELECT erp_payroll_run_prepare(:tenant,:ca,'2026-01-01','2026-01-31',100,10,5,85) AS run \gset
+SELECT throws_ok(format($$SELECT erp_payroll_run_approve(%s,%s,%s)$$,:tenant,:ca,:run),
+  '42501','ERP access denied','admin cannot approve own payroll');
+SELECT throws_ok(format($$SELECT erp_payroll_run_approve(%s,%s,%s)$$,:tenant,:ca,:br),
+  '42501','ERP access denied','B payroll opaque');
+SELECT throws_ok(format($$SELECT erp_helpdesk_ticket_create(%s,%s,'Login','high','2026-01-31',%s)$$,:tenant,:ca,:outside),
+  '42501','ERP access denied','assignee must be a member of A');
+SELECT throws_ok(format($$SELECT erp_helpdesk_ticket_create(%s,%s,'Login','high','infinity',%s)$$,:tenant,:ca,:admin),
+  '23514',NULL,'deadline must be finite');
+SELECT erp_helpdesk_ticket_create(:tenant,:ca,'Login','high','2026-01-31 08:00+08',:admin) AS ticket \gset
+SELECT ok((SELECT state='open' AND priority='high' AND due_at='2026-01-31 00:00+00' AND assignee_user_id=:admin
+  FROM erp_helpdesk_tickets WHERE ticket_id=:ticket),'ticket stores SLA instant and live assignee');
+SELECT throws_ok(format($$SELECT erp_helpdesk_ticket_transition(%s,%s,%s,'in_progress')$$,:tenant,:ca,:bt),
+  '42501','ERP access denied','B ticket opaque');
+SELECT throws_ok(format($$SELECT erp_helpdesk_ticket_transition(%s,%s,%s,'closed')$$,:tenant,:ca,:ticket),
+  '42501','ERP access denied','cannot skip resolution');
+SELECT erp_helpdesk_ticket_transition(:tenant,:ca,:ticket,'in_progress');
+SELECT erp_helpdesk_ticket_transition(:tenant,:ca,:ticket,'resolved');
+SELECT erp_helpdesk_ticket_transition(:tenant,:ca,:ticket,'closed');
+SELECT throws_ok(format($$SELECT erp_helpdesk_ticket_transition(%s,%s,%s,'in_progress')$$,:tenant,:ca,:ticket),
+  '42501','ERP access denied','closed is terminal');
+SELECT throws_ok(format($$SELECT erp_custom_field_define(%s,%s,'party','bad-key','text')$$,:tenant,:ca),
+  '23514',NULL,'invalid field key');
+SELECT throws_ok(format($$SELECT erp_custom_field_define(%s,%s,'party','region','script')$$,:tenant,:ca),
+  '23514',NULL,'unknown field type');
+SELECT erp_custom_field_define(:tenant,:ca,'party','region','text') AS field \gset
+SELECT throws_ok(format($$SELECT erp_custom_field_define(%s,%s,'party','region','date')$$,:tenant,:ca),
+  '23505',NULL,'one field definition per entity and company');
+
+SELECT set_config('app.current_user_id',:approver::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT erp_payroll_run_approve(:tenant,:ca,:run);
+SELECT ok((SELECT state='approved' AND prepared_by=:admin AND approved_by=:approver AND net_minor=85
+  FROM erp_payroll_runs WHERE run_id=:run),'independent approver signs the prepared run');
+SELECT throws_ok(format($$SELECT erp_payroll_run_approve(%s,%s,%s)$$,:tenant,:ca,:run),
+  '42501','ERP access denied','no duplicate approval');
+
+SELECT set_config('app.current_user_id',:book::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_migration_batch_create(%s,%s,'other')$$,:tenant,:ca),
+  '42501','ERP access denied','migration requires company admin');
+SELECT throws_ok(format($$SELECT erp_fixed_asset_register(%s,%s,'M',100,101,3,'straight_line')$$,:tenant,:ca),
+  '23514',NULL,'salvage exceeds cost');
+SELECT erp_fixed_asset_register(:tenant,:ca,'M',1001,100,3,'straight_line') AS asset \gset
+SELECT is(erp_fixed_asset_depreciate(:tenant,:ca,:asset,1),300::bigint,'first month uses whole minor units');
+SELECT throws_ok(format($$SELECT erp_fixed_asset_depreciate(%s,%s,%s,1)$$,:tenant,:ca,:asset),
+  '42501','ERP access denied','cannot depreciate one month twice');
+SELECT is(erp_fixed_asset_depreciate(:tenant,:ca,:asset,2),600::bigint,'second month cumulative depreciation');
+SELECT is(erp_fixed_asset_depreciate(:tenant,:ca,:asset,3),901::bigint,'final month reaches salvage exactly');
+SELECT throws_ok(format($$SELECT erp_fixed_asset_depreciate(%s,%s,%s,4)$$,:tenant,:ca,:asset),
+  '42501','ERP access denied','cannot exceed useful life');
+SELECT erp_fixed_asset_register(:tenant,:ca,'N',1000,300,4,'declining') AS declining \gset
+SELECT is(erp_fixed_asset_depreciate(:tenant,:ca,:declining,1),500::bigint,'declining rate on opening balance');
+SELECT is(erp_fixed_asset_depreciate(:tenant,:ca,:declining,2),700::bigint,'declining balance capped at salvage');
+SELECT erp_intercompany_elimination_post(:tenant,:ca,:ga,:cb,'E',30,30) AS elim \gset
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'E',30,30)$$,:tenant,:ca,:ga,:cb),
+  '23505',NULL,'duplicate elimination rejected');
+
+SELECT set_config('app.current_user_id',:admin::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_migration_batches),ARRAY[:ca::bigint],'A sees only A in erp_migration_batches');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_migration_mappings),ARRAY[:ca::bigint],'A sees only A in erp_migration_mappings');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_consolidation_groups),ARRAY[:ca::bigint],'A sees only A in erp_consolidation_groups');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_intercompany_eliminations),ARRAY[:ca::bigint],'A sees only A in erp_intercompany_eliminations');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_fixed_assets),ARRAY[:ca::bigint],'A sees only A in erp_fixed_assets');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_payroll_runs),ARRAY[:ca::bigint],'A sees only A in erp_payroll_runs');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_helpdesk_tickets),ARRAY[:ca::bigint],'A sees only A in erp_helpdesk_tickets');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_custom_fields),ARRAY[:ca::bigint],'A sees only A in erp_custom_fields');
+SELECT set_config('app.current_tenant_id',:other::text,true);
+SELECT is((SELECT count(*) FROM erp_migration_batches),0::bigint,'foreign tenant hides erp_migration_batches');
+SELECT is((SELECT count(*) FROM erp_migration_mappings),0::bigint,'foreign tenant hides erp_migration_mappings');
+SELECT is((SELECT count(*) FROM erp_consolidation_groups),0::bigint,'foreign tenant hides erp_consolidation_groups');
+SELECT is((SELECT count(*) FROM erp_intercompany_eliminations),0::bigint,'foreign tenant hides erp_intercompany_eliminations');
+SELECT is((SELECT count(*) FROM erp_fixed_assets),0::bigint,'foreign tenant hides erp_fixed_assets');
+SELECT is((SELECT count(*) FROM erp_payroll_runs),0::bigint,'foreign tenant hides erp_payroll_runs');
+SELECT is((SELECT count(*) FROM erp_helpdesk_tickets),0::bigint,'foreign tenant hides erp_helpdesk_tickets');
+SELECT is((SELECT count(*) FROM erp_custom_fields),0::bigint,'foreign tenant hides erp_custom_fields');
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+SELECT set_config('app.current_user_id',:reader::text,true),set_config('app.erp_company_tx','',true);
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['group_consolidation_readonly'],'reader enters A');
+SELECT throws_ok(format($$SELECT * FROM erp_group_consolidation_totals(%s,%s,%s)$$,:other,:ca,:ga),
+  '42501','ERP access denied','reader cannot switch tenant');
+SELECT throws_ok(format($$SELECT * FROM erp_group_consolidation_totals(%s,%s,%s)$$,:tenant,:cb,:bg),
+  '42501','ERP access denied','reader cannot switch company');
+SELECT is((SELECT sum(debit_minor) FROM erp_intercompany_eliminations),30::numeric,'reader sees A entries only');
+SELECT ok((SELECT currency_code='CNY' AND debit_minor=100 AND credit_minor=100
+  FROM erp_group_consolidation_totals(:tenant,:ca,:ga)),'authorized aggregate includes both companies');
+SELECT is((SELECT count(*) FROM erp_group_consolidation_totals(:tenant,:ca,:bg)),0::bigint,'B cannot be the anchor in A');
+SELECT throws_ok($$INSERT INTO erp_intercompany_eliminations DEFAULT VALUES$$,'42501',NULL,'reader cannot insert');
+SELECT throws_ok($$UPDATE erp_intercompany_eliminations SET debit_minor=0$$,'42501',NULL,'reader cannot update');
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'X',1,1)$$,:tenant,:ca,:ga,:cb),
+  '42501','ERP access denied','reader cannot post');
+RESET ROLE;
+INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (:tenant,:ca,:reader,'accountant',:admin);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'X',1,1)$$,:tenant,:ca,:ga,:cb),
+  '42501','ERP access denied','second role cannot turn consolidation into a write');
+RESET ROLE;
+UPDATE erp_company_memberships SET revoked_at=now()
+  WHERE tenant_id=:tenant AND company_id=:cb AND user_id=:reader AND role_key='group_consolidation_readonly';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT * FROM erp_group_consolidation_totals(%s,%s,%s)$$,:tenant,:ca,:ga),
+  '42501','ERP access denied','revocation in B invalidates aggregate in A');
+SELECT set_config('app.current_user_id',:book::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+RESET ROLE;
+UPDATE erp_company_memberships SET revoked_at=now()
+  WHERE tenant_id=:tenant AND company_id=:ca AND user_id=:book AND role_key='accountant';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_intercompany_elimination_post(%s,%s,%s,%s,'Y',1,1)$$,:tenant,:ca,:ga,:cb),
+  '42501','ERP access denied','revocation blocks writes under existing binding');
+SELECT is((SELECT count(*) FROM erp_intercompany_eliminations),0::bigint,'revocation hides company data');
+RESET ROLE;
+
+SELECT throws_ok(format($$UPDATE erp_intercompany_eliminations SET reference_key='X' WHERE elimination_id=%s$$,:elim),
+  '42501','ERP access denied','append-only trigger rejects privileged update');
+SELECT throws_ok(format($$DELETE FROM erp_intercompany_eliminations WHERE elimination_id=%s$$,:elim),
+  '42501','ERP access denied','append-only trigger rejects privileged delete');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='erp.intercompany_elimination.post' AND target_id=:elim
+  AND user_id=:book AND after_state->>'group_id'=:ga::text AND after_state->>'counterparty_company_id'=:cb::text
+  AND after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text),
+  1::bigint,'one scoped elimination audit');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='erp.payroll_run.approve' AND target_id=:run
+  AND user_id=:approver AND after_state->>'prepared_by'=:admin::text),
+  1::bigint,'one independent payroll approval audit');
+SELECT is((SELECT array_agg(after_state->>'state' ORDER BY id) FROM admin_audit_log
+  WHERE action='erp.migration_batch.transition' AND target_id=:batch AND user_id=:admin),
+  ARRAY['frozen','cutover','rolled_back'],'audit includes only accepted batch transitions');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','migration_mapping.add','id',:mapping::bigint)::text),
+  1::bigint,'mapping ID notified once');
+SELECT is((SELECT count(DISTINCT action) FROM admin_audit_log
+  WHERE after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text
+    AND action IN ('erp.migration_batch.create','erp.migration_mapping.add','erp.migration_batch.transition',
+                   'erp.consolidation_group.create','erp.intercompany_elimination.post','erp.fixed_asset.register',
+                   'erp.fixed_asset.depreciate','erp.payroll_run.prepare','erp.payroll_run.approve',
+                   'erp.helpdesk_ticket.create','erp.helpdesk_ticket.transition','erp.custom_field.define')),
+  12::bigint,'all twelve mutations audit in the bound company');
+SELECT is((SELECT count(DISTINCT (payload::jsonb->>'event')) FROM notify_intents
+  WHERE channel='erp:' || :tenant || ':' || :ca),
+  12::bigint,'all twelve mutations notify the bound company');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','intercompany_elimination.post','id',:elim::bigint)::text),
+  1::bigint,'one elimination notification');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :cb),
+  0::bigint,'no notification for the counterparty company');
+SELECT * FROM finish();
+ROLLBACK;

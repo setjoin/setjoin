@@ -465,3 +465,11 @@ erp_bank_statements	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides 
 erp_subscriptions	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_subscriptions	V033 denies reads on tenant mismatch.
 erp_cn_einvoices	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_cn_einvoices	V033 denies reads on tenant mismatch.
 erp_cn_seal_logs	COVERED	erp_m4_w4_ops_cn_governance.pg	foreign tenant hides erp_cn_seal_logs	V033 denies reads on tenant mismatch.
+erp_migration_batches	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_migration_batches	V034 denies reads on tenant mismatch.
+erp_migration_mappings	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_migration_mappings	V034 denies reads on tenant mismatch.
+erp_consolidation_groups	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_consolidation_groups	V034 denies reads on tenant mismatch.
+erp_intercompany_eliminations	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_intercompany_eliminations	V034 denies reads on tenant mismatch.
+erp_fixed_assets	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_fixed_assets	V034 denies reads on tenant mismatch.
+erp_payroll_runs	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_payroll_runs	V034 denies reads on tenant mismatch.
+erp_helpdesk_tickets	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_helpdesk_tickets	V034 denies reads on tenant mismatch.
+erp_custom_fields	COVERED	erp_phase2_migration_consolidation.pg	foreign tenant hides erp_custom_fields	V034 denies reads on tenant mismatch.

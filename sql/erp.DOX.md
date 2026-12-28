@@ -1,5 +1,54 @@
 # ERP CompanyTx, accounting and operations
 
+## ERP migration and consolidation V034
+
+[V034](dbschema/V034__erp_phase2_migration_consolidation.sql) adds eight
+company tables for #1992 and Waves 2 through 4. Apply as the direct migration
+owner after V001 through V033 in one runner transaction. ERP remains OFF by
+default. The 30 business tables in the CompanyTx matrix use the V030 read
+policy. The three V030 tables establish scope separately.
+
+The [commands](reducers/README.md#erp-migration-and-consolidation-v034)
+lock live authority through V032. Each mutation calls `erp_accounting_event`
+for core audit and `app_notify` on `erp:<tenant>:<company>` in the same
+transaction. The app has SELECT on the tables. Only the worker has the
+specific insert and update columns needed by these commands.
+
+Batches advance from staging to frozen to cutover. Any of these states can
+transition to rolled_back, which is terminal. Rollback keeps mapping evidence.
+The fence applies to mapping writes for that batch. A trigger takes a shared
+row lock on the staging batch, serializing inserts with state changes. Each
+legacy ID and target ID occurs at most once per company, batch and entity kind.
+
+Each company registers its own group row. Group code and currency identify
+the reporting scope within the tenant. An elimination references the local
+group and a different active company of the same tenant. Amounts are positive,
+equal and in group currency. The trigger rejects edits and deletes.
+
+Use a read-only CompanyTx for group totals. The stable reducer checks V030
+coverage of every active company and sums matching groups in one snapshot.
+It logs actor, tenant, company and group IDs to the PostgreSQL log without
+writing rows or sending notifications. Direct reads stay company scoped.
+A live group role in the bound company blocks all V034 mutations, including
+for actors with an additional writer role.
+
+Asset amounts and payroll totals use company currency. Depreciation advances
+one month at a time. Straight-line uses the cumulative depreciable amount
+rounded down to minor units. Declining uses twice the monthly rate on book
+value, capped at salvage. Both finish at salvage. Payroll requires gross to
+equal net plus social contributions and tax, and a different approver.
+Tickets progress from open through in_progress and resolved to closed.
+Resolved tickets may return to in_progress. Deadlines are finite UTC instants.
+Custom fields are company and entity scoped definitions. Keys start with a
+lowercase ASCII letter and allow up to 62 more lowercase letters, digits or
+underscores.
+
+Run [the guard](../scripts/guards/check-erp-phase2-sql.sh) with `--self-test`.
+On fresh and upgraded disposable PG17 catalogs, replay [role provisioning](../scripts/provision-roles.sql)
+and run [pgTAP](tests/erp_phase2_migration_consolidation.pg), the
+[CompanyTx matrix](../server/crates/pg/tests/rls_full_matrix.rs) and the
+[FK index check](../scripts/guards/check-sql-fk-partition-hygiene.py).
+
 ## ERP operations and CN governance V033
 
 [V033](dbschema/V033__erp_m4_w4_ops_cn_governance.sql) adds eight core tables

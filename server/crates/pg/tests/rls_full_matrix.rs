@@ -835,6 +835,27 @@ const PROBES: &[TableProbe] = &[
                 WHERE tenant_id=900001 AND company_id IN (9300301,9300302) AND invoice_number='I';
             INSERT INTO erp_cn_seal_logs (tenant_id,company_id,seal_kind,contract_digest_sha256,requested_by,approved_by)
               SELECT 900001,c,'contract',repeat('b',64),910001,910002 FROM (VALUES (9300301),(9300302)) AS companies(c);
+            INSERT INTO erp_migration_batches (tenant_id,company_id,source_ref,created_by)
+              VALUES (900001,9300301,'matrix-34',910001), (900001,9300302,'matrix-34',910001);
+            INSERT INTO erp_migration_mappings (tenant_id,company_id,batch_id,entity_kind,legacy_id,target_id)
+              SELECT tenant_id,company_id,batch_id,'party','P',1 FROM erp_migration_batches
+                WHERE tenant_id=900001 AND company_id IN (9300301,9300302) AND source_ref='matrix-34';
+            INSERT INTO erp_consolidation_groups (tenant_id,company_id,group_code,currency_code,owner_user_id)
+              VALUES (900001,9300301,'matrix-34','CNY',910001), (900001,9300302,'matrix-34','CNY',910001);
+            INSERT INTO erp_intercompany_eliminations
+              (tenant_id,company_id,group_id,counterparty_company_id,reference_key,debit_minor,credit_minor,created_by)
+              SELECT tenant_id,company_id,group_id,CASE company_id WHEN 9300301 THEN 9300302 ELSE 9300301 END,
+                     'matrix-34',100,100,910001 FROM erp_consolidation_groups
+                WHERE tenant_id=900001 AND company_id IN (9300301,9300302) AND group_code='matrix-34';
+            INSERT INTO erp_fixed_assets
+              (tenant_id,company_id,asset_code,acquisition_cost_minor,salvage_value_minor,useful_life_months,depreciation_method)
+              SELECT 900001,c,'machine',1200,0,12,'straight_line' FROM (VALUES (9300301),(9300302)) AS companies(c);
+            INSERT INTO erp_payroll_runs (tenant_id,company_id,period_start,period_end,gross_minor,social_minor,tax_minor,net_minor,prepared_by)
+              SELECT 900001,c,'2026-01-01','2026-01-31',100,10,5,85,910001 FROM (VALUES (9300301),(9300302)) AS companies(c);
+            INSERT INTO erp_helpdesk_tickets (tenant_id,company_id,subject,priority,due_at,assignee_user_id)
+              SELECT 900001,c,'Ticket','normal','2026-01-01 12:00+00',910001 FROM (VALUES (9300301),(9300302)) AS companies(c);
+            INSERT INTO erp_custom_fields (tenant_id,company_id,entity_kind,field_key,field_type)
+              SELECT 900001,c,'party','region','text' FROM (VALUES (9300301),(9300302)) AS companies(c);
         "#,
         where_a: "tenant_id=900001 AND company_id=9300301 AND user_id=910001",
         update_set: "role_key='company_admin'",
@@ -2966,6 +2987,8 @@ async fn cleanup_fixtures(owner: &Client) {
             .batch_execute(
                 "BEGIN; \
                  SET LOCAL session_replication_role = replica; \
+                 DELETE FROM public.erp_intercompany_eliminations WHERE tenant_id=900001 AND company_id IN (9300301,9300302) \
+                   AND reference_key='matrix-34' AND created_by=910001; \
                  DELETE FROM public.erp_cn_seal_logs WHERE tenant_id=900001 AND company_id IN (9300301,9300302) \
                    AND requested_by=910001 AND approved_by=910002 AND contract_digest_sha256=repeat('b',64); \
                  DELETE FROM public.erp_stock_moves WHERE tenant_id=900001 AND company_id IN (9300301,9300302) \
@@ -3475,7 +3498,7 @@ async fn check_private_exchange_tables(owner: &Client, app: &Client) {
 }
 
 // Organization tables share the membership probe's CompanyTx. Keep parents first.
-const ERP_COMPANY_TABLES: [&str; 22] = [
+const ERP_COMPANY_TABLES: [&str; 30] = [
     "erp_accounts",
     "erp_journals",
     "erp_fiscal_periods",
@@ -3498,6 +3521,14 @@ const ERP_COMPANY_TABLES: [&str; 22] = [
     "erp_subscriptions",
     "erp_cn_einvoices",
     "erp_cn_seal_logs",
+    "erp_migration_batches",
+    "erp_migration_mappings",
+    "erp_consolidation_groups",
+    "erp_intercompany_eliminations",
+    "erp_fixed_assets",
+    "erp_payroll_runs",
+    "erp_helpdesk_tickets",
+    "erp_custom_fields",
 ];
 
 async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client) {
