@@ -61,8 +61,12 @@
 		}
 		return {
 			name: file.name, headVersionId,
-			versions: versions.data.map(({ id, parentVersionId, branchId, note, authorName }) => ({
-				id, parentVersionId, branchId, note: note ?? undefined, authorName
+			versions: versions.data.map(v => ({
+				id: v.id, parentVersionId: v.parentVersionId, branchId: v.branchId,
+				note: v.note ?? undefined, authorName: v.authorName,
+				deleteProtected: v.deleteProtected, legalHoldActive: v.legalHoldActive,
+				wormActive: v.wormActive, effectiveDeleteProtected: v.effectiveDeleteProtected,
+				canSetDeleteProtection: v.canSetDeleteProtection
 			})),
 			branches: branches.data
 		};
