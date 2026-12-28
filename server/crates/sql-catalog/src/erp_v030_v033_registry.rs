@@ -1,6 +1,6 @@
-//! ERP tables with forced row-level security in V030 through V033.
+//! ERP tables with forced row-level security in V030 through V034.
 //!
-//! The CompanyTx RLS matrix groups 22 business tables separately from the
+//! The CompanyTx RLS matrix groups 30 business tables separately from the
 //! three V030 tables that establish scope. All reads require live company
 //! roles. This catalog describes the migrations and grants no access.
 
@@ -59,8 +59,8 @@ pub static V030_TABLES: [ErpTable; 3] = [
     table("erp_company_memberships", 30, OwnMembership),
 ];
 
-/// The 22 business tables in the order used by the CompanyTx RLS matrix.
-pub static ERP_COMPANY_TABLES: [ErpTable; 22] = [
+/// The 30 business tables in the order used by the CompanyTx RLS matrix.
+pub static ERP_COMPANY_TABLES: [ErpTable; 30] = [
     table("erp_accounts", 31, Company),
     table("erp_journals", 31, Company),
     table("erp_fiscal_periods", 31, Company),
@@ -83,9 +83,17 @@ pub static ERP_COMPANY_TABLES: [ErpTable; 22] = [
     table("erp_subscriptions", 33, Company),
     table("erp_cn_einvoices", 33, Company),
     table("erp_cn_seal_logs", 33, Company).append_only(),
+    table("erp_migration_batches", 34, Company),
+    table("erp_migration_mappings", 34, Company),
+    table("erp_consolidation_groups", 34, Company),
+    table("erp_intercompany_eliminations", 34, Company).append_only(),
+    table("erp_fixed_assets", 34, Company),
+    table("erp_payroll_runs", 34, Company),
+    table("erp_helpdesk_tickets", 34, Company),
+    table("erp_custom_fields", 34, Company),
 ];
 
-/// All 25 relations in migration and declaration order.
+/// All 33 relations in migration and declaration order.
 pub fn tables() -> impl Iterator<Item = &'static ErpTable> {
     V030_TABLES.iter().chain(&ERP_COMPANY_TABLES)
 }
@@ -120,6 +128,12 @@ mod tests {
                 33,
                 include_str!("../../../../sql/dbschema/V033__erp_m4_w4_ops_cn_governance.sql"),
             ),
+            (
+                34,
+                include_str!(
+                    "../../../../sql/dbschema/V034__erp_phase2_migration_consolidation.sql"
+                ),
+            ),
         ];
         let mut expected = Vec::new();
         for (version, sql) in migrations {
@@ -141,11 +155,29 @@ mod tests {
     #[test]
     fn every_name_resolves_uniquely_across_repeated_traversals() {
         let first = tables().collect::<Vec<_>>();
-        assert_eq!(first.len(), 25);
+        assert_eq!(V030_TABLES.len(), 3);
+        assert_eq!(ERP_COMPANY_TABLES.len(), 30);
+        assert_eq!(first.len(), 33);
         assert!(tables().eq(first.iter().copied()));
         for entry in first {
             assert_eq!(lookup(entry.name), Some(entry));
             assert_eq!(lookup(&entry.name.to_ascii_uppercase()), None);
+        }
+    }
+
+    #[test]
+    fn v034_lookup_distinguishes_state_and_insert_guards_from_append_only() {
+        assert_eq!(tables().filter(|entry| entry.migration == 34).count(), 8);
+        for (name, append_only) in [
+            ("erp_migration_batches", false),
+            ("erp_migration_mappings", false),
+            ("erp_intercompany_eliminations", true),
+        ] {
+            assert_eq!(
+                lookup(name).map(|t| (t.migration, t.scope, t.append_only)),
+                Some((34, Company, append_only)),
+                "{name}"
+            );
         }
     }
 
@@ -173,7 +205,14 @@ mod tests {
             .filter(|entry| entry.append_only)
             .map(|entry| entry.name)
             .collect::<Vec<_>>();
-        assert_eq!(names, ["erp_stock_moves", "erp_cn_seal_logs"]);
+        assert_eq!(
+            names,
+            [
+                "erp_stock_moves",
+                "erp_cn_seal_logs",
+                "erp_intercompany_eliminations",
+            ]
+        );
     }
 
     #[test]
