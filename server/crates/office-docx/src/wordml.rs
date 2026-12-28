@@ -399,6 +399,7 @@ fn parse_run(
     check_prefix_binding(run, w_prefix, &location, reasons);
     let mut rpr_raw = None;
     let mut style = RunStyle::default();
+    let mut hidden = false;
     let mut items: Vec<RunItem> = Vec::new();
     let mut element_seen = false;
 
@@ -442,7 +443,7 @@ fn parse_run(
             }
             inspect_rpr(xml, child, &location, reasons);
             if rpr_raw.is_none() {
-                style = parse_run_style(child);
+                (style, hidden) = parse_run_properties(child);
                 rpr_raw = Some(xml[child.range()].to_string());
             }
         } else if is_wml(child, "t") {
@@ -463,7 +464,9 @@ fn parse_run(
         open_tag,
         qname,
         rpr_raw,
-        items,
+        // Validate all content above and retain the raw run for round trips.
+        // Pagination consumes the same text, tabs and breaks as Run::text().
+        items: if hidden { Vec::new() } else { items },
         style,
         raw,
         dirty: false,
@@ -579,7 +582,13 @@ fn reject_attributes(
 }
 
 pub(crate) fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
+    parse_run_properties(rpr).0
+}
+
+/// Explicit formatting and direct w:vanish, which RunStyle cannot represent.
+fn parse_run_properties(rpr: Node<'_, '_>) -> (RunStyle, bool) {
     let mut style = RunStyle::default();
+    let mut hidden = false;
     for child in rpr.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(WML_NS) {
             continue;
@@ -589,6 +598,7 @@ pub(crate) fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
             "b" => style.bold = on_off_property(child),
             "i" => style.italic = on_off_property(child),
             "strike" => style.strike = on_off_property(child),
+            "vanish" => hidden |= on_off_property(child),
             "u" => {
                 style.underline = !matches!(
                     wml_val(child),
@@ -610,7 +620,7 @@ pub(crate) fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
             _ => {}
         }
     }
-    style
+    (style, hidden)
 }
 
 fn wml_val<'a>(node: Node<'a, '_>) -> Option<&'a str> {
@@ -809,4 +819,81 @@ fn raw_qname(xml: &str, node: Node<'_, '_>) -> String {
         }
     }
     node.tag_name().name().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pagination::LayoutDocument;
+    use crate::{export_document_pdf, Document, PdfExportOptions};
+
+    fn parse_runs(runs: &str) -> ParsedDocument {
+        let xml = format!(
+            r#"<w:document xmlns:w="{WML_NS}"><w:body><w:p>{runs}</w:p></w:body></w:document>"#
+        );
+        parse_document_xml(&xml).expect("valid document XML")
+    }
+
+    #[test]
+    fn hidden_annotation_changes_neither_layout_nor_clean_pdf() {
+        let visible = "<w:r><w:t>Public</w:t></w:r>";
+        let hidden = "<w:r><w:rPr><w:vanish/><w:sz w:val='120'/></w:rPr>\
+                      <w:tab/><w:t>INTERNAL ONLY</w:t><w:br/><w:t>内部</w:t></w:r>";
+        let options = PdfExportOptions::default();
+        let export = |runs: &str| {
+            let parsed = parse_runs(runs);
+            assert!(parsed.reasons.is_empty());
+            let doc = Document {
+                original: Vec::new(),
+                limits: crate::Limits::default(),
+                reasons: parsed.reasons,
+                editable: parsed.editable,
+            };
+            let layout = LayoutDocument::from_document(&doc, options.section.clone())
+                .expect("editable body")
+                .layout(&options.metrics, &options.layout_config)
+                .expect("layout");
+            let pdf = export_document_pdf(&doc, &options).expect("clean PDF");
+            (layout, pdf.bytes)
+        };
+        let (layout, pdf) = export(&format!("{visible}{hidden}"));
+        let (expected_layout, expected_pdf) = export(visible);
+        assert_eq!(layout.pages[0].lines[0].text, "Public");
+        assert_eq!(layout, expected_layout);
+        assert_eq!(pdf, expected_pdf);
+    }
+
+    #[test]
+    fn vanish_respects_namespace_and_on_off_and_preserves_raw_run_on_sibling_edit() {
+        let hidden = format!(
+            "<w:r><w:rPr><x:vanish xmlns:x='{WML_NS}' x:val='1'/></w:rPr><w:t>note</w:t></w:r>"
+        );
+        let runs = format!(
+            "<w:r><w:rPr><w:vanish w:val='0'/></w:rPr><w:t>A</w:t></w:r>{hidden}\
+             <w:r><w:rPr><w:vanish w:val='false'/></w:rPr><w:t>B</w:t></w:r>\
+             <w:r><w:rPr><w:vanish w:val='off'/></w:rPr><w:t>C</w:t></w:r>\
+             <w:r><w:rPr><x:vanish xmlns:x='urn:other'/></w:rPr><w:t>D</w:t></w:r>"
+        );
+        let mut doc = parse_runs(&runs).editable.expect("editable");
+        assert_eq!(doc.paragraphs[0].runs().len(), 5);
+        assert_eq!(doc.paragraphs[0].text(), "ABCD");
+        doc.delete_run(0, 0).expect("remove visible sibling");
+        let rendered = doc.render();
+        assert!(rendered.contains(&hidden));
+        let reopened = parse_document_xml(&rendered).expect("reparse");
+        assert_eq!(
+            reopened.editable.expect("editable").paragraphs[0].text(),
+            "BCD"
+        );
+    }
+
+    #[test]
+    fn hidden_run_still_requires_valid_content() {
+        let parsed = parse_runs("<w:r><w:rPr><w:vanish/></w:rPr><w:t> ambiguous </w:t></w:r>");
+        assert!(parsed.editable.is_none());
+        assert!(parsed
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, ReadOnlyReason::AmbiguousWhitespace(_))));
+    }
 }

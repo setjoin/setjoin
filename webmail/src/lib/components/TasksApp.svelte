@@ -1088,6 +1088,7 @@
 
 	function openCreateModalNow() {
 		formErrors = {};
+		checklistDraft = '';
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
 		dialogReturnFocus = null;
@@ -1118,6 +1119,7 @@
 
 	function openEditModal(task: Task) {
 		formErrors = {};
+		checklistDraft = '';
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
 		captureDialogOpener();
@@ -1170,6 +1172,7 @@
 		dialogReturnFocus = null;
 		showModal = false;
 		editingTask = null;
+		checklistDraft = '';
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
 		formServerError = '';
@@ -1297,7 +1300,8 @@
 		try {
 			const data: Partial<Task> = {
 				title: form.title,
-				description: form.description || undefined,
+				// Omitting the description on update keeps the stored text.
+				description: modalMode === 'edit' ? form.description : form.description || undefined,
 				status: form.status,
 				priority: form.priority,
 				...dates,
@@ -1731,7 +1735,6 @@
 		formErrors = {};
 		formServerError = '';
 		formServerErrorElement = null;
-		checklistDraft = '';
 		activity = [];
 		activityLoading = false;
 		commentBody = '';
@@ -2411,7 +2414,11 @@
 							<Input
 								value={checklistDraft}
 								oninput={(e) => (checklistDraft = e.currentTarget.value)}
-								onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addChecklistItem(); } }}
+								onkeydown={(e) => {
+									if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+									e.preventDefault();
+									addChecklistItem();
+								}}
 								placeholder={t('tasks.checklist_add_placeholder')}
 								maxlength={500}
 							/>

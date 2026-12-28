@@ -24,7 +24,7 @@ mod xml;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::package::{DOCUMENT_PART, WML_NS as W};
+use crate::package::{is_false_value, DOCUMENT_PART, WML_NS as W};
 use body::Body;
 use opc::{get, put, Parts};
 use xml::{parse, patch, push, run_content, Patch};
@@ -101,8 +101,42 @@ struct Snapshot {
     diagnostics: Vec<MissingSource>,
 }
 
+// Body::scan starts a simple field at fldSimple and a complex field at
+// the run containing its begin marker. Match those offsets in one pass.
+fn locked_field_starts(xml: &str) -> Result<BTreeSet<usize>> {
+    let doc = parse(xml, W, "document")?;
+    let mut locked = BTreeSet::new();
+    for node in doc.descendants().filter(|n| {
+        n.attribute((W, "fldLock"))
+            .is_some_and(|value| !is_false_value(value))
+    }) {
+        if node.has_tag_name((W, "fldSimple")) {
+            locked.insert(node.range().start);
+        } else if node.has_tag_name((W, "fldChar"))
+            && node.attribute((W, "fldCharType")) == Some("begin")
+        {
+            let run = node.parent().ok_or(ReferenceError::Invalid("field run"))?;
+            locked.insert(run.range().start);
+        }
+    }
+    Ok(locked)
+}
+
 impl Snapshot {
-    fn fields(&mut self, body: &Body, update: bool, edits: &mut Vec<Patch>) -> Result<()> {
+    fn fields(
+        &mut self,
+        body: &Body,
+        xml: &str,
+        update: bool,
+        edits: &mut Vec<Patch>,
+    ) -> Result<()> {
+        let locked = if update && !body.fields.is_empty() {
+            locked_field_starts(xml)?
+        } else {
+            BTreeSet::new()
+        };
+        // Locked citations still contribute to numbering and diagnostics.
+        let refresh = |field: &body::Field| update && !locked.contains(&field.range.start);
         let mut labels = BTreeMap::new();
         let mut bibliography = None;
         let mut remaining = xml::MAX_XML;
@@ -151,7 +185,7 @@ impl Snapshot {
                     display,
                 });
             }
-            if update {
+            if refresh(field) {
                 cache(field, &[&result], edits, &mut remaining)?;
             }
         }
@@ -161,7 +195,7 @@ impl Snapshot {
                 (&s.author, &s.year, &s.title, &s.id)
             });
         }
-        if let Some(field) = bibliography.filter(|_| update) {
+        if let Some(field) = bibliography.filter(|field| refresh(field)) {
             let lines: Vec<_> = self
                 .bibliography
                 .iter()
@@ -190,7 +224,8 @@ impl Snapshot {
             sources,
             ..Default::default()
         };
-        snapshot.fields(&body, refresh_fields, &mut edits)?;
+        let xml = get(parts, DOCUMENT_PART)?;
+        snapshot.fields(&body, xml, refresh_fields, &mut edits)?;
         if !edits.is_empty() {
             edit_body(parts, edits)?;
             // Reapply the same parsing limits to the rendered result.
@@ -309,7 +344,7 @@ impl ReferenceDocument {
         Ok(())
     }
 
-    /// Recompute both note sequences and regenerate all reference field results.
+    /// Recompute both note sequences and regenerate unlocked reference field results.
     pub fn update_all(&mut self) -> Result<()> {
         self.apply(true, |_| Ok(()))
     }
@@ -360,14 +395,24 @@ impl ReferenceDocument {
         })
     }
 
+    /// Delete a body paragraph unless it contains a section boundary.
     pub fn delete_paragraph(&mut self, paragraph: usize) -> Result<()> {
         self.apply(true, |parts| {
-            let body = Body::scan(get(parts, DOCUMENT_PART)?)?;
+            let doc = parse(get(parts, DOCUMENT_PART)?, W, "document")?;
+            let body = doc
+                .root_element()
+                .children()
+                .find(|n| n.has_tag_name((W, "body")))
+                .ok_or(ReferenceError::Invalid("body"))?;
             let p = body
-                .paragraphs
-                .get(paragraph)
+                .children()
+                .filter(|n| n.has_tag_name((W, "p")))
+                .nth(paragraph)
                 .ok_or(ReferenceError::Index)?;
-            edit_body(parts, vec![(p.clone(), String::new())])
+            if p.descendants().any(|n| n.has_tag_name((W, "sectPr"))) {
+                return Err(ReferenceError::Unsupported("deleting a section boundary"));
+            }
+            edit_body(parts, vec![(p.range(), String::new())])
         })
     }
 
@@ -413,7 +458,7 @@ impl ReferenceDocument {
         })
     }
 
-    /// Add a bibliography before the final section properties, or refresh the existing field.
+    /// Add a bibliography before the final section properties, or refresh it if unlocked.
     pub fn insert_bibliography(&mut self) -> Result<()> {
         self.apply(true, |parts| {
             let xml = get(parts, DOCUMENT_PART)?;
@@ -438,5 +483,95 @@ impl ReferenceDocument {
                 };
             edit_body(parts, vec![edit])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(body: &str) -> Result<ReferenceDocument> {
+        let mut parts = Parts::new();
+        put(
+            &mut parts,
+            DOCUMENT_PART,
+            format!(
+                r#"<w:document xmlns:w="{W}" xmlns:x="{W}"><w:body>{body}</w:body></w:document>"#
+            ),
+        );
+        let state = Snapshot::build(&mut parts, None, false)?;
+        Ok(ReferenceDocument {
+            original: Vec::new(),
+            initial: parts.clone(),
+            parts,
+            state,
+        })
+    }
+
+    #[test]
+    fn refresh_preserves_locked_results_but_still_resolves_their_sources() -> Result<()> {
+        for (simple, complex) in [
+            ("CITATION a", "BIBLIOGRAPHY"),
+            ("BIBLIOGRAPHY", "CITATION a"),
+        ] {
+            let locked = format!(
+                r#"<w:fldSimple w:instr="{simple}" w:fldLock="1">
+                    <w:r><w:t>Manual</w:t><w:tab/><w:t>result</w:t></w:r>
+                </w:fldSimple>
+                <w:r><w:rPr><w:b/></w:rPr><x:fldChar x:fldCharType="begin" x:fldLock="on"/></w:r>
+                <w:r><w:instrText>{complex}</w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                <w:r><w:t>Retained</w:t></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+            );
+            let mut doc = document(&format!(
+                r#"<w:p>{locked}<w:fldSimple w:instr="CITATION b" w:fldLock="0"/></w:p>"#
+            ))?;
+            doc.update_all()?;
+            let xml = get(&doc.parts, DOCUMENT_PART)?;
+            assert!(xml.contains(&locked));
+            assert!(xml.contains("[Missing source: b]"));
+            assert_eq!(doc.diagnostics().len(), 2);
+
+            doc.upsert_source(&Source {
+                id: "a".into(),
+                author: "Li".into(),
+                title: "Atlas".into(),
+                year: "2025".into(),
+            })?;
+            assert!(get(&doc.parts, DOCUMENT_PART)?.contains(&locked));
+            assert_eq!(doc.bibliography()[0].source_id, "a");
+            assert_eq!(doc.diagnostics().len(), 1);
+
+            let unlocked = get(&doc.parts, DOCUMENT_PART)?
+                .replace(r#"w:fldLock="1""#, r#"w:fldLock="false""#)
+                .replace(r#"x:fldLock="on""#, r#"x:fldLock="off""#);
+            put(&mut doc.parts, DOCUMENT_PART, unlocked);
+            doc.update_all()?;
+            let xml = get(&doc.parts, DOCUMENT_PART)?;
+            assert!(xml.contains("(Li, 2025)"));
+            assert!(xml.contains("Li. (2025). Atlas."));
+            assert!(!xml.contains("Manual") && !xml.contains("Retained"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paragraph_deletion_rejects_section_boundaries_atomically() -> Result<()> {
+        let boundary = r#"<w:p><w:pPr><x:sectPr><w:pgSz w:w="12240" w:h="15840"/>
+            <w:pgNumType w:start="7"/></x:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p>"#;
+        let mut doc = document(&format!(
+            "{boundary}<w:p><w:r><w:t>Second</w:t></w:r></w:p><w:sectPr/>"
+        ))?;
+        assert!(matches!(
+            doc.delete_paragraph(0),
+            Err(ReferenceError::Unsupported("deleting a section boundary"))
+        ));
+        assert_eq!(doc.parts, doc.initial);
+        doc.delete_paragraph(1)?;
+        let xml = get(&doc.parts, DOCUMENT_PART)?;
+        assert!(xml.contains(&format!("{boundary}<w:sectPr/>")));
+        assert!(!xml.contains("Second"));
+        Ok(())
     }
 }
