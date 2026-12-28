@@ -301,12 +301,16 @@ impl<'b> Call<'_, 'b> {
             }
             Expr::Name(name) => {
                 let key = name.to_lowercase();
-                let names = self.ctx.names;
-                if let Some(Some(Expr::Reference(r))) = names
-                    .get(&(Some(self.sheet), key.clone()))
-                    .or_else(|| names.get(&(None, key)))
-                {
-                    return self.reference(r);
+                // Only unshadowed definitions can take the reference shortcut.
+                // Let evaluate_name handle local values and their copy budgets.
+                if !self.ctx.lambdas.scope.contains_key(key.as_str()) {
+                    let names = self.ctx.names;
+                    if let Some(Some(Expr::Reference(r))) = names
+                        .get(&(Some(self.sheet), key.clone()))
+                        .or_else(|| names.get(&(None, key)))
+                    {
+                        return self.reference(r);
+                    }
                 }
             }
             Expr::Call { name, args } => {
@@ -322,6 +326,13 @@ impl<'b> Call<'_, 'b> {
             _ => {}
         }
         match self.eval(expr) {
+            Value::Reference(_, Some((sheet, addr))) => Ok(Grid::reference(RangeOrigin {
+                sheet,
+                row_start: addr.row(),
+                row_end: addr.row(),
+                column_start: addr.column(),
+                column_end: addr.column(),
+            })),
             Value::RangeRef { origin, .. } => Ok(Grid::reference(origin)),
             // Arithmetic arrays retain their source origin for intersection.
             // Lookup must search the computed elements, including errors.
@@ -704,7 +715,15 @@ fn r1c1(text: &str, caller: CellAddr) -> Option<RefShape> {
 
 impl<'b> Call<'_, 'b> {
     fn lookup(&mut self, name: &str, args: &'b [Expr]) -> Outcome<Value> {
-        let key = self.eval(&args[0]).scalar()?;
+        let key = self.eval(&args[0]);
+        let key = if name == "XLOOKUP" && is_array_like(&key) {
+            if contains_cycle_error(&key) {
+                return Err(ERR_CYCLE.into());
+            }
+            key
+        } else {
+            key.scalar()?
+        };
         let table = self.grid(&args[1])?;
         let vertical = match name {
             "VLOOKUP" => true,
@@ -764,19 +783,26 @@ impl<'b> Call<'_, 'b> {
                 )
             }
         };
-        let query = Search {
-            key,
+        let mut query = Search {
+            table: &table,
+            positions: None,
             mode,
             search,
             classic: !name.starts_with('X'),
+            propagate_errors: name == "XLOOKUP" && mode == 0 && matches!(search, -1 | 1),
             vertical,
             len,
         };
-        let Some(pos) = query.find(&table, self.ctx)? else {
-            if name == "XLOOKUP" {
-                if let Some(fallback) = args.get(3).filter(|e| !matches!(e, Expr::Missing)) {
-                    return Ok(self.eval(fallback));
-                }
+        let fallback = args
+            .get(3)
+            .filter(|e| name == "XLOOKUP" && !matches!(e, Expr::Missing));
+        if is_array_like(&key) {
+            let result = result.as_ref().ok_or(ERR_VALUE)?;
+            return self.xlookup_array(key, &mut query, result, fallback);
+        }
+        let Some(pos) = query.find(key, self.ctx)? else {
+            if let Some(expr) = fallback {
+                return Ok(self.eval(expr));
             }
             return Err(ERR_NA.into());
         };
@@ -803,18 +829,72 @@ impl<'b> Call<'_, 'b> {
             }
         }
     }
+
+    fn xlookup_array(
+        &mut self,
+        keys: Value,
+        query: &mut Search<'_>,
+        result: &Grid,
+        fallback: Option<&'b Expr>,
+    ) -> Outcome<Value> {
+        let (rows, cols, keys, _) = match materialize_value_to_array(keys, self.ctx) {
+            Ok(array) => array,
+            Err(error) => return Ok(error),
+        };
+        let mut values = match lambda::reserve(rows, cols, self.ctx) {
+            Ok(values) => values,
+            Err(error) => return Ok(error),
+        };
+        let mut missing = None;
+        for key in keys {
+            let value = match key.scalar().and_then(|key| query.find(key, self.ctx)) {
+                Ok(Some(pos)) => {
+                    // Array keys produce one cell per key, taking the first
+                    // element of the selected row or column.
+                    let (r, c) = if query.vertical { (pos, 0) } else { (0, pos) };
+                    result.get(r, c, self.ctx)?
+                }
+                Ok(None) => {
+                    let value = missing.get_or_insert_with(|| match fallback {
+                        Some(expr) => self.eval(expr).scalar().unwrap_or_else(Value::Error),
+                        None => Value::error(ERR_NA),
+                    });
+                    if !self.ctx.charge(value_work_units(value)) {
+                        return Err(ERR_VALUE.into());
+                    }
+                    value.clone()
+                }
+                Err(error) => Value::Error(error),
+            };
+            if self.ctx.truncated {
+                return Err(ERR_VALUE.into());
+            }
+            if contains_cycle_error(&value) {
+                return Err(ERR_CYCLE.into());
+            }
+            values.push(value);
+        }
+        Ok(Value::Array {
+            rows,
+            cols,
+            values,
+            origin: None,
+        })
+    }
 }
 
-struct Search {
-    key: Value,
+struct Search<'a> {
+    table: &'a Grid,
+    positions: Option<Vec<u32>>,
     mode: i32,
     search: i32,
     classic: bool,
+    propagate_errors: bool,
     vertical: bool,
     len: u32,
 }
 
-impl Search {
+impl Search<'_> {
     // Preserve physical offsets across holes. Long linear searches need only
     // explicit key cells and the portions of live spills that cross the axis.
     fn sparse_positions(&self, o: RangeOrigin, ctx: &mut EvalContext<'_>) -> Outcome<Vec<u32>> {
@@ -879,36 +959,42 @@ impl Search {
         Ok(positions)
     }
 
-    fn probe(&self, table: &Grid, i: u32, ctx: &mut EvalContext<'_>) -> Outcome<Option<Value>> {
+    fn probe(&self, i: u32, ctx: &mut EvalContext<'_>) -> Outcome<Option<Value>> {
         let (row, col) = if self.vertical { (i, 0) } else { (0, i) };
-        match table.get(row, col, ctx)?.dereference() {
-            Value::Error(e) if e == ERR_CYCLE => Err(e),
+        match self.table.get(row, col, ctx)?.dereference() {
+            Value::Error(e) if e == ERR_CYCLE || self.propagate_errors => Err(e),
             Value::Error(_) => Ok(None),
             value => Ok(Some(value)),
         }
     }
 
-    fn find(&self, table: &Grid, ctx: &mut EvalContext<'_>) -> Outcome<Option<u32>> {
+    fn find(&mut self, key: Value, ctx: &mut EvalContext<'_>) -> Outcome<Option<u32>> {
         if !matches!(self.mode, -1..=2)
             || !matches!(self.search, -2 | -1 | 1 | 2)
             || (self.mode == 2 && self.search.abs() == 2)
         {
             return Err(ERR_VALUE.into());
         }
-        let pattern = match &self.key {
+        let pattern = match &key {
             Value::Text(s) if self.mode == 2 => Some(s.to_lowercase().chars().collect::<Vec<_>>()),
             _ => None,
         };
         let binary = self.search.abs() == 2;
-        let blank = matches!(self.key, Value::Empty);
-        let positions = match table.origin {
-            Some(o) if !binary && !blank && self.len > 256 => Some(self.sparse_positions(o, ctx)?),
+        let blank = matches!(key, Value::Empty);
+        // Share the sparse index across keys, but a blank key needs the gaps.
+        let positions = match self.table.origin {
+            Some(o) if !binary && !blank && self.len > 256 => {
+                if self.positions.is_none() {
+                    self.positions = Some(self.sparse_positions(o, ctx)?);
+                }
+                self.positions.as_deref()
+            }
             _ => None,
         };
         let mut low = 0;
-        let mut high = positions.as_ref().map_or(self.len, |p| p.len() as u32);
+        let mut high = positions.map_or(self.len, |p| p.len() as u32);
         let mut best: Option<(u32, Value)> = None;
-        let cost = value_work_units(&self.key);
+        let cost = value_work_units(&key);
         while low < high {
             let mid = if binary {
                 low + (high - low) / 2
@@ -919,14 +1005,14 @@ impl Search {
                 low += 1;
                 low - 1
             };
-            let mut i = positions.as_ref().map_or(mid, |p| p[mid as usize]);
+            let mut i = positions.map_or(mid, |p| p[mid as usize]);
             // An error at a binary midpoint gives no ordering information.
             // Probe right through the error run, excluding that entire run
             // when narrowing the interval in either direction.
-            let mut probe = self.probe(table, i, ctx)?;
+            let mut probe = self.probe(i, ctx)?;
             while binary && probe.is_none() && i + 1 < high {
                 i += 1;
-                probe = self.probe(table, i, ctx)?;
+                probe = self.probe(i, ctx)?;
             }
             let Some(v) = probe else {
                 if binary {
@@ -962,7 +1048,7 @@ impl Search {
                 }
                 continue;
             }
-            let cmp = compare_values(v.clone(), self.key.clone())?;
+            let cmp = compare_values(v.clone(), key.clone())?;
             if binary {
                 match (cmp, self.search) {
                     (Ordering::Equal, _) => return Ok(Some(i)),
@@ -980,7 +1066,7 @@ impl Search {
             if !matches!(
                 (self.mode, cmp),
                 (-1, Ordering::Less) | (1, Ordering::Greater)
-            ) || std::mem::discriminant(&self.key) != std::mem::discriminant(&v)
+            ) || std::mem::discriminant(&key) != std::mem::discriminant(&v)
             {
                 continue;
             }
@@ -1035,4 +1121,101 @@ fn wildcard(pattern: &[char], text: &str, ctx: &mut EvalContext<'_>) -> Outcome<
         }
     }
     Ok(pattern[p..].iter().all(|&ch| ch == '*'))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        CellAddr,
+        CellValue::{self, Error, Number},
+        Result, Workbook,
+    };
+
+    fn check(book: &Workbook, addr: &str, expected: CellValue) -> Result<()> {
+        let actual = book.effective_value(0, CellAddr::from_a1(addr)?);
+        assert_eq!(actual, Some(&expected), "{addr}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_references_shadow_workbook_and_sheet_names() -> Result<()> {
+        let mut book = Workbook::new();
+        for (addr, n) in [("A1", 10.0), ("A2", 20.0), ("B1", 30.0), ("B2", 40.0)] {
+            book.set_cell_value(0, CellAddr::from_a1(addr)?, Number(n))?;
+        }
+        book.set_defined_name("data", "Sheet1!$A$1:$A$2")?;
+        book.set_scoped_defined_name("localData", "Sheet1!$A$1:$A$2", Some(0))?;
+        for (addr, formula) in [
+            ("C1", "LET(data,B1:B2,INDEX(data,1))"),
+            ("C2", "LAMBDA(data,INDEX(DATA,1))(B1:B2)"),
+            ("C3", "LET(localData,B1,INDEX(localData,1))"),
+            ("C4", "INDEX(data,1)"),
+        ] {
+            book.set_formula(0, CellAddr::from_a1(addr)?, formula)?;
+        }
+        book.recalculate()?;
+        for addr in ["C1", "C2", "C3"] {
+            check(&book, addr, Number(30.0))?;
+        }
+        book.set_cell_value(0, CellAddr::from_a1("B1")?, Number(35.0))?;
+        book.recalculate_incremental()?;
+        for addr in ["C1", "C2", "C3"] {
+            check(&book, addr, Number(35.0))?;
+        }
+        check(&book, "C4", Number(10.0))
+    }
+
+    fn lookup_book() -> Result<Workbook> {
+        let mut book = Workbook::new();
+        for (addr, n) in [("A1", 1.0), ("A2", 2.0), ("B1", 10.0), ("B2", 20.0)] {
+            book.set_cell_value(0, CellAddr::from_a1(addr)?, Number(n))?;
+        }
+        Ok(book)
+    }
+
+    #[test]
+    fn xlookup_spills_literal_and_range_keys_in_place() -> Result<()> {
+        let mut book = lookup_book()?;
+        book.set_cell_value(0, CellAddr::from_a1("B3")?, Number(33.0))?;
+        for (addr, formula) in [
+            ("C1", "XLOOKUP({2;1},A1:A2,B1:B2)"),
+            ("D1", "XLOOKUP(A1:A3,A1:A300,B1:B300,1/0)"),
+            ("E1", "XLOOKUP({2,3;#REF!,1},{1,2},{10,20},99)"),
+        ] {
+            book.set_formula(0, CellAddr::from_a1(addr)?, formula)?;
+        }
+        book.recalculate()?;
+        for (addr, expected) in [
+            ("C1", Number(20.0)),
+            ("C2", Number(10.0)),
+            ("D1", Number(10.0)),
+            ("D2", Number(20.0)),
+            ("D3", Number(33.0)),
+            ("E1", Number(20.0)),
+            ("F1", Number(99.0)),
+            ("E2", Error("#REF!".into())),
+            ("F2", Number(10.0)),
+        ] {
+            check(&book, addr, expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_xlookup_stops_at_the_first_error_or_match_in_search_order() -> Result<()> {
+        let mut book = lookup_book()?;
+        book.set_formula(0, CellAddr::from_a1("A1")?, "1/0")?;
+        for (addr, formula) in [
+            ("C1", r#"XLOOKUP(2,A1:A2,B1:B2,"missing")"#),
+            ("C2", r#"XLOOKUP(3,A1:A2,B1:B2,"missing")"#),
+            ("D1", "XLOOKUP({2;3},A1:A2,B1:B2,99,0,-1)"),
+        ] {
+            book.set_formula(0, CellAddr::from_a1(addr)?, formula)?;
+        }
+        book.recalculate()?;
+        for addr in ["C1", "C2", "D2"] {
+            check(&book, addr, Error("#DIV/0!".into()))?;
+        }
+        check(&book, "D1", Number(20.0))
+    }
 }
