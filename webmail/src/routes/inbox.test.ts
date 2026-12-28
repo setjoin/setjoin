@@ -133,6 +133,10 @@ function setupInboxTest(
 	const savedSearchDeleteResults: Array<{ id: string; deleted: boolean }> = [];
 	const mailboxGetGates: Promise<void>[] = [];
 	const mailboxRequests: string[] = [];
+	// Thread/get membership is account-scoped and independent of the visible
+	// Email/query page. Unseeded threads exercise the single-row reader fallback.
+	const threads = new Map<string, Awaited<ReturnType<typeof jmap.threadGet>>>();
+	const threadReads: { accountId: string; ids: string[] }[] = [];
 	const savedSearchListReplies: Array<Promise<void>> = [];
 	const savedSearchListResults: Array<{ method: string; accountId: string; callId: string }> = [];
 	const discovery = grants ? {
@@ -215,6 +219,13 @@ function setupInboxTest(
 						cancellations.push(_args);
 						responses.push([name, {}, callId]);
 						break;
+					case 'Thread/get': {
+						const { accountId, ids } = _args;
+						threadReads.push({ accountId, ids });
+						const list = (threads.get(accountId) ?? []).filter(thread => ids.includes(thread.id));
+						responses.push([name, { accountId, list, state: 's1' }, callId]);
+						break;
+					}
 					case 'Email/get': {
 						const list = Array.isArray(_args.ids) ? emails.filter((email) => _args.ids.includes(email.id)) : emails;
 						responses.push([name, { accountId: _args.accountId, list, state: 's1' }, callId]);
@@ -291,6 +302,8 @@ function setupInboxTest(
 		savedSearchDeletes,
 		savedSearchDeleteResults,
 		mailboxRequests,
+		threads,
+		threadReads,
 		queueMailboxLoad: (gate: Promise<void>) => mailboxGetGates.push(gate),
 		savedSearchListResults,
 		emailSetRequests,
@@ -1451,27 +1464,31 @@ describe('Inbox Page - Coordinator', () => {
 		mailbox('shared');
 		const messages = [testEmail(), testEmail({ id: 'e2', subject: 'Second' })];
 		const harness = setupInboxTest(messages, [grant]);
+		harness.threads.set('shared', [{ id: 't1', emailIds: ['e1', 'e2'] }]);
 		await renderInbox();
 		await waitFor(() => expect(document.body.textContent).toContain('shared@example.test'));
 		const button = await screen.findByRole('button', { name: 'Archive thread' });
 		await fireEvent.click(button);
 		if (grant === 'send_as') {
 			await tick();
+			expect(harness.threadReads).toHaveLength(0);
 			expect(harness.emailSetRequests).toHaveLength(0);
 			expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(false);
 			return;
 		}
 		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		expect(harness.threadReads).toEqual([{ accountId: 'shared', ids: ['t1'] }]);
 		const args = () => harness.emailSetRequests.at(-1)!.body.methodCalls[0][1];
 		expect(args().accountId).toBe('shared');
 		expect(Object.keys(args().update).sort()).toEqual(['e1', 'e2']);
+		expect(args().update).toEqual({ e1: { 'mailboxIds/mb1': null }, e2: { 'mailboxIds/mb1': null } });
 		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
 		await waitFor(() => expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(true));
 		const undo = toasts.find((item) => item.message === 'Conversation archived')!.onAction!;
 		const done = undo();
 		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(2));
 		expect(args().accountId).toBe('shared');
-		expect(args().update.e1.mailboxIds).toEqual({ mb1: true });
+		expect(args().update).toEqual({ e1: { 'mailboxIds/mb1': true }, e2: { 'mailboxIds/mb1': true } });
 		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
 		await done;
 		await undo();
@@ -1618,6 +1635,7 @@ describe('Inbox action receipts and lifetimes', () => {
 		const harness = setupInboxTest(messages, [grant ?? 'full_access'], undefined, [
 			{ id: 'other', name: 'Other' }, { id: 'sent', name: 'Sent', role: 'sent' }, { id: 'junk', name: 'Spam', role: 'spam' },
 		]);
+		if (mode === 'thread') harness.threads.set(grant ? 'shared' : '1', [{ id: 't1', emailIds: [id, 'second'] }]);
 		const view = await renderInbox();
 		if (grant) await waitFor(() => expect(view.container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
 		if (mode === 'sent') await fireEvent.click(await screen.findByText('Sent'));
@@ -1804,6 +1822,21 @@ describe('Inbox action receipts and lifetimes', () => {
 		expect(write.mock.calls[0][3]).toBe('shared');
 		expect(container.querySelector('.sj-inbox-error')).toBeNull();
 		expect(container.textContent).not.toContain('private detail');
+	});
+
+	it.each(['membership', 'receipt'])('thread refuses incomplete %s without offering Undo', async missing => {
+		const view = await inbox('first', 'thread');
+		if (missing === 'membership') view.threads.set('1', [{ id: 't1', emailIds: ['first'] }]);
+		const settled = observeActions();
+		const write = vi.spyOn(writes, 'emailSet').mockResolvedValueOnce({
+			kind: 'online', response: { accountId: '1', updated: { first: null } },
+		});
+		await fireEvent.click(await screen.findByRole('button', { name: 'Archive thread' }));
+		await settled();
+		expect(view.threadReads).toEqual([{ accountId: '1', ids: ['t1'] }]);
+		expect(write).toHaveBeenCalledTimes(missing === 'membership' ? 0 : 1);
+		expect(view.container.querySelector('.sj-inbox-error')).toHaveTextContent('The result is unconfirmed.');
+		expect(toasts.some(item => item.actionLabel === 'Undo' || item.message === 'Conversation archived')).toBe(false);
 	});
 
 	for (const mode of ['thread', 'spam'] as const) {
