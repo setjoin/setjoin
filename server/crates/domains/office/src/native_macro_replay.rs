@@ -590,7 +590,10 @@ mod tests {
         let receipt = plan.compare(trace(&actual))?;
         assert_eq!(receipt.rollback(), Some(RECOVERY));
         assert_eq!(receipt.claim(), None);
-        assert_eq!(plan.compare(trace(&native())), Err(Error::OutcomeMismatch(4)));
+        assert_eq!(
+            plan.compare(trace(&native())),
+            Err(Error::OutcomeMismatch(4))
+        );
         for invalid in [
             Rollback {
                 error_code: 0,

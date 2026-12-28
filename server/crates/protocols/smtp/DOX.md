@@ -14,6 +14,28 @@ is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED
 - [Security decisions](SECURITY.md) lists the tested protocol boundaries.
 - [Shared MIME parsing](../../mime/DOX.md) defines field and body decoding.
 
+## Exchange proxy lookup (#1554)
+
+The Stage B [lookup](src/proxy_address_lookup.rs) exposes
+`setjoin_smtp::smtp_proxy_lookup!(tenant_id, &rows)` for hosts that link
+[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses).
+Pass one authorized tenant's typed `Recipient` snapshot. Mixed tenants fail
+construction. Conflicting claims return `Ambiguous`. The lookup counts up to
+50,000 rows, 128 proxies per recipient and 200,000 proxies overall, including
+opaque values. Exceeding any bound returns `LimitExceeded`.
+
+**Before calling `resolve(tenant_id, target)`, callers MUST check the recipient
+domain against the trusted session tenant's accepted domains.** The resolver
+ignores the IMCEAEX `@domain` when matching the decoded DN. A syntactically
+valid domain can belong to a different tenant.
+
+Use the trusted session tenant on every lookup. SMTP aliases, current DNs,
+historical X500 names and IMCEAEX replies return the current primary. Leading
+or trailing ASCII whitespace invalidates a target. An ambiguous slash-prefixed
+mailbox needs an explicit scheme. SIP and opaque schemes cannot route mail.
+Only `Ok(None)` means no match. Keep errors separate from unknown recipients.
+The adapter grants no relay rights and does not change listener routing.
+
 ## Sessions
 
 Use `smtp-proto` for standard requests. The command reader requires CRLF and
@@ -75,6 +97,25 @@ malformed supported encoded word in indexed metadata returns 554 5.6.0 before
 storage. Opaque body bytes remain intact. Text that cannot be decoded supplies
 no index value. The raw reference hash and byte count derive from the actual
 stored message, including any authorized rewrites.
+
+## Exchange accepted domains (EX13-17 Stage B, #1565)
+
+[AcceptedDomainsRouter](src/accepted_domains_router.rs) checks one recipient
+against a complete [accepted-domain policy](src/accepted_domains.rs) snapshot.
+Pass the authenticated tenant and its directory result. Defer directory errors.
+Exact names beat wildcard suffixes. A wildcard requires at least one extra
+label. A disabled or ambiguous winning rule prevents fallback. Authoritative
+domains reject unknown recipients. Internal relay delivers locally on a hit
+and uses the bound smart host on a miss. External relay always uses the bound
+outbound connector and requires its target and socket IP in the resolved MX set.
+
+Before each relay send, including session reuse, supply the trusted inbound
+peer, complete unfolded headers before stripping, relay history, local addresses
+and actual TLS session. The router reserves a hop, rejects Received cycles and
+self-referential MX answers including backups, and verifies the connector's
+TLS floor, CA chain verdict, revocation status, SAN and leaf pin. Rejection
+allows no plaintext retry. The module performs no I/O. Callers retain sender
+authorization and header stripping. Listener relay policy is unchanged.
 
 ## Commit and side effects
 
@@ -170,8 +211,10 @@ maps to `554 5.3.0 Failed to send message`.
 
 ## Verification
 
-Run `cargo test --locked -p setjoin-smtp --lib` for envelope, SASL and framing
-unit tests. The listener suite verifies inbound and authenticated BDAT,
+Run `cargo test --locked -p setjoin-smtp --lib` for envelope, SASL, framing
+and proxy lookup tests. The [proxy macro tests](../../../bins/setjoind/tests/proxy_address_macros.rs)
+in `setjoind` `suite_misc` cover directory errors and lookups after the source
+rows have been dropped. The listener suite verifies inbound and authenticated BDAT,
 raw blob fidelity, reset, cumulative overflow and failed reauthentication.
 Run `cargo nextest run --locked --profile lane -p setjoin-smtp` with the
 assigned disposable PostgreSQL roles and pinned `setjoin-interop-smtp:local`

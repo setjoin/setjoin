@@ -36,212 +36,228 @@ and disposal of all staged effects. Only a complete success earns
 `native_action_equivalent`. This in-memory check runs no VBA and performs
 no delivery or writes.
 
-## [COM add-in comparison (I12 Stage A, #1125)](DETAILS.md#com-add-in-comparison-i12-stage-a-1125)
+## PdfSet signed PDF envelopes (#1532)
 
-## [PdfSet sidecar (P01)](DETAILS.md#pdfset-sidecar-p01)
+[`pdf_envelope_encryption`](src/pdf_envelope_encryption.rs) creates one
+in-memory envelope per already signed version. Verify signatures upstream.
+Supply a sealed principal, a fresh [Drive grant and protection snapshot](../drive/DOX.md#pdfset-envelopes-1532)
+and a [tenant key](../../authz/DOX.md#pdfset-envelope-keys) selected by policy.
+[P01](../../mime/DOX.md#pdfset-admission-p01) rejection blocks use. All signed
+inputs remain read-only.
 
-## [PdfSet Phase B viewport (#1521)](DETAILS.md#pdfset-phase-b-viewport-1521)
+The 41-byte Office prefix binds tenant, space, object, version and protection
+flags to the [AES-256-GCM frame](../../config-secret/DOX.md#pdfset-envelope-encryption-1532).
+Opening verifies the original size and SHA-256 before returning exact bytes.
+Occupied slots reject replacement. Deletion requires fresh delete permission,
+an authentic envelope and no active tag, Legal Hold or WORM. Drive owns
+durable enforcement. No route or storage write is enabled.
 
-## [PdfSet oracle qualification (#1534)](DETAILS.md#pdfset-oracle-qualification-1534)
+## [COM add-in comparison (I12 Stage A, #1125)](OFFICE.md#com-add-in-comparison-i12-stage-a-1125)
 
-## [Edit history and restore (#1061)](DETAILS.md#edit-history-and-restore-1061)
+## [PdfSet sidecar (P01)](OFFICE.md#pdfset-sidecar-p01)
 
-## [Current version relay (P02 Stage A, #1023)](DETAILS.md#current-version-relay-p02-stage-a-1023)
+## [PdfSet Phase B viewport (#1521)](OFFICE.md#pdfset-phase-b-viewport-1521)
 
-## [Desktop handoff (#1062)](DETAILS.md#desktop-handoff-1062)
+## [PdfSet oracle qualification (#1534)](OFFICE.md#pdfset-oracle-qualification-1534)
 
-### [Desktop return plan (P04 Stage A)](DETAILS.md#desktop-return-plan-p04-stage-a)
+## [Edit history and restore (#1061)](OFFICE.md#edit-history-and-restore-1061)
 
-## [P06 paragraph co-authoring (#1129)](DETAILS.md#p06-paragraph-co-authoring-1129)
+## [Current version relay (P02 Stage A, #1023)](OFFICE.md#current-version-relay-p02-stage-a-1023)
 
-## [External editor qualification and exit (#1063)](DETAILS.md#external-editor-qualification-and-exit-1063)
+## [Desktop handoff (#1062)](OFFICE.md#desktop-handoff-1062)
 
-## [Legacy extension inventory (I03 Stage A, #1007)](DETAILS.md#legacy-extension-inventory-i03-stage-a-1007)
+### [Desktop return plan (P04 Stage A)](OFFICE.md#desktop-return-plan-p04-stage-a)
 
-### [External editor channel guard (P05 Stage A)](DETAILS.md#external-editor-channel-guard-p05-stage-a)
+## [P06 paragraph co-authoring (#1129)](OFFICE.md#p06-paragraph-co-authoring-1129)
 
-## [Windows COM and VSTO boundary (I11 Stage A, #1051)](DETAILS.md#windows-com-and-vsto-boundary-i11-stage-a-1051)
+## [External editor qualification and exit (#1063)](OFFICE.md#external-editor-qualification-and-exit-1063)
 
-## [Editor keyboard navigation (P07 Stage A, #1064)](DETAILS.md#editor-keyboard-navigation-p07-stage-a-1064)
+## [Legacy extension inventory (I03 Stage A, #1007)](OFFICE.md#legacy-extension-inventory-i03-stage-a-1007)
 
-## [Office.js host capabilities (I07 Stage A, #1124)](DETAILS.md#officejs-host-capabilities-i07-stage-a-1124)
+### [External editor channel guard (P05 Stage A)](OFFICE.md#external-editor-channel-guard-p05-stage-a)
 
-## [Offline recovery (#1065)](DETAILS.md#offline-recovery-1065)
+## [Windows COM and VSTO boundary (I11 Stage A, #1051)](OFFICE.md#windows-com-and-vsto-boundary-i11-stage-a-1051)
 
-### [Offline edit journal (P08 Stage A)](DETAILS.md#offline-edit-journal-p08-stage-a)
+## [Editor keyboard navigation (P07 Stage A, #1064)](OFFICE.md#editor-keyboard-navigation-p07-stage-a-1064)
 
-## [PPTX playback (D04 Stage A #1034)](DETAILS.md#pptx-playback-d04-stage-a-1034)
+## [Office.js host capabilities (I07 Stage A, #1124)](OFFICE.md#officejs-host-capabilities-i07-stage-a-1124)
 
-## [PPTX slide object copies (D03 Stage A, #1033)](DETAILS.md#pptx-slide-object-copies-d03-stage-a-1033)
+## [Offline recovery (#1065)](OFFICE.md#offline-recovery-1065)
 
-## [PPTX master edit rehearsal (#1032)](DETAILS.md#pptx-master-edit-rehearsal-1032)
+### [Offline edit journal (P08 Stage A)](OFFICE.md#offline-edit-journal-p08-stage-a)
 
-## [Basic PPTX transitions (#1141)](DETAILS.md#basic-pptx-transitions-1141)
+## [PPTX playback (D04 Stage A #1034)](OFFICE.md#pptx-playback-d04-stage-a-1034)
 
-## [D16 deck coauthoring policy (#1146)](DETAILS.md#d16-deck-coauthoring-policy-1146)
+## [PPTX slide object copies (D03 Stage A, #1033)](OFFICE.md#pptx-slide-object-copies-d03-stage-a-1033)
 
-## [D09 transition validation (#1144)](DETAILS.md#d09-transition-validation-1144)
+## [PPTX master edit rehearsal (#1032)](OFFICE.md#pptx-master-edit-rehearsal-1032)
 
-## [PPTX transition validation (#1143)](DETAILS.md#pptx-transition-validation-1143)
+## [Basic PPTX transitions (#1141)](OFFICE.md#basic-pptx-transitions-1141)
 
-## [PPTX mask transitions (#1142)](DETAILS.md#pptx-mask-transitions-1142)
+## [D16 deck coauthoring policy (#1146)](OFFICE.md#d16-deck-coauthoring-policy-1146)
 
-## [Remote presentation (D18 Stage A, #1108)](DETAILS.md#remote-presentation-d18-stage-a-1108)
+## [D09 transition validation (#1144)](OFFICE.md#d09-transition-validation-1144)
 
-## [PPTX animation timeline (#1106 D12 Stage A)](DETAILS.md#pptx-animation-timeline-1106-d12-stage-a)
+## [PPTX transition validation (#1143)](OFFICE.md#pptx-transition-validation-1143)
 
-## [PPTX Zoom path validation (#1105)](DETAILS.md#pptx-zoom-path-validation-1105)
+## [PPTX mask transitions (#1142)](OFFICE.md#pptx-mask-transitions-1142)
 
-## [PPTX transition timing (#1104)](DETAILS.md#pptx-transition-timing-1104)
+## [Remote presentation (D18 Stage A, #1108)](OFFICE.md#remote-presentation-d18-stage-a-1108)
 
-## [PPTX round-trip verification (D01 Stage A, #996)](DETAILS.md#pptx-round-trip-verification-d01-stage-a-996)
+## [PPTX animation timeline (#1106 D12 Stage A)](OFFICE.md#pptx-animation-timeline-1106-d12-stage-a)
 
-## [PPTX version handoff (#1068)](DETAILS.md#pptx-version-handoff-1068)
+## [PPTX Zoom path validation (#1105)](OFFICE.md#pptx-zoom-path-validation-1105)
 
-## [PPTX Morph transition (#1145)](DETAILS.md#pptx-morph-transition-1145)
+## [PPTX transition timing (#1104)](OFFICE.md#pptx-transition-timing-1104)
 
-## [Slide media validation (#1107)](DETAILS.md#slide-media-validation-1107)
+## [PPTX round-trip verification (D01 Stage A, #996)](OFFICE.md#pptx-round-trip-verification-d01-stage-a-996)
 
-## [D19 deck compatibility (#1035)](DETAILS.md#d19-deck-compatibility-1035)
+## [PPTX version handoff (#1068)](OFFICE.md#pptx-version-handoff-1068)
 
-## [Qualified adapters](DETAILS.md#qualified-adapters)
+## [PPTX Morph transition (#1145)](OFFICE.md#pptx-morph-transition-1145)
 
-## [DOCX review relay (B04 Stage A, #1025)](DETAILS.md#docx-review-relay-b04-stage-a-1025)
+## [Slide media validation (#1107)](OFFICE.md#slide-media-validation-1107)
 
-## [DOCX contract pagination (B02 Stage A, #1024)](DETAILS.md#docx-contract-pagination-b02-stage-a-1024)
+## [D19 deck compatibility (#1035)](OFFICE.md#d19-deck-compatibility-1035)
 
-## [DOCX caption integrity (B06 Stage A, #1130)](DETAILS.md#docx-caption-integrity-b06-stage-a-1130)
+## [Qualified adapters](OFFICE.md#qualified-adapters)
 
-## [DOCX table pagination (B03 Stage A, #1069)](DETAILS.md#docx-table-pagination-b03-stage-a-1069)
+## [DOCX review relay (B04 Stage A, #1025)](OFFICE.md#docx-review-relay-b04-stage-a-1025)
 
-## [DOCX independent copies (B01 Stage A, #993)](DETAILS.md#docx-independent-copies-b01-stage-a-993)
+## [DOCX contract pagination (B02 Stage A, #1024)](OFFICE.md#docx-contract-pagination-b02-stage-a-1024)
 
-## [Native DOCX version handoff (#1066)](DETAILS.md#native-docx-version-handoff-1066)
+## [DOCX caption integrity (B06 Stage A, #1130)](OFFICE.md#docx-caption-integrity-b06-stage-a-1130)
 
-### [DOCX Drive handoff guard (P09 Stage A)](DETAILS.md#docx-drive-handoff-guard-p09-stage-a)
+## [DOCX table pagination (B03 Stage A, #1069)](OFFICE.md#docx-table-pagination-b03-stage-a-1069)
 
-## [DOCX outline and TOC (B05 Stage A, #1070)](DETAILS.md#docx-outline-and-toc-b05-stage-a-1070)
+## [DOCX independent copies (B01 Stage A, #993)](OFFICE.md#docx-independent-copies-b01-stage-a-993)
 
-## [XLSX coauthoring policy (C16 Stage A, #1173)](DETAILS.md#xlsx-coauthoring-policy-c16-stage-a-1173)
+## [Native DOCX version handoff (#1066)](OFFICE.md#native-docx-version-handoff-1066)
 
-## [XLSX lookup verification (#1164)](DETAILS.md#xlsx-lookup-verification-1164)
+### [DOCX Drive handoff guard (P09 Stage A)](OFFICE.md#docx-drive-handoff-guard-p09-stage-a)
 
-## [DOCX complex objects (B15 Stage A, #1132)](DETAILS.md#docx-complex-objects-b15-stage-a-1132)
+## [DOCX outline and TOC (B05 Stage A, #1070)](OFFICE.md#docx-outline-and-toc-b05-stage-a-1070)
 
-## [Mail merge preview (B09 Stage A #1026)](DETAILS.md#mail-merge-preview-b09-stage-a-1026)
+## [XLSX coauthoring policy (C16 Stage A, #1173)](OFFICE.md#xlsx-coauthoring-policy-c16-stage-a-1173)
 
-## [Document exchange (B16 Stage A, #1027)](DETAILS.md#document-exchange-b16-stage-a-1027)
+## [XLSX lookup verification (#1164)](OFFICE.md#xlsx-lookup-verification-1164)
 
-## [Mail merge generation plan (B10 #1131)](DETAILS.md#mail-merge-generation-plan-b10-1131)
+## [DOCX complex objects (B15 Stage A, #1132)](OFFICE.md#docx-complex-objects-b15-stage-a-1132)
 
-## [XLSX CUBE verification (X29 Stage A, #1103)](DETAILS.md#xlsx-cube-verification-x29-stage-a-1103)
+## [Mail merge preview (B09 Stage A #1026)](OFFICE.md#mail-merge-preview-b09-stage-a-1026)
 
-## [XLSX database functions (X26 Stage A, #1100)](DETAILS.md#xlsx-database-functions-x26-stage-a-1100)
+## [Document exchange (B16 Stage A, #1027)](OFFICE.md#document-exchange-b16-stage-a-1027)
 
-## [XLSX depreciation and fractional dollars (X22, #1096)](DETAILS.md#xlsx-depreciation-and-fractional-dollars-x22-1096)
+## [Mail merge generation plan (B10 #1131)](OFFICE.md#mail-merge-generation-plan-b10-1131)
 
-## [X21 bond and security verifier (#1095)](DETAILS.md#x21-bond-and-security-verifier-1095)
+## [XLSX CUBE verification (X29 Stage A, #1103)](OFFICE.md#xlsx-cube-verification-x29-stage-a-1103)
 
-## [X17 continuous distribution verifier (#1091)](DETAILS.md#x17-continuous-distribution-verifier-1091)
+## [XLSX database functions (X26 Stage A, #1100)](OFFICE.md#xlsx-database-functions-x26-stage-a-1100)
 
-## [XLSX statistical verifier (X18 Stage A, #1092)](DETAILS.md#xlsx-statistical-verifier-x18-stage-a-1092)
+## [XLSX depreciation and fractional dollars (X22, #1096)](OFFICE.md#xlsx-depreciation-and-fractional-dollars-x22-1096)
 
-## [XLSX legacy statistics verifier (#1101)](DETAILS.md#xlsx-legacy-statistics-verifier-1101)
+## [X21 bond and security verifier (#1095)](OFFICE.md#x21-bond-and-security-verifier-1095)
 
-## [X12 text verification (#1086)](DETAILS.md#x12-text-verification-1086)
+## [X17 continuous distribution verifier (#1091)](OFFICE.md#x17-continuous-distribution-verifier-1091)
 
-## [DOCX notes and bibliography (B07 Stage A, #1071)](DETAILS.md#docx-notes-and-bibliography-b07-stage-a-1071)
+## [XLSX statistical verifier (X18 Stage A, #1092)](OFFICE.md#xlsx-statistical-verifier-x18-stage-a-1092)
 
-## [DOCX review merge (#1074)](DETAILS.md#docx-review-merge-1074)
+## [XLSX legacy statistics verifier (#1101)](OFFICE.md#xlsx-legacy-statistics-verifier-1101)
 
-## [XLSX sum and rounding verifier (X01 Stage A, #1080)](DETAILS.md#xlsx-sum-and-rounding-verifier-x01-stage-a-1080)
+## [X12 text verification (#1086)](OFFICE.md#x12-text-verification-1086)
 
-## [Contract PDF gate (B08 Stage A, #1072)](DETAILS.md#contract-pdf-gate-b08-stage-a-1072)
+## [DOCX notes and bibliography (B07 Stage A, #1071)](OFFICE.md#docx-notes-and-bibliography-b07-stage-a-1071)
 
-## [DOCX styles and sections (B14 Stage A, #1073)](DETAILS.md#docx-styles-and-sections-b14-stage-a-1073)
+## [DOCX review merge (#1074)](OFFICE.md#docx-review-merge-1074)
 
-## [XLSX cross-sheet recalculation (C02 Stage A, #1028)](DETAILS.md#xlsx-cross-sheet-recalculation-c02-stage-a-1028)
+## [XLSX sum and rounding verifier (X01 Stage A, #1080)](OFFICE.md#xlsx-sum-and-rounding-verifier-x01-stage-a-1080)
 
-## [Protected workbook exchange (C14 Stage A, #1030)](DETAILS.md#protected-workbook-exchange-c14-stage-a-1030)
+## [Contract PDF gate (B08 Stage A, #1072)](OFFICE.md#contract-pdf-gate-b08-stage-a-1072)
 
-## [XLSX round trip (C01 Stage A, #994)](DETAILS.md#xlsx-round-trip-c01-stage-a-994)
+## [DOCX styles and sections (B14 Stage A, #1073)](OFFICE.md#docx-styles-and-sections-b14-stage-a-1073)
 
-## [Pinned XLSX handoff (#1067)](DETAILS.md#pinned-xlsx-handoff-1067)
+## [XLSX cross-sheet recalculation (C02 Stage A, #1028)](OFFICE.md#xlsx-cross-sheet-recalculation-c02-stage-a-1028)
 
-## [Microsoft 365 function comparisons (C15 Stage A, #1031)](DETAILS.md#microsoft-365-function-comparisons-c15-stage-a-1031)
+## [Protected workbook exchange (C14 Stage A, #1030)](OFFICE.md#protected-workbook-exchange-c14-stage-a-1030)
 
-## [Microsoft 365 text and statistics verifier (X31 Stage A, #1140)](DETAILS.md#microsoft-365-text-and-statistics-verifier-x31-stage-a-1140)
+## [XLSX round trip (C01 Stage A, #994)](OFFICE.md#xlsx-round-trip-c01-stage-a-994)
 
-## [XLSX entity fields (X30 Stage A, #1139)](DETAILS.md#xlsx-entity-fields-x30-stage-a-1139)
+## [Pinned XLSX handoff (#1067)](OFFICE.md#pinned-xlsx-handoff-1067)
 
-## [XLSX lexical evaluation (X10 Stage A, #1138)](DETAILS.md#xlsx-lexical-evaluation-x10-stage-a-1138)
+## [Microsoft 365 function comparisons (C15 Stage A, #1031)](OFFICE.md#microsoft-365-function-comparisons-c15-stage-a-1031)
 
-## [XLSX array verifier (X08 Stage A, #1137)](DETAILS.md#xlsx-array-verifier-x08-stage-a-1137)
+## [Microsoft 365 text and statistics verifier (X31 Stage A, #1140)](OFFICE.md#microsoft-365-text-and-statistics-verifier-x31-stage-a-1140)
 
-## [XLSX array verifier (X05 Stage A, #1135)](DETAILS.md#xlsx-array-verifier-x05-stage-a-1135)
+## [XLSX entity fields (X30 Stage A, #1139)](OFFICE.md#xlsx-entity-fields-x30-stage-a-1139)
 
-## [XLSX automation review (I15 Stage A, #1052)](DETAILS.md#xlsx-automation-review-i15-stage-a-1052)
+## [XLSX lexical evaluation (X10 Stage A, #1138)](OFFICE.md#xlsx-lexical-evaluation-x10-stage-a-1138)
 
-## [External refresh policy (C11 Stage A, #1134)](DETAILS.md#external-refresh-policy-c11-stage-a-1134)
+## [XLSX array verifier (X08 Stage A, #1137)](OFFICE.md#xlsx-array-verifier-x08-stage-a-1137)
 
-## [Monthly pivot validation (C06 Stage A, #1133)](DETAILS.md#monthly-pivot-validation-c06-stage-a-1133)
+## [XLSX array verifier (X05 Stage A, #1135)](OFFICE.md#xlsx-array-verifier-x05-stage-a-1135)
 
-## [Dynamic array verifier (X07 Stage A, #1136)](DETAILS.md#dynamic-array-verifier-x07-stage-a-1136)
+## [XLSX automation review (I15 Stage A, #1052)](OFFICE.md#xlsx-automation-review-i15-stage-a-1052)
 
-## [XLSX web function policy (X28 Stage A, #1102)](DETAILS.md#xlsx-web-function-policy-x28-stage-a-1102)
+## [External refresh policy (C11 Stage A, #1134)](OFFICE.md#external-refresh-policy-c11-stage-a-1134)
 
-## [XLSX information verifier (X25, #1099)](DETAILS.md#xlsx-information-verifier-x25-1099)
+## [Monthly pivot validation (C06 Stage A, #1133)](OFFICE.md#monthly-pivot-validation-c06-stage-a-1133)
 
-## [X24 engineering verifier (#1098 Stage A)](DETAILS.md#x24-engineering-verifier-1098-stage-a)
+## [Dynamic array verifier (X07 Stage A, #1136)](OFFICE.md#dynamic-array-verifier-x07-stage-a-1136)
 
-## [XLSX engineering verifier (X23 Stage A, #1097)](DETAILS.md#xlsx-engineering-verifier-x23-stage-a-1097)
+## [XLSX web function policy (X28 Stage A, #1102)](OFFICE.md#xlsx-web-function-policy-x28-stage-a-1102)
 
-## [XLSX cash flows and interest (X20 Stage A, #1094)](DETAILS.md#xlsx-cash-flows-and-interest-x20-stage-a-1094)
+## [XLSX information verifier (X25, #1099)](OFFICE.md#xlsx-information-verifier-x25-1099)
 
-## [X19 discrete distribution verifier (#1093)](DETAILS.md#x19-discrete-distribution-verifier-1093)
+## [X24 engineering verifier (#1098 Stage A)](OFFICE.md#x24-engineering-verifier-1098-stage-a)
 
-## [XLSX statistics verifier (X15 Stage A, #1089)](DETAILS.md#xlsx-statistics-verifier-x15-stage-a-1089)
+## [XLSX engineering verifier (X23 Stage A, #1097)](OFFICE.md#xlsx-engineering-verifier-x23-stage-a-1097)
 
-## [XLSX date and workday verifier (X13, #1087)](DETAILS.md#xlsx-date-and-workday-verifier-x13-1087)
+## [XLSX cash flows and interest (X20 Stage A, #1094)](OFFICE.md#xlsx-cash-flows-and-interest-x20-stage-a-1094)
 
-## [X11 text verifier (#1085 Stage A)](DETAILS.md#x11-text-verifier-1085-stage-a)
+## [X19 discrete distribution verifier (#1093)](OFFICE.md#x19-discrete-distribution-verifier-1093)
 
-## [XLSX logic and error verifier (X09, #1084)](DETAILS.md#xlsx-logic-and-error-verifier-x09-1084)
+## [XLSX statistics verifier (X15 Stage A, #1089)](OFFICE.md#xlsx-statistics-verifier-x15-stage-a-1089)
 
-## [XLSX statistics verifier (#1088)](DETAILS.md#xlsx-statistics-verifier-1088)
+## [XLSX date and workday verifier (X13, #1087)](OFFICE.md#xlsx-date-and-workday-verifier-x13-1087)
 
-## [X04 numeric verifier (#1083)](DETAILS.md#x04-numeric-verifier-1083)
+## [X11 text verifier (#1085 Stage A)](OFFICE.md#x11-text-verifier-1085-stage-a)
 
-## [X03 math verifier (#1082 Stage A)](DETAILS.md#x03-math-verifier-1082-stage-a)
+## [XLSX logic and error verifier (X09, #1084)](OFFICE.md#xlsx-logic-and-error-verifier-x09-1084)
 
-## [XLSX numeric verifier (X02 Stage A, #1081)](DETAILS.md#xlsx-numeric-verifier-x02-stage-a-1081)
+## [XLSX statistics verifier (#1088)](OFFICE.md#xlsx-statistics-verifier-1088)
 
-## [XLSX spill recovery (C04 Stage A, #1076)](DETAILS.md#xlsx-spill-recovery-c04-stage-a-1076)
+## [X04 numeric verifier (#1083)](OFFICE.md#x04-numeric-verifier-1083)
 
-## [XLSX calculation controller (C03 Stage A, #1075)](DETAILS.md#xlsx-calculation-controller-c03-stage-a-1075)
+## [X03 math verifier (#1082 Stage A)](OFFICE.md#x03-math-verifier-1082-stage-a)
 
-## [XLSX scale limits (C09 Stage A, #1078)](DETAILS.md#xlsx-scale-limits-c09-stage-a-1078)
+## [XLSX numeric verifier (X02 Stage A, #1081)](OFFICE.md#xlsx-numeric-verifier-x02-stage-a-1081)
 
-## [XLSX what-if analysis (C13 Stage A, #1079)](DETAILS.md#xlsx-what-if-analysis-c13-stage-a-1079)
+## [XLSX spill recovery (C04 Stage A, #1076)](OFFICE.md#xlsx-spill-recovery-c04-stage-a-1076)
 
-## [XLSX tables, names and validation (C05 Stage A, #1077)](DETAILS.md#xlsx-tables-names-and-validation-c05-stage-a-1077)
+## [XLSX calculation controller (C03 Stage A, #1075)](OFFICE.md#xlsx-calculation-controller-c03-stage-a-1075)
 
-## [X16 forecast verifier (#1090 Stage A)](DETAILS.md#x16-forecast-verifier-1090-stage-a)
+## [XLSX scale limits (C09 Stage A, #1078)](OFFICE.md#xlsx-scale-limits-c09-stage-a-1078)
 
-## [VBA and legacy macro audit (I05 Stage A, #1049)](DETAILS.md#vba-and-legacy-macro-audit-i05-stage-a-1049)
+## [XLSX what-if analysis (C13 Stage A, #1079)](OFFICE.md#xlsx-what-if-analysis-c13-stage-a-1079)
 
-## [VSTO runtime evidence (I13 Stage A, #1126)](DETAILS.md#vsto-runtime-evidence-i13-stage-a-1126)
+## [XLSX tables, names and validation (C05 Stage A, #1077)](OFFICE.md#xlsx-tables-names-and-validation-c05-stage-a-1077)
 
-## [Office.js sample (I08 Stage A, #1155)](DETAILS.md#officejs-sample-i08-stage-a-1155)
+## [X16 forecast verifier (#1090 Stage A)](OFFICE.md#x16-forecast-verifier-1090-stage-a)
 
-## [MS Compatibility gradient (#1535)](DETAILS.md#ms-compatibility-gradient-1535)
+## [VBA and legacy macro audit (I05 Stage A, #1049)](OFFICE.md#vba-and-legacy-macro-audit-i05-stage-a-1049)
 
-## [Pivot chart refresh (C07 Stage A, #1162)](DETAILS.md#pivot-chart-refresh-c07-stage-a-1162)
+## [VSTO runtime evidence (I13 Stage A, #1126)](OFFICE.md#vsto-runtime-evidence-i13-stage-a-1126)
 
-## [Print area PDF (C08 Stage A, #1029)](DETAILS.md#print-area-pdf-c08-stage-a-1029)
+## [Office.js sample (I08 Stage A, #1155)](OFFICE.md#officejs-sample-i08-stage-a-1155)
 
-## [Workbook data model policy (C12, #1163 Stage A)](DETAILS.md#workbook-data-model-policy-c12-1163-stage-a)
+## [MS Compatibility gradient (#1535)](OFFICE.md#ms-compatibility-gradient-1535)
 
-## [Third-party sidecar catalog](DETAILS.md#third-party-sidecar-catalog)
+## [Pivot chart refresh (C07 Stage A, #1162)](OFFICE.md#pivot-chart-refresh-c07-stage-a-1162)
 
-### [Sidecar admin policy (#1536 Stage A, refs #1526)](DETAILS.md#sidecar-admin-policy-1536-stage-a-refs-1526)
+## [Print area PDF (C08 Stage A, #1029)](OFFICE.md#print-area-pdf-c08-stage-a-1029)
+
+## [Workbook data model policy (C12, #1163 Stage A)](OFFICE.md#workbook-data-model-policy-c12-1163-stage-a)
+
+## [Third-party sidecar catalog](OFFICE.md#third-party-sidecar-catalog)
+
+### [Sidecar admin policy (#1536 Stage A, refs #1526)](OFFICE.md#sidecar-admin-policy-1536-stage-a-refs-1526)
