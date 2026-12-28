@@ -104,6 +104,16 @@ changed staged input, reference-engine token leak or explicit `encrypted: false`
 on an envelope grades `Fail`. Run `--self-test` alone for synthetic probes.
 Live engine qualification remains pending.
 
+For [offline replay](../../../../scripts/qualify/pdfset_3way_oracle.py), supply
+`--manifest FILE --manifest-sha256 PIN --captures DIR`. Obtain the P01 pin
+independently. The trusted collector must retain the raw adapter files under
+`DIR/<category>/<fixture_sha256>/<engine>/` after checking capture times.
+Replay reads these files without launching adapters. Only a pass on every
+fixture across all seven categories sets `oracle_approved` to true. Replay
+requires exact pixels and text against each reference, zero faux redactions
+and byte-identical signed PDFs after opening both envelope probes. Run
+`--self-test` alone to exercise the gate with synthetic evidence.
+
 ## Edit history and restore (#1061)
 
 [`office_history_restore::History`](src/office_history_restore.rs) models P03
