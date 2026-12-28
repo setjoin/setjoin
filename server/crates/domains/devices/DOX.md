@@ -127,6 +127,29 @@ Ack's existing reducer repeats ownership in its UPDATE. Size reads use the worke
 credential with the verified user predicate across all that user's mailboxes;
 attachment size and other users' messages are excluded.
 
+### Device sync recovery (Stage B, F02 #1039, F04 #1040, F05 #1041)
+
+[SyncGuard](src/device_sync_guard.rs) tracks one in-memory queue of up to
+128 deltas, including the outstanding send. Start from a trusted snapshot
+in a fresh server epoch. Rotate the epoch on reset and every account switch,
+including a switch back. Resolve the live user, owned mailbox, enrollment,
+effective offline access and wipe state before each transition. Pass missing
+authority as `None`. Call `stop` on revocation or refresh the checkpoint on
+account changes immediately, even while offline. A changed tenant, owner,
+mailbox, device, generation or epoch permanently clears that guard.
+
+Queue contiguous deltas with increasing positive operation IDs and a digest
+of the canonical change. A pending cursor chains further work. Only a verified
+commit advances the checkpoint. After a lost reply, look up the exact operation
+before resending. Use `retry_after` only for confirmed non-commit and respect
+the monotonic deadline. The latest exact receipt replays without advancing.
+Older operations and conflicting retries fail closed.
+
+The host must serialize dispatch with invalidation, discard external payloads
+on stop and recheck live authority and idempotency in the committing reducer.
+This guard installs no routes or storage. Verify with the
+[device sync unit tests](src/device_sync_guard/tests.rs).
+
 ### MDM notify (#312)
 
 The gateway starts its cancellable process-local MDM observer task (`mdm_notify::run_until`),
