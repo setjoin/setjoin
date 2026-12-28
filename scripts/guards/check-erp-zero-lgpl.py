@@ -60,27 +60,33 @@ RUNTIME = re.compile(
     r"|<\s*(?:odoo|openerp)\b",
     re.I,
 )
-# Non-Python sources can contain embedded Python, such as shell commands.
+# Python strings and other sources such as shell commands can embed Python.
 EMBEDDED_RUNTIME = re.compile(
     rf"\bfrom\s+{ODOO_MODULE}\b(?:\.\w+)*\s+import\b"
     r"|\bimport\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*"
-    rf"{ODOO_MODULE}\b|{RUNTIME.pattern}",
+    rf"{ODOO_MODULE}\b",
     re.I,
 )
+SOURCE_RUNTIME = re.compile(rf"{EMBEDDED_RUNTIME.pattern}|{RUNTIME.pattern}", re.I)
 
 
 def python_imports(text: str, relative: str) -> list[str]:
-    """Check absolute module roots, ignoring aliases and imported attributes."""
+    """Check absolute module roots and imports embedded in Python strings."""
+
+    def is_odoo_module(name: str) -> bool:
+        return re.fullmatch(ODOO_MODULE, name.partition(".")[0], re.I) is not None
+
     findings = []
     for node in ast.walk(ast.parse(text)):
         if isinstance(node, ast.Import):
-            modules = [alias.name for alias in node.names]
+            matched = any(is_odoo_module(alias.name) for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-            modules = [node.module]
+            matched = is_odoo_module(node.module)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            matched = EMBEDDED_RUNTIME.search(node.value) is not None
         else:
             continue
-        roots = (name.partition(".")[0] for name in modules)
-        if any(re.fullmatch(ODOO_MODULE, root, re.I) for root in roots):
+        if matched:
             location = f"{relative}:{node.lineno}:{node.col_offset + 1}"
             findings.append(f"{location}:odoo-dependency")
     return findings
@@ -88,7 +94,8 @@ def python_imports(text: str, relative: str) -> list[str]:
 
 def inspect_file(path: Path, relative: str) -> list[str]:
     """Report locations only, keeping file contents out of diagnostics."""
-    text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    text = path.read_text(encoding="utf-8-sig" if suffix == ".py" else "utf-8")
     if "\0" in text:
         raise ValueError("binary input")
     # Avoid expensive regular expressions on unrelated files in the checkout.
@@ -96,7 +103,6 @@ def inspect_file(path: Path, relative: str) -> list[str]:
     rules: dict[str, re.Pattern[str]] = {}
     if "Set" in text:
         rules["forbidden-name"] = NAME
-    suffix = path.suffix.lower()
     if suffix not in DOCS or path.name.lower().startswith(SPECIAL):
         lower = text.lower()
         if any(key in lower for key in ADDON_MARKERS):
@@ -110,7 +116,7 @@ def inspect_file(path: Path, relative: str) -> list[str]:
                 findings.extend(python_imports(text, relative))
                 rules["odoo-dependency"] = RUNTIME
             elif suffix in SOURCE:
-                rules["odoo-dependency"] = EMBEDDED_RUNTIME
+                rules["odoo-dependency"] = SOURCE_RUNTIME
             else:
                 rules["odoo-dependency"] = ODOO
     for rule, pattern in rules.items():
@@ -185,6 +191,11 @@ def self_test() -> tuple[int, list[str]]:
         ("erp/main.py", "from odoo_oracle.models import Record", ""),
         ("erp/main.py", "import os as odoo, openerp_oracle as oracle", ""),
         ("erp/main.py", "from oracle import odoo", ""),
+        ("erp/main.py", 'exec("import odoo")', "odoo-dependency"),
+        ("erp/main.py", 'exec("import os, odoo")', "odoo-dependency"),
+        ("erp/main.py", 'exec("import odoo_oracle")', ""),
+        ("erp/bom_ok.py", "\ufeffimport odoo_oracle", ""),
+        ("erp/bom_bad.py", "\ufeffimport odoo", "odoo-dependency"),
         ("erp/main.py", "import os, odoorpc", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'from odoo import api'", "odoo-dependency"),
         ("erp/run.sh", "python3 -c 'import os, odoo'", "odoo-dependency"),
