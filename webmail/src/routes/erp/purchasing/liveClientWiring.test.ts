@@ -15,10 +15,11 @@ const request = {
 
 function purchasing() {
 	const purchaseOrderApprove = vi.fn<ReturnType<typeof createV032TradeClient>['purchaseOrderApprove']>();
+	const grant = new AbortController();
 	return {
 		enabled: true, tenantId: request.tenantId, activeCompanyId: request.companyId, revoked: false,
-		liveClient: { purchaseOrderApprove },
-		approval: { request, idempotencyKey: 'approve-21-1', stillCurrent: vi.fn(() => true) }
+		liveClient: { purchaseOrderApprove }, grant,
+		approval: { request, idempotencyKey: 'approve-21-1', stillCurrent: vi.fn(() => true), signal: grant.signal }
 	};
 }
 
@@ -26,6 +27,7 @@ const approve = () => screen.getByRole('button', { name: 'Approve' });
 
 function expectStale() {
 	expect(screen.getByRole('status')).toHaveTextContent('We could not verify your company access.');
+	expect(screen.queryByText(request.companyId)).toBeNull();
 	expect(screen.queryByText(request.poId)).toBeNull();
 	expect(screen.queryByRole('button')).toBeNull();
 	expect(screen.queryByRole('alert')).toBeNull();
@@ -46,6 +48,63 @@ afterEach(() => {
 });
 
 describe('Purchasing live approval', () => {
+	it.each(['inherited true', 'throwing inherited', 'throwing own'])('ignores enabled getters (%s)', (kind) => {
+		const host = purchasing();
+		const enabled = vi.fn(() => {
+			if (kind === 'inherited true') return true;
+			throw new Error('unexpected enabled read');
+		});
+		const liveClient = vi.fn(() => {
+			if (kind === 'inherited true') return host.liveClient;
+			throw new Error('unexpected client read');
+		});
+		const snapshot = vi.fn(() => { throw new Error('unexpected snapshot read'); });
+		const data: Partial<typeof host> = { ...host };
+		delete data.enabled;
+		delete data.liveClient;
+		const prototype = Object.defineProperties({}, {
+			liveClient: { get: liveClient }, snapshot: { get: snapshot }
+		});
+		Object.defineProperty(kind === 'throwing own' ? data : prototype, 'enabled', { get: enabled });
+		Object.setPrototypeOf(data, prototype);
+		const previousTitle = document.title;
+		try {
+			document.title = 'Unchanged';
+			const { container } = render(Page, { props: { data } });
+			expect(container.childElementCount).toBe(0);
+			expect(container.textContent).toBe('');
+			expect(document.title).toBe('Unchanged');
+			expect(enabled).not.toHaveBeenCalled();
+			expect(liveClient).not.toHaveBeenCalled();
+			expect(snapshot).not.toHaveBeenCalled();
+			expect(host.approval.stillCurrent).not.toHaveBeenCalled();
+			expect(host.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+		} finally {
+			document.title = previousTitle;
+		}
+	});
+
+	it('ignores inherited client, snapshot and nested scope getters even when enabled', () => {
+		const host = purchasing();
+		const liveClient = vi.fn(() => { throw new Error('unexpected client read'); });
+		const snapshot = vi.fn(() => { throw new Error('unexpected snapshot read'); });
+		const scope = vi.fn(() => { throw new Error('unexpected scope read'); });
+		const rfq = {};
+		Object.setPrototypeOf(rfq, Object.defineProperty({}, 'scope', { get: scope }));
+		const data = { enabled: true, rfq, approval: host.approval };
+		Object.setPrototypeOf(data, Object.defineProperties({}, {
+			liveClient: { get: liveClient }, snapshot: { get: snapshot }
+		}));
+		render(Page, { props: { data } });
+		expect(screen.getByRole('heading', { level: 1, name: 'Purchasing' })).toBeVisible();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(liveClient).not.toHaveBeenCalled();
+		expect(snapshot).not.toHaveBeenCalled();
+		expect(scope).not.toHaveBeenCalled();
+		expect(host.approval.stillCurrent).not.toHaveBeenCalled();
+		expect(host.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+	});
+
 	it.each([undefined, false, 1, 'true'])('ignores the client with enabled = %j', (enabled) => {
 		const data = { ...purchasing(), enabled };
 		const { container } = render(Page, { props: { data } });
@@ -63,6 +122,7 @@ describe('Purchasing live approval', () => {
 		expect(send).not.toHaveBeenCalled();
 		expect(screen.getByText(request.poId)).toBeVisible();
 		await fireEvent.click(approve());
+		await rerender({ data: { ...data } });
 		expect(approve()).toBeDisabled();
 		expect(screen.getByRole('status')).toHaveTextContent('Approving…');
 		await fireEvent.click(approve());
@@ -135,20 +195,52 @@ describe('Purchasing live approval', () => {
 		expect(send).toHaveBeenCalledTimes(1);
 	});
 
-	it('withdraws the order on grant revocation before a late rejection arrives', async () => {
+	it.each(['missing', 'inherited'])('withholds callback-only approvals with a %s signal', (kind) => {
 		const data = purchasing();
-		const grant = new AbortController();
+		const signal = vi.fn(() => { throw new Error('unexpected signal read'); });
+		Reflect.deleteProperty(data.approval, 'signal');
+		if (kind === 'inherited') {
+			Object.setPrototypeOf(data.approval, Object.defineProperty({}, 'signal', { get: signal }));
+		}
+		render(Page, { props: { data } });
+		expectStale();
+		expect(signal).not.toHaveBeenCalled();
+		expect(data.approval.stillCurrent).not.toHaveBeenCalled();
+		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+	});
+
+	it('withdraws an idle order as soon as the grant is aborted', async () => {
+		const data = purchasing();
+		render(Page, { props: { data } });
+		expect(screen.getByText(request.poId)).toBeVisible();
+		expect(approve()).toBeEnabled();
+		data.grant.abort();
+		await tick();
+		expectStale();
+		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+	});
+
+	it.each(['success', 'failure'])('withdraws pending details before a late %s', async (outcome) => {
+		const data = purchasing();
 		const pending = Promise.withResolvers<void>();
 		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
-		render(Page, { props: { data: { ...data, approval: { ...data.approval, signal: grant.signal } } } });
+		render(Page, { props: { data } });
 		await fireEvent.click(approve());
-		grant.abort();
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(screen.getByText(request.poId)).toBeVisible();
+		expect(screen.getByRole('status')).toHaveTextContent('Approving…');
+		data.approval.stillCurrent.mockReturnValue(false);
+		data.grant.abort();
 		await tick();
 		expectStale();
-		expect(send.mock.calls[0][1].signal?.aborted).toBe(true);
-		pending.reject(new Error('late rejection'));
+		const [, options] = send.mock.calls[0];
+		expect(options.signal?.aborted).toBe(true);
+		expect(options.stillCurrent()).toBe(false);
+		if (outcome === 'success') pending.resolve();
+		else pending.reject(new Error('late rejection'));
 		await tick();
 		expectStale();
+		expect(screen.queryByText('Approved')).toBeNull();
 	});
 
 	it('rechecks the original session even if the client resolves without checking', async () => {
@@ -171,6 +263,45 @@ describe('Purchasing live approval', () => {
 		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
 		expect(screen.queryByRole('button')).toBeNull();
 		await rerender({ data: { ...data, activeCompanyId: null } });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+	});
+
+	it.each(['nested', 'inline'])('withdraws retained %s documents when route scope is removed', async (shape) => {
+		const match = documents();
+		const snapshot = { threeWayMatch: { activeCompanyId: companyId, match } };
+		const legacy = { enabled: true, ...(shape === 'nested' ? { snapshot } : snapshot) };
+		const data = { ...legacy, tenantId: '7', activeCompanyId: companyId };
+		const { rerender } = render(Page, { props: { data: legacy } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		await rerender({ data });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		await rerender({ data: { ...legacy, tenantId: '7' } });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+		await rerender({ data });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		await rerender({ data: { ...legacy, activeCompanyId: companyId } });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+		await rerender({ data: legacy });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+	});
+
+	it('rejects a retained order under a different tenant with the same company ID', async () => {
+		const match = documents();
+		const threeWayMatch = { activeCompanyId: companyId, match };
+		const data = { enabled: true, tenantId: '7', activeCompanyId: companyId, snapshot: { threeWayMatch } };
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		const next = { ...data, tenantId: '8' };
+		await rerender({ data: next });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+		await rerender({ data: { ...next, snapshot: { threeWayMatch: { ...threeWayMatch } } } });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+		const fresh = documents();
+		fresh.purchaseOrder.id = 'PO-105';
+		fresh.receipt.orderId = fresh.purchaseOrder.id;
+		fresh.vendorBill.orderId = fresh.purchaseOrder.id;
+		await rerender({ data: { ...next, snapshot: { threeWayMatch: { activeCompanyId: companyId, match: fresh } } } });
+		expect(screen.getByText(fresh.purchaseOrder.id)).toBeVisible();
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
 	});
 });

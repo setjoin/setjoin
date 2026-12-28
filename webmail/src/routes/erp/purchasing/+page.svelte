@@ -31,26 +31,46 @@
 		activeCompanyId?: string | null;
 		revoked?: boolean;
 		liveClient?: Pick<ReturnType<typeof createV032TradeClient>, 'purchaseOrderApprove'>;
-		/** Host-selected order and grant, independent of the local budget preview. */
-		approval?: Pick<TradeOptions, 'idempotencyKey' | 'stillCurrent' | 'signal'> & {
+		/** The host must abort the grant as soon as the original session or scope expires. */
+		approval?: Pick<TradeOptions, 'idempotencyKey' | 'stillCurrent'> & {
+			signal: AbortSignal;
 			request: PurchaseOrderApproveRequest;
 		};
+	}
+
+	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
+		const desc = source && Object.getOwnPropertyDescriptor(source, key);
+		return desc && 'value' in desc ? desc.value : undefined;
 	}
 
 	let { data = { enabled: false } }: { data?: PurchasingData } = $props();
 	const orderDescription = $props.id();
 	const title = $derived(copy[$locale].modules.purchasing[0]);
-	const client = $derived(data?.enabled === true ? data.liveClient : undefined);
-	const approval = $derived(client ? data.approval : undefined);
-	const currentGrant = $derived(approval && !approval.signal?.aborted && data.revoked === false
-		&& data.tenantId && data.tenantId === approval.request.tenantId
-		&& data.activeCompanyId && data.activeCompanyId === approval.request.companyId
-		&& typeof approval.stillCurrent === 'function' && approval.stillCurrent() === true);
+	const enabled = $derived(own(data, 'enabled') === true);
+	const client = $derived(enabled ? own(data, 'liveClient') : undefined);
+	const approval = $derived(client ? own(data, 'approval') : undefined);
+	const revoked = $derived(enabled ? own(data, 'revoked') : undefined);
+	const tenantId = $derived(enabled ? own(data, 'tenantId') : undefined);
+	const activeCompanyId = $derived(enabled ? own(data, 'activeCompanyId') : undefined);
+
 	// Keep a distinct lifetime even if the user switches back to the same order.
-	const live = $derived(client && approval && currentGrant ? {
-		client, request: { ...approval.request }, idempotencyKey: approval.idempotencyKey,
-		stillCurrent: approval.stillCurrent, grant: approval.signal, controller: new AbortController()
-	} : null);
+	const live = $derived.by(() => {
+		if (!client || revoked !== false || !tenantId || !activeCompanyId) return null;
+		const send = own(client, 'purchaseOrderApprove');
+		const grant = own(approval, 'signal');
+		const stillCurrent = own(approval, 'stillCurrent');
+		const idempotencyKey = own(approval, 'idempotencyKey');
+		const request = own(approval, 'request');
+		const poId = own(request, 'poId');
+		if (!(grant instanceof AbortSignal) || grant.aborted || typeof send !== 'function'
+			|| !idempotencyKey || !poId || tenantId !== own(request, 'tenantId')
+			|| activeCompanyId !== own(request, 'companyId')
+			|| typeof stillCurrent !== 'function' || stillCurrent() !== true) return null;
+		return {
+			send, request: { tenantId, companyId: activeCompanyId, poId }, idempotencyKey,
+			stillCurrent, grant, controller: new AbortController()
+		};
+	});
 	let status = $state<'idle' | 'pending' | 'approved' | 'error' | 'stale'>('idle');
 
 	$effect.pre(() => {
@@ -61,10 +81,10 @@
 			scope.controller.abort();
 			status = 'stale';
 		};
-		if (scope.grant?.aborted) revoke();
-		else scope.grant?.addEventListener('abort', revoke, { once: true });
+		if (scope.grant.aborted) revoke();
+		else scope.grant.addEventListener('abort', revoke, { once: true });
 		return () => {
-			scope.grant?.removeEventListener('abort', revoke);
+			scope.grant.removeEventListener('abort', revoke);
 			scope.controller.abort();
 		};
 	});
@@ -74,7 +94,7 @@
 		if (!scope || status !== 'idle') return;
 		const { signal } = scope.controller;
 		const stillCurrent = () => !signal.aborted && scope === live && status !== 'stale'
-			&& !scope.grant?.aborted && scope.stillCurrent() === true;
+			&& !scope.grant.aborted && scope.stillCurrent() === true;
 		if (!stillCurrent()) {
 			status = 'stale';
 			return;
@@ -82,7 +102,7 @@
 		status = 'pending';
 		let result: 'approved' | 'error' | 'stale';
 		try {
-			await scope.client.purchaseOrderApprove(scope.request, {
+			await scope.send(scope.request, {
 				enabled: true, idempotencyKey: scope.idempotencyKey, signal, stillCurrent
 			});
 			result = 'approved';
@@ -94,33 +114,76 @@
 		status = stillCurrent() ? result : 'stale';
 	}
 
-	// A route-level company selection can narrow, never grant, access to retained panels.
+	// Children read and spread these records directly. Reject accessors and custom
+	// prototypes throughout a panel, including its nested scope and documents.
+	function plainData(value: unknown, seen = new WeakSet<object>()): boolean {
+		if (value === null || typeof value !== 'object') return typeof value !== 'function';
+		if (seen.has(value)) return true;
+		seen.add(value);
+		const proto = Object.getPrototypeOf(value);
+		if (proto !== null && proto !== (Array.isArray(value) ? Array.prototype : Object.prototype)) return false;
+		return Object.getOwnPropertyNames(value).every(key => {
+			const desc = Object.getOwnPropertyDescriptor(value, key);
+			return desc && 'value' in desc && plainData(desc.value, seen);
+		});
+	}
+
+	const panels = $derived(enabled ? own(data, 'snapshot') ?? data : undefined);
+	const rfq = $derived(own(panels, 'rfq'));
+	const purchaseOrder = $derived(own(panels, 'purchaseOrder'));
+	const threeWayMatch = $derived(own(panels, 'threeWayMatch'));
+	const vendorBills = $derived(own(panels, 'vendorBills'));
+	const vendorPayments = $derived(own(panels, 'vendorPayments'));
+
+	// Only legacy hosts that never supplied route scope can omit it. Bind each
+	// document without a tenant field even if its panel wrapper is replaced.
+	let companyRequired = $state(false);
+	let tenantRequired = $state(false);
+	const documentTenants = new WeakMap<object, string>();
+	$effect.pre(() => {
+		if (!enabled) return;
+		if (Object.hasOwn(data, 'activeCompanyId')) companyRequired = true;
+		if (Object.hasOwn(data, 'tenantId')) tenantRequired = true;
+		if (!tenantId) return;
+		for (const record of [
+			own(purchaseOrder, 'policy'), own(threeWayMatch, 'match'),
+			own(vendorBills, 'context'), own(vendorPayments, 'run')
+		]) {
+			if (record && typeof record === 'object' && !documentTenants.has(record)) {
+				documentTenants.set(record, tenantId);
+			}
+		}
+	});
+
 	const snapshot = $derived.by((): PurchasingSnapshot => {
-		const panels = data.snapshot ?? data;
-		const { activeCompanyId, tenantId } = data;
-		const matches = (id?: string | null) => activeCompanyId === undefined || (!!id && id === activeCompanyId);
-		const { rfq, purchaseOrder, threeWayMatch, vendorBills, vendorPayments } = panels;
+		if ((companyRequired && !activeCompanyId) || (tenantRequired && !tenantId)) return {};
+		function visible<T>(panel: T, company?: string | null, record?: object | null) {
+			if (activeCompanyId !== undefined && (!company || company !== activeCompanyId)) return;
+			if (record && documentTenants.has(record) && documentTenants.get(record) !== tenantId) return;
+			return plainData(panel) ? panel : undefined;
+		}
+		const scope = own(rfq, 'scope');
 		return {
-			rfq: matches(rfq?.scope?.companyId) && (tenantId === undefined || tenantId === rfq?.scope?.tenantId)
-				? rfq : undefined,
-			purchaseOrder: matches(purchaseOrder?.activeCompanyId) ? purchaseOrder : undefined,
-			threeWayMatch: matches(threeWayMatch?.activeCompanyId) ? threeWayMatch : undefined,
-			vendorBills: matches(vendorBills?.access?.activeCompanyId) ? vendorBills : undefined,
-			vendorPayments: matches(vendorPayments?.access?.activeCompanyId) ? vendorPayments : undefined
+			rfq: tenantId === undefined || tenantId === own(scope, 'tenantId')
+				? visible(rfq, own(scope, 'companyId')) : undefined,
+			purchaseOrder: visible(purchaseOrder, own(purchaseOrder, 'activeCompanyId'), own(purchaseOrder, 'policy')),
+			threeWayMatch: visible(threeWayMatch, own(threeWayMatch, 'activeCompanyId'), own(threeWayMatch, 'match')),
+			vendorBills: visible(vendorBills, own(own(vendorBills, 'access'), 'activeCompanyId'), own(vendorBills, 'context')),
+			vendorPayments: visible(vendorPayments, own(own(vendorPayments, 'access'), 'activeCompanyId'), own(vendorPayments, 'run'))
 		};
 	});
 </script>
 
 <svelte:head>
-	{#if data?.enabled === true}
+	{#if enabled}
 		<title>{title}</title>
 	{/if}
 </svelte:head>
 
-{#if data?.enabled === true}
+{#if enabled}
 	<div class="purchasing" lang={$locale}>
 		<h1>{title}</h1>
-		{#if data.revoked || (client && (!live || status === 'stale'))}
+		{#if revoked || (client && (!live || status === 'stale'))}
 			<p role="status">{copy[$locale].unavailable}</p>
 		{:else if live}
 			<Card>
