@@ -97,7 +97,7 @@
 	});
 	let available = $state(0);
 	let textHeight = $state(0);
-	let pageText: HTMLDivElement;
+	let pageText = $state<HTMLDivElement>();
 	const pixelsPerMm = 96 / 25.4;
 	const scale = $derived(Math.min(1, available / (bounds.width * pixelsPerMm)));
 	const overflow = $derived(textHeight > 0 && !fitsPage(

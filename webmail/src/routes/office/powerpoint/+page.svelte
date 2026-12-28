@@ -186,7 +186,10 @@
 
 	function registerPreview(node: HTMLElement) {
 		previewTarget = node;
+		// The notice has no selected slide to receive focus from View.
+		if (node instanceof HTMLParagraphElement) node.tabIndex = -1;
 		return () => {
+			if (node instanceof HTMLParagraphElement) node.removeAttribute('tabindex');
 			if (previewTarget === node) previewTarget = undefined;
 		};
 	}
@@ -338,8 +341,9 @@
 					</details>
 				</div>
 			{:else}
-				<p class="notice" role="status" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}
-					tabindex={editEntryA11yEnabled === true ? -1 : undefined}>{t('drive.viewer.previewUnsupported')}</p>
+				<p class="notice" role="status" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}>
+					{t('drive.viewer.previewUnsupported')}
+				</p>
 			{/if}
 		{/snippet}
 	</OfficeWorkspaceShell>

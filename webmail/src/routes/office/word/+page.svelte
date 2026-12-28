@@ -190,6 +190,12 @@
 	let savedVersion = $state<number>();
 	let editor = $state<HTMLDivElement>();
 
+	function enableViewFocus(node: HTMLDivElement) {
+		// View falls back to this container when the preview has no current paragraph.
+		node.tabIndex = -1;
+		return () => node.removeAttribute('tabindex');
+	}
+
 	function refuse(error: unknown) {
 		workspace = undefined;
 		replacement = undefined;
@@ -462,7 +468,7 @@
 		<div class="panes">
 			<DocxOutlineTocPanel headings={report.headings} readOnly
 				onJump={index => editor?.querySelectorAll<HTMLButtonElement>('[data-block]')[index]?.click()} />
-			<div bind:this={editor} tabindex={editEntryA11yEnabled ? -1 : undefined}>
+			<div bind:this={editor} {@attach editEntryA11yEnabled ? enableViewFocus : undefined}>
 				{#if report.sections[0].blocks.length}
 					<DocxEditorWorkspace
 						document={{ nodeId: fileId, versionId: current.version.versionId, name: current.name, sections: report.sections }}

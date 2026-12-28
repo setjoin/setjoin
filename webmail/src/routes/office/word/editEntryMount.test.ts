@@ -106,4 +106,22 @@ describe('Word edit entry accessibility', () => {
 		expect(screen.queryByRole('region', { name })).toBeNull();
 		expect(screen.queryByRole('toolbar', toolbar)).toBeNull();
 	});
+
+	it('keeps an empty preview programmatically focusable only while View is enabled', async () => {
+		vi.mocked(openOfficeDocument).mockResolvedValue({
+			nodeId: 42, family: 'docx', versionId: 7, versionToken: 'fixture',
+			contentBase64: officeZip({ 'word/document.xml': `<w:document xmlns:w="${word}"><w:body/></w:document>` })
+		});
+		const { rerender } = render(WordPage, { props: { data: { editEntryA11yEnabled: true } } });
+		const view = await screen.findByRole('button', { name: `View · ${name}` });
+		view.focus();
+		await fireEvent.keyDown(view, { key: 'Enter' });
+		const target = document.activeElement;
+		expect(target).toHaveAttribute('tabindex', '-1');
+		expect(target).toHaveTextContent('A preview is not available for this file type.');
+		await rerender({ data: { editEntryA11yEnabled: false } });
+		expect(target).toBeInTheDocument();
+		expect(target).not.toHaveAttribute('tabindex');
+		expect(openOfficeDocument).toHaveBeenCalledOnce();
+	});
 });

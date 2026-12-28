@@ -47,7 +47,7 @@
 	let ledger = $state.raw<StockLedger>({ balances: [], moves: [] });
 	let status = $state<PostResult['status'] | null>(null);
 
-	let form: HTMLFormElement | undefined;
+	let form = $state<HTMLFormElement>();
 	let draftOwner: string | null = null;
 
 	$effect.pre(() => {

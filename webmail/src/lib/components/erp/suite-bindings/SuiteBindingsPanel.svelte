@@ -59,7 +59,7 @@
 	const editScope = $derived(editable && record?.access === 'granted'
 		? JSON.stringify([record.tenantId, record.companyId, record.recordId])
 		: null);
-	let panel: HTMLElement;
+	let panel = $state<HTMLElement>();
 
 	// The host owns edits. Only a focused action can carry over to a reused row.
 	$effect.pre(() => {

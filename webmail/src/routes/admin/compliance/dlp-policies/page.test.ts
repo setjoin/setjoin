@@ -108,6 +108,9 @@ describe('local quarantine preview', () => {
 		expect(slice).toHaveBeenCalledWith(0, PREVIEW_BYTES);
 		expect(screen.getByText(copy.en.shown(PREVIEW_BYTES, file.size))).toBeVisible();
 		expect(view.textContent?.split('\n')).toHaveLength(PREVIEW_BYTES / 16);
+		expect(view.tabIndex).toBe(0);
+		view.focus();
+		expect(view).toHaveFocus();
 		jmapSession.update(session => session);
 		await tick();
 		expect(dump()).toBeNull();

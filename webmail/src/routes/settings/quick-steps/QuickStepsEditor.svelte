@@ -53,7 +53,7 @@
 	let disposed = false;
 	type Review = { snapshot: string; name: string; recipients: string[] };
 	let review = $state.raw<Review | null>(null);
-	let editor: HTMLDivElement;
+	let editor = $state<HTMLDivElement>();
 	function expired() {
 		return disposed || !current();
 	}
