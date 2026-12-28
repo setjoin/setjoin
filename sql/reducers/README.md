@@ -4,6 +4,39 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## ERP migration and consolidation V034
+
+Enter [CompanyTx](#erp-companytx-v030) first. Pass tenant and company IDs
+before the arguments below. Each [mutation](erp_phase2_migration_consolidation.sql)
+accepts `company_admin` in addition to the listed writer role. Separation of
+duties still applies. A live `group_consolidation_readonly` role in this company
+blocks all twelve mutations. Only that role with full active company coverage
+may request totals. See [V034](../erp.DOX.md#erp-migration-and-consolidation-v034)
+for locking, audit, notifications and state transitions.
+
+| Command | Role | Remaining arguments | Result |
+| --- | --- | --- | --- |
+| `erp_migration_batch_create` | company_admin | Source reference | Staging batch ID |
+| `erp_migration_mapping_add` | company_admin | Batch ID, entity kind, legacy text ID, target integer ID | Mapping ID |
+| `erp_migration_batch_transition` | company_admin | Batch ID, next state | Void |
+| `erp_consolidation_group_create` | company_admin | Group code, reporting currency | Group ID |
+| `erp_intercompany_elimination_post` | accountant | Group ID, counterparty company ID, reference, debit and credit in minor units | Elimination ID |
+| `erp_group_consolidation_totals` | group_consolidation_readonly | Local group ID | Currency, debit and credit totals in minor units |
+| `erp_fixed_asset_register` | accountant | Asset code, cost and salvage in minor units, useful months, straight_line or declining | Asset ID |
+| `erp_fixed_asset_depreciate` | accountant | Asset ID, next month starting at 1 | Accumulated depreciation in minor units |
+| `erp_payroll_run_prepare` | hr | Start and end dates, gross, social, tax and net in minor units | Run ID |
+| `erp_payroll_run_approve` | approver | Another actor's prepared run ID | Void |
+| `erp_helpdesk_ticket_create` | sales | Subject, priority (low, normal, high or urgent), deadline with time zone, live assignee ID | Ticket ID |
+| `erp_helpdesk_ticket_transition` | sales | Ticket ID, next state | Void |
+| `erp_custom_field_define` | company_admin | Entity kind, key, type (text, integer, decimal, boolean, date or datetime) | Field ID |
+
+Private invoker helper `erp_phase2_member` delegates to V032 after excluding
+the group role. The private trigger functions `erp_migration_batch_guard`,
+`erp_migration_mapping_guard` and `erp_intercompany_elimination_guard`
+enforce the transition graph, write fence and append-only rule. Authority
+and transition failures return `42501` with `ERP access denied`. Duplicate
+keys raise `23505` and failed check constraints raise `23514`.
+
 ## ERP operations and CN governance V033
 
 Enter [CompanyTx](#erp-companytx-v030) first. Supply tenant and company IDs
