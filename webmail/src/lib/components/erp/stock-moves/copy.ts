@@ -3,6 +3,7 @@ import type { MoveKind, PostResult } from './stockMoves';
 
 const en = {
 	title: 'Stock move ledger',
+	unavailable: 'This content is unavailable.',
 	preview: 'Local preview only. Your entries are cleared when you close this preview.',
 	kind: 'Move type',
 	receipt: 'Receipt',
@@ -38,6 +39,7 @@ export const copy: Record<Locale, typeof en> = {
 	en,
 	zh: {
 		title: '库存移动台账',
+		unavailable: '此内容不可用。',
 		preview: '仅供本地预览。您关闭预览后，系统将清除所有预览记录。',
 		kind: '移动类型',
 		receipt: '入库',
@@ -70,6 +72,7 @@ export const copy: Record<Locale, typeof en> = {
 	},
 	de: {
 		title: 'Lagerjournal',
+		unavailable: 'Dieser Inhalt ist nicht verfügbar.',
 		preview: 'Lokale Vorschau. Wenn Sie die Vorschau schließen, werden Ihre Einträge gelöscht.',
 		kind: 'Bewegungsart',
 		receipt: 'Wareneingang',
