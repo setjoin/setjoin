@@ -35,10 +35,10 @@ ERP reuses Setjoin's authoritative native applications instead of rebuilding sil
 
 - **MailSet:** invoice/PO/approval notifications and outbound dispatch.
 - **DriveSet:** voucher, contract, receipt, and audit attachments stored by SHA-256 and registered in `config/blob-reference-manifest.json`.
-- **CalendarSet:** ERP schedules, CRM follow-ups, leave/time-off, and field-service dispatch write directly into the unified calendar.
+- **Calendar:** ERP schedules, CRM follow-ups, leave/time-off, and field-service dispatch write directly into the unified calendar.
 - **PdfSet:** customer/vendor receipts, contracts, electronic signatures (`Sign`), and zero-faux-redaction exports.
 - **Approvals:** quotation discounts, purchase budgets, expense claims, and seal/contract governance route through Setjoin's native approval engine.
-- **ChatSet & NoteSet:** operational context links and knowledge/project documentation.
+- **Chat & NoteSet:** operational context links and knowledge/project documentation.
 
 Revocation propagates synchronously across ERP records and linked native suite references; revoked items render opaque tombstones without leaking protected metadata.
 
@@ -52,7 +52,7 @@ Revocation propagates synchronously across ERP records and linked native suite r
 
 ### 5. Tiered Full-Enterprise Roadmap & Decoupled Migration
 
-Scope is organized explicitly across GitHub issues rather than truncated:
+Scope is organized explicitly across GitHub issues (parent spec [#1934](https://github.com/setjoin/setjoin/issues/1934), decoupled migration epic [#1992](https://github.com/setjoin/setjoin/issues/1992)) rather than truncated:
 
 - **Wave 1 — Core ERP (36 tickets, `M0`–`M6`):** `CompanyTx`/RLS foundation, native suite bridge, GL/fiscal/party core, CRM/sales, purchasing/3-way match, inventory/WMS core, MRP lite + HR/expenses/timesheets, `JurisdictionPack` (US/EU + default CN), statutory & consolidated reports, bank reconciliation, default-OFF SvelteKit shell, PG17 RLS matrix, zero-LGPL guard, and offline Odoo 20.0 oracle scorecard.
 - **Wave 2 — Odoo Enterprise Core (8 tickets):** Studio custom fields/views/automations, enterprise accounting (deferred rev/exp, fixed assets, analytic budgets, tax closing), subscriptions, helpdesk SLA/field service, resource planning, PdfSet-native Sign, bank feeds, and DriveSet OCR automation.
@@ -69,6 +69,6 @@ Scope is organized explicitly across GitHub issues rather than truncated:
 ## Consequences
 
 - Preserves single-database atomicity, `setjoin_app` least privilege, `FORCE RLS`, unified backups, and zero-LGPL compliance.
-- Eliminates dual-system drift by forcing ERP to reuse MailSet, DriveSet, CalendarSet, PdfSet, Approvals, and ChatSet.
+- Eliminates dual-system drift by forcing ERP to reuse MailSet, DriveSet, Calendar, PdfSet, Approvals, and Chat.
 - Keeps launch scope executable (36 core tickets) while recording the complete enterprise and CN-parity backlog transparently in GitHub.
 - Requires ongoing clean-room discipline: every `JurisdictionPack` and domestic enterprise parity ticket must cite public standards or black-box behavioral specs, never proprietary or LGPL source files.
