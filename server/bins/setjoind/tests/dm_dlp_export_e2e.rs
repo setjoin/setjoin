@@ -5,7 +5,10 @@ use crate::{
 };
 use futures_util::FutureExt;
 use serde_json::json;
-use setjoin_authz::principals::{AdminPrincipal, TxFactory, UserPrincipal};
+use setjoin_authz::{
+    principals::{AdminPrincipal, TxFactory, UserPrincipal},
+    session_step_up_guard::{Denial, SessionBinding, SessionStatus, SessionStepUpGuard},
+};
 use setjoin_chat::{
     channel_export_plan::{
         plan_channel_export, Attachment, ExportError, ExportGrant, ExportMode, ExportRow, Message,
@@ -138,6 +141,7 @@ async fn dm_dlp_export_requires_global_case_authority() -> Result<(), BoxError> 
         deleted_dm_exports_all_revisions(
             &user,
             &admin,
+            auth.token_id(),
             [&console, &scoped, &other_admin],
             case,
             file,
@@ -179,6 +183,7 @@ fn message<'a>(
 fn deleted_dm_exports_all_revisions(
     author: &UserPrincipal,
     admin: &AdminPrincipal,
+    token_id: &str,
     denied: [&AdminPrincipal; 3],
     case: ExportGrant,
     file: Attachment,
@@ -231,7 +236,28 @@ fn deleted_dm_exports_all_revisions(
         plan_channel_export(author, Some(admin), missing_case, &rows).err(),
         Some(ExportError::AccessDenied)
     );
-    let plan = plan_channel_export(author, Some(admin), case, &rows).unwrap();
+
+    // Both public principal mints use generation 1. Keep the global proof
+    // fixed and advance only the live generation at the session guard.
+    let proof = admin.require_global_permission(&[DISCOVERY]).unwrap();
+    assert_eq!(proof.actor(), author.user());
+    let binding = |actor, generation| {
+        SessionBinding::new(case.channel.tenant_id, actor, token_id, generation).unwrap()
+    };
+    let mut session = SessionStepUpGuard::new(binding(proof.actor().get(), proof.generation().0));
+    let mut export = |generation| {
+        let live = binding(author.user().get(), generation);
+        let status = session.observe(&live, SessionStatus::ActiveDirectUser);
+        let plan = plan_channel_export(author, status.ok().map(|()| admin), case, &rows);
+        (status, plan)
+    };
+    let (current, plan) = export(author.generation().0);
+    assert_eq!(current, Ok(()));
+    let plan = plan.unwrap();
+    let (stale, denied) = export(author.generation().0 + 1);
+    assert_eq!(stale, Err(Denial::WrongBinding));
+    assert_eq!(denied.err(), Some(ExportError::AccessDenied));
+
     assert_eq!(plan.channel, case.channel);
     assert_eq!(plan.mode, case.mode);
     let history: Vec<_> = plan
