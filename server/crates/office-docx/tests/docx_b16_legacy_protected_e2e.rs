@@ -198,7 +198,7 @@ fn binary_word_streams_accumulate_findings_as_protection_takes_precedence() {
 }
 
 #[test]
-fn disabled_word_restrictions_still_prevent_exchange_of_an_editable_body() {
+fn only_explicitly_disabled_document_protection_allows_exact_exchange() {
     let body = "<w:p><w:r><w:t>Draft</w:t></w:r></w:p>";
     let clean = support::package_with_body(body);
     let (receipt, output) = plan(&clean)
@@ -208,14 +208,30 @@ fn disabled_word_restrictions_still_prevent_exchange_of_an_editable_body() {
     assert_eq!(receipt.source.fonts, Fidelity::Retained);
     assert_eq!(receipt.applied, Policy::ExactDocx);
     assert!(matches!(output, Output::Converted(copy) if copy == clean));
-    for marker in [
-        r#"<w:documentProtection w:edit="readOnly" w:enforcement="0"/>"#,
-        r#"<w:readOnlyRecommended w:val="off"/>"#,
-    ] {
+
+    let with_settings = |marker: &str| {
         let settings = support::settings_xml(marker);
-        let bytes =
-            support::package_with_parts(body, &[("word/settings.xml", settings.as_bytes())]);
-        assert!(Document::open(&bytes).unwrap().is_editable());
+        support::package_with_parts(body, &[("word/settings.xml", settings.as_bytes())])
+    };
+    let disabled = with_settings(r#"<w:documentProtection w:edit="readOnly" w:enforcement="0"/>"#);
+    assert!(Document::open(&disabled).unwrap().is_editable());
+    let action = plan(&disabled).unwrap();
+    assert_eq!(
+        action.preview().policy(Disposition::Import),
+        Policy::ExactDocx
+    );
+    let (disabled_receipt, output) = action.execute(Disposition::ConvertToCopy).unwrap();
+    assert_eq!(disabled_receipt.applied, Policy::ExactDocx);
+    assert!(matches!(output, Output::Converted(copy) if copy == disabled));
+    assert!(!verify_copy(&disabled, &clean, &receipt));
+
+    for (marker, editable) in [
+        (r#"<w:readOnlyRecommended w:val="off"/>"#, true),
+        (r#"<w:documentProtection w:enforcement="1"/>"#, false),
+        ("<w:documentProtection/>", false),
+    ] {
+        let bytes = with_settings(marker);
+        assert_eq!(Document::open(&bytes).unwrap().is_editable(), editable);
         let preview = preserve_only(&bytes, Format::Docx, &[Finding::EditingRestriction]);
         assert_eq!(preview.fonts, Fidelity::OriginalOnly);
         assert!(!verify_copy(&bytes, &clean, &receipt));
