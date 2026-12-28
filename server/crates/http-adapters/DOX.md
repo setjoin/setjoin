@@ -197,8 +197,11 @@ never blocks GA. V1 excludes public folders (#990), Hybrid deployments,
 database availability groups and Exchange PowerShell cmdlets.
 The [offline validator](../../../scripts/qualify/exchange_4client_evidence.py)
 reports these fixed exclusions in `v1_exclusions` and always emits
-`ga_approved: false`. Run `--self-test` to check the matrix, capture integrity
-and UTC bounds. Each probe needs a verified observation even when it fails.
+`ga_approved: false`. It requires 24 distinct revocation probe references
+across the four clients and six protocols, even when iOS Mail does not
+observe the disable. Run `--self-test` to check the matrix, capture integrity,
+probe reuse and UTC bounds. Each probe needs a verified observation even
+when it fails.
 
 `exchange_ga_scorecard` checks structure only. For release decisions call
 [`evaluate_verified_release_readiness`](src/exchange_evidence_bundle.rs)

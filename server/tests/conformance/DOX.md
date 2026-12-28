@@ -15,6 +15,11 @@ The report lists the seven iOS Mail results separately. Synthetic results
 stay synthetic. The [unit fixtures](src/exchange_4client_conformance/tests.rs)
 simulate all tiers and provide no live-client evidence or release approval.
 
+The [offline Python scorecard](../../../scripts/qualify/exchange_4client_scorecard.py)
+requires 24 distinct revocation probe references per capture, including
+all six for iOS Mail even when `client_observed` is false. Its `--self-test`
+checks for reused references in both JSON and SSE captures.
+
 ## Live response and state assertions (#760)
 
 Use [check](src/check.rs) for complete HTTP headers, wire length, JSON fields

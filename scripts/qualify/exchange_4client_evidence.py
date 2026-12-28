@@ -16,6 +16,8 @@ The v1 capture is one UTF-8 object with schema, run, client_builds and records.
 See _fixture for a complete producer example. Run identifiers, operator, exact
 build identifiers, fixture, tenant, probe references, item IDs and receipts use
 lowercase SHA-256 fingerprints of opaque identifiers. Never supply raw labels.
+All 24 revocation probe references must be distinct within a capture, even
+when iOS Mail did not observe the disable.
 Each record contains payload and artifact_sha256 over canonical(payload)
 (sorted keys, compact separators, ASCII). Captures are limited to 16 MiB.
 All observations must be within the last seven days, at UTC second precision.
@@ -184,14 +186,13 @@ def check_time(value, now):
     require(timedelta(0) <= now - when <= MAX_AGE, "stale or future evidence")
 
 
-def revocation(obs):
+def revocation(obs, probe_refs):
     fields(obs, ("ad_disabled", "client_observed", "protocol_probes"))
     require(obs["ad_disabled"] is True, "missing AD disable")
     require(type(obs["client_observed"]) is bool, "missing client observation")
     rows = obs["protocol_probes"]
     require(isinstance(rows, list) and len(rows) == len(PROTOCOLS), "missing probes")
     remaining = set(PROTOCOLS)
-    refs = set()
     for row in rows:
         fields(
             row,
@@ -200,14 +201,15 @@ def revocation(obs):
         protocol = row["protocol"]
         require(isinstance(protocol, str) and protocol in remaining, "invalid protocol")
         remaining.remove(protocol)
-        refs.add(fingerprint(row["probe_ref"]))
+        ref = fingerprint(row["probe_ref"])
+        require(ref not in probe_refs, "reused probe")
+        probe_refs.add(ref)
         require(
             row["before_allowed"] is True
             and row["status"] in (401, 403)
             and row["stale_session_leak"] is False,
             "revocation not demonstrated",
         )
-    require(len(refs) == len(PROTOCOLS), "reused probe")
     return obs["client_observed"]
 
 
@@ -244,9 +246,9 @@ def migration(obs, run_id):
     return obs["new_mail_recovered"] and expected == actual and len(dest) == len(source)
 
 
-def grade(journey, obs, run_id):
+def grade(journey, obs, run_id, probe_refs):
     if journey == DISABLE:
-        return revocation(obs)
+        return revocation(obs, probe_refs)
     if journey == CUTOVER:
         return migration(obs, run_id)
     fields(obs, STEPS[journey])
@@ -290,6 +292,7 @@ def validate(raw, *, sha256, tier, tenant, candidate, receipt, now):
         isinstance(records, list) and len(records) == len(matrix), "incomplete matrix"
     )
     accepted = {}
+    probe_refs = set()
     for record in records:
         fields(record, ("artifact_sha256", "payload"))
         payload = record["payload"]
@@ -321,7 +324,7 @@ def validate(raw, *, sha256, tier, tenant, candidate, receipt, now):
             "missing clean-room evidence",
         )
         check_time(payload["executed_at_utc"], now)
-        passed = grade(journey, payload["observation"], run["run_id"])
+        passed = grade(journey, payload["observation"], run["run_id"], probe_refs)
         require(payload["outcome"] == ("pass" if passed else "fail"), "invalid outcome")
         require(passed or client == PROBE, "required journey failed")
         require(
@@ -633,9 +636,35 @@ def self_test():
         {"status": 200},
         {"stale_session_leak": True},
         {"probe_ref": "raw-host"},
-        {"probe_ref": digest(b"Outlook2024LtscEws")},
     ):
         exercise(lambda d, p, o: o["protocol_probes"][0].update(patch), index=5)
+
+    # Reuse LTSC's EWS reference within LTSC, on Android EWS, and on other
+    # protocols in iOS Outlook and iOS Mail.
+    outlook = json.loads(base)["records"][5]["payload"]["observation"]
+    ews_ref = outlook["protocol_probes"][1]["probe_ref"]
+    for index, target in ((5, 0), (12, 1), (19, 0), (-2, -1)):
+        exercise(
+            lambda d, p, o: o["protocol_probes"][target].update(probe_ref=ews_ref),
+            index=index,
+            reason="reused probe",
+        )
+
+    def unobserved_reuse(doc, payload, obs):
+        observed_failure(doc, payload, obs)
+        obs["protocol_probes"][-1]["probe_ref"] = ews_ref
+
+    def unobserved_first(doc, payload, obs):
+        unobserved_reuse(doc, payload, obs)
+        doc["records"].reverse()
+
+    exercise(unobserved_reuse, index=-2, reason="reused probe")
+    exercise(unobserved_first, index=-2, reason="reused probe")
+    exercise(
+        lambda d, p, o: o["protocol_probes"][0].update(probe_ref=[]),
+        index=-2,
+        reason="invalid fingerprint",
+    )
     exercise(lambda d, p, o: o.update(client_observed=False), index=5)
     exercise(lambda d, p, o: o.update(source_item_ids=[]), index=6)
     exercise(lambda d, p, o: o["destination_item_ids"].pop(), index=6)
