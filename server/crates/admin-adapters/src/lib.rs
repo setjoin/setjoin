@@ -42,8 +42,12 @@ pub mod platform_webhooks;
 mod problems;
 pub mod rules;
 pub mod scim;
+pub mod sidecar_admin;
 pub mod smime_trust;
 pub mod user_settings;
+
+// Stage A's policy resolves its catalog at the crate root.
+use sidecar_admin::craft_sidecar_catalog;
 
 use setjoin_http_adapters::{
     admin_identity_input, blob_retention, catchall, compliance, configuration, contacts_vcard,

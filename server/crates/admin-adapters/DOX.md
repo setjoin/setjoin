@@ -26,6 +26,30 @@ field selection. Apply the existing caps of 10 MiB for user CSV, 50 MiB
 for mailbox import, 64 MiB for migration, 2 MiB for recipient certificates
 and 5 MiB for personal certificates. Keep field selection in each adapter.
 
+## Sidecar administration (#1536 Stage B)
+
+[SidecarAdminRoute](src/sidecar_admin.rs) is unmounted and defaults OFF
+(`Disabled`, HTTP 404). A host binds one shared control instance per domain.
+GET and PUT on `/admin/domains/{domain}/sidecars/{app}` accept the optional
+`/api` prefix. Both require a signed administrator and live `apps.manage`
+authority over the configured domain. A global grant cannot widen an
+enforced domain restriction. Object-confined grants alone are insufficient.
+
+PUT accepts a closed JSON object of at most 1 KiB with `expected_revision`,
+`state` and optional `digest`. Each server app starts `disabled` at revision
+zero. For `shadow`, `canary` or `enabled`, supply `sha256:` and 64 lowercase
+hex digits matching the host-approved image or binary. The host verifies
+bytes and provides the independent release pin and inventory for
+[Stage A validation](../domains/office/DOX.md#sidecar-admin-policy-1536-stage-a-refs-1526).
+Disabling clears the digest and remains possible after release withdrawal.
+
+A successful PUT increments the app revision and queues one
+`sidecar.qualification_changed` event with actor, domain, catalog ID,
+previous and new state, revision and digest. Revision conflicts return 409.
+A full or closed audit channel returns 503 without changing state. The
+host drains the channel. State and revisions live only in memory and reset
+on restart. This adapter neither launches engines nor changes runtime flags.
+
 ## Approval routes
 
 [Approval governance](../domains/approvals/DOX.md) owns the personal queue,
