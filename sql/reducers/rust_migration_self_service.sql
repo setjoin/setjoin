@@ -20,6 +20,8 @@ BEGIN
     DELETE FROM public.migration_jobs
      WHERE user_id = p_user_id
        AND status IN ('completed', 'cancelled', 'failed')
+       -- Successor checks need the prior EWS fence even after rollback.
+       AND NOT (progress ? 'ewsFenceV2')
     RETURNING id
   )
   SELECT count(*)::bigint INTO v_count FROM d;
