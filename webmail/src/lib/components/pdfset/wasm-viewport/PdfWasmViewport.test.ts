@@ -1,0 +1,166 @@
+import { cleanup, render, screen, within } from '@testing-library/svelte/svelte5';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import PdfWasmViewport from './PdfWasmViewport.svelte';
+import { viewportModel, type ViewportProps } from './viewportModel';
+
+const integrity = 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+const run = { x: 10.5, y: 20, width: 189.5, height: 80, text: 'Page text' };
+const audit = { true_burn: true, faux_redaction_count: 0, recoverable_text_count: 0 };
+const ready = {
+	enabled: true,
+	wasmPath: '/assets/pdf/renderer-1.0.wasm',
+	integrity,
+	tile: { width: 200, height: 100 },
+	textLayer: [run]
+} satisfies ViewportProps;
+
+describe('viewport admission', () => {
+	it('defaults to disabled and ignores configuration until explicitly enabled', () => {
+		expect(viewportModel()).toEqual({ status: 'disabled' });
+		expect(viewportModel({ get tile(): never { throw new Error('unexpected tile read'); } }))
+			.toEqual({ status: 'disabled' });
+	});
+
+	it.each([
+		undefined, '', 'renderer.wasm', '//other.test/a.wasm', 'https://other.test/a.wasm',
+		'/\\other.test/a.wasm', '/a//b.wasm', '/./b.wasm', '/a/../b.wasm', '/%2e%2e/b.wasm',
+		'/a%2fb.wasm', '/a.js', '/a.wasm.js', '/.wasm', '/a.wasm?x', '/a.wasm#x', '/a.wasm\n'
+	])('rejects invalid or missing asset path %j', (wasmPath) => {
+		expect(viewportModel({ ...ready, wasmPath }).status).toBe('invalid');
+	});
+
+	it.each([
+		undefined, '', 'sha256-abc=', integrity.slice(0, -1), integrity + '=',
+		integrity.replace('sha256', 'sha384'), integrity.replace('+', '-'),
+		integrity.replace('U=', 'V='), integrity + ' ' + integrity, ' ' + integrity, integrity + '\n'
+	])('requires one canonical SHA-256 digest, rejecting %j', (value) => {
+		expect(viewportModel({ ...ready, integrity: value }).status).toBe('invalid');
+	});
+
+	it('accepts both dimension limits and an omitted text layer', () => {
+		const tile = { width: 1, height: 4096 };
+		expect(viewportModel({ ...ready, tile, textLayer: undefined }))
+			.toMatchObject({ status: 'ready', tile, textLayer: [] });
+		expect(viewportModel({ ...ready, tile: undefined }).status).toBe('invalid');
+	});
+
+	it.each([0, -1, 0.5, 4097, NaN, Infinity, '100', null])('rejects %j on either tile axis', (value) => {
+		for (const axis of ['width', 'height']) {
+			const tile = { ...ready.tile, [axis]: value };
+			expect(viewportModel({ ...ready, tile }).status).toBe('invalid');
+		}
+	});
+
+	it.each([
+		{ x: -1 }, { y: -1 }, { x: NaN }, { y: Infinity }, { width: 0 }, { height: -1 },
+		{ width: 190 }, { height: 81 }, { x: '0' }, { text: 1 }
+	])('rejects the entire text layer for an invalid run %j', (change) => {
+		const textLayer = [run, { ...run, ...change }] as ViewportProps['textLayer'];
+		expect(viewportModel({ ...ready, textLayer }).status).toBe('invalid');
+	});
+
+	it('bounds both the DOM node count and aggregate text length', () => {
+		const textLayer = Array.from({ length: 2048 }, () => ({ ...run, text: 'x'.repeat(32) }));
+		expect(viewportModel({ ...ready, textLayer }).status).toBe('ready');
+		expect(viewportModel({ ...ready, textLayer: [...textLayer, { ...run, text: '' }] }).status)
+			.toBe('invalid');
+		textLayer[0].text += 'x';
+		expect(viewportModel({ ...ready, textLayer }).status).toBe('invalid');
+	});
+
+	it.each([
+		{ true_burn: false }, { true_burn: 1 }, { true_burn: 'true' },
+		{ faux_redaction_count: 1 }, { faux_redaction_count: -1 }, { faux_redaction_count: '0' },
+		{ recoverable_text_count: 1 }, { recoverable_text_count: null },
+		{ recoverable_text_count: undefined }, { faux_redaction_count: NaN }
+	])('blocks both actions for failed or malformed evidence %j', (change) => {
+		const redaction = { ...audit, ...change } as typeof audit;
+		expect(viewportModel({ ...ready, redaction })).toMatchObject({
+			banner: { status: 'rejected', canDownloadOrExport: false }
+		});
+	});
+
+	it('requires a true burn with both zero counts to pass the redaction gate', () => {
+		expect(viewportModel(ready)).toMatchObject({
+			banner: { status: 'unverified', canDownloadOrExport: false }
+		});
+		expect(viewportModel({ ...ready, redaction: audit })).toMatchObject({
+			banner: { status: 'verified', canDownloadOrExport: true }
+		});
+	});
+});
+
+describe('PdfWasmViewport', () => {
+	const network = vi.fn();
+
+	beforeEach(() => {
+		network.mockClear();
+		vi.stubGlobal('fetch', network);
+	});
+
+	afterEach(() => {
+		cleanup();
+		vi.unstubAllGlobals();
+		expect(network).not.toHaveBeenCalled();
+	});
+
+	it.each([undefined, false, null, 1, 'true'])('renders nothing for enabled=%j', (enabled) => {
+		const props = { ...ready, enabled } as ViewportProps;
+		const { container } = render(PdfWasmViewport, { props });
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+	});
+
+	it('clears the tile, text and banner when switched off', async () => {
+		const props = { ...ready, redaction: audit };
+		const { container, rerender } = render(PdfWasmViewport, { props });
+		expect(screen.getByRole('status')).toHaveTextContent('Redactions verified');
+		expect(screen.getByText(run.text)).toBeVisible();
+		await rerender({ enabled: false });
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+	});
+
+	it('mirrors bounded text in reading order and treats markup as plain text', () => {
+		const first = { x: 0, y: 0, width: 200, height: 20, text: '<img src="/x">' };
+		const props = { ...ready, textLayer: [first, run] };
+		const { container } = render(PdfWasmViewport, { props });
+		const page = screen.getByRole('region', { name: 'PDF page text' });
+		const canvas = page.querySelector('canvas');
+		expect(canvas).toHaveAttribute('width', '200');
+		expect(canvas).toHaveAttribute('height', '100');
+		expect(canvas).toHaveAttribute('aria-hidden', 'true');
+		expect(container.querySelector('img, iframe, object, embed, a, button')).toBeNull();
+		expect(Array.from(page.querySelectorAll('span'), span => span.textContent))
+			.toEqual([first.text, run.text]);
+		expect(within(page).getByText(run.text)).toHaveStyle({
+			left: '10.5px', top: '20px', width: '189.5px', height: '80px'
+		});
+	});
+
+	it('updates the live banner when evidence arrives, fails or is withdrawn', async () => {
+		const props = ready;
+		const { rerender } = render(PdfWasmViewport, { props });
+		const banner = screen.getByRole('status');
+		expect(banner).toHaveTextContent('Download and export are blocked');
+		await rerender({ redaction: audit });
+		expect(banner).toHaveAttribute('data-redaction-status', 'verified');
+		await rerender({ redaction: { ...audit, recoverable_text_count: 1 } });
+		expect(banner).toHaveTextContent('Redaction check failed');
+		expect(banner).toHaveTextContent('Download and export are blocked');
+		await rerender({ redaction: null });
+		expect(banner).toHaveAttribute('data-redaction-status', 'unverified');
+	});
+
+	it.each([
+		{ integrity: '' }, { wasmPath: '//remote.test/a.wasm' },
+		{ tile: { width: 4097, height: 1 } }, { textLayer: [{ ...run, x: -1 }] }
+	])('removes stale output when configuration becomes invalid %j', async (change) => {
+		const props = { ...ready, redaction: audit };
+		const { container, rerender } = render(PdfWasmViewport, { props });
+		await rerender(change);
+		expect(container.querySelector('canvas')).toBeNull();
+		expect(screen.queryByText(run.text)).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('PDF preview unavailable');
+	});
+});
