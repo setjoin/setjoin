@@ -43,7 +43,7 @@
 import { get } from 'svelte/store';
 import { encryptionFailure, type Certificate, type EncryptionMode } from '$lib/mail/protectedMail';
 import { requestedPolicy, submissionRefusal, type SensitivityChoice } from '$lib/mail/sensitivity';
-import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
 import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
@@ -569,7 +569,7 @@ export class ComposeStore {
 		} else if (scheduleMode === 'now' && !this.sharedAccountId && this.encryptionMode === 'standard' && undoWindowSeconds > 0) {
 			// The legacy personal path delays only external delivery. A future
 			// sendAt creates the scheduled action required by EmailSubmission/cancel.
-			sub.sendAt = new Date(Date.now() + undoWindowSeconds * 1000).toISOString();
+			sub.sendAt = new SvelteDate(Date.now() + undoWindowSeconds * 1000).toISOString();
 		}
 		// C3 / P4-5: carry the sign/encrypt intents so the submission handler runs
 		// S/MIME signing / the fail-closed encrypt cert-availability check.

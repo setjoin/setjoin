@@ -447,8 +447,7 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/components/ComposeScreen.svelte": {
 		"occurrences": [
 			"new Date()",
-			"new Date()",
-			"new Map<string, BusyInterval[]>()"
+			"new Date()"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
