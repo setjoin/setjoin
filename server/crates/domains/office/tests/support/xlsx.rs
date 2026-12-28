@@ -116,10 +116,10 @@ pub async fn cleanup(
     for contract in [
         DROP_RECEIPTS,
         DROP_SESSIONS,
-        DROP_BRANCHES,
         CLEAR_HEAD,
         CLEAR_VERSION_LINKS,
         DROP_VERSIONS,
+        DROP_BRANCHES,
         DROP_NODES,
     ] {
         run(&tx, &contract, &[&owner]).await?;
