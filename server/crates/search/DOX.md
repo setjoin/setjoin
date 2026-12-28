@@ -34,6 +34,20 @@ Wave 3.3 (`#558`): Mandatory PG ACL re-authorization wired into gateway Mail/Cha
 - **Lawful purge physical compaction & online `mailctl search`:** `TantivySearchEngine::evict_and_compact` fails closed on unloaded epochs or GC deletion failures, deletes purged `DocumentKey`s, forces segment merge + `ManagedDirectory` garbage collection so zero purged bytes remain on disk, and is driven by `SearchPurgeConsumer` (`"search.purge_evict"`) + gated `V299` hard-delete triggers (`search_purge_evict_trg_fn` on `messages`, `message_attachments`, `chat_messages`, `drive_nodes`, `drive_file_versions`, `scheduled_actions`). `mailctl search rebuild` streams all 5 corpora inside one `REPEATABLE READ READ ONLY` snapshot into a staged epoch (`begin_rebuild` -> `commit_rebuild_online` without unlinking live reader epochs; running gateways auto-reload via `reload_if_disk_epoch_advanced`) and settles only snapshot-visible outbox sequences; `mailctl search verify` opens strictly read-only (`open_read_only`, zero mutations to `CURRENT`/`rebuild.lock`), checks all 5 corpus watermarks + outbox lag (failing unless `--allow-lag`), and verifies sampled PG-vs-Tantivy parity.
 - **HA single-writer leader & internal RPC:** `SearchLeaderElector` acquires the `FOR UPDATE SKIP LOCKED` `'search_writer'` lease (`public.search_leader_leases`, `V299`) with monotonic `fencing_token` heartbeats (incrementing even on same-node expired/released re-acquisition), immediate fail-closed demotion (`leader_active=false` -> `503` on `/_internal/search/*`, `freshness.clear_all()`) on lease expiry or DB partition, and graceful release on shutdown. Stateless HTTP follower nodes use `RemoteSearchEngine` (`src/ha_rpc.rs`) to call `POST /_internal/search/candidates` and `GET /_internal/search/health` authenticated with HMAC-SHA256 (`X-Setjoin-Search-Ts` + `X-Setjoin-Search-Sig`, `±30s` replay window, `<= 64 KiB` cap, constant-time `ring::hmac::verify`), degrading cleanly to Tier-1 PG on any leader unavailability.
 
+## Scoped Drive and recap hits (Stage B, F11 #1002 and G24 #1194)
+
+[`scoped_hits::authorize_hits`](src/scoped_hits.rs) filters a batch in memory before pagination.
+Supply the authenticated viewer, tenant, resource owner, Drive space or meeting and current
+authority generation independently of the index. Each candidate must match one live ACL row
+for that scope, item and version. Missing or ambiguous authority hides the item. A missing
+snapshot returns the same empty result as a search without matches.
+
+Recheck the query against current text. Use the Drive preview grant for file excerpts and
+the viewer's reviewed, redacted projection for recap search. A title-only grant cannot reveal
+an excerpt-only match. Count distinct visible hits in the batch and discard index counts,
+snippets and continuations. The caller owns live ACL reads and revocation through delivery.
+This module adds no routes or indexing and leaves feature rollout unchanged.
+
 ## Verification
 
 - Unit tests: `cargo test --locked --offline -p setjoin-search --lib`
