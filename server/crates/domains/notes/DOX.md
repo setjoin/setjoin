@@ -194,6 +194,15 @@ failed record and reruns deduplication on the next plan.
 V021 owns durable writes and live page comparisons. Outlook Classic parity
 remains unverified.
 
+[`outlook_import_recovery`](src/outlook_import_recovery.rs) tracks a SHA-256
+digest of each sorted JSON record and its outcome. Keep one in-memory recovery
+state per unique batch ID. Resume at the earliest unresolved ordinal. Call
+`begin` before submission and `finish` only on a confirmed outcome. Reconcile
+unknown writes before retrying. Permanent failures remain in the report.
+For a committed shared page, `authorize_shared` checks the owner, current
+member version and page rights on every grant or asset attachment. Recheck
+under lock at publication. This adds no HTTP attachment support or live writes.
+
 ## Shared notebooks and attachments (V018, #1037)
 
 V018 expanded family 23 to 29 registrations. A standard notebook can start shared through
