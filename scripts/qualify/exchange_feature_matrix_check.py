@@ -12,13 +12,12 @@ Supply a UTF-8 JSON matrix, for example
 Use one row per client/journey. Status is Pass, Fail, Pending or Blocked.
 claimed_ga defaults to false. Pass requires evidence_sha256 equal to the
 record's artifact_sha256. Optional executed_at_utc must match the record.
-Only Pass can support claimed_ga. An unsupported claim fails the row.
+No current bundle tier grants GA. A row with claimed_ga=true always fails.
 
 Use the exact output of exchange_4client_evidence.py and an independent
 controller SHA-256 pin of those output bytes, including the final newline.
 The controller authenticates the run and validates observations upstream.
 The checker verifies links, outcomes and UTC freshness (at most seven days).
-Synthetic runs and informational probes cannot substantiate GA claims.
 Evidence arguments may be omitted for a matrix without positive claims.
 
 The JSON report covers only the supplied rows, numbered from one. It grants
@@ -187,8 +186,8 @@ def grade(row, record, now):
     when = payload.get("executed_at_utc")
     if not fresh(when, now) or row.get("executed_at_utc", when) != when:
         return "Fail", "invalid, stale, future or mismatched run time"
-    if ga and (row["client"] == PROBE or payload["run"]["execution"] != "live_client"):
-        return "Fail", "evidence cannot support GA"
+    if ga:
+        return "Fail", "GA claim requires independent approval"
     return "Pass", "verified within evidence tier"
 
 
@@ -286,7 +285,6 @@ def self_test():
     if row["evidence_sha256"] != known:
         raise AssertionError("incorrect artifact digest")
     expect("Pass", [row], results=["Pass"])
-    expect("Pass", [dict(row, claimed_ga=True, executed_at_utc=stamp)])
     expect("Fail", [row], b"")
     expect("Fail", [row], raw.rstrip(), digest(raw))
     expect("Fail", [row], pin="0" * 64)
@@ -349,12 +347,15 @@ def self_test():
         bad, evidence = fixture(**patch)
         expect("Fail", [bad], evidence)
     for patch in (
+        {"run": run},
+        {"run": {"tier": "customer_acceptance", "execution": "live_client"}},
         {"client": PROBE},
         {"run": {"tier": "synthetic_lab", "execution": "synthetic"}},
     ):
         limited, evidence = fixture(**patch)
-        expect("Pass", [limited], evidence)
-        expect("Fail", [dict(limited, claimed_ga=True)], evidence)
+        limited["executed_at_utc"] = stamp
+        expect("Pass", [dict(limited, claimed_ga=False)], evidence, results=["Pass"])
+        expect("Fail", [dict(limited, claimed_ga=True)], evidence, results=["Fail"])
     for invalid in (b"", b"\xff", b'{"rows":[],"rows":[]}', b"NaN", b"{}"):
         try:
             evaluate(invalid, raw, digest(raw), now)
