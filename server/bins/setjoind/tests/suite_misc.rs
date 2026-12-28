@@ -149,6 +149,8 @@ mod policy_store;
 mod problem_bytes;
 #[path = "proxy.rs"]
 mod proxy;
+#[path = "proxy_address_macros.rs"]
+mod proxy_address_macros;
 #[path = "push_drain_startup.rs"]
 mod push_drain_startup;
 #[path = "route_ownership.rs"]
