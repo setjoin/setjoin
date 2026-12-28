@@ -33,6 +33,7 @@ DECLARE
   v_operation public.migration_object_operations%ROWTYPE;
   v_target_id bigint;
   v_target_received_at timestamptz;
+  v_removed_bytes bigint;
   v_had_existing boolean := false;
   v_outcome text;
 BEGIN
@@ -102,13 +103,31 @@ BEGIN
       'targetKind',v_existing.target_kind,'targetId',v_existing.target_id);
   END IF;
 
-  IF FOUND AND v_existing.projection_state='applied' THEN
+  IF p_source_change <> 'delete' AND (p_size_bytes IS NULL OR p_size_bytes < 0) THEN
+    RAISE EXCEPTION 'Invalid migration message size'
+      USING ERRCODE='BZ265', HINT=jsonb_build_object('type','invalidArguments','job_id',p_job_id)::text;
+  END IF;
+
+  IF v_had_existing AND v_existing.projection_state='applied' THEN
+    -- Lock the mailbox before the message, as in local delete and recovery.
+    PERFORM 1 FROM public.mailboxes WHERE id=v_mailbox_id FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Migration target mailbox is missing'
+        USING ERRCODE='BZ270', HINT=jsonb_build_object('type','notFound','job_id',p_job_id)::text;
+    END IF;
     SELECT received_at INTO v_target_received_at FROM public.messages
      WHERE id=v_existing.target_id AND mailbox_id=v_mailbox_id FOR UPDATE;
     IF FOUND THEN
+      -- Release live bytes before import_message checks the replacement.
+      -- A local soft delete already released its bytes.
       DELETE FROM public.messages
        WHERE id=v_existing.target_id AND received_at=v_target_received_at
-         AND mailbox_id=v_mailbox_id;
+         AND mailbox_id=v_mailbox_id
+       RETURNING CASE WHEN is_deleted THEN 0 ELSE size_bytes END INTO v_removed_bytes;
+      IF v_removed_bytes > 0 THEN
+        UPDATE public.mailboxes SET used_bytes=GREATEST(0,used_bytes-v_removed_bytes)
+         WHERE id=v_mailbox_id;
+      END IF;
     END IF;
   END IF;
 
@@ -138,6 +157,14 @@ BEGIN
       p_references_hdr,p_body_text,p_body_html,p_size_bytes,p_is_read,p_is_flagged,
       p_raw_ref,p_date,
       p_actor_id => NULL, p_domain_scope => NULL);
+    -- import_message holds the mailbox lock but only checks headroom.
+    UPDATE public.mailboxes SET used_bytes=used_bytes+p_size_bytes
+     WHERE id=v_mailbox_id AND used_bytes+p_size_bytes <= quota_bytes;
+    IF NOT FOUND OR v_target_id IS NULL THEN
+      RAISE EXCEPTION 'Mailbox over quota'
+        USING ERRCODE='BZ001', HINT=jsonb_build_object('type','over_quota','mailbox_id',v_mailbox_id)::text;
+    END IF;
+
     INSERT INTO public.migration_source_objects (
       source_instance_id,object_type,source_object_id,source_version,
       source_folder_id,projection_state,target_kind,target_id,content_hash,
