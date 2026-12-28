@@ -67,7 +67,7 @@
     "after": "ALTER TABLE schema_migrations RENAME COLUMN boot_version TO version"
   },
   {
-    "id": "schema-newer-allowed",
+    "id": "schema-newer-refused",
     "before": "CREATE TABLE boot_schema AS TABLE schema_migrations; UPDATE schema_migrations SET version=version+1000 WHERE version=(SELECT max(version) FROM schema_migrations)",
     "after": "DELETE FROM schema_migrations; INSERT INTO schema_migrations SELECT * FROM boot_schema; DROP TABLE boot_schema"
   },
@@ -322,7 +322,7 @@
     }
   },
   {
-    "id": "credential-split-and-partition-create",
+    "id": "credential-split-without-partition-ddl",
     "request_app": true,
     "credential_tags": true,
     "before": "DO $$DECLARE v_name text:='audit_log_'||to_char(date_trunc('month',now())+interval '1 month','YYYY_MM'); BEGIN EXECUTE format('ALTER TABLE audit_log DETACH PARTITION %I',v_name); EXECUTE format('ALTER TABLE %I RENAME TO boot_saved_audit_partition',v_name); END$$; CREATE TABLE boot_roles(step text,role_name text,application text); GRANT INSERT ON boot_roles TO setjoin_app,setjoin_worker; ALTER FUNCTION create_monthly_partitions(integer) RENAME TO boot_saved_partitions; CREATE FUNCTION create_monthly_partitions(integer) RETURNS void LANGUAGE plpgsql AS $$BEGIN INSERT INTO boot_roles VALUES ('owner',current_user,current_setting('application_name')); PERFORM boot_saved_partitions($1); END$$; ALTER FUNCTION startup_recovery() RENAME TO boot_saved_recovery; CREATE FUNCTION startup_recovery() RETURNS jsonb LANGUAGE plpgsql AS $$BEGIN INSERT INTO boot_roles VALUES ('worker',current_user,current_setting('application_name')); RETURN boot_saved_recovery(); END$$; CREATE FUNCTION boot_health_role() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO boot_roles VALUES ('request',current_user,current_setting('application_name')); RETURN NEW; END$$; CREATE TRIGGER boot_health_role BEFORE INSERT ON health_history FOR EACH ROW EXECUTE FUNCTION boot_health_role(); ",
@@ -357,7 +357,7 @@
   {
     "id": "worker-pool-invalid",
     "env": {
-      "DB_WORKER_DSN": "postgres://%invalid"
+      "DB_WORKER_DSN": "postgres://worker@db.example.org:invalid/mail"
     }
   },
   {
@@ -369,7 +369,7 @@
   {
     "id": "request-pool-invalid",
     "env": {
-      "DB_DSN": "postgres://%invalid"
+      "DB_DSN": "postgres://app@db.example.org:invalid/mail"
     }
   },
   {

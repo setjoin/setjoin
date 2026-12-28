@@ -174,8 +174,8 @@ def observe(case, binary):
                 "PATH": os.environ["PATH"],
                 "BOOT_PROBE_CHILD": "1",
                 "DB_DSN": default_app,
-                "DB_DIRECT_DSN": default_app,
-                "DB_OWNER_DSN": os.environ["TEST_DB_DSN"],
+                # Boot validates the LISTEN route without opening a subscription.
+                "DB_DIRECT_DSN": "postgresql://listener@db.example.org/mail",
                 "DB_WORKER_DSN": default_worker,
                 "DB_ENCRYPTION_KEY": KEY,
                 "JWT_SECRET": KEY,
@@ -206,17 +206,15 @@ def observe(case, binary):
             if case.get("superuser_app"):
                 env["DB_DSN"] = os.environ["TEST_DB_DSN"]
             if case.get("worker_app"):
-                env["DB_DSN"] = os.environ["DB_WORKER_DSN"]
+                # Keep the logins distinct so the live BYPASSRLS check is exercised.
+                env["DB_DSN"], env["DB_WORKER_DSN"] = default_worker, default_app
             if case.get("owner_app"):
                 env["DB_OWNER_DSN"] = os.environ["DB_APP_DSN"]
             if case.get("unset_worker_dsn"):
                 env.pop("DB_WORKER_DSN", None)
-            if case.get("unset_owner_dsn"):
-                env.pop("DB_OWNER_DSN", None)
             if case.get("credential_tags"):
                 for key, tag in [
                     ("DB_DSN", "request"),
-                    ("DB_OWNER_DSN", "owner"),
                     ("DB_WORKER_DSN", "worker"),
                 ]:
                     env[key] += (
@@ -443,16 +441,19 @@ def observe(case, binary):
 
 # The boot order and the distinction between warnings and refusals are
 # specified by boot/DOX.md, DEPLOY-004, #297 and #547.
-POOL_AND_SCHEMA_REFUSALS = {
+CONFIG_REFUSALS = {
     "request-pool-invalid": "database pool failed",
     "worker-pool-invalid": "worker database pool failed",
-    "owner-pool-invalid": "owner database pool failed",
+    "owner-pool-invalid": "DB_OWNER_DSN must be absent from runtime units",
+    "shared-owner-refused": "DB_OWNER_DSN must be absent from runtime units",
+}
+SCHEMA_REFUSALS = {
+    "schema-newer-refused": "database schema is ahead of this binary — refusing to start",
     "schema-absent": "database has no schema — refusing to start",
     "schema-legacy-generation": "unsupported database schema generation — refusing to start",
     "schema-probe-fault": "schema-version probe failed — cannot verify the database schema",
 }
 RLS_REFUSALS = {
-    "shared-owner-refused": "DB_DSN and DB_OWNER_DSN share role",
     "rls-owned-forced": "owns FORCE-RLS table",
     "rls-disabled": "missing ENABLE or FORCE ROW LEVEL SECURITY",
 }
@@ -603,10 +604,12 @@ class Boot:
 
     def run(self, index):
         name = self.name
+        if name in CONFIG_REFUSALS:
+            return CONFIG_REFUSALS[name]
         if self.geo():
             return None
-        if name in POOL_AND_SCHEMA_REFUSALS:
-            return POOL_AND_SCHEMA_REFUSALS[name]
+        if name in SCHEMA_REFUSALS:
+            return SCHEMA_REFUSALS[name]
         self.info("database schema version verified")
         if self.case.get("invalid_storage_path"):
             return "object storage client init failed"
@@ -619,13 +622,7 @@ class Boot:
             ), finding
             return "native-RLS boot check FAILED — refusing to start"
         self.info("native-RLS boot check: passed")
-        if name == "partition-missing":
-            self.log(
-                "ERROR",
-                "startup: create_monthly_partitions failed — audit/auth inserts will hard-fail once a month boundary passes without its partition",
-            )
-            return "monthly partition ensure failed — refusing to start"
-        self.info("monthly partitions ready (current + next month, catalog-derived)")
+        self.info("monthly partition ensure skipped (owned by maintenance timer per DEPLOY-004)")
         if name == "recovery-function-missing":
             return "database startup recovery failed — refusing to start"
         self.info("database startup recovery completed")
@@ -709,11 +706,9 @@ class Boot:
                 "partition_owner": None,
                 "credentials": None,
             }
-        elif name == "credential-split-and-partition-create":
-            owner = urllib.parse.urlsplit(os.environ["TEST_DB_DSN"]).username
-            assert db["partition"] is True and db["partition_owner"] == owner
+        elif name == "credential-split-without-partition-ddl":
+            assert db["partition"] is False and db["partition_owner"] is None
             roles = {
-                "owner": owner,
                 "request": "setjoin_app",
                 "worker": "setjoin_worker",
             }
