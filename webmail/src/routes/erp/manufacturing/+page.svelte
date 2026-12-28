@@ -23,8 +23,13 @@
 
 	function dataProperty(source: unknown, key: PropertyKey) {
 		if (!source || typeof source !== 'object') return undefined;
+		if (!Object.hasOwn(source, key)) {
+			// Svelte tracks additions through ownKeys. Reading a missing key could invoke an inherited getter.
+			Object.keys(source);
+			return undefined;
+		}
 		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? desc : undefined;
+		return desc && Object.hasOwn(desc, 'value') ? desc : undefined;
 	}
 
 	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
@@ -55,7 +60,10 @@
 	}
 
 	let { data }: { data?: ManufacturingData } = $props();
-	const host = $derived(own(data, 'enabled') === true ? data : undefined);
+	const host = $derived.by(() => {
+		const flag = dataProperty(data, 'enabled');
+		return flag && data?.enabled === true && flag.value === true ? data : undefined;
+	});
 	const client = $derived(own(host, 'liveClient'));
 	const bomEdgeAdd = $derived(own(client, 'bomEdgeAdd'));
 	const access = $derived(own(host, 'access'));

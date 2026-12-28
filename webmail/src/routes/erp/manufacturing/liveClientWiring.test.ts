@@ -63,6 +63,18 @@ describe('manufacturing live client', () => {
 		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
 
+	it.each([false, true])('stays off when the enabled descriptor (%s) and proxy read disagree', enabled => {
+		const host = new Proxy({ ...data, snapshot, enabled }, {
+			get(target, key, receiver) {
+				return key === 'enabled' ? !enabled : Reflect.get(target, key, receiver);
+			}
+		});
+		const { container } = render(Page, { props: { data: host } });
+		expect(container.childElementCount).toBe(0);
+		expect(container.textContent).toBe('');
+		expect(bomEdgeAdd).not.toHaveBeenCalled();
+	});
+
 	it('never evaluates inherited or own accessors to opt in', async () => {
 		const inherited = vi.fn(() => true);
 		const throwing = vi.fn(() => { throw new Error('unexpected access'); });
@@ -184,6 +196,30 @@ describe('manufacturing live client', () => {
 		expect(options?.stillCurrent?.()).toBe(false);
 		expect(container).not.toHaveTextContent(/Component saved|Save unconfirmed/);
 		expect(screen.getByLabelText('Component product ID')).toHaveValue('');
+	});
+
+	it.each([
+		{ key: 'activeCompany', value: { ...activeCompany, companyId: 3 } },
+		{ key: 'identityKey', value: null }
+	])('hides the cached BOM when a conflicting $key is added in place', async ({ key, value }) => {
+		const initial = { enabled: true, access, workOrder: snapshot.workOrder };
+		// Like Svelte state, only key enumeration subscribes to additions here.
+		const keys = new SvelteSet(Reflect.ownKeys(initial));
+		const host = new Proxy(initial, {
+			ownKeys: () => [...keys],
+			set(target, property, next) {
+				if (!Reflect.set(target, property, next)) return false;
+				keys.add(property);
+				return true;
+			}
+		});
+		expect(Object.hasOwn(host, key)).toBe(false);
+		const { container } = render(Page, { props: { data: host } });
+		expect(screen.getByText('WO-17')).toBeVisible();
+		await act(() => { Reflect.set(host, key, value); });
+		expect(Object.hasOwn(host, key)).toBe(true);
+		expect(container).not.toHaveTextContent('WO-17');
+		expect(bomEdgeAdd).not.toHaveBeenCalled();
 	});
 
 	it('tracks grant changes on the same live host without a prop replacement', async () => {
