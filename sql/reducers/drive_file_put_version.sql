@@ -90,6 +90,10 @@ BEGIN
     SELECT head_version_id INTO v_ref_head FROM drive_files
      WHERE node_id = p_file_node_id AND space_id = v_space FOR UPDATE;
   END IF;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'file not found' USING ERRCODE='BZ139',
+      HINT='{"type":"notFound","detail":"file not found"}';
+  END IF;
 
   -- (b) The ref is locked above. Read the checkout under its SELECT policy.
   -- FOR UPDATE would restrict the read to the holder's own checkout.
@@ -106,28 +110,38 @@ BEGIN
     v_force_branch := TRUE;   -- soft: allow-but-auto-branch, even from a current base
   END IF;
 
-  -- Prefer an exact save to the requested ref. A conflict instead stores
-  -- the version on a new branch. Its source ref and the distinction between
-  -- an absent and an explicit base must survive a later source-head change.
-  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL
+  -- A stale base may fork, but only within this file. The tree lock also
+  -- serializes prune, so the base cannot disappear before the insert.
+  IF p_base_version_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.drive_file_versions v
+     WHERE v.id = p_base_version_id AND v.file_node_id = p_file_node_id
+       AND v.space_id = v_space
+  ) THEN
+    RAISE EXCEPTION 'base version does not belong to this file' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"baseVersionId must belong to this file"}';
+  END IF;
+
+  -- Prefer an exact save to the requested ref. Pruning a former head
+  -- clears conflict_of. The automatic branch pins its fork point, which
+  -- identifies its original save even after the branch itself advances.
+  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL OR b.id IS NOT NULL
     INTO v_vid, v_auto_branch_id, v_conflict
     FROM drive_file_versions v
+    LEFT JOIN drive_file_branches b
+      ON b.id = v.branch_id AND b.auto_created AND b.created_by = p_user_id
+     AND b.space_id = v_space AND b.file_node_id = p_file_node_id
+     AND b.forked_from_version_id = v.parent_version_id
    WHERE v.space_id = v_space AND v.file_node_id = p_file_node_id
      AND v.author_user_id = p_user_id AND v.content_sha256 = p_content_sha256
      AND ((v.branch_id IS NOT DISTINCT FROM p_branch_id
            AND v.parent_version_id IS NOT DISTINCT FROM p_base_version_id)
-       OR (v.conflict_of IS NOT NULL AND EXISTS (
-             SELECT 1 FROM drive_file_branches b
-              WHERE b.id = v.branch_id AND b.auto_created
-                AND b.space_id = v_space AND b.file_node_id = p_file_node_id
-                AND b.created_by = p_user_id
-                AND b.forked_from_version_id = v.parent_version_id
-                AND b.conflict_source_branch_id IS NOT DISTINCT FROM p_branch_id
-                -- Older rows have no source marker. Only the historical
-                -- main-ref retry with an explicit parent can match them.
-                AND CASE WHEN b.conflict_base_omitted IS TRUE
-                         THEN p_base_version_id IS NULL
-                         ELSE v.parent_version_id = p_base_version_id END)))
+       OR (b.id IS NOT NULL
+           AND b.conflict_source_branch_id IS NOT DISTINCT FROM p_branch_id
+           -- Older rows have no source marker. Only the historical
+           -- main-ref retry with an explicit parent can match them.
+           AND CASE WHEN b.conflict_base_omitted IS TRUE
+                    THEN p_base_version_id IS NULL
+                    ELSE v.parent_version_id = p_base_version_id END))
    ORDER BY (v.branch_id IS NOT DISTINCT FROM p_branch_id) DESC, v.id
    LIMIT 1;
   IF FOUND THEN
@@ -183,6 +197,20 @@ BEGIN
                               p_user_id,fv.file_node_id,'download'))) THEN
     RAISE EXCEPTION 'manifest chunk not proven' USING ERRCODE='BZ144',
       HINT='{"type":"chunkNotProven","detail":"chunk not uploaded by you and not readable by you"}';
+  END IF;
+
+  -- Check every occurrence after proof so an unproven digest cannot be
+  -- used to probe registered lengths. Leave chunk locking to the trigger.
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_manifest) AS m(c)
+     WHERE NOT EXISTS (
+       SELECT 1 FROM public.drive_chunks ch
+        WHERE ch.scope_key = v_scope AND ch.sha256 = m.c->>'sha256'
+          AND ch.size_bytes = (m.c->>'size')::bigint
+     )
+  ) THEN
+    RAISE EXCEPTION 'manifest chunk size mismatch' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"chunk size must match the registered length"}';
   END IF;
 
   -- Upload-size policy + atomic quota charge (I-14; BZ148 → HTTP 413).
