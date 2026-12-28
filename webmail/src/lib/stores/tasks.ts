@@ -1,12 +1,52 @@
-import { writable } from 'svelte/store';
+import { derived, get, writable } from 'svelte/store';
 import { localeCode, t } from '$lib/i18n';
 import { taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
+import { mailLoginSignal } from '$lib/offline/mailLogin';
+import { personalPrimary } from '$lib/offline/personalSession';
+import { myDayPreview, myDayScope } from '$lib/tasks/myDayPreview';
 import type { Task, JmapSession } from '$lib/types/jmap';
+import { authenticated, authGeneration, authInitializing, impersonating, user } from './auth';
+import { jmapSession, sessionResolved } from './session';
 
 export const tasks = writable<Task[]>([]);
 export const viewMode = writable<'kanban' | 'list'>('kanban');
 export const searchText = writable<string>('');
 export const statusFilter = writable<string | null>(null);
+
+// Each publication replaces the owner, even if two logins reuse the same IDs.
+const owner = derived(
+	[authenticated, authInitializing, user, impersonating, authGeneration, sessionResolved, jmapSession],
+	([signedIn, checking, actor, acting, generation, resolved, session]) => {
+		if (!signedIn || checking || acting || !resolved || actor?.accountType !== 'member'
+			|| !Number.isSafeInteger(actor.userId) || !actor.userId || actor.userId < 1
+			|| !session || session.username !== actor.email) return null;
+		const scope = myDayScope(session, personalPrimary(session));
+		return scope && { scope, userId: actor.userId, generation, login: mailLoginSignal() };
+	}
+);
+type Preview = ReturnType<typeof myDayPreview>;
+const preview = writable<Preview>(null);
+owner.subscribe(() => preview.set(null));
+tasks.subscribe(() => preview.set(null));
+
+// Expire "Due today" at UTC midnight and recheck on every remount.
+export const myDaySnapshot = derived<typeof preview, Preview>(preview, (value, set) => {
+	const login = get(owner)?.login;
+	const now = Date.now();
+	const expires = value && Date.parse(value.planner.day + 'T00:00:00Z') + 86_400_000;
+	if (!login || login.aborted || !value || !expires || now < value.atMs || now >= expires) {
+		set(null);
+		return;
+	}
+	set(value);
+	const retire = () => preview.set(null);
+	const timer = setTimeout(retire, expires - now);
+	login.addEventListener('abort', retire, { once: true });
+	return () => {
+		clearTimeout(timer);
+		login.removeEventListener('abort', retire);
+	};
+}, null);
 
 export function isTaskAccessLoss(error: unknown): boolean {
 	if (!error || typeof error !== 'object') return false;
@@ -47,16 +87,24 @@ export async function fetchTasks(
 	isCurrent?: () => boolean,
 	acceptSession?: LoadTasksOptions['acceptSession']
 ): Promise<Task[]> {
-	if (isCurrent && !isCurrent()) return [];
+	const batch = await readTaskBatch(filter, isCurrent, acceptSession);
+	return !batch || (isCurrent && !isCurrent()) ? [] : batch.list;
+}
+
+async function readTaskBatch(
+	filter?: Record<string, unknown>,
+	isCurrent?: () => boolean,
+	acceptSession?: LoadTasksOptions['acceptSession']
+) {
+	if (isCurrent && !isCurrent()) return null;
 	const session = await loadSession();
-	if (isCurrent && !isCurrent()) return [];
+	if (isCurrent && !isCurrent()) return null;
 	if (acceptSession && !acceptSession(session)) throw new DOMException('Access changed', 'AbortError');
 	const f = filter || {};
 	const ids = await taskQuery(f, 500, { verify: true });
-	if (isCurrent && !isCurrent()) return [];
+	if (isCurrent && !isCurrent()) return null;
 	const list = ids.length > 0 ? await taskGet(ids, { verify: true }) : [];
-	if (isCurrent && !isCurrent()) return [];
-	return list;
+	return { session, ids, list };
 }
 
 export async function loadTasks(
@@ -70,10 +118,20 @@ export async function loadTasks(
 		!opts?.signal?.aborted &&
 		(opts?.isCurrent ? opts.isCurrent() : true);
 	if (!stillCurrent()) return false;
+	preview.set(null);
+	const reader = Object.keys(filter ?? {}).length === 0 ? get(owner) : null;
 	try {
-		const list = await fetchTasks(filter, stillCurrent, opts?.acceptSession);
-		if (!stillCurrent()) return false;
+		const batch = await readTaskBatch(filter, stillCurrent, opts?.acceptSession);
+		if (!batch || !stillCurrent()) return false;
+		const { list, ids, session } = batch;
+		const snapshot = reader && !reader.login.aborted && reader === get(owner)
+			? myDayPreview(reader.scope, myDayScope(session, personalPrimary(session)), Date.now(), ids, list)
+			: null;
 		tasks.set(list);
+		// Board subscribers may synchronously reset or replace the read.
+		if (snapshot && reader === get(owner) && seq === tasksLoadSeq && get(tasks) === list) {
+			preview.set(snapshot);
+		}
 		return true;
 	} catch (error) {
 		const current = stillCurrent();
@@ -89,6 +147,7 @@ export async function loadTasks(
 
 // A privacy or session reset can happen while discovery is in flight.
 async function writeTask(create: Record<string, Partial<Task>> | null, update: Record<string, Partial<Task>> | null, destroy: string[] | null) {
+	preview.set(null);
 	const revision = resetRevision;
 	await loadSession();
 	if (revision !== resetRevision) throw new DOMException('Task view retired', 'AbortError');

@@ -1316,9 +1316,25 @@ synthetic source status. The first action or explicit rollover on a later day
 in the supplied time zone carries open members forward in order. Foreign
 accounts and earlier days cannot change the snapshot.
 
-The model needs no cloud connection. Live server writes, UI and device
-persistence remain unwired. Outlook Classic and Microsoft To Do comparisons
-are pending. No Microsoft To Do sync is implemented or claimed.
+`/tasks/my-day-planner` shows read-only suggestions from the last unfiltered
+personal Tasks board read. The route makes no requests. Open Tasks and clear
+filters to refresh it. A verified empty batch shows no tasks. Missing, failed,
+partial or ambiguous reads leave the planner unavailable. A locked or revoked
+session hides the panel and moves focus back to the page heading.
+
+`stores/tasks.ts` binds that read to the current member, login, auth generation
+and discovery publication. Both sessions must agree on the JMAP endpoint,
+username and personal primary mailbox for Mail and Tasks. Replacing the owner
+or board invalidates the preview. It expires at UTC midnight. The pure
+`tasks/myDayPreview.ts` checks queried IDs and projects only task identity,
+status, title, priority and UTC deadlines. V020 mail references, descriptions
+and reminders stay out of the projection. Floating dates in the standalone
+panel retain their calendar day. Verify with `myDayPreview.test.ts`,
+`MyDayPlannerPanel.test.ts` and `my-day-planner-page.test.ts`.
+
+Plan writes and device persistence remain unwired. Outlook Classic and
+Microsoft To Do comparisons are pending. No Microsoft To Do sync is
+implemented or claimed.
 
 #### Microsoft To Do connector applicability (#1059)
 
