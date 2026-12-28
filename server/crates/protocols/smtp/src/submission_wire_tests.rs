@@ -84,7 +84,11 @@ async fn submission_message_id_binds_wire_blob_queue_and_all_mailbox_copies() {
         return;
     };
     let owner = db.connect().await.unwrap();
-    const CLEANUP: &str = include_str!("../oracle/submission-cleanup.sql");
+    const CLEANUP: &str = concat!(
+        "DELETE FROM public.admin_role_groups
+           WHERE domain_scope=9501001 AND name='smtp5-message-id-sharing';\n",
+        include_str!("../oracle/submission-cleanup.sql")
+    );
     owner.batch_execute(CLEANUP).await.unwrap();
     let outcome = std::panic::AssertUnwindSafe(exercise_submission(&db, &owner))
         .catch_unwind()
@@ -121,10 +125,33 @@ async fn exercise_submission(db: &Db, owner: &tokio_postgres::Client) {
                VALUES (9501022,9501011,'send_as',9501012),
                       (9501022,9501011,'send_on_behalf',9501012);
              INSERT INTO vacation_settings(mailbox_id,enabled,subject,body_text)
-               VALUES (9501022,true,'vacation','automatic');",
+               VALUES (9501022,true,'vacation','automatic');
+             WITH g AS (INSERT INTO admin_role_groups(name,permissions,domain_scope)
+               VALUES ('smtp5-message-id-sharing',ARRAY['sharing.manage'],9501001) RETURNING id)
+             INSERT INTO admin_role_assignments(user_id,role_group_id) SELECT 9501012,id FROM g;",
         )
         .await
         .unwrap();
+    // V035 disables shared Sent copies by default. Exercise both destinations
+    // for each delegation mode through the same worker policy as production.
+    let policy = serde_json::json!({
+        "policy": "both",
+        "messageCopyForSentAsEnabled": true,
+        "messageCopyForSendOnBehalfEnabled": true
+    })
+    .to_string();
+    let mut tx = server
+        .db
+        .begin_read_committed_write_bounded(Duration::from_secs(10))
+        .await
+        .unwrap();
+    tx.query(
+        "SELECT public.mail_delegation_policy_set(9501012,9501022,$1,'SMTP Message-ID copies')",
+        &[(&policy, Type::TEXT)],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     server
         .admit(
             &mut state,
