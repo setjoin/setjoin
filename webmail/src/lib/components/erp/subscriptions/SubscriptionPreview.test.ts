@@ -28,6 +28,11 @@ async function draftChange() {
 	expect(button('Change price')).toBeEnabled();
 }
 
+function expectNoPreview(container: Element) {
+	expect(container.childElementCount).toBe(0);
+	expect(container.textContent).toBe('');
+}
+
 function expectOriginalPreview() {
 	const live = screen.getByRole('status');
 	expect(live).toHaveTextContent('Active');
@@ -53,17 +58,17 @@ afterEach(() => {
 describe('SubscriptionPreview', () => {
 	it('stays absent by default and across missing or mismatched session scope', async () => {
 		const { container, rerender } = render(SubscriptionPreview, { scope, subscription });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 		await rerender({ enabled: true, scope: null });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 		await rerender({ scope: { ...scope, companyId: 'company-b' } });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 		await rerender({ scope: { ...scope, tenantId: 'tenant-b' } });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 		await rerender({ scope: { ...scope, identityId: 'user-b' } });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 		await rerender({ scope: { ...scope, identityId: '' }, subscription: { ...subscription, identityId: '' } });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 	});
 
 	it.each([
@@ -87,7 +92,7 @@ describe('SubscriptionPreview', () => {
 		for (const denied of [{ ...scope, identityId: 'user-b' }, { ...scope, canPreview: false }]) {
 			await draftChange();
 			await rerender({ scope: denied });
-			expect(container).toBeEmptyDOMElement();
+			expectNoPreview(container);
 			await rerender({ scope });
 			expectOriginalPreview();
 		}
@@ -119,11 +124,11 @@ describe('SubscriptionPreview', () => {
 		const { container, rerender } = render(SubscriptionPreview, {
 			scope, subscription: { ...identity, revoked: true }
 		});
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 		await rerender({ enabled: true, scope: { ...scope, canPreview: false } });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 		await rerender({ scope: { ...scope, identityId: 'user-b' } });
-		expect(container).toBeEmptyDOMElement();
+		expectNoPreview(container);
 	});
 
 	it('announces the lifecycle, advances dates and leaves cancellation terminal until reset', async () => {
