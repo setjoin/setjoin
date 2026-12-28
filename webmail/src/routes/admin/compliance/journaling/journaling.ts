@@ -36,7 +36,9 @@ export function validTarget(address: string): boolean {
 	)) return false;
 	if (/^(?:[0-9]+|0x[0-9a-f]*)$/i.test(labels[labels.length - 1])) return false;
 	try {
-		return new URL(`https://${domain}`).hostname === domain.toLowerCase();
+		// An IDNA dot forces URL parsers with an ASCII fast path to validate xn-- labels.
+		const canonical = new URL('https://' + domain.replace('.', '\u3002')).hostname;
+		return canonical === domain.toLowerCase();
 	} catch {
 		return false;
 	}
