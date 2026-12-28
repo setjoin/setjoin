@@ -16,25 +16,26 @@ is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED
 
 ## Exchange proxy lookup (#1554)
 
-The Stage B [lookup](src/proxy_address_lookup.rs) exposes
-`setjoin_smtp::smtp_proxy_lookup!(tenant_id, &rows)` for hosts that link
-[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses).
-Pass one authorized tenant's typed `Recipient` snapshot. Mixed tenants fail
-construction. Conflicting claims return `Ambiguous`. The lookup counts up to
-50,000 rows, 128 proxies per recipient and 200,000 proxies overall, including
-opaque values. Exceeding any bound returns `LimitExceeded`.
+Build the [lookup](src/proxy_address_lookup.rs) with
+`setjoin_smtp::smtp_proxy_lookup!(tenant_id, &rows)` and one authorized
+[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses)
+`Recipient` snapshot. Limits include opaque proxies and allow 50,000 rows,
+128 entries per owner and 200,000 total. Mixed tenants, duplicate owners and
+conflicting claims fail construction. SMTP aliases, current DNs, X500 history
+and IMCEAEX resolve to the owner's declared primary. Only `Ok(None)` is a miss.
 
-**Before calling `resolve(tenant_id, target)`, callers MUST check the recipient
-domain against the trusted session tenant's accepted domains.** The resolver
-ignores the IMCEAEX `@domain` when matching the decoded DN. A syntactically
-valid domain can belong to a different tenant.
+**Check accepted domains before raw `resolve` calls.** DN matching ignores
+the IMCEAEX domain. For bare RCPT use [ProxyRcptRouter](src/proxy_rcpt.rs).
+It checks the original domain before lookup and the primary before local
+delivery. Supply the live tenant, listener ID and generation. Advance the
+generation on directory or policy changes. Relay requires separate authority
+and verified transport for the original recipient.
 
-Use the trusted session tenant on every lookup. SMTP aliases, current DNs,
-historical X500 names and IMCEAEX replies return the current primary. Leading
-or trailing ASCII whitespace invalidates a target. An ambiguous slash-prefixed
-mailbox needs an explicit scheme. SIP and opaque schemes cannot route mail.
-Only `Ok(None)` means no match. Keep errors separate from unknown recipients.
-The adapter grants no relay rights and does not change listener routing.
+`Server::with_proxy_routing` opts a single-tenant listener into local delivery
+only. Tenant and recipient IDs must match the database domain and user.
+RCPT rewrites to a unique active primary without alias or catch-all fallback.
+DATA rechecks ownership, reducer subjects and the live binding before commit.
+The default listener retains its database lookup.
 
 ## Sessions
 

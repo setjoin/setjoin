@@ -1,7 +1,7 @@
 //! EX13-06. Bind one authorized directory snapshot to an SMTP lookup.
 //! A match supplies the current primary, never permission to relay or deliver.
-//! Resolution ignores the IMCEAEX `@domain`. Callers MUST check the recipient
-//! domain against the tenant's accepted domains before calling `resolve`.
+//! Use [`crate::proxy_rcpt::ProxyRcptRouter`] for inbound RCPT admission.
+#![forbid(unsafe_code)]
 
 use crate::inbound::loop_breaker::LoopBreaker;
 use std::collections::HashMap;
@@ -35,6 +35,7 @@ macro_rules! smtp_proxy_lookup {
                 let proxies = &row.proxy_addresses;
                 (
                     row.tenant_id,
+                    row.recipient_id,
                     proxies.primary_smtp(),
                     proxies
                         .entries()
@@ -47,10 +48,10 @@ macro_rules! smtp_proxy_lookup {
                     ::setjoin_directory_sync::proxy_addresses::LegacyExchangeDnResolver::build(rows)
                         .map_err(|error| $crate::smtp_proxy_lookup!(@build_error error))?;
                 Ok(move |tenant, target: &str| {
-                    match resolver.reply_address_for_x500(tenant, target) {
+                    match resolver.resolve(tenant, target) {
                         Ok(::setjoin_directory_sync::proxy_addresses::Resolution::Resolved(
-                            primary,
-                        )) => Ok(Some(primary)),
+                            owner,
+                        )) => Ok(Some(owner)),
                         Ok(::setjoin_directory_sync::proxy_addresses::Resolution::NotFound) => {
                             Ok(None)
                         }
@@ -58,9 +59,6 @@ macro_rules! smtp_proxy_lookup {
                         Ok(::setjoin_directory_sync::proxy_addresses::Resolution::Ambiguous) => {
                             Err($crate::proxy_address_lookup::LookupError::Ambiguous)
                         }
-                        Err(
-                            ::setjoin_directory_sync::proxy_addresses::ProxyError::MissingPrimarySmtp,
-                        ) => Err($crate::proxy_address_lookup::LookupError::MissingPrimary),
                         Err(_) => Err($crate::proxy_address_lookup::LookupError::InvalidTarget),
                     }
                 })
@@ -80,13 +78,20 @@ macro_rules! smtp_proxy_lookup {
     };
 }
 
-type Reply<'a> = Result<Option<&'a str>, LookupError>;
+type Owner = Result<Option<i64>, LookupError>;
 
 /// Construct with `smtp_proxy_lookup!(authenticated_tenant, &rows)`.
 pub struct ProxyAddressLookup<'a> {
-    tenant_id: i64,
-    smtp: HashMap<String, Option<&'a str>>,
-    reply: Box<dyn Fn(i64, &str) -> Reply<'a> + Send + Sync + 'a>,
+    pub(super) tenant_id: i64,
+    smtp: HashMap<String, i64>,
+    primaries: HashMap<i64, Option<&'a str>>,
+    reply: Box<dyn Fn(i64, &str) -> Owner + Send + Sync + 'a>,
+}
+
+fn encapsulated(value: &str) -> bool {
+    value
+        .get(.."IMCEAEX-".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case("IMCEAEX-"))
 }
 
 // Use the envelope's dot-atom and DNS-label checks without accepting an
@@ -107,12 +112,12 @@ impl<'a> ProxyAddressLookup<'a> {
     #[doc(hidden)]
     pub fn build<'p, I, F>(
         tenant_id: i64,
-        rows: impl ExactSizeIterator<Item = (i64, Option<&'a str>, I)>,
+        rows: impl ExactSizeIterator<Item = (i64, i64, Option<&'a str>, I)>,
         resolver: impl FnOnce() -> Result<F, LookupError>,
     ) -> Result<Self, LookupError>
     where
         I: ExactSizeIterator<Item = (&'p str, &'p str)>,
-        F: Fn(i64, &str) -> Reply<'a> + Send + Sync + 'a,
+        F: Fn(i64, &str) -> Owner + Send + Sync + 'a,
     {
         if tenant_id <= 0 {
             return Err(LookupError::InvalidTenant);
@@ -121,39 +126,51 @@ impl<'a> ProxyAddressLookup<'a> {
             return Err(LookupError::LimitExceeded);
         }
         let mut smtp = HashMap::new();
+        let mut primaries = HashMap::new();
         let mut remaining = MAX_TOTAL_PROXIES;
-        for (row, (owner, primary, entries)) in rows.enumerate() {
+        for (row, (tenant, owner, primary, entries)) in rows.enumerate() {
             if row >= MAX_ROWS {
                 return Err(LookupError::LimitExceeded);
             }
-            if owner != tenant_id {
+            if tenant != tenant_id {
                 return Err(LookupError::InvalidTenant);
+            }
+            if owner <= 0 || primaries.insert(owner, primary).is_some() {
+                return Err(LookupError::InvalidSnapshot);
             }
             if entries.len() > MAX_PROXIES_PER_USER {
                 return Err(LookupError::LimitExceeded);
             }
-            if primary.is_some_and(|value| !mailbox_valid(value)) {
-                return Err(LookupError::InvalidSnapshot);
-            }
+            let mut declared = None;
             for (index, (scheme, mailbox)) in entries.enumerate() {
                 if index >= MAX_PROXIES_PER_USER || remaining == 0 {
                     return Err(LookupError::LimitExceeded);
                 }
                 remaining -= 1;
                 if !matches!(scheme, "SMTP" | "smtp") {
+                    if scheme.eq_ignore_ascii_case("smtp") {
+                        return Err(LookupError::InvalidSnapshot);
+                    }
                     continue;
                 }
-                if !mailbox_valid(mailbox) {
+                if !mailbox_valid(mailbox) || encapsulated(mailbox) {
                     return Err(LookupError::InvalidSnapshot);
                 }
-                if smtp.insert(mailbox.to_ascii_lowercase(), primary).is_some() {
+                if scheme == "SMTP" && declared.replace(mailbox).is_some() {
                     return Err(LookupError::Ambiguous);
                 }
+                if smtp.insert(mailbox.to_ascii_lowercase(), owner).is_some() {
+                    return Err(LookupError::Ambiguous);
+                }
+            }
+            if declared != primary {
+                return Err(LookupError::InvalidSnapshot);
             }
         }
         Ok(Self {
             tenant_id,
             smtp,
+            primaries,
             reply: Box::new(resolver()?),
         })
     }
@@ -163,7 +180,28 @@ impl<'a> ProxyAddressLookup<'a> {
     /// recipient domain against the tenant's accepted domains before this call.
     /// Reserve IMCEAEX for the DN resolver. A malformed encapsulation or a
     /// missing primary must never fall through to ordinary alias delivery.
-    pub fn resolve(&self, tenant_id: i64, target: &str) -> Reply<'a> {
+    pub fn resolve(&self, tenant_id: i64, target: &str) -> Result<Option<&'a str>, LookupError> {
+        Ok(self
+            .resolve_owned(tenant_id, target)?
+            .map(|(_, primary)| primary))
+    }
+
+    pub(super) fn resolve_owned(
+        &self,
+        tenant_id: i64,
+        target: &str,
+    ) -> Result<Option<(i64, &'a str)>, LookupError> {
+        let Some(owner) = self.owner(tenant_id, target)? else {
+            return Ok(None);
+        };
+        match self.primaries.get(&owner) {
+            Some(Some(primary)) => Ok(Some((owner, *primary))),
+            Some(None) => Err(LookupError::MissingPrimary),
+            None => Err(LookupError::InvalidSnapshot),
+        }
+    }
+
+    fn owner(&self, tenant_id: i64, target: &str) -> Owner {
         if tenant_id != self.tenant_id {
             return Err(LookupError::InvalidTenant);
         }
@@ -186,7 +224,7 @@ impl<'a> ProxyAddressLookup<'a> {
                 {
                     return Err(LookupError::Ambiguous);
                 }
-                return self.smtp_match(target);
+                return Ok(self.smtp.get(&target.to_ascii_lowercase()).copied());
             }
             if target.len() > MAX_DN_BYTES {
                 return Err(LookupError::LimitExceeded);
@@ -194,7 +232,10 @@ impl<'a> ProxyAddressLookup<'a> {
             return (self.reply)(tenant_id, target);
         }
         let mailbox = match target.split_once(':') {
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("X500") => {
+            Some((scheme, dn)) if scheme.eq_ignore_ascii_case("X500") => {
+                if !dn.starts_with('/') {
+                    return Err(LookupError::InvalidTarget);
+                }
                 return (self.reply)(tenant_id, target);
             }
             Some((scheme, value)) if scheme.eq_ignore_ascii_case("smtp") => value,
@@ -204,25 +245,79 @@ impl<'a> ProxyAddressLookup<'a> {
         if mailbox.len() > MAX_SMTP_BYTES {
             return Err(LookupError::LimitExceeded);
         }
-        if mailbox
-            .get(.."IMCEAEX-".len())
-            .is_some_and(|s| s.eq_ignore_ascii_case("IMCEAEX-"))
-        {
+        if encapsulated(mailbox) {
+            rcpt_domain(mailbox)?;
             return (self.reply)(tenant_id, mailbox);
         }
         if !mailbox_valid(mailbox) {
             return Err(LookupError::InvalidTarget);
         }
-        self.smtp_match(mailbox)
+        Ok(self.smtp.get(&mailbox.to_ascii_lowercase()).copied())
     }
+}
 
-    fn smtp_match(&self, mailbox: &str) -> Reply<'a> {
-        match self.smtp.get(&mailbox.to_ascii_lowercase()) {
-            Some(Some(primary)) => Ok(Some(*primary)),
-            Some(None) => Err(LookupError::MissingPrimary),
-            None => Ok(None),
-        }
+/// Only a bare envelope mailbox can supply the routing domain. The directory
+/// codec validates the DN and its canonical escapes, including long local parts.
+pub(super) fn rcpt_domain(target: &str) -> Result<&str, LookupError> {
+    if target.len() > MAX_SMTP_BYTES {
+        return Err(LookupError::LimitExceeded);
     }
+    let (local, domain) = target.split_once('@').ok_or(LookupError::InvalidTarget)?;
+    if encapsulated(target) {
+        // Directory keys trim outer spaces. Do not admit a padded wire alias.
+        if !canonical_payload(local) || crate::accepted_domains::dns_name(domain) != Some(domain) {
+            return Err(LookupError::InvalidTarget);
+        }
+    } else if !mailbox_valid(target) {
+        return Err(LookupError::InvalidTarget);
+    } else if local.starts_with('/') && local.contains('=') {
+        return Err(LookupError::Ambiguous);
+    }
+    Ok(domain)
+}
+
+// Enforce wire spelling even before a permissive resolver. Only the Stage A
+// codec turns the payload into a DN or determines its directory key.
+fn canonical_payload(local: &str) -> bool {
+    let Some(payload) = local
+        .get("IMCEAEX-".len()..)
+        .and_then(|s| s.strip_prefix('_'))
+    else {
+        return false;
+    };
+    if payload.ends_with("+20") {
+        return false;
+    }
+    payload.split('_').all(|part| {
+        let Some((name, value)) = part.split_once('=') else {
+            return false;
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+        let literal = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'-');
+        let mut nonblank = false;
+        let mut bytes = value.bytes();
+        while let Some(byte) = bytes.next() {
+            if literal(byte) {
+                nonblank = true;
+                continue;
+            }
+            if byte != b'+' {
+                return false;
+            }
+            let mut hex = || bytes.next().and_then(|b| char::from(b).to_digit(16));
+            let (Some(high), Some(low)) = (hex(), hex()) else {
+                return false;
+            };
+            let escaped = (high * 16 + low) as u8;
+            if !(b' '..=b'~').contains(&escaped) || literal(escaped) || escaped == b'/' {
+                return false;
+            }
+            nonblank |= escaped != b' ';
+        }
+        nonblank
+    })
 }
 
 #[cfg(test)]
@@ -236,14 +331,14 @@ mod tests {
 
     // The host owns the codec. Check the exact tenant and bytes dispatched to
     // it, including the independent MS-OXCMAIL vector and a colon inside a DN.
-    fn replies(tenant: i64, target: &str) -> Reply<'static> {
+    fn replies(tenant: i64, target: &str) -> Owner {
         assert_eq!(tenant, 7);
         assert_eq!(target, target.trim_ascii());
         match target {
             CURRENT | OLD | "X500:/o=Old/ou=Group/cn=Ada +_" | "x500:/o=Old/ou=Group/cn=Ada +_" => {
-                Ok(Some(PRIMARY))
+                Ok(Some(11))
             }
-            _ if target.eq_ignore_ascii_case(ENCAPSULATED) => Ok(Some(PRIMARY)),
+            _ if target.eq_ignore_ascii_case(ENCAPSULATED) => Ok(Some(11)),
             "/o=New/cn=Unknown" => Ok(None),
             _ => Err(LookupError::InvalidTarget),
         }
@@ -260,7 +355,7 @@ mod tests {
         ];
         ProxyAddressLookup::build(
             7,
-            [(7, Some(PRIMARY), entries.into_iter())].into_iter(),
+            [(7, 11, Some(PRIMARY), entries.into_iter())].into_iter(),
             || Ok(replies),
         )
     }
@@ -298,7 +393,7 @@ mod tests {
     fn collisions_and_foreign_sessions_fail_closed() -> Result<(), LookupError> {
         let lookup = lookup()?;
         for tenant in [0, -1] {
-            let rows = [(tenant, Some(PRIMARY), [("SMTP", PRIMARY)].into_iter())];
+            let rows = [(tenant, 11, Some(PRIMARY), [("SMTP", PRIMARY)].into_iter())];
             assert_eq!(
                 ProxyAddressLookup::build(tenant, rows.into_iter(), || Ok(replies)).err(),
                 Some(LookupError::InvalidTenant)
@@ -310,15 +405,15 @@ mod tests {
         }
         for (tenant, error) in [(8, LookupError::InvalidTenant), (7, LookupError::Ambiguous)] {
             let rows = [
-                (7, Some(PRIMARY), [("SMTP", PRIMARY)].into_iter()),
-                (tenant, None, [("smtp", "ada@example.org")].into_iter()),
+                (7, 11, Some(PRIMARY), [("SMTP", PRIMARY)].into_iter()),
+                (tenant, 12, None, [("smtp", "ada@example.org")].into_iter()),
             ];
             assert_eq!(
                 ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies)).err(),
                 Some(error)
             );
         }
-        let rows = [(7, None, [("smtp", PRIMARY)].into_iter())];
+        let rows = [(7, 11, None, [("smtp", PRIMARY)].into_iter())];
         let alias_only = ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies))?;
         assert_eq!(
             alias_only.resolve(7, PRIMARY),
@@ -334,7 +429,12 @@ mod tests {
             (PRIMARY, "alias..other@example.org"),
             (PRIMARY, "alias@example"),
         ] {
-            let rows = [(7, Some(primary), [("smtp", alias)].into_iter())];
+            let rows = [(
+                7,
+                11,
+                Some(primary),
+                [("SMTP", primary), ("smtp", alias)].into_iter(),
+            )];
             assert_eq!(
                 ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies)).err(),
                 Some(LookupError::InvalidSnapshot)
@@ -343,14 +443,68 @@ mod tests {
     }
 
     #[test]
+    fn owner_and_declared_primary_must_match_the_typed_row() -> Result<(), LookupError> {
+        for owner in [0, -1, i64::MIN] {
+            let rows = [(7, owner, Some(PRIMARY), [("SMTP", PRIMARY)].into_iter())];
+            assert_eq!(
+                ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies)).err(),
+                Some(LookupError::InvalidSnapshot)
+            );
+        }
+        let rows = [
+            (7, 11, Some(PRIMARY), [("SMTP", PRIMARY)].into_iter()),
+            (7, 11, None, [("smtp", "other@example.org")].into_iter()),
+        ];
+        assert_eq!(
+            ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies)).err(),
+            Some(LookupError::InvalidSnapshot)
+        );
+        for (declared, scheme, value) in [
+            (None, "SMTP", PRIMARY),
+            (Some(PRIMARY), "smtp", PRIMARY),
+            (Some(PRIMARY), "SMTP", "other@example.org"),
+            (None, "Smtp", PRIMARY),
+            (None, "smtp", ENCAPSULATED),
+            (Some(ENCAPSULATED), "SMTP", ENCAPSULATED),
+        ] {
+            let rows = [(7, 11, declared, [(scheme, value)].into_iter())];
+            assert_eq!(
+                ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies)).err(),
+                Some(LookupError::InvalidSnapshot)
+            );
+        }
+        let entries = [("SMTP", PRIMARY), ("SMTP", "other@example.org")];
+        let rows = [(7, 11, Some(PRIMARY), entries.into_iter())];
+        assert_eq!(
+            ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies)).err(),
+            Some(LookupError::Ambiguous)
+        );
+        for owner in [-1, 0, 12] {
+            let rows = [(7, 11, Some(PRIMARY), [("SMTP", PRIMARY)].into_iter())];
+            let index = ProxyAddressLookup::build(7, rows.into_iter(), || {
+                Ok(move |_, _: &str| Ok(Some(owner)))
+            })?;
+            for target in [CURRENT, ENCAPSULATED] {
+                assert_eq!(index.resolve(7, target), Err(LookupError::InvalidSnapshot));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_mailbox_and_dn_byte_limits() -> Result<(), LookupError> {
         let label = "b".repeat(63);
         let mail = format!("{}@{label}.{label}.{}", "a".repeat(64), "c".repeat(61));
         let dn = format!("/cn={}", "a".repeat(1020));
         assert_eq!((mail.len(), dn.len()), (254, 1024));
-        let rows = [(7, Some(PRIMARY), [("smtp", mail.as_str())].into_iter())];
+        let rows = [(
+            7,
+            11,
+            Some(PRIMARY),
+            [("SMTP", PRIMARY), ("smtp", mail.as_str())].into_iter(),
+        )];
         let lookup =
-            ProxyAddressLookup::build(7, rows.into_iter(), || Ok(|_, _: &str| Ok(Some(PRIMARY))))?;
+            ProxyAddressLookup::build(7, rows.into_iter(), || Ok(|_, _: &str| Ok(Some(11))))?;
         for target in [&mail, &format!("smtp:{mail}"), &dn, &format!("X500:{dn}")] {
             assert_eq!(lookup.resolve(7, target)?, Some(PRIMARY));
             assert_eq!(
@@ -384,7 +538,12 @@ mod tests {
         let build = |rows: usize, per_row: usize, extra: usize| {
             let rows = (0..rows).map(|index| {
                 let count = if index == 0 { per_row + extra } else { per_row };
-                (7, None, Underreported(std::iter::repeat_n(entry, count)))
+                (
+                    7,
+                    index as i64 + 1,
+                    None,
+                    Underreported(std::iter::repeat_n(entry, count)),
+                )
             });
             ProxyAddressLookup::build(7, Underreported(rows), || Ok(replies)).err()
         };
@@ -401,12 +560,12 @@ mod tests {
 
     #[test]
     fn snapshot_limits_and_legacy_errors_are_not_misses() -> Result<(), LookupError> {
-        let rows = (0..MAX_ROWS + 1).map(|_| (7, None, std::iter::empty::<(&str, &str)>()));
+        let rows = (0..MAX_ROWS + 1).map(|_| (7, 11, None, std::iter::empty::<(&str, &str)>()));
         assert_eq!(
             ProxyAddressLookup::build(7, rows, || Ok(replies)).err(),
             Some(LookupError::LimitExceeded)
         );
-        let rows = [(7, None, [("X500", OLD)].into_iter())];
+        let rows = [(7, 11, None, [("X500", OLD)].into_iter())];
         let lookup = ProxyAddressLookup::build(7, rows.into_iter(), || {
             Ok(|_, _: &str| Err(LookupError::MissingPrimary))
         })?;
@@ -436,6 +595,8 @@ mod tests {
             "Ada@example.org\r\nRCPT TO:",
             "/o=New/cn=Ada\0",
             "X500:/o=New/cn=Ada\u{7f}",
+            "X500: /o=New/cn=Ada",
+            "IMCEAEX-_o=Old_cn=A+20@example.org",
             "IMCEAEX-_o=Old_cn=A+0D@example.org",
         ] {
             assert_eq!(lookup.resolve(7, target), Err(LookupError::InvalidTarget));
@@ -444,7 +605,7 @@ mod tests {
             assert_eq!(lookup.resolve(7, &target), Err(LookupError::LimitExceeded));
         }
         let excess = [("SIP", PRIMARY); MAX_PROXIES_PER_USER + 1];
-        let rows = [(7, None, excess.into_iter())];
+        let rows = [(7, 11, None, excess.into_iter())];
         assert_eq!(
             ProxyAddressLookup::build(7, rows.into_iter(), || Ok(replies)).err(),
             Some(LookupError::LimitExceeded)
