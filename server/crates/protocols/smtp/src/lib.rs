@@ -44,6 +44,7 @@ pub mod mta_sts_policy_guard;
 mod oauth;
 pub mod outbound;
 pub mod pipelining_sync_guard;
+pub mod proxy_address_lookup;
 pub mod queue_fairness_plan;
 pub mod rcpt_domain_relay_guard;
 pub mod rcpt_limit_window_guard;
