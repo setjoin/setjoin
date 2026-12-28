@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use crate::framing::{command, data, long_line, DataError, Line};
 use crate::mail_auth::relaxed_aligned;
 use crate::outbound::tlsrpt::{classify_tls_error, parse_tlsrpt_txt};
+use crate::proxy_address_lookup::{LookupError, ProxyAddressLookup};
 use crate::smime::{
     decode_enveloped_der, is_signed_message, parse_cert_pem, parse_decrypt_candidate,
 };
@@ -24,6 +25,45 @@ fn cfg() -> ProptestConfig {
 
 proptest! {
     #![proptest_config(cfg())]
+
+    #[test]
+    fn proxy_lookup_enforces_scope_and_target_boundaries(
+        target in prop_oneof![
+            any::<String>(),
+            "[ -~]{0,300}",
+            "/cn=[a-zA-Z]{1,1050}",
+            "(smtp:)?[aA]lias@example[.]org",
+        ],
+        local in "[a-zA-Z]{1,32}",
+    ) {
+        const PRIMARY: &str = "primary@example.org";
+        let entries = [("SMTP", PRIMARY), ("smtp", "alias@example.org")];
+        let rows = [(7, Some(PRIMARY), entries.into_iter())];
+        // Even a permissive DN resolver must never see padded or ambiguous targets.
+        let lookup = ProxyAddressLookup::build(7, rows.into_iter(), || {
+            Ok(|_, _: &str| Ok(Some(PRIMARY)))
+        })
+        .map_err(|_| TestCaseError::fail("valid proxy snapshot rejected"))?;
+        prop_assert_eq!(lookup.resolve(8, &target), Err(LookupError::InvalidTenant));
+        let result = lookup.resolve(7, &target);
+        if target.len() > 1024 + "X500:".len() {
+            prop_assert_eq!(result, Err(LookupError::LimitExceeded));
+        } else if target.is_empty()
+            || target.trim_ascii() != target
+            || !target.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            prop_assert_eq!(result, Err(LookupError::InvalidTarget));
+        } else if target.eq_ignore_ascii_case("alias@example.org")
+            || target.eq_ignore_ascii_case("smtp:alias@example.org")
+        {
+            prop_assert_eq!(result, Ok(Some(PRIMARY)));
+        }
+        let ambiguous = format!("/cn={local}@example.org");
+        prop_assert_eq!(lookup.resolve(7, &ambiguous), Err(LookupError::Ambiguous));
+        for padded in [format!(" {ambiguous}"), format!("{ambiguous} ")] {
+            prop_assert_eq!(lookup.resolve(7, &padded), Err(LookupError::InvalidTarget));
+        }
+    }
 
     #[test]
     fn esmtp_parameters_and_sasl_handle_arbitrary_text(text in ".{0,256}") {

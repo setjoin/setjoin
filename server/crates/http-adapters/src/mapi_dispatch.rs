@@ -3,13 +3,16 @@
 //! OAB and server-local checkpoints have separate admission and framing.
 #![forbid(unsafe_code)]
 
-use crate::{mapi_emsmdb_adapter as emsmdb, Body};
+use crate::{mapi_emsmdb_adapter as emsmdb, mapi_ics_sync_adapter as ics, Body};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{header, header::HeaderValue, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
-use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
-use setjoin_http_wire::{mapi_http as mapi, mapi_rop_codec as rop};
+use setjoin_contracts::{
+    authority::{AuthorityKey, ResourceScope},
+    ids::{ActorId, Generation},
+};
+use setjoin_http_wire::{mapi_http as mapi, mapi_ics_sync_state::SyncScope, mapi_rop_codec as rop};
 use tokio::sync::Mutex;
 
 pub use emsmdb::{DispatchError, Operation, Reply, Scope};
@@ -75,10 +78,11 @@ pub(crate) enum Endpoint {
 
 impl Endpoint {
     pub(crate) fn from_path(path: &str) -> Option<Self> {
-        let path = path.strip_suffix('/').unwrap_or(path);
-        if path.eq_ignore_ascii_case("/mapi/emsmdb") {
+        if path.eq_ignore_ascii_case("/mapi/emsmdb") || path.eq_ignore_ascii_case("/mapi/emsmdb/") {
             Some(Self::Mailbox)
-        } else if path.eq_ignore_ascii_case("/mapi/nspi") {
+        } else if path.eq_ignore_ascii_case("/mapi/nspi")
+            || path.eq_ignore_ascii_case("/mapi/nspi/")
+        {
             Some(Self::Directory)
         } else {
             None
@@ -104,19 +108,47 @@ impl Endpoint {
 /// A single transport's mailbox objects and independent NSPI binding.
 /// Keep the grant that opened the session, including its agent restriction.
 pub struct Session<'s> {
-    owner: HandleOwner,
-    inner: emsmdb::Session<'s>,
+    owner: HandleOwner<emsmdb::Session<'s>>,
+    scope: Scope<'s>,
+    impersonator: Option<ActorId>,
 }
 
 impl<'s> Session<'s> {
     pub fn new(principal: &MailboxPrincipal, scope: Scope<'s>) -> Result<Self, StatusCode> {
         Ok(Self {
-            inner: emsmdb::Session::new(principal, scope)?,
+            scope,
+            impersonator: principal.impersonator(),
             owner: HandleOwner {
                 authority: authority(principal),
                 grant: principal.agent_grant_id().map(str::to_owned),
+                handles: Some(emsmdb::Session::new(principal, scope)?),
             },
         })
+    }
+
+    /// Also called by the host when a live transport loses its grant.
+    pub fn revoke(&mut self) {
+        self.owner.handles = None;
+    }
+}
+
+impl Admission<'_, '_> {
+    fn validate(&mut self) -> bool {
+        if self.principal.generation() == Generation(0)
+            || self.current.generation == Generation(0)
+            || self.mailbox_dn.is_empty()
+            || self.session.scope != self.scope
+            || self.session.impersonator != self.principal.impersonator()
+            || self.principal.require_read().is_err()
+        {
+            self.session.revoke();
+            return false;
+        }
+        self.session.owner.admit(
+            authority(self.principal),
+            self.principal.agent_grant_id(),
+            self.current,
+        )
     }
 }
 
@@ -128,20 +160,89 @@ fn authority(principal: &MailboxPrincipal) -> AuthorityKey {
     }
 }
 
-struct HandleOwner {
+struct HandleOwner<T> {
     authority: AuthorityKey,
     grant: Option<String>,
+    handles: Option<T>,
 }
 
-impl HandleOwner {
-    fn permits(&self, principal: AuthorityKey, grant: Option<&str>, current: AuthorityKey) -> bool {
-        self.authority == principal
-            && self.grant.as_deref() == grant
-            && principal.check_current(current).is_ok()
+impl<T> HandleOwner<T> {
+    fn admit(
+        &mut self,
+        principal: AuthorityKey,
+        grant: Option<&str>,
+        current: AuthorityKey,
+    ) -> bool {
+        if self.authority != principal
+            || self.grant.as_deref() != grant
+            || principal.check_current(current).is_err()
+        {
+            self.handles = None;
+        }
+        self.handles.is_some()
     }
 }
 
+fn credential(request: &Request<Body>) -> Option<&HeaderValue> {
+    let mut credentials = request.headers().get_all(header::AUTHORIZATION).iter();
+    let value = credentials.next()?;
+    (credentials.next().is_none() && !value.is_empty() && value.len() <= mapi::MAX_HEADER_BYTES)
+        .then_some(value)
+}
+
 impl MapiDispatchService {
+    /// Server-local checkpoint POST, separate from EMSMDB ROP framing. The
+    /// host selects the authorized folder/configuration and retains the
+    /// session lock through the entire sync, including post-commit delivery
+    /// for uploads.
+    pub async fn dispatch_ics<'a, 's: 'a>(
+        &self,
+        request: Request<Body>,
+        authenticate: impl AsyncFnOnce(&HeaderValue) -> Option<(Admission<'a, 's>, ics::SyncBatch<'a>)>,
+        host: &mut impl ics::IcsHost,
+    ) -> Response<Body> {
+        if !self.enabled {
+            return refusal(StatusCode::NOT_FOUND);
+        }
+        let Some(value) = credential(&request) else {
+            return refusal(StatusCode::UNAUTHORIZED);
+        };
+        let Some((mut admission, batch)) = authenticate(value).await else {
+            return refusal(StatusCode::UNAUTHORIZED);
+        };
+        if !admission.validate() {
+            return refusal(StatusCode::FORBIDDEN);
+        }
+        let principal = admission.principal;
+        let upload = if batch.changes.is_empty() {
+            None
+        } else {
+            let Ok(capability) = principal.require_mutate() else {
+                return refusal(StatusCode::FORBIDDEN);
+            };
+            Some(ics::OstUpload {
+                capability,
+                changes: batch.changes,
+            })
+        };
+        let stream = ics::SyncStream {
+            scope: SyncScope {
+                tenant_id: admission.scope.context.tenant_id(),
+                mailbox_id: principal.mailbox().get(),
+                folder_id: batch.folder_id,
+            },
+            configuration_id: batch.configuration_id,
+            authority: admission.current,
+            impersonator: principal.impersonator(),
+            grant: principal.agent_grant_id(),
+        };
+        let result = ics::synchronize(request, stream, batch.limit, upload, host).await;
+        if matches!(result, Err(ics::Refusal::Revoked)) {
+            admission.session.revoke();
+        }
+        ics::local_response(result)
+    }
+
     /// Verify the single opaque Authorization field with the host's NTLM or
     /// Negotiate provider. Return None for any other scheme, failed handshake,
     /// or missing live credentials. Cookies and URI fields never reach it.
@@ -161,33 +262,25 @@ impl MapiDispatchService {
         else {
             return refusal(StatusCode::NOT_FOUND);
         };
-        let mut credentials = request.headers().get_all(header::AUTHORIZATION).iter();
-        let Some(credential) = credentials.next() else {
+        let Some(value) = credential(&request) else {
             return refusal(StatusCode::UNAUTHORIZED);
         };
-        if credentials.next().is_some()
-            || credential.is_empty()
-            || credential.len() > mapi::MAX_HEADER_BYTES
-        {
+        let Some(mut admission) = authenticate(value).await else {
             return refusal(StatusCode::UNAUTHORIZED);
+        };
+        if !admission.validate() {
+            return refusal(StatusCode::FORBIDDEN);
         }
-        let Some(Admission {
+        let Admission {
             principal,
-            current,
             mailbox_dn,
             scope,
             session,
-        }) = authenticate(credential).await
-        else {
-            return refusal(StatusCode::UNAUTHORIZED);
-        };
-        if mailbox_dn.is_empty()
-            || !session
-                .owner
-                .permits(authority(principal), principal.agent_grant_id(), current)
-        {
+            ..
+        } = admission;
+        let Some(handles) = session.owner.handles.as_mut() else {
             return refusal(StatusCode::FORBIDDEN);
-        }
+        };
 
         // The adapter checks read permission and the session's original
         // actor, impersonator, mailbox, generation, tenant, ABP and session ID
@@ -195,20 +288,26 @@ impl MapiDispatchService {
         let admission = emsmdb::Admission {
             principal,
             current: scope,
-            session: &mut session.inner,
+            session: handles,
         };
-        emsmdb::MapiEmsmdbAdapter { enabled: true }
-            .handle(
-                request,
-                Some(admission),
-                async move |principal, operation| {
-                    if !endpoint.permits(&operation, mailbox_dn) {
-                        return Err(DispatchError::Forbidden);
-                    }
-                    execute(principal, scope, operation).await
-                },
-            )
-            .await
+        let mut disconnected = false;
+        let response = emsmdb::MapiEmsmdbAdapter { enabled: true }
+            .handle(request, Some(admission), async |principal, operation| {
+                if !endpoint.permits(&operation, mailbox_dn) {
+                    return Err(DispatchError::Forbidden);
+                }
+                let reply = execute(principal, scope, operation).await?;
+                disconnected = matches!(
+                    reply,
+                    Reply::Mailbox(mapi::Response::Disconnect { error_code: 0 })
+                );
+                Ok(reply)
+            })
+            .await;
+        if disconnected && response.status().is_success() {
+            session.revoke();
+        }
+        response
     }
 }
 
@@ -244,34 +343,46 @@ fn refusal(status: StatusCode) -> Response<Body> {
 mod tests {
     use super::*;
     use http_body_util::Full;
-    use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+    use setjoin_contracts::ids::{InvalidId, MailboxId};
     use setjoin_http_wire::{mapi_nspi as nspi, mapi_rop};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     const STORE: &str = "/mapi/emsmdb/?MailboxId=other";
     const DIRECTORY: &str = "/mapi/nspi/";
     const DN: &str = "/o=Example/cn=Owner";
     const ENABLED: MapiDispatchService = MapiDispatchService { enabled: true };
 
-    fn unread(path: &str) -> Request<Body> {
-        Request::post(path)
-            .header("x-requesttype", "invalid")
-            .header("x-requesttype", "Connect")
-            .header(header::CONTENT_LENGTH, "invalid")
-            .body(
-                Full::new(Bytes::from_static(b"unread"))
-                    .map_frame(|_| -> hyper::body::Frame<Bytes> {
-                        panic!("polled before admission")
-                    })
-                    .map_err(|never| match never {})
-                    .boxed(),
-            )
-            .unwrap()
+    fn unread(path: &'static str) -> (Request<Body>, Arc<AtomicBool>) {
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let mut request: Request<Body> = Request::new(
+            Full::new(Bytes::from_static(b"unread"))
+                .map_frame(move |frame| {
+                    flag.store(true, Ordering::Relaxed);
+                    frame
+                })
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        *request.method_mut() = hyper::Method::POST;
+        *request.uri_mut() = hyper::Uri::from_static(path);
+        let headers = request.headers_mut();
+        headers.append("x-requesttype", HeaderValue::from_static("invalid"));
+        headers.append("x-requesttype", HeaderValue::from_static("Connect"));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("invalid"));
+        (request, polled)
     }
 
     async fn assert_refusal(reply: Response<Body>, status: StatusCode) {
         assert_eq!(reply.status(), status);
         let headers = reply.headers();
-        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("private, no-store"))
+        );
         assert!(!headers.contains_key(header::CONTENT_TYPE));
         let values = |name| {
             headers
@@ -300,23 +411,30 @@ mod tests {
             .into_body()
             .collect()
             .await
-            .unwrap()
-            .to_bytes()
-            .is_empty());
+            .is_ok_and(|body| body.to_bytes().is_empty()));
     }
 
     async fn reject_before_lookup(
         service: &MapiDispatchService,
-        request: Request<Body>,
+        (request, polled): (Request<Body>, Arc<AtomicBool>),
         status: StatusCode,
     ) {
+        let mut verified = false;
+        let mut executed = false;
         let reply = service
             .dispatch(
                 request,
-                async |_| panic!("unexpected credential lookup"),
-                async |_, _, _| panic!("unexpected backend call"),
+                async |_| {
+                    verified = true;
+                    None
+                },
+                async |_, _, _| {
+                    executed = true;
+                    Err(DispatchError::Forbidden)
+                },
             )
             .await;
+        assert!(!verified && !executed && !polled.load(Ordering::Relaxed));
         assert_refusal(reply, status).await;
     }
 
@@ -324,13 +442,14 @@ mod tests {
     async fn authentication_precedes_method_headers_and_body_on_both_endpoints() {
         for path in [STORE, DIRECTORY] {
             reject_before_lookup(&ENABLED, unread(path), StatusCode::UNAUTHORIZED).await;
-            let mut request = unread(path);
+            let (mut request, polled) = unread(path);
             *request.method_mut() = hyper::Method::GET;
             request.headers_mut().insert(
                 header::AUTHORIZATION,
                 HeaderValue::from_static("NTLM opaque"),
             );
             let mut verified = false;
+            let mut executed = false;
             let reply = ENABLED
                 .dispatch(
                     request,
@@ -339,10 +458,13 @@ mod tests {
                         verified = true;
                         None
                     },
-                    async |_, _, _| panic!("unexpected backend call"),
+                    async |_, _, _| {
+                        executed = true;
+                        Err(DispatchError::Forbidden)
+                    },
                 )
                 .await;
-            assert!(verified);
+            assert!(verified && !executed && !polled.load(Ordering::Relaxed));
             assert_refusal(reply, StatusCode::UNAUTHORIZED).await;
         }
     }
@@ -351,7 +473,7 @@ mod tests {
     async fn cookie_only_and_ambiguous_credentials_cannot_resolve_a_session() {
         for path in [STORE, DIRECTORY] {
             for credentials in [vec![], vec![""], vec!["NTLM a", "Negotiate b"]] {
-                let mut request = unread(path);
+                let (mut request, polled) = unread(path);
                 let headers = request.headers_mut();
                 headers.insert(
                     header::COOKIE,
@@ -361,7 +483,7 @@ mod tests {
                 for credential in credentials {
                     headers.append(header::AUTHORIZATION, HeaderValue::from_static(credential));
                 }
-                reject_before_lookup(&ENABLED, request, StatusCode::UNAUTHORIZED).await;
+                reject_before_lookup(&ENABLED, (request, polled), StatusCode::UNAUTHORIZED).await;
             }
         }
     }
@@ -387,27 +509,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_rejects_other_mailboxes_actors_grants_and_revoked_generations() {
+    async fn revocation_permanently_evicts_handles() -> Result<(), InvalidId> {
         let owner = AuthorityKey {
-            actor: ActorId::new(7).unwrap(),
-            scope: ResourceScope::Mailbox(MailboxId::new(9).unwrap()),
+            actor: ActorId::new(7)?,
+            scope: ResourceScope::Mailbox(MailboxId::new(9)?),
             generation: Generation(5),
         };
-        let handle = HandleOwner {
+        let open = || HandleOwner {
             authority: owner,
             grant: Some("grant-a".into()),
+            handles: Some(42),
         };
         let grant = Some("grant-a");
-        assert!(handle.permits(owner, grant, owner));
-        assert!(!handle.permits(owner, None, owner));
-        assert!(!handle.permits(owner, Some("grant-b"), owner));
+        assert!(open().admit(owner, grant, owner));
+        assert!(!open().admit(owner, None, owner));
+        assert!(!open().admit(owner, Some("grant-b"), owner));
         for current in [
             AuthorityKey {
-                scope: ResourceScope::Mailbox(MailboxId::new(10).unwrap()),
+                scope: ResourceScope::Mailbox(MailboxId::new(10)?),
                 ..owner
             },
             AuthorityKey {
-                actor: ActorId::new(8).unwrap(),
+                actor: ActorId::new(8)?,
                 ..owner
             },
             AuthorityKey {
@@ -421,19 +544,25 @@ mod tests {
         ] {
             // Both a fresh principal reusing a foreign handle and a
             // stale principal paired with a newer live lookup must fail.
-            assert!(!handle.permits(current, grant, current));
-            assert!(!handle.permits(owner, grant, current));
+            assert!(!open().admit(current, grant, current));
+            let mut handle = open();
+            assert!(!handle.admit(owner, grant, current));
+            assert!(handle.handles.is_none());
+            assert!(!handle.admit(owner, grant, owner));
         }
         assert_refusal(refusal(StatusCode::FORBIDDEN), StatusCode::FORBIDDEN).await;
+        Ok(())
     }
 
     #[test]
-    fn connect_and_disconnect_are_mailbox_only_and_ignore_query_identity() {
-        let request = unread(STORE);
-        let store = Endpoint::from_path(request.uri().path()).unwrap();
+    fn connect_and_disconnect_are_mailbox_only_and_ignore_query_identity() -> Result<(), mapi::Error>
+    {
+        let (request, _) = unread(STORE);
+        let store = Endpoint::Mailbox;
+        assert_eq!(Endpoint::from_path(request.uri().path()), Some(store));
         let mut body = DN.as_bytes().to_vec();
         body.extend([0; 21]);
-        let connect = mapi::parse_request(mapi::RequestType::Connect, &body).unwrap();
+        let connect = mapi::parse_request(mapi::RequestType::Connect, &body)?;
         let operation = Operation::Connect(connect.body);
         assert!(store.permits(&operation, DN));
         assert!(!store.permits(&operation, "/o=Example/cn=Other"));
@@ -441,11 +570,13 @@ mod tests {
         assert!(!store.permits(&Operation::NextPatch, DN));
         assert!(!Endpoint::Directory.permits(&operation, DN));
         assert!(!Endpoint::Directory.permits(&Operation::Disconnect, DN));
+        Ok(())
     }
 
     #[test]
-    fn execute_checks_all_logon_targets_before_dispatch() {
-        let store = Endpoint::from_path("/MAPI/EMSMDB").unwrap();
+    fn execute_checks_all_logon_targets_before_dispatch() -> Result<(), rop::Error> {
+        let store = Endpoint::Mailbox;
+        assert_eq!(Endpoint::from_path("/MAPI/EMSMDB"), Some(store));
         let logon = |id, essdn| rop::Request::Logon {
             logon_id: id,
             output_handle_index: id,
@@ -455,8 +586,8 @@ mod tests {
             essdn,
         };
         for (target, allowed) in [(None, true), (Some(DN), true), (Some("/o=Other"), false)] {
-            let bytes = rop::encode_requests(&[logon(0, Some(DN)), logon(1, target)]).unwrap();
-            let requests = rop::decode_requests(&bytes).unwrap();
+            let bytes = rop::encode_requests(&[logon(0, Some(DN)), logon(1, target)])?;
+            let requests = rop::decode_requests(&bytes)?;
             let operation = Operation::Execute {
                 flags: 0,
                 requests: &requests,
@@ -466,24 +597,25 @@ mod tests {
             assert_eq!(store.permits(&operation, DN), allowed);
             assert!(!Endpoint::Directory.permits(&operation, DN));
         }
+        Ok(())
     }
 
     #[test]
-    fn nspi_routes_only_directory_operations_under_the_bound_session() {
-        let directory = Endpoint::from_path(DIRECTORY).unwrap();
-        let owner = nspi::SessionContext::new(1, "staff", [1; 16]).unwrap();
-        let other = nspi::SessionContext::new(1, "staff", [2; 16]).unwrap();
+    fn nspi_routes_only_directory_operations_under_the_bound_session() -> Result<(), nspi::Error> {
+        let directory = Endpoint::Directory;
+        assert_eq!(Endpoint::from_path(DIRECTORY), Some(directory));
+        let owner = nspi::SessionContext::new(1, "staff", [1; 16])?;
+        let other = nspi::SessionContext::new(1, "staff", [2; 16])?;
         let mut handle = nspi::SessionHandle::new(owner);
         assert!(matches!(
             handle.parse_request(other, nspi::RequestType::Bind, &[0; 9]),
             Err(nspi::Error::InvalidSession)
         ));
-        let bind = handle
-            .parse_request(owner, nspi::RequestType::Bind, &[0; 9])
-            .unwrap();
+        let bind = handle.parse_request(owner, nspi::RequestType::Bind, &[0; 9])?;
         let operation = Operation::Directory(bind.body);
         assert!(directory.permits(&operation, DN));
         assert!(!Endpoint::Mailbox.permits(&operation, DN));
         assert!(!directory.permits(&Operation::NextPatch, DN));
+        Ok(())
     }
 }
