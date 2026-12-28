@@ -1,0 +1,201 @@
+<svelte:options runes={true} />
+
+<script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
+	import { Badge, Button, Card, Input } from '$lib/components/ui';
+	import { locale, localeCode } from '$lib/i18n';
+	import { copy } from './copy';
+	import {
+		hasRateLists, nextState, transitionPeriod, utcInstant, validateFxRates, validateTransition, validPeriod
+	} from './validator';
+	import type { AuditEntry, FiscalPeriod, FxSnapshot } from './validator';
+
+	interface Props {
+		enabled?: boolean;
+		period?: FiscalPeriod;
+		actorId?: string;
+		canReopen?: boolean;
+		fx?: FxSnapshot;
+	}
+
+	let { enabled = false, period, actorId = '', canReopen = false, fx }: Props = $props();
+
+	const labels = $derived(copy[$locale]);
+	const formats = $derived.by(() => {
+		void $locale;
+		return {
+			day: new Intl.DateTimeFormat(localeCode(), { timeZone: 'UTC', dateStyle: 'medium' }),
+			instant: new Intl.DateTimeFormat(localeCode(), {
+				timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'medium', hourCycle: 'h23'
+			})
+		};
+	});
+
+	// A different period, actor or feature gate starts a fresh local preview.
+	// Quote refreshes and language switches preserve the current workflow.
+	let preview = $derived.by(() => {
+		if (enabled !== true || !validPeriod(period)) return null;
+		const history: readonly AuditEntry[] = [];
+		return { period: { ...period }, actorId, history };
+	});
+	let reason = $derived(preview?.period.state === 'closed' && canReopen === true ? '' : undefined);
+	const change = $derived(preview && {
+		enabled, period: preview.period, to: nextState[preview.period.state],
+		actorId: preview.actorId, canReopen, reason, fx
+	});
+	const blocker = $derived(change && validateTransition(change));
+	const fxIssue = $derived(preview && validateFxRates(fx));
+
+	function advance() {
+		if (!preview || !change) return;
+		const result = transitionPeriod({ ...change, at: new SvelteDate().toISOString() });
+		if (!result.ok) return;
+		preview = {
+			period: result.period,
+			actorId: preview.actorId,
+			history: [...preview.history, result.audit]
+		};
+	}
+</script>
+
+<section lang={$locale} aria-label={labels.title}>
+	<Card title={labels.title}>
+		<div class="stack">
+			{#if preview}
+				{@const current = preview.period}
+				<div class="row">
+					<strong>{current.id}</strong>
+					<span>
+						<time datetime={current.start}>{formats.day.format(Date.parse(current.start))}</time>
+						–
+						<time datetime={current.end}>{formats.day.format(Date.parse(current.end))}</time>
+						UTC
+					</span>
+				</div>
+				<p>{labels.preview}</p>
+			{/if}
+
+			<div class="row" role="status" aria-live="polite" aria-atomic="true">
+				{#if preview}
+					{@const state = preview.period.state}
+					<Badge
+						dot
+						variant={state === 'open' ? 'success' : state === 'closing' ? 'warning' : 'info'}
+						label={labels.state[state]}
+					/>
+					{#if blocker && blocker.code !== fxIssue?.code}
+						<span>{labels[blocker.code]}</span>
+					{/if}
+					{#if fxIssue}
+						<span class="warning">
+							{#if fxIssue.currency}<strong>{fxIssue.currency}</strong> · {/if}
+							{labels[fxIssue.code]}
+						</span>
+					{:else}
+						<span>{labels.validRates}</span>
+					{/if}
+				{:else}
+					{enabled === true ? labels.invalidPeriod : labels.disabled}
+				{/if}
+			</div>
+
+			{#if preview}
+				{#if hasRateLists(fx) && Number.isFinite(utcInstant(fx.asOf))}
+					<div class="details">
+						<h3>{labels.rates} · {fx.baseCurrency}</h3>
+						<p>
+							{labels.valuation}
+							<time datetime={fx.asOf}>{formats.instant.format(utcInstant(fx.asOf))} UTC</time>
+						</p>
+						{#if fx.rates.length}
+							<ul>
+								{#each fx.rates as quote, index (index)}
+									{#if quote}
+										<li class="row">
+											<strong>1 {quote.currency} = {quote.rate} {fx.baseCurrency}</strong>
+											{#if Number.isFinite(utcInstant(quote.quotedAt))}
+												<time datetime={quote.quotedAt}>
+													{formats.instant.format(utcInstant(quote.quotedAt))} UTC
+												</time>
+											{/if}
+										</li>
+									{/if}
+								{/each}
+							</ul>
+						{/if}
+					</div>
+				{/if}
+
+				{#if reason !== undefined}
+					<Input label={labels.reason} required bind:value={reason} />
+				{/if}
+				<div class="row">
+					<Button disabled={blocker !== null} onclick={advance}>
+						{labels.action[preview.period.state]}
+					</Button>
+				</div>
+
+				{#if preview.history.length}
+					<div class="details">
+						<h3>{labels.history}</h3>
+						<ol aria-label={labels.history}>
+							{#each preview.history as entry (entry)}
+								<li>
+									<div class="row">
+										<strong>{labels.state[entry.from]} → {labels.state[entry.to]}</strong>
+										<span>{entry.actorId}</span>
+										<time datetime={entry.at}>{formats.instant.format(utcInstant(entry.at))} UTC</time>
+									</div>
+									{#if entry.reason}<p>{entry.reason}</p>{/if}
+								</li>
+							{/each}
+						</ol>
+					</div>
+				{/if}
+			{/if}
+		</div>
+	</Card>
+</section>
+
+<style>
+	.stack, .details, ul, ol {
+		display: grid;
+		gap: var(--space-2);
+	}
+
+	.stack {
+		gap: var(--space-4);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		overflow-wrap: anywhere;
+	}
+
+	.row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-2) var(--space-3);
+	}
+
+	h3, p, ul, ol {
+		margin: 0;
+	}
+
+	h3 {
+		font-size: var(--text-md);
+	}
+
+	ul, ol {
+		padding: 0;
+		list-style: none;
+		font-variant-numeric: tabular-nums;
+	}
+
+	p, time {
+		color: var(--text-secondary);
+	}
+
+	.warning {
+		color: var(--warning-fg);
+	}
+</style>

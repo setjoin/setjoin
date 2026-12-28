@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import { canPost, transitionPeriod, validateFxRates, validPeriod } from './validator';
+import type { FiscalPeriod, FxRate, FxSnapshot, Transition } from './validator';
+
+const period: FiscalPeriod = Object.freeze({
+	id: 'FY24-02', start: '2024-02-01', end: '2024-02-29', state: 'open'
+});
+const asOf = '2024-03-01T00:00:00.000Z';
+const euro: FxRate = { currency: 'EUR', rate: '1.0840', quotedAt: '2024-02-29T23:00:00Z' };
+const yen: FxRate = { currency: 'JPY', rate: 0.0067, quotedAt: asOf };
+const fx: FxSnapshot = {
+	baseCurrency: 'USD', requiredCurrencies: ['USD', 'EUR', 'JPY'],
+	rates: [euro, yen], asOf, maxAgeMs: 3_600_000
+};
+const change: Transition = {
+	enabled: true, period, to: 'closing', actorId: 'reviewer', at: asOf, fx
+};
+const reopen: Transition = {
+	...change, period: { ...period, state: 'closed' }, to: 'open',
+	canReopen: true, reason: '  Correct accrual  '
+};
+
+describe('UTC posting boundaries', () => {
+	it('includes the entire last UTC day and excludes adjacent instants', () => {
+		expect(canPost(period, '2024-01-31T23:59:59.999Z', true)).toBe(false);
+		expect(canPost(period, '2024-02-01T00:00:00Z', true)).toBe(true);
+		expect(canPost(period, '2024-02-29T23:59:59.999Z', true)).toBe(true);
+		expect(canPost(period, asOf, true)).toBe(false);
+		expect(canPost({ ...period, start: period.end }, euro.quotedAt, true)).toBe(true);
+	});
+
+	it('requires explicit enablement and an open period', () => {
+		expect(canPost(period, euro.quotedAt)).toBe(false);
+		expect(canPost({ ...period, state: 'closing' }, euro.quotedAt, true)).toBe(false);
+		expect(canPost(reopen.period, euro.quotedAt, true)).toBe(false);
+	});
+
+	it.each(['2024-02-30', '2023-02-29', '2024-2-1', '2024-02-01T00:00:00Z', '0000-01-01'])(
+		'rejects invalid calendar boundary %s', (end) => {
+			expect(validPeriod({ ...period, start: end, end })).toBe(false);
+		}
+	);
+
+	it.each(['2024-02-12', '2024-02-12T10:00:00', '2024-02-12T24:00:00Z', '2024-02-12T10:00:00+01:00'])(
+		'rejects noncanonical posting instant %s', (value) => {
+			expect(canPost(period, value, true)).toBe(false);
+		}
+	);
+});
+
+describe('period transitions and audit', () => {
+	it('fails closed without enablement and rejects a reversed range', () => {
+		expect(transitionPeriod({ ...change, enabled: undefined })).toEqual({
+			ok: false, issue: { code: 'disabled' }
+		});
+		expect(transitionPeriod({ ...change, period: { ...period, start: '2024-03-01' } })).toEqual({
+			ok: false, issue: { code: 'invalidPeriod' }
+		});
+	});
+
+	it('advances through closing and closed without mutating the input', () => {
+		const start = transitionPeriod(change);
+		expect(start.ok).toBe(true);
+		if (!start.ok) throw new Error(start.issue.code);
+		expect(start.period.state).toBe('closing');
+		expect(start.audit).toMatchObject({ from: 'open', to: 'closing', reason: null });
+		expect(period.state).toBe('open');
+		expect(transitionPeriod({ ...change, period: start.period, to: 'closed' })).toMatchObject({
+			ok: true, period: { state: 'closed' }, audit: { from: 'closing', to: 'closed' }
+		});
+	});
+
+	it('rejects skipped, backward and repeated transitions even with reopening permission', () => {
+		for (const state of ['open', 'closing', 'closed'] as const) {
+			const illegal = {
+				open: ['open', 'closed'], closing: ['open', 'closing'], closed: ['closing', 'closed']
+			} as const;
+			for (const to of illegal[state]) {
+				expect(transitionPeriod({ ...reopen, period: { ...period, state }, to })).toEqual({
+					ok: false, issue: { code: 'invalidTransition' }
+				});
+			}
+		}
+	});
+
+	it('blocks final close if one required rate is stale', () => {
+		expect(transitionPeriod({
+			...change, period: { ...period, state: 'closing' }, to: 'closed', fx: { ...fx, maxAgeMs: 1 }
+		})).toEqual({ ok: false, issue: { code: 'staleRate', currency: 'EUR' } });
+	});
+
+	it.each([
+		{ patch: { canReopen: undefined }, code: 'reopenDenied' },
+		{ patch: { canReopen: false }, code: 'reopenDenied' },
+		{ patch: { reason: undefined }, code: 'reasonRequired' },
+		{ patch: { reason: '   ' }, code: 'reasonRequired' },
+		{ patch: { actorId: ' ' }, code: 'missingActor' },
+		{ patch: { at: '2024-02-30T12:00:00Z' }, code: 'invalidAuditTime' }
+	])('leaves the closed period untouched on $code', ({ patch, code }) => {
+		expect(transitionPeriod({ ...reopen, ...patch })).toEqual({ ok: false, issue: { code } });
+		expect(reopen.period.state).toBe('closed');
+	});
+
+	it('returns reopening and the immutable audit entry together', () => {
+		const result = transitionPeriod(reopen);
+		expect(result).toEqual({
+			ok: true, period,
+			audit: {
+				periodId: period.id, from: 'closed', to: 'open', actorId: 'reviewer',
+				at: asOf, reason: 'Correct accrual'
+			}
+		});
+		if (!result.ok) throw new Error(result.issue.code);
+		expect(Object.isFrozen(result.audit)).toBe(true);
+	});
+});
+
+describe('multi-currency FX snapshot', () => {
+	it('accepts a quote exactly at the age limit and a simultaneous quote', () => {
+		expect(validateFxRates(fx)).toBeNull();
+		expect(validateFxRates({ ...fx, maxAgeMs: 0, requiredCurrencies: ['JPY'], rates: [yen] })).toBeNull();
+		expect(validateFxRates({ ...fx, requiredCurrencies: ['USD'], rates: [] })).toBeNull();
+	});
+
+	it.each([0, -1, NaN, Infinity, -Infinity, '', '0.000', '-1', '1e2', '0x10', ' 1 ', '1,2', '1.2x', '9'.repeat(310)])(
+		'rejects invalid rate %s in the second quote', (rate) => {
+			expect(validateFxRates({ ...fx, rates: [euro, { ...yen, rate }] })).toEqual({
+				code: 'invalidRate', currency: 'JPY'
+			});
+		}
+	);
+
+	it('distinguishes a stale quote from a future quote by one millisecond', () => {
+		expect(validateFxRates({ ...fx, maxAgeMs: fx.maxAgeMs - 1 })).toEqual({
+			code: 'staleRate', currency: 'EUR'
+		});
+		expect(validateFxRates({
+			...fx, rates: [euro, { ...yen, quotedAt: '2024-03-01T00:00:00.001Z' }]
+		})).toEqual({ code: 'futureRate', currency: 'JPY' });
+	});
+
+	it.each([-1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid age %s', (maxAgeMs) => {
+		expect(validateFxRates({ ...fx, maxAgeMs })).toEqual({ code: 'invalidSnapshot' });
+	});
+
+	it('rejects malformed valuation and quote timestamps', () => {
+		expect(validateFxRates()).toEqual({ code: 'invalidSnapshot' });
+		expect(validateFxRates({ ...fx, asOf: '2024-03-01T00:00:00' })).toEqual({ code: 'invalidSnapshot' });
+		expect(validateFxRates({ ...fx, rates: [{ ...euro, quotedAt: '2024-02-30T00:00:00Z' }] }))
+			.toEqual({ code: 'invalidQuoteTime', currency: 'EUR' });
+	});
+
+	it('requires unambiguous coverage without base currency quotes', () => {
+		expect(validateFxRates({ ...fx, rates: [yen] })).toEqual({ code: 'missingRate', currency: 'EUR' });
+		expect(validateFxRates({ ...fx, rates: [yen, yen] })).toEqual({ code: 'duplicateRate', currency: 'JPY' });
+		expect(validateFxRates({ ...fx, baseCurrency: 'EUR' })).toEqual({ code: 'invalidCurrency' });
+		expect(validateFxRates({ ...fx, requiredCurrencies: ['eur'] })).toEqual({ code: 'invalidCurrency' });
+	});
+});
