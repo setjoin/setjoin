@@ -75,6 +75,20 @@ calls `S3Store::legal_hold_with_retries` for `PutObjectLegalHold`. With uploads
 disabled, the response still counts distinct attachment objects. F16 also
 covers `PutObjectRetention` (#301 and #419).
 
+## Recoverable Items hold and quota audit (#1568, #1003)
+
+[`hold_quota_audit`](src/hold_quota_audit.rs) compares two complete server
+snapshots against the authorized tenant, mailbox generation and version.
+Litigation Hold, matching In-Place Hold, WORM and Delete-Protected Version
+each veto purge. Checked folder and reservation totals drive inclusive
+warning, prohibit-send and prohibit-send-and-receive thresholds. Ties use
+the strictest limit. Invalid evidence blocks purge.
+
+The in-memory result records each protection change, newly reached threshold
+and refused purge using fixed categories only. The caller rechecks authority
+and evidence under lock and persists audit in the authorized scope. Eligibility
+clears only this check. No live purge or hold mutation runs here.
+
 ## Search results and jobs
 
 `GET /admin/ediscovery/{id}` uses `mail.export`. Results are nullable and

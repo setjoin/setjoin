@@ -15,6 +15,7 @@ pub mod drive_workers;
 pub mod guest_mail;
 pub mod guest_worker;
 pub mod health_alerts;
+pub mod journaling_worker;
 pub mod mail_workers;
 pub mod mdm_notify;
 pub mod meet_worker;

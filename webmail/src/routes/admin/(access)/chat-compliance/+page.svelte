@@ -592,6 +592,7 @@
 		gap: var(--space-2);
 	}
 	.cc-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: var(--space-0-5); }
+
 	@media (forced-colors: active) {
 		.cc-scroll:focus-visible { outline-color: Highlight; }
 	}
