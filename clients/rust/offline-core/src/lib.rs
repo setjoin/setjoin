@@ -7,6 +7,7 @@ pub mod cipher;
 pub mod conflict;
 pub mod diagnostics;
 pub mod drive;
+pub mod exchange_sync_watermark;
 pub mod migrations;
 pub mod multi_space;
 pub mod offline_edit;
@@ -169,13 +170,13 @@ impl OfflineCore {
             | AuthAction::Update { table_name, .. }
             | AuthAction::Delete { table_name } => {
                 let name = table_name.to_ascii_lowercase();
-                // A01/A02 owner-scoped cache, draft, outbox, and admission/license
-                // state are reachable only through the native fixed-SQL A01/A02
-                // APIs (which enforce owner/account/lock/license/send-right gates).
+                // Owner-scoped caches, queues, checkpoints and admission state
+                // are reachable only through the native fixed-SQL APIs.
                 // Renderer SQL must not bypass those gates directly.
                 if name.starts_with("oc_attachment")
                     || name.starts_with("a01_")
                     || name.starts_with("a02_")
+                    || name == "exchange_sync"
                     || name == "mail_owners"
                 {
                     Authorization::Deny
