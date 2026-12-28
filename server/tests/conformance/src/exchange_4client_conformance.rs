@@ -240,14 +240,13 @@ fn check_run(run: &Value, pins: Pins<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn revocation(obs: &Value) -> Result<bool, Error> {
+fn revocation<'a>(obs: &'a Value, probe_refs: &mut BTreeSet<&'a str>) -> Result<bool, Error> {
     fields(obs, &["ad_disabled", "client_observed", "protocol_probes"])?;
     let rows = obs["protocol_probes"].as_array().ok_or(Error::Schema)?;
     if obs["ad_disabled"] != true || rows.len() != PROTOCOLS.len() {
         return Err(Error::Observation);
     }
     let mut remaining = BTreeSet::from(PROTOCOLS);
-    let mut references = BTreeSet::new();
     for row in rows {
         fields(
             row,
@@ -262,7 +261,7 @@ fn revocation(obs: &Value) -> Result<bool, Error> {
         let reference = string(&row["probe_ref"])?;
         fingerprint(reference)?;
         if !remaining.remove(string(&row["protocol"])?)
-            || !references.insert(reference)
+            || !probe_refs.insert(reference)
             || row["before_allowed"] != true
             || !matches!(row["status"].as_u64(), Some(401 | 403))
             || row["stale_session_leak"] != false
@@ -320,7 +319,12 @@ fn migration(obs: &Value, run_id: &Value) -> Result<bool, Error> {
     Ok(recovered && actual == expected && actual.len() == destination.len())
 }
 
-fn observed(journey: &str, obs: &Value, run_id: &Value) -> Result<bool, Error> {
+fn observed<'a>(
+    journey: &str,
+    obs: &'a Value,
+    run_id: &Value,
+    probe_refs: &mut BTreeSet<&'a str>,
+) -> Result<bool, Error> {
     let steps: &[&str] = match journey {
         "AutodiscoverSignIn" => &["discovered", "signed_in"],
         "AttachmentsAndSearch" => &[
@@ -335,7 +339,7 @@ fn observed(journey: &str, obs: &Value, run_id: &Value) -> Result<bool, Error> {
             "cache_survived_restart",
             "synced_after_reconnect",
         ],
-        DISABLE => return revocation(obs),
+        DISABLE => return revocation(obs, probe_refs),
         CUTOVER => return migration(obs, run_id),
         _ => return Err(Error::Matrix),
     };
@@ -391,6 +395,7 @@ fn parse_capture(raw: &[u8], format: Format, input_sha256: &str) -> Result<Value
 
 /// Verify a pinned v1 JSON document or saved SSE event at an explicit UTC
 /// second (YYYY-MM-DDTHH:MM:SSZ). A report requires all 28 observations.
+/// All 24 revocation probes must have distinct references across the capture.
 /// Only a pinned live tier can yield Pass. Ordinary iOS Mail failures are
 /// reported separately, while invalid evidence rejects the entire capture.
 pub fn verify(raw: &[u8], format: Format, pins: Pins<'_>, now_utc: &str) -> Result<Report, Error> {
@@ -414,6 +419,7 @@ pub fn verify(raw: &[u8], format: Format, pins: Pins<'_>, now_utc: &str) -> Resu
         ios_mail: BTreeMap::new(),
     };
     let mut artifacts = BTreeSet::new();
+    let mut probe_refs = BTreeSet::new();
     for record in records {
         fields(record, &["payload", "artifact_sha256"])?;
         let payload = &record["payload"];
@@ -453,7 +459,12 @@ pub fn verify(raw: &[u8], format: Format, pins: Pins<'_>, now_utc: &str) -> Resu
         if !artifacts.insert(artifact) {
             return Err(Error::Matrix);
         }
-        let success = observed(journey, &payload["observation"], &run["run_id"])?;
+        let success = observed(
+            journey,
+            &payload["observation"],
+            &run["run_id"],
+            &mut probe_refs,
+        )?;
         let declared = if success { "pass" } else { "fail" };
         if payload["outcome"] != declared {
             return Err(Error::OutcomeMismatch);

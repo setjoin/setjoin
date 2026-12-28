@@ -469,6 +469,48 @@ fn revocation_requires_six_independent_denials_even_for_probe() {
 }
 
 #[test]
+fn revocation_probe_references_are_unique_across_the_capture() {
+    let mut doc = fixture(Tier::SyntheticLab);
+    let outlook = &doc["records"][5]["payload"]["observation"];
+    let ews_ref = outlook["protocol_probes"][1]["probe_ref"].clone();
+    // Reuse LTSC's EWS reference within LTSC, on Android EWS, and on other
+    // protocols in iOS Outlook and iOS Mail.
+    for (index, target) in [(5, 0), (12, 1), (19, 0), (26, 5)] {
+        let path = format!("/observation/protocol_probes/{target}/probe_ref");
+        assert_eq!(
+            change(index, &path, ews_ref.clone()),
+            Err(Error::Observation),
+            "record {index} probe {target}"
+        );
+    }
+    assert_eq!(
+        change(26, "/observation/protocol_probes/0/probe_ref", json!([])),
+        Err(Error::Schema)
+    );
+
+    let ios = &mut doc["records"][26];
+    ios["payload"]["observation"]["client_observed"] = json!(false);
+    ios["payload"]["outcome"] = json!("fail");
+    seal(ios);
+    assert_eq!(
+        check(&doc).unwrap().ios_mail[DISABLE],
+        Outcome::Synthetic { success: false }
+    );
+    let ios = &mut doc["records"][26];
+    ios["payload"]["observation"]["protocol_probes"][5]["probe_ref"] = ews_ref;
+    seal(ios);
+    assert_eq!(check(&doc), Err(Error::Observation));
+
+    // The unobserved iOS Mail client can supply the reference first.
+    doc["records"].as_array_mut().unwrap().reverse();
+    let event = format!("data: {doc}\n\n");
+    assert_eq!(
+        check_bytes(event.as_bytes(), Format::Sse, Tier::SyntheticLab),
+        Err(Error::Observation)
+    );
+}
+
+#[test]
 fn cutover_requires_exact_inventory_recovery_and_same_run_fence() {
     let one = hex(b"one");
     let two = hex(b"two");
