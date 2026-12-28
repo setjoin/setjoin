@@ -9,9 +9,18 @@
 
 	let {
 		enabled = false,
+		companyId,
+		identityKey,
+		capabilityKey,
+		scopeKey,
 		onPickPreview
 	}: {
 		enabled?: boolean;
+		/** Supply stable, opaque keys for each context that can change while mounted. */
+		companyId?: string;
+		identityKey?: string;
+		capabilityKey?: string;
+		scopeKey?: string;
 		/** Local preview observer only. This is not an inventory command. */
 		onPickPreview?: (pick: PickPreview) => void;
 	} = $props();
@@ -57,8 +66,14 @@
 		clearScan();
 	}
 
-	$effect(() => {
-		if (!enabled) reset();
+	$effect.pre(() => {
+		// Discard the previous context's drafts and picks before updating either card.
+		void enabled;
+		void companyId;
+		void identityKey;
+		void capabilityKey;
+		void scopeKey;
+		reset();
 	});
 
 	function scan(event: SubmitEvent & { currentTarget: HTMLFormElement }) {

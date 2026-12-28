@@ -46,6 +46,50 @@ describe('WMS barcode and wave preview', () => {
 		expect(queue().getAllByRole('listitem')[0]).toHaveTextContent('0 / 2');
 	});
 
+	it.each([
+		['company', { companyId: 'company-b' }],
+		['identity', { identityKey: 'picker-b' }],
+		['capability', { capabilityKey: 'grant-b' }],
+		['scope', { scopeKey: 'warehouse-b' }]
+	] as const)('clears drafts, feedback and all picks when %s changes while enabled', async (_, change) => {
+		const props = {
+			enabled: true,
+			companyId: 'company-a',
+			identityKey: 'picker-a',
+			capabilityKey: 'grant-a',
+			scopeKey: 'warehouse-a'
+		};
+		const view = render(WmsBarcodeWave, props);
+		await scan('0214321700017');
+		expect(queue().getAllByRole('listitem')[0]).toHaveTextContent('1 / 2');
+		await select('Wave', 'W-02');
+		await scan('0214321700017');
+		await scan('0214321700018');
+		await select('Incoming item', 'INK-08');
+		const quantity = () => screen.getByRole('textbox', { name: 'Units to store' });
+		await fireEvent.input(quantity(), { target: { value: '7' } });
+
+		await view.rerender({ ...props });
+		expect(queue().getByRole('listitem')).toHaveTextContent('1 / 3');
+		expect(barcode()).toHaveValue('0214321700018');
+		expect(queue().getByRole('status')).toHaveTextContent('check digit is incorrect');
+		expect(screen.getByText(/No matching bin/)).toBeVisible();
+
+		await view.rerender({ ...props, ...change });
+
+		expect(barcode()).toHaveValue('');
+		expect(barcode()).not.toHaveAttribute('aria-invalid', 'true');
+		expect(queue().getByRole('status')).toHaveTextContent('Please scan one unit of the next item.');
+		expect(screen.getByRole('combobox', { name: 'Incoming item' })).toHaveValue('TAP-40');
+		expect(quantity()).toHaveValue('1');
+		expect(screen.getByRole('region', { name: 'Putaway preview' })).toHaveTextContent(/A-01.*Item rule/);
+		expect(screen.getByRole('combobox', { name: 'Wave' })).toHaveValue('W-01');
+		expect(screen.getByRole('combobox', { name: 'Batch' })).toHaveValue('B-11');
+		expect(queue().getAllByRole('listitem')[0]).toHaveTextContent('0 / 2');
+		await select('Wave', 'W-02');
+		expect(queue().getByRole('listitem')).toHaveTextContent('0 / 3');
+	});
+
 	it('announces rejected scans without advancing, then reports the original pick as the queue advances', async () => {
 		const onPickPreview = vi.fn();
 		render(WmsBarcodeWave, { enabled: true, onPickPreview });
