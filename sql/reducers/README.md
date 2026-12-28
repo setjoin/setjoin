@@ -27,6 +27,8 @@ and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
 | [drive_bound_chunk_size_matches](drive_bound_chunk_size_matches.sql) | App or worker | Bound actor, space, file, ACL epoch, scope key, digest, length | Compares the authorized chunk length without exposing other chunk data |
 | [jmap_email_read_state](jmap_email.sql) | App or worker | Mailbox | Reads state under item-read authority |
 | [jmap_email_set_snooze](jmap_email.sql) | App or worker | Mailbox, message and deadline | Converts recognized item errors to JSON, aborts on other failures |
+| [jmap_mailbox_parent_valid](jmap_mailbox.sql) | App or worker | Locked mailbox, proposed parent and optional moving child | Requires a rooted chain and a resulting subtree within 64 levels |
+| [jmap_calendar_event_query](jmap_calendar.sql) | App or worker | Mailbox, filter, sort, offset and limit | Pages personal calendar matches and counts bounded recurring series once per calendar |
 | [calendar_subscription_refresh](calendar_subscription_refresh.sql) | Worker | Subscription, calendar, complete snapshot | Reconciles master and detached events, resource ETags, calendar state and journal |
 
 The [transport worker](../../server/crates/protocols/smtp/src/outbound/DOX.md#claims-and-recovery)

@@ -21,6 +21,12 @@ and COPY and the Drive length comparison scoped to authenticated authority.
 The [operator](../server/crates/pg/DOX.md) checks installed grants and queue
 persistence after repair. The V035 evidence restrictions still apply.
 
+The [mailbox hierarchy](REFERENCE.md#jmap-mailbox-rfc-8621-2) and
+[calendar event queries](REFERENCE.md#jmap-calendar-rfc-8621-calendar-extension)
+run under caller privileges. Validate every proposed parent after locking
+the mailbox. For bounded calendar searches, resolve the series inside
+the owning calendar before counting and paging masters.
+
 `smtp_outbound_claims` stores a worker's lease and per-recipient progress.
 The DDL owner retains this permanent table with forced RLS and zero policies.
 Only the worker can read or write checkpoints. The queue FK prevents cascading
@@ -34,6 +40,7 @@ and fresh installation with two provisioning passes. Check [reservation](tests/s
 [settlement](tests/smtp_outbound_settle.pg), [recovery](tests/smtp_outbound_recover.pg),
 [durability](tests/smtp_queue_durability.pg), [COPY](tests/imap_batch_copy.pg),
 [STORE](tests/imap_store_deleted.pg), [approval roots](tests/approval_mime_gc.pg),
+[mailbox hierarchy](tests/jmap_mailbox_hierarchy.pg), [calendar events](tests/jmap_calendar.pg),
 [Webcal](tests/calendar_subscription_refresh.pg), [Drive](tests/drive_bound_chunk_size_matches.pg)
 and [Meet](tests/meet_reconciliation.pg). The [integrity guard](../scripts/guards/check-v036-mail-integrity.sh)
 and [retention guard](../scripts/guards/check-ex13-20-21-sql.sh) both support

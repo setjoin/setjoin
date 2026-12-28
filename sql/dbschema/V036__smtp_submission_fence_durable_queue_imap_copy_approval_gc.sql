@@ -2485,6 +2485,80 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.jmap_calendar_event_query(
+  p_mailbox_id  BIGINT,
+  p_filter      JSONB DEFAULT NULL,
+  p_sort        JSONB DEFAULT NULL,
+  p_position    INT   DEFAULT 0,
+  p_limit       INT   DEFAULT 50
+) RETURNS JSONB SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_state       BIGINT;
+  v_ids         TEXT[];  -- JMAP Id[] is strings; numeric ids 400 in CalendarEvent/get ([]string)
+  v_total       INT;
+  v_calendar_id BIGINT := (p_filter->>'inCalendar')::BIGINT;
+  v_after       TIMESTAMPTZ := (p_filter->>'after')::TIMESTAMPTZ;
+  v_before      TIMESTAMPTZ := (p_filter->>'before')::TIMESTAMPTZ;
+  v_pattern     TEXT := '%' || (p_filter->>'text') || '%';
+  v_order       TEXT := 'ce.start_at DESC';
+BEGIN
+  -- Parse sort (simplified: only property + isAscending)
+  IF p_sort IS NOT NULL AND jsonb_array_length(p_sort) > 0 THEN
+    v_order := CASE p_sort->0->>'property'
+      WHEN 'startAt'  THEN 'ce.start_at ' || CASE WHEN COALESCE((p_sort->0->>'isAscending')::BOOL, true) THEN 'ASC' ELSE 'DESC' END
+      WHEN 'endAt'    THEN 'ce.end_at '   || CASE WHEN COALESCE((p_sort->0->>'isAscending')::BOOL, true) THEN 'ASC' ELSE 'DESC' END
+      WHEN 'title'    THEN 'ce.title '    || CASE WHEN COALESCE((p_sort->0->>'isAscending')::BOOL, true) THEN 'ASC' ELSE 'DESC' END
+      WHEN 'created'  THEN 'ce.created_at ' || CASE WHEN COALESCE((p_sort->0->>'isAscending')::BOOL, true) THEN 'ASC' ELSE 'DESC' END
+      ELSE 'ce.start_at DESC'
+    END;
+  END IF;
+
+  -- Only the fixed sort expressions above enter the SQL. Count and page the
+  -- same set of masters, even when the requested page is empty.
+  EXECUTE format($query$
+    WITH scoped AS MATERIALIZED (
+      SELECT c.id FROM public.calendars c
+       WHERE c.mailbox_id = $1 AND ($2 IS NULL OR c.id = $2)
+         -- Calendar RLS also permits shared reads. This is the personal query.
+         AND (public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope($1))
+    ), hits AS (
+      -- A detached instance may have its own UID. Resolve its series only
+      -- within this calendar, after applying moves, cancellations and EXDATE.
+      SELECT DISTINCT c.id AS calendar_id, coalesce(e.parent_event_uid, e.uid) AS uid
+        FROM scoped c
+        CROSS JOIN LATERAL public.calendar_event_occurrences(c.id, $3, $4) o
+        JOIN public.calendar_events e ON e.calendar_id = c.id AND e.id = o.event_id
+       WHERE $3 < $4
+    ), matches AS MATERIALIZED (
+      SELECT ce.id, ce.start_at, ce.end_at, ce.title, ce.created_at
+        FROM scoped c
+        JOIN public.calendar_events ce ON ce.calendar_id = c.id
+        LEFT JOIN hits h ON h.calendar_id = c.id AND h.uid = ce.uid
+       WHERE CASE WHEN $3 IS NOT NULL AND $4 IS NOT NULL THEN
+                    h.calendar_id IS NOT NULL AND ce.recurrence_override IS NULL
+                    AND ce.component_type = 'VEVENT' AND ce.status <> 'cancelled'
+                  -- Open-ended queries retain the stored master/override rows.
+                  ELSE ($3 IS NULL OR ce.end_at > $3) AND ($4 IS NULL OR ce.start_at < $4)
+             END
+         AND ($5 IS NULL OR ce.title ILIKE $5 OR ce.description ILIKE $5)
+    )
+    SELECT public.entity_state($1, 'CalendarEvent'), count(*),
+           ARRAY(SELECT ce.id::TEXT FROM matches ce ORDER BY %s, ce.id LIMIT $6 OFFSET $7)
+      FROM matches
+  $query$, v_order) INTO v_state, v_total, v_ids
+    USING p_mailbox_id, v_calendar_id, v_after, v_before, v_pattern, p_limit, p_position;
+
+  RETURN jsonb_build_object(
+    'accountId', p_mailbox_id::TEXT,
+    'state', v_state::TEXT,
+    'canCalculateChanges', false,
+    'position', p_position,
+    'total', v_total,
+    'ids', COALESCE(to_jsonb(v_ids), '[]'::JSONB)
+  );
+END;
+$$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE FUNCTION public.jmap_calendar_event_set_update(
   p_mailbox_id BIGINT,
   p_updates    JSONB
@@ -2584,7 +2658,7 @@ BEGIN
         title = COALESCE(v_patch->>'title', ce.title),
         description = COALESCE(v_patch->>'description', ce.description),
         location = COALESCE(v_patch->>'location', ce.location),
-        color = COALESCE(v_patch->>'color', ce.color),
+        color = CASE WHEN v_patch ? 'color' THEN v_patch->>'color' ELSE ce.color END,
         -- A DAV replacement sends explicit nulls. An omitted JMAP property stays unchanged.
         start_at = CASE WHEN v_component = 'VTODO' AND v_patch ? 'start' THEN (v_patch->>'start')::TIMESTAMPTZ
                         ELSE COALESCE((v_patch->>'start')::TIMESTAMPTZ, ce.start_at) END,
@@ -3753,6 +3827,56 @@ $$ LANGUAGE plpgsql STABLE;
 
 -- Source: sql/reducers/jmap_mailbox.sql
 
+CREATE OR REPLACE FUNCTION public.jmap_mailbox_parent_valid(
+  p_mailbox_id BIGINT,
+  p_parent_id  BIGINT,
+  p_child_id   BIGINT
+) RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_max_depth CONSTANT INT := 64; -- eas_folder_sync::MAX_DEPTH, top level is 1
+  v_parent_depth INT;
+BEGIN
+  -- Require a root. A missing or foreign hop, a repeated id, the child
+  -- itself or exhaustion of the depth budget all terminate short of one.
+  WITH RECURSIVE ancestors(parent_id, visited) AS (
+    SELECT t.parent_id, ARRAY[t.id]
+      FROM public.tags t
+     WHERE t.mailbox_id = p_mailbox_id AND t.id = p_parent_id
+       AND t.id IS DISTINCT FROM p_child_id
+    UNION ALL
+    SELECT t.parent_id, a.visited || t.id
+      FROM ancestors a JOIN public.tags t ON t.id = a.parent_id
+     WHERE t.mailbox_id = p_mailbox_id AND t.id IS DISTINCT FROM p_child_id
+       AND t.id <> ALL(a.visited) AND cardinality(a.visited) < v_max_depth - 1
+  )
+  SELECT cardinality(visited) INTO v_parent_depth FROM ancestors WHERE parent_id IS NULL;
+  IF NOT FOUND THEN
+    RETURN FALSE;
+  END IF;
+  IF p_child_id IS NULL THEN
+    RETURN TRUE;
+  END IF;
+
+  -- Each tag has a single parent. The only possible back edge in this
+  -- downward walk is the moved tag's old edge, which we must ignore.
+  RETURN NOT EXISTS (
+    WITH RECURSIVE subtree(id, depth) AS (
+      SELECT t.id, v_parent_depth + 1
+        FROM public.tags t
+       WHERE t.mailbox_id = p_mailbox_id AND t.id = p_child_id
+      UNION ALL
+      SELECT t.id, s.depth + 1
+        FROM subtree s JOIN public.tags t ON t.parent_id = s.id
+       WHERE t.mailbox_id = p_mailbox_id AND t.id <> p_child_id
+         AND s.depth <= v_max_depth
+    )
+    SELECT 1 FROM subtree WHERE depth > v_max_depth
+  );
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION jmap_mailbox_set_create(
   p_mailbox_id BIGINT,
   p_creates    JSONB
@@ -3802,11 +3926,11 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- parentId, if given, must be an existing tag in the SAME mailbox (R3).
+      -- Check the entire chain even for a brand new leaf.
       v_parent_id := NULL;
       IF v_obj ? 'parentId' AND v_obj->>'parentId' IS NOT NULL THEN
         v_parent_id := (v_obj->>'parentId')::BIGINT;
-        IF NOT EXISTS (SELECT 1 FROM tags WHERE id = v_parent_id AND mailbox_id = p_mailbox_id) THEN
+        IF NOT public.jmap_mailbox_parent_valid(p_mailbox_id, v_parent_id, NULL) THEN
           v_notCreated := v_notCreated || jsonb_build_object(v_key,
             jsonb_build_object('type', 'invalidProperties',
               'properties', jsonb_build_array('parentId'),
@@ -3953,13 +4077,16 @@ DECLARE
   v_patch       JSONB;
   v_updated     JSONB := '[]'::JSONB;
   v_notUpdated  JSONB := '{}'::JSONB;
+  v_old_state   BIGINT;
   v_new_state   BIGINT;
   v_new_parent  BIGINT;
+  v_parent_patch BOOLEAN := FALSE;
 BEGIN
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  SELECT jmap_mailbox_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
   LOOP
+    v_parent_patch := v_parent_patch OR (v_patch ? 'parentId');
     BEGIN
       -- Prevent rename/reparent/recolor of system tags (Inbox/Sent/… carry product
       -- semantics + render with icons, not user hues — recolor is meaningless there).
@@ -3970,26 +4097,11 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- Validate parentId when the patch sets it. set_create only checks
-      -- same-mailbox existence (a fresh tag has no descendants); set_update must
-      -- ALSO reject self-parent and cycles, since reparenting an existing tag
-      -- under its own descendant would form a loop a recursive client tree-builder
-      -- could spin on. Without this, the bare COALESCE accepted ANY parentId value
-      -- (incl. a foreign mailbox's tag id).
+      -- An explicit null detaches the tag, including from a corrupt chain.
+      -- An absent parentId leaves the existing edge alone.
       IF v_patch ? 'parentId' AND v_patch->>'parentId' IS NOT NULL THEN
         v_new_parent := (v_patch->>'parentId')::BIGINT;
-        IF v_new_parent = v_id
-           OR NOT EXISTS (SELECT 1 FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id)
-           OR EXISTS (
-             WITH RECURSIVE anc(id, parent_id) AS (
-               SELECT id, parent_id FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id
-               UNION ALL
-               SELECT t.id, t.parent_id FROM tags t
-                 JOIN anc ON t.id = anc.parent_id
-                WHERE t.mailbox_id = p_mailbox_id
-             )
-             SELECT 1 FROM anc WHERE id = v_id
-           ) THEN
+        IF NOT public.jmap_mailbox_parent_valid(p_mailbox_id, v_new_parent, v_id) THEN
           v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
             jsonb_build_object('type', 'invalidProperties',
               'properties', jsonb_build_array('parentId'),
@@ -4022,16 +4134,16 @@ BEGIN
     END;
   END LOOP;
 
-  -- Bump the mailbox/tag-level state and push on the canonical
-  -- 'tag:{mailbox_id}' channel (the channel the WS/IMAP consumers subscribe
-  -- to). The legacy 'mailbox:{id}' channel had NO subscriber, so Mailbox/set
-  -- (folder rename/reparent/subscribe) never reached the webmail. The push
-  -- payload carries 'state' so the consumer wakes and re-reads jmap_mailbox_state.
-  v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
+  -- A rejected move must leave the locked state and tag channel untouched.
+  -- Preserve the existing phase bump for batches without hierarchy edits.
+  v_new_state := v_old_state;
+  IF NOT v_parent_patch OR jsonb_array_length(v_updated) > 0 THEN
+    v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
+  END IF;
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
-    'oldState', (v_new_state - 1)::TEXT,
+    'oldState', v_old_state::TEXT,
     'newState', v_new_state::TEXT,
     'updated', v_updated,
     'notUpdated', v_notUpdated
@@ -10757,6 +10869,7 @@ BEGIN
     ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure, true, true, true, true, true, NULL),
     ('public.imap_store_deleted(bigint,bigint,bigint[],boolean)'::regprocedure, true, false, false, false, false, NULL),
     ('public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure, true, true, false, false, true, NULL),
+    ('public.jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_calendar_event_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_email_read_state(bigint)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_email_set_snooze(bigint,bigint,timestamptz)'::regprocedure, true, true, false, false, false, NULL),
@@ -10768,6 +10881,7 @@ BEGIN
     ('public.jmap_email_purge(bigint,bigint[],boolean)'::regprocedure, true, true, false, false, false, NULL),
     ('public.purge_deleted_messages()'::regprocedure, false, true, false, false, false, NULL),
     ('public.jmap_entity_changes(bigint,text,text,integer)'::regprocedure, true, true, false, false, false, NULL),
+    ('public.jmap_mailbox_parent_valid(bigint,bigint,bigint)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_create(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_destroy(bigint,bigint[])'::regprocedure, true, true, false, false, false, NULL),
     ('public.jmap_mailbox_set_update(bigint,jsonb)'::regprocedure, true, true, false, false, false, NULL),

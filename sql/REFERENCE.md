@@ -863,7 +863,13 @@ synthetic databases. Keep the original [hold regression](tests/purge_deleted_mes
 
 - **`jmap_mailbox_get()`** — tag/mailbox objects with roles, rights, unread counts, share permissions.
 - **`jmap_mailbox_changes(p_mailbox_id, p_since_state, p_max_changes)`** (offline #3 Part B) — raises **BZ011** / **BZ006** correctly (pre-#3 it raised bare strings with no `USING ERRCODE`, breaking the `cannotCalculateChanges → full-resync` fallback on the mailbox path). Returns empty `created`/`updated`/`destroyed` (the coarse `'resync'` sentinel in the journal triggers BZ011 which drives a folder full-resync on the client — real folder delta is deferred). Same soft `maxChanges` paging as `jmap_email_changes`.
-- **`jmap_mailbox_set_update()`** — update name, parentId, sortOrder, isSubscribed; prevents system tag rename/delete.
+- Mailbox/set takes the mailbox lock before changing tags. For a non-null
+  `parentId`, [`jmap_mailbox_parent_valid`](reducers/jmap_mailbox.sql) requires
+  an acyclic chain to a root in that mailbox. The limit is 64 levels including
+  the moved subtree. A missing property preserves the edge. Explicit null
+  detaches the tag and can repair a cycle. Rejected moves alone cause no
+  state bump or notification. Destroy locks the tag before testing live
+  memberships and children. See [hierarchy tests](tests/jmap_mailbox_hierarchy.pg).
 - **`jmap_mailbox_query()`** — filter by parentId, name, role, hasAnyRole, isSubscribed; sortable + paginated.
 - **`jmap_mailbox_query_changes()`** — query-state delta.
 All in `reducers/jmap_mailbox.sql`.
@@ -879,6 +885,12 @@ All in `reducers/jmap_thread.sql`.
 
 - **`jmap_calendar_get/changes/set_update`** — Calendar objects (color, timeZone, event counts). `reducers/jmap_calendar.sql`.
 - **`jmap_calendar_event_get/query/changes/set_create/set_update/set_destroy`** — full CalendarEvent CRUD with attendees, recurrence, delegation, etag, conflict detection.
+- CalendarEvent/query with both time bounds resolves moves, cancellations
+  and exclusions in the selected mailbox. It returns each matching master
+  once per calendar and breaks sort ties by numeric ID. The filtered total
+  survives an empty page. One-sided searches compare stored rows and retain
+  detached IDs. CalendarEvent/set keeps an omitted color, replaces a supplied
+  color and clears it on explicit null. See [calendar tests](tests/jmap_calendar.pg).
 - **`jmap_calendar_event_rsvp()`** — RSVP (accepted/tentative/declined) with ownership check. Optional `p_on_behalf_of` (delegate's users.id) flips the OWNER's attendee row only when the delegate holds a `mailbox_delegates` grant (`full_access`/`manage_calendar`) on the owner mailbox; else `forbidden`. NULL = self-RSVP. `reducers/calendar_itip.sql`.
 - **`jmap_calendar_event_send_update()`** — A3: re-issue iTIP REQUEST. Bumps SEQUENCE + jmap_state, returns the `calendar_send_invite` payload (the gateway enqueues the iMIP); `notMeeting`/BZ001 guards. `reducers/calendar_itip.sql`.
 - **`calendar_send_invite()`** — generate iMIP email payload for attendees (skips resources, organizer).

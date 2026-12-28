@@ -134,6 +134,25 @@ def check(files):
     names = re.findall(r"^    \('public\.(\w+)\(", values, re.M)
     require(Counter(names) == Counter({n: len(fns) for n, fns in installed.items()}),
             "reducer and ACL counts differ")
+    for signature in ("jmap_mailbox_parent_valid(bigint,bigint,bigint)",
+                      "jmap_mailbox_set_create(bigint,jsonb)", "jmap_mailbox_set_update(bigint,jsonb)",
+                      "jmap_mailbox_set_destroy(bigint,bigint[])",
+                      "jmap_calendar_event_query(bigint,jsonb,jsonb,integer,integer)",
+                      "jmap_calendar_event_set_update(bigint,jsonb)"):
+        require(f"('public.{signature}'::regprocedure, true, true, false, false, false, NULL)" in values,
+                f"{signature} must remain an app and worker invoker")
+    ordered(installed["jmap_mailbox_parent_valid"][0], "STABLE SECURITY INVOKER",
+            "v_max_depth CONSTANT INT := 64", "t.id <> ALL(a.visited)",
+            "FROM ancestors WHERE parent_id IS NULL", "FROM subtree WHERE depth > v_max_depth")
+    for fn in ("jmap_mailbox_set_create", "jmap_mailbox_set_update"):
+        ordered(installed[fn][0], "FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE",
+                "public.jmap_mailbox_parent_valid(p_mailbox_id,")
+    ordered(installed["jmap_calendar_event_query"][0], "c.mailbox_id = $1",
+            "public.rls_mailbox_in_scope($1)", "public.calendar_event_occurrences(c.id, $3, $4)",
+            "h.calendar_id = c.id AND h.uid = ce.uid", "ce.recurrence_override IS NULL",
+            "ORDER BY %s, ce.id LIMIT $6 OFFSET $7")
+    require("color = CASE WHEN v_patch ? 'color' THEN v_patch->>'color' ELSE ce.color END"
+            in installed["jmap_calendar_event_set_update"][0], "event color clear lost")
     for name in ("smtp_submission_plan", "smtp_submission_reserve", "smtp_submission_assert_target"):
         require(re.search(rf"'public\.{name}\([^']+\)'::regprocedure, false, true, true, false, true, NULL", values),
                 f"{name} must be a UTC worker-only invoker")
@@ -218,6 +237,11 @@ if sys.argv[1:]:
         (ownership, "app.smtp_submission_phase=dispatch", "app.smtp_submission_phase="),
         (ownership, "app.smtp_vacation_creates=[]", "app.smtp_vacation_creates=null"),
         (ownership, "app.smtp_moderation_replay=true", "app.smtp_moderation_replay=false"),
+        (ownership, "jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, true",
+                    "jmap_mailbox_parent_valid(bigint,bigint,bigint)', true, false"),
+        (migration, "FROM subtree WHERE depth > v_max_depth", "FROM subtree WHERE depth >= v_max_depth"),
+        (migration, "h.calendar_id = c.id AND h.uid = ce.uid", "h.uid = ce.uid"),
+        (migration, "THEN v_patch->>'color' ELSE ce.color END", "THEN ce.color ELSE ce.color END"),
         (provision, "AND matviewowner <> 'setjoin_worker'", ""),
         (manifest, "AND ar.payload->>'p_raw_ref'", "AND ar.payload ? 'evidence' AND ar.payload->>'p_raw_ref'"),
         (worker, "ar.payload->>'p_raw_ref' = $1", "ar.payload->>'p_raw_ref' <> $1"),
