@@ -259,6 +259,40 @@ with no stale session leak. An explicit `client_observed: false`
 counts as a failed journey. Stage A performs no live probes and grants no
 release approval. The seven-journey release gate still applies.
 
+### ActiveSync folder and item synchronization (#1560)
+
+For an enrolled partnership, attach a trusted [`SyncContext`](src/eas_command_adapter.rs)
+to FolderSync, Sync and folder mutation requests. Bind it to the authenticated
+tenant, mailbox, device and enrollment. Hosts must bump the nonzero
+`SyncContext::grant_generation` on policy rotation, revocation or a change in
+item visibility so old responses cannot replay. Verify live policy on every
+request, including retries. Persist Provisioner denials and wipes even on failure.
+
+Serialize access through one `SyncStore` per partnership. Keep the enrollment
+counter across device deletion. The host persists `SyncState` with a shared
+high-water mark, folder membership and key, per-collection keys and the last
+replay receipt for each scope. Replay requires the same previous key, request
+bytes, protocol version, policy key and grant generation. FolderSync owns
+the hierarchy checkpoint. With a context, FolderCreate, FolderUpdate and
+FolderDelete return HTTP 403 before dispatch to the legacy folder callback.
+
+Load an [`ItemSnapshot`](src/eas_air_filter_adapter.rs) for the authorized
+collection and checkpoint. Include live targets, case-sensitive Add receipts
+and one ordered change per affected ID. Key zero requires an empty delta.
+Only an authorized Delete or SoftDelete can identify an absent item. A client
+Change, Delete or SoftDelete against it receives status 8 (ObjectNotFound)
+and leaves the server tombstone in the outgoing stream. Unknown and foreign
+IDs fail the request with HTTP 403. A server win returns status 7 and sends
+the winning change even outside the time filter.
+
+Keep loads and ID reservations free of side effects. At commit, recheck grants
+and compare the expected high-water mark. Atomically persist the next
+`SyncState`, winning `ItemCommit` mutations, Add receipts and pending changes.
+`ItemCommit::pending` contains indices into that snapshot. For a continuation,
+reload only those entries in order with the original options and time, including
+any server wins deferred by WindowSize. Return false on failure or an unknown
+commit outcome to withhold the response and successor key.
+
 ## ActiveSync partnerships (#1559)
 
 The host authenticates the device and selects its enrollment independently of

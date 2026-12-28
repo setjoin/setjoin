@@ -1,8 +1,11 @@
-//! Unmounted, read-only AirSync for one authorized mail collection. The host
+//! AirSync for one authorized collection. With a trusted [SyncContext] this
+//! handles bidirectional mail, calendar and contacts. The original callbacks
+//! remain available for read-only mail body synchronization. The host
 //! serializes each partnership and persists policy denials and wipes even on
 //! failure. Only Provision can acknowledge a wipe.
 #![forbid(unsafe_code)]
 
+use crate::eas_command_adapter::{Exchange, SyncContext};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
@@ -11,19 +14,24 @@ use hyper::header::{
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_http_wire::{
     eas_activesync_air_filter as air,
+    eas_meeting_response::{MAX_CLIENT_ID_BYTES, MAX_ID_BYTES},
     eas_policy::DeviceState,
     eas_provision as provision,
-    eas_sync::{PolicyKey, SyncKey},
+    eas_sync::{
+        self as sync, ApplicationData, CollectionClass, PolicyKey, SyncAction, SyncCommand, SyncKey,
+    },
     eas_wbxml_vectors::{request_version, ProtocolVersion},
     input, query,
     response::Body,
     wbxml::{self, Document, Element, Node},
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const MAX_QUERY_BYTES: usize = 4096;
-// The request carries only a single collection, its key and scalar options.
 const MAX_REQUEST_BYTES: usize = 8192;
+// Up to three 2 KiB fields per command plus identifiers and framing.
+const MAX_BATCH_BYTES: usize = MAX_REQUEST_BYTES * sync::MAX_SYNC_COMMANDS;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -55,6 +63,45 @@ pub struct Snapshot<'a> {
     pub body_budget: usize,
     /// Reserved by the host's device-wide SyncKey issuer.
     pub next_key: SyncKey,
+}
+
+/// One ordered net delta from the same grant and checkpoint as collection.
+/// Include live targets and Add receipts in collection. Only authorized
+/// tombstones may reference absent IDs. For a continuation load only the
+/// pending changes in order, with the original now and options. These have
+/// already passed filtering and conflict resolution.
+pub struct ItemSnapshot<'a> {
+    pub collection: sync::Collection<'a>,
+    pub changes: Vec<ServerChange<'a>>,
+    pub now: air::UtcDateTime,
+}
+
+/// ApplicationData children must be inline scalars on the collection's
+/// code page. For mail supply the received time, for calendar the event end.
+#[derive(Clone, Copy)]
+pub struct ServerChange<'a> {
+    pub server_id: &'a str,
+    pub command: ServerCommand<'a>,
+    pub filter_time: Option<air::UtcDateTime>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ServerCommand<'a> {
+    Add(&'a [Node<'a>]),
+    Change(&'a [Node<'a>]),
+    Delete,
+    SoftDelete,
+}
+
+/// Only winning writes. Persist a receipt for each Add with the original
+/// data and assigned server ID. Pending indices refer to the same snapshot.
+pub struct ItemCommit<'a> {
+    pub collection_id: &'a str,
+    /// Pairs the assigned or verified ServerId with its original command.
+    pub mutations: Vec<(String, SyncCommand<'a>)>,
+    pub pending: Vec<usize>,
+    pub options: air::SyncOptions,
+    pub now: air::UtcDateTime,
 }
 
 impl EasAirFilterAdapter {
@@ -150,7 +197,7 @@ async fn process<'a>(
     // discover a wipe from trusted telemetry before denying access.
     let key = header(&request, "x-ms-policykey")
         .and_then(|s| provision::parse_policy_key(s).ok())
-        .unwrap_or(PolicyKey(0));
+        .map_or(PolicyKey(0), |key| key);
     let device = session.provisioner;
     match device.verify(key, &session.evidence) {
         Ok(()) => {}
@@ -164,15 +211,40 @@ async fn process<'a>(
         Err(_) => return Err(DENIED),
     }
 
-    let bytes = input::read_body(&mut request, MAX_REQUEST_BYTES)
+    let context = request.extensions_mut().remove::<SyncContext>();
+    let limit = if context.is_some() {
+        MAX_BATCH_BYTES
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    let bytes = input::read_body(&mut request, limit)
         .await
         .map_err(|code| match code {
             413 => StatusCode::PAYLOAD_TOO_LARGE,
             _ => BAD,
         })?;
-    let (id, previous, options) = decode(&bytes)?;
+    let batch = decode(&bytes)?;
+    let Batch {
+        id,
+        previous,
+        options,
+        ..
+    } = batch;
     if id != session.collection_id {
         return Err(DENIED);
+    }
+    if let Some(context) = &context {
+        let exchange = Exchange {
+            context,
+            previous,
+            policy: key,
+            version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
+            bytes: &bytes,
+        };
+        return reconcile(exchange, session.sync_key, batch);
+    }
+    if !batch.commands.is_empty() || batch.class.is_some_and(|c| c != CollectionClass::Mail) {
+        return Err(BAD);
     }
     if previous != session.sync_key {
         // Status 3 asks the client to resync. Never rewind the live cursor.
@@ -180,7 +252,10 @@ async fn process<'a>(
     }
     let snapshot = load(options).ok_or(UNAVAILABLE)?;
     if snapshot.next_key.0 <= previous.0
+        || snapshot.changes.len() > air::MAX_CHANGES
         || snapshot.changes.len() != snapshot.server_ids.len()
+        || snapshot.server_ids.iter().any(|id| !valid_id(id))
+        || snapshot.server_ids.iter().collect::<BTreeSet<_>>().len() != snapshot.server_ids.len()
         || (previous == SyncKey(0) && !snapshot.changes.is_empty())
     {
         return Err(UNAVAILABLE);
@@ -201,17 +276,24 @@ async fn process<'a>(
 
 // MS-ASWBXML AirSync (page 0).
 const SYNC: u8 = 0x05;
+const RESPONSES: u8 = 0x06;
+const ADD: u8 = 0x07;
 const CHANGE: u8 = 0x08;
+const DELETE: u8 = 0x09;
 const SYNC_KEY: u8 = 0x0b;
+const CLIENT_ID: u8 = 0x0c;
 const SERVER_ID: u8 = 0x0d;
 const STATUS: u8 = 0x0e;
 const COLLECTION: u8 = 0x0f;
+const CLASS: u8 = 0x10;
 const COLLECTION_ID: u8 = 0x12;
+const MORE_AVAILABLE: u8 = 0x14;
 const WINDOW_SIZE: u8 = 0x15;
 const COMMANDS: u8 = 0x16;
 const OPTIONS: u8 = 0x17;
 const COLLECTIONS: u8 = 0x1c;
 const APPLICATION_DATA: u8 = 0x1d;
+const SOFT_DELETE: u8 = 0x21;
 
 fn only<'d, 'a>(parent: &'d mut Element<'a>, tag: u8) -> Result<&'d mut Element<'a>> {
     match parent.children.as_mut_slice() {
@@ -230,22 +312,34 @@ fn text<'a>(doc: &Document<'a>, field: &Element<'a>) -> Result<&'a str> {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 256
+        && id.len() <= MAX_ID_BYTES
         && id != "0"
         && !id.contains(|c: char| c.is_control() || c.is_whitespace())
 }
 
-fn decode(bytes: &[u8]) -> Result<(&str, SyncKey, air::SyncOptions)> {
+struct Batch<'a> {
+    id: &'a str,
+    previous: SyncKey,
+    class: Option<CollectionClass>,
+    commands: Vec<SyncCommand<'a>>,
+    options: air::SyncOptions,
+    mail_options: bool,
+}
+
+fn decode(bytes: &[u8]) -> Result<Batch<'_>> {
     let mut doc = wbxml::decode(bytes).map_err(|_| BAD)?;
     if (doc.root.page, doc.root.tag) != (0, SYNC) {
         return Err(BAD);
     }
     let collection = only(only(&mut doc.root, COLLECTIONS)?, COLLECTION)?;
-    if collection.children.len() > 4 {
+    if collection.children.len() > 6 {
         return Err(BAD);
     }
     let mut id = None;
     let mut key = None;
+    let mut class = None;
+    let mut commands = Vec::new();
+    let mut mail_options = false;
     let mut options = Vec::new();
     for node in std::mem::take(&mut collection.children) {
         let Node::Element(field) = &node else {
@@ -269,12 +363,495 @@ fn decode(bytes: &[u8]) -> Result<(&str, SyncKey, air::SyncOptions)> {
                 }
                 key = Some(SyncKey(value.parse().map_err(|_| BAD)?));
             }
-            (0, WINDOW_SIZE | OPTIONS) => options.push(node),
+            (0, CLASS) if class.is_none() => {
+                class = Some(match text(&doc, field)? {
+                    "Email" => CollectionClass::Mail,
+                    "Calendar" => CollectionClass::Calendar,
+                    "Contacts" => CollectionClass::Contacts,
+                    _ => return Err(BAD),
+                });
+            }
+            (0, COMMANDS) if commands.is_empty() => {
+                if !(1..=sync::MAX_SYNC_COMMANDS).contains(&field.children.len()) {
+                    return Err(BAD);
+                }
+                for cmd in &field.children {
+                    commands.push(decode_command(&doc, cmd)?);
+                }
+            }
+            (0, WINDOW_SIZE | OPTIONS) => {
+                mail_options |= field
+                    .children
+                    .iter()
+                    .any(|n| matches!(n, Node::Element(e) if e.page == 17 || e.tag == 0x22));
+                options.push(node);
+            }
             _ => return Err(BAD),
         }
     }
     let options = air::SyncOptions::from_wbxml(&doc, &options).map_err(|_| BAD)?;
-    Ok((id.ok_or(BAD)?, key.ok_or(BAD)?, options))
+    Ok(Batch {
+        id: id.ok_or(BAD)?,
+        previous: key.ok_or(BAD)?,
+        class,
+        commands,
+        options,
+        mail_options,
+    })
+}
+
+fn fields<'d, 'a, const N: usize>(
+    nodes: &'d [Node<'a>],
+    page: u8,
+    tags: [u8; N],
+) -> Result<[Option<&'d Element<'a>>; N]> {
+    let mut slots = [None; N];
+    if nodes.len() > N {
+        return Err(BAD);
+    }
+    for child in nodes {
+        let Node::Element(e) = child else {
+            return Err(BAD);
+        };
+        let slot = tags
+            .iter()
+            .position(|tag| e.page == page && e.tag == *tag)
+            .and_then(|i| slots.get_mut(i))
+            .ok_or(BAD)?;
+        if slot.replace(e).is_some() {
+            return Err(BAD);
+        }
+    }
+    Ok(slots)
+}
+
+fn decode_command<'a>(doc: &Document<'a>, cmd: &Node<'a>) -> Result<SyncCommand<'a>> {
+    let Node::Element(e) = cmd else {
+        return Err(BAD);
+    };
+    let [client, server, data] = fields(&e.children, 0, [CLIENT_ID, SERVER_ID, APPLICATION_DATA])?;
+    // Bound the lookup keys before handing them to the scoped store.
+    let client = client.map(|id| text(doc, id)).transpose()?;
+    let server = server.map(|id| text(doc, id)).transpose()?;
+    if client.is_some_and(|id| {
+        !(1..=MAX_CLIENT_ID_BYTES).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_graphic())
+    }) || server.is_some_and(|id| !valid_id(id))
+    {
+        return Err(BAD);
+    }
+    match (e.page, e.tag, client, server, data) {
+        (0, ADD, Some(id), None, Some(data)) => Ok(SyncCommand::Add {
+            client_id: id,
+            data: application(Some(doc), &data.children, true)?,
+        }),
+        (0, CHANGE, None, Some(id), Some(data)) => Ok(SyncCommand::Change {
+            server_id: id,
+            data: application(Some(doc), &data.children, false)?,
+        }),
+        (0, DELETE, None, Some(server_id), None) => Ok(SyncCommand::Delete { server_id }),
+        (0, SOFT_DELETE, None, Some(server_id), None) => Ok(SyncCommand::SoftDelete { server_id }),
+        _ => Err(BAD),
+    }
+}
+
+// MS-ASCAL compact UTC format yyyyMMddTHHmmssZ. Avoid slicing arbitrary
+// UTF-8 at byte offsets. UtcDateTime checks Gregorian dates and leap years.
+fn utc(value: &str) -> Result<air::UtcDateTime> {
+    if value.len() != 16
+        || !value.is_ascii()
+        || value.get(8..9) != Some("T")
+        || !value.ends_with('Z')
+    {
+        return Err(BAD);
+    }
+    let number = |range: std::ops::Range<usize>| -> Result<u16> {
+        let part = value.get(range).ok_or(BAD)?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BAD);
+        }
+        part.parse().map_err(|_| BAD)
+    };
+    let (h, m, s) = (number(9..11)?, number(11..13)?, number(13..15)?);
+    if h >= 24 || m >= 60 || s >= 60 {
+        return Err(BAD);
+    }
+    let millis = ((u32::from(h) * 60 + u32::from(m)) * 60 + u32::from(s)) * 1000;
+    air::UtcDateTime::new(
+        number(0..4)?,
+        number(4..6)? as u8,
+        number(6..8)? as u8,
+        millis,
+    )
+    .map_err(|_| BAD)
+}
+
+// A missing document denotes server data, where table offsets are forbidden.
+fn application<'a>(
+    doc: Option<&Document<'a>>,
+    nodes: &[Node<'a>],
+    adding: bool,
+) -> Result<ApplicationData<'a>> {
+    let scalar = |e: &Element<'a>| -> Result<&'a str> {
+        let s = match e.children.as_slice() {
+            [Node::Text(s)] => *s,
+            [Node::TableString(offset)] => {
+                doc.ok_or(BAD)?.table_string(*offset).map_err(|_| BAD)?
+            }
+            _ => return Err(BAD),
+        };
+        if s.len() > 2048 || s.trim().is_empty() || s.contains(char::is_control) {
+            return Err(BAD);
+        }
+        Ok(s)
+    };
+    let Some(Node::Element(first)) = nodes.first() else {
+        return Err(BAD);
+    };
+    match first.page {
+        2 => {
+            let [subject, read] = fields(nodes, 2, [0x14, 0x15])?;
+            let read = match read.map(scalar).transpose()? {
+                Some("0") => Some(false),
+                Some("1") => Some(true),
+                None => None,
+                _ => return Err(BAD),
+            };
+            if adding && subject.is_none() {
+                return Err(BAD);
+            }
+            Ok(ApplicationData::Mail {
+                subject: subject.map(scalar).transpose()?,
+                read,
+            })
+        }
+        4 => {
+            let [subject, start, end] = fields(nodes, 4, [0x26, 0x27, 0x12])?;
+            let times = match (start, end) {
+                (None, None) if !adding => None,
+                (Some(start), Some(end)) => {
+                    let interval = (utc(scalar(start)?)?, utc(scalar(end)?)?);
+                    if interval.0 >= interval.1 {
+                        return Err(BAD);
+                    }
+                    Some(interval)
+                }
+                _ => return Err(BAD),
+            };
+            Ok(ApplicationData::Calendar {
+                subject: subject.map(scalar).transpose()?,
+                times,
+            })
+        }
+        1 => {
+            let [first, last, email] = fields(nodes, 1, [0x1f, 0x29, 0x1b])?;
+            Ok(ApplicationData::Contacts {
+                first_name: first.map(scalar).transpose()?,
+                last_name: last.map(scalar).transpose()?,
+                email: email.map(scalar).transpose()?,
+            })
+        }
+        _ => Err(BAD),
+    }
+}
+
+fn command_target(command: SyncCommand<'_>) -> Option<(u8, &str)> {
+    match command {
+        SyncCommand::Change { server_id, .. } => Some((CHANGE, server_id)),
+        SyncCommand::Delete { server_id } => Some((DELETE, server_id)),
+        SyncCommand::SoftDelete { server_id } => Some((SOFT_DELETE, server_id)),
+        SyncCommand::Add { .. } => None,
+    }
+}
+
+fn reconcile(exchange: Exchange<'_>, current: SyncKey, batch: Batch<'_>) -> Result<Vec<u8>> {
+    let mut state = exchange.checkpoint()?;
+    let Batch {
+        id,
+        previous,
+        options,
+        ..
+    } = batch;
+    let resync = || encode(id, SyncKey(0), "3", Vec::new());
+    let class = state.class(id).ok_or(DENIED)?;
+    if state.item_key(id) != current || batch.class.is_some_and(|c| c != class) {
+        return resync();
+    }
+    let last = state.items.get(id);
+    if previous != current {
+        return match last.and_then(|r| r.replay(&exchange)) {
+            Some(bytes) => Ok(bytes),
+            None => resync(),
+        };
+    }
+    if previous == SyncKey(0) && !batch.commands.is_empty() {
+        return resync();
+    }
+    use air::FilterType::*;
+    if (class != CollectionClass::Mail && batch.mail_options)
+        || matches!(
+            (class, options.filter_type),
+            (CollectionClass::Calendar, OneDay | ThreeDays | OneWeek)
+        )
+        || (class == CollectionClass::Contacts && options.filter_type != All)
+    {
+        return Err(BAD);
+    }
+    let continuation = last.and_then(|r| r.continuation);
+    if continuation.is_some_and(|(saved, _)| saved != options) {
+        return resync();
+    }
+    let request = sync::SyncRequest {
+        collection_id: id,
+        sync_key: previous,
+        window_size: options.window_size,
+        commands: &batch.commands,
+    };
+    let store = &exchange.context.store;
+    let snapshot = store.collection(request, options).ok_or(UNAVAILABLE)?;
+    let collection = &snapshot.collection;
+    if collection.binding != exchange.context.binding
+        || collection.collection_id != id
+        || collection.class != class
+    {
+        return Err(DENIED);
+    }
+    if continuation.is_some_and(|(_, now)| snapshot.now != now)
+        || snapshot.changes.len() > air::MAX_CHANGES
+        || (previous == SyncKey(0) && !snapshot.changes.is_empty())
+    {
+        return Err(UNAVAILABLE);
+    }
+    let server = snapshot.server_changes(options, continuation.is_some())?;
+    // Only an authorized tombstone proves an absent target belonged to this
+    // collection. Leave unknown IDs and Add receipts to the live-target planner.
+    let mut commands = Vec::new();
+    let mut responses = Vec::new();
+    let mut deleted = BTreeSet::new();
+    for &command in request.commands {
+        let tombstone = command_target(command)
+            .filter(|&(_, id)| server.contains_key(id) && !collection.server_ids.contains(id));
+        let Some((tag, target)) = tombstone else {
+            commands.push(command);
+            continue;
+        };
+        if !deleted.insert(target) {
+            return Err(BAD);
+        }
+        if let SyncCommand::Change { data, .. } = command {
+            data.validate(class, false).map_err(|_| BAD)?;
+        }
+        responses.push(node(
+            0,
+            tag,
+            vec![value(SERVER_ID, target), value(STATUS, "8")],
+        ));
+    }
+    let request = sync::SyncRequest {
+        commands: &commands,
+        ..request
+    };
+    let plan = match state
+        .device
+        .sync_commands(state.private_policy, collection, request)
+    {
+        Ok(plan) => plan,
+        Err(sync::Error::InvalidSyncKey) => return resync(),
+        Err(sync::Error::InvalidServerId) => return Err(DENIED),
+        Err(
+            sync::Error::KeyExhausted
+            | sync::Error::DeviceBlocked(_)
+            | sync::Error::InvalidPolicyKey,
+        ) => return Err(UNAVAILABLE),
+        Err(_) => return Err(BAD),
+    };
+    let next = plan.window.sync_key;
+    let (bytes, commit) =
+        reconcile_page(exchange.context, &snapshot, plan, options, server, responses)?;
+    let mut receipt = exchange.receipt(next, &bytes);
+    if !commit.pending.is_empty() {
+        receipt.continuation = Some((options, snapshot.now));
+    }
+    state.items.insert(id.to_owned(), receipt);
+    let expected = std::mem::replace(&mut state.high_water, next);
+    if !store.commit(expected, state, Some(commit)) {
+        return Err(UNAVAILABLE);
+    }
+    Ok(bytes)
+}
+
+impl<'a> ServerChange<'a> {
+    fn eligible(
+        &self,
+        class: CollectionClass,
+        now: air::UtcDateTime,
+        cutoff: Option<air::UtcDateTime>,
+    ) -> Result<bool> {
+        let fields = match self.command {
+            ServerCommand::Add(fields) | ServerCommand::Change(fields) => fields,
+            ServerCommand::Delete | ServerCommand::SoftDelete => return Ok(true),
+        };
+        let data = application(None, fields, matches!(self.command, ServerCommand::Add(_)))
+            .map_err(|_| UNAVAILABLE)?;
+        match (class, data, self.filter_time) {
+            (CollectionClass::Mail, ApplicationData::Mail { .. }, Some(received)) => {
+                Ok(received <= now && cutoff.is_none_or(|start| received >= start))
+            }
+            (CollectionClass::Calendar, ApplicationData::Calendar { times, .. }, Some(end))
+                if times.is_none_or(|(_, actual)| actual == end) =>
+            {
+                // An ongoing or future event still overlaps the calendar window.
+                Ok(cutoff.is_none_or(|start| end > start))
+            }
+            (CollectionClass::Contacts, ApplicationData::Contacts { .. }, None) => Ok(true),
+            _ => Err(UNAVAILABLE),
+        }
+    }
+
+    fn encode(self) -> Node<'a> {
+        let mut children = vec![value(SERVER_ID, self.server_id)];
+        let tag = match self.command {
+            ServerCommand::Add(fields) | ServerCommand::Change(fields) => {
+                children.push(node(0, APPLICATION_DATA, fields.to_vec()));
+                if matches!(self.command, ServerCommand::Add(_)) {
+                    ADD
+                } else {
+                    CHANGE
+                }
+            }
+            ServerCommand::Delete => DELETE,
+            ServerCommand::SoftDelete => SOFT_DELETE,
+        };
+        node(0, tag, children)
+    }
+}
+
+impl<'a> ItemSnapshot<'a> {
+    fn server_changes(
+        &self,
+        options: air::SyncOptions,
+        continuing: bool,
+    ) -> Result<BTreeMap<&'a str, bool>> {
+        let mut server = BTreeMap::new();
+        let cutoff = options.filter_type.cutoff(self.now);
+        for change in &self.changes {
+            let target = change.server_id;
+            let live = match change.command {
+                ServerCommand::Add(_) | ServerCommand::Change(_) => true,
+                ServerCommand::Delete | ServerCommand::SoftDelete => false,
+            };
+            if !valid_id(target) || live != self.collection.server_ids.contains(target) {
+                return Err(UNAVAILABLE);
+            }
+            // Validate pending data again, preserving eligibility for paged server wins.
+            let eligible = change.eligible(self.collection.class, self.now, cutoff)?;
+            if server.insert(target, eligible || continuing).is_some() {
+                return Err(UNAVAILABLE);
+            }
+        }
+        Ok(server)
+    }
+}
+
+fn reconcile_page<'a>(
+    context: &SyncContext,
+    snapshot: &ItemSnapshot<'a>,
+    plan: sync::SyncPlan<'a>,
+    options: air::SyncOptions,
+    mut server: BTreeMap<&'a str, bool>,
+    initial_responses: Vec<Node<'a>>,
+) -> Result<(Vec<u8>, ItemCommit<'a>)> {
+    let collection = &snapshot.collection;
+    let id = collection.collection_id;
+    let mut commit = ItemCommit {
+        collection_id: id,
+        mutations: Vec::new(),
+        pending: Vec::new(),
+        options,
+        now: snapshot.now,
+    };
+    let mut adds = Vec::new();
+    // Add responses borrow locally assigned IDs only until encoding.
+    let mut responses: Vec<Node<'_>> = initial_responses;
+    let mut targets = BTreeSet::new();
+    for action in plan.actions {
+        match action {
+            SyncAction::AlreadyAdded {
+                client_id,
+                server_id,
+            } => {
+                if !targets.insert(server_id.to_owned()) {
+                    return Err(BAD);
+                }
+                adds.push((client_id, server_id.to_owned()));
+            }
+            SyncAction::Apply(cmd @ SyncCommand::Add { client_id, .. }) => {
+                let assigned = context.store.reserve_id(id, client_id).ok_or(UNAVAILABLE)?;
+                if !valid_id(&assigned)
+                    || collection.server_ids.contains(assigned.as_str())
+                    || server.contains_key(assigned.as_str())
+                    || !targets.insert(assigned.clone())
+                {
+                    return Err(UNAVAILABLE);
+                }
+                commit.mutations.push((assigned.clone(), cmd));
+                adds.push((client_id, assigned));
+            }
+            SyncAction::Apply(cmd) => {
+                let (tag, target) = command_target(cmd).ok_or(UNAVAILABLE)?;
+                if !targets.insert(target.to_owned()) {
+                    return Err(BAD);
+                }
+                if options.conflict.resolve(true, server.contains_key(target))
+                    == air::Resolution::ApplyClient
+                {
+                    server.remove(target);
+                    commit.mutations.push((target.to_owned(), cmd));
+                } else {
+                    // The client needs the winning version even outside its filter.
+                    let eligible = server.get_mut(target).ok_or(UNAVAILABLE)?;
+                    *eligible = true;
+                    responses.push(node(
+                        0,
+                        tag,
+                        vec![value(SERVER_ID, target), value(STATUS, "7")],
+                    ));
+                }
+            }
+        }
+    }
+    for (client, assigned) in &adds {
+        responses.push(node(
+            0,
+            ADD,
+            vec![
+                value(CLIENT_ID, client),
+                value(SERVER_ID, assigned),
+                value(STATUS, "1"),
+            ],
+        ));
+    }
+    let mut commands = Vec::new();
+    for (index, change) in snapshot.changes.iter().enumerate() {
+        if server.get(change.server_id) != Some(&true) {
+            continue;
+        }
+        if commands.len() < plan.window.window_size as usize {
+            commands.push(change.encode());
+        } else {
+            commit.pending.push(index);
+        }
+    }
+    let mut extra = Vec::new();
+    if !responses.is_empty() {
+        extra.push(node(0, RESPONSES, responses));
+    }
+    if !commit.pending.is_empty() {
+        extra.push(node(0, MORE_AVAILABLE, Vec::new()));
+    }
+    if !commands.is_empty() {
+        extra.push(node(0, COMMANDS, commands));
+    }
+    Ok((encode(id, plan.window.sync_key, "1", extra)?, commit))
 }
 
 fn node(page: u8, tag: u8, children: Vec<Node<'_>>) -> Node<'_> {
@@ -362,6 +939,20 @@ fn encode_page(id: &str, snapshot: &Snapshot<'_>, page: &air::Page<'_>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eas_command_adapter::{self as command, SyncState, SyncStore};
+    use setjoin_http_wire::eas_folder_sync as folder;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    type TestResult<T = ()> = std::result::Result<T, String>;
+    fn diagnostic(error: impl std::fmt::Debug) -> String {
+        format!("{error:?}")
+    }
+
+    // Tokio runs these tests on the current thread. Verify even callbacks
+    // whose return value would produce the expected HTTP error.
+    std::thread_local! { static UNEXPECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     use http_body_util::StreamBody;
     use hyper::body::Frame;
     use setjoin_http_wire::eas_policy::{
@@ -408,14 +999,290 @@ mod tests {
     const SYNC_REQUEST: &[u8] =
         b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x037\0\x01\x52\x03in\0\x01\x01\x01\x01";
 
-    fn active() -> provision::Provisioner<'static> {
-        let mut device = provision::Provisioner::new(POLICY).unwrap();
+    const OWNER: sync::DeviceBinding = sync::DeviceBinding {
+        tenant_id: 1,
+        mailbox_id: 2,
+        device_id: 3,
+    };
+    const FOLDERS: &[folder::Folder<'static>] = &[
+        folder::Folder {
+            server_id: "in",
+            parent_id: "0",
+            display_name: "Mail",
+            folder_type: 2,
+        },
+        folder::Folder {
+            server_id: "archive",
+            parent_id: "0",
+            display_name: "Archive",
+            folder_type: 12,
+        },
+        folder::Folder {
+            server_id: "cal",
+            parent_id: "0",
+            display_name: "Calendar",
+            folder_type: 8,
+        },
+        folder::Folder {
+            server_id: "people",
+            parent_id: "0",
+            display_name: "Contacts",
+            folder_type: 9,
+        },
+    ];
+
+    struct Store {
+        state: Mutex<SyncState>,
+        loads: AtomicUsize,
+        writes: AtomicUsize,
+        fail: AtomicBool,
+        foreign: AtomicBool,
+        mail: Vec<Node<'static>>,
+        event: Vec<Node<'static>>,
+        now: air::UtcDateTime,
+    }
+
+    impl SyncStore for Store {
+        fn checkpoint(&self) -> Option<SyncState> {
+            Some(self.state.lock().ok()?.clone())
+        }
+
+        fn collection(
+            &self,
+            request: sync::SyncRequest<'_>,
+            _: air::SyncOptions,
+        ) -> Option<ItemSnapshot<'_>> {
+            let id = request.collection_id;
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            let state = self.checkpoint()?;
+            assert_eq!(request.sync_key, state.item_key(id));
+            let (collection_id, class) = match id {
+                "in" => ("in", CollectionClass::Mail),
+                "archive" => ("archive", CollectionClass::Mail),
+                "cal" => ("cal", CollectionClass::Calendar),
+                "people" => ("people", CollectionClass::Contacts),
+                _ => return None,
+            };
+            let mut binding = OWNER;
+            if self.foreign.load(Ordering::SeqCst) {
+                binding.mailbox_id += 1;
+            }
+            let mut changes = Vec::new();
+            if class == CollectionClass::Mail && state.item_key(id) != SyncKey(0) {
+                let shared = ServerChange {
+                    server_id: "shared",
+                    command: ServerCommand::Change(&self.mail),
+                    filter_time: Some(utc("20261225T000000Z").ok()?),
+                };
+                let gone = ServerChange {
+                    server_id: "gone",
+                    command: if id == "archive" {
+                        ServerCommand::SoftDelete
+                    } else {
+                        ServerCommand::Delete
+                    },
+                    filter_time: None,
+                };
+                let (first, last) = if id == "archive" {
+                    (gone, shared)
+                } else {
+                    (shared, gone)
+                };
+                if state.items.get(id).and_then(|r| r.continuation).is_none() {
+                    changes.push(first);
+                }
+                changes.push(last);
+            } else if class == CollectionClass::Calendar && request.sync_key != SyncKey(0) {
+                changes.push(ServerChange {
+                    server_id: "shared",
+                    command: ServerCommand::Add(&self.event),
+                    filter_time: Some(self.now),
+                });
+            }
+            let mut server_ids = BTreeSet::from(["shared", "other"]);
+            let mut receipts = BTreeMap::new();
+            if id == "people" && self.writes.load(Ordering::SeqCst) == 1 {
+                server_ids.insert("assigned");
+                receipts.insert(
+                    "client",
+                    sync::AddReceipt {
+                        server_id: "assigned",
+                        data: ApplicationData::Contacts {
+                            first_name: Some("Ada"),
+                            last_name: None,
+                            email: None,
+                        },
+                    },
+                );
+            }
+            Some(ItemSnapshot {
+                collection: sync::Collection {
+                    binding,
+                    collection_id,
+                    class,
+                    server_ids,
+                    receipts,
+                },
+                changes,
+                now: self.now,
+            })
+        }
+
+        fn reserve_id(&self, _: &str, _: &str) -> Option<String> {
+            Some("assigned".to_owned())
+        }
+
+        fn commit(
+            &self,
+            expected: SyncKey,
+            next: SyncState,
+            items: Option<ItemCommit<'_>>,
+        ) -> bool {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            assert_eq!(state.high_water(), expected);
+            assert_eq!(next.high_water().0, expected.0 + 1);
+            if self.fail.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(items) = items {
+                if !items.pending.is_empty() {
+                    assert_eq!(items.pending, [1]);
+                }
+                self.writes
+                    .fetch_add(items.mutations.len(), Ordering::SeqCst);
+            }
+            *state = next;
+            true
+        }
+    }
+
+    fn fixture() -> TestResult<(Arc<Store>, SyncContext)> {
+        let mut enrollment = 0;
+        let store = Arc::new(Store {
+            state: Mutex::new(SyncState::enroll(OWNER, &mut enrollment).map_err(diagnostic)?),
+            loads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
+            mail: vec![node(2, 0x14, vec![Node::Text("server")])],
+            event: vec![
+                node(4, 0x27, vec![Node::Text("20261227T230000Z")]),
+                node(4, 0x12, vec![Node::Text("20261228T000000Z")]),
+            ],
+            now: utc("20261228T000000Z").map_err(diagnostic)?,
+        });
+        let context = SyncContext {
+            binding: OWNER,
+            enrollment,
+            grant_generation: 1,
+            store: store.clone(),
+        };
+        Ok((store, context))
+    }
+
+    fn checkpoint(ctx: &SyncContext) -> TestResult<SyncState> {
+        ctx.store
+            .checkpoint()
+            .ok_or_else(|| "missing checkpoint".to_owned())
+    }
+
+    async fn hierarchy(
+        ctx: &SyncContext,
+        key: SyncKey,
+        folders: &[folder::Folder<'_>],
+    ) -> TestResult<Bytes> {
+        folder_request(
+            ctx,
+            key,
+            folders,
+            "FolderSync",
+            folder::Command::FolderSync,
+            200,
+        )
+        .await
+    }
+
+    async fn folder_request(
+        ctx: &SyncContext,
+        key: SyncKey,
+        folders: &[folder::Folder<'_>],
+        name: &str,
+        command: folder::Command<'_>,
+        status: u16,
+    ) -> TestResult<Bytes> {
+        let bytes = folder::Request {
+            sync_key: key,
+            command,
+        }
+        .encode()
+        .map_err(diagnostic)?;
+        let mut request = post(bytes)?;
+        *request.uri_mut() = format!("/?Cmd={name}").parse().map_err(diagnostic)?;
+        request.extensions_mut().insert(ctx.clone());
+        let mut device = active()?;
+        let session = command::Session {
+            provisioner: &mut device,
+            evidence: EVIDENCE,
+            folder_key: checkpoint(ctx)?.folder_key(),
+            folders,
+            gal_scope: None,
+        };
+        let reply = command::EasCommandAdapter { enabled: true }
+            .handle(request, Some(session), |_| {
+                UNEXPECTED.with(|flag| flag.set(true));
+                None
+            })
+            .await;
+        response(reply, status).await
+    }
+
+    fn batch(id: &str, key: SyncKey, extras: Vec<Node<'_>>) -> TestResult<Vec<u8>> {
+        let key = key.0.to_string();
+        let mut fields = vec![value(SYNC_KEY, &key), value(COLLECTION_ID, id)];
+        fields.extend(extras);
+        wbxml::encode(&Document {
+            string_table: "",
+            root: Element {
+                page: 0,
+                tag: SYNC,
+                children: vec![node(0, COLLECTIONS, vec![node(0, COLLECTION, fields)])],
+            },
+        })
+        .map_err(diagnostic)
+    }
+
+    async fn run(ctx: &SyncContext, id: &str, bytes: Vec<u8>, status: u16) -> TestResult<Bytes> {
+        let mut req = post(bytes)?;
+        req.extensions_mut().insert(ctx.clone());
+        let mut device = active()?;
+        let mut session = session(&mut device);
+        session.collection_id = id;
+        session.sync_key = checkpoint(ctx)?.item_key(id);
+        response(
+            ON.handle(req, Some(session), no_load, no_publish).await,
+            status,
+        )
+        .await
+    }
+
+    async fn initialize(ctx: &SyncContext, id: &str) -> TestResult<SyncKey> {
+        let body = run(ctx, id, batch(id, SyncKey(0), vec![])?, 200).await?;
+        let next = checkpoint(ctx)?.item_key(id);
+        assert_ne!(next, SyncKey(0));
+        assert_eq!(body, encode(id, next, "1", vec![]).map_err(diagnostic)?);
+        Ok(next)
+    }
+
+    fn active() -> TestResult<provision::Provisioner<'static>> {
+        let mut device = provision::Provisioner::new(POLICY).map_err(diagnostic)?;
         device
             .handle(provision::Request::RequestPolicy, &EVIDENCE)
-            .unwrap();
+            .map_err(diagnostic)?;
         let ack = provision::Request::AckPolicy(PolicyKey(1), provision::PolicyStatus::Applied);
-        device.handle(ack, &EVIDENCE).unwrap();
-        device
+        device.handle(ack, &EVIDENCE).map_err(diagnostic)?;
+        Ok(device)
     }
 
     fn session<'a>(device: &'a mut provision::Provisioner<'static>) -> Session<'a, 'static> {
@@ -428,34 +1295,41 @@ mod tests {
         }
     }
 
-    fn post(bytes: impl Into<Bytes>) -> Request<Full<Bytes>> {
+    fn post(bytes: impl Into<Bytes>) -> TestResult<Request<Full<Bytes>>> {
         Request::post("/Microsoft-Server-ActiveSync?Cmd=Sync&User=ignored")
             .header("MS-ASProtocolVersion", "16.1")
             .header(CONTENT_TYPE, MEDIA_TYPE)
             .header("X-MS-PolicyKey", "2")
             .body(Full::new(bytes.into()))
-            .unwrap()
+            .map_err(diagnostic)
     }
 
-    fn unread() -> Request<impl hyper::body::Body<Data = Bytes> + Unpin> {
-        post("").map(|_| {
+    fn unread() -> TestResult<Request<impl hyper::body::Body<Data = Bytes> + Unpin>> {
+        Ok(post("")?.map(|_| {
             StreamBody::new(futures_util::stream::poll_fn(
                 |_| -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, ()>>> {
-                    panic!("body polled before admission")
+                    UNEXPECTED.with(|flag| flag.set(true));
+                    std::task::Poll::Ready(None)
                 },
             ))
-        })
+        }))
     }
 
     fn no_load(_: air::SyncOptions) -> Option<Snapshot<'static>> {
-        panic!("unexpected snapshot load")
+        UNEXPECTED.with(|flag| flag.set(true));
+        None
     }
 
     fn no_publish(_: SyncKey, _: Option<air::Cursor<'_>>) -> bool {
-        panic!("unexpected cursor publication")
+        UNEXPECTED.with(|flag| flag.set(true));
+        false
     }
 
-    async fn response(reply: Response<Body>, status: u16) -> Bytes {
+    async fn response(reply: Response<Body>, status: u16) -> TestResult<Bytes> {
+        assert!(
+            !UNEXPECTED.with(|flag| flag.replace(false)),
+            "unexpected callback or body read"
+        );
         assert_eq!(reply.status(), status);
         assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
         if status == 200 {
@@ -463,41 +1337,47 @@ mod tests {
         } else {
             assert!(!reply.headers().contains_key(CONTENT_TYPE));
         }
-        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        let bytes = reply
+            .into_body()
+            .collect()
+            .await
+            .map_err(diagnostic)?
+            .to_bytes();
         assert_eq!(bytes.is_empty(), status != 200);
-        bytes
+        Ok(bytes)
     }
 
     #[tokio::test]
-    async fn off_auth_and_content_encoding_precede_device_and_body() {
-        let encoded = || {
-            let mut req = unread();
+    async fn off_auth_and_content_encoding_precede_device_and_body() -> TestResult {
+        let encoded = || -> TestResult<_> {
+            let mut req = unread()?;
             req.headers_mut()
                 .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            req
+            Ok(req)
         };
         let off = EasAirFilterAdapter::default();
-        response(off.handle(encoded(), None, no_load, no_publish).await, 404).await;
-        let reply = ON.handle(encoded(), None, no_load, no_publish).await;
+        response(off.handle(encoded()?, None, no_load, no_publish).await, 404).await?;
+        let reply = ON.handle(encoded()?, None, no_load, no_publish).await;
         assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
-        response(reply, 401).await;
+        response(reply, 401).await?;
 
-        let mut device = active();
+        let mut device = active()?;
         let mut ctx = session(&mut device);
         ctx.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
         response(
-            ON.handle(encoded(), Some(ctx), no_load, no_publish).await,
+            ON.handle(encoded()?, Some(ctx), no_load, no_publish).await,
             415,
         )
-        .await;
+        .await?;
         assert_eq!(device.state(), provision::State::Active);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn policy_failures_and_wipes_never_poll_or_dispatch() {
-        let mut device = active();
+    async fn policy_failures_and_wipes_never_poll_or_dispatch() -> TestResult {
+        let mut device = active()?;
         for keys in [vec![], vec!["1"], vec!["3"], vec!["02"], vec!["2", "2"]] {
-            let mut req = unread();
+            let mut req = unread()?;
             req.headers_mut().remove("x-ms-policykey");
             for key in keys {
                 req.headers_mut()
@@ -508,26 +1388,26 @@ mod tests {
                     .await,
                 403,
             )
-            .await;
+            .await?;
         }
         let mut ctx = session(&mut device);
         ctx.evidence.encrypted = None;
         response(
-            ON.handle(unread(), Some(ctx), no_load, no_publish).await,
+            ON.handle(unread()?, Some(ctx), no_load, no_publish).await,
             403,
         )
-        .await;
+        .await?;
         assert_eq!(device.state(), provision::State::Denied);
 
-        let mut device = active();
+        let mut device = active()?;
         for failed in [POLICY.provision.max_failed_attempts, 0] {
             let mut ctx = session(&mut device);
             ctx.evidence.failed_attempts = Some(failed);
-            let mut req = unread();
+            let mut req = unread()?;
             req.headers_mut().remove("x-ms-policykey");
             let reply = ON.handle(req, Some(ctx), no_load, no_publish).await;
             assert_eq!(
-                provision::Response::decode(&response(reply, 200).await),
+                provision::Response::decode(&response(reply, 200).await?),
                 Ok(provision::Response::RemoteWipe)
             );
             assert_eq!(device.state(), provision::State::WipePending);
@@ -537,29 +1417,30 @@ mod tests {
                 provision::Request::AckRemoteWipe { success: true },
                 &EVIDENCE,
             )
-            .unwrap();
+            .map_err(diagnostic)?;
         response(
-            ON.handle(unread(), Some(session(&mut device)), no_load, no_publish)
+            ON.handle(unread()?, Some(session(&mut device)), no_load, no_publish)
                 .await,
             403,
         )
-        .await;
+        .await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_ambiguous_commands_downgrade_and_wrong_method() {
-        let mut device = active();
+    async fn rejects_ambiguous_commands_downgrade_and_wrong_method() -> TestResult {
+        let mut device = active()?;
         for uri in ["/?Cmd=Sync&cmd=Sync", "/?Cmd=Search", "/?Cmd=Sync&x=%GG"] {
-            let mut req = unread();
-            *req.uri_mut() = uri.parse().unwrap();
+            let mut req = unread()?;
+            *req.uri_mut() = uri.parse().map_err(diagnostic)?;
             response(
                 ON.handle(req, Some(session(&mut device)), no_load, no_publish)
                     .await,
                 400,
             )
-            .await;
+            .await?;
         }
-        let mut req = unread();
+        let mut req = unread()?;
         req.headers_mut()
             .insert("ms-asprotocolversion", HeaderValue::from_static("14.1"));
         response(
@@ -567,19 +1448,20 @@ mod tests {
                 .await,
             400,
         )
-        .await;
-        let mut req = unread();
+        .await?;
+        let mut req = unread()?;
         *req.method_mut() = Method::GET;
         let reply = ON
             .handle(req, Some(session(&mut device)), no_load, no_publish)
             .await;
         assert_eq!(reply.headers()[ALLOW], "POST");
-        response(reply, 405).await;
+        response(reply, 405).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn complete_bounded_body_and_strict_single_collection_required() {
-        let mut device = active();
+    async fn complete_bounded_body_and_strict_single_collection_required() -> TestResult {
+        let mut device = active()?;
         for (last, status) in [
             (Err(()), 400),
             (
@@ -588,13 +1470,13 @@ mod tests {
             ),
         ] {
             let frames = [Ok(Frame::data(Bytes::from_static(SYNC_REQUEST))), last];
-            let req = post("").map(|_| StreamBody::new(futures_util::stream::iter(frames)));
+            let req = post("")?.map(|_| StreamBody::new(futures_util::stream::iter(frames)));
             response(
                 ON.handle(req, Some(session(&mut device)), no_load, no_publish)
                     .await,
                 status,
             )
-            .await;
+            .await?;
         }
         for extra in [
             node(0, COMMANDS, vec![]),
@@ -605,59 +1487,551 @@ mod tests {
             node(0, 0x17, vec![value(0x18, "1"), value(0x18, "2")]),
             node(17, 0x17, vec![]),
         ] {
-            let mut doc = wbxml::decode(SYNC_REQUEST).unwrap();
-            only(only(&mut doc.root, COLLECTIONS).unwrap(), COLLECTION)
-                .unwrap()
-                .children
-                .push(extra);
-            let req = post(wbxml::encode(&doc).unwrap());
+            let mut doc = wbxml::decode(SYNC_REQUEST).map_err(diagnostic)?;
+            only(
+                only(&mut doc.root, COLLECTIONS).map_err(diagnostic)?,
+                COLLECTION,
+            )
+            .map_err(diagnostic)?
+            .children
+            .push(extra);
+            let req = post(wbxml::encode(&doc).map_err(diagnostic)?)?;
             response(
                 ON.handle(req, Some(session(&mut device)), no_load, no_publish)
                     .await,
                 400,
             )
-            .await;
+            .await?;
         }
         let mut ctx = session(&mut device);
         ctx.collection_id = "other";
         response(
-            ON.handle(post(SYNC_REQUEST), Some(ctx), no_load, no_publish)
+            ON.handle(post(SYNC_REQUEST)?, Some(ctx), no_load, no_publish)
                 .await,
             403,
         )
-        .await;
+        .await?;
         let mut ctx = session(&mut device);
         ctx.sync_key = SyncKey(8);
         let reply = ON
-            .handle(post(SYNC_REQUEST), Some(ctx), no_load, no_publish)
+            .handle(post(SYNC_REQUEST)?, Some(ctx), no_load, no_publish)
             .await;
         assert_eq!(
-            response(reply, 200).await.as_ref(),
+            response(reply, 200).await?.as_ref(),
             b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03in\0\x01\x4e\x033\0\x01\x01\x01\x01"
         );
+        Ok(())
     }
 
-    fn change(day: u8) -> air::Change<'static> {
-        air::Change {
-            received_at: air::UtcDateTime::new(2026, 1, day, 0).unwrap(),
+    #[tokio::test]
+    async fn hierarchy_replay_and_removal_share_the_issuer_with_collections() -> TestResult {
+        let (_, ctx) = fixture()?;
+        let full = hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let first = checkpoint(&ctx)?.folder_key();
+        assert_eq!(first, SyncKey((1 << 32) + 1));
+        assert_eq!(hierarchy(&ctx, SyncKey(0), FOLDERS).await?, full);
+        let item = initialize(&ctx, "in").await?;
+        assert_eq!(item.0, first.0 + 1);
+        let rest = FOLDERS.get(1..).ok_or("missing remaining folders")?;
+        let delta = hierarchy(&ctx, first, rest).await?;
+        let state = checkpoint(&ctx)?;
+        assert_eq!(state.item_key("in"), SyncKey(0));
+        assert_eq!(state.folders().collect::<Vec<_>>(), rest);
+        assert_eq!(state.folder_key().0, item.0 + 1);
+        let request = folder::Request {
+            sync_key: first,
+            command: folder::Command::FolderSync,
+        };
+        let expected = request
+            .validate(first, rest)
+            .map_err(diagnostic)?
+            .encode_success(
+                state.folder_key(),
+                folder::Success::Changes(&[folder::Change::Delete("in")]),
+            )
+            .map_err(diagnostic)?;
+        assert_eq!(delta, expected);
+        assert_eq!(hierarchy(&ctx, first, rest).await?, delta);
+        for wrong in [SyncKey(0), item] {
+            assert_eq!(
+                hierarchy(&ctx, wrong, rest).await?,
+                request
+                    .encode_error(folder::Error::InvalidSyncKey)
+                    .map_err(diagnostic)?
+            );
+        }
+        run(&ctx, "in", batch("in", item, vec![])?, 403).await?;
+        assert_eq!(checkpoint(&ctx)?.high_water(), state.high_water());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enrolled_folder_mutations_never_dispatch_or_advance_the_hierarchy() -> TestResult {
+        let (_, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let key = checkpoint(&ctx)?.folder_key();
+        for (name, command) in [
+            (
+                "FolderCreate",
+                folder::Command::FolderCreate {
+                    parent_id: "0",
+                    display_name: "New",
+                    folder_type: 12,
+                },
+            ),
+            (
+                "FolderUpdate",
+                folder::Command::FolderUpdate {
+                    server_id: "archive",
+                    parent_id: "0",
+                    display_name: "Renamed",
+                },
+            ),
+            (
+                "FolderDelete",
+                folder::Command::FolderDelete {
+                    server_id: "archive",
+                },
+            ),
+        ] {
+            folder_request(&ctx, key, FOLDERS, name, command, 403).await?;
+            let state = checkpoint(&ctx)?;
+            assert_eq!(state.folder_key(), key);
+            assert_eq!(state.high_water(), key);
+            assert_eq!(state.folders().count(), FOLDERS.len());
+        }
+        Ok(())
+    }
+
+    fn add(data: Vec<Node<'_>>) -> Node<'_> {
+        node(
+            0,
+            ADD,
+            vec![value(CLIENT_ID, "client"), node(0, APPLICATION_DATA, data)],
+        )
+    }
+
+    #[tokio::test]
+    async fn retry_requires_identical_body_owner_and_live_key_and_never_reapplies_add() -> TestResult
+    {
+        let (store, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let key = initialize(&ctx, "people").await?;
+        let contact = add(vec![node(1, 0x1f, vec![Node::Text("Ada")])]);
+        let bytes = batch(
+            "people",
+            key,
+            vec![node(0, COMMANDS, vec![contact.clone()])],
+        )?;
+        store.fail.store(true, Ordering::SeqCst);
+        run(&ctx, "people", bytes.clone(), 503).await?;
+        assert_eq!(checkpoint(&ctx)?.item_key("people"), key);
+        store.fail.store(false, Ordering::SeqCst);
+        let first = run(&ctx, "people", bytes.clone(), 200).await?;
+        let next = checkpoint(&ctx)?.item_key("people");
+        assert_eq!(next.0, key.0 + 1);
+        let ack = node(
+            0,
+            ADD,
+            vec![
+                value(CLIENT_ID, "client"),
+                value(SERVER_ID, "assigned"),
+                value(STATUS, "1"),
+            ],
+        );
+        assert_eq!(
+            first,
+            encode(
+                "people",
+                next,
+                "1",
+                vec![node(0, RESPONSES, vec![ack.clone()])]
+            )
+            .map_err(diagnostic)?
+        );
+        let loads = store.loads.load(Ordering::SeqCst);
+        assert_eq!(run(&ctx, "people", bytes.clone(), 200).await?, first);
+        let mut foreign = ctx.clone();
+        foreign.binding.mailbox_id += 1;
+        run(&foreign, "people", bytes.clone(), 403).await?;
+        let stale = encode("people", SyncKey(0), "3", vec![]).map_err(diagnostic)?;
+        let mut revoked = ctx.clone();
+        revoked.grant_generation += 1;
+        assert_eq!(run(&revoked, "people", bytes, 200).await?, stale);
+        for wrong in [SyncKey(0), key, SyncKey(next.0 + 1)] {
+            assert_eq!(
+                run(&ctx, "people", batch("people", wrong, vec![])?, 200).await?,
+                stale
+            );
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), loads);
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(checkpoint(&ctx)?.item_key("people"), next);
+        // A retry with the current key instead uses the committed Add receipt.
+        let retry = batch("people", next, vec![node(0, COMMANDS, vec![contact])])?;
+        let replay = run(&ctx, "people", retry, 200).await?;
+        assert_eq!(
+            replay,
+            encode(
+                "people",
+                SyncKey(next.0 + 1),
+                "1",
+                vec![node(0, RESPONSES, vec![ack])]
+            )
+            .map_err(diagnostic)?
+        );
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    fn mark_read(id: &str) -> Node<'_> {
+        let read = node(2, 0x15, vec![Node::Text("1")]);
+        node(
+            0,
+            CHANGE,
+            vec![value(SERVER_ID, id), node(0, APPLICATION_DATA, vec![read])],
+        )
+    }
+
+    #[tokio::test]
+    async fn server_wins_delivers_filtered_change_even_on_a_later_page() -> TestResult {
+        for (id, tombstone) in [("in", DELETE), ("archive", SOFT_DELETE)] {
+            let (store, ctx) = fixture()?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, id).await?;
+            let options = vec![
+                value(WINDOW_SIZE, "1"),
+                node(0, OPTIONS, vec![value(0x18, "1"), value(0x1b, "1")]),
+            ];
+            let mut fields = options.clone();
+            fields.push(node(0, COMMANDS, vec![mark_read("shared")]));
+            let reply = run(&ctx, id, batch(id, key, fields)?, 200).await?;
+            let next = SyncKey(key.0 + 1);
+            let conflict = node(
+                0,
+                CHANGE,
+                vec![value(SERVER_ID, "shared"), value(STATUS, "7")],
+            );
+            let winner = node(
+                0,
+                CHANGE,
+                vec![
+                    value(SERVER_ID, "shared"),
+                    node(0, APPLICATION_DATA, store.mail.clone()),
+                ],
+            );
+            let gone = node(0, tombstone, vec![value(SERVER_ID, "gone")]);
+            let (first, last) = if id == "in" {
+                (winner, gone)
+            } else {
+                (gone, winner)
+            };
+            let extra = vec![
+                node(0, RESPONSES, vec![conflict]),
+                node(0, MORE_AVAILABLE, vec![]),
+                node(0, COMMANDS, vec![first]),
+            ];
+            assert_eq!(reply, encode(id, next, "1", extra).map_err(diagnostic)?);
+            let page = run(&ctx, id, batch(id, next, options)?, 200).await?;
+            let extra = vec![node(0, COMMANDS, vec![last])];
+            assert_eq!(
+                page,
+                encode(id, SyncKey(next.0 + 1), "1", extra).map_err(diagnostic)?
+            );
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authorized_tombstones_return_object_not_found_and_advance_sync() -> TestResult {
+        for (id, tombstone) in [("in", DELETE), ("archive", SOFT_DELETE)] {
+            for tag in [CHANGE, DELETE, SOFT_DELETE] {
+                let (store, ctx) = fixture()?;
+                hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+                let key = initialize(&ctx, id).await?;
+                let command = if tag == CHANGE {
+                    mark_read("gone")
+                } else {
+                    node(0, tag, vec![value(SERVER_ID, "gone")])
+                };
+                // Exercise both a tombstone alone and a batch with a live write.
+                let (commands, writes) = if id == "in" {
+                    (vec![command], 0)
+                } else {
+                    (vec![command, mark_read("other")], 1)
+                };
+                let fields = vec![
+                    node(0, OPTIONS, vec![value(0x18, "1"), value(0x1b, "0")]),
+                    node(0, COMMANDS, commands),
+                ];
+                let bytes = batch(id, key, fields)?;
+                let reply = run(&ctx, id, bytes.clone(), 200).await?;
+                let missing = node(0, tag, vec![value(SERVER_ID, "gone"), value(STATUS, "8")]);
+                let gone = node(0, tombstone, vec![value(SERVER_ID, "gone")]);
+                let extra = vec![
+                    node(0, RESPONSES, vec![missing]),
+                    node(0, COMMANDS, vec![gone]),
+                ];
+                let next = SyncKey(key.0 + 1);
+                assert_eq!(reply, encode(id, next, "1", extra).map_err(diagnostic)?);
+                assert_eq!(run(&ctx, id, bytes, 200).await?, reply);
+                assert_eq!(checkpoint(&ctx)?.item_key(id), next);
+                assert_eq!(store.writes.load(Ordering::SeqCst), writes);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tombstone_does_not_bypass_batch_validation() -> TestResult {
+        let (store, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let key = initialize(&ctx, "in").await?;
+        let contact = node(1, 0x1f, vec![Node::Text("Ada")]);
+        let wrong_class = node(
+            0,
+            CHANGE,
+            vec![
+                value(SERVER_ID, "gone"),
+                node(0, APPLICATION_DATA, vec![contact]),
+            ],
+        );
+        let unknown = vec![mark_read("other"), mark_read("gone"), mark_read("unknown")];
+        for (commands, status) in [
+            (unknown, 403),
+            (vec![mark_read("gone"), mark_read("gone")], 400),
+            (vec![wrong_class], 400),
+        ] {
+            let bytes = batch("in", key, vec![node(0, COMMANDS, commands)])?;
+            run(&ctx, "in", bytes, status).await?;
+            assert_eq!(checkpoint(&ctx)?.high_water(), key);
+            assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bidirectional_conflicts_filter_before_paging_and_keep_unsent_changes() -> TestResult {
+        for (conflict, writes) in [("0", 2), ("1", 1)] {
+            let (store, ctx) = fixture()?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, "in").await?;
+            let edit = mark_read("shared");
+            let remove = node(0, SOFT_DELETE, vec![value(SERVER_ID, "other")]);
+            let bytes = batch(
+                "in",
+                key,
+                vec![
+                    value(WINDOW_SIZE, "1"),
+                    node(0, OPTIONS, vec![value(0x1b, conflict)]),
+                    node(0, COMMANDS, vec![edit, remove]),
+                ],
+            )?;
+            let reply = run(&ctx, "in", bytes, 200).await?;
+            let state = checkpoint(&ctx)?;
+            let mut extra = Vec::new();
+            let change = if conflict == "1" {
+                let rejected = node(
+                    0,
+                    CHANGE,
+                    vec![value(SERVER_ID, "shared"), value(STATUS, "7")],
+                );
+                extra.push(node(0, RESPONSES, vec![rejected]));
+                extra.push(node(0, MORE_AVAILABLE, vec![]));
+                node(
+                    0,
+                    CHANGE,
+                    vec![
+                        value(SERVER_ID, "shared"),
+                        node(0, APPLICATION_DATA, store.mail.clone()),
+                    ],
+                )
+            } else {
+                node(0, DELETE, vec![value(SERVER_ID, "gone")])
+            };
+            extra.push(node(0, COMMANDS, vec![change]));
+            assert_eq!(
+                reply,
+                encode("in", state.item_key("in"), "1", extra).map_err(diagnostic)?
+            );
+            assert_eq!(store.writes.load(Ordering::SeqCst), writes);
+            assert_eq!(
+                state.items.get("in").and_then(|r| r.continuation).is_some(),
+                conflict == "1"
+            );
+            if conflict == "1" {
+                let key = state.item_key("in");
+                let changed = batch("in", key, vec![value(WINDOW_SIZE, "2")])?;
+                assert_eq!(
+                    run(&ctx, "in", changed, 200).await?,
+                    encode("in", SyncKey(0), "3", vec![]).map_err(diagnostic)?
+                );
+                let continuation = batch("in", key, vec![value(WINDOW_SIZE, "1")])?;
+                let last = run(&ctx, "in", continuation, 200).await?;
+                let deletion = node(0, DELETE, vec![value(SERVER_ID, "gone")]);
+                assert_eq!(
+                    last,
+                    encode(
+                        "in",
+                        SyncKey(key.0 + 1),
+                        "1",
+                        vec![node(0, COMMANDS, vec![deletion])]
+                    )
+                    .map_err(diagnostic)?
+                );
+                assert_eq!(store.writes.load(Ordering::SeqCst), writes);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn window_and_class_limits_and_cross_collection_keys_fail_before_publication(
+    ) -> TestResult {
+        let (store, ctx) = fixture()?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let mail = initialize(&ctx, "in").await?;
+        let cal = initialize(&ctx, "cal").await?;
+        let people = initialize(&ctx, "people").await?;
+        for (id, key, field) in [
+            ("in", mail, value(WINDOW_SIZE, "0")),
+            ("in", mail, value(WINDOW_SIZE, "513")),
+            ("cal", cal, node(0, OPTIONS, vec![value(0x18, "3")])),
+            ("people", people, node(0, OPTIONS, vec![value(0x18, "4")])),
+            ("cal", cal, node(0, OPTIONS, vec![value(0x22, "0")])),
+        ] {
+            run(&ctx, id, batch(id, key, vec![field])?, 400).await?;
+        }
+        for request in [
+            batch("cal", mail, vec![])?,
+            batch("cal", cal, vec![value(CLASS, "Email")])?,
+        ] {
+            assert_eq!(
+                run(&ctx, "cal", request, 200).await?,
+                encode("cal", SyncKey(0), "3", vec![]).map_err(diagnostic)?
+            );
+        }
+        run(&ctx, "cal", batch("in", mail, vec![])?, 403).await?;
+        store.foreign.store(true, Ordering::SeqCst);
+        run(&ctx, "cal", batch("cal", cal, vec![])?, 403).await?;
+        store.foreign.store(false, Ordering::SeqCst);
+        let bad_contact = add(vec![node(1, 0x1b, vec![Node::Text("invalid")])]);
+        let wrong_page = add(vec![node(2, 0x14, vec![Node::Text("mail")])]);
+        let delete = node(0, DELETE, vec![value(SERVER_ID, "other")]);
+        for commands in [
+            vec![bad_contact],
+            vec![wrong_page],
+            vec![delete.clone(); 2],
+            vec![delete; sync::MAX_SYNC_COMMANDS + 1],
+        ] {
+            run(
+                &ctx,
+                "people",
+                batch("people", people, vec![node(0, COMMANDS, commands)])?,
+                400,
+            )
+            .await?;
+        }
+        assert_eq!(checkpoint(&ctx)?.high_water(), people);
+        assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        let event = add(vec![
+            node(4, 0x27, vec![Node::Text("20261228T090000Z")]),
+            node(4, 0x12, vec![Node::Text("20261228T100000Z")]),
+        ]);
+        let bytes = batch(
+            "cal",
+            cal,
+            vec![value(WINDOW_SIZE, "512"), node(0, COMMANDS, vec![event])],
+        )?;
+        let reply = run(&ctx, "cal", bytes, 200).await?;
+        let ack = node(
+            0,
+            ADD,
+            vec![
+                value(CLIENT_ID, "client"),
+                value(SERVER_ID, "assigned"),
+                value(STATUS, "1"),
+            ],
+        );
+        let event = node(
+            0,
+            ADD,
+            vec![
+                value(SERVER_ID, "shared"),
+                node(0, APPLICATION_DATA, store.event.clone()),
+            ],
+        );
+        let extra = vec![
+            node(0, RESPONSES, vec![ack]),
+            node(0, COMMANDS, vec![event]),
+        ];
+        assert_eq!(
+            reply,
+            encode("cal", SyncKey(people.0 + 1), "1", extra).map_err(diagnostic)?
+        );
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(checkpoint(&ctx)?.item_key("cal").0, people.0 + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_application_fields_and_calendar_overlap() -> TestResult {
+        let long = "x".repeat(2049);
+        for fields in [
+            vec![node(2, 0x15, vec![Node::Text("2")])],
+            vec![node(2, 0x14, vec![Node::Text(&long)])],
+            vec![node(1, 0x1f, vec![Node::Text("name")]); 2],
+            vec![node(4, 0x27, vec![Node::Text("20261228T120000Z")])],
+            vec![
+                node(4, 0x27, vec![Node::Text("20261228T120000Z")]),
+                node(4, 0x12, vec![Node::Text("20261228T110000Z")]),
+            ],
+        ] {
+            assert_eq!(application(None, &fields, false), Err(BAD));
+        }
+        let now = utc("20261228T000000Z").map_err(diagnostic)?;
+        let cutoff = air::FilterType::TwoWeeks.cutoff(now);
+        let fields = [node(4, 0x26, vec![Node::Text("event")])];
+        for (end, visible) in [
+            ("20261214T000000Z", false),
+            ("20261214T000001Z", true),
+            ("20270101T000000Z", true),
+        ] {
+            let change = ServerChange {
+                server_id: "event",
+                command: ServerCommand::Change(&fields),
+                filter_time: Some(utc(end).map_err(diagnostic)?),
+            };
+            assert_eq!(
+                change.eligible(CollectionClass::Calendar, now, cutoff),
+                Ok(visible)
+            );
+        }
+        Ok(())
+    }
+
+    fn change(day: u8) -> TestResult<air::Change<'static>> {
+        Ok(air::Change {
+            received_at: air::UtcDateTime::new(2026, 1, day, 0).map_err(diagnostic)?,
             client_changed: false,
             text: "mail",
             mime: None,
             is_smime: false,
-        }
+        })
     }
 
     #[tokio::test]
-    async fn initial_sync_only_establishes_a_key() {
+    async fn initial_sync_only_establishes_a_key() -> TestResult {
         // Table references for SyncKey and CollectionId.
         let initial =
             b"\x03\x01\x6a\x050\0in\0\x45\x5c\x4f\x4b\x83\0\x01\x52\x83\x02\x01\x01\x01\x01";
-        let mut device = active();
-        let items = [change(3)];
+        let mut device = active()?;
+        let items = [change(3)?];
         let empty = Snapshot {
             changes: &[],
             server_ids: &[],
-            now: change(3).received_at,
+            now: change(3)?.received_at,
             body_budget: 8,
             next_key: SyncKey(8),
         };
@@ -665,7 +2039,7 @@ mod tests {
         ctx.sync_key = SyncKey(0);
         let reply = ON
             .handle(
-                post(initial.as_slice()),
+                post(initial.as_slice())?,
                 Some(ctx),
                 |_| {
                     Some(Snapshot {
@@ -677,14 +2051,14 @@ mod tests {
                 no_publish,
             )
             .await;
-        response(reply, 503).await;
+        response(reply, 503).await?;
 
         let mut ctx = session(&mut device);
         ctx.sync_key = SyncKey(0);
         let mut published = None;
         let reply = ON
             .handle(
-                post(initial.as_slice()),
+                post(initial.as_slice())?,
                 Some(ctx),
                 |options| {
                     assert_eq!(options, air::SyncOptions::default());
@@ -699,42 +2073,44 @@ mod tests {
             .await;
         assert_eq!(published, Some(SyncKey(8)));
         assert_eq!(
-            response(reply, 200).await.as_ref(),
+            response(reply, 200).await?.as_ref(),
             b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x038\0\x01\x52\x03in\0\x01\x4e\x031\0\x01\x01\x01\x01"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn filtered_page_uses_original_ids_mime_budget_and_real_continuation() {
+    async fn filtered_page_uses_original_ids_mime_budget_and_real_continuation() -> TestResult {
         // Window 1, one day, client wins, S/MIME only, MIME preference, two bytes.
         let request = b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x037\0\x01\x52\x03in\0\x01\
             \x55\x031\0\x01\x57\x58\x031\0\x01\x5b\x030\0\x01\x62\x031\0\x01\
             \0\x11\x45\x46\x034\0\x01\x47\x032\0\x01\x01\x01\x01\x01\x01";
         let items = [
-            change(1),
+            change(1)?,
             air::Change {
                 client_changed: true,
-                ..change(3)
+                ..change(3)?
             },
             air::Change {
                 mime: Some(b"\xff\0x"),
                 is_smime: true,
-                ..change(2)
+                ..change(2)?
             },
-            change(3),
+            change(3)?,
         ];
-        let mut device = active();
+        let mut device = active()?;
         let mut published = None;
+        let now = change(3)?.received_at;
         let reply = ON
             .handle(
-                post(request.as_slice()),
+                post(request.as_slice())?,
                 Some(session(&mut device)),
                 |options| {
                     assert_eq!(options.filter_type, air::FilterType::OneDay);
                     Some(Snapshot {
                         changes: &items,
                         server_ids: &["old", "conflict", "kept", "next"],
-                        now: change(3).received_at,
+                        now,
                         body_budget: 20,
                         next_key: SyncKey(9),
                     })
@@ -745,30 +2121,35 @@ mod tests {
                 },
             )
             .await;
-        let bytes = response(reply, 200).await;
+        let bytes = response(reply, 200).await?;
         assert_eq!(
             bytes.as_ref(),
             b"\x03\x01\x6a\0\x45\x5c\x4f\x4b\x039\0\x01\x52\x03in\0\x01\x4e\x031\0\x01\
             \x14\x56\x48\x4d\x03kept\0\x01\x5d\0\x11\x4a\x46\x034\0\x01\x4c\x033\0\x01\
             \x4d\x031\0\x01\x4b\xc3\x02\xff\0\x01\x01\x01\x01\x01\x01\x01\x01"
         );
-        let (key, cursor) = published.unwrap();
+        let (key, cursor) = published.ok_or("missing publication")?;
         assert_eq!(key, SyncKey(9));
-        let cursor = cursor.unwrap();
+        let cursor = cursor.ok_or("missing continuation")?;
         assert_eq!(cursor.offset(), 3);
-        let last = cursor.page().unwrap();
+        let last = cursor.page().map_err(diagnostic)?;
         assert!(!last.more_available());
-        assert_eq!(last.changes[0].body, air::Body::PlainText("ma"));
+        assert_eq!(
+            last.changes.first().ok_or("missing change")?.body,
+            air::Body::PlainText("ma")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn failed_planning_encoding_or_publication_withholds_mail_and_key() {
-        let mut device = active();
-        let items = [change(3)];
+    async fn failed_planning_encoding_or_publication_withholds_mail_and_key() -> TestResult {
+        let mut device = active()?;
+        let items = [change(3)?];
+        let now = change(3)?.received_at;
         let snapshot = || Snapshot {
             changes: &items,
             server_ids: &["item"],
-            now: change(3).received_at,
+            now,
             body_budget: 8,
             next_key: SyncKey(8),
         };
@@ -793,17 +2174,17 @@ mod tests {
         ] {
             let reply = ON
                 .handle(
-                    post(SYNC_REQUEST),
+                    post(SYNC_REQUEST)?,
                     Some(session(&mut device)),
                     |_| result,
                     no_publish,
                 )
                 .await;
-            response(reply, 503).await;
+            response(reply, 503).await?;
         }
         let reply = ON
             .handle(
-                post(SYNC_REQUEST),
+                post(SYNC_REQUEST)?,
                 Some(session(&mut device)),
                 |_| Some(snapshot()),
                 |_, cursor| {
@@ -812,6 +2193,7 @@ mod tests {
                 },
             )
             .await;
-        response(reply, 503).await;
+        response(reply, 503).await?;
+        Ok(())
     }
 }
