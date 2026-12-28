@@ -69,7 +69,7 @@ impl CapabilitySession {
         })
     }
 
-    fn install(
+    pub(super) fn install(
         &mut self,
         scope: SessionScope,
         expires_at_ms: i64,
@@ -130,7 +130,15 @@ impl CapabilitySession {
     }
 
     fn authorize(&mut self, scope: SessionScope) -> Result<(), SessionError> {
-        self.expire_if_needed();
+        self.authorize_at(scope, now_ms())
+    }
+
+    pub(super) fn authorize_at(
+        &mut self,
+        scope: SessionScope,
+        now_utc_ms: Option<i64>,
+    ) -> Result<(), SessionError> {
+        self.observe_time(now_utc_ms).ok_or(SessionError::Locked)?;
         if self
             .fence
             .active
