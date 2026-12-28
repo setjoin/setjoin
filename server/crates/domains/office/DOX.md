@@ -24,6 +24,18 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## Native macro replay (I04 Stage A, #1048)
+
+[`native_macro_replay::preflight`](src/native_macro_replay.rs) checks the
+authenticated tenant, actor and approved workflow revision. Each staged mail
+send or Drive write needs its own displayed step, target, payload SHA-256
+and named approver. Supply current decisions separately from the capture.
+`Plan::compare` verifies ordered inputs, calculations, artifact bytes and
+effects. A terminal error requires restoration of the original snapshot
+and disposal of all staged effects. Only a complete success earns
+`native_action_equivalent`. This in-memory check runs no VBA and performs
+no delivery or writes.
+
 ## PdfSet signed PDF envelopes (#1532)
 
 [`pdf_envelope_encryption`](src/pdf_envelope_encryption.rs) creates one

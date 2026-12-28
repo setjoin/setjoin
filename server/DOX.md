@@ -1577,6 +1577,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 
 Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
+- [Native macro replay](crates/domains/office/DOX.md#native-macro-replay-i04-stage-a-1048) checks approved business results, per-action consent and rollback evidence in memory.
 - [VBA and legacy macro audit](crates/domains/office/DOX.md#vba-and-legacy-macro-audit-i05-stage-a-1049) inventories dependencies and compares approved synthetic captures in memory without running macros.
 - [Windows COM and VSTO boundary](crates/domains/office/DOX.md#windows-com-and-vsto-boundary-i11-stage-a-1051) checks isolated original add-in eligibility and exit evidence in memory.
 - [VSTO runtime evidence](crates/domains/office/DOX.md#vsto-runtime-evidence-i13-stage-a-1126) compares synthetic lifecycle, isolation and uninstall observations in memory.
