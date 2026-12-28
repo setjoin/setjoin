@@ -789,7 +789,7 @@ impl Session<'_, '_> {
                 // Only the live session may supply send authority. Let the
                 // adapter process policy and pending wipes even without it.
                 request.extensions_mut().remove::<smart::SendGrant>();
-                if let Some(grant) = self.send_grant {
+                if let Some(ref grant) = self.send_grant {
                     request.extensions_mut().insert(grant);
                 }
                 let session = smart::Session {
@@ -902,8 +902,7 @@ impl Session<'_, '_> {
 mod tests {
     use super::*;
     use handler::unread;
-    use http_body_util::StreamBody;
-    use hyper::{body::Frame, header::CONTENT_TYPE};
+    use hyper::header::CONTENT_TYPE;
     use setjoin_authz::principals::MailboxAuthority;
     use setjoin_contracts::ids::ActorId;
     use setjoin_http_wire::{
@@ -2241,7 +2240,7 @@ mod tests {
             ] {
                 let mut session = store.session(&mut device);
                 session.send_grant = grant;
-                let mut req = post(cmd, "");
+                let mut req = post(cmd, "")?;
                 req.extensions_mut()
                     .insert(smart::SendGrant::for_test(GRANT.owner, session.sender));
                 check(ON.handle(unread(req), verify, Some(session)).await, 403).await;
