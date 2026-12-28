@@ -1,11 +1,16 @@
 -- Structured companions to the installed scalar helpers. Keep SMTP's input
 -- allowlist aligned with deliver_json_internal. No request field can supply
 -- held-release authority, recursion depth, source credentials or evidence.
-CREATE OR REPLACE FUNCTION public.deliver_internal_v2(p_params jsonb, p_rcpt_addr text)
+CREATE OR REPLACE FUNCTION public.deliver_internal_v3(
+  p_params jsonb, p_rcpt_addr text, p_held_group bigint, p_reverse_path text
+)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path = pg_catalog, public AS $$
 BEGIN
-  RETURN public.mail_deliver_attributed_v2(NULL, NULL,
+  IF nullif(p_rcpt_addr,'') IS NULL OR p_params->>'p_rcpt_addr' IS DISTINCT FROM p_rcpt_addr THEN
+    RAISE EXCEPTION 'SMTP recipient mismatch' USING ERRCODE='BZ301';
+  END IF;
+  RETURN public.mail_deliver_attributed_v3(p_held_group, NULL,
     p_params->>'p_raw_ref',
     p_params->>'p_message_id',
     p_params->>'p_from_addr',
@@ -38,7 +43,20 @@ BEGIN
     p_params->>'p_smime_signer_email',
     p_params->>'p_smime_signer_cn',
     p_params->>'p_smime_issuer_cn',
-    FALSE, NULL, NULL, NULL, NULL);
+    FALSE, NULL, NULL, NULL, NULL,
+    -- Only a checked manual submission may answer. Legacy holds without
+    -- the verdict can still be delivered, with automatic replies suppressed.
+    CASE WHEN p_params->'p_suppress_vacation'='false'::jsonb THEN p_reverse_path END);
+END $$;
+ALTER FUNCTION public.deliver_internal_v3(jsonb,text,bigint,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.deliver_internal_v3(jsonb,text,bigint,text) FROM PUBLIC, setjoin_app, setjoin_owner;
+GRANT EXECUTE ON FUNCTION public.deliver_internal_v3(jsonb,text,bigint,text) TO setjoin_worker;
+
+CREATE OR REPLACE FUNCTION public.deliver_internal_v2(p_params jsonb, p_rcpt_addr text)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
+BEGIN
+  RETURN public.deliver_internal_v3(p_params,p_rcpt_addr,NULL,NULL);
 END $$;
 ALTER FUNCTION public.deliver_internal_v2(jsonb,text) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.deliver_internal_v2(jsonb,text) FROM PUBLIC, setjoin_app, setjoin_owner;
@@ -84,15 +102,21 @@ BEGIN
   IF NOT public.rls_caller_is_privileged() THEN
     RAISE insufficient_privilege USING MESSAGE='SMTP worker required';
   END IF;
-  delivery_evidence := public.deliver_json_internal_v2(p_params,p_envelope_to);
+  -- The reverse path is the separate SMTP argument. Ignore any claimed
+  -- sender, reverse path or precomputed evidence in the metadata object.
+  delivery_evidence := public.deliver_internal_v3(p_params,p_envelope_to,NULL,p_envelope_from);
   outcome := delivery_evidence->>'outcome';
   publication_enrolled := false;
   IF outcome = 'expanded' THEN
     RETURN NEXT;
     RETURN;
   END IF;
-
-  v_leaf := delivery_evidence#>'{leaves,0}';
+  IF outcome IS NULL OR outcome NOT IN ('delivered','discarded') THEN
+    RAISE EXCEPTION 'Missing SMTP delivery outcome' USING ERRCODE='BZ301';
+  END IF;
+  v_leaf := delivery_evidence;
+  delivery_evidence := jsonb_build_object('outcome',outcome,'envelope_to',p_envelope_to,
+                                          'leaves',jsonb_build_array(v_leaf));
   subject_user_id := (v_leaf->>'subject_user_id')::bigint;
   subject_mailbox_id := (v_leaf->>'subject_mailbox_id')::bigint;
   IF outcome = 'discarded' THEN

@@ -125,7 +125,7 @@ impl Suppression {
         non_delivery_report: true,
     };
 
-    fn observe(&mut self, name: &str, value: &str) {
+    pub(crate) fn observe(&mut self, name: &str, value: &str) {
         if name.eq_ignore_ascii_case("Auto-Submitted") {
             // RFC 3834 permits parameters after the keyword. Only "no"
             // explicitly identifies a manually submitted message.

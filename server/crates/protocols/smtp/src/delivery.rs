@@ -388,6 +388,7 @@ struct Target {
 struct Plan {
     targets: BTreeMap<i64, Target>,
     leaves: BTreeSet<(i64, i64)>,
+    vacation_targets: BTreeSet<(i64, i64)>,
 }
 
 // Follow the same recipient precedence on every edge, including recursive
@@ -396,10 +397,19 @@ struct Plan {
 async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Result<Plan, Failure> {
     let roots: Vec<_> = prepared.iter().map(|p| p.mailbox_id).collect();
     let addresses: Vec<_> = prepared.iter().map(|p| p.to.as_str()).collect();
-    let senders: Vec<_> = prepared.iter().map(|p| p.sender.as_str()).collect();
+    let senders: Vec<_> = prepared
+        .iter()
+        .map(|p| {
+            if p.suppress_vacation {
+                ""
+            } else {
+                p.from.as_str()
+            }
+        })
+        .collect();
     let rows = tx.query(
         "WITH RECURSIVE paths(root,addr,sender,member,aux) AS (
-           SELECT id,addr,sender,NULL::bigint,false FROM unnest($1::bigint[],$2::text[],$3::text[]) r(id,addr,sender)
+           SELECT id,addr,sender,NULL::bigint,NULL::bigint FROM unnest($1::bigint[],$2::text[],$3::text[]) r(id,addr,sender)
            UNION
            SELECT p.root, edge.addr, edge.sender, edge.id, edge.aux
            FROM paths p JOIN public.mailboxes m ON m.id=coalesce(p.member,p.root)
@@ -410,7 +420,7 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
              WHERE g.id IS NOT NULL
                AND public.mailbox_lifecycle_delivery_mode(child.id) <> 'rejecting'
              UNION ALL
-             SELECT dest.addr,m.email,matched.id,true FROM public.vacation_settings v
+             SELECT dest.addr,m.email,matched.id,m.id FROM public.vacation_settings v
              CROSS JOIN LATERAL (
                SELECT p.sender AS addr
                UNION SELECT a.bcc_send FROM public.aliases a WHERE a.mailbox_id=m.id AND lower(a.email)=lower(m.email)
@@ -427,7 +437,8 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
                    AND public.mailbox_lifecycle_delivery_mode(b.id) <> 'rejecting'),
                 CASE WHEN public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id) <> 'rejecting'
                      THEN d.catch_all_mailbox_id END)
-             WHERE $4 AND g.id IS NULL AND v.mailbox_id=m.id AND v.enabled
+             WHERE $4 AND p.aux IS NULL AND p.sender<>'' AND g.id IS NULL
+                AND v.mailbox_id=m.id AND v.enabled
                 AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
                 AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)
            ) edge
@@ -460,7 +471,7 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
             group: row.try_get(4).map_err(|_| Failure::Other)?,
         };
         let root: i64 = row.try_get(5).map_err(|_| Failure::Other)?;
-        let aux: bool = row.try_get(6).map_err(|_| Failure::Other)?;
+        let responder: Option<i64> = row.try_get(6).map_err(|_| Failure::Other)?;
         if row.try_get::<_, bool>(7).ok() != Some(true)
             || t.mailbox <= 0
             || t.tenant <= 0
@@ -468,8 +479,12 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
         {
             return Err(Failure::Changed);
         }
-        if !aux && t.group.is_none() {
-            plan.leaves.insert((root, t.mailbox));
+        if t.group.is_none() {
+            if let Some(sender) = responder {
+                plan.vacation_targets.insert((sender, t.mailbox));
+            } else {
+                plan.leaves.insert((root, t.mailbox));
+            }
         }
         plan.targets.insert(t.mailbox, t);
     }
@@ -557,6 +572,55 @@ struct Discard {
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct VacationCopy {
+    mailbox_id: i64,
+    message_id: i64,
+    received_at: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vacation {
+    raw_sha256: String,
+    creates: Vec<VacationCopy>,
+}
+
+type VacationCopies<'a> = BTreeMap<(i64, i64), (jiff::Timestamp, &'a str)>;
+
+impl Vacation {
+    fn collect<'a>(
+        &'a self,
+        plan: &Plan,
+        responder: i64,
+        pending: &mut VacationCopies<'a>,
+    ) -> Result<(), Failure> {
+        if self.raw_sha256.len() != 64 || !self.raw_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Failure::Other);
+        }
+        for (i, copy) in self.creates.iter().enumerate() {
+            let key = (copy.mailbox_id, copy.message_id);
+            let parts = setjoin_contracts::rfc3339::parse_strict(&copy.received_at)
+                .ok_or(Failure::Other)?;
+            let at = copy.received_at.parse().map_err(|_| Failure::Other)?;
+            // The surviving Sent copy precedes every nested local delivery.
+            // A discarded Sent copy emits no recipient handoff.
+            if copy.message_id <= 0
+                || parts.nanosecond % 1000 != 0
+                || (i == 0 && responder != copy.mailbox_id)
+                || (i != 0
+                    && !plan
+                        .vacation_targets
+                        .contains(&(responder, copy.mailbox_id)))
+                || pending.insert(key, (at, &self.raw_sha256)).is_some()
+            {
+                return Err(Failure::Changed);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Leaf {
     outcome: Outcome,
     envelope_to: String,
@@ -565,6 +629,7 @@ struct Leaf {
     message_id: Option<i64>,
     received_at: Option<String>,
     discard: Option<Discard>,
+    vacation: Option<Vacation>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -892,6 +957,7 @@ async fn journal_survivors(
     plan: &Plan,
     fences: &mut BTreeMap<i64, LockedFence>,
     proofs: &[CopyProof<'_>],
+    mut vacation: VacationCopies<'_>,
 ) -> Result<(), Failure> {
     let ids: Vec<_> = plan.targets.keys().copied().collect();
     let rows = surviving_messages(tx, &ids)
@@ -906,16 +972,21 @@ async fn journal_survivors(
         let mailbox = row.try_get::<_, i64>(0).map_err(|_| Failure::Other)?;
         let id = row.try_get::<_, i64>(1).map_err(|_| Failure::Other)?;
         let at = row.try_get::<_, &str>(2).map_err(|_| Failure::Other)?;
-        if !pending.remove(&(mailbox, id))
-            && row.try_get::<_, &str>(3).ok() != Some("internal://vacation-reply")
-        {
-            return Err(Failure::Changed);
+        if !pending.remove(&(mailbox, id)) {
+            let (expected_at, expected_sha256) =
+                vacation.remove(&(mailbox, id)).ok_or(Failure::Changed)?;
+            let raw: &str = row.try_get(3).map_err(|_| Failure::Other)?;
+            if at.parse::<jiff::Timestamp>().ok() != Some(expected_at)
+                || hex(&Sha256::digest(raw.as_bytes())) != expected_sha256
+            {
+                return Err(Failure::Changed);
+            }
         }
         if let Some(locked) = fences.get_mut(&mailbox) {
             append_ews_write_in_tx(tx, locked, id, at).await?;
         }
     }
-    if !pending.is_empty() {
+    if !pending.is_empty() || !vacation.is_empty() {
         return Err(Failure::Other);
     }
     Ok(())
@@ -1026,6 +1097,7 @@ struct Prepared {
     to: String,
     from: String,
     sender: String,
+    suppress_vacation: bool,
     mailbox_id: i64,
     user_id: Option<i64>,
     dkim: crate::mail_auth::DkimVerification,
@@ -1040,6 +1112,42 @@ struct Prepared {
 enum PrepareOutcome {
     Ready(Box<Prepared>),
     PhishDrop,
+}
+
+/// Read the complete original header section before SMTP rewrites. Ambiguous
+/// fields suppress this optional response without rejecting the message.
+pub(super) fn suppress_vacation(data: &[u8]) -> bool {
+    if mime::header_folding_abuse_guard::validate_headers(data).is_err() {
+        return true;
+    }
+    let Some(end) = data.windows(4).position(|part| part == b"\r\n\r\n") else {
+        return true;
+    };
+    let unfolded = mime::unfold_headers(&data[..end]);
+    let Ok(headers) = std::str::from_utf8(&unfolded) else {
+        return true;
+    };
+    let mut seen_auto = false;
+    let mut suppress = crate::inbound::loop_breaker::Suppression::default();
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            return true;
+        };
+        if name.eq_ignore_ascii_case("Auto-Submitted") && std::mem::replace(&mut seen_auto, true) {
+            return true;
+        }
+        if name
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("List-"))
+            || ["X-Loop", "X-Autoreply", "X-Autorespond"]
+                .iter()
+                .any(|field| name.eq_ignore_ascii_case(field))
+        {
+            return true;
+        }
+        suppress.observe(name, value);
+    }
+    suppress.auto_reply || suppress.oof
 }
 
 impl Delivery {
@@ -1061,10 +1169,11 @@ impl Delivery {
         batch: crate::ProxyBatch,
     ) -> Result<(), Failure> {
         let headers = crate::message::Headers::parse(data).ok_or(Failure::InvalidHeaders)?;
+        let suppress = from.is_empty() || from == "<>" || suppress_vacation(data);
         let mut rcpts = self.recipients.iter().map(String::as_str).enumerate();
         let mut tasks = FuturesUnordered::new();
         for recipient in rcpts.by_ref().take(8) {
-            tasks.push(self.prepare(from, recipient, helo, ip, data, &headers));
+            tasks.push(self.prepare(from, recipient, helo, ip, data, (&headers, suppress)));
         }
         let mut first_err: Option<Failure> = None;
         let mut phish_dropped = false;
@@ -1094,7 +1203,7 @@ impl Delivery {
                 }
             }
             if let Some(recipient) = rcpts.next() {
-                tasks.push(self.prepare(from, recipient, helo, ip, data, &headers));
+                tasks.push(self.prepare(from, recipient, helo, ip, data, (&headers, suppress)));
             }
         }
         if let Some(err) = first_err {
@@ -1266,6 +1375,7 @@ impl Delivery {
         }
         let mut proofs = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut vacation = BTreeMap::new();
         for (p, result) in prepared.iter().zip(&results) {
             for leaf in &result.evidence.leaves {
                 let (id, at) = leaf.locator().ok_or(Failure::Other)?;
@@ -1281,6 +1391,12 @@ impl Delivery {
                 {
                     return Err(Failure::Changed);
                 }
+                if let Some(reply) = &leaf.vacation {
+                    if p.suppress_vacation || !self.features.vacation || leaf.discard.is_some() {
+                        return Err(Failure::Changed);
+                    }
+                    reply.collect(&initial, target.mailbox, &mut vacation)?;
+                }
                 proofs.push(CopyProof {
                     mailbox_id: target.mailbox,
                     user_id: target.user,
@@ -1295,7 +1411,7 @@ impl Delivery {
         if initial != plan(tx, prepared, self.features.vacation).await? {
             return Err(Failure::Changed);
         }
-        journal_survivors(tx, &initial, &mut fences, &proofs).await?;
+        journal_survivors(tx, &initial, &mut fences, &proofs, vacation).await?;
         verify_copies(tx, &proofs).await?;
         batch.revalidate(tx).await?;
         if self
@@ -1315,7 +1431,7 @@ impl Delivery {
         helo: &str,
         ip: &str,
         data: &[u8],
-        headers: &crate::message::Headers,
+        (headers, suppress): (&crate::message::Headers, bool),
     ) -> Result<PrepareOutcome, Failure> {
         let db = self
             .db
@@ -1604,6 +1720,7 @@ impl Delivery {
         let (body_text, body_html) = crate::message::body(&body_message);
         let addresses =
             |raw: &str| serde_json::from_str::<Value>(raw).map_err(|_| Failure::InvalidHeaders);
+        let suppress_vacation = suppress || !condemned.is_empty() || dmarc.quarantine;
         let mut params = json!({
          "p_raw_ref":raw_ref,"p_message_id":message_id,"p_from_addr":sender,"p_from_name":sender_name,"p_rcpt_addr":to,
          "p_to_addrs":addresses(&headers.to)?,"p_cc_addrs":addresses(&headers.cc)?,"p_bcc_addrs":addresses(&headers.bcc)?,
@@ -1613,6 +1730,7 @@ impl Delivery {
          "p_spf_result":self.spf,"p_dkim_result":dkim.result,"p_dmarc_result":dmarc.result,"p_spam_score":spam_score,"p_spam_headers":if spam_symbols.is_empty(){Value::Null}else{json!(spam_symbols)},
          "p_vote_response":headers.vote,"p_crypto_type":crypto_type(&headers.content_type),
          "p_is_external":external,"p_sender_display_name":sender_name,"p_is_name_spoof":spoof,"p_depth":0,
+         "p_suppress_vacation":suppress_vacation,
          "p_list_id":if list_id.is_empty(){Value::Null}else{json!(list_id)},
          "p_smime_status":null,"p_smime_signer_email":null,"p_smime_signer_cn":null,"p_smime_issuer_cn":null
         });
@@ -1680,6 +1798,7 @@ impl Delivery {
             to: to.to_owned(),
             from: from.to_owned(),
             sender,
+            suppress_vacation,
             mailbox_id: resolved_mailbox_id,
             user_id: resolved_user_id,
             dkim,
@@ -1783,6 +1902,79 @@ mod tests {
     const TO: &str = "ada@example.test";
     const AT: &str = "2026-12-28T12:34:56.123456+00:00";
 
+    #[test]
+    fn vacation_uses_all_unfolded_top_level_fields_only() {
+        for field in [
+            "Auto-Submitted: auto-replied",
+            "aUtO-sUbMiTtEd:\r\n\tauto-generated; owner=x",
+            "Auto-Submitted: extension",
+            "Auto-Submitted:",
+            "Auto-Submitted: no\r\nAuto-Submitted: no",
+            "Auto-Submitted: no\r\nAuto-Submitted: auto-replied",
+            "Auto-Submitted : no",
+            "X-Auto-Response-Suppress: DR,\r\n  ooF",
+            "X-Auto-Response-Suppress: autoreply",
+            "Precedence: BuLk",
+            "List-Id:",
+            "List-Post: <mailto:list@example.test>",
+            "LiSt-Unsubscribe-Post: List-Unsubscribe=One-Click",
+            "X-Loop: auto-responder",
+            "X-Autoreply: yes",
+            "Subject: hidden\r\n Auto-Submitted: auto-replied",
+        ] {
+            assert!(
+                suppress_vacation(format!("{field}\r\n\r\nbody").as_bytes()),
+                "{field}"
+            );
+        }
+        for field in [
+            "Subject: ordinary",
+            "Auto-Submitted: NO ; x=auto-replied",
+            "Auto-Submitted:\r\n no",
+            "X-Auto-Response-Suppress: DR, NDR",
+        ] {
+            let mut wire = format!("{field}\r\n\r\nAuto-Submitted: auto-replied\r\nList-Id: list")
+                .into_bytes();
+            wire.extend_from_slice(b"\r\n\0\xff");
+            assert!(!suppress_vacation(&wire), "{field}");
+        }
+        assert!(suppress_vacation(b"From: a@test\r\n"));
+        assert!(suppress_vacation(
+            format!("X: {}\r\n\r\n", "a".repeat(999)).as_bytes()
+        ));
+    }
+
+    #[test]
+    fn vacation_requires_exact_unique_planned_nested_creates() {
+        let mut plan = Plan::default();
+        plan.vacation_targets.insert((71, 72));
+        let copy = |mailbox_id, message_id, at: &str| VacationCopy {
+            mailbox_id,
+            message_id,
+            received_at: at.to_owned(),
+        };
+        let response = |creates| Vacation {
+            creates,
+            raw_sha256: "a".repeat(64),
+        };
+        let valid = response(vec![copy(71, 50, AT), copy(72, 51, AT)]);
+        let mut pending = VacationCopies::new();
+        valid.collect(&plan, 71, &mut pending).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(valid.collect(&plan, 71, &mut pending).is_err());
+        for invalid in [
+            vec![copy(72, 50, AT)],
+            vec![copy(71, 50, AT), copy(73, 51, AT)],
+            vec![copy(71, 50, AT), copy(72, 51, AT), copy(72, 51, AT)],
+            vec![copy(71, 0, AT)],
+            vec![copy(71, 50, "2026-12-28T12:34:56.1234567Z")],
+        ] {
+            assert!(response(invalid)
+                .collect(&plan, 71, &mut VacationCopies::new())
+                .is_err());
+        }
+    }
+
     fn root() -> Target {
         Target {
             tenant: 1,
@@ -1816,6 +2008,7 @@ mod tests {
             message_id: message,
             received_at: received_at.clone(),
             discard,
+            vacation: None,
         };
         InboundResult {
             outcome,

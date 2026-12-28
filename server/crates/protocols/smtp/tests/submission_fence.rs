@@ -740,6 +740,102 @@ async fn fanout(session: &mut Session<'_>, pool: &WorkerPool) {
     copies(session.db, "missing", &[A, A]).await;
     session.submit("group-busy", ALICE, &[GUEST], DEFER).await;
     journal(session.db, &[(A, 8), (B, 3)]).await;
+    inbound_vacation(session, pool).await;
+}
+
+// Exercise the independent inbound verifier against the same two signed
+// histories. A forged author points at a group while MAIL FROM is an alias.
+async fn inbound_vacation(session: &Session<'_>, pool: &WorkerPool) {
+    let _serial = crate::session::SERIAL.lock().await;
+    session.db.batch_execute(ATTEMPTS).await.unwrap();
+    session.db.batch_execute(
+        "DROP TRIGGER smtp36_fault ON public.messages;
+         INSERT INTO aliases(mailbox_id,domain_id,email) VALUES (9501021,9501001,'reply@smtp5.test');
+         INSERT INTO vacation_settings(mailbox_id,enabled,subject,body_text)
+           VALUES (9501022,true,'inbound-vacation','one automatic response'),
+                  (9501021,true,'must-not-recurse','no second message');
+         CREATE OR REPLACE FUNCTION public.smtp36_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM nextval('public.smtp36_attempts');
+           NEW.raw_ref := 'internal://vacation-reply';
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER smtp36_fault BEFORE INSERT ON public.messages
+           FOR EACH ROW WHEN (NEW.mailbox_id=9501021 AND NEW.subject='inbound-vacation')
+           EXECUTE FUNCTION public.smtp36_fault();"
+    ).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let inbound = setjoin_smtp::Server::new()
+        .with_database(pool.clone())
+        .with_ews_approver_keys(session.keys.clone())
+        .with_delivery_features(setjoin_smtp::DeliveryFeatures {
+            vacation: true,
+            ..Default::default()
+        })
+        .with_blob_store(session.storage.clone());
+    let task = tokio::spawn(Arc::new(inbound).serve(listener, rx));
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let before = snapshot(session.db).await;
+        let receipts = crate::smtp_receipts(session.db, "inbound").await;
+        let mut peer = Peer::connect(addr).await;
+        peer.reply(220, "mailserver ESMTP").await;
+        peer.send(b"EHLO inbound.test\r\n").await;
+        peer.ehlo(None).await;
+        for expected in [DEFER, OK] {
+            peer.send(b"MAIL FROM:<reply@smtp5.test>\r\nRCPT TO:<bob@smtp5.test>\r\nDATA\r\n")
+                .await;
+            peer.reply(250, "OK").await;
+            peer.reply(250, "OK").await;
+            peer.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
+                .await;
+            peer.send(
+                b"From: guest@smtp5.test\r\nSender: other@example.test\r\n\
+                       Subject: original-inbound\r\nMessage-ID: <incoming@test>\r\n\r\nHi\r\n.\r\n",
+            )
+            .await;
+            peer.reply(expected.0, expected.1).await;
+            if expected == DEFER {
+                attempts(session.db, 2).await;
+                assert_eq!(snapshot(session.db).await, before);
+                assert_eq!(crate::smtp_receipts(session.db, "inbound").await, receipts);
+                assert!(!session
+                    .db
+                    .query_one(
+                        "SELECT EXISTS(SELECT FROM vacation_replies WHERE mailbox_id=9501022
+                      AND sender_email='reply@smtp5.test')",
+                        &[]
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0));
+                session
+                    .db
+                    .batch_execute("DROP TRIGGER smtp36_fault ON public.messages")
+                    .await
+                    .unwrap();
+            }
+        }
+        peer.send(b"QUIT\r\n").await;
+        peer.reply(221, "Bye").await;
+        peer.closed().await;
+        assert_eq!(
+            crate::smtp_receipts(session.db, "inbound").await,
+            receipts + 1
+        );
+        copies(session.db, "original-inbound", &[B]).await;
+        copies(session.db, "inbound-vacation", &[A, B]).await;
+        copies(session.db, "must-not-recurse", &[]).await;
+        journal(session.db, &[(A, 9), (B, 5)]).await;
+    })
+    .catch_unwind()
+    .await;
+    let _ = stop.send(true);
+    task.await.unwrap().unwrap();
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err)
+    }
 }
 
 async fn delegation(session: &mut Session<'_>, pool: &WorkerPool) {

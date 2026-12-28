@@ -32,6 +32,7 @@ DECLARE
   v_recipients jsonb;
   v_mode text;
   v_mailbox_id bigint;
+  v_previous_skip text := current_setting('app.skip_vacation',true);
 BEGIN
   -- Preserve consumer mismatch semantics without letting an app session
   -- apply a real mail decision outside the worker transaction.
@@ -61,6 +62,11 @@ BEGIN
     -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
     v_origin := v_p->>'p_webhook_origin';
     IF v_origin='smtp_submission' THEN
+      -- A held submission cannot be reparsed here. Older requests without
+      -- the automatic-submission verdict still release but cannot answer.
+      IF v_p->'suppress_vacation' IS DISTINCT FROM 'false'::jsonb THEN
+        PERFORM set_config('app.skip_vacation','true',true);
+      END IF;
       -- The approved payload supplies the actual destinations. Publication
       -- ordinals can differ, and an encrypted replay uses the saved verdict.
       v_mode := COALESCE(v_p#>>'{authority,mode}','owner');
@@ -163,6 +169,7 @@ BEGIN
       END IF;
       PERFORM set_config('app.smtp_submission_reservation','',true);
       PERFORM set_config('app.smtp_submission_phase','',true);
+      PERFORM set_config('app.skip_vacation',COALESCE(v_previous_skip,''),true);
     END IF;
     PERFORM set_config('app.mail_approval_request_id',COALESCE(v_previous_request,''),true);
 

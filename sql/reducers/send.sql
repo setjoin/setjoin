@@ -45,6 +45,13 @@ DECLARE
   v_sent_bytes    BIGINT;
   v_sent_exists   BOOLEAN := TRUE;
   v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  -- Only worker-generated vacation sends enter the scoped evidence collector.
+  -- From remains the verified mailbox address for the message itself.
+  v_vacation      boolean := p_user_id IS NULL AND
+                             current_setting('app.smtp_vacation_creates',true) IS NOT DISTINCT FROM '[]';
+  v_envelope_from text;
+  v_delivery      jsonb;
+  v_creates       jsonb := '[]';
   v_sent_at       timestamptz;
   v_discard_rule_id bigint;
   v_message_id    BIGINT;
@@ -120,6 +127,7 @@ BEGIN
     RAISE EXCEPTION 'Not authorized to send from this address'
       USING ERRCODE='BZ003', HINT='{"type":"send_as_unauthorized"}';
   END IF;
+  v_envelope_from := CASE WHEN v_vacation THEN '' ELSE p_from_addr END;
 
   -- 2. Sending quota check (reset daily by pg_cron)
   IF v_mailbox.sending_quota_reset_at < CURRENT_DATE THEN
@@ -310,6 +318,7 @@ BEGIN
                 'p_source_message_id',  p_source_message_id,
                 'p_source_received_at', p_source_received_at,
                 -- Private replay metadata, never a send() argument.
+                'suppress_vacation', current_setting('app.skip_vacation',true) IS NOT DISTINCT FROM 'true',
                 'dlp_attachments', v_dlp_attachments,
                 'reply_parent', CASE WHEN v_parent_id IS NOT NULL THEN
                   jsonb_build_object('id', v_parent_id, 'received_at', v_parent_at) END,
@@ -358,7 +367,7 @@ BEGIN
       -- is the ciphertext, built upstream WITH any signature already inside it), so
       -- mutating p_body_text/p_body_html would only corrupt the cleartext we are
       -- about to discard (3.4 stores the signature inside the encrypted blob).
-      IF NOT p_is_encrypted
+      IF NOT p_is_encrypted AND NOT v_vacation
          AND v_identity_sig IS NOT NULL AND v_identity_sig != ''
          AND p_body_text NOT LIKE '%' || v_identity_sig || '%' THEN
         p_body_text := p_body_text || E'\n\n-- \n' || v_identity_sig;
@@ -445,11 +454,15 @@ BEGIN
     END IF;
   END IF;
 
-  IF v_smtp THEN
+  IF v_smtp OR v_vacation THEN
     IF v_sent_exists IS DISTINCT FROM (v_discard_rule_id IS NULL) THEN
       RAISE serialization_failure USING MESSAGE='SMTP Sent result and message presence disagree';
     END IF;
-    IF v_sent_exists THEN
+    IF v_sent_exists AND v_vacation THEN
+      v_creates := jsonb_build_array(jsonb_build_object(
+        'mailbox_id',p_mailbox_id,'message_id',v_message_id,'received_at',v_sent_at));
+    END IF;
+    IF v_sent_exists AND v_smtp THEN
       PERFORM set_config('app.smtp_submission_creates',
         (current_setting('app.smtp_submission_creates')::jsonb || jsonb_build_object(
           'mailbox_id',p_mailbox_id,'message_id',v_message_id,'received_at',v_sent_at))::text,true);
@@ -511,11 +524,11 @@ BEGIN
   -- recipients as delivery, including Bcc-only submissions.
   IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
     PERFORM public.journal_if_policy_matches(
-      p_message_id, p_from_addr, r.addr, p_raw_ref, v_mailbox.domain_id, 'outbound'
+      p_message_id, v_envelope_from, r.addr, p_raw_ref, v_mailbox.domain_id, 'outbound'
     ) FROM unnest(v_rcpts) AS r(addr);
   END IF;
 
-  -- 7. For local recipients, deliver directly via deliver() (avoids SMTP round-trip).
+  -- 7. Deliver locally with an explicit verified reverse path.
   --    We build a separate array of external recipients for the outbound queue.
   DECLARE
     v_external_rcpts TEXT[] := ARRAY[]::TEXT[];
@@ -529,20 +542,23 @@ BEGIN
       IF v_is_local THEN
         -- p_body_text/p_body_html are passed as the CLEARTEXT for the recipient's
         -- in-deliver scanning; deliver() nulls them for storage when p_is_encrypted.
-        PERFORM deliver(
-          p_raw_ref, p_message_id,
+        v_delivery := public.mail_deliver_attributed_v3(NULL,NULL,p_raw_ref,p_message_id,
           p_from_addr, (SELECT display_name FROM users WHERE id = p_user_id),
           v_rcpt,
           p_to_addrs, p_cc_addrs, '[]'::JSONB,
           p_subject, p_in_reply_to, p_references_hdr,
           p_body_text, p_body_html,
           p_size_bytes, p_has_attachments, now(),
-          'pass', NULL, NULL,
-          0.0, NULL,
-          p_is_encrypted => p_is_encrypted,
-          p_source_message_id => p_source_message_id,
-          p_source_received_at => p_source_received_at
-        );
+          'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,false,0,NULL,NULL,NULL,NULL,NULL,
+          p_is_encrypted,p_source_message_id,p_source_received_at,p_mailbox_id,NULL,
+          CASE WHEN p_user_id IS NOT NULL THEN v_envelope_from END);
+        IF v_vacation THEN
+          SELECT v_creates || COALESCE(jsonb_agg(jsonb_build_object(
+            'mailbox_id',leaf->'subject_mailbox_id','message_id',leaf->'message_id',
+            'received_at',leaf->'received_at')),'[]'::jsonb) INTO v_creates
+          FROM jsonb_array_elements(COALESCE(v_delivery->'leaves',jsonb_build_array(v_delivery))) leaf
+          WHERE leaf->>'outcome'='delivered';
+        END IF;
         PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
       ELSE
         v_external_rcpts := array_append(v_external_rcpts, v_rcpt);
@@ -555,12 +571,12 @@ BEGIN
         INSERT INTO outbound_queue_hot
           (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
         VALUES
-          (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id);
       ELSE
         INSERT INTO outbound_queue
           (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
         VALUES
-          (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
       END IF;
     END IF;
     -- 9. The Sent copy is provisional until every recipient is handed off.
@@ -579,6 +595,9 @@ BEGIN
   --     (offline #3, T8) + tag state bump + push on tag:{mailbox_id}.
   IF v_sent_exists THEN
     PERFORM notify_state_change(p_mailbox_id, v_sent_folder, v_message_id, 'created');
+  END IF;
+  IF v_vacation THEN
+    PERFORM set_config('app.smtp_vacation_creates',v_creates::text,true);
   END IF;
 
   RETURN v_message_id;
@@ -1025,6 +1044,7 @@ BEGIN
                 'p_source_message_id',  p_source_message_id,
                 'p_source_received_at', p_source_received_at,
                 -- Private replay metadata, never a send() argument.
+                'suppress_vacation', current_setting('app.skip_vacation',true) IS NOT DISTINCT FROM 'true',
                 'dlp_attachments', v_dlp_attachments,
                 'reply_parent', NULL,
                 -- Protocol wrappers set these transaction-local values before
@@ -1135,12 +1155,13 @@ BEGIN
   FOREACH v_rcpt IN ARRAY v_rcpts LOOP
     v_ordinal := v_ordinal+1;
     IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',2) AND is_local) THEN
-      PERFORM public.mail_deliver_attributed(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
+      PERFORM public.mail_deliver_attributed_v3(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
         v_identity->>'wire_from',v_identity->>'wire_from_name',v_rcpt,p_to_addrs,p_cc_addrs,'[]',
         p_subject,p_in_reply_to,p_references_hdr,v_snapshot->>'body_text',p_body_html,
         p_size_bytes,p_has_attachments,v_at,'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,
         false,0,NULL,NULL,NULL,NULL,NULL,p_is_encrypted,COALESCE(p_source_message_id,v_id),
-        COALESCE(p_source_received_at,v_at),CASE WHEN p_source_message_id IS NULL THEN v_dest ELSE p_mailbox_id END,v_identity->>'sender_addr');
+        COALESCE(p_source_received_at,v_at),CASE WHEN p_source_message_id IS NULL THEN v_dest ELSE p_mailbox_id END,
+        v_identity->>'sender_addr',v_identity->>'envelope_from');
       PERFORM set_config('statement_timeout',COALESCE(NULLIF(v_prev_timeout,''),'0'),true);
     ELSE
       v_external := array_append(v_external,v_rcpt);

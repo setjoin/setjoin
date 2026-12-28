@@ -15,11 +15,13 @@ CREATE OR REPLACE FUNCTION group_moderation_approval_decide(
   p_actor      bigint,
   p_decision   text,
   p_comment    text
-) RETURNS text AS $$
+) RETURNS text SET app.smtp_moderation_replay = 'true' AS $$
 DECLARE
   v_status text;
   v_p      jsonb;
   v_group  bigint;
+  v_envelope jsonb;
+  v_result jsonb;
 BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
@@ -30,12 +32,21 @@ BEGIN
      AND EXISTS (SELECT 1 FROM public.approval_requests r
                   WHERE r.id = h.approval_request_id AND r.consumer_type = 'mail.group_moderation'
                     AND r.status = v_status AND r.decided_by_user_id = p_actor)
-  RETURNING h.deliver_params, h.group_id INTO v_p, v_group;
+  RETURNING h.deliver_params, h.group_id, h.envelope INTO v_p, v_group, v_envelope;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'held group message not found' USING ERRCODE = 'BZ108';
   END IF;
   IF v_status = 'approved' THEN
-    IF v_group IS NULL OR public.deliver_json_internal(v_p, v_group) IS NULL THEN
+    -- Replay only the recorded envelope, never From or Sender. An older
+    -- hold without an envelope still releases without a vacation response.
+    IF v_group IS NOT NULL THEN
+      v_result := public.deliver_internal_v3(v_p,
+        COALESCE(v_envelope->>'rcpt_to',v_p->>'p_rcpt_addr'),v_group,v_envelope->>'mail_from');
+    END IF;
+    IF v_result->>'outcome' IS DISTINCT FROM 'expanded' OR NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(v_result->'leaves') leaf
+       WHERE leaf->>'outcome'='delivered' AND leaf->>'message_id' IS NOT NULL
+    ) THEN
       RAISE EXCEPTION 'no group member received the held message'
         USING ERRCODE = 'BZ333', HINT = '{"type":"group_delivery_failed"}';
     END IF;

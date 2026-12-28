@@ -1,0 +1,227 @@
+-- V036. Exercise delivery through the worker entry points with divergent
+-- account IDs, the actual SMTP envelope, local recursion and held replay.
+BEGIN;
+SELECT plan(29);
+
+CREATE FUNCTION pg_temp.vacation_params(p_to text,p_ref text,p_author text)
+RETURNS jsonb LANGUAGE sql AS $$
+  SELECT jsonb_build_object('p_raw_ref',p_ref,'p_message_id','<'||p_ref||'@incoming.test>',
+    'p_from_addr',p_author,'p_from_name','Header Author','p_rcpt_addr',p_to,
+    'p_sender_addr','also-forged@elsewhere.test','p_reverse_path','forged@elsewhere.test',
+    'p_to_addrs',jsonb_build_array(jsonb_build_object('email',p_to)),
+    'p_cc_addrs','[]'::jsonb,'p_bcc_addrs','[]'::jsonb,'p_subject',p_ref,'p_body_text','incoming',
+    'p_size_bytes',100,'p_has_attachments',false,'p_sent_at',now(),'p_spam_score',0,
+    'p_is_external',true,'p_is_name_spoof',false,'p_suppress_vacation',false)
+$$;
+CREATE FUNCTION pg_temp.receive_vacation(p_to text,p_ref text,p_path text,p_changes jsonb DEFAULT '{}')
+RETURNS jsonb LANGUAGE sql AS $$
+  SELECT delivery_evidence FROM public.smtp_inbound_deliver_v2(
+    pg_temp.vacation_params(p_to,p_ref,'visible@author.test')||p_changes,p_path,p_to)
+$$;
+SELECT mk_shared_mailbox('vacation-group') AS group_mb, mk_account('vacation-mod') AS moderator \gset
+SELECT email AS group_address FROM mailboxes WHERE id=:group_mb \gset
+SELECT user_id AS moderator_user FROM mailboxes WHERE id=:moderator \gset
+\ir _a03_shared.sql
+SET LOCAL app.skip_rules = 'true';
+SET LOCAL app.skip_dlp = 'true';
+SET LOCAL app.skip_retention = 'true';
+SET LOCAL app.skip_journaling = 'true';
+
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN ('mail_vacation_reply','mail_deliver_attributed_v3','deliver_internal_v3')
+  AND NOT prosecdef AND proowner='setjoin_worker'::regrole
+  AND has_function_privilege('setjoin_worker',oid,'EXECUTE')
+  AND NOT has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE')),
+  3::bigint,'transport and responder entry points stay private to the worker');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT mail_vacation_reply(%s,''victim@other.test'',''<fake@other.test>'')',:r),
+  '42501',NULL,'a request session cannot invoke the responder');
+SET LOCAL ROLE setjoin_worker;
+SELECT set_vacation(:r,true,'Away','private',NULL,'public',NULL);
+SELECT set_vacation(:d,true,'Other Away','other private',NULL,'other public',NULL);
+UPDATE mailboxes SET spam_folder_enabled=false WHERE id=:r AND user_id=:reviewer;
+
+SELECT pg_temp.receive_vacation(:'recipient','null-path','');
+SELECT pg_temp.receive_vacation(:'recipient','empty-path','<>');
+SELECT pg_temp.receive_vacation(:'recipient','bad-path',E'bounce@x.test\r\nBcc: forged@x.test');
+SELECT pg_temp.receive_vacation(:'recipient','auto','auto@outside.test','{"p_suppress_vacation":true}');
+SELECT pg_temp.receive_vacation(:'recipient','list','list@outside.test','{"p_list_id":"<list.test>"}');
+SELECT pg_temp.receive_vacation(:'recipient','spam','spam@outside.test','{"p_spam_score":99}');
+SELECT * FROM rust_smtp_inbound_security_v2(pg_temp.vacation_params(:'recipient','unsafe',:'personal'),
+  'condemned@outside.test',:'recipient',false,'ClamAV:unavailable');
+SELECT * FROM smtp_inbound_deliver_v2(pg_temp.vacation_params(:'recipient','legacy',:'personal')
+  - 'p_suppress_vacation','legacy@outside.test',:'recipient');
+SELECT deliver('notice','<notice@x.test>','noreply@x.test',NULL,:'recipient','[]','[]','[]',
+  'system',NULL,NULL,'notice',NULL,6,false,now(),NULL,NULL,NULL,0::real,NULL);
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r),9::bigint,
+  'null, malformed, suppressed, legacy and system envelopes retain the original delivery');
+SELECT ok(NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id IN (:d,:r))
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id IN (:d,:r)),
+  'no backscatter or rate claims even when high scores stay in the Inbox');
+
+-- Both owners have enabled responses. A single reply creates its Sent and
+-- local recipient copies, with no reply from the second owner.
+SELECT pg_temp.receive_vacation(:'recipient','local',:'personal') AS local \gset
+SELECT ok((SELECT count(*)=2 AND count(DISTINCT mailbox_id)=2 AND count(DISTINCT raw_ref)=1
+    AND bool_and(size_bytes=octet_length(raw_ref) AND size_bytes>0 AND from_addr=:'recipient'
+      AND to_addrs=jsonb_build_array(jsonb_build_object('email',:'personal'))
+      AND body_text='private' AND body_html IS NULL
+      AND position(E'\r\nAuto-Submitted: auto-replied\r\n' IN raw_ref)>0
+      AND position(E'\r\nIn-Reply-To: <local@incoming.test>\r\n' IN raw_ref)>0)
+  FROM messages WHERE mailbox_id IN (:r,:d) AND subject='Away'),
+  'one real MIME response lands in Sent and the reverse-path owner Inbox');
+SELECT is((SELECT array_agg(mailbox_id) FROM vacation_replies WHERE mailbox_id IN (:r,:d)),
+  ARRAY[:r::bigint],'the second responder consumes no allowance');
+SELECT ok((SELECT count(*)=2 AND count(DISTINCT m.mailbox_id)=2
+    AND bool_and(encode(sha256(convert_to(m.raw_ref,'UTF8')),'hex')=:'local'::jsonb#>>'{leaves,0,vacation,raw_sha256}')
+  FROM jsonb_to_recordset(:'local'::jsonb#>'{leaves,0,vacation,creates}')
+    AS c(mailbox_id bigint,message_id bigint,received_at timestamptz)
+  JOIN messages m ON m.mailbox_id=c.mailbox_id AND m.id=c.message_id AND m.received_at=c.received_at
+  WHERE m.mailbox_id IN (:r,:d) AND m.subject='Away'),
+  'all nested locators bind the exact surviving mailbox, partition and MIME digest');
+SELECT ok(NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL,
+  'private nested evidence is scoped to one reply');
+UPDATE vacation_settings SET start_date=CURRENT_DATE-1 WHERE mailbox_id=:r;
+SELECT pg_temp.receive_vacation(:'recipient','local-duplicate',upper(:'personal'));
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r AND subject='Away'),1::bigint,
+  'case changes and a changed start date do not reopen the 24-hour window');
+UPDATE vacation_replies SET replied_at=now()-interval '24 hours'
+ WHERE mailbox_id=:r AND sender_email=lower(:'personal');
+SELECT pg_temp.receive_vacation(:'recipient','local-eligible',:'personal');
+SELECT is((SELECT count(DISTINCT message_id) FROM messages WHERE mailbox_id=:r AND subject='Away'),
+  2::bigint,'exact deadline permits a new unique response even in the same transaction');
+
+-- Failure inside the real send happens after the responder has reserved.
+UPDATE mailboxes SET sending_quota_day=sending_sent_today WHERE id=:r AND user_id=:reviewer;
+SELECT used_bytes AS old_bytes,jmap_email_state AS old_state FROM mailboxes WHERE id=:r \gset
+SELECT throws_ok(format('SELECT pg_temp.receive_vacation(%L,''retry'',''retry@outside.test'')',:'recipient'),
+  'BZ004','Daily sending quota reached','nested send quota failure reaches the outer transaction');
+SELECT ok(NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='retry')
+  AND NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='retry@outside.test')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:r)
+  AND (SELECT used_bytes=:old_bytes AND jmap_email_state=:old_state FROM mailboxes
+        WHERE id=:r AND user_id=:reviewer),
+  'failed handoff restores delivery, allowance, quota, state and queue');
+UPDATE mailboxes SET sending_quota_day=500 WHERE id=:r AND user_id=:reviewer;
+SELECT pg_temp.receive_vacation(:'recipient','retry','retry@outside.test');
+SELECT pg_temp.receive_vacation(:'recipient','retry','retry@outside.test');
+SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:r
+  AND from_addr='' AND rcpt_addrs=ARRAY['retry@outside.test']),1::bigint,
+  'a retry succeeds once and repeated DATA cannot create a second reply');
+
+-- Bound the selected representation, fold without breaking UTF-8 and never
+-- reflect arbitrary Message-ID bytes as new fields.
+SELECT set_vacation(:r,true,repeat('假期',200)||E'\r\nBcc: hidden','secret',NULL,
+  repeat('x',262144),NULL);
+SELECT pg_temp.receive_vacation(:'recipient','boundary','boundary@outside.test',
+  jsonb_build_object('p_message_id',E'<id@outside.test>\r\nBcc: injected@outside.test'));
+SELECT ok((SELECT octet_length(raw_ref) BETWEEN 262144 AND 400000
+    AND raw_ref NOT LIKE '%injected@outside.test%' AND raw_ref NOT LIKE '%In-Reply-To:%'
+    AND raw_ref NOT LIKE '%secret%' AND position(E'\r\nSubject: =?UTF-8?B?' IN raw_ref)>0
+    AND (SELECT max(octet_length(line))<=998 FROM unnest(string_to_array(raw_ref,E'\r\n')) AS l(line))
+  FROM outbound_queue_hot WHERE mailbox_id=:r AND rcpt_addrs=ARRAY['boundary@outside.test']),
+  'bounded MIME contains no private body or injected header and every line fits SMTP');
+UPDATE vacation_settings SET body_external_html='x' WHERE mailbox_id=:r;
+SELECT pg_temp.receive_vacation(:'recipient','oversize','oversize@outside.test');
+SELECT ok(EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='oversize')
+  AND NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='oversize@outside.test'),
+  'one extra byte in the HTML variant suppresses the optional reply only');
+SELECT set_vacation(:r,true,E'Test\r\nBcc: nobody@outside.test','private',NULL,'public','<p>public</p>');
+
+-- A held group carries the original envelope rather than the header author.
+INSERT INTO distribution_groups(mailbox_id,moderated,allow_external_senders,moderator_mailbox_id)
+ VALUES(:group_mb,true,true,:moderator) RETURNING id AS grp \gset
+INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES(:grp,:r);
+SELECT is((SELECT outcome FROM rust_smtp_inbound_security_v2(
+  pg_temp.vacation_params(:'group_address','held',:'personal'),'held@outside.test',:'group_address',true,'')),
+  'held','moderation parks the post without delivery');
+SELECT id AS hold FROM approval_requests WHERE consumer_type='mail.group_moderation'
+ AND payload->>'group_id'=:grp::text AND status='pending' \gset
+SELECT ok(NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='held@outside.test'),
+  'holding a post cannot reserve the reply');
+SAVEPOINT protected_member;
+INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status)
+  VALUES (:reviewer,'ews',:r,'completed') RETURNING id AS protected_run \gset
+INSERT INTO ews_cutover_heads(run_id,tenant_id,mailbox_id,holder_id,fence_epoch,authority_epoch,version_sha256)
+  VALUES (:protected_run,:domain,:r,:reviewer,1,1,sha256('version'));
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,%s,''approve'',''reviewed'')',:hold,:moderator_user),
+  '40001','Moderation release requires EWS verification','an unsupported EWS member blocks approval replay');
+SELECT ok(EXISTS (SELECT FROM held_inbound_messages h JOIN approval_requests a ON a.id=h.approval_request_id
+    WHERE h.group_id=:grp AND a.id=:hold AND a.status='pending')
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='held'),
+  'failed protected release restores both the approval and the hold');
+ROLLBACK TO protected_member;
+SELECT is(group_moderation_approval_decide(:hold,:moderator_user,'approve','reviewed'),'applied',
+  'moderator releases the held group');
+SELECT ok((SELECT from_addr=:'personal' FROM messages WHERE mailbox_id=:r AND raw_ref='held')
+  AND (SELECT q.from_addr='' AND m.body_text='public' AND m.body_html='<p>public</p>'
+      AND m.from_addr=:'recipient' AND m.raw_ref=q.raw_ref
+      AND position(E'\r\nBcc:' IN q.raw_ref)=0 AND q.raw_ref LIKE '%multipart/alternative%'
+    FROM outbound_queue_hot q JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id
+   WHERE q.mailbox_id=:r AND q.rcpt_addrs=ARRAY['held@outside.test']),
+  'release uses the held reverse path with the external body and keeps the author on the original copy');
+SELECT is((SELECT outcome FROM rust_smtp_inbound_security_v2(
+  pg_temp.vacation_params(:'group_address','held-auto',:'personal')||'{"p_suppress_vacation":true}',
+  'held-auto@outside.test',:'group_address',true,'')),'held','an automatic post can be held');
+SELECT id AS auto_hold FROM approval_requests WHERE consumer_type='mail.group_moderation'
+ AND payload->>'group_id'=:grp::text AND status='pending' \gset
+SELECT is(group_moderation_approval_decide(:auto_hold,:moderator_user,'approve','reviewed'),'applied',
+  'an automatic held post is released normally');
+SELECT ok(EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='held-auto')
+  AND NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='held-auto@outside.test'),
+  'the suppression verdict survives moderation replay');
+
+SAVEPOINT protected_reply;
+INSERT INTO aliases(mailbox_id,domain_id,email) VALUES(:d,:domain,'protected-reply@mk.test');
+SELECT * FROM rust_smtp_inbound_security_v2(
+  pg_temp.vacation_params(:'group_address','held-local','outside@elsewhere.test'),
+  'protected-reply@mk.test',:'group_address',true,'');
+SELECT id AS nested_hold FROM approval_requests WHERE consumer_type='mail.group_moderation'
+ AND payload->>'group_id'=:grp::text AND status='pending' \gset
+INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status)
+  VALUES (:actor,'ews',:d,'completed') RETURNING id AS nested_run \gset
+INSERT INTO ews_cutover_heads(run_id,tenant_id,mailbox_id,holder_id,fence_epoch,authority_epoch,version_sha256)
+  VALUES (:nested_run,:domain,:d,:actor,1,1,sha256('version'));
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,%s,''approve'',''reviewed'')',:nested_hold,:moderator_user),
+  '40001','Moderation release requires EWS verification','a protected vacation destination also blocks release');
+ROLLBACK TO protected_reply;
+
+-- The personal selector, wire From and visible Sender are three different
+-- addresses on this send-on-behalf path. Only the selector may receive OOF.
+INSERT INTO aliases(mailbox_id,domain_id,email) VALUES(:d,:domain,'selector@mk.test');
+SELECT set_vacation(:r,true,'Delegated reply','delegated body',NULL,NULL,NULL);
+SELECT * FROM smtp_submit_resolved(:actor,:s,'behalf','<behalf@mk.test>','selector@mk.test',
+  '[]','[]','behalf',NULL,NULL,'body',NULL,4,false,jsonb_build_array(:'recipient'),
+  'send_on_behalf',:'shared',:'personal',NULL);
+SELECT ok((SELECT from_addr=:'shared' AND sender_addr=:'personal' FROM messages
+  WHERE mailbox_id=:r AND raw_ref='behalf')
+  AND (SELECT count(*)=2 AND bool_and(to_addrs='[{"email":"selector@mk.test"}]'::jsonb)
+    FROM messages WHERE mailbox_id IN (:r,:d) AND subject='Delegated reply')
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:s AND subject='Delegated reply'),
+  'reservation and delivery agree on the authorized delegated reverse path');
+
+-- A hold and its replay are separate transactions in production. Restore
+-- ordinary worker flags before the decision to prove persistence.
+UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES('mail.external_send','Vacation suppression replay',1,'{"external":true}',true,
+  jsonb_build_object('kind','named','user_id',:moderator_user));
+INSERT INTO aliases(mailbox_id,domain_id,email) VALUES(:d,:domain,'auto-select@mk.test');
+SET LOCAL app.skip_vacation='true';
+SELECT is((SELECT message_id FROM smtp_submission_send(:actor,:d,'held-msa','<held-msa@mk.test>',
+  'auto-select@mk.test','[]','[]','[]','held-msa',NULL,NULL,'body',NULL,4,false,NULL,
+  jsonb_build_array(:'recipient','external@outside.test'))),NULL::bigint,'the MSA accepted a pending hold');
+SET LOCAL app.skip_vacation='false';
+SELECT id AS msa_hold FROM approval_requests WHERE consumer_type='mail.external_send'
+  AND requester_user_id=:actor AND payload->>'p_raw_ref'='held-msa' AND status='pending' \gset
+SELECT is(mail_external_approval_decide(:msa_hold,:moderator_user,'approve','reviewed'),'applied',
+  'an automatic submission replays without re-parsing raw storage');
+SELECT ok(EXISTS (SELECT FROM messages WHERE mailbox_id=:r AND raw_ref='held-msa')
+  AND NOT EXISTS (SELECT FROM vacation_replies WHERE mailbox_id=:r AND sender_email='auto-select@mk.test')
+  AND current_setting('app.skip_vacation',true)='false',
+  'the held suppression verdict is applied and the next worker send remains eligible');
+
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

@@ -60,29 +60,30 @@ BEGIN
      WHERE current_setting('app.skip_rules',true) IS DISTINCT FROM 'true'
        AND r.enabled AND r.is_transport_rule AND r.run_on IN ('server','both')
        AND a->>'type' IN ('bcc','redirect')
-  ), walk(mailbox_id,addr,sender,member,depth,replies,domain_id,is_local,alias_id,via_group) AS (
+  ), walk(mailbox_id,addr,sender,member,depth,vacation,domain_id,is_local,alias_id,via_group) AS (
     -- The seed represents submission, not delivery to the sending mailbox.
     SELECT p_mailbox_id, NULL::text, lower(v_identity->>'wire_from'), NULL::bigint,
-           -1, ARRAY[]::text[], NULL::bigint, NULL::boolean, NULL::bigint, NULL::bigint
+           -1, false, NULL::bigint, NULL::boolean, NULL::bigint, NULL::bigint
     UNION ALL
     SELECT CASE WHEN e.member IS NOT NULL OR d.is_local THEN
              COALESCE(a.mailbox_id,b.id,CASE WHEN public.mailbox_lifecycle_delivery_mode(
                d.catch_all_mailbox_id)<>'rejecting' THEN d.catch_all_mailbox_id END) END,
-           e.addr,e.sender,e.member,e.depth,e.replies,d.id,d.is_local,a.id,e.via_group
+           e.addr,e.sender,e.member,e.depth,e.vacation,d.id,d.is_local,a.id,e.via_group
       FROM walk w JOIN public.mailboxes m ON m.id=w.mailbox_id
       LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id AND w.depth>=0
       CROSS JOIN LATERAL (
         SELECT child.email AS addr,w.sender,child.id AS member,w.depth+1 AS depth,
-               w.replies,g.id AS via_group
+               w.vacation,g.id AS via_group
           FROM public.expand_group(g.id) x JOIN public.mailboxes child ON child.id=x.mailbox_id
          WHERE g.id IS NOT NULL AND w.depth<=10
         UNION ALL
         SELECT dest.addr,CASE WHEN w.depth=-1 THEN w.sender ELSE lower(m.email) END,
-               NULL::bigint,0,CASE WHEN w.depth=-1 THEN w.replies
-                 ELSE array_append(w.replies,m.id::text||':'||w.sender) END,NULL::bigint
+               NULL::bigint,0,w.depth>=0,NULL::bigint
           FROM LATERAL (
             SELECT lower(btrim(value)) AS addr FROM jsonb_array_elements_text(p_envelope) WHERE w.depth=-1
-            UNION SELECT w.sender WHERE w.depth>=0
+            -- A delegated From can name a shared mailbox. The reply goes
+            -- to the authorized envelope, including a personal alias.
+            UNION SELECT lower(v_identity->>'envelope_from') WHERE w.depth>=0
             UNION SELECT CASE WHEN public.rule_forwarding_address_valid(to_jsonb(al.bcc_send))
                               THEN lower(al.bcc_send) END
               FROM public.aliases al WHERE al.mailbox_id=m.id
@@ -90,8 +91,7 @@ BEGIN
               AND NULLIF(al.bcc_send,'') IS NOT NULL
             UNION SELECT t.addr FROM transport t
           ) dest
-         WHERE w.depth=-1 OR (g.id IS NULL AND v_vacation AND cardinality(w.replies)<=10
-           AND NOT (m.id::text||':'||w.sender=ANY(w.replies))
+         WHERE w.depth=-1 OR (g.id IS NULL AND v_vacation AND NOT w.vacation
            AND EXISTS (SELECT 1 FROM public.vacation_settings v WHERE v.mailbox_id=m.id
              AND v.enabled AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
              AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)))
@@ -109,8 +109,8 @@ BEGIN
     INTO v_routes,v_bad
     FROM (SELECT jsonb_build_object('addr',addr,'sender',sender,'mailbox_id',mailbox_id,
                    'domain_id',domain_id,'is_local',is_local,'alias_id',alias_id,'group_id',via_group,
-                   'member',member,'vacation',cardinality(replies)>0) AS route,
-                 depth>10 OR cardinality(replies)>10 OR addr IS NULL OR
+                   'member',member,'vacation',vacation) AS route,
+                 depth>10 OR addr IS NULL OR
                  (member IS NOT NULL AND mailbox_id IS NOT NULL AND member<>mailbox_id) AS invalid
             FROM bounded) paths;
   IF v_bad IS DISTINCT FROM false THEN
@@ -232,18 +232,13 @@ BEGIN
       FROM pg_catalog.pg_locks l WHERE l.pid=pg_backend_pid() AND l.locktype='advisory'
         AND l.granted AND l.mode='ExclusiveLock' AND l.objsubid=1) INTO v_held_keys;
   END IF;
-  FOR v_key IN
-    SELECT DISTINCT public.blob_gc_lock_key(ref) AS k FROM (
-      SELECT p_raw_ref AS ref UNION ALL SELECT 'internal://vacation-reply'
-        WHERE v_plan->'routes' @> '[{"vacation":true}]'
-    ) refs ORDER BY k
-  LOOP
-    IF NOT v_try THEN
-      PERFORM pg_advisory_xact_lock_shared(v_key);
-    ELSIF NOT pg_try_advisory_xact_lock_shared(v_key) THEN
-      RAISE lock_not_available USING MESSAGE='SMTP publication busy';
-    END IF;
-  END LOOP;
+  -- A vacation response is inline MIME and has no object-store key.
+  v_key := public.blob_gc_lock_key(p_raw_ref);
+  IF NOT v_try THEN
+    PERFORM pg_advisory_xact_lock_shared(v_key);
+  ELSIF NOT pg_try_advisory_xact_lock_shared(v_key) THEN
+    RAISE lock_not_available USING MESSAGE='SMTP publication busy';
+  END IF;
   FOR v_key IN
     SELECT DISTINCT hashtextextended('ews-cutover:'||(t->>'tenant_id')||':'||(t->>'mailbox_id'),0) AS k
       FROM jsonb_array_elements(v_plan->'targets') t ORDER BY k
