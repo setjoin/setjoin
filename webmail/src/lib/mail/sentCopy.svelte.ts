@@ -1,5 +1,5 @@
 import { SvelteSet } from 'svelte/reactivity';
-import { jmapCall, loadSession } from '$lib/jmap/client';
+import { loadSession, mailboxGet } from '$lib/jmap/client';
 import { emailSet } from '$lib/jmap/offline-client';
 import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 import { confirmedEdit, requireCurrent, type Current } from '$lib/stores/mailWrite';
@@ -8,7 +8,6 @@ import type { JmapSession, Mailbox } from '$lib/types/jmap';
 export class SentCopyUnavailable extends Error {}
 
 type Folder = Mailbox & {
-	accountId?: string;
 	isReadOnly?: boolean;
 	deleted?: boolean;
 	isDeleted?: boolean;
@@ -36,11 +35,8 @@ export function writableFolders(rows: Folder[], accountId: string) {
 	return rows.filter(folder => {
 		if (!folder || typeof folder.id !== 'string' || !folder.id.trim() ||
 			typeof folder.name !== 'string' || !folder.name.trim()) return false;
-		// Setjoin includes delegated tags in a personal Mailbox/get. Only the
-		// account's own rows have mayCreateChild, even for full-access delegates.
+		if (folder.accountId !== accountId) return false;
 		const rights = folder.myRights;
-		const owned = folder.accountId === undefined ? rights?.mayCreateChild === true : folder.accountId === accountId;
-		if (!owned) return false;
 		if (seen.has(folder.id)) throw new SentCopyUnavailable();
 		seen.add(folder.id);
 		// Some system tags have no role. Unlike user tags they cannot be renamed.
@@ -100,16 +96,9 @@ export class SentCopy {
 			requireCurrent(current);
 			const accountId = writableAccount(session, this.shared);
 			if (!accountId || (this.#accountId && accountId !== this.#accountId)) throw new SentCopyUnavailable();
-			const { methodResponses } = await jmapCall(
-				[['Mailbox/get', { accountId }, '0']], undefined, signal, current,
-			);
+			const rows = await mailboxGet(undefined, { accountId, errorPolicy: 'throw', stillCurrent: current }, signal);
 			requireCurrent(current);
-			const [name, response, tag] = methodResponses[0];
-			if (methodResponses.length !== 1 || name !== 'Mailbox/get' || tag !== '0' ||
-				response.accountId !== accountId || response.type || !Array.isArray(response.list)) {
-				throw new SentCopyUnavailable();
-			}
-			const folders = writableFolders(response.list as Folder[], accountId);
+			const folders = writableFolders(rows, accountId);
 			const sources = folders.filter(f => f.role === 'sent');
 			if (sources.length !== 1 || sources[0].myRights?.mayRemoveItems !== true ||
 				(this.#source && this.#source !== sources[0].id)) throw new SentCopyUnavailable();

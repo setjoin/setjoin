@@ -209,7 +209,6 @@
 	// Only a current sender option can supply the mailbox and From address.
 	// A personal sender and an on-behalf sender have distinct values even
 	// when both use the same address.
-	let primaryId = $state('');
 	type SenderOption = {
 		kind: MailIdentityKind;
 		displayAddress?: string;
@@ -256,7 +255,7 @@
 		return options.filter((option, index) => options.findIndex(other => other.value === option.value) === index)
 			.map(option => ({
 				...option,
-				identity: mailIdentity(option.kind, option.account ?? primaryId, option.displayAddress ?? option.email, option.value)
+				identity: mailIdentity(option.kind, option.account ?? compose.primaryId, option.displayAddress ?? option.email, option.value)
 			}));
 	});
 	const activeSender = $derived(senderOptions.find(option => option.value === fromSelectValue));
@@ -988,12 +987,12 @@
 			if (!foldersOnly) {
 				const discovery = await loadSession({ signal, fresh: senderSelection !== 'default' });
 				if (!current()) return;
-				primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
+				compose.primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 				// Use the same discovery as the primary ID. A folder error
 				// must not suppress the session's authorized From choices.
 				void loadSenders(discovery, current);
 			}
-			const folders = await mailboxGet(undefined, account, signal);
+			const folders = await mailboxGet(undefined, account ?? (compose.primaryId || null), signal);
 			if (!current()) return;
 			compose.mailboxes = folders;
 			if (foldersOnly) return;
@@ -1199,7 +1198,9 @@
 			}
 			const editorHydration = compose.applyHydration(hydration, () => {
 				// On-behalf mail can have the shared From header but uses the actor selector.
-				if (senderSelection === 'default') compose.fromEmail = email.from?.[0]?.email || userEmail || '';
+				if (senderSelection === 'default') {
+					compose.fromEmail = email.from?.[0]?.email || (compose.sharedAccountId ? draftOnlyMailbox?.name ?? '' : userEmail || '');
+				}
 				compose.to = email.to?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.cc = email.cc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.bcc = email.bcc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
@@ -2269,7 +2270,7 @@
 
 				<!-- Task 5: Delivery -->
 				<h3 class="cp-section-head">{t('compose.delivery')}</h3>
-				{#if !filing && !submitOnly}
+				{#if !filing && !submitOnly && !draftOnlyMailbox}
 					{#key compose.sentCopy}
 						<SentCopyPicker bind:this={sentCopyPicker} copy={compose.sentCopy} disabled={writeBlocked} scheduled={scheduleMode !== 'now'} />
 					{/key}

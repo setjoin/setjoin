@@ -762,6 +762,22 @@ describe('ComposeScreen', () => {
 			expect(emailSetMock).not.toHaveBeenCalled();
 			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
 		});
+		it('keeps a shared draft without From in its draft-only mailbox after hydration', async () => {
+			const team = 'team@example.test';
+			getDelegatedAccountsMock.mockResolvedValueOnce([{
+				id: '9200', name: team, isReadOnly: false, grants: ['full_access'], sendAsAliases: [],
+			}]);
+			const pending = Promise.withResolvers<Awaited<ReturnType<typeof emailGet>>>();
+			vi.mocked(emailGet).mockReturnValueOnce(pending.promise);
+			openCompose({ accountId: '9200', draftId: 'no-from' });
+			unmount = render(ComposeScreen).unmount;
+			await screen.findByText(t('compose.mailtip.no_send_as', { address: team }));
+			pending.resolve([{ id: 'no-from', subject: 'Shared subject', receivedAt: '2030-01-01T00:00:00Z', mailboxIds: {} }]);
+			await waitFor(() => expect(screen.getByLabelText('Subject')).toHaveValue('Shared subject'));
+			expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ accountId: '9200', from: team });
+			expect(screen.queryByRole('combobox', { name: t('compose.sentCopyFolder') })).toBeNull();
+			expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+		});
 		it.each([false, true])('saves a full_access draft and stops after a lease conflict (send_as = %s)', async (sendAs) => {
 			const originalJmapCall = vi.mocked(jmapCall).getMockImplementation();
 			const sharedAccount: DelegatedAccount = {

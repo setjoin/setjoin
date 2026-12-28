@@ -186,6 +186,10 @@ describe('JMAP helper boundary fallbacks', () => {
 						delegateGrants: ['full_access'],
 						sendAsAliases: ['stale@shared.test'],
 					} } },
+					behalf: { name: 'Team', isReadOnly: false, accountCapabilities: { 'urn:setjoin:params:jmap:mail': {
+						delegateGrants: ['full_access', 'send_on_behalf'],
+						sendAsAliases: ['stale@shared.test'],
+					} } },
 					legacy: { name: 'Legacy', isReadOnly: false },
 				},
 			}),
@@ -199,6 +203,7 @@ describe('JMAP helper boundary fallbacks', () => {
 				sendAsAliases: ['sales@shared.test'],
 			},
 			{ id: 'drafts', name: 'Drafts', isReadOnly: false, grants: ['full_access'], sendAsAliases: [] },
+			{ id: 'behalf', name: 'Team', isReadOnly: false, grants: ['full_access', 'send_on_behalf'], sendAsAliases: [] },
 			{ id: 'legacy', name: 'Legacy', isReadOnly: false, grants: [], sendAsAliases: [] },
 		]);
 	});

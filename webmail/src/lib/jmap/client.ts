@@ -228,7 +228,7 @@ function requireCurrent(current?: () => boolean, method?: JmapMethodCall[0]): vo
 }
 
 const scopedReads = new Set<string>([
-  "Mailbox/get", "Email/query", "Email/get", "Email/changes", "Email/bundles",
+  "Mailbox/get", "Mailbox/query", "Email/query", "Email/get", "Email/changes", "Email/bundles",
   "Email/nudges", "EmailSubmission/query", "EmailSubmission/get", "Thread/get",
   "SearchSnippet/get", "ContactCard/get", "ContactCard/query", "ContactCard/galSearch",
   "ContactCard/directorySearch", "ContactGroup/get", "ContactGroup/query", "ContactGroup/expand", "SavedSearch/list",
@@ -509,22 +509,58 @@ export async function mailboxGet(
   options?: MailReadOptions | string | null,
   signal?: AbortSignal,
 ): Promise<Mailbox[]> {
-  const context = mailReadContext(options);
-  const args: { accountId: string | null; ids?: string[] } = {
-    accountId: context.accountId,
-  };
-  if (ids) args.ids = ids;
-  const data = await jmapCall([["Mailbox/get", args, "0"]], undefined, signal);
-  const resp = applyMailReadErrorPolicy(
-    data.methodResponses[0][1] as JmapMethodResponse,
-    context.errorPolicy,
-  );
-  if (resp.accountId !== undefined && resp.accountId !== context.accountId) {
+  const context = mailPageContext(options, signal);
+  // V025 scopes a delegated get to its target, but a personal get also
+  // includes delegated tags. Only Mailbox/query filters by tags.mailbox_id.
+  const target = context.accountId;
+  const delegated = target && target !== accountId && session?.accounts?.[target]?.isPersonal === false;
+  const query = (position: number): JmapMethodCall =>
+    ["Mailbox/query", { accountId: target, position, limit: 256 }, "scope"];
+  const calls: JmapMethodCall[] = [["Mailbox/get", { accountId: target, ids }, "0"]];
+  if (!delegated) calls.push(query(0));
+  // Keep the original login fence across any additional query pages.
+  const login = mailLoginSignal();
+  const current = () => !login.aborted && (context.stillCurrent?.() ?? true);
+  const { methodResponses } = await jmapCall(calls, undefined, signal, current);
+  const [get, firstPage] = methodResponses;
+  if (!get) throw new Error("Unconfirmed mailbox response");
+  const resp = applyMailReadErrorPolicy(get[1], context.errorPolicy);
+  if (resp.accountId !== undefined && resp.accountId !== target) {
     throw new Error("Unconfirmed mailbox response");
   }
-  // jmap_mailbox_get includes the target owner's other delegated tags.
-  // Only the target's own rows have mayCreateChild, even for full access.
-  return ((resp.list as Mailbox[]) ?? []).filter(row => row.myRights?.mayCreateChild !== false);
+  if (!context.stillCurrent && (resp.list === undefined || resp.list.length === 0)) return [];
+  if (!target || get[0] !== "Mailbox/get" || get[2] !== "0" || resp.accountId !== target ||
+      resp.type || !Array.isArray(resp.list) || methodResponses.length !== calls.length) {
+    throw new Error("Unconfirmed mailbox response");
+  }
+  const owned = new Set<string>();
+  if (!delegated) {
+    let entry = firstPage;
+    const total = firstPage[1].total;
+    for (;;) {
+      const [method, payload, tag] = entry;
+      const page = applyMailReadErrorPolicy(payload, context.errorPolicy);
+      if (page.type) return [];
+      if (method !== "Mailbox/query" || tag !== "scope" || page.accountId !== target ||
+          page.position !== owned.size || !Array.isArray(page.ids) || page.ids.length > 256 ||
+          typeof total !== "number" || !Number.isSafeInteger(total) || total < 0 ||
+          page.total !== total || page.state !== resp.state) {
+        throw new Error("Unconfirmed mailbox scope");
+      }
+      for (const id of page.ids) {
+        if (typeof id !== "string" || !id || owned.has(id)) throw new Error("Invalid mailbox ID");
+        owned.add(id);
+      }
+      if (owned.size === total) break;
+      if (!page.ids.length || owned.size > total) throw new Error("Invalid mailbox page");
+      const next = await jmapCall([query(owned.size)], undefined, signal, current);
+      if (next.methodResponses.length !== 1) throw new Error("Unconfirmed mailbox scope");
+      [entry] = next.methodResponses;
+    }
+  }
+  return (resp.list as Mailbox[])
+    .filter(row => (row.accountId === undefined || row.accountId === target) && (delegated || owned.has(row.id)))
+    .map(row => ({ ...row, accountId: target }));
 }
 
 /**

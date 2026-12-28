@@ -875,6 +875,26 @@ describe('personal offline mutations', () => {
 		expect(db._actionQueue).toEqual([]);
 	});
 
+	it('queues and replays edits but refuses submission with full_access alone', async () => {
+		const paired = discovery('71', ['full_access']);
+		const allows = vi.mocked(lifecycle.allowsDelegatedMail);
+		const check = allows.getMockImplementation()!;
+		allows.mockImplementation((lease, id, send, fresh) => check(lease, id, send, fresh ?? paired));
+		await expect(offline.emailSubmissionSet({ send: { emailId: '601' } }, target)).rejects.toThrow();
+		expect(db._actionQueue).toEqual([]);
+		const edit = { '601': { subject: 'Shared draft' } };
+		await expect(offline.emailSet(null, edit, null, target)).resolves.toMatchObject({ kind: 'queued' });
+		expect(db._actionQueue).toHaveLength(1);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.loadSession).mockResolvedValue(paired);
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: target, updated: { '601': null } });
+		await offline.replayPendingActions();
+		expect(allows).toHaveBeenCalledWith(owner, target, false, paired);
+		expect(online.emailSet).toHaveBeenCalledExactlyOnceWith(null, edit, null, target, expect.any(Function));
+		expect(online.emailSubmissionSet).not.toHaveBeenCalled();
+		expect(db._actionQueue).toEqual([]);
+	});
+
 	it.each(['send_as', 'send_on_behalf'])('a read-only %s grant permits submission but no edit at enqueue or replay', async grant => {
 		const paired = discovery('71', [grant]);
 		const allows = vi.mocked(lifecycle.allowsDelegatedMail);

@@ -58,7 +58,8 @@ function server() {
 			await holds.get('discovery')?.promise;
 			return Response.json(snapshot);
 		}
-		const [[method, args, callId]] = JSON.parse(String(init?.body)).methodCalls;
+		const calls = JSON.parse(String(init?.body)).methodCalls;
+		const [[method, args, callId]] = calls;
 		const account = args.accountId;
 		const key = method === 'Mailbox/get' && args.properties ? 'anchor' : method;
 		if (init?.signal) signals.set(key, init.signal);
@@ -67,7 +68,7 @@ function server() {
 		await holds.get(key)?.promise;
 		const rows: Record<string, object> = {
 			'Mailbox/get': { list: [
-				{ ...folders('foreign')[0], myRights: { mayCreateChild: false, maySubmit: true } },
+				{ ...folders('foreign')[0], myRights: { mayCreateChild: true, maySubmit: false } },
 				...folders(account)
 			] },
 			'Email/query': { ids: ['7'], total: 1, position: 0 },
@@ -79,7 +80,12 @@ function server() {
 			'ContactCard/galSearch': { list: [{ id: '7', email: 'gal-' + account + '@example.test' }] }
 		};
 		if (!rows[method]) throw new Error('Unexpected call ' + method);
-		return Response.json({ methodResponses: [[method, { accountId: account, ...rows[method] }, callId]] });
+		const methodResponses = [[method, { accountId: account, ...rows[method] }, callId]];
+		if (calls[1]?.[0] === 'Mailbox/query') {
+			const ids = folders(account).map(row => row.id);
+			methodResponses.push(['Mailbox/query', { accountId: account, ids, total: ids.length, position: 0 }, calls[1][2]]);
+		}
+		return Response.json({ methodResponses });
 	}));
 	return {
 		queries, signals,
@@ -114,7 +120,7 @@ describe('isolated mail sessions', () => {
 			await loadSession();
 			const inbox = new InboxStore();
 			await inbox.refreshMailboxes();
-			expect(inbox.mailboxes).toEqual(folders(owner));
+			expect(inbox.mailboxes).toEqual(folders(owner).map(folder => ({ ...folder, accountId: owner })));
 			for (const folder of ['inbox', 'sent', 'archive'] as const) {
 				inbox.view = folder;
 				await inbox.loadEmails();
@@ -204,7 +210,7 @@ describe('isolated mail sessions', () => {
 		await old;
 		expect(inbox.emails).toEqual([message('private-42')]);
 		expect(inbox.appliedSearch).toBe('');
-		expect(inbox.mailboxes).toEqual(folders('42'));
+		expect(inbox.mailboxes).toEqual(folders('42').map(folder => ({ ...folder, accountId: '42' })));
 	});
 
 	it('retires remote suggestions and pending personal lookups on an explicit From change', async () => {

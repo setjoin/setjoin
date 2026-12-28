@@ -109,6 +109,7 @@ export interface JmapAccount {
  */
 export const JMAP_METHOD_NAME_LIST = [
   "Mailbox/get",
+  "Mailbox/query",
   "Mailbox/set",
   "Email/query",
   "Email/changes",
@@ -436,6 +437,8 @@ export interface EmailNudge {
 
 export interface Mailbox {
   id: string;
+  /** Confirmed by mailboxGet. V025 omits this on individual wire rows. */
+  accountId?: string;
   name: string;
   role?: string;
   parentId?: string;
