@@ -2,7 +2,8 @@
 //! Feed JSON contains only the subscription fields. Keep migration details
 //! separately. Components with invalid layouts leave the affected field unset.
 #![forbid(unsafe_code)]
-use jiff::{civil::Date, tz::Offset, Timestamp};
+use jiff::{civil::DateTime, tz::Offset, Timestamp};
+use std::collections::{BTreeMap, HashMap};
 
 pub mod ews_recurrence_canon;
 pub mod recurrence_guard;
@@ -27,6 +28,10 @@ pub struct Event {
     pub attendees: Vec<serde_json::Value>,
     pub exdates: Vec<i64>,
     pub recurrence_id: Option<i64>,
+    /// Complete set of same-UID exceptions for an assembled series. An
+    /// empty set is meaningful on refresh. Individually parsed components
+    /// have no information about sibling VEVENTs and leave this unset.
+    pub detached: Option<Vec<Event>>,
 }
 
 fn trim_space(text: &str) -> &str {
@@ -123,12 +128,16 @@ pub fn parse_component(data: &str) -> Result<Event, &'static str> {
 }
 
 pub fn parse_objects(data: &str) -> Result<Vec<Event>, &'static str> {
+    parse_object_lines(&unfold(data))
+}
+
+fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
     let mut objects: Vec<Event> = Vec::new();
     let mut current: Option<Event> = None;
     let (mut in_tz, mut in_alarm) = (false, false);
     let mut in_component = false;
-    for raw in unfold(data) {
-        let line = trim_space(&raw);
+    for raw in lines {
+        let line = trim_space(raw);
         if line == "BEGIN:VTIMEZONE" {
             in_tz = true;
             continue;
@@ -242,7 +251,7 @@ fn component_line(ev: &mut Event, line: &str) {
         }
     } else if is("EXDATE") {
         ev.exdates.extend(recurrence_dates(line));
-    } else if is("RECURRENCE-ID") {
+    } else if is("RECURRENCE-ID:") || is("RECURRENCE-ID;") {
         ev.recurrence_id = recurrence_dates(line).into_iter().next();
     } else if is("RDATE") {
         let values = recurrence_dates(line);
@@ -326,8 +335,9 @@ fn component_line(ev: &mut Event, line: &str) {
             ev.all_day = true;
             parse_date(strip(line, "DUE;VALUE=DATE:"))
         } else if is("DUE;TZID=") {
-            line.split_once(':')
-                .and_then(|(name, value)| parse_in(value, &load_location(strip(name, "DUE;TZID="))))
+            line.split_once(':').and_then(|(name, value)| {
+                layout_bare(value).and_then(wall_to_utc(unquote(strip(name, "DUE;TZID="))))
+            })
         } else {
             parse_date_time(strip(line, "DUE:"))
         };
@@ -342,9 +352,9 @@ fn component_line(ev: &mut Event, line: &str) {
         }
     } else if is("DTSTART;TZID=") {
         if let Some((name, value)) = line.split_once(':') {
-            let zone = strip(name, "DTSTART;TZID=");
-            ev.timezone = zone.to_owned();
-            if let Some(t) = parse_in(value, &load_location(zone)) {
+            let zone = unquote(strip(name, "DTSTART;TZID="));
+            ev.timezone = canonical_tzid(zone).to_owned();
+            if let Some(t) = layout_bare(value).and_then(wall_to_utc(zone)) {
                 ev.start = Some(t);
             }
         }
@@ -359,7 +369,8 @@ fn component_line(ev: &mut Event, line: &str) {
         }
     } else if is("DTEND;TZID=") {
         if let Some((name, value)) = line.split_once(':') {
-            if let Some(t) = parse_in(value, &load_location(strip(name, "DTEND;TZID="))) {
+            let zone = unquote(strip(name, "DTEND;TZID="));
+            if let Some(t) = layout_bare(value).and_then(wall_to_utc(zone)) {
                 ev.end = Some(t);
             }
         }
@@ -411,18 +422,16 @@ impl Cursor<'_> {
 }
 
 fn civil(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
-    let dt = Date::new(
+    let dt = DateTime::new(
         i16::try_from(y).ok()?,
         i8::try_from(mo).ok()?,
         i8::try_from(d).ok()?,
-    )
-    .ok()?
-    .at(
         i8::try_from(h).ok()?,
         i8::try_from(mi).ok()?,
         i8::try_from(s).ok()?,
         0,
-    );
+    )
+    .ok()?;
     Some(Offset::UTC.to_timestamp(dt).ok()?.as_second())
 }
 
@@ -509,17 +518,6 @@ fn strip_fraction(value: &str) -> String {
     }
 }
 
-/// `time.ParseInLocation("20060102T150405", value, loc)`.
-fn parse_in(value: &str, zone: &Zone) -> Option<i64> {
-    let mut c = Cursor {
-        s: value.as_bytes(),
-        at: 0,
-    };
-    let t = fields(&mut c, true)?;
-    c.fraction()?;
-    c.done().then(|| zone.to_utc(t))
-}
-
 // ---- `time.LoadLocation` ----
 
 pub enum Zone {
@@ -567,6 +565,56 @@ fn zone_roots() -> Vec<String> {
     roots
 }
 
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
+/// Common Outlook names mapped to the CLDR world-default IANA zones.
+/// Store the same zone used for conversion so the reducer expands future
+/// occurrences in local time. Never take a fixed offset from VTIMEZONE.
+fn canonical_tzid(name: &str) -> &str {
+    match name {
+        "Eastern Standard Time" => "America/New_York",
+        "Central Standard Time" => "America/Chicago",
+        "Mountain Standard Time" => "America/Denver",
+        "US Mountain Standard Time" => "America/Phoenix",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "Alaskan Standard Time" => "America/Anchorage",
+        "Hawaiian Standard Time" => "Pacific/Honolulu",
+        "GMT Standard Time" => "Europe/London",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Romance Standard Time" => "Europe/Paris",
+        "India Standard Time" => "Asia/Kolkata",
+        "China Standard Time" => "Asia/Shanghai",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        _ => name,
+    }
+}
+
+// Keep wire aliases out of load_location, which also validates raw zone
+// names for other protocols. Prefer configured TZif data, then Jiff's
+// platform database for mapped Outlook names on hosts without TZif files.
+fn wall_to_utc(tzid: &str) -> impl Fn(i64) -> Option<i64> {
+    let name = canonical_tzid(tzid);
+    let zone = load_location(name);
+    let fallback = if name != tzid && matches!(zone, Zone::Utc) {
+        jiff::tz::TimeZone::get(name).ok()
+    } else {
+        None
+    };
+    move |wall| match &fallback {
+        Some(tz) => {
+            let local = Offset::UTC.to_datetime(Timestamp::from_second(wall).ok()?);
+            Some(tz.to_timestamp(local).ok()?.as_second())
+        }
+        None => Some(zone.to_utc(wall)),
+    }
+}
+
 /// `caldav.loadLocation`: an unresolvable TZID falls back to UTC.
 pub fn load_location(name: &str) -> Zone {
     if name.is_empty() || name == "UTC" || name == "Local" {
@@ -600,12 +648,71 @@ pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
     let mut events = Vec::new();
     let mut errors = 0;
     for component in split_components(data) {
-        match parse_component(&component) {
-            Ok(event) => events.push(event),
+        let lines = unfold(&component);
+        match parse_object_lines(&lines) {
+            Ok(objects) => {
+                let Ok([event]) = <[Event; 1]>::try_from(objects) else {
+                    return (Vec::new(), errors + 1);
+                };
+                // A dropped or duplicate identity would turn an exception
+                // into another master and make a UID-only refresh destructive.
+                let slots = lines
+                    .iter()
+                    .filter(|line| {
+                        line.trim()
+                            .split([';', ':'])
+                            .next()
+                            .is_some_and(|key| key.eq_ignore_ascii_case("RECURRENCE-ID"))
+                    })
+                    .count();
+                if slots != usize::from(event.recurrence_id.is_some())
+                    || event.recurrence_id == Some(ZERO_UNIX)
+                {
+                    return (Vec::new(), errors + 1);
+                }
+                events.push(event);
+            }
             Err(_) => errors += 1,
         }
     }
-    (events, errors)
+    match group_series(events) {
+        Ok(events) => (events, errors),
+        // An orphan or ambiguous occurrence must not replace the previous
+        // snapshot as a standalone event, even in an otherwise valid feed.
+        Err(_) => (Vec::new(), errors + 1),
+    }
+}
+
+/// Only assembled series are grouped. Component-level importers still get
+/// individual events from parse_objects and parse_component.
+fn group_series(events: Vec<Event>) -> Result<Vec<Event>, &'static str> {
+    let mut masters = Vec::new();
+    let mut detached = HashMap::<String, BTreeMap<i64, Event>>::new();
+    for event in events {
+        if let ("VEVENT", Some(slot)) = (event.component.as_str(), event.recurrence_id) {
+            let instances = detached.entry(event.uid.clone()).or_default();
+            if !event.rrule.is_empty() || instances.insert(slot, event).is_some() {
+                return Err("invalid or duplicate detached occurrence");
+            }
+        } else {
+            masters.push(event);
+        }
+    }
+    for master in &mut masters {
+        let recurring = master.component == "VEVENT" && !master.rrule.is_empty();
+        if let Some(instances) = detached.get_mut(&master.uid) {
+            if instances.is_empty() || !recurring {
+                return Err("ambiguous series master");
+            }
+            master.detached = Some(std::mem::take(instances).into_values().collect());
+        } else if recurring {
+            master.detached = Some(Vec::new());
+        }
+    }
+    if detached.values().any(|instances| !instances.is_empty()) {
+        return Err("missing series master");
+    }
+    Ok(masters)
 }
 
 fn rfc3339(unix: i64) -> String {
@@ -622,7 +729,8 @@ fn rfc3339(unix: i64) -> String {
     )
 }
 
-/// The subscription and migration JSON representation of calendar events.
+/// Project an assembled series as one row for UID-based subscription diffs.
+/// Standalone migration components keep their existing flat representation.
 pub fn events_to_json(events: &[Event]) -> String {
     use json_string as s;
     let items: Vec<String> = events
@@ -631,6 +739,17 @@ pub fn events_to_json(events: &[Event]) -> String {
             let mut m = format!("{{\"description\":{}", s(&e.description));
             if let Some(end) = e.end.filter(|t| *t != ZERO_UNIX) {
                 m.push_str(&format!(",\"end\":{}", s(&rfc3339(end))));
+            }
+            if let Some(detached) = &e.detached {
+                let exdates = e.exdates.iter().copied().map(rfc3339).collect::<Vec<_>>();
+                m.push_str(&format!(
+                    ",\"exdates\":{},\"detached\":{}",
+                    serde_json::json!(exdates),
+                    events_to_json(detached)
+                ));
+            }
+            if let Some(slot) = e.recurrence_id {
+                m.push_str(&format!(",\"recurrenceId\":{}", s(&rfc3339(slot))));
             }
             m.push_str(&format!(
                 ",\"isAllDay\":{},\"location\":{},\"recurrenceRule\":{}",
@@ -669,7 +788,6 @@ pub fn events_to_json(events: &[Event]) -> String {
     format!("[{}]", items.join(","))
 }
 
-// RECURRENCE-ID and EXDATE stay out of the feed JSON.
 fn recurrence_dates(line: &str) -> Vec<i64> {
     let Some((name, value)) = line.split_once(':') else {
         return vec![];
@@ -680,12 +798,7 @@ fn recurrence_dates(line: &str) -> Vec<i64> {
     let (mut form, mut timezone) = (None, None);
     for parameter in name.split(';').skip(1) {
         if let Some((key, value)) = parameter.split_once('=') {
-            let value = value.trim();
-            let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-                &value[1..value.len() - 1]
-            } else {
-                value
-            };
+            let value = unquote(value.trim());
             if form.is_none() && key.trim().eq_ignore_ascii_case("VALUE") {
                 form = Some(value);
             }
@@ -695,33 +808,39 @@ fn recurrence_dates(line: &str) -> Vec<i64> {
         }
     }
     let date_only = form.is_some_and(|value| value.eq_ignore_ascii_case("DATE"));
-    let zone = load_location(timezone.unwrap_or(""));
+    let to_utc = wall_to_utc(timezone.unwrap_or(""));
     value
         .split(',')
         .filter_map(|value| {
             let value = strip_fraction(value.trim());
             if date_only {
-                parse_date(&value).map(|t| zone.to_utc(t))
+                parse_date(&value).and_then(&to_utc)
             } else if value.ends_with('Z') {
                 layout_z(&value)
             } else {
-                layout_offset(&value).or_else(|| parse_in(&value, &zone))
+                layout_offset(&value).or_else(|| layout_bare(&value).and_then(&to_utc))
             }
         })
         .collect()
 }
 
 use setjoin_http_wire::json_string;
-/// Reject duplicate METHOD and use the first VEVENT for iTIP.
+/// Validate every VEVENT. A REQUEST can contain one master and its
+/// exceptions in either order. Transport authorization stays with SMTP.
 pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
-    let (mut method, mut seen, mut inside, mut lines) = (String::new(), false, false, Vec::new());
-    for line in unfold(data) {
-        let line = trim_space(&line);
+    let mut method = String::new();
+    let mut events = Vec::new();
+    let mut current = None;
+    let lines = unfold(data);
+    for (index, raw) in lines.iter().enumerate() {
+        let line = trim_space(raw);
         if line.to_ascii_uppercase().starts_with("METHOD:") {
-            if seen {
+            if !method.is_empty() {
                 return Err("duplicate METHOD");
             }
-            seen = true;
+            if current.is_some() {
+                return Err("misplaced METHOD");
+            }
             method = line
                 .strip_prefix("METHOD:")
                 .unwrap_or(line)
@@ -731,32 +850,75 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
             }
             continue;
         }
-        if line == "BEGIN:VEVENT" {
-            inside = true;
-            lines.push(line.to_owned());
-            continue;
-        }
-        if line == "END:VEVENT" {
-            lines.push(line.to_owned());
-            inside = false;
-            continue;
-        }
-        if inside {
-            lines.push(line.to_owned())
+        match line {
+            "BEGIN:VEVENT" => {
+                if current.replace(index + 1).is_some() {
+                    return Err("nested VEVENT");
+                }
+            }
+            "END:VEVENT" => {
+                let start = current.take().ok_or("unexpected END:VEVENT")?;
+                events.push(parse_itip_event(&lines[start..index])?);
+            }
+            _ => {}
         }
     }
-    if method.is_empty() || lines.is_empty() {
+    if method.is_empty() || current.is_some() || events.is_empty() {
         return Err("missing METHOD or VEVENT");
     }
+    if events.len() > 1 {
+        if method != "REQUEST" {
+            return Err("unsupported multi-event METHOD");
+        }
+        events = group_series(events)?;
+        if events.len() != 1 {
+            return Err("multiple iTIP series");
+        }
+    }
+    let event = events.pop().ok_or("missing VEVENT")?;
+    for instance in event.detached.iter().flatten() {
+        for field in ["organizer_email", "sent_by"] {
+            if instance.migration.get(field) != event.migration.get(field) {
+                return Err("inconsistent iTIP sender");
+            }
+        }
+    }
+    Ok((method, event))
+}
+
+fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
+    let mut event = Event {
+        component: "VEVENT".into(),
+        ..Event::default()
+    };
+    let mut alarm = false;
+    let mut uid = false;
     let mut organizer = false;
     let mut sequence = false;
-    let mut recurrence = false;
-    for line in lines
-        .iter()
-        .take_while(|line| line.as_str() != "END:VEVENT")
-    {
+    for raw in lines {
+        let line = trim_space(raw);
+        match line {
+            "BEGIN:VALARM" if !alarm => {
+                alarm = true;
+                continue;
+            }
+            "END:VALARM" if alarm => {
+                alarm = false;
+                continue;
+            }
+            _ if line.starts_with("BEGIN:") || line.starts_with("END:") => {
+                return Err("invalid VEVENT nesting");
+            }
+            _ if alarm => continue,
+            _ => {}
+        }
         let property = line.split([';', ':']).next().unwrap_or("");
-        if property.eq_ignore_ascii_case("ORGANIZER") {
+        if property.eq_ignore_ascii_case("UID") {
+            if uid {
+                return Err("duplicate UID");
+            }
+            uid = true;
+        } else if property.eq_ignore_ascii_case("ORGANIZER") {
             if organizer {
                 return Err("duplicate ORGANIZER");
             }
@@ -796,13 +958,25 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
             }
             sequence = true;
         } else if property.eq_ignore_ascii_case("RECURRENCE-ID") {
-            if recurrence || !matches!(recurrence_dates(line).as_slice(), [t] if *t != ZERO_UNIX) {
+            if event.recurrence_id.is_some() {
                 return Err("invalid RECURRENCE-ID");
             }
-            recurrence = true;
+            component_line(&mut event, line);
+            if event.recurrence_id.is_none_or(|t| t == ZERO_UNIX) {
+                return Err("invalid RECURRENCE-ID");
+            }
+            continue;
         }
+        component_line(&mut event, line);
     }
-    Ok((method, parse_component(&lines.join("\n"))?))
+    if alarm {
+        return Err("unterminated VALARM");
+    }
+    if event.uid.is_empty() {
+        return Err("missing UID");
+    }
+    finalize(&mut event);
+    Ok(event)
 }
 
 /// Validate that an RFC 5545 RRULE uses only supported frequencies
@@ -859,17 +1033,113 @@ pub fn validate_rrule(raw: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_location, parse_in, parse_itip, rfc3339, validate_rrule};
+    use super::{
+        events_to_json, layout_bare, parse_itip, rfc3339, split_and_parse, validate_rrule,
+        wall_to_utc,
+    };
+
+    const MASTER: &str = "BEGIN:VEVENT\nUID:weekly\nSEQUENCE:1\n\
+        ORGANIZER:mailto:owner@example.test\nDTSTART;TZID=Eastern Standard Time:20260302T090000\n\
+        DTEND;TZID=\"Eastern Standard Time\":20260302T100000\nRRULE:FREQ=WEEKLY;COUNT=4\n\
+        EXDATE;TZID=Eastern Standard Time:20260316T090000\nEND:VEVENT\n";
+    const MOVED: &str = "BEGIN:VEVENT\nUID:weekly\nSEQUENCE:2\n\
+        ORGANIZER:mailto:owner@example.test\nRECURRENCE-ID;TZID=\"Eastern Standard Time\":20260309T090000\n\
+        DTSTART;TZID=Eastern Standard Time:20260309T110000\n\
+        DTEND;TZID=Eastern Standard Time:20260309T120000\nEND:VEVENT\n";
+
+    #[test]
+    fn outlook_request_preserves_eastern_wall_time_and_moved_slot_in_either_order() {
+        let zone = "BEGIN:VTIMEZONE\nTZID:Eastern Standard Time\n\
+            BEGIN:STANDARD\nDTSTART:20071104T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\n\
+            RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\n\
+            BEGIN:DAYLIGHT\nDTSTART:20070311T020000\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\n\
+            RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\nEND:DAYLIGHT\nEND:VTIMEZONE\n";
+        for body in [format!("{MASTER}{MOVED}"), format!("{MOVED}{MASTER}")] {
+            let (method, master) = parse_itip(&format!(
+                "BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\n{zone}{body}END:VCALENDAR"
+            ))
+            .unwrap();
+            assert_eq!(method, "REQUEST");
+            assert_eq!(master.timezone, "America/New_York");
+            assert_eq!(master.rrule, "FREQ=WEEKLY;COUNT=4");
+            assert_eq!(rfc3339(master.start.unwrap()), "2026-03-02T14:00:00Z");
+            assert_eq!(rfc3339(master.end.unwrap()), "2026-03-02T15:00:00Z");
+            let detached = master.detached.unwrap();
+            assert_eq!(detached.len(), 1);
+            let moved = &detached[0];
+            assert_eq!(moved.uid, master.uid);
+            assert_eq!(moved.sequence, 2);
+            assert_eq!(
+                rfc3339(moved.recurrence_id.unwrap()),
+                "2026-03-09T13:00:00Z"
+            );
+            assert_eq!(rfc3339(moved.start.unwrap()), "2026-03-09T15:00:00Z");
+        }
+    }
+
+    #[test]
+    fn itip_checks_each_exception_before_returning_the_series() {
+        for bad in [
+            MOVED.replace("weekly", "other"),
+            MOVED.replace("owner@", "other@"),
+            MOVED.replace("SEQUENCE:2", "SEQUENCE:2\nSEQUENCE:3"),
+            MOVED.replace("SEQUENCE:2", "SEQUENCE:-1"),
+            MOVED.replace("SEQUENCE:2", "ORGANIZER:mailto:other@example.test"),
+            MOVED.replace("20260309T090000", "bad"),
+            MOVED.replace("20260309T090000", "20260309T250000"),
+            MOVED.replace("END:VEVENT", ""),
+            format!("{MOVED}{MOVED}"),
+            MASTER.to_owned(),
+        ] {
+            assert!(parse_itip(&format!("METHOD:REQUEST\n{MASTER}{bad}")).is_err());
+        }
+    }
+
+    #[test]
+    fn subscription_projects_one_master_with_exclusions_and_original_slots() {
+        for body in [format!("{MASTER}{MOVED}"), format!("{MOVED}{MASTER}")] {
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert_eq!(errors, 0);
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_str(&events_to_json(&events)).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["start"], "2026-03-02T14:00:00Z");
+            assert_eq!(rows[0]["recurrenceRule"], "FREQ=WEEKLY;COUNT=4");
+            assert_eq!(rows[0]["exdates"][0], "2026-03-16T13:00:00Z");
+            let moved = &rows[0]["detached"][0];
+            assert_eq!(moved["recurrenceId"], "2026-03-09T13:00:00Z");
+            assert_eq!(moved["start"], "2026-03-09T15:00:00Z");
+        }
+        let (events, errors) = split_and_parse(MASTER.as_bytes());
+        assert_eq!(errors, 0);
+        let rows: serde_json::Value = serde_json::from_str(&events_to_json(&events)).unwrap();
+        assert_eq!(rows[0]["exdates"][0], "2026-03-16T13:00:00Z");
+        assert_eq!(rows[0]["detached"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn subscription_refuses_ambiguous_or_orphaned_occurrences() {
+        for body in [
+            MOVED.to_owned(),
+            format!("{MASTER}{MOVED}{MOVED}"),
+            format!("{MASTER}{MOVED}{MASTER}"),
+            format!("{MASTER}{MOVED}").replace("20260309T090000", "invalid"),
+        ] {
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty());
+            assert!(errors > 0);
+        }
+    }
 
     #[test]
     fn new_york_gap_and_fold_follow_the_wall_offset_rule() {
-        let zone = load_location("America/New_York");
+        let to_utc = wall_to_utc("America/New_York");
         // Both use the offset before the transition.
         for (wall, utc) in [
             ("20260308T023000", "2026-03-08T07:30:00Z"),
             ("20261101T013000", "2026-11-01T05:30:00Z"),
         ] {
-            assert_eq!(rfc3339(parse_in(wall, &zone).unwrap()), utc);
+            assert_eq!(rfc3339(layout_bare(wall).and_then(&to_utc).unwrap()), utc);
         }
     }
 

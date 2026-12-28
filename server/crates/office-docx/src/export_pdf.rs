@@ -1,6 +1,6 @@
 //! B08 contract PDF exporter (`#1072`): Clean Copy vs With Markup.
 //!
-//! This module is a pure-Rust, zero-new-dependency PDF 1.4 writer built on top
+//! This module is a pure-Rust, zero-new-dependency PDF 1.5 writer built on top
 //! of the B02 deterministic pagination engine ([`crate::pagination`]) and the
 //! B04 review model ([`crate::review`]). It has no filesystem, network,
 //! database, authentication or runtime side effects: every entry point borrows
@@ -12,8 +12,8 @@
 //! [`PdfMarkupMode::CleanCopy`] clones and accepts the review document before
 //! pagination, drops every comment, reply, revision record, deleted/moved-from
 //! text span, author name, timestamp and formatting snapshot, and only passes
-//! the accepted plain paragraphs into layout and PDF generation. The output
-//! emits zero markup callouts, zero `/Subtype /Text` annotations, zero XMP
+//! accepted text and supported paragraph layout properties into pagination.
+//! The output emits zero markup callouts, zero `/Subtype /Text` annotations, zero XMP
 //! metadata, a minimal `/Info` dictionary (no `/Author`, `/Subject` or
 //! `/Keywords`), and a `/ToUnicode` CMap containing only glyphs actually drawn
 //! on the exported pages.
@@ -35,15 +35,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::package::{parse_xml, WML_NS};
+use crate::pagination::engine::ResolutionContext;
 use crate::pagination::{
     FontMetricsTable, Layout, LayoutConfig, LayoutDiagnostic, LayoutDocument, LayoutError,
     LayoutParagraph, PageLayout, PlacedLine, Section,
 };
 use crate::review::{CommentId, ReviewDocument, ReviewError, RevisionId, RevisionKind};
-use crate::Document;
+use crate::{Document, RunStyle};
 
 const TWIPS_PER_POINT: f64 = 20.0;
-const DEFAULT_BODY_FONT_PT: f64 = 10.5;
 const CHROME_FONT_PT: f64 = 8.5;
 const CALLOUT_FONT_PT: f64 = 6.5;
 const CALLOUT_LINE_HEIGHT_PT: f64 = 8.0;
@@ -451,15 +452,26 @@ pub fn export_review_pdf(
     accepted.accept_all();
     let mut layout_doc = LayoutDocument::new(options.section.clone());
     for idx in 0..accepted.paragraph_count() {
-        let text = accepted.raw_paragraph_text(idx)?;
-        layout_doc.append_paragraph(LayoutParagraph::text(text));
+        let mut paragraph = LayoutParagraph::text(accepted.raw_paragraph_text(idx)?);
+        let properties = accepted.paragraph_properties(idx)?;
+        if !properties.is_empty() {
+            // Review stores the canonical children of the current w:pPr.
+            let xml = format!(r#"<w:pPr xmlns:w="{WML_NS}">{properties}</w:pPr>"#);
+            let parsed = parse_xml("word/document.xml#pPr", &xml).map_err(|_| {
+                ReviewError::InvalidFormatting("invalid accepted paragraph properties".into())
+            })?;
+            crate::pagination::apply_properties(&mut paragraph, parsed.root_element());
+        }
+        layout_doc.append_paragraph(paragraph);
     }
-    drop(accepted);
 
     let markup_entries = match &options.markup_mode {
         PdfMarkupMode::CleanCopy => Vec::new(),
-        PdfMarkupMode::WithMarkup(markup_opts) => collect_markup_entries(review, markup_opts)?,
+        PdfMarkupMode::WithMarkup(markup_opts) => {
+            collect_markup_entries(review, &accepted, markup_opts)?
+        }
     };
+    drop(accepted);
 
     export_layout_with_markup(&layout_doc, &markup_entries, options)
 }
@@ -644,6 +656,7 @@ fn build_removed_char_flags(review: &ReviewDocument) -> Result<Vec<Vec<bool>>, P
 
 fn collect_markup_entries(
     review: &ReviewDocument,
+    accepted: &ReviewDocument,
     options: &MarkupOptions,
 ) -> Result<Vec<MarkupEntry>, PdfExportError> {
     let removed_flags = build_removed_char_flags(review)?;
@@ -750,22 +763,27 @@ fn collect_markup_entries(
         }
     }
 
-    for comment in review.comments() {
+    // Acceptance relocates thread roots (including their replies) on moves.
+    // These offsets already account for deletions. Only hard breaks are
+    // missing from the concatenated PlacedLine text.
+    for comment in accepted.comments() {
         if !options
             .comments
             .includes(comment.id(), comment.is_resolved())
         {
             continue;
         }
-        let anchor = review.comment_anchor(comment.id())?;
+        let anchor = accepted.comment_anchor(comment.id())?;
         let kind = match comment.parent_id() {
             Some(parent_id) => MarkupKind::Reply { parent_id },
             None => MarkupKind::Comment,
         };
-        let accepted_offset = removed_flags
-            .get(anchor.paragraph)
-            .map(|f| raw_to_accepted_char_offset(anchor.start, f))
-            .unwrap_or(anchor.start);
+        let accepted_offset = accepted
+            .raw_paragraph_text(anchor.paragraph)?
+            .chars()
+            .take(anchor.start)
+            .filter(|&ch| ch != '\n')
+            .count();
         entries.push(MarkupEntry {
             paragraph_index: anchor.paragraph,
             char_offset: accepted_offset,
@@ -858,33 +876,64 @@ fn resolve_markup_anchor<'a>(
     )
 }
 
-fn resolve_paragraph_font_sizes_pt(
-    layout_doc: &LayoutDocument,
-    default_half_points: u32,
-) -> Vec<f64> {
-    let default_pt = {
-        let pt = f64::from(default_half_points) / 2.0;
-        if pt > 0.0 {
-            pt
-        } else {
-            DEFAULT_BODY_FONT_PT
+struct BodyLayout<'a> {
+    lines: BTreeMap<usize, Vec<PlacedLineAnchor>>,
+    // Exclusive run ends in the same newline-free scalar coordinates as lines.
+    runs: Vec<Vec<(usize, &'a RunStyle)>>,
+    metrics: ResolutionContext<'a>,
+    config: &'a LayoutConfig,
+}
+
+impl<'a> BodyLayout<'a> {
+    fn new(doc: &'a LayoutDocument, layout: &Layout, options: &'a PdfExportOptions) -> Self {
+        let runs = doc
+            .paragraphs()
+            .iter()
+            .map(|paragraph| {
+                let mut end = 0;
+                paragraph
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        end += run.text.chars().filter(|&ch| ch != '\n').count();
+                        (end, &run.style)
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            lines: build_paragraph_line_spans(layout),
+            runs,
+            metrics: ResolutionContext::new(&options.metrics, &options.layout_config),
+            config: &options.layout_config,
         }
-    };
-    layout_doc
-        .paragraphs()
-        .iter()
-        .map(|p| {
-            let mut max_half_points: Option<u32> = None;
-            for run in &p.runs {
-                if let Some(sz) = run.style.size_half_points.filter(|&s| s > 0) {
-                    max_half_points = Some(max_half_points.map_or(sz, |cur| cur.max(sz)));
-                }
+    }
+
+    fn position_line(&mut self, line: &PlacedLine) -> Vec<TextSpan> {
+        // Seek by the full layout so page selection never restarts a paragraph.
+        let start = self.lines[&line.paragraph_index][line.line_index].char_start;
+        let runs = &self.runs[line.paragraph_index];
+        let mut index = runs.partition_point(|&(end, _)| end <= start);
+        let x = f64::from(line.x_twips) / TWIPS_PER_POINT;
+        let tab = f64::from(self.config.default_tab_stop_twips) / TWIPS_PER_POINT;
+        position_text(&line.text, x, tab, |offset, ch| {
+            while runs[index].0 <= start + offset {
+                index += 1;
             }
-            max_half_points
-                .map(|hp| f64::from(hp) / 2.0)
-                .unwrap_or(default_pt)
+            let style = runs[index].1;
+            let half_points = style
+                .size_half_points
+                .filter(|&size| size > 0)
+                .unwrap_or(self.config.default_font_size_half_points);
+            let font = TextFont {
+                pt: f64::from(half_points) / 2.0,
+                bold: style.bold,
+                italic: style.italic,
+            };
+            let glyph = self.metrics.measure(line.paragraph_index, index, ch, style);
+            (font, f64::from(glyph.advance_twips) / TWIPS_PER_POINT)
         })
-        .collect()
+    }
 }
 
 fn export_layout_with_markup(
@@ -909,28 +958,13 @@ fn export_layout_with_markup(
     let layout: Layout = layout_doc.layout(&options.metrics, &options.layout_config)?;
     let total_pages = layout.page_count();
     let exported_pages = options.page_selection.resolve(total_pages)?;
-    let default_body_font_pt = {
-        let pt = f64::from(options.layout_config.default_font_size_half_points) / 2.0;
-        if pt > 0.0 {
-            pt
-        } else {
-            DEFAULT_BODY_FONT_PT
-        }
-    };
-    let paragraph_font_pts = resolve_paragraph_font_sizes_pt(
-        layout_doc,
-        options.layout_config.default_font_size_half_points,
-    );
+    let mut body = BodyLayout::new(layout_doc, &layout, options);
     let tab_stop_pt = options.layout_config.default_tab_stop_twips.max(1) as f64 / TWIPS_PER_POINT;
-
-    // Map every paragraph's laid-out lines to exact accepted character ranges
-    // across all pages so multi-page paragraphs anchor markup on the real page.
-    let line_spans = build_paragraph_line_spans(&layout);
 
     // Group markup entries by their exact owning 0-based page index.
     let mut markup_by_page: BTreeMap<usize, Vec<AnchoredMarkup<'_>>> = BTreeMap::new();
     for entry in markup_entries {
-        let (page_idx, anchored) = resolve_markup_anchor(entry, &line_spans);
+        let (page_idx, anchored) = resolve_markup_anchor(entry, &body.lines);
         markup_by_page.entry(page_idx).or_default().push(anchored);
     }
 
@@ -948,8 +982,7 @@ fn export_layout_with_markup(
             .unwrap_or(&[]);
         let (rendered, overflow) = render_page(
             page,
-            default_body_font_pt,
-            &paragraph_font_pts,
+            &mut body,
             tab_stop_pt,
             options.auto_detect_links,
             &validated_links,
@@ -1082,11 +1115,9 @@ struct OverflowCallout {
     lines: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_page(
     page: &PageLayout,
-    default_body_font_pt: f64,
-    paragraph_font_pts: &[f64],
+    body: &mut BodyLayout<'_>,
     tab_stop_pt: f64,
     auto_detect_links: bool,
     explicit_links: &[(&PdfHyperlink, String)],
@@ -1121,7 +1152,6 @@ fn render_page(
                 baseline,
                 CHROME_FONT_PT,
                 tab_stop_pt,
-                "F1",
                 unicode_glyphs,
             );
         }
@@ -1129,33 +1159,20 @@ fn render_page(
 
     // 2. Body lines in strict top-to-bottom reading order.
     for line in &page.lines {
-        let line_font_pt = paragraph_font_pts
-            .get(line.paragraph_index)
-            .copied()
-            .unwrap_or(default_body_font_pt);
-        let x_pt = line.x_twips as f64 / TWIPS_PER_POINT;
+        let spans = body.position_line(line);
         let baseline_pt = height_pt - line.baseline_y_twips as f64 / TWIPS_PER_POINT;
-        if !line.text.is_empty() {
+        if !spans.is_empty() {
             content.extend_from_slice(b"0 g\n");
-            emit_mixed_text_run(
-                &mut content,
-                &line.text,
-                x_pt,
-                baseline_pt,
-                line_font_pt,
-                tab_stop_pt,
-                "F1",
-                unicode_glyphs,
-            );
+            for span in &spans {
+                span.emit(&mut content, &line.text, baseline_pt, unicode_glyphs);
+            }
         }
 
         // Collect link annotations on this line (explicit + auto-detected safe URIs).
         let line_links = collect_line_links(
             line,
-            x_pt,
+            &spans,
             baseline_pt,
-            line_font_pt,
-            tab_stop_pt,
             width_pt,
             height_pt,
             auto_detect_links,
@@ -1185,12 +1202,8 @@ fn render_page(
             if let (Some(y_twips), Some(h_twips)) =
                 (anchored.anchor_y_twips, anchored.anchor_height_twips)
             {
-                let line_font_pt = paragraph_font_pts
-                    .get(anchored.entry.paragraph_index)
-                    .copied()
-                    .unwrap_or(default_body_font_pt);
                 let top_y = height_pt - y_twips as f64 / TWIPS_PER_POINT;
-                let line_h = (h_twips as f64 / TWIPS_PER_POINT).max(line_font_pt);
+                let line_h = h_twips as f64 / TWIPS_PER_POINT;
                 content.extend_from_slice(b"q\n2 w\n");
                 push_rgb(&mut content, r, g, b, true);
                 push_num(&mut content, bar_x);
@@ -1258,7 +1271,6 @@ fn render_page(
                     cursor_y,
                     CALLOUT_FONT_PT,
                     tab_stop_pt,
-                    "F1",
                     unicode_glyphs,
                 );
                 content.extend_from_slice(b"Q\n");
@@ -1328,7 +1340,6 @@ fn render_page(
                 baseline,
                 CHROME_FONT_PT,
                 tab_stop_pt,
-                "F1",
                 unicode_glyphs,
             );
         }
@@ -1379,7 +1390,6 @@ fn render_continuation_markup_pages(
             top_pt,
             CHROME_FONT_PT,
             tab_stop_pt,
-            "F1",
             glyphs,
         );
         top_pt - 18.0
@@ -1420,7 +1430,6 @@ fn render_continuation_markup_pages(
                 cursor_y,
                 font_pt,
                 tab_stop_pt,
-                "F1",
                 unicode_glyphs,
             );
             content.extend_from_slice(b"Q\n");
@@ -1471,13 +1480,10 @@ fn rfc3339_to_pdf_date(ts: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_line_links(
     line: &PlacedLine,
-    line_x_pt: f64,
+    spans: &[TextSpan],
     baseline_pt: f64,
-    font_pt: f64,
-    tab_stop_pt: f64,
     page_width_pt: f64,
     page_height_pt: f64,
     auto_detect: bool,
@@ -1485,6 +1491,17 @@ fn collect_line_links(
 ) -> Vec<([f64; 4], String)> {
     let mut found: Vec<([f64; 4], String)> = Vec::new();
     let mut covered: Vec<(usize, usize)> = Vec::new();
+    let link_rect = |start, end| {
+        span_rect(
+            &line.text,
+            start,
+            end,
+            spans,
+            baseline_pt,
+            page_width_pt,
+            page_height_pt,
+        )
+    };
 
     // Explicit links targeting this paragraph.
     for (link, safe_uri) in explicit_links {
@@ -1496,19 +1513,10 @@ fn collect_line_links(
             let start = search_from + rel;
             let end = start + link.text.len();
             if !covered.iter().any(|&(s, e)| start < e && end > s) {
-                let rect = span_rect(
-                    &line.text,
-                    start,
-                    end,
-                    line_x_pt,
-                    baseline_pt,
-                    font_pt,
-                    tab_stop_pt,
-                    page_width_pt,
-                    page_height_pt,
-                );
-                found.push((rect, safe_uri.clone()));
-                covered.push((start, end));
+                if let Some(rect) = link_rect(start, end) {
+                    found.push((rect, safe_uri.clone()));
+                    covered.push((start, end));
+                }
             }
             search_from = end;
         }
@@ -1520,19 +1528,10 @@ fn collect_line_links(
                 continue;
             }
             if let Ok(safe_uri) = validate_hyperlink_uri(&raw_uri) {
-                let rect = span_rect(
-                    &line.text,
-                    start,
-                    end,
-                    line_x_pt,
-                    baseline_pt,
-                    font_pt,
-                    tab_stop_pt,
-                    page_width_pt,
-                    page_height_pt,
-                );
-                found.push((rect, safe_uri));
-                covered.push((start, end));
+                if let Some(rect) = link_rect(start, end) {
+                    found.push((rect, safe_uri));
+                    covered.push((start, end));
+                }
             }
         }
     }
@@ -1628,52 +1627,167 @@ fn detect_safe_uris(text: &str) -> Vec<(usize, usize, String)> {
     results
 }
 
-#[allow(clippy::too_many_arguments)]
 fn span_rect(
     line_text: &str,
     start_byte: usize,
     end_byte: usize,
-    line_x_pt: f64,
+    spans: &[TextSpan],
     baseline_pt: f64,
-    font_pt: f64,
-    tab_stop_pt: f64,
     page_width_pt: f64,
     page_height_pt: f64,
-) -> [f64; 4] {
-    let prefix_w = measure_mixed_width_pt(&line_text[..start_byte], font_pt, tab_stop_pt);
-    let span_w =
-        measure_mixed_width_pt(&line_text[start_byte..end_byte], font_pt, tab_stop_pt).max(6.0);
-    let llx = (line_x_pt + prefix_w).clamp(0.0, page_width_pt);
-    let urx = (llx + span_w).clamp((llx + 1.0).min(page_width_pt), page_width_pt);
+) -> Option<[f64; 4]> {
+    let first = spans.partition_point(|span| span.end <= start_byte);
+    let last = spans.partition_point(|span| span.start < end_byte);
+    let covered = &spans[first..last];
+    // A match consisting solely of skipped controls has no visible target.
+    let left = covered.first()?.x_at(line_text, start_byte);
+    let right = covered.last()?.x_at(line_text, end_byte);
+    let font_pt = covered.iter().map(|s| s.font.pt).fold(0.0, f64::max);
+    let llx = left.clamp(0.0, page_width_pt);
+    let urx = right.max(llx + 6.0).min(page_width_pt);
     let lly = (baseline_pt - font_pt * 0.25).clamp(0.0, page_height_pt);
     let ury = (baseline_pt + font_pt * 0.90).clamp((lly + 1.0).min(page_height_pt), page_height_pt);
-    [llx, lly, urx, ury]
+    Some([llx, lly, urx, ury])
 }
 
-fn next_tab_stop_pt(rel_x_pt: f64, tab_stop_pt: f64) -> f64 {
-    let step = tab_stop_pt.max(1.0);
-    let rel = rel_x_pt.max(0.0);
-    ((rel / step).floor() + 1.0) * step
+#[derive(Clone, Copy, PartialEq)]
+struct TextFont {
+    pt: f64,
+    bold: bool,
+    italic: bool,
 }
 
-fn measure_mixed_width_pt(text: &str, font_pt: f64, tab_stop_pt: f64) -> f64 {
-    let mut x_pt = 0.0;
-    for ch in text.chars() {
-        if let Some(byte) = winansi_byte(ch) {
-            x_pt += f64::from(helvetica_width_units(byte, false)) / 1000.0 * font_pt;
-        } else if ch == '\t' {
-            x_pt = next_tab_stop_pt(x_pt, tab_stop_pt);
-        } else {
-            x_pt += font_pt;
+impl TextFont {
+    fn width(self, ch: char) -> f64 {
+        let units = winansi_byte(ch).map_or(1000, |b| helvetica_width_units(b, self.bold));
+        f64::from(units) * self.pt / 1000.0
+    }
+
+    fn key(self, unicode: bool) -> &'static str {
+        match (unicode, self.bold, self.italic) {
+            (true, _, _) => "F5",
+            (false, false, false) => "F1",
+            (false, true, false) => "F2",
+            (false, false, true) => "F3",
+            (false, true, true) => "F4",
         }
     }
-    x_pt
 }
 
-/// Emit text containing arbitrary ASCII/WinAnsi and Unicode/CJK characters at
-/// `(x_pt, baseline_pt)` in strict left-to-right order, advancing `\t` to the
-/// next deterministic tab-stop column matching the layout config.
-#[allow(clippy::too_many_arguments)]
+// A contiguous byte range of a placed line with one PDF font and encoding.
+struct TextSpan {
+    start: usize,
+    end: usize,
+    font: TextFont,
+    unicode: bool,
+    x_pt: f64,
+    width_pt: f64,
+    natural_pt: f64,
+}
+
+impl TextSpan {
+    // Fit the PDF font's explicit widths to the advance measured by B02
+    // without changing the point size or moving the shared baseline.
+    fn scale(&self) -> f64 {
+        self.width_pt / self.natural_pt
+    }
+
+    fn x_at(&self, text: &str, byte: usize) -> f64 {
+        let prefix = &text[self.start..byte.clamp(self.start, self.end)];
+        self.x_pt + prefix.chars().map(|ch| self.font.width(ch)).sum::<f64>() * self.scale()
+    }
+
+    fn emit(&self, out: &mut Vec<u8>, text: &str, baseline: f64, glyphs: &mut BTreeSet<char>) {
+        let text = &text[self.start..self.end];
+        // F5 has no separate bold or oblique face. Confine the synthetic
+        // stroke and slant to this span so later text retains its own style.
+        let stroke = self.unicode && self.font.bold;
+        if stroke {
+            out.extend_from_slice(b"q\n");
+            push_num(out, self.font.pt * 0.025);
+            out.extend_from_slice(b" w\n");
+        }
+        out.extend_from_slice(b"BT\n/");
+        out.extend_from_slice(self.font.key(self.unicode).as_bytes());
+        out.push(b' ');
+        push_num(out, self.font.pt);
+        out.extend_from_slice(b" Tf\n");
+        if stroke {
+            out.extend_from_slice(b"2 Tr\n");
+        }
+        let slant = self.unicode && self.font.italic;
+        if self.width_pt == self.natural_pt && !slant {
+            out.extend_from_slice(b"1 0 0 1 ");
+        } else {
+            let slant = if slant { "0.2" } else { "0" };
+            out.extend_from_slice(format!("{:.9} 0 {slant} 1 ", self.scale()).as_bytes());
+        }
+        push_num(out, self.x_pt);
+        out.push(b' ');
+        push_num(out, baseline);
+        if self.unicode {
+            out.extend_from_slice(b" Tm <");
+            glyphs.extend(text.chars());
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(format!("{unit:04X}").as_bytes());
+            }
+            out.push(b'>');
+        } else {
+            out.extend_from_slice(b" Tm (");
+            let bytes: Vec<_> = text.chars().filter_map(winansi_byte).collect();
+            push_pdf_literal(out, &bytes);
+            out.push(b')');
+        }
+        out.extend_from_slice(b" Tj\nET\n");
+        if stroke {
+            out.extend_from_slice(b"Q\n");
+        }
+    }
+}
+
+fn position_text(
+    text: &str,
+    x_pt: f64,
+    tab_stop_pt: f64,
+    mut measure: impl FnMut(usize, char) -> (TextFont, f64),
+) -> Vec<TextSpan> {
+    let mut spans: Vec<TextSpan> = Vec::new();
+    let mut advance = 0.0;
+    for (offset, (start, ch)) in text.char_indices().enumerate() {
+        if ch == '\t' {
+            advance = ((advance / tab_stop_pt).floor() + 1.0) * tab_stop_pt;
+            continue;
+        }
+        if ch < ' ' || ch == '\x7F' {
+            continue;
+        }
+        let (font, width) = measure(offset, ch);
+        let unicode = winansi_byte(ch).is_none();
+        let end = start + ch.len_utf8();
+        if let Some(span) = spans
+            .last_mut()
+            .filter(|s| s.end == start && s.font == font && s.unicode == unicode)
+        {
+            span.end = end;
+            span.width_pt += width;
+            span.natural_pt += font.width(ch);
+        } else {
+            spans.push(TextSpan {
+                start,
+                end,
+                font,
+                unicode,
+                x_pt: x_pt + advance,
+                width_pt: width,
+                natural_pt: font.width(ch),
+            });
+        }
+        advance += width;
+    }
+    spans
+}
+
+/// Headers, footers and callouts use the PDF font's own advances.
 fn emit_mixed_text_run(
     out: &mut Vec<u8>,
     text: &str,
@@ -1681,82 +1795,16 @@ fn emit_mixed_text_run(
     baseline_pt: f64,
     font_pt: f64,
     tab_stop_pt: f64,
-    latin_font_key: &str,
     unicode_glyphs: &mut BTreeSet<char>,
 ) {
-    let mut cursor_x = x_pt;
-    let mut winansi_buf: Vec<u8> = Vec::new();
-    let mut unicode_buf: Vec<char> = Vec::new();
-
-    let flush_winansi = |buf: &mut Vec<u8>, out: &mut Vec<u8>, cx: &mut f64| {
-        if buf.is_empty() {
-            return;
-        }
-        let width_units: u32 = buf
-            .iter()
-            .map(|&b| u32::from(helvetica_width_units(b, false)))
-            .sum();
-        out.extend_from_slice(b"BT\n/");
-        out.extend_from_slice(latin_font_key.as_bytes());
-        out.push(b' ');
-        push_num(out, font_pt);
-        out.extend_from_slice(b" Tf\n1 0 0 1 ");
-        push_num(out, *cx);
-        out.push(b' ');
-        push_num(out, baseline_pt);
-        out.extend_from_slice(b" Tm (");
-        push_pdf_literal(out, buf);
-        out.extend_from_slice(b") Tj\nET\n");
-        *cx += f64::from(width_units) / 1000.0 * font_pt;
-        buf.clear();
+    let font = TextFont {
+        pt: font_pt,
+        bold: false,
+        italic: false,
     };
-
-    let flush_unicode = |buf: &mut Vec<char>, out: &mut Vec<u8>, cx: &mut f64| {
-        if buf.is_empty() {
-            return;
-        }
-        let count = buf.len();
-        out.extend_from_slice(b"BT\n/F5 ");
-        push_num(out, font_pt);
-        out.extend_from_slice(b" Tf\n1 0 0 1 ");
-        push_num(out, *cx);
-        out.push(b' ');
-        push_num(out, baseline_pt);
-        out.extend_from_slice(b" Tm <");
-        let mut utf16 = [0u16; 2];
-        for &ch in buf.iter() {
-            for unit in ch.encode_utf16(&mut utf16) {
-                out.extend_from_slice(format!("{unit:04X}").as_bytes());
-            }
-        }
-        out.extend_from_slice(b"> Tj\nET\n");
-        *cx += count as f64 * font_pt;
-        buf.clear();
-    };
-
-    for ch in text.chars() {
-        match ch {
-            '\t' => {
-                flush_winansi(&mut winansi_buf, out, &mut cursor_x);
-                flush_unicode(&mut unicode_buf, out, &mut cursor_x);
-                cursor_x = x_pt + next_tab_stop_pt(cursor_x - x_pt, tab_stop_pt);
-            }
-            '\r' | '\n' => {}
-            c if (c as u32) < 0x20 || c == '\x7F' => {}
-            c => {
-                if let Some(byte) = winansi_byte(c) {
-                    flush_unicode(&mut unicode_buf, out, &mut cursor_x);
-                    winansi_buf.push(byte);
-                } else {
-                    flush_winansi(&mut winansi_buf, out, &mut cursor_x);
-                    unicode_glyphs.insert(c);
-                    unicode_buf.push(c);
-                }
-            }
-        }
+    for span in position_text(text, x_pt, tab_stop_pt, |_, ch| (font, font.width(ch))) {
+        span.emit(out, text, baseline_pt, unicode_glyphs);
     }
-    flush_winansi(&mut winansi_buf, out, &mut cursor_x);
-    flush_unicode(&mut unicode_buf, out, &mut cursor_x);
 }
 
 fn build_pdf_document(
@@ -2133,6 +2181,172 @@ fn helvetica_width_units(byte: u8, bold: bool) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pagination::{LayoutRun, Margins};
+    use crate::review::Attribution;
+
+    fn reviewer(id: u32) -> Attribution {
+        Attribution::parse(id, "Reviewer", "2024-06-15T09:00:00Z").expect("attribution")
+    }
+
+    #[test]
+    fn mixed_sizes_share_a_baseline_and_use_paginated_advances_for_links() {
+        let mut doc = LayoutDocument::new(Section::letter());
+        let mut heading = LayoutRun::plain("Head").with_size_half_points(48);
+        heading.style.bold = true;
+        let body = LayoutRun::plain("body").with_size_half_points(20);
+        let mut tail = LayoutRun::plain("\tend");
+        tail.style.italic = true;
+        doc.append_paragraph(LayoutParagraph::new(vec![heading, body, tail]));
+        let options = PdfExportOptions {
+            layout_config: LayoutConfig::default().with_default_tab_stop_twips(720),
+            hyperlinks: vec![PdfHyperlink {
+                paragraph_index: 0,
+                text: "body".into(),
+                uri: "https://example.org".into(),
+            }],
+            ..PdfExportOptions::default()
+        };
+        let result = export_layout_pdf(&doc, &options).expect("mixed layout");
+        let pdf = String::from_utf8_lossy(&result.bytes);
+        // Synthetic advances are 48 pt for Head and 20 pt for body. The
+        // tab stop is relative to the line origin, including preceding runs.
+        for (font, position, natural, advance) in [
+            ("/F2 24.000 Tf", "72.000 700.800 Tm (Head) Tj", 60.168, 48.0),
+            ("/F1 10.000 Tf", "120.000 700.800 Tm (body) Tj", 21.68, 20.0),
+        ] {
+            let matrix = pdf
+                .split_once(font)
+                .expect("run font")
+                .1
+                .trim_start()
+                .lines()
+                .next()
+                .expect("run matrix");
+            assert!(matrix.ends_with(position));
+            let scale: f64 = matrix
+                .split_whitespace()
+                .next()
+                .expect("scale")
+                .parse()
+                .expect("number");
+            assert!((scale * natural - advance).abs() < 0.001);
+        }
+        assert!(pdf.contains("/F3 10.500 Tf"));
+        assert!(pdf.contains("144.000 700.800 Tm (end) Tj"));
+        assert!(pdf.contains("/Subtype /Link /Rect [120.000 698.300 140.000 709.800]"));
+    }
+
+    #[test]
+    fn wrapped_runs_keep_their_styles_when_only_the_second_page_is_selected() {
+        // A 50 by 35 pt body fits the hard-broken prefix and the heading.
+        // The description wraps automatically and starts the next page.
+        let section = Section::letter().with_margins(Margins::new(7570, 5620, 7570, 5620));
+        let mut doc = LayoutDocument::new(section);
+        let mut heading = LayoutRun::plain("Head ").with_size_half_points(48);
+        heading.style.bold = true;
+        heading.style.italic = true;
+        doc.append_paragraph(
+            LayoutParagraph::new(vec![
+                LayoutRun::plain("中\n").with_size_half_points(20),
+                heading,
+                LayoutRun::plain("bodybody").with_size_half_points(20),
+            ])
+            .with_widow_orphan_control(false),
+        );
+        let full = export_layout_pdf(&doc, &PdfExportOptions::default()).expect("full");
+        assert_eq!(full.total_pages, 2);
+        let pdf = String::from_utf8_lossy(&full.bytes);
+        assert!(pdf.contains("/F5 10.000 Tf"));
+        assert!(pdf.contains("/F4 24.000 Tf"));
+        let options = PdfExportOptions {
+            page_selection: PdfPageSelection::Ranges(vec![PageRange::single(2)]),
+            ..PdfExportOptions::default()
+        };
+        let page = export_layout_pdf(&doc, &options).expect("second page");
+        let pdf = String::from_utf8_lossy(&page.bytes);
+        assert!(pdf.contains("/F1 10.000 Tf"));
+        assert!(pdf.contains("(bodybody) Tj"));
+        assert!(!pdf.contains("24.000 Tf"));
+        assert!(!page.used_unicode_font);
+    }
+
+    #[test]
+    fn accepted_paragraph_break_applies_to_both_export_modes_and_reject_restores_layout() {
+        let mut review = ReviewDocument::from_paragraphs(["one", "two"]).expect("review");
+        review
+            .track_paragraph_format_change(1, "<w:pageBreakBefore/>", reviewer(1))
+            .expect("track page break");
+        let before = review.clone();
+        let clean = export_review_pdf(&review, &PdfExportOptions::default()).expect("clean");
+        assert_eq!(clean.total_pages, 2);
+        let pdf = String::from_utf8_lossy(&clean.bytes);
+        assert!(pdf
+            .split("/Type /Page ")
+            .nth(2)
+            .is_some_and(|p| p.contains("(two) Tj")));
+        assert!(!pdf.contains("Reviewer"));
+        let options = PdfExportOptions {
+            markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+            ..PdfExportOptions::default()
+        };
+        let marked = export_review_pdf(&review, &options).expect("marked");
+        assert_eq!(marked.exported_pages, clean.exported_pages);
+        assert_eq!(marked.markup_annotation_count, 1);
+        assert_eq!(review, before);
+        review.reject_all();
+        let rejected = export_review_pdf(&review, &PdfExportOptions::default()).expect("rejected");
+        assert_eq!(rejected.total_pages, 1);
+    }
+
+    #[test]
+    fn moved_thread_follows_accepted_destination_even_when_revisions_are_hidden() {
+        let mut review = ReviewDocument::from_paragraphs(["abXYZcd", "dest"]).expect("review");
+        review
+            .add_comment(reviewer(10), "whole", 0, 2, 5)
+            .expect("root");
+        review
+            .reply_to_comment(10, reviewer(11), "response")
+            .expect("reply");
+        review
+            .add_comment(reviewer(12), "partial", 0, 1, 3)
+            .expect("partial");
+        review
+            .track_move(0, 2, 5, 1, 4, reviewer(20))
+            .expect("move");
+        review
+            .track_paragraph_format_change(1, "<w:pageBreakBefore/>", reviewer(21))
+            .expect("page break");
+        let markup = MarkupOptions {
+            include_revisions: false,
+            ..MarkupOptions::default()
+        };
+        let mut accepted = review.clone();
+        accepted.accept_all();
+        let entries = collect_markup_entries(&review, &accepted, &markup).expect("anchors");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.id, e.paragraph_index, e.char_offset))
+                .collect::<Vec<_>>(),
+            [(12, 0, 1), (10, 1, 4), (11, 1, 4)]
+        );
+        let mut options = PdfExportOptions {
+            markup_mode: PdfMarkupMode::WithMarkup(markup),
+            page_selection: PdfPageSelection::Ranges(vec![PageRange::single(1)]),
+            ..PdfExportOptions::default()
+        };
+        let source = export_review_pdf(&review, &options).expect("source");
+        assert_eq!(source.markup_annotation_count, 1);
+        let pdf = String::from_utf8_lossy(&source.bytes);
+        assert!(pdf.contains("(abcd) Tj") && pdf.contains("partial"));
+        assert!(!pdf.contains("whole") && !pdf.contains("response"));
+        options.page_selection = PdfPageSelection::Ranges(vec![PageRange::single(2)]);
+        let dest = export_review_pdf(&review, &options).expect("destination");
+        assert_eq!(dest.markup_annotation_count, 2);
+        let pdf = String::from_utf8_lossy(&dest.bytes);
+        assert!(pdf.contains("(destXYZ) Tj") && !pdf.contains("partial"));
+        assert!(pdf.contains("[CMT #10] whole") && pdf.contains("[REPLY #11->#10] response"));
+    }
 
     #[test]
     fn page_selection_parses_and_validates_bounds() {
@@ -2309,7 +2523,17 @@ mod tests {
         ] {
             assert_eq!(winansi_byte(ch), Some(expected), "char U+{:04X}", ch as u32);
         }
-        assert!(measure_mixed_width_pt("a\t中", 10.0, 21.0) > 21.0);
+        let mut out = Vec::new();
+        emit_mixed_text_run(
+            &mut out,
+            "a\t中",
+            0.0,
+            0.0,
+            10.0,
+            21.0,
+            &mut BTreeSet::new(),
+        );
+        assert!(String::from_utf8_lossy(&out).contains("21.000 0.000 Tm <4E2D>"));
         assert!(parse_positive_page("999999999999999999999999999999", "big").is_err());
     }
 

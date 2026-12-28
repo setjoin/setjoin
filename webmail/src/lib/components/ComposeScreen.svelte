@@ -8,7 +8,7 @@
 	import { composeStore } from '$lib/stores/compose';
 	import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
-	import type { ComposeOpts, ComposeSession } from '$lib/stores/compose';
+	import type { ComposeLiveSnapshot, ComposeOpts, ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
 	import { typedFetch } from '$lib/http';
 	import { createEdgeClient } from '$lib/edge/client';
@@ -28,7 +28,7 @@
 	import SensitivityPicker from './mail/SensitivityPicker.svelte';
 	import { isCiphertext, ProtectionError, type Certificate, type EncryptionMode } from '$lib/mail/protectedMail';
 	import { composeSensitivity } from '$lib/mail/sensitivity';
-	import type { EmailAddress } from '$lib/types/jmap';
+	import type { Email, EmailAddress } from '$lib/types/jmap';
 	import { t, formatDate, formatDateTime } from '$lib/i18n';
 	import Icon from './Icon.svelte';
 	import IconButton from './ui/IconButton.svelte';
@@ -43,14 +43,14 @@
 	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 	import Input from './ui/Input.svelte';
 	import { effectiveCaps } from '$lib/stores/session';
-	import { buildTimeSlots } from './ui/datetime';
+	import { buildTimeSlots, isFuture } from './ui/datetime';
 	import DateTimePicker from './ui/DateTimePicker.svelte';
 	import { userTags } from '$lib/stores/tagHelpers';
 	import { locale } from '$lib/i18n';
 	import AvailabilityGrid from './AvailabilityGrid.svelte';
 	import { SchedulingStore } from '$lib/stores/scheduling.svelte';
 	import type { BusyInterval, MutualFreeSlot } from '$lib/types/scheduling';
-	import { ComposeStore, MAX_ATTACH_BYTES, SubmissionMarkerError, type RecipientSource, type RecipientVisibility } from '$lib/stores/composeStore.svelte';
+	import { ComposeStore, INLINE_IMAGE_TYPES, MAX_ATTACH_BYTES, SubmissionMarkerError, type ComposeAttachment, type RecipientSource, type RecipientVisibility } from '$lib/stores/composeStore.svelte';
 	import { emailDomain } from '$lib/utils/contactRanking';
 	import { mailIdentity, type MailIdentityKind } from '$lib/mail/identity';
 	import { mailDraftLease } from '$lib/mail/mailDraft';
@@ -117,6 +117,7 @@
 	// Cancelling a submit-only send deletes its temporary server row. Keep
 	// the original editor (including attachment previews) until Undo settles.
 	let pendingInline = $state(false);
+	let unknownDraftWrite = false;
 	let cancellingInline = $state(false);
 	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState || !!filing || pendingInline);
 	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
@@ -299,6 +300,15 @@
 
 	let showCc = $state(false);
 	let showBcc = $state(false);
+
+	async function revealRecipient(field: 'cc' | 'bcc') {
+		if (field === 'cc') showCc = true;
+		else showBcc = true;
+		await tick();
+		if (closed || !session || session.minimized || exitPromptOpen || hasActiveEscapeLayer()) return;
+		document.getElementById(`${uid}-${field}`)?.focus();
+	}
+
 	let recipientConfirmation = $derived(compose.confirmationSnapshot());
 	let hasAnyRecipient = $derived(
 		recipientConfirmation.to.length > 0 ||
@@ -471,10 +481,17 @@
 		meetingTime = slot.start.slice(11, 16);
 	}
 
-	let scheduledAtDate = $derived(compose.scheduledAt ? new Date(compose.scheduledAt) : undefined);
+	let scheduledAtDate = $derived(Number.isFinite(Date.parse(compose.scheduledAt))
+		? new Date(compose.scheduledAt) : undefined);
 
 	function setScheduledAt(d: Date) {
-		compose.scheduledAt = d.toISOString().slice(0, 16);
+		// Both staging and submission parse this string again. Keep the UTC designator.
+		compose.scheduledAt = d.toISOString();
+	}
+
+	function restoreSchedule(value?: string) {
+		compose.scheduledAt = value ?? '';
+		scheduleMode = value ? 'custom' : 'now';
 	}
 
 	let scheduleOptions = $derived([
@@ -513,6 +530,8 @@
 		compose.to = opts.to ?? '';
 		compose.cc = opts.cc ?? '';
 		compose.bcc = opts.bcc ?? '';
+		showCc = Boolean(compose.cc);
+		showBcc = Boolean(compose.bcc);
 		compose.replyTo = opts.replyToAddr ?? '';
 		compose.subject = opts.subject ?? '';
 		compose.priority = opts.priority ?? 'normal';
@@ -520,7 +539,10 @@
 		compose.encryptionMode = opts.encryptionMode ?? 'standard';
 		compose.categories = opts.categories ?? [];
 		compose.attachments = opts.attachments ?? [];
-		compose.scheduledAt = opts.scheduledAt ?? '';
+		// Older snapshots stored UTC minutes with the trailing Z stripped.
+		const schedule = opts.scheduledAt;
+		restoreSchedule(opts.isRecoveredSnapshot && schedule && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(schedule)
+			? schedule + 'Z' : schedule);
 		compose.readReceipt = opts.readReceipt ?? false;
 		compose.useVoting = (opts.voteOptions?.length ?? 0) > 0;
 		compose.voteOptions = opts.voteOptions?.length ? opts.voteOptions : [''];
@@ -542,15 +564,12 @@
 		compose.editingDraftId = opts.draftId ?? null;
 		initialDraftKey = opts.draftId ? draftKey(sharedId, opts.draftId) : null;
 		showMore = compose.encryptionMode !== 'standard';
-		scheduleMode = 'now';
 		compose.sendTags = [];
 		assistBusy = false;
 		assistHint = '';
 		compose.certificates = [];
 
 		if (opts.isRecoveredSnapshot) {
-			showCc = Boolean(opts.cc);
-			showBcc = Boolean(opts.bcc);
 			const safeBody = sanitizeHTML(stripBlobUrlsFromHtml(opts.body ?? ''));
 			compose.bodyHtml = safeBody;
 			if (safeBody) {
@@ -601,12 +620,21 @@
 		}
 	});
 
-	// Register a live state reader for 401 draft recovery snapshotting (covers both
-	// maximized and minimized mounted sessions without relying on initial opts).
-	$effect(() => {
-		const currentSession = session;
-		if (!currentSession) return;
-		return composeStore.registerSnapshotReader?.(currentSession.id, () => pendingInline ? null : ({
+	function readSnapshot(): ComposeLiveSnapshot | null {
+		if (pendingInline) return null;
+		// Navigation needs the mailbox even when recovery must skip the draft.
+		// An empty snapshot is discarded by draftRecovery. A submission ticket
+		// (including one found via a draft alias) cannot survive a new login.
+		if (sending || compose.pendingStageId || writeState === 'sending' || writeState === 'queued' ||
+			(writeState === 'unknown' && !unknownDraftWrite)) {
+			return {
+				accountId: compose.sharedAccountId, editingDraftId: compose.editingDraftId,
+				to: '', cc: '', bcc: '', from: '', replyToAddr: '', subject: '', body: '',
+				priority: 'normal', sensitivity: 'normal', categories: [], scheduledAt: '',
+				readReceipt: false, useVoting: false, voteOptions: [], voteResponse: ''
+			};
+		}
+		return {
 			to: compose.to,
 			cc: compose.cc,
 			bcc: compose.bcc,
@@ -626,7 +654,15 @@
 			voteOptions: [...compose.voteOptions],
 			voteResponse: compose.voteResponse,
 			editingDraftId: compose.editingDraftId
-		}));
+		};
+	}
+
+	// Register a live state reader for 401 draft recovery snapshotting (covers both
+	// maximized and minimized mounted sessions without relying on initial opts).
+	$effect(() => {
+		const currentSession = session;
+		if (!currentSession) return;
+		return composeStore.registerSnapshotReader?.(currentSession.id, readSnapshot);
 	});
 
 	// Push dock-bar display metadata to this session so the minimized dock can render
@@ -1182,20 +1218,56 @@
 		}
 	}
 
+	function draftContent(email: Email) {
+		// Never parse a text/plain fallback as markup, even in a saved draft.
+		const html = (email.bodyHTML && sanitizeHTML(email.bodyHTML)) ||
+			escapeHTML(email.bodyText ?? '').replace(/\n/g, '<br>');
+		const template = document.createElement('template');
+		template.innerHTML = html;
+		const images = Array.from(template.content.querySelectorAll('img[src]'));
+		const attachments = (email.attachments ?? []).map((part, index): ComposeAttachment => {
+			const file: ComposeAttachment = {
+				blobId: part.blobId,
+				name: part.name || 'attachment',
+				type: part.type || 'application/octet-stream',
+				size: part.size ?? 0,
+				status: 'done',
+				uploadId: `draft-${index}`,
+			};
+			// Match only actual image sources. Unreferenced parts stay visible as files.
+			const source = `cid:${part.cid}`;
+			if (part.disposition !== 'inline' || !part.cid || email.inlineImages?.[source] !== file.blobId ||
+				!INLINE_IMAGE_TYPES.includes(file.type) || !/^[a-f0-9]{64}$/.test(file.blobId)) return file;
+			const refs = images.filter(img => img.getAttribute('src') === source);
+			if (!refs.length) return file;
+			// buildMsg rewrites the preview back to a CID. Keep restored images
+			// distinct from new uploads and from other references to the same blob.
+			const cid = `draft-${index}@setjoin.inline`;
+			const previewUrl = `/api/blobs/${file.blobId}#${cid}`;
+			for (const img of refs) img.setAttribute('src', previewUrl);
+			return { ...file, inline: true, cid, previewUrl };
+		});
+		return { html: template.innerHTML, attachments };
+	}
+
 	async function loadDraft(draftId: string) {
 		const signal = compose.mailboxSignal;
 		const hydration = compose.beginHydration();
+		// The store's hydration fingerprint excludes attachment rows.
+		const initialAttachments = compose.attachments;
 		try {
 			await loadSession({ signal });
 			if (signal.aborted || !mountedLogin()) return;
 			const [email] = await emailGet([draftId], FULL_EMAIL_PROPS, signal, compose.sharedAccountId);
 			if (signal.aborted || !mountedLogin()) return;
-			if (!email) return;
+			if (!email || email.id !== draftId) return;
 			if (isCiphertext(email)) {
 				compose.sharedDraftReadOnly = true;
 				draftLoadError = t('protection.blocked');
 				return;
 			}
+			if (compose.attachments !== initialAttachments || !compose.canApplyHydration(hydration)) return;
+			const content = draftContent(email);
 			const editorHydration = compose.applyHydration(hydration, () => {
 				// On-behalf mail can have the shared From header but uses the actor selector.
 				if (senderSelection === 'default') {
@@ -1204,23 +1276,24 @@
 				compose.to = email.to?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.cc = email.cc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
 				compose.bcc = email.bcc?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
+				showCc = Boolean(compose.cc);
+				showBcc = Boolean(compose.bcc);
 				compose.replyTo = email.replyTo?.[0]?.email || '';
 				compose.subject = email.subject || '';
 				compose.priority = email.priority === 1 ? 'high' : email.priority === -1 ? 'low' : 'normal';
 				compose.sensitivity = composeSensitivity(email);
 				compose.readReceipt = email.readReceiptRequested || false;
-				compose.scheduledAt = email.scheduledAt ? new Date(email.scheduledAt).toISOString().slice(0, 16) : '';
+				restoreSchedule(email.scheduledAt);
 				if (email.voteOptions?.length) { compose.useVoting = true; compose.voteOptions = email.voteOptions; }
-				// Same plain-text boundary as the reply quote (occ_b60bbe1192d7e36f597f1d56):
-				// a draft's text/plain part is TEXT, never markup to re-parse.
-				if (email.bodyText) compose.bodyHtml = escapeHTML(email.bodyText).replace(/\n/g, '<br>');
+				compose.attachments = content.attachments;
+				compose.bodyHtml = content.html;
 			});
-			if (email.bodyText && editorHydration) {
+			if (content.html && editorHydration) {
 				// The editor snapshots content only at mount and stays mounted across
 				// opens. Re-check after tick so reset/user edits cannot be overwritten
 				// by a response whose store portion was current one microtask earlier.
 				tick().then(() => {
-					if (closed) return;
+					if (closed || signal.aborted || !mountedLogin()) return;
 					if (compose.canApplyHydration(editorHydration)) programmaticSetEditorContent(compose.bodyHtml);
 				});
 			}
@@ -1264,7 +1337,19 @@
 		const account = compose.sharedAccountId;
 		const finish = beginSend(editorKey, draftKeys, phase);
 		if (!finish) return null;
-		return { finish, trackDraft: (id: string) => finish.addAlias(draftKey(account, id)) };
+		// A failed save or staging request can leave an unknown draft write
+		// without ever reaching submission. Only inline sends skip trackDraft.
+		let submissionPossible = phase === 'sending' && submitOnly;
+		return {
+			trackDraft(id: string) {
+				finish.addAlias(draftKey(account, id));
+				submissionPossible = phase === 'sending';
+			},
+			finish(outcome: ReplyOutcome | DraftOutcome) {
+				unknownDraftWrite = outcome === 'unknown' && !submissionPossible;
+				finish(outcome);
+			}
+		};
 	}
 
 	async function saveDraft(current = captureEditor()): Promise<DraftOutcome | undefined> {
@@ -1336,6 +1421,12 @@
 		if ((compose.sharedAccountId || session?.opts.isRecoveredSnapshot) && (!sender || sender.account !== compose.sharedAccountId ||
 			sender.email !== compose.fromEmail)) {
 			error = t('compose.send_failed');
+			return;
+		}
+		// A missing or expired sendAt would take the immediate delivery path.
+		if (scheduleMode !== 'now' && (!scheduledAtDate || !isFuture(scheduledAtDate))) {
+			scheduleMode = 'custom';
+			error = t('tasks.form.invalidDate');
 			return;
 		}
 		const write = beginWrite('sending');
@@ -1951,10 +2042,14 @@
 						role="combobox" aria-autocomplete="list" aria-expanded={compose.galShow && compose.galTarget === 'to'} aria-controls="cmp-gal-to" aria-activedescendant={compose.galShow && compose.galTarget === 'to' && compose.galActive >= 0 ? `cmp-gal-to-${compose.galActive}` : undefined}
 						oninput={(e) => compose.onGalInput('to', e.currentTarget.value, e.currentTarget.selectionStart)} onfocus={() => compose.focusRecipient('to')} onkeydown={(e) => compose.onGalKeydown('to', e)} />
 					{#if formErrors.to}<span class="cp-field-error">{formErrors.to}</span>{/if}
-					{#if !showCc && !showBcc}
+					{#if !showCc || !showBcc}
 						<span class="cp-reveal-btns">
-							<button class="cp-reveal-btn" onclick={() => (showCc = true)}>{t('compose.cc')}</button>
-							<button class="cp-reveal-btn" onclick={() => (showBcc = true)}>{t('compose.bcc')}</button>
+							{#if !showCc}
+								<button type="button" class="cp-reveal-btn" onclick={() => revealRecipient('cc')}>{t('compose.cc')}</button>
+							{/if}
+							{#if !showBcc}
+								<button type="button" class="cp-reveal-btn" onclick={() => revealRecipient('bcc')}>{t('compose.bcc')}</button>
+							{/if}
 						</span>
 					{/if}
 					{@render galDropdown('to')}
@@ -2182,7 +2277,7 @@
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
-						{sending || writeState === 'sending' ? t('compose.sending') : compose.scheduledAt ? t('compose.scheduleSend') : t('compose.send')}
+						{sending || writeState === 'sending' ? t('compose.sending') : scheduleMode !== 'now' ? t('compose.scheduleSend') : t('compose.send')}
 					</Button>
 					{#if sensitivityBlocked}
 						<span class="send-upload-gate" role="status">{t('sensitivity.refused')}</span>

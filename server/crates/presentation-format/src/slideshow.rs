@@ -52,7 +52,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
-use crate::animation::{AnimationPlayer, AnimationTimeline};
+use crate::animation::{AnimationClass, AnimationPlayer, AnimationStartMode, AnimationTimeline};
 use crate::model::{ObjectId, PresentationSnapshot, SlideId};
 use crate::spatial::{TransitionCapabilities, TransitionCapability};
 use crate::transition::{SlideTransition, SoundAction, TransitionEffect};
@@ -200,6 +200,8 @@ pub struct TransitionTimeline {
     active_sound: Option<ActiveSoundState>,
     advance_on_click: bool,
     advance_after_ms: Option<u32>,
+    // The controller releases the authored delay after the last scheduled effect.
+    waiting_for_animations: bool,
     last_events: Vec<TransitionEvent>,
 }
 
@@ -217,6 +219,7 @@ impl TransitionTimeline {
             active_sound: None,
             advance_on_click: true,
             advance_after_ms: None,
+            waiting_for_animations: false,
             last_events: Vec::new(),
         }
     }
@@ -271,7 +274,7 @@ impl TransitionTimeline {
     ///
     /// Trigger order is strictly deterministic:
     /// 1. cancel any active transition from the previous slide;
-    /// 2. stop and clear any active sound from the previous slide;
+    /// 2. stop the previous sound unless a loop continues through a silent slide;
     /// 3. emit `TransitionStarted` with explicit `SlideTransition` layer tag;
     /// 4. emit `SoundCueTriggered` (if `StartSound` or `StopPreviousSound`);
     /// 5. if `duration_ms == 0`, immediately complete and arm auto-advance if
@@ -282,6 +285,17 @@ impl TransitionTimeline {
         slide_id: SlideId,
         transition: Option<&SlideTransition>,
         cancel_reason: TransitionCancelReason,
+    ) -> Vec<TransitionEvent> {
+        self.enter(mode, slide_id, transition, cancel_reason, false)
+    }
+
+    fn enter(
+        &mut self,
+        mode: TransitionPlaybackMode,
+        slide_id: SlideId,
+        transition: Option<&SlideTransition>,
+        cancel_reason: TransitionCancelReason,
+        automatic_build: bool,
     ) -> Vec<TransitionEvent> {
         let mut events = Vec::new();
         if let TransitionPlaybackStatus::Active {
@@ -294,13 +308,6 @@ impl TransitionTimeline {
                 reason: cancel_reason,
             });
         }
-        if let Some(sound) = self.active_sound.take() {
-            events.push(TransitionEvent::PreviousSoundStopped {
-                from_slide: Some(sound.slide_id),
-            });
-        }
-
-        self.mode = mode;
         let (effect_label, duration_ms, advance_on_click, advance_after_ms, sound) =
             match transition {
                 Some(trans) => (
@@ -312,8 +319,21 @@ impl TransitionTimeline {
                 ),
                 None => ("none", 0, true, None, &SoundAction::None),
             };
+        let carry_loop = cancel_reason == TransitionCancelReason::SlideChanged
+            && self.mode == mode
+            && matches!(sound, SoundAction::None)
+            && self.active_sound.as_ref().is_some_and(|s| s.loop_sound);
+        if !carry_loop {
+            if let Some(previous) = self.active_sound.take() {
+                events.push(TransitionEvent::PreviousSoundStopped {
+                    from_slide: Some(previous.slide_id),
+                });
+            }
+        }
+        self.mode = mode;
         self.advance_on_click = advance_on_click;
         self.advance_after_ms = advance_after_ms;
+        self.waiting_for_animations = automatic_build && advance_after_ms.is_some();
 
         events.push(TransitionEvent::TransitionStarted {
             mode,
@@ -358,7 +378,7 @@ impl TransitionTimeline {
                 slide_id,
                 layer: TransitionLayerKind::SlideTransition,
             });
-            if let Some(delay_ms) = advance_after_ms {
+            if let Some(delay_ms) = self.ready_delay() {
                 events.push(TransitionEvent::AutoAdvanceArmed { slide_id, delay_ms });
                 self.status = TransitionPlaybackStatus::Completed {
                     slide_id,
@@ -383,6 +403,45 @@ impl TransitionTimeline {
 
         self.last_events = events.clone();
         events
+    }
+
+    fn ready_delay(&self) -> Option<u32> {
+        self.advance_after_ms
+            .filter(|_| !self.waiting_for_animations)
+    }
+
+    fn hold_countdown(&mut self) {
+        if self.advance_after_ms.is_none() {
+            return;
+        }
+        self.waiting_for_animations = true;
+        if let TransitionPlaybackStatus::Completed {
+            auto_advance_armed_ms,
+            auto_advance_elapsed_ms,
+            ..
+        } = &mut self.status
+        {
+            *auto_advance_armed_ms = None;
+            *auto_advance_elapsed_ms = 0;
+        }
+    }
+
+    fn release_countdown(&mut self, events: &mut Vec<TransitionEvent>) {
+        if let TransitionPlaybackStatus::Completed {
+            slide_id,
+            auto_advance_armed_ms,
+            ..
+        } = &mut self.status
+        {
+            self.waiting_for_animations = false;
+            *auto_advance_armed_ms = self.advance_after_ms;
+            if let Some(delay_ms) = self.advance_after_ms {
+                events.push(TransitionEvent::AutoAdvanceArmed {
+                    slide_id: *slide_id,
+                    delay_ms,
+                });
+            }
+        }
     }
 
     /// Advance the transition/auto-advance timeline by `delta_ms`.
@@ -414,6 +473,7 @@ impl TransitionTimeline {
         let mut events = Vec::new();
         let mut auto_advance_due = false;
         let mut leftover_ms = 0u32;
+        let ready_delay = self.ready_delay();
 
         match &mut self.status {
             TransitionPlaybackStatus::Idle => {}
@@ -461,7 +521,7 @@ impl TransitionTimeline {
                         slide_id,
                         layer: TransitionLayerKind::SlideTransition,
                     });
-                    if let Some(delay_ms) = self.advance_after_ms {
+                    if let Some(delay_ms) = ready_delay {
                         events.push(TransitionEvent::AutoAdvanceArmed { slide_id, delay_ms });
                         if !seeking && overflow >= delay_ms {
                             leftover_ms = overflow.saturating_sub(delay_ms);
@@ -534,14 +594,14 @@ impl TransitionTimeline {
                     slide_id,
                     reason: TransitionCancelReason::ManualClick,
                 });
-                if let Some(sound) = self.active_sound.take() {
+                if let Some(sound) = self.active_sound.take_if(|s| s.slide_id == slide_id) {
                     events.push(TransitionEvent::SoundStopped {
                         slide_id: Some(sound.slide_id),
                         reason: TransitionCancelReason::ManualClick,
                     });
                 }
                 let armed_delay = if !self.advance_on_click {
-                    self.advance_after_ms
+                    self.ready_delay()
                 } else {
                     None
                 };
@@ -588,6 +648,7 @@ impl TransitionTimeline {
             self.advance_on_click = true;
         }
         self.advance_after_ms = None;
+        self.waiting_for_animations = false;
         self.last_events = events.clone();
         events
     }
@@ -673,38 +734,50 @@ impl SlideshowSlide {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SlideshowDeck {
     slides: Vec<SlideshowSlide>,
+    // Snapshot paragraph owners, in public line order. Manually supplied
+    // public lines have no shape identity and remain static.
+    line_objects: Vec<Vec<ObjectId>>,
 }
 
 impl SlideshowDeck {
     pub fn new(slides: Vec<SlideshowSlide>) -> Self {
-        Self { slides }
+        Self {
+            slides,
+            line_objects: Vec::new(),
+        }
     }
 
-    /// Project a presentation snapshot into a deck. Public slide text is
-    /// collected from shape paragraphs; speaker notes default to empty because
-    /// the admitted `.pptx` slice does not read notes parts.
+    /// Preserve the owner of every paragraph so the controller can withhold
+    /// all lines of an object until its first entrance starts. Speaker notes
+    /// default to empty because the admitted `.pptx` slice does not read notes parts.
     pub fn from_snapshot(snapshot: &PresentationSnapshot) -> Self {
-        let slides = snapshot
+        let (slides, line_objects) = snapshot
             .slides
             .iter()
             .map(|slide| {
                 let mut lines = Vec::new();
+                let mut owners = Vec::new();
                 for shape in &slide.shapes {
                     for paragraph in &shape.paragraphs {
                         lines.push(paragraph.text.clone());
+                        owners.push(shape.id);
                     }
                 }
-                SlideshowSlide {
+                let projected = SlideshowSlide {
                     animations: slide.animations.clone(),
                     id: slide.id,
                     hidden: slide.hidden,
                     lines,
                     notes: SpeakerNotes::default(),
                     transition: slide.transition.clone(),
-                }
+                };
+                (projected, owners)
             })
-            .collect();
-        Self { slides }
+            .unzip();
+        Self {
+            slides,
+            line_objects,
+        }
     }
 
     pub fn slides(&self) -> &[SlideshowSlide] {
@@ -951,6 +1024,7 @@ pub enum ShieldReason {
     NoDisplays,
     MissingPrimary,
     MultipleAudienceDisplays,
+    EndOfShow,
     ExitedSlideshow,
 }
 
@@ -1443,6 +1517,8 @@ impl PresenterTimer {
 pub enum SlideshowPhase {
     Idle,
     Fullscreen,
+    /// Black audience screen. Advance once more to restore focus and exit.
+    EndOfShow,
 }
 
 /// Why fullscreen ended.
@@ -1460,7 +1536,9 @@ pub enum KeyboardCommand {
     EnterFullscreen,
     Exit,
     Escape,
+    /// Finish the incoming transition, play one build, or advance.
     NextSlide,
+    /// Undo one main click group before leaving the slide.
     PreviousSlide,
     FirstSlide,
     LastSlide,
@@ -1491,10 +1569,9 @@ impl PresentationKey {
             Self::F5 => KeyboardCommand::EnterFullscreen,
             Self::Escape => KeyboardCommand::Escape,
             Self::ArrowRight | Self::Space | Self::PageDown => KeyboardCommand::NextSlide,
-            Self::ArrowLeft | Self::PageUp => KeyboardCommand::PreviousSlide,
+            Self::ArrowLeft | Self::PageUp | Self::P => KeyboardCommand::PreviousSlide,
             Self::Home => KeyboardCommand::FirstSlide,
             Self::End => KeyboardCommand::LastSlide,
-            Self::P => KeyboardCommand::ToggleTimerPause,
             Self::R => KeyboardCommand::ResetTimer,
         }
     }
@@ -1543,6 +1620,11 @@ pub struct SlideshowController {
     capabilities: TransitionCapabilities,
     outgoing_slide: Option<SlideId>,
     animations: AnimationPlayer,
+    // At most one input per consumed group in the current visit. Replaying
+    // these avoids keeping a copy of the entire player for every build.
+    animation_inputs: Vec<(u64, AnimationStartMode)>,
+    pending_entrances: BTreeSet<ObjectId>,
+    pause_on_entry: bool,
     animation_sub_ms_nanos: u32,
     pending_sub_ms_nanos: u32,
 }
@@ -1565,6 +1647,9 @@ impl SlideshowController {
                     .map(|s| (s.id, s.animations.clone()))
                     .collect(),
             ),
+            animation_inputs: Vec::new(),
+            pending_entrances: BTreeSet::new(),
+            pause_on_entry: false,
             animation_sub_ms_nanos: 0,
             deck,
             capabilities,
@@ -1601,7 +1686,7 @@ impl SlideshowController {
     }
 
     pub fn is_presenting(&self) -> bool {
-        self.phase == SlideshowPhase::Fullscreen
+        self.phase != SlideshowPhase::Idle
     }
 
     pub fn current_index(&self) -> Option<usize> {
@@ -1712,9 +1797,9 @@ impl SlideshowController {
         let events = self.transition_timeline.seek_ms(elapsed_ms);
         if !events.is_empty() {
             self.pending_sub_ms_nanos = 0;
-            self.clear_finished_source();
+            self.finish_transition();
         }
-        Ok(self.make_transition_with_events(Vec::new(), Vec::new(), None, None, events))
+        Ok(self.animation_transition(events))
     }
 
     /// Cancel the active slide transition and stop its active sound cleanly,
@@ -1729,7 +1814,8 @@ impl SlideshowController {
         self.pending_sub_ms_nanos = 0;
         self.outgoing_slide = None;
         let events = self.transition_timeline.cancel(reason);
-        self.make_transition_with_events(Vec::new(), Vec::new(), None, None, events)
+        self.finish_transition();
+        self.animation_transition(events)
     }
 
     /// Read-only, notes-free animation output for the current visit.
@@ -1737,16 +1823,64 @@ impl SlideshowController {
         &self.animations
     }
 
+    /// A successful trigger's immediate reveals are emitted by the next
+    /// tick. Use `tick(Duration::ZERO)` to collect them without waiting.
     pub fn fire_trigger(&mut self, shape: ObjectId) -> bool {
-        self.animations.fire_trigger(shape)
+        if !self.animations.fire_trigger(shape) {
+            return false;
+        }
+        self.record_input(AnimationStartMode::OnShapeClick(shape));
+        true
     }
 
     pub fn pause_animations(&mut self) {
+        self.pause_on_entry = self.is_presenting() && self.animations.current_index().is_none();
         self.animations.pause();
     }
 
     pub fn resume_animations(&mut self) {
+        self.pause_on_entry = false;
         self.animations.resume();
+    }
+
+    fn record_input(&mut self, input: AnimationStartMode) {
+        self.animation_inputs
+            .push((self.animations.elapsed_ms(), input));
+        self.transition_timeline.hold_countdown();
+    }
+
+    // Restore the preceding build at the current playhead. Independent
+    // shape triggers retain their original times and once-per-visit state.
+    fn rewind_build(&mut self, index: usize) -> bool {
+        let Some(last) = self
+            .animation_inputs
+            .iter()
+            .rposition(|&(_, input)| input == AnimationStartMode::OnClick)
+        else {
+            return false;
+        };
+        self.animation_inputs.remove(last);
+        let elapsed = self.animations.elapsed_ms();
+        self.animations.enter(index);
+        for &(at, input) in &self.animation_inputs {
+            self.animations
+                .tick(at.saturating_sub(self.animations.elapsed_ms()));
+            match input {
+                AnimationStartMode::OnClick => {
+                    self.animations.advance_click();
+                }
+                AnimationStartMode::OnShapeClick(shape) => {
+                    self.animations.fire_trigger(shape);
+                }
+                _ => {}
+            }
+        }
+        self.animations
+            .tick(elapsed.saturating_sub(self.animations.elapsed_ms()));
+        self.transition_timeline.hold_countdown();
+        self.reset_entrances(index);
+        self.reveal_started();
+        true
     }
 
     /// Handle a manual click during playback.
@@ -1758,48 +1892,27 @@ impl SlideshowController {
     ///   enabled on the current slide transition.
     pub fn manual_click(&mut self) -> Result<SlideshowTransition, SlideshowError> {
         self.require_presenting()?;
+        if self.phase == SlideshowPhase::EndOfShow {
+            return self.exit_fullscreen();
+        }
         if matches!(
             self.transition_timeline.status,
             TransitionPlaybackStatus::Active { .. }
         ) {
             self.pending_sub_ms_nanos = 0;
-        } else if self.animations.is_paused() || self.animations.advance_click() {
+        } else if self.animations.is_paused() {
             return Ok(self.empty_transition());
+        } else if self.animations.advance_click() {
+            self.record_input(AnimationStartMode::OnClick);
+            return Ok(self.animation_transition(Vec::new()));
         }
         let (events, should_advance) = self.transition_timeline.manual_click();
-        self.clear_finished_source();
-        if !should_advance {
-            return Ok(self.make_transition_with_events(
-                Vec::new(),
-                Vec::new(),
-                None,
-                None,
-                events,
-            ));
+        self.finish_transition();
+        if should_advance {
+            self.next_slide()
+        } else {
+            Ok(self.animation_transition(events))
         }
-        let Some(current) = self.current else {
-            return Err(SlideshowError::NotPresenting);
-        };
-        let Some(next) = self.deck.next_visible_after(current) else {
-            return Ok(self.make_transition_with_events(
-                Vec::new(),
-                Vec::new(),
-                None,
-                None,
-                events,
-            ));
-        };
-        let mut combined_events = events;
-        combined_events
-            .extend(self.enter_slide_transition(next, TransitionCancelReason::SlideChanged));
-        let (audience_frames, presenter_frames) = self.render_current();
-        Ok(self.make_transition_with_events(
-            audience_frames,
-            presenter_frames,
-            None,
-            None,
-            combined_events,
-        ))
     }
 
     pub fn focus_restoration(&self) -> FocusRestoration {
@@ -1822,7 +1935,7 @@ impl SlideshowController {
     }
 
     pub fn enter_fullscreen(&mut self) -> Result<SlideshowTransition, SlideshowError> {
-        if self.phase == SlideshowPhase::Fullscreen {
+        if self.is_presenting() {
             return Err(SlideshowError::AlreadyPresenting);
         }
         let first = self
@@ -1886,13 +1999,18 @@ impl SlideshowController {
         self.exit_with_reason(ExitReason::Cancelled)
     }
 
+    /// Explicit slide navigation skips builds. Use [`Self::manual_click`]
+    /// for a build-aware advance. At the end, show black until the next advance.
     pub fn next_slide(&mut self) -> Result<SlideshowTransition, SlideshowError> {
         self.require_presenting()?;
+        if self.phase == SlideshowPhase::EndOfShow {
+            return self.exit_fullscreen();
+        }
         let Some(current) = self.current else {
             return Err(SlideshowError::NotPresenting);
         };
         let Some(next) = self.deck.next_visible_after(current) else {
-            return Ok(self.empty_transition());
+            return Ok(self.end_show(Vec::new()));
         };
         let transition_events =
             self.enter_slide_transition(next, TransitionCancelReason::SlideChanged);
@@ -1908,9 +2026,19 @@ impl SlideshowController {
 
     pub fn previous_slide(&mut self) -> Result<SlideshowTransition, SlideshowError> {
         self.require_presenting()?;
+        if self.phase == SlideshowPhase::EndOfShow {
+            return self.last_slide();
+        }
         let Some(current) = self.current else {
             return Err(SlideshowError::NotPresenting);
         };
+        if self.animations.is_paused() {
+            return Ok(self.empty_transition());
+        }
+        if self.rewind_build(current) {
+            let (audience, presenter) = self.render_current();
+            return Ok(self.make_transition(audience, presenter, None, None));
+        }
         let Some(previous) = self.deck.previous_visible_before(current) else {
             return Ok(self.empty_transition());
         };
@@ -1991,7 +2119,7 @@ impl SlideshowController {
             KeyboardCommand::EnterFullscreen => self.enter_fullscreen(),
             KeyboardCommand::Exit => self.exit_fullscreen(),
             KeyboardCommand::Escape => self.exit_with_reason(ExitReason::Escape),
-            KeyboardCommand::NextSlide => self.next_slide(),
+            KeyboardCommand::NextSlide => self.manual_click(),
             KeyboardCommand::PreviousSlide => self.previous_slide(),
             KeyboardCommand::FirstSlide => self.first_slide(),
             KeyboardCommand::LastSlide => self.last_slide(),
@@ -2013,58 +2141,36 @@ impl SlideshowController {
             return self.empty_transition();
         }
         let timer_changed = self.timer.tick(delta);
-        // Preserve sub-millisecond fractional time across calls so small ticks
-        // cannot lose precision to truncation.
-        let total_nanos = u128::from(self.pending_sub_ms_nanos).saturating_add(delta.as_nanos());
-        let mut remaining_ms = u32::try_from(total_nanos / 1_000_000).unwrap_or(u32::MAX);
-        self.pending_sub_ms_nanos = (total_nanos % 1_000_000) as u32;
-
+        let mut remaining = delta.as_nanos();
         let mut transition_events = Vec::new();
         let mut advanced = false;
-        let max_steps = self.deck.slides.len();
-        for _ in 0..max_steps {
-            let (events, auto_advance_due, leftover_ms) = self
-                .transition_timeline
-                .advance_ms_with_leftover(remaining_ms);
-            transition_events.extend(events);
-            if !auto_advance_due {
-                break;
-            }
-            let Some(current) = self.current else {
+        // Each pass either stays on this visit or moves strictly forward,
+        // including chains of zero-duration slides with zero delay.
+        for _ in 0..self.deck.len() {
+            let Some(leftover) = self.advance_visit(remaining, &mut transition_events) else {
                 break;
             };
-            let Some(next) = self.deck.next_visible_after(current) else {
-                break;
+            let Some(next) = self.next_preview_index() else {
+                return self.end_show(transition_events);
             };
             advanced = true;
             transition_events
                 .extend(self.enter_slide_transition(next, TransitionCancelReason::SlideChanged));
-            remaining_ms = leftover_ms;
-            let next_is_instant_zero = self
-                .deck
-                .slides
-                .get(next)
-                .and_then(|s| s.transition.as_ref())
-                .is_some_and(|t| t.effective_duration_ms() == 0 && t.advance_after_ms == Some(0));
-            if remaining_ms == 0 && !next_is_instant_zero {
+            remaining = leftover;
+            if remaining == 0
+                && matches!(
+                    self.transition_timeline.status,
+                    TransitionPlaybackStatus::Active { .. }
+                )
+            {
                 break;
             }
         }
-        self.clear_finished_source();
-        // On auto-advance only the remainder belongs to the last visit.
-        // Animations have their own fractional clock so a pause never
-        // consumes time or borrows a fraction from the transition clock.
-        if !self.animations.is_paused() {
-            let nanos = if advanced {
-                u128::from(remaining_ms) * 1_000_000 + u128::from(self.pending_sub_ms_nanos)
-            } else {
-                delta.as_nanos() + u128::from(self.animation_sub_ms_nanos)
-            };
-            self.animations
-                .tick(u64::try_from(nanos / 1_000_000).unwrap_or(u64::MAX));
-            self.animation_sub_ms_nanos = (nanos % 1_000_000) as u32;
-        }
-        if advanced {
+        self.transition_timeline
+            .last_events
+            .clone_from(&transition_events);
+        let revealed = self.reveal_started();
+        if advanced || revealed {
             let (audience_frames, presenter_frames) = self.render_current();
             return self.make_transition_with_events(
                 audience_frames,
@@ -2089,6 +2195,125 @@ impl SlideshowController {
             None,
             transition_events,
         )
+    }
+
+    fn tick_animations(&mut self, nanos: u128) {
+        if self.animations.current_index().is_some() && !self.animations.is_paused() {
+            let total = nanos + u128::from(self.animation_sub_ms_nanos);
+            self.animations
+                .tick(u64::try_from(total / 1_000_000).unwrap_or(u64::MAX));
+            self.animation_sub_ms_nanos = (total % 1_000_000) as u32;
+        }
+    }
+
+    // Take at most the rest of one timeline phase, carrying fractional
+    // milliseconds independently of the pausable object clock.
+    fn advance_phase(
+        &mut self,
+        nanos: &mut u128,
+        limit_ms: u32,
+        events: &mut Vec<TransitionEvent>,
+    ) -> bool {
+        let total = *nanos + u128::from(self.pending_sub_ms_nanos);
+        let used = total.min(u128::from(limit_ms) * 1_000_000);
+        *nanos = total - used;
+        self.pending_sub_ms_nanos = (used % 1_000_000) as u32;
+        let (progress, due) = self
+            .transition_timeline
+            .advance_ms((used / 1_000_000) as u32);
+        events.extend(progress);
+        due
+    }
+
+    // Only time beyond the transition belongs to automatic builds. Only
+    // time beyond the last scheduled build belongs to Advance After.
+    fn advance_visit(
+        &mut self,
+        mut nanos: u128,
+        events: &mut Vec<TransitionEvent>,
+    ) -> Option<u128> {
+        if let TransitionPlaybackStatus::Active {
+            elapsed_ms,
+            duration_ms,
+            ..
+        } = self.transition_timeline.status
+        {
+            let before = nanos;
+            let due = self.advance_phase(&mut nanos, duration_ms - elapsed_ms, events);
+            // An explicit shape trigger can already be playing on a slide
+            // without an automatic entry group.
+            self.tick_animations(before - nanos);
+            self.finish_transition();
+            if due {
+                return Some(nanos);
+            }
+            if matches!(
+                self.transition_timeline.status,
+                TransitionPlaybackStatus::Active { .. }
+            ) {
+                return None;
+            }
+        }
+
+        self.tick_animations(nanos);
+        if self.transition_timeline.waiting_for_animations {
+            if self.animations.is_paused() {
+                return None;
+            }
+            let end = self.scheduled_finish_ms()?;
+            let excess_ms = self.animations.elapsed_ms().checked_sub(end)?;
+            nanos = nanos
+                .min(u128::from(excess_ms) * 1_000_000 + u128::from(self.animation_sub_ms_nanos));
+            self.pending_sub_ms_nanos = 0;
+            self.transition_timeline.release_countdown(events);
+        }
+        let TransitionPlaybackStatus::Completed {
+            auto_advance_armed_ms: Some(delay),
+            auto_advance_elapsed_ms: elapsed,
+            ..
+        } = self.transition_timeline.status
+        else {
+            return None;
+        };
+        self.advance_phase(&mut nanos, delay - elapsed, events)
+            .then_some(nanos)
+    }
+
+    // The player owns scheduling. Count the steps in groups actually
+    // launched, so a gap before a delayed start cannot look like completion.
+    fn scheduled_finish_ms(&self) -> Option<u64> {
+        let steps = self.deck.slide(self.current?)?.animations.steps();
+        let mut clicks = self
+            .animation_inputs
+            .iter()
+            .filter(|(_, input)| *input == AnimationStartMode::OnClick)
+            .count();
+        let mut launched = true;
+        let mut scheduled = 0;
+        for step in steps {
+            match step.start {
+                AnimationStartMode::OnClick => {
+                    launched = clicks > 0;
+                    clicks = clicks.saturating_sub(1);
+                }
+                AnimationStartMode::OnShapeClick(shape) => {
+                    launched = !self.animations.trigger_armed(shape);
+                }
+                AnimationStartMode::WithPrevious | AnimationStartMode::AfterPrevious => {}
+            }
+            if launched {
+                scheduled += 1;
+            }
+        }
+        let starts = self.animations.starts();
+        if starts.len() != scheduled {
+            return None;
+        }
+        Some(starts.iter().fold(0, |end, start| {
+            let step = &steps[start.step];
+            let span = u64::from(step.duration_ms) * u64::from(step.repeat_count);
+            end.max(start.started_ms.saturating_add(span))
+        }))
     }
 
     pub fn pause_timer(&mut self) -> Result<SlideshowTransition, SlideshowError> {
@@ -2127,7 +2352,7 @@ impl SlideshowController {
     /// 3. slide frames only after those shields;
     /// 4. presenter frames only for an unambiguous dual-screen layout.
     pub fn handle_display_event(&mut self, event: DisplayEvent) -> SlideshowTransition {
-        let presenting = self.phase == SlideshowPhase::Fullscreen;
+        let presenting = self.is_presenting();
         let old_bound = self.bound_audience;
         let valid = self.topology.apply(event);
         let (audience_frames, presenter_frames) = if presenting {
@@ -2219,13 +2444,8 @@ impl SlideshowController {
         (audience_frames, presenter_frames)
     }
 
-    fn exit_with_reason(
-        &mut self,
-        reason: ExitReason,
-    ) -> Result<SlideshowTransition, SlideshowError> {
-        self.require_presenting()?;
-        let mut audience_frames = Vec::new();
-        let targets: Vec<AudienceDisplay> = match self.bound_audience.take() {
+    fn blank_output(&mut self, reason: ShieldReason) -> Vec<AudienceFrame> {
+        let targets: Vec<AudienceDisplay> = match self.bound_audience {
             Some(bound) => vec![bound],
             None => self
                 .topology
@@ -2234,18 +2454,41 @@ impl SlideshowController {
                 .map(AudienceDisplay::new)
                 .collect(),
         };
-        for target in targets {
-            audience_frames.push(self.blank_frame(target, ShieldReason::ExitedSlideshow));
-        }
-        let transition_events = self
-            .transition_timeline
-            .cancel(TransitionCancelReason::ExitedSlideshow);
-        self.phase = SlideshowPhase::Idle;
+        targets
+            .into_iter()
+            .map(|target| self.blank_frame(target, reason))
+            .collect()
+    }
+
+    fn stop_playback(&mut self) -> Vec<TransitionEvent> {
         self.current = None;
         self.outgoing_slide = None;
         self.animations.cancel();
+        self.animation_inputs.clear();
+        self.pending_entrances.clear();
+        self.pause_on_entry = false;
         self.animation_sub_ms_nanos = 0;
         self.pending_sub_ms_nanos = 0;
+        self.transition_timeline
+            .cancel(TransitionCancelReason::ExitedSlideshow)
+    }
+
+    fn end_show(&mut self, mut events: Vec<TransitionEvent>) -> SlideshowTransition {
+        events.extend(self.stop_playback());
+        self.phase = SlideshowPhase::EndOfShow;
+        let audience = self.blank_output(ShieldReason::EndOfShow);
+        self.make_transition_with_events(audience, Vec::new(), None, None, events)
+    }
+
+    fn exit_with_reason(
+        &mut self,
+        reason: ExitReason,
+    ) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let audience_frames = self.blank_output(ShieldReason::ExitedSlideshow);
+        self.bound_audience = None;
+        let transition_events = self.stop_playback();
+        self.phase = SlideshowPhase::Idle;
         self.timer.stop();
         self.topology.end_session();
         let restored = self.captured_focus.take();
@@ -2310,13 +2553,51 @@ impl SlideshowController {
         self.make_transition(Vec::new(), Vec::new(), None, None)
     }
 
-    fn clear_finished_source(&mut self) {
+    fn finish_transition(&mut self) {
         if !matches!(
             self.transition_timeline.status,
             TransitionPlaybackStatus::Active { .. }
         ) {
             self.outgoing_slide = None;
+            if let Some(index) = self
+                .current
+                .filter(|_| self.animations.current_index().is_none())
+            {
+                self.animations.enter(index);
+                if self.pause_on_entry {
+                    self.animations.pause();
+                }
+            }
         }
+    }
+
+    fn reset_entrances(&mut self, index: usize) {
+        self.pending_entrances.clear();
+        let mut seen = BTreeSet::new();
+        for step in self.deck.slides[index].animations.steps() {
+            if seen.insert(step.target) && step.effect.class() == AnimationClass::Entrance {
+                self.pending_entrances.insert(step.target);
+            }
+        }
+    }
+
+    fn reveal_started(&mut self) -> bool {
+        if self.pending_entrances.is_empty() || self.animations.current_index().is_none() {
+            return false;
+        }
+        let before = self.pending_entrances.len();
+        self.pending_entrances
+            .retain(|&id| self.animations.awaiting_entrance(id));
+        self.pending_entrances.len() != before
+    }
+
+    fn animation_transition(&mut self, events: Vec<TransitionEvent>) -> SlideshowTransition {
+        let (audience, presenter) = if self.reveal_started() {
+            self.render_current()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.make_transition_with_events(audience, presenter, None, None, events)
     }
 
     fn enter_slide_transition(
@@ -2327,23 +2608,33 @@ impl SlideshowController {
         let Some(slide) = self.deck.slides.get(index) else {
             return Vec::new();
         };
+        let automatic = slide.animations.steps().first().is_some_and(|step| {
+            matches!(
+                step.start,
+                AnimationStartMode::WithPrevious | AnimationStartMode::AfterPrevious
+            )
+        });
+        self.phase = SlideshowPhase::Fullscreen;
+        self.pending_sub_ms_nanos = 0;
         self.animation_sub_ms_nanos = 0;
-        self.animations.enter(index);
-        if matches!(
-            cancel_reason,
-            TransitionCancelReason::ReplayReset | TransitionCancelReason::JumpToSlide
-        ) {
-            self.pending_sub_ms_nanos = 0;
+        self.animation_inputs.clear();
+        self.pause_on_entry = false;
+        self.animations.cancel();
+        if !automatic {
+            self.animations.enter(index);
         }
         self.outgoing_slide = self.current_slide_id();
         self.current = Some(index);
-        let events = self.transition_timeline.enter_slide(
+        let events = self.transition_timeline.enter(
             TransitionPlaybackMode::ActualPlayback,
             slide.id,
             slide.transition.as_ref(),
             cancel_reason,
+            automatic,
         );
-        self.clear_finished_source();
+        self.reset_entrances(index);
+        self.finish_transition();
+        self.reveal_started();
         events
     }
 
@@ -2415,21 +2706,27 @@ impl SlideshowController {
     fn audience_slide(&self) -> Option<AudienceSlide> {
         let current = self.current?;
         let slide = self.deck.slides.get(current)?;
+        let lines = match self.deck.line_objects.get(current) {
+            Some(owners) if !self.pending_entrances.is_empty() => slide
+                .lines
+                .iter()
+                .zip(owners)
+                .filter(|(_, owner)| !self.pending_entrances.contains(*owner))
+                .map(|(line, _)| line.clone())
+                .collect(),
+            _ => slide.lines.clone(),
+        };
         Some(AudienceSlide {
             index: current,
             slide_id: slide.id,
-            lines: slide.lines.clone(),
+            lines,
         })
     }
 
     fn presenter_frame(&mut self, destination: PresenterDisplay) -> Option<PresenterFrame> {
         let current = self.current?;
         let slide = self.deck.slides.get(current)?;
-        let current_slide = AudienceSlide {
-            index: current,
-            slide_id: slide.id,
-            lines: slide.lines.clone(),
-        };
+        let current_slide = self.audience_slide()?;
         let next_slide_preview = self.deck.next_visible_after(current).and_then(|index| {
             self.deck.slides.get(index).map(|next| SlidePreview {
                 index,
@@ -2456,5 +2753,230 @@ impl SlideshowController {
                 audience_display,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    use crate::animation::{AnimationEffect, AnimationStep};
+
+    fn entrance(target: u32, start: AnimationStartMode, duration_ms: u32) -> AnimationStep {
+        AnimationStep {
+            target: ObjectId(target),
+            effect: AnimationEffect::Appear,
+            start,
+            duration_ms,
+            delay_ms: 0,
+            repeat_count: 1,
+        }
+    }
+
+    fn show(steps: Vec<AnimationStep>, transition: SlideTransition) -> SlideshowController {
+        let mut snapshot = crate::tests::standard_deck().snapshot();
+        snapshot.slides[0].animations = AnimationTimeline::new(steps).unwrap();
+        snapshot.slides[0].transition = Some(transition);
+        let mut deck = SlideshowDeck::from_snapshot(&snapshot);
+        deck.set_speaker_notes(0, "Private prompt").unwrap();
+        let mut show = SlideshowController::new(deck, FocusTarget::new("editor"));
+        for (display, primary) in [(DisplayId(1), true), (DisplayId(2), false)] {
+            show.handle_display_event(DisplayEvent::DisplayAttached { display, primary });
+        }
+        show
+    }
+
+    fn lines(update: &SlideshowTransition) -> &[String] {
+        let slide = update.audience_frames[0].slide().unwrap();
+        assert_eq!(slide, update.presenter_frames[0].current_slide());
+        assert!(!format!("{:?}", update.audience_frames).contains("Private prompt"));
+        &slide.lines
+    }
+
+    #[test]
+    fn keyboard_builds_reveal_and_restore_whole_shapes_before_navigation() {
+        use AnimationStartMode::OnClick;
+        use PresentationKey::*;
+        let mut show = show(
+            vec![entrance(3, OnClick, 1), entrance(4, OnClick, 1)],
+            SlideTransition::none(),
+        );
+        let opening = show.enter_fullscreen().unwrap();
+        assert_eq!(lines(&opening), ["Quarterly Plan"]);
+        let first = show.handle_key(Space).unwrap();
+        assert_eq!(lines(&first).len(), 3);
+        assert_eq!(lines(&first)[2], "Retention stayed above 90%.");
+        let second = show.handle_key(ArrowRight).unwrap();
+        assert_eq!(lines(&second).len(), 5);
+        assert_eq!(lines(&show.handle_key(P).unwrap()), lines(&first));
+        assert!(show.timer().is_running());
+        assert_eq!(lines(&show.handle_key(PageUp).unwrap()), lines(&opening));
+        assert!(show.animations().starts().is_empty());
+        assert_eq!(lines(&show.handle_key(PageDown).unwrap()), lines(&first));
+        assert_eq!(lines(&show.handle_key(ArrowLeft).unwrap()), lines(&opening));
+        show.handle_key(Space).unwrap();
+        show.handle_key(Space).unwrap();
+        assert_eq!(show.handle_key(Space).unwrap().current_slide, Some(2));
+    }
+
+    #[test]
+    fn automatic_entrance_waits_for_transition_and_advance_waits_for_entrance() {
+        let mut show = show(
+            vec![entrance(3, AnimationStartMode::WithPrevious, 500)],
+            SlideTransition::new(TransitionEffect::Dissolve)
+                .with_duration_ms(1000)
+                .with_advance_after_ms(500),
+        );
+        let opening = show.enter_fullscreen().unwrap();
+        assert_eq!(lines(&opening).len(), 3);
+        show.tick(Duration::from_micros(999_500));
+        assert!(show.animations().starts().is_empty());
+        let reveal = show.tick(Duration::from_micros(500));
+        assert_eq!(lines(&reveal).len(), 5);
+        assert_eq!(show.animations().elapsed_ms(), 0);
+        assert_eq!(show.animations().active_frames().len(), 1);
+        assert!(matches!(
+            reveal.transition_state.status,
+            TransitionPlaybackStatus::Completed {
+                auto_advance_armed_ms: None,
+                ..
+            }
+        ));
+        let mut coarse = show.clone();
+        let armed = show.tick(Duration::from_millis(500));
+        assert_eq!(
+            armed.transition_events,
+            [TransitionEvent::AutoAdvanceArmed {
+                slide_id: SlideId(256),
+                delay_ms: 500
+            }]
+        );
+        assert_eq!(show.tick(Duration::from_millis(499)).current_slide, Some(0));
+        assert_eq!(show.tick(Duration::from_millis(1)).current_slide, Some(2));
+        assert_eq!(
+            coarse.tick(Duration::from_micros(1_009_500)).current_slide,
+            Some(2)
+        );
+        coarse.tick(Duration::from_micros(500));
+        assert_eq!(coarse.animations().elapsed_ms(), 10);
+    }
+
+    #[test]
+    fn delayed_click_respects_shielding_and_rewind_preserves_independent_triggers() {
+        let mut delayed = entrance(3, AnimationStartMode::OnClick, 10);
+        delayed.delay_ms = 50;
+        let trigger = ObjectId(2);
+        let mut show = show(
+            vec![
+                delayed,
+                entrance(4, AnimationStartMode::OnShapeClick(trigger), 10),
+            ],
+            SlideTransition::none(),
+        );
+        show.enter_fullscreen().unwrap();
+        assert!(show.manual_click().unwrap().audience_frames.is_empty());
+        assert!(show.fire_trigger(trigger));
+        let triggered = show.tick(Duration::ZERO);
+        assert_eq!(lines(&triggered).len(), 3);
+        show.handle_display_event(DisplayEvent::PrimaryDisplaySwapped {
+            new_primary: DisplayId(2),
+        });
+        assert!(show.tick(Duration::from_millis(50)).is_empty());
+        assert!(show.previous_slide().unwrap().is_empty());
+        assert!(!show.fire_trigger(trigger));
+        let rebound = show.confirm_presenter_display(DisplayId(1)).unwrap();
+        let restored = rebound.audience_frames.last().unwrap().slide().unwrap();
+        assert_eq!(restored.lines, lines(&triggered));
+        assert!(show.manual_click().unwrap().audience_frames.is_empty());
+        assert_eq!(lines(&show.tick(Duration::from_millis(50))).len(), 5);
+    }
+
+    #[test]
+    fn delayed_and_repeated_effects_hold_the_countdown_even_between_starts() {
+        let mut first = entrance(3, AnimationStartMode::AfterPrevious, 1000);
+        first.repeat_count = 2;
+        let mut second = entrance(4, AnimationStartMode::AfterPrevious, 100);
+        second.delay_ms = 200;
+        let mut show = show(
+            vec![first, second],
+            SlideTransition::none().with_advance_after_ms(500),
+        );
+        show.enter_fullscreen().unwrap();
+        assert_eq!(
+            show.tick(Duration::from_millis(2100)).current_slide,
+            Some(0)
+        );
+        show.pause_animations();
+        show.tick(Duration::from_secs(10));
+        show.resume_animations();
+        assert_eq!(lines(&show.tick(Duration::from_millis(100))).len(), 5);
+        assert_eq!(show.tick(Duration::from_millis(599)).current_slide, Some(0));
+        assert_eq!(show.tick(Duration::from_millis(1)).current_slide, Some(2));
+    }
+
+    #[test]
+    fn loop_survives_silence_until_explicit_stop() {
+        let mut show = show(
+            Vec::new(),
+            SlideTransition::none().with_sound(SoundAction::StartSound {
+                rel_id: "rId2".into(),
+                name: None,
+                loop_sound: true,
+            }),
+        );
+        show.deck
+            .set_slide_transition(
+                3,
+                Some(SlideTransition::none().with_sound(SoundAction::StopPreviousSound)),
+            )
+            .unwrap();
+        show.enter_fullscreen().unwrap();
+        let silent = show.next_slide().unwrap();
+        assert_eq!(
+            silent.transition_state.active_sound.unwrap().slide_id,
+            SlideId(256)
+        );
+        assert!(!silent
+            .transition_events
+            .iter()
+            .any(|e| matches!(e, TransitionEvent::PreviousSoundStopped { .. })));
+        let stop = show.next_slide().unwrap();
+        assert_eq!(stop.transition_state.active_sound, None);
+        assert_eq!(
+            stop.transition_events[0],
+            TransitionEvent::PreviousSoundStopped {
+                from_slide: Some(SlideId(256))
+            }
+        );
+    }
+
+    #[test]
+    fn manual_and_timed_end_blank_then_exit_with_focus_once() {
+        for timed in [false, true] {
+            let mut show = show(Vec::new(), SlideTransition::none());
+            if timed {
+                show.deck
+                    .set_slide_transition(3, Some(SlideTransition::none().with_advance_after_ms(1)))
+                    .unwrap();
+            }
+            show.enter_fullscreen().unwrap();
+            show.last_slide().unwrap();
+            let end = if timed {
+                show.tick(Duration::from_millis(1))
+            } else {
+                show.handle_key(PresentationKey::Space).unwrap()
+            };
+            assert_eq!(end.phase, SlideshowPhase::EndOfShow);
+            assert_eq!(
+                end.audience_frames[0].content(),
+                &AudienceContent::Blank(ShieldReason::EndOfShow)
+            );
+            assert!(end.presenter_frames.is_empty());
+            assert!(end.transition_state.is_clean());
+            assert_eq!(end.focus_restored, None);
+            let exit = show.manual_click().unwrap();
+            assert_eq!(exit.phase, SlideshowPhase::Idle);
+            assert_eq!(exit.focus_restored, Some(FocusTarget::new("editor")));
+            assert_eq!(show.manual_click(), Err(SlideshowError::NotPresenting));
+        }
     }
 }

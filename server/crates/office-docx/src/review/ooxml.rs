@@ -187,21 +187,69 @@ fn ensure_no_element_children(
     Ok(())
 }
 
-fn parse_text_only(node: Node<'_, '_>, fragment: &'static str) -> Result<String, ReviewError> {
-    let mut text = String::new();
-    for child in node.children() {
-        if child.is_text() {
-            if let Some(value) = child.text() {
-                text.push_str(value);
-            }
-        } else {
-            return Err(malformed(
-                fragment,
-                format!("unexpected content inside w:{}", node.tag_name().name()),
-            ));
-        }
+// Skip indentation only. Keep unexpected text, comments and processing
+// instructions visible to the caller's element checks.
+fn content_nodes<'a, 'i: 'a>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    node.children()
+        .filter(|n| !n.is_text() || !n.text().unwrap_or("").trim().is_empty())
+}
+
+fn append_run_content(
+    text: &mut String,
+    node: Node<'_, '_>,
+    fragment: &'static str,
+    deleted: bool,
+) -> Result<(), ReviewError> {
+    if !node.is_element() {
+        return Err(malformed(fragment, "unexpected XML node inside w:r"));
     }
-    Ok(text)
+    if node.tag_name().namespace() != Some(WML_NS) {
+        return Err(ReviewError::UnsupportedElement(format!(
+            "w:r/{} in namespace {:?}",
+            node.tag_name().name(),
+            node.tag_name().namespace()
+        )));
+    }
+    match node.tag_name().name() {
+        "t" | "delText" => {
+            if is_wml(node, "delText") != deleted {
+                return Err(malformed(
+                    fragment,
+                    if deleted {
+                        "text inside w:del must use w:delText"
+                    } else {
+                        "w:delText outside w:del is not allowed"
+                    },
+                ));
+            }
+            check_attributes(node, fragment, &[], true)?;
+            for child in node.children() {
+                if !child.is_text() {
+                    return Err(malformed(fragment, "unexpected content inside run text"));
+                }
+                text.push_str(child.text().unwrap_or(""));
+            }
+        }
+        "tab" => {
+            check_attributes(node, fragment, &[], false)?;
+            ensure_no_element_children(node, fragment)?;
+            text.push('\t');
+        }
+        "br" => {
+            check_attributes(node, fragment, &["type"], false)?;
+            if !matches!(
+                node.attribute((WML_NS, "type")),
+                None | Some("textWrapping")
+            ) {
+                return Err(malformed(fragment, "only manual line breaks are supported"));
+            }
+            ensure_no_element_children(node, fragment)?;
+            text.push('\n');
+        }
+        "rPr" => return Err(malformed(fragment, "duplicate or misplaced w:rPr")),
+        other => return Err(ReviewError::UnsupportedElement(format!("w:r/w:{other}"))),
+    }
+    Ok(())
 }
 
 fn escape_text(out: &mut String, text: &str) {
@@ -301,6 +349,7 @@ struct ParsedFormatChange {
     previous: String,
 }
 
+#[derive(Default)]
 struct ParsedProperties {
     current: String,
     change: Option<ParsedFormatChange>,
@@ -932,44 +981,42 @@ impl DocBuilder {
             }
             "r" => {
                 check_attributes(child, "document", &[], false)?;
-                let mut run_props = String::new();
-                let mut run_change: Option<ParsedFormatChange> = None;
-                let mut saw_rpr = false;
-                let mut saw_content = false;
-                let mut content_node: Option<Node<'a, 'i>> = None;
-                for run_child in child.children() {
-                    if run_child.is_text() {
-                        if !run_child.text().unwrap_or("").trim().is_empty() {
-                            return Err(malformed(
-                                "document",
-                                "non-whitespace text directly inside w:r",
-                            ));
-                        }
-                        continue;
+                let mut content = content_nodes(child).peekable();
+                let properties = content.next_if(|n| is_wml(*n, "rPr"));
+                let first = content
+                    .next()
+                    .ok_or_else(|| malformed("document", "empty w:r element"))?;
+                if is_wml(first, "commentReference") {
+                    if content.next().is_some() {
+                        return Err(malformed("document", "mixed w:commentReference run"));
                     }
-                    if !run_child.is_element() {
-                        return Err(malformed("document", "unexpected XML node inside w:r"));
+                    if let Some(properties) = properties {
+                        check_reference_style(properties, "document")?;
                     }
-                    if !saw_content && is_wml(run_child, "rPr") {
-                        if saw_rpr {
-                            return Err(malformed("document", "duplicate w:rPr inside w:r"));
-                        }
-                        saw_rpr = true;
-                        let parsed =
-                            parse_properties_node(run_child, "document", PropertyKind::Run)?;
-                        run_props = parsed.current;
-                        run_change = parsed.change;
-                        continue;
-                    }
-                    if saw_content {
-                        return Err(malformed(
-                            "document",
-                            "w:r contains multiple content elements",
-                        ));
-                    }
-                    saw_content = true;
-                    content_node = Some(run_child);
+                    check_attributes(first, "document", &["id"], false)?;
+                    let id = parse_u32(
+                        required_wml_attr(first, "document", "id")?,
+                        "document",
+                        "w:id in commentReference",
+                    )?;
+                    ensure_no_element_children(first, "document")?;
+                    let order = self.next_order();
+                    self.references.push(ReferenceEvent {
+                        comment_id: id,
+                        paragraph: paragraph_index,
+                        offset: *char_count,
+                        order,
+                    });
+                    return Ok(());
                 }
+
+                let ParsedProperties {
+                    current: run_props,
+                    change: run_change,
+                } = properties
+                    .map(|n| parse_properties_node(n, "document", PropertyKind::Run))
+                    .transpose()?
+                    .unwrap_or_default();
                 let mut run_formats = BTreeSet::new();
                 if let Some(change) = run_change {
                     if active.move_depth > 0 {
@@ -991,116 +1038,68 @@ impl DocBuilder {
                     );
                     run_formats.insert(id);
                 }
-                let Some(run_child) = content_node else {
-                    return Err(malformed("document", "empty w:r element"));
-                };
-                if run_child.tag_name().namespace() != Some(WML_NS) {
-                    return Err(ReviewError::UnsupportedElement(format!(
-                        "w:r/{} in namespace {:?}",
-                        run_child.tag_name().name(),
-                        run_child.tag_name().namespace()
-                    )));
+                // A control is one character with the run's full revision membership.
+                // Check the combined budget before expanding any of the run into tokens.
+                let mut text = String::new();
+                for part in std::iter::once(first).chain(content) {
+                    append_run_content(&mut text, part, "document", !active.deletions.is_empty())?;
                 }
-                match run_child.tag_name().name() {
-                    "t" | "delText" => {
-                        let is_del_text = run_child.tag_name().name() == "delText";
-                        let expect_del_text = !active.deletions.is_empty();
-                        if is_del_text != expect_del_text {
-                            return Err(malformed(
-                                "document",
-                                if expect_del_text {
-                                    "text inside w:del must use w:delText"
-                                } else {
-                                    "w:delText outside w:del is not allowed"
-                                },
-                            ));
-                        }
-                        check_attributes(run_child, "document", &[], true)?;
-                        let text = parse_text_only(run_child, "document")?;
-                        validate_text(&text)?;
-                        let incoming_chars = text.chars().count();
-                        if self.total_tokens.saturating_add(incoming_chars) > MAX_DOCUMENT_TOKENS {
-                            return Err(malformed(
-                                "document",
-                                format!(
-                                    "document exceeds the maximum of {MAX_DOCUMENT_TOKENS} inline character tokens"
-                                ),
-                            ));
-                        }
-                        let memberships_per_char = 1usize
-                            .saturating_add(active.insertions.len())
-                            .saturating_add(active.deletions.len())
-                            .saturating_add(active.move_sources.len())
-                            .saturating_add(run_formats.len());
-                        let incoming_entries = incoming_chars.saturating_mul(memberships_per_char);
-                        if self
-                            .revision_membership_entries
-                            .saturating_add(incoming_entries)
-                            > MAX_REVISION_MEMBERSHIP_ENTRIES
-                        {
-                            return Err(malformed(
-                                "document",
-                                format!(
-                                    "document exceeds the maximum of {MAX_REVISION_MEMBERSHIP_ENTRIES} weighted revision membership entries"
-                                ),
-                            ));
-                        }
-                        self.total_tokens = self.total_tokens.saturating_add(incoming_chars);
-                        self.revision_membership_entries = self
-                            .revision_membership_entries
-                            .saturating_add(incoming_entries);
-                        let insertions: BTreeSet<u32> = active.insertions.iter().copied().collect();
-                        let deletions: BTreeSet<u32> = active
-                            .deletions
-                            .iter()
-                            .chain(active.move_sources.iter())
-                            .copied()
-                            .collect();
-                        let properties: Arc<str> = if let Some(existing) =
-                            self.interned_run_properties.get(run_props.as_str())
-                        {
-                            Arc::clone(existing)
-                        } else {
-                            let shared: Arc<str> = Arc::from(run_props);
-                            self.interned_run_properties.insert(Arc::clone(&shared));
-                            shared
-                        };
-                        for ch in text.chars() {
-                            tokens.push(Token::Char {
-                                ch,
-                                insertions: insertions.clone(),
-                                deletions: deletions.clone(),
-                                formats: run_formats.clone(),
-                                properties: Arc::clone(&properties),
-                            });
-                            *char_count += 1;
-                        }
-                    }
-                    "commentReference" => {
-                        if !run_props.is_empty() || !run_formats.is_empty() || saw_rpr {
-                            return Err(malformed(
-                                "document",
-                                "w:commentReference run must not carry w:rPr",
-                            ));
-                        }
-                        check_attributes(run_child, "document", &["id"], false)?;
-                        let id = parse_u32(
-                            required_wml_attr(run_child, "document", "id")?,
-                            "document",
-                            "w:id in commentReference",
-                        )?;
-                        ensure_no_element_children(run_child, "document")?;
-                        let order = self.next_order();
-                        self.references.push(ReferenceEvent {
-                            comment_id: id,
-                            paragraph: paragraph_index,
-                            offset: *char_count,
-                            order,
-                        });
-                    }
-                    other => {
-                        return Err(ReviewError::UnsupportedElement(format!("w:r/w:{other}")));
-                    }
+                validate_text(&text)?;
+                let incoming_chars = text.chars().count();
+                if self.total_tokens.saturating_add(incoming_chars) > MAX_DOCUMENT_TOKENS {
+                    return Err(malformed(
+                        "document",
+                        format!(
+                            "document exceeds the maximum of {MAX_DOCUMENT_TOKENS} inline character tokens"
+                        ),
+                    ));
+                }
+                let memberships_per_char = 1usize
+                    .saturating_add(active.insertions.len())
+                    .saturating_add(active.deletions.len())
+                    .saturating_add(active.move_sources.len())
+                    .saturating_add(run_formats.len());
+                let incoming_entries = incoming_chars.saturating_mul(memberships_per_char);
+                if self
+                    .revision_membership_entries
+                    .saturating_add(incoming_entries)
+                    > MAX_REVISION_MEMBERSHIP_ENTRIES
+                {
+                    return Err(malformed(
+                        "document",
+                        format!(
+                            "document exceeds the maximum of {MAX_REVISION_MEMBERSHIP_ENTRIES} weighted revision membership entries"
+                        ),
+                    ));
+                }
+                self.total_tokens = self.total_tokens.saturating_add(incoming_chars);
+                self.revision_membership_entries = self
+                    .revision_membership_entries
+                    .saturating_add(incoming_entries);
+                let insertions: BTreeSet<u32> = active.insertions.iter().copied().collect();
+                let deletions: BTreeSet<u32> = active
+                    .deletions
+                    .iter()
+                    .chain(active.move_sources.iter())
+                    .copied()
+                    .collect();
+                let properties: Arc<str> =
+                    if let Some(existing) = self.interned_run_properties.get(run_props.as_str()) {
+                        Arc::clone(existing)
+                    } else {
+                        let shared: Arc<str> = Arc::from(run_props);
+                        self.interned_run_properties.insert(Arc::clone(&shared));
+                        shared
+                    };
+                for ch in text.chars() {
+                    tokens.push(Token::Char {
+                        ch,
+                        insertions: insertions.clone(),
+                        deletions: deletions.clone(),
+                        formats: run_formats.clone(),
+                        properties: Arc::clone(&properties),
+                    });
+                    *char_count += 1;
                 }
             }
             "commentRangeStart" | "commentRangeEnd" => {
@@ -1419,7 +1418,92 @@ fn parse_document_fragment(xml: &str) -> Result<ParsedDocumentParts, ReviewError
     })
 }
 
-fn parse_comment_paragraph(node: Node<'_, '_>) -> Result<(String, Option<String>), ReviewError> {
+// The model stores plain comment bodies. Only discard known presentation
+// markup, never a revision, field, relationship or extra reference.
+fn check_reference_style(node: Node<'_, '_>, fragment: &'static str) -> Result<(), ReviewError> {
+    check_attributes(node, fragment, &[], false)?;
+    let mut children = content_nodes(node);
+    let Some(style) = children.next() else {
+        return Err(malformed(fragment, "missing comment reference style"));
+    };
+    if !is_wml(style, "rStyle")
+        || style.attribute((WML_NS, "val")) != Some("CommentReference")
+        || children.next().is_some()
+    {
+        return Err(malformed(
+            fragment,
+            "unexpected comment reference properties",
+        ));
+    }
+    check_attributes(style, fragment, &["val"], false)?;
+    ensure_no_element_children(style, fragment)
+}
+
+fn check_comment_properties(node: Node<'_, '_>, kind: PropertyKind) -> Result<(), ReviewError> {
+    check_attributes(node, "comments", &[], false)?;
+    if node.range().len() > MAX_PROPERTY_XML_BYTES {
+        return Err(malformed(
+            "comments",
+            "comment properties exceed size limit",
+        ));
+    }
+    for property in content_nodes(node) {
+        if property.tag_name().namespace() != Some(WML_NS) {
+            return Err(malformed("comments", "invalid comment property"));
+        }
+        let allowed: &[&str] = match (kind, property.tag_name().name()) {
+            (PropertyKind::Paragraph, "pStyle" | "jc")
+            | (PropertyKind::Run, "rStyle" | "b" | "i" | "sz") => &["val"],
+            (PropertyKind::Paragraph, "spacing") => &[
+                "before",
+                "beforeLines",
+                "beforeAutospacing",
+                "after",
+                "afterLines",
+                "afterAutospacing",
+                "line",
+                "lineRule",
+            ],
+            (PropertyKind::Paragraph, "ind") => &[
+                "left",
+                "leftChars",
+                "right",
+                "rightChars",
+                "start",
+                "startChars",
+                "end",
+                "endChars",
+                "hanging",
+                "hangingChars",
+                "firstLine",
+                "firstLineChars",
+            ],
+            (PropertyKind::Run, "u") => &["val", "color", "themeColor", "themeTint", "themeShade"],
+            (PropertyKind::Run, "color") => &["val", "themeColor", "themeTint", "themeShade"],
+            (PropertyKind::Run, "lang") => &["val", "eastAsia", "bidi"],
+            (PropertyKind::Run, "rFonts") => &[
+                "hint",
+                "ascii",
+                "hAnsi",
+                "eastAsia",
+                "cs",
+                "asciiTheme",
+                "hAnsiTheme",
+                "eastAsiaTheme",
+                "cstheme",
+            ],
+            _ => return Err(malformed("comments", "unsupported comment property")),
+        };
+        check_attributes(property, "comments", allowed, false)?;
+        ensure_no_element_children(property, "comments")?;
+    }
+    Ok(())
+}
+
+fn parse_comment_paragraph(
+    node: Node<'_, '_>,
+    first_paragraph: bool,
+) -> Result<(String, Option<String>), ReviewError> {
     let mut para_id: Option<String> = None;
     for attribute in node.attributes() {
         if attribute.namespace() == Some(W14_NS) && attribute.name() == "paraId" {
@@ -1437,79 +1521,51 @@ fn parse_comment_paragraph(node: Node<'_, '_>) -> Result<(String, Option<String>
             format!("unexpected attribute {} on comment w:p", attribute.name()),
         ));
     }
-    let mut run: Option<Node<'_, '_>> = None;
-    for child in node.children() {
-        if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
+    let mut runs = content_nodes(node).peekable();
+    if let Some(properties) = runs.next_if(|n| is_wml(*n, "pPr")) {
+        check_comment_properties(properties, PropertyKind::Paragraph)?;
+    }
+    let mut line = String::new();
+    let mut saw_text_run = false;
+    for (index, run) in runs.enumerate() {
+        if !is_wml(run, "r") {
+            return Err(malformed("comments", "expected w:r in comment paragraph"));
+        }
+        check_attributes(run, "comments", &[], false)?;
+        let mut content = content_nodes(run).peekable();
+        let properties = content.next_if(|n| is_wml(*n, "rPr"));
+        let first = content
+            .next()
+            .ok_or_else(|| malformed("comments", "empty comment run"))?;
+        if is_wml(first, "annotationRef") {
+            if !first_paragraph || index != 0 || content.next().is_some() {
                 return Err(malformed(
                     "comments",
-                    "non-whitespace text directly inside comment w:p",
+                    "misplaced or mixed w:annotationRef run",
                 ));
             }
-            continue;
-        }
-        if !child.is_element() {
-            return Err(malformed(
-                "comments",
-                "unexpected XML node inside comment w:p",
-            ));
-        }
-        if !is_wml(child, "r") {
-            return Err(ReviewError::UnsupportedElement(format!(
-                "w:comment/w:p/{}",
-                child.tag_name().name()
-            )));
-        }
-        if run.is_some() {
-            return Err(malformed(
-                "comments",
-                "comment paragraph contains multiple w:r elements",
-            ));
-        }
-        run = Some(child);
-    }
-    let Some(run_node) = run else {
-        return Err(malformed("comments", "comment paragraph is missing w:r"));
-    };
-    check_attributes(run_node, "comments", &[], false)?;
-    let mut text_node: Option<Node<'_, '_>> = None;
-    for child in run_node.children() {
-        if child.is_text() {
-            if !child.text().unwrap_or("").trim().is_empty() {
-                return Err(malformed(
-                    "comments",
-                    "non-whitespace text directly inside comment w:r",
-                ));
+            if let Some(properties) = properties {
+                check_reference_style(properties, "comments")?;
             }
+            check_attributes(first, "comments", &[], false)?;
+            ensure_no_element_children(first, "comments")?;
             continue;
         }
-        if !child.is_element() {
-            return Err(malformed(
-                "comments",
-                "unexpected XML node inside comment w:r",
-            ));
+        if let Some(properties) = properties {
+            check_comment_properties(properties, PropertyKind::Run)?;
         }
-        if !is_wml(child, "t") {
-            return Err(ReviewError::UnsupportedElement(format!(
-                "w:comment/w:r/{}",
-                child.tag_name().name()
-            )));
+        for part in std::iter::once(first).chain(content) {
+            append_run_content(&mut line, part, "comments", false)?;
         }
-        if text_node.is_some() {
-            return Err(malformed(
-                "comments",
-                "comment run contains multiple w:t elements",
-            ));
-        }
-        text_node = Some(child);
+        saw_text_run = true;
     }
-    let Some(text) = text_node else {
-        return Err(malformed("comments", "comment run is missing w:t"));
-    };
-    check_attributes(text, "comments", &[], true)?;
-    let value = parse_text_only(text, "comments")?;
-    validate_text(&value)?;
-    Ok((value, para_id))
+    if !saw_text_run {
+        return Err(malformed(
+            "comments",
+            "comment paragraph is missing a text run",
+        ));
+    }
+    Ok((line, para_id))
 }
 
 fn validate_comment_para_id(value: &str) -> Result<String, ReviewError> {
@@ -1578,7 +1634,19 @@ fn parse_comments_fragment(xml: &str) -> Result<ParsedComments, ReviewError> {
                 "w:resolved".to_string(),
             ));
         }
-        check_attributes(child, "comments", &["id", "author", "date"], false)?;
+        check_attributes(
+            child,
+            "comments",
+            &["id", "author", "date", "initials"],
+            false,
+        )?;
+        if let Some(initials) = child.attribute((WML_NS, "initials")) {
+            if initials.len() > crate::comments_part_guard::MAX_AUTHOR_BYTES
+                || initials.chars().any(char::is_control)
+            {
+                return Err(malformed("comments", "invalid comment initials"));
+            }
+        }
         let id = parse_u32(
             required_wml_attr(child, "comments", "id")?,
             "comments",
@@ -1610,19 +1678,15 @@ fn parse_comments_fragment(xml: &str) -> Result<ParsedComments, ReviewError> {
                     paragraph.tag_name().name()
                 )));
             }
-            let (line, para_id) = parse_comment_paragraph(paragraph)?;
-            if let Some(para_id) = para_id {
-                if comment_para_id.is_some() {
-                    return Err(malformed(
-                        "comments",
-                        "w:comment carries more than one w14:paraId",
-                    ));
-                }
+            let (line, para_id) = parse_comment_paragraph(paragraph, lines.is_empty())?;
+            if let Some(para_id) = &para_id {
                 if !used_paras.insert(para_id.clone()) {
-                    return Err(ReviewError::DuplicateCommentParaId(para_id));
+                    return Err(ReviewError::DuplicateCommentParaId(para_id.clone()));
                 }
-                comment_para_id = Some(para_id);
             }
+            // Every ID must be unique, but only the final paragraph can link
+            // to commentEx. A missing final ID must clear any earlier one.
+            comment_para_id = para_id;
             lines.push(line);
         }
         if lines.is_empty() {
@@ -1638,9 +1702,7 @@ fn parse_comments_fragment(xml: &str) -> Result<ParsedComments, ReviewError> {
             return Err(ReviewError::DuplicateCommentId(id));
         }
         if let Some(para_id) = comment_para_id {
-            if comment_by_para.insert(para_id.clone(), id).is_some() {
-                return Err(ReviewError::DuplicateCommentParaId(para_id));
-            }
+            comment_by_para.insert(para_id, id);
         }
     }
     Ok(ParsedComments {
@@ -2019,17 +2081,32 @@ fn emit_run(
         out.push_str(properties);
         out.push_str("</w:rPr>");
     }
-    out.push_str(if deleted {
-        "<w:delText xml:space=\"preserve\">"
+    // Keep all pieces in one run so a format revision is emitted exactly once.
+    let (open, close) = if deleted {
+        ("<w:delText xml:space=\"preserve\">", "</w:delText>")
     } else {
-        "<w:t xml:space=\"preserve\">"
-    });
-    escape_text(out, text);
-    out.push_str(if deleted {
-        "</w:delText></w:r>"
-    } else {
-        "</w:t></w:r>"
-    });
+        ("<w:t xml:space=\"preserve\">", "</w:t>")
+    };
+    let mut start = 0;
+    for (index, control) in text.match_indices(['\t', '\n']) {
+        if start < index {
+            out.push_str(open);
+            escape_text(out, &text[start..index]);
+            out.push_str(close);
+        }
+        out.push_str(if control == "\t" {
+            "<w:tab/>"
+        } else {
+            "<w:br/>"
+        });
+        start = index + control.len();
+    }
+    if start < text.len() || text.is_empty() {
+        out.push_str(open);
+        escape_text(out, &text[start..]);
+        out.push_str(close);
+    }
+    out.push_str("</w:r>");
 }
 
 fn emit_comment_start(out: &mut String, id: u32) {
@@ -2611,9 +2688,8 @@ pub(super) fn serialize_comments(document: &ReviewDocument) -> Result<String, Re
             } else {
                 out.push_str("<w:p>");
             }
-            out.push_str("<w:r><w:t xml:space=\"preserve\">");
-            escape_text(&mut out, line);
-            out.push_str("</w:t></w:r></w:p>");
+            emit_run(&mut out, line, false, "", None);
+            out.push_str("</w:p>");
         }
         out.push_str("</w:comment>");
     }
@@ -2644,4 +2720,189 @@ pub(super) fn serialize_comments_extended(
     }
     out.push_str("</w15:commentsEx>");
     Ok(out)
+}
+
+#[cfg(test)]
+mod word_review_tests {
+    use super::*;
+    use crate::comment_threads::CommentThreads;
+    use crate::review::OoxmlFragments;
+
+    const ATTRS: &str = r#"w:author="Sam" w:date="2024-10-01T09:00:00Z""#;
+    const REFERENCE_STYLE: &str = r#"<w:rPr><w:rStyle w:val="CommentReference"/></w:rPr>"#;
+
+    fn parse_body(inline: &str) -> Result<ReviewDocument, ReviewError> {
+        ReviewDocument::from_ooxml(
+            &format!(r#"<w:body xmlns:w="{WML_NS}"><w:p>{inline}</w:p></w:body>"#),
+            &format!(r#"<w:comments xmlns:w="{WML_NS}"/>"#),
+        )
+    }
+
+    #[test]
+    fn controls_keep_text_revision_membership_and_run_formatting() -> Result<(), ReviewError> {
+        let document = parse_body(&format!(
+            r#"<w:ins w:id="1" {ATTRS}><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t><w:br/><w:t>C</w:t></w:r></w:ins>
+            <w:del w:id="2" {ATTRS}><w:r><w:rPr><w:b/><w:rPrChange w:id="3" {ATTRS}><w:rPr/></w:rPrChange></w:rPr>
+            <w:delText>D</w:delText><w:tab/><w:delText>E</w:delText><w:br w:type="textWrapping"/><w:delText>F</w:delText></w:r></w:del>"#
+        ))?;
+        assert_eq!(document.accepted_text(), "A\tB\nC");
+        assert_eq!(document.rejected_text(), "D\tE\nF");
+        let parts = document.to_ooxml_fragments()?;
+        assert_eq!(parts.document_xml.matches("<w:rPrChange ").count(), 1);
+        assert!(parts.document_xml.contains(
+            r#"A</w:t><w:tab/><w:t xml:space="preserve">B</w:t><w:br/><w:t xml:space="preserve">C"#
+        ));
+        assert!(parts.document_xml.contains(
+            r#"D</w:delText><w:tab/><w:delText xml:space="preserve">E</w:delText><w:br/><w:delText xml:space="preserve">F"#
+        ));
+        assert_eq!(ReviewDocument::from_ooxml_fragments(&parts)?, document);
+        Ok(())
+    }
+
+    #[test]
+    fn inserted_controls_survive_acceptance_and_xml_escaping() -> Result<(), ReviewError> {
+        let mut document = ReviewDocument::from_text("")?;
+        let text = "\t é&<\n\t> \n";
+        document.track_insertion(
+            0,
+            0,
+            text,
+            Attribution::parse(1, "Sam", "2024-10-01T09:00:00Z")?,
+        )?;
+        let parts = document.to_ooxml_fragments()?;
+        assert!(!parts.document_xml.contains(['\t', '\n']));
+        assert!(parts
+            .document_xml
+            .contains("é&amp;&lt;</w:t><w:br/><w:tab/>"));
+        let mut parsed = ReviewDocument::from_ooxml_fragments(&parts)?;
+        assert_eq!(parsed, document);
+        parsed.accept_all();
+        assert_eq!(parsed.raw_text(), text);
+        assert_eq!(
+            ReviewDocument::from_ooxml_fragments(&parsed.to_ooxml_fragments()?)?,
+            parsed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn controls_can_stand_alone_but_cannot_mask_invalid_content() -> Result<(), ReviewError> {
+        let document = parse_body(&format!(
+            r#"<w:ins w:id="1" {ATTRS}><w:r><w:tab/></w:r><w:r><w:br/></w:r></w:ins>"#
+        ))?;
+        assert_eq!(document.accepted_text(), "\t\n");
+        let parts = document.to_ooxml_fragments()?;
+        assert!(parts.document_xml.contains("<w:r><w:tab/><w:br/></w:r>"));
+        assert_eq!(ReviewDocument::from_ooxml_fragments(&parts)?, document);
+        for invalid in [
+            r#"<w:br w:type="page"/>"#,
+            r#"<w:br w:type="column"/>"#,
+            r#"<w:tab w:val="1"/>"#,
+            "<w:br><w:t>hidden</w:t></w:br>",
+            "<w:delText>wrong</w:delText>",
+            "<w:rPr/>",
+            r#"<w:commentReference w:id="1"/>"#,
+        ] {
+            assert!(parse_body(&format!("<w:r><w:t>A</w:t><w:tab/>{invalid}</w:r>")).is_err());
+        }
+        Ok(())
+    }
+
+    fn styled_thread() -> OoxmlFragments {
+        OoxmlFragments::new_with_comments_extended(
+            format!(
+                r#"<w:body xmlns:w="{WML_NS}"><w:p>
+                <w:commentRangeStart w:id="0"/><w:r><w:t>delivery</w:t></w:r><w:commentRangeEnd w:id="0"/>
+                <w:r>{REFERENCE_STYLE}<w:commentReference w:id="0"/></w:r>
+                <w:r>{REFERENCE_STYLE}<w:commentReference w:id="1"/></w:r></w:p></w:body>"#
+            ),
+            format!(
+                r#"<w:comments xmlns:w="{WML_NS}" xmlns:w14="{W14_NS}">
+                <w:comment w:id="0" {ATTRS} w:initials="S">
+                <w:p w14:paraId="0000000A"><w:pPr><w:pStyle w:val="CommentText"/></w:pPr>
+                <w:r>{REFERENCE_STYLE}<w:annotationRef/></w:r>
+                <w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Confirm </w:t></w:r>
+                <w:r><w:rPr><w:i/></w:rPr><w:t>timing?</w:t></w:r></w:p>
+                <w:p w14:paraId="0000000B"><w:r><w:t>Friday?</w:t></w:r></w:p></w:comment>
+                <w:comment w:id="1" {ATTRS}><w:p w14:paraId="0000000C"><w:r><w:t>Yes.</w:t></w:r></w:p></w:comment>
+                </w:comments>"#
+            ),
+            format!(
+                r#"<w15:commentsEx xmlns:w15="{W15_NS}">
+                <w15:commentEx w15:paraId="0000000B" w15:done="1"/>
+                <w15:commentEx w15:paraId="0000000C" w15:paraIdParent="0000000B" w15:done="1"/>
+                </w15:commentsEx>"#
+            ),
+        )
+    }
+
+    #[test]
+    fn styled_thread_links_to_final_paragraph() -> Result<(), Box<dyn std::error::Error>> {
+        let parts = styled_thread();
+        let document = ReviewDocument::from_ooxml_fragments(&parts)?;
+        assert_eq!(document.comment_anchor_text(1)?, "delivery");
+        assert_eq!(
+            document.comment(0).map(Comment::body),
+            Some("Confirm timing?\nFriday?")
+        );
+        assert_eq!(document.comment(1).map(Comment::body), Some("Yes."));
+        let threads = CommentThreads::from_ooxml_fragments(&parts)?;
+        assert_eq!(threads.link(0)?.para_id, 0xB);
+        assert_eq!(threads.link(1)?.parent_id, Some(0));
+        assert!(threads.is_resolved(0)? && threads.is_resolved(1)?);
+        assert_eq!(
+            ReviewDocument::from_ooxml_fragments(&document.to_ooxml_fragments()?)?,
+            document
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_paragraph_ids_are_checked_but_never_thread_keys() {
+        let mut parts = styled_thread();
+        parts.comments_extended_xml = parts.comments_extended_xml.replace(
+            r#"w15:paraIdParent="0000000B""#,
+            r#"w15:paraIdParent="0000000A""#,
+        );
+        assert!(matches!(
+            ReviewDocument::from_ooxml_fragments(&parts),
+            Err(ReviewError::DanglingCommentExParent { .. })
+        ));
+        let mut parts = styled_thread();
+        parts.comments_extended_xml = parts.comments_extended_xml.replace("0000000B", "0000000A");
+        assert!(matches!(
+            ReviewDocument::from_ooxml_fragments(&parts),
+            Err(ReviewError::UnknownCommentParaId(_))
+        ));
+        parts.comments_xml = parts.comments_xml.replace(r#" w14:paraId="0000000B""#, "");
+        assert!(matches!(
+            ReviewDocument::from_ooxml_fragments(&parts),
+            Err(ReviewError::UnknownCommentParaId(_))
+        ));
+        let mut parts = styled_thread();
+        parts.comments_xml = parts.comments_xml.replace("0000000A", "0000000c");
+        assert!(matches!(
+            ReviewDocument::from_ooxml_fragments(&parts),
+            Err(ReviewError::DuplicateCommentParaId(_))
+        ));
+    }
+
+    #[test]
+    fn comment_presentation_cannot_hide_extra_content_or_revisions() {
+        let mut parts = styled_thread();
+        parts.document_xml = parts
+            .document_xml
+            .replace(REFERENCE_STYLE, "<w:rPr><w:rPrChange/></w:rPr>");
+        assert!(ReviewDocument::from_ooxml_fragments(&parts).is_err());
+        for (from, to) in [
+            ("<w:annotationRef/>", "<w:annotationRef/><w:t>extra</w:t>"),
+            ("<w:b/>", "<w:rPrChange/>"),
+            ("<w:b/>", "<w:ins/>"),
+            ("<w:pPr>", "<w:pPr><w:pPrChange/>"),
+        ] {
+            let mut parts = styled_thread();
+            parts.comments_xml = parts.comments_xml.replace(from, to);
+            assert!(ReviewDocument::from_ooxml_fragments(&parts).is_err());
+        }
+    }
 }
