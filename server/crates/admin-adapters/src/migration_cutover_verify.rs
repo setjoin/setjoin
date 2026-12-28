@@ -982,6 +982,55 @@ mod tests {
     }
 
     #[test]
+    fn replay_and_restore_require_exact_pre_and_post_mx_deliveries() {
+        let mut accepted = mail("new");
+        accepted.content_sha256 = [4; 32];
+        accepted.attachments[0].sha256 = [5; 32];
+        let mut recovered = snapshot(&["old"]);
+        recovered.messages.push(accepted.clone());
+        for action in [RecoveryAction::Replay, RecoveryAction::RestoreAndReconcile] {
+            let verify = |snapshot: &Snapshot| {
+                check(&RecoveryDrill {
+                    action,
+                    ..drill(&accepted, snapshot)
+                })
+            };
+            assert_eq!(verify(&recovered), Ok(()));
+            for (index, id) in [(0, "old"), (1, "new")] {
+                let mut corrupted = recovered.clone();
+                corrupted.messages[index].content_sha256[0] ^= 1;
+                corrupted.messages[index].attachments[0].sha256[0] ^= 1;
+                assert_eq!(
+                    verify(&corrupted),
+                    Err(RecoveryFailure::Reconciliation(Ledger {
+                        by_id: BTreeMap::from([(
+                            id.into(),
+                            vec![Difference::ContentSha256, Difference::Attachments],
+                        )]),
+                    }))
+                );
+            }
+
+            // Matching totals can conceal a duplicate final page and lost SMTP mail.
+            assert_eq!(
+                verify(&snapshot(&["old", "old"])),
+                Err(RecoveryFailure::Reconciliation(Ledger {
+                    by_id: BTreeMap::from([
+                        ("new".into(), vec![Difference::Missing]),
+                        (
+                            "old".into(),
+                            vec![Difference::Duplicate {
+                                side: Side::Recovered,
+                                copies: 2,
+                            }]
+                        ),
+                    ]),
+                }))
+            );
+        }
+    }
+
+    #[test]
     fn recovery_rejects_loss_duplicates_and_wrong_new_mail_owner() {
         let new = mail("new");
         let mut misdelivered = snapshot(&["old", "new"]);

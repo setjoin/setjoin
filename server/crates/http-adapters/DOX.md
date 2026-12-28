@@ -176,6 +176,10 @@ including revocation across all six protocols and zero lost or duplicated
 messages at cutover. The iOS Mail probe reports outcomes separately and
 never blocks GA. V1 excludes public folders (#990), Hybrid deployments,
 database availability groups and Exchange PowerShell cmdlets.
+The [offline validator](../../../scripts/qualify/exchange_4client_evidence.py)
+reports these fixed exclusions in `v1_exclusions` and always emits
+`ga_approved: false`. Run `--self-test` to check the matrix, capture integrity
+and UTC bounds. Each probe needs a verified observation even when it fails.
 
 `exchange_ga_scorecard` checks structure only. For release decisions call
 [`evaluate_verified_release_readiness`](src/exchange_evidence_bundle.rs)
@@ -197,9 +201,13 @@ runs in process with disposable PG17, the conformance DB gate and
 `REQUIRE_DB=1` for a mandatory run. It checks one automated LTSC profile
 under `Ex2019Lab` and verifies sanitized JSON in memory. The fixture supplies
 session lookup and EWS search and fetch fields, passes iTIP attachments to
-calendar reducers, and simulates a client restart. The LDAP disable reducer
-revokes the session before replay on six gateway routes. Real Windows and
-mobile client runs, AD integration and migration evidence remain separate.
+calendar reducers, and simulates a client restart. On all six gateway routes
+it verifies 403 after shared grant removal and 401 after individual session
+revocation or LDAP disable. The first two cases also check continued access
+for the unaffected mailbox or session. The separate
+`offline_revocation_evicts_retained_state_on_each_first_replay` test exercises
+router eviction without a database. Real Windows and mobile client runs,
+AD integration and migration evidence remain separate.
 
 ### Autodiscover and OAB v4 (#1558)
 

@@ -22,6 +22,8 @@ All observations must be within the last seven days, at UTC second precision.
 The payload repeats the entire run and binds its client build, journey, UTC
 timestamp, observation and outcome. This envelope uses the Rust scorecard's
 names and carries additional run and step evidence. It is not Rust wire JSON.
+V1 exclusions are fixed by ARCH-048, never supplied by the capture. The bundle
+lists them separately from the 21 required passes and seven iOS Mail probes.
 """
 
 import argparse
@@ -43,7 +45,15 @@ TOPOLOGY = {
     "customer_acceptance": "CustomerAcceptance",
 }
 PROBE = "IosMailProbe"
-CLIENTS = ("Outlook2024Ltsc", "AndroidOutlook", "IosOutlook", PROBE)
+REQUIRED_CLIENTS = ("Outlook2024Ltsc", "AndroidOutlook", "IosOutlook")
+CLIENTS = (*REQUIRED_CLIENTS, PROBE)
+# Match exchange_ga_scorecard::V1_EXCLUSIONS and its tracking issues.
+V1_EXCLUSIONS = {
+    "PublicFolders": "#990",
+    "HybridDeployment": None,
+    "DatabaseAvailabilityGroup": None,
+    "ExchangePowerShellCmdlets": None,
+}
 PROTOCOLS = ("Autodiscover", "Ews", "Eas", "MapiHttp", "Nspi", "Oab")
 OPEN_SPECS = (
     "[MS-OXDSCLI]",
@@ -247,6 +257,10 @@ def grade(journey, obs, run_id):
 
 
 def validate(raw, *, sha256, tier, tenant, candidate, receipt, now):
+    require(
+        now.utcoffset() == timedelta(0) and now.microsecond == 0,
+        "expected UTC clock at second precision",
+    )
     require(0 < len(raw) <= MAX_BYTES, "empty or oversized capture")
     require(digest(raw) == fingerprint(sha256), "capture digest mismatch")
     try:
@@ -269,7 +283,9 @@ def validate(raw, *, sha256, tier, tenant, candidate, receipt, now):
         fingerprint(build)
 
     records = doc["records"]
-    matrix = [(c, j) for c in CLIENTS for j in JOURNEYS]
+    required = [(c, j) for c in REQUIRED_CLIENTS for j in JOURNEYS]
+    probes = [(PROBE, j) for j in JOURNEYS]
+    matrix = set(required + probes)
     require(
         isinstance(records, list) and len(records) == len(matrix), "incomplete matrix"
     )
@@ -292,8 +308,10 @@ def validate(raw, *, sha256, tier, tenant, candidate, receipt, now):
             ),
         )
         client, journey = payload["client"], payload["journey"]
-        require(client in CLIENTS and journey in JOURNEYS, "unknown cell")
+        require(isinstance(client, str) and isinstance(journey, str), "invalid cell")
+        require(journey not in V1_EXCLUSIONS, "excluded V1 feature")
         cell = (client, journey)
+        require(cell in matrix, "unknown cell")
         require(cell not in accepted, "duplicate cell")
         require(payload["run"] == run, "run mismatch")
         require(payload["client_build"] == builds[client], "client build mismatch")
@@ -312,15 +330,15 @@ def validate(raw, *, sha256, tier, tenant, candidate, receipt, now):
         )
         accepted[cell] = record
 
-    # Exactly 28 distinct members of the closed matrix have now been admitted.
     return {
         "schema": BUNDLE,
         "capture_sha256": sha256,
         "claim_ceiling": tier,
         "ga_approved": False,
+        "v1_exclusions": V1_EXCLUSIONS.copy(),
         "run": run,
-        "required": [accepted[cell] for cell in matrix if cell[0] != PROBE],
-        "informational": [accepted[PROBE, journey] for journey in JOURNEYS],
+        "required": [accepted[cell] for cell in required],
+        "informational": [accepted[cell] for cell in probes],
     }
 
 
@@ -396,10 +414,12 @@ def self_test():
         if not condition:
             raise AssertionError("self-test failed")
 
-    def denied(raw, **pins):
+    def denied(raw, *, reason=None, **pins):
         try:
             validate(raw, **pins)
-        except Rejected:
+        except Rejected as error:
+            if reason is not None and str(error) != reason:
+                raise AssertionError(f"expected {reason}, got {error}") from error
             return
         raise AssertionError("accepted invalid evidence")
 
@@ -417,11 +437,39 @@ def self_test():
         )
         return raw, pins
 
+    # Keep an independent oracle so a changed producer cannot shrink the gate.
+    required_clients = ("Outlook2024Ltsc", "AndroidOutlook", "IosOutlook")
+    journeys = (
+        "AutodiscoverSignIn",
+        "AttachmentsAndSearch",
+        "SharedMailboxSendAndRevoke",
+        "CalendarScheduleAndCancel",
+        "OfflineRestartAndSync",
+        "AdDisableCrossProtocolRevocation",
+        "MigrationCutoverZeroLossZeroDup",
+    )
+    exclusions = {
+        "PublicFolders": "#990",
+        "HybridDeployment": None,
+        "DatabaseAvailabilityGroup": None,
+        "ExchangePowerShellCmdlets": None,
+    }
+
+    def cells(records):
+        return [(r["payload"]["client"], r["payload"]["journey"]) for r in records]
+
     for tier in TOPOLOGY:
         raw, pins = fixture(tier)
         result = validate(raw, **pins)
         check(result["claim_ceiling"] == tier and result["ga_approved"] is False)
-        check(len(result["required"]) == 21 and len(result["informational"]) == 7)
+        check(result["v1_exclusions"] == exclusions)
+        check(
+            cells(result["required"])
+            == [(c, j) for c in required_clients for j in journeys]
+        )
+        check(
+            cells(result["informational"]) == [("IosMailProbe", j) for j in journeys]
+        )
         all_records = result["required"] + result["informational"]
         check(all_records == json.loads(raw)["records"])
         for other in TOPOLOGY:
@@ -450,7 +498,7 @@ def self_test():
     ):
         denied(bad, **dict(pins, sha256=digest(bad)))
 
-    def exercise(change, *, index=0, rehash=True, probe_failure=False):
+    def exercise(change, *, index=0, rehash=True, probe_failure=False, reason=None):
         capture = json.loads(base)
         record = capture["records"][index]
         payload = record["payload"]
@@ -462,10 +510,85 @@ def self_test():
         if probe_failure:
             report = validate(data, **expected)
             check(record in report["informational"] and payload["outcome"] == "fail")
+            check(report["ga_approved"] is False)
+            check(report["required"] == capture["records"][:21])
         else:
-            denied(data, **expected)
+            denied(data, reason=reason, **expected)
 
-    exercise(lambda d, p, o: d["records"].pop())
+    exercise(lambda d, p, o: d.update(ga_approved=True), reason="unexpected schema")
+    exercise(
+        lambda d, p, o: d["run"].update(ga_approved=True), reason="unexpected schema"
+    )
+    exercise(lambda d, p, o: p.update(ga_approved=True), reason="unexpected schema")
+    exercise(lambda d, p, o: d.update(v1_exclusions={}), reason="unexpected schema")
+    for feature in exclusions:
+        exercise(
+            lambda d, p, o: d.update(claimed_exclusions=[feature]),
+            reason="unexpected schema",
+        )
+        exercise(
+            lambda d, p, o: p.update(journey=feature), reason="excluded V1 feature"
+        )
+
+    def observed_failure(_, payload, obs):
+        journey = payload["journey"]
+        if journey == DISABLE:
+            obs["client_observed"] = False
+        elif journey == CUTOVER:
+            obs["new_mail_recovered"] = False
+        else:
+            obs[STEPS[journey][0]] = False
+        payload["outcome"] = "fail"
+
+    for index in range(28):
+        exercise(
+            lambda d, p, o: d["records"].pop(index),
+            index=index,
+            reason="incomplete matrix",
+        )
+        exercise(
+            lambda d, p, o: p.update(outcome="unverified"),
+            index=index,
+            reason="invalid outcome",
+        )
+        exercise(
+            lambda d, p, o: d["records"][index].update(artifact_sha256=digest(b"bad")),
+            index=index,
+            rehash=False,
+            reason="artifact digest mismatch",
+        )
+        exercise(
+            observed_failure,
+            index=index,
+            probe_failure=index >= 21,
+            reason="required journey failed",
+        )
+
+    for stamp in ("2026-12-19T23:59:59Z", "2026-12-27T00:00:01Z"):
+        exercise(
+            lambda d, p, o: p.update(executed_at_utc=stamp),
+            reason="stale or future evidence",
+        )
+    for stamp in (
+        "2026-12-20T08:00:00+08:00",
+        "2026-12-20T00:00:00",
+        "2026-12-20T00:00:00.1Z",
+    ):
+        exercise(
+            lambda d, p, o: p.update(executed_at_utc=stamp),
+            reason="invalid UTC timestamp",
+        )
+    for clock in (
+        now.replace(tzinfo=None),
+        now.astimezone(timezone(timedelta(hours=8))),
+        now.replace(microsecond=1),
+    ):
+        denied(
+            base,
+            reason="expected UTC clock at second precision",
+            **dict(pins, now=clock),
+        )
+
     exercise(lambda d, p, o: d["records"][-1].update(d["records"][0]))
     exercise(lambda d, p, o: d["records"][0].pop("payload"))
     exercise(lambda d, p, o: d["records"][0].pop("artifact_sha256"), rehash=False)
@@ -504,12 +627,6 @@ def self_test():
     for index, steps in enumerate(STEPS.values()):
         exercise(lambda d, p, o: o.update({steps[0]: False}), index=index)
 
-    def fail_sign_in(_, payload, obs):
-        obs["signed_in"] = False
-        payload["outcome"] = "fail"
-
-    exercise(fail_sign_in)
-    exercise(fail_sign_in, index=-7, probe_failure=True)
     exercise(lambda d, p, o: o.update(ad_disabled=False), index=5)
     exercise(lambda d, p, o: o["protocol_probes"].pop(), index=5)
     for patch in (

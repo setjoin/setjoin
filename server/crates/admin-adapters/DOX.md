@@ -18,9 +18,13 @@ against a completed job and independently measured inventories.
 
 [ARCH-048 Journey 7](tests/exchange_ga_journey_7_e2e.rs) (#1531, refs #1526)
 drives the migration engine and write fence with an in-memory mailbox and
-simulated MX switch. It checks final-page retry, stale cursors and journal
-replay against independent body and attachment digests before submitting
+simulated MX switch. It checks interruptions before and after the final
+page commit, stale cursors and journal replay against independent body
+and attachment digests before submitting
 sanitized IDs to the [evidence verifier](../http-adapters/src/exchange_evidence_bundle.rs).
+The [recovery tests](src/migration_cutover_verify.rs) check both replay and
+restore. The EWS adapter tests restart the frozen target and require the
+latest journal head and source reconciliation to finish rollback.
 The synthetic Ex2019Lab cell runs without a database and cannot qualify a release.
 
 Use [HTTP wire](../http-wire/DOX.md#input) for bounded requests. The
