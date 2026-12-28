@@ -633,7 +633,8 @@ BEGIN
       public.eas_device_partnerships FROM PUBLIC, setjoin_app;
     GRANT SELECT ON TABLE public.mapi_ics_watermarks, public.mapi_ics_conflicts,
       public.eas_device_partnerships TO setjoin_app;
-    REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean) FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.eas_mailbox_owner_guard() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) FROM PUBLIC, setjoin_app;
   END IF;
   IF to_regclass('public.rule_applications') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;

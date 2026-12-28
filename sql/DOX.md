@@ -26,12 +26,19 @@ the enabled owner and a live mailbox in that tenant. FORCE RLS and role
 provisioning deny direct writes.
 
 The [writers](reducers/ex13_09_11_ics_eas.sql) run as `setjoin_worker`.
-They lock administrative groups and assignments before ordered users,
-then the mailbox, lifecycle, device and partnership. Wipe request and
-execution confirmation require a live, unrestricted `mam.write` grant even
-for the owner. Select the target mailbox with the administrator's own user
-ID. Both users must belong to the bound tenant. The requester FK preserves
-attribution and prevents deleting a referenced administrator.
+For administrative wipes they take the admin authority fence and lock all
+active groups and assignments before ordered users, then the mailbox,
+lifecycle, device and partnership. Request and execution confirmation require
+an enabled actor with a live, unrestricted `mam.write` grant even for the
+owner. Any active domain restriction disqualifies the actor. Select the
+target mailbox with the administrator's own user ID. Both users must belong
+to the bound tenant. The target user may be disabled or the mailbox suspended
+while ownership remains bound. The requester FK preserves attribution and
+prevents deleting a referenced administrator.
+
+The EAS trigger checks mailbox ownership on insert and binding updates.
+`detach_retain` clears the mailbox owner and blocks access while preserving
+the original partnership and allowing worker updates to revocation evidence.
 
 ### ICS delivery and recovery
 
@@ -63,9 +70,12 @@ transition advances the grant generation. Always send the observed generation.
 
 The wipe path follows [DeviceState](../server/crates/http-wire/src/eas_sync.rs).
 Pass a null PolicyKey for wipe actions. An administrative `request_wipe`
-sets pending and revokes access immediately. A successful device `ack_wipe`
-records receipt. An administrator records confirmed completion separately
-with `execute_wipe`. Acknowledged and executed devices stay blocked.
+sets pending and revokes access immediately, preserving any earlier revocation.
+The authenticated device can acknowledge a pending wipe with `ack_wipe` even
+if its enrollment is revoked or flagged for wipe. The owner and mailbox must
+still be active. An administrator records confirmed completion separately
+with `execute_wipe`. Evidence timestamps stay ordered across backward clock
+steps. Acknowledged and executed devices stay blocked.
 The primary key retains revoked partnerships, so a fresh offer cannot
 reuse the same enrollment.
 

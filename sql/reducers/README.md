@@ -13,7 +13,8 @@ its audit record and notification intent with the protocol state.
 
 | Function | Source | Result | Inputs | Effects |
 |---|---|---|---|---|
-| `ex13_lock_mailbox` | [Exchange](ex13_09_11_ics_eas.sql) | Enabled owner ID | Mailbox, optional device, admin flag | Worker-only lock and live authority check |
+| `eas_mailbox_owner_guard` | [Exchange](ex13_09_11_ics_eas.sql) | Trigger row | New tenant, mailbox and user binding | Reject owner mismatches on insert and binding updates with `23503` |
+| `ex13_lock_mailbox` | [Exchange](ex13_09_11_ics_eas.sql) | Bound owner ID | Mailbox, optional device, admin and wipe acknowledgement flags | Worker-only lock and operation-specific authority check |
 | `mapi_ics_advance` | [Exchange](ex13_09_11_ics_eas.sql) | Watermark row | Mailbox, folder, stream, generation, CN, ID and read revisions, optional notification count, reset and checkpoint | Create or advance one stream and bound overflow |
 | `mapi_ics_record_conflict` | [Exchange](ex13_09_11_ics_eas.sql) | New generation | Mailbox, stream, generation, item, conflict kind, base, floor and nullable current ChangeKey | Retain the latest conflict and prune older history |
 | `eas_partnership_apply` | [Exchange](ex13_09_11_ics_eas.sql) | Partnership row | Mailbox, device, operation, grant generation and optional PolicyKey | Offer, activate, sync or advance a permanent wipe |

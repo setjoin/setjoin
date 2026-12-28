@@ -59,7 +59,6 @@ SELECT pg_catalog.set_config('search_path', 'public', true);
 
 -- Bind the canonical devices.id to its user, including on privileged imports.
 ALTER TABLE public.users ADD CONSTRAINT users_id_domain_unique UNIQUE (id, domain_id);
-ALTER TABLE public.mailboxes ADD CONSTRAINT mailboxes_id_domain_user_unique UNIQUE (id, domain_id, user_id);
 ALTER TABLE public.devices ADD CONSTRAINT devices_id_user_unique UNIQUE (id, user_id);
 
 CREATE TABLE public.mapi_ics_watermarks (
@@ -124,8 +123,8 @@ CREATE TABLE public.eas_device_partnerships (
   grant_generation bigint NOT NULL DEFAULT 1 CHECK (grant_generation >= policy_key_generation),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (tenant_id, user_id, device_id),
-  CONSTRAINT eas_mailbox_owner FOREIGN KEY (mailbox_id, tenant_id, user_id)
-    REFERENCES public.mailboxes(id, domain_id, user_id) ON DELETE CASCADE,
+  CONSTRAINT eas_mailbox_owner FOREIGN KEY (mailbox_id, tenant_id)
+    REFERENCES public.mailboxes(id, domain_id) ON DELETE CASCADE,
   CONSTRAINT eas_user_tenant FOREIGN KEY (user_id, tenant_id)
     REFERENCES public.users(id, domain_id) ON DELETE CASCADE,
   CONSTRAINT eas_device_owner FOREIGN KEY (device_id, user_id)
@@ -146,8 +145,7 @@ CREATE TABLE public.eas_device_partnerships (
     AND (wipe_executed_at IS NULL OR wipe_executed_at >= wipe_acked_at))
 );
 CREATE INDEX eas_device_mailbox_idx ON public.eas_device_partnerships (mailbox_id, tenant_id);
-CREATE INDEX eas_device_requester_idx ON public.eas_device_partnerships (wipe_requested_by, tenant_id)
-  WHERE wipe_requested_by IS NOT NULL;
+CREATE INDEX eas_device_requester_idx ON public.eas_device_partnerships (wipe_requested_by, tenant_id);
 CREATE INDEX eas_device_owner_idx ON public.eas_device_partnerships (device_id, user_id);
 
 ALTER TABLE public.mapi_ics_watermarks ENABLE ROW LEVEL SECURITY;
@@ -206,10 +204,26 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
 GRANT CREATE ON SCHEMA public TO setjoin_worker;
 
 -- Source: sql/reducers/ex13_09_11_ics_eas.sql
--- EX13-09 / EX13-11. Private to the worker-owned writers below.
+-- EX13-09 / EX13-11. Serialize new bindings with detach and reconnect.
+-- Existing partnerships retain their original owner as historical evidence.
+CREATE OR REPLACE FUNCTION public.eas_mailbox_owner_guard()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.mailboxes m
+    WHERE m.id = NEW.mailbox_id AND m.domain_id = NEW.tenant_id AND m.user_id = NEW.user_id
+    FOR SHARE
+  ) THEN
+    RAISE EXCEPTION 'EAS mailbox owner mismatch' USING ERRCODE='23503';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
 -- Always lock the original binding, then check it again after any waits.
 CREATE OR REPLACE FUNCTION public.ex13_lock_mailbox(
-  p_mailbox_id bigint, p_device_id bigint, p_admin boolean
+  p_mailbox_id bigint, p_device_id bigint, p_admin boolean, p_ack_wipe boolean DEFAULT false
 ) RETURNS bigint LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
@@ -218,8 +232,11 @@ DECLARE
   v_selected bigint := nullif(current_setting('app.current_mailbox_id',true),'')::bigint;
   v_owner bigint;
   v_assignments bigint[];
+  v_restricted boolean;
+  v_authorized boolean;
 BEGIN
   IF v_actor IS NULL OR v_tenant IS NULL OR v_selected IS NULL OR p_admin IS NULL
+     OR p_ack_wipe IS NULL OR (p_ack_wipe AND (p_admin OR p_device_id IS NULL))
      OR p_mailbox_id IS DISTINCT FROM v_selected THEN
     RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
   END IF;
@@ -232,17 +249,21 @@ BEGIN
   -- Match remote_wipe_ledger::Admin. Even an owner needs an unrestricted
   -- mam.write grant. Restrict the target and the actor to the bound tenant.
   IF p_admin THEN
-    SELECT array_agg(locked.id) INTO v_assignments FROM (
-      SELECT a.id FROM public.admin_role_groups g
+    -- Row locks alone cannot prevent insertion of a new domain restriction.
+    PERFORM public.admin_authority_fence();
+    SELECT array_agg(locked.id) FILTER (WHERE locked.can_wipe), bool_or(locked.restricted)
+      INTO v_assignments, v_restricted FROM (
+      SELECT a.id, 'mam.write' = ANY(g.permissions) AND a.scope_type IS NULL AS can_wipe,
+             coalesce(a.domain_override, g.domain_scope) IS NOT NULL AS restricted
+        FROM public.admin_role_groups g
         JOIN public.admin_role_assignments a ON a.role_group_id = g.id
-        WHERE a.user_id = v_actor AND 'mam.write' = ANY(g.permissions)
-          AND a.scope_type IS NULL AND a.domain_override IS NULL AND g.domain_scope IS NULL
+        WHERE a.user_id = v_actor
           AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
           AND public.admin_assignment_active(a.eligible,
             CASE WHEN a.activated_until > clock_timestamp() THEN a.activated_until END)
         ORDER BY g.id, a.id FOR SHARE OF g, a
     ) locked;
-    IF v_assignments IS NULL THEN
+    IF v_assignments IS NULL OR v_restricted THEN
       RAISE EXCEPTION 'Wipe authority required' USING ERRCODE='42501';
     END IF;
   ELSIF p_device_id IS NOT NULL AND p_device_id IS DISTINCT FROM
@@ -253,21 +274,24 @@ BEGIN
   PERFORM 1 FROM public.users u WHERE u.id IN (v_actor, v_owner)
     ORDER BY u.id FOR NO KEY UPDATE;
   PERFORM 1 FROM public.mailboxes m
-    JOIN public.users u ON u.id = m.user_id AND u.enabled AND u.domain_id = m.domain_id
+    JOIN public.users u ON u.id = m.user_id AND (p_admin OR u.enabled) AND u.domain_id = m.domain_id
     JOIN public.users actor ON actor.id = v_actor AND actor.enabled AND actor.domain_id = m.domain_id
-    WHERE m.id = p_mailbox_id AND m.enabled AND m.user_id = v_owner AND m.domain_id = v_tenant
+    WHERE m.id = p_mailbox_id AND (p_admin OR m.enabled) AND m.user_id = v_owner AND m.domain_id = v_tenant
     FOR UPDATE OF m;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
   END IF;
-  PERFORM 1 FROM public.mailbox_lifecycle l WHERE l.mailbox_id = p_mailbox_id FOR SHARE;
-  IF public.mailbox_lifecycle_access_allowed(p_mailbox_id) IS DISTINCT FROM true THEN
+  -- Suspension preserves the owner binding needed for an administrative wipe.
+  PERFORM 1 FROM public.mailbox_lifecycle l WHERE l.mailbox_id = p_mailbox_id
+    AND (NOT p_admin OR (l.binding_state = 'bound' AND l.bound_user_id = v_owner)) FOR SHARE;
+  IF (p_admin AND NOT FOUND)
+     OR (NOT p_admin AND public.mailbox_lifecycle_access_allowed(p_mailbox_id) IS DISTINCT FROM true) THEN
     RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
   END IF;
   IF p_device_id IS NOT NULL THEN
     PERFORM 1 FROM public.devices d WHERE d.id = p_device_id AND d.user_id = v_owner
-      AND (p_admin OR (d.revoked_at IS NULL AND d.enroll_state IN ('enrolled','approved')
-                       AND NOT d.wipe_requested))
+      AND (p_admin OR p_ack_wipe OR (d.revoked_at IS NULL AND d.enroll_state IN ('enrolled','approved')
+                                     AND NOT d.wipe_requested))
       FOR SHARE;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'Device access denied' USING ERRCODE='42501';
@@ -276,14 +300,19 @@ BEGIN
       WHERE e.tenant_id = v_tenant AND e.user_id = v_owner AND e.mailbox_id = p_mailbox_id
         AND e.device_id = p_device_id FOR UPDATE;
   END IF;
-  IF p_admin AND NOT EXISTS (
-    SELECT 1 FROM public.admin_role_assignments a
-      WHERE a.user_id = v_actor AND a.id = ANY(v_assignments)
+  IF p_admin THEN
+    -- A locked grant can expire while waiting. Check the entire active set
+    -- again so a newly active restriction also vetoes the original grant.
+    SELECT bool_or(a.id = ANY(v_assignments)), bool_or(coalesce(a.domain_override, g.domain_scope) IS NOT NULL)
+      INTO v_authorized, v_restricted
+      FROM public.admin_role_assignments a JOIN public.admin_role_groups g ON g.id = a.role_group_id
+      WHERE a.user_id = v_actor
         AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
         AND public.admin_assignment_active(a.eligible,
-          CASE WHEN a.activated_until > clock_timestamp() THEN a.activated_until END)
-  ) THEN
-    RAISE EXCEPTION 'Wipe authority required' USING ERRCODE='42501';
+          CASE WHEN a.activated_until > clock_timestamp() THEN a.activated_until END);
+    IF v_authorized IS DISTINCT FROM true OR v_restricted THEN
+      RAISE EXCEPTION 'Wipe authority required' USING ERRCODE='42501';
+    END IF;
   END IF;
   RETURN v_owner;
 END;
@@ -409,7 +438,8 @@ BEGIN
     RAISE EXCEPTION 'Invalid EAS operation' USING ERRCODE='BZ040', HINT='{"type":"invalidArguments"}';
   END IF;
   v_owner := public.ex13_lock_mailbox(p_mailbox_id,p_device_id,
-                                      p_operation IN ('request_wipe','execute_wipe'));
+                                      p_operation IN ('request_wipe','execute_wipe'),
+                                      p_operation = 'ack_wipe');
   SELECT e.* INTO v_row FROM public.eas_device_partnerships e
     WHERE e.tenant_id = v_tenant AND e.mailbox_id = p_mailbox_id
       AND e.user_id = v_owner AND e.device_id = p_device_id FOR UPDATE;
@@ -450,15 +480,15 @@ BEGIN
     ELSIF p_operation = 'request_wipe' AND v_row.wipe_state = 'none' THEN
       v_row.wipe_state := 'pending';
       v_row.policy_status := 'revoked';
-      v_row.revoked_at := v_now;
-      v_row.wipe_requested_at := v_now;
+      v_row.revoked_at := coalesce(v_row.revoked_at, v_now);
+      v_row.wipe_requested_at := greatest(v_now, v_row.revoked_at);
       v_row.wipe_requested_by := v_actor;
     ELSIF p_operation = 'ack_wipe' AND v_row.wipe_state = 'pending' THEN
       v_row.wipe_state := 'acknowledged';
-      v_row.wipe_acked_at := v_now;
+      v_row.wipe_acked_at := greatest(v_now, v_row.wipe_requested_at);
     ELSIF p_operation = 'execute_wipe' AND v_row.wipe_state = 'acknowledged' THEN
       v_row.wipe_state := 'executed';
-      v_row.wipe_executed_at := v_now;
+      v_row.wipe_executed_at := greatest(v_now, v_row.wipe_acked_at);
     ELSE
       RAISE EXCEPTION 'Invalid wipe transition' USING ERRCODE='42501';
     END IF;
@@ -482,11 +512,13 @@ BEGIN
 END;
 $$;
 
-ALTER FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean) OWNER TO setjoin_worker;
+ALTER FUNCTION public.eas_mailbox_owner_guard() OWNER TO setjoin_worker;
+ALTER FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) OWNER TO setjoin_worker;
 ALTER FUNCTION public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.eas_partnership_apply(bigint,bigint,text,bigint,bigint) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean) FROM PUBLIC, setjoin_app;
+REVOKE ALL ON FUNCTION public.eas_mailbox_owner_guard() FROM PUBLIC, setjoin_app;
+REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea),
   public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea),
   public.eas_partnership_apply(bigint,bigint,text,bigint,bigint) FROM PUBLIC;
@@ -495,6 +527,10 @@ GRANT EXECUTE ON FUNCTION public.mapi_ics_advance(bigint,text,uuid,bigint,bigint
   public.eas_partnership_apply(bigint,bigint,text,bigint,bigint) TO setjoin_app;
 
 REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+
+CREATE TRIGGER trg_eas_mailbox_owner_guard
+  BEFORE INSERT OR UPDATE OF mailbox_id, tenant_id, user_id ON public.eas_device_partnerships
+  FOR EACH ROW EXECUTE FUNCTION public.eas_mailbox_owner_guard();
 
 DO $postcondition$
 DECLARE
@@ -536,7 +572,7 @@ BEGIN
     SELECT 1 FROM (VALUES
       ('public.mapi_ics_watermarks'::regclass,'ics_mailbox_tenant','public.mailboxes'::regclass,'2 1','1 3'),
       ('public.mapi_ics_conflicts'::regclass,'ics_conflict_stream','public.mapi_ics_watermarks'::regclass,'1 2 3','1 2 4'),
-      ('public.eas_device_partnerships'::regclass,'eas_mailbox_owner','public.mailboxes'::regclass,'2 1 3','1 3 2'),
+      ('public.eas_device_partnerships'::regclass,'eas_mailbox_owner','public.mailboxes'::regclass,'2 1','1 3'),
       ('public.eas_device_partnerships'::regclass,'eas_user_tenant','public.users'::regclass,'3 1','1 3'),
       ('public.eas_device_partnerships'::regclass,'eas_device_owner','public.devices'::regclass,'4 3','1 2'),
       ('public.eas_device_partnerships'::regclass,'eas_requester_tenant','public.users'::regclass,'10 1','1 3')
@@ -546,19 +582,46 @@ BEGIN
         AND c.conname = expected.con AND c.contype = 'f' AND c.convalidated
         AND c.confrelid = expected.parent AND c.conkey = string_to_array(expected.cols,' ')::smallint[]
         AND c.confkey = string_to_array(expected.refs,' ')::smallint[]
+        AND (expected.con <> 'eas_mailbox_owner' OR c.confdeltype = 'c')
     )
   ) THEN
     RAISE EXCEPTION 'V027 invalid composite references';
   END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = 'public.eas_device_partnerships'::regclass
+      AND t.tgname = 'trg_eas_mailbox_owner_guard' AND t.tgenabled = 'O' AND NOT t.tgisinternal
+      AND t.tgfoid = 'public.eas_mailbox_owner_guard()'::regprocedure
+      AND t.tgtype = 23 AND t.tgattr::text = '2 1 3' AND t.tgqual IS NULL
+  ) THEN
+    RAISE EXCEPTION 'V027 requires EAS owner checks before insert and binding updates';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM (VALUES
+      ('public.eas_device_mailbox_idx'::regclass,'2 1'),
+      ('public.eas_device_requester_idx'::regclass,'10 1')
+    ) AS expected(idx,cols)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_index i
+      JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+      JOIN pg_catalog.pg_am am ON am.oid = c.relam
+      WHERE i.indrelid = 'public.eas_device_partnerships'::regclass AND i.indexrelid = expected.idx
+        AND i.indisvalid AND i.indisready AND i.indpred IS NULL AND am.amname = 'btree'
+        AND i.indnkeyatts = 2 AND i.indkey::text = expected.cols
+    )
+  ) THEN
+    RAISE EXCEPTION 'V027 requires full EAS mailbox and requester indexes';
+  END IF;
   FOR v_fn IN SELECT * FROM (VALUES
-    ('public.ex13_lock_mailbox(bigint,bigint,boolean)'::regprocedure, false),
-    ('public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea)'::regprocedure, true),
-    ('public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea)'::regprocedure, true),
-    ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)'::regprocedure, true)
-  ) AS expected(fn,app_entry) LOOP
+    ('public.eas_mailbox_owner_guard()'::regprocedure, false, true),
+    ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)'::regprocedure, false, false),
+    ('public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea)'::regprocedure, true, true),
+    ('public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea)'::regprocedure, true, true),
+    ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)'::regprocedure, true, true)
+  ) AS expected(fn,app_entry,security_definer) LOOP
     IF NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_proc p
-      WHERE p.oid = v_fn.fn AND p.prosecdef = v_fn.app_entry AND p.proowner = 'setjoin_worker'::regrole
+      WHERE p.oid = v_fn.fn AND p.prosecdef = v_fn.security_definer AND p.proowner = 'setjoin_worker'::regrole
         AND cardinality(p.proconfig) = CASE WHEN v_fn.app_entry THEN 2 ELSE 1 END
         AND 'search_path=pg_catalog, public, pg_temp' = ANY(p.proconfig)
         AND (NOT v_fn.app_entry OR EXISTS (SELECT 1 FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc'))
