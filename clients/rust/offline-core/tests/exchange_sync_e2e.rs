@@ -158,6 +158,111 @@ fn identical_checkpoints_cannot_be_replayed_across_tenants_mailboxes_or_accounts
     Ok(())
 }
 
+#[test]
+fn ics3_server_receipts_advance_only_the_reviewed_stream_across_restart() -> Test {
+    // Pin the two SyncState::checkpoint vectors from http-wire's
+    // trusted_restart_preserves_sparse_floor_before_checking_echoes.
+    // Two replicas, a CN hole on A and a confirmed deletion of A:4.
+    // Revision 10 clears B:1's read flag without changing any content.
+    let floor = Watermark::MapiIcs(hex::decode(concat!(
+        "49435333010000000000000007000000000000002a00000000000000",
+        "4900010101010101010101010101010101015200000000000100000000000252",
+        "0000000000050000000000050002020202020202020202020202020202520000",
+        "0000000200000000000300",
+        "3c00010101010101010101010101010101015200000000000100000000000200",
+        "020202020202020202020202020202025200000000000100000000000100",
+        "1e00010101010101010101010101010101015200000000000300000000000400",
+        "1e00020202020202020202020202020202025200000000000100000000000100",
+        "1e00010101010101010101010101010101015200000000000400000000000400",
+        "0900000000000000",
+        "3522ff95"
+    ))?);
+    let next = Watermark::MapiIcs(hex::decode(concat!(
+        "49435333010000000000000007000000000000002a00000000000000",
+        "4900010101010101010101010101010101015200000000000100000000000252",
+        "0000000000050000000000050002020202020202020202020202020202520000",
+        "0000000200000000000300",
+        "3c00010101010101010101010101010101015200000000000100000000000200",
+        "020202020202020202020202020202025200000000000100000000000100",
+        "1e00010101010101010101010101010101015200000000000300000000000400",
+        "0000",
+        "1e00010101010101010101010101010101015200000000000400000000000400",
+        "0a00000000000000",
+        "20e47849"
+    ))?);
+    let scope = Scope {
+        mailbox_id: 7,
+        stream: Stream::MapiIcs {
+            folder_id: 42,
+            configuration_id: 5,
+        },
+        ..inbox()
+    };
+    let dir = tempfile::tempdir()?;
+    let key = rand::random();
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        let store = Store::new(&account, scope.clone())?;
+        let reviewed = store.initialize(floor.clone(), NOW)?;
+        let advance = || Change::Advance(next.clone());
+        for other_scope in [
+            Scope {
+                grant_generation: 4,
+                ..scope.clone()
+            },
+            Scope {
+                stream: Stream::MapiIcs {
+                    folder_id: 42,
+                    configuration_id: 6,
+                },
+                ..scope.clone()
+            },
+        ] {
+            let other = Store::new(&account, other_scope)?;
+            other.initialize(floor.clone(), NOW)?;
+            assert!(matches!(
+                other.apply(&reviewed, advance(), NOW + 1),
+                Err(Error::StaleSnapshot)
+            ));
+            assert_eq!(other.load(NOW + 1)?.watermark(), &floor);
+        }
+        let saved = store.apply(&reviewed, advance(), NOW + 1)?;
+        assert!(matches!(
+            store.apply(&reviewed, advance(), NOW + 2),
+            Err(Error::StaleSnapshot)
+        ));
+        let replacement = session(&core, "22")?;
+        assert!(matches!(
+            store.apply(&saved, advance(), NOW + 2),
+            Err(Error::Access(A01AccessState::Locked))
+        ));
+        let other = Store::new(&replacement, scope.clone())?;
+        assert!(matches!(other.load(NOW + 2), Err(Error::ResetRequired)));
+        other.initialize(floor.clone(), NOW)?;
+        assert!(matches!(
+            other.apply(&reviewed, advance(), NOW + 2),
+            Err(Error::StaleSnapshot)
+        ));
+        assert_eq!(other.load(NOW + 2)?.watermark(), &floor);
+    }
+    let core = open(&dir, key)?;
+    let account = session(&core, "11")?;
+    let store = Store::new(&account, scope)?;
+    let saved = store.load(NOW + 3)?;
+    assert_eq!(saved.watermark(), &next);
+    for stale in [floor, next.clone()] {
+        assert!(matches!(
+            store.apply(&saved, Change::Advance(stale), NOW + 3),
+            Err(Error::NonMonotonic)
+        ));
+    }
+    let unchanged = store.load(NOW + 3)?;
+    assert_eq!(unchanged.watermark(), &next);
+    assert_eq!(unchanged.updated_at_ms(), NOW + 1);
+    Ok(())
+}
+
 fn assert_edit_isolation(queue: &mut EditQueue, remote: Snapshot) {
     let owner = remote.scope;
     for foreign in [
