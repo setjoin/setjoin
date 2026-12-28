@@ -1,0 +1,281 @@
+//! V031 accounting commands in a single authenticated CompanyTx.
+//! PostgreSQL owns membership, field constraints, balancing, fiscal locks and audit.
+#![forbid(unsafe_code)]
+
+use crate::{
+    AppPool, CommandOutcome, Param, ReadWrite, Row, StatementFailure, ToSql, Type, UserTx,
+    VerifiedUser,
+};
+use setjoin_contracts::{command::CommandEnvelope, erp_contracts::CompanyTxScope};
+use std::{error::Error, fmt::Write, time::Instant};
+use tokio_postgres::types::{private::BytesMut, to_sql_checked, Format, FromSqlOwned, IsNull};
+
+pub struct Party<'a> {
+    pub code: &'a str,
+    pub legal_name: &'a str,
+    pub tax_id: Option<&'a str>,
+    pub is_customer: bool,
+    pub is_vendor: bool,
+    pub currency_code: &'a str,
+}
+
+/// Minor units are exact signed bigints. V031 requires one positive side per line.
+#[derive(Clone, Copy, Debug)]
+pub struct JournalLine {
+    pub account_id: i64,
+    pub party_id: Option<i64>,
+    pub debit_minor: i64,
+    pub credit_minor: i64,
+}
+
+/// The callback receives this handle only after PostgreSQL accepts the company binding.
+pub struct AccountingTx<'a> {
+    tx: &'a mut UserTx<ReadWrite>,
+    scope: CompanyTxScope,
+}
+
+impl AppPool {
+    /// Use trusted session/store scope. Propagate the command's terminal outcome,
+    /// including an unknown commit, without retrying an accounting mutation.
+    pub async fn run_erp_v031<C, T, F>(
+        &self,
+        envelope: &CommandEnvelope<C>,
+        principal: &VerifiedUser,
+        scope: CompanyTxScope,
+        deadline: Instant,
+        body: F,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        F: AsyncFnOnce(&mut AccountingTx<'_>) -> Result<T, StatementFailure>,
+    {
+        self.run_user_write(envelope, principal, deadline, async move |tx| {
+            if scope.actor != tx.actor() {
+                return Err(StatementFailure::refused("ERP actor mismatch"));
+            }
+            let mut accounting = AccountingTx { tx, scope };
+            let roles: Vec<String> = accounting
+                .scalar("SELECT public.erp_company_tx_enter($1, $2)", &[])
+                .await?;
+            if roles.is_empty() {
+                return Err(StatementFailure::refused("missing ERP membership"));
+            }
+            body(&mut accounting).await
+        })
+        .await
+    }
+}
+
+impl AccountingTx<'_> {
+    // Entry and every reducer receive exactly the same first two parameters.
+    async fn call(
+        &mut self,
+        sql: &'static str,
+        args: &[Param<'_>],
+    ) -> Result<Row, StatementFailure> {
+        let tenant = self.scope.tenant_id.get();
+        let company = self.scope.company_id.get();
+        let mut params: Vec<Param<'_>> = vec![(&tenant, Type::INT8), (&company, Type::INT8)];
+        params.extend_from_slice(args);
+        let mut rows = self.tx.query(sql, &params).await?;
+        match rows.pop() {
+            Some(row) if rows.is_empty() && row.len() == 1 => Ok(row),
+            _ => Err(StatementFailure::refused("expected one ERP reducer result")),
+        }
+    }
+
+    async fn scalar<T: FromSqlOwned>(
+        &mut self,
+        sql: &'static str,
+        args: &[Param<'_>],
+    ) -> Result<T, StatementFailure> {
+        self.call(sql, args)
+            .await?
+            .try_get(0)
+            .map_err(|e| StatementFailure::from_db(&e))
+    }
+
+    pub async fn erp_account_create(
+        &mut self,
+        code: &str,
+        name: &str,
+        account_type: &str,
+    ) -> Result<i64, StatementFailure> {
+        self.scalar(
+            "SELECT public.erp_account_create($1, $2, $3, $4, $5)",
+            &[
+                (&code, Type::TEXT),
+                (&name, Type::TEXT),
+                (&account_type, Type::TEXT),
+            ],
+        )
+        .await
+    }
+
+    pub async fn erp_journal_create(
+        &mut self,
+        code: &str,
+        name: &str,
+        journal_kind: &str,
+    ) -> Result<i64, StatementFailure> {
+        self.scalar(
+            "SELECT public.erp_journal_create($1, $2, $3, $4, $5)",
+            &[
+                (&code, Type::TEXT),
+                (&name, Type::TEXT),
+                (&journal_kind, Type::TEXT),
+            ],
+        )
+        .await
+    }
+
+    pub async fn erp_party_create(&mut self, party: Party<'_>) -> Result<i64, StatementFailure> {
+        self.scalar(
+            "SELECT public.erp_party_create($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[
+                (&party.code, Type::TEXT),
+                (&party.legal_name, Type::TEXT),
+                (&party.tax_id, Type::TEXT),
+                (&party.is_customer, Type::BOOL),
+                (&party.is_vendor, Type::BOOL),
+                (&party.currency_code, Type::TEXT),
+            ],
+        )
+        .await
+    }
+
+    pub async fn erp_sequence_next(
+        &mut self,
+        series_key: &str,
+    ) -> Result<String, StatementFailure> {
+        self.scalar(
+            "SELECT public.erp_sequence_next($1, $2, $3)",
+            &[(&series_key, Type::TEXT)],
+        )
+        .await
+    }
+
+    pub async fn erp_fiscal_period_transition(
+        &mut self,
+        period_id: i64,
+        state: &str,
+        reason: Option<&str>,
+    ) -> Result<(), StatementFailure> {
+        let row = self
+            .call(
+                "SELECT public.erp_fiscal_period_transition($1, $2, $3, $4, $5)",
+                &[
+                    (&period_id, Type::INT8),
+                    (&state, Type::TEXT),
+                    (&reason, Type::TEXT),
+                ],
+            )
+            .await?;
+        if row.columns()[0].type_() != &Type::VOID {
+            return Err(StatementFailure::refused("expected void fiscal transition"));
+        }
+        Ok(())
+    }
+
+    /// Supply the posting date as YYYY-MM-DD, with no time or zone.
+    pub async fn erp_journal_entry_post(
+        &mut self,
+        journal_id: i64,
+        period_id: i64,
+        posting_date: &str,
+        currency_code: &str,
+        lines: &[JournalLine],
+    ) -> Result<i64, StatementFailure> {
+        self.scalar(
+            "SELECT public.erp_journal_entry_post($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                (&journal_id, Type::INT8),
+                (&period_id, Type::INT8),
+                (&PostingDate(posting_date), Type::DATE),
+                (&currency_code, Type::TEXT),
+                (&JournalLines(lines), Type::JSONB),
+            ],
+        )
+        .await
+    }
+
+    /// V031 derives the journal, currency and mirrored lines from the original.
+    pub async fn erp_journal_entry_reverse(
+        &mut self,
+        entry_id: i64,
+        period_id: i64,
+        posting_date: &str,
+    ) -> Result<i64, StatementFailure> {
+        self.scalar(
+            "SELECT public.erp_journal_entry_reverse($1, $2, $3, $4, $5)",
+            &[
+                (&entry_id, Type::INT8),
+                (&period_id, Type::INT8),
+                (&PostingDate(posting_date), Type::DATE),
+            ],
+        )
+        .await
+    }
+}
+
+// Use the date OID with PostgreSQL's text input format. Restrict the spelling
+// to ISO dates so relative dates and infinities cannot enter a posting.
+#[derive(Debug)]
+struct PostingDate<'a>(&'a str);
+
+impl ToSql for PostingDate<'_> {
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::DATE
+    }
+
+    fn encode_format(&self, _: &Type) -> Format {
+        Format::Text
+    }
+
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if self.0.len() != 10
+            || !self.0.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+        {
+            return Err("expected YYYY-MM-DD".into());
+        }
+        out.extend_from_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    to_sql_checked!();
+}
+
+#[derive(Debug)]
+struct JournalLines<'a>(&'a [JournalLine]);
+
+impl ToSql for JournalLines<'_> {
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSONB
+    }
+
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        // JSONB wire version 1 followed by UTF-8 JSON. Only integers are
+        // interpolated, so no string escaping or floating point is involved.
+        out.extend_from_slice(&[1, b'[']);
+        for (index, line) in self.0.iter().enumerate() {
+            if index != 0 {
+                out.write_char(',')?;
+            }
+            write!(
+                out,
+                r#"{{"account_id":{},"debit_minor":{},"credit_minor":{}"#,
+                line.account_id, line.debit_minor, line.credit_minor
+            )?;
+            if let Some(party) = line.party_id {
+                write!(out, r#","party_id":{party}"#)?;
+            }
+            out.write_char('}')?;
+        }
+        out.write_char(']')?;
+        Ok(IsNull::No)
+    }
+
+    to_sql_checked!();
+}
