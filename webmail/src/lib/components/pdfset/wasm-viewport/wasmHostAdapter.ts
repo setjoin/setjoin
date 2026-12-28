@@ -26,6 +26,9 @@ export interface WasmRenderContext {
 	readonly integrity: string;
 	readonly tile: Tile;
 	readonly memory: WebAssembly.Memory;
+	/** Persists across renders. Terminate the worker and release memory on abort. */
+	readonly channelSignal: AbortSignal;
+	/** Cancellation of this render only. */
 	readonly signal: AbortSignal;
 }
 
@@ -46,7 +49,7 @@ function zeroEgress(policy: string | undefined): boolean {
 
 /**
  * Offline qualification only. The trusted dispatcher must bind this memory as
- * the module's sole linear memory and terminate the isolated worker on abort.
+ * the module's sole linear memory and listen for channelSignal until close.
  * Close on grant, version or policy changes. No worker or asset is loaded here.
  */
 export function createWasmHostAdapter(options: WasmHostOptions = { enabled: false }) {
@@ -65,18 +68,24 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	if (initial > memoryPages) throw new Error('OutOfMemory');
 	// Only shared memory can cross the worker boundary while the host observes
 	// its growth. Browser qualification therefore needs cross-origin isolation.
-	const memory = new WebAssembly.Memory({ initial, maximum: memoryPages, shared: true });
-	const assets = { wasmPath, integrity, admission, tile: size, memory } as const;
-	let closed = false;
+	let channelMemory: WebAssembly.Memory | undefined = new WebAssembly.Memory({
+		initial, maximum: memoryPages, shared: true
+	});
+	const channel = new AbortController();
+	const assets = { wasmPath, integrity, admission, tile: size, channelSignal: channel.signal } as const;
 	let abortRender: ((error: Error) => void) | undefined;
 
 	function close(reason: 'Cancelled' | 'Timeout') {
-		closed = true;
-		abortRender?.(new Error(reason));
+		if (!channelMemory) return;
+		channelMemory = undefined;
+		const error = new Error(reason);
+		channel.abort(error);
+		abortRender?.(error);
 	}
 
 	async function render(input: Render, extent: Point, dispatch: (job: WasmRenderContext) => Promise<unknown>) {
-		if (closed) throw new Error('Closed');
+		const memory = channelMemory;
+		if (!memory) throw new Error('Closed');
 		if (abortRender) throw new Error('Busy');
 		const request = Object.freeze(bridge.begin(input, extent));
 		const controller = new AbortController();
@@ -90,7 +99,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 					reject(error);
 					controller.abort(error);
 				};
-				dispatch({ ...assets, request, signal }).then(resolve, reject);
+				dispatch({ ...assets, memory, request, signal }).then(resolve, reject);
 			}).then(reply => ({ reply }), (error: unknown) => ({ error }));
 			// A busy event loop can deliver a reply or failure before an overdue timer.
 			const elapsedMs = Math.floor(performance.now() - start);
@@ -110,7 +119,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	}
 
 	function validate(message: unknown, serverAudit?: CopyAudit) {
-		if (closed) throw new Error('Closed');
+		if (!channelMemory) throw new Error('Closed');
 		bridge.validate(message, serverAudit);
 	}
 

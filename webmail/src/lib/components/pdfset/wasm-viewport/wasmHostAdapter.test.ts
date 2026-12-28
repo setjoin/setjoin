@@ -127,6 +127,28 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(job.signal.aborted).toBe(false);
 	});
 
+	it('notifies a persistent dispatcher once when closed after completed renders', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		const terminate = vi.fn();
+		await host.render(input, extent, dispatch);
+		const [first] = dispatch.mock.calls[0];
+		first.channelSignal.addEventListener('abort', terminate);
+		await host.render(input, extent, dispatch);
+		const [second] = dispatch.mock.calls[1];
+		expect(second.channelSignal).toBe(first.channelSignal);
+		expect(second.channelSignal.aborted).toBe(false);
+		expect(second.signal).not.toBe(first.signal);
+
+		host.close();
+		host.close();
+		expect(terminate).toHaveBeenCalledTimes(1);
+		expect(first.channelSignal.aborted).toBe(true);
+		expect(first.channelSignal.reason).toEqual(new Error('Cancelled'));
+		expect(first.signal.aborted).toBe(false);
+		expect(second.signal.aborted).toBe(false);
+	});
+
 	it('aborts at the original deadline and discards a non-cooperative late reply', async () => {
 		const budget = { ...options.budget };
 		const host = createWasmHostAdapter({ ...options, budget });
@@ -142,6 +164,8 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(job.signal.aborted).toBe(false);
 		vi.advanceTimersByTime(1);
 		expect(job.signal.aborted).toBe(true);
+		expect(job.channelSignal.aborted).toBe(true);
+		expect(job.channelSignal.reason).toBe(job.signal.reason);
 		await expect(result).rejects.toThrow('Timeout');
 		complete(await success(job));
 		await Promise.resolve();
