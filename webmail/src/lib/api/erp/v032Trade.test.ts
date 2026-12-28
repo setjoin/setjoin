@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { httpRequest, problemFromResponse } from '$lib/http';
+import { httpRequest, ProblemError } from '$lib/http';
 import {
 	createV032TradeClient,
 	TradeError,
@@ -65,7 +65,7 @@ function expectPost(reducer: keyof V032TradeRoutes, payload: object) {
 		body: JSON.stringify(payload),
 		signal: options.signal,
 		stillCurrent: options.stillCurrent,
-		onError: problemFromResponse
+		onError: expect.any(Function)
 	});
 }
 
@@ -248,6 +248,33 @@ describe('V032 command results and failures', () => {
 		expect(response.bodyUsed).toBe(false);
 	});
 
+	it('discards a 409 without reading its body after a company switch', async () => {
+		let companyId = scope.companyId;
+		const response = Response.json({ code: 'BZ041' }, { status: 409 });
+		send.mockImplementationOnce(async (_, opts) => {
+			if (!opts?.onError) throw new Error('Missing error handler');
+			companyId = maxId;
+			throw await opts.onError(response);
+		});
+		await expect(trade.warehouseCreate(warehouse, {
+			...options, stillCurrent: () => companyId === warehouse.companyId
+		})).rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('discards a JSON parse failure when access is revoked while reading the body', async () => {
+		let active = true;
+		const response = new Response('{');
+		const read = response.json.bind(response);
+		vi.spyOn(response, 'json').mockImplementationOnce(() => {
+			active = false;
+			return read();
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(trade.productCreate(product, { ...options, stillCurrent: () => active }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+	});
+
 	it('withholds a successful ID when access is revoked while reading the body', async () => {
 		let active = true;
 		const response = Response.json('3');
@@ -292,15 +319,21 @@ describe('V032 command results and failures', () => {
 	});
 
 	it('exposes only validated problem fields and retains the transport cause without replay', async () => {
-		const cause = await problemFromResponse(Response.json({
+		const response = Response.json({
 			status: 400, code: 'BZ041', retryable: false, detail: 'Bill mismatch', trace: 'private trace'
-		}, { status: 409 }));
-		send.mockRejectedValueOnce(cause);
+		}, { status: 409 });
+		let cause: unknown;
+		send.mockImplementationOnce(async (_, opts) => {
+			if (!opts?.onError) throw new Error('Missing error handler');
+			cause = await opts.onError(response);
+			throw cause;
+		});
 		const error = await trade.vendorBillThreeWayMatch({
 			...scope, poId: '5', invoiceNumber: 'INV-01', partyId: '9', currencyCode: 'CNY',
 			totalMinor: 51, qtyMilli: 1000
 		}, options).catch((failure: unknown) => failure);
 		expect(error).toBeInstanceOf(TradeError);
+		expect(cause).toBeInstanceOf(ProblemError);
 		expect((error as TradeError).cause).toBe(cause);
 		expect((error as TradeError).problem).toStrictEqual({ status: 409, code: 'BZ041', retryable: false });
 		expect(JSON.stringify(error)).not.toContain('private trace');

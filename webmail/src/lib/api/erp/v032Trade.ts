@@ -155,8 +155,13 @@ export function createV032TradeClient(routes: V032TradeRoutes) {
 			try {
 				requireCurrent();
 				const response = await httpRequest(path, {
-					method: 'POST', headers, body, cache: 'no-store', onError: problemFromResponse,
-					signal, stillCurrent
+					method: 'POST', headers, body, cache: 'no-store', signal, stillCurrent,
+					onError: async res => {
+						requireCurrent();
+						const problem = await problemFromResponse(res);
+						requireCurrent();
+						return problem;
+					}
 				});
 				requireCurrent();
 				if (response.status === 204) return decode(null);
@@ -165,6 +170,7 @@ export function createV032TradeClient(routes: V032TradeRoutes) {
 				return decode(result);
 			} catch (cause) {
 				if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+				requireCurrent();
 				throw new TradeError(cause);
 			}
 		};
