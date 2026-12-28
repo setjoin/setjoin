@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
 use setjoin_spreadsheet::{
-    AppliedCfRule, CellAddr, CellValue, CfOperator, CfRuleKind, CfStyle, ConditionalFormatRule,
-    DataValidationRule, DefinedName, ExcelDate, Rgb, ScopedDefinedName, TotalsRowFunction,
-    ValidationErrorStyle, ValidationOperator, ValidationResult, ValidationType, Workbook,
+    AppliedCfRule, CalcMode, CellAddr, CellValue, CfOperator, CfRuleKind, CfStyle,
+    ConditionalFormatRule, DataValidationRule, DefinedName, ExcelDate, Result, Rgb,
+    ScopedDefinedName, TotalsRowFunction, ValidationErrorStyle, ValidationOperator,
+    ValidationResult, ValidationType, Workbook,
 };
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -222,6 +223,141 @@ fn structured_table_expansion_recalculation_and_xlsx_round_trip() {
 }
 
 #[test]
+fn insert_rows_fills_only_new_calculated_cells_and_recalculates_totals() -> Result<()> {
+    for (at, mode) in [
+        (2, Some(CalcMode::Manual)),
+        (3, None),
+        (4, Some(CalcMode::Automatic)),
+        (3, Some(CalcMode::AutomaticExceptTables)),
+    ] {
+        let mut book = build_sales_workbook();
+        // Exceptions to the column template must move unchanged with their rows.
+        book.set_formula(0, a1("D2"), "B2*5")?;
+        book.set_cell_value(0, a1("D3"), CellValue::Number(77.0))?;
+        // A second table has no totals row, and uses mixed and qualified A1 references.
+        book.set_cell_value(0, a1("G1"), CellValue::Number(1.0))?;
+        book.set_cell_value(0, a1("J3"), CellValue::Number(6.0))?;
+        book.set_cell_value(1, a1("B1"), CellValue::Number(2.0))?;
+        book.add_table(0, "Rates", a1("G1"), a1("H3"), 1, 0, true)?;
+        book.set_table_calculated_column_formula("Rates", "Column2", "$G2+G$1+Summary!$B$1+$J$3")?;
+        book.recalculate()?;
+        if let Some(mode) = mode {
+            book.set_calc_mode(mode)?;
+        }
+        book.insert_rows(0, at, 2)?;
+        assert_eq!(
+            book.tables()[0].auto_filter_string().as_deref(),
+            Some("A1:D5")
+        );
+        assert_eq!(book.tables()[0].totals_row(), Some(6));
+        assert_eq!(book.tables()[1].ref_string(), "G1:H5");
+        let second = if at <= 3 { 5 } else { 3 };
+        for row in at..at + 2 {
+            let amount = CellAddr::new(row, 4)?;
+            assert_eq!(
+                book.cell(0, amount).and_then(|c| c.formula.as_deref()),
+                Some("[@Qty]*[@Price]")
+            );
+            assert_eq!(
+                book.cell(0, CellAddr::new(row, 8)?)
+                    .and_then(|c| c.formula.as_ref()),
+                Some(&format!("$G{row}+G$1+Summary!$B$1+$J${second}"))
+            );
+            assert!(book.cell(0, CellAddr::new(row, 2)?).is_none());
+            if mode == Some(CalcMode::Manual) {
+                assert!(book.is_stale(0, amount));
+                assert_eq!(book.cell(0, amount).and_then(|c| c.cached.as_ref()), None);
+            }
+            let qty = f64::from(row - at + 2);
+            for (column, value) in [(2, qty), (3, 4.0), (7, qty)] {
+                book.set_cell_value(0, CellAddr::new(row, column)?, CellValue::Number(value))?;
+            }
+        }
+        if !book.calculates_on_edit() {
+            book.recalculate_incremental()?;
+        }
+        let first = if at == 2 { 4 } else { 2 };
+        assert_eq!(
+            book.cell(0, CellAddr::new(first, 4)?)
+                .and_then(|c| c.formula.as_ref()),
+            Some(&format!("B{first}*5"))
+        );
+        assert_eq!(
+            book.effective_value(0, CellAddr::new(second, 4)?),
+            Some(&CellValue::Number(77.0))
+        );
+        assert_eq!(
+            book.effective_value(0, a1("A6")),
+            Some(&CellValue::Text("Total".into()))
+        );
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        reopened.recalculate()?;
+        for checked in [&book, &reopened] {
+            for (sheet, cell) in [(0, "D6"), (1, "A1"), (1, "A4")] {
+                assert_eq!(
+                    checked.effective_value(sheet, a1(cell)),
+                    Some(&CellValue::Number(107.0))
+                );
+            }
+            for row in at..at + 2 {
+                let qty = f64::from(row - at + 2);
+                assert_eq!(
+                    checked.effective_value(0, CellAddr::new(row, 4)?),
+                    Some(&CellValue::Number(qty * 4.0))
+                );
+                assert_eq!(
+                    checked.effective_value(0, CellAddr::new(row, 8)?),
+                    Some(&CellValue::Number(qty + 9.0))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn header_only_tables_fill_after_reopen_while_headerless_tables_move() -> Result<()> {
+    let mut book = Workbook::new();
+    book.add_sheet("Other")?;
+    book.add_table(0, "EmptyLines", a1("A2"), a1("B2"), 1, 0, true)?;
+    book.set_table_calculated_column_formula("EmptyLines", "Column2", "A3*3")?;
+    book.add_table(0, "NoHeader", a1("D3"), a1("E4"), 0, 0, false)?;
+    book.set_table_calculated_column_formula("NoHeader", "Column2", "D3*2")?;
+    book.add_table(1, "Remote", a1("A2"), a1("B4"), 1, 0, false)?;
+    book.set_table_calculated_column_formula("Remote", "Column2", "A3+1")?;
+    book.clear_cell(1, a1("B3"))?;
+
+    let mut book = Workbook::from_bytes(&book.to_bytes()?)?;
+    book.insert_rows(0, 3, 2)?;
+    book.insert_rows(0, 5, 1)?;
+    assert_eq!(
+        book.tables()[0].auto_filter_string().as_deref(),
+        Some("A2:B5")
+    );
+    assert_eq!(book.tables()[1].ref_string(), "D6:E7");
+    assert_eq!(book.tables()[2].ref_string(), "A2:B4");
+    assert!(book.cell(1, a1("B3")).is_none());
+    for row in 3..=5 {
+        assert_eq!(
+            book.cell(0, CellAddr::new(row, 2)?)
+                .and_then(|c| c.formula.as_ref()),
+            Some(&format!("A{row}*3"))
+        );
+        assert!(book.cell(0, CellAddr::new(row, 5)?).is_none());
+    }
+    assert_eq!(
+        book.cell(0, a1("E6")).and_then(|c| c.formula.as_deref()),
+        Some("D6*2")
+    );
+    assert_eq!(book.append_table_row("EmptyLines", &[])?, 6);
+    assert_eq!(
+        book.cell(0, a1("B6")).and_then(|c| c.formula.as_deref()),
+        Some("A6*3")
+    );
+    Ok(())
+}
+
+#[test]
 fn table_without_totals_row_expands_and_grid_edits_maintain_invariants() {
     let mut wb = Workbook::with_sheet_name("Data").expect("wb");
     wb.set_cell_value(0, a1("A1"), CellValue::Text("Name".to_owned()))
@@ -281,6 +417,75 @@ fn table_without_totals_row_expands_and_grid_edits_maintain_invariants() {
         wb.cell(0, a1("D3")).and_then(|c| c.cached.clone()),
         Some(CellValue::Error("#REF!".to_owned()))
     );
+}
+
+#[test]
+fn filter_namespaces_drive_subtotal_after_column_edits_and_reopen() -> Result<()> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const PART: &str = "xl/tables/table1.xml";
+    let mut book = Workbook::new();
+    for (row, amount, status) in [(2, 1.0, "keep"), (3, 2.0, "omit"), (4, 4.0, "keep")] {
+        book.set_cell_value(0, CellAddr::new(row, 1)?, CellValue::Number(amount))?;
+        book.set_cell_value(0, CellAddr::new(row, 2)?, CellValue::Text(status.into()))?;
+    }
+    book.add_table(0, "Orders", a1("A1"), a1("B4"), 1, 0, true)?;
+    book.set_row_hidden(0, 3, true)?;
+    book.set_row_hidden(0, 4, true)?;
+    book.set_formula(0, a1("C1"), "SUBTOTAL(9,A2:A4)")?;
+    book.set_formula(0, a1("C2"), "SUBTOTAL(109,A2:A4)")?;
+    let mut entries = read_zip_entries(&book.to_bytes()?);
+    let table = String::from_utf8(entries[PART].clone()).expect("table XML");
+    for filter in [
+        r#"<autoFilter ref="A1:B4"><filterColumn colId="1"><filters><filter val="keep"/></filters></filterColumn></autoFilter>"#.into(),
+        format!(r#"<autoFilter ref="A1:B4" xmlns:f="{MAIN}"><f:filterColumn colId="1"><filters><f:filter val="keep"/></filters></f:filterColumn></autoFilter>"#),
+        format!(r#"<f:autoFilter ref="A1:B4" xmlns="urn:vendor" xmlns:f="{MAIN}" xmlns:x="{MAIN}"><x:filterColumn colId="1"><f:filters><x:filter val="keep"/></f:filters></x:filterColumn></f:autoFilter>"#),
+    ] {
+        let source = table
+            .replace("<table ", r#"<table xmlns:f="urn:table" "#)
+            .replace(r#"<autoFilter ref="A1:B4"/>"#, &filter);
+        assert!(source.contains(&filter));
+        entries.insert(PART.into(), source.into_bytes());
+        let mut book = Workbook::from_bytes(&write_zip_entries(&entries))?;
+        for (step, status, subtotal, visible) in [
+            (0, "B3", "C1", "C2"),
+            (1, "C3", "D1", "D2"),
+            (2, "B3", "C1", "C2"),
+        ] {
+            if step == 1 {
+                book.insert_columns(0, 2, 1)?;
+            } else if step == 2 {
+                book.delete_columns(0, 2, 1)?;
+            }
+            book = Workbook::from_bytes(&book.to_bytes()?)?;
+            book.recalculate()?;
+            // One hidden row passes the filter. Only the 9 selector counts it.
+            assert_eq!(book.effective_value(0, a1(subtotal)), Some(&CellValue::Number(5.0)));
+            assert_eq!(book.effective_value(0, a1(visible)), Some(&CellValue::Number(1.0)));
+            book.set_cell_value(0, a1(status), CellValue::Text("keep".into()))?;
+            assert_eq!(book.recalculate_incremental()?.recalculated, 1);
+            assert_eq!(book.effective_value(0, a1(subtotal)), Some(&CellValue::Number(7.0)));
+            assert_eq!(book.effective_value(0, a1(visible)), Some(&CellValue::Number(1.0)));
+            book.set_cell_value(0, a1(status), CellValue::Text("omit".into()))?;
+        }
+    }
+    // A foreign rule with the same local name must not act as a filter.
+    let foreign = table.replace(
+        r#"<autoFilter ref="A1:B4"/>"#,
+        r#"<autoFilter ref="A1:B4" xmlns:q="urn:foreign"><filterColumn colId="1"><filters><q:filter val="keep"/></filters></filterColumn></autoFilter>"#,
+    );
+    entries.insert(PART.into(), foreign.into_bytes());
+    let foreign = Workbook::from_bytes(&write_zip_entries(&entries))?;
+    let mut reopened = Workbook::from_bytes(&foreign.to_bytes()?)?;
+    reopened.recalculate()?;
+    assert_eq!(
+        reopened.effective_value(0, a1("C1")),
+        Some(&CellValue::Error("#VALUE!".into()))
+    );
+    assert_eq!(
+        reopened.effective_value(0, a1("C2")),
+        Some(&CellValue::Number(1.0))
+    );
+    Ok(())
 }
 
 #[test]

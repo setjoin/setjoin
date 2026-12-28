@@ -815,6 +815,78 @@ pub(crate) fn parse_a1_range(text: &str, context: &str) -> Result<(CellAddr, Cel
     }
 }
 
+/// The filter container is regenerated on save and omitted from edit and
+/// evaluation wrappers. Keep its bindings on each preserved child, respecting
+/// any prefix the child rebinds and leaving sibling table elements untouched.
+fn auto_filter_children(
+    xml: &str,
+    part: &str,
+    root: Node<'_, '_>,
+    filter: Node<'_, '_>,
+) -> Result<Option<String>> {
+    let mut bindings: Vec<_> = filter
+        .namespaces()
+        .filter_map(|ns| {
+            let prefix = ns.name()?;
+            (root.lookup_namespace_uri(Some(prefix)) != Some(ns.uri()))
+                .then_some((Some(prefix), ns.uri()))
+        })
+        .collect();
+    // The writer and both wrappers use SpreadsheetML as their default.
+    // A prefixed filter can also have a foreign or absent default namespace.
+    let default_ns = filter.lookup_namespace_uri(None).unwrap_or("");
+    if default_ns != MAIN_NS {
+        bindings.push((None, default_ns));
+    }
+    let too_large = || {
+        Error::LimitExceeded(format!(
+            "{part}: autoFilter children exceed {MAX_TABLE_EXTRA_XML_BYTES} bytes"
+        ))
+    };
+    let mut inner = String::new();
+    for sub in filter.children().filter(Node::is_element) {
+        if sub.tag_name().namespace() != Some(MAIN_NS) {
+            return Err(Error::Unsupported(format!(
+                "{part}: unsupported namespace in autoFilter <{}>",
+                sub.tag_name().name()
+            )));
+        }
+        let slice = &xml[sub.range()];
+        if inner.len().saturating_add(slice.len()) > MAX_TABLE_EXTRA_XML_BYTES {
+            return Err(too_large());
+        }
+        if bindings.is_empty() {
+            inner.push_str(slice);
+            continue;
+        }
+        let start = crate::xml::start_tag_slice(slice, 0)
+            .ok_or_else(|| Error::Invalid(format!("{part}: invalid autoFilter child")))?;
+        let rest = &slice[start.len()..];
+        let mut tag = start.to_owned();
+        for &(prefix, uri) in &bindings {
+            if sub.lookup_namespace_uri(prefix).unwrap_or("") != uri {
+                continue;
+            }
+            if uri.len() > MAX_TABLE_EXTRA_XML_BYTES
+                || prefix.is_some_and(|p| p.len() > MAX_TABLE_EXTRA_XML_BYTES)
+            {
+                return Err(too_large());
+            }
+            let name = match prefix {
+                Some(prefix) => format!("xmlns:{prefix}"),
+                None => "xmlns".to_owned(),
+            };
+            tag = crate::xml::set_attr(&tag, &name, uri);
+            if inner.len() + tag.len() + rest.len() > MAX_TABLE_EXTRA_XML_BYTES {
+                return Err(too_large());
+            }
+        }
+        inner.push_str(&tag);
+        inner.push_str(rest);
+    }
+    Ok((!inner.is_empty()).then_some(inner))
+}
+
 /// Parse one `xl/tables/tableN.xml` part strictly.
 pub(crate) fn parse_table_xml(
     xml: &str,
@@ -881,25 +953,7 @@ pub(crate) fn parse_table_xml(
                     Error::Invalid(format!("{part}: autoFilter missing ref attribute"))
                 })?;
                 auto_filter_ref = Some(parse_a1_range(af_ref, part)?);
-                let mut inner = String::new();
-                for sub in child.children().filter(Node::is_element) {
-                    if sub.tag_name().namespace() != Some(MAIN_NS) {
-                        return Err(Error::Unsupported(format!(
-                            "{part}: unsupported namespace in autoFilter <{}>",
-                            sub.tag_name().name()
-                        )));
-                    }
-                    let slice = &xml[sub.range()];
-                    if inner.len().saturating_add(slice.len()) > MAX_TABLE_EXTRA_XML_BYTES {
-                        return Err(Error::LimitExceeded(format!(
-                            "{part}: autoFilter children exceed {MAX_TABLE_EXTRA_XML_BYTES} bytes"
-                        )));
-                    }
-                    inner.push_str(slice);
-                }
-                if !inner.is_empty() {
-                    auto_filter_inner_xml = Some(inner);
-                }
+                auto_filter_inner_xml = auto_filter_children(xml, part, root, child)?;
             }
             "tableColumns" => {
                 if !columns.is_empty() {
@@ -1417,7 +1471,10 @@ pub(crate) fn apply_grid_edit_to_tables(
     Ok(dirty_names)
 }
 
-fn wrap_auto_filter_inner(inner: &str, root_namespaces: &[(String, String)]) -> (String, usize) {
+pub(crate) fn wrap_auto_filter_inner(
+    inner: &str,
+    root_namespaces: &[(String, String)],
+) -> (String, usize) {
     let mut open = format!("<root xmlns=\"{MAIN_NS}\"");
     for (name, uri) in root_namespaces {
         open.push(' ');
@@ -1445,7 +1502,7 @@ fn shift_filter_column_ids_for_insert(
     let doc = parse_xml(&wrapped, "autoFilter children")?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for child in doc.root_element().children().filter(Node::is_element) {
-        if child.tag_name().name() != "filterColumn" {
+        if !child.has_tag_name((MAIN_NS, "filterColumn")) {
             continue;
         }
         if let Some(raw_id) = attr_value(child, "colId") {
@@ -1470,6 +1527,13 @@ fn shift_filter_column_ids_for_insert(
     for (start, end, replacement) in edits.into_iter().rev() {
         out.replace_range(start..end, &replacement);
     }
+    // A wider colId can push an otherwise admissible filter past the
+    // round-trip cap. Reject the edit before publishing such a table.
+    if out.len() > MAX_TABLE_EXTRA_XML_BYTES {
+        return Err(Error::LimitExceeded(format!(
+            "autoFilter children exceed {MAX_TABLE_EXTRA_XML_BYTES} bytes"
+        )));
+    }
     Ok((!out.is_empty()).then_some(out))
 }
 
@@ -1486,7 +1550,7 @@ fn shift_filter_column_ids_for_delete(
     let doc = parse_xml(&wrapped, "autoFilter children")?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for child in doc.root_element().children().filter(Node::is_element) {
-        if child.tag_name().name() != "filterColumn" {
+        if !child.has_tag_name((MAIN_NS, "filterColumn")) {
             continue;
         }
         if let Some(raw_id) = attr_value(child, "colId") {
@@ -1615,6 +1679,143 @@ mod tests {
         assert_eq!(parsed.data_start_row(), Some(2));
         assert_eq!(parsed.data_end_row(), Some(3));
         assert_eq!(parsed.auto_filter_string().as_deref(), Some("A1:C3"));
+    }
+
+    #[test]
+    fn auto_filter_local_namespaces_survive_round_trip_and_column_edits() -> Result<()> {
+        let table = sample_table();
+        let xml = serialize_table_xml(&table)
+            .replace("<table xmlns=", r#"<table xmlns:f="urn:table" xmlns="#)
+            .replace(
+                r#"<autoFilter ref="A1:C3"/>"#,
+                &format!(
+                    r#"<autoFilter ref="A1:C3" xmlns:f="{MAIN_NS}" xmlns:v="{MAIN_NS}">
+                        <f:filterColumn colId="1">
+                            <v:filters><v:filter val="x"/></v:filters>
+                        </f:filterColumn>
+                        <v:filterColumn colId="2" xmlns:f="urn:child"/>
+                    </autoFilter>"#
+                ),
+            );
+        let mut tables = vec![parse_table_xml(&xml, &table.part, 0, &table.rel_id)?];
+        for (edit, ids) in [
+            (None, ["1", "2"]),
+            (
+                Some(GridEdit::InsertColumns { at: 2, count: 1 }),
+                ["2", "3"],
+            ),
+            (
+                Some(GridEdit::DeleteColumns { at: 2, count: 1 }),
+                ["1", "2"],
+            ),
+        ] {
+            if let Some(edit) = edit {
+                apply_grid_edit_to_tables(&mut tables, 0, edit)?;
+            }
+            let saved = serialize_table_xml(&tables[0]);
+            let reopened = parse_table_xml(&saved, &table.part, 0, &table.rel_id)?;
+            assert_eq!(reopened, tables[0]);
+            let doc = parse_xml(&saved, &table.part)?;
+            assert_eq!(
+                doc.root_element().lookup_namespace_uri(Some("f")),
+                Some("urn:table")
+            );
+            let columns: Vec<_> = doc
+                .descendants()
+                .filter(|node| node.has_tag_name((MAIN_NS, "filterColumn")))
+                .collect();
+            assert_eq!(columns.len(), 2);
+            assert_eq!(columns[0].attribute("colId"), Some(ids[0]));
+            assert_eq!(columns[1].attribute("colId"), Some(ids[1]));
+            assert_eq!(
+                columns[1].lookup_namespace_uri(Some("f")),
+                Some("urn:child")
+            );
+            assert!(columns[0].descendants().any(|node| {
+                node.has_tag_name((MAIN_NS, "filter")) && node.attribute("val") == Some("x")
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefixed_filter_preserves_default_and_extension_scopes() -> Result<()> {
+        let table = sample_table();
+        for default in ["", "urn:vendor"] {
+            let xml = serialize_table_xml(&table).replace(
+                r#"<autoFilter ref="A1:C3"/>"#,
+                &format!(
+                    r#"<s:autoFilter xmlns:s="{MAIN_NS}" xmlns="{default}" xmlns:m="urn:ext&amp;v1" ref="A1:C3">
+                        <s:filterColumn colId="1"><s:extLst><s:ext uri="x"><metadata m:id="42"/></s:ext></s:extLst></s:filterColumn>
+                        <s:filterColumn colId="2" xmlns="urn:child"/>
+                    </s:autoFilter>"#
+                ),
+            );
+            let parsed = parse_table_xml(&xml, &table.part, 0, &table.rel_id)?;
+            let saved = serialize_table_xml(&parsed);
+            let doc = parse_xml(&saved, &table.part)?;
+            let metadata = doc
+                .descendants()
+                .find(|n| n.tag_name().name() == "metadata")
+                .expect("extension metadata");
+            assert_eq!(metadata.tag_name().namespace().unwrap_or(""), default);
+            assert_eq!(metadata.attribute(("urn:ext&v1", "id")), Some("42"));
+            let sibling = doc
+                .descendants()
+                .find(|n| n.attribute("colId") == Some("2"))
+                .expect("second filter");
+            assert_eq!(sibling.lookup_namespace_uri(None), Some("urn:child"));
+            assert_eq!(doc.root_element().lookup_namespace_uri(None), Some(MAIN_NS));
+            assert_eq!(
+                parse_table_xml(&saved, &table.part, 0, &table.rel_id)?,
+                parsed
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_filter_namespace_declarations_count_toward_preserved_bytes() {
+        let table = sample_table();
+        let child = r#"<f:filterColumn colId="0"></f:filterColumn>"#;
+        let padding = " ".repeat(MAX_TABLE_EXTRA_XML_BYTES - child.len());
+        let padded = child.replace("><", &format!(">{padding}<"));
+        let xml = serialize_table_xml(&table).replace(
+            r#"<autoFilter ref="A1:C3"/>"#,
+            &format!(r#"<autoFilter ref="A1:C3" xmlns:f="{MAIN_NS}">{padded}</autoFilter>"#),
+        );
+        assert!(matches!(
+            parse_table_xml(&xml, &table.part, 0, &table.rel_id),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn filter_column_id_growth_cannot_exceed_the_reopen_limit() -> Result<()> {
+        let mut tables = vec![sample_table()];
+        apply_grid_edit_to_tables(&mut tables, 0, GridEdit::InsertColumns { at: 2, count: 7 })?;
+        let table = &tables[0];
+        let tag = format!(r#"<f:filterColumn colId="9" xmlns:f="{MAIN_NS}"></f:filterColumn>"#);
+        let padded = tag.replace(
+            "><",
+            &format!(">{}<", " ".repeat(MAX_TABLE_EXTRA_XML_BYTES - tag.len())),
+        );
+        let xml = serialize_table_xml(table).replace(
+            r#"<autoFilter ref="A1:J3"/>"#,
+            &format!(r#"<autoFilter ref="A1:J3">{padded}</autoFilter>"#),
+        );
+        let before = parse_table_xml(&xml, &table.part, 0, &table.rel_id)?;
+        assert_eq!(
+            before.auto_filter_inner_xml.as_ref().map(String::len),
+            Some(MAX_TABLE_EXTRA_XML_BYTES)
+        );
+        let mut edited = vec![before.clone()];
+        assert!(matches!(
+            apply_grid_edit_to_tables(&mut edited, 0, GridEdit::InsertColumns { at: 2, count: 1 }),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert_eq!(edited, [before]);
+        Ok(())
     }
 
     #[test]

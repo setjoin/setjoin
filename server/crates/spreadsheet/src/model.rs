@@ -1104,8 +1104,9 @@ impl Workbook {
         }
     }
 
-    /// Insert `count` empty rows before 1-based row `before_row` of
-    /// `sheet_index`.
+    /// Insert `count` rows before 1-based row `before_row` of `sheet_index`.
+    /// New table body rows inherit calculated columns from the translated
+    /// first-data-row templates. Existing overrides move with their rows.
     ///
     /// Cells and row attributes at or below `before_row` move down; existing
     /// rows keep their attributes. Every formula in the workbook is translated
@@ -1215,7 +1216,7 @@ impl Workbook {
         // Work on a clone (without duplicating undo history) so any refusal
         // leaves the model and undo stacks untouched.
         let mut candidate = self.clone_without_undo();
-        candidate.apply_grid_edit_inner(sheet_index, edit)?;
+        candidate.apply_grid_edit_inner(sheet_index, edit, None)?;
         candidate.after_edit()?;
         let saved_undo = std::mem::take(&mut self.undo);
         *self = candidate;
@@ -1223,7 +1224,12 @@ impl Workbook {
         Ok(())
     }
 
-    fn apply_grid_edit_inner(&mut self, sheet_index: usize, edit: GridEdit) -> Result<()> {
+    fn apply_grid_edit_inner(
+        &mut self,
+        sheet_index: usize,
+        edit: GridEdit,
+        append_target: Option<u32>,
+    ) -> Result<()> {
         let edited_name = match self.sheets.get(sheet_index) {
             Some(sheet) => sheet.name.clone(),
             None => {
@@ -1464,6 +1470,9 @@ impl Workbook {
             let formula_sheet = &sheet_names[table.sheet_index];
             translate_table_formulas(table, formula_sheet, &edited_name, edit)?;
         }
+        if let GridEdit::InsertRows { at, .. } = edit {
+            self.fill_inserted_table_rows(sheet_index, at, edit.end(), append_target)?;
+        }
         // Translate DV/CF rules across all sheets: only the edited sheet updates
         // `sqref` (and expands matching table data bands), while every sheet
         // translates rule formulas referencing the edited sheet.
@@ -1587,6 +1596,85 @@ impl Workbook {
         self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
+        Ok(())
+    }
+
+    /// Use the post-edit bounds and templates, before building the dependency
+    /// graph. An append stages its target separately with the caller's values.
+    fn fill_inserted_table_rows(
+        &mut self,
+        sheet_index: usize,
+        at: u32,
+        end: u32,
+        append_target: Option<u32>,
+    ) -> Result<()> {
+        const ROW_XML_BYTES: usize = r#"<row r=""></row>"#.len();
+        const CELL_XML_BYTES: usize = r#"<c r=""><f></f></c>"#.len();
+        let limits = Limits::default();
+        let too_large =
+            || Error::LimitExceeded("inserted calculated columns exceed worksheet limits".into());
+        let rows = (end - at + 1) as usize;
+        let mut row_bytes = ROW_XML_BYTES + 1;
+        let mut columns = Vec::new();
+        for table in &self.tables {
+            if table.sheet_index != sheet_index || Some(table.id) == append_target {
+                continue;
+            }
+            let (Some(first), Some(last)) = (table.data_start_row(), table.data_end_row()) else {
+                continue;
+            };
+            // A table moves as a unit or absorbs the entire inserted band.
+            if at < first || end > last {
+                continue;
+            }
+            for (offset, column) in table.columns.iter().enumerate() {
+                if let Some(formula) = &column.calculated_column_formula {
+                    // Count the template and minimal XML framing across all
+                    // side-by-side tables before allocating any new rows.
+                    row_bytes = row_bytes.saturating_add(CELL_XML_BYTES + 2 + formula.len());
+                    if rows.saturating_mul(row_bytes) > limits.max_part_bytes {
+                        return Err(too_large());
+                    }
+                    let col = table.worksheet_column(offset).ok_or_else(|| {
+                        Error::Invalid("table column outside table range".to_owned())
+                    })?;
+                    columns.push((first, col, formula.clone()));
+                }
+            }
+        }
+        if columns.is_empty() {
+            return Ok(());
+        }
+
+        let cells = self
+            .sheets
+            .iter()
+            .fold(rows.saturating_mul(columns.len()), |n, sheet| {
+                n.saturating_add(sheet.cell_count())
+            });
+        if cells > limits.max_cells {
+            return Err(too_large());
+        }
+        // Relative addresses can grow and XML escapes can expand the text.
+        let mut remaining = limits.max_part_bytes;
+        for row in at..=end {
+            remaining = remaining
+                .checked_sub(ROW_XML_BYTES + row.to_string().len())
+                .ok_or_else(too_large)?;
+            for (first, col, formula) in &columns {
+                let addr = CellAddr::new(row, *col)?;
+                let shifted = shift_formula_references(formula, i64::from(row - *first), 0)?;
+                if shifted.chars().count() > MAX_FORMULA_CHARS {
+                    return Err(Error::Conflict(format!(
+                        "cell {addr}: calculated formula exceeds {MAX_FORMULA_CHARS} characters"
+                    )));
+                }
+                let bytes =
+                    CELL_XML_BYTES + addr.to_a1().len() + crate::xml::escape_text(&shifted).len();
+                remaining = remaining.checked_sub(bytes).ok_or_else(too_large)?;
+                self.stage_formula(sheet_index, addr, &shifted)?;
+            }
+        }
         Ok(())
     }
 
@@ -2529,7 +2617,15 @@ impl Workbook {
         }
         let new_row = if has_totals {
             let totals_row = self.tables[pos].end.row();
-            self.insert_rows(sheet_index, totals_row, 1)?;
+            // The append snapshot already covers the grid edit. Leave this
+            // table's new cells for the single validation pass below, so an
+            // explicit value can override even an unfillable template.
+            let edit = GridEdit::InsertRows {
+                at: totals_row,
+                count: 1,
+            };
+            edit.validate()?;
+            self.apply_grid_edit_inner(sheet_index, edit, Some(self.tables[pos].id))?;
             totals_row
         } else {
             let next_row = self.tables[pos]
@@ -3538,6 +3634,123 @@ mod tests {
         let before = book.tables()[0].clone();
         assert!(matches!(book.insert_rows(0, 1, 1), Err(Error::Conflict(_))));
         assert_eq!(book.tables()[0], before);
+        Ok(())
+    }
+
+    #[test]
+    fn inserted_formulas_and_totals_fail_atomically_in_every_mode() -> Result<()> {
+        for mode in [
+            None,
+            Some(crate::CalcMode::Manual),
+            Some(crate::CalcMode::Automatic),
+            Some(crate::CalcMode::AutomaticExceptTables),
+        ] {
+            let mut book = Workbook::new();
+            let header = "Q".repeat(MAX_FORMULA_CHARS);
+            book.set_cell_value(0, addr("A8"), CellValue::Text(header.clone()))?;
+            book.add_table(0, "Lines", addr("A8"), addr("B9"), 1, 1, true)?;
+            book.set_table_totals_function("Lines", &header, TotalsRowFunction::Custom)?;
+            book.set_formula(0, addr("A9"), "D9+1")?;
+            book.set_number_format(0, addr("A9"), "0.00")?;
+            let formula = format!("A9&\"{}\"", "x".repeat(MAX_FORMULA_CHARS - 5));
+            book.set_table_calculated_column_formula("Lines", "Column2", &formula)?;
+            book.recalculate()?;
+            if let Some(mode) = mode {
+                book.set_calc_mode(mode)?;
+            }
+            book.set_cell_value(0, addr("D9"), CellValue::Number(7.0))?;
+            book.save_undo_point("before failed edits");
+            let before = book.to_bytes()?;
+            let tables = book.tables().to_vec();
+            let report = book.last_recalc_report().cloned();
+            let pending = book.dirty_cells()?;
+            let total = book.cell(0, addr("A9")).cloned();
+            for _ in 0..2 {
+                // The generated SUBTOTAL exceeds the formula limit.
+                assert!(matches!(
+                    book.set_table_totals_function("Lines", &header, TotalsRowFunction::Sum),
+                    Err(Error::Unsupported(_))
+                ));
+                assert_eq!(book.tables(), tables);
+                assert_eq!(book.cell(0, addr("A9")), total.as_ref());
+                // B9 fits exactly. Copying the template to B10 adds a digit.
+                assert!(matches!(book.insert_rows(0, 9, 2), Err(Error::Conflict(_))));
+                assert_eq!(book.tables(), tables);
+                assert_eq!(book.cell(0, addr("A9")), total.as_ref());
+                assert!(book.cell(0, addr("B9")).is_none());
+                assert!(book.cell(0, addr("B10")).is_none());
+                assert_eq!(book.to_bytes()?, before);
+                assert_eq!(book.dirty_cells()?, pending);
+                assert_eq!(book.last_recalc_report(), report.as_ref());
+                assert_eq!(book.undo_depth(), 1);
+            }
+            book.insert_rows(0, 9, 1)?;
+            assert_eq!(
+                book.cell(0, addr("B9")).and_then(|c| c.formula.as_ref()),
+                Some(&formula)
+            );
+            assert_eq!(book.tables()[0].totals_row(), Some(10));
+            assert_eq!(book.undo().as_deref(), Some("before failed edits"));
+            assert_eq!(book.to_bytes()?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn append_skips_overridden_templates_but_fills_other_expanding_tables() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_table(0, "Lines", addr("A8"), addr("B10"), 1, 1, true)?;
+        let formula = format!("A9&\"{}\"", "x".repeat(MAX_FORMULA_CHARS - 5));
+        book.set_table_calculated_column_formula("Lines", "Column2", &formula)?;
+        book.add_table(0, "Other", addr("D8"), addr("E9"), 1, 0, false)?;
+        book.set_table_calculated_column_formula("Other", "Column2", "D9*2")?;
+        let before = book.to_bytes()?;
+        assert!(matches!(
+            book.append_table_row("Lines", &[]),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(book.to_bytes()?, before);
+        assert_eq!(
+            book.append_table_row("Lines", &[CellValue::Empty, CellValue::Number(8.0)])?,
+            10
+        );
+        assert_eq!(
+            book.cell(0, addr("B10")).map(|c| &c.value),
+            Some(&CellValue::Number(8.0))
+        );
+        assert_eq!(
+            book.cell(0, addr("E10")).and_then(|c| c.formula.as_deref()),
+            Some("D10*2")
+        );
+        assert_eq!(book.tables()[0].totals_row(), Some(11));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_insert_preflights_the_combined_calculated_columns() -> Result<()> {
+        let limits = Limits::default();
+        for (text, rows) in [
+            ("1".to_owned(), limits.max_cells / 2 + 1),
+            (
+                format!("\"{}\"", "x".repeat(4094)),
+                limits.max_part_bytes / 8192 + 1,
+            ),
+        ] {
+            let mut book = Workbook::new();
+            for (name, col) in [("LeftItems", "A1"), ("RightItems", "C1")] {
+                book.add_table(0, name, addr(col), addr(col), 1, 0, false)?;
+                book.set_table_calculated_column_formula(name, "Column1", &text)?;
+            }
+            let before = book.to_bytes()?;
+            assert!(matches!(
+                book.insert_rows(0, 2, rows as u32),
+                Err(Error::LimitExceeded(_))
+            ));
+            assert_eq!(book.to_bytes()?, before);
+            assert_eq!(book.sheets()[0].cell_count(), 0);
+            book.insert_rows(0, 2, 1)?;
+            assert_eq!(book.sheets()[0].cell_count(), 2);
+        }
         Ok(())
     }
 
