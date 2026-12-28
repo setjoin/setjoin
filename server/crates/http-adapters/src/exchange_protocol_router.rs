@@ -7,15 +7,20 @@ use std::future::ready;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Body as _;
-use hyper::header::{HeaderValue, ALLOW};
+use hyper::header::{HeaderValue, ALLOW, AUTHORIZATION, WWW_AUTHENTICATE};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::Value;
 use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
+use setjoin_contracts::ids::Generation;
 use setjoin_http_wire::{
     autodiscover::Settings, autodiscover_conformance::is_v2_path, eas_sync::DeviceState,
     ews_soap::Operation, input::read_body, mapi_http, mapi_nspi, response::empty_response,
     wbxml::Node,
+};
+use setjoin_identity::exchange_auth_profile::{
+    AuthMechanism, AuthProfile, ExchangeProtocol, LivePrincipal, Request as AuthRequest, Transport,
+    VerifiedSession,
 };
 
 use crate::autodiscover_handler::AutodiscoverHandler;
@@ -73,10 +78,107 @@ pub struct GitRepository<'a> {
     pub resolve: LfsResolve<'a>,
 }
 
+/// Trusted inputs for one request. The profile selects the route tenant.
+/// The live principal and grant must come from a fresh, independent read for
+/// the verified session. Return no live pair if either lookup fails.
+pub struct ExchangeAuth<'a> {
+    pub profile: AuthProfile<'a>,
+    pub transport: Transport,
+    pub session: Option<VerifiedSession<'a>>,
+    pub live: Option<(LivePrincipal<'a>, AuthorityKey)>,
+    /// Invalidate only this verified session's retained transport/device state.
+    pub evict: Box<dyn FnOnce() + Send + 'a>,
+}
+
+impl ExchangeAuth<'_> {
+    fn authorize(
+        self,
+        protocol: ExchangeProtocol,
+        request: &Request<Body>,
+        ctx: &RequestContext,
+    ) -> Result<(i64, AuthorityKey), StatusCode> {
+        let transport = if ctx.identity.proto == "https" {
+            self.transport
+        } else {
+            Transport::PlaintextOrUnverified
+        };
+        // A challenge would invite credentials on a disallowed route or transport.
+        if self.profile.tenant_id <= 0
+            || !self.profile.tenant_enabled
+            || !self.profile.protocol_enabled
+            || self.profile.protocol != protocol
+            || transport != Transport::VerifiedTls12OrLater
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let input = AuthRequest {
+            protocol,
+            mechanism: mechanism(request).ok_or(StatusCode::UNAUTHORIZED)?,
+            transport,
+        };
+        let now = u64::try_from(jiff::Timestamp::now().as_second())
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        let result = self.profile.authorize(
+            input,
+            self.session.as_ref(),
+            self.live.as_ref().map(|(principal, _)| principal),
+            now,
+        );
+        if let Err(status) = result {
+            if status == StatusCode::UNAUTHORIZED && self.session.is_some() {
+                (self.evict)();
+            }
+            return Err(status);
+        }
+        let (live, current) = self.live.ok_or(StatusCode::UNAUTHORIZED)?;
+        let key = *request
+            .extensions()
+            .get::<AuthorityKey>()
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if key.actor != live.user_id
+            || !matches!(key.scope, ResourceScope::Mailbox(_))
+            || key.generation == Generation(0)
+            || key.check_current(current).is_err()
+        {
+            (self.evict)();
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok((live.tenant_id, key))
+    }
+}
+
+// Only classify the singleton credential. The host verifies the actual token
+// or handshake, and AuthProfile binds its mechanism to this request.
+fn mechanism(request: &Request<Body>) -> Option<AuthMechanism> {
+    let mut values = request.headers().get_all(AUTHORIZATION).iter();
+    let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
+    if values.next().is_some()
+        || token.is_empty()
+        || token.bytes().any(|b| b.is_ascii_whitespace() || b == b',')
+    {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("Bearer") {
+        Some(AuthMechanism::OAuth2Bearer)
+    } else if scheme.eq_ignore_ascii_case("Basic") {
+        Some(AuthMechanism::BasicOverTls)
+    } else if scheme.eq_ignore_ascii_case("Negotiate") || scheme.eq_ignore_ascii_case("NTLM") {
+        Some(AuthMechanism::NegotiateNtlm)
+    } else {
+        None
+    }
+}
+
 /// Implement only the admitted protocols. Supply verified settings, grants and
 /// principals independently of request fields. Authorize each operation again
 /// against its actual target, including MAPI session handles and LFS objects.
 pub trait ProtocolHost {
+    /// Bind the exact Authorization credential, negotiated TLS and route policy
+    /// to this request. Never reuse a prior operation's live snapshot.
+    fn exchange_auth(&mut self, _protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+        None
+    }
+
     fn autodiscover(&self) -> Option<Settings<'_>> {
         None
     }
@@ -226,20 +328,86 @@ impl ExchangeProtocolRouter {
         let Some(endpoint) = self.endpoint(request.uri().path()) else {
             return reject(StatusCode::NOT_FOUND);
         };
+        let protocol = match endpoint {
+            Endpoint::Autodiscover => Some(ExchangeProtocol::Autodiscover),
+            Endpoint::Ews => Some(ExchangeProtocol::Ews),
+            Endpoint::Eas => Some(ExchangeProtocol::Eas),
+            Endpoint::Mapi => match mapi::Endpoint::from_path(request.uri().path()) {
+                Some(mapi::Endpoint::Directory) => Some(ExchangeProtocol::Nspi),
+                Some(mapi::Endpoint::Mailbox) => Some(ExchangeProtocol::MapiHttp),
+                None => return reject(StatusCode::NOT_FOUND),
+            },
+            Endpoint::Oab(_) => Some(ExchangeProtocol::Oab),
+            Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => None,
+        };
+        let mut mailbox = None;
+        if let Some(protocol) = protocol {
+            let deny = |status| {
+                if endpoint == Endpoint::Mapi {
+                    return refusal(status);
+                }
+                let mut reply = reject(status);
+                if status == StatusCode::UNAUTHORIZED {
+                    reply.headers_mut().insert(
+                        WWW_AUTHENTICATE,
+                        HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
+                    );
+                }
+                reply
+            };
+            let admission = host
+                .exchange_auth(protocol)
+                .ok_or(StatusCode::UNAUTHORIZED)
+                .and_then(|auth| auth.authorize(protocol, &request, ctx));
+            let (tenant, key) = match admission {
+                Ok(binding) => binding,
+                Err(status) => return deny(status),
+            };
+            if !matches!(endpoint, Endpoint::Eas | Endpoint::Oab(_)) {
+                let Some(principal) = host.mailbox() else {
+                    return deny(StatusCode::UNAUTHORIZED);
+                };
+                if principal.actor() != key.actor
+                    || ResourceScope::Mailbox(principal.mailbox()) != key.scope
+                    || principal.generation() != key.generation
+                {
+                    return deny(StatusCode::UNAUTHORIZED);
+                }
+                if protocol == ExchangeProtocol::Nspi {
+                    let Some((current, binding)) = host.nspi() else {
+                        return deny(StatusCode::FORBIDDEN);
+                    };
+                    if key.check_current(current).is_err()
+                        || binding.scope.context.tenant_id() != tenant
+                    {
+                        return deny(StatusCode::UNAUTHORIZED);
+                    }
+                    return binding
+                        .dispatch(request, principal, current, async |p, scope, op| {
+                            let mapi::Operation::Directory(input) = op else {
+                                return Err(mapi::DispatchError::Forbidden);
+                            };
+                            host.execute_nspi(p, scope, input).await
+                        })
+                        .await;
+                }
+                mailbox = Some(principal);
+            }
+        }
         match endpoint {
             Endpoint::Autodiscover => {
                 let Some(settings) = host.autodiscover() else {
                     return reject(StatusCode::NOT_FOUND);
                 };
                 AutodiscoverHandler { enabled: true }
-                    .handle(request, host.mailbox(), &settings)
+                    .handle(request, mailbox, &settings)
                     .await
             }
             Endpoint::Ews => {
                 EwsHandler { enabled: true }
                     .handle(
                         request,
-                        host.mailbox(),
+                        mailbox,
                         ctx,
                         request_id,
                         async |principal, op, body| {
@@ -261,28 +429,9 @@ impl ExchangeProtocolRouter {
                 .handle(request, session.device, session.execute)
                 .await
             }
-            Endpoint::Mapi
-                if mapi::Endpoint::from_path(request.uri().path())
-                    == Some(mapi::Endpoint::Directory) =>
-            {
-                let Some(principal) = host.mailbox() else {
-                    return refusal(StatusCode::UNAUTHORIZED);
-                };
-                let Some((current, binding)) = host.nspi() else {
-                    return refusal(StatusCode::FORBIDDEN);
-                };
-                binding
-                    .dispatch(request, principal, current, async |p, scope, op| {
-                        let mapi::Operation::Directory(input) = op else {
-                            return Err(mapi::DispatchError::Forbidden);
-                        };
-                        host.execute_nspi(p, scope, input).await
-                    })
-                    .await
-            }
             Endpoint::Mapi => {
                 MapiHttpHandler { enabled: true }
-                    .handle(request, host.mailbox(), async |principal, op| {
+                    .handle(request, mailbox, async |principal, op| {
                         host.mapi(principal, op).await
                     })
                     .await
@@ -366,13 +515,17 @@ impl ExchangeProtocolRouter {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/exchange_auth.rs"]
+mod exchange_auth;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::drive_git_handler::LFS_MEDIA_TYPE;
     use crate::response_projection::{context, REQUEST_ID};
-    use hyper::header::{CONTENT_TYPE, ETAG, WWW_AUTHENTICATE};
+    use hyper::header::{CONTENT_TYPE, ETAG};
     use serde_json::json;
-    use setjoin_contracts::ids::{ActorId, Generation, SpaceId};
+    use setjoin_contracts::ids::{ActorId, MailboxId, SpaceId};
     use setjoin_http_wire::autodiscover::{build_get_user_settings_request, Endpoints};
     use setjoin_mailboxes::oab_v4::{AddressList, Download};
 
@@ -385,13 +538,40 @@ mod tests {
     const REFS: &str = "/git/team/App.git/info/refs?service=git-upload-pack";
     const BATCH: &str = "/git/team/App.git/info/lfs/objects/batch";
 
+    fn key() -> AuthorityKey {
+        AuthorityKey {
+            actor: ActorId::new(1).unwrap(),
+            scope: ResourceScope::Mailbox(MailboxId::new(2).unwrap()),
+            generation: Generation(3),
+        }
+    }
+
+    fn authenticated(mut request: Request<Body>) -> Request<Body> {
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, HeaderValue::from_static("Bearer fixture"));
+        request.extensions_mut().insert(key());
+        request
+    }
+
     #[derive(Default)]
     struct Host<'a> {
-        device: DeviceState,
+        device: Option<DeviceState>,
+        revoked: bool,
         book: OabHandler<'a>,
     }
 
     impl ProtocolHost for Host<'_> {
+        fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+            let mut auth = exchange_auth::bearer(protocol, 1, key(), "session");
+            if protocol == ExchangeProtocol::Eas {
+                self.device.as_ref()?;
+                auth.live.as_mut()?.0.session_revoked_at = self.revoked.then_some(101);
+                auth.evict = Box::new(move || self.device = None);
+            }
+            Some(auth)
+        }
+
         fn autodiscover(&self) -> Option<Settings<'_>> {
             let endpoints = Endpoints {
                 server: "mail.example.org",
@@ -410,7 +590,7 @@ mod tests {
 
         fn eas(&mut self) -> Option<EasSession<'_>> {
             Some(EasSession {
-                device: &mut self.device,
+                device: self.device.as_mut()?,
                 collections: &[],
                 execute: Box::new(|op| matches!(op, MailboxCommand::Policy).then(Vec::new)),
             })
@@ -473,6 +653,284 @@ mod tests {
         request(method, uri, "").map(|_| http_body_util::StreamBody::new(frames).boxed())
     }
 
+    const EXCHANGE: [(&str, ExchangeProtocol); 6] = [
+        (DISCOVERY, ExchangeProtocol::Autodiscover),
+        (EWS, ExchangeProtocol::Ews),
+        (EAS, ExchangeProtocol::Eas),
+        (MAPI, ExchangeProtocol::MapiHttp),
+        (NSPI, ExchangeProtocol::Nspi),
+        (OAB, ExchangeProtocol::Oab),
+    ];
+
+    struct Probe {
+        protocol: ExchangeProtocol,
+        auth: Option<ExchangeAuth<'static>>,
+        retained: bool,
+    }
+
+    impl ProtocolHost for Probe {
+        fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+            assert_eq!(protocol, self.protocol);
+            let auth = self.auth.take()?;
+            Some(ExchangeAuth {
+                evict: Box::new(move || self.retained = false),
+                ..auth
+            })
+        }
+
+        fn mailbox(&self) -> Option<&MailboxPrincipal> {
+            panic!("mailbox lookup before admission")
+        }
+
+        fn eas(&mut self) -> Option<EasSession<'_>> {
+            panic!("device lookup before admission")
+        }
+
+        fn oab(&self) -> Option<(&OabHandler<'_>, i64)> {
+            panic!("publication lookup before admission")
+        }
+    }
+
+    async fn denied(
+        protocol: ExchangeProtocol,
+        request: Request<Body>,
+        auth: ExchangeAuth<'static>,
+        status: StatusCode,
+        evicted: bool,
+    ) {
+        denied_in(&context(), protocol, request, auth, status, evicted).await;
+    }
+
+    async fn denied_in(
+        ctx: &RequestContext,
+        protocol: ExchangeProtocol,
+        request: Request<Body>,
+        auth: ExchangeAuth<'static>,
+        status: StatusCode,
+        evicted: bool,
+    ) {
+        let mut host = Probe {
+            protocol,
+            auth: Some(auth),
+            retained: true,
+        };
+        let reply = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL)
+            .dispatch(request, ctx, REQUEST_ID, &mut host)
+            .await;
+        assert_eq!(reply.status(), status, "{protocol:?}");
+        assert!(host.auth.is_none());
+        assert_eq!(host.retained, !evicted, "{protocol:?}");
+        assert!(!reply.headers().contains_key(ALLOW));
+        assert_eq!(
+            reply.headers().contains_key(WWW_AUTHENTICATE),
+            status == StatusCode::UNAUTHORIZED
+        );
+        if matches!(
+            protocol,
+            ExchangeProtocol::MapiHttp | ExchangeProtocol::Nspi
+        ) {
+            assert_eq!(reply.headers()["x-responsecode"], "1");
+        }
+        assert!(reply
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn forbidden_routes_and_transports_never_challenge_anonymous_requests() {
+        let mut http = context();
+        http.identity.proto = "http";
+        for (uri, protocol) in EXCHANGE {
+            let req = || unread(Method::POST, uri);
+            let anonymous = || ExchangeAuth {
+                session: None,
+                live: None,
+                ..exchange_auth::bearer(protocol, 1, key(), "session")
+            };
+            denied(protocol, req(), anonymous(), StatusCode::UNAUTHORIZED, false).await;
+            denied_in(
+                &http,
+                protocol,
+                req(),
+                anonymous(),
+                StatusCode::FORBIDDEN,
+                false,
+            )
+            .await;
+            let changes: &[fn(&mut ExchangeAuth<'_>)] = &[
+                |a| a.transport = Transport::VerifiedBelowTls12,
+                |a| a.transport = Transport::PlaintextOrUnverified,
+                |a| a.profile.tenant_id = 0,
+                |a| a.profile.tenant_enabled = false,
+                |a| a.profile.protocol_enabled = false,
+                |a| a.profile.protocol = ExchangeProtocol::SmtpSubmission,
+            ];
+            for change in changes {
+                let mut auth = anonymous();
+                change(&mut auth);
+                denied(protocol, req(), auth, StatusCode::FORBIDDEN, false).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_surface_requires_its_own_mechanism_and_verified_tls() {
+        use AuthMechanism::{BasicOverTls, NegotiateNtlm, OAuth2Bearer};
+        let mut http = context();
+        http.identity.proto = "http";
+        for (uri, protocol) in EXCHANGE {
+            for (header, mechanism) in [
+                ("Bearer opaque", OAuth2Bearer),
+                ("Basic YTpi", BasicOverTls),
+                ("Negotiate opaque", NegotiateNtlm),
+                ("NTLM opaque", NegotiateNtlm),
+            ] {
+                let req = || {
+                    let mut req = authenticated(unread(Method::POST, uri));
+                    req.headers_mut()
+                        .insert(AUTHORIZATION, HeaderValue::from_static(header));
+                    req
+                };
+                let enabled = || {
+                    let mut auth = exchange_auth::bearer(protocol, 1, key(), "session");
+                    auth.session.as_mut().unwrap().mechanism = mechanism;
+                    auth.profile.allow_legacy_basic = true;
+                    auth.profile.basic_over_tls = Some(Default::default());
+                    auth.profile.negotiate_ntlm = Some(Default::default());
+                    auth
+                };
+                assert_eq!(
+                    enabled().authorize(protocol, &req(), &context()),
+                    Ok((1, key()))
+                );
+                let mut auth = enabled();
+                match mechanism {
+                    OAuth2Bearer => auth.profile.oauth2_bearer = None,
+                    BasicOverTls => auth.profile.allow_legacy_basic = false,
+                    NegotiateNtlm => auth.profile.negotiate_ntlm = None,
+                }
+                denied(protocol, req(), auth, StatusCode::FORBIDDEN, false).await;
+                for transport in [
+                    Transport::PlaintextOrUnverified,
+                    Transport::VerifiedBelowTls12,
+                ] {
+                    let mut auth = enabled();
+                    auth.transport = transport;
+                    denied(protocol, req(), auth, StatusCode::FORBIDDEN, false).await;
+                }
+                denied_in(
+                    &http,
+                    protocol,
+                    req(),
+                    enabled(),
+                    StatusCode::FORBIDDEN,
+                    false,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_surface_evicts_revoked_or_mismatched_sessions_before_dispatch() {
+        for (uri, protocol) in EXCHANGE {
+            let req = || authenticated(unread(Method::POST, uri));
+            let auth = || exchange_auth::bearer(protocol, 1, key(), "session");
+            let changes: &[fn(&mut LivePrincipal<'_>)] = &[
+                |p| p.session_revoked_at = Some(101),
+                |p| p.revocation_watermark = 100,
+                |p| p.password_changed_at = Some(100),
+                |p| p.conditional_access_blocked = true,
+                |p| p.account_enabled = false,
+                |p| p.protocol_enabled = false,
+                |p| p.tenant_id = 2,
+                |p| p.user_id = ActorId::new(2).unwrap(),
+                |p| p.session_id = "other",
+            ];
+            for change in changes {
+                let mut input = auth();
+                change(&mut input.live.as_mut().unwrap().0);
+                denied(protocol, req(), input, StatusCode::UNAUTHORIZED, true).await;
+            }
+            let unavailable = ExchangeAuth {
+                live: None,
+                ..auth()
+            };
+            denied(protocol, req(), unavailable, StatusCode::UNAUTHORIZED, true).await;
+            let mut stale = auth();
+            stale.live.as_mut().unwrap().1.generation = Generation(4);
+            denied(protocol, req(), stale, StatusCode::UNAUTHORIZED, true).await;
+            let mut expired = auth();
+            expired.session.as_mut().unwrap().expires_at = 101;
+            denied(protocol, req(), expired, StatusCode::UNAUTHORIZED, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_and_gateway_binding_cannot_be_substituted() {
+        let protocol = ExchangeProtocol::Eas;
+        let req = || authenticated(unread(Method::POST, EAS));
+        let auth = || exchange_auth::bearer(protocol, 1, key(), "session");
+        let mut duplicate = req();
+        duplicate
+            .headers_mut()
+            .append(AUTHORIZATION, HeaderValue::from_static("Bearer other"));
+        let mut missing = req();
+        missing.extensions_mut().remove::<AuthorityKey>();
+        for request in [duplicate, missing] {
+            denied(protocol, request, auth(), StatusCode::UNAUTHORIZED, false).await;
+        }
+        let mut other_tenant = auth();
+        other_tenant.profile.tenant_id = 2;
+        denied(
+            protocol,
+            req(),
+            other_tenant,
+            StatusCode::UNAUTHORIZED,
+            true,
+        )
+        .await;
+        let mut mismatch = auth();
+        mismatch.session.as_mut().unwrap().mechanism = AuthMechanism::BasicOverTls;
+        denied(protocol, req(), mismatch, StatusCode::UNAUTHORIZED, true).await;
+        for gateway in [
+            AuthorityKey {
+                actor: ActorId::new(9).unwrap(),
+                ..key()
+            },
+            AuthorityKey {
+                scope: ResourceScope::Mailbox(MailboxId::new(9).unwrap()),
+                ..key()
+            },
+            AuthorityKey {
+                generation: Generation(0),
+                ..key()
+            },
+        ] {
+            let mut request = req();
+            request.extensions_mut().insert(gateway);
+            denied(protocol, request, auth(), StatusCode::UNAUTHORIZED, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn nspi_cannot_reuse_the_mail_store_profile() {
+        let mut auth = exchange_auth::bearer(ExchangeProtocol::Nspi, 1, key(), "session");
+        auth.profile.protocol = ExchangeProtocol::MapiHttp;
+        denied(
+            ExchangeProtocol::Nspi,
+            authenticated(unread(Method::POST, "/MAPI/NsPi")),
+            auth,
+            StatusCode::FORBIDDEN,
+            false,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn gates_hide_methods_and_only_enable_their_own_endpoints() {
         let off = ProtocolSurfaceFlags::default();
@@ -524,10 +982,10 @@ mod tests {
             assert_eq!(reply.status(), 404, "{uri}");
             for flags in std::iter::once(off).chain(cases.iter().map(|c| c.0)) {
                 let reply = send(flags, unread(Method::DELETE, uri)).await;
-                if flags != *owner || *uri == OAB {
+                if flags != *owner {
                     assert_eq!(reply.status(), 404, "{uri}");
                     assert!(!reply.headers().contains_key(ALLOW));
-                } else if matches!(*uri, DISCOVERY | EWS | MAPI | NSPI) {
+                } else if matches!(*uri, DISCOVERY | EWS | EAS | MAPI | NSPI | OAB) {
                     assert_eq!(reply.status(), 401, "{uri}");
                     assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
                     assert!(!reply.headers().contains_key(ALLOW));
@@ -618,7 +1076,15 @@ mod tests {
                 let reply = router
                     .dispatch(unread(method, uri), &context(), REQUEST_ID, &mut NoGrants)
                     .await;
-                assert_eq!(reply.status(), 404, "{uri}");
+                assert_eq!(
+                    reply.status(),
+                    if matches!(uri, REFS | BATCH) {
+                        404
+                    } else {
+                        401
+                    },
+                    "{uri}"
+                );
                 assert!(!reply.headers().contains_key(ALLOW));
             }
         }
@@ -650,7 +1116,7 @@ mod tests {
             "https://mail.example.org/autodiscover/autodiscover.svc",
         )
         .unwrap();
-        let mut req = request(Method::POST, DISCOVERY, xml);
+        let mut req = authenticated(request(Method::POST, DISCOVERY, xml));
         req.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));
         let reply = send(flags, req).await;
@@ -669,21 +1135,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preserves_activesync_query() {
+    async fn preserves_activesync_query_then_evicts_the_device_on_revocation() {
         let flags = ProtocolSurfaceFlags {
             eas: true,
             ..Default::default()
         };
         // WBXML Provision / Policies / Policy / PolicyType, page 14.
         let body = b"\x03\x01\x6a\x00\x00\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\x00\x01\x01\x01\x01";
-        let mut req = request(Method::POST, EAS, Bytes::from_static(body));
+        let mut req = authenticated(request(Method::POST, EAS, Bytes::from_static(body)));
         let media = HeaderValue::from_static("application/vnd.ms-sync.wbxml");
         req.headers_mut().insert(CONTENT_TYPE, media.clone());
         req.headers_mut()
             .insert("ms-asprotocolversion", HeaderValue::from_static("16.1"));
-        let reply = send(flags, req).await;
+        let router = ExchangeProtocolRouter::new(flags);
+        let mut host = Host {
+            device: Some(DeviceState::default()),
+            ..Default::default()
+        };
+        let reply = router
+            .dispatch(req, &context(), REQUEST_ID, &mut host)
+            .await;
         assert_eq!(reply.status(), 200);
         assert_eq!(reply.headers()[CONTENT_TYPE], media);
+        assert!(host.device.is_some());
+        for revoked in [true, false] {
+            host.revoked = revoked;
+            let request = authenticated(unread(Method::POST, EAS));
+            let reply = router
+                .dispatch(request, &context(), REQUEST_ID, &mut host)
+                .await;
+            assert_eq!(reply.status(), 401);
+            assert!(host.device.is_none());
+        }
     }
 
     #[tokio::test]
@@ -714,12 +1197,21 @@ mod tests {
             ..Default::default()
         });
         let reply = router
-            .dispatch(unread(Method::POST, OAB), &context(), REQUEST_ID, &mut host)
+            .dispatch(
+                authenticated(unread(Method::POST, OAB)),
+                &context(),
+                REQUEST_ID,
+                &mut host,
+            )
             .await;
         assert_eq!(reply.status(), 405);
         assert_eq!(reply.headers()[ALLOW], "GET");
         struct WrongPolicy<'a>(&'a OabHandler<'a>, i64);
         impl ProtocolHost for WrongPolicy<'_> {
+            fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+                Some(exchange_auth::bearer(protocol, 1, key(), "session"))
+            }
+
             fn oab(&self) -> Option<(&OabHandler<'_>, i64)> {
                 Some((self.0, self.1))
             }
@@ -727,7 +1219,7 @@ mod tests {
         for policy in [0, -1, 8] {
             let reply = router
                 .dispatch(
-                    unread(Method::POST, OAB),
+                    authenticated(unread(Method::POST, OAB)),
                     &context(),
                     REQUEST_ID,
                     &mut WrongPolicy(&host.book, policy),
@@ -739,7 +1231,7 @@ mod tests {
         for (uri, status) in [(OAB, 200), ("/oab/Full.lzx", 200), ("/oab/full.lzx", 404)] {
             let reply = router
                 .dispatch(
-                    request(Method::GET, uri, ""),
+                    authenticated(request(Method::GET, uri, "")),
                     &context(),
                     REQUEST_ID,
                     &mut host,

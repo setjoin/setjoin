@@ -20,7 +20,7 @@ use setjoin_http_adapters::{
     drive_git_service::DriveGitService,
     eas_dispatch::{self, EasDispatchService},
     ews_dispatch::{EwsDispatchService, EwsHost},
-    exchange_protocol_router::{Endpoint, ExchangeProtocolRouter, ProtocolHost},
+    exchange_protocol_router::{Endpoint, ExchangeAuth, ExchangeProtocolRouter, ProtocolHost},
     mapi_dispatch as mapi,
     mapi_http_handler::ValidatedRequest,
     Body, RequestContext,
@@ -28,6 +28,7 @@ use setjoin_http_adapters::{
 use setjoin_http_wire::{
     autodiscover::Settings, eas_provision::State, ews_soap, mapi_http, mapi_nspi, response,
 };
+use setjoin_identity::exchange_auth_profile::{AuthMechanism, ExchangeProtocol, Transport};
 
 use crate::{ExchangeDenial, ExchangeHostProvider, ExchangeSession};
 pub use mapi::MapiBinding;
@@ -66,6 +67,9 @@ pub type DeviceBinding<'a> = (
 /// Supply only the admitted endpoint's operations. Recheck operation targets
 /// in their owning transactions. Keep the device locked through publication.
 /// Keep the admitted principal and service bindings stable across lookups.
+/// Explicit gateway hosts must implement `ProtocolHost::exchange_auth` using
+/// the verified Bearer metadata from `resolve`, trusted route and TLS policy,
+/// and an independent live read for the exact session and protocol.
 pub trait ServiceHost: ProtocolHost + Send + Sync + 'static {
     type Ews: EwsHost;
     type Git: Repository + Sync;
@@ -418,6 +422,7 @@ fn full(bytes: Vec<u8>) -> Body {
 
 struct GatewayHost<H> {
     grant: ServiceGrant<H>,
+    endpoint: Endpoint<'static>,
     headers: HeaderMap,
     ctx: RequestContext,
 }
@@ -430,8 +435,10 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
         ctx: &'a RequestContext,
     ) -> AuthFuture<'a, Result<ExchangeSession, ExchangeDenial>> {
         Box::pin(async move {
-            match endpoint {
-                Endpoint::Ews | Endpoint::Mapi | Endpoint::Autodiscover => {}
+            let endpoint = match endpoint {
+                Endpoint::Ews => Endpoint::Ews,
+                Endpoint::Mapi => Endpoint::Mapi,
+                Endpoint::Autodiscover => Endpoint::Autodiscover,
                 // These protocols must use ServiceExchangeHostProvider::dispatch.
                 // Only EasDispatchService sees DeviceId and enforces device
                 // policy, evidence, wipe state and the version floor together.
@@ -443,7 +450,7 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
                 // after buffering and before publication, validate SHA-256
                 // ref OIDs and enforce the LFS batch checks.
                 Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => return Err(Forbidden),
-            }
+            };
             let grant = self.admit(endpoint, headers, ctx).await?;
             Ok(grant.gateway_session(endpoint, headers, ctx))
         })
@@ -453,7 +460,7 @@ impl<B: ExchangeBackend> ExchangeHostProvider for ServiceExchangeHostProvider<B>
 impl<H: ServiceHost> ServiceGrant<H> {
     fn gateway_session(
         self,
-        endpoint: Endpoint<'_>,
+        endpoint: Endpoint<'static>,
         headers: &HeaderMap,
         ctx: &RequestContext,
     ) -> ExchangeSession {
@@ -468,6 +475,7 @@ impl<H: ServiceHost> ServiceGrant<H> {
             current: self.current,
             host: Box::new(GatewayHost {
                 grant: self,
+                endpoint,
                 headers,
                 ctx: ctx.clone(),
             }),
@@ -509,6 +517,41 @@ fn mapi_error(status: StatusCode) -> mapi_http::Error {
 }
 
 impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
+    fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+        let host = &mut self.grant.host;
+        let tenant = match (self.endpoint, protocol) {
+            (Endpoint::Autodiscover, ExchangeProtocol::Autodiscover) => {
+                host.directory()?.scope.tenant_id
+            }
+            (Endpoint::Ews, ExchangeProtocol::Ews) => {
+                let principal = host.mailbox()?;
+                let scope = host.ews_backend()?.mailbox_scope(principal)?;
+                if scope.mailbox != principal.mailbox() {
+                    return None;
+                }
+                scope.tenant_id
+            }
+            (Endpoint::Mapi, ExchangeProtocol::MapiHttp | ExchangeProtocol::Nspi) => {
+                host.transport()?.scope.context.tenant_id()
+            }
+            _ => return None,
+        };
+        let mut auth = host.exchange_auth(protocol)?;
+        if self.ctx.identity.proto != "https" {
+            auth.transport = Transport::PlaintextOrUnverified;
+        }
+        // Never replace a newer revocation with the grant captured at admission.
+        // A missing live pair lets the router apply policy and evict the session.
+        let current = self.grant.current;
+        auth.live = auth.live.and_then(|(principal, live)| {
+            (auth.profile.tenant_id == tenant
+                && auth.session?.mechanism == AuthMechanism::OAuth2Bearer
+                && current.check_current(live).is_ok())
+            .then_some((principal, current))
+        });
+        Some(auth)
+    }
+
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
         self.grant.checked_mailbox()
     }

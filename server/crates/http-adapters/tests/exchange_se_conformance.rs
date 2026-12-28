@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 // Exercise actual gateway admission without a dependency on the server binary.
-#[path = "../../../bins/setjoind/src/exchange_protocols.rs"]
+#[path = "../../../bins/setjoind/src/exchange_gateway.rs"]
 mod gateway;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -83,7 +83,7 @@ fn untrusted_probes(method: &Method, path: &str) -> Vec<Request<Body>> {
         .headers_mut()
         .insert("sub", HeaderValue::from_static("1"));
     let mut requests = vec![subject];
-    for value in ["Bearer subject-only", "Negotiate opaque"] {
+    for value in ["Bearer subject-only", "Negotiate opaque", "NTLM opaque"] {
         let mut request = probe(method, path, unread());
         request
             .headers_mut()
@@ -468,16 +468,15 @@ fn unread() -> Body {
 async fn router_hides_methods_and_never_buffers_anonymous_git_requests() {
     let context = context();
     let mailbox = Some(MAILBOX);
-    // Without gateway admission there is no device session or OAB policy.
-    // The inner router must hide those resources even with flags enabled.
+    // All enabled Exchange surfaces challenge before device or policy lookup.
     for (path, method, challenge) in [
         (XML, Method::POST, mailbox),
         ("/Autodiscover/Autodiscover.svc", Method::POST, mailbox),
         (EWS, Method::POST, mailbox),
-        (EAS, Method::POST, None),
+        (EAS, Method::POST, mailbox),
         (EMSMDB, Method::POST, mailbox),
         (NSPI, Method::POST, mailbox),
-        (OAB, Method::GET, None),
+        (OAB, Method::GET, mailbox),
         (
             "/git/team/app.git/info/refs?service=git-upload-pack",
             Method::GET,

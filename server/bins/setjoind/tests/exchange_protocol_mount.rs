@@ -1,6 +1,8 @@
 //! Real TCP gateway checks. All credentials and listeners are local to each test.
 #![forbid(unsafe_code)]
 
+#[path = "../../../crates/http-adapters/tests/support/exchange_auth.rs"]
+mod exchange_auth;
 mod exchange_nspi;
 mod exchange_tls;
 
@@ -16,7 +18,7 @@ use setjoin_contracts::ids::{ActorId, Generation, MailboxId, SpaceId};
 use setjoin_http_adapters::drive_git_handler::{RepositoryAccess, LFS_MEDIA_TYPE};
 use setjoin_http_adapters::eas_handler::MailboxCommand;
 use setjoin_http_adapters::exchange_protocol_router::{
-    EasSession, Endpoint, GitRepository, ProtocolHost, ProtocolSurfaceFlags,
+    EasSession, Endpoint, ExchangeAuth, GitRepository, ProtocolHost, ProtocolSurfaceFlags,
 };
 use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_http_adapters::mapi_dispatch as mapi;
@@ -27,6 +29,7 @@ use setjoin_http_wire::autodiscover::{build_get_user_settings_request, Endpoints
 use setjoin_http_wire::eas_sync::DeviceState;
 use setjoin_http_wire::mapi_http::RequestType::{Connect, Disconnect, Execute};
 use setjoin_http_wire::{ews_soap, mapi_http, mapi_nspi, mapi_rop, response, wbxml};
+use setjoin_identity::exchange_auth_profile::ExchangeProtocol;
 use setjoin_mailboxes::oab_v4::{AddressList, Download};
 use setjoind::{
     parse_exchange_protocols, Config, ExchangeDenial, ExchangeHostProvider, ExchangeSession,
@@ -520,6 +523,7 @@ impl ExchangeHostProvider for Provider {
                     principal: self.principal.clone(),
                     session: self.session.clone(),
                     key: authenticated,
+                    current,
                     device: DeviceState::default(),
                     book: OabHandler::new(true, book()),
                 }),
@@ -571,11 +575,21 @@ struct Host {
     principal: MailboxPrincipal,
     session: Arc<Mutex<mapi::Session<'static>>>,
     key: AuthorityKey,
+    current: AuthorityKey,
     device: DeviceState,
     book: OabHandler<'static>,
 }
 
 impl ProtocolHost for Host {
+    fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+        Some(exchange_auth::bearer(
+            protocol,
+            1,
+            self.current,
+            "tcp-session",
+        ))
+    }
+
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
         Some(&self.principal)
     }

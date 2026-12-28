@@ -2,6 +2,8 @@
 //! target because this package disables automatic test discovery.
 #![forbid(unsafe_code)]
 
+#[path = "../../../crates/http-adapters/tests/support/exchange_auth.rs"]
+mod exchange_auth;
 #[path = "exchange_nspi.rs"]
 mod exchange_nspi;
 #[path = "exchange_tls.rs"]
@@ -482,6 +484,10 @@ impl Store {
 struct Host {
     principal: MailboxPrincipal,
     key: AuthorityKey,
+    credential_id: String,
+    issued_at: u64,
+    expires_at: u64,
+    evicted: bool,
     current: Arc<AtomicU64>,
     session: Arc<Mutex<mapi::Session<'static>>>,
     book: PublishedBook<'static>,
@@ -542,6 +548,10 @@ impl ExchangeBackend for Store {
             let host = Host {
                 principal: self.principal.clone(),
                 key,
+                credential_id: claims["jti"].as_str()?.to_owned(),
+                issued_at: claims["iat"].as_u64()?,
+                expires_at: claims["exp"].as_u64()?,
+                evicted: false,
                 current: self.current.clone(),
                 session: self.session.clone(),
                 book: PublishedBook::new(1, book()),
@@ -561,6 +571,17 @@ impl ExchangeBackend for Store {
 }
 
 impl ProtocolHost for Host {
+    fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
+        let mut auth = exchange_auth::bearer(protocol, 1, self.live(), "live-session");
+        let session = auth.session.as_mut()?;
+        session.session_id = &self.credential_id;
+        session.token_issued_at = self.issued_at;
+        session.expires_at = self.expires_at;
+        let evicted = &mut self.evicted;
+        auth.evict = Box::new(move || *evicted = true);
+        Some(auth)
+    }
+
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
         Some(&self.principal)
     }
@@ -850,7 +871,11 @@ impl Authority {
                     count.fetch_add(1, Ordering::SeqCst);
                     let body = req.into_body().collect().await.unwrap().to_bytes();
                     let valid = body == expected.as_bytes() && live.load(Ordering::SeqCst);
-                    let claims = json!({"active":valid,"aud":"mailserver-gateway","token_type":"Bearer","scope":"fixture","sub":"1"});
+                    let claims = json!({
+                        "active": valid, "aud": "mailserver-gateway", "token_type": "Bearer",
+                        "scope": "fixture", "sub": "1", "jti": "live-session",
+                        "iat": 100, "exp": u64::MAX,
+                    });
                     Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
                         claims.to_string(),
                     ))))
@@ -924,6 +949,8 @@ async fn tcp_requires_one_explicit_credential_and_both_backends() {
             let request = || server.request(Method::POST, path);
             for denied in [
                 request().header(COOKIE, format!("access_token={}", authority.bearer)),
+                // Standalone NTLM must stop before even a dispatch-only provider.
+                request().header(AUTHORIZATION, "NTLM opaque"),
                 request()
                     .bearer_auth(&authority.bearer)
                     .bearer_auth(&authority.bearer),
@@ -1304,6 +1331,50 @@ fn mapi_denials_are_distinct_from_unsupported_requests_and_limits() {
 }
 
 #[tokio::test]
+async fn gateway_rechecks_the_admitted_session_and_grant_before_dispatch() {
+    let authority = Authority::start().await;
+    let provider = ServiceExchangeHostProvider::new(
+        Some(authority.remote.clone()),
+        Some(Arc::new(Store::new().await)),
+    );
+    let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags::ALL);
+    let mut ctx = context();
+    ctx.identity.proto = "https";
+    let changes: &[fn(&mut Host)] = &[
+        |host| host.expires_at = 101,
+        |host| host.credential_id = "another-session".into(),
+        |host| {
+            host.current.fetch_add(1, Ordering::SeqCst);
+        },
+    ];
+    for change in changes {
+        let mut request = Request::post(EWS)
+            .header(AUTHORIZATION, format!("Bearer {}", authority.bearer))
+            .body(full(Vec::new()))
+            .unwrap();
+        let grant = provider
+            .admit(Endpoint::Ews, request.headers(), &ctx)
+            .await
+            .ok()
+            .unwrap();
+        request.extensions_mut().insert(grant.authenticated);
+        let mut host = GatewayHost {
+            grant,
+            endpoint: Endpoint::Ews,
+            headers: request.headers().clone(),
+            ctx: ctx.clone(),
+        };
+        assert!(host.exchange_auth(ExchangeProtocol::Autodiscover).is_none());
+        change(&mut host.grant.host);
+        let reply = router.dispatch(request, &ctx, "fixture", &mut host).await;
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+        assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
+        assert!(host.grant.host.evicted);
+    }
+    authority.shutdown().await;
+}
+
+#[tokio::test]
 async fn gateway_rejects_dispatch_only_endpoints_and_accepts_chunked_mapi() {
     let authority = Authority::start().await;
     let provider = Arc::new(ServiceExchangeHostProvider::new(
@@ -1341,6 +1412,7 @@ async fn gateway_rejects_dispatch_only_endpoints_and_accepts_chunked_mapi() {
     headers.insert(CONTENT_LENGTH, "99".parse().unwrap());
     let post = GatewayHost {
         grant,
+        endpoint: Endpoint::Mapi,
         headers,
         ctx,
     }
