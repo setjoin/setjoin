@@ -102,3 +102,22 @@ The OpenID Provider uses the same anonymous `agent|masked-IP` attempt metadata.
 `Gate::engine(&self) -> &Engine` exposes the watcher-invalidated `conditional_access` policy engine so `setjoin-auth` can evaluate login/issuance CA policies without a second engine or cache (#351).
 
 `ThreatGate::check_account_lockout` (#355b) checks `lockout_state` (`user:`/`ip_user:`/`ip:`) for a resolved Kerberos user without double-incrementing `rate_limit_counters`; `ThreatGate::record_ip_failure` records an unattributed SPNEGO failure in `auth_attempts` and escalates `ip:` lockout on the reserved record pool.
+
+## Stage B DLP delivery guard
+
+[`dlp_action_order_guard`](src/dlp_action_order_guard.rs) is an offline preflight
+for a direct mailbox owner with mail entitlement. Supply live user and mailbox
+principals, a pending immutable message, the independently counted effective
+policy and one classifier result per rule, including misses. Bind each input
+to the tenant, owner, mailbox, admission generation, message and policy revision.
+Advance the policy generation on every change. Use 1–100 rules with unique
+positive IDs, positive versions and unique priorities in 0–100.
+
+`evaluate` rejects incomplete, stale or uncertain evidence and requires an
+explicit match. Block outranks quarantine, then audit, then allow. The lowest
+numeric priority breaks ties. Only `Decision::check_delivery` can clear this
+gate, with the same pending snapshot and a matching committed receipt for
+audit. Allow can omit the receipt. Block and quarantine always stop delivery.
+Persist quarantine before any queue handoff and use separate release authority.
+The writer must recheck live authority and state transactionally. This module
+performs no writes and leaves the existing delivery reducers unchanged.
