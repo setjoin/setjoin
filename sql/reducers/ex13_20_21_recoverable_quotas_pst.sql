@@ -78,20 +78,42 @@ $$;
 
 -- Called from both message and attachment changes. Preserve the original
 -- envelope, inline body, bare object key and attachment metadata together.
--- Trigger authority comes from OLD, including for background retention jobs.
+-- Attachment writers serialize on the exact parent before reading its children.
 CREATE OR REPLACE FUNCTION public.recoverable_item_capture()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_message public.messages%ROWTYPE;
+  v_parent record;
+  v_message_id bigint;
+  v_received_at timestamptz;
+  v_writer xid;
   v_box public.mailboxes%ROWTYPE;
   v_folder text := 'Versions';
   v_version bigint;
 BEGIN
   IF TG_TABLE_NAME = 'message_attachments' THEN
-    SELECT m.* INTO v_message FROM public.messages m
-      WHERE m.id = OLD.message_id AND m.received_at = OLD.received_at;
-    IF NOT FOUND THEN RETURN OLD; END IF; -- cascade after an allowed purge
+    IF TG_OP = 'INSERT' THEN
+      v_message_id := NEW.message_id;
+      v_received_at := NEW.received_at;
+    ELSE
+      IF TG_OP = 'UPDATE' AND (NEW.message_id,NEW.received_at)
+          IS DISTINCT FROM (OLD.message_id,OLD.received_at) THEN
+        RAISE EXCEPTION 'Cannot reparent an attachment' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
+      END IF;
+      v_message_id := OLD.message_id;
+      v_received_at := OLD.received_at;
+    END IF;
+    SELECT m AS parent_row, m.xmin AS writer INTO v_parent FROM public.messages m
+      WHERE m.id = v_message_id AND m.received_at = v_received_at
+        AND (public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope(m.mailbox_id))
+      FOR UPDATE;
+    IF NOT FOUND THEN
+      -- Only the FK cascade after an allowed message purge has no parent.
+      IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN RETURN OLD; END IF;
+      RAISE EXCEPTION 'Attachment parent unavailable' USING ERRCODE='BZ002', HINT='{"type":"forbidden"}';
+    END IF;
+    v_message := v_parent.parent_row;
   ELSE
     v_message := OLD;
     IF TG_OP = 'UPDATE' AND NEW.is_deleted AND NOT OLD.is_deleted THEN
@@ -110,6 +132,41 @@ BEGIN
   END IF;
   IF TG_TABLE_NAME <> 'message_attachments' AND TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'Held mail cannot be purged' USING ERRCODE='BZ015', HINT='{"type":"litigation_hold"}';
+  END IF;
+  IF TG_TABLE_NAME = 'message_attachments' THEN
+    -- Delivery, sent copies and draft assembly declare attachments and stamp
+    -- the parent with now(). A later UPDATE also changes xmin, so xmin alone
+    -- cannot identify construction. Never skip an edit to a versioned item.
+    IF TG_OP = 'INSERT' AND v_message.has_attachments AND v_message.received_at = transaction_timestamp()
+       AND NOT EXISTS (
+         SELECT 1 FROM public.recoverable_item_versions h
+         WHERE h.mailbox_id=v_box.id AND h.tenant_id=v_box.domain_id
+           AND h.message_id=v_message.id AND h.received_at=v_message.received_at
+       ) THEN
+      v_writer := v_parent.writer;
+    END IF;
+  ELSIF TG_OP = 'UPDATE' AND OLD.sent_at = OLD.received_at AND NEW.sent_at IS DISTINCT FROM OLD.sent_at
+        AND public.rls_caller_is_privileged()
+        AND EXISTS (
+          SELECT 1 FROM public.pst_import_deliveries d
+          WHERE d.tenant_id=v_box.domain_id AND d.mailbox_id=v_box.id AND d.user_id=v_box.user_id
+            AND d.content_sha256=sha256(convert_to(OLD.raw_ref,'UTF8'))
+            AND d.message_id=OLD.id AND d.received_at=OLD.received_at AND d.xmin=OLD.xmin
+        ) THEN
+    -- import_message initially copies received_at into sent_at. Only the
+    -- worker's same-transaction, sent-time-only correction is construction.
+    v_message.sent_at := NEW.sent_at;
+    IF v_message IS NOT DISTINCT FROM NEW THEN v_writer := OLD.xmin; END IF;
+    v_message := OLD;
+  END IF;
+  IF v_writer IS NOT NULL THEN
+    -- A visible, still-running writer belongs to this transaction, possibly
+    -- a delivery subtransaction. Reconstruct its full xid across wraparound.
+    IF v_writer = pg_current_xact_id()::xid OR
+       (age(v_writer) < 0 AND
+        pg_xact_status((pg_current_xact_id()::text::bigint - age(v_writer))::text::xid8) = 'in progress') THEN
+      RETURN NEW;
+    END IF;
   END IF;
   INSERT INTO public.recoverable_item_versions
     (tenant_id,mailbox_id,user_id,message_id,received_at,folder,snapshot,raw_ref,attachment_blobs)
@@ -272,7 +329,11 @@ BEGIN
   IF NOT FOUND THEN
     SELECT b.batch_id INTO v_batch FROM public.pst_import_batches b WHERE b.mailbox_id=p_mailbox_id
       AND b.user_id=v_owner AND b.tenant_id=v_tenant AND b.source_sha256=p_source_sha256
-      AND b.item_sha256=p_item_sha256;
+      AND b.item_sha256=p_item_sha256
+      AND b.manifest_sha256=sha256(p_source_sha256 || (
+        SELECT string_agg(d.digest,''::bytea ORDER BY d.ordinal)
+        FROM unnest(p_item_sha256) WITH ORDINALITY AS d(digest,ordinal)
+      ));
     IF NOT FOUND THEN
       RAISE EXCEPTION 'PST manifest conflict' USING ERRCODE='23505';
     END IF;
@@ -285,8 +346,9 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION public.pst_import_checkpoint(p_mailbox_id bigint, p_batch_id uuid)
-RETURNS TABLE (total integer, checkpoint integer, imported integer, quarantined integer, pending integer)
+CREATE OR REPLACE FUNCTION public.pst_import_checkpoint_v2(p_mailbox_id bigint, p_batch_id uuid)
+RETURNS TABLE (total integer, checkpoint integer, imported integer, duplicates integer,
+               quarantined integer, pending integer)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_owner bigint := public.ex13_bound_owner(p_mailbox_id);
@@ -294,10 +356,11 @@ DECLARE
 BEGIN
   SELECT cardinality(b.item_sha256) INTO STRICT total FROM public.pst_import_batches b
     WHERE b.mailbox_id=p_mailbox_id AND b.user_id=v_owner AND b.tenant_id=v_tenant AND b.batch_id=p_batch_id;
-  SELECT coalesce(max(i.ordinal),0),count(i.message_id),count(i.quarantine_reason)
-    INTO checkpoint,imported,quarantined FROM public.pst_import_items i
+  SELECT coalesce(max(i.ordinal),0),count(i.message_id) FILTER (WHERE NOT i.is_duplicate),
+         count(i.message_id) FILTER (WHERE i.is_duplicate),count(i.quarantine_reason)
+    INTO checkpoint,imported,duplicates,quarantined FROM public.pst_import_items i
     WHERE i.mailbox_id=p_mailbox_id AND i.user_id=v_owner AND i.tenant_id=v_tenant AND i.batch_id=p_batch_id;
-  IF checkpoint <> imported + quarantined OR checkpoint > total THEN
+  IF checkpoint <> imported + duplicates + quarantined OR checkpoint > total THEN
     RAISE EXCEPTION 'Invalid PST checkpoint' USING ERRCODE='23514';
   END IF;
   pending := total - checkpoint;
@@ -305,6 +368,17 @@ BEGIN
 END;
 $$;
 
+-- V029 counted every receipt with a destination as imported.
+CREATE OR REPLACE FUNCTION public.pst_import_checkpoint(p_mailbox_id bigint, p_batch_id uuid)
+RETURNS TABLE (total integer, checkpoint integer, imported integer, quarantined integer, pending integer)
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+  SELECT c.total,c.checkpoint,c.imported+c.duplicates,c.quarantined,c.pending
+  FROM public.pst_import_checkpoint_v2(p_mailbox_id,p_batch_id) c
+$$;
+
+-- The trusted decoder pins the UTF-8 JSON envelope in the manifest. Map
+-- folder_path to destination_tag (an exact mailbox tag name), with optional
+-- additional tag names in tags. content_sha256 is hex over the UTF-8 raw MIME.
 CREATE OR REPLACE FUNCTION public.pst_import_item(
   p_mailbox_id bigint, p_batch_id uuid, p_ordinal integer, p_item bytea
 ) RETURNS public.pst_import_items LANGUAGE plpgsql SECURITY INVOKER
@@ -315,10 +389,22 @@ DECLARE
   v_expected bytea;
   v_actual bytea := sha256(p_item);
   v_result public.pst_import_items%ROWTYPE;
+  v_json text;
   v_payload jsonb;
   v_reason text;
   v_id bigint;
   v_date timestamptz;
+  v_received_at timestamptz;
+  v_sent_at timestamptz;
+  v_timestamp_pattern constant text :=
+    '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-5][0-9])$';
+  v_content_sha256 bytea;
+  v_duplicate boolean := false;
+  v_same_owner boolean;
+  v_has_delivery boolean;
+  v_tag_id bigint;
+  v_tag_name text;
+  v_extra_tags text[];
   v_bytes bigint;
 BEGIN
   -- Serialize before taking shared binding locks. The valid-item path will
@@ -326,6 +412,8 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended('pst-import:' || p_mailbox_id,0));
   v_owner := public.ex13_bound_owner(p_mailbox_id);
   v_tenant := current_setting('app.current_tenant_id')::bigint;
+  -- ex13_evidence_owner seals the ordered digest array on INSERT. The
+  -- append-only batch pins each ordinal without rehashing the entire PST.
   SELECT b.item_sha256[p_ordinal] INTO v_expected FROM public.pst_import_batches b
     WHERE b.mailbox_id=p_mailbox_id AND b.user_id=v_owner AND b.tenant_id=v_tenant AND b.batch_id=p_batch_id;
   IF v_expected IS NULL OR p_item IS NULL THEN
@@ -352,42 +440,166 @@ BEGIN
     -- Only parse failures count as corruption. A storage, quota, authorization
     -- or database error must roll back and leave this ordinal retryable.
     BEGIN
-      v_payload := convert_from(p_item,'UTF8')::jsonb;
+      v_json := convert_from(p_item,'UTF8');
+      IF v_json IS JSON OBJECT WITH UNIQUE KEYS THEN
+        v_payload := v_json::jsonb;
+      END IF;
       IF NOT coalesce(jsonb_typeof(v_payload)='object'
           AND jsonb_typeof(v_payload->'raw')='string' AND (v_payload->>'raw') ~ E'\n'
           AND jsonb_typeof(v_payload->'from')='string' AND (v_payload->>'from') ~ '^[^@[:space:]]+@[^@[:space:]]+$'
           AND jsonb_typeof(v_payload->'message_id')='string' AND btrim(v_payload->>'message_id') <> ''
           AND (v_payload->>'message_id') !~ '[[:cntrl:]]'
+          AND jsonb_typeof(v_payload->'folder_path')='string'
+          AND (v_payload->>'folder_path') !~ '[[:cntrl:]]'
+          AND NOT EXISTS (
+            SELECT 1 FROM unnest(string_to_array(replace(v_payload->>'folder_path',chr(92),'/'),'/')) AS f(part)
+            WHERE f.part ~ '^[[:space:]]*([.]{1,2})?[[:space:]]*$'
+          )
+          AND (v_payload->>'folder_path') <> ''
+          AND jsonb_typeof(v_payload->'destination_tag')='string'
+          AND (v_payload->>'destination_tag') !~ '^[[:space:]]*$|[[:cntrl:]]'
+          AND NOT v_payload ?| ARRAY['tag_id','destination_tag_id','folder_id']
+          AND (NOT v_payload ? 'tags' OR jsonb_typeof(v_payload->'tags')='array')
+          AND jsonb_typeof(v_payload->'received_at')='string'
+          AND (v_payload->>'received_at') ~ v_timestamp_pattern
+          AND (v_payload->>'sent_at' IS NULL OR (jsonb_typeof(v_payload->'sent_at')='string'
+               AND (v_payload->>'sent_at') ~ v_timestamp_pattern))
+          AND jsonb_typeof(v_payload->'is_read')='boolean'
+          AND jsonb_typeof(v_payload->'is_flagged')='boolean'
+          AND jsonb_typeof(v_payload->'content_sha256')='string'
+          AND (v_payload->>'content_sha256') ~ '^[0-9a-fA-F]{64}$'
           AND (NOT v_payload ? 'to' OR jsonb_typeof(v_payload->'to')='array')
           AND (NOT v_payload ? 'subject' OR jsonb_typeof(v_payload->'subject')='string')
           AND (NOT v_payload ? 'body' OR jsonb_typeof(v_payload->'body')='string'),false) THEN
         v_reason := 'invalid_item';
+      ELSIF EXISTS (
+        SELECT 1 FROM jsonb_array_elements(v_payload->'tags') AS t(name)
+        WHERE jsonb_typeof(t.name)<>'string' OR (t.name #>> '{}') ~ '^[[:space:]]*$|[[:cntrl:]]'
+      ) THEN
+        v_reason := 'invalid_item';
+      ELSE
+        v_received_at := (v_payload->>'received_at')::timestamptz;
+        v_sent_at := (v_payload->>'sent_at')::timestamptz;
+        v_content_sha256 := sha256(convert_to(v_payload->>'raw','UTF8'));
+        IF v_content_sha256 <> decode(v_payload->>'content_sha256','hex') THEN
+          v_reason := 'digest_mismatch';
+        END IF;
       END IF;
     EXCEPTION WHEN data_exception THEN
       v_reason := 'invalid_item';
     END;
   END IF;
   IF v_reason IS NULL THEN
-    v_date := clock_timestamp();
-    v_bytes := octet_length(v_payload->>'raw');
-    v_id := public.import_message(p_mailbox_id,NULL,v_payload->>'message_id',v_payload->>'subject',
+    -- V029 actual_sha256 authenticates only the envelope. Require verified
+    -- historical backfill before admitting any new delivery to this mailbox.
+    IF EXISTS (
+      SELECT 1 FROM public.pst_import_items i
+      WHERE i.mailbox_id=p_mailbox_id AND i.tenant_id=v_tenant
+        AND i.message_id IS NOT NULL AND i.content_sha256 IS NULL
+    ) THEN
+      RAISE EXCEPTION 'PST content reconciliation required' USING ERRCODE='23514';
+    END IF;
+
+    -- Reconcile immutable destination and measured ordinal evidence. Check
+    -- all owners before returning even the lowest committed locator. V035
+    -- should index receipts by mailbox, tenant, content digest and message.
+    SELECT r.message_id,r.received_at,bool_and(r.user_id=v_owner) OVER (),bool_or(r.delivery) OVER ()
+      INTO v_id,v_date,v_same_owner,v_has_delivery
+    FROM (
+      SELECT d.message_id,d.received_at,d.user_id,true AS delivery
+      FROM public.pst_import_deliveries d
+      WHERE d.mailbox_id=p_mailbox_id AND d.tenant_id=v_tenant AND d.content_sha256=v_content_sha256
+      UNION ALL
+      SELECT i.message_id,i.received_at,i.user_id,false
+      FROM public.pst_import_items i
+      WHERE i.mailbox_id=p_mailbox_id AND i.tenant_id=v_tenant AND i.content_sha256=v_content_sha256
+        AND i.message_id IS NOT NULL
+    ) r ORDER BY r.message_id,r.received_at LIMIT 1;
+    v_duplicate := FOUND;
+    IF v_duplicate AND (v_same_owner IS NOT TRUE OR v_id <= 0) THEN
+      RAISE EXCEPTION 'PST destination unavailable' USING ERRCODE='42501';
+    END IF;
+  END IF;
+
+  IF v_reason IS NULL AND NOT v_duplicate THEN
+    -- Only a new delivery needs live tags. A rename after delivery cannot
+    -- invalidate the original locator. Extra tags cannot evict a location.
+    SELECT t.id INTO v_tag_id FROM public.tags t
+      WHERE t.mailbox_id=p_mailbox_id AND t.name=v_payload->>'destination_tag'
+        AND t.tag_type <> 'smart' FOR UPDATE;
+    IF NOT FOUND THEN
+      v_reason := 'invalid_item';
+    ELSE
+      v_extra_tags := ARRAY(
+        SELECT DISTINCT t.name FROM jsonb_array_elements_text(v_payload->'tags') AS t(name)
+        WHERE t.name <> v_payload->>'destination_tag' ORDER BY t.name
+      );
+      FOREACH v_tag_name IN ARRAY v_extra_tags LOOP
+        PERFORM 1 FROM public.tags t WHERE t.mailbox_id=p_mailbox_id AND t.name=v_tag_name
+          AND t.tag_type <> 'smart' AND t.exclusive_group IS NULL FOR UPDATE;
+        IF NOT FOUND THEN
+          v_reason := 'invalid_item';
+          EXIT;
+        END IF;
+      END LOOP;
+    END IF;
+  END IF;
+
+  IF v_reason IS NULL AND NOT v_duplicate THEN
+    v_date := v_received_at;
+    v_bytes := octet_length(convert_to(v_payload->>'raw','UTF8'));
+    v_id := public.import_message(p_mailbox_id,v_tag_id,v_payload->>'message_id',v_payload->>'subject',
       v_payload->>'from',NULL,v_payload->'to',NULL,NULL,NULL,NULL,v_payload->>'body',NULL,
-      v_bytes,false,false,v_payload->>'raw',v_date);
+      v_bytes,(v_payload->>'is_read')::boolean,(v_payload->>'is_flagged')::boolean,v_payload->>'raw',v_date);
+    -- DEFAULT leaves would silently absorb historical months the operator
+    -- has not provisioned. Roll back both writes and leave the ordinal open.
+    PERFORM 1 FROM public.messages m
+      JOIN public.message_tags mt ON mt.message_id=m.id AND mt.received_at=m.received_at
+      WHERE m.mailbox_id=p_mailbox_id AND m.id=v_id AND m.received_at=v_date
+        AND mt.tag_id=v_tag_id AND mt.is_primary
+        AND m.tableoid <> (SELECT partdefid FROM pg_catalog.pg_partitioned_table
+                           WHERE partrelid='public.messages'::regclass)
+        AND mt.tableoid <> (SELECT partdefid FROM pg_catalog.pg_partitioned_table
+                            WHERE partrelid='public.message_tags'::regclass);
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'PST destination or monthly partition unavailable' USING ERRCODE='23514';
+    END IF;
     UPDATE public.mailboxes SET used_bytes=used_bytes+v_bytes
       WHERE id=p_mailbox_id AND domain_id=v_tenant AND user_id=v_owner AND used_bytes+v_bytes <= quota_bytes;
-    IF NOT FOUND OR v_id IS NULL THEN
+    IF NOT FOUND THEN
       RAISE EXCEPTION 'PST admission failed' USING ERRCODE='BZ001', HINT='{"type":"over_quota"}';
+    END IF;
+    FOREACH v_tag_name IN ARRAY v_extra_tags LOOP
+      PERFORM public.tag_message(v_id,v_date,v_tag_name,p_mailbox_id,'import',false);
+    END LOOP;
+  END IF;
+  IF v_reason IS NULL AND v_has_delivery IS NOT TRUE THEN
+    INSERT INTO public.pst_import_deliveries
+      (tenant_id,mailbox_id,user_id,content_sha256,message_id,received_at)
+      VALUES (v_tenant,p_mailbox_id,v_owner,v_content_sha256,v_id,v_date);
+  END IF;
+  IF v_reason IS NULL AND NOT v_duplicate THEN
+    IF v_sent_at IS DISTINCT FROM v_date THEN
+      UPDATE public.messages m SET sent_at=v_sent_at
+        WHERE m.mailbox_id=p_mailbox_id AND m.id=v_id AND m.received_at=v_date;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'PST destination unavailable' USING ERRCODE='42501';
+      END IF;
     END IF;
     PERFORM public.append_email_change(p_mailbox_id,public.bump_email_state(p_mailbox_id),v_id,'created');
     PERFORM public.emit_wakeup_bell('sync','mailbox:' || p_mailbox_id || ':0:Email');
   END IF;
   INSERT INTO public.pst_import_items
-    (tenant_id,mailbox_id,user_id,batch_id,ordinal,actual_sha256,message_id,received_at,quarantine_reason,quarantined_item)
-    VALUES (v_tenant,p_mailbox_id,v_owner,p_batch_id,p_ordinal,v_actual,v_id,v_date,v_reason,
+    (tenant_id,mailbox_id,user_id,batch_id,ordinal,actual_sha256,content_sha256,is_duplicate,
+     message_id,received_at,quarantine_reason,quarantined_item)
+    VALUES (v_tenant,p_mailbox_id,v_owner,p_batch_id,p_ordinal,v_actual,v_content_sha256,v_duplicate,v_id,v_date,v_reason,
             CASE WHEN v_reason IS NOT NULL THEN p_item END) RETURNING * INTO v_result;
   PERFORM public.audit_write(NULL,'exchange.pst.item','mailbox',p_mailbox_id,NULL,
-    jsonb_build_object('batch',p_batch_id,'ordinal',p_ordinal,'message',v_id,'quarantine',v_reason),NULL,NULL,'core');
-  PERFORM public.app_notify('exchange:' || v_tenant,'{"event":"pst.item"}');
+    jsonb_build_object('batch',p_batch_id,'ordinal',p_ordinal,'message',v_id,
+                       'duplicate',v_duplicate,'quarantine',v_reason),NULL,NULL,'core');
+  IF NOT v_duplicate THEN
+    PERFORM public.app_notify('exchange:' || v_tenant,'{"event":"pst.item"}');
+  END IF;
   RETURN v_result;
 END;
 $$;
@@ -400,6 +612,7 @@ ALTER FUNCTION public.ex13_quota_limits(public.mailboxes) OWNER TO setjoin_worke
 ALTER FUNCTION public.mailbox_quota_status(bigint) OWNER TO setjoin_worker;
 ALTER FUNCTION public.ex13_quota_charge() OWNER TO setjoin_worker;
 ALTER FUNCTION public.pst_import_begin(bigint,bytea,bytea[]) OWNER TO setjoin_worker;
+ALTER FUNCTION public.pst_import_checkpoint_v2(bigint,uuid) OWNER TO setjoin_worker;
 ALTER FUNCTION public.pst_import_checkpoint(bigint,uuid) OWNER TO setjoin_worker;
 ALTER FUNCTION public.pst_import_item(bigint,uuid,integer,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.ex13_hold_authority() OWNER TO setjoin_worker;
@@ -412,6 +625,7 @@ REVOKE ALL ON FUNCTION public.ex13_quota_limits(public.mailboxes) FROM PUBLIC, s
 REVOKE ALL ON FUNCTION public.mailbox_quota_status(bigint) FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.ex13_quota_charge() FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.pst_import_begin(bigint,bytea,bytea[]) FROM PUBLIC, setjoin_app;
+REVOKE ALL ON FUNCTION public.pst_import_checkpoint_v2(bigint,uuid) FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.pst_import_checkpoint(bigint,uuid) FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.pst_import_item(bigint,uuid,integer,bytea) FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.ex13_hold_authority() FROM PUBLIC, setjoin_app;
@@ -419,3 +633,4 @@ REVOKE ALL ON FUNCTION public.ex13_evidence_owner() FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.mailbox_quota_apply(bigint,text,bigint,bigint,bigint) TO setjoin_app;
 GRANT EXECUTE ON FUNCTION public.mailbox_quota_status(bigint) TO setjoin_app;
 GRANT EXECUTE ON FUNCTION public.pst_import_checkpoint(bigint,uuid) TO setjoin_app;
+GRANT EXECUTE ON FUNCTION public.pst_import_checkpoint_v2(bigint,uuid) TO setjoin_app;
