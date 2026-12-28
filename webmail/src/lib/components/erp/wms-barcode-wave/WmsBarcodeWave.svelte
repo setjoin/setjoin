@@ -66,13 +66,11 @@
 		clearScan();
 	}
 
+	let previousContext: string | undefined;
 	$effect.pre(() => {
-		// Discard the previous context's drafts and picks before updating either card.
-		void enabled;
-		void companyId;
-		void identityKey;
-		void capabilityKey;
-		void scopeKey;
+		const context = JSON.stringify([enabled, companyId, identityKey, capabilityKey, scopeKey]);
+		if (context === previousContext) return;
+		previousContext = context;
 		reset();
 	});
 
