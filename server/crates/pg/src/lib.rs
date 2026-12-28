@@ -97,5 +97,11 @@ pub use tokio_postgres::{
     Row,
 };
 
+pub mod erp_v030_company_tx;
+pub mod erp_v031_accounting;
+pub mod erp_v032_trade;
+pub mod erp_v033_ops_cn;
+pub mod erp_v034_phase2;
+
 #[cfg(test)]
 mod tests;
