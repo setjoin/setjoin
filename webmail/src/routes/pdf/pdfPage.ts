@@ -1,3 +1,4 @@
+import { envelopeModel, type EnvelopeEvidence } from '$lib/components/pdfset/envelope-status/envelopeModel';
 import type { components } from '$lib/edge/schema';
 import type { Locale } from '$lib/i18n';
 import { redactionStatus } from '$lib/pdf/operations';
@@ -20,6 +21,7 @@ export interface PdfPageContext {
 	discoveryRevision: number;
 	tenantId: number;
 	versionId: number;
+	envelopeEvidence?: EnvelopeEvidence;
 	version: {
 		tenantId: number;
 		authorized: boolean;
@@ -96,7 +98,10 @@ export function pdfPageState(
 		kind: 'document', readOnly, protectedVersion, redaction, requests,
 		signed: version.signed,
 		envelopeVerified: version.signed && envelope?.encrypted === true &&
-			envelope.signatureBytesPreserved === true
+			envelope.signatureBytesPreserved === true && envelopeModel({
+				featureEnabled: features.pdfset,
+				evidence: context.envelopeEvidence
+			}).status === 'unwrapped_verified'
 	} as const;
 }
 
