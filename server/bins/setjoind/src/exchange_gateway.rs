@@ -12,6 +12,7 @@ use setjoin_http_adapters::exchange_protocol_router::{
 };
 use setjoin_http_adapters::{jmap, Body, RequestContext};
 use setjoin_http_wire::response::{empty_response, request_id};
+use std::future::Future;
 use std::sync::Arc;
 
 pub fn parse_exchange_protocols(raw: Option<&str>) -> Result<ProtocolSurfaceFlags, String> {
@@ -157,40 +158,49 @@ pub(super) async fn dispatch(
     req: Request<Body>,
     ctx: &RequestContext,
 ) -> Response<Body> {
-    dispatch_with(router, req, ctx, false, async |endpoint, mut req, id| {
-        credential(req.headers()).ok_or(ExchangeDenial::Unauthorized)?;
-        let mut session = provider.authenticate(endpoint, req.headers(), ctx).await?;
-        if !session.admits(endpoint) {
-            return Err(ExchangeDenial::Forbidden);
-        }
-        req.extensions_mut().insert(session.authenticated);
-        Ok(router.dispatch(req, ctx, &id, session.host.as_mut()).await)
-    })
+    let uri = req.uri().clone();
+    dispatch_with(
+        router,
+        uri.path(),
+        req,
+        ctx,
+        false,
+        |endpoint, mut req, id| async move {
+            credential(req.headers()).ok_or(ExchangeDenial::Unauthorized)?;
+            let mut session = provider.authenticate(endpoint, req.headers(), ctx).await?;
+            if !session.admits(endpoint) {
+                return Err(ExchangeDenial::Forbidden);
+            }
+            req.extensions_mut().insert(session.authenticated);
+            Ok(router.dispatch(req, ctx, &id, session.host.as_mut()).await)
+        },
+    )
     .await
 }
 
-pub(super) async fn dispatch_with(
+// Borrow the endpoint from the caller's URI snapshot so the callback returns
+// one concrete Send future while taking ownership of the request stream.
+pub(super) async fn dispatch_with<'a, F>(
     router: &ExchangeProtocolRouter,
+    path: &'a str,
     mut req: Request<Body>,
     ctx: &RequestContext,
     mailbox_backend: bool,
-    dispatch: impl AsyncFnOnce(
-        Endpoint<'_>,
-        Request<Body>,
-        String,
-    ) -> Result<Response<Body>, ExchangeDenial>,
-) -> Response<Body> {
+    dispatch: impl FnOnce(Endpoint<'a>, Request<Body>, String) -> F + Send,
+) -> Response<Body>
+where
+    F: Future<Output = Result<Response<Body>, ExchangeDenial>> + Send,
+{
     let Some(random) = jmap::random() else {
         return empty_response(StatusCode::SERVICE_UNAVAILABLE, ctx.identity.proto, "");
     };
     let id = request_id(req.headers().get("x-request-id"), random);
     let reject = |status| empty_response(status, ctx.identity.proto, &id);
     req.headers_mut().remove(COOKIE);
-    if !router.matches(req.uri().path()) {
+    if path != req.uri().path() || !router.matches(path) {
         return reject(StatusCode::NOT_FOUND);
     }
-    let uri = req.uri().clone();
-    let Some(endpoint) = ExchangeProtocolRouter::recognize(uri.path()) else {
+    let Some(endpoint) = ExchangeProtocolRouter::recognize(path) else {
         return reject(StatusCode::NOT_FOUND);
     };
     let challenge = HeaderValue::from_static(match endpoint {

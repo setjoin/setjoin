@@ -34,15 +34,24 @@ pub(super) async fn dispatch(
             gateway::dispatch(router, provider.as_ref(), req, ctx).await
         }
         BoundProvider::Mailbox(backend) => {
-            gateway::dispatch_with(router, req, ctx, true, async |endpoint, req, id| {
-                let gate = gate.ok_or(ExchangeDenial::Unauthorized)?;
-                backend.dispatch(gate, endpoint, req, ctx, id).await
-            })
+            let uri = req.uri().clone();
+            gateway::dispatch_with(
+                router,
+                uri.path(),
+                req,
+                ctx,
+                true,
+                |endpoint, req, id| async move {
+                    let gate = gate.ok_or(ExchangeDenial::Unauthorized)?;
+                    backend.dispatch(gate, endpoint, req, ctx, id).await
+                },
+            )
             .await
         }
         BoundProvider::Service(service) => {
-            gateway::dispatch_with(router, req, ctx, false, async |endpoint, req, id| {
-                service.dispatch_request(endpoint, req, ctx, id).await
+            let uri = req.uri().clone();
+            gateway::dispatch_with(router, uri.path(), req, ctx, false, |endpoint, req, id| {
+                service.dispatch_request(endpoint, req, ctx, id)
             })
             .await
         }
