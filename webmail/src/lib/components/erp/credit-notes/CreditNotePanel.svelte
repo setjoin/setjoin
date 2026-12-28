@@ -4,26 +4,41 @@
 	import { Badge, Button, Card, Input } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
-	import { validateRefund, type CreditNote, type OriginalInvoice } from './reconciliation';
+	import {
+		validateRefund, type CreditNote, type OriginalInvoice, type RefundSession, type Snapshot
+	} from './reconciliation';
 
 	interface Props {
-		/** Effective session capability. Supply null for a revoked or unavailable record. */
+		/** Effective capability and current scope from the authenticated session. */
 		enabled?: boolean;
-		invoice?: OriginalInvoice | null;
-		creditNote?: CreditNote | null;
+		session?: Snapshot<RefundSession>;
+		invoice?: Snapshot<OriginalInvoice>;
+		creditNote?: Snapshot<CreditNote>;
 	}
 
-	let { enabled = false, invoice = null, creditNote = null }: Props = $props();
+	let { enabled = false, session = null, invoice = null, creditNote = null }: Props = $props();
 	const statusId = $props.id();
+	let amount = $state('');
+	let previewedMinor = $state(0n);
 
-	// Replacing either record or losing the grant discards the entire local preview.
-	// Locale changes only affect presentation.
-	const source = $derived(enabled === true && invoice && creditNote
-		? { invoice: { ...invoice }, note: { ...creditNote } }
+	const source = $derived(enabled === true && session && !session.revoked
+		&& invoice && !invoice.revoked && creditNote && !creditNote.revoked
+		? { session: { ...session }, invoice: { ...invoice }, note: { ...creditNote } }
 		: null);
-	let draft = $derived(source && { amount: '', previewedMinor: 0 });
-	const result = $derived(source && draft && validateRefund(
-		source.invoice, source.note, draft.amount, draft.previewedMinor
+
+	function resetDraft() {
+		amount = '';
+		previewedMinor = 0n;
+	}
+
+	$effect.pre(() => {
+		// Track the grant, session and both record snapshots, independent of locale and input.
+		void source;
+		resetDraft();
+	});
+
+	const result = $derived(source && validateRefund(
+		source.session, source.invoice, source.note, amount, previewedMinor
 	));
 
 	const labels = $derived(copy[$locale]);
@@ -38,10 +53,9 @@
 		});
 		return {
 			date: date.format(Date.parse(source.invoice.issuedOn)),
-			money(minor: number) {
-				// Preserve the last cent even near the safe-integer boundary.
-				return money.formatToParts(Math.floor(minor / 100))
-					.map(part => part.type === 'fraction' ? String(minor % 100).padStart(2, '0') : part.value)
+			money(minor: bigint) {
+				return money.formatToParts(minor / 100n)
+					.map(part => part.type === 'fraction' ? String(minor % 100n).padStart(2, '0') : part.value)
 					.join('');
 			},
 			receipt: copy[language].receipts[source.note.receiptStatus] ?? copy[language].receipts.revoked
@@ -49,15 +63,17 @@
 	});
 
 	function addRefund() {
-		if (!draft || result?.status !== 'valid') return;
-		draft = { amount: '', previewedMinor: result.nextPreviewMinor };
+		if (result?.status !== 'valid') return;
+		const nextPreviewMinor = result.nextPreviewMinor;
+		previewedMinor = nextPreviewMinor;
+		amount = '';
 	}
 </script>
 
 {#if enabled === true}
 	<section lang={$locale} aria-label={labels.title}>
 		<Card title={labels.title}>
-			{#if source && draft && result && formats}
+			{#if source && result && formats}
 				<div class="reconciliation">
 					<dl>
 						<div>
@@ -93,10 +109,7 @@
 						label={labels.refund + ' (' + source.invoice.currency + ')'}
 						inputmode="decimal"
 						autocomplete="off"
-						value={draft.amount}
-						oninput={(event) => {
-							if (draft) draft = { ...draft, amount: event.currentTarget.value };
-						}}
+						bind:value={amount}
 						disabled={result.status === 'exhausted'}
 						aria-invalid={result.status === 'invalid' || result.status === 'overLimit'}
 						aria-describedby={statusId}
@@ -106,10 +119,10 @@
 							<span>{labels.limit}</span>
 							<strong>{formats.money(result.limitMinor)}</strong>
 						</div>
-						{#if draft.previewedMinor > 0}
+						{#if previewedMinor > 0n}
 							<div class="line">
 								<span>{labels.previewTotal}</span>
-								<strong>{formats.money(draft.previewedMinor)}</strong>
+								<strong>{formats.money(previewedMinor)}</strong>
 							</div>
 						{/if}
 						<p class:error={result.status === 'invalid' || result.status === 'overLimit'}>
@@ -118,8 +131,7 @@
 					</div>
 					<div class="actions">
 						<Button disabled={result.status !== 'valid'} onclick={addRefund}>{labels.add}</Button>
-						<Button variant="secondary" disabled={!draft.amount && !draft.previewedMinor}
-							onclick={() => { draft = { amount: '', previewedMinor: 0 }; }}>
+						<Button variant="secondary" disabled={!amount && previewedMinor === 0n} onclick={resetDraft}>
 							{labels.reset}
 						</Button>
 					</div>

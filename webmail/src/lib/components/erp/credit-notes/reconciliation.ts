@@ -1,23 +1,33 @@
-// ARCH-049, ERP-10. Both records come from the same authorized company snapshot.
+// ARCH-049, ERP-10. Session scope comes from the authenticated shell, independently
+// of the identity and company under which each record was loaded.
+export type RefundSession = Readonly<{
+	tenantId: string;
+	activeCompanyId: string;
+	identityId: string;
+}>;
+
+export type Snapshot<T> = (T & { readonly revoked?: false }) | { readonly revoked: true } | null;
+
 // The initial jurisdiction packs use currencies with two decimal places.
 type DocumentRef = Readonly<{
 	tenantId: string;
 	companyId: string;
+	identityId: string;
 	id: string;
 	currency: 'CNY' | 'EUR' | 'USD';
 }>;
 
 export type OriginalInvoice = DocumentRef & Readonly<{
 	issuedOn: string;
-	totalMinor: number;
+	totalMinor: bigint;
 	/** All prior reductions, including refunds against this note, counted once. */
-	appliedMinor: number;
+	appliedMinor: bigint;
 }>;
 
 export type CreditNote = DocumentRef & Readonly<{
 	originalInvoiceId: string;
-	amountMinor: number;
-	refundedMinor: number;
+	amountMinor: bigint;
+	refundedMinor: bigint;
 	receiptStatus: 'none' | 'pending' | 'ready' | 'failed' | 'revoked';
 }>;
 
@@ -31,30 +41,37 @@ function validDay(day: string): boolean {
 	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
 }
 
-function validBalance(total: number, used: number): boolean {
-	return Number.isSafeInteger(total) && total > 0
-		&& Number.isSafeInteger(used) && used >= 0 && used <= total;
+function inSession(record: DocumentRef, session: RefundSession): boolean {
+	return record.tenantId === session.tenantId && record.companyId === session.activeCompanyId
+		&& record.identityId === session.identityId && validId(record.id);
+}
+
+function validBalance(total: bigint, used: bigint): boolean {
+	return typeof total === 'bigint' && total > 0n
+		&& typeof used === 'bigint' && used >= 0n && used <= total;
 }
 
 // Accept either decimal separator across a live locale switch. Never round or
 // parse a prefix of a grouped, exponential or over-precision amount.
-function parseMinor(input: string): number | null {
-	if (typeof input !== 'string' || !/^\d{1,14}(?:[.,]\d{1,2})?$/.test(input)) return null;
+function parseMinor(input: string): bigint | null {
+	if (typeof input !== 'string' || !/^\d{1,19}(?:[.,]\d{1,2})?$/.test(input)) return null;
 	const [whole, fraction = ''] = input.split(/[.,]/);
-	const minor = Number(whole + fraction.padEnd(2, '0'));
-	return Number.isSafeInteger(minor) && minor > 0 ? minor : null;
+	const minor = BigInt(whole + fraction.padEnd(2, '0'));
+	return minor > 0n ? minor : null;
 }
 
 /** Local preview only. Null keeps missing, mismatched and inconsistent records opaque. */
 export function validateRefund(
-	invoice: OriginalInvoice | null,
-	note: CreditNote | null,
+	session: Snapshot<RefundSession>,
+	invoice: Snapshot<OriginalInvoice>,
+	note: Snapshot<CreditNote>,
 	input: string,
-	previewedMinor = 0
+	previewedMinor = 0n
 ) {
-	if (!invoice || !note || !validId(invoice.tenantId) || invoice.tenantId !== note.tenantId
-		|| !validId(invoice.companyId) || invoice.companyId !== note.companyId
-		|| !validId(invoice.id) || !validId(note.id) || note.originalInvoiceId !== invoice.id
+	if (!session || session.revoked || !invoice || invoice.revoked || !note || note.revoked
+		|| !validId(session.tenantId) || !validId(session.activeCompanyId) || !validId(session.identityId)
+		|| !inSession(invoice, session) || !inSession(note, session)
+		|| note.originalInvoiceId !== invoice.id || note.receiptStatus === 'revoked'
 		|| !validDay(invoice.issuedOn) || !['CNY', 'EUR', 'USD'].includes(invoice.currency)
 		|| invoice.currency !== note.currency
 		|| !validBalance(invoice.totalMinor, invoice.appliedMinor)
@@ -65,14 +82,14 @@ export function validateRefund(
 
 	const invoiceOpen = invoice.totalMinor - invoice.appliedMinor;
 	const creditOpen = note.amountMinor - note.refundedMinor;
-	if (!Number.isSafeInteger(previewedMinor) || previewedMinor < 0
-		|| previewedMinor > Math.min(invoiceOpen, creditOpen)) return null;
+	if (typeof previewedMinor !== 'bigint' || previewedMinor < 0n
+		|| previewedMinor > invoiceOpen || previewedMinor > creditOpen) return null;
 
 	const invoiceRemainingMinor = invoiceOpen - previewedMinor;
 	const creditRemainingMinor = creditOpen - previewedMinor;
-	const limitMinor = Math.min(invoiceRemainingMinor, creditRemainingMinor);
+	const limitMinor = invoiceRemainingMinor < creditRemainingMinor ? invoiceRemainingMinor : creditRemainingMinor;
 	const balances = { invoiceRemainingMinor, creditRemainingMinor, limitMinor };
-	if (limitMinor === 0) return { ...balances, status: 'exhausted' } as const;
+	if (limitMinor === 0n) return { ...balances, status: 'exhausted' } as const;
 	if (input === '') return { ...balances, status: 'empty' } as const;
 	const amountMinor = parseMinor(input);
 	if (amountMinor === null) return { ...balances, status: 'invalid' } as const;
