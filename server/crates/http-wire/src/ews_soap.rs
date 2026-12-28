@@ -24,6 +24,14 @@ const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 
+/// EWS compatibility profile for envelopes binding s to SOAP and t to TYPES.
+/// Build zero identifies the compatibility implementation without claiming a
+/// particular Exchange patch level. Never echo a client's requested schema.
+pub const SERVER_VERSION_HEADER: &str = concat!(
+    r#"<s:Header><t:ServerVersionInfo MajorVersion="15" MinorVersion="1" "#,
+    r#"MajorBuildNumber="0" MinorBuildNumber="0" Version="Exchange2016"/></s:Header>"#,
+);
+
 pub use crate::ews_dispatch::Operation;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,11 +42,54 @@ pub enum SoapError {
     ForbiddenMarkup,
     InvalidXml,
     InvalidEnvelope,
+    /// The SOAP client fault is ErrorInvalidServerVersion.
+    InvalidServerVersion,
     UnsupportedOperation,
 }
 
+// Declaration order is the EWS schema order used for operation admission.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Schema {
+    V2007,
+    V2007Sp1,
+    V2010,
+    V2010Sp1,
+    V2010Sp2,
+    V2013,
+    V2013Sp1,
+    V2016,
+}
+
+impl Schema {
+    fn parse(version: &str) -> Result<Self, SoapError> {
+        match version {
+            "Exchange2007" => Ok(Self::V2007),
+            "Exchange2007_SP1" => Ok(Self::V2007Sp1),
+            "Exchange2010" => Ok(Self::V2010),
+            "Exchange2010_SP1" => Ok(Self::V2010Sp1),
+            "Exchange2010_SP2" => Ok(Self::V2010Sp2),
+            "Exchange2013" => Ok(Self::V2013),
+            "Exchange2013_SP1" => Ok(Self::V2013Sp1),
+            "Exchange2016" => Ok(Self::V2016),
+            _ => Err(SoapError::InvalidServerVersion),
+        }
+    }
+
+    fn supports(self, operation: Operation) -> bool {
+        use Operation::*;
+        let minimum = match operation {
+            GetDelegate | AddDelegate | UpdateDelegate | RemoveDelegate => Self::V2007Sp1,
+            FindConversation | GetStreamingEvents => Self::V2010Sp1,
+            GetConversationItems => Self::V2013,
+            _ => Self::V2007,
+        };
+        self >= minimum
+    }
+}
+
 /// Require a single SOAP Envelope, an optional Header followed by one Body,
-/// and exactly one direct EWS messages child of that Body.
+/// and exactly one direct EWS messages child of that Body. An omitted
+/// RequestServerVersion retains the full operation set.
 pub fn classify_request(body: &[u8]) -> Result<Operation, SoapError> {
     Operation::from_element(parse_envelope(body, MAX_DEPTH)?.local)
 }
@@ -124,6 +175,13 @@ struct Tag<'a> {
     namespaces: BTreeMap<&'a str, &'a str>,
 }
 
+struct StartTag<'a> {
+    ns: &'a str,
+    local: &'a str,
+    empty: bool,
+    version: Option<&'a str>,
+}
+
 struct Reader<'a> {
     rest: &'a str,
     stack: Vec<Tag<'a>>,
@@ -150,6 +208,9 @@ impl<'a> Reader<'a> {
     fn envelope(&mut self) -> Result<Envelope<'a>, SoapError> {
         let mut header = false;
         let mut body = false;
+        let mut request_version = None;
+        let mut duplicate_version = false;
+        let mut impersonation = false;
         let mut operation = None;
         let mut has_response_code = false;
         self.whitespace();
@@ -163,7 +224,12 @@ impl<'a> Reader<'a> {
                 self.require(">")?;
             } else {
                 self.require("<")?;
-                let (ns, local, empty) = self.start_tag()?;
+                let StartTag {
+                    ns,
+                    local,
+                    empty,
+                    version,
+                } = self.start_tag()?;
                 self.identity_override |= identity_selector(local);
                 match (self.stack.len(), ns, local) {
                     (1, SOAP, "Envelope") => {}
@@ -172,6 +238,23 @@ impl<'a> Reader<'a> {
                     (1 | 2, _, _) | (_, SOAP, "Envelope" | "Header" | "Body") => {
                         return Err(SoapError::InvalidEnvelope);
                     }
+                    (3, TYPES, "ExchangeImpersonation" | "SerializedSecurityContext") if !body => {
+                        impersonation = true;
+                    }
+                    (3, TYPES, "RequestServerVersion") if !body => {
+                        if !empty && !self.rest.trim_start_matches(space).starts_with("</") {
+                            return Err(SoapError::InvalidServerVersion);
+                        }
+                        let value = version.ok_or(SoapError::InvalidServerVersion)?;
+                        let schema = Schema::parse(value)?;
+                        if let Some(previous) = request_version.replace(schema) {
+                            if previous != schema {
+                                return Err(SoapError::InvalidServerVersion);
+                            }
+                            duplicate_version = true;
+                        }
+                    }
+                    (_, _, "RequestServerVersion") => return Err(SoapError::InvalidServerVersion),
                     (3, MESSAGES, _) if body && operation.is_none() => {
                         operation = Some(local);
                     }
@@ -193,8 +276,18 @@ impl<'a> Reader<'a> {
                 if !self.rest.is_empty() {
                     return Err(SoapError::InvalidXml);
                 }
+                let local = operation.ok_or(SoapError::InvalidEnvelope)?;
+                if let Some(schema) = request_version {
+                    // Mailbox dispatch rejects identity overrides outright. The
+                    // impersonation profile owns duplicate-header errors there.
+                    if (duplicate_version && !impersonation)
+                        || Operation::from_element(local).is_ok_and(|op| !schema.supports(op))
+                    {
+                        return Err(SoapError::InvalidServerVersion);
+                    }
+                }
                 return Ok(Envelope {
-                    local: operation.ok_or(SoapError::InvalidEnvelope)?,
+                    local,
                     identity_override: self.identity_override,
                     has_response_code,
                 });
@@ -210,7 +303,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Resolve names after reading every declaration on the current tag.
-    fn start_tag(&mut self) -> Result<(&'a str, &'a str, bool), SoapError> {
+    fn start_tag(&mut self) -> Result<StartTag<'a>, SoapError> {
         if self.stack.len() >= self.max_depth {
             return Err(SoapError::TooDeep);
         }
@@ -220,6 +313,7 @@ impl<'a> Reader<'a> {
             namespaces: BTreeMap::new(),
         };
         let mut attributes = Vec::new();
+        let mut version = None;
         let empty = loop {
             let separated = self.whitespace();
             if self.consume("/>") {
@@ -240,6 +334,9 @@ impl<'a> Reader<'a> {
             } else if let Some(prefix) = key.strip_prefix("xmlns:") {
                 prefix
             } else {
+                if key == "Version" {
+                    version = Some(value);
+                }
                 attributes.push(key);
                 continue;
             };
@@ -258,6 +355,7 @@ impl<'a> Reader<'a> {
             }
         };
         self.stack.push(tag);
+        let (ns, local) = self.expand(name)?;
         let mut seen = BTreeSet::new();
         for key in attributes {
             let expanded = if key.contains(':') {
@@ -269,9 +367,16 @@ impl<'a> Reader<'a> {
             if !seen.insert(expanded) {
                 return Err(SoapError::InvalidXml);
             }
+            if local == "RequestServerVersion" && expanded.1 == "Version" && key != "Version" {
+                return Err(SoapError::InvalidServerVersion);
+            }
         }
-        let (ns, local) = self.expand(name)?;
-        Ok((ns, local, empty))
+        Ok(StartTag {
+            ns,
+            local,
+            empty,
+            version,
+        })
     }
 
     fn expand(&self, name: &'a str) -> Result<(&'a str, &'a str), SoapError> {
@@ -406,7 +511,7 @@ pub fn response_envelope(
         ("<m:ResponseMessages>", name, "</m:ResponseMessages>")
     };
     let mut xml = format!(
-        r#"<s:Envelope xmlns:s="{SOAP}" xmlns:m="{MESSAGES}" xmlns:t="{TYPES}"><s:Body><m:{name}Response>{open}<m:{stem}ResponseMessage ResponseClass="{class}">"#
+        r#"<s:Envelope xmlns:s="{SOAP}" xmlns:m="{MESSAGES}" xmlns:t="{TYPES}">{SERVER_VERSION_HEADER}<s:Body><m:{name}Response>{open}<m:{stem}ResponseMessage ResponseClass="{class}">"#
     );
     if !message.is_empty() {
         xml.push_str("<m:MessageText>");
@@ -436,6 +541,99 @@ mod tests {
         envelope(&format!("<s:Body>{payload}</s:Body>"))
     }
 
+    fn with_header(header: &str, operation: &str) -> String {
+        envelope(&format!(
+            "<s:Header xmlns:t='{TYPES}'>{header}</s:Header><s:Body><m:{operation}/></s:Body>"
+        ))
+    }
+
+    #[test]
+    fn request_version_uses_expanded_names_and_schema_operation_limits() {
+        for (version, name, supported) in [
+            ("Exchange2007", "GetItem", true),
+            ("Exchange2007", "AddDelegate", false),
+            ("Exchange2007_SP1", "AddDelegate", true),
+            ("Exchange2010", "GetStreamingEvents", false),
+            ("Exchange2010_SP1", "GetStreamingEvents", true),
+            ("Exchange2010_SP2", "GetConversationItems", false),
+            ("Exchange2013", "GetConversationItems", true),
+            ("Exchange2013_SP1", "CreateItem", true),
+            ("Exchange2016", "DeleteItem", true),
+        ] {
+            let xml = with_header(
+                &format!(
+                    "<v:RequestServerVersion Version='{version}' xmlns:v='{TYPES}'> \
+                     </v:RequestServerVersion>"
+                ),
+                name,
+            );
+            let expected = if supported {
+                Operation::from_element(name)
+            } else {
+                Err(SoapError::InvalidServerVersion)
+            };
+            assert_eq!(classify_request(xml.as_bytes()), expected, "{version}");
+            assert_eq!(
+                crate::ews_dispatch::classify(xml.as_bytes()),
+                expected.map_err(crate::ews_dispatch::Error::Soap)
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_versions_fail_before_operation_decoding() {
+        for &(name, _) in Operation::ELEMENTS {
+            let xml = with_header(
+                &format!("<RequestServerVersion xmlns='{TYPES}' Version='Exchange9999'/>"),
+                name,
+            );
+            assert_eq!(
+                classify_request(xml.as_bytes()),
+                Err(SoapError::InvalidServerVersion)
+            );
+            assert_eq!(
+                crate::ews_dispatch::classify(xml.as_bytes()),
+                Err(crate::ews_dispatch::Error::Soap(
+                    SoapError::InvalidServerVersion
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_or_ambiguous_version_headers() {
+        for header in [
+            "<t:RequestServerVersion/>",
+            "<t:RequestServerVersion Version=''/>",
+            "<t:RequestServerVersion Version='exchange2016'/>",
+            "<t:RequestServerVersion Version='Exchange2016 '/>",
+            "<t:RequestServerVersion t:Version='Exchange2016'/>",
+            "<t:RequestServerVersion Version='Exchange2016' t:Version='Exchange9999'/>",
+            "<t:RequestServerVersion xmlns:t='urn:other' Version='Exchange2016'/>",
+            "<t:RequestServerVersion Version='Exchange2016'>text</t:RequestServerVersion>",
+            "<t:RequestServerVersion Version='Exchange2016'><x/></t:RequestServerVersion>",
+            "<x><t:RequestServerVersion Version='Exchange2016'/></x>",
+            "<t:RequestServerVersion Version='Exchange2016'/>\
+             <t:RequestServerVersion Version='Exchange2016'/>",
+            "<t:RequestServerVersion Version='Exchange2016'/>\
+             <t:RequestServerVersion Version='Exchange9999'/>",
+        ] {
+            assert_eq!(
+                classify_request(with_header(header, "GetItem").as_bytes()),
+                Err(SoapError::InvalidServerVersion),
+                "{header}"
+            );
+        }
+        let xml = with_header(
+            "<t:RequestServerVersion Version='Exchange2016'/><t:ExchangeImpersonation/>",
+            "GetItem",
+        );
+        assert_eq!(
+            crate::ews_dispatch::classify(xml.as_bytes()),
+            Err(crate::ews_dispatch::Error::MailboxScope)
+        );
+    }
+
     #[test]
     fn maps_ews_requests_and_status_responses() {
         for (name, operation) in [
@@ -451,7 +649,7 @@ mod tests {
                 Ok(operation)
             );
             let xml = response_envelope(operation, "NoError", None).unwrap();
-            assert!(xml.starts_with(&format!("<s:Envelope xmlns:s=\"{SOAP}\" xmlns:m=\"{MESSAGES}\" xmlns:t=\"{TYPES}\"><s:Body><m:{name}Response>")));
+            assert!(xml.starts_with(&format!("<s:Envelope xmlns:s=\"{SOAP}\" xmlns:m=\"{MESSAGES}\" xmlns:t=\"{TYPES}\">{SERVER_VERSION_HEADER}<s:Body><m:{name}Response>")));
             assert!(xml.ends_with(&format!("</m:{name}Response></s:Body></s:Envelope>")));
             let status = r#"ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>"#;
             if operation == Operation::GetUserAvailability {
@@ -459,6 +657,21 @@ mod tests {
             } else {
                 assert!(xml.contains(&format!("<m:ResponseMessages><m:{name}ResponseMessage {status}</m:{name}ResponseMessage></m:ResponseMessages>")));
             }
+        }
+    }
+
+    #[test]
+    fn success_and_error_responses_identify_the_same_server_once() {
+        for code in ["NoError", "ErrorInvalidSyncStateData"] {
+            let op = Operation::SyncFolderItems;
+            let xml = response_envelope(op, code, None).unwrap();
+            assert_eq!(validate_response(xml.as_bytes(), op), Ok(()));
+            assert_eq!(xml.matches("ServerVersionInfo").count(), 1);
+            assert!(xml.contains(concat!(
+                r#"<s:Header><t:ServerVersionInfo MajorVersion="15" MinorVersion="1" "#,
+                r#"MajorBuildNumber="0" MinorBuildNumber="0" Version="Exchange2016"/>"#,
+                "</s:Header><s:Body>"
+            )));
         }
     }
 

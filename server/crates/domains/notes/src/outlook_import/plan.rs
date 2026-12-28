@@ -88,7 +88,8 @@ pub struct Diff {
     pub content: bool,
     pub categories: bool,
     pub color: bool,
-    /// Incoming modification instant relative to the last import, if both known.
+    /// Incoming modification time relative to the last import at PostgreSQL
+    /// microsecond precision, if both are known.
     pub modified: Option<Ordering>,
 }
 
@@ -275,6 +276,16 @@ fn body_digest(page: &PlannedPage) -> [u8; 32] {
     Sha256::digest(page.content.to_string().as_bytes()).into()
 }
 
+fn postgres_micros(raw: &str) -> Option<i128> {
+    let (_, _, time) = parse_rfc3339_jiff(raw)?;
+    // PostgreSQL parses the fractional second as a double and rounds it with
+    // rint. Keep whole seconds exact and the fraction nonnegative before 1970.
+    let nanos = time.as_nanosecond();
+    let seconds = nanos.div_euclid(1_000_000_000);
+    let fraction = nanos.rem_euclid(1_000_000_000) as f64 / 1_000_000_000.0;
+    Some(seconds * 1_000_000 + (fraction * 1_000_000.0).round_ties_even() as i128)
+}
+
 impl Receipt {
     fn difference(&self, note: &Note) -> Option<Diff> {
         let title = self.title != note.page.title;
@@ -284,12 +295,11 @@ impl Receipt {
         if !(title || content || categories || color) {
             return None;
         }
-        let instant = |raw: &str| parse_rfc3339_jiff(raw).map(|(_, _, time)| time);
         let modified = note
             .modified_at
             .as_deref()
-            .and_then(instant)
-            .zip(self.modified_at.as_deref().and_then(instant))
+            .and_then(postgres_micros)
+            .zip(self.modified_at.as_deref().and_then(postgres_micros))
             .map(|(new, old)| new.cmp(&old));
         Some(Diff {
             title,
@@ -516,6 +526,69 @@ impl Batch<'_> {
         self.bytes = bytes;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn conflict_direction_matches_postgres_microseconds() -> Result<(), Error> {
+    use serde_json::json;
+    use Ordering::{Equal, Greater, Less};
+
+    let access = Access {
+        scope: Scope {
+            tenant_id: 7,
+            owner_id: 11,
+        },
+        actor_id: 11,
+        owned_target: Some(Target::QuickNotes),
+        private_originals: &[("A", "1")],
+        shared_copies: &[],
+    };
+    let record = |title: &str, modified: &str| {
+        json!({
+            "sourceAccountKey": "A", "sourceItemId": "1",
+            "title": title, "content": canonical::empty_document(),
+            "sourceModifiedAt": modified
+        })
+    };
+    for (old, new, expected) in [
+        (
+            "2026-01-01T12:00:00.0000001Z",
+            "2026-01-01T12:00:00.0000002Z",
+            Equal,
+        ),
+        (
+            "2026-01-01T12:00:00.0000005Z",
+            "2026-01-01T12:00:00.0000006Z",
+            Greater,
+        ),
+        (
+            "2026-01-01T12:00:00.0000015Z",
+            "2026-01-01T12:00:00.0000014Z",
+            Less,
+        ),
+        (
+            "1969-12-31T23:59:59.9999996Z",
+            "1970-01-01T01:00:00+01:00",
+            Equal,
+        ),
+    ] {
+        let mut ledger = Ledger::new(access.scope)?;
+        let raw = json!({
+            "targetMode": "quick_notes",
+            "items": [record("Original", old), record("Renamed", new)]
+        })
+        .to_string();
+        let mut batch = ledger.stage(&access, Origin::PrivateOriginal, raw.as_bytes())?;
+        batch.record_committed(&access, 1)?;
+        let decisions = batch.plan(&access)?;
+        let [Decision::Imported, Decision::Conflict(diff)] = decisions.as_slice() else {
+            return Err(Error::NotPending);
+        };
+        assert!(diff.title);
+        assert_eq!(diff.modified, Some(expected), "{old} -> {new}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -3,13 +3,16 @@
 //! no I/O. Live callers must disable automatic redirects, pin checked answers
 //! to the connection and verify TLS for the original hostname on every hop.
 //!
-//! This profile accepts the mailbox domain and its DNS descendants for hosts.
+//! Hosts must be the mailbox domain or its DNS descendants, except for an
+//! explicitly approved SRV target on the initial request only.
 //! Mailbox redirects and SRV owners stay on the exact original domain. The
 //! POX settings must carry the wire builder's SMTP identity. Redirects may
 //! omit User. Select the network explicitly, without protocol downgrade.
 #![forbid(unsafe_code)]
 
-use crate::{autodiscover, input::parse_json, query::decode_query_component};
+use crate::{
+    autodiscover, autodiscover_srv_lookup as srv, input::parse_json, query::decode_query_component,
+};
 use std::net::IpAddr;
 
 pub const MAX_REDIRECTS: usize = 10;
@@ -167,6 +170,38 @@ struct Scope<'a, F> {
 }
 
 impl<'dns, F: FnMut(&str) -> &'dns [IpAddr]> Scope<'_, F> {
+    fn srv_start(
+        &mut self,
+        owner: &str,
+        target: &str,
+        port: u16,
+        approved_targets: &[&str],
+    ) -> Result<Url<'static>, Error> {
+        // Revalidate the selected record with the ranking policy. Priority
+        // and weight have no bearing on a single endpoint.
+        let record = srv::SrvRecord {
+            owner,
+            target,
+            port,
+            priority: 0,
+            weight: 0,
+        };
+        let lookup = srv::SrvLookup::new(self.domain).map_err(|_| InvalidSrv)?;
+        let endpoints = lookup
+            .rank(&[record], approved_targets, &mut self.resolve)
+            .map_err(|error| match error {
+                srv::Error::OutOfScope => OutOfScope,
+                srv::Error::UnsafeAddress => UnsafeAddress,
+                _ => InvalidSrv,
+            })?;
+        let endpoint = endpoints.first().ok_or(InvalidSrv)?;
+        Ok(Url {
+            host: endpoint.target().to_owned(),
+            path: POX,
+            query: "",
+        })
+    }
+
     fn host(&mut self, raw: &str) -> Result<String, Error> {
         if raw.len() > 253 {
             return Err(InvalidUrl);
@@ -377,6 +412,21 @@ pub fn verify_chain<'dns>(
     hops: &[Hop<'_>],
     resolve: impl FnMut(&str) -> &'dns [IpAddr],
 ) -> Result<Verified, Error> {
+    verify_chain_with_approved_srv_targets(email, protocol, network, source, hops, &[], resolve)
+}
+
+/// Like [`verify_chain`], with the trusted exact hostnames supplied to
+/// [`srv::SrvLookup::rank`] for this mailbox domain. Never derive approvals
+/// from the transcript. Only the first [`Source::Srv`] request can use them.
+pub fn verify_chain_with_approved_srv_targets<'dns>(
+    email: &str,
+    protocol: Protocol,
+    network: Network,
+    source: Source<'_>,
+    hops: &[Hop<'_>],
+    approved_targets: &[&str],
+    resolve: impl FnMut(&str) -> &'dns [IpAddr],
+) -> Result<Verified, Error> {
     if hops.len() > MAX_REDIRECTS + 1 {
         return Err(TooManyRedirects);
     }
@@ -395,12 +445,27 @@ pub fn verify_chain<'dns>(
         if hop.url != next {
             return Err(InvalidChain);
         }
-        let endpoint = scope.url(&next)?;
+        let endpoint = match source {
+            Source::Srv {
+                owner,
+                target,
+                port,
+            } if redirects == 0 && !approved_targets.is_empty() => {
+                scope.srv_start(owner, target, port, approved_targets)?
+            }
+            _ => scope.url(hop.url)?,
+        };
         let route = endpoint.route(&email, protocol)?;
         if required.is_some_and(|expected| route != expected) {
             return Err(ProtocolMismatch);
         }
-        let key = (email.clone(), endpoint.host, route);
+        // POX has one case-insensitive path. Distinct v2 request targets
+        // can legitimately select the same mailbox and protocol.
+        let target = match route {
+            Route::Pox => None,
+            Route::V2(_) => Some((endpoint.path, endpoint.query)),
+        };
+        let key = (email.clone(), endpoint.host, route, target);
         if visited.contains(&key) {
             return Err(RedirectLoop);
         }
@@ -864,6 +929,41 @@ mod tests {
     }
 
     #[test]
+    fn same_host_v2_canonicalization_allows_distinct_targets_but_rejects_cycles() {
+        let query = "https://mail.example.org/autodiscover/autodiscover.json?Email=Sam%40example.org&Protocol=EWS";
+        let path = "https://mail.example.org/autodiscover/autodiscover.json/v1.0/Sam%40example.org?Protocol=EWS";
+        let reordered = "https://mail.example.org/autodiscover/autodiscover.json?Protocol=EWS&Email=Sam%40example.org";
+        for location in [path, reordered] {
+            let mut hops = [
+                Hop {
+                    url: query,
+                    reply: Reply::Redirect {
+                        status: 302,
+                        location,
+                    },
+                },
+                Hop {
+                    url: location,
+                    reply: Reply::Json(JSON_EWS),
+                },
+                Hop {
+                    url: query,
+                    reply: Reply::Json(JSON_EWS),
+                },
+            ];
+            let result = check(Source::Direct(query), &hops[..2]).unwrap();
+            assert_eq!(result.url, EWS);
+            assert_eq!(result.redirects, 1);
+
+            hops[1].reply = Reply::Redirect {
+                status: 302,
+                location: query,
+            };
+            assert_eq!(check(Source::Direct(query), &hops), Err(RedirectLoop));
+        }
+    }
+
+    #[test]
     fn exchange_se_cu1_pox_selects_network_and_paired_mapi_endpoints() {
         let xml = settings("Sam@EXAMPLE.org");
         let hops = [Hop {
@@ -1025,6 +1125,77 @@ mod tests {
             ),
             Err(OutOfScope)
         );
+    }
+
+    #[test]
+    fn srv_approvals_are_exact_and_limited_to_the_first_discovery_request() {
+        let source = Source::Srv {
+            owner: "_autodiscover._tcp.example.org.",
+            target: "mail.provider.net.",
+            port: 443,
+        };
+        let approved = ["MAIL.Provider.NET.", "other.provider.net"];
+        let url = "https://mail.provider.net/autodiscover/autodiscover.xml";
+        let xml = settings(EMAIL);
+        let hops = [Hop {
+            url,
+            reply: Reply::Pox(xml.as_bytes()),
+        }];
+        let verify = |source: Source<'_>, targets: &[&str], hops: &[Hop<'_>]| {
+            verify_chain_with_approved_srv_targets(
+                EMAIL,
+                Protocol::Ews,
+                Network::External,
+                source,
+                hops,
+                targets,
+                |_| &[PUBLIC],
+            )
+        };
+        assert_eq!(verify(source, &approved, &hops).unwrap().url, EWS);
+        assert_eq!(check(source, &hops), Err(OutOfScope));
+        assert_eq!(verify(source, &["provider.net"], &hops), Err(OutOfScope));
+        assert_eq!(
+            verify(source, &[approved[0], "*.provider.net"], &hops),
+            Err(InvalidSrv)
+        );
+        for other in [Source::Direct(url), Source::Scp(url)] {
+            assert_eq!(verify(other, &approved, &hops), Err(OutOfScope));
+        }
+        assert_eq!(
+            verify_chain_with_approved_srv_targets(
+                EMAIL,
+                Protocol::Ews,
+                Network::External,
+                source,
+                &hops,
+                &approved,
+                |_| &[],
+            ),
+            Err(UnsafeAddress)
+        );
+
+        let location = "https://other.provider.net/autodiscover/autodiscover.xml";
+        let redirected = [
+            Hop {
+                url,
+                reply: Reply::Redirect {
+                    status: 302,
+                    location,
+                },
+            },
+            Hop {
+                url: location,
+                reply: hops[0].reply,
+            },
+        ];
+        assert_eq!(verify(source, &approved, &redirected), Err(OutOfScope));
+        let external = xml.replace("mail.example.org", "mail.provider.net");
+        let advertised = [Hop {
+            url,
+            reply: Reply::Pox(external.as_bytes()),
+        }];
+        assert_eq!(verify(source, &approved, &advertised), Err(OutOfScope));
     }
 
     #[test]

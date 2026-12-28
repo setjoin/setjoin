@@ -5,7 +5,7 @@
 //! the real electron objects from main.ts. A full Playwright-Electron e2e is a
 //! documented follow-up (needs a display).
 
-import type { Session, WebContents } from 'electron';
+import type { MediaAccessPermissionRequest, Session, WebContents } from 'electron';
 
 /**
  * The session-level CSP layered on the SvelteKit `<meta>` CSP.
@@ -67,11 +67,36 @@ export function shouldDenyNavigation(targetUrl: string, appOrigins: string[]): b
 	return true;
 }
 
-/** Deny-by-default permission handler decision (no permission is auto-granted). */
+/** A synchronous permission check never substitutes for explicit consent. */
 export function allowPermission(_permission: string): boolean {
-	// ponytail: nothing the shell needs today; flip specific perms on when a
-	// feature requires one (each addition is an explicit review point).
 	return false;
+}
+
+/** Return a safe prompt label only for the configured top-level Webmail document. */
+function mediaRequester(
+	{ requestingUrl, isMainFrame, securityOrigin }: MediaAccessPermissionRequest,
+	appOrigins: string[],
+): string | null {
+	if (isMainFrame !== true) return null;
+	const url = new URL(requestingUrl);
+	if (url.username || url.password) return null;
+	if (url.protocol === 'file:') {
+		// A file origin alone cannot identify the bundled SPA. Match its entire path.
+		url.search = '';
+		url.hash = '';
+		if (!appOrigins.includes(url.href)) return null;
+		if (securityOrigin !== undefined && !['file://', 'file:///'].includes(securityOrigin)) {
+			return null;
+		}
+		return 'SetJoin';
+	}
+	const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+	if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) return null;
+	if (!appOrigins.includes(url.origin)) return null;
+	if (securityOrigin !== undefined && ![url.origin, `${url.origin}/`].includes(securityOrigin)) {
+		return null;
+	}
+	return url.origin;
 }
 
 /**
@@ -138,6 +163,51 @@ export function applySessionLockdown(
 		});
 	});
 
-	// Deny-by-default permissions (geolocation/media/etc.).
-	session.setPermissionRequestHandler((_wc, permission, cb) => cb(allowPermission(permission)));
+	// Never cache grants. Even a reload of the same URL retires an open prompt.
+	let generation = 0;
+	webContents.on('did-start-navigation', ({ isMainFrame }) => {
+		if (isMainFrame) generation++;
+	});
+	webContents.on('render-process-gone', () => {
+		generation++;
+	});
+
+	async function requestMedia(details: MediaAccessPermissionRequest): Promise<boolean> {
+		const requester = mediaRequester(details, appOrigins);
+		const types = details.mediaTypes;
+		if (!requester || !Array.isArray(types) || types.length === 0) return false;
+		const devices: string[] = [];
+		if (types.includes('audio')) devices.push('microphone');
+		if (types.includes('video')) devices.push('camera');
+		// Each requested type must have exactly one matching device in the prompt.
+		if (devices.length !== types.length) return false;
+
+		const requestedAt = generation;
+		const isCurrent = () =>
+			requestedAt === generation &&
+			!webContents.isDestroyed() &&
+			webContents.getURL() === details.requestingUrl;
+		const { BrowserWindow, dialog } = await import('electron');
+		if (!isCurrent()) return false;
+		const parent = BrowserWindow.fromWebContents(webContents);
+		if (!parent || parent.isDestroyed()) return false;
+		const { response } = await dialog.showMessageBox(parent, {
+			type: 'question',
+			message: `Allow ${requester} to use your ${devices.join(' and ')}?`,
+			buttons: ['Deny', 'Allow once'],
+			defaultId: 0,
+			cancelId: 0,
+		});
+		return response === 1 && !parent.isDestroyed() && isCurrent();
+	}
+
+	session.setPermissionCheckHandler((_wc, permission) => allowPermission(permission));
+	session.setPermissionRequestHandler((wc, permission, cb, details) => {
+		if (wc !== webContents || permission !== 'media') {
+			cb(false);
+			return;
+		}
+		// Malformed requests, a lost window or a failed dialog all fail closed.
+		void requestMedia(details).then(cb, () => cb(false));
+	});
 }

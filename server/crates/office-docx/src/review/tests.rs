@@ -1949,16 +1949,19 @@ fn parser_and_serializer_enforce_revision_nesting_depth_limit() {
     );
 
     let mut document = ReviewDocument::from_text("ab").expect("document");
-    for index in 1..=(limit + 1) {
+    for index in 1..=limit {
         let id = u32::try_from(index).expect("revision id fits in u32");
         document
             .track_insertion(0, index, "XY", alice(id, "2024-06-15T09:00:00Z"))
             .expect("same-author nested insertion");
     }
+    let before = document.clone();
+    let id = u32::try_from(limit + 1).expect("revision id fits in u32");
     assert_eq!(
-        document.to_ooxml_fragments(),
+        document.track_insertion(0, limit + 1, "XY", alice(id, "2024-06-15T09:00:00Z")),
         Err(ReviewError::RevisionNestingTooDeep { limit })
     );
+    assert_eq!(document, before);
 }
 
 #[test]
