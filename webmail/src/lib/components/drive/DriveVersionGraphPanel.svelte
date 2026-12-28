@@ -4,9 +4,11 @@
 	import { untrack } from 'svelte';
 	import { Badge, Button, Radio, Select, Textarea } from '$lib/components/ui';
 	import type { DriveBranch, DriveVersion } from '$lib/drive/api';
+	import { versionProtection, type ProtectionVersion } from '$lib/drive/versionProtection';
+	import VersionProtection from './VersionProtection.svelte';
 	import { locale, type Locale } from '$lib/i18n';
 
-	type Version = Pick<DriveVersion, 'id' | 'parentVersionId' | 'branchId' | 'note' | 'authorName'> & {
+	type Version = ProtectionVersion & Pick<DriveVersion, 'parentVersionId' | 'branchId' | 'note' | 'authorName'> & {
 		/** Optional second parent for a merge commit. */
 		mergedFromVersionId?: number | null;
 	};
@@ -250,6 +252,7 @@
 							{/each}
 						</div>
 						{#if v.note}<p>{v.note}</p>{/if}
+						<VersionProtection protection={versionProtection(v)} />
 						<div class="line meta">
 							{#if v.authorName}<span>{v.authorName}</span>{/if}
 							{#each row.edges as edge (edge.id)}

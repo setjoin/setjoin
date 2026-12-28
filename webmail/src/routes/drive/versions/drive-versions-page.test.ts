@@ -36,7 +36,11 @@ const file = {
 };
 const versions = [
 	{ id: 9, parentVersionId: 1, branchId: 7, note: 'Proposal' },
-	{ id: 3, parentVersionId: 1, branchId: null, note: 'Approved', authorName: 'Ada' },
+	{
+		id: 3, parentVersionId: 1, branchId: null, note: 'Approved', authorName: 'Ada',
+		deleteProtected: true, legalHoldActive: true, wormActive: true,
+		effectiveDeleteProtected: true, canSetDeleteProtection: true,
+	},
 	{ id: 1, parentVersionId: null, branchId: null, note: null }
 ];
 const branches = [
@@ -105,7 +109,13 @@ describe('/drive/versions', () => {
 		render(VersionsPage);
 		expect(await screen.findByRole('heading', { level: 2 })).toHaveTextContent('Version graph');
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Version history');
-		expect(screen.getByText('Approved').closest('li')).toHaveAttribute('aria-current', 'true');
+		const head = screen.getByText('Approved').closest('li');
+		expect(head).toHaveAttribute('aria-current', 'true');
+		expect(head).toHaveTextContent('Delete-Protected Version');
+		expect(head).toHaveTextContent('Legal Hold');
+		expect(head).toHaveTextContent('WORM');
+		expect(head).toHaveTextContent('cannot be deleted or overwritten');
+		expect(screen.getByText('Proposal').closest('li')).toHaveTextContent('Protection unconfirmed');
 		expect(screen.getByText('Forked from #1 · New base Main #3')).toBeVisible();
 		expect(screen.getByRole('list', { name: 'Replay in this order' })).toHaveTextContent('#9 Proposal');
 		expect(screen.queryByRole('button')).toBeNull();
@@ -114,10 +124,12 @@ describe('/drive/versions', () => {
 		await tick();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('版本历史');
 		expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('版本图');
+		expect(head).toHaveTextContent('受删除保护的版本');
 		setLocale('de');
 		await tick();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Versionsverlauf');
 		expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Versionsgraph');
+		expect(head).toHaveTextContent('Löschgeschützte Version');
 		expect(request).toHaveBeenCalledTimes(3);
 	});
 
