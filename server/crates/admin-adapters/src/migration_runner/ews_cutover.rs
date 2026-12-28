@@ -408,11 +408,13 @@ fn rechecked_page(status: SyncStatus, check: Result<(), Error>) -> Result<SyncSt
     match (status, check) {
         (_, Ok(())) => Ok(status),
         (SyncStatus::Pending, Err(cause)) => Err(cause),
-        (SyncStatus::Committed { progress, last }, Err(cause)) => Err(Error::CommittedPageRecheck {
-            progress,
-            last,
-            cause: Box::new(cause),
-        }),
+        (SyncStatus::Committed { progress, last }, Err(cause)) => {
+            Err(Error::CommittedPageRecheck {
+                progress,
+                last,
+                cause: Box::new(cause),
+            })
+        }
     }
 }
 
@@ -626,7 +628,8 @@ mod tests {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use setjoin_contracts::ids::ActorId;
     use setjoin_mailboxes::write_fence::{
-        Approver, CutoverCheckpoint, CutoverOwners, CutoverReceipt, Protocol, WriteKind,
+        Approver, CutoverCheckpoint, CutoverOwners, CutoverReceipt, InverseStep, Protocol,
+        WriteKind,
     };
 
     const SCOPE: FenceScope = FenceScope {
@@ -813,7 +816,7 @@ mod tests {
             receipt: &receipt,
             evidence_sha256: [3; 32],
         };
-        fence.cutover(frozen, signed, 101)?;
+        let before_delivery = fence.cutover(frozen, signed, 101)?;
         let active = fence.version()?;
         let write = TargetWrite {
             authority_epoch: 8,
@@ -835,13 +838,17 @@ mod tests {
             ),
             Err(FenceError::EpochMismatch)
         );
-        fence.append(active, write)?;
+        let delivered = fence.append(active, write)?;
         let saved = persisted(&fence)?;
         let latest = fence.version()?;
         assert_eq!(active.fence_epoch, latest.fence_epoch);
         assert!(matches!(
             saved.restore(SCOPE, active, Some(signed), &[]),
             Err(Error::Fence(FenceError::EpochMismatch))
+        ));
+        assert!(matches!(
+            saved.restore(SCOPE, latest, Some(signed), &[]),
+            Err(Error::Fence(FenceError::JournalMismatch))
         ));
         let mut restored = saved.restore(SCOPE, latest, Some(signed), fence.records())?;
         assert_eq!(
@@ -856,12 +863,49 @@ mod tests {
             Err(FenceError::AlreadyCutOver)
         );
         let head = restored.freeze_target(latest, 102)?;
+        assert_eq!(head, delivered);
+        let frozen_target = restored.version()?;
+        let frozen_state = persisted(&restored)?;
         assert_eq!(
-            persisted(&restored)?.check_successor(NEXT_JOB, 100, 100),
+            frozen_state.check_successor(NEXT_JOB, 100, 100),
             Err(FenceError::AlreadyCutOver)
         );
-        restored.finish_rollback(restored.version()?, head, 103, true)?;
+        let mut restored =
+            frozen_state.restore(SCOPE, frozen_target, Some(signed), fence.records())?;
+        assert_eq!(
+            restored.rollback_plan(frozen_target, delivered, 103, true, 1)?,
+            [InverseStep {
+                run_id: SCOPE.run_id,
+                authority_epoch: write.authority_epoch,
+                sequence: 1,
+                mailbox_id: SCOPE.mailbox_id,
+                object_id: write.object_id,
+                expected: write.after,
+                restore: None,
+            }]
+        );
+        for (proof, reconciled, error) in [
+            (before_delivery, true, FenceError::JournalMismatch),
+            (delivered, false, FenceError::SourceUnreconciled),
+        ] {
+            assert_eq!(
+                restored.finish_rollback(frozen_target, proof, 103, reconciled),
+                Err(error)
+            );
+            assert_eq!(restored.version()?, frozen_target);
+            assert_eq!(
+                restored.check_source_commit(frozen_target),
+                Err(FenceError::Frozen)
+            );
+        }
+        restored.finish_rollback(frozen_target, delivered, 103, true)?;
         let prior = persisted(&restored)?;
+        let terminal = prior.restore(SCOPE, prior.version, Some(signed), fence.records())?;
+        terminal.check_source_commit(prior.version)?;
+        assert_eq!(
+            terminal.check_source_commit(frozen_target),
+            Err(FenceError::EpochMismatch)
+        );
         let epoch = prior.version.fence_epoch;
         assert_eq!(
             prior.check_successor(NEXT_JOB, epoch + 1, 9),

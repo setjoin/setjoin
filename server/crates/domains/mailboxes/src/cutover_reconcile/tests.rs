@@ -355,7 +355,14 @@ fn final_page_retry_distinguishes_interruption_from_lost_ack() {
         ..FINAL
     };
     let fixture = Fixture::new(&[INITIAL, BEFORE, AFTER, ACK], &[NEW]);
-    assert!(fixture.check(RECOVERED).is_ok());
+    assert_eq!(
+        fixture.check(RECOVERED),
+        Ok(Report {
+            pre_cutover: 2,
+            post_cutover: 1,
+            rollback_permitted: false,
+        })
+    );
     assert_eq!(checkpoint(&[INITIAL, AFTER]), Err(Error::IncompleteTrace));
     assert_eq!(
         checkpoint(&[INITIAL, AFTER, FINAL]),
@@ -377,6 +384,82 @@ fn final_page_retry_distinguishes_interruption_from_lost_ack() {
         ]),
         Err(Error::InvalidPage)
     );
+}
+
+#[test]
+fn rollback_binds_retry_history_and_every_post_mx_digest() {
+    const LOST_ACK: Attempt<'static> = Attempt {
+        acknowledged: false,
+        ..FINAL
+    };
+    const RETRY: Attempt<'static> = Attempt {
+        inserted: 0,
+        ..FINAL
+    };
+    const STALE: Attempt<'static> = Attempt {
+        inserted: 0,
+        checkpoint: 2,
+        ..INITIAL
+    };
+    const TRACE: &[Attempt<'static>] = &[INITIAL, LOST_ACK, RETRY, STALE];
+    const LATE: Message<'static> = Message {
+        content_sha256: [42; 32],
+        attachments: &[[43; 32]],
+        ..EXTRA
+    };
+    let mut fixture = Fixture::new(TRACE, &[NEW, LATE]);
+    fixture.fence.freeze_target(fixture.version(), 120).unwrap();
+    let frozen = fixture.version();
+    let evidence = fixture.evidence(&[FIRST, SECOND, NEW, LATE]);
+    let restored = [LATE, SECOND, FIRST, NEW];
+    let rollback = |source: &[Message<'_>]| {
+        verify(
+            frozen,
+            &evidence,
+            Some(Rollback {
+                version: frozen,
+                source,
+                now_unix: 150,
+            }),
+        )
+    };
+    let report = Report {
+        pre_cutover: 2,
+        post_cutover: 2,
+        rollback_permitted: false,
+    };
+    assert_eq!(verify(frozen, &evidence, None), Ok(report));
+    assert_eq!(
+        rollback(&restored),
+        Ok(Report {
+            rollback_permitted: true,
+            ..report
+        })
+    );
+    assert_eq!(rollback(RECOVERED), Err(Error::Missing));
+    assert_eq!(
+        rollback(&[FIRST, SECOND, NEW, NEW]),
+        Err(Error::DuplicateDelivery)
+    );
+
+    // Neither equal counts nor a correct destination prove the restored source.
+    for index in 0..restored.len() {
+        let mut changed = restored;
+        changed[index].content_sha256[0] ^= 1;
+        assert_eq!(rollback(&changed), Err(Error::MessageMismatch));
+        changed = restored;
+        changed[index].attachments = &[[99; 32]];
+        assert_eq!(rollback(&changed), Err(Error::MessageMismatch));
+    }
+    let mut altered = evidence;
+    altered.attempts = CLEAN;
+    assert_eq!(
+        verify(frozen, &altered, None),
+        Err(Error::CheckpointMismatch)
+    );
+    altered.attempts = TRACE;
+    altered.delta = &[LATE, NEW];
+    assert_eq!(verify(frozen, &altered, None), Err(Error::LedgerMismatch));
 }
 
 #[test]
