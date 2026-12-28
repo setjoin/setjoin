@@ -1661,6 +1661,13 @@
       "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
+    "erp_accounts": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "erp_companies": {
       "owner": "foundation",
       "security_class": "org_global",
@@ -1673,6 +1680,48 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "user_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_fiscal_periods": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_journal_entries": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_journal_lines": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_journals": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_parties": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_sequences": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
       "tenant_column": "tenant_id",
       "read_contracts": []
     },

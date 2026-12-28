@@ -1,0 +1,268 @@
+-- ERP M0 (#1937, #1938, #1939). Run after role replay and shared fixtures.
+BEGIN;
+SELECT plan(101);
+SELECT mk_account('erp31-book') AS book_box, mk_account('erp31-admin') AS admin_box,
+       mk_account('erp31-reader') AS reader_box \gset
+SELECT user_id AS actor,domain_id AS tenant FROM account_scope(:book_box) \gset
+SELECT user_id AS admin FROM account_scope(:admin_box) \gset
+SELECT user_id AS reader FROM account_scope(:reader_box) \gset
+INSERT INTO domains (name) VALUES ('foreign31.test') RETURNING id AS other \gset
+INSERT INTO erp_tenant_settings VALUES (:tenant,true),(:other,true);
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'A','Alpha','CNY')
+  RETURNING company_id AS ca \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'B','Beta','CNY')
+  RETURNING company_id AS cb \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:other,'C','Foreign','CNY')
+  RETURNING company_id AS cc \gset
+INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (:tenant,:ca,:actor,'accountant',:admin),(:tenant,:cb,:actor,'accountant',:admin),
+         (:tenant,:ca,:admin,'company_admin',:actor),(:tenant,:ca,:reader,'viewer',:admin);
+INSERT INTO erp_fiscal_periods (tenant_id,company_id,code,start_date,end_date)
+  VALUES (:tenant,:ca,'JAN','2026-01-01','2026-01-31') RETURNING period_id AS jan \gset
+INSERT INTO erp_fiscal_periods (tenant_id,company_id,code,start_date,end_date)
+  VALUES (:tenant,:ca,'FEB','2026-02-01','2026-02-28') RETURNING period_id AS feb \gset
+INSERT INTO erp_sequences (tenant_id,company_id,series_key,prefix,next_value,padding)
+  VALUES (:tenant,:ca,'bill','B-',9,1);
+-- Populate B independently, including a draft for composite FK checks.
+INSERT INTO erp_fiscal_periods (tenant_id,company_id,code,start_date,end_date)
+  VALUES (:tenant,:cb,'JAN','2026-01-01','2026-01-31') RETURNING period_id AS bp \gset
+INSERT INTO erp_accounts (tenant_id,company_id,code,name,account_type)
+  VALUES (:tenant,:cb,'100','Cash','asset') RETURNING account_id AS ba \gset
+INSERT INTO erp_journals (tenant_id,company_id,code,name,journal_kind)
+  VALUES (:tenant,:cb,'GL','General','general') RETURNING journal_id AS bj \gset
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:cb,'P','Beta',true,false,'CNY') RETURNING party_id AS bparty \gset
+INSERT INTO erp_sequences (tenant_id,company_id,series_key) VALUES (:tenant,:cb,'bill');
+INSERT INTO erp_journal_entries (tenant_id,company_id,journal_id,period_id,entry_number,posting_date,currency_code,created_by)
+  VALUES (:tenant,:cb,:bj,:bp,'B','2026-01-01','CNY',:actor) RETURNING entry_id AS be \gset
+INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,party_id,debit_minor)
+  VALUES (:tenant,:cb,:be,:ba,:bparty,1);
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+  AND relname IN ('erp_accounts','erp_journals','erp_fiscal_periods','erp_parties','erp_sequences',
+                  'erp_journal_entries','erp_journal_lines')
+  AND relrowsecurity AND relforcerowsecurity AND relowner='setjoin_owner'::regrole
+  AND has_table_privilege('setjoin_app',oid,'SELECT')
+  AND NOT has_any_column_privilege('setjoin_app',oid,'INSERT,UPDATE,REFERENCES')
+  AND NOT has_table_privilege('setjoin_app',oid,'DELETE,TRUNCATE,TRIGGER')
+  AND NOT has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')),
+  7::bigint,'all seven tables force owner-isolated RLS with app SELECT only');
+SELECT ok(NOT has_function_privilege('setjoin_app',
+    'erp_book_entry(erp_company_memberships,bigint,bigint,date,text,jsonb,bigint)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','erp_accounting_member(bigint,bigint,boolean)','EXECUTE')
+  AND NOT has_sequence_privilege('setjoin_app','erp_journal_entries_entry_id_seq','USAGE,SELECT,UPDATE'),
+  'private accounting helpers and serials remain private after replay');
+SELECT ok(NOT has_any_column_privilege('setjoin_worker','erp_journal_lines','UPDATE')
+  AND NOT has_table_privilege('setjoin_worker','erp_journal_lines','DELETE')
+  AND NOT has_column_privilege('setjoin_worker','erp_journal_entries','entry_number','UPDATE')
+  AND NOT has_column_privilege('setjoin_worker','erp_journal_entries','state','INSERT'),
+  'worker cannot rewrite lines or insert posted headers');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:actor::text,true);
+SELECT throws_ok(format($$SELECT erp_sequence_next(%s,%s,'bill')$$,:tenant,:ca),
+  '42501','ERP access denied','no CompanyTx');
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['accountant'],'dual accountant enters A');
+SELECT set_config('app.current_company_id',:cb::text,true);
+SELECT throws_ok(format($$SELECT erp_sequence_next(%s,%s,'bill')$$,:tenant,:cb),
+  '42501','ERP access denied','changing company GUC alone cannot rebind the writer');
+SELECT set_config('app.current_company_id',:ca::text,true);
+SELECT throws_ok(format($$SELECT erp_sequence_next(%s,%s,'bill')$$,:other,:cc),
+  '42501','ERP access denied','foreign tenant denied');
+SELECT throws_ok(format($$SELECT erp_account_create(%s,%s,'1','Name','asset')$$,:tenant,:cb),
+  '42501','ERP access denied','accountant in A cannot create B account');
+SELECT throws_ok(format($$SELECT erp_journal_create(%s,%s,'J','Name','general')$$,:tenant,:cb),
+  '42501','ERP access denied','accountant in A cannot create B journal');
+SELECT throws_ok(format($$SELECT erp_party_create(%s,%s,'P','Name',NULL,true,true,'CNY')$$,:tenant,:cb),
+  '42501','ERP access denied','accountant in A cannot create B party');
+SELECT throws_ok(format($$SELECT erp_sequence_next(%s,%s,'bill')$$,:tenant,:cb),
+  '42501','ERP access denied','accountant in A cannot number in B');
+SELECT throws_ok(format($$SELECT erp_fiscal_period_transition(%s,%s,%s,'closing')$$,:tenant,:cb,:bp),
+  '42501','ERP access denied','accountant in A cannot close B');
+SELECT throws_ok(format($$SELECT erp_journal_entry_post(%s,%s,%s,%s,'2026-01-01','CNY','[]')$$,:tenant,:cb,:bj,:bp),
+  '42501','ERP access denied','accountant in A cannot post in B');
+SELECT throws_ok(format($$SELECT erp_journal_entry_reverse(%s,%s,%s,%s,'2026-01-01')$$,:tenant,:cb,:be,:bp),
+  '42501','ERP access denied','accountant in A cannot reverse in B');
+
+SELECT throws_ok('INSERT INTO erp_accounts DEFAULT VALUES','42501',NULL,'no direct insert into erp_accounts');
+SELECT throws_ok('UPDATE erp_accounts SET tenant_id=0','42501',NULL,'no direct update of erp_accounts');
+SELECT throws_ok('DELETE FROM erp_accounts','42501',NULL,'no direct delete from erp_accounts');
+SELECT throws_ok('INSERT INTO erp_journals DEFAULT VALUES','42501',NULL,'no direct insert into erp_journals');
+SELECT throws_ok('UPDATE erp_journals SET tenant_id=0','42501',NULL,'no direct update of erp_journals');
+SELECT throws_ok('DELETE FROM erp_journals','42501',NULL,'no direct delete from erp_journals');
+SELECT throws_ok('INSERT INTO erp_fiscal_periods DEFAULT VALUES','42501',NULL,'no direct insert into erp_fiscal_periods');
+SELECT throws_ok('UPDATE erp_fiscal_periods SET tenant_id=0','42501',NULL,'no direct update of erp_fiscal_periods');
+SELECT throws_ok('DELETE FROM erp_fiscal_periods','42501',NULL,'no direct delete from erp_fiscal_periods');
+SELECT throws_ok('INSERT INTO erp_parties DEFAULT VALUES','42501',NULL,'no direct insert into erp_parties');
+SELECT throws_ok('UPDATE erp_parties SET tenant_id=0','42501',NULL,'no direct update of erp_parties');
+SELECT throws_ok('DELETE FROM erp_parties','42501',NULL,'no direct delete from erp_parties');
+SELECT throws_ok('INSERT INTO erp_sequences DEFAULT VALUES','42501',NULL,'no direct insert into erp_sequences');
+SELECT throws_ok('UPDATE erp_sequences SET tenant_id=0','42501',NULL,'no direct update of erp_sequences');
+SELECT throws_ok('DELETE FROM erp_sequences','42501',NULL,'no direct delete from erp_sequences');
+SELECT throws_ok('INSERT INTO erp_journal_entries DEFAULT VALUES','42501',NULL,'no direct insert into erp_journal_entries');
+SELECT throws_ok('UPDATE erp_journal_entries SET tenant_id=0','42501',NULL,'no direct update of erp_journal_entries');
+SELECT throws_ok('DELETE FROM erp_journal_entries','42501',NULL,'no direct delete from erp_journal_entries');
+SELECT throws_ok('INSERT INTO erp_journal_lines DEFAULT VALUES','42501',NULL,'no direct insert into erp_journal_lines');
+SELECT throws_ok('UPDATE erp_journal_lines SET tenant_id=0','42501',NULL,'no direct update of erp_journal_lines');
+SELECT throws_ok('DELETE FROM erp_journal_lines','42501',NULL,'no direct delete from erp_journal_lines');
+
+SELECT is(erp_sequence_next(:tenant,:ca,'bill'),'B-9','configured prefix and starting value');
+SELECT is(erp_sequence_next(:tenant,:ca,'bill'),'B-10','padding never truncates allocated numbers');
+SELECT is((SELECT next_value FROM erp_sequences WHERE series_key='bill'),11::bigint,'monotone next value');
+SELECT erp_account_create(:tenant,:ca,'100','Cash','asset') AS cash \gset
+SELECT erp_account_create(:tenant,:ca,'400','Sales','revenue') AS sales \gset
+SELECT erp_journal_create(:tenant,:ca,'GL','General','general') AS gl \gset
+SELECT erp_party_create(:tenant,:ca,'P','Alpha','T31',true,true,'CNY') AS party \gset
+SELECT ok((SELECT is_customer AND is_vendor FROM erp_parties WHERE party_id=:party),'one party serves both roles');
+
+RESET ROLE;
+SELECT format($$INSERT INTO erp_journal_entries
+  (tenant_id,company_id,journal_id,period_id,entry_number,posting_date,currency_code,created_by,reversal_of_entry_id)
+  VALUES (%s,%s,%%s,%%s,'fk','2026-01-01','CNY',%s,%%s)$$,:tenant,:ca,:actor) AS header_sql \gset
+SELECT throws_ok(format(:'header_sql',:bj,:jan,'NULL'),'23503',NULL,'reject B journal FK');
+SELECT throws_ok(format(:'header_sql',:gl,:bp,'NULL'),'23503',NULL,'reject B period FK');
+SELECT throws_ok(format(:'header_sql',:gl,:jan,:be),'23503',NULL,'reject B reversal FK');
+INSERT INTO erp_journal_entries (tenant_id,company_id,journal_id,period_id,entry_number,posting_date,currency_code,created_by)
+  VALUES (:tenant,:ca,:gl,:jan,'draft','2026-01-01','CNY',:actor) RETURNING entry_id AS draft \gset
+SELECT throws_ok(format('INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,debit_minor)
+  VALUES (%s,%s,%s,%s,1)',:tenant,:ca,:draft,:ba),'23503',NULL,'reject B account FK');
+SELECT throws_ok(format('INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,party_id,debit_minor)
+  VALUES (%s,%s,%s,%s,%s,1)',:tenant,:ca,:draft,:cash,:bparty),'23503',NULL,'reject B party FK');
+SELECT throws_ok(format('INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,debit_minor,credit_minor)
+  VALUES (%s,%s,%s,%s,1,1)',:tenant,:ca,:draft,:cash),'23514',NULL,'one positive side per line');
+DELETE FROM erp_journal_entries WHERE tenant_id=:tenant AND company_id=:ca AND entry_id=:draft;
+SET LOCAL ROLE setjoin_app;
+
+-- One unit above 2^53 must remain distinguishable from its neighbor.
+SELECT format('[{"account_id":%s,"party_id":%s,"debit_minor":9007199254740993},
+                {"account_id":%s,"credit_minor":9007199254740993}]',:cash,:party,:sales) AS lines \gset
+SELECT format($$SELECT erp_journal_entry_post(%s,%s,%s,%s,%%L,'CNY',%%L)$$,:tenant,:ca,:gl,:jan) AS post_sql \gset
+SELECT throws_ok(format(:'post_sql','2026-01-01','[]'),
+  'BZ040','Unbalanced journal entry','empty ledger rejected');
+SELECT throws_ok(format(:'post_sql','2026-01-01',jsonb_set(:'lines'::jsonb,'{1,credit_minor}','9007199254740992')),
+  'BZ040','Unbalanced journal entry','one minor unit imbalance rejected');
+SELECT throws_ok(format(:'post_sql','2026-01-01',jsonb_set(:'lines'::jsonb,'{0,account_id}',to_jsonb(:ba::bigint))),
+  '42501','ERP access denied','B account opaque on post');
+SELECT throws_ok(format(:'post_sql','2026-01-01',jsonb_set(:'lines'::jsonb,'{0,party_id}',to_jsonb(:bparty::bigint))),
+  '42501','ERP access denied','B party opaque on post');
+SELECT throws_ok(format(:'post_sql','2026-02-01',:'lines'),
+  'BZ040','Posting requires an open period','date must belong to the selected period');
+SELECT is((SELECT count(*) FROM erp_journal_entries),0::bigint,'failed posts leave no drafts');
+SELECT is((SELECT count(*) FROM erp_sequences WHERE series_key='journal'),0::bigint,'failed posts roll back numbering');
+SELECT erp_journal_entry_post(:tenant,:ca,:gl,:jan,'2026-01-31','CNY',:'lines') AS original \gset
+SELECT ok((SELECT state='posted' AND posted_at IS NOT NULL AND entry_number='000001' AND created_by=:actor
+  FROM erp_journal_entries WHERE entry_id=:original),'balanced entry posts at inclusive period end');
+SELECT is((SELECT sum(debit_minor)::bigint FROM erp_journal_lines WHERE entry_id=:original),
+  9007199254740993::bigint,'exact debit posted');
+SELECT throws_ok(format('UPDATE erp_journal_entries SET posted_at=NULL WHERE entry_id=%s',:original),
+  '42501',NULL,'app cannot rewrite posted header');
+
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_accounts),ARRAY[:ca::bigint],'A sees only A in erp_accounts');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_journals),ARRAY[:ca::bigint],'A sees only A in erp_journals');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_fiscal_periods),ARRAY[:ca::bigint],'A sees only A in erp_fiscal_periods');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_parties),ARRAY[:ca::bigint],'A sees only A in erp_parties');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_sequences),ARRAY[:ca::bigint],'A sees only A in erp_sequences');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_journal_entries),ARRAY[:ca::bigint],'A sees only A in erp_journal_entries');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_journal_lines),ARRAY[:ca::bigint],'A sees only A in erp_journal_lines');
+SELECT set_config('app.current_tenant_id',:other::text,true);
+SELECT is((SELECT count(*) FROM erp_accounts),0::bigint,'foreign tenant hides erp_accounts');
+SELECT is((SELECT count(*) FROM erp_journals),0::bigint,'foreign tenant hides erp_journals');
+SELECT is((SELECT count(*) FROM erp_fiscal_periods),0::bigint,'foreign tenant hides erp_fiscal_periods');
+SELECT is((SELECT count(*) FROM erp_parties),0::bigint,'foreign tenant hides erp_parties');
+SELECT is((SELECT count(*) FROM erp_sequences),0::bigint,'foreign tenant hides erp_sequences');
+SELECT is((SELECT count(*) FROM erp_journal_entries),0::bigint,'foreign tenant hides erp_journal_entries');
+SELECT is((SELECT count(*) FROM erp_journal_lines),0::bigint,'foreign tenant hides erp_journal_lines');
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+RESET ROLE;
+SELECT throws_ok(format('UPDATE erp_journal_entries SET currency_code=''USD'' WHERE entry_id=%s',:original),
+  '42501','ERP access denied','posted header protected even under privileged DML');
+SELECT throws_ok(format('UPDATE erp_journal_lines SET debit_minor=1 WHERE entry_id=%s AND debit_minor>0',:original),
+  '42501','ERP access denied','posted line update rejected');
+SELECT throws_ok(format('DELETE FROM erp_journal_lines WHERE entry_id=%s',:original),
+  '42501','ERP access denied','posted line delete rejected');
+SELECT throws_ok(format('INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,credit_minor)
+  VALUES (%s,%s,%s,%s,1)',:tenant,:ca,:original,:cash),'42501','ERP access denied','posted line append rejected');
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_fiscal_period_transition(%s,%s,%s,'closed')$$,:tenant,:ca,:jan),
+  'BZ040','Invalid fiscal transition','cannot skip closing');
+SELECT erp_fiscal_period_transition(:tenant,:ca,:jan,'closing');
+SELECT throws_ok(format(:'post_sql','2026-01-01',:'lines'),
+  'BZ040','Posting requires an open period','closing freezes posting');
+SELECT erp_fiscal_period_transition(:tenant,:ca,:jan,'closed');
+SELECT throws_ok(format(:'post_sql','2026-01-01',:'lines'),
+  'BZ040','Posting requires an open period','closed blocks posting');
+SELECT throws_ok(format($$SELECT erp_journal_entry_reverse(%s,%s,%s,%s,'2026-01-31')$$,:tenant,:ca,:original,:jan),
+  'BZ040','Posting requires an open period','closed blocks reversal');
+SELECT is((SELECT state FROM erp_journal_entries WHERE entry_id=:original),'posted','failed reversal leaves source posted');
+SELECT throws_ok(format($$SELECT erp_fiscal_period_transition(%s,%s,%s,'open','Correction')$$,:tenant,:ca,:jan),
+  '42501','ERP access denied','accountant cannot reopen');
+SELECT erp_journal_entry_reverse(:tenant,:ca,:original,:feb,'2026-02-01') AS reversal \gset
+SELECT ok((SELECT state='posted' AND posted_at IS NOT NULL AND reversal_of_entry_id=:original
+  AND period_id=:feb AND journal_id=:gl AND entry_number='000002' AND currency_code='CNY'
+  FROM erp_journal_entries WHERE entry_id=:reversal),'linked posted reversal in next open period');
+SELECT is((SELECT state FROM erp_journal_entries WHERE entry_id=:original),'reversed','original marked reversed');
+SELECT is((SELECT count(*) FROM erp_journal_lines WHERE entry_id=:original),2::bigint,'both original lines remain');
+SELECT is((SELECT count(*) FROM erp_journal_lines WHERE entry_id=:reversal),2::bigint,'both lines reversed');
+SELECT is((SELECT count(*) FROM erp_journal_lines o JOIN erp_journal_lines r
+    ON o.account_id=r.account_id AND o.party_id IS NOT DISTINCT FROM r.party_id
+    AND o.debit_minor=r.credit_minor AND o.credit_minor=r.debit_minor
+    WHERE o.entry_id=:original AND r.entry_id=:reversal),2::bigint,'Red-Storno swaps both sides and preserves party');
+SELECT is((SELECT sum(debit_minor-credit_minor) FROM erp_journal_lines WHERE entry_id=:reversal),
+  0::numeric,'reversal balances');
+SELECT throws_ok(format($$SELECT erp_journal_entry_reverse(%s,%s,%s,%s,'2026-02-02')$$,:tenant,:ca,:original,:feb),
+  '42501','ERP access denied','no double reversal');
+SELECT throws_ok(format($$SELECT erp_journal_entry_reverse(%s,%s,%s,%s,'2026-02-02')$$,:tenant,:ca,:reversal,:feb),
+  '42501','ERP access denied','no reversal of a reversal');
+
+-- Simulate separate authenticated transactions within the rollback-only fixture.
+SELECT set_config('app.current_company_id','',true),set_config('app.erp_company_tx','',true),
+       set_config('app.current_user_id',:admin::text,true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_fiscal_period_transition(%s,%s,%s,'open')$$,:tenant,:ca,:jan),
+  'BZ040','Invalid fiscal transition','admin must supply a reason');
+SELECT throws_ok(format($$SELECT erp_fiscal_period_transition(%s,%s,%s,'open',E' \t\n')$$,:tenant,:ca,:jan),
+  'BZ040','Invalid fiscal transition','whitespace is not a reason');
+SELECT erp_fiscal_period_transition(:tenant,:ca,:jan,'open','Correction');
+SELECT ok((SELECT state='open' AND reopened_reason='Correction' FROM erp_fiscal_periods WHERE period_id=:jan),
+  'admin reopens with recorded reason');
+SELECT set_config('app.current_company_id','',true),set_config('app.erp_company_tx','',true),
+       set_config('app.current_user_id',:reader::text,true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_sequence_next(%s,%s,'bill')$$,:tenant,:ca),
+  '42501','ERP access denied','viewer cannot allocate numbers');
+SELECT set_config('app.current_company_id','',true),set_config('app.erp_company_tx','',true),
+       set_config('app.current_user_id',:actor::text,true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+RESET ROLE;
+UPDATE erp_tenant_settings SET erp_enabled=false WHERE tenant_id=:tenant;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_sequence_next(%s,%s,'bill')$$,:tenant,:ca),
+  '42501','ERP access denied','tenant shutdown disables bound writer');
+SELECT is((SELECT count(*) FROM erp_journal_lines),0::bigint,'tenant shutdown hides ledger');
+RESET ROLE;
+UPDATE erp_tenant_settings SET erp_enabled=true WHERE tenant_id=:tenant;
+UPDATE erp_company_memberships SET revoked_at=now() WHERE tenant_id=:tenant AND company_id=:ca AND user_id=:actor;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_sequence_next(%s,%s,'bill')$$,:tenant,:ca),
+  '42501','ERP access denied','live revocation disables bound writer');
+RESET ROLE;
+SELECT is((SELECT next_value FROM erp_sequences WHERE tenant_id=:tenant AND company_id=:cb AND series_key='bill'),
+  1::bigint,'B numbering untouched');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor AND action='erp.journal_entry.post'
+  AND target_id=:original),1::bigint,'post audited once');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor AND action='erp.journal_entry.reverse'
+  AND target_id=:reversal AND after_state->>'reversal_of_entry_id'=:original::text),1::bigint,'reversal audited once');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:admin AND action='erp.fiscal_period.transition'
+  AND target_id=:jan AND after_state->>'reason'='Correction' AND after_state->>'from'='closed'),
+  1::bigint,'reopen audited with prior state and reason');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor AND action='erp.sequence.next'
+  AND target_id=:ca AND after_state->>'series_key'='journal'),2::bigint,'only successful allocations audited');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','journal_entry.post','id',:original::bigint)::text),
+  1::bigint,'post enqueues one company notification');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','journal_entry.reverse','id',:reversal::bigint)::text),
+  1::bigint,'reversal enqueues one company notification');
+SELECT * FROM finish();
+ROLLBACK;

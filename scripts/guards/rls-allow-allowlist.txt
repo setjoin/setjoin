@@ -266,3 +266,10 @@ pst_import_items	COVERED	ex13_20_21_recoverable_quotas_pst.pg	owner reconciles i
 erp_tenant_settings	COVERED	erp_m0_company_tx_rls.pg	only active tenant settings visible	V030 admits active members of enabled tenants.
 erp_companies	COVERED	erp_m0_company_tx_rls.pg	dual admin sees only A	V030 admits the selected company after creation.
 erp_company_memberships	COVERED	erp_m0_company_tx_rls.pg	admin grants A read role	V030 admits company admin grants through the reducer.
+erp_accounts	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_accounts	V031 admits only the active company.
+erp_journals	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_journals	V031 admits only the active company.
+erp_fiscal_periods	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_fiscal_periods	V031 admits only the active company.
+erp_parties	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_parties	V031 admits only the active company.
+erp_sequences	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_sequences	V031 admits only the active company.
+erp_journal_entries	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_journal_entries	V031 admits only the active company.
+erp_journal_lines	COVERED	erp_m0_accounting_fiscal_parties.pg	A sees only A in erp_journal_lines	V031 admits only the active company.
