@@ -27,3 +27,5 @@ mod replay;
 mod session_replay;
 #[path = "signin.rs"]
 mod signin;
+#[path = "proxy_dn_reply_e2e.rs"]
+mod proxy_dn_reply_e2e;

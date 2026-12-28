@@ -6,3 +6,5 @@ mod interop;
 mod listener;
 #[path = "pem_hot_reload.rs"]
 mod pem_hot_reload;
+#[path = "abp_gal_isolation_e2e.rs"]
+mod abp_gal_isolation_e2e;

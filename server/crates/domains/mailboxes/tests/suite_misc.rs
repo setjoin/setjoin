@@ -4,3 +4,5 @@
 mod mimeutil_vectors;
 #[path = "ziparchive.rs"]
 mod ziparchive;
+#[path = "recoverable_quotas_e2e.rs"]
+mod recoverable_quotas_e2e;

@@ -278,3 +278,5 @@ mod workers_standalone;
 
 #[path = "in_process_boot.rs"]
 mod in_process_boot;
+#[path = "exchange_wiring_e2e.rs"]
+mod exchange_wiring_e2e;

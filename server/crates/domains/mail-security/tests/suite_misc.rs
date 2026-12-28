@@ -4,3 +4,5 @@
 mod received_vectors;
 #[path = "spam_model.rs"]
 mod spam_model;
+#[path = "mobile_shared_send_e2e.rs"]
+mod mobile_shared_send_e2e;

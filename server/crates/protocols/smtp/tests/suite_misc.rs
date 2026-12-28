@@ -48,6 +48,8 @@ mod submission;
 mod transport;
 #[path = "transport_dns.rs"]
 mod transport_dns;
+#[path = "coexistence_relay_e2e.rs"]
+mod coexistence_relay_e2e;
 
 async fn smtp_receipts(owner: &tokio_postgres::Client, command: &str) -> i64 {
     owner
