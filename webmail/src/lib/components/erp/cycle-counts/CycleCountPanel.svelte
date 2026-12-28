@@ -24,7 +24,14 @@
 	} = $props();
 
 	const copy = $derived(messages[$locale]);
-	const snapshot = $derived(enabled === true ? stockSnapshot(count, access) : null);
+	// Access is compared by scope. A replacement count still represents a new stock read.
+	const activeCompanyId = $derived(access?.revoked === false ? access.activeCompanyId : null);
+	const identityKey = $derived(access?.revoked === false ? access.identityKey : null);
+	const snapshot = $derived(
+		enabled === true && activeCompanyId !== null && identityKey !== null
+			? stockSnapshot(count, { revoked: false, activeCompanyId, identityKey })
+			: null
+	);
 </script>
 
 {#if enabled === true}

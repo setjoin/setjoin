@@ -32,6 +32,9 @@
 	let phase = $state<'editing' | 'reviewing' | 'pending' | 'approved' | 'unconfirmed'>('editing');
 	let status: HTMLParagraphElement;
 
+	// The submission lock belongs to this stock snapshot and survives callback changes.
+	let approvalPending = $state(false);
+
 	// A restored callback starts a new review even if it is the same function as before.
 	const context = $derived({ count, onApprove });
 	let active: typeof context | null = null;
@@ -51,6 +54,7 @@
 	const feedback = $derived.by(() => {
 		if (phase === 'editing') return copy[result.kind];
 		if (phase === 'reviewing' && !onApprove) return copy.preview;
+		if (phase === 'reviewing' && approvalPending) return copy.previousPending;
 		return copy[phase];
 	});
 
@@ -73,9 +77,10 @@
 
 	async function approve() {
 		const reviewed = context;
-		if (active !== reviewed || phase !== 'reviewing' || !request || !reviewed.onApprove) return;
+		if (approvalPending || active !== reviewed || phase !== 'reviewing' || !request || !reviewed.onApprove) return;
 		const adjustment = request;
 		const submit = reviewed.onApprove;
+		approvalPending = true;
 		phase = 'pending';
 		status.focus();
 		try {
@@ -90,6 +95,8 @@
 		} catch {
 			// An interrupted response cannot tell us whether the adjustment was committed.
 			if (active === reviewed) phase = 'unconfirmed';
+		} finally {
+			approvalPending = false;
 		}
 	}
 </script>
@@ -176,7 +183,7 @@
 	{:else if phase !== 'unconfirmed'}
 		<div class="actions">
 			<Button variant="secondary" disabled={phase === 'pending'} onclick={() => void edit()}>{copy.edit}</Button>
-			<Button disabled={!onApprove || phase === 'pending'} onclick={() => void approve()}>{copy.approve}</Button>
+			<Button disabled={!onApprove || approvalPending} onclick={() => void approve()}>{copy.approve}</Button>
 		</div>
 	{/if}
 </div>

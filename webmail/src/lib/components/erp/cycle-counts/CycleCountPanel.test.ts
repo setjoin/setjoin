@@ -183,6 +183,35 @@ describe('warehouse cycle count', () => {
 		expect(status).toHaveTextContent('ready for review');
 	});
 
+	it('keeps the draft, review, pending approval and receipt across equivalent access updates', async () => {
+		const pending = Promise.withResolvers<ApprovalReceipt>();
+		const onApprove = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
+		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
+		await enter('Counted quantity', '1198');
+		await enter('Reason for adjustment', adjustment.reason);
+		await rerender({ access: { ...access } });
+		expect(screen.getByLabelText('Counted quantity')).toHaveValue('1198');
+		expect(screen.getByLabelText('Reason for adjustment')).toHaveValue(adjustment.reason);
+
+		await fireEvent.click(button('Review adjustment'));
+		await rerender({ access: { ...access } });
+		expect(screen.getByText(adjustment.reason)).toBeVisible();
+		await fireEvent.click(button('Approve adjustment'));
+		await rerender({ access: { ...access } });
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for approval');
+		expect(button('Approve adjustment')).toBeDisabled();
+		expect(button('Edit count')).toBeDisabled();
+
+		pending.resolve(receipt);
+		await tick();
+		expect(screen.getByText(receipt.auditId)).toBeVisible();
+		await rerender({ access: { ...access } });
+		expect(screen.getByRole('status')).toHaveTextContent('Adjustment approved');
+		expect(screen.getByText(receipt.auditId)).toBeVisible();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(onApprove).toHaveBeenCalledExactlyOnceWith(adjustment);
+	});
+
 	it('submits the reviewed values once and displays the confirmed audit details', async () => {
 		const pending = Promise.withResolvers<ApprovalReceipt>();
 		const onApprove = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
@@ -274,6 +303,32 @@ describe('warehouse cycle count', () => {
 		expectTombstone(container);
 	});
 
+	it.each(['success', 'failure'])('blocks replacement approval until the original settles with %s', async outcome => {
+		const pending = Promise.withResolvers<ApprovalReceipt>();
+		const original = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
+		const replacement = vi.fn<ApproveAdjustment>().mockResolvedValue({ ...receipt, auditId: 'ADJ-26' });
+		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove: original } });
+		await review();
+		await fireEvent.click(button('Approve adjustment'));
+		await rerender({ onApprove: replacement });
+		expectEmptyDraft();
+		await review();
+		expect(screen.getByRole('status')).toHaveTextContent('previous approval is still pending');
+		expect(button('Approve adjustment')).toBeDisabled();
+		await fireEvent.click(button('Approve adjustment'));
+		expect(original).toHaveBeenCalledExactlyOnceWith(adjustment);
+		expect(replacement).not.toHaveBeenCalled();
+
+		if (outcome === 'success') pending.resolve(receipt);
+		else pending.reject(new Error('Interrupted'));
+		await tick();
+		expect(screen.queryByText(receipt.auditId)).toBeNull();
+		expect(button('Approve adjustment')).toBeEnabled();
+		await fireEvent.click(button('Approve adjustment'));
+		expect(replacement).toHaveBeenCalledExactlyOnceWith(adjustment);
+		expect(screen.getByText('ADJ-26')).toBeVisible();
+	});
+
 	it.each(['success', 'failure'])('ignores late %s after withdrawing and restoring approval', async outcome => {
 		const pending = Promise.withResolvers<ApprovalReceipt>();
 		const onApprove = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
@@ -284,6 +339,8 @@ describe('warehouse cycle count', () => {
 		expectEmptyDraft();
 		await rerender({ onApprove });
 		await review();
+		expect(button('Approve adjustment')).toBeDisabled();
+		await fireEvent.click(button('Approve adjustment'));
 		if (outcome === 'success') pending.resolve(receipt);
 		else pending.reject(new Error('Interrupted'));
 		await tick();
