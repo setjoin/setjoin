@@ -55,7 +55,8 @@ export interface V030Session {
 	tenantId: string;
 	companyId?: string;
 	signal?: AbortSignal;
-	stillCurrent?: () => boolean;
+	/** Must remain true only for the originating session and grant. */
+	stillCurrent: () => boolean;
 }
 
 export class V030RequestError extends Error {
@@ -121,19 +122,30 @@ export function v030CompanyTx(routes: V030Routes, session: V030Session) {
 		if (typeof path !== 'string' || !/^\/api\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(path)) {
 			throw new TypeError('Invalid ERP route');
 		}
-		const tenantId = String(validateTenantId(session.tenantId));
+		const { tenantId: originalTenant, companyId, signal, stillCurrent } = session;
+		const tenantId = String(validateTenantId(originalTenant));
 		// Bootstrap precedes CompanyTx. Roles and consolidation still require
 		// the active company header even though their DTOs omit companyId.
-		const company = reducer === 'erp_company_create' ? undefined : buildCompanyHeaders(session.companyId);
+		const company = reducer === 'erp_company_create' ? undefined : buildCompanyHeaders(companyId);
 		const body = requestBody(reducer, request, tenantId, company?.['X-Company-Id']);
+		// A replacement session must never authorize an earlier request's result.
+		const isCurrent = () => session.enabled === true
+			&& session.tenantId === originalTenant && session.companyId === companyId
+			&& session.signal === signal && !signal?.aborted
+			&& session.stillCurrent === stillCurrent && typeof stillCurrent === 'function'
+			&& stillCurrent() === true;
+		function requireCurrent() {
+			if (!isCurrent()) throw new DOMException('Operation expired', 'AbortError');
+		}
+		requireCurrent();
 		let problem: ErpProblemDetails | undefined;
 		let response: Response;
 		try {
 			response = await httpRequest(path, {
 				method: 'POST',
 				cache: 'no-store',
-				signal: session.signal,
-				stillCurrent: session.stillCurrent,
+				signal,
+				stillCurrent: isCurrent,
 				headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': tenantId, ...company },
 				body,
 				onError: async res => {
@@ -146,17 +158,21 @@ export function v030CompanyTx(routes: V030Routes, session: V030Session) {
 			throw new V030RequestError(problem ?? redactProblemDetails(cause), { cause });
 		}
 		if (!response.ok) throw new V030RequestError(await readProblem(response));
+		requireCurrent();
 		if (response.status === 204) return undefined;
 		// A pending or partial response cannot confirm a reducer result.
 		if (response.status !== 200 && !(reducer === 'erp_company_create' && response.status === 201)) {
 			throw new TypeError('Unconfirmed ERP result');
 		}
+		let value: unknown;
 		try {
-			return await response.json();
+			value = await response.json();
 		} catch (cause) {
 			if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
 			throw new TypeError('Invalid ERP response', { cause });
 		}
+		requireCurrent();
+		return value;
 	}
 
 	return {

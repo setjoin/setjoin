@@ -22,7 +22,8 @@ const routes = {
 
 const maxId = '9223372036854775807';
 const scope = { tenantId: '9007199254740993', companyId: maxId };
-const session = { enabled: true, ...scope };
+const tenantSession = { enabled: true, tenantId: scope.tenantId, stillCurrent: () => true };
+const session = { ...tenantSession, companyId: scope.companyId };
 const bootstrap: CompanyCreateRequest = {
 	tenantId: scope.tenantId, code: 'A', name: 'Alpha', currencyCode: 'CNY', adminUserId: maxId
 };
@@ -50,14 +51,13 @@ function expectPost(reducer: keyof V030Routes, body: object) {
 describe('V030 CompanyTx contracts', () => {
 	it('reads nullable live roles with an empty DTO and keeps the session out of the body', async () => {
 		const { signal } = new AbortController();
-		const stillCurrent = () => true;
-		const client = v030CompanyTx(routes, { ...session, signal, stillCurrent });
+		const client = v030CompanyTx(routes, { ...session, signal });
 		send.mockResolvedValueOnce(Response.json(null))
 			.mockResolvedValueOnce(Response.json(['accountant', 'viewer']));
 
 		await expect(client.currentCompanyRoles()).resolves.toBeNull();
 		expectPost('erp_current_company_roles', {});
-		expect(send.mock.calls[0][1]).toMatchObject({ signal, stillCurrent });
+		expect(send.mock.calls[0][1]).toMatchObject({ signal, stillCurrent: expect.any(Function) });
 		await expect(client.currentCompanyRoles({})).resolves.toStrictEqual(['accountant', 'viewer']);
 		expectPost('erp_current_company_roles', {});
 		expect(send).toHaveBeenCalledTimes(2);
@@ -71,7 +71,7 @@ describe('V030 CompanyTx contracts', () => {
 	});
 
 	it('bootstraps without a company header, leaving the omitted jurisdiction to the CN default', async () => {
-		const client = v030CompanyTx(routes, { enabled: true, ...tenant });
+		const client = v030CompanyTx(routes, tenantSession);
 		send.mockResolvedValueOnce(Response.json(maxId));
 		await expect(client.companyCreate(bootstrap)).resolves.toBe(maxId);
 		expectPost('erp_company_create', bootstrap);
@@ -105,7 +105,7 @@ describe('V030 CompanyTx contracts', () => {
 
 describe('V030 admission and DTO validation', () => {
 	it('defaults every reducer to off and checks the effective capability on each call', async () => {
-		const context: V030Session = { ...scope };
+		const context: V030Session = { ...scope, stillCurrent: session.stillCurrent };
 		const client = v030CompanyTx(routes, context);
 		await expect(client.currentCompanyRoles()).rejects.toThrow('ERP is disabled');
 		await expect(client.companyTxEnter(scope)).rejects.toThrow('ERP is disabled');
@@ -126,7 +126,7 @@ describe('V030 admission and DTO validation', () => {
 	});
 
 	it('rejects missing company context and mismatches between adjacent large IDs', async () => {
-		const unbound = v030CompanyTx(routes, { ...tenant, enabled: true });
+		const unbound = v030CompanyTx(routes, tenantSession);
 		await expect(unbound.currentCompanyRoles()).rejects.toThrow(TypeError);
 		await expect(unbound.groupConsolidationAssertReadonly(tenant)).rejects.toThrow(TypeError);
 		const other = { tenantId: '9007199254740992' };
@@ -151,7 +151,7 @@ describe('V030 admission and DTO validation', () => {
 	);
 
 	it('requires strings even for exact small IDs and rejects missing or null fields', async () => {
-		const client = v030CompanyTx(routes, { enabled: true, tenantId: '1', companyId: '2' });
+		const client = v030CompanyTx(routes, { ...session, tenantId: '1', companyId: '2' });
 		for (const value of [1, 2, Number.MAX_SAFE_INTEGER + 1, null, undefined, true, ['1']]) {
 			const invalid = value as unknown as string;
 			await expect(client.companyTxEnter({ tenantId: invalid, companyId: '2' })).rejects.toThrow(TypeError);
@@ -181,6 +181,54 @@ describe('V030 admission and DTO validation', () => {
 		const client = v030CompanyTx({ ...routes, erp_company_create: '/api/../other' }, session);
 		await expect(client.companyCreate(bootstrap)).rejects.toThrow('Invalid ERP route');
 		expect(send).not.toHaveBeenCalled();
+	});
+});
+
+describe('V030 request lifetime', () => {
+	it('refuses dispatch without a live session guard', async () => {
+		const context = { ...session };
+		Object.assign(context, { stillCurrent: undefined });
+		await expect(v030CompanyTx(routes, context).currentCompanyRoles()).rejects.toMatchObject({ name: 'AbortError' });
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('discards a successful reply without reading it after mid-flight revocation', async () => {
+		let granted = true;
+		const client = v030CompanyTx(routes, { ...session, stillCurrent: () => granted });
+		const response = Response.json(['viewer']);
+		const reply = Promise.withResolvers<Response>();
+		send.mockReturnValueOnce(reply.promise);
+
+		const pending = client.currentCompanyRoles();
+		expect(send).toHaveBeenCalledOnce();
+		granted = false;
+		reply.resolve(response);
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('rejects a 204 after switching companies even when the guard still returns true', async () => {
+		const context = { ...session };
+		const reply = Promise.withResolvers<Response>();
+		send.mockReturnValueOnce(reply.promise);
+
+		const pending = v030CompanyTx(routes, context).companyGrantMembership(membership);
+		expectPost('erp_company_grant_membership', membership);
+		context.companyId = membership.userId;
+		expect(send.mock.calls[0][1]?.stillCurrent?.()).toBe(false);
+		reply.resolve(new Response(null, { status: 204 }));
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+	});
+
+	it('rejects a replacement session while the success body is being read', async () => {
+		const context = { ...session };
+		const response = Response.json(['viewer']);
+		vi.spyOn(response, 'json').mockImplementationOnce(async () => {
+			context.stillCurrent = () => true;
+			return ['viewer'];
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(v030CompanyTx(routes, context).companyTxEnter(scope)).rejects.toMatchObject({ name: 'AbortError' });
 	});
 });
 
