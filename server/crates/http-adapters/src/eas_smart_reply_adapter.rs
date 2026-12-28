@@ -4,7 +4,7 @@
 //! able to signal a waiting Ping independently of the partnership lock.
 #![forbid(unsafe_code)]
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -17,7 +17,8 @@ use setjoin_authz::principals::{MailboxPrincipal, SendAsCapability, SubmitCapabi
 use setjoin_contracts::ids::Generation;
 use setjoin_http_wire::{
     eas_meeting_response::{
-        ClientId, MailCommand, MailEnvelope, Source, MAX_HEADER_BYTES, MAX_ID_BYTES, MAX_MIME_BYTES,
+        validate_header, ClientId, MailCommand, MailEnvelope, Source, MAX_HEADER_BYTES,
+        MAX_ID_BYTES, MAX_MIME_BYTES,
     },
     eas_policy::DeviceState,
     eas_provision::{self as provision, PolicyKey, Provisioner},
@@ -295,7 +296,17 @@ async fn process<'a>(
         _ => MAX_SMART_REQUEST_BYTES,
     };
     let bytes = read(&mut request, cap).await?;
-    let envelope = decode(&bytes, command)?;
+    let mut envelope = decode(&bytes, command)?;
+    // The wire validator expects single-line fields. Validate folds before
+    // unfolding, then apply all envelope checks to the message we compose.
+    let unfolded;
+    if command == MailCommand::SendMail {
+        let (headers, body) = send_mail_parts(envelope.mime)?;
+        if let Cow::Owned(headers) = headers {
+            unfolded = [headers.as_bytes(), b"\r\n\r\n", body].concat();
+            envelope.mime = &unfolded;
+        }
+    }
     // Bound and validate both source IDs before handing them to the host.
     let client_id = envelope.validate().map_err(|_| BAD)?;
     let mail = match command {
@@ -553,9 +564,52 @@ fn forbidden_header_char(c: char) -> bool {
     )
 }
 
-// Both SendMail adapters call this after MailEnvelope validates framing and
-// singletons. The opaque command adapter permits a non-UTF-8 body.
-pub(super) fn send_mail_parts(mime: &[u8]) -> Result<(&str, &[u8])> {
+fn check_encoded_subject(value: &str) -> Result<()> {
+    use setjoin_mime::encoded_word_charset_guard as words;
+
+    // Check placement, charset, and adjacent words together. The shared
+    // guard permits tabs and Unicode noncharacters that SendMail excludes.
+    words::inspect(value.as_bytes(), words::Policy::default()).map_err(|_| BAD)?;
+    for word in value.split([' ', '\t']).filter(|s| s.starts_with("=?")) {
+        let decoded = setjoin_mime::decode_word(word.as_bytes()).map_err(|_| BAD)?;
+        let text = std::str::from_utf8(&decoded).map_err(|_| BAD)?;
+        if text.contains('\t') || text.contains(forbidden_header_char) {
+            return Err(BAD);
+        }
+    }
+    Ok(())
+}
+
+fn unfold_send_mail_headers<'a>(headers: &'a str, mime: &[u8]) -> Result<Cow<'a, str>> {
+    if !headers.contains("\r\n ") && !headers.contains("\r\n\t") {
+        if headers.contains('\t') {
+            return Err(BAD);
+        }
+        return Ok(Cow::Borrowed(headers));
+    }
+
+    setjoin_mime::header_folding_abuse_guard::validate_headers(mime).map_err(|_| BAD)?;
+    let mut fields = String::with_capacity(headers.len());
+    for line in headers.split("\r\n") {
+        // RFC 5322 unfolding removes only CRLF. HTAB is allowed only
+        // in continuation indentation, never inside a field value.
+        if line.trim_start_matches([' ', '\t']).contains('\t') {
+            return Err(BAD);
+        }
+        if !fields.is_empty() && !line.starts_with([' ', '\t']) {
+            fields.push_str("\r\n");
+        }
+        fields.push_str(line);
+    }
+    Ok(Cow::Owned(fields))
+}
+
+// Both SendMail adapters check the same logical fields. The command adapter
+// submits the original opaque bytes, including any non-UTF-8 body.
+pub(super) fn send_mail_parts(mime: &[u8]) -> Result<(Cow<'_, str>, &[u8])> {
+    if mime.len() > MAX_MIME_BYTES {
+        return Err(BAD);
+    }
     let end = mime
         .get(..MAX_HEADER_BYTES)
         .unwrap_or(mime)
@@ -563,18 +617,33 @@ pub(super) fn send_mail_parts(mime: &[u8]) -> Result<(&str, &[u8])> {
         .position(|w| w == b"\r\n\r\n")
         .ok_or(BAD)?;
     let headers = std::str::from_utf8(&mime[..end]).map_err(|_| BAD)?;
-    if headers.contains('\t') || headers.contains(forbidden_header_char) || headers.contains("=?") {
+    if headers.contains(forbidden_header_char) {
         return Err(BAD);
     }
-    for line in headers.split("\r\n") {
+    let unfolded = unfold_send_mail_headers(headers, mime)?;
+    for line in unfolded.split("\r\n") {
         let (name, value) = line.split_once(':').ok_or(BAD)?;
+        // Bound physical lines before parsing media parameters. Folded
+        // fields already passed the wire checks before CRLF removal.
+        if matches!(unfolded, Cow::Borrowed(_)) {
+            validate_header(name, value).map_err(|_| BAD)?;
+        }
+        if name.contains("=?") {
+            return Err(BAD);
+        }
+        if value.contains("=?") {
+            if !name.eq_ignore_ascii_case("subject") {
+                return Err(BAD);
+            }
+            check_encoded_subject(value)?;
+        }
         if name.eq_ignore_ascii_case("content-type")
             && setjoin_mime::parse_media_type(value.as_bytes()).is_err()
         {
             return Err(BAD);
         }
     }
-    Ok((headers, &mime[end + 4..]))
+    Ok((unfolded, &mime[end + 4..]))
 }
 
 // Preserve transfer-encoded parts byte for byte. The submission callback
@@ -587,18 +656,20 @@ fn send_mail<'a>(
     if !address(sender) {
         return Err(DENIED);
     }
-    let (headers, body) = send_mail_parts(envelope.mime)?;
-    let body = std::str::from_utf8(body).map_err(|_| BAD)?;
+    let (headers, body) = std::str::from_utf8(envelope.mime)
+        .map_err(|_| BAD)?
+        .split_once("\r\n\r\n")
+        .ok_or(BAD)?;
     let mut mime = format!("From: {sender}\r\n");
     let mut recipients = Vec::new();
     for line in headers.split("\r\n") {
         let (name, value) = line.split_once(':').ok_or(BAD)?;
-        let value = value.trim_matches(' ');
+        let value = value.trim_matches([' ', '\t']);
         match name.to_ascii_lowercase().as_str() {
             "from" if value == sender => continue,
             "from" | "sender" => return Err(DENIED),
             "to" | "cc" | "bcc" => {
-                for recipient in value.split(',').map(|s| s.trim_matches(' ')) {
+                for recipient in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
                     if recipients.len() >= smart::MAX_RECIPIENTS || !address(recipient) {
                         return Err(BAD);
                     }
@@ -1253,6 +1324,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opaque_send_mail_preserves_encoded_subject_and_binary_body() -> Result<()> {
+        use crate::eas_command_adapter as command;
+        use setjoin_http_wire::eas_sync::SyncKey;
+
+        let mut device = active()?;
+        let original = b"To: a@b\r\nSubject: =?UTF-8?B?5L2g5aW9?=\r\n\r\n\0\xff";
+        let mut req = post(message(0x45, &[], original));
+        *req.uri_mut() = hyper::Uri::from_static("/?Cmd=SendMail");
+        let session = command::Session {
+            provisioner: &mut device,
+            evidence: EVIDENCE,
+            folder_key: SyncKey(7),
+            folders: &[],
+            gal_scope: None,
+        };
+        let reply = command::EasCommandAdapter { enabled: true }
+            .handle(req, Some(session), |cmd| {
+                let command::Command::SendMail { mime, .. } = cmd else {
+                    return None;
+                };
+                assert_eq!(mime, original);
+                Some(command::Reply::Sent)
+            })
+            .await;
+        empty(reply, 200).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_mail_unfolds_fields_before_extracting_recipients() -> Result<()> {
+        let mut device = active()?;
+        let mime = b"To: a@b,\r\n c@d\r\nBcc: e@f,\r\n\tg@h\r\n\
+            Subject: =?UTF-8?B?5L2g?=\r\n\t=?UTF-8?B?5aW9?=\r\n\
+            Content-Type: text/plain;\r\n charset=utf-8\r\n\r\nx";
+        let mut req = post(message(0x45, &[], mime));
+        *req.uri_mut() = hyper::Uri::from_static("/?Cmd=SendMail");
+        let reply = ON
+            .handle(req, Some(session(&mut device)), no_load, |_, mail| {
+                assert_eq!(mail.recipients, ["a@b", "c@d", "e@f", "g@h"]);
+                assert_eq!(
+                    mail.mime,
+                    "From: me@example.org\r\nTo: a@b, c@d\r\n\
+                     Subject: =?UTF-8?B?5L2g?=\t=?UTF-8?B?5aW9?=\r\n\
+                     Content-Type: text/plain; charset=utf-8\r\n\r\nx"
+                );
+                true
+            })
+            .await;
+        empty(reply, 200).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn send_mail_checks_header_values_and_media_tokens_before_submission() -> Result<()> {
         let mut device = active()?;
         let request = |header: &str| {
@@ -1270,7 +1394,20 @@ mod tests {
             "Subject: \u{2066}hello\u{2069}",
             "Subject: hello\u{fffe}",
             "Subject: hello\u{ffff}",
-            "Subject: =?utf-8?Q?hello?=",
+            "Subject: =?utf-8?Q?hello=0D=0ABcc:_c@d?=",
+            "Subject: =?utf-8?Q?=09?=",
+            "Subject: =?UTF-8?B?4oCu?=",
+            "Subject: =?UTF-8?Q?=EF=BF=BF?=",
+            "Subject: =?UTF-8?B?%%%?=",
+            "Subject: =?UTF-8?Q?broken",
+            "Subject: hello\r\n Bcc: c@d",
+            "Subject: hello\r\n\tFrom: c@d",
+            "Subject: hello\r\n \t",
+            "Subject: hello\r\n world\r\nSubject: two",
+            "Subject: hello\r\n world\r\nBcc: c@d",
+            "Subject: hello\r\n world\tagain",
+            "Content-Type: text/plain;\r\n charset=utf-8; charset=ascii",
+            "Content-Type: text/plain;\r\n name=\"=?utf-8?Q?hello?=\"",
             "Content-Type: text/plain;\tcharset=utf-8",
             "Content-Type: text/plain; name=\"=?utf-8?Q?hello?=\"",
             "Content-Type: /plain",
@@ -1290,6 +1427,9 @@ mod tests {
         }
         for header in [
             "Subject: Résumé",
+            "Subject: =?utf-8?Q?hello?=",
+            "Subject: =?UTF-8?B?5L2g5aW9?=",
+            "sUbJeCt: Re: =?UTF-8?Q?R=C3=A9sum=C3=A9?=",
             "Content-Type: text/plain; charset=\"utf-8\"",
             "Content-Type: application/vnd.example+json",
         ] {
