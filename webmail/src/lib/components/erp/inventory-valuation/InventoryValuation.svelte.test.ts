@@ -82,6 +82,22 @@ describe('inventory valuation preview', () => {
 		expect(card).toContainElement(screen.getByRole('table'));
 	});
 
+	it('preserves the draft and controls when an equivalent capability replaces the original', async () => {
+		const props = granted();
+		const { rerender } = render(InventoryValuation, props);
+		await editDraft();
+		const quantity = quantityIn('1 · Receipt');
+
+		await rerender({ capability: { ...props.capability } });
+
+		expect(screen.getByRole('combobox')).toHaveValue('standard');
+		expect(screen.getByLabelText('Standard unit cost')).toHaveValue('98765');
+		expect(quantityIn('1 · Receipt')).toBe(quantity);
+		expect(quantity).toHaveValue('42');
+		expect(screen.getByRole('group', { name: '4 · Issue' })).toBeInTheDocument();
+		expect(screen.getByRole('status')).toHaveTextContent('Movement 4');
+	});
+
 	it('discards all edits before re-enabling the same session', async () => {
 		const { container, rerender } = render(InventoryValuation, granted());
 		await editDraft();

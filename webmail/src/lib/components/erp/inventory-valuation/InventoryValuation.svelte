@@ -25,12 +25,12 @@
 		return typeof value === 'string' && value.length > 0 && value === value.trim();
 	}
 
-	// Keep the scope reactive across direct switches between two authorized sessions.
-	const scope = $derived(
+	// Equivalent capability refreshes must preserve both the draft and its controls.
+	const scopeKey = $derived(
 		enabled === true && capability?.revoked === false
 			&& validId(activeCompanyId) && capability.companyId === activeCompanyId
 			&& validId(identityId) && capability.identityId === identityId
-			? { companyId: activeCompanyId, identityId }
+			? JSON.stringify([activeCompanyId, identityId])
 			: null
 	);
 
@@ -48,7 +48,7 @@
 	let nextId = 4;
 
 	$effect.pre(() => {
-		movements = scope ? exampleMovements() : [];
+		movements = scopeKey ? exampleMovements() : [];
 		method = 'fifo';
 		standardCostMinor = '125';
 		nextId = 4;
@@ -79,10 +79,10 @@
 	) : []);
 </script>
 
-{#if scope}
+{#if scopeKey}
 	<section lang={$locale} aria-label={copy.title}>
 		<Card>
-			{#key scope}
+			{#key scopeKey}
 				{@render preview()}
 			{/key}
 		</Card>
