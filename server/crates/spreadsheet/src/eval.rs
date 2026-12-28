@@ -2313,6 +2313,24 @@ impl ArrayBranch {
     }
 }
 
+fn reserve_conditional_output(
+    rows: usize,
+    cols: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Vec<Value>, Value> {
+    // A column and a row can exceed the limit together even though both
+    // operands fit. Keep resource exhaustion outside IFERROR.
+    if rows.saturating_mul(cols) > MAX_SPILL_CELLS {
+        if check_shape_boundary(rows as u32, cols as u32, ctx) {
+            return Err(Value::error(ERR_SPILL));
+        }
+        ctx.truncated = true;
+        ctx.budget.mark_truncated();
+        return Err(Value::error(ERR_VALUE));
+    }
+    lambda::reserve(rows, cols, ctx)
+}
+
 fn evaluate_array_if<'a>(
     test: Value,
     yes: &'a Expr,
@@ -2352,17 +2370,7 @@ fn evaluate_array_if<'a>(
     let no = branch(no.filter(|_| need_no))?;
     let out_rows = rows.max(yes.rows).max(no.rows);
     let out_cols = cols.max(yes.cols).max(no.cols);
-    // A column test and a row result can exceed the limit together even
-    // though both operands fit. Keep resource exhaustion outside IFERROR.
-    if out_rows.saturating_mul(out_cols) > MAX_SPILL_CELLS {
-        if check_shape_boundary(out_rows as u32, out_cols as u32, ctx) {
-            return Err(Value::error(ERR_SPILL));
-        }
-        ctx.truncated = true;
-        ctx.budget.mark_truncated();
-        return Err(Value::error(ERR_VALUE));
-    }
-    let mut values = lambda::reserve(out_rows, out_cols, ctx)?;
+    let mut values = reserve_conditional_output(out_rows, out_cols, ctx)?;
     for r in 0..out_rows {
         for c in 0..out_cols {
             let test = broadcast_index(rows, cols, r, c).map(|i| &tests[i]);
@@ -2386,6 +2394,7 @@ fn replace_array_errors<'a>(
     value: Value,
     fallback: &'a Expr,
     catch_all: bool,
+    saved_boundary: Option<(u32, u32)>,
     sheet_index: usize,
     ctx: &mut EvalContext<'a>,
     depth: usize,
@@ -2394,17 +2403,43 @@ fn replace_array_errors<'a>(
     if !ctx.charge(values.len()) {
         return Err(Value::error(ERR_VALUE));
     }
+    let catches = |item: &Value| {
+        item.error_literal()
+            .is_some_and(|e| catch_all || e == ERR_NA)
+    };
     let mut errors = values
         .iter_mut()
         .enumerate()
-        .filter(|(_, item)| {
-            item.error_literal()
-                .is_some_and(|e| catch_all || e == ERR_NA)
-        })
+        .filter(|(_, item)| catches(item))
         .peekable();
     if errors.peek().is_some() {
+        // Only IFERROR consumes a boundary #SPILL!, even when IFNA replaces
+        // a different element. The fallback may raise its own diagnostic.
+        if catch_all {
+            ctx.boundary_overflow = saved_boundary;
+        }
         let value = evaluate_expr(fallback, sheet_index, ctx, depth + 1);
         let replacement = ArrayBranch::new(value, ctx)?;
+        let out_rows = rows.max(replacement.rows);
+        let out_cols = cols.max(replacement.cols);
+        if (out_rows, out_cols) != (rows, cols) {
+            let mut output = reserve_conditional_output(out_rows, out_cols, ctx)?;
+            let input = ArrayBranch { rows, cols, values };
+            for r in 0..out_rows {
+                for c in 0..out_cols {
+                    let replace = broadcast_index(rows, cols, r, c)
+                        .is_some_and(|i| catches(&input.values[i]));
+                    let branch = if replace { &replacement } else { &input };
+                    output.push(branch.copy_at(r, c, ctx)?);
+                }
+            }
+            return Ok(Value::Array {
+                rows: out_rows,
+                cols: out_cols,
+                values: output,
+                origin: None,
+            });
+        }
         for (index, item) in errors {
             *item = replacement.copy_at(index / cols, index % cols, ctx)?;
         }
@@ -2604,7 +2639,7 @@ fn evaluate_call<'a>(
             let (Some(value), Some(fallback)) = (args.first(), args.get(1)) else {
                 return Value::error(ERR_VALUE);
             };
-            let saved_boundary = ctx.boundary_overflow.take();
+            let saved_boundary = ctx.boundary_overflow;
             let value = evaluate_expr(value, sheet_index, ctx, depth + 1);
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
@@ -2615,9 +2650,16 @@ fn evaluate_call<'a>(
             let array_input = is_array_like(&value);
             let catch_all = name == "IFERROR";
             let selected = if array_input {
-                ctx.boundary_overflow = saved_boundary;
-                replace_array_errors(value, fallback, catch_all, sheet_index, ctx, depth)
-                    .unwrap_or_else(|error| error)
+                replace_array_errors(
+                    value,
+                    fallback,
+                    catch_all,
+                    saved_boundary,
+                    sheet_index,
+                    ctx,
+                    depth,
+                )
+                .unwrap_or_else(|error| error)
             } else if value
                 .error_literal()
                 .is_some_and(|e| catch_all || e == ERR_NA)
@@ -2626,9 +2668,6 @@ fn evaluate_call<'a>(
                 ctx.boundary_overflow = saved_boundary;
                 evaluate_expr(fallback, sheet_index, ctx, depth + 1)
             } else {
-                if ctx.boundary_overflow.is_none() {
-                    ctx.boundary_overflow = saved_boundary;
-                }
                 value
             };
             if depth == 0 {
@@ -4283,6 +4322,95 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn eval_spill(formula: &str, anchor: &str) -> (EvalOutput, EvalBudget) {
+        let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+        let result = evaluate_for_spill_with_budget(
+            &parse_formula(formula).expect("parse"),
+            CellLocation {
+                sheet_index: 0,
+                address: addr(anchor),
+            },
+            &workbook(),
+            &ParsedNames::new(),
+            &ResultOverlay::new(),
+            None,
+            &SpillState::default(),
+            0,
+            &mut budget,
+        );
+        (result, budget)
+    }
+
+    #[test]
+    fn error_handlers_broadcast_both_inputs_to_the_selected_shape() {
+        use CellValue::Number;
+        for (formula, rows, values) in [
+            ("IFERROR({#N/A}, {1, 2})", 1, vec![1.0, 2.0]),
+            (
+                "IFERROR({#N/A; 5}, {10, 20})",
+                2,
+                vec![10.0, 20.0, 5.0, 5.0],
+            ),
+            ("IFNA({#N/A,5},{10;20})", 2, vec![10.0, 5.0, 20.0, 5.0]),
+        ] {
+            let (result, budget) = eval_spill(formula, "A1");
+            assert_eq!(budget.branch_shape, Some((rows, 2)), "{formula}");
+            assert_eq!(
+                result,
+                EvalOutput::Array {
+                    rows,
+                    cols: 2,
+                    values: values.into_iter().map(Number).collect(),
+                },
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn iferror_limits_the_broadcast_before_allocating() {
+        let formula = "IFERROR(SEQUENCE(257)/0,SEQUENCE(1,256))";
+        let (result, budget) = eval_spill(&format!("IFERROR({formula},42)"), "A1");
+        assert!(budget.is_truncated());
+        assert_eq!(
+            result,
+            EvalOutput::Scalar(CellValue::Error(ERR_VALUE.into()))
+        );
+
+        let (result, budget) = eval_spill(formula, "A1048576");
+        assert!(!budget.is_truncated());
+        assert_eq!(
+            result,
+            EvalOutput::BoundaryOverflow {
+                rows: 257,
+                cols: 256
+            }
+        );
+    }
+
+    #[test]
+    fn ifna_preserves_uncaught_array_boundary_overflow() {
+        // Intersect the array so the spill evaluator sees its first error.
+        for formula in [
+            "@IFNA({SEQUENCE(1048576)},42)",
+            "@IFNA({SEQUENCE(1048576),#N/A},42)",
+        ] {
+            assert_eq!(
+                eval_spill(formula, "B2").0,
+                EvalOutput::BoundaryOverflow {
+                    rows: CellAddr::MAX_ROW,
+                    cols: 1,
+                },
+                "{formula}"
+            );
+        }
+        // A literal fallback error must not inherit the caught diagnostic.
+        assert_eq!(
+            eval_spill("@IFERROR({SEQUENCE(1048576)},#SPILL!)", "B2").0,
+            EvalOutput::Scalar(CellValue::Error(ERR_SPILL.into()))
+        );
     }
 
     #[test]
