@@ -192,6 +192,21 @@ impl Authed<'_> {
             .map_err(|_| self.problem(400, &format!("invalid {what} id")))
     }
 
+    // Cleanup is best effort. The caller still reports the original start failure.
+    async fn bind_failed_recording(&self, recording: i64, reason: &str) {
+        if let Ok(op) = self.operation() {
+            let _ =
+                crate::recording_bind(self.factory, self.user, recording, None, Some(reason), op)
+                    .await;
+        }
+    }
+
+    async fn rollback_captions(&self, id: i64) {
+        if let Ok(op) = self.operation() {
+            let _ = crate::captions_set(self.factory, self.user, id, false, op).await;
+        }
+    }
+
     pub(crate) async fn run_b(
         &self,
         kind: Kind,
@@ -224,18 +239,11 @@ impl Authed<'_> {
                 }
                 let recording = self
                     .commit(crate::recording_start(factory, user, id, self.operation()?).await)?;
-                let failed = async |reason: &str| {
-                    // Best effort, exactly as Go's bindFailed: a failure is only logged.
-                    if let Ok(op) = self.operation() {
-                        let _ =
-                            crate::recording_bind(factory, user, recording, None, Some(reason), op)
-                                .await;
-                    }
-                };
                 let room = match crate::room_name(factory, user, id).await {
                     Ok(room) => room,
                     Err(_) => {
-                        failed("internal: room lookup failed").await;
+                        self.bind_failed_recording(recording, "internal: room lookup failed")
+                            .await;
                         return Err(self.plain(500, "internal error"));
                     }
                 };
@@ -261,7 +269,7 @@ impl Authed<'_> {
                         ))
                     }
                     Err(crate::livekit::PeripheralError::Busy) => {
-                        failed("egress_busy").await;
+                        self.bind_failed_recording(recording, "egress_busy").await;
                         Err(meet_problem(
                             503,
                             "recording capacity is in use; try again shortly",
@@ -274,7 +282,8 @@ impl Authed<'_> {
                         ))
                     }
                     Err(_) => {
-                        failed("egress start failed").await;
+                        self.bind_failed_recording(recording, "egress start failed")
+                            .await;
                         Err(self.plain(502, "could not start the recording"))
                     }
                 }
@@ -320,11 +329,6 @@ impl Authed<'_> {
                 let Some(spec) = spec else {
                     return Ok(super::empty_reply(204, self.scheme, self.id.clone()));
                 };
-                let rollback = async || {
-                    if let Ok(op) = self.operation() {
-                        let _ = crate::captions_set(factory, user, id, false, op).await;
-                    }
-                };
                 let spec = match self.grant(&spec) {
                     Ok(spec) => spec,
                     Err(reply) => return Err(reply),
@@ -332,14 +336,14 @@ impl Authed<'_> {
                 let token = match livekit.mint(&spec) {
                     Ok((token, _)) => token,
                     Err(()) => {
-                        rollback().await;
+                        self.rollback_captions(id).await;
                         return Err(self.plain(500, "internal error"));
                     }
                 };
                 match livekit.captions_start(&spec.room, &token).await {
                     Ok(()) => Ok(super::empty_reply(204, self.scheme, self.id.clone())),
                     Err(error) => {
-                        rollback().await;
+                        self.rollback_captions(id).await;
                         if error == crate::livekit::PeripheralError::Busy {
                             Err(meet_problem(
                                 503,

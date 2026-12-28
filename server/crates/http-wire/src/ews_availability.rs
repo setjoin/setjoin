@@ -1,6 +1,6 @@
-//! Server-side EWS GetUserAvailability, using the SOAP 1.1 envelope and the
-//! fixed-offset subset of TimeZone. Local date-times use the request bias.
-//! Daylight transitions and meeting suggestions are unsupported.
+//! Server-side EWS GetUserAvailability, using the SOAP 1.1 envelope and
+//! fixed or annually recurring body TimeZone rules. Local window endpoints
+//! must be unambiguous. Meeting suggestions are unsupported.
 //!
 //! The caller authorizes each mailbox and supplies events and merged slots
 //! in request order. This module neither looks up nor infers availability.
@@ -113,7 +113,8 @@ pub struct Attendee {
 pub struct AvailabilityRequest {
     pub attendees: Vec<Attendee>,
     pub window: TimeWindow,
-    /// Minutes east of UTC, the negative of EWS Bias.
+    /// Minutes east of UTC at the window start. For seasonal zones each
+    /// endpoint carries its own explicit offset, which takes precedence.
     pub offset_minutes: i16,
     pub interval_minutes: u16,
     pub view: ViewType,
@@ -319,6 +320,59 @@ impl Fields<'_> {
         self.optional(name)?.ok_or(InvalidRequest)
     }
 
+    fn bias(&mut self) -> Result<i16, AvailabilityError> {
+        let bias = self.field("Bias")?.parse().map_err(|_| InvalidOffset)?;
+        validate_offset(bias)?;
+        Ok(bias)
+    }
+
+    fn transition(&mut self, name: &str, bias: i16) -> Result<Transition, AvailabilityError> {
+        self.require(Token::Open(TYPES, name))?;
+        let total = bias.checked_add(self.bias()?).ok_or(InvalidOffset)?;
+        validate_offset(total)?;
+        let seconds = clock_seconds(&self.field("Time")?).ok_or(InvalidOffset)?;
+        let order: u8 = self.field("DayOrder")?.parse().map_err(|_| InvalidOffset)?;
+        let month: u8 = self.field("Month")?.parse().map_err(|_| InvalidOffset)?;
+        if !(1..=5).contains(&order) || !(1..=12).contains(&month) {
+            return Err(InvalidOffset);
+        }
+        let weekday = match self.field("DayOfWeek")?.as_str() {
+            "Monday" => 0,
+            "Tuesday" => 1,
+            "Wednesday" => 2,
+            "Thursday" => 3,
+            "Friday" => 4,
+            "Saturday" => 5,
+            "Sunday" => 6,
+            _ => return Err(InvalidOffset),
+        };
+        self.require(Token::Close)?;
+        Ok(Transition {
+            offset: -total,
+            seconds,
+            order,
+            month,
+            weekday,
+        })
+    }
+
+    fn time_zone(&mut self) -> Result<RequestZone, AvailabilityError> {
+        if !self.take(Token::Open(TYPES, "TimeZone")) {
+            return Ok(RequestZone::Fixed(0));
+        }
+        let bias = self.bias()?;
+        if self.take(Token::Close) {
+            return Ok(RequestZone::Fixed(-bias));
+        }
+        let standard = self.transition("StandardTime", bias)?;
+        let daylight = self.transition("DaylightTime", bias)?;
+        self.require(Token::Close)?;
+        if standard.offset == daylight.offset {
+            return Ok(RequestZone::Fixed(standard.offset));
+        }
+        Ok(RequestZone::Seasonal { standard, daylight })
+    }
+
     fn attendee(&mut self) -> Result<Attendee, AvailabilityError> {
         self.require(Token::Open(TYPES, "Email"))?;
         self.optional("Name")?;
@@ -387,17 +441,7 @@ pub fn decode_request(body: &[u8]) -> Result<AvailabilityRequest, AvailabilityEr
     if !fields.take(Open(MESSAGES, "GetUserAvailabilityRequest")) {
         fields.require(Open(MESSAGES, "GetUserAvailability"))?;
     }
-    let offset_minutes = if fields.take(Open(TYPES, "TimeZone")) {
-        let bias = fields
-            .field("Bias")?
-            .parse::<i16>()
-            .map_err(|_| InvalidOffset)?;
-        validate_offset(bias)?;
-        fields.require(Close)?;
-        -bias
-    } else {
-        0
-    };
+    let zone = fields.time_zone()?;
     fields.require(Open(MESSAGES, "MailboxDataArray"))?;
     let mut attendees = Vec::new();
     while fields.take(Open(TYPES, "MailboxData")) {
@@ -409,7 +453,7 @@ pub fn decode_request(body: &[u8]) -> Result<AvailabilityRequest, AvailabilityEr
     fields.require(Close)?;
     fields.require(Open(TYPES, "FreeBusyViewOptions"))?;
     fields.require(Open(TYPES, "TimeWindow"))?;
-    let window = TimeWindow {
+    let mut window = TimeWindow {
         start: fields.field("StartTime")?,
         end: fields.field("EndTime")?,
     };
@@ -431,6 +475,8 @@ pub fn decode_request(body: &[u8]) -> Result<AvailabilityRequest, AvailabilityEr
     if !fields.0.is_empty() {
         return Err(InvalidRequest);
     }
+    let offset_minutes = zone.resolve(&mut window.start)?;
+    zone.resolve(&mut window.end)?;
     let request = AvailabilityRequest {
         attendees,
         window,
@@ -450,32 +496,110 @@ fn validate_offset(minutes: i16) -> Result<(), AvailabilityError> {
 }
 
 const NANOS: i128 = 1_000_000_000;
+const MINUTE: i128 = 60 * NANOS;
 
-// EWS also permits local XML date-times without a suffix. Compare as integer
-// nanoseconds from 0001-01-01, without a system clock or host time zone.
-fn instant(text: &str, local_offset: i16) -> Result<i128, AvailabilityError> {
-    if !(19..=35).contains(&text.len()) || !text.is_ascii() {
-        return Err(InvalidWindow);
-    }
-    let number = |digits: &str| {
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(InvalidWindow);
-        }
-        digits.parse::<i128>().map_err(|_| InvalidWindow)
+fn clock_seconds(clock: &str) -> Option<u32> {
+    let &[h, hh, b':', m, mm, b':', s, ss] = clock.as_bytes() else {
+        return None;
     };
-    let (date, mut suffix) = text.split_at(19);
-    let mut parts = date.split(['-', 'T', ':']);
-    let mut next = || number(parts.next().ok_or(InvalidWindow)?);
-    let (year, month, day) = (next()?, next()?, next()?);
-    let (hour, minute, second) = (next()?, next()?, next()?);
-    if date != format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-        || year == 0
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return Err(InvalidWindow);
+    let pair = |a: u8, b: u8| {
+        (a.is_ascii_digit() && b.is_ascii_digit()).then(|| u32::from((a - b'0') * 10 + (b - b'0')))
+    };
+    let (hour, minute, second) = (pair(h, hh)?, pair(m, mm)?, pair(s, ss)?);
+    (hour < 24 && minute < 60 && second < 60).then_some(hour * 3600 + minute * 60 + second)
+}
+
+struct Transition {
+    offset: i16,
+    seconds: u32,
+    order: u8,
+    month: u8,
+    weekday: u8,
+}
+
+impl Transition {
+    fn local_time(&self, year: i128) -> Result<i128, AvailabilityError> {
+        let (first, length) = month_info(year, i128::from(self.month))?;
+        // Day zero (0001-01-01) was Monday. EWS order 5 means last,
+        // even if this month has only four occurrences of the weekday.
+        let weekday = i128::from(self.weekday);
+        let day = if self.order == 5 {
+            let last = first + length - 1;
+            last - (last - weekday).rem_euclid(7)
+        } else {
+            first + (weekday - first).rem_euclid(7) + 7 * (i128::from(self.order) - 1)
+        };
+        Ok((day * 86400 + i128::from(self.seconds)) * NANOS)
     }
+}
+
+enum RequestZone {
+    Fixed(i16),
+    Seasonal {
+        standard: Transition,
+        daylight: Transition,
+    },
+}
+
+impl RequestZone {
+    fn resolve(&self, text: &mut String) -> Result<i16, AvailabilityError> {
+        let (standard, daylight) = match self {
+            Self::Fixed(offset) => return Ok(*offset),
+            Self::Seasonal { standard, daylight } => (standard, daylight),
+        };
+        let time = parse_date_time(text)?;
+        // Transition clocks use the offset in force *before* the change.
+        // Include adjacent years for southern summers and New Year crossings.
+        let mut changes = Vec::with_capacity(6);
+        for year in time.year - 1..=time.year + 1 {
+            for (before, after) in [(daylight, standard), (standard, daylight)] {
+                let local = after.local_time(year)?;
+                let utc = local - i128::from(before.offset) * MINUTE;
+                changes.push((local, utc, after.offset));
+            }
+        }
+        changes.sort_unstable();
+        // Rules must alternate and be strictly ordered on both clocks.
+        for pair in changes.windows(2) {
+            let (local, utc, offset) = pair[0];
+            let (next_local, next_utc, next_offset) = pair[1];
+            if local == next_local || utc >= next_utc || offset == next_offset {
+                return Err(InvalidOffset);
+            }
+        }
+        let offset_at = |utc: i128| {
+            changes
+                .iter()
+                .rev()
+                .find_map(|&(_, at, offset)| (at <= utc).then_some(offset))
+                .ok_or(InvalidOffset)
+        };
+        if let Some(offset) = time.offset {
+            return offset_at(time.utc(offset));
+        }
+        // A skipped wall time has no valid UTC candidate, a repeated one
+        // has two. Both require an explicit offset from the caller.
+        let offset = match (
+            offset_at(time.utc(standard.offset))? == standard.offset,
+            offset_at(time.utc(daylight.offset))? == daylight.offset,
+        ) {
+            (true, false) => standard.offset,
+            (false, true) => daylight.offset,
+            _ => return Err(InvalidWindow),
+        };
+        let sign = if offset < 0 { '-' } else { '+' };
+        let magnitude = offset.unsigned_abs();
+        text.push_str(&format!(
+            "{sign}{:02}:{:02}",
+            magnitude / 60,
+            magnitude % 60
+        ));
+        Ok(offset)
+    }
+}
+
+// Zero-based day of the first of the month and number of days in it.
+fn month_info(year: i128, month: i128) -> Result<(i128, i128), AvailabilityError> {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let months = [
         31,
@@ -493,11 +617,51 @@ fn instant(text: &str, local_offset: i16) -> Result<i128, AvailabilityError> {
     ];
     let month_index = usize::try_from(month - 1).map_err(|_| InvalidWindow)?;
     let (prior, current) = months.split_at_checked(month_index).ok_or(InvalidWindow)?;
-    if day == 0 || day > *current.first().ok_or(InvalidWindow)? {
+    let y = year - 1;
+    let first = y * 365 + y.div_euclid(4) - y.div_euclid(100)
+        + y.div_euclid(400)
+        + prior.iter().sum::<i128>();
+    Ok((first, *current.first().ok_or(InvalidWindow)?))
+}
+
+struct DateTime {
+    year: i128,
+    local: i128,
+    offset: Option<i16>,
+}
+
+impl DateTime {
+    fn utc(&self, offset: i16) -> i128 {
+        self.local - i128::from(offset) * MINUTE
+    }
+}
+
+// EWS also permits local XML date-times without a suffix. Compare as integer
+// nanoseconds from 0001-01-01, without a system clock or host time zone.
+fn parse_date_time(text: &str) -> Result<DateTime, AvailabilityError> {
+    if !(19..=35).contains(&text.len()) || !text.is_ascii() {
         return Err(InvalidWindow);
     }
-    let y = year - 1;
-    let days = y * 365 + y / 4 - y / 100 + y / 400 + prior.iter().sum::<i128>() + day - 1;
+    let number = |digits: &str| {
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(InvalidWindow);
+        }
+        digits.parse::<i128>().map_err(|_| InvalidWindow)
+    };
+    let (stamp, mut suffix) = text.split_at(19);
+    let (date, clock) = stamp.split_once('T').ok_or(InvalidWindow)?;
+    let seconds = clock_seconds(clock).ok_or(InvalidWindow)?;
+    let mut parts = date.split('-');
+    let mut next = || number(parts.next().ok_or(InvalidWindow)?);
+    let (year, month, day) = (next()?, next()?, next()?);
+    if date != format!("{year:04}-{month:02}-{day:02}") || year == 0 {
+        return Err(InvalidWindow);
+    }
+    let (first, length) = month_info(year, month)?;
+    if day == 0 || day > length {
+        return Err(InvalidWindow);
+    }
+    let days = first + day - 1;
     let mut fraction = 0;
     if let Some(rest) = suffix.strip_prefix('.') {
         let len = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -509,26 +673,34 @@ fn instant(text: &str, local_offset: i16) -> Result<i128, AvailabilityError> {
         suffix = zone;
     }
     let offset = match suffix {
-        "" => i128::from(local_offset),
-        "Z" => 0,
+        "" => None,
+        "Z" => Some(0),
         zone if zone.len() == 6 && zone.starts_with(['+', '-']) => {
             let (hours, mins) = zone[1..].split_once(':').ok_or(InvalidOffset)?;
             if hours.len() != 2 || number(mins)? > 59 {
                 return Err(InvalidOffset);
             }
-            let magnitude = number(hours)? * 60 + number(mins)?;
-            if magnitude > i128::from(MAX_OFFSET_MINUTES) {
-                return Err(InvalidOffset);
-            }
-            if zone.starts_with('-') {
+            let magnitude =
+                i16::try_from(number(hours)? * 60 + number(mins)?).map_err(|_| InvalidOffset)?;
+            validate_offset(magnitude)?;
+            Some(if zone.starts_with('-') {
                 -magnitude
             } else {
                 magnitude
-            }
+            })
         }
         _ => return Err(InvalidWindow),
     };
-    Ok((((days * 24 + hour) * 60 + minute - offset) * 60 + second) * NANOS + fraction)
+    Ok(DateTime {
+        year,
+        local: (days * 86400 + i128::from(seconds)) * NANOS + fraction,
+        offset,
+    })
+}
+
+fn instant(text: &str, local_offset: i16) -> Result<i128, AvailabilityError> {
+    let time = parse_date_time(text)?;
+    Ok(time.utc(time.offset.unwrap_or(local_offset)))
 }
 
 impl TimeWindow {
@@ -724,6 +896,126 @@ mod tests {
 
     fn parse(xml: &str) -> Result<AvailabilityRequest, AvailabilityError> {
         decode_request(xml.as_bytes())
+    }
+
+    fn eastern(start: &str, end: &str) -> String {
+        request(MAILBOX)
+            .replace(
+                "<t:Bias>-330</t:Bias>",
+                "<t:Bias>300</t:Bias>
+                 <t:StandardTime>
+                   <t:Bias>0</t:Bias><t:Time>02:00:00</t:Time>
+                   <t:DayOrder>1</t:DayOrder><t:Month>11</t:Month>
+                   <t:DayOfWeek>Sunday</t:DayOfWeek>
+                 </t:StandardTime>
+                 <t:DaylightTime>
+                   <t:Bias>-60</t:Bias><t:Time>02:00:00</t:Time>
+                   <t:DayOrder>2</t:DayOrder><t:Month>3</t:Month>
+                   <t:DayOfWeek>Sunday</t:DayOfWeek>
+                 </t:DaylightTime>",
+            )
+            .replace("2024-02-29T09:00:00", start)
+            .replace("2024-02-29T11:01:00", end)
+    }
+
+    #[test]
+    fn seasonal_windows_use_elapsed_time_for_merged_slots() {
+        for (start, end, offset, expected_start, expected_end, slots) in [
+            (
+                "2024-03-10T01:30:00.125",
+                "2024-03-10T03:30:00.125",
+                -300,
+                "2024-03-10T01:30:00.125-05:00",
+                "2024-03-10T03:30:00.125-04:00",
+                2,
+            ),
+            (
+                "2024-11-03T00:30:00",
+                "2024-11-03T02:30:00",
+                -240,
+                "2024-11-03T00:30:00-04:00",
+                "2024-11-03T02:30:00-05:00",
+                6,
+            ),
+        ] {
+            let req = parse(&eastern(start, end)).unwrap();
+            assert_eq!(req.offset_minutes, offset);
+            assert_eq!(req.window.start, expected_start);
+            assert_eq!(req.window.end, expected_end);
+            let view = FreeBusyView {
+                merged: vec![BusyStatus::Free; slots],
+                ..FreeBusyView::default()
+            };
+            assert!(encode_response(&req, &[view]).is_ok());
+        }
+        // The 42-day limit also applies to elapsed time.
+        assert!(parse(&eastern("2024-02-15T12:00:00", "2024-03-28T13:00:00")).is_ok());
+        assert_eq!(
+            parse(&eastern("2024-10-01T12:00:00", "2024-11-12T12:00:00")),
+            Err(InvalidWindow)
+        );
+    }
+
+    #[test]
+    fn southern_season_wraps_new_year_and_uses_last_weekday_and_both_biases() {
+        let southern = |start, end| {
+            eastern(start, end)
+                .replace(">300<", ">-570<")
+                .replace(">0<", ">-30<")
+                .replace(">11<", ">4<")
+                .replace(">1<", ">5<")
+                .replace(">3<", ">10<")
+        };
+        let req = parse(&southern("2023-12-31T23:30:00", "2024-01-01T00:30:00")).unwrap();
+        assert_eq!(req.offset_minutes, 630);
+        assert_eq!(req.window.end, "2024-01-01T00:30:00+10:30");
+        // April 2024 has only four Sundays.
+        let req = parse(&southern("2024-04-28T01:00:00", "2024-04-28T02:00:00")).unwrap();
+        assert_eq!(req.window.start, "2024-04-28T01:00:00+10:30");
+        assert_eq!(req.window.end, "2024-04-28T02:00:00+10:00");
+    }
+
+    #[test]
+    fn gaps_and_folds_require_explicit_offsets() {
+        for (start, end) in [
+            ("2024-03-10T02:00:00", "2024-03-10T03:30:00"),
+            ("2024-11-03T00:30:00", "2024-11-03T01:59:59.999"),
+        ] {
+            assert_eq!(parse(&eastern(start, end)), Err(InvalidWindow));
+        }
+        let start = "2024-11-03T01:30:00-04:00";
+        let end = "2024-11-03T06:30:00Z";
+        let req = parse(&eastern(start, end)).unwrap();
+        assert_eq!(req.window.start, start);
+        assert_eq!(req.window.end, end);
+        let (from, until) = req.bounds().unwrap();
+        assert_eq!(until - from, 60 * MINUTE);
+        assert_eq!(
+            parse(&eastern("2024-07-01T13:00:00Z", "2024-07-01T09:00:00")),
+            Err(InvalidWindow)
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_or_invalid_transition_definitions() {
+        let xml = eastern("2024-07-01T09:00:00", "2024-07-01T10:00:00");
+        for bad in [
+            xml.replace("t:DaylightTime", "t:StandardTime"),
+            xml.replace("t:StandardTime", "m:StandardTime"),
+            xml.replace("<t:DaylightTime>", "<t:DaylightTime id='extra'>"),
+            xml.replace("<t:Bias>-60</t:Bias>", ""),
+            xml.replace(">300<", ">-800<"),
+            xml.replace(">-60<", ">-32768<"),
+            xml.replace("02:00:00", "24:00:00"),
+            xml.replace("02:00:00", "02:0+:00"),
+            xml.replace(">2<", ">6<"),
+            xml.replace(">11<", ">13<"),
+            xml.replace("Sunday", "WeekendDay"),
+            xml.replace(">11<", ">3<").replace(">1<", ">2<"),
+            xml.replace("</t:DaylightTime>", "<t:Month>6</t:Month></t:DaylightTime>"),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1542,58 +1542,45 @@ fn render_docx_and_clean_pdf(
                         detail: format!("paragraph {p_idx} missing parsed template"),
                     }
                 })?;
-                let run_texts: Vec<String> = para.runs().iter().map(crate::Run::text).collect();
-                let mut flattened_parts = Vec::new();
-                let mut run_parsed: Vec<Option<Vec<TemplatePart>>> =
-                    Vec::with_capacity(run_texts.len());
-                let mut parse_ok = true;
-                for run_text in &run_texts {
-                    match parse_template(run_text) {
-                        Ok(parts) => {
-                            let has_placeholder = parts
-                                .iter()
-                                .any(|part| matches!(part, TemplatePart::Placeholder(_)));
-                            flattened_parts.extend(parts.iter().cloned());
-                            if has_placeholder {
-                                run_parsed.push(Some(parts));
-                            } else {
-                                run_parsed.push(None);
-                            }
-                        }
-                        Err(_) => {
-                            parse_ok = false;
-                            break;
-                        }
-                    }
-                }
-                let all_run_scoped = parse_ok
-                    && coalesce_template_parts(flattened_parts)
-                        == coalesce_template_parts(expected_parts.iter().cloned());
+                let runs = para.runs();
+                // Keep individual runs whenever possible. Word can split a placeholder
+                // anywhere, including between the two opening braces. Retry only across
+                // adjacent runs with byte-identical properties, as in set_paragraph_text.
+                let groups = parse_run_groups(runs.chunks(1), expected_parts)
+                    .or_else(|| {
+                        parse_run_groups(
+                            runs.chunk_by(|a, b| a.rpr_raw == b.rpr_raw),
+                            expected_parts,
+                        )
+                    })
+                    .ok_or_else(|| BatchRowError::TemplateRenderError {
+                        detail: crate::EditError::MixedRunStyles { paragraph: p_idx }.to_string(),
+                    })?;
 
-                if all_run_scoped {
-                    for (r_idx, parts_opt) in run_parsed.into_iter().enumerate() {
-                        if let Some(run_parts) = parts_opt {
-                            let merged =
-                                render_single_pass(&run_parts, fields, remaining_doc_bytes)
-                                    .map_err(|err| err.into_row_error(max_doc_xml_bytes))?;
-                            remaining_doc_bytes = remaining_doc_bytes.saturating_sub(merged.len());
-                            doc.set_run_text(p_idx, r_idx, &merged).map_err(|err| {
-                                BatchRowError::TemplateRenderError {
-                                    detail: err.to_string(),
-                                }
-                            })?;
-                        } else if let Some(raw_run) = run_texts.get(r_idx) {
-                            remaining_doc_bytes = remaining_doc_bytes.saturating_sub(raw_run.len());
+                let whole_paragraph = groups.len() == 1;
+                for group in groups {
+                    match group.parts.as_slice() {
+                        [] => continue,
+                        [TemplatePart::Literal(text)] => {
+                            remaining_doc_bytes = remaining_doc_bytes.saturating_sub(text.len());
+                            continue;
                         }
+                        _ => {}
                     }
-                } else {
-                    let merged = render_single_pass(expected_parts, fields, remaining_doc_bytes)
+                    let merged = render_single_pass(&group.parts, fields, remaining_doc_bytes)
                         .map_err(|err| err.into_row_error(max_doc_xml_bytes))?;
                     remaining_doc_bytes = remaining_doc_bytes.saturating_sub(merged.len());
-                    doc.set_paragraph_text(p_idx, &merged).map_err(|err| {
-                        BatchRowError::TemplateRenderError {
-                            detail: err.to_string(),
-                        }
+                    let edit = if whole_paragraph {
+                        doc.set_paragraph_text(p_idx, &merged)
+                    } else {
+                        // Retain run indices and raw properties for the other groups.
+                        group.runs.enumerate().try_for_each(|(offset, r_idx)| {
+                            let text = if offset == 0 { merged.as_str() } else { "" };
+                            doc.set_run_text(p_idx, r_idx, text)
+                        })
+                    };
+                    edit.map_err(|err| BatchRowError::TemplateRenderError {
+                        detail: err.to_string(),
                     })?;
                 }
             }
@@ -1671,6 +1658,33 @@ impl RenderSinglePassError {
             }
         }
     }
+}
+
+struct RunGroup {
+    runs: std::ops::Range<usize>,
+    parts: Vec<TemplatePart>,
+}
+
+fn parse_run_groups<'a>(
+    groups: impl Iterator<Item = &'a [crate::Run]>,
+    expected_parts: &[TemplatePart],
+) -> Option<Vec<RunGroup>> {
+    let mut parsed = Vec::new();
+    let mut flattened = Vec::new();
+    let mut start = 0;
+    for group in groups {
+        let text: String = group.iter().map(crate::Run::text).collect();
+        let parts = parse_template(&text).ok()?;
+        flattened.extend(parts.iter().cloned());
+        let end = start + group.len();
+        parsed.push(RunGroup {
+            runs: start..end,
+            parts,
+        });
+        start = end;
+    }
+    // Two separately valid literals can still hide a split opening delimiter.
+    (coalesce_template_parts(flattened) == expected_parts).then_some(parsed)
 }
 
 fn coalesce_template_parts(parts: impl IntoIterator<Item = TemplatePart>) -> Vec<TemplatePart> {
@@ -2659,6 +2673,61 @@ mod tests {
             MailMergeTemplate::from_docx_bytes(&bad_docx),
             Err(BatchConfigError::MalformedTemplate(_))
         ));
+    }
+
+    #[test]
+    fn split_placeholder_keeps_the_bold_greeting_separate() {
+        use crate::{CsvOptions, FieldMapping, RunDraft, RunStyle, SourceEncoding};
+
+        let bytes = build_minimal_docx(
+            &[String::new()],
+            crate::Limits::default().max_document_xml_bytes,
+        )
+        .expect("empty paragraph");
+        let mut doc = Document::open(&bytes).expect("open template");
+        let bold = RunStyle {
+            bold: true,
+            ..RunStyle::default()
+        };
+        doc.set_paragraph_runs(
+            0,
+            &[
+                RunDraft::styled("Dear ", bold.clone()),
+                RunDraft::plain("{{Na"),
+                RunDraft::plain("me}}"),
+            ],
+        )
+        .expect("style greeting");
+        let template = MailMergeTemplate::from_docx_bytes(&doc.save().expect("save template"))
+            .expect("parse split placeholder");
+        let table = crate::parse_csv(
+            b"Email,Name\nada@example.org,Ada\nben@example.org,{{Other}}\n",
+            &CsvOptions::with_encoding(SourceEncoding::Utf8),
+        )
+        .expect("recipients");
+        let mapping = MergeMapping::new(
+            "Dear {{Name}}",
+            "Email",
+            vec![FieldMapping::new("Name", "Name", true)],
+        )
+        .expect("name mapping");
+        let mut config = super::BatchGenerationConfig::new("Greeting", mapping);
+        config.expected_source_content_sha256 = super::compute_data_table_content_sha256(&table);
+        let batch = super::generate_batch(&template, &table, &config, &Default::default())
+            .expect("generate greetings");
+
+        assert_eq!(batch.generated_count(), 2);
+        for (row, name) in batch.rows.iter().zip(["Ada", "{{Other}}"]) {
+            let item = row.item.as_ref().expect("recipient output");
+            let output = Document::open(&item.docx.bytes).expect("reopen greeting");
+            let paragraph = &output.paragraphs().expect("editable output")[0];
+            assert_eq!(paragraph.text(), format!("Dear {name}"));
+            let runs = paragraph.runs();
+            assert_eq!(runs[0].text(), "Dear ");
+            assert_eq!(runs[0].style(), &bold);
+            assert_eq!(runs[1].text(), name);
+            assert_eq!(runs[1].style(), &RunStyle::default());
+        }
     }
 
     #[test]

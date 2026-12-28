@@ -2,10 +2,10 @@
 //! request and encode successful Get and Set responses. The caller authorizes
 //! the SMTP mailbox and supplies the policy limit separately from the settings.
 //!
-//! Requests use literal UTF-8 text. No entity or character references, DTDs,
-//! CDATA, comments or processing instructions are accepted. A leading XML 1.0
-//! declaration is optional. Times use UTC with a trailing Z and up to nine
-//! fractional digits. Reply limits count UTF-8 bytes before output escaping.
+//! Only reply messages may use predefined XML entities and numeric character
+//! references. DTDs, CDATA, comments and processing instructions are forbidden.
+//! A leading XML 1.0 declaration is optional. Times use UTC with a trailing Z
+//! and up to nine fractional digits. Reply limits count decoded UTF-8 bytes.
 #![forbid(unsafe_code)]
 
 use crate::ews_soap::{self, SoapError};
@@ -181,43 +181,85 @@ struct Element<'a> {
     children: Vec<Self>,
 }
 
-// The shared SOAP classifier has a closed operation list without OOF.
 // Check the entire document here, including skipped headers and empty tags.
 struct Reader<'a> {
     rest: &'a str,
     bindings: Vec<(&'a str, &'a str)>,
     remaining: usize,
+    replies: std::slice::IterMut<'a, String>,
 }
 
 const INVALID_XML: Error = Soap(SoapError::InvalidXml);
+const FORBIDDEN: Error = Soap(SoapError::ForbiddenMarkup);
+
+fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+}
+
+// Resolve once, after locating the end tag. Decoded '<' and '&' are data.
+fn decode_message<'a>(mut raw: &str, out: &'a mut String) -> Result<&'a str, Error> {
+    out.clear();
+    while let Some((plain, rest)) = raw.split_once('&') {
+        let (name, tail) = rest.split_once(';').ok_or(INVALID_XML)?;
+        let ch = match name {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let number = name.strip_prefix('#').ok_or(FORBIDDEN)?;
+                let (digits, radix) = number.strip_prefix('x').map_or((number, 10), |s| (s, 16));
+                if digits.starts_with('+') {
+                    return Err(INVALID_XML);
+                }
+                u32::from_str_radix(digits, radix)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|&c| xml_char(c))
+                    .ok_or(INVALID_XML)?
+            }
+        };
+        if out.len() + plain.len() + ch.len_utf8() > MAX_REPLY_BYTES {
+            return Err(Error::ReplyTooLarge);
+        }
+        out.push_str(plain);
+        out.push(ch);
+        raw = tail;
+    }
+    if out.len() + raw.len() > MAX_REPLY_BYTES {
+        return Err(Error::ReplyTooLarge);
+    }
+    out.push_str(raw);
+    Ok(out)
+}
 
 impl<'a> Reader<'a> {
-    fn document(body: &'a [u8]) -> Result<Element<'a>, Error> {
+    fn document(body: &'a [u8], replies: &'a mut [String]) -> Result<Element<'a>, Error> {
         if body.len() > MAX_XML_BYTES {
             return Err(Soap(SoapError::TooLarge));
         }
         let text = std::str::from_utf8(body).map_err(|_| INVALID_XML)?;
-        if text.contains('&') || text.contains("<!") || text.contains('\0') {
-            return Err(Soap(SoapError::ForbiddenMarkup));
+        if text.contains("<!") || text.contains('\0') {
+            return Err(FORBIDDEN);
         }
-        if text.chars().any(|c| {
-            matches!(c, '\u{fffe}' | '\u{ffff}') || (c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
-        }) {
+        if !text.chars().all(xml_char) {
             return Err(INVALID_XML);
         }
         let mut reader = Self {
             rest: text.strip_prefix('\u{feff}').unwrap_or(text),
             bindings: Vec::new(),
             remaining: MAX_ELEMENTS,
+            replies: replies.iter_mut(),
         };
         if reader.consume("<?xml") {
             reader.declaration()?;
         }
         if reader.rest.contains("<?") {
-            return Err(Soap(SoapError::ForbiddenMarkup));
+            return Err(FORBIDDEN);
         }
         reader.space();
-        let root = reader.element(1)?;
+        let root = reader.element(1, false)?;
         reader.space();
         if !reader.rest.is_empty() {
             return Err(INVALID_XML);
@@ -292,6 +334,9 @@ impl<'a> Reader<'a> {
             .filter(|c| matches!(c, '\'' | '"'))
             .ok_or(INVALID_XML)?;
         let (value, rest) = chars.as_str().split_once(quote).ok_or(INVALID_XML)?;
+        if value.contains('&') {
+            return Err(FORBIDDEN);
+        }
         if value.contains('<') {
             return Err(INVALID_XML);
         }
@@ -377,7 +422,7 @@ impl<'a> Reader<'a> {
         Ok((element, empty))
     }
 
-    fn element(&mut self, depth: usize) -> Result<Element<'a>, Error> {
+    fn element(&mut self, depth: usize, in_body: bool) -> Result<Element<'a>, Error> {
         if depth > MAX_DEPTH {
             return Err(Soap(SoapError::TooDeep));
         }
@@ -391,6 +436,7 @@ impl<'a> Reader<'a> {
         if depth > 2 && matches!(element.name, (SOAP, "Envelope" | "Header" | "Body")) {
             return Err(Soap(SoapError::InvalidEnvelope));
         }
+        let in_body = in_body || element.name == (SOAP, "Body");
         if !empty {
             loop {
                 let (text, next) = self.rest.split_once('<').ok_or(INVALID_XML)?;
@@ -407,7 +453,13 @@ impl<'a> Reader<'a> {
                         return Err(INVALID_XML);
                     }
                     if element.children.is_empty() {
-                        element.text = text;
+                        element.text = if !text.contains('&') {
+                            text
+                        } else if in_body && element.name == (TYPES, "Message") {
+                            decode_message(text, self.replies.next().ok_or(FORBIDDEN)?)?
+                        } else {
+                            return Err(FORBIDDEN);
+                        };
                     } else if !text.trim_ascii().is_empty() {
                         return Err(InvalidRequest);
                     }
@@ -419,7 +471,7 @@ impl<'a> Reader<'a> {
                 self.rest = self.rest.get(text.len()..).ok_or(INVALID_XML)?;
                 element
                     .children
-                    .push(self.element(depth.checked_add(1).ok_or(INVALID_XML)?)?);
+                    .push(self.element(depth.checked_add(1).ok_or(INVALID_XML)?, in_body)?);
             }
         }
         self.bindings.truncate(scope);
@@ -546,9 +598,23 @@ impl<'a> Element<'a> {
     }
 }
 
-/// Decode a single request. Only the direct Body child supplies operation data.
+/// Borrow all fields directly from the body. For escaped replies use
+/// [`decode_request_with_buffers`] so decoded text lives through dispatch.
 pub fn decode_request(body: &[u8]) -> Result<Request<'_>, Error> {
-    let root = Reader::document(body)?;
+    decode(body, &mut [])
+}
+
+/// Decode a request with space for both replies. Only messages containing
+/// XML references use the caller's buffers. Literal fields borrow the body.
+pub fn decode_request_with_buffers<'a>(
+    body: &'a [u8],
+    replies: &'a mut [String; 2],
+) -> Result<Request<'a>, Error> {
+    decode(body, replies)
+}
+
+fn decode<'a>(body: &'a [u8], replies: &'a mut [String]) -> Result<Request<'a>, Error> {
+    let root = Reader::document(body, replies)?;
     let body = match root.container((SOAP, "Envelope"))? {
         [body] => body,
         [header, body]
@@ -736,6 +802,112 @@ mod tests {
             "</t:OofSettings><m:AllowExternalOof>All</m:AllowExternalOof>\
             </m:GetUserOofSettingsResponse></s:Body></s:Envelope>"
         ));
+    }
+
+    #[test]
+    fn set_decodes_reply_references_once_and_get_escapes_the_result() {
+        let xml = set(
+            "Enabled",
+            "All",
+            "<t:InternalReply><t:Message>Research &amp; Development</t:Message></t:InternalReply>\
+             <t:ExternalReply><t:Message>&lt;p&gt;&quot;Away&quot; &amp;lt; &#39;&#x1F600;&apos;\
+             &lt;/p&gt;</t:Message></t:ExternalReply>",
+        );
+        assert_eq!(
+            ews_soap::classify_request(xml.as_bytes()),
+            Ok(ews_soap::Operation::SetUserOofSettings)
+        );
+        let mut replies = Default::default();
+        let Request::SetUserOofSettings { settings, .. } =
+            decode_request_with_buffers(xml.as_bytes(), &mut replies).unwrap()
+        else {
+            panic!("expected Set");
+        };
+        assert_eq!(
+            settings.internal_reply.unwrap().message,
+            "Research & Development"
+        );
+        assert_eq!(
+            settings.external_reply.unwrap().message,
+            "<p>\"Away\" &lt; '\u{1f600}'</p>"
+        );
+        let response = encode_get_response(&settings, ExternalAudience::All).unwrap();
+        assert_eq!(
+            ews_soap::validate_response(
+                response.as_bytes(),
+                ews_soap::Operation::GetUserOofSettings
+            ),
+            Ok(())
+        );
+        assert!(response.contains("<t:Message>Research &amp; Development</t:Message>"));
+        assert!(response.contains(
+            "<t:Message>&lt;p&gt;&#34;Away&#34; &amp;lt; &#39;\u{1f600}&#39;&lt;/p&gt;</t:Message>"
+        ));
+    }
+
+    #[test]
+    fn reply_references_are_strict_and_confined_to_message_text() {
+        let xml = set(
+            "Enabled",
+            "None",
+            "<t:InternalReply><t:Message>text</t:Message></t:InternalReply>",
+        );
+        let mut replies = Default::default();
+        for bad in [
+            "&",
+            "&amp",
+            "&unknown;",
+            "&#;",
+            "&#x;",
+            "&#+65;",
+            "&#x+41;",
+            "&#0;",
+            "&#11;",
+            "&#xD800;",
+            "&#xFFFE;",
+            "&#x110000;",
+            "&#4294967296;",
+            "<b/>",
+            "<![CDATA[x]]>",
+        ] {
+            assert!(
+                decode_request_with_buffers(xml.replace("text", bad).as_bytes(), &mut replies)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        for bad in [
+            get("<s:Header><t:Message>&amp;</t:Message></s:Header>"),
+            xml.replace("a@example.org", "a&#64;example.org"),
+            xml.replace("<t:InternalReply>", "<t:InternalReply xml:lang='en&amp;'>"),
+        ] {
+            assert!(decode_request_with_buffers(bad.as_bytes(), &mut replies).is_err());
+        }
+    }
+
+    #[test]
+    fn reply_limit_counts_decoded_utf8_bytes() {
+        let limit = "&#xE9;".repeat(MAX_REPLY_BYTES / 2);
+        let xml = set(
+            "Enabled",
+            "All",
+            &format!("<t:ExternalReply><t:Message>{limit}</t:Message></t:ExternalReply>"),
+        );
+        let mut replies = Default::default();
+        let Request::SetUserOofSettings { settings, .. } =
+            decode_request_with_buffers(xml.as_bytes(), &mut replies).unwrap()
+        else {
+            panic!("expected Set");
+        };
+        assert_eq!(
+            settings.external_reply.unwrap().message.len(),
+            MAX_REPLY_BYTES
+        );
+        let over = xml.replace("</t:Message>", "&#33;</t:Message>");
+        assert_eq!(
+            decode_request_with_buffers(over.as_bytes(), &mut replies),
+            Err(Error::ReplyTooLarge)
+        );
     }
 
     #[test]

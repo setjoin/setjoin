@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(30);
+SELECT plan(33);
 
 SELECT mk_account('webhook-user-change') AS changed_mb \gset
 SELECT mk_account('webhook-admin') AS actor_mb \gset
@@ -70,15 +70,24 @@ SELECT is((SELECT count(*) FROM webhook_publications WHERE event_id='migration-9
 
 SELECT mk_account('webhook-migration-recover') AS recover_mb \gset
 SELECT user_id AS recover_user FROM mailboxes WHERE id=:recover_mb \gset
+-- The rollback left 93002 fetching. Use a separate owner for the paused job.
 INSERT INTO migration_jobs(id,user_id,source_type,target_mailbox_id,status)
-VALUES(93003,:recover_user,'imap',:recover_mb,'paused');
+VALUES(93003,:recover_user,'imap',:recover_mb,'importing'),
+      (93006,:migration_user,'imap',:migration_mb,'paused');
 SELECT migration_recover_stuck() AS recovery_result \gset
-SELECT ok((:'recovery_result'::jsonb->'terminal_events'->0->>'publication_enrolled')::boolean,
-          'startup recovery enrolls failed facts in its bulk transaction');
-SELECT is((SELECT status FROM migration_jobs WHERE id=93003),'failed',
+SELECT is(:'recovery_result'::jsonb->'ids','[93002,93003]'::jsonb,
+          'startup recovery returns only the fetching and importing jobs');
+SELECT ok(:'recovery_result'::jsonb->'terminal_events' @>
+          '[{"job_id":93002,"publication_enrolled":true},{"job_id":93003,"publication_enrolled":true}]'::jsonb,
+          'startup recovery enrolls both failed facts in its bulk transaction');
+SELECT is((SELECT status FROM migration_jobs WHERE id=93003 AND user_id=:recover_user),'failed',
           'startup recovery terminal state commits');
 SELECT is((SELECT event_id FROM webhook_publications WHERE event_id='migration-93003-failed'),
           'migration-93003-failed','recovery uses the same stable terminal identity');
+SELECT is((SELECT status FROM migration_jobs WHERE id=93006 AND user_id=:migration_user),'paused',
+          'startup recovery preserves the paused job');
+SELECT is((SELECT count(*) FROM webhook_publications WHERE event_id='migration-93006-failed')::integer,0,
+          'startup recovery publishes no failure for the paused job');
 
 INSERT INTO webhook_subscriptions(user_id,url,secret,event_types,scope) VALUES
   (:migration_user,'https://migration-self.example/hook','self','["migration.completed"]','self'),

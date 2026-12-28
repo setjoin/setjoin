@@ -3,9 +3,10 @@
 //! filters changes by the authorized folders and event types, and revokes
 //! the subscription when access ends. SOAP never supplies mailbox authority.
 //!
-//! GetStreamingEvents accepts one ID per connection. Dropping the connection
-//! permits reconnect without discarding queued events. The host must serialize
-//! delivery with revocation and discard unsent frames on loss of access.
+//! GetStreamingEvents can name multiple subscriptions. Each has its own
+//! connection and cursor. Dropping a connection permits reconnect without
+//! discarding queued events. The host must serialize delivery with revocation
+//! and discard unsent frames on loss of access.
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -20,6 +21,7 @@ const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
 const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
+pub const MAX_SUBSCRIPTION_IDS: usize = 100;
 pub const MAX_QUEUE_CAPACITY: usize = 256;
 pub const MAX_ID_BYTES: usize = 512;
 pub const HEARTBEAT_SECS: u64 = 30;
@@ -501,10 +503,20 @@ fn encode_frame(
     Ok(xml)
 }
 
-/// Decode one complete SOAP 1.1 request. Literal UTF-8 only, no references,
+/// Single-subscription callers must reject a list they cannot serve in full.
+pub fn decode_request(body: &[u8]) -> Result<GetStreamingEvents<'_>, Error> {
+    match decode_subscriptions(body)?.as_slice() {
+        [request] => Ok(*request),
+        _ => Err(InvalidRequest),
+    }
+}
+
+/// Decode one open request per distinct subscription in document order.
+/// The host must authorize every subscription before starting delivery.
+/// Accept literal UTF-8 SOAP 1.1 only, with no references,
 /// impersonation headers, unknown attributes or alternate mailbox selectors.
 /// The fixed grammar bounds nesting at five elements without recursion.
-pub fn decode_request(body: &[u8]) -> Result<GetStreamingEvents<'_>, Error> {
+pub fn decode_subscriptions(body: &[u8]) -> Result<Vec<GetStreamingEvents<'_>>, Error> {
     if body.len() > MAX_REQUEST_BYTES {
         return Err(Error::Soap(SoapError::TooLarge));
     }
@@ -543,7 +555,20 @@ pub fn decode_request(body: &[u8]) -> Result<GetStreamingEvents<'_>, Error> {
     }
     let op = reader.start(MESSAGES, "GetStreamingEvents")?;
     let ids = reader.start(MESSAGES, "SubscriptionIds")?;
-    let subscription_id = reader.scalar(TYPES, "SubscriptionId")?;
+    let mut subscription_ids = Vec::new();
+    while !reader.rest.trim_ascii_start().starts_with("</") {
+        if subscription_ids.len() >= MAX_SUBSCRIPTION_IDS {
+            return Err(InvalidRequest);
+        }
+        let id = reader.scalar(TYPES, "SubscriptionId")?;
+        if subscription_ids.contains(&id) {
+            return Err(InvalidRequest);
+        }
+        subscription_ids.push(id);
+    }
+    if subscription_ids.is_empty() {
+        return Err(InvalidRequest);
+    }
     reader.end(ids)?;
     let minutes = reader.scalar(MESSAGES, "ConnectionTimeout")?;
     reader.end(op)?;
@@ -555,14 +580,20 @@ pub fn decode_request(body: &[u8]) -> Result<GetStreamingEvents<'_>, Error> {
     if !(1..=2).contains(&minutes.len()) || !minutes.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::InvalidConnectionTimeout);
     }
-    let request = GetStreamingEvents {
-        subscription_id,
-        connection_timeout_minutes: minutes
-            .parse()
-            .map_err(|_| Error::InvalidConnectionTimeout)?,
-    };
-    request.validate()?;
-    Ok(request)
+    let connection_timeout_minutes = minutes
+        .parse()
+        .map_err(|_| Error::InvalidConnectionTimeout)?;
+    subscription_ids
+        .into_iter()
+        .map(|subscription_id| {
+            let request = GetStreamingEvents {
+                subscription_id,
+                connection_timeout_minutes,
+            };
+            request.validate()?;
+            Ok(request)
+        })
+        .collect()
 }
 
 struct Reader<'a> {
@@ -1058,6 +1089,64 @@ mod tests {
     }
 
     #[test]
+    fn decode_multiple_subscriptions_with_one_timeout() -> Result<(), Error> {
+        let xml = document().replace(
+            "</SubscriptionIds>",
+            " \n<t:SubscriptionId>other</t:SubscriptionId></SubscriptionIds>",
+        );
+        let requests = decode_subscriptions(xml.as_bytes())?;
+        assert_eq!(
+            requests,
+            [
+                request(30),
+                GetStreamingEvents {
+                    subscription_id: "other",
+                    ..request(30)
+                }
+            ]
+        );
+        assert_eq!(decode_request(xml.as_bytes()), Err(InvalidRequest));
+
+        for bad in [
+            xml.replace(">other<", &format!(">{ID}<")),
+            xml.replace(">other<", "><"),
+            xml.replace(">other<", ">bad id<"),
+            xml.replace(">other<", &format!(">{}<", "x".repeat(MAX_ID_BYTES + 1))),
+            xml.replace(
+                "<t:SubscriptionId>other",
+                "<t:SubscriptionId xmlns:t='urn:wrong'>other",
+            ),
+        ] {
+            assert_eq!(decode_subscriptions(bad.as_bytes()), Err(InvalidRequest));
+        }
+        assert_eq!(
+            decode_subscriptions(xml.replace(">30<", ">31<").as_bytes()),
+            Err(Error::InvalidConnectionTimeout)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn subscription_list_requires_one_to_one_hundred_ids() -> Result<(), Error> {
+        let xml = document();
+        let field = format!("<t:SubscriptionId>{ID}</t:SubscriptionId>");
+        let with_count = |count: usize| {
+            let ids: String = (0..count)
+                .map(|i| format!("<t:SubscriptionId>id-{i}</t:SubscriptionId>"))
+                .collect();
+            xml.replace(&field, &ids)
+        };
+        assert_eq!(decode_subscriptions(with_count(100).as_bytes())?.len(), 100);
+        for count in [0, 101] {
+            assert_eq!(
+                decode_subscriptions(with_count(count).as_bytes()),
+                Err(InvalidRequest)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reject_ambiguous_soap_identity_markup_and_trailing_input() {
         let xml = document();
         for bad in [
@@ -1074,10 +1163,6 @@ mod tests {
             xml.replace(
                 "<SubscriptionIds>",
                 "<SubscriptionIds xmlns:x='a' xmlns:x='b'>",
-            ),
-            xml.replace(
-                "</SubscriptionIds>",
-                "<t:SubscriptionId>other</t:SubscriptionId></SubscriptionIds>",
             ),
             xml.replace("</s:Body>", "<GetStreamingEvents/></s:Body>"),
             xml.replace(

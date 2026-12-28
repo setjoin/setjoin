@@ -52,36 +52,54 @@ pub(super) fn odt(
             return Ok(());
         }
         let mut value = String::new();
+        // Defer a single separator across spans and comments so paragraph
+        // edges lose ordinary XML whitespace but retain explicit text:s.
+        let mut pending_space = false;
         for node in p.descendants().skip(1) {
             if node.is_comment() || node.has_tag_name((TEXT, "span")) {
                 continue;
             }
-            let token = if node.is_text() {
-                node.text().unwrap_or_default()
-            } else if node.has_tag_name((TEXT, "tab")) {
-                "\t"
+            if node.is_text() {
+                let raw = node.text().unwrap_or_default();
+                // Charge decoded bytes before collapsing whitespace.
+                remaining = remaining
+                    .checked_sub(raw.len())
+                    .ok_or(ExchangeError::LimitExceeded)?;
+                for ch in raw.chars() {
+                    if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+                        pending_space = !value.is_empty();
+                        continue;
+                    }
+                    if std::mem::take(&mut pending_space) {
+                        value.push(' ');
+                    }
+                    value.push(ch);
+                }
+                continue;
+            }
+            let (ch, count) = if node.has_tag_name((TEXT, "tab")) {
+                ('\t', 1)
             } else if node.has_tag_name((TEXT, "line-break")) {
-                "\n"
+                ('\n', 1)
             } else if node.has_tag_name((TEXT, "s")) {
                 let count = node
                     .attribute((TEXT, "c"))
                     .unwrap_or("1")
                     .parse::<usize>()
                     .map_err(|_| ExchangeError::InvalidDocument)?;
-                if count == 0 || count > remaining {
-                    return Err(ExchangeError::LimitExceeded);
-                }
-                value.extend(std::iter::repeat_n(' ', count));
-                remaining -= count;
-                continue;
+                (' ', count)
             } else {
                 info.findings.insert(Finding::UnsupportedStructure);
                 return Ok(());
             };
-            remaining = remaining
-                .checked_sub(token.len())
-                .ok_or(ExchangeError::LimitExceeded)?;
-            value.push_str(token);
+            if count == 0 || count > remaining {
+                return Err(ExchangeError::LimitExceeded);
+            }
+            if std::mem::take(&mut pending_space) {
+                value.push(' ');
+            }
+            value.extend(std::iter::repeat_n(ch, count));
+            remaining -= count;
         }
         paragraph(info, value)?;
     }
@@ -273,4 +291,55 @@ pub(super) fn to_docx(paragraphs: &[String]) -> Result<Document, ExchangeError> 
         .map_err(|_| ExchangeError::InvalidPackage)?
         .into_inner();
     Document::open(&bytes).map_err(|_| ExchangeError::InvalidDocument)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_odt(body: &str) -> Result<Inspection, ExchangeError> {
+        let xml = format!(
+            r#"<o:document-content xmlns:o="{OFFICE}" xmlns:t="{TEXT}">
+                <o:body><o:text>{body}</o:text></o:body>
+            </o:document-content>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let mut info = Inspection::default();
+        odt(&doc, &mut info)?;
+        assert!(info.findings.is_empty());
+        Ok(info)
+    }
+
+    #[test]
+    fn odt_collapses_xml_whitespace_across_inline_boundaries() {
+        let info = read_odt(concat!(
+            "<t:p>A   B</t:p>",
+            "<t:p>\n  <t:span>A</t:span>\n  <!-- gap -->\t<t:span>B</t:span>\n</t:p>",
+            "<t:h>  A<t:span>B</t:span>&#13;C\u{a0}\u{a0}D  </t:h>",
+            "<t:p> \t\n </t:p>",
+        ))
+        .unwrap();
+        assert_eq!(info.breaks, 0);
+        let doc = to_docx(&info.paragraphs).unwrap();
+        let paragraphs = doc.paragraphs().unwrap();
+        assert_eq!(paragraphs[0].text(), "A B");
+        assert_eq!(paragraphs[1].text(), "A B");
+        assert_eq!(paragraphs[2].text(), "AB C\u{a0}\u{a0}D");
+        assert_eq!(paragraphs[3].text(), "");
+    }
+
+    #[test]
+    fn odt_keeps_explicit_spaces_tabs_and_line_breaks() {
+        let body = "<t:p><t:s/>A   <t:s t:c='2'/>B<t:tab/>C<t:line-break/>D<t:s/></t:p>";
+        let info = read_odt(body).unwrap();
+        assert_eq!(info.breaks, 2);
+        let doc = to_docx(&info.paragraphs).unwrap();
+        assert_eq!(doc.paragraphs().unwrap()[0].text(), " A   B\tC\nD ");
+    }
+
+    #[test]
+    fn odt_collapsed_whitespace_still_counts_toward_the_text_limit() {
+        let body = format!("<t:p>{}<t:s/></t:p>", " ".repeat(MAX_TEXT));
+        assert!(matches!(read_odt(&body), Err(ExchangeError::LimitExceeded)));
+    }
 }
