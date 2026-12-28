@@ -1,6 +1,6 @@
 -- V036. Exercise the worker-owned entry with transaction-local caller scope.
 BEGIN;
-SELECT plan(58);
+SELECT plan(65);
 
 SELECT 'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure::oid AS fn \gset
 SELECT ok(prosecdef AND proowner = 'setjoin_worker'::regrole
@@ -116,8 +116,21 @@ SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','missing
 INSERT INTO blob_gc_state(blob_sha256,gc_state,reclaim_eligible_at,purging_at)
 VALUES (:'sha','purging',now(),now());
 SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','purging content cannot be republished');
+UPDATE messages SET raw_ref='inbound/'||:'sha' WHERE mailbox_id=:mb AND id=:first_id;
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','an inbound key cannot excuse a missing detached blob');
+UPDATE messages SET raw_ref='copy-raw' WHERE mailbox_id=:mb AND id=:first_id;
 DELETE FROM blob_gc_state WHERE blob_sha256=:'sha';
-UPDATE messages SET has_attachments=false WHERE mailbox_id=:mb AND id=:second_id;
+UPDATE messages SET raw_ref='inbound/'||:'sha'||'/extra' WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','a malformed inbound key cannot stand in for detached parts');
+UPDATE messages SET raw_ref='other-raw',has_attachments=false WHERE mailbox_id=:mb AND id=:second_id;
+UPDATE tags SET imap_uid_next=4294967294 WHERE mailbox_id=:mb AND id=:dst;
+SELECT throws_ok(:'copy_two','BZ040','IMAP COPY UID exhausted','the batch must leave a representable UIDNEXT');
+UPDATE tags SET imap_uid_next=4294967295 WHERE mailbox_id=:mb AND id=:dst;
+SELECT throws_ok(:'copy_one','BZ040','IMAP COPY UID exhausted','even a single copy cannot exhaust UIDNEXT');
+SELECT ok((SELECT imap_uid_next=4294967295 AND total_count=0 FROM tags WHERE mailbox_id=:mb AND id=:dst)
+          AND NOT EXISTS (SELECT 1 FROM imap_membership_uid_ledger WHERE tag_id=:dst),
+          'exhaustion never advances the destination or consumes a UID');
+UPDATE tags SET imap_uid_next=:base_uid WHERE mailbox_id=:mb AND id=:dst;
 UPDATE mailboxes SET quota_bytes=119 WHERE id=:mb;
 SELECT throws_ok(:'copy_two','BZ001','IMAP COPY exceeds mailbox quota','aggregate charge exceeds capacity');
 UPDATE mailboxes SET quota_bytes=9223372036854775807 WHERE id=:mb;
@@ -295,6 +308,32 @@ SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:first_
                       WHERE m.mailbox_id=:mb AND m.id=:repeat_id AND a.blob_sha256=:'sha')
           AND NOT EXISTS (SELECT 1 FROM orphaned_message_blobs WHERE raw_ref='copy-raw'),
           'source purge leaves the repeated copy and shared content live');
+
+-- Inbound SMTP stores the entire multipart object. The attachment lives
+-- inside those bytes, without a detached message_attachments row.
+SELECT E'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n--b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename="part.txt"\r\n\r\npart\r\n--b--\r\n' AS wire \gset
+SELECT 'inbound/'||encode(sha256(convert_to(:'wire','UTF8')),'hex') AS inbound_ref,
+       octet_length(:'wire'::text) AS wire_size \gset
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,from_addr,raw_ref,size_bytes,has_attachments)
+VALUES (:mb,:src,94,:'stamp','<inbound@example.test>','wire','from@example.test',:'inbound_ref',:wire_size,true)
+RETURNING id AS wire_id \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary)
+VALUES (:wire_id,:'stamp',:src,true) RETURNING imap_uid AS wire_uid \gset
+UPDATE mailboxes SET used_bytes=used_bytes+:wire_size WHERE id=:mb RETURNING used_bytes AS wire_base \gset
+UPDATE tags SET imap_uid_next=4294967294 WHERE mailbox_id=:mb AND id=:dst;
+SET LOCAL ROLE setjoin_app;
+SELECT destination_id AS wire_copy, destination_uid AS wire_copy_uid FROM public.imap_batch_copy(:mb,:src,:dst,
+    ARRAY[:wire_id]::bigint[],ARRAY[:'stamp']::timestamptz[],ARRAY[:wire_uid]::bigint[]) \gset
+RESET ROLE;
+SELECT ok(:wire_copy<>:wire_id AND
+          (SELECT count(*)=2 FROM messages m WHERE m.mailbox_id=:mb AND m.id IN (:wire_id,:wire_copy)
+              AND m.received_at=:'stamp' AND m.raw_ref=:'inbound_ref' AND m.has_attachments
+              AND m.size_bytes=:wire_size AND NOT EXISTS (SELECT 1 FROM message_attachments a
+                WHERE (a.message_id,a.received_at)=(m.id,m.received_at)))
+          AND (SELECT used_bytes=:wire_base+:wire_size FROM mailboxes WHERE id=:mb),
+          'complete inbound multipart MIME copies without detached rows and charges the exact wire size');
+SELECT ok(:wire_copy_uid=4294967294 AND (SELECT imap_uid_next=4294967295 FROM tags WHERE mailbox_id=:mb AND id=:dst),
+          'the last allocation that preserves a valid UIDNEXT succeeds');
 
 -- Shared mailboxes have a live lifecycle row but no owner user ID.
 SELECT mk_shared_mailbox('copy-shared') AS shared_mb \gset

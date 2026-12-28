@@ -133,16 +133,25 @@ BEGIN
             USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
     END IF;
 
-    -- A legacy destination may have visible message UIDs above its ledger.
-    -- Raise the floor once without consuming an allocation.
+    -- Reserve room for the entire batch *and* a representable UIDNEXT.
+    -- Include retired ledger entries and, in legacy mode, visible message UIDs.
+    SELECT greatest(coalesce(max(l.imap_uid), 0), (v_destination->>'maxUid')::bigint,
+                    greatest((v_destination->>'uidNext')::bigint, 1) - 1)
+      INTO v_floor FROM public.tags t
+      LEFT JOIN public.imap_membership_uid_ledger l ON l.tag_id = t.id
+     WHERE t.mailbox_id = p_mailbox_id AND t.id = p_destination_tag_id;
     IF (v_destination->>'ready')::boolean IS NOT TRUE THEN
-        SELECT greatest(coalesce(max(m.imap_uid), 0), (v_destination->>'maxUid')::bigint)
+        SELECT greatest(coalesce(max(m.imap_uid), 0), v_floor)
           INTO v_floor FROM public.messages m JOIN public.message_tags mt
             ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
          WHERE m.mailbox_id = p_mailbox_id AND mt.tag_id = p_destination_tag_id AND mt.is_primary;
-        UPDATE public.tags SET imap_uid_next = v_floor + 1
-         WHERE mailbox_id = p_mailbox_id AND id = p_destination_tag_id AND imap_uid_next <= v_floor;
     END IF;
+    IF v_floor > 4294967294 - v_count THEN
+        RAISE EXCEPTION 'IMAP COPY UID exhausted'
+            USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+    END IF;
+    UPDATE public.tags SET imap_uid_next = v_floor + 1
+     WHERE mailbox_id = p_mailbox_id AND id = p_destination_tag_id AND imap_uid_next <= v_floor;
 
     -- Charge once. The V029 ex13_quota_charge trigger on this same UPDATE
     -- enforces effective ProhibitSendReceive and emits threshold warnings.
@@ -164,7 +173,7 @@ BEGIN
         SELECT m.* INTO STRICT v_message FROM public.messages m
          WHERE m.mailbox_id = p_mailbox_id AND m.id = source_id AND m.received_at = source_received_at;
         v_uid := public.imap_membership_uid_allocate(p_destination_tag_id);
-        IF v_uid NOT BETWEEN 1 AND 4294967295 THEN
+        IF v_uid NOT BETWEEN 1 AND 4294967294 THEN
             RAISE EXCEPTION 'IMAP COPY UID exhausted'
                 USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
         END IF;
@@ -247,7 +256,11 @@ BEGIN
                            WHERE g.blob_sha256 = a.blob_sha256 AND g.gc_state = 'purging')
          ORDER BY a.id;
         GET DIAGNOSTICS v_locked = ROW_COUNT;
-        IF v_locked <> v_attachments OR (v_message.has_attachments AND v_attachments = 0) THEN
+        -- Inbound SMTP stores the entire wire MIME under inbound/<sha256>.
+        -- Its attachment flag describes parts inside that object. Every
+        -- detached row, when present, must still match a live blob above.
+        IF v_locked <> v_attachments OR (v_message.has_attachments AND v_attachments = 0
+           AND NOT (v_message.size_bytes > 0 AND v_message.raw_ref COLLATE "C" ~ '^inbound/[0-9a-f]{64}$')) THEN
             RAISE EXCEPTION 'IMAP COPY attachment unavailable'
                 USING ERRCODE = 'BZ021', HINT = '{"type":"message_not_found"}';
         END IF;

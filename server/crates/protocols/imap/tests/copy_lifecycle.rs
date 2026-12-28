@@ -2,11 +2,21 @@
 use crate::common::{self, peer, peer::Peer};
 use futures_util::FutureExt;
 use setjoin_conformance::harness::Db;
+use setjoin_imap::Server;
+use sha2::{Digest as _, Sha256};
 use std::{net::Ipv4Addr, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 use tokio_postgres::Client;
 
 async fn run_case(name: &str, exercise: impl AsyncFnOnce(&Client, &mut Peer, &Db)) {
+    run_with_server(name, std::convert::identity, exercise).await;
+}
+
+async fn run_with_server(
+    name: &str,
+    configure: impl FnOnce(Server) -> Server,
+    exercise: impl AsyncFnOnce(&Client, &mut Peer, &Db),
+) {
     const CLEANUP: &str = include_str!("../oracle/session-cleanup.sql");
     common::serial().await;
     let db = Db::for_case(name).expect("disposable PostgreSQL");
@@ -19,7 +29,7 @@ async fn run_case(name: &str, exercise: impl AsyncFnOnce(&Client, &mut Peer, &Db
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(Arc::new(common::server(&db, "plain")).serve(listener, rx));
+    let task = tokio::spawn(Arc::new(configure(common::server(&db, "plain"))).serve(listener, rx));
     let outcome = AssertUnwindSafe(async {
         let mut client = Peer::connect(addr, "plain").await;
         client
@@ -225,7 +235,7 @@ async fn quota_failure_rolls_back_the_whole_copy_without_copyuid() {
 #[tokio::test]
 async fn invalid_last_destination_uid_never_publishes_a_partial_copy() {
     run_case("imap-copy-uid-overflow", async |owner, client, _| {
-        // Only the first allocation fits an IMAP nz-number.
+        // Even a single allocation would push UIDNEXT outside the wire range.
         owner
             .execute(
                 "UPDATE tags SET imap_uid_next = 4294967295 \
@@ -237,12 +247,136 @@ async fn invalid_last_destination_uid_never_publishes_a_partial_copy() {
         inbox(client).await;
         client.send("a COPY 1:2 Empty\r\n").await;
         client.expect("UID overflow", "a NO COPY failed").await;
+        client.send("u UID COPY 3 Empty\r\n").await;
+        client.expect("UIDNEXT overflow", "u NO COPY failed").await;
         client.send("b SELECT Empty\r\n").await;
         client.expect("switch", peer::CLOSED).await;
         client
             .expect_all("rollback", peer::selected("b", false, 0, 6666, 4294967295))
             .await;
     })
+    .await;
+}
+
+#[tokio::test]
+async fn copy_parses_one_destination_and_preserves_quoted_spaces() {
+    run_case("imap-copy-destination", async |owner, client, _| {
+        owner
+            .batch_execute(
+                r#"UPDATE tags SET name = 'Project Plan' WHERE mailbox_id = 9345021 AND name = 'Empty';
+                   UPDATE tags SET name = 'Project  Plan' WHERE mailbox_id = 9345021 AND name = 'Dup';
+                   UPDATE tags SET name = 'Quoted "Name" \path' WHERE mailbox_id = 9345021 AND name = 'Reports';"#,
+            )
+            .await
+            .unwrap();
+        inbox(client).await;
+        for command in [
+            "COPY 1 Project Plan",
+            "COPY 1 \"Project Plan",
+            "COPY 1 Project Plan\"",
+            "COPY 1 \"Project\" Plan",
+            "COPY 1 \"Project Plan\"extra",
+            "COPY 1 \"Project\\q\"",
+            "COPY 1 \"Project\\\"",
+            "COPY 1 \"\"",
+            "COPY 1 *",
+            "UID COPY 3 \"Project Plan\" Empty",
+        ] {
+            client.send(format!("x {command}\r\n")).await;
+            client.expect(command, "x BAD Invalid COPY destination").await;
+        }
+        copy(client, "COPY 1 \"Project  Plan\"", "7777 3 1").await;
+        copy(client, "UID COPY 5 \"Project  Plan\"", "7777 5 2").await;
+        copy(client, r#"COPY 1 "Quoted \"Name\" \\path""#, "8888 3 1").await;
+        let row = owner
+            .query_one(
+                "SELECT t.total_count, t.imap_uid_next, mb.used_bytes, mb.jmap_email_state,
+                        (SELECT count(*) FROM mailbox_audit_log
+                          WHERE mailbox_id = mb.id AND action = 'imap_copy')
+                   FROM mailboxes mb JOIN tags t ON t.mailbox_id = mb.id
+                  WHERE mb.id = 9345021 AND t.name = 'Project Plan'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 0);
+        assert_eq!(row.get::<_, i64>(1), 1);
+        assert_eq!(row.get::<_, i64>(2), 4900);
+        assert_eq!(row.get::<_, i64>(3), 3);
+        assert_eq!(row.get::<_, i64>(4), 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn copy_and_fetch_preserve_complete_inbound_multipart_mime() {
+    const WIRE: &str = concat!(
+        "From: bob@example.org\r\nTo: alice@imap3.test\r\n",
+        "Message-ID: <mid-3@imap3.test>\r\nSubject: Hello\r\nMIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n",
+        "--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n",
+        "--b\r\nContent-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename=\"part.bin\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAP+A\r\n--b--\r\n",
+    );
+    let key = format!("inbound/{:x}", Sha256::digest(WIRE.as_bytes()));
+    let expected = key.clone();
+    let configure = |server: Server| {
+        server.with_blob_reader(move |requested, limit| {
+            let valid = requested == expected && limit >= WIRE.len();
+            Box::pin(async move {
+                if valid {
+                    Ok(WIRE.as_bytes().to_vec())
+                } else {
+                    Err("unexpected MIME key or limit".into())
+                }
+            })
+        })
+    };
+    run_with_server(
+        "imap-copy-multipart",
+        configure,
+        async |owner, client, _| {
+            let size = WIRE.len() as i64;
+            let n = owner
+                .execute(
+                    "UPDATE messages SET raw_ref = $1, size_bytes = $2, has_attachments = true,
+                                     body_text = 'body'
+                  WHERE mailbox_id = 9345021 AND id = 9345101",
+                    &[&key, &size],
+                )
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+            inbox(client).await;
+            copy(client, "UID COPY 3 Empty", "6666 3 1").await;
+            client.send("p SELECT Empty\r\n").await;
+            client.expect("switch", peer::CLOSED).await;
+            client
+                .expect_all("Empty", peer::selected("p", false, 1, 6666, 2))
+                .await;
+            client.send("f UID FETCH 1 (UID BODY.PEEK[])\r\n").await;
+            client
+                .expect(
+                    "entire multipart",
+                    &format!("* 1 FETCH (UID 1 BODY[] {{{size}}}\r\n{WIRE})"),
+                )
+                .await;
+            client.expect("FETCH", "f OK FETCH completed").await;
+            let copies: i64 = owner
+                .query_one(
+                    "SELECT count(DISTINCT m.id) FROM messages m
+                  WHERE m.mailbox_id = 9345021 AND m.raw_ref = $1 AND m.size_bytes = $2
+                    AND m.has_attachments AND NOT EXISTS (SELECT FROM message_attachments a
+                      WHERE (a.message_id, a.received_at) = (m.id, m.received_at))",
+                    &[&key, &size],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(copies, 2);
+        },
+    )
     .await;
 }
 

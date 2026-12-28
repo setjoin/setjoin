@@ -50,6 +50,45 @@ fn valid_uid(value: i64) -> bool {
     (1..=i64::from(u32::MAX)).contains(&value)
 }
 
+// Read exactly one destination. Joining words or trimming quotes can turn an
+// invalid command into a write to a different, perfectly valid mailbox.
+fn copy_arguments(args: &str) -> Result<(&str, String), &'static str> {
+    const INVALID: &str = "BAD Invalid COPY destination";
+    let (set, raw) = args.split_once(' ').ok_or("BAD Missing arguments")?;
+    if set.trim() != set {
+        return Err("BAD Invalid sequence number");
+    }
+    let raw = raw.trim_start_matches(' ');
+    if raw.is_empty() {
+        return Err("BAD Missing arguments");
+    }
+    let name = if let Some(quoted) = raw.strip_prefix('"') {
+        let mut chars = quoted.chars();
+        let mut name = String::with_capacity(quoted.len());
+        loop {
+            match chars.next() {
+                Some('"') if chars.as_str().is_empty() && !name.is_empty() => break,
+                Some('\\') => match chars.next() {
+                    Some(c @ ('"' | '\\')) => name.push(c),
+                    _ => return Err(INVALID),
+                },
+                Some(c) if c != '"' && !c.is_control() => name.push(c),
+                _ => return Err(INVALID),
+            }
+        }
+        name
+    } else {
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\".contains(&b))
+        {
+            return Err(INVALID);
+        }
+        raw.to_owned()
+    };
+    Ok((set, canonical_mailbox(&name)))
+}
+
 /// Compute positions and both forms of '*' over the complete selected view.
 /// Filter deleted targets only afterwards. Collapse overlapping ranges as a
 /// multirange so a large folder or a reversed range never expands on the client.
@@ -170,6 +209,7 @@ async fn copy_in_tx(
             || !ids.insert(copy_id)
             || copy_date != source_date
             || !valid_uid(copy_uid)
+            || copy_uid == i64::from(u32::MAX)
             || destinations.last().is_some_and(|prev| *prev >= copy_uid)
             || (tag_id == dest_id && input.sources.binary_search(&copy_uid).is_ok())
             || copy_validity != validity
@@ -284,8 +324,6 @@ async fn transfer_in_tx(
             &[(&mailbox, Type::INT8)],
         )
         .await?;
-    } else if target.is_empty() {
-        return Ok(moved);
     }
     let destinations = tx
         .query(
@@ -519,16 +557,29 @@ impl Session {
             self.reply(tag, "NO [READ-ONLY] Mailbox selected as read-only");
             return;
         }
-        let parts = split_args(args);
-        if parts.len() < 2 {
-            self.reply(tag, "BAD Missing arguments");
-            return;
-        }
-        let target = canonical_mailbox(parts[1..].join(" ").trim_matches('"'));
-        let ranges = parse_seq_set(parts[0]);
+        let (set, target) = if mov {
+            let parts = split_args(args);
+            if parts.len() < 2 {
+                self.reply(tag, "BAD Missing arguments");
+                return;
+            }
+            (
+                parts[0],
+                canonical_mailbox(parts[1..].join(" ").trim_matches('"')),
+            )
+        } else {
+            match copy_arguments(args) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    self.reply(tag, message);
+                    return;
+                }
+            }
+        };
+        let ranges = parse_seq_set(set);
         if ranges.is_empty()
             || (!mov
-                && (parts[0].split([',', ':']).any(|n| n.starts_with('0'))
+                && (set.split([',', ':']).any(|n| n.starts_with('0'))
                     || ranges
                         .iter()
                         .any(|r| r.lo > i64::from(u32::MAX) || r.hi > i64::from(u32::MAX))))
