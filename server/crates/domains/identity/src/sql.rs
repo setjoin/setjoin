@@ -1858,6 +1858,19 @@ pub const SELF_SERVICE_L465: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const SELF_CERTIFICATE_OWNER_LOCK: SqlContract = SqlContract {
+    id: "identity.self_certificate_owner_lock",
+    domain: "identity",
+    // A separate statement gives the subsequent upsert a fresh snapshot after waiting.
+    sql: "SELECT id FROM users WHERE id=$1 AND enabled
+          AND current_setting('transaction_isolation')='read committed' FOR NO KEY UPDATE",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SELF_SERVICE_L47: SqlContract = SqlContract {
     id: "identity.self_service_l47",
     domain: "identity",
@@ -2615,6 +2628,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     SELF_SERVICE_L418,
     SELF_SERVICE_L454,
     SELF_SERVICE_L465,
+    SELF_CERTIFICATE_OWNER_LOCK,
     SELF_SERVICE_L47,
     SELF_SERVICE_L479,
     SELF_SERVICE_L501,

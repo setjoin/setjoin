@@ -378,7 +378,12 @@ async fn authorize_case(env: &Env, kind: &str) -> Result<(), Err> {
     let exchange = env.send("GET", &path, String::new(), &[]).await?;
     let expected=match kind{
         "success"|"repeat"|"unknown-scope"|"missing-scope"|"loopback"=>{
-            expect_pending(exchange,kind,"S256")?;
+            let scopes: &[&str] = match kind {
+                "missing-scope" => &[],
+                "unknown-scope" => &["openid"],
+                _ => &SCOPES,
+            };
+            expect_pending(exchange, kind, "S256", scopes)?;
             return Ok(())
         }
         "invalid-input"=>plain(400,"auth request is missing client_id"),
@@ -402,7 +407,12 @@ async fn authorize_case(env: &Env, kind: &str) -> Result<(), Err> {
 pub(crate) const SCOPES: [&str; 4] = ["openid", "email", "profile", "offline_access"];
 pub(crate) const AUTH_TIME: &str = "2023-11-14T22:13:20+00:00";
 
-fn expect_pending(mut x: Exchange, kind: &str, method: &str) -> Result<String, Err> {
+fn expect_pending(
+    mut x: Exchange,
+    kind: &str,
+    method: &str,
+    scopes: &[&str],
+) -> Result<String, Err> {
     let rows = x.wanted["requests"].as_array_mut().unwrap();
     let row = &x.after["requests"][rows.len()];
     let id = row["id"]
@@ -422,11 +432,6 @@ fn expect_pending(mut x: Exchange, kind: &str, method: &str) -> Result<String, E
     if deadline.as_second() < x.started || deadline > jiff::Timestamp::now() || deadline > created {
         return Err("request lifetime outside the ten-minute window".into());
     }
-    let scopes = match kind {
-        "missing-scope" => json!([]),
-        "unknown-scope" => json!(["openid"]),
-        _ => json!(SCOPES),
-    };
     let uri = if kind == "loopback" {
         "http://localhost:47113/callback"
     } else {
@@ -447,7 +452,15 @@ pub(crate) async fn pending(env: &Env) -> Result<String, Err> {
     pending_method(env, "S256").await
 }
 pub(crate) async fn pending_method(env: &Env, method: &str) -> Result<String, Err> {
-    let mut query=format!("client_id={CLIENT}&redirect_uri=https%3A%2F%2Frp.idfed1.test%2Fcallback&response_type=code&scope=openid+email+profile+offline_access&state=state-339&nonce=nonce-339&code_challenge={CHALLENGE}&code_challenge_method=S256");
+    pending_scopes(env, method, &SCOPES).await
+}
+pub(crate) async fn pending_scopes(
+    env: &Env,
+    method: &str,
+    scopes: &[&str],
+) -> Result<String, Err> {
+    let scope = scopes.join("+");
+    let mut query=format!("client_id={CLIENT}&redirect_uri=https%3A%2F%2Frp.idfed1.test%2Fcallback&response_type=code&scope={scope}&state=state-339&nonce=nonce-339&code_challenge={CHALLENGE}&code_challenge_method=S256");
     if method == "none" {
         query = query.replace(
             &format!("&code_challenge={CHALLENGE}&code_challenge_method=S256"),
@@ -464,6 +477,7 @@ pub(crate) async fn pending_method(env: &Env, method: &str) -> Result<String, Er
             .await?,
         "success",
         method,
+        scopes,
     )
 }
 pub(crate) async fn session(env: &Env, foreign: bool) -> Result<String, Err> {

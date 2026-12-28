@@ -79,6 +79,25 @@ pub fn smime_cert_matches_key(cert_der: &[u8], key_der: &[u8]) -> bool {
     cert_pub.public_eq(&priv_key)
 }
 
+// The owner exists even before the first certificate. All three mutations must
+// acquire this lock before taking a snapshot of the owner's certificates.
+async fn lock_certificate_owner(
+    tx: &mut setjoin_pg::UserTx<setjoin_pg::ReadWrite>,
+    user: i64,
+) -> Result<(), StatementFailure> {
+    let rows = tx
+        .query_contract(&sql::SELF_CERTIFICATE_OWNER_LOCK, &[&user])
+        .await?;
+    match rows.as_slice() {
+        [row] if row.try_get::<_, i64>(0).ok() == Some(user) => Ok(()),
+        _ => Err(StatementFailure {
+            sqlstate: None,
+            message: "certificate owner unavailable".into(),
+            hint: None,
+        }),
+    }
+}
+
 /// Upload is one owned upsert. The key is encrypted
 /// by pgcrypto under the executor's trusted configuration GUC, never a body key.
 #[allow(clippy::too_many_arguments)]
@@ -95,14 +114,23 @@ pub async fn user_certificate_store(
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.cert.store");
     factory
-        .run_user_write_contract_pipelined(
-            principal,
-            &envelope,
-            default_deadline(),
-            &sql::SELF_SERVICE_L47,
-            &[&user, &label, &cert, &key, &before, &after],
-            |_| Ok(()),
-        )
+        .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
+            lock_certificate_owner(tx, user).await?;
+            let affected = tx
+                .execute_contract(
+                    &sql::SELF_SERVICE_L47,
+                    &[&user, &label, &cert, &key, &before, &after],
+                )
+                .await?;
+            if affected != 1 {
+                return Err(StatementFailure {
+                    sqlstate: None,
+                    message: "certificate not stored".into(),
+                    hint: None,
+                });
+            }
+            Ok(())
+        })
         .await
 }
 
@@ -118,6 +146,7 @@ pub async fn user_certificate_delete(
     let envelope = user_envelope(principal, operation, "self-service.cert.delete");
     factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
+            lock_certificate_owner(tx, user).await?;
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L67, &[&user, &id])
                 .await?;
@@ -147,6 +176,7 @@ pub async fn user_certificate_default(
     let envelope = user_envelope(principal, operation, "self-service.cert.default");
     factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
+            lock_certificate_owner(tx, user).await?;
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L83, &[&user, &id])
                 .await?;

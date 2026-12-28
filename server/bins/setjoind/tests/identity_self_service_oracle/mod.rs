@@ -424,6 +424,73 @@ async fn settle_job(
     }
 }
 
+// Hold the owner row until each real request has reached its lock. Two uploads
+// queue in a known order so that the second must observe the first commit.
+async fn queued_certificate_writes(
+    db: &Db,
+    observer: &tokio_postgres::Client,
+    user: i64,
+    address: std::net::SocketAddr,
+    first: Request<common::TestBody>,
+    second: Option<Request<common::TestBody>>,
+) -> Result<(admin::Reply, Option<admin::Reply>), BoxError> {
+    use tokio::time::{sleep, timeout, Duration};
+    async fn waiter(c: &tokio_postgres::Client, blockers: &[i32]) -> Result<i32, BoxError> {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let row = c
+                    .query_opt(
+                        "SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+                     AND pid<>ALL($1::int[]) AND pg_blocking_pids(pid) && $1::int[]",
+                        &[&blockers],
+                    )
+                    .await?;
+                if let Some(row) = row {
+                    return Ok(row.try_get(0)?);
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "certificate mutation did not wait for its owner")?
+    }
+
+    let mut barrier = db.connect().await?;
+    let tx = barrier.transaction().await?;
+    let pid: i32 = tx
+        .query_one(
+            "SELECT pg_backend_pid() FROM users WHERE id=$1 FOR NO KEY UPDATE",
+            &[&user],
+        )
+        .await?
+        .try_get(0)?;
+    let first = common::send(address, first);
+    tokio::pin!(first);
+    let blockers = [pid];
+    let waiting = tokio::select! {
+        _ = &mut first => return Err("certificate mutation bypassed the account lock".into()),
+        pid = waiter(observer, &blockers) => pid?,
+    };
+    let Some(second) = second else {
+        tx.commit().await?;
+        return Ok((admin::Reply::read(first.await).await?, None));
+    };
+    let second = common::send(address, second);
+    tokio::pin!(second);
+    let blockers = [pid, waiting];
+    tokio::select! {
+        _ = &mut first => return Err("first upload lost the account lock".into()),
+        _ = &mut second => return Err("second upload bypassed the account lock".into()),
+        pid = waiter(observer, &blockers) => { pid?; },
+    }
+    tx.commit().await?;
+    let (one, two) = tokio::join!(first, second);
+    Ok((
+        admin::Reply::read(one).await?,
+        Some(admin::Reply::read(two).await?),
+    ))
+}
+
 pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let projected = action == "migration-status" && kind.starts_with("projection-");
@@ -1315,8 +1382,18 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             if projected && label == "anonymous" {
                 outgoing.headers_mut().remove(hyper::header::AUTHORIZATION);
             }
-            let response = common::send(address, outgoing).await;
-            let reply = admin::Reply::read(response).await?;
+            let (reply, second_upload) = match (action, label) {
+                ("cert-upload", "concurrent-first") => {
+                    let mut first = Request::post("/auth/me/smime/certs?label=Query%20%3C%26%3E")
+                        .body(common::full(cert_upload_body("query-label", true)?))?;
+                    *first.headers_mut() = outgoing.headers().clone();
+                    queued_certificate_writes(&db, &c, a.user, address, first, Some(outgoing)).await?
+                }
+                ("cert-default" | "cert-delete", "owner-lock") => {
+                    queued_certificate_writes(&db, &c, a.user, address, outgoing, None).await?
+                }
+                _ => (admin::Reply::read(common::send(address, outgoing).await).await?, None),
+            };
             let status = reply.status;
             if !again {
                 if let Some(job) = control_job {
@@ -1492,7 +1569,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     b: &b,
                     ids: &ids,
                     action,
-                    label,
+                    label: if second_upload.is_some() { "query-label" } else { label },
                     started,
                     window: &window,
                     before: &mut before,
@@ -1513,6 +1590,11 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                         reply.empty(want)?;
                     } else {
                         reply.expect(want, &body)?;
+                    }
+                    if let Some(second) = second_upload {
+                        case.label = "second-cert";
+                        let (status, body) = case.success(&second, false, None, None, false).await?;
+                        second.expect(status, &body)?;
                     }
                     if matches!(action, "hook-create" | "app-create") {
                         let secret = body[if action == "hook-create" {

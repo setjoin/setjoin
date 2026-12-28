@@ -259,6 +259,10 @@ fn scope(fx: &Fx, spec: &Spec) -> Scope {
         "outbound_queue_hot",
     ]);
     scope.include("users", "id=ANY($2)");
+    if spec.seed == Seed::Identities {
+        scope.mailbox(&["mailbox_address_claims"]);
+        scope.include("recipient_smime_certs", "owner_user_id=ANY($2)");
+    }
     for table in [
         "user_devices",
         "user_sender_list",
@@ -456,11 +460,14 @@ async fn execute(
 
     let result = AssertUnwindSafe(async {
         let scope = scope(fx, spec);
-        let channels = scope
+        let mut channels = scope
             .mailboxes
             .iter()
             .map(|id| format!("tag:{id}"))
             .collect::<Vec<_>>();
+        if spec.seed == Seed::Identities {
+            channels.extend(scope.mailboxes.iter().map(|id| format!("identity:{id}")));
+        }
         let a = &fx.a;
         let generation = if spec.seed == Seed::Transfer {
             let raw: String = owner

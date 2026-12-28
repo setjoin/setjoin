@@ -101,6 +101,9 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
                 input.on_success_update_email = (raw != "null").then(|| raw.to_owned())
             }
             "filter" if method == "EmailSubmission/query" => {
+                if raw != "null" && !raw.starts_with('{') {
+                    return Err(Failure::invalid("filter must be an object"));
+                }
                 input.filter = (raw != "null").then(|| raw.to_owned())
             }
             "position" if method == "EmailSubmission/query" => {

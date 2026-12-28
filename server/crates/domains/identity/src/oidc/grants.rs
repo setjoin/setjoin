@@ -94,6 +94,24 @@ pub struct TokenReply {
     pub scopes: Vec<String>,
 }
 impl TokenReply {
+    fn id_token_claims(
+        &self,
+        issuer: &str,
+        client_id: &str,
+        actor: ActorId,
+    ) -> Option<serde_json::Value> {
+        // Both code exchange and refresh use the effective grant, including any narrowing.
+        if !self.scopes.iter().any(|scope| scope == "openid") {
+            return None;
+        }
+        let now = unix(SystemTime::now());
+        Some(json!({
+            "iss": issuer, "sub": actor.decimal(), "aud": [client_id],
+            "exp": now + 300, "iat": now, "azp": client_id, "client_id": client_id,
+            "at_hash": B64.encode(&Sha256::digest(self.access.as_bytes())[..16]),
+        }))
+    }
+
     pub fn wire(&self) -> String {
         let mut f = vec![
             ("access_token", json!(self.access)),
@@ -333,15 +351,37 @@ async fn finish(
     refresh: String,
     validity: u64,
 ) -> Result<TokenReply, OAuthError> {
-    let user = request
+    let actor = request
         .user
-        .filter(|u| *u > 0)
+        .and_then(|user| ActorId::new(user).ok())
         .ok_or_else(|| OAuthError::new("server_error", "invalid OIDC subject"))?;
-    let subject = user.to_string();
     let now = unix(SystemTime::now());
-    let access=key.sign(&json!({"iss":issuer,"sub":subject,"aud":[client.id],"exp":unix(expiry),"iat":now,"nbf":now,"client_id":client.id,"jti":id})).map_err(|e|OAuthError::new("server_error",e))?;
-    let now = unix(SystemTime::now());
-    let mut claims = json!({"iss":issuer,"sub":subject,"aud":[client.id],"exp":now+300,"iat":now,"azp":client.id,"client_id":client.id,"acr":if request.acr.is_empty(){"aal1"}else{&request.acr},"amr":if request.amr.is_empty(){vec!["pwd".to_owned()]}else{request.amr.clone()},"at_hash":B64.encode(&Sha256::digest(access.as_bytes())[..16])});
+    let access = key
+        .sign(&json!({
+            "iss": issuer, "sub": actor.decimal(), "aud": [client.id], "exp": unix(expiry),
+            "iat": now, "nbf": now, "client_id": client.id, "jti": id,
+        }))
+        .map_err(|e| OAuthError::new("server_error", e))?;
+    let mut reply = TokenReply {
+        access,
+        id: String::new(),
+        refresh,
+        validity,
+        scopes: request.scopes.clone(),
+    };
+    let Some(mut claims) = reply.id_token_claims(issuer, &client.id, actor) else {
+        return Ok(reply);
+    };
+    claims["acr"] = if request.acr.is_empty() {
+        json!("aal1")
+    } else {
+        json!(request.acr)
+    };
+    claims["amr"] = if request.amr.is_empty() {
+        json!(["pwd"])
+    } else {
+        json!(request.amr)
+    };
     if !request.nonce.is_empty() {
         claims["nonce"] = json!(request.nonce);
     }
@@ -352,13 +392,10 @@ async fn finish(
     if !code.is_empty() {
         claims["c_hash"] = json!(B64.encode(&Sha256::digest(code.as_bytes())[..16]));
     }
-    if !request.scopes.is_empty() && !request.scopes.iter().any(|s| s == "openid") {
-        claims.as_object_mut().unwrap().remove("sub");
-    }
     let email = request.scopes.iter().any(|s| s == "email");
     let profile = request.scopes.iter().any(|s| s == "profile");
     if email || profile {
-        let actor = ActorId::new(user).expect("proved positive subject");
+        let user = actor.get();
         let rows = exec
             .read_user_scoped_contract(
                 actor,
@@ -382,16 +419,10 @@ async fn finish(
                 .map_err(|_| OAuthError::new("server_error", "subject claims unavailable"))?);
         }
     }
-    let id_token = key
+    reply.id = key
         .sign(&claims)
         .map_err(|e| OAuthError::new("server_error", e))?;
-    Ok(TokenReply {
-        access,
-        id: id_token,
-        refresh,
-        validity,
-        scopes: request.scopes.clone(),
-    })
+    Ok(reply)
 }
 
 pub async fn refresh_exchange(
@@ -535,4 +566,33 @@ pub async fn refresh_exchange(
         exec, key, issuer, &request, &client, "", &id, expiry, refresh, validity,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_openid_grants_have_id_claims_and_always_include_the_subject() {
+        let actor = ActorId::new(42).unwrap();
+        let mut reply = TokenReply {
+            access: "access".into(),
+            id: String::new(),
+            refresh: "refresh".into(),
+            validity: 300,
+            scopes: vec!["email".into(), "openid".into()],
+        };
+        let claims = reply.id_token_claims("issuer", "client", actor).unwrap();
+        assert_eq!(claims["sub"], "42");
+        assert_eq!(claims["aud"], json!(["client"]));
+
+        for scopes in [vec!["email".into()], vec!["OpenID".into()], vec![]] {
+            reply.scopes = scopes;
+            assert!(reply.id_token_claims("issuer", "client", actor).is_none());
+            let wire: serde_json::Value = serde_json::from_str(&reply.wire()).unwrap();
+            assert!(wire.get("id_token").is_none());
+            assert_eq!(wire["access_token"], "access");
+            assert_eq!(wire["refresh_token"], "refresh");
+        }
+    }
 }

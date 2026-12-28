@@ -1,9 +1,9 @@
 //! Live provider discovery, browser consent and token lifecycle contracts.
-#[path="oidc_oracle/harness.rs"]
+#[path = "oidc_oracle/harness.rs"]
 mod provider;
 use provider::*;
-use serde_json::{json,Value};
-#[path="oidc_oracle/documents.rs"]
+use serde_json::{json, Value};
+#[path = "oidc_oracle/documents.rs"]
 mod documents;
 use documents::public;
 
@@ -65,7 +65,6 @@ async fn keys_cors_denied() {
 async fn keys_preflight() {
     public("keys", "preflight").await.unwrap();
 }
-
 
 macro_rules! authorize_case {
     ($name:ident,$kind:literal) => {
@@ -134,6 +133,9 @@ macro_rules! token_case {
 token_case!(token_cross_tenant, "cross-tenant");
 token_case!(token_invalid_input, "invalid-input");
 token_case!(token_repeat, "repeat");
+token_case!(token_and_refresh_without_openid, "oauth-only");
+token_case!(token_empty_scope_has_no_id_token, "empty-scope");
+token_case!(token_openid_only_has_subject_without_profile, "openid-only");
 token_case!(token_pkce_wrong, "pkce-wrong");
 token_case!(token_pkce_missing, "pkce-missing");
 token_case!(token_redirect_mismatch, "redirect-mismatch");
@@ -158,6 +160,10 @@ refresh_case!(refresh_invalid_input, "invalid-input");
 refresh_case!(refresh_repeat, "repeat");
 refresh_case!(refresh_scope_widen, "scope-widen");
 refresh_case!(refresh_scope_narrow, "scope-narrow");
+refresh_case!(
+    refresh_dropping_openid_still_rotates_and_detects_reuse,
+    "drop-openid"
+);
 macro_rules! consumer_case {
     ($name:ident,$route:literal,$kind:literal) => {
         #[tokio::test]
@@ -190,15 +196,11 @@ async fn well_known_mux_success() {
 }
 #[tokio::test]
 async fn well_known_mux_cross_tenant() {
-    mux::run("well_known_mux", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("well_known_mux", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn well_known_mux_invalid_input() {
-    mux::run("well_known_mux", "invalid-input")
-        .await
-        .unwrap();
+    mux::run("well_known_mux", "invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn authorize_mux_success() {
@@ -206,15 +208,11 @@ async fn authorize_mux_success() {
 }
 #[tokio::test]
 async fn authorize_mux_cross_tenant() {
-    mux::run("authorize_mux", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("authorize_mux", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn authorize_mux_invalid_input() {
-    mux::run("authorize_mux", "invalid-input")
-        .await
-        .unwrap();
+    mux::run("authorize_mux", "invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn oauth_mux_success() {
@@ -234,15 +232,11 @@ async fn oauth_namespace_success() {
 }
 #[tokio::test]
 async fn oauth_namespace_cross_tenant() {
-    mux::run("oauth_namespace", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("oauth_namespace", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn oauth_namespace_invalid_input() {
-    mux::run("oauth_namespace", "invalid-input")
-        .await
-        .unwrap();
+    mux::run("oauth_namespace", "invalid-input").await.unwrap();
 }
 authorize_case!(authorize_duplicate_client, "duplicate-client");
 authorize_case!(authorize_prompt_mixed, "prompt-mixed");
@@ -270,15 +264,11 @@ async fn metadata_head() {
 }
 #[tokio::test]
 async fn gateway_oauth_mux_success() {
-    mux::run("gateway_oauth_mux", "success")
-        .await
-        .unwrap();
+    mux::run("gateway_oauth_mux", "success").await.unwrap();
 }
 #[tokio::test]
 async fn gateway_oauth_mux_cross_tenant() {
-    mux::run("gateway_oauth_mux", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("gateway_oauth_mux", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn gateway_oauth_mux_invalid_input() {
@@ -342,23 +332,24 @@ fn signed_vectors_verify_with_the_unchanged_op_key() {
 
 #[tokio::test]
 async fn bundled_inventory_serves_the_provider_lifecycle() {
-    let _serial=SERIAL.lock().await;
-    let mut env=grants::Env::start(true).await.unwrap();
-    let result=async{
-        let issued=tokens::fresh(&env).await?;
-        for route in ["discovery","metadata","keys"]{
-            documents::check(&env,route,"success").await?;
+    let _serial = SERIAL.lock().await;
+    let mut env = grants::Env::start(true).await.unwrap();
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        for route in ["discovery", "metadata", "keys"] {
+            documents::check(&env, route, "success").await?;
         }
-        tokens::profile(&env,&issued,true).await?;
-        for route in ["oauth_namespace","gateway_oauth_mux","authorize_mux"]{
-            mux::check(&env,route,"success").await?;
+        tokens::profile(&env, &issued, true).await?;
+        for route in ["oauth_namespace", "gateway_oauth_mux", "authorize_mux"] {
+            mux::check(&env, route, "success").await?;
         }
-        tokens::revoke(&env,&issued).await?;
-        tokens::profile(&env,&issued,false).await?;
+        tokens::revoke(&env, &issued).await?;
+        tokens::profile(&env, &issued, false).await?;
         env.restart().await?;
-        tokens::profile(&env,&issued,false).await?;
-        Ok::<(),Err>(())
-    }.await;
+        tokens::profile(&env, &issued, false).await?;
+        Ok::<(), Err>(())
+    }
+    .await;
     env.close().await.unwrap();
     result.unwrap();
 }

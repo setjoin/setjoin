@@ -1375,7 +1375,303 @@ wave1_case!(conditional_sets_lock_and_isolate_snooze_errors, |e| {
     }
 });
 
+fn identity_scope(e: &Env) -> crate::jmap_effects::Scope {
+    let mut scope = crate::jmap_mail::push_scope(&[&e.a, &e.b]);
+    scope.mailbox(&[
+        "aliases",
+        "mailbox_address_claims",
+        "mailbox_delegates",
+        "scheduled_actions",
+        "outbound_queue",
+        "outbound_queue_hot",
+    ]);
+    scope.include("recipient_smime_certs", "owner_user_id=ANY($2)");
+    scope
+}
+
+async fn add_identity_alias(e: &Env, account: &Account, name: &str) -> i64 {
+    e.owner.query_one(
+        "INSERT INTO aliases(mailbox_id,domain_id,email,display_name,signature,reply_to)
+         SELECT id,domain_id,$3::text || '-' || id::text || '@oracle.test',$3,'Initial','old@oracle.test'
+         FROM mailboxes WHERE id=$1 AND user_id=$2 RETURNING id",
+        &[&account.mailbox, &account.user, &name],
+    ).await.unwrap().get(0)
+}
+
+wave1_case!(identity_changes_after_alias_edit_on_both_transports, |e| {
+    let mailbox = e.a.mailbox.to_string();
+    let primary = format!("i{}", e.a.user);
+    let alias_id = add_identity_alias(&e, &e.a, "Edited").await;
+    let alias = format!("a{alias_id}");
+    let foreign = format!("a{}", add_identity_alias(&e, &e.b, "Foreign").await);
+    add_identity_alias(&e, &e.a, "Untouched").await;
+    let scope = identity_scope(&e);
+    let mut channels = crate::jmap_mail::channels(&e.a, &e.b).to_vec();
+    channels.extend(scope.mailboxes.iter().map(|id| format!("identity:{id}")));
+    let resync = wire::problem(
+        "cannotCalculateChanges",
+        400,
+        "client must resync (sinceState too old)",
+    );
+    let unchanged = |state: &str| {
+        json!({"oldState":state,"newState":state,
+        "hasMoreChanges":false,"created":[],"updated":[],"destroyed":[]})
+    };
+    for websocket in [false, true] {
+        let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+        let name = if websocket {
+            "WebSocket edit"
+        } else {
+            "HTTP edit"
+        };
+        let since = |call| json!({"resultOf":call,"name":"Identity/get","path":"/state"});
+        let get = json!({"accountId":mailbox, "ids":[primary,alias,foreign],
+            "properties":["id","name","signature","replyTo","isDefault"]});
+        let calls = json!([
+            ["Identity/get",get,"before"],
+            ["Identity/changes",{"accountId":mailbox,"#sinceState":since("before")},"unchanged"],
+            ["Identity/set",{"accountId":mailbox,"update":{
+                alias.clone():{"name":name,"signature":name,"replyTo":"new@oracle.test"},
+                foreign.clone():{"name":"Denied"}
+            }},"edit"],
+            ["Identity/changes",{"accountId":mailbox,"#sinceState":since("before")},"stale"],
+            ["Identity/changes",{"accountId":mailbox,"sinceState":""},"empty"],
+            ["Identity/changes",{"accountId":mailbox,"sinceState":"9223372036854775807"},"future"],
+            ["Identity/changes",{"accountId":e.b.mailbox.to_string(),"sinceState":""},"foreign"],
+            ["Identity/get",get,"after"],
+            ["Identity/changes",{"accountId":mailbox,"#sinceState":since("after")},"current"]
+        ]);
+        let replies = method_responses(&e, websocket, calls).await;
+        let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+        let user = json!({"id":e.a.user});
+        let key = json!({"mailbox_id":e.a.mailbox,"id":alias_id});
+        let previous = effects.original("aliases", key.clone()).unwrap();
+        let prior_user = effects.original("users", user.clone()).unwrap();
+        let stamp = effects
+            .stamp(&effects.committed("aliases", key.clone()).unwrap()["updated_at"])
+            .unwrap();
+        let token = |value: &Value| {
+            value
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .as_microsecond()
+                .to_string()
+        };
+        let old = token(&prior_user["updated_at"]);
+        let current = token(&stamp);
+        assert_ne!(old, current);
+        effects
+            .patch(
+                "aliases",
+                key,
+                json!({"display_name":name,"signature":name,
+            "reply_to":"new@oracle.test","updated_at":stamp}),
+            )
+            .unwrap();
+        effects
+            .patch("users", user, json!({"updated_at":stamp}))
+            .unwrap();
+        let address = previous["email"].as_str().unwrap().to_ascii_lowercase();
+        effects
+            .bump(
+                "mailbox_address_claims",
+                json!({"mailbox_id":e.a.mailbox,
+            "normalized_address":address,"address_kind":"alias"}),
+                "generation",
+                1,
+            )
+            .unwrap();
+        effects.verify().unwrap();
+
+        let primary_item = json!({"id":primary,"name":prior_user["display_name"],"isDefault":true});
+        let prior_alias = json!({"id":alias,"isDefault":false,"name":previous["display_name"],
+            "signature":previous["signature"],"replyTo":previous["reply_to"]});
+        let edited = json!({"id":alias,"isDefault":false,"name":name,"signature":name,"replyTo":"new@oracle.test"});
+        assert_eq!(
+            replies[0],
+            json!(["Identity/get",{"state":old,"list":[primary_item,prior_alias],"notFound":[foreign]},"before"])
+        );
+        assert_eq!(
+            replies[1],
+            json!(["Identity/changes", unchanged(&old), "unchanged"])
+        );
+        assert_eq!(
+            replies[2],
+            json!(["Identity/set",{"updated":{alias.clone():{"id":alias}},
+            "notUpdated":{foreign.clone():{"type":"notFound","description":"Alias not found or not owned by this account"}}},"edit"])
+        );
+        for reply in &replies[3..6] {
+            assert_eq!(reply[0], "error");
+            assert_eq!(reply[1], resync);
+        }
+        assert_eq!(replies[6][0], "error");
+        assert_eq!(
+            replies[6][1],
+            wire::problem(
+                "accountNotFound",
+                400,
+                "accountId does not match authenticated user"
+            )
+        );
+        assert_eq!(
+            replies[7],
+            json!(["Identity/get",{"state":current,"list":[primary_item,edited],"notFound":[foreign]},"after"])
+        );
+        assert_eq!(
+            replies[8],
+            json!(["Identity/changes", unchanged(&current), "current"])
+        );
+    }
+
+    // The session's seconds still fit in bigint. Identity's microseconds overflow.
+    e.owner
+        .execute(
+            "UPDATE users SET updated_at='294260-01-01 00:00:00+00' WHERE id=$1",
+            &[&e.a.user],
+        )
+        .await
+        .unwrap();
+    for websocket in [false, true] {
+        let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+        let replies = method_responses(
+            &e,
+            websocket,
+            json!([
+                ["Identity/changes",{"accountId":mailbox,"sinceState":"0"},"changes"],
+                ["Identity/get",{"accountId":mailbox},"get"]
+            ]),
+        )
+        .await;
+        assert_eq!(
+            replies[0],
+            json!([
+                "error",
+                wire::problem("serverFail", 500, "user not found"),
+                "changes"
+            ])
+        );
+        assert_eq!(
+            replies[1],
+            json!([
+                "error",
+                wire::problem("serverFail", 500, "identity unavailable"),
+                "get"
+            ])
+        );
+        watch
+            .finish(&scope, &e.owner)
+            .await
+            .unwrap()
+            .verify()
+            .unwrap();
+    }
+});
+
+async fn pending_submission(e: &Env, account: &Account, id: i64, day: &str) {
+    e.owner
+        .query_one(
+            "SELECT enqueue_scheduled_action('send',$3::text::timestamptz,
+            jsonb_build_object('message_id',id,'received_at',received_at),mailbox_id)
+         FROM messages WHERE mailbox_id=$1 AND id=$2",
+            &[&account.mailbox, &id, &day],
+        )
+        .await
+        .unwrap();
+}
+
+wave1_case!(
+    submission_identity_filters_and_totals_on_both_transports,
+    |e| {
+        assert_ne!(e.a.user, e.a.mailbox);
+        let mailbox = e.a.mailbox.to_string();
+        let primary = format!("i{}", e.a.user);
+        let alias = format!("a{}", add_identity_alias(&e, &e.a, "Alias").await);
+        let first = e.a.inbox_only.to_string();
+        let second = e.a.two_labels.to_string();
+        pending_submission(&e, &e.a, e.a.inbox_only, "2099-01-02T03:04:05Z").await;
+        pending_submission(&e, &e.a, e.a.two_labels, "2099-01-03T03:04:05Z").await;
+        pending_submission(&e, &e.b, e.b.inbox_only, "2099-01-01T03:04:05Z").await;
+        let state = fixture::snapshot(&e.owner, e.a.mailbox)
+            .await
+            .unwrap()
+            .email_state
+            .to_string();
+        let scope = identity_scope(&e);
+        let page = |position, total, ids: Value| {
+            json!({"accountId":mailbox,
+        "queryState":state,"canCalculateChanges":false,"position":position,"total":total,"ids":ids})
+        };
+        for websocket in [false, true] {
+            let watch = scope
+                .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                .await
+                .unwrap();
+            let mut calls = vec![
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary]}},"owned"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[alias,primary,primary]},
+                "limit":1,"position":1},"page"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary],
+                "emailIds":[second],"undoStatus":"pending"}},"email"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary],
+                "before":"2099-01-03T00:00:00Z"}},"date"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":[]},"invalid"]),
+            ];
+            for ids in [
+                json!([alias]),
+                json!([mailbox]),
+                json!([format!("i{}", e.a.mailbox)]),
+                json!([format!("i{}", e.b.user)]),
+                json!([format!("d{}", e.a.mailbox)]),
+                json!([format!("i0{}", e.a.user)]),
+                json!([]),
+                json!([primary, null]),
+                json!([e.a.mailbox]),
+                json!(primary),
+                Value::Null,
+            ] {
+                calls.push(json!(["EmailSubmission/query",{"accountId":mailbox,
+                "filter":{"identityIds":ids}},format!("none-{}", calls.len())]));
+            }
+            let replies = method_responses(&e, websocket, Value::Array(calls)).await;
+            for (index, expected) in [
+                page(0, 2, json!([first, second])),
+                page(1, 2, json!([second])),
+                page(0, 1, json!([second])),
+                page(0, 1, json!([first])),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(replies[index][0], "EmailSubmission/query");
+                assert_eq!(replies[index][1], expected);
+            }
+            assert_eq!(
+                replies[4],
+                json!([
+                    "error",
+                    wire::problem("invalidArguments", 400, "filter must be an object"),
+                    "invalid"
+                ])
+            );
+            for reply in &replies[5..] {
+                assert_eq!(reply[0], "EmailSubmission/query");
+                assert_eq!(reply[1], page(0, 0, json!([])));
+            }
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+    }
+);
+
 wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
+    pending_submission(&e, &e.b, e.b.inbox_only, "2099-01-03T03:04:05Z").await;
+    let scope = identity_scope(&e);
     let mb = e.b.mailbox.to_string();
     let id = e.b.inbox_only.to_string();
     let inbox = e.b.inbox.to_string();
@@ -1385,6 +1681,9 @@ wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
         ]}, "rights"],
         ["EmailSubmission/get", {"accountId":mb,"ids":[]}, "submissions"],
         ["EmailSubmission/query", {"accountId":mb}, "submission-ids"],
+        ["EmailSubmission/query", {"accountId":mb,"filter":{"identityIds":[
+            format!("i{}",e.a.user),format!("i{}",e.b.user),mb
+        ]}}, "personal-ids"],
         ["Email/get", {"accountId":mb,"ids":[id]}, "email"],
         ["Email/query", {"accountId":mb,"filter":{"inMailbox":inbox}}, "inbox"],
         ["Email/query", {"accountId":mb}, "query"],
@@ -1400,7 +1699,17 @@ wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
         for permission in ["send_as", "send_on_behalf"] {
             e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
             let before = e.audit_rows(e.b.mailbox).await;
+            let watch = scope
+                .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                .await
+                .unwrap();
             let replies = method_responses(&e, websocket, calls.clone()).await;
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
             assert_eq!(replies[0][0], "Mailbox/get", "{replies:?}");
             let item = &replies[0][1]["list"][0];
             assert_eq!(item["id"], inbox);
@@ -1409,7 +1718,12 @@ wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
             assert_eq!(item.as_object().unwrap().len(), 2, "{item}");
             assert_eq!(replies[1][0], "EmailSubmission/get");
             assert_eq!(replies[2][0], "EmailSubmission/query");
-            for reply in &replies[3..] {
+            assert_eq!(replies[2][1]["ids"], json!([id]));
+            assert_eq!(replies[2][1]["total"], 1);
+            assert_eq!(replies[3][0], "EmailSubmission/query");
+            assert_eq!(replies[3][1]["ids"], json!([]));
+            assert_eq!(replies[3][1]["total"], 0);
+            for reply in &replies[4..] {
                 assert_eq!(reply[0], "error", "{permission} {reply}");
                 assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:forbidden");
                 for field in ["list", "ids", "state", "newState", "queryState"] {
@@ -1418,7 +1732,8 @@ wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
             }
             assert_eq!(e.audit_rows(e.b.mailbox).await, before);
             e.revoke(e.b.mailbox, e.a.user).await;
-            let revoked = method_responses(&e, websocket, json!([calls[0], calls[1]])).await;
+            let revoked =
+                method_responses(&e, websocket, json!([calls[0], calls[1], calls[3]])).await;
             for reply in revoked {
                 assert_eq!(reply[0], "error");
                 assert_eq!(
@@ -1426,6 +1741,15 @@ wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
                     "urn:ietf:params:jmap:error:accountNotFound"
                 );
             }
+        }
+        for permission in ["read", "full_access"] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            let denied = method_responses(&e, websocket, json!([calls[2], calls[3]])).await;
+            for reply in denied {
+                assert_eq!(reply[0], "error");
+                assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:forbidden");
+            }
+            e.revoke(e.b.mailbox, e.a.user).await;
         }
     }
 });

@@ -215,7 +215,7 @@ pub(crate) fn classify_call(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn response_call(
     tx_factory: &setjoin_authz::principals::TxFactory,
-    read_cap: &setjoin_authz::principals::ReadCapability,
+    owner: Option<&setjoin_authz::principals::OwnerCapability>,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     auth: &crate::ports::JmapScope,
     worker: &crate::ports::Worker,
@@ -234,21 +234,33 @@ pub(crate) async fn response_call(
                 reply::jmap_error_json(error.kind, error.status, &error.detail),
             )
         }
-        Arguments::Get { ids, bad } => crate::submission::get(tx_factory, read_cap, ids.as_deref())
-            .await
-            .and_then(|raw| {
-                super::get::add_not_found(&raw, &bad).ok_or_else(|| setjoin_pg::StatementFailure {
-                    hint: None,
-                    sqlstate: None,
-                    message: "invalid EmailSubmission/get JSON".into(),
+        Arguments::Get { ids, bad } => {
+            crate::submission::get(tx_factory, &submit_cap.metadata_read(), ids.as_deref())
+                .await
+                .and_then(|raw| {
+                    super::get::add_not_found(&raw, &bad).ok_or_else(|| {
+                        setjoin_pg::StatementFailure {
+                            hint: None,
+                            sqlstate: None,
+                            message: "invalid EmailSubmission/get JSON".into(),
+                        }
+                    })
                 })
-            }),
+        }
         Arguments::Query {
             filter,
             position,
             limit,
         } => {
-            crate::submission::query(tx_factory, read_cap, filter.as_deref(), position, limit).await
+            crate::submission::query(
+                tx_factory,
+                submit_cap,
+                owner,
+                filter.as_deref(),
+                position,
+                limit,
+            )
+            .await
         }
         Arguments::Set(Err(detail)) => {
             return (

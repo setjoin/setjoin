@@ -37,7 +37,13 @@ personal primary and alias identities. Retired `d` selectors are missing. Delega
 `jmap_identity_set_batch` for the verified owner. Non-null `ifInState`
 returns `invalidArguments` before writing. Reducers
 enforce alias ownership, user state and per-item errors. SQL faults become
-`serverFail`.
+`serverFail`. The timestamp alone cannot identify which primary or alias
+fields changed. An exact current `sinceState` returns an empty delta. For
+any other token, including an empty or future state, return
+`cannotCalculateChanges` so the client refreshes with `Identity/get`.
+The [mounted tests](../../../bins/setjoind/tests/jmap_batch_delegate.rs)
+check alias edits, address claim generation and the unchanged account,
+recipient and delegation records on HTTP and WebSocket.
 
 Under V025, delegated `EmailSubmission/*` calls require `send_as` or
 `send_on_behalf` through `Gate::Submit`. A delegate with only `full_access`
@@ -54,7 +60,12 @@ exercise both transports and grant revocation.
 
 `EmailSubmission/get` reports missing and malformed IDs in `notFound`.
 Query applies `before`, `after`, `undoStatus`, `emailIds`, `identityIds`
-and `threadIds` filters and counts matches before paging. Cancel calls
+and `threadIds` filters and counts matches before paging. For `identityIds`,
+only the canonical `i<user>` from the selected account's owner matches the
+mailbox. Translate it once before the pinned metadata query. Pending sends
+have no alias binding. An alias alone, a raw mailbox ID, a delegate's
+personal ID or a malformed identity list matches nothing. The caller
+needs no extra content or push-state read. Cancel calls
 `message_cancel` for the authenticated mailbox. A submit-only inline undo
 returns `restore=memory` after retiring the stage. Editable sources use `restore=draft`. Set merges
 `onSuccessUpdateEmail` patches by creation ID and calls

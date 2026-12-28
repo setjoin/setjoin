@@ -113,6 +113,24 @@ pub fn classify_call(method: &str, raw_args: &str, _client_id: &str) -> Option<R
     }
 }
 
+fn changes(since: &str, state: &str) -> (&'static str, String) {
+    // The user timestamp covers primary and alias edits without recording which IDs changed.
+    if since != state {
+        return (
+            "error",
+            reply::failure_or_server_fail(crate::Failure::CannotCalculateChanges),
+        );
+    }
+    (
+        "Identity/changes",
+        json!({
+            "created": [], "destroyed": [], "updated": [], "hasMoreChanges": false,
+            "newState": state, "oldState": since,
+        })
+        .to_string(),
+    )
+}
+
 pub async fn response_call(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -134,13 +152,7 @@ pub async fn response_call(
                     reply::jmap_error_json("serverFail", 500, "user not found"),
                 );
             };
-            let changed = !since.is_empty() && since.as_str() != state.as_str();
-            let updated = if changed {
-                vec![format!("i{uid}")]
-            } else {
-                vec![]
-            };
-            json!({"created":[],"destroyed":[],"hasMoreChanges":false,"newState":state,"oldState":since,"updated":updated})
+            return changes(since, &state);
         }
         Args::Get { ids, properties } => {
             let unavailable = || {
@@ -224,6 +236,28 @@ pub async fn response_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_changes_requires_resync_when_alias_edits_cannot_be_identified() {
+        for since in ["100", "102", ""] {
+            let (method, raw) = changes(since, "101");
+            assert_eq!(method, "error");
+            let problem: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                problem["type"],
+                "urn:ietf:params:jmap:error:cannotCalculateChanges"
+            );
+            assert!(problem.get("updated").is_none());
+        }
+        let (method, raw) = changes("101", "101");
+        assert_eq!(method, "Identity/changes");
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["oldState"], "101");
+        assert_eq!(result["newState"], "101");
+        for field in ["created", "updated", "destroyed"] {
+            assert_eq!(result[field], json!([]));
+        }
+    }
 
     #[test]
     fn identity_classifies_selectors_and_rejects_malformed_types() {

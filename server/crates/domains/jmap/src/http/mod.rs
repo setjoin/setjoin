@@ -918,13 +918,13 @@ impl JmapCommands {
                 let Ok(submit_cap) = resolved.principal.require_submit() else {
                     return ("error".into(), ws_request::server_fail());
                 };
-                let read_cap = submit_cap.metadata_read();
+                let owner = resolved.principal.require_owner().ok();
                 let Some(worker) = self.worker.as_ref() else {
                     return ("error".into(), ws_request::server_fail());
                 };
                 let (m, json) = submission::response_call(
                     tx,
-                    &read_cap,
+                    owner.as_ref(),
                     &submit_cap,
                     &resolved.auth,
                     worker,
@@ -1539,6 +1539,7 @@ mod tests {
             assert!(SubmitCapability::permits_metadata(&contract));
         }
         for contract in [
+            sql::PUSH_STATE_MAIL,
             sql::EMAIL_GET,
             sql::EMAIL_QUERY,
             sql::EMAIL_CHANGES,

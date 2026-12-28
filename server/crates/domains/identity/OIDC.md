@@ -58,15 +58,21 @@ interactive handoff (`login_required` / `consent_required`) and persists
 
 Fresh access insertion and refresh-hash attachment commit separately.
 A failed attachment leaves the access row. Publish tokens only after all
-required writes commit. Verify the RS256 access and ID token signatures,
-approved scope, expiry and `at_hash` and `c_hash` links. Refresh secrets
-are stored as SHA-256 hashes. Apply the family deadline below.
+required writes commit. Code exchange and refresh issue an `id_token`
+only when the effective grant includes the exact `openid` scope. The
+signed access token and any ID token carry the same positive decimal
+`sub` from the credential owner. Empty and OAuth-only grants omit the
+ID token and skip its profile lookup. Verify signatures, approved scope,
+expiry and the ID token's `at_hash` and code exchange `c_hash` links.
 
-Refresh rotation locks the hash-derived owned anchor and creates/attaches/revokes
-in `rust_identity_oidc_rotate`; all effects share one acknowledged transaction.
-Narrowing scope without `offline_access` uses the separate access-only mint
-and leaves the predecessor active. V302 preserves authentication context
-when rotating refresh credentials.
+A fresh grant needs `offline_access` and a registered refresh grant to
+receive a refresh token. Store only its SHA-256 hash.
+Every successful refresh, including one narrowed
+without `offline_access`, spends its predecessor. `rust_identity_oidc_rotate`
+locks the family, creates the successor with the effective scopes, attaches
+its refresh hash and revokes the old row in one acknowledged transaction.
+The successor inherits the family deadline and authentication context.
+A later refresh cannot restore removed scopes. Reuse revokes the family.
 
 Userinfo and introspection verify the configured RS256 key, issuer and expiry,
 then consult the durable revocation record under the credential-derived user.
