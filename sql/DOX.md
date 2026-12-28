@@ -5,6 +5,73 @@ migration history, domain contracts and verification procedures. The section
 links below preserve the entry points from [AGENTS.md](AGENTS.md). Use the
 [reducer index](reducers/README.md) for function contracts.
 
+## Exchange routing, address books and journaling V028
+
+[V028](dbschema/V028__ex13_17_18_19_accepted_domains_abp_journaling.sql)
+installs the [policy reducers](reducers/ex13_17_18_19_routing_abp_journal.sql)
+after the exact V001?V027 prefix in one runner transaction. The direct owner
+takes advisory locks (21322, 21840) and (21322, 21846). Failure rolls back
+the temporary schema grant, objects, ACLs and version together. Keep the
+embedded reducer source byte-identical. Deployment leaves protocol admission
+and legacy `journaling_policies` / `journal_queue` delivery unchanged.
+
+Bind verified `app.current_user_id` and `app.current_tenant_id` transaction
+locally. For assignment and resolution also bind `app.current_mailbox_id`
+to the selected target. All admin commands require an enabled actor in that
+tenant. They take the authority fence, lock all active assignments and groups
+and repeat authorization after writes. Any active domain restriction vetoes
+these global permissions. Zero creates a row. Updates compare the current
+revision or generation. Successful policy changes append before/after evidence
+to the chained admin audit and enqueue an Exchange notification in the same
+transaction. Direct application access is limited to reading one's own active
+assignment. All eight tables force RLS.
+
+### Accepted domains (#1565)
+
+Import tenant-local connector IDs and exact destinations from trusted SMTP
+configuration. `domains.write` switches the mode, connector and enabled state
+together. ASCII names use lowercase DNS labels, including encoded suffixes.
+Reject wildcards, duplicates, foreign registered domains and unbound relay
+routes. Authoritative misses reject, internal relay prefers known local
+recipients and external relay always needs the connector. A route is only a
+candidate. [SMTP](../server/crates/protocols/smtp/src/accepted_domains_router.rs)
+must verify relay authorization, loop limits, endpoints and TLS at delivery.
+
+### Address book segmentation (#1566)
+
+Import typed list identities from the directory. `identity.write` controls
+policies and assignments. Policy edits bump policy generation. Replacement
+and revoke bump assignment generation, retaining a tombstone. Resolve both
+generations before each search, page or OAB publication. A unique assignment,
+live owner and enabled typed lists are mandatory. Detach preserves evidence
+without transferring visibility to the next owner. Apply the
+[directory filter](../server/crates/domains/directory-sync/src/abp_segmentation.rs)
+to materialized membership before counting, paging or exporting results.
+
+### Journal failure evidence (#1567)
+
+`compliance.write` controls scope, optional group, destination pair and failure
+mode. The worker uses the [rule evaluator](../server/crates/domains/compliance/src/journal_rule.rs)
+and trusted wrapper. Supply the verified report bytes (up to 100 MiB), transport
+UUID, sender and all recipients, including blind copies, represented senders
+and expanded members. SQL checks both live mailbox addresses and excludes
+participant loops. Never trust a sender header for the wrapper marker.
+
+Stop primary delivery on `fail_closed`, missing evidence, SQL errors or an
+uncertain commit. For `defer`, acknowledge only after the immutable report,
+first failure and redacted alert commit together. Correlate uncertain outcomes
+by transport UUID and destination, then verify the pinned digest. Never send
+a failure to the sender. For each incident use only the highest generation.
+Claim a due retry and settle it in one worker transaction. Verify the exact
+tenant, mailbox and SHA-256 receipt before recording delivery. Backoff doubles
+from one minute to an hour. Ten attempts including the first failure, terminal
+failure or seven days end retries in quarantine. The deadline never deletes
+evidence. The report and attempt history retain their mailbox references.
+
+Run [pgTAP](tests/ex13_17_18_19_routing_abp_journal.pg) after provisioning
+replay and the [live matrix](../server/crates/pg/tests/rls_full_matrix.rs)
+on disposable PG17 for both fresh and upgraded catalogs.
+
 ## Exchange synchronization V027
 
 [V027](dbschema/V027__ex13_09_11_mapi_ics_and_eas_partnerships.sql) adds

@@ -4,6 +4,33 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## Exchange policies V028
+
+[Authorization and retry rules](../DOX.md#exchange-routing-address-books-and-journaling-v028)
+apply to the [V028 source](ex13_17_18_19_routing_abp_journal.sql) and
+[pgTAP cases](../tests/ex13_17_18_19_routing_abp_journal.pg). Policy writes
+take a zero create token or the last observed revision. A stale update raises
+`40001`. Reload the policy before deciding whether to retry.
+
+| Application function | Inputs | Result and effects |
+|---|---|---|
+| `accepted_domain_apply` | Domain, revision, kind, connector ID or NULL, enabled | Atomically replace routing and return the accepted domain |
+| `address_book_policy_apply` | Policy ID, generation, name, GAL, rooms, OAB, ordinary list IDs, enabled | Validate typed lists and return the new generation |
+| `address_book_policy_assign` | Selected mailbox, generation, policy ID or NULL to revoke | Bind live owner or revoke and return assignment generation |
+| `address_book_policy_resolve` | Selected mailbox | Lock the live viewer binding and return policy plus assignment generation, raising `42501` on missing or ambiguous scope |
+| `journaling_rule_apply` | Rule ID, revision, scope, optional group, journal and alternate mailbox IDs, failure policy, enabled | Replace tenant rule and return revision |
+
+| Worker function | Inputs | Result and effects |
+|---|---|---|
+| `accepted_domain_route` | Tenant, exact domain, directory hit | Return local, reject or relay decision with connector and revision |
+| `journaling_failure` | Tenant, rule and revision, transport UUID, verified mailbox pair and addresses, Message-Id, participants, report bytes, wrapper marker, transient or terminal outcome | Reject primary or pin report and return the first alerted failure |
+| `journaling_retry` | Tenant, incident, generation, outcome, journal mailbox, report digest | Use `claim` to lock the due version before I/O, then `delivered`, `transient` or `terminal` to append settlement. Use `expired` after deadline without delivery |
+
+Private helpers `ex13_policy_admin` and `ex13_policy_audit` enforce current
+authority and record changes. `abp_owner_guard` validates binding writes,
+`abp_check_lists` locks the complete enabled list set and `journaling_targets`
+validates mailbox addresses and excludes participant loops.
+
 ## Exchange synchronization V027
 
 See the [scope and retry rules](../DOX.md#exchange-synchronization-v027)
