@@ -1751,6 +1751,8 @@ pub(crate) async fn require_live_folder(
 // Number the complete folder (including unexpunged marks) and resolve both
 // forms of '*' before applying ranges or CHANGEDSINCE. Only the selected,
 // ordered rows and one overflow sentinel cross the database boundary.
+// The tag and requested spans are constant for this snapshot. Scalar
+// subqueries keep PostgreSQL from rebuilding the ranges per numbered row.
 const FOLDER_SNAPSHOT_SQL: &str = "\
     SELECT * FROM ( \
     WITH folder AS ( \
@@ -1759,22 +1761,24 @@ const FOLDER_SNAPSHOT_SQL: &str = "\
              GREATEST(COALESCE(m.imap_modseq,1),1)::bigint AS modseq \
       FROM messages m \
       JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at) \
-      JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id AND t.imap_expose \
       WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary \
+        AND EXISTS (SELECT 1 FROM tags t WHERE t.id = $1 AND t.mailbox_id = $2 AND t.imap_expose) \
     ), numbered AS MATERIALIZED ( \
       SELECT *, row_number() OVER (ORDER BY uid NULLS LAST, id, received_at) AS seq \
       FROM folder \
+    ), last_position AS MATERIALIZED ( \
+      SELECT MAX(CASE WHEN $4 THEN uid ELSE seq END) AS star FROM numbered \
     ), bounds AS ( \
-      SELECT COALESCE(NULLIF(r.lo,-1),f.star) AS lo, COALESCE(NULLIF(r.hi,-1),f.star) AS hi \
+      SELECT COALESCE(NULLIF(r.lo,-1),(SELECT star FROM last_position)) AS lo, \
+             COALESCE(NULLIF(r.hi,-1),(SELECT star FROM last_position)) AS hi \
       FROM unnest($5::bigint[], $6::bigint[]) r(lo,hi) \
-      CROSS JOIN (SELECT MAX(CASE WHEN $4 THEN uid ELSE seq END) AS star FROM numbered) f \
     ), requested AS ( \
       SELECT range_agg(int8range(least(lo,hi),greatest(lo,hi),'[]')) AS spans FROM bounds \
     ) \
     SELECT n.id,n.uid,n.is_read,n.is_flagged,n.is_answered,n.is_draft,n.is_deleted,n.modseq,n.seq \
-    FROM numbered n CROSS JOIN requested r \
+    FROM numbered n \
     WHERE (NOT $4 OR n.uid > 0) \
-      AND (cardinality($5::bigint[]) = 0 OR (CASE WHEN $4 THEN n.uid ELSE n.seq END) <@ r.spans) \
+      AND (cardinality($5::bigint[]) = 0 OR (CASE WHEN $4 THEN n.uid ELSE n.seq END) <@ (SELECT spans FROM requested)) \
       AND ($7::bigint IS NULL OR n.modseq > $7) \
     ) AS projected ORDER BY projected.seq LIMIT $8";
 
