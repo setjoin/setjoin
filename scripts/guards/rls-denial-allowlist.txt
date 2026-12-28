@@ -423,3 +423,6 @@ notes_page_email_refs	COVERED	notes_e01.pg	notes RLS denial: foreign user sees z
 notes_notebook_members	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notebook memberships	An entitled nonmember cannot read an owner-visible membership under setjoin_app (V018).
 notes_page_attachments	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero page attachments	An entitled nonmember cannot read an owner-visible attachment under setjoin_app (V018).
 mailbox_proxy_addresses	COVERED	ex13_06_proxy_addresses.pg	foreign tenant cannot see proxy addresses	V026 checks selected mailbox ownership and tenant isolation under setjoin_app.
+mapi_ics_watermarks	COVERED	ex13_09_11_ics_eas.pg	foreign tenant cannot see ICS watermarks	V027 tenant, mailbox and owner isolation under setjoin_app.
+mapi_ics_conflicts	COVERED	ex13_09_11_ics_eas.pg	foreign tenant cannot see ICS conflicts	V027 tenant, mailbox and owner isolation under setjoin_app.
+eas_device_partnerships	COVERED	ex13_09_11_ics_eas.pg	foreign tenant cannot see EAS partnerships	V027 tenant, mailbox and owner isolation under setjoin_app.

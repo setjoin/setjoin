@@ -734,6 +734,24 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO mailbox_proxy_addresses (tenant_id, mailbox_id, scheme, address_value, lookup_key) VALUES (900001, 920001, 'smtp', 'proxy@rls-matrix-546e.test', 'smtp:proxy@rls-matrix-546e.test')",
     },
     TableProbe {
+        table: "mapi_ics_watermarks",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key, stream_id) VALUES (900001, 920001, 'inbox', '91000100-0000-4000-8000-000000000027')",
+        where_a: "tenant_id = 900001 AND mailbox_id = 920001 AND folder_key = 'inbox'",
+        update_set: "cn_set_watermark = 7",
+        insert_a_sql: "INSERT INTO mapi_ics_watermarks (tenant_id, mailbox_id, folder_key) VALUES (900001, 920001, 'sent')",
+    },
+    TableProbe {
+        table: "mapi_ics_conflicts",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO mapi_ics_conflicts (tenant_id, mailbox_id, stream_id, item_key, conflict_kind, base_key, floor_key, generation) VALUES (900001, 920001, '91000100-0000-4000-8000-000000000027', 'item1', 'edit_vs_delete', repeat('a',17)::bytea, repeat('a',17)::bytea, 1)",
+        where_a: "tenant_id = 900001 AND mailbox_id = 920001 AND item_key = 'item1'",
+        update_set: "conflict_kind = 'stale_change_key'",
+        insert_a_sql: "INSERT INTO mapi_ics_conflicts (tenant_id, mailbox_id, stream_id, item_key, conflict_kind, base_key, floor_key, generation) VALUES (900001, 920001, '91000100-0000-4000-8000-000000000027', 'item2', 'edit_vs_delete', repeat('a',17)::bytea, repeat('a',17)::bytea, 1)",
+    },
+    TableProbe {
         table: "mailbox_address_claims",
         class: ManifestClass::MailboxScoped,
         guc_mode: GucMode::MailboxOnly,
@@ -1705,6 +1723,15 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO devices (id, user_id, fingerprint) VALUES (939400, 910001, 'fp-rls-ins')",
     },
     TableProbe {
+        table: "eas_device_partnerships",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::BothRequired,
+        seed_sql: "INSERT INTO devices (id, user_id, fingerprint) VALUES (939427, 910001, 'fp-rls-eas'); INSERT INTO eas_device_partnerships (tenant_id, mailbox_id, user_id, device_id) VALUES (900001, 920001, 910001, 930400)",
+        where_a: "tenant_id = 900001 AND user_id = 910001 AND device_id = 930400",
+        update_set: "grant_generation = 2",
+        insert_a_sql: "INSERT INTO eas_device_partnerships (tenant_id, mailbox_id, user_id, device_id) VALUES (900001, 920001, 910001, 939427)",
+    },
+    TableProbe {
         table: "device_enroll_events",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::UserOnly,
@@ -2523,6 +2550,11 @@ const ON_CONFLICT_PROBES: &[OnConflictProbe] = &[
 
 async fn set_scope(app: &Client, user: Option<i64>, mailbox: Option<i64>) {
     app.batch_execute("BEGIN").await.expect("BEGIN");
+    // A and B are different accounts in the same domain. Isolate tenant
+    // mismatch separately while holding both owner settings fixed.
+    app.batch_execute("SELECT set_config('app.current_tenant_id', '900001', true)")
+        .await
+        .expect("set tenant GUC");
     if let Some(u) = user {
         app.execute(
             "SELECT set_config('app.current_user_id', $1, true)",
@@ -3453,6 +3485,38 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     "[{}] (USER_A, MAILBOX_A) must see Tenant A row",
                     probe.table
                 );
+                if matches!(
+                    probe.table,
+                    "mapi_ics_watermarks" | "mapi_ics_conflicts" | "eas_device_partnerships"
+                ) {
+                    let ctx = "Exchange owner";
+                    assert_update_denied(app, probe, ctx).await;
+                    assert_delete_denied(app, probe, ctx).await;
+                    assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, ctx).await;
+                    let writable: bool = app
+                        .query_one(
+                            "SELECT has_table_privilege(current_user, $1::text, 'INSERT,UPDATE,DELETE,TRUNCATE')",
+                            &[&probe.table],
+                        )
+                        .await
+                        .expect("inspect Exchange grants")
+                        .get(0);
+                    assert!(!writable, "{} must be read-only", probe.table);
+                    for tenant in ["900002", ""] {
+                        app.execute(
+                            "SELECT set_config('app.current_tenant_id', $1, true)",
+                            &[&tenant],
+                        )
+                        .await
+                        .expect("change only tenant GUC");
+                        assert_eq!(
+                            select_count_in_tx(app, probe.table, probe.where_a).await,
+                            0,
+                            "{} exposed with foreign or missing tenant",
+                            probe.table
+                        );
+                    }
+                }
                 if probe.table == "mailbox_proxy_addresses" {
                     let ctx = "proxy address owner";
                     assert_update_denied(app, probe, ctx).await;

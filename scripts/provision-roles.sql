@@ -628,6 +628,13 @@ BEGIN
     REVOKE ALL ON SEQUENCE public.mailbox_proxy_addresses_id_seq FROM PUBLIC, setjoin_app;
     GRANT SELECT ON TABLE public.mailbox_proxy_addresses TO setjoin_app;
   END IF;
+  IF to_regclass('public.mapi_ics_watermarks') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.mapi_ics_watermarks, public.mapi_ics_conflicts,
+      public.eas_device_partnerships FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.mapi_ics_watermarks, public.mapi_ics_conflicts,
+      public.eas_device_partnerships TO setjoin_app;
+    REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean) FROM PUBLIC, setjoin_app;
+  END IF;
   IF to_regclass('public.rule_applications') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
     REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;
