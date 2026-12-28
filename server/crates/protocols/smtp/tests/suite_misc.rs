@@ -48,6 +48,8 @@ mod submission;
 mod transport;
 #[path = "transport_dns.rs"]
 mod transport_dns;
+#[path = "ex13_17_coexistence_pg_e2e.rs"]
+mod ex13_17_coexistence_pg_e2e;
 #[path = "coexistence_relay_e2e.rs"]
 mod coexistence_relay_e2e;
 
