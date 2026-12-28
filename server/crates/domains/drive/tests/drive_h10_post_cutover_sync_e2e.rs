@@ -75,11 +75,7 @@ async fn issue_owner() -> UserPrincipal {
     let tenant: i64 = row.get(1);
     let issued = runtime
         .tx_factory()
-        .mint_capability_user(
-            ActorId::new(actor).unwrap(),
-            row.get(2),
-            "",
-        )
+        .mint_capability_user(ActorId::new(actor).unwrap(), row.get(2), "")
         .await;
 
     // Release the committed fixture even if principal issuance failed.
