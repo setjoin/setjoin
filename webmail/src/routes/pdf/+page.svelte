@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import Icon from '$lib/components/Icon.svelte';
 	import PdfSetPageRail from '$lib/components/pdf/PdfSetPageRail.svelte';
@@ -48,8 +49,34 @@
 		userId: $user?.userId, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision
 	}, data?.pdf));
 
+	const currentRevision = $derived(viewer.kind === 'document' ? data?.pdf?.version.copySha256 ?? '' : '');
+	const pendingCopies = new SvelteSet<string>();
+	const savingCopy = $derived(pendingCopies.has(currentRevision));
+	let failedRevision = $state<string>();
+	const saveFailed = $derived({
+		en: 'Could not save the copy. Try again.',
+		zh: '无法保存副本，请重试。',
+		de: 'Die Kopie konnte nicht gespeichert werden. Versuchen Sie es erneut.'
+	}[$locale]);
+
+	async function commitCopy(revision: string) {
+		if (!revision || revision !== currentRevision || pendingCopies.has(revision) ||
+			viewer.kind !== 'document' || typeof viewer.requests.commitCopy !== 'function') return;
+		// Both buttons can fire before the disabled state reaches the DOM.
+		pendingCopies.add(revision);
+		failedRevision = undefined;
+		try {
+			await viewer.requests.commitCopy();
+		} catch {
+			if (revision === currentRevision) failedRevision = revision;
+		} finally {
+			pendingCopies.delete(revision);
+		}
+	}
+
 	function request(action: PdfAction) {
 		if (viewer.kind !== 'document') return;
+		if (action === 'commitCopy') return void commitCopy(currentRevision);
 		const handler = viewer.requests[action];
 		if (typeof handler === 'function') handler();
 	}
@@ -66,10 +93,7 @@
 	}
 
 	function saveRedactedCopy(revision: string) {
-		if (phaseAEnabled && data?.pdf?.version.copySha256 === revision &&
-			viewer.kind === 'document' && typeof viewer.requests.commitCopy === 'function') {
-			return viewer.requests.commitCopy();
-		}
+		if (phaseAEnabled) return commitCopy(revision);
 	}
 
 	const previewUnavailable = $derived({
@@ -170,10 +194,14 @@
 					{/if}
 					<div class="actions">
 						{#each actions as action (action)}
-							<Button variant="secondary" disabled={typeof viewer.requests[action] !== 'function'}
+							<Button variant="secondary"
+								disabled={typeof viewer.requests[action] !== 'function' || (action === 'commitCopy' && savingCopy)}
 								onclick={() => request(action)}>{copy[action]}</Button>
 						{/each}
 					</div>
+					{#if failedRevision === currentRevision && typeof viewer.requests.commitCopy === 'function'}
+						{@render notice(saveFailed)}
+					{/if}
 					{#if phaseAEnabled || wasmEnabled}
 						<div class="pdf-tools">
 							{#if phaseAEnabled}
@@ -181,11 +209,15 @@
 									<PdfEnvelopeStatus featureEnabled={phaseAEnabled}
 										evidence={data.pdf.envelopeEvidence} />
 								{/if}
-								<PdfRedactionAuditGate
-									currentRevision={data.pdf.version.copySha256 ?? ''}
-									audit={saveAudit(data.pdf.version)}
-									onSave={saveRedactedCopy}
-								/>
+								<fieldset disabled={savingCopy} aria-label={copy.commitCopy}>
+									{#key currentRevision}
+										<PdfRedactionAuditGate
+											{currentRevision}
+											audit={saveAudit(data.pdf.version)}
+											onSave={saveRedactedCopy}
+										/>
+									{/key}
+								</fieldset>
 							{/if}
 							{#if wasmEnabled && viewport}
 								<PdfWasmViewport {...viewport} enabled={wasmEnabled} />
@@ -292,6 +324,13 @@
 	.checks { margin-block: var(--space-3); }
 	.checks h2 { font-size: var(--text-lg); }
 	.actions { margin-top: var(--space-4); }
+
+	.pdf-tools fieldset {
+		min-inline-size: 0;
+		margin: 0;
+		padding: 0;
+		border: 0;
+	}
 
 	.pdf-tools {
 		display: flex;
