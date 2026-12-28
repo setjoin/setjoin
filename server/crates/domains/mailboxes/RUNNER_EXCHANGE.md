@@ -19,8 +19,8 @@ On initial IMAP import, exact system flag atoms `\Seen` and `\Flagged`
 Other flags never request deletion or change the folder. The raw message
 determines the version. Replaying an operation or observing the same version
 in the same folder leaves existing local flags and tag counts intact. This
-does not synchronize later state changes. Microsoft connectors keep their
-existing defaults. See the [rollback cases](../../../../sql/tests/migration_source_identity.pg).
+does not synchronize later state changes. See the
+[rollback cases](../../../../sql/tests/migration_source_identity.pg).
 
 - `POST /admin/migration/start` and `POST /admin/migration/test-connection`
   require a single JSON object of at most 1 MiB with exact, unique field names.
@@ -36,8 +36,10 @@ existing defaults. See the [rollback cases](../../../../sql/tests/migration_sour
   jobs use user subscribers.
 - [MICROSOFT.md](MICROSOFT.md) covers EWS, Graph, consent and auxiliary imports.
 - `DELETE /admin/migration/jobs/{id}` cancels an active in-process job before
-  deleting the row (#212, #229, #317). Controls return `404 job not found` for a
-  missing job. A control that cannot act on the current state returns `409`.
+  deleting the row (#212, #229, #317). The worker delete statement preserves
+  every row with an `ewsFenceV2` progress key, including malformed checkpoints
+  and completed rollbacks. A protected delete and a missing job both return
+  `404 job not found`. A control that cannot act on the current state returns `409`.
   Cancel also accepts `pending` and `paused` rows via `migration_orchestrate`.
   Retry refuses terminal jobs. Each new job belongs to its target user. The
   organization-wide `mail.pipeline` grant authorizes the
@@ -155,3 +157,37 @@ access independently before calling `EstateFacts::plan_for`. It uses
 `permission_migrator` and `sent_copy_policy` for an offline proposal only.
 No grants are applied. Check the [PowerShell fixtures](../../../../scripts/exchange-assessment/Collect-SetjoinExchangeEstateProperties.test.ps1)
 in a fresh session and the `exchange_estate_facts::tests` unit tests.
+
+## EWS cutover (#1563, #1564, Stage B)
+
+Use a completed EWS job with a verified source binding and an enabled
+owner mailbox. The worker locks the mailbox and job, checks the prior
+checkpoint against its stored scope, epoch and digest, and refuses to
+supersede an active cutover even during target freeze. A successor cannot
+lower either epoch. After rollback it must supply a strictly higher authority
+epoch. Freezing the source increments the fence epoch.
+
+The owner grant path rejects `SharedMailbox` with `SharedMailboxUnsupported`.
+V025 defaults both Sent-copy flags to true. Provision the target settings
+to match the reviewed manifest before freeze. `SentCopyMismatch` reports
+the required Send As and Send On Behalf values. The worker checks both
+before and after grants, at resume and at both signing steps. It cannot
+change those policies through the owner grant reducer.
+
+`Start::Resume` restores the freeze from an independently retained version.
+Replay trusted receipts locally through Freeze for the same batch and folder
+inventory, compare each engine checkpoint with the protected record, then
+replay any committed final pages before live polling. Supply each matching
+cursor through `ExchangeIo::cursor`. Missing records block resume. The job
+progress JSON contains no provider cursors or page history.
+
+Each poll checks the frozen job in short worker transactions before and
+after synchronous I/O. The adapter must check the same version atomically
+with its own writes. On `CommittedPageRecheck` retain the acknowledged
+progress and reconcile the fence before continuing. Never retry that page
+as uncommitted.
+
+The v3 evidence digest orders messages by delivery ID, attachments by
+digest and size, and meetings by exact UID and original slot. It covers
+end instants and timezones. Regenerate unsigned evidence and collect fresh
+signatures for pending cutovers. Existing published fences stay protected.

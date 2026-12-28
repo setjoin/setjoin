@@ -173,7 +173,7 @@
 		width: var(--badge-dot-size);
 		height: var(--badge-dot-size);
 		border-radius: var(--radius-full);
-		background: currentColor;
+		background: currentcolor;
 	}
 	.clean { color: var(--success-fg); }
 	.danger { color: var(--danger-fg); }
@@ -201,9 +201,11 @@
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
+
 	@media (pointer: coarse), (max-width: 767px) {
 		button { min-height: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		article, button { border-color: ButtonBorder; }
 		button:disabled { color: GrayText; border-color: GrayText; }

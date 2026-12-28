@@ -3,7 +3,7 @@ import { tick } from 'svelte';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from '$app/state';
-import { getNodesMeta, type DriveNodeMeta } from '$lib/drive/api';
+import { getNodesMeta, listVersions, type DriveNodeMeta } from '$lib/drive/api';
 import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { sessionResolved } from '$lib/stores/session';
 import {
@@ -12,19 +12,21 @@ import {
 } from '$lib/office/nativeOfficeApi';
 import { downloadBlob } from '$lib/utils/downloadBlob';
 import Excel, { parseActiveTab } from './+page.svelte';
+import { compatibility, overwriteBlock } from '../compatibility';
+import { driveVersion, officeZip } from '../compatibility.fixtures';
 
 vi.mock('$app/state', async () => {
 	const { SvelteURL } = await import('svelte/reactivity');
 	return { page: { url: new SvelteURL('https://example.test/office/excel') } };
 });
-vi.mock('$lib/drive/api', () => ({ getNodesMeta: vi.fn() }));
+vi.mock('$lib/drive/api', () => ({ getNodesMeta: vi.fn(), listVersions: vi.fn() }));
 vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob: vi.fn() }));
 vi.mock('$lib/offline/mailLogin', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/offline/mailLogin')>(), mailLoginSignal: vi.fn()
 }));
 vi.mock('$lib/stores/auth', async () => {
 	const { readable } = await import('svelte/store');
-	return { user: readable({ userId: 1 }), authIdentity: () => 'user:1' };
+	return { user: readable({ userId: 1, accountType: 'member' }), authIdentity: () => 'user:1' };
 });
 vi.mock('$lib/stores/session', async () => {
 	const { derived, readable, writable } = await import('svelte/store');
@@ -43,6 +45,27 @@ vi.mock('$lib/office/nativeOfficeApi', async importOriginal => ({
 // shared strings and inline strings. No synthetic sheet data in API responses.
 function fixture(name: string) {
 	return readFileSync('../server/crates/spreadsheet/tests/fixtures/' + name + '.xlsx').toString('base64');
+}
+
+function printWorkbook(extra = '', parts: Record<string, string> = {}) {
+	const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+	const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+	const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+	return officeZip({
+		'[Content_Types].xml': `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+			<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+			<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+		</Types>`,
+		'_rels/.rels': `<Relationships xmlns="${pkg}"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+		'xl/workbook.xml': `<workbook xmlns="${main}" xmlns:r="${rel}">
+			<sheets><sheet name="Grid" sheetId="1" r:id="r1"/></sheets>
+			<definedNames><definedName name="_xlnm.Print_Area" localSheetId="0" hidden="1">Grid!$A$1</definedName></definedNames>
+			<calcPr calcMode="manual"/>
+		</workbook>`,
+		'xl/_rels/workbook.xml.rels': `<Relationships xmlns="${pkg}"><Relationship Id="r1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+		'xl/worksheets/sheet1.xml': `<worksheet xmlns="${main}"><sheetData><row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row></sheetData>${extra}</worksheet>`,
+		...parts
+	});
 }
 
 const meta: DriveNodeMeta = {
@@ -64,6 +87,7 @@ beforeEach(() => {
 	login = new AbortController();
 	vi.mocked(mailLoginSignal).mockReturnValue(login.signal);
 	vi.mocked(getNodesMeta).mockResolvedValue([meta]);
+	vi.mocked(listVersions).mockResolvedValue([driveVersion(23)]);
 	vi.mocked(openOfficeDocument).mockResolvedValue(opened);
 	vi.mocked(exportOfficePdf).mockResolvedValue(pdf);
 });
@@ -77,6 +101,127 @@ async function show() {
 }
 
 describe('/office/excel', () => {
+	it.each(['en', 'zh', 'de'] as const)('only clears the overwrite warning for a verified base in %s', locale => {
+		const copy = compatibility[locale];
+		expect(overwriteBlock(locale, 'clear', null)).toBeNull();
+		expect(overwriteBlock(locale, 'unknown', null)).toContain(copy.blocked);
+		expect(overwriteBlock(locale, 'clear', 'unreadable')).toContain(copy.blocked);
+		const combined = overwriteBlock(locale, 'protected', 'unsupported');
+		expect(combined).toContain(copy.protected);
+		expect(combined).toContain(copy.unsupported);
+		expect(combined).toContain(copy.blocked);
+	});
+
+	it('warns about a sheet-local print area and cached results without offering another mode', async () => {
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
+		const { container } = await show();
+		expect(screen.getByText('MS Compatibility')).toBeVisible();
+		expect(screen.getByText(/may ignore the saved print area/)).toBeVisible();
+		expect(screen.getByText(/Formula results may be out of date/)).toBeVisible();
+		expect(screen.getByText('Calculation · manual')).toBeVisible();
+		expect(button('Refresh')).toBeEnabled();
+		expect(container).not.toHaveTextContent(/macro|\bVBA\b|native mode|full fidelity/i);
+		expect(screen.queryByRole('switch')).toBeNull();
+		expect(screen.queryByRole('button', { name: /mode|compatibility|overwrite/i })).toBeNull();
+	});
+
+	it('reports a completed recalculation even when the engine returns the same bytes', async () => {
+		vi.mocked(recalculateWorkbook).mockResolvedValue(opened);
+		await show();
+		expect(screen.getByText(/Check the print area/)).toBeVisible();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByText(/Recalculation completed/)).toBeVisible();
+		expect(button('Save new version')).toBeDisabled();
+	});
+
+	it.each(['deleteProtected', 'legalHoldActive', 'wormActive', 'effectiveDeleteProtected'] as const)(
+		'blocks changes when %s is set on the pinned version', async flag => {
+			vi.mocked(listVersions).mockResolvedValue([driveVersion(24), driveVersion(23, { [flag]: true })]);
+			await show();
+			expect(listVersions).toHaveBeenCalledWith(7);
+			expect(screen.getByText(/Delete-Protected Version/)).toBeVisible();
+			expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
+			expect(button('Save new version')).toBeDisabled();
+			expect(saveOfficeVersion).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each([
+		{ versions: [] },
+		{ versions: [driveVersion(22)] },
+		{ versions: [driveVersion(23), driveVersion(23)] },
+		{ versions: [driveVersion(23, { effectiveDeleteProtected: undefined })] }
+	])('keeps the preview read-only for ambiguous protection %#', async ({ versions }) => {
+		vi.mocked(listVersions).mockResolvedValue(versions);
+		await show();
+		expect(screen.getByText(/Version protection is unknown/)).toBeVisible();
+		expect(button('Save new version')).toBeDisabled();
+		expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
+	});
+
+	it('rechecks retention after recalculation and refuses a newly protected base', async () => {
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		await screen.findByText(/may ignore the saved print area/);
+		expect(screen.getByText(/Formula results may be out of date/)).toBeVisible();
+		expect(button('Save new version')).toBeEnabled();
+		vi.mocked(listVersions).mockResolvedValue([driveVersion(23, { deleteProtected: true })]);
+		await fireEvent.click(button('Save new version'));
+		expect(await screen.findByText(/Delete-Protected Version/)).toBeVisible();
+		expect(screen.getByText(/cannot overwrite the original/)).toBeVisible();
+		expect(button('Save new version')).toBeDisabled();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('drops a late protection result after logout without dispatching a save', async () => {
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: printWorkbook() });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		await screen.findByText(/may ignore the saved print area/);
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof listVersions>>>();
+		vi.mocked(listVersions).mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Save new version'));
+		expect(listVersions).toHaveBeenCalledTimes(2);
+		login.abort();
+		pending.resolve([driveVersion(23)]);
+		expect(await screen.findByRole('alert')).toHaveTextContent('permission');
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('refuses an embedded object without displaying its payload', async () => {
+		const contentBase64 = printWorkbook('', { 'xl/embeddings/object.bin': 'private payload' });
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64 });
+		const { container } = await show();
+		expect(screen.getByText(/unsupported objects/)).toBeVisible();
+		expect(container).not.toHaveTextContent('private payload');
+		expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
+		expect(button('Save new version')).toBeDisabled();
+	});
+
+	it('does not save unsupported objects introduced by recalculation', async () => {
+		const contentBase64 = printWorkbook('<oleObjects><oleObject/></oleObjects>');
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByText(/unsupported objects/)).toBeVisible();
+		expect(button('Save new version')).toBeDisabled();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
+	it('rejects parseable XML with a bad ZIP checksum after recalculation', async () => {
+		const bytes = Buffer.from(printWorkbook(), 'base64');
+		bytes[bytes.indexOf('Grid!$A$1') + 8] = '2'.charCodeAt(0);
+		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64: bytes.toString('base64') });
+		await show();
+		await fireEvent.click(button('Refresh'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load');
+		expect(screen.getByRole('alert')).toHaveTextContent(/damaged or unsupported/);
+		expect(screen.queryByRole('grid')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
+
 	it('defaults to the first tab when the workbook view or attribute is missing', () => {
 		expect(parseActiveTab(undefined, 2)).toBe(0);
 		expect(parseActiveTab(null, 2)).toBe(0);
@@ -185,6 +330,7 @@ describe('/office/excel', () => {
 	});
 
 	it('saves only recalculated XLSX bytes against the original pin and adopts the receipt', async () => {
+		vi.mocked(listVersions).mockResolvedValue([driveVersion(23), driveVersion(24, { wormActive: true })]);
 		const contentBase64 = fixture('openpyxl_workbook');
 		vi.mocked(recalculateWorkbook).mockResolvedValue({ ...pin, contentBase64 });
 		vi.mocked(saveOfficeVersion).mockResolvedValue({
@@ -193,15 +339,18 @@ describe('/office/excel', () => {
 		await show();
 		await fireEvent.click(button('Refresh'));
 		expect(await screen.findByRole('grid', { name: 'Data Set' })).toBeVisible();
+		expect(screen.getByText(/Formula results may be out of date/)).toBeVisible();
 		await fireEvent.click(screen.getByRole('tab', { name: "Lookup's" }));
 		const signal = vi.mocked(openOfficeDocument).mock.calls[0][1];
 		expect(recalculateWorkbook).toHaveBeenCalledWith(pin, signal);
 		expect(button('Print')).toBeDisabled();
 		await fireEvent.click(button('Save new version'));
+		expect(await screen.findByText('24', { selector: 'code' })).toBeVisible();
+		expect(screen.getByText(/Delete-Protected Version/)).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
 		expect(saveOfficeVersion).toHaveBeenCalledWith({
 			nodeId: 7, family: 'xlsx', baseVersionId: 23, versionToken: 'v23', contentBase64
 		}, signal);
-		expect(await screen.findByText('24', { selector: 'code' })).toBeVisible();
 		expect(screen.getByRole('grid', { name: 'Data Set' })).toBeVisible();
 		expect(screen.getByRole('textbox', { name: 'Formula' })).toHaveValue('Amount');
 		expect(button('Save new version')).toBeDisabled();

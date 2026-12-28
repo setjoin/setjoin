@@ -5,23 +5,38 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import PdfSetPageRail from '$lib/components/pdf/PdfSetPageRail.svelte';
 	import PdfSetToolbar from '$lib/components/pdf/PdfSetToolbar.svelte';
-	import { ListSkeleton } from '$lib/components/ui';
+	import { Badge, Button, ListSkeleton } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { visibleSuiteApps } from '$lib/nav/suiteApps';
 	import { pdfLabels } from '$lib/pdf/labels';
 	import { applyCommand, createHistory } from '$lib/pdf/operations';
 	import type { PdfCommand, PdfPageRef } from '$lib/pdf/types';
-	import { user } from '$lib/stores/auth';
-	import { firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
+	import { authGeneration, user } from '$lib/stores/auth';
+	import { discoveryRevision, firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
+	import { pageLabels, pdfPageState, type PdfAction, type PdfPageContext } from './pdfPage';
+
+	let { data }: { data?: { pdf?: PdfPageContext } } = $props();
+	const copy = $derived(pageLabels[$locale]);
+	const actions: PdfAction[] = ['exportCopy', 'commitCopy', 'overwrite', 'deleteVersion'];
 
 	// PDF is not yet in the shell's AppId list. Require an explicit member grant.
 	const guest = $derived($user?.accountType === 'guest' || $jmapSession?.isGuest === true);
-	const enabled = $derived(!guest && $user && $jmapSession && $jmapSession.username === $user.email &&
+	const hasAppGrant = $derived($sessionResolved && !guest && $user?.email && $jmapSession &&
+		$jmapSession.username === $user.email &&
 		visibleSuiteApps($jmapSession.effectiveCapabilities?.apps).some(app => app.id === 'pdf'));
+	const viewer = $derived(pdfPageState(hasAppGrant ? $jmapSession?.effectiveCapabilities?.features : undefined, {
+		userId: $user?.userId, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision
+	}, data?.pdf));
+
+	function request(action: PdfAction) {
+		if (viewer.kind !== 'document') return;
+		const handler = viewer.requests[action];
+		if (typeof handler === 'function') handler();
+	}
 
 	$effect(() => {
 		// The parent layout already redirects authenticated guest accounts.
-		if ($user && $user.accountType !== 'guest' && $sessionResolved && !enabled) {
+		if ($user && $user.accountType !== 'guest' && $sessionResolved && !hasAppGrant) {
 			void goto(guest ? '/apps' : $firstEnabledApp, { replaceState: true });
 		}
 	});
@@ -37,13 +52,70 @@
 	const labels = $derived(pdfLabels[$locale]);
 
 	function run(command: PdfCommand, target = index) {
+		if (!hasAppGrant || data?.pdf) return;
 		selectedId = history.present[target].id;
 		history = applyCommand(history, command, target);
 	}
 </script>
 
-{#if enabled}
+{#if !$sessionResolved}
+	<h1 class="sr-only">PdfSet</h1>
+	<ListSkeleton rows={4} />
+{:else if hasAppGrant}
 	<div class="pdf-set">
+		{#if data?.pdf}
+			<section class="summary">
+				<h1>PdfSet / <span lang="zh">版集</span></h1>
+				{#if viewer.kind === 'document'}
+					<div class="checks" role="status">
+						<h2>{copy.summary}</h2>
+						{#if viewer.readOnly}<Badge dot variant="info" label={copy.readOnly} />{/if}
+						{#if viewer.protectedVersion}
+							<Badge dot variant="warning" label={copy.protectedVersion} />
+						{/if}
+						{#if viewer.signed}
+							<Badge dot variant="info" label={copy.signed} />
+							<span>{viewer.envelopeVerified ? copy.verifiedEnvelope : copy.unknownEnvelope}</span>
+						{/if}
+					</div>
+					<div class="checks" role="status" data-redaction-status={viewer.redaction}>
+						<span>{labels.verification}</span>
+						<Badge dot label={labels[viewer.redaction]}
+							variant={viewer.redaction === 'verified_zero_text' ? 'success'
+								: viewer.redaction === 'rejected_faux_overlay' ? 'danger' : 'warning'} />
+					</div>
+					{#if viewer.redaction !== 'verified_zero_text' && !viewer.readOnly}
+						<p>
+							<Icon name="ShieldAlert" size={18} strokeWidth={1.75} aria-hidden="true" />
+							{copy.blocked}
+						</p>
+					{/if}
+					<div class="actions">
+						{#each actions as action (action)}
+							<Button variant="secondary" disabled={typeof viewer.requests[action] !== 'function'}
+								onclick={() => request(action)}>{copy[action]}</Button>
+						{/each}
+					</div>
+				{:else}
+					{@render notice(copy[viewer.kind])}
+				{/if}
+			</section>
+		{:else}
+			{@render notice(viewer.kind === 'disabled' ? copy.disabled : copy.empty)}
+			{@render samples()}
+		{/if}
+	</div>
+{/if}
+
+{#snippet notice(message: string)}
+	<div class="notice" aria-live="polite">
+		<Icon name="ShieldAlert" size={18} strokeWidth={1.75} aria-hidden="true" />
+		{message}
+	</div>
+{/snippet}
+
+{#snippet samples()}
+	<div class="samples">
 		<PdfSetToolbar {history} {index} onCommand={run} />
 		<div class="workspace">
 			<PdfSetPageRail
@@ -76,14 +148,16 @@
 			</section>
 		</div>
 	</div>
-{:else if !$sessionResolved}
-	<ListSkeleton rows={4} />
-{/if}
+{/snippet}
 
 <style>
-	.pdf-set {
+	.pdf-set, .samples {
 		display: flex;
 		flex-direction: column;
+		flex: 1;
+	}
+
+	.pdf-set {
 		min-height: 100%;
 		background: var(--surface-page);
 		color: var(--text-primary);
@@ -96,6 +170,34 @@
 	}
 
 	.summary { padding: var(--space-6); }
+
+	h1 {
+		font-size: var(--text-xl);
+		margin: 0 0 var(--space-4);
+	}
+
+	.notice, .checks, .actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		font-size: var(--text-sm);
+	}
+
+	.notice {
+		padding: var(--space-4);
+		background: var(--warning-bg);
+		color: var(--warning-fg);
+		border-bottom: 1px solid var(--border-default);
+	}
+
+	.checks { margin-block: var(--space-3); }
+	.checks h2 { font-size: var(--text-lg); }
+	.actions { margin-top: var(--space-4); }
+
+	@media (forced-colors: active) {
+		.notice { border: 1px solid CanvasText; }
+	}
 
 	h2 {
 		display: flex;

@@ -303,10 +303,9 @@ function delegatedRights(accounts: unknown, id: string): DelegatedRights | undef
 		if (rights.has(right)) return;
 		rights.add(right);
 	}
-	const full = rights.has('full_access');
 	return Object.freeze({
-		mutate: full && ownField(account, 'isReadOnly') === false,
-		submit: (full || rights.has('send_as') || rights.has('send_on_behalf')) &&
+		mutate: rights.has('full_access') && ownField(account, 'isReadOnly') === false,
+		submit: (rights.has('send_as') || rights.has('send_on_behalf')) &&
 			capabilityObject(ownField(caps, SUBMISSION))
 	});
 }

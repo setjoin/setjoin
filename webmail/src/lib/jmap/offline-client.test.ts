@@ -15,7 +15,7 @@ const delegatedOwner = { v: 2, origin: 'https://mail.test', userId: 17, mailboxI
 // Match the paired discovery emitted by the server. The real grant parser
 // has its own tests in personalSession.test.ts. These fixtures let the
 // dispatcher see different initial and fresh grants for the same account.
-function discovery(primary = '71', grants = ['full_access']): JmapSession {
+function discovery(primary = '71', grants = ['full_access', 'send_as']): JmapSession {
 	const name = 'member' + primary + '@mail.test';
 	return {
 		apiUrl: 'https://mail.test/jmap', username: name, state: 'fixture',
@@ -27,7 +27,7 @@ function discovery(primary = '71', grants = ['full_access']): JmapSession {
 				name: 'shared@mail.test', isPersonal: false, isReadOnly: !grants.includes('full_access'),
 				accountCapabilities: {
 					[mail]: {}, [vendor]: { delegateGrants: grants },
-					...(grants.some(g => ['full_access', 'send_as', 'send_on_behalf'].includes(g)) ? { [submission]: {} } : {}),
+					...(grants.some(g => g === 'send_as' || g === 'send_on_behalf') ? { [submission]: {} } : {}),
 				},
 			},
 		},
@@ -79,7 +79,7 @@ vi.mock('$lib/offline/personalSession', async () => {
 			const caps = account.accountCapabilities;
 			const rights = (caps[vendor] as { delegateGrants?: unknown } | undefined)?.delegateGrants;
 			if (!caps[mail] || !Array.isArray(rights)) return false;
-			return send ? !!caps[submission] && rights.some(g => ['full_access', 'send_as', 'send_on_behalf'].includes(g))
+			return send ? !!caps[submission] && rights.some(g => g === 'send_as' || g === 'send_on_behalf')
 				: !account.isReadOnly && rights.includes('full_access');
 		}),
 		notifyIssueChange: vi.fn(),
@@ -875,6 +875,26 @@ describe('personal offline mutations', () => {
 		expect(db._actionQueue).toEqual([]);
 	});
 
+	it('queues and replays edits but refuses submission with full_access alone', async () => {
+		const paired = discovery('71', ['full_access']);
+		const allows = vi.mocked(lifecycle.allowsDelegatedMail);
+		const check = allows.getMockImplementation()!;
+		allows.mockImplementation((lease, id, send, fresh) => check(lease, id, send, fresh ?? paired));
+		await expect(offline.emailSubmissionSet({ send: { emailId: '601' } }, target)).rejects.toThrow();
+		expect(db._actionQueue).toEqual([]);
+		const edit = { '601': { subject: 'Shared draft' } };
+		await expect(offline.emailSet(null, edit, null, target)).resolves.toMatchObject({ kind: 'queued' });
+		expect(db._actionQueue).toHaveLength(1);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.loadSession).mockResolvedValue(paired);
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: target, updated: { '601': null } });
+		await offline.replayPendingActions();
+		expect(allows).toHaveBeenCalledWith(owner, target, false, paired);
+		expect(online.emailSet).toHaveBeenCalledExactlyOnceWith(null, edit, null, target, expect.any(Function));
+		expect(online.emailSubmissionSet).not.toHaveBeenCalled();
+		expect(db._actionQueue).toEqual([]);
+	});
+
 	it.each(['send_as', 'send_on_behalf'])('a read-only %s grant permits submission but no edit at enqueue or replay', async grant => {
 		const paired = discovery('71', [grant]);
 		const allows = vi.mocked(lifecycle.allowsDelegatedMail);
@@ -902,7 +922,7 @@ describe('personal offline mutations', () => {
 			await offline.emailSubmissionSet({ send: { emailId: '612' } }, target);
 			const [edit, send] = db._actionQueue;
 			await offline.emailSet(null, null, ['613']);
-			const fresh = discovery('71', mode === 'read' || mode === 'send_as' ? [mode] : ['full_access']);
+			const fresh = discovery('71', mode === 'read' || mode === 'send_as' ? [mode] : undefined);
 			if (mode === 'removed') delete fresh.accounts[target];
 			if (mode === 'malformed') fresh.accounts[target].accountCapabilities[vendor] = { delegateGrants: 'full_access' };
 			if (mode === 'missing submission capability') delete fresh.accounts[target].accountCapabilities[submission];

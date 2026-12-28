@@ -12,6 +12,9 @@ retired mail ingestion paths stay unregistered on the admin adapter.
 
 The [IMAP connector](src/migration_runner/imap.rs) supplies per-message read
 and flagged state for [initial imports](../domains/mailboxes/RUNNER_EXCHANGE.md).
+The [EWS cutover adapter](src/migration_runner/ews_cutover.rs) verifies the
+[Stage B freeze, restart and sign-off contract](../domains/mailboxes/RUNNER_EXCHANGE.md#ews-cutover-1563-1564-stage-b)
+against a completed job and independently measured inventories.
 
 [ARCH-048 Journey 7](tests/exchange_ga_journey_7_e2e.rs) (#1531, refs #1526)
 drives the migration engine and write fence with an in-memory mailbox and
@@ -25,6 +28,90 @@ multipart reader verifies the boundary and reads the whole body before
 field selection. Apply the existing caps of 10 MiB for user CSV, 50 MiB
 for mailbox import, 64 MiB for migration, 2 MiB for recipient certificates
 and 5 MiB for personal certificates. Keep field selection in each adapter.
+
+## PST import batches (EX13-21 Stage B, #1569)
+
+[PST import](src/pst_import.rs) exposes a library entry point. Each batch
+requires a direct signed admin, live `users.create` and mailbox reach.
+The actor and mailbox domains must match the manifest tenant. Reach uses
+the proof's enforced domain or zero for an unrestricted admin, preserving
+the global grant check for ownerless shared mailboxes. Supply a fresh
+[decoded inventory](../domains/mailboxes/src/pst_import_manifest.rs) with
+independently measured archive identity on every call.
+
+Provision `Checkpoint::initial` once per tenant, mailbox and job. Protect the
+original SHA-256, BadItemLimit (default zero) and latest checkpoint head in
+trusted storage. Limit checkpoints to 16 MiB at provisioning, restore and
+save. Reject empty items and items over 50 MiB before decoding. Bound
+decoder output by the declared size and verify its length and digest
+before delivery. Size errors stop the batch without consuming BadItemLimit.
+
+Every backend call receives the batch's `AdminPermissionProof`. Serialize
+writers, recheck live authority on mutation, deduplicate delivery by scoped
+content digest and compare the head on save. The batch requests each digest
+once and rejects repeated receipts. Return the lowest committed message ID
+per digest, including deliveries whose reply was lost. Never recreate a
+missing job on resume.
+
+Dry-run is the default. It previews up to 50 pending keys without delivery
+or checkpoint writes. Apply records confirmed deliveries, duplicate receipts
+and corrupt keys with reasons. The first excess corrupt item is recorded
+and stops the job, including on replay. The caller supplies decoding and
+durable storage. No HTTP route or runner is enabled.
+
+## Sidecar administration (#1536 Stage B)
+
+[SidecarAdminRoute](src/sidecar_admin.rs) is unmounted and defaults OFF.
+While OFF it claims no requests or sessions. Direct calls return 404.
+When enabled, it matches every positive canonical domain ID with or without
+the `/api` prefix. Each control instance serves one configured domain.
+Check signed administrator status, live `apps.manage` and domain reach
+before reporting query or JSON errors. A global grant cannot widen an
+enforced domain restriction. Object-confined grants alone are insufficient.
+Permission and scope denials return 403 and attempt a `console.denied`
+audit with the unprefixed path. Responses carry `X-Request-ID`.
+
+GET `/admin/domains/{domain}/sidecars` returns a JSON array of all 20 entries
+in catalog order. Appending `/{app}` returns one object with `app_id`, `repo`,
+`license`, `tier`, `server_eligible`, `forbidden_dep_classes`,
+`qualification_status`, `state`, `digest` and `revision`. Tiers are
+`core_office_engine`, `third_party_sidecar` and `operator_desktop_only`.
+Reads report `unqualified` unless the saved digest still matches approved
+inventory and passes Stage A validation. A failed recheck leaves the saved
+state intact. Desktop-only `boxcraft` always reads as disabled and ineligible.
+PUT on its item path returns 422 even for a disable request.
+
+PUT on an item rejects repeated Host, Origin, Referer or Sec-Fetch-Site
+headers and applies the shared CSRF check before console admission (403).
+Supply a nonblank `X-Audit-Reason` when the `apps` area requires one.
+If the header is absent or blank, the [platform helper](../domains/platform/src/lib.rs)
+checks the policy through the host's admin worker pool. Omitting a required
+reason triggers a best-effort `sensitive_action.reason_missing` audit and
+HTTP 400 `reason_required`. If the policy read fails, the helper allows
+the write without a reason. The change event omits the reason text.
+
+PUT accepts a closed JSON object of at most 1 KiB with `expected_revision`,
+`state` and optional `digest`. Each server app starts `disabled` at revision
+zero. For `shadow`, `canary` or `enabled`, supply `sha256:` and 64 lowercase
+hex digits matching the host-approved image or binary. The host verifies
+bytes and provides the independent release pin and inventory for
+[Stage A validation](../domains/office/DOX.md#sidecar-admin-policy-1536-stage-a-refs-1526).
+Disabling clears the digest and remains possible after release withdrawal.
+
+A successful PUT increments the app revision and queues one
+`sidecar.qualification_changed` event with actor, domain, catalog ID,
+previous and new state, revision and digest. Revision conflicts return 409.
+A full or closed audit channel returns 503 without changing state. The
+host drains the channel. State and revisions live only in memory and reset
+on restart. This adapter neither launches engines nor changes runtime flags.
+
+The route tests cover matching and CSRF without a database. The
+`sidecar_admin_http` conformance case uses signed sessions and a disposable
+database to check live grants, denial audits, catalog reads and PUT effects.
+
+Tracked follow-up #1536 P2-1 — once `Cargo.toml` unlocks, add the
+`setjoin-office` dependency and replace both cross-crate `#[path]` includes
+and the crate-root catalog import with Office exports.
 
 ## Approval routes
 

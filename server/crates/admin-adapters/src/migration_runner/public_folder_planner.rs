@@ -282,8 +282,8 @@ fn resolve_acl<'a>(
                 _ => Grant::MailboxRead(user),
             });
         } else if !rights.eq_ignore_ascii_case("None") {
-            // Author, Editor, Owner and custom rights cannot be rounded
-            // up to full_access (which can also convey Send As).
+            // Mapping Author, Editor, Owner or custom folder rights to
+            // full_access would extend them to the entire mailbox.
             review(Some(entry), UnsupportedRights);
         }
     }

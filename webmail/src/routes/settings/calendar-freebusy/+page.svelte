@@ -8,6 +8,7 @@
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
+	import FreeBusyPreview from './FreeBusyPreview.svelte';
 
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
@@ -49,6 +50,7 @@
 		{:else if view !== 'denied'}
 			{#key view}
 				<CalendarFreeBusyPolicyPanel policy={null} />
+				<FreeBusyPreview />
 				<a href="/settings">{t('settings.title')}</a>
 			{/key}
 		{/if}

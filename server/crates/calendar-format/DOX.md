@@ -5,6 +5,9 @@ duplicate METHOD, requires exact VEVENT markers and takes the first event.
 `split_and_parse` validates the complete byte slice as UTF-8 before splitting
 components. Invalid text returns no events and one error. For valid text it
 retains independent parse results and counts errors by component.
+The public `unfold` helper supplies the logical lines used by `parse_objects`
+and strict EWS validation. It joins space and tab continuations before
+property checks.
 
 TZID parsing searches the directory named by `ZONEINFO` first, then the system
 zoneinfo roots. Supply a TZif directory on hosts without system data. Missing

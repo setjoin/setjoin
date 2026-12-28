@@ -1,14 +1,15 @@
 import type { Action } from './migrationChoices';
 import { filesProblem, isTerminal, legalActions, sourceList } from './migrationChoices';
 import type { LatestReceipt } from './latestReceipt';
-import { controlReceipt, postNewJob, readReceipt, uploadFiles } from './receiptApi';
+import { controlReceipt, postNewJob, readReceipt as readLatest, uploadFiles } from './receiptApi';
+import { canResume, type ReviewOwner } from './migrationStatus';
 export type TrackerStep = 'reading' | 'setup' | 'job' | 'blocked';
 export type JobReceipt = Exclude<LatestReceipt, { status: 'none' }>;
 export interface ReceiptTrackerCallbacks { onDenied: () => void; onClearInputs: () => void; }
 export interface ReceiptTracker {
   readonly step: TrackerStep; readonly job: JobReceipt | null; readonly notice: string;
   readonly uploadIssue: boolean; readonly createdId: string; readonly busy: boolean; readonly stale: boolean;
-  attach: () => void; detach: () => void; check: () => Promise<void>;
+  attach: (owner?: ReviewOwner) => void; detach: () => void; check: () => Promise<void>;
   start: (body: Record<string, unknown>, ics: File | null, vcf: File | null, valid: () => boolean) => Promise<void>;
   control: (action: Action) => Promise<void>; another: () => Promise<void>;
 }
@@ -50,10 +51,16 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	let attached = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let request: AbortController | undefined;
+	let reviewOwner: ReviewOwner | undefined;
+
+	function readReceipt(signal: AbortSignal) {
+		return readLatest(signal, reviewOwner);
+	}
 
 	function detach() {
 		const clear = attached;
 		attached = false;
+		reviewOwner = undefined;
 		clearTimeout(timer);
 		request?.abort();
 		request = undefined;
@@ -160,8 +167,9 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 		});
 	}
 
-	function attach() {
+	function attach(owner?: ReviewOwner) {
 		detach();
+		reviewOwner = owner;
 		attached = true;
 		void check();
 	}
@@ -214,11 +222,13 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	async function control(action: Action) {
 		const base = job;
 		if (step !== 'job' || !base || stale || !legalActions(base.status).includes(action)) return;
+		if (action === 'resume' && !canResume(base)) return;
 		await exclusive(async (signal) => {
 			const before = await readReceipt(signal);
 			if (signal.aborted) return;
 			if (before.status === 'none') { block(N.missing); return; }
-			if (before.id !== base.id || !legalActions(before.status).includes(action)) {
+			if (before.id !== base.id || !legalActions(before.status).includes(action)
+				|| (action === 'resume' && !canResume(before, base))) {
 				block(N.review);
 				return;
 			}

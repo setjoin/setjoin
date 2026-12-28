@@ -272,7 +272,7 @@ impl Providers {
             }
             ("start", source, Scheduled | CalendarConflict) if source.starts_with("ews-") => {
                 let request = |op| soap(op, "", "source@example.test");
-                expected.extend(std::iter::repeat_n(request("GetFolder"), 7));
+                expected.push(request("FindFolder"));
                 for _ in 0..if label == "ews-contacts-only" || outcome == CalendarConflict {
                     2
                 } else {

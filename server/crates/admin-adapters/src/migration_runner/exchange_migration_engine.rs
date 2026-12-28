@@ -4,6 +4,8 @@
 //! sync phase. The caller owns authorization, durable receipts, write fences,
 //! PST writing, DNS changes and rollback actions. Use a fresh batch for a
 //! full resync. Only aggregate receipts and typed errors are loggable.
+//! For a durable cutover hand the engine to [super::ews_cutover] at Freeze.
+//! An in-memory StepReceipt alone never authorizes a target write.
 #![forbid(unsafe_code)]
 
 use super::cutover_orchestrator::{
@@ -200,6 +202,37 @@ impl<'a> ExchangeMigrationEngine<'a> {
 
     pub fn current(&self) -> StepKey {
         self.cutover.current()
+    }
+
+    pub(super) fn matches_scope(&self, scope: setjoin_mailboxes::write_fence::FenceScope) -> bool {
+        i64::try_from(self.current().batch_id) == Ok(scope.run_id)
+            && self.tenant == scope.tenant_id.to_string()
+            && self.mailbox == scope.mailbox_id.to_string()
+    }
+
+    /// Bind the exact final pages before either owner signs. Refuse a
+    /// partially committed inventory even when its matching subset is equal.
+    pub(super) fn final_digest(&self, verified: [u8; 32]) -> Result<[u8; 32], EngineError> {
+        use sha2::{Digest, Sha256};
+        if !matches!(self.current().phase, Phase::FinalSync | Phase::Cutover)
+            || self.totals.quarantined != 0
+        {
+            return Err(EngineError::SyncIncomplete);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"setjoin.exchange.final-pages/v2\0");
+        hash.update(verified);
+        for folder in self.folders.values() {
+            if folder.state != FolderState::Closed || folder.pending.is_some() {
+                return Err(EngineError::SyncIncomplete);
+            }
+            let checkpoint = folder
+                .checkpoint
+                .as_ref()
+                .ok_or(EngineError::SyncIncomplete)?;
+            hash.update(Sha256::digest(checkpoint.encode()));
+        }
+        Ok(hash.finalize().into())
     }
 
     pub fn export_plan(&self) -> &ExportPlan {
@@ -1147,6 +1180,10 @@ mod tests {
             Err(EngineError::CommitUnconfirmed)
         );
         assert_eq!(peer.saved[FOLDER], "secret-state-3");
+        assert_eq!(
+            engine.final_digest([1; 32]),
+            Err(EngineError::SyncIncomplete)
+        );
         assert_eq!(engine.checkpoint(FOLDER).unwrap().progress().sequence, 2);
         assert_eq!(
             engine.apply(final_sync, AdvanceTo(Cutover)),
@@ -1159,6 +1196,8 @@ mod tests {
             Ok(SyncStatus::Committed { last: true, .. })
         ));
         let committed = advance(&mut engine, Cutover);
+        assert!(engine.final_digest([1; 32]).is_ok());
+        assert_ne!(engine.final_digest([1; 32]), engine.final_digest([2; 32]));
         let checkpoint = engine.checkpoint(FOLDER).unwrap().encode();
         assert_eq!(engine.checkpoint(FOLDER).unwrap().progress().sequence, 3);
 
