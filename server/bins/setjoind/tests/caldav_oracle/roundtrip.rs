@@ -32,6 +32,12 @@ async fn visible_move_requires_explicit_cancellation() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
+async fn malformed_series_replacements_leave_the_resource_and_effects_intact(
+) -> Result<(), BoxError> {
+    super::run("roundtrip", "moved-invalid", None).await
+}
+
+#[tokio::test]
 async fn existing_and_new_exdates_commit_together() -> Result<(), BoxError> {
     super::run("roundtrip", "mixed", None).await
 }
@@ -284,7 +290,20 @@ pub(super) async fn drive(driver: &Driver<'_>, label: &str) -> Result<(), BoxErr
                     &fresh.replace(EXDATE, ""),
                     Put::Rejected(409),
                 )
-                .await
+                .await?;
+            if label == "task-rdate" {
+                // A detached cancellation can preserve an existing exclusion
+                // without manufacturing a due date or a hidden live move.
+                let cancel = fresh.replace(EXDATE, "").replace(
+                    "END:VCALENDAR",
+                    "BEGIN:VTODO\r\nUID:roundtrip\r\nRECURRENCE-ID:20261202T090000Z\r\n\
+                     STATUS:CANCELLED\r\nEND:VTODO\r\nEND:VCALENDAR",
+                );
+                driver
+                    .put_master(user, Some(&etag), &cancel, Put::Unchanged)
+                    .await?;
+            }
+            Ok(())
         }
         "moved-task" | "moved-rdate" => {
             if body.contains("RECURRENCE-ID") || body.contains("SUMMARY:Moved") {
@@ -303,6 +322,44 @@ pub(super) async fn drive(driver: &Driver<'_>, label: &str) -> Result<(), BoxErr
             driver
                 .put_master(user, tag, &converted, Put::Rejected(409))
                 .await
+        }
+        "moved-invalid" => {
+            let slot = "RECURRENCE-ID:20261202T090000Z";
+            if !body.contains(slot) {
+                return Err("missing original detached slot".into());
+            }
+            let append = |fields: &str| {
+                body.replace(
+                    "END:VCALENDAR",
+                    &format!(
+                        "BEGIN:VEVENT\r\nUID:roundtrip\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR"
+                    ),
+                )
+            };
+            // Each attempt uses the same valid precondition. A failed parse
+            // cannot rotate the tag, erase a move or publish a notification.
+            for invalid in [
+                body.replace(slot, "RECURRENCE-ID:bad"),
+                body.replace(slot, &format!("{slot}\r\n{slot}")),
+                body.replace(EXDATE, "EXDATE:20261202T090000Z,bad\r\n"),
+                body.replace(
+                    slot,
+                    &format!("{slot}\r\nATTENDEE;ROLE=UNKNOWN:mailto:room@example.test"),
+                ),
+                body.replace(
+                    RULE,
+                    &format!(
+                        "{RULE}ATTENDEE;ROLE=CHAIR;role=OPT-PARTICIPANT:mailto:a@example.test\r\n"
+                    ),
+                ),
+                append("DTSTART:20261201T090000Z\r\nDURATION:PT1H"),
+                append("RECURRENCE-ID:20261202T100000+0100\r\nSTATUS:CANCELLED"),
+            ] {
+                driver
+                    .put_master(user, tag, &invalid, Put::Rejected(400))
+                    .await?;
+            }
+            driver.put_master(user, tag, &body, Put::Unchanged).await
         }
         "moved-event" => {
             if !body.contains("RECURRENCE-ID:20261202T090000Z") || !body.contains("SUMMARY:Moved") {

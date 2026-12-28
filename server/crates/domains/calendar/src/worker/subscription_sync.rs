@@ -352,8 +352,8 @@ fn parse_feed(body: &[u8]) -> Result<Vec<ics::Event>, FetchError> {
         }
         let mut line = std::borrow::Cow::Borrowed(raw);
         while let Some(continuation) = lines.next_if(|line| line.starts_with([' ', '\t'])) {
-            line.to_mut()
-                .push_str(continuation.trim_start_matches([' ', '\t']));
+            // Match ics::unfold. Only the first ASCII byte marks the fold.
+            line.to_mut().push_str(&continuation[1..]);
         }
         let (head, value) = line.split_once(':').ok_or_else(invalid)?;
         let name = head.split(';').next().ok_or_else(invalid)?;
@@ -463,6 +463,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subscription_unfolds_one_marker_and_checks_roles_before_projection() {
+        let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\n\
+            DTSTART:20260701T090000Z\r\nSUMMARY:Team\r\n  meeting\r\n\
+            ATTENDEE:mailto:guest@example.test\r\n\
+            ATTENDEE;ROLE=NON-\r\n\tPARTICIPANT:mailto:room@example.test\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let events = parse_feed(body.as_bytes()).map_err(|e| e.text()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Team meeting");
+        assert_eq!(events[0].attendees[0]["role"], "required");
+        assert_eq!(events[0].attendees[1]["role"], "resource");
+        let json = ics::events_to_json(&events);
+        assert!(!json.contains("attendees") && !json.contains("@example.test"));
+        for bad in [
+            body.replace("VERSION:2.0", "VERSION:2.\r\n  0"),
+            body.replace("\tPARTICIPANT", "\t PARTICIPANT"),
+            body.replace("ATTENDEE:", "ATTENDEE;ROLE=ORGANIZER:"),
+        ] {
+            assert!(parse_feed(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn only_complete_snapshots_can_replace_a_calendar() {
         let wrap =
             |body: &str| format!("\u{feff}BEGIN:VCALENDAR\nVERSION:2.0\n{body}END:VCALENDAR\n");
@@ -474,6 +497,7 @@ mod tests {
             "BEGIN:VEVENT\nUID:one\nEND:VEVENT\nBEGIN:VEVENT\nSUMMARY:no uid\nEND:VEVENT\n",
             "BEGIN:VEVENT\nUID:one\nRRULE:FREQ=DAILY\nEXDATE:20260701T090000Z,\n broken\nEND:VEVENT\n",
             "BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20260701T090000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:one\nRDATE:20260701T090000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20260701T090000Z\nSTATUS:CANCELLED\nEND:VEVENT\n",
             "DTSTART:20260701T090000Z\n",
             "BEGIN:VEEVENT\nUID:typo\nEND:VEEVENT\n",
             "END:VCALENDAR\nBEGIN:VCALENDAR\n",

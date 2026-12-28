@@ -155,16 +155,14 @@ impl Call<'_> {
         let id = new_id(new, 9942700)?;
         let tag = etag(new)?;
         let stamp = self.window.stamp(&new["created_at"])?;
-        let recurring = matches!(
-            self.label,
-            "recurring" | "recurrence-invalid" | "recurrence-parameters"
-        );
+        let recurring = matches!(self.label, "recurring" | "recurrence-parameters");
         let todo = matches!(self.label, "todo" | "todo-date");
         let mut event = json!({
-            "id":id,"calendar_id":CAL,"uid":uid,"title":title,"component_type":"VEVENT",
+            "id":id,"calendar_id":CAL,"uid":uid,"title":title,"component_type":if todo {"VTODO"} else {"VEVENT"},
             "description":"","location":"","url":null,"start_at":"2100-01-02T10:00:00+00:00",
             "end_at":"2100-01-02T11:00:00+00:00","all_day":self.label=="todo-date","timezone":"UTC",
-            "priority":null,"percent_complete":null,"completed_at":null,"due_at":null,
+            "priority":null,"percent_complete":null,"completed_at":null,
+            "due_at":(self.label=="todo-date").then_some("2100-01-03T00:00:00+00:00"),
             "rrule":if recurring{"FREQ=DAILY;COUNT=3"}else{""},"rdate":null,"exdate":null,"recurrence_id":null,
             "status":if todo{"needs-action"}else{"confirmed"},"transp":"OPAQUE","is_meeting":false,"meeting_url":null,
             "organizer_email":null,"organizer_name":null,"sequence":0,"valarm":null,"jmap_state":1,
@@ -173,13 +171,37 @@ impl Call<'_> {
         });
         self.changed(state, delta, id, "event_created")?;
         if self.label == "attendees" {
-            let attendee = row(&self.after["attendees"], "event_id", &json!(id))?;
-            items(&mut state["attendees"])?.push(
-                json!({"event_id":id,"id":new_id(attendee,0)?,"name":"Guest",
-                "email":"guest@example.test","role":"required","status":"accepted","rsvp":true}),
-            );
+            // The create reducer resolves the authenticated primary identity.
+            let mailbox = row(&state["mailboxes"], "id", &json!(self.a.mailbox))?;
+            event["is_meeting"] = json!(true);
+            event["organizer_email"] = mailbox["email"].clone();
+            event["organizer_name"] = json!("cal4-owner");
+            let mut previous = 0;
+            for (email, name, role, status, rsvp) in [
+                ("guest@example.test", "Guest", "required", "accepted", true),
+                (
+                    "member@example.test",
+                    "Team Member",
+                    "required",
+                    "needs-action",
+                    true,
+                ),
+                (
+                    "room@example.test",
+                    "Room",
+                    "resource",
+                    "needs-action",
+                    false,
+                ),
+            ] {
+                let attendee = row(&self.after["attendees"], "email", &json!(email))?;
+                previous = new_id(attendee, previous)?;
+                items(&mut state["attendees"])?
+                    .push(json!({"event_id":id,"id":previous,"name":name,
+                       "email":email,"role":role,"status":status,"rsvp":rsvp}));
+            }
         }
-        if matches!(self.label, "recurring" | "recurrence-parameters") {
+        if recurring {
             let instant = "2100-01-03T10:00:00+00:00";
             let patch = row(
                 &self.after["events"],

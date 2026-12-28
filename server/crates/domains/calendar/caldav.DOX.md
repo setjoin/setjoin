@@ -52,8 +52,12 @@ language. The tests send the complete oversized bodies.
 PUT accepts the advertised VEVENT and VTODO components. A VJOURNAL or other
 parsed, unsupported component returns 403 with the DAV
 `supported-calendar-component` precondition before any reducer call.
-Recurrence parsing rejects comma RECURRENCE-ID and takes the first VALUE/TZID
-parameter. A date-only VTODO uses the all-day projection.
+The [shared parser](../../calendar-format/DOX.md) accepts one master with
+RRULE or RDATE when exceptions are present. PUT returns 400 for ambiguous
+masters, repeated or malformed RECURRENCE-ID, duplicate original instants
+after offset conversion, incomplete date lists or invalid attendee roles.
+It takes the first VALUE/TZID parameter. A missing ROLE means required and
+NON-PARTICIPANT means resource. A date-only VTODO uses the all-day projection.
 
 PUT and DELETE use the canonical `jmap_calendar_event_set_*` reducers.
 The publication statement checks collection ownership. The transaction uses
@@ -78,8 +82,9 @@ time and preserves task priority, progress and completion time.
 An uncertain COMMIT returns 503 without an operation ID.
 
 An unchanged EXDATE without a detached row survives the master update
-without an occurrence call. This preserves cancellations even for tasks
-without a duration. A new exclusion needs a positive occurrence interval.
+without an occurrence call. A detached cancellation for the same slot
+also preserves it on an RDATE-only task without a duration.
+A new exclusion needs a positive occurrence interval.
 A moved occurrence requires its detached component on PUT. A bare EXDATE
 cannot cancel it. Send the original RECURRENCE-ID with `STATUS:CANCELLED`
 to cancel a visible move. PUT returns 409 if a stored or incoming move

@@ -115,6 +115,15 @@ fn route(path: &str, port: u16) -> Reply {
         "/bad-exdate" => validators(reply(200, wrap(
             "BEGIN:VEVENT\r\nUID:bad\r\nDTSTART:20400101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEXDATE:20400102T090000Z,broken\r\nEND:VEVENT\r\n",
         ))),
+        "/bad-role" => validators(reply(200, wrap(concat!(
+            "BEGIN:VEVENT\r\nUID:valid\r\nSUMMARY:Must not replace snapshot\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:bad\r\nATTENDEE;ROLE=REQ-\r\n  PARTICIPANT:mailto:guest@example.test\r\nEND:VEVENT\r\n"
+        )))),
+        "/bad-slot" => validators(reply(200, wrap(concat!(
+            "BEGIN:VEVENT\r\nUID:series\r\nDTSTART:20400101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20400102T090000Z\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20400102T100000+0100\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n"
+        )))),
         "/orphan" => validators(reply(200, wrap(
             "BEGIN:VEVENT\r\nUID:absent\r\nRECURRENCE-ID:20400102T090000Z\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n",
         ))),
@@ -543,7 +552,7 @@ fn check_calendar(events: &Events) {
             location,
         );
         if name == "utc" {
-            assert_eq!(e.description, "line one\nline two; witha folded part\\");
+            assert_eq!(e.description, "line one\nline two; with a folded part\\");
             assert_eq!(e.rule.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO"));
         } else {
             assert!(e.description.is_empty());
@@ -686,11 +695,11 @@ async fn check_sync(
             ));
             match path {
                 "/invalid-utf8" | "/garbage" | "/truncated" | "/incomplete-event"
-                | "/bad-exdate" | "/orphan" | "/wrapped-garbage" => {
+                | "/bad-exdate" | "/bad-slot" | "/orphan" | "/wrapped-garbage" => {
                     ("error", Some("no events could be parsed (1 errors)"))
                 }
                 "/allbad" => ("error", Some("no events could be parsed (2 errors)")),
-                "/partial" => (
+                "/partial" | "/bad-role" => (
                     "error",
                     Some("incomplete calendar — previous snapshot kept"),
                 ),
@@ -970,6 +979,8 @@ async fn subscription_empty_calendar_clears_only_with_a_complete_valid_feed() ->
         "truncated",
         "incomplete-event",
         "bad-exdate",
+        "bad-role",
+        "bad-slot",
         "wrapped-garbage",
         "orphan",
         "partial",

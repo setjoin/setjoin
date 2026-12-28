@@ -20,8 +20,12 @@ operation-ID generation fails, before starting a command.
 A subscription refresh replaces the last imported snapshot only for a complete
 UTF-8 calendar with balanced component boundaries and a complete parse. A valid
 empty calendar clears previous events. A partial parse, missing exception,
-malformed exclusion, HTML response or truncated component leaves the previous
-events and HTTP validators intact and records a failed attempt.
+malformed exclusion, invalid attendee role, HTML response or truncated
+component leaves the previous events and HTTP validators intact and records
+a failed attempt. The structural checks and [shared calendar parser](../../calendar-format/DOX.md)
+consume one continuation space or tab. Webcal requires an RRULE for
+detached occurrences because subscription storage cannot represent an
+RDATE-only series with overrides.
 
 The worker resolves the subscription, URL, owner, calendar and mailbox before
 fetching. Each claim advances the subscription's `updated_at` timestamp. The

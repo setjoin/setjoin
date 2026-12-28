@@ -169,6 +169,7 @@ impl Call<'_> {
                 );
                 xml(reply, 403, &refusal)
             }
+            ("put", "recurrence-invalid") => empty(reply, 400, &[]),
             ("put", "bad-path") => empty(reply, 409, &[]),
             ("put", "uid-mismatch") => empty(reply, 403, &[]),
             ("put", "if-none" | "if-match" | "if-match-create") | ("delete", "if-match") => {

@@ -1,9 +1,26 @@
 # Shared calendar format (#526)
 The shared parser serves iCalendar imports, subscription feeds, migration JSON,
 SMTP iTIP and CalDAV. Gateway `ics` re-exports the API.
-The public `unfold` helper supplies the logical lines used by `parse_objects`
-and strict EWS validation. It joins space and tab continuations before
-property checks.
+The public `unfold` helper supplies logical lines to the calendar parsers
+and strict EWS validation. One space or tab marks a continuation. Further
+whitespace belongs to the value, including whitespace-only continuations.
+
+`parse_component` accepts one import component, including an individual
+detached occurrence. `parse_objects` returns the components of one CalDAV
+resource in wire order. It requires one master and a matching UID for each
+unique original instant. A master with detached components needs RRULE or
+RDATE. An exception cannot define its own recurrence. The
+[CalDAV writer](../domains/calendar/caldav.DOX.md#caldav-http-slice-426)
+checks component types and rejects moves that GET would hide.
+
+Each component needs one nonempty UID without control characters.
+RECURRENCE-ID takes one complete instant and cannot repeat. Malformed
+EXDATE or RDATE members reject the component. Recurrence parameters use
+the first VALUE and TZID. Missing ROLE, REQ-PARTICIPANT and CHAIR map to
+required, OPT-PARTICIPANT to optional and NON-PARTICIPANT to resource.
+The stored required, optional and resource names are also accepted.
+Duplicate, empty and unknown roles reject the component. No role grants
+organizer authority.
 
 `parse_itip` requires one supported METHOD, skips VTIMEZONE blocks and
 validates every VEVENT using exact component markers. A single event can
@@ -23,8 +40,9 @@ and iTIP require exactly one valid instant per RECURRENCE-ID. They reject
 commas in the value and the `ZERO_UNIX` sentinel (0001-01-01T00:00:00Z).
 
 Feed parsing and multi-event REQUESTs group VEVENTs by UID. Each recurring
-UID has one RRULE master. Its `Event.detached` holds exceptions sorted by
-original recurrence instant. A feed master with no exceptions has
+UID has one RRULE master. A plain duplicate UID is allowed in a feed only
+when none of its components is recurring. The master's `Event.detached` holds
+exceptions sorted by original recurrence instant. A feed master with no exceptions has
 `Some(Vec::new())` so a refresh can clear old overrides. Single-event iTIP,
 `parse_component` and `parse_objects` leave `detached` unset.
 `events_to_json` emits one row per assembled master with `exdates` and

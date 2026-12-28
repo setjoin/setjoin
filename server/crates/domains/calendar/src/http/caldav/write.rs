@@ -212,17 +212,13 @@ fn parse_objects(text: &str) -> Result<Vec<Event>, &'static str> {
     setjoin_calendar_format::parse_objects(&input)
 }
 
-// The shared feed parser tolerates malformed dates, ignores TRANSP and
+// The shared feed parser tolerates malformed start/end dates, ignores TRANSP and
 // DURATION, and retains only the last RDATE line. Check the corresponding
 // unfolded properties per component, excluding nested alarms.
 fn prepare(text: &str, objects: &mut [Event]) -> Option<()> {
     let lines = setjoin_calendar_format::unfold(text);
     let mut lines = lines.iter().map(|s| s.trim());
-    let mut detached = BTreeSet::new();
     for event in objects {
-        if event.recurrence_id.is_some_and(|id| !detached.insert(id)) {
-            return None;
-        }
         let begin = format!("BEGIN:{}", event.component);
         let end = format!("END:{}", event.component);
         lines.find(|line| line.eq_ignore_ascii_case(&begin))?;
@@ -320,13 +316,6 @@ fn prepare(text: &str, objects: &mut [Event]) -> Option<()> {
             event.migration.insert("due_at".into(), json!(due));
         }
         prepare_rdates(event, &rdates)?;
-        for attendee in &mut event.attendees {
-            if attendee["role"] == "" {
-                attendee["role"] = json!("required");
-            } else if attendee["role"] == "non-participant" {
-                attendee["role"] = json!("resource");
-            }
-        }
     }
     Some(())
 }
@@ -1376,6 +1365,42 @@ mod tests {
         assert_eq!(
             occurrence_patches(event, &events)[&event.exdates[0]].patch(),
             json!({"excluded": true})
+        );
+    }
+
+    #[test]
+    fn rdate_limit_applies_to_the_complete_resource() {
+        let dates = (0..MAX_RDATES - 1)
+            .map(|s| format!("20261202T{:02}{:02}{:02}Z", s / 3600, s / 60 % 60, s % 60))
+            .collect::<Vec<_>>()
+            .join(",");
+        let fields = format!("DTSTART:20261201T090000Z\nRDATE:{dates}\nRDATE:20261203T090000Z");
+        let event = appointment(&fields).unwrap();
+        assert_eq!(event["rdate"].as_array().unwrap().len(), MAX_RDATES);
+        assert!(appointment(&format!("{fields},20261204T090000Z")).is_none());
+    }
+
+    #[test]
+    fn rdate_only_event_accepts_cancellation_but_cannot_hide_a_move() {
+        let body = "BEGIN:VEVENT\nUID:one\nDTSTART:20261201T090000Z\nDURATION:PT1H\n\
+            RDATE:20261202T090000Z\nEND:VEVENT\n\
+            BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20261202T090000Z\nSTATUS:CANCELLED\nEND:VEVENT";
+        let events = prepared(body).unwrap();
+        let cancel = occurrence_patches(&events[0], &events);
+        let before = Exceptions::default();
+        assert_eq!(cancel.len(), 1);
+        assert!(matches!(cancel.values().next(), Some(Occurrence::Cancel)));
+        assert_eq!(before.validate(None, &events[0], &cancel), Ok(()));
+
+        let moved = prepared(&body.replace(
+            "STATUS:CANCELLED",
+            "DTSTART:20261202T110000Z\nDURATION:PT1H",
+        ))
+        .unwrap();
+        let patches = occurrence_patches(&moved[0], &moved);
+        assert_eq!(
+            before.validate(None, &moved[0], &patches),
+            Err(WriteError::Incomplete)
         );
     }
 
