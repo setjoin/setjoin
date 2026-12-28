@@ -455,6 +455,160 @@ async fn mailbox_principal() -> MailboxPrincipal {
     .unwrap()
 }
 
+#[tokio::test]
+async fn exchange_service_wiring_gates_store_sync_and_offline_directory_plans() {
+    use setjoin_boot::gated_services_boot::{Bindings, Flags};
+    use setjoin_http_adapters::mapi_nspi_oab_admission::{
+        Admission, Binding, DirectoryPlan, Error, Nspi, OabFallback, StoreAccess, StoreScope,
+        Stream, Watermark,
+    };
+    use setjoin_http_adapters::oab_manifest_adapter::Publication;
+    use setjoin_http_wire::mapi_ics_sync_state::{SyncScope, SyncState};
+    use setjoin_http_wire::mapi_nspi::DirectoryPrincipal;
+    use setjoin_http_wire::oab_binpatch::Scope;
+    use setjoind::exchange_service_wiring::{ExchangeServiceWiring, HostBindings};
+    use sha2::{Digest, Sha256};
+
+    let prepare = |selection| {
+        ExchangeServiceWiring::prepare(
+            Flags {
+                exchange_protocols: Some(selection),
+                allow_qualification_oab: Some("1"),
+                ..Default::default()
+            },
+            Bindings {
+                http_enabled: true,
+                request_pool_configured: true,
+                tls_key_bound: true,
+                ..Default::default()
+            },
+            HostBindings {
+                https_ready: true,
+                auth_authority: true,
+                production_backend: true,
+                policy_gate: true,
+            },
+        )
+        .unwrap()
+    };
+    let online = prepare("mapi_http");
+    let offline = prepare("oab");
+    let both = prepare("mapi_http,oab");
+    let principal = mailbox_principal().await;
+    let store = StoreScope {
+        tenant_id: 7,
+        company_id: 8,
+        mailbox: principal.mailbox(),
+    };
+    let scope = Scope {
+        tenant_id: store.tenant_id,
+        abp_id: 9,
+    };
+    let bound = Binding::new(&principal, store, [1; 16], scope.abp_id).unwrap();
+    let live = Binding::new(&principal, store, [1; 16], scope.abp_id).unwrap();
+    let current = Admission {
+        bound: &bound,
+        live: Some(&live),
+    };
+    let revoked = Admission {
+        bound: &bound,
+        live: None,
+    };
+    let state = SyncState::new(
+        SyncScope {
+            tenant_id: store.tenant_id,
+            mailbox_id: store.mailbox.get(),
+            folder_id: 10,
+        },
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let floor = Watermark {
+        stream: Stream {
+            store,
+            actor: principal.actor(),
+            folder_id: 10,
+            configuration_id: 11,
+        },
+        state: &state,
+    };
+    let saved = state.checkpoint().unwrap();
+    let grant = DirectoryPrincipal::Active(scope);
+    for (wiring, admission) in [(&offline, &current), (&both, &revoked)] {
+        assert_eq!(
+            wiring.admit_store(admission, store, StoreAccess::Read),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            wiring.admit_ics(admission, floor, &saved, floor, false),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            wiring.admit_directory(admission, store, grant, Nspi::Available),
+            Err(Error::Denied)
+        );
+    }
+    assert_eq!(
+        online.admit_store(&current, store, StoreAccess::Read),
+        Ok(())
+    );
+    assert_eq!(
+        online.admit_ics(&current, floor, &saved, floor, false),
+        Ok(None)
+    );
+    assert_eq!(
+        online.admit_ics(&current, floor, &[], floor, false),
+        Err(Error::ResetRequired)
+    );
+    assert_eq!(
+        online.admit_directory(&current, store, grant, Nspi::Available),
+        Ok(DirectoryPlan::Nspi)
+    );
+    assert_eq!(
+        both.admit_directory(&current, store, grant, Nspi::Denied),
+        Err(Error::Denied)
+    );
+
+    let xml = br#"<OAB><OAL id="team" dn="/o=Team" name="Team">
+        <Full seq="1" ver="32" size="64" uncompressedsize="16"
+        SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">Team.lzx</Full>
+        </OAL></OAB>"#;
+    let publication = Publication {
+        scope,
+        sha256: Sha256::digest(xml).into(),
+    };
+    let fallback = OabFallback {
+        owner: store,
+        grant,
+        publication: &publication,
+        xml,
+        cache: None,
+        now: std::time::UNIX_EPOCH,
+        diffs_until: None,
+    };
+    for wiring in [&online, &offline] {
+        assert_eq!(
+            wiring.admit_directory(&current, store, grant, Nspi::Unavailable(&fallback)),
+            Err(Error::Denied)
+        );
+    }
+    assert_eq!(
+        both.admit_directory(&current, store, grant, Nspi::Unavailable(&fallback)),
+        Ok(DirectoryPlan::Full)
+    );
+    assert_eq!(
+        both.admit_directory(
+            &current,
+            store,
+            DirectoryPrincipal::Revoked,
+            Nspi::Unavailable(&fallback)
+        ),
+        Err(Error::Denied)
+    );
+}
+
 struct Provider {
     token: String,
     principal: MailboxPrincipal,
