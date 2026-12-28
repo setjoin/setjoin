@@ -17,6 +17,21 @@ const completedIcs = {
 } as const;
 
 const calendarImported = /imported\s+8\b/i;
+const reviewScope = { owner_id: 71, mailbox_id: 'a1', job_id: '42', authorized: true, same_tenant: true };
+const checkpoint = { watermark: 27, resumable: true, finished: false, errors: 0, skipped: 0 };
+const manifest = 'a3'.repeat(32);
+function pausedPst(fields: Record<string, unknown>) {
+	return {
+		projection: 'latest', id: '42', status: 'paused', sources: ['pst'],
+		progress: {
+			review: {
+				...reviewScope, checkpoint,
+				pst: { source_manifest_sha256: manifest, total: 12, imported: 7, corrupt: 1, skipped: 2, ...fields }
+			}
+		}
+	};
+}
+
 function httpJson(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -63,10 +78,77 @@ describe('migration latest receipt', () => {
 		expect(category).toBeVisible();
 		expect(category).toHaveTextContent(calendarImported);
 		expect(category).toHaveTextContent(/skipped\s+2\b/i);
+		expect(screen.getByRole('heading', { name: /review required/i })).toBeVisible();
+		expect(screen.queryByText('Migration completed')).toBeNull();
 		expect(screen.queryByRole('heading', { name: 'Mail' })).toBeNull();
 		expect(screen.queryByText(/mail imported/i)).toBeNull();
 		expect(screen.queryByText(/ics\.imported/i)).toBeNull();
 		expect(screen.queryByLabelText('IMAP server')).toBeNull();
+	});
+
+	it('shows independent source and target grants and keeps unresolved checkpoints under review', async () => {
+		const grants = { full_access: true, send_as: false, send_on_behalf: true };
+		fetchMock.mockResolvedValueOnce(httpJson({
+			...completedIcs, sources: ['ews'],
+			progress: { review: {
+				...reviewScope,
+				delegates: [{ mailbox_id: '24', delegate_id: '9', source: grants, target: grants }],
+				recurring: { total: 5, preserved: 4 },
+				checkpoint: { ...checkpoint, finished: true, resumable: false, errors: 1 }
+			} }
+		}));
+		await mountPage();
+		expect(await screen.findByText(/preserved without escalation/i)).toBeVisible();
+		expect(screen.getByRole('row', { name: 'FullAccess Granted Granted' })).toBeVisible();
+		expect(screen.getByRole('row', { name: 'Send As None None' })).toBeVisible();
+		expect(screen.getByRole('row', { name: 'Send on Behalf Granted Granted' })).toBeVisible();
+		expect(screen.getByText(/some series UIDs.*4 \/ 5/i)).toBeVisible();
+		expect(screen.getByText('Saved watermark').nextElementSibling).toHaveTextContent('27');
+		expect(screen.getByText('Errors').nextElementSibling).toHaveTextContent('1');
+		expect(screen.queryByText('Migration completed')).toBeNull();
+	});
+
+	it('disables PST resume until corrupt items are acknowledged and hides details on revoked access', async () => {
+		fetchMock.mockResolvedValueOnce(httpJson(pausedPst({})));
+		fetchMock.mockResolvedValueOnce(httpJson({ error: 'denied' }, 403));
+		await mountPage();
+		expect(await screen.findByText(manifest)).toBeVisible();
+		expect(screen.getByText(/corrupt items need acknowledgment/i)).toBeVisible();
+		expect(screen.getByText('Pending').nextElementSibling).toHaveTextContent('2');
+		expect(screen.getByRole('button', { name: 'Resume migration' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+		await waitFor(() => expect(screen.queryByText(manifest)).toBeNull());
+		expect(screen.queryByRole('button', { name: 'Resume migration' })).toBeNull();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('withholds resume when the fresh read reports a different manifest', async () => {
+		fetchMock.mockResolvedValueOnce(httpJson(pausedPst({ corrupt_acknowledged: true })));
+		fetchMock.mockResolvedValueOnce(httpJson(pausedPst({
+			corrupt_acknowledged: true, source_manifest_sha256: 'b4'.repeat(32)
+		})));
+		await mountPage();
+		expect(await screen.findByText(/ready to resume from this watermark/i)).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Resume migration' }));
+		expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible();
+		expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET']);
+		expect(screen.queryByText(manifest)).toBeNull();
+	});
+
+	it('waits for a fresh, reconciled receipt before showing completion', async () => {
+		const receipt = pausedPst({ imported: 12, corrupt: 0, skipped: 0 });
+		const review = { ...receipt.progress.review, checkpoint: { ...checkpoint, finished: true, resumable: false } };
+		const finished = { ...receipt, status: 'completed', progress: { review } };
+		fetchMock.mockResolvedValueOnce(httpJson({
+			...finished, progress: { review: { ...review, checkpoint: { ...review.checkpoint, skipped: 1 } } }
+		}));
+		fetchMock.mockResolvedValueOnce(httpJson(finished));
+		await mountPage();
+		expect(await screen.findByRole('heading', { name: /review required/i })).toBeVisible();
+		expect(screen.queryByText('Checkpoint verified.')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+		expect(await screen.findByRole('heading', { name: 'Migration completed' })).toBeVisible();
+		expect(screen.getByText('Checkpoint verified.')).toBeVisible();
 	});
 
 	it.each([
