@@ -64,6 +64,7 @@
 </script>
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Badge, Card, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { stages, validatePipeline, validateStageChange, type PipelineInput } from './pipeline';
@@ -71,8 +72,16 @@
 	let { enabled = false, scope, record, followUp }: PipelineInput = $props();
 	const uid = $props.id();
 	const view = $derived(validatePipeline({ enabled, scope, record, followUp }));
-	// A replacement snapshot resets the draft. Language changes preserve it.
-	let target: string = $derived(view.state === 'ready' ? view.stage : '');
+	function currentStage(): string {
+		return view.state === 'ready' ? view.stage : '';
+	}
+
+	// Track the validated snapshot even when the next user's stage is identical.
+	let target = $state(untrack(currentStage));
+	$effect.pre(() => {
+		target = currentStage();
+	});
+
 	const change = $derived(view.state === 'ready' ? validateStageChange(view.stage, target) : null);
 	const copy = $derived({
 		...messages[$locale],

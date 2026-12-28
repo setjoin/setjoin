@@ -2,29 +2,34 @@
 export interface CompanyScope {
 	readonly tenantId: string;
 	readonly companyId: string;
+	readonly userId: number;
+	readonly authGeneration: number;
+	readonly capabilityGeneration: number;
 }
 
 export const stages = ['new', 'qualified', 'proposal', 'won', 'lost'] as const;
 export type Stage = (typeof stages)[number];
 type Kind = 'lead' | 'opportunity';
 
-interface ScopedItem extends CompanyScope {
-	readonly access: 'active' | 'revoked';
+type Revoked = { readonly access: 'revoked' };
+
+interface ActiveItem extends CompanyScope {
+	readonly access: 'active';
 	readonly title: string;
 }
 
-export interface PipelineRecord extends ScopedItem {
+export type PipelineRecord = Revoked | (ActiveItem & {
 	readonly id: string;
 	readonly kind: Kind;
 	readonly stage: Stage;
-}
+});
 
-export interface CalendarFollowUp extends ScopedItem {
+export type CalendarFollowUp = Revoked | (ActiveItem & {
 	readonly recordId: string;
 	readonly calendarId: string;
 	readonly eventId: string;
 	readonly startsAt: string;
-}
+});
 
 export interface PipelineInput {
 	readonly enabled?: boolean;
@@ -51,9 +56,17 @@ function isStage(value: string): value is Stage {
 	return stages.some(stage => stage === value);
 }
 
-function visible(scope: CompanyScope, item: ScopedItem): boolean {
-	return item.access === 'active' &&
-		item.tenantId === scope.tenantId && item.companyId === scope.companyId &&
+function validScope(scope: CompanyScope): boolean {
+	return validId(scope.tenantId) && validId(scope.companyId) &&
+		Number.isSafeInteger(scope.userId) && scope.userId > 0 &&
+		Number.isSafeInteger(scope.authGeneration) && scope.authGeneration >= 0 &&
+		Number.isSafeInteger(scope.capabilityGeneration) && scope.capabilityGeneration >= 0;
+}
+
+function visible(scope: CompanyScope, item: ActiveItem): boolean {
+	return item.tenantId === scope.tenantId && item.companyId === scope.companyId &&
+		item.userId === scope.userId && item.authGeneration === scope.authGeneration &&
+		item.capabilityGeneration === scope.capabilityGeneration &&
 		typeof item.title === 'string' && item.title.trim().length > 0;
 }
 
@@ -73,7 +86,7 @@ function previewBinding(
 	event: CalendarFollowUp | null | undefined
 ): Binding {
 	if (event == null) return { state: 'none' };
-	if (event.recordId !== recordId || !visible(scope, event) ||
+	if (event.access !== 'active' || !visible(scope, event) || event.recordId !== recordId ||
 		!validId(event.calendarId) || !validId(event.eventId) || !validUtc(event.startsAt)) {
 		return { state: 'unavailable' };
 	}
@@ -83,8 +96,8 @@ function previewBinding(
 export function validatePipeline(input: PipelineInput): Preview {
 	if (input.enabled !== true) return { state: 'disabled' };
 	const { scope, record } = input;
-	if (!scope || !validId(scope.tenantId) || !validId(scope.companyId) ||
-		!record || !visible(scope, record) || !validId(record.id)) {
+	if (!scope || !validScope(scope) || record?.access !== 'active' ||
+		!visible(scope, record) || !validId(record.id)) {
 		return { state: 'unavailable' };
 	}
 

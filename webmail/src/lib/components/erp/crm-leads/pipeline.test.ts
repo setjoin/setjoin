@@ -4,14 +4,16 @@ import {
 	type CalendarFollowUp, type PipelineInput, type PipelineRecord
 } from './pipeline';
 
-const scope = { tenantId: 'tenant-a', companyId: 'company-a' };
-const record: PipelineRecord = {
-	...scope, access: 'active', id: 'lead-a', title: 'Renewal', kind: 'lead', stage: 'new'
+const scope = {
+	tenantId: 'tenant-a', companyId: 'company-a', userId: 1, authGeneration: 1, capabilityGeneration: 1
 };
-const followUp: CalendarFollowUp = {
+const record = {
+	...scope, access: 'active', id: 'lead-a', title: 'Renewal', kind: 'lead', stage: 'new'
+} satisfies PipelineRecord;
+const followUp = {
 	...scope, access: 'active', recordId: record.id, calendarId: 'sales', eventId: 'call-a',
 	title: 'Discovery call', startsAt: '2032-02-29T00:15:00Z'
-};
+} satisfies CalendarFollowUp;
 const input = { enabled: true, scope, record, followUp };
 
 describe('pipeline stage changes', () => {
@@ -63,7 +65,11 @@ describe('CRM preview isolation', () => {
 
 	it('requires a valid session scope even when all supplied identifiers agree', () => {
 		expect(validatePipeline({ enabled: true, record })).toEqual({ state: 'unavailable' });
-		for (const invalid of [{ tenantId: '' }, { companyId: ' ' }, { tenantId: ' tenant-a' }]) {
+		for (const invalid of [
+			{ tenantId: '' }, { companyId: ' ' }, { tenantId: ' tenant-a' },
+			{ userId: 0 }, { userId: 1.5 }, { authGeneration: -1 },
+			{ capabilityGeneration: -1 }, { capabilityGeneration: Number.MAX_SAFE_INTEGER + 1 }
+		]) {
 			const invalidScope = { ...scope, ...invalid };
 			expect(validatePipeline({
 				enabled: true, scope: invalidScope, record: { ...record, ...invalidScope }
@@ -74,13 +80,28 @@ describe('CRM preview isolation', () => {
 	it('withholds both records for missing, mismatched, revoked or malformed CRM data', () => {
 		const invalid: Array<PipelineRecord | null> = [
 			null, { ...record, tenantId: 'tenant-b' }, { ...record, companyId: 'company-b' },
-			{ ...record, access: 'revoked' }, { ...record, id: '' }, { ...record, title: ' ' },
+			{ ...record, userId: 2 }, { ...record, authGeneration: 2 }, { ...record, capabilityGeneration: 2 },
+			{ access: 'revoked' }, { ...record, id: '' }, { ...record, title: ' ' },
 			{ ...record, kind: 'opportunity' }, { ...record, stage: 'qualified' },
 			{ ...record, stage: 'won' }, { ...record, stage: 'unknown' } as unknown as PipelineRecord
 		];
 		for (const item of invalid) {
 			expect(validatePipeline({ ...input, record: item })).toEqual({ state: 'unavailable' });
 		}
+	});
+
+	it('reads only the access discriminator on a revoked record or event', () => {
+		const revoked = new Proxy({ access: 'revoked' } as const, {
+			get(item, key) {
+				expect(key).toBe('access');
+				return item.access;
+			}
+		});
+		expect(validatePipeline({ ...input, record: revoked })).toEqual({ state: 'unavailable' });
+		expect(validatePipeline({ ...input, followUp: revoked })).toEqual({
+			state: 'ready', title: record.title, stage: 'new', kind: 'lead',
+			followUp: { state: 'unavailable' }
+		});
 	});
 
 	it('retains the original kind of a lost record and distinguishes an absent binding', () => {
@@ -94,12 +115,14 @@ describe('CRM preview isolation', () => {
 	});
 
 	it('redacts an inaccessible or unrelated Calendar event even with a matching event ID', () => {
-		const invalid: Partial<CalendarFollowUp>[] = [
-			{ companyId: 'company-b' }, { tenantId: 'tenant-b' }, { recordId: 'lead-b' },
-			{ access: 'revoked' }, { eventId: '' }, { calendarId: ' ' }, { title: '' }
+		const invalid: CalendarFollowUp[] = [
+			{ access: 'revoked' }, { ...followUp, companyId: 'company-b' }, { ...followUp, tenantId: 'tenant-b' },
+			{ ...followUp, userId: 2 }, { ...followUp, authGeneration: 2 }, { ...followUp, capabilityGeneration: 2 },
+			{ ...followUp, recordId: 'lead-b' }, { ...followUp, eventId: '' },
+			{ ...followUp, calendarId: ' ' }, { ...followUp, title: '' }
 		];
-		for (const override of invalid) {
-			expect(validatePipeline({ ...input, followUp: { ...followUp, ...override } })).toEqual({
+		for (const event of invalid) {
+			expect(validatePipeline({ ...input, followUp: event })).toEqual({
 				state: 'ready', title: record.title, stage: 'new', kind: 'lead',
 				followUp: { state: 'unavailable' }
 			});

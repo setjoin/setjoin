@@ -5,14 +5,16 @@ import { localeCode, setLocale } from '$lib/i18n';
 import CrmLeadPipeline from './CrmLeadPipeline.svelte';
 import type { CalendarFollowUp, PipelineRecord } from './pipeline';
 
-const scope = { tenantId: 'tenant-a', companyId: 'company-a' };
-const record: PipelineRecord = {
+const scope = {
+	tenantId: 'tenant-a', companyId: 'company-a', userId: 1, authGeneration: 1, capabilityGeneration: 1
+};
+const record = {
 	...scope, access: 'active', id: 'lead-a', title: 'Renewal', kind: 'lead', stage: 'new'
-};
-const followUp: CalendarFollowUp = {
+} satisfies PipelineRecord;
+const followUp = {
 	...scope, access: 'active', recordId: record.id, title: 'Review call',
-	calendarId: 'sales', eventId: 'event-a', startsAt: '2032-02-29T00:15:00.000Z'
-};
+	calendarId: 'calendar-a', eventId: 'event-a', startsAt: '2032-02-29T00:15:00.000Z'
+} satisfies CalendarFollowUp;
 const props = { enabled: true, scope, record, followUp };
 const network = vi.fn<typeof fetch>();
 
@@ -99,13 +101,16 @@ describe('CRM lead pipeline preview', () => {
 		}
 	});
 
-	it('clears stale previews on company and tenant changes, revocation and replacement', async () => {
+	it('withdraws stale snapshots and clears drafts on session changes and revocation', async () => {
 		const { container, rerender } = render(CrmLeadPipeline, { props });
 		const status = screen.getByRole('status');
 		for (const change of [
 			{ scope: { ...scope, companyId: 'company-b' } },
 			{ scope: { ...scope, tenantId: 'tenant-b' } },
-			{ record: { ...record, access: 'revoked' } },
+			{ scope: { ...scope, userId: 2 } },
+			{ scope: { ...scope, authGeneration: 2 } },
+			{ scope: { ...scope, capabilityGeneration: 2 } },
+			{ record: { access: 'revoked' } },
 			{ scope: null }
 		] as const) {
 			await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'qualified' } });
@@ -117,6 +122,7 @@ describe('CRM lead pipeline preview', () => {
 			}
 			await rerender(props);
 			expect(screen.getByRole('combobox')).toHaveValue('new');
+			expect(status).toHaveTextContent('No changes will be saved.');
 		}
 		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'lost' } });
 		await rerender({ record: { ...record, id: 'lead-b', title: 'Expansion' } });
@@ -125,20 +131,47 @@ describe('CRM lead pipeline preview', () => {
 		expect(container.innerHTML).not.toContain(followUp.title);
 	});
 
+	it.each([
+		{ companyId: 'company-b' }, { tenantId: 'tenant-b' }, { userId: 2 },
+		{ authGeneration: 2 }, { capabilityGeneration: 2 }
+	])('resets a draft when a matching record arrives with the new scope %o', async change => {
+		const { container, rerender } = render(CrmLeadPipeline, { props });
+		const status = screen.getByRole('status');
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'qualified' } });
+		expect(status).toHaveTextContent('This lead would become a qualified opportunity.');
+
+		const nextScope = { ...scope, ...change };
+		await rerender({ scope: nextScope, record: { ...record, ...nextScope } });
+		expect(screen.getByText(record.title)).toBeVisible();
+		expect(screen.getByRole('combobox')).toHaveValue('new');
+		expect(status).toHaveTextContent('No changes will be saved.');
+		expect(status).toHaveTextContent('The linked follow-up is unavailable.');
+		expect(container.innerHTML).not.toContain(followUp.title);
+		expect(container.querySelector('time')).toBeNull();
+
+		await rerender({ followUp: { ...followUp, ...nextScope } });
+		expect(status).toHaveTextContent(followUp.title);
+		expectUtc(status);
+	});
+
 	it('redacts an inaccessible Calendar binding while keeping the authorized record', async () => {
 		const { container, rerender } = render(CrmLeadPipeline, { props });
 		const status = screen.getByRole('status');
 		expectUtc(status);
-		for (const change of [
-			{ tenantId: 'tenant-b' }, { companyId: 'company-b' },
-			{ access: 'revoked' }, { startsAt: '2031-02-29T00:15:00Z' }
-		] as const) {
-			await rerender({ followUp: { ...followUp, ...change } });
+		const inaccessible: CalendarFollowUp[] = [
+			{ access: 'revoked' },
+			{ ...followUp, startsAt: '2031-02-29T00:15:00Z' }
+		];
+		for (const event of inaccessible) {
+			await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'lost' } });
+			await rerender({ followUp: event });
 			expect(screen.getByText(record.title)).toBeVisible();
+			expect(screen.getByRole('combobox')).toHaveValue('new');
 			expect(status).toHaveTextContent('The linked follow-up is unavailable.');
 			expect(container.querySelector('time')).toBeNull();
-			expect(container.innerHTML).not.toContain(followUp.title);
-			expect(container.innerHTML).not.toContain(followUp.eventId);
+			for (const detail of [followUp.title, followUp.startsAt, followUp.calendarId, followUp.eventId]) {
+				expect(container.innerHTML).not.toContain(detail);
+			}
 		}
 		await rerender({ followUp: null });
 		expect(status).toHaveTextContent('No follow-up is linked.');
