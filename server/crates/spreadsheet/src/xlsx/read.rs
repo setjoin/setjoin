@@ -28,10 +28,11 @@ use crate::model::{
     Cell, ExtraPart, Row, Sheet, SheetLayout, Workbook, WorkbookMeta, MAX_FORMULA_CHARS,
 };
 use crate::pivot::package as pivots;
+use crate::spill::{SpillRange, SpillState, MAX_SPILL_CELLS};
 use crate::styles::StyleTable;
 use crate::table::{parse_table_xml, validate_tables, TableDef};
 use crate::validation::{parse_data_validations, DataValidationRule};
-use crate::value::{is_supported_error, validate_text, CellValue};
+use crate::value::{is_supported_error, validate_text, CellValue, MAX_TEXT_UNITS};
 use crate::xml::{
     attr_value, has_relationship_attr, leaf_text, parse_xml, rel_id, remove_attr, start_tag_slice,
     unexpected_unqualified_attr, CONTENT_TYPES_NS, MAIN_NS, OFFICE_REL_NS, REL_NS, XML_NS,
@@ -671,6 +672,46 @@ fn parse_shared_strings(xml: &str, limits: &Limits) -> Result<Vec<String>> {
     Ok(strings)
 }
 
+/// Decode only tokens in the XML text. In particular, the underscore from
+/// _x005F_x0041_ must not start a second escape in the decoded value.
+fn decode_cell_text(text: String) -> Result<String> {
+    // Even a fully escaped value uses at most seven bytes per UTF-16 unit.
+    // Bound the temporary buffer before expanding a large XML leaf.
+    if text.len() > 7 * MAX_TEXT_UNITS {
+        return Err(Error::Unsupported(format!(
+            "cell text exceeds {MAX_TEXT_UNITS} UTF-16 code units"
+        )));
+    }
+    let mut units = Vec::new();
+    let mut start = 0;
+    for (index, _) in text.match_indices('_') {
+        if index < start {
+            continue;
+        }
+        let Some([b'_', b'x' | b'X', digits @ .., b'_']) = text.as_bytes().get(index..index + 7)
+        else {
+            continue;
+        };
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            continue;
+        }
+        let unit = u16::from_str_radix(&text[index + 2..index + 6], 16)
+            .map_err(|_| Error::Invalid("invalid SpreadsheetML escape".into()))?;
+        units.extend(text[start..index].encode_utf16());
+        units.push(unit);
+        start = index + 7;
+    }
+    let decoded = if start == 0 {
+        text
+    } else {
+        units.extend(text[start..].encode_utf16());
+        String::from_utf16(&units)
+            .map_err(|_| Error::Invalid("unpaired surrogate in cell text".into()))?
+    };
+    validate_text(&decoded)?;
+    Ok(decoded)
+}
+
 fn read_t_element(node: Node<'_, '_>, context: &str) -> Result<String> {
     for attribute in node.attributes() {
         let is_xml_space = attribute.namespace() == Some(XML_NS) && attribute.name() == "space";
@@ -681,9 +722,7 @@ fn read_t_element(node: Node<'_, '_>, context: &str) -> Result<String> {
             )));
         }
     }
-    let text = leaf_text(node, context)?;
-    validate_text(&text)?;
-    Ok(text)
+    decode_cell_text(leaf_text(node, context)?)
 }
 
 fn parse_inline_string(node: Node<'_, '_>, context: &str) -> Result<String> {
@@ -857,6 +896,50 @@ struct ImportState {
     total_cells: usize,
     dynamic_metadata: bool,
     expansion_left: usize,
+    sheet_index: usize,
+    manual_spill: Option<SpillState>,
+}
+
+impl ImportState {
+    fn retain_followers(
+        &mut self,
+        anchor: CellAddr,
+        end: CellAddr,
+        followers: Vec<(CellAddr, CellValue)>,
+        limits: &Limits,
+    ) -> Result<()> {
+        let Some(spill) = &mut self.manual_spill else {
+            return Ok(());
+        };
+        if followers.iter().all(|(_, value)| value.is_empty()) {
+            return Ok(());
+        }
+        // The writer needs a complete rectangle. Bound it before allocating
+        // and charge any missing cells in a sparse ref across all sheets.
+        let rows = end.row() - anchor.row() + 1;
+        let cols = end.column() - anchor.column() + 1;
+        let area = (rows as usize)
+            .checked_mul(cols as usize)
+            .filter(|&n| n <= MAX_SPILL_CELLS)
+            .ok_or_else(|| Error::LimitExceeded("array spill cells".into()))?;
+        self.total_cells = area
+            .checked_sub(1 + followers.len())
+            .and_then(|missing| self.total_cells.checked_add(missing))
+            .filter(|&n| n <= limits.max_cells)
+            .ok_or_else(|| Error::LimitExceeded("workbook spill cells".into()))?;
+        let range = SpillRange::new(self.sheet_index, anchor, rows, cols)
+            .ok_or_else(|| Error::Invalid("invalid spill extent".into()))?;
+        let mut values = vec![CellValue::Empty; area];
+        for (addr, value) in followers {
+            let offset = (addr.row() - anchor.row()) * cols + (addr.column() - anchor.column());
+            values[offset as usize] = match value {
+                CellValue::Date(date) => CellValue::Number(date.serial()),
+                other => other,
+            };
+        }
+        spill.record_range(range, values);
+        Ok(())
+    }
 }
 
 fn parse_sheet(
@@ -1296,6 +1379,8 @@ fn parse_sheet_data(
         if *end == *anchor {
             continue;
         }
+        let mut followers = Vec::new();
+        let mut keep_display = import.manual_spill.is_some();
         let mut empty_rows = Vec::new();
         for (&row_index, row) in rows.range_mut(anchor.row()..=end.row()) {
             inspection_work = inspection_work.saturating_add(1);
@@ -1315,13 +1400,24 @@ fn parse_sheet_data(
                     )));
                 }
                 if row_index == anchor.row() && column == anchor.column() {
+                    // Directly blocked calls cannot supply a successful display.
+                    if let Some(formula) = &cell.formula {
+                        keep_display = keep_display
+                            && crate::eval::guard_imported_cache(formula, CellValue::Empty)
+                                .is_empty();
+                    }
                     continue;
                 }
-                if cell.formula.is_none() {
-                    cell.value = CellValue::Empty;
-                    if cell.style.is_none() {
-                        to_remove.push(column);
-                    }
+                if cell.formula.is_some() {
+                    keep_display = false;
+                    continue;
+                }
+                let value = std::mem::replace(&mut cell.value, CellValue::Empty);
+                if keep_display {
+                    followers.push((CellAddr::new(row_index, column)?, value));
+                }
+                if cell.style.is_none() {
+                    to_remove.push(column);
                 }
             }
             for column in to_remove {
@@ -1333,6 +1429,9 @@ fn parse_sheet_data(
         }
         for row_index in empty_rows {
             rows.remove(&row_index);
+        }
+        if keep_display {
+            import.retain_followers(*anchor, *end, followers, limits)?;
         }
     }
     Ok((rows, array_anchors))
@@ -1618,12 +1717,15 @@ fn parse_cell(
                         "{part}: shared-string index {index} is out of range"
                     ))
                 })?;
+                formulas.expansion_left = formulas
+                    .expansion_left
+                    .checked_sub(string.len())
+                    .ok_or_else(|| {
+                        Error::LimitExceeded(format!("{part}: shared string expansion"))
+                    })?;
                 CellValue::Text(string.clone())
             }
-            Some("str") => {
-                validate_text(&text)?;
-                CellValue::Text(text)
-            }
+            Some("str") => CellValue::Text(decode_cell_text(text)?),
             Some("b") => CellValue::Boolean(parse_bool_cell(&text, part)?),
             Some("e") => {
                 let literal = text.trim();
@@ -1697,10 +1799,7 @@ fn parse_formula_cache(
             }
             Ok(Some(CellValue::Number(number)))
         }
-        Some("str") => {
-            validate_text(&text)?;
-            Ok(Some(CellValue::Text(text)))
-        }
+        Some("str") => Ok(Some(CellValue::Text(decode_cell_text(text)?))),
         Some("b") => Ok(Some(CellValue::Boolean(parse_bool_cell(&text, part)?))),
         Some("e") => {
             let literal = text.trim();
@@ -2403,14 +2502,18 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
     let mut tables: Vec<TableDef> = Vec::new();
     let mut data_validations: Vec<Vec<DataValidationRule>> = Vec::new();
     let mut conditional_formats: Vec<Vec<ConditionalFormatRule>> = Vec::new();
+    let (mode, iteration, full_calc_on_load) = calculation_settings(&meta)?;
     let mut import = ImportState {
         total_cells: 0,
         dynamic_metadata: metadata,
+        sheet_index: 0,
+        manual_spill: (mode == Some(crate::CalcMode::Manual)).then(SpillState::default),
         expansion_left: limits
             .max_uncompressed_bytes
             .saturating_sub(total_uncompressed),
     };
     for (sheet_index, raw) in raw_sheets.into_iter().enumerate() {
+        import.sheet_index = sheet_index;
         let xml = read_part_utf8(&entries, &raw.part)?;
         let mut parsed = parse_sheet(
             &raw.part,
@@ -2546,7 +2649,6 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
     // A source package that asks for recalculation on open keeps that request
     // across a clean save; otherwise a re-open followed by save would silently
     // drop `fullCalcOnLoad` while formula caches are still absent.
-    let (mode, iteration, full_calc_on_load) = calculation_settings(&meta)?;
     let mut book = Workbook {
         sheets,
         active,
@@ -2563,6 +2665,9 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             mode,
             iteration,
             array_anchors,
+            // Keep has_calculated false. Manual displays are stale, and the
+            // first calculation rebuilds the spill state from scratch.
+            spill: import.manual_spill.unwrap_or_default(),
             ..Default::default()
         },
         tables,
@@ -2724,6 +2829,8 @@ mod tests {
         let mut import = ImportState {
             total_cells: 0,
             dynamic_metadata: false,
+            sheet_index: 0,
+            manual_spill: None,
             expansion_left: limits.max_uncompressed_bytes,
         };
         parse_sheet(
@@ -2801,6 +2908,98 @@ mod tests {
             format!("{prefix}{expected}")
         };
         assert_eq!(rendered, expected_full);
+    }
+
+    #[test]
+    fn cell_text_escapes_decode_once_across_repeated_saves() -> Result<()> {
+        let xml = worksheet_rows(
+            r#"<row>
+            <c t="inlineStr"><is>
+            <t>é&amp;_x005F_x0041_ _x005F_x005F_x005F_x00af_ _x12G4_</t></is></c>
+            <c t="str"><v>_X0042__x000D__xD83D__xDE00_</v></c>
+            <c t="str"><f>"_x0041_"</f><v>_x005F_x0041_</v></c>
+            </row>"#,
+        );
+        let mut bytes = package_with_part("xl/worksheets/sheet1.xml", xml.as_bytes());
+        for _ in 0..3 {
+            let book = Workbook::from_bytes(&bytes)?;
+            for (addr, expected) in [
+                ("A1", "é&_x0041_ _x005F_x00af_ _x12G4_"),
+                ("B1", "B\r😀"),
+                ("C1", "_x0041_"),
+            ] {
+                assert_eq!(
+                    book.effective_value(0, CellAddr::from_a1(addr)?),
+                    Some(&CellValue::Text(expected.into()))
+                );
+            }
+            assert_eq!(
+                book.cell(0, CellAddr::from_a1("C1")?)
+                    .and_then(|cell| cell.formula.as_deref()),
+                Some(r#""_x0041_""#)
+            );
+            bytes = book.to_bytes()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cell_text_limits_and_xml_rules_apply_after_decoding() -> Result<()> {
+        let limit = MAX_TEXT_UNITS;
+        assert_eq!(decode_cell_text("_x0041_".repeat(limit))?, "A".repeat(limit));
+        assert!(matches!(
+            decode_cell_text("A".repeat(limit) + "_x0041_"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            parse_formula_cache_xml("<v>_x0000_</v>", Some("str")),
+            Err(Error::Unsupported(_))
+        ));
+        for invalid in ["_xD800_", "_xDC00_", "_xD800_A_xDC00_"] {
+            assert!(matches!(
+                decode_cell_text(invalid.into()),
+                Err(Error::Invalid(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_strings_charge_decoded_bytes_per_reference_across_sheets() -> Result<()> {
+        let mut book = Workbook::new();
+        book.add_sheet("Second")?;
+        let text = "é_x0041_";
+        for sheet in 0..2 {
+            for col in 1..=2 {
+                book.set_cell_value(sheet, CellAddr::new(1, col)?, CellValue::Text(text.into()))?;
+            }
+        }
+        let bytes = book.to_bytes()?;
+        let mut archive = open_archive(&bytes, &Limits::default())?;
+        let expanded: usize = (0..archive.len())
+            .map(|i| archive.by_index(i).expect("entry").size() as usize)
+            .sum();
+        let mut limits = Limits {
+            max_uncompressed_bytes: expanded + 4 * text.len(),
+            ..Limits::default()
+        };
+        Workbook::from_bytes_with_limits(&bytes, &limits)?;
+        limits.max_uncompressed_bytes -= 1;
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&bytes, &limits),
+            Err(Error::LimitExceeded(message)) if message.contains("shared string expansion")
+        ));
+
+        let xml = worksheet_rows(r#"<row><c t="s"><v>0</v></c><c t="s"><v>0</v></c></row>"#);
+        let styles = StyleTable::parse(None)?;
+        limits.max_part_bytes = xml.len() + 2 * "Alpha".len();
+        parse_sheet_with_styles(&xml, &styles, &limits)?;
+        limits.max_part_bytes -= 1;
+        assert!(matches!(
+            parse_sheet_with_styles(&xml, &styles, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -2918,6 +3117,114 @@ mod tests {
         );
         entries.insert("xl/worksheets/sheet1.xml".into(), sheet.into_bytes());
         entries
+    }
+
+    fn manual_array_package(rows: &str) -> Vec<u8> {
+        let mut entries = dynamic_array_entries();
+        let workbook = workbook_xml(
+            r#"<sheets><sheet name="First" sheetId="1" r:id="rId1"/></sheets>
+            <calcPr calcMode="manual"/>"#,
+        );
+        entries.insert(WORKBOOK_PART.into(), workbook.into_bytes());
+        entries.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_rows(rows).into_bytes(),
+        );
+        zip_map(&entries)
+    }
+
+    #[test]
+    fn manual_spill_displays_survive_clean_saves_but_never_seed_calculation() -> Result<()> {
+        let bytes = manual_array_package(
+            r#"<row><c cm="1"><f t="array" ref="A1:B2">SEQUENCE(2,2)</f><v>1</v></c>
+            <c t="str"><v>_x005F_x0041_</v></c></row>
+            <row><c s="0"><v>99</v></c><c t="b"><v>1</v></c></row>"#,
+        );
+        let mut book = Workbook::from_bytes(&bytes)?;
+        let anchor = CellAddr::from_a1("A1")?;
+        let styled = CellAddr::from_a1("A2")?;
+        let follower = CellAddr::from_a1("B1")?;
+        for _ in 0..2 {
+            assert!(!book.calc.has_calculated);
+            assert!(book.cell(0, follower).is_none());
+            let blank = book.cell(0, styled).expect("styled blank");
+            assert_eq!(blank.style, Some(0));
+            assert!(blank.value.is_empty());
+            for (addr, display) in [
+                (follower, CellValue::Text("_x0041_".into())),
+                (styled, CellValue::Number(99.0)),
+                (CellAddr::from_a1("B2")?, CellValue::Boolean(true)),
+            ] {
+                assert!(book.is_stale(0, addr));
+                assert_eq!(book.effective_value(0, addr), Some(&display));
+            }
+            book = Workbook::from_bytes(&book.to_bytes()?)?;
+        }
+        assert_eq!(book.evaluate_cell(0, styled)?, CellValue::Number(3.0));
+        let mut edited = book.clone();
+        edited.set_cell_value(0, follower, CellValue::Number(42.0))?;
+        let mut saved = Workbook::from_bytes(&edited.to_bytes()?)?;
+        assert_eq!(
+            saved.effective_value(0, follower),
+            Some(&CellValue::Number(42.0))
+        );
+        assert!(saved.spilled_value(0, styled).is_none());
+        saved.calculate_now()?;
+        assert!(saved.spill_diagnostic(0, anchor).is_some());
+
+        book.calculate_now()?;
+        assert_eq!(book.spilled_value(0, styled), Some(&CellValue::Number(3.0)));
+        assert!(!book.is_stale(0, styled));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_manual_displays_respect_workbook_and_spill_limits() -> Result<()> {
+        let package = |end: &str| {
+            manual_array_package(&format!(
+                r#"<row><c cm="1"><f t="array" ref="A1:{end}">SEQUENCE(6)</f></c></row>
+                <row r="3"><c><v>33</v></c></row>"#
+            ))
+        };
+        let limits = Limits {
+            max_cells: 6,
+            ..Limits::default()
+        };
+        let book = Workbook::from_bytes_with_limits(&package("A6"), &limits)?;
+        let saved = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(
+            saved.effective_value(0, CellAddr::from_a1("A3")?),
+            Some(&CellValue::Number(33.0))
+        );
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&package("A7"), &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            Workbook::from_bytes(&package("XFD1048576")),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn manual_displays_cannot_cover_formulas_or_revive_blocked_calls() -> Result<()> {
+        let blocked = manual_array_package(
+            r#"<row><c cm="1"><f t="array" ref="A1:C1">SEQUENCE(1,3)</f></c>
+            <c><v>99</v></c><c><f>1+2</f></c>
+            <c cm="1"><f t="array" ref="D1:E1">STOCKHISTORY("X",1)</f><v>7</v></c>
+            <c><v>88</v></c></row>"#,
+        );
+        let book = Workbook::from_bytes(&blocked)?;
+        assert!(book.spill_ranges(0).is_empty());
+        let saved = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert!(saved.effective_value(0, CellAddr::from_a1("E1")?).is_none());
+        assert_eq!(
+            saved.cell(0, CellAddr::from_a1("C1")?)
+                .and_then(|cell| cell.formula.as_deref()),
+            Some("1+2")
+        );
+        Ok(())
     }
 
     #[test]
