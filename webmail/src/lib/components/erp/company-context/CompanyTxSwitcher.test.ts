@@ -12,6 +12,10 @@ const b: CompanyMembership = { ...a, companyId: 'b', companyName: 'Company B', r
 const group: CompanyMembership = { ...a, roles: ['cfo', 'group_consolidation'] };
 const props = { enabled: true, userId: 'user', memberships: [a, b] };
 const network = vi.fn();
+const selectionPrompt = /^Please select an active company\.$/;
+const draft = createRawSnippet<[CompanyTx]>(() => ({
+	render: () => '<input aria-label="Draft" />',
+}));
 
 function company(name: string) {
 	return screen.getByRole('radio', { name });
@@ -41,7 +45,7 @@ describe('CompanyTxSwitcher', () => {
 		expect(view.container.childElementCount).toBe(0);
 		await view.rerender(props);
 		expect(company('Company A')).not.toBeChecked();
-		expect(screen.getByRole('status')).toHaveTextContent('Please select');
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
 	});
 
 	it('shows one role per assigned company and announces switches in the same live region', async () => {
@@ -49,7 +53,7 @@ describe('CompanyTxSwitcher', () => {
 		const status = screen.getByRole('status');
 		expect(status).toHaveAttribute('aria-live', 'polite');
 		expect(status).toHaveAttribute('aria-atomic', 'true');
-		expect(status).toHaveTextContent('Please select');
+		expect(status).toHaveTextContent(selectionPrompt);
 		const rows = screen.getAllByRole('row');
 		expect(within(rows[1]).getByRole('cell')).toHaveTextContent(/^CFO$/);
 		expect(within(rows[2]).getByRole('cell')).toHaveTextContent(/^Sales$/);
@@ -83,6 +87,38 @@ describe('CompanyTxSwitcher', () => {
 		expect(status).not.toHaveTextContent('Read only');
 		await fireEvent.click(company('Company A'));
 		expect(screen.getByRole('combobox')).toHaveValue('a');
+	});
+
+	it('keeps a draft across equivalent snapshots and clears it when permissions change', async () => {
+		const input = { ...props, memberships: [group, b], children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		const editor = screen.getByRole('textbox');
+		await fireEvent.input(editor, { target: { value: 'Unsaved' } });
+
+		await view.rerender({
+			...input,
+			memberships: [b, { ...group, roles: ['group_consolidation', 'cfo'] }],
+		});
+		expect(screen.getByRole('textbox')).toBe(editor);
+		expect(editor).toHaveValue('Unsaved');
+
+		await view.rerender({ ...input, memberships: [a, b] });
+		expect(company('Company A')).toBeChecked();
+		expect(editor).not.toBeInTheDocument();
+		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
+	it('clears a draft when only the reporting target changes', async () => {
+		const c = { ...b, companyId: 'c', companyName: 'Company C' };
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [group, b, c], children: draft } });
+		await fireEvent.click(company('Company A'));
+		const report = screen.getByRole('combobox');
+		await fireEvent.change(report, { target: { value: 'b' } });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Unsaved' } });
+		await fireEvent.change(report, { target: { value: 'c' } });
+		expect(screen.getByRole('status')).toHaveTextContent('viewing Company C from Company A');
+		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
 	it('withdraws content on revocation and requires a fresh choice after reinstatement', async () => {
@@ -134,6 +170,25 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.queryByRole('table')).toBeNull();
 		expect(screen.getByRole('status')).toHaveTextContent('no active company memberships');
 		await view.rerender({ ...props, userId: 'other', memberships: [{ ...a, userId: 'other' }] });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+	});
+
+	it('clears both drafts and prior denials when switching directly between users', async () => {
+		const input = { ...props, children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Unsaved' } });
+		await view.rerender({ ...input, userId: 'other', memberships: [{ ...a, userId: 'other' }] });
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(company('Company A'));
+		expect(screen.getByRole('textbox')).toHaveValue('');
+
+		await view.rerender({ ...input, userId: 'other', memberships: [{ ...b, userId: 'other' }] });
+		expect(screen.getByRole('status')).toHaveTextContent('Access denied');
+		await view.rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
 		expect(company('Company A')).not.toBeChecked();
 	});
 

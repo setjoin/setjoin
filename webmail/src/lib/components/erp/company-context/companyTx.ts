@@ -22,6 +22,17 @@ export interface CompanyTx {
 	readonly readOnly: boolean;
 }
 
+/** Drafts follow the effective permissions, independent of snapshot and role order. */
+export function companyTxScopeKey(tx: CompanyTx): string {
+	return JSON.stringify([
+		tx.userId,
+		tx.activeCompanyId,
+		tx.targetCompanyId,
+		tx.readOnly,
+		[...new Set(tx.roles)].sort(),
+	]);
+}
+
 type Request = CompanyContext & {
 	activeCompanyId: string | null;
 	targetCompanyId: string | null;
