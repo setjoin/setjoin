@@ -1,0 +1,148 @@
+const partnerships = [
+	'unprovisioned', 'provisionPending', 'active', 'quarantined', 'blocked',
+	'wipePending', 'wipeAcknowledged', 'wiped'
+] as const;
+
+const policies = ['unknown', 'missing', 'temporary', 'stale', 'current'] as const;
+
+/**
+ * EX13-11 (#1559). The host supplies an authorized snapshot and the server's
+ * PolicyKey verdict, never a wire key. A current key alone grants no access.
+ */
+export interface EasDevice {
+	/** Globally unique per enrollment, including across mailbox and session changes. */
+	readonly enrollmentId: string;
+	readonly deviceId: string;
+	readonly partnership: (typeof partnerships)[number];
+	readonly policyKey: (typeof policies)[number];
+	readonly previouslyActive: boolean;
+	readonly revoked: boolean;
+	readonly canWipe: boolean;
+}
+
+export type WipeTarget = Pick<EasDevice, 'enrollmentId' | 'deviceId'>;
+export type WipeResult = 'accepted' | 'rejected' | 'revoked';
+/**
+ * The host must recheck the binding, policy and grant at commit and persist
+ * revocation across mounts. Only a definitive refusal is rejected. Aborting
+ * the signal retires the local result and cannot recall a submitted command.
+ */
+export type RequestWipe = (target: WipeTarget, signal: AbortSignal) => Promise<WipeResult>;
+
+const fields = [
+	'enrollmentId', 'deviceId', 'partnership', 'policyKey', 'previouslyActive', 'revoked', 'canWipe'
+] as const;
+
+/** Copy just the display and decision fields. Never choose between ambiguous targets. */
+function readDevices(devices: readonly EasDevice[] | null): readonly EasDevice[] | null {
+	try {
+		if (!Array.isArray(devices)) return null;
+		const enrollments = new Set<string>();
+		const ids = new Set<string>();
+		const rows: EasDevice[] = [];
+		for (const row of devices as readonly EasDevice[]) {
+			if (!row || typeof row !== 'object' || Array.isArray(row)
+				|| !fields.every(field => Object.hasOwn(row, field))) return null;
+			const { enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe } = row;
+			if (typeof enrollmentId !== 'string' || !enrollmentId.trim() || enrollments.has(enrollmentId)
+				|| typeof deviceId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(deviceId) || ids.has(deviceId)
+				|| !partnerships.includes(partnership) || !policies.includes(policyKey)
+				|| typeof previouslyActive !== 'boolean' || typeof revoked !== 'boolean'
+				|| typeof canWipe !== 'boolean') return null;
+			enrollments.add(enrollmentId);
+			ids.add(deviceId);
+			rows.push({ enrollmentId, deviceId, partnership, policyKey, previouslyActive, revoked, canWipe });
+		}
+		return rows;
+	} catch {
+		return null;
+	}
+}
+
+// A later policy or stale snapshot cannot undo revocation or rewind a wipe.
+const fences = ['uncertain', 'accepted', 'wipePending', 'wipeAcknowledged', 'wiped', 'revoked'] as const;
+type Fence = (typeof fences)[number];
+
+type Flow =
+	| { phase: 'idle' }
+	| { phase: 'confirming'; device: EasDevice; typed: string }
+	| { phase: 'sending' | 'cancelled' | 'rejected'; device: EasDevice };
+
+export interface State {
+	readonly rows: readonly EasDevice[] | null;
+	readonly fences: ReadonlyMap<string, Fence>;
+	readonly flow: Flow;
+}
+
+export function reconcile(devices: State['rows'], prior?: State): State {
+	const rows = readDevices(devices);
+	const locks = new Map(prior?.fences);
+	// Losing the request context cannot establish that the command failed.
+	if (prior?.flow.phase === 'sending') locks.set(prior.flow.device.enrollmentId, 'uncertain');
+	for (const row of rows ?? []) {
+		const next = row.revoked ? 'revoked' : row.partnership;
+		if (next !== 'revoked' && next !== 'wipePending' && next !== 'wipeAcknowledged' && next !== 'wiped') continue;
+		const known = locks.get(row.enrollmentId);
+		if (!known || fences.indexOf(next) > fences.indexOf(known)) locks.set(row.enrollmentId, next);
+	}
+	return { rows, fences: locks, flow: { phase: 'idle' } };
+}
+
+export function posture(state: State, device: EasDevice) {
+	const { flow } = state;
+	const local = flow.phase !== 'idle' && flow.device === device ? flow.phase : null;
+	const fence = state.fences.get(device.enrollmentId);
+	const partnership = fence ?? (local === 'sending' ? 'sending' : device.partnership);
+	// A denied device may still hold mail. Renewal requires prior activation.
+	const negotiating = partnership === 'unprovisioned' || partnership === 'provisionPending';
+	const eligible = device.canWipe && (partnership === 'active' || partnership === 'blocked'
+		|| partnership === 'quarantined' || (negotiating && device.previouslyActive));
+	const closed = fence === 'revoked' || fence === 'wiped' || fence === 'wipePending' || fence === 'wipeAcknowledged';
+	const policy = partnership === 'uncertain' || partnership === 'sending' ? 'unknown'
+		: fence ? 'inactive'
+		: device.policyKey !== 'current' ? device.policyKey
+		: partnership === 'active' ? 'compliant' : 'inactive';
+	return { partnership, policy, eligible, local, closed, fenced: !!fence } as const;
+}
+
+export function confirmationWord(device: EasDevice): string {
+	return `WIPE ${device.deviceId}`;
+}
+
+export function canSubmit(state: State): boolean {
+	const { flow } = state;
+	return flow.phase === 'confirming' && flow.typed === confirmationWord(flow.device)
+		&& state.rows?.includes(flow.device) === true && posture(state, flow.device).eligible;
+}
+
+type Event =
+	| { type: 'review'; device: EasDevice }
+	| { type: 'input'; value: string }
+	| { type: 'cancel' | 'submit' }
+	| { type: 'result'; request: Flow; result: WipeResult | 'uncertain' };
+
+export function transition(state: State, event: Event): State {
+	const { flow } = state;
+	switch (event.type) {
+		case 'review':
+			if (flow.phase === 'sending' || flow.phase === 'confirming'
+				|| !state.rows?.includes(event.device) || !posture(state, event.device).eligible) return state;
+			return { ...state, flow: { phase: 'confirming', device: event.device, typed: '' } };
+		case 'input':
+			return flow.phase === 'confirming' ? { ...state, flow: { ...flow, typed: event.value } } : state;
+		case 'cancel':
+			return flow.phase === 'confirming'
+				? { ...state, flow: { phase: 'cancelled', device: flow.device } } : state;
+		case 'submit':
+			if (flow.phase !== 'confirming' || !canSubmit(state)) return state;
+			return { ...state, flow: { phase: 'sending', device: flow.device } };
+		case 'result': {
+			if (flow.phase !== 'sending' || flow !== event.request) return state;
+			if (event.result === 'rejected') return { ...state, flow: { phase: 'rejected', device: flow.device } };
+			const locks = new Map(state.fences);
+			const result = event.result === 'accepted' || event.result === 'revoked' ? event.result : 'uncertain';
+			locks.set(flow.device.enrollmentId, result);
+			return { ...state, fences: locks, flow: { phase: 'idle' } };
+		}
+	}
+}
