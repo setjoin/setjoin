@@ -14,11 +14,11 @@
 		onDelete?: () => void;
 	}
 
-	let { featureEnabled = false, dpv, legalHold, worm, busy = false, onDpvChange, onDelete }: Props = $props();
+	let { featureEnabled = false, busy = false, onDpvChange, onDelete, ...snapshot }: Props = $props();
 
 	const statusId = $props.id();
 	const text = $derived(copy[$locale]);
-	const model = $derived(dpvModel({ dpv, legalHold, worm }, !!onDpvChange));
+	const model = $derived(dpvModel(snapshot, !!onDpvChange));
 </script>
 
 {#if featureEnabled === true}
@@ -47,9 +47,9 @@
 					variant="secondary"
 					disabled={busy}
 					aria-describedby={statusId}
-					onclick={() => onDpvChange?.(!dpv)}
+					onclick={() => onDpvChange?.(!snapshot.dpv)}
 				>
-					{t(dpv ? 'drive.protection.remove' : 'drive.protection.add')}
+					{t(snapshot.dpv ? 'drive.protection.remove' : 'drive.protection.add')}
 				</Button>
 			{/if}
 			<Button

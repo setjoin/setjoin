@@ -5,7 +5,10 @@ import { setLocale } from '$lib/i18n';
 import { dpvModel } from './dpvModel';
 import DpvProtectionBadge from './DpvProtectionBadge.svelte';
 
-const clear = { dpv: false, legalHold: false, worm: false };
+const flags = { dpv: false, legalHold: false, worm: false };
+const clear = {
+	...flags, versionId: 12, stale: false, effectiveDeleteProtected: false, canSetDeleteProtection: true,
+};
 const combinations = [
 	[false, false, false, false],
 	[false, false, true, true],
@@ -46,9 +49,15 @@ function expectFlags(dpv: boolean, legalHold: boolean, worm: boolean) {
 }
 
 describe('dpvModel', () => {
+	it('keeps three raw false flags unconfirmed even with a toggle handler', () => {
+		expect(dpvModel(flags, true)).toMatchObject({
+			outcome: 'unconfirmed', deleteBlocked: true, canToggle: false,
+		});
+	});
+
 	it.each(combinations)('DPV=%s, Legal Hold=%s, WORM=%s gives protected=%s', (dpv, legalHold, worm, blocked) => {
-		const flags = Object.freeze({ dpv, legalHold, worm });
-		const model = dpvModel(flags);
+		const snapshot = Object.freeze({ ...clear, dpv, legalHold, worm, effectiveDeleteProtected: blocked });
+		const model = dpvModel(snapshot);
 		expect(model.protected).toBe(blocked);
 		expect(model.deleteBlocked).toBe(blocked);
 		expect(model.outcome).toBe(blocked ? 'blocked' : 'clear');
@@ -58,7 +67,7 @@ describe('dpvModel', () => {
 
 describe('DpvProtectionBadge', () => {
 	it('renders nothing by default and removes all controls when the feature closes', async () => {
-		const { container, rerender } = render(DpvProtectionBadge, { ...clear, dpv: true });
+		const { container, rerender } = render(DpvProtectionBadge, { ...clear, dpv: true, effectiveDeleteProtected: true });
 		expect(container.childElementCount).toBe(0);
 		expect(container.textContent).toBe('');
 		await rerender(actions());
@@ -72,7 +81,7 @@ describe('DpvProtectionBadge', () => {
 		'displays DPV=%s, Legal Hold=%s, WORM=%s independently and blocks deletion=%s',
 		async (dpv, legalHold, worm, blocked) => {
 			const props = actions();
-			render(DpvProtectionBadge, { ...props, dpv, legalHold, worm });
+			render(DpvProtectionBadge, { ...props, ...clear, dpv, legalHold, worm, effectiveDeleteProtected: blocked });
 			expectFlags(dpv, legalHold, worm);
 			const remove = button('Delete');
 			if (blocked) {
@@ -94,7 +103,9 @@ describe('DpvProtectionBadge', () => {
 		[true, true],
 	] as const)('removing DPV preserves Legal Hold=%s and WORM=%s', async (legalHold, worm) => {
 		const props = actions();
-		const { rerender } = render(DpvProtectionBadge, { ...props, dpv: true, legalHold, worm });
+		const { rerender } = render(DpvProtectionBadge, {
+			...props, ...clear, dpv: true, legalHold, worm, effectiveDeleteProtected: true,
+		});
 		expectFlags(true, legalHold, worm);
 		const toggle = button('Remove protection tag');
 		toggle.focus();
@@ -122,18 +133,18 @@ describe('DpvProtectionBadge', () => {
 		expect(props.onDpvChange.mock.calls).toEqual([[true]]);
 		expect(props.onDelete).not.toHaveBeenCalled();
 
-		await rerender({ busy: false, dpv: true });
+		await rerender({ busy: false, dpv: true, effectiveDeleteProtected: true });
 		expectFlags(true, false, false);
 		await fireEvent.click(button('Remove protection tag'));
 		expect(props.onDpvChange.mock.calls).toEqual([[true], [false]]);
 		expect(button('Delete')).toBeDisabled();
-		await rerender({ dpv: false });
+		await rerender({ dpv: false, effectiveDeleteProtected: false });
 		expect(button('Delete')).toBeEnabled();
-		await rerender({ legalHold: true });
+		await rerender({ legalHold: true, effectiveDeleteProtected: true });
 		expect(button('Delete')).toBeDisabled();
 		await rerender({ legalHold: false, worm: true });
 		expect(button('Delete')).toBeDisabled();
-		await rerender({ worm: false });
+		await rerender({ worm: false, effectiveDeleteProtected: false });
 		expect(button('Delete')).toBeEnabled();
 	});
 
@@ -144,10 +155,21 @@ describe('DpvProtectionBadge', () => {
 		expect(button('Delete')).toBeDisabled();
 	});
 
-	it('blocks actions when a refresh leaves a flag unconfirmed', async () => {
+	it.each([
+		{ stale: true },
+		{ stale: undefined },
+		{ versionId: undefined },
+		{ versionId: 0 },
+		{ versionId: Number.MAX_SAFE_INTEGER + 1 },
+		{ effectiveDeleteProtected: true },
+		{ effectiveDeleteProtected: undefined },
+		{ canSetDeleteProtection: undefined },
+		{ worm: undefined },
+	])('blocks actions after an unconfirmed refresh %o', async change => {
 		const props = actions();
 		const { rerender } = render(DpvProtectionBadge, { ...props, ...clear });
-		await rerender({ worm: undefined });
+		expect(button('Delete')).toBeEnabled();
+		await rerender(change);
 		expect(screen.getByRole('status')).toHaveTextContent('Protection is unconfirmed');
 		expect(screen.queryByRole('button', { name: 'Add protection tag' })).toBeNull();
 		expect(button('Delete')).toBeDisabled();
@@ -155,9 +177,24 @@ describe('DpvProtectionBadge', () => {
 		expect(props.onDelete).not.toHaveBeenCalled();
 	});
 
+	it('keeps a reported hold visible when the server aggregate is false', () => {
+		render(DpvProtectionBadge, { ...actions(), ...clear, legalHold: true });
+		expect(screen.getByRole('status')).toHaveTextContent('Reported active');
+		expect(screen.getByRole('status')).toHaveTextContent('Protection is unconfirmed');
+		expect(screen.getAllByRole('button')).toHaveLength(1);
+		expect(button('Delete')).toBeDisabled();
+	});
+
+	it('accepts explicit denial of tag authority without granting a toggle from the callback', () => {
+		render(DpvProtectionBadge, { ...actions(), ...clear, canSetDeleteProtection: false });
+		expectFlags(false, false, false);
+		expect(screen.getAllByRole('button')).toHaveLength(1);
+		expect(button('Delete')).toBeEnabled();
+	});
+
 	it('links native keyboard controls to a polite live status scoped to each version', () => {
 		render(DpvProtectionBadge, { ...actions(), ...clear });
-		render(DpvProtectionBadge, { ...actions(), ...clear, worm: true });
+		render(DpvProtectionBadge, { ...actions(), ...clear, worm: true, effectiveDeleteProtected: true });
 		const groups = screen.getAllByRole('group', { name: 'Version protection' });
 		expect(groups).toHaveLength(2);
 		const statuses = groups.map(group => within(group).getByRole('status'));
@@ -176,7 +213,7 @@ describe('DpvProtectionBadge', () => {
 	});
 
 	it('updates protection and action labels in place when the locale changes', async () => {
-		render(DpvProtectionBadge, { ...actions(), ...clear, legalHold: true });
+		render(DpvProtectionBadge, { ...actions(), ...clear, legalHold: true, effectiveDeleteProtected: true });
 		const group = screen.getByRole('group', { name: 'Version protection' });
 		setLocale('zh');
 		await tick();
