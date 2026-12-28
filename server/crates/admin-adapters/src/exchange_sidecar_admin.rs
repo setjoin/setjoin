@@ -45,7 +45,7 @@ pub enum Denial {
 
 /// A single request for a host-selected tenant, company and mailbox.
 pub struct ExchangeSidecarAdmin<'a> {
-    admin: &'a AdminPrincipal,
+    admin: AdminSource<'a>,
     target: Scope,
     now_utc: Timestamp,
     sidecars: AdmissionGate,
@@ -73,7 +73,7 @@ impl<'a> ExchangeSidecarAdmin<'a> {
             return Err(Denial::Forbidden);
         }
         Ok(Self {
-            admin,
+            admin: AdminSource::Live(admin),
             target,
             now_utc,
             sidecars: AdmissionGate::default(),
@@ -82,6 +82,7 @@ impl<'a> ExchangeSidecarAdmin<'a> {
 
     fn require(&self, permission: &str) -> Result<(), Denial> {
         self.admin
+            .principal()?
             .require_global_permission(&[permission])
             .map(|_| ())
             .map_err(|_| Denial::Forbidden)
@@ -123,20 +124,11 @@ impl<'a> ExchangeSidecarAdmin<'a> {
         expires_utc: Timestamp,
         inventory: &dyn ReleaseInventory,
     ) -> Result<(), Denial> {
-        let reviewer = self
-            .admin
-            .require_any_permission(&APPS_MANAGE)
-            .ok()
-            .map(|proof| Reviewer {
-                actor_id: proof.actor().get(),
-                generation: proof.generation().0,
-                domain: proof.enforced_domain_scope(),
-                unconfined: self.admin.is_unconfined(),
-                global: self.admin.global_any(&APPS_MANAGE),
-                role_count: self.admin.role_group_ids().len(),
-            });
+        if self.sidecars != AdmissionGate::Review {
+            return Err(Denial::Disabled);
+        }
         authorize_review(
-            reviewer,
+            self.admin.reviewer(),
             self.sidecars,
             self.target,
             self.now_utc,
@@ -170,7 +162,7 @@ impl<'a> ExchangeSidecarAdmin<'a> {
             inventory: Some(&components),
         };
         self.sidecars
-            .check(self.admin, approval, &candidate)
+            .check(self.admin.principal()?, approval, &candidate)
             .map_err(|_| Denial::Unqualified)
     }
 }
@@ -501,6 +493,7 @@ impl JournalRule {
 }
 
 // Only a live apps.manage proof supplies these facts. Deny before inspecting the app ID.
+#[derive(Clone, Copy)]
 struct Reviewer {
     actor_id: i64,
     generation: u64,
@@ -508,6 +501,40 @@ struct Reviewer {
     unconfined: bool,
     global: bool,
     role_count: usize,
+}
+
+enum AdminSource<'a> {
+    Live(&'a AdminPrincipal),
+    // Exercise denial paths without minting a sealed principal.
+    #[cfg(test)]
+    ReviewFixture(Option<Reviewer>),
+}
+
+impl AdminSource<'_> {
+    fn principal(&self) -> Result<&AdminPrincipal, Denial> {
+        match self {
+            Self::Live(admin) => Ok(admin),
+            #[cfg(test)]
+            Self::ReviewFixture(_) => Err(Denial::Forbidden),
+        }
+    }
+
+    fn reviewer(&self) -> Option<Reviewer> {
+        let admin = match self {
+            Self::Live(admin) => admin,
+            #[cfg(test)]
+            Self::ReviewFixture(reviewer) => return *reviewer,
+        };
+        let proof = admin.require_any_permission(&APPS_MANAGE).ok()?;
+        Some(Reviewer {
+            actor_id: proof.actor().get(),
+            generation: proof.generation().0,
+            domain: proof.enforced_domain_scope(),
+            unconfined: admin.is_unconfined(),
+            global: admin.global_any(&APPS_MANAGE),
+            role_count: admin.role_group_ids().len(),
+        })
+    }
 }
 
 fn authorize_review(
@@ -1209,16 +1236,54 @@ mod tests {
         }
     }
 
+    const REVIEWER: Reviewer = Reviewer {
+        actor_id: 4,
+        generation: 5,
+        domain: Some(TARGET.tenant_id),
+        unconfined: true,
+        global: false,
+        role_count: 1,
+    };
+
+    #[test]
+    fn disabled_sidecar_review_precedes_missing_and_mismatched_reviewers() {
+        struct UnreachableInventory;
+
+        impl ReleaseInventory for UnreachableInventory {
+            fn approved(&self, _: i64, _: &str) -> Option<ApprovedRelease<'_>> {
+                unreachable!("denied reviews must not read inventory")
+            }
+        }
+
+        let mismatched = Reviewer {
+            actor_id: 9,
+            ..REVIEWER
+        };
+        for reviewer in [None, Some(mismatched)] {
+            let admin = ExchangeSidecarAdmin {
+                admin: AdminSource::ReviewFixture(reviewer),
+                target: TARGET,
+                now_utc: utc(55),
+                sidecars: AdmissionGate::default(),
+            };
+            assert_eq!(
+                admin.admit_sidecar(&approval(), utc(50), utc(60), &UnreachableInventory),
+                Err(Denial::Disabled)
+            );
+            assert_eq!(
+                admin.with_sidecar_review().admit_sidecar(
+                    &approval(),
+                    utc(50),
+                    utc(60),
+                    &UnreachableInventory,
+                ),
+                Err(Denial::Forbidden)
+            );
+        }
+    }
+
     #[test]
     fn unauthorized_reviewers_cannot_distinguish_unknown_apps() {
-        const REVIEWER: Reviewer = Reviewer {
-            actor_id: 4,
-            generation: 5,
-            domain: Some(TARGET.tenant_id),
-            unconfined: true,
-            global: false,
-            role_count: 1,
-        };
         for app_id in [PIN.app_id, "unknown", ""] {
             let mut request = approval();
             request.pin.app_id = app_id;
@@ -1285,7 +1350,14 @@ mod tests {
         ] {
             assert_eq!(check(now, start, end), Err(Denial::Forbidden));
             assert_eq!(
-                check_review(AdmissionGate::default(), TARGET, now, &approval(), start, end),
+                check_review(
+                    AdmissionGate::default(),
+                    TARGET,
+                    now,
+                    &approval(),
+                    start,
+                    end
+                ),
                 Err(Denial::Disabled)
             );
         }
