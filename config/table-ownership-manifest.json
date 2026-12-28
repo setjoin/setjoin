@@ -1690,6 +1690,13 @@
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
+    "erp_invoices": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "erp_journal_entries": {
       "owner": "foundation",
       "security_class": "org_global",
@@ -1711,7 +1718,35 @@
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
+    "erp_lots": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "erp_parties": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_products": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_purchase_orders": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_sales_orders": {
       "owner": "foundation",
       "security_class": "org_global",
       "rls_posture": "enforced",
@@ -1725,7 +1760,21 @@
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
+    "erp_stock_moves": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "erp_tenant_settings": {
+      "owner": "foundation",
+      "security_class": "org_global",
+      "rls_posture": "enforced",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
+    "erp_warehouses": {
       "owner": "foundation",
       "security_class": "org_global",
       "rls_posture": "enforced",

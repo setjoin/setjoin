@@ -787,8 +787,8 @@ const PROBES: &[TableProbe] = &[
               VALUES (900001,9300301,1,'FY','2026-01-01','2026-12-31'),
                      (900001,9300302,1,'FY','2026-01-01','2026-12-31');
             INSERT INTO erp_parties (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
-              VALUES (900001,9300301,1,'P','Party A',true,false,'CNY'),
-                     (900001,9300302,1,'P','Party B',true,false,'CNY');
+              VALUES (900001,9300301,1,'P','Party A',true,true,'CNY'),
+                     (900001,9300302,1,'P','Party B',true,true,'CNY');
             INSERT INTO erp_sequences (tenant_id,company_id,series_key)
               VALUES (900001,9300301,'journal'), (900001,9300302,'journal');
             INSERT INTO erp_journal_entries
@@ -797,6 +797,24 @@ const PROBES: &[TableProbe] = &[
                      (900001,9300302,1,1,1,'draft','2026-01-01','CNY',910001);
             INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,party_id,debit_minor)
               VALUES (900001,9300301,1,1,1,100), (900001,9300302,1,1,1,100);
+            INSERT INTO erp_warehouses (tenant_id,company_id,warehouse_id,code,name)
+              VALUES (900001,9300301,9300321,'WH','Main'), (900001,9300302,9300322,'WH','Main');
+            INSERT INTO erp_products (tenant_id,company_id,product_id,sku,name,uom,cost_method,unit_cost_minor,track_lots)
+              VALUES (900001,9300301,9300321,'A','Item','ea','fifo',100,true),
+                     (900001,9300302,9300322,'A','Item','ea','fifo',100,true);
+            INSERT INTO erp_lots (tenant_id,company_id,product_id,lot_id,lot_code)
+              VALUES (900001,9300301,9300321,9300321,'L'), (900001,9300302,9300322,9300322,'L');
+            INSERT INTO erp_sales_orders (tenant_id,company_id,order_id,order_number,party_id,currency_code,total_minor,margin_minor,created_by)
+              VALUES (900001,9300301,9300321,'SO',1,'CNY',100,0,910001),
+                     (900001,9300302,9300322,'SO',1,'CNY',100,0,910001);
+            INSERT INTO erp_purchase_orders (tenant_id,company_id,po_number,party_id,currency_code,total_minor,created_by)
+              VALUES (900001,9300301,'PO',1,'CNY',100,910001), (900001,9300302,'PO',1,'CNY',100,910001);
+            INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,order_id,currency_code,total_minor)
+              VALUES (900001,9300301,'I','customer_invoice',1,9300321,'CNY',100),
+                     (900001,9300302,'I','customer_invoice',1,9300322,'CNY',100);
+            INSERT INTO erp_stock_moves (tenant_id,company_id,product_id,warehouse_id,lot_id,move_kind,qty_milli,unit_cost_minor,reference_key,created_by)
+              VALUES (900001,9300301,9300321,9300321,9300321,'receipt',1000,100,'matrix-32',910001),
+                     (900001,9300302,9300322,9300322,9300322,'receipt',1000,100,'matrix-32',910001);
         "#,
         where_a: "tenant_id=900001 AND company_id=9300301 AND user_id=910001",
         update_set: "role_key='company_admin'",
@@ -2912,8 +2930,8 @@ async fn assert_insert_zero_or_42501(app: &Client, table: &str, insert_sql: &str
 }
 
 async fn cleanup_fixtures(owner: &Client) {
-    // Follow crates/pg/DOX.md:141: keep FK cascades active; only append-only audit
-    // deletion uses transaction-local replica mode.
+    // Follow crates/pg/DOX.md:141: keep FK cascades active; only append-only
+    // fixture deletion uses transaction-local replica mode.
     let is_super: bool = owner
         .query_one(
             "SELECT rolsuper FROM pg_roles WHERE rolname = current_user",
@@ -2928,6 +2946,8 @@ async fn cleanup_fixtures(owner: &Client) {
             .batch_execute(
                 "BEGIN; \
                  SET LOCAL session_replication_role = replica; \
+                 DELETE FROM public.erp_stock_moves WHERE tenant_id=900001 AND company_id IN (9300301,9300302) \
+                   AND reference_key='matrix-32' AND created_by=910001; \
                  DELETE FROM public.notify_intents n USING public.journaling_envelopes e \
                    WHERE e.tenant_id = 900001 AND e.transport_id = '91000100-0000-4000-8000-000000000028' \
                      AND n.channel = 'admin:alert' AND n.payload LIKE '%' || e.incident_id::text || '%'; \
@@ -2952,7 +2972,7 @@ async fn cleanup_fixtures(owner: &Client) {
                  COMMIT;",
             )
             .await
-            .expect("cleanup append-only audit rows");
+            .expect("cleanup append-only fixtures");
     }
     owner.batch_execute("BEGIN").await.expect("cleanup BEGIN");
     for probe in PROBES.iter().rev() {
@@ -3433,7 +3453,7 @@ async fn check_private_exchange_tables(owner: &Client, app: &Client) {
 }
 
 // Organization tables share the membership probe's CompanyTx. Keep parents first.
-const ERP_COMPANY_TABLES: [&str; 7] = [
+const ERP_COMPANY_TABLES: [&str; 14] = [
     "erp_accounts",
     "erp_journals",
     "erp_fiscal_periods",
@@ -3441,6 +3461,13 @@ const ERP_COMPANY_TABLES: [&str; 7] = [
     "erp_sequences",
     "erp_journal_entries",
     "erp_journal_lines",
+    "erp_warehouses",
+    "erp_products",
+    "erp_lots",
+    "erp_sales_orders",
+    "erp_purchase_orders",
+    "erp_invoices",
+    "erp_stock_moves",
 ];
 
 async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client) {

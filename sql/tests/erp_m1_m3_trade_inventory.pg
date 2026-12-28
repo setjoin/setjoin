@@ -1,0 +1,323 @@
+-- ERP M1-M3 (#1940-#1955). Run after role replay and shared fixtures.
+BEGIN;
+SET LOCAL timezone = 'UTC';
+SELECT plan(111);
+SELECT mk_account('erp32-trade') AS trade_box, mk_account('erp32-admin') AS admin_box,
+       mk_account('erp32-stock') AS stock_box, mk_account('erp32-book') AS book_box,
+       mk_account('erp32-approver') AS approve_box \gset
+SELECT user_id AS trader,domain_id AS tenant FROM account_scope(:trade_box) \gset
+SELECT user_id AS admin FROM account_scope(:admin_box) \gset
+SELECT user_id AS stock FROM account_scope(:stock_box) \gset
+SELECT user_id AS book FROM account_scope(:book_box) \gset
+SELECT user_id AS approver FROM account_scope(:approve_box) \gset
+INSERT INTO domains (name) VALUES ('foreign32.test') RETURNING id AS other \gset
+INSERT INTO erp_tenant_settings VALUES (:tenant,true),(:other,true);
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'A','Alpha','CNY')
+  RETURNING company_id AS ca \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:tenant,'B','Beta','CNY')
+  RETURNING company_id AS cb \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code) VALUES (:other,'C','Foreign','CNY')
+  RETURNING company_id AS cc \gset
+INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (:tenant,:ca,:trader,'sales',:admin),(:tenant,:ca,:trader,'purchasing',:admin),
+         (:tenant,:ca,:trader,'approver',:admin),(:tenant,:ca,:admin,'company_admin',:trader),
+         (:tenant,:ca,:approver,'approver',:admin),(:tenant,:ca,:book,'accountant',:admin),
+         (:tenant,:ca,:stock,'inventory',:admin),(:tenant,:cb,:stock,'inventory',:admin);
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:ca,'C','Customer',true,false,'CNY') RETURNING party_id AS customer \gset
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:ca,'V','Vendor',false,true,'CNY') RETURNING party_id AS vendor \gset
+
+-- Give B a real row in every table. Each FK probe below changes one link.
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:cb,'B','Both',true,true,'CNY') RETURNING party_id AS bp \gset
+INSERT INTO erp_warehouses (tenant_id,company_id,code,name)
+  VALUES (:tenant,:cb,'WH','Main') RETURNING warehouse_id AS bw \gset
+INSERT INTO erp_products (tenant_id,company_id,sku,name,uom,cost_method,unit_cost_minor,track_lots)
+  VALUES (:tenant,:cb,'SKU','Item','ea','standard',100,true) RETURNING product_id AS bproduct \gset
+INSERT INTO erp_lots (tenant_id,company_id,product_id,lot_code)
+  VALUES (:tenant,:cb,:bproduct,'L') RETURNING lot_id AS bl \gset
+INSERT INTO erp_sales_orders (tenant_id,company_id,order_number,party_id,currency_code,total_minor,margin_minor,created_by)
+  VALUES (:tenant,:cb,'SO',:bp,'CNY',100,1,:trader) RETURNING order_id AS bo \gset
+INSERT INTO erp_purchase_orders (tenant_id,company_id,po_number,party_id,currency_code,total_minor,created_by)
+  VALUES (:tenant,:cb,'PO',:bp,'CNY',100,:trader) RETURNING po_id AS bpo \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,order_id,currency_code,total_minor)
+  VALUES (:tenant,:cb,'I','customer_invoice',:bp,:bo,'CNY',100) RETURNING invoice_id AS bi \gset
+INSERT INTO erp_stock_moves (tenant_id,company_id,product_id,warehouse_id,lot_id,move_kind,qty_milli,
+                             unit_cost_minor,reference_key,created_by)
+  VALUES (:tenant,:cb,:bproduct,:bw,:bl,'receipt',1000,100,'R1',:stock);
+INSERT INTO erp_journals (tenant_id,company_id,code,name,journal_kind)
+  VALUES (:tenant,:cb,'GL','Ledger','general') RETURNING journal_id AS bj \gset
+INSERT INTO erp_fiscal_periods (tenant_id,company_id,code,start_date,end_date)
+  VALUES (:tenant,:cb,'FY','2026-01-01','2026-12-31') RETURNING period_id AS period \gset
+INSERT INTO erp_journal_entries (tenant_id,company_id,journal_id,period_id,entry_number,posting_date,currency_code,created_by)
+  VALUES (:tenant,:cb,:bj,:period,'B','2026-01-01','CNY',:book) RETURNING entry_id AS be \gset
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+  AND relname IN ('erp_warehouses','erp_products','erp_lots','erp_sales_orders',
+                  'erp_purchase_orders','erp_invoices','erp_stock_moves')
+  AND relrowsecurity AND relforcerowsecurity AND relowner='setjoin_owner'::regrole
+  AND has_table_privilege('setjoin_app',oid,'SELECT')
+  AND NOT has_any_column_privilege('setjoin_app',oid,'INSERT,UPDATE,REFERENCES')
+  AND NOT has_table_privilege('setjoin_app',oid,'DELETE,TRUNCATE,TRIGGER')
+  AND NOT has_table_privilege('public',oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+  AND NOT has_table_privilege('setjoin_worker',oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')),
+  7::bigint,'all seven tables force RLS with app SELECT and column-scoped worker writes');
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+  AND proname IN ('erp_warehouse_create','erp_product_create','erp_lot_create','erp_sales_order_create',
+                  'erp_sales_order_confirm','erp_purchase_order_create','erp_purchase_order_approve',
+                  'erp_stock_move_post','erp_vendor_bill_three_way_match')
+  AND proowner='setjoin_worker'::regrole AND prosecdef AND has_function_privilege('setjoin_app',oid,'EXECUTE')
+  AND NOT has_function_privilege('public',oid,'EXECUTE')
+  AND 'search_path=pg_catalog, public, pg_temp'=ANY(proconfig)
+  AND EXISTS (SELECT 1 FROM unnest(proconfig) cfg WHERE lower(cfg)='timezone=utc')),
+  9::bigint,'worker owns all nine pinned entry points after replay');
+SELECT ok(NOT has_function_privilege('setjoin_app','erp_trade_member(bigint,bigint,text)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','erp_stock_move_guard()','EXECUTE')
+  AND NOT has_sequence_privilege('setjoin_app','erp_stock_moves_move_id_seq','USAGE,SELECT,UPDATE')
+  AND NOT has_any_column_privilege('setjoin_worker','erp_stock_moves','UPDATE')
+  AND NOT has_column_privilege('setjoin_worker','erp_purchase_orders','approved_by','INSERT')
+  AND NOT has_column_privilege('setjoin_worker','erp_sales_orders','margin_minor','UPDATE'),
+  'private helpers, sequence and protected columns remain private');
+
+SELECT throws_ok(format($$INSERT INTO erp_warehouses (tenant_id,company_id,code,name) VALUES (%s,%s,'X','X')$$,
+  :tenant,:cc),'23503',NULL,'foreign tenant company FK');
+SELECT throws_ok(format($$INSERT INTO erp_lots (tenant_id,company_id,product_id,lot_code) VALUES (%s,%s,%s,'X')$$,
+  :tenant,:ca,:bproduct),'23503',NULL,'reject B product FK');
+SELECT format($$INSERT INTO erp_invoices
+  (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,po_id,order_id,journal_entry_id,reversal_of_invoice_id)
+  VALUES (%s,%s,'X','customer_invoice',%%s,'CNY',1,%%s,%%s,%%s,%%s)$$,:tenant,:ca) AS invoice_sql \gset
+SELECT throws_ok(format(:'invoice_sql',:bp,'NULL','NULL','NULL','NULL'),'23503',NULL,'reject B invoice party');
+SELECT throws_ok(format(:'invoice_sql',:customer,:bpo,'NULL','NULL','NULL'),'23503',NULL,'reject B invoice PO');
+SELECT throws_ok(format(:'invoice_sql',:customer,'NULL',:bo,'NULL','NULL'),'23503',NULL,'reject B invoice order');
+SELECT throws_ok(format(:'invoice_sql',:customer,'NULL','NULL',:be,'NULL'),'23503',NULL,'reject B invoice journal');
+SELECT throws_ok(format(:'invoice_sql',:customer,'NULL','NULL','NULL',:bi),'23503',NULL,'reject B invoice reversal');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:stock::text,true);
+SELECT throws_ok(format($$SELECT erp_warehouse_create(%s,%s,'WH','Main')$$,:tenant,:ca),
+  '42501','ERP access denied','CompanyTx required');
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['inventory'],'inventory enters A');
+SELECT throws_ok(format($$SELECT erp_warehouse_create(%s,%s,'X','Main')$$,:tenant,:cb),
+  '42501','ERP access denied','dual member cannot write B from A');
+SELECT throws_ok(format($$SELECT erp_product_create(%s,%s,'X','Item','ea','avco',1)$$,:other,:cc),
+  '42501','ERP access denied','other tenant denied');
+SELECT throws_ok(format($$SELECT erp_lot_create(%s,%s,%s,'X')$$,:tenant,:ca,:bproduct),
+  '42501','ERP access denied','B product opaque');
+SELECT throws_ok('INSERT INTO erp_warehouses DEFAULT VALUES','42501',NULL,'no direct insert into erp_warehouses');
+SELECT throws_ok('UPDATE erp_warehouses SET tenant_id=0','42501',NULL,'no direct update of erp_warehouses');
+SELECT throws_ok('DELETE FROM erp_warehouses','42501',NULL,'no direct delete from erp_warehouses');
+SELECT throws_ok('INSERT INTO erp_products DEFAULT VALUES','42501',NULL,'no direct insert into erp_products');
+SELECT throws_ok('UPDATE erp_products SET tenant_id=0','42501',NULL,'no direct update of erp_products');
+SELECT throws_ok('DELETE FROM erp_products','42501',NULL,'no direct delete from erp_products');
+SELECT throws_ok('INSERT INTO erp_lots DEFAULT VALUES','42501',NULL,'no direct insert into erp_lots');
+SELECT throws_ok('UPDATE erp_lots SET tenant_id=0','42501',NULL,'no direct update of erp_lots');
+SELECT throws_ok('DELETE FROM erp_lots','42501',NULL,'no direct delete from erp_lots');
+SELECT throws_ok('INSERT INTO erp_sales_orders DEFAULT VALUES','42501',NULL,'no direct insert into erp_sales_orders');
+SELECT throws_ok('UPDATE erp_sales_orders SET tenant_id=0','42501',NULL,'no direct update of erp_sales_orders');
+SELECT throws_ok('DELETE FROM erp_sales_orders','42501',NULL,'no direct delete from erp_sales_orders');
+SELECT throws_ok('INSERT INTO erp_purchase_orders DEFAULT VALUES','42501',NULL,'no direct insert into erp_purchase_orders');
+SELECT throws_ok('UPDATE erp_purchase_orders SET tenant_id=0','42501',NULL,'no direct update of erp_purchase_orders');
+SELECT throws_ok('DELETE FROM erp_purchase_orders','42501',NULL,'no direct delete from erp_purchase_orders');
+SELECT throws_ok('INSERT INTO erp_invoices DEFAULT VALUES','42501',NULL,'no direct insert into erp_invoices');
+SELECT throws_ok('UPDATE erp_invoices SET tenant_id=0','42501',NULL,'no direct update of erp_invoices');
+SELECT throws_ok('DELETE FROM erp_invoices','42501',NULL,'no direct delete from erp_invoices');
+SELECT throws_ok('INSERT INTO erp_stock_moves DEFAULT VALUES','42501',NULL,'no direct insert into erp_stock_moves');
+SELECT throws_ok('UPDATE erp_stock_moves SET tenant_id=0','42501',NULL,'no direct update of erp_stock_moves');
+SELECT throws_ok('DELETE FROM erp_stock_moves','42501',NULL,'no direct delete from erp_stock_moves');
+
+SELECT erp_warehouse_create(:tenant,:ca,'WH','Main') AS wh \gset
+SELECT erp_product_create(:tenant,:ca,'SKU','Item','ea','fifo',100,true) AS item \gset
+SELECT erp_product_create(:tenant,:ca,'SKU2','Second','ea','avco',100,true) AS second_item \gset
+SELECT erp_product_create(:tenant,:ca,'BULK','Bulk','kg','standard',1) AS bulk \gset
+SELECT erp_lot_create(:tenant,:ca,:item,'L') AS lot \gset
+SELECT erp_lot_create(:tenant,:ca,:item,'OLD',current_date-1) AS expired \gset
+SELECT erp_lot_create(:tenant,:ca,:item,'HOLD',current_date+10) AS blocked \gset
+SELECT erp_lot_create(:tenant,:ca,:second_item,'L') AS second_lot \gset
+RESET ROLE;
+UPDATE erp_lots SET is_blocked=true WHERE tenant_id=:tenant AND company_id=:ca AND lot_id=:blocked;
+SELECT format($$INSERT INTO erp_stock_moves
+  (tenant_id,company_id,product_id,warehouse_id,lot_id,move_kind,qty_milli,unit_cost_minor,po_id,order_id,reference_key,created_by)
+  VALUES (%s,%s,%s,%%s,%%s,'receipt',1000,100,%%s,%%s,'FK',%s)$$,:tenant,:ca,:item,:stock) AS move_sql \gset
+SELECT throws_ok(format(:'move_sql',:bw,:lot,'NULL','NULL'),'23503',NULL,'reject B warehouse');
+SELECT throws_ok(format(:'move_sql',:wh,:bl,'NULL','NULL'),'23503',NULL,'reject B lot');
+SELECT throws_ok(format(:'move_sql',:wh,:second_lot,'NULL','NULL'),'23503',NULL,'reject another product lot');
+SELECT throws_ok(format(:'move_sql',:wh,:lot,:bpo,'NULL'),'23503',NULL,'reject B stock PO');
+SELECT throws_ok(format(:'move_sql',:wh,:lot,'NULL',:bo),'23503',NULL,'reject B stock order');
+SET LOCAL ROLE setjoin_app;
+
+-- Simulate new authenticated transactions within this rollback-only fixture.
+SELECT set_config('app.current_user_id',:admin::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT erp_sales_order_create(:tenant,:ca,'LOSS',:customer,'CNY',100,-1) AS loss \gset
+SELECT erp_purchase_order_create(:tenant,:ca,'SMALL',:vendor,'CNY',1) AS small_po \gset
+SELECT erp_purchase_order_create(:tenant,:ca,'MIXED',:vendor,'CNY',1) AS mixed_po \gset
+SELECT throws_ok(format('SELECT erp_purchase_order_approve(%s,%s,%s)',:tenant,:ca,:small_po),
+  '42501','ERP access denied','admin cannot self-approve');
+SELECT set_config('app.current_user_id',:trader::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_sales_order_create(%s,%s,'X',%s,'CNY',1,-1)$$,:tenant,:ca,:customer),
+  '42501','ERP access denied','sales cannot create negative margin');
+SELECT throws_ok(format('SELECT erp_sales_order_confirm(%s,%s,%s)',:tenant,:ca,:loss),
+  '42501','ERP access denied','sales cannot confirm negative margin');
+SELECT throws_ok(format($$SELECT erp_sales_order_create(%s,%s,'X',%s,'CNY',1,0)$$,:tenant,:ca,:vendor),
+  '42501','ERP access denied','sales requires customer');
+SELECT throws_ok(format($$SELECT erp_purchase_order_create(%s,%s,'X',%s,'CNY',1)$$,:tenant,:ca,:customer),
+  '42501','ERP access denied','purchasing requires vendor');
+SELECT throws_ok(format($$SELECT erp_purchase_order_create(%s,%s,'X',%s,'CNY',1)$$,:tenant,:ca,:bp),
+  '42501','ERP access denied','foreign vendor opaque');
+SELECT erp_sales_order_create(:tenant,:ca,'SO',:customer,'CNY',100,0) AS so \gset
+SELECT erp_sales_order_confirm(:tenant,:ca,:so);
+SELECT ok((SELECT state='confirmed' AND created_by=:trader FROM erp_sales_orders WHERE order_id=:so),
+  'sales confirms break-even order with authenticated creator');
+SELECT throws_ok(format('SELECT erp_sales_order_confirm(%s,%s,%s)',:tenant,:ca,:so),
+  '42501','ERP access denied','no duplicate confirmation');
+SELECT erp_purchase_order_create(:tenant,:ca,'PO',:vendor,'CNY',9007199254740993) AS po \gset
+SELECT throws_ok(format('SELECT erp_purchase_order_approve(%s,%s,%s)',:tenant,:ca,:po),
+  '42501','ERP access denied','dual purchasing and approver roles cannot self-approve');
+SELECT ok((SELECT state='draft' AND approved_by IS NULL FROM erp_purchase_orders WHERE po_id=:po),
+  'self-approval leaves draft intact');
+RESET ROLE;
+SELECT throws_ok(format($$UPDATE erp_purchase_orders SET state='approved',approved_by=created_by WHERE po_id=%s$$,:po),
+  '23514',NULL,'segregation also enforced by CHECK');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:admin::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT erp_sales_order_confirm(:tenant,:ca,:loss);
+SELECT is((SELECT state FROM erp_sales_orders WHERE order_id=:loss),'confirmed','admin overrides negative margin');
+SELECT set_config('app.current_user_id',:stock::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT format($$SELECT erp_stock_move_post(%s,%s,%s,%s,%%s,'delivery',%%s,100,'D',NULL,%s)$$,
+  :tenant,:ca,:item,:wh,:so) AS delivery \gset
+SELECT throws_ok(format(:'delivery',:expired,1000),'42501','ERP access denied','expired lot blocks delivery');
+SELECT throws_ok(format(:'delivery',:blocked,1000),'42501','ERP access denied','blocked lot blocks delivery');
+SELECT throws_ok(format(:'delivery','NULL',1000),'42501','ERP access denied','tracked product requires a lot');
+SELECT throws_ok(format(:'delivery',:second_lot,1000),'42501','ERP access denied','lot belongs to another product');
+SELECT throws_ok(format(:'delivery',:lot,0),'BZ040','Invalid stock quantity or cost','zero quantity rejected');
+SELECT throws_ok(format(:'delivery',:lot,-1),'BZ040','Invalid stock quantity or cost','negative quantity rejected');
+SELECT lives_ok(format(:'delivery',:lot,1000),'valid delivery against confirmed order');
+SELECT format($$SELECT erp_stock_move_post(%s,%s,%s,%s,%s,'receipt',500,9007199254740993,%%L,%s)$$,
+  :tenant,:ca,:item,:wh,:lot,:po) AS receipt \gset
+SELECT throws_ok(format(:'receipt','R1'),'42501','ERP access denied','no receipt against draft PO');
+SELECT throws_ok(format('SELECT erp_purchase_order_approve(%s,%s,%s)',:tenant,:ca,:po),
+  '42501','ERP access denied','inventory cannot approve');
+SELECT set_config('app.current_user_id',:approver::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format($$SELECT erp_purchase_order_create(%s,%s,'X',%s,'CNY',1)$$,:tenant,:ca,:vendor),
+  '42501','ERP access denied','approval alone does not authorize purchasing');
+SELECT erp_purchase_order_approve(:tenant,:ca,:po);
+SELECT erp_purchase_order_approve(:tenant,:ca,:small_po);
+SELECT erp_purchase_order_approve(:tenant,:ca,:mixed_po);
+SELECT ok((SELECT state='approved' AND approved_by=:approver AND created_by=:trader
+  FROM erp_purchase_orders WHERE po_id=:po),'independent approval records both actors');
+SELECT throws_ok(format('SELECT erp_purchase_order_approve(%s,%s,%s)',:tenant,:ca,:po),
+  '42501','ERP access denied','no duplicate approval');
+SELECT throws_ok(format(:'receipt','R1'),'42501','ERP access denied','approver cannot post stock');
+
+SELECT format($$SELECT erp_vendor_bill_three_way_match(%s,%s,%%s,'BILL',%%s,%%L,%%s,%%s)$$,
+  :tenant,:ca) AS bill \gset
+SELECT format(:'bill',:po,:vendor,'CNY',9007199254740993,1000) AS exact_bill \gset
+SELECT set_config('app.current_user_id',:book::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(:'exact_bill','BZ041','Vendor bill mismatch','no receipts fail closed');
+SELECT throws_ok(format(:'bill',:bpo,:bp,'CNY',100,1000),'42501','ERP access denied','B purchase order opaque');
+SELECT set_config('app.current_user_id',:stock::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT lives_ok(format(:'receipt','R1'),'post first half');
+SELECT throws_ok(format(:'receipt','R1'),'23505',NULL,'receipt reference cannot be replayed');
+SELECT set_config('app.current_user_id',:book::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(:'exact_bill','BZ041','Vendor bill mismatch','partial receipts fail closed');
+SELECT set_config('app.current_user_id',:stock::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT lives_ok(format($$SELECT erp_stock_move_post(%s,%s,%s,%s,%s,'receipt',500,9007199254740993,'R2',%s)$$,
+  :tenant,:ca,:second_item,:wh,:second_lot,:po),'second half uses another product with the same unit');
+SELECT erp_stock_move_post(:tenant,:ca,:item,:wh,:lot,'receipt',500,1,'M1',:mixed_po);
+SELECT erp_stock_move_post(:tenant,:ca,:bulk,:wh,NULL,'receipt',500,1,'M2',:mixed_po);
+SELECT erp_stock_move_post(:tenant,:ca,:item,:wh,:lot,'receipt',1001,1,'R3',:small_po) AS small_move \gset
+SELECT throws_ok(:'exact_bill','42501','ERP access denied','inventory cannot match a valid bill');
+RESET ROLE;
+SELECT throws_ok(format('UPDATE erp_stock_moves SET qty_milli=5 WHERE move_id=%s',:small_move),
+  '42501','ERP access denied','trigger blocks privileged stock update');
+SELECT throws_ok(format('DELETE FROM erp_stock_moves WHERE move_id=%s',:small_move),
+  '42501','ERP access denied','trigger blocks privileged stock delete');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:book::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format(:'bill',:mixed_po,:vendor,'CNY',1,1000),
+  'BZ041','Vendor bill mismatch','equal amounts cannot combine kilograms and pieces');
+SELECT throws_ok(format(:'bill',:small_po,:vendor,'CNY',1,1001),
+  'BZ041','Vendor bill mismatch','one thousandth of a minor unit cannot round away');
+SELECT throws_ok(format(:'bill',:po,:customer,'CNY',9007199254740993,1000),
+  'BZ041','Vendor bill mismatch','wrong vendor');
+SELECT throws_ok(format(:'bill',:po,:vendor,'USD',9007199254740993,1000),
+  'BZ041','Vendor bill mismatch','wrong currency');
+SELECT throws_ok(format(:'bill',:po,:vendor,'CNY',9007199254740992,1000),
+  'BZ041','Vendor bill mismatch','one minor unit below PO above float precision');
+SELECT throws_ok(format(:'bill',:po,:vendor,'CNY',9007199254740993,999),
+  'BZ041','Vendor bill mismatch','one milli-unit below received');
+SELECT throws_ok(format(:'bill',:po,:vendor,'CNY',9007199254740993,'NULL'),
+  'BZ041','Vendor bill mismatch','null quantity fails closed');
+SELECT is((SELECT count(*) FROM erp_invoices),0::bigint,'failed matches leave no bills');
+SELECT is((SELECT state FROM erp_purchase_orders WHERE po_id=:po),'received','failed match preserves PO');
+SELECT erp_vendor_bill_three_way_match(:tenant,:ca,:po,'BILL',:vendor,'CNY',9007199254740993,1000) AS invoice \gset
+SELECT ok((SELECT invoice_kind='vendor_bill' AND state='draft' AND po_id=:po AND party_id=:vendor
+    AND total_minor=9007199254740993 AND currency_code='CNY' FROM erp_invoices WHERE invoice_id=:invoice),
+  'exact three-way match creates draft vendor bill');
+SELECT is((SELECT state FROM erp_purchase_orders WHERE po_id=:po),'billed','match consumes PO');
+SELECT throws_ok(format($$SELECT erp_vendor_bill_three_way_match(%s,%s,%s,'AGAIN',%s,'CNY',9007199254740993,1000)$$,
+  :tenant,:ca,:po,:vendor),'BZ041','Vendor bill mismatch','no second bill against same receipts');
+SELECT set_config('app.current_user_id',:stock::text,true),set_config('app.erp_company_tx','',true);
+SELECT erp_company_tx_enter(:tenant,:ca);
+SELECT throws_ok(format(:'receipt','LATE'),'42501','ERP access denied','no late receipts against billed PO');
+SELECT ok((SELECT created_by=:stock AND posted_at IS NOT NULL FROM erp_stock_moves WHERE move_id=:small_move),
+  'posting stamps time and authenticated inventory actor');
+
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_warehouses),ARRAY[:ca::bigint],'A sees only A in erp_warehouses');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_products),ARRAY[:ca::bigint],'A sees only A in erp_products');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_lots),ARRAY[:ca::bigint],'A sees only A in erp_lots');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_sales_orders),ARRAY[:ca::bigint],'A sees only A in erp_sales_orders');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_purchase_orders),ARRAY[:ca::bigint],'A sees only A in erp_purchase_orders');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_invoices),ARRAY[:ca::bigint],'A sees only A in erp_invoices');
+SELECT is((SELECT array_agg(DISTINCT company_id) FROM erp_stock_moves),ARRAY[:ca::bigint],'A sees only A in erp_stock_moves');
+SELECT set_config('app.current_tenant_id',:other::text,true);
+SELECT is((SELECT count(*) FROM erp_warehouses),0::bigint,'foreign tenant hides erp_warehouses');
+SELECT is((SELECT count(*) FROM erp_products),0::bigint,'foreign tenant hides erp_products');
+SELECT is((SELECT count(*) FROM erp_lots),0::bigint,'foreign tenant hides erp_lots');
+SELECT is((SELECT count(*) FROM erp_sales_orders),0::bigint,'foreign tenant hides erp_sales_orders');
+SELECT is((SELECT count(*) FROM erp_purchase_orders),0::bigint,'foreign tenant hides erp_purchase_orders');
+SELECT is((SELECT count(*) FROM erp_invoices),0::bigint,'foreign tenant hides erp_invoices');
+SELECT is((SELECT count(*) FROM erp_stock_moves),0::bigint,'foreign tenant hides erp_stock_moves');
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+RESET ROLE;
+UPDATE erp_company_memberships SET revoked_at=now()
+  WHERE tenant_id=:tenant AND company_id=:ca AND user_id=:stock AND role_key='inventory';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT erp_warehouse_create(%s,%s,'X','X')$$,:tenant,:ca),
+  '42501','ERP access denied','live revocation fences bound writer');
+SELECT is((SELECT count(*) FROM erp_stock_moves),0::bigint,'revocation hides stock');
+RESET ROLE;
+
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,order_id,currency_code,total_minor)
+  VALUES (:tenant,:ca,'I','customer_invoice',:customer,:so,'CNY',100) RETURNING invoice_id AS original \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,reversal_of_invoice_id)
+  VALUES (:tenant,:ca,'CN','customer_credit_note',:customer,'CNY',100,:original),
+         (:tenant,:ca,'DN','vendor_debit_note',:vendor,'CNY',9007199254740993,:invoice);
+SELECT is((SELECT count(*) FROM erp_invoices WHERE tenant_id=:tenant AND company_id=:ca
+  AND reversal_of_invoice_id IN (:original,:invoice)),2::bigint,'same-company credit and debit notes link originals');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:approver AND action='erp.purchase_order.approve'
+  AND target_id=:po AND after_state->>'created_by'=:trader::text),1::bigint,'independent approval audited once');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:stock AND action='erp.stock_move.post'
+  AND after_state->>'company_id'=:ca::text),6::bigint,'only successful stock postings audited');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:book AND action='erp.vendor_bill.match'
+  AND target_id=:invoice AND after_state->>'po_id'=:po::text AND after_state->>'qty_milli'='1000'
+  AND after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text),
+  1::bigint,'match audited once with billed quantity and scope');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','vendor_bill.match','id',:invoice::bigint)::text),
+  1::bigint,'one match notification on company channel');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload=jsonb_build_object('event','stock_move.post','id',:small_move::bigint)::text),
+  1::bigint,'one posting notification on company channel');
+SELECT * FROM finish();
+ROLLBACK;

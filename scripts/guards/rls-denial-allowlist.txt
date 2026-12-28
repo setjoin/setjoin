@@ -450,3 +450,10 @@ erp_parties	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp
 erp_sequences	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_sequences	V031 denies reads on tenant mismatch.
 erp_journal_entries	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_journal_entries	V031 denies reads on tenant mismatch.
 erp_journal_lines	COVERED	erp_m0_accounting_fiscal_parties.pg	foreign tenant hides erp_journal_lines	V031 denies reads on tenant mismatch.
+erp_warehouses	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_warehouses	V032 denies reads on tenant mismatch.
+erp_products	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_products	V032 denies reads on tenant mismatch.
+erp_lots	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_lots	V032 denies reads on tenant mismatch.
+erp_sales_orders	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_sales_orders	V032 denies reads on tenant mismatch.
+erp_purchase_orders	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_purchase_orders	V032 denies reads on tenant mismatch.
+erp_invoices	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_invoices	V032 denies reads on tenant mismatch.
+erp_stock_moves	COVERED	erp_m1_m3_trade_inventory.pg	foreign tenant hides erp_stock_moves	V032 denies reads on tenant mismatch.
