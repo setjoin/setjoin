@@ -5,6 +5,7 @@ const amount = '9007199254740993';
 const debit = Object.freeze({ account: '1001', debit: amount, credit: '' });
 const credit = Object.freeze({ account: '4001', debit: '0', credit: amount });
 const posted: Voucher = Object.freeze({
+	companyId: 'company-a',
 	reference: 'JV-12', date: '2026-01-01', currency: 'CNY', status: 'posted',
 	lines: Object.freeze([debit, credit])
 });

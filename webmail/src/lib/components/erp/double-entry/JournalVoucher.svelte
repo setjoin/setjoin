@@ -1,16 +1,34 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
-	import { Badge, Button, IconButton, Input, Select } from '$lib/components/ui';
+	import { Badge, Button, Card, IconButton, Input, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
 	import {
-		previewReversal, validateVoucher, type ReversalMethod, type Voucher, type VoucherLine
+		previewReversal, validateVoucher,
+		type CompanyAccess, type ReversalMethod, type Voucher, type VoucherLine
 	} from './voucher';
 
-	let { enabled = false, voucher }: { enabled?: boolean; voucher: Voucher } = $props();
+	interface Props {
+		enabled?: boolean;
+		company?: CompanyAccess | null;
+		voucher?: Voucher | null;
+	}
+
+	let { enabled = false, company, voucher }: Props = $props();
+
+	const revoked = $derived(enabled === true && company?.status === 'revoked');
+	const companyId = $derived(company?.status === 'active' ? company.companyId : null);
+	const identityId = $derived(company?.status === 'active' ? company.identityId : null);
+	const session = $derived.by(() => {
+		if (enabled !== true || typeof companyId !== 'string' || !companyId.trim()) return null;
+		if (typeof identityId !== 'string' || !identityId.trim()) return null;
+		if (!voucher || voucher.companyId !== companyId) return null;
+		if (voucher.status !== 'draft' && voucher.status !== 'posted') return null;
+		return { companyId, identityId, voucher };
+	});
 
 	const uid = $props.id();
 	const copy = $derived({
@@ -23,9 +41,8 @@
 	const fields = ['account', 'debit', 'credit'] as const;
 	const sides = ['debit', 'credit'] as const;
 
-	// Local overrides expire on snapshot replacement, posting or withdrawal of access.
-	let sheet = $derived.by(() => {
-		const source = enabled === true ? voucher : undefined;
+	const initialSheet = $derived.by(() => {
+		const source = session?.voucher;
 		const draft = source?.status === 'draft';
 		const lines = source?.lines.map(({ account, debit, credit }, key) => ({
 			key, account, debit, credit
@@ -34,10 +51,16 @@
 		return { lines, draft, reviewing: false, method: '' as ReversalMethod | '' };
 	});
 
-	const editing = $derived(sheet.draft && !sheet.reviewing);
+	// Seed server rendering too. A new session resets edits, review and reversal before DOM updates.
+	let sheet = $state.raw(untrack(() => initialSheet));
+	$effect.pre(() => {
+		sheet = initialSheet;
+	});
+
+	const editing = $derived(!!session && sheet.draft && !sheet.reviewing);
 	const check = $derived(validateVoucher(sheet.lines));
 	const firstIssue = $derived(check.issues.findIndex(issue => issue !== null));
-	const reversal = $derived(sheet.method ? previewReversal(voucher, sheet.method) : null);
+	const reversal = $derived(session && sheet.method ? previewReversal(session.voucher, sheet.method) : null);
 	const status = $derived.by(() => {
 		if (!sheet.draft && !check.valid) return copy.unavailable;
 		const issue = check.issues[firstIssue];
@@ -59,40 +82,54 @@
 
 	async function resize(remove?: number) {
 		if (!editing || (remove !== undefined && sheet.lines.length <= 2)) return;
-		const source = voucher;
+		const source = session;
 		const lines = sheet.lines.slice();
 		if (remove === undefined) lines.push({ key: lines[lines.length - 1].key + 1, ...blank() });
 		else lines.splice(remove, 1);
 		sheet = { ...sheet, lines };
 		const next = lines[Math.min(remove ?? lines.length, lines.length - 1)];
 		await tick();
-		if (editing && voucher === source) document.getElementById(uid + '-account-' + next.key)?.focus();
+		if (editing && session === source) document.getElementById(uid + '-account-' + next.key)?.focus();
 	}
 
 	function toggleReview() {
-		if (!sheet.draft || !check.valid) return;
+		if (!session || !sheet.draft || !check.valid) return;
 		sheet = { ...sheet, reviewing: !sheet.reviewing };
 	}
 
 	function selectMethod(value: string) {
-		if (voucher.status !== 'posted' || !check.valid) return;
+		if (session?.voucher.status !== 'posted' || !check.valid) return;
 		const method = value === 'red-storno' || value === 'credit-note' ? value : '';
 		sheet = { ...sheet, method };
 	}
 </script>
 
-{#if enabled === true && (voucher.status === 'draft' || voucher.status === 'posted')}
-	{@const day = Date.parse(voucher.date + 'T00:00:00Z')}
-	<section lang={$locale} aria-labelledby={uid}>
+{#if revoked || session}
+	<section lang={$locale} aria-labelledby={session ? uid : undefined}>
+		<Card>
+			{#if revoked}
+				<p role="status">{copy.revoked}</p>
+			{:else if session}
+				{#key session}
+					{@render content(session.voucher)}
+				{/key}
+			{/if}
+		</Card>
+	</section>
+{/if}
+
+{#snippet content(source: Voucher)}
+	{@const day = Date.parse(source.date + 'T00:00:00Z')}
+	<div class="sheet">
 		<header>
-			<h2 id={uid}>{copy.title} <bdi>{voucher.reference}</bdi></h2>
+			<h2 id={uid}>{copy.title} <bdi>{source.reference}</bdi></h2>
 			<Badge dot variant={sheet.draft ? 'info' : 'success'}
 				label={sheet.draft ? copy.draft : copy.posted} />
 			{#if Number.isFinite(day)}
-				<time datetime={voucher.date}>{copy.date.format(day)}</time>
+				<time datetime={source.date}>{copy.date.format(day)}</time>
 			{/if}
 		</header>
-		<p id="{uid}-units">{copy.units} · <bdi>{voucher.currency}</bdi></p>
+		<p id="{uid}-units">{copy.units} · <bdi>{source.currency}</bdi></p>
 		<p>{editing ? copy.instructions : sheet.draft ? copy.local : copy.locked}</p>
 
 		{@render ledger(sheet.lines, check.totals, sheet.reviewing ? copy.review : copy.title, editing)}
@@ -124,8 +161,8 @@
 			<p>{reversal.method === 'red-storno' ? copy.red : copy.swap}</p>
 			{@render ledger(reversal.lines, reversal.totals, copy[reversal.method])}
 		{/if}
-	</section>
-{/if}
+	</div>
+{/snippet}
 
 {#snippet ledger(
 	lines: readonly (VoucherLine & { key?: number })[],
@@ -200,7 +237,7 @@
 {/snippet}
 
 <style>
-	section {
+	.sheet {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: var(--space-2);

@@ -5,8 +5,14 @@ export interface VoucherLine {
 	readonly credit: string;
 }
 
-/** The host supplies one immutable snapshot in a single currency. */
+/** Revocation carries no company or identity metadata. */
+export type CompanyAccess =
+	| { readonly status: 'active'; readonly companyId: string; readonly identityId: string }
+	| { readonly status: 'revoked' };
+
+/** The host supplies one immutable snapshot for a single company and currency. */
 export interface Voucher {
+	readonly companyId: string;
 	readonly reference: string;
 	readonly date: string; // YYYY-MM-DD
 	readonly currency: string;

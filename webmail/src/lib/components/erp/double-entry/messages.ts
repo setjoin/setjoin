@@ -1,6 +1,7 @@
 import type { Locale } from '$lib/i18n';
 
 const en = {
+	revoked: 'Access is no longer available.',
 	title: 'Journal voucher', draft: 'Draft', posted: 'Posted · Read only',
 	units: 'Minor units', line: 'Line', account: 'Account', debit: 'Debit', credit: 'Credit',
 	total: 'Total', actions: 'Actions', add: 'Add line', remove: 'Remove line',
@@ -24,6 +25,7 @@ const en = {
 export const messages = {
 	en,
 	zh: {
+		revoked: '访问权限已撤销。',
 		title: '记账凭证', draft: '草稿', posted: '已过账 · 只读',
 		units: '最小货币单位', line: '行', account: '会计科目', debit: '借方', credit: '贷方',
 		total: '合计', actions: '操作', add: '添加分录', remove: '删除分录',
@@ -44,6 +46,7 @@ export const messages = {
 		unavailable: '已过账的凭证无效，无法预览冲销。'
 	},
 	de: {
+		revoked: 'Der Zugriff ist nicht mehr möglich.',
 		title: 'Buchungsbeleg', draft: 'Entwurf', posted: 'Gebucht · Schreibgeschützt',
 		units: 'Kleinste Währungseinheiten', line: 'Zeile', account: 'Konto', debit: 'Soll', credit: 'Haben',
 		total: 'Summe', actions: 'Aktionen', add: 'Zeile hinzufügen', remove: 'Zeile entfernen',
