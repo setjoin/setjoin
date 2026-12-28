@@ -14,6 +14,19 @@ is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED
 - [Security decisions](SECURITY.md) lists the tested protocol boundaries.
 - [Shared MIME parsing](../../mime/DOX.md) defines field and body decoding.
 
+## Exchange proxy lookup (#1554)
+
+The Stage B [lookup](src/proxy_address_lookup.rs) exposes
+`setjoin_smtp::smtp_proxy_lookup!(tenant_id, &rows)` for hosts that link
+[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses).
+Pass one authorized tenant's typed `Recipient` snapshot. Mixed tenants and
+conflicting claims fail construction. Call `resolve(tenant_id, target)` with
+the trusted session tenant. SMTP aliases, current DNs, historical X500 names
+and IMCEAEX replies return the current primary. An ambiguous slash-prefixed
+mailbox needs an explicit scheme. SIP and opaque schemes cannot route mail.
+Only `Ok(None)` means no match. Keep errors separate from unknown recipients.
+The adapter grants no relay rights and does not change listener routing.
+
 ## Sessions
 
 Use `smtp-proto` for standard requests. The command reader requires CRLF and

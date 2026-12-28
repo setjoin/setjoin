@@ -41,6 +41,22 @@ optional primary MailboxPrincipal via `authorize_basic_member` and TxFactory.
   the limit. The listener does not implement continuation cookies. Truncation
   returns SizeLimitExceeded and no paging response control.
 
+## Exchange proxy attributes (#1554)
+
+The Stage B [adapter](src/proxy_address_attr.rs) exposes
+`setjoin_ldap::ldap_proxy_attributes!(&viewer, &row)` for hosts that link
+[directory-sync](../../domains/directory-sync/DOX.md#exchange-proxy-addresses).
+Use a bound `UserPrincipal` and an authorized `Recipient` in the same positive
+tenant. Apply directory visibility, ABP and attribute grants before use.
+This helper does not change the listener's public GAL redaction policy.
+
+`matches` supports presence and ASCII case-insensitive equality on the two
+attributes. Evaluate it before `project`, which honors named selectors, the
+empty list, `*`, `1.1` and types-only requests. Values sort by primary SMTP,
+SMTP alias, X500 and SIP, then by spelling within each group. Opaque proxies
+are excluded. Decoded IMCEAEX aliases appear as X500 values. Only the current
+DN supplies `legacyExchangeDN`.
+
 ## Admission and cleanup
 
 `ThreatPolicy::Disabled` is the unwired default and `serve` refuses it before
