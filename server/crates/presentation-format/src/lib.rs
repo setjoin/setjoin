@@ -116,6 +116,7 @@ pub mod review;
 mod slide;
 pub mod slide_diff;
 pub mod slide_sorter_ops;
+pub mod slideset_compat_gate;
 mod slideshow;
 mod spatial;
 mod spatial_render;
