@@ -1,0 +1,127 @@
+/** One consolidated quantity per PO line, in the same base unit on all documents. */
+type Line = Readonly<{ lineId: string; quantity: number }>;
+type PricedLine = Line & Readonly<{ unitPriceMinor: number }>;
+
+type Document<T extends Line> = Readonly<{
+	id: string;
+	vendorId: string;
+	lines: readonly T[];
+}>;
+
+export type ThreeWayMatchInput = Readonly<{
+	purchaseOrder: Document<PricedLine> & { readonly currency: string };
+	receipt: Document<Line> & { readonly orderId: string };
+	vendorBill: Document<PricedLine> & {
+		readonly orderId: string;
+		readonly currency: string;
+		/** ISO calendar date (YYYY-MM-DD). */
+		readonly issuedOn: string;
+	};
+	/** Symmetric unit-price limit in basis points of the PO price. */
+	toleranceBps: number;
+}>;
+
+export type LineResult = 'matched' | 'quantity' | 'price' | 'both';
+export type MatchResult = LineResult | 'invalid' | 'documents' | 'lines' | 'tolerance';
+
+type Comparison = {
+	lineId: string;
+	ordered: number;
+	received: number;
+	billed: number;
+	orderPrice: number;
+	billPrice: number;
+	result: LineResult;
+};
+
+export interface ThreeWayMatchResult {
+	result: MatchResult;
+	canRelease: boolean;
+	rows: Comparison[];
+}
+
+function blocked(result: Exclude<MatchResult, LineResult>): ThreeWayMatchResult {
+	return { result, canRelease: false, rows: [] };
+}
+
+function identifier(value: string): boolean {
+	return typeof value === 'string' && value.length > 0 && value.trim() === value;
+}
+
+function calendarDate(value: string): boolean {
+	if (typeof value !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false;
+	const date = new Date(value + 'T00:00:00Z');
+	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function positive(value: number): boolean {
+	return Number.isSafeInteger(value) && value > 0;
+}
+
+function indexLines<T extends Line>(lines: readonly T[]): Map<string, T> | null {
+	if (!Array.isArray(lines) || !lines.length) return null;
+	const index = new Map<string, T>();
+	for (const line of lines) {
+		if (!line || !identifier(line.lineId) || index.has(line.lineId) || !positive(line.quantity)) {
+			return null;
+		}
+		index.set(line.lineId, line);
+	}
+	return index;
+}
+
+function outcome(quantityMismatch: boolean, priceMismatch: boolean): LineResult {
+	if (quantityMismatch) return priceMismatch ? 'both' : 'quantity';
+	return priceMismatch ? 'price' : 'matched';
+}
+
+/** Local eligibility only. The payment authority must independently verify the current documents. */
+export function validateThreeWayMatch(input?: ThreeWayMatchInput | null): ThreeWayMatchResult {
+	if (!input) return blocked('invalid');
+	const { purchaseOrder: order, receipt, vendorBill: bill, toleranceBps } = input;
+	if (!order || !receipt || !bill ||
+		![order.id, receipt.id, bill.id, order.vendorId].every(identifier) ||
+		typeof order.currency !== 'string' || !/^[A-Z]{3}$/.test(order.currency) ||
+		!calendarDate(bill.issuedOn)) return blocked('invalid');
+
+	if (receipt.orderId !== order.id || bill.orderId !== order.id ||
+		receipt.vendorId !== order.vendorId || bill.vendorId !== order.vendorId ||
+		bill.currency !== order.currency) return blocked('documents');
+
+	if (!Number.isSafeInteger(toleranceBps) || toleranceBps < 0 || toleranceBps > 10_000) {
+		return blocked('tolerance');
+	}
+
+	const ordered = indexLines(order.lines);
+	const received = indexLines(receipt.lines);
+	const billed = indexLines(bill.lines);
+	if (!ordered || !received || !billed ||
+		ordered.size !== received.size || ordered.size !== billed.size) return blocked('lines');
+
+	const rows: Comparison[] = [];
+	let quantityMismatch = false;
+	let priceMismatch = false;
+	for (const [lineId, po] of ordered) {
+		const goods = received.get(lineId);
+		const invoice = billed.get(lineId);
+		if (!goods || !invoice) return blocked('lines');
+
+		const orderPrice = po.unitPriceMinor;
+		const billPrice = invoice.unitPriceMinor;
+		if (!positive(orderPrice) || !positive(billPrice)) return blocked('invalid');
+
+		const wrongQuantity = po.quantity !== goods.quantity || po.quantity !== invoice.quantity;
+		// Compare before rounding. Even safe minor-unit prices can overflow Number when scaled.
+		const difference = BigInt(Math.abs(billPrice - orderPrice));
+		const wrongPrice = difference * 10_000n > BigInt(orderPrice) * BigInt(toleranceBps);
+		quantityMismatch ||= wrongQuantity;
+		priceMismatch ||= wrongPrice;
+		rows.push({
+			lineId, ordered: po.quantity, received: goods.quantity, billed: invoice.quantity,
+			orderPrice, billPrice, result: outcome(wrongQuantity, wrongPrice)
+		});
+	}
+
+	const result = outcome(quantityMismatch, priceMismatch);
+	return { result, canRelease: result === 'matched', rows };
+}
