@@ -134,6 +134,7 @@ mod functions_x03;
 mod functions_x04;
 mod functions_x11;
 mod grid;
+pub mod gridset_compat_gate;
 mod limits;
 pub mod ltsc_2024_oracle;
 mod model;
