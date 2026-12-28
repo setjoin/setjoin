@@ -274,6 +274,45 @@ describe('CommandPalette', () => {
 		expect(input.getAttribute('aria-activedescendant')).toBe(options[0].id);
 	});
 
+	it('ignores IME and canceled Enter events, then runs the selected command once on plain Enter', async () => {
+		const onClose = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose });
+		const input = screen.getByRole('combobox');
+		input.focus();
+		await fireEvent.input(input, { target: { value: '云盘' } });
+
+		expect(await fireEvent.keyDown(input, { key: 'Enter', isComposing: true })).toBe(true);
+		expect(await fireEvent.keyDown(input, { key: 'Enter', isComposing: false, keyCode: 229 })).toBe(true);
+		const canceled = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		canceled.preventDefault();
+		await fireEvent(input, canceled);
+		expect(gotoMock).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+
+		expect(await fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+		expect(gotoMock).toHaveBeenCalledTimes(1);
+		expect(gotoMock).toHaveBeenCalledWith('/drive');
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it('moves option focus with arrows and leaves Enter to the focused button', async () => {
+		const onClose = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose });
+		await waitFor(() => expect(screen.getByRole('combobox')).toHaveFocus());
+		const [first, second] = screen.getAllByRole('option');
+		second.focus();
+		await fireEvent.keyDown(second, { key: 'ArrowUp' });
+		expect(first).toHaveFocus();
+		await fireEvent.keyDown(first, { key: 'ArrowDown' });
+		expect(second).toHaveFocus();
+		expect(second).toHaveAttribute('aria-selected', 'true');
+
+		expect(await fireEvent.keyDown(second, { key: 'Enter' })).toBe(true);
+		expect(onClose).not.toHaveBeenCalled();
+		await fireEvent.click(second);
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
 	it('resets selectedIndex to 0 on query edit and scrolls active option into view', async () => {
 		const scrollSpy = vi.fn();
 		Element.prototype.scrollIntoView = scrollSpy;

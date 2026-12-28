@@ -228,18 +228,106 @@ fn paragraph(n: Node<'_, '_>, budget: &mut Budget, drawings: bool) -> Result<Par
     })
 }
 
+const MAX_COLUMN_WIDTH: u32 = 1_000_000;
+
+fn fixed_properties<'a, 'i>(table: Node<'a, 'i>) -> Result<Option<Node<'a, 'i>>> {
+    let Some(props) = one(table, W, "tblPr")? else {
+        return Ok(None);
+    };
+    match one(props, W, "tblLayout")?.and_then(|layout| layout.attribute((W, "type"))) {
+        None | Some("autofit") => Ok(None),
+        Some("fixed") => Ok(Some(props)),
+        _ => Err(Invalid("table layout")),
+    }
+}
+
+fn twips(props: Node<'_, '_>, name: &str) -> Result<Option<u32>> {
+    let Some(width) = one(props, W, name)? else {
+        return Ok(None);
+    };
+    match width.attribute((W, "type")) {
+        Some("auto" | "nil" | "pct") => Ok(None),
+        None | Some("dxa") => {
+            let value = number::<u32>(width, "w")?;
+            if value == 0 || value > MAX_COLUMN_WIDTH * MAX_COLUMNS as u32 {
+                return Err(Invalid("fixed width"));
+            }
+            Ok(Some(value))
+        }
+        _ => Err(Invalid("width type")),
+    }
+}
+
+struct Grid {
+    widths: Vec<u32>,
+    fixed: bool,
+    specified: [bool; MAX_COLUMNS],
+}
+
+impl Grid {
+    // Respect explicit cell widths where possible, sharing the remaining
+    // table width among the other columns in their original proportions.
+    fn resize(&mut self, span: Range<usize>, width: u32) -> Result<()> {
+        let columns = &mut self.widths[span.clone()];
+        let specified = &self.specified[span];
+        let total: u32 = columns.iter().sum();
+        let reserved: u32 = columns
+            .iter()
+            .zip(specified)
+            .filter_map(|(&w, &set)| set.then_some(w))
+            .sum();
+        let keep = reserved < total && reserved < width;
+        let (target, weight) = if keep {
+            (width - reserved, total - reserved)
+        } else {
+            (width, total)
+        };
+        // Round cumulative edges rather than individual widths.
+        let mut used = 0;
+        let mut left = 0;
+        for (column, &set) in columns.iter_mut().zip(specified) {
+            if keep && set {
+                continue;
+            }
+            used += u64::from(*column);
+            let right = (used * u64::from(target) / u64::from(weight)) as u32;
+            *column = right - left;
+            if !(1..=MAX_COLUMN_WIDTH).contains(column) {
+                return Err(Invalid("column width"));
+            }
+            left = right;
+        }
+        Ok(())
+    }
+}
+
+impl Table {
+    // Only a fixed grid's source range ends at the first row. Auto-fit
+    // tables retain the full element range, including the closing tag.
+    pub(super) fn fixed_layout(&self) -> bool {
+        self.rows
+            .first()
+            .is_some_and(|row| self.range.end == row.range.start)
+    }
+}
+
 fn table(n: Node<'_, '_>, budget: &mut Budget) -> Result<Table> {
+    let fixed = fixed_properties(n)?;
     let columns = required(n, W, "tblGrid")?;
-    let mut grid = Vec::new();
+    let mut grid = Grid {
+        widths: Vec::new(),
+        fixed: fixed.is_some(),
+        specified: [false; MAX_COLUMNS],
+    };
     for col in children(columns, &["gridCol"])? {
-        if grid.len() >= MAX_COLUMNS {
+        if grid.widths.len() >= MAX_COLUMNS {
             return Err(Limit("columns"));
         }
         let width = number::<u32>(col, "w")?;
-        if width == 0 || width > 1_000_000 {
+        if width == 0 || width > MAX_COLUMN_WIDTH {
             return Err(Invalid("column width"));
         }
-        grid.push(width);
+        grid.widths.push(width);
     }
     let mut rows = Vec::new();
     for tr in children(n, &["tblPr", "tblGrid", "tr"])?.filter(|r| r.has_tag_name((W, "tr"))) {
@@ -247,19 +335,34 @@ fn table(n: Node<'_, '_>, budget: &mut Budget) -> Result<Table> {
         if budget.rows > MAX_ROWS {
             return Err(Limit("rows"));
         }
-        rows.push(row(tr, grid.len(), rows.last(), budget)?);
+        rows.push(row(tr, &mut grid, rows.last(), budget)?);
     }
-    if rows.is_empty() || grid.is_empty() {
+    if rows.is_empty() || grid.widths.is_empty() {
         return Err(Invalid("empty table"));
     }
+    let mut range = n.range();
+    if let Some(props) = fixed {
+        if let Some(width) = twips(props, "tblW")? {
+            grid.resize(0..grid.widths.len(), width)?;
+        }
+        // The table insertion anchor is always the opening tag. For a fixed
+        // grid retain just the prefix before the rows as its source range.
+        // Row and cell edits use their own complete element ranges.
+        range.end = rows[0].range.start;
+    }
     Ok(Table {
-        grid,
+        grid: grid.widths,
         rows,
-        range: n.range(),
+        range,
     })
 }
 
-fn row(tr: Node<'_, '_>, width: usize, previous: Option<&Row>, budget: &mut Budget) -> Result<Row> {
+fn row(
+    tr: Node<'_, '_>,
+    grid: &mut Grid,
+    previous: Option<&Row>,
+    budget: &mut Budget,
+) -> Result<Row> {
     let mut row = Row {
         header: false,
         cant_split: false,
@@ -290,10 +393,14 @@ fn row(tr: Node<'_, '_>, width: usize, previous: Option<&Row>, budget: &mut Budg
             return Err(Limit("cells"));
         }
         let mut span = 1;
+        let mut preferred = None;
         let mut merge = None;
         let mut merge_tag = None;
         let mut simple = tc.attributes().len() == 0;
         if let Some(props) = one(tc, W, "tcPr")? {
+            if grid.fixed {
+                preferred = twips(props, "tcW")?;
+            }
             simple &= props
                 .children()
                 .filter(Node::is_element)
@@ -310,8 +417,17 @@ fn row(tr: Node<'_, '_>, width: usize, previous: Option<&Row>, budget: &mut Budg
                 });
             }
         }
-        if span == 0 || span > width - column {
+        if span == 0 || span > grid.widths.len() - column {
             return Err(Invalid("gridSpan outside grid"));
+        }
+        // Use the first explicit width for each footprint across the table.
+        // A continuation must keep its restart's grid, including queued lines.
+        if let Some(width) = preferred.filter(|_| merge != Some(VerticalMerge::Continue)) {
+            let footprint = column..column + span;
+            if !grid.specified[footprint.clone()].contains(&true) {
+                grid.resize(footprint.clone(), width)?;
+                grid.specified[footprint].fill(true);
+            }
         }
         if merge == Some(VerticalMerge::Continue)
             && !previous.is_some_and(|p| {
@@ -341,7 +457,7 @@ fn row(tr: Node<'_, '_>, width: usize, previous: Option<&Row>, budget: &mut Budg
         });
         column += span;
     }
-    if column != width {
+    if column != grid.widths.len() {
         return Err(Invalid("incomplete grid"));
     }
     Ok(row)

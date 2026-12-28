@@ -1,15 +1,16 @@
 //! Bounded header preflight, not a decoder. MIME selects a parser, never a codec.
-use super::{Codec, MediaError, MAX_MEDIA_PART_BYTES};
+use super::{Codec, MediaError, SourceDuration, MAX_MEDIA_PART_BYTES};
 use MediaError::{UnknownCodec, Unplayable};
 
 type Result<T> = std::result::Result<T, MediaError>;
 
-pub(super) fn probe(mime: &str, bytes: &[u8]) -> Result<(Codec, u64)> {
+pub(super) fn probe(mime: &str, bytes: &[u8]) -> Result<(Codec, SourceDuration)> {
     if bytes.len() > MAX_MEDIA_PART_BYTES {
         return Err(MediaError::PartTooLarge);
     }
     match mime {
         "audio/wav" | "audio/x-wav" | "audio/wave" => wav(bytes),
+        "audio/mpeg" | "audio/mp3" => mp3(bytes),
         "video/mp4" | "audio/mp4" => mp4(bytes, mime == "video/mp4"),
         _ => Err(UnknownCodec),
     }
@@ -22,7 +23,7 @@ fn field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
         .ok_or(Unplayable)
 }
 
-fn wav(data: &[u8]) -> Result<(Codec, u64)> {
+fn wav(data: &[u8]) -> Result<(Codec, SourceDuration)> {
     if &field::<4>(data, 0)? != b"RIFF"
         || &field::<4>(data, 8)? != b"WAVE"
         || u32::from_le_bytes(field(data, 4)?) as usize != data.len() - 8
@@ -63,15 +64,91 @@ fn wav(data: &[u8]) -> Result<(Codec, u64)> {
     {
         return Err(Unplayable);
     }
-    Ok((Codec::PcmWav, millis(size as u64, bytes_per_second)?))
+    let frames = size / usize::from(align);
+    Ok((Codec::PcmWav, SourceDuration::new(frames as u64, rate)?))
 }
 
-fn millis(ticks: u64, scale: u32) -> Result<u64> {
-    ticks
-        .checked_mul(1000)
-        .and_then(|n| n.checked_div(u64::from(scale)))
-        .filter(|ms| *ms > 0)
-        .ok_or(Unplayable)
+// Only plain ID3v2.3/2.4 headers. Never search a tag or arbitrary prefix for sync.
+fn skip_id3v2(data: &[u8]) -> Result<&[u8]> {
+    if !data.starts_with(b"ID3") {
+        return Ok(data);
+    }
+    if !matches!(field::<3>(data, 3)?, [3 | 4, 0, 0]) {
+        return Err(Unplayable);
+    }
+    let mut size = 0usize;
+    for byte in field::<4>(data, 6)? {
+        if byte >= 128 {
+            return Err(Unplayable);
+        }
+        size = (size << 7) | usize::from(byte);
+    }
+    data.get(10 + size..).ok_or(Unplayable)
+}
+
+// MPEG Layer III. Walk every frame, including VBR and padding changes, so
+// duration never depends on a nominal bit rate or an untrusted tag count.
+fn mp3(data: &[u8]) -> Result<(Codec, SourceDuration)> {
+    const MPEG1_KBPS: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_KBPS: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    let mut rest = skip_id3v2(data)?;
+    let mut stream = None;
+    let mut samples = 0u64;
+    let mut available = 0usize;
+    while !rest.is_empty() {
+        if rest.len() == 128 && rest.starts_with(b"TAG") {
+            break; // ID3v1 at a frame boundary
+        }
+        let [sync, flags, rates, mode] = field::<4>(rest, 0)?;
+        if sync != 0xff || flags & 0xe0 != 0xe0 {
+            return Err(Unplayable);
+        }
+        if flags & 0x06 != 0x02 {
+            return Err(UnknownCodec);
+        }
+        let (divisor, bitrates, frame_samples) = match (flags >> 3) & 3 {
+            3 => (1u32, &MPEG1_KBPS, 1152u32),
+            2 => (2, &MPEG2_KBPS, 576),
+            0 => (4, &MPEG2_KBPS, 576),
+            _ => return Err(Unplayable),
+        };
+        let rate = [44_100u32, 48_000, 32_000, 0][usize::from((rates >> 2) & 3)] / divisor;
+        let kbps = bitrates[usize::from(rates >> 4)];
+        let mono = mode >> 6 == 3;
+        if rate == 0 || kbps == 0 || mode & 3 == 2 {
+            return Err(Unplayable);
+        }
+        if *stream.get_or_insert((rate, mono)) != (rate, mono) {
+            return Err(Unplayable);
+        }
+        let padding = u32::from((rates >> 1) & 1);
+        let size = (frame_samples / 8 * 1000 * kbps / rate + padding) as usize;
+        let frame = rest.get(..size).ok_or(Unplayable)?;
+        // main_data_begin can only reach back into earlier main data. Exclude
+        // headers, optional CRCs and side information from the reservoir.
+        let side = if flags & 1 == 0 { 6 } else { 4 };
+        let [first, second] = field::<2>(frame, side)?;
+        let (back, side_len) = if divisor == 1 {
+            (
+                usize::from(u16::from_be_bytes([first, second]) >> 7),
+                if mono { 17 } else { 32 },
+            )
+        } else {
+            (usize::from(first), if mono { 9 } else { 17 })
+        };
+        if back > available {
+            return Err(Unplayable);
+        }
+        available = back + frame.get(side + side_len..).ok_or(Unplayable)?.len();
+        samples += u64::from(frame_samples);
+        rest = &rest[size..];
+    }
+    let (rate, _) = stream.ok_or(Unplayable)?;
+    Ok((Codec::Mp3, SourceDuration::new(samples, rate)?))
 }
 
 fn be32(data: &[u8], offset: usize) -> Result<u32> {
@@ -123,7 +200,7 @@ fn single_entry(data: &[u8]) -> Result<Atom<'_>> {
     entries.pop().ok_or(Unplayable)
 }
 
-fn mp4(data: &[u8], video: bool) -> Result<(Codec, u64)> {
+fn mp4(data: &[u8], video: bool) -> Result<(Codec, SourceDuration)> {
     let top = boxes(data)?;
     let brands = one(&top, b"ftyp")?;
     if brands.len() < 8
@@ -142,11 +219,7 @@ fn mp4(data: &[u8], video: bool) -> Result<(Codec, u64)> {
         .offset;
     let movie = boxes(one(&top, b"moov")?)?;
     let header = one(&movie, b"mvhd")?;
-    let duration = match header.first() {
-        Some(0) => millis(u64::from(be32(header, 16)?), be32(header, 12)?)?,
-        Some(1) => millis(u64::from_be_bytes(field(header, 24)?), be32(header, 20)?)?,
-        _ => return Err(Unplayable),
-    };
+    let duration = movie_duration(header)?;
     let mut has_video = false;
     let mut has_audio = false;
     for track in movie.iter().filter(|a| &a.tag == b"trak") {
@@ -189,6 +262,27 @@ fn mp4(data: &[u8], video: bool) -> Result<(Codec, u64)> {
         _ => return Err(Unplayable),
     };
     Ok((codec, duration))
+}
+
+fn movie_duration(header: &[u8]) -> Result<SourceDuration> {
+    // All-ones mvhd durations mean unknown in either version.
+    let (ticks, scale, unknown) = match header.first() {
+        Some(0) => (
+            u64::from(be32(header, 16)?),
+            be32(header, 12)?,
+            u64::from(u32::MAX),
+        ),
+        Some(1) => (
+            u64::from_be_bytes(field(header, 24)?),
+            be32(header, 20)?,
+            u64::MAX,
+        ),
+        _ => return Err(Unplayable),
+    };
+    if ticks == unknown {
+        return Err(Unplayable);
+    }
+    SourceDuration::new(ticks, scale)
 }
 
 fn rows<const N: usize>(data: &[u8], limit: usize) -> Result<&[[u8; N]]> {
@@ -318,4 +412,111 @@ fn aac(esds: &[u8]) -> Result<()> {
         return Err(UnknownCodec);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(header: [u8; 4], size: usize) -> Vec<u8> {
+        let mut bytes = header.to_vec();
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    #[test]
+    fn mp3_counts_samples_across_tags_padding_and_variable_bitrates() {
+        let mut bytes = b"ID3\x04\0\0\0\0\0\x04\0\0\0\0".to_vec();
+        bytes.extend(frame([0xff, 0xfb, 0x90, 0x64], 417));
+        bytes.extend(frame([0xff, 0xfb, 0xa2, 0x64], 523));
+        bytes.extend(b"TAG");
+        bytes.extend([0; 125]);
+        for mime in ["audio/mpeg", "audio/mp3"] {
+            assert_eq!(
+                probe(mime, &bytes),
+                Ok((Codec::Mp3, SourceDuration::new(2304, 44_100).unwrap()))
+            );
+        }
+        assert_eq!(probe("audio/wav", &bytes), Err(Unplayable));
+        for (flags, size, rate) in [(0xf3, 208, 22_050), (0xe3, 417, 11_025)] {
+            let bytes = frame([0xff, flags, 0x80, 0xc0], size);
+            assert_eq!(
+                probe("audio/mpeg", &bytes),
+                Ok((Codec::Mp3, SourceDuration::new(576, rate).unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn mp3_rejects_false_sync_bad_headers_and_partial_streams() {
+        let good = frame([0xff, 0xfb, 0x90, 0x64], 417);
+        assert_eq!(probe("audio/mpeg", b"ID3\x03\0\0\0\0\0\0"), Err(Unplayable));
+        for cut in 0..good.len() {
+            assert!(probe("audio/mpeg", &good[..cut]).is_err());
+        }
+        for prefix in [
+            b"junk".as_slice(),
+            b"ID3\x03\0\0\0\0\0\x80",
+            b"ID3\x04\0\0\0\0\x04\0",
+            b"ID3\x04\0\x10\0\0\0\0",
+        ] {
+            assert!(probe("audio/mpeg", &[prefix, good.as_slice()].concat()).is_err());
+        }
+        for (index, invalid) in [
+            (0, 0),
+            (1, 0xeb),
+            (1, 0xfd),
+            (2, 0),
+            (2, 0xf0),
+            (2, 0x9c),
+            (3, 0x02),
+            (4, 1),
+            (5, 0x80),
+        ] {
+            let mut bytes = good.clone();
+            bytes[index] = invalid;
+            assert!(probe("audio/mpeg", &bytes).is_err());
+        }
+        for tail in [
+            vec![0],
+            good[..416].to_vec(),
+            frame([0xff, 0xfb, 0x94, 0x64], 384),
+            frame([0xff, 0xfb, 0x90, 0xc0], 417),
+        ] {
+            assert!(probe("audio/mpeg", &[good.as_slice(), tail.as_slice()].concat()).is_err());
+        }
+    }
+
+    #[test]
+    fn sub_millisecond_pcm_keeps_its_sample_clock() {
+        let mut wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(44_100u32.to_le_bytes());
+        wav.extend(88_200u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data\x02\0\0\0\0\0");
+        let (_, duration) = probe("audio/wav", &wav).unwrap();
+        assert_eq!(duration, SourceDuration::new(1, 44_100).unwrap());
+        assert_eq!(duration.ceil_ms(), 1);
+    }
+
+    #[test]
+    fn movie_clocks_preserve_fractions_and_reject_unknown_or_unrepresentable_times() {
+        let mut header = [0u8; 32];
+        header[12..16].copy_from_slice(&3u32.to_be_bytes());
+        header[16..20].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(movie_duration(&header), SourceDuration::new(1, 3));
+        header[16..20].fill(0xff);
+        assert_eq!(movie_duration(&header), Err(Unplayable));
+
+        header[0] = 1;
+        header[20..24].copy_from_slice(&1000u32.to_be_bytes());
+        header[24..].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
+        assert_eq!(movie_duration(&header).unwrap().ceil_ms(), u64::MAX - 1);
+        header[20..24].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(movie_duration(&header), Err(Unplayable));
+        header[24..].fill(0xff);
+        header[20..24].fill(0xff);
+        assert_eq!(movie_duration(&header), Err(Unplayable));
+        assert_eq!(SourceDuration::new(0, 1), Err(Unplayable));
+        assert_eq!(SourceDuration::new(1, 0), Err(Unplayable));
+    }
 }

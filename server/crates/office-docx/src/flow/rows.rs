@@ -175,6 +175,7 @@ impl Composer<'_> {
         self.charge(plan.cells.len(), 0)?;
         let rect = Rect {
             y_twips: self.y,
+            width_twips: plan.cells.iter().map(|cell| cell.rect.width_twips).sum(),
             height_twips: height,
             ..self.body
         };
@@ -288,10 +289,18 @@ impl Composer<'_> {
     pub fn table(&mut self, table: &Table) -> Result<()> {
         let mut grid = vec![self.body.x_twips];
         let total = table.grid.iter().copied().map(i64::from).sum::<i64>();
+        // Fixed columns are twips. Shrink an oversized table proportionally,
+        // but only auto-fit grids expand to fill the available body width.
+        let available = i64::from(self.body.width_twips);
+        let target = if table.fixed_layout() {
+            total.min(available)
+        } else {
+            available
+        };
         let mut used = 0;
         for &width in &table.grid {
             used += i64::from(width);
-            let edge = self.body.x_twips + (used * i64::from(self.body.width_twips) / total) as i32;
+            let edge = self.body.x_twips + (used * target / total) as i32;
             if grid.last().is_some_and(|&x| edge <= x) {
                 return Err(Invalid("grid narrower than a twip"));
             }
@@ -353,19 +362,37 @@ mod tests {
         )
     }
 
-    fn row(merge: &str, left: &str, right: &str) -> String {
+    fn row(properties: &str, left: &str, right: &str) -> String {
         format!(
-            "<w:tr><w:tc><w:tcPr>{merge}</w:tcPr>{left}</w:tc>\
+            "<w:tr><w:tc><w:tcPr>{properties}</w:tcPr>{left}</w:tc>\
              <w:tc>{right}</w:tc></w:tr>"
         )
     }
 
-    fn layout(rows: &str, height_twips: i32) -> Result<FlowLayout> {
-        let xml = format!(
-            "<w:document xmlns:w='{WML_NS}'><w:body><w:tbl><w:tblGrid>\
-             <w:gridCol w:w='1800'/><w:gridCol w:w='1800'/></w:tblGrid>\
+    const FIXED: &str = "<w:tblLayout w:type='fixed'/>";
+
+    fn document(props: &str, widths: &[u32], rows: &str) -> Result<FlowDocument> {
+        let props = if props.is_empty() {
+            String::new()
+        } else {
+            format!("<w:tblPr>{props}</w:tblPr>")
+        };
+        let grid: String = widths
+            .iter()
+            .map(|w| format!("<w:gridCol w:w='{w}'/>"))
+            .collect();
+        FlowDocument::from_xml(&format!(
+            "<w:document xmlns:w='{WML_NS}'><w:body><w:tbl>\
+             {props}<w:tblGrid>{grid}</w:tblGrid>\
              {rows}</w:tbl></w:body></w:document>"
-        );
+        ))
+    }
+
+    fn layout(rows: &str, height_twips: i32) -> Result<FlowLayout> {
+        paginate(&document("", &[1800, 1800], rows)?, height_twips)
+    }
+
+    fn paginate(doc: &FlowDocument, height_twips: i32) -> Result<FlowLayout> {
         let section = Section::new(
             PaperSize::Custom {
                 width_twips: 3600,
@@ -376,7 +403,7 @@ mod tests {
         .with_margins(Margins::all(0))
         .with_header_footer_distances(0, 0)
         .with_header_footer_heights(0, 0);
-        FlowDocument::from_xml(&xml)?.layout(
+        doc.layout(
             &section,
             &FontMetricsTable::synthetic(),
             &LayoutConfig::default(),
@@ -385,6 +412,100 @@ mod tests {
 
     fn texts(cell: &CellFragment) -> Vec<&str> {
         cell.lines.iter().map(|line| line.text.as_str()).collect()
+    }
+
+    #[test]
+    fn fixed_grid_wraps_and_carries_merged_text_after_edits() -> Result<()> {
+        let right = paragraph(240, "x");
+        let rows = row(
+            "<w:vMerge w:val='restart'/>",
+            &paragraph(240, "甲乙丙丁"),
+            &right,
+        ) + &row(
+            "<w:tcW w:type='dxa' w:w='900'/><w:vMerge/>",
+            "<w:p/>",
+            &right,
+        );
+        let mut doc = document(FIXED, &[420, 840], &rows)?;
+        let flow = paginate(&doc, 480)?;
+        let [Fragment::Row(top), Fragment::Row(bottom)] = flow.pages[0].fragments.as_slice() else {
+            return Err(Invalid("expected two rows"));
+        };
+        for r in [top, bottom] {
+            assert_eq!(r.rect.width_twips, 1260);
+            assert_eq!(r.cells[0].rect.width_twips, 420);
+            assert_eq!(r.cells[1].rect.x_twips, 420);
+        }
+        assert_eq!(texts(&top.cells[0]), ["甲乙"]);
+        assert_eq!(texts(&bottom.cells[0]), ["丙丁"]);
+        let original = doc.xml().to_owned();
+        doc.insert_paragraph(0, "before")?;
+        doc.delete_paragraph(0)?;
+        assert_eq!(doc.xml(), original);
+        assert_eq!(paginate(&doc, 480)?, flow);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_cell_widths_share_one_grid_across_spans_and_rows() -> Result<()> {
+        let rows = row(
+            "<w:tcW w:type='dxa' w:w='900'/><w:gridSpan w:val='2'/>",
+            "<w:p/>",
+            "<w:p/>",
+        ) + "<w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>";
+        let props = format!("{FIXED}<w:tblW w:type='dxa' w:w='2100'/>");
+        let doc = document(&props, &[600, 1200, 600], &rows)?;
+        assert_eq!(doc.table(0)?.grid, [300, 600, 1200]);
+        let flow = paginate(&doc, 960)?;
+        let [Fragment::Row(top), Fragment::Row(bottom)] = flow.pages[0].fragments.as_slice() else {
+            return Err(Invalid("expected two rows"));
+        };
+        assert_eq!(top.cells[0].rect.width_twips, 900);
+        assert_eq!(bottom.cells[1].rect.x_twips, 300);
+        assert_eq!(bottom.cells[2].rect.x_twips, 900);
+        assert_eq!(bottom.rect.width_twips, 2100);
+        Ok(())
+    }
+
+    #[test]
+    fn only_fixed_layout_uses_cell_widths_and_stays_within_body() -> Result<()> {
+        let rows = row("<w:tcW w:type='dxa' w:w='450'/>", "<w:p/>", "<w:p/>");
+        for (props, width, first) in [
+            (FIXED, 1650, 450),
+            ("", 3600, 1200),
+            (
+                "<w:tblLayout w:type='autofit'/><w:tblW w:type='dxa' w:w='1800'/>",
+                3600,
+                1200,
+            ),
+        ] {
+            let flow = paginate(&document(props, &[600, 1200], &rows)?, 480)?;
+            let [Fragment::Row(r)] = flow.pages[0].fragments.as_slice() else {
+                return Err(Invalid("expected one row"));
+            };
+            assert_eq!(r.rect.width_twips, width);
+            assert_eq!(r.cells[0].rect.width_twips, first);
+        }
+        let rows = row("", "<w:p/>", "<w:p/>");
+        let flow = paginate(&document(FIXED, &[2400, 4800], &rows)?, 480)?;
+        let [Fragment::Row(r)] = flow.pages[0].fragments.as_slice() else {
+            return Err(Invalid("expected one row"));
+        };
+        assert_eq!(r.rect.width_twips, 3600);
+        assert_eq!(r.cells[1].rect.x_twips, 1200);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_fixed_widths_fail_closed() {
+        for props in [
+            "<w:tcW w:type='dxa' w:w='0'/>",
+            "<w:tcW w:type='dxa' w:w='1000001'/>",
+            "<w:tcW w:type='dxa' w:w='-1'/>",
+            "<w:tcW w:w='400'/><w:tcW w:w='600'/>",
+        ] {
+            assert!(document(FIXED, &[600, 1200], &row(props, "<w:p/>", "<w:p/>")).is_err());
+        }
     }
 
     #[test]

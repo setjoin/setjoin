@@ -190,6 +190,34 @@ pub struct CalculatedItem {
     pub formula: String,
 }
 
+/// Optional SpreadsheetML presentation. A number format ID refers to a
+/// workbook number format, never a worksheet cell style index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PivotFieldFormat {
+    pub caption: Option<String>,
+    pub num_fmt_id: Option<u16>,
+}
+
+fn validate_caption(text: &str) -> Result<()> {
+    label(text)?;
+    // Match the pivot field preflight, including invisible controls and
+    // SpreadsheetML character escapes that this reader does not decode.
+    if text.chars().any(|c| {
+        c.is_control()
+            || matches!(c,
+                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{fffe}' | '\u{ffff}' | '\u{e0000}'..='\u{e007f}')
+    })
+        || text.as_bytes().windows(7).any(|w| {
+            matches!(w, [b'_', b'x' | b'X', digits @ .., b'_'] if digits.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return Err(invalid("invalid field caption"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PivotDefinition {
     pub name: String,
@@ -200,6 +228,13 @@ pub struct PivotDefinition {
     pub columns: Vec<String>,
     pub pages: Vec<String>,
     pub values: Vec<(String, TotalsRowFunction)>,
+    /// Cache defaults keyed by exact field name. Discrete group fields
+    /// use the source name followed by " (group)".
+    pub cache_fields: BTreeMap<String, PivotFieldFormat>,
+    /// Layout overrides keyed like cache_fields, taking precedence per attribute.
+    pub pivot_fields: BTreeMap<String, PivotFieldFormat>,
+    /// Measure overrides by zero-based position. Reorder with the values.
+    pub data_fields: BTreeMap<usize, PivotFieldFormat>,
     pub groups: BTreeMap<String, Grouping>,
     pub filters: BTreeMap<String, Selection>,
     pub slicers: BTreeMap<String, Selection>,
@@ -223,6 +258,9 @@ impl PivotDefinition {
             columns: vec![],
             pages: vec![],
             values: vec![],
+            cache_fields: BTreeMap::new(),
+            pivot_fields: BTreeMap::new(),
+            data_fields: BTreeMap::new(),
             groups: BTreeMap::new(),
             filters: BTreeMap::new(),
             slicers: BTreeMap::new(),
@@ -233,6 +271,76 @@ impl PivotDefinition {
 
     fn dimensions(&self) -> impl Iterator<Item = &String> {
         self.rows.iter().chain(&self.columns).chain(&self.pages)
+    }
+
+    fn formats(&self) -> impl Iterator<Item = &PivotFieldFormat> {
+        self.cache_fields
+            .values()
+            .chain(self.pivot_fields.values())
+            .chain(self.data_fields.values())
+    }
+
+    fn validate_formats(&self, fields: &[String]) -> Result<()> {
+        bound(self.cache_fields.len(), MAX_FIELDS, "cache formats")?;
+        bound(self.pivot_fields.len(), MAX_FIELDS, "field formats")?;
+        bound(self.data_fields.len(), 32, "measure formats")?;
+        for key in self.cache_fields.keys().chain(self.pivot_fields.keys()) {
+            label(key)?;
+            if !fields.contains(key)
+                && !self.calculated_fields.contains_key(key)
+                && !key
+                    .strip_suffix(" (group)")
+                    .is_some_and(|s| self.groups.contains_key(s))
+            {
+                return Err(invalid("unknown formatted field"));
+            }
+        }
+        if self.data_fields.keys().any(|&i| i >= self.values.len()) {
+            return Err(invalid("unknown formatted measure"));
+        }
+        for field in self.formats() {
+            if let Some(text) = &field.caption {
+                validate_caption(text)?;
+            } else if field.num_fmt_id.is_none() {
+                return Err(invalid("empty field format"));
+            }
+        }
+        Ok(())
+    }
+
+    fn field_format(&self, name: &str, axis: bool) -> PivotFieldFormat {
+        let mut result = PivotFieldFormat::default();
+        let mut apply = |key: &str| {
+            for format in self
+                .cache_fields
+                .get(key)
+                .into_iter()
+                .chain(self.pivot_fields.get(key))
+            {
+                if let Some(caption) = &format.caption {
+                    result.caption = Some(caption.clone());
+                }
+                result.num_fmt_id = format.num_fmt_id.or(result.num_fmt_id);
+            }
+        };
+        apply(name);
+        if axis && self.groups.contains_key(name) {
+            apply(&format!("{name} (group)"));
+        }
+        result
+    }
+
+    fn data_caption(&self, i: usize) -> String {
+        if let Some(caption) = self.data_fields.get(&i).and_then(|f| f.caption.as_ref()) {
+            return caption.clone();
+        }
+        let (name, function) = &self.values[i];
+        let field = self.field_format(name, false);
+        format!(
+            "{} of {}",
+            function.as_xml(),
+            field.caption.as_deref().unwrap_or(name)
+        )
     }
 
     fn allows(&self, name: &str, item: &Item) -> bool {
@@ -258,6 +366,7 @@ pub struct PivotSnapshot {
     pub available: BTreeMap<String, BTreeSet<Item>>,
     pub grid: PivotGrid,
     pub display: BTreeMap<CellAddr, CellValue>,
+    formats: display::Formats,
     pub end: CellAddr,
 }
 
@@ -292,10 +401,15 @@ impl PivotTable {
             .dimensions()
             .chain(&self.headers)
             .chain(d.groups.keys())
+            .chain(d.cache_fields.keys())
+            .chain(d.pivot_fields.keys())
             .chain(d.values.iter().map(|(name, _)| name))
             .chain(&self.last_error)
         {
             charge(1 + name.len())?;
+        }
+        for field in d.formats() {
+            charge(1 + field.caption.as_ref().map_or(0, String::len))?;
         }
         for (name, selection) in d.filters.iter().chain(&d.slicers) {
             let (Selection::Include(items) | Selection::Exclude(items)) = selection;
@@ -644,6 +758,7 @@ impl Workbook {
         if !pivot.headers.is_empty() && fields != pivot.headers {
             return Err(invalid("source fields changed"));
         }
+        def.validate_formats(&fields)?;
         let mut records = Vec::with_capacity(count);
         let mut bytes = 0;
         let mut fingerprint = Fingerprint::default();
@@ -727,6 +842,7 @@ impl Workbook {
             available: BTreeMap::new(),
             grid: BTreeMap::new(),
             display: BTreeMap::new(),
+            formats: display::Formats::default(),
             end: def.anchor,
         };
         aggregate::populate(self, def, &mut result)?;
@@ -878,6 +994,121 @@ mod tests {
         def.rows.push("Region".into());
         def.values.push(("Amount".into(), TotalsRowFunction::Sum));
         Ok((book, def))
+    }
+
+    fn presentation(caption: &str, num_fmt_id: Option<u16>) -> PivotFieldFormat {
+        PivotFieldFormat {
+            caption: Some(caption.into()),
+            num_fmt_id,
+        }
+    }
+
+    #[test]
+    fn captions_and_formats_follow_each_measure_through_refresh_and_reopen() -> Result<()> {
+        let (mut book, mut def) = sales()?;
+        let total = CellAddr::from_a1("B3")?;
+        book.set_number_format(0, CellAddr::from_a1("B2")?, "0.0000")?;
+        book.set_cell_format(1, total, &crate::CellFormat::general().with_bold())?;
+        def.cache_fields
+            .insert("Region".into(), presentation("Area", None));
+        def.pivot_fields
+            .insert("Region".into(), presentation("Area & <zone>", None));
+        def.values
+            .push(("Amount".into(), TotalsRowFunction::Average));
+        def.data_fields
+            .insert(0, presentation("Net \"sales\"", Some(164)));
+        def.data_fields.insert(1, presentation("Share", Some(10)));
+        book.add_pivot(def.clone())?;
+        book.refresh_pivot("Sales")?;
+        let s = current(&book)?;
+        assert_eq!(s.fields, ["Region", "Amount"]);
+        assert_eq!(s.display[&def.anchor], Text("Area & <zone>".into()));
+        assert_eq!(
+            s.display[&CellAddr::from_a1("B1")?],
+            Text("Net \"sales\"".into())
+        );
+        assert_eq!(s.display[&CellAddr::from_a1("C1")?], Text("Share".into()));
+        assert_eq!(s.grid[&(vec![], vec![])], [Number(30.0), Number(15.0)]);
+        assert_eq!(s.display_number_format(total), Some("0.0000"));
+        assert_eq!(s.display_number_format(s.end), Some("0.00%"));
+        let mut copy = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(copy.pivot_tables()[0].definition(), &def);
+        let style = copy.cell_format(1, total).expect("saved total");
+        assert!(style.bold);
+        assert_eq!(style.number_format, "0.0000");
+        assert_eq!(
+            copy.cell_format(1, s.end)
+                .expect("saved average")
+                .number_format,
+            "0.00%"
+        );
+        assert_eq!(
+            book.cell_format(1, total).expect("original").number_format,
+            "General"
+        );
+        copy.set_cell_value(0, CellAddr::from_a1("B3")?, Number(40.0))?;
+        copy.refresh_pivot("Sales")?;
+        assert_eq!(current(&copy)?.display[&total], Number(50.0));
+        assert_eq!(current(&copy)?.display_number_format(total), Some("0.0000"));
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_column_and_source_formats_remain_independent() -> Result<()> {
+        let (mut book, mut def) = sales()?;
+        def.columns.push("Amount".into());
+        def.groups.insert(
+            "Amount".into(),
+            Grouping::Numeric {
+                origin: 0.0,
+                width: 10.0,
+            },
+        );
+        def.pivot_fields
+            .insert("Amount".into(), presentation("Revenue", Some(4)));
+        def.pivot_fields
+            .insert("Amount (group)".into(), presentation("Band", Some(14)));
+        book.add_pivot(def.clone())?;
+        book.refresh_pivot("Sales")?;
+        let mut copy = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(copy.pivot_tables()[0].definition(), &def);
+        copy.refresh_pivot("Sales")?;
+        let s = current(&copy)?;
+        assert_eq!(s.display[&def.anchor], Text("Band".into()));
+        assert_eq!(
+            s.display[&CellAddr::from_a1("B2")?],
+            Text("sum of Revenue".into())
+        );
+        let item = CellAddr::from_a1("B1")?;
+        assert_eq!(s.display_number_format(item), Some("mm-dd-yy"));
+        assert!(matches!(s.display[&item], CellValue::Date(d) if d.serial() == 10.0));
+        assert_eq!(s.display_number_format(s.end), Some("#,##0.00"));
+        assert_eq!(s.display[&s.end], Number(30.0));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_field_overrides_cannot_replace_a_good_snapshot() -> Result<()> {
+        let (mut book, def) = sales()?;
+        book.add_pivot(def.clone())?;
+        book.refresh_pivot("Sales")?;
+        for (i, format) in [
+            (0, presentation(" ", None)),
+            (0, presentation(&"é".repeat(513), None)),
+            (0, presentation("Amount", Some(164))),
+            (1, presentation("Missing", Some(0))),
+        ] {
+            let mut broken = def.clone();
+            broken.data_fields.insert(i, format);
+            book.update_pivot(broken)?;
+            assert!(book.refresh_pivot("Sales").is_err());
+            let p = &book.pivot_tables()[0];
+            assert!(p.current().is_none());
+            assert_eq!(p.previous().expect("previous").definition, def);
+            assert_eq!(p.version(), 1);
+            assert!(book.to_bytes().is_err());
+        }
+        Ok(())
     }
 
     #[test]
