@@ -82,6 +82,7 @@ describe('V033 reducer contracts', () => {
 			method: 'POST', cache: 'no-store', signal, stillCurrent, onError: problemFromResponse,
 			headers: {
 				'Content-Type': 'application/json',
+				'X-Tenant-Id': scope.tenantId,
 				'X-Company-Id': scope.companyId,
 				'Idempotency-Key': idempotencyKey
 			},
@@ -215,6 +216,20 @@ describe('V033 responses and failures', () => {
 			await expect(api.cnSealRecord(seal, enabled)).rejects.toBe(cause);
 		}
 		expect(send).toHaveBeenCalledTimes(2);
+	});
+
+	it('leaves the response unread if the session is revoked in flight', async () => {
+		let current = true;
+		let respond!: (response: Response) => void;
+		send.mockReturnValueOnce(new Promise<Response>(resolve => { respond = resolve; }));
+		const pending = api.expenseClaimSubmit(expense, { ...enabled, stillCurrent: () => current });
+		expect(send).toHaveBeenCalledTimes(1);
+
+		current = false;
+		const response = Response.json(maxId);
+		respond(response);
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(response.bodyUsed).toBe(false);
 	});
 
 	it('discards a result if the session changed while reading the response', async () => {

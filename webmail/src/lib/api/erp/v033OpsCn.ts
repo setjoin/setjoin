@@ -152,7 +152,7 @@ function encode<T extends CompanyRequest>(request: T, fields: Fields<T>) {
 	}
 	const tenantId = String(validateTenantId(text(request.tenantId)));
 	const companyId = text(request.companyId);
-	const headers = buildCompanyHeaders(companyId);
+	const headers = { 'X-Tenant-Id': tenantId, ...buildCompanyHeaders(companyId) };
 
 	// V033 DTOs are flat. Only validated bigints need a raw JSON integer
 	// token, since converting them to JS numbers can round monetary values.
@@ -192,6 +192,11 @@ function bind<T extends CompanyRequest, R>(
 		}
 
 		const { signal, stillCurrent } = options;
+		const requireCurrent = () => {
+			if (signal?.aborted || (stillCurrent && !stillCurrent())) {
+				throw new DOMException('Operation expired', 'AbortError');
+			}
+		};
 		let response: Response;
 		try {
 			response = await httpRequest(path, {
@@ -202,10 +207,9 @@ function bind<T extends CompanyRequest, R>(
 			if (cause instanceof ProblemError) throw new V033ProblemError(cause);
 			throw cause;
 		}
+		requireCurrent();
 		const data = await readResult(response);
-		if (signal?.aborted || (stillCurrent && !stillCurrent())) {
-			throw new DOMException('Operation expired', 'AbortError');
-		}
+		requireCurrent();
 		return result(data);
 	};
 }
