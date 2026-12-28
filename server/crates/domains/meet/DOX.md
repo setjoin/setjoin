@@ -6,6 +6,15 @@ The gateway injects the verified member and its `TxFactory`. Public lobby
 and webhook routes have a narrow `PublicMeetExecutor`. External services
 hold no authoritative state. Tests use loopback peers and disposable PostgreSQL.
 
+## External telephony, E911 and meeting rooms (#1044)
+
+[Stage 0](src/telephony_boundary.rs) reports every capability as `Unavailable`.
+Only a synthetic probe bound to the verified actor, tenant, meeting, operation,
+provider, site and device with matching operator approval can reach the lookup.
+Lookup failure advises using the existing system. No endpoint, dialing, call
+state or device control is enabled. Numbers, E911 addresses and routing remain
+with the external systems.
+
 ## Route groups
 
 - `golden-routes` (#285): `GET|POST /meet`, `GET /meet/{id}`, `GET /meet/by-slug/{slug}`,

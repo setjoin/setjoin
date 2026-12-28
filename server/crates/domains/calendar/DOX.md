@@ -127,6 +127,16 @@ The caller owns grant lookup, enrollment rotation and durable state. Remote unit
 lane from `server/` runs `cargo test --locked -p setjoin-calendar --lib personal_sync::`.
 Live Outlook Classic, native client and server comparisons remain unverified.
 
+### Recurring UID and free/busy isolation (#1564, #1016)
+
+The [in-memory guard](src/recurrence_uid_guard.rs) checks a complete decoded
+timed series against a live tenant, owner mailbox, calendar and exact UID.
+It keeps the master and detached components, indexing EXDATEs and exceptions
+by original UTC start under the master's DST policy. Supply fresh server
+authority on each call. Only authorized same-tenant viewers receive clipped
+intervals with Free, Busy, Tentative or OOF. Missing or revoked access and
+incomplete reads return an error. Protocol handlers and storage are unchanged.
+
 ## vCard exchange (U05 Stage A #1018)
 
 [Calendar’s in-memory planner](src/vcard_exchange.rs) checks one

@@ -32,7 +32,9 @@ use setjoin_http_adapters::{
     eas_air_filter_adapter as filter, eas_command_adapter as command,
     eas_dispatch::{Binding, Device, Reader, VersionFloor},
     eas_handler::MailboxCommand,
-    eas_oof_settings_adapter as settings, ews_batch_item_ops_adapter as batch,
+    eas_oof_settings_adapter as settings,
+    eas_smart_reply_adapter::SendGrant,
+    ews_batch_item_ops_adapter as batch,
     ews_delegate_ops_adapter as delegate, ews_folder_perms_adapter as folder,
     ews_oof_adapter::{DispatchError, EwsRequest},
     ews_streaming_notify_adapter as streaming,
@@ -51,7 +53,7 @@ use setjoin_http_wire::{
     },
     eas_provision as provision,
     eas_search::GalScope,
-    eas_smart_reply_mime::{ComposedMail, Owner, SourceMessage},
+    eas_smart_reply_mime::{AuthenticatedMailbox, ComposedMail, Owner, SourceMessage},
     eas_sync::{DeviceState, SyncKey},
     eas_wbxml_vectors::ProtocolVersion,
     ews_batch_item_ops as items,
@@ -632,6 +634,10 @@ impl ServiceHost for Host {
     }
     fn device(&mut self) -> Option<DeviceBinding<'_>> {
         let binding = self.device_case.binding();
+        let mailbox = AuthenticatedMailbox {
+            owner: binding.owner,
+            sender: "a@example.org",
+        };
         Some((
             binding,
             eas_dispatch::Session {
@@ -639,7 +645,8 @@ impl ServiceHost for Host {
                 live_binding: (!matches!(self.device_case, DeviceCase::Revoked)).then_some(binding),
                 evidence: EVIDENCE,
                 minimum_version: VersionFloor::Modern(ProtocolVersion::V16_1),
-                sender: "a@example.org",
+                sender: mailbox.sender,
+                send_grant: SendGrant::authorize(mailbox, &self.principal),
                 folder_key: SyncKey(1),
                 folders: &[],
                 gal_scope: matches!(self.device_case, DeviceCase::OtherTenant).then_some(
@@ -991,6 +998,57 @@ async fn tcp_rejects_wrong_actor_zero_generation_and_revoked_device() {
         server.shutdown().await;
     }
     authority.shutdown().await;
+}
+
+#[tokio::test]
+async fn eas_send_grant_requires_owner_or_send_as() {
+    let mailbox = AuthenticatedMailbox {
+        owner: GRANT.owner,
+        sender: "a@example.org",
+    };
+    for (kind, allowed) in [
+        (Principal::Owner, true),
+        (Principal::Delegate("send_as"), true),
+        (Principal::Delegate("full_access"), false),
+        (Principal::Delegate("send_on_behalf"), false),
+        (Principal::Delegate("read"), false),
+    ] {
+        let principal = mailbox_principal(kind).await;
+        assert_eq!(
+            SendGrant::authorize(mailbox, &principal).is_some(),
+            allowed,
+            "{kind:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn eas_send_grant_rejects_invalid_tenant_and_mismatched_principal() {
+    let principal = mailbox_principal(Principal::Owner).await;
+    for owner in [
+        Owner {
+            tenant_id: 0,
+            ..GRANT.owner
+        },
+        Owner {
+            tenant_id: -1,
+            ..GRANT.owner
+        },
+        Owner {
+            user_id: 9,
+            ..GRANT.owner
+        },
+        Owner {
+            mailbox_id: 9,
+            ..GRANT.owner
+        },
+    ] {
+        let mailbox = AuthenticatedMailbox {
+            owner,
+            sender: "a@example.org",
+        };
+        assert!(SendGrant::authorize(mailbox, &principal).is_none());
+    }
 }
 
 #[tokio::test]
