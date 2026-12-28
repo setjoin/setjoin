@@ -2,6 +2,7 @@
 //! dependencies only (`authz`, `contracts`, `db`, `pg`) and no other family crate.
 #![forbid(unsafe_code)]
 pub mod collab_a11y_prefs;
+pub mod exchange_mailbox_prefs;
 pub mod prefs;
 pub mod profile;
 pub mod quick_command_guard;
