@@ -4,21 +4,25 @@
 use crate::common;
 use crate::common::boot::CommandBootExt;
 
-use futures_util::future::BoxFuture;
+use futures_util::{future::BoxFuture, FutureExt};
+use setjoin_conformance::harness::Db;
 use setjoin_imap::{ConnectionMeta, ThreatAction, ThreatGate};
 use setjoind::imap_runtime;
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     os::unix::process::CommandExt,
+    panic::AssertUnwindSafe,
     process::{Command, Stdio},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::watch,
 };
+use tokio_postgres::Client;
 
 /// A test double standing in for the #420 gate: it admits everything, which is
 /// exactly why it exists only in this test file.
@@ -192,22 +196,108 @@ fn fixture(name: &str) -> String {
     .unwrap()
 }
 
-async fn say(socket: &mut TcpStream, text: &str, until: &str) -> String {
-    socket.write_all(text.as_bytes()).await.unwrap();
+const REPLY_LIMIT: usize = 64 * 1024;
+
+async fn read_reply(socket: impl AsyncRead + Unpin, tag: &str) -> Result<String, &'static str> {
+    let mut reader = BufReader::new(socket.take(REPLY_LIMIT as u64));
     let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut continuation = false;
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf))
+        let start = out.len();
+        let n = reader
+            .read_until(b'\n', &mut out)
             .await
-            .expect("reply")
-            .unwrap();
-        assert!(n > 0, "closed: {}", String::from_utf8_lossy(&out));
-        out.extend_from_slice(&buf[..n]);
-        let text = String::from_utf8_lossy(&out).to_string();
-        if text.lines().any(|l| l.starts_with(until)) {
-            return text;
+            .map_err(|_| "read failed")?;
+        if n == 0 || !out[start..].ends_with(b"\r\n") {
+            return Err("incomplete reply or 64 KiB limit reached");
+        }
+        let line = &out[start..out.len() - 2];
+        if !continuation && line.starts_with(tag.as_bytes()) {
+            return String::from_utf8(out).map_err(|_| "non-UTF-8 fixture reply");
+        }
+        // A quoted message body can itself contain a complete tagged line.
+        continuation = false;
+        if let Some(head) = line.strip_suffix(b"}") {
+            if let Some(open) = head.iter().rposition(|&b| b == b'{') {
+                let size = std::str::from_utf8(&head[open + 1..])
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n <= REPLY_LIMIT - out.len())
+                    .ok_or("invalid or oversized literal")?;
+                let offset = out.len();
+                out.resize(offset + size, 0);
+                reader
+                    .read_exact(&mut out[offset..])
+                    .await
+                    .map_err(|_| "incomplete literal")?;
+                continuation = true;
+            }
         }
     }
+}
+
+async fn exchange(
+    socket: &mut TcpStream,
+    text: &str,
+    tag: &str,
+    phase: &str,
+    deadline: Duration,
+) -> String {
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(deadline, async {
+        socket
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|_| "write failed")?;
+        read_reply(socket, tag).await
+    })
+    .await;
+    // Never report command arguments, particularly the LOGIN credential.
+    eprintln!("IMAP {phase} elapsed {:?}", start.elapsed());
+    result
+        .unwrap_or_else(|_| panic!("IMAP {phase} exceeded {deadline:?}"))
+        .unwrap_or_else(|reason| panic!("IMAP {phase} {reason}"))
+}
+
+async fn say(socket: &mut TcpStream, text: &str, tag: &str) -> String {
+    exchange(socket, text, tag, tag.trim(), Duration::from_secs(5)).await
+}
+
+async fn large_command(socket: &mut TcpStream, phase: &'static str, text: &str) -> String {
+    let (tag, _) = text.split_once(' ').expect("tagged fixture command");
+    let prefix = format!("{tag} ");
+    // The DB harness grants each statement 30 s. Allow one bounded command
+    // (including the write) to receive the gateway's own failure response.
+    let reply = exchange(socket, text, &prefix, phase, Duration::from_secs(35)).await;
+    assert!(
+        reply
+            .lines()
+            .next_back()
+            .is_some_and(|line| line.starts_with(&format!("{tag} OK "))),
+        "IMAP {phase} did not complete with tagged OK"
+    );
+    reply
+}
+
+#[tokio::test]
+async fn tagged_replies_require_crlf_and_respect_literal_and_total_byte_limits() {
+    for partial in [
+        "t OK",
+        "t OK partial\r",
+        "t OK bare LF\n",
+        "tt OK wrong tag\r\n",
+    ] {
+        assert!(read_reply(partial.as_bytes(), "t ").await.is_err());
+    }
+    let literal = "* 1 FETCH (BODY[] {11}\r\nt OK fake\r\n)\r\nt OK done\r\n";
+    assert_eq!(read_reply(literal.as_bytes(), "t ").await.unwrap(), literal);
+    let mut full = format!("t OK {}\r\n", "x".repeat(REPLY_LIMIT - 7));
+    assert_eq!(read_reply(full.as_bytes(), "t ").await.unwrap(), full);
+    full.insert(5, 'x');
+    assert!(read_reply(full.as_bytes(), "t ").await.is_err());
+    assert!(read_reply(&b"* 1 FETCH (BODY[] {65536}\r\n"[..], "t ")
+        .await
+        .is_err());
 }
 
 #[derive(Default)]
@@ -539,51 +629,67 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
         .unwrap();
 }
 
-#[tokio::test]
-async fn gateway_projects_sparse_fetch_store_and_qresync_beyond_100000_rows() {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-large-projection") else {
-        return;
-    };
-    let owner = db.connect().await.unwrap();
-    for sql in [fixture("session-cleanup.sql"), fixture("session-seed.sql")] {
-        owner.batch_execute(&sql).await.unwrap();
-    }
-    // Bulk-load only the inert prefix on the disposable owner connection.
-    // Populate the matching ledger and tag counts explicitly. All triggers
-    // run for the final message and for the commands over the request role.
-    owner
-        .batch_execute(
-            "BEGIN;
-         SET LOCAL session_replication_role=replica;
-         WITH seeded AS (
+// Prefix rows have no per-message side effects. The final UID uses the real
+// membership allocator and counters in the same owner transaction.
+async fn seed_projection(owner: &mut Client, prefix_rows: i32) {
+    let tx = owner.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL session_replication_role=replica")
+        .await
+        .unwrap();
+    // The composite keys must not all share a transaction-stable now().
+    let inserted = tx
+        .execute(
+            "WITH seeded AS (
            INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,
-                                raw_ref,imap_uid,imap_modseq)
+                                raw_ref,imap_uid,imap_modseq,received_at)
            SELECT 9346000000+n,9345021,t.id,'<bulk-'||n||'@imap3.test>',
-                  'from@example.org','bulk','bulk/'||n,2*n,1
-             FROM generate_series(1,100000) n
+                  'from@example.org','bulk','bulk/'||n,2*n,1,
+                  TIMESTAMPTZ '2025-03-01 00:00:00+00' + n * INTERVAL '26 seconds'
+             FROM generate_series(1,$1::integer) n
              CROSS JOIN tags t WHERE t.mailbox_id=9345021 AND t.name='Empty'
            RETURNING id,received_at,folder_id,imap_uid
+         ), memberships AS (
+           INSERT INTO message_tags(message_id,received_at,tag_id,imap_uid,is_primary)
+             SELECT id,received_at,folder_id,imap_uid,true FROM seeded
+           RETURNING tag_id,imap_uid,message_id,received_at
          )
-         INSERT INTO message_tags(message_id,received_at,tag_id,imap_uid,is_primary)
-           SELECT id,received_at,folder_id,imap_uid,true FROM seeded;
          INSERT INTO imap_membership_uid_ledger(tag_id,imap_uid,message_id,received_at)
-           SELECT mt.tag_id,mt.imap_uid,mt.message_id,mt.received_at
-             FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
-            WHERE t.mailbox_id=9345021 AND t.name='Empty';
-         UPDATE tags SET imap_uid_next=200002,total_count=100000,unread_count=100000
-          WHERE mailbox_id=9345021 AND name='Empty';
-         COMMIT;
-         INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,
-                              raw_ref,imap_uid,imap_modseq,body_text)
-           VALUES (9346100001,9345021,get_tag_id('Empty',9345021),'<last@imap3.test>',
-                   'from@example.org','last','bulk/last',200002,1,'last');
-         INSERT INTO message_tags(message_id,received_at,tag_id,imap_uid,is_primary)
-           SELECT id,received_at,folder_id,imap_uid,true FROM messages
-            WHERE mailbox_id=9345021 AND id=9346100001;",
+           SELECT tag_id,imap_uid,message_id,received_at FROM memberships",
+            &[&prefix_rows],
         )
         .await
         .unwrap();
+    assert_eq!(inserted, u64::try_from(prefix_rows).unwrap());
+    tx.execute(
+        "UPDATE tags SET imap_uid_next=200002,total_count=$1,unread_count=$1
+          WHERE mailbox_id=9345021 AND name='Empty'",
+        &[&prefix_rows],
+    )
+    .await
+    .unwrap();
+    tx.batch_execute(
+        "SET LOCAL session_replication_role=origin;
+         INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,
+                              raw_ref,imap_uid,imap_modseq,body_text,received_at)
+           VALUES (9346100001,9345021,get_tag_id('Empty',9345021),'<last@imap3.test>',
+                   'from@example.org','last','bulk/last',200002,1,'last',
+                   TIMESTAMPTZ '2025-03-01 00:00:00+00' + 100001 * INTERVAL '26 seconds');
+         INSERT INTO message_tags(message_id,received_at,tag_id,imap_uid,is_primary)
+           SELECT id,received_at,folder_id,imap_uid,true FROM messages
+            WHERE mailbox_id=9345021 AND id=9346100001;",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn with_projection_gateway(db: &Db, exercise: impl AsyncFnOnce(&mut Client, SocketAddr)) {
+    let mut owner = db.connect().await.unwrap();
+    let cleanup = fixture("session-cleanup.sql");
+    owner
+        .batch_execute(&cleanup)
+        .await
+        .expect("IMAP projection preflight");
     let plain = listener().await;
     let addr = plain.local_addr().unwrap();
     let runtime = imap_runtime::start_with_store(
@@ -598,102 +704,227 @@ async fn gateway_projects_sparse_fetch_store_and_qresync_beyond_100000_rows() {
     .unwrap()
     .unwrap();
     let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(runtime.run(rx));
-    let mut peer = TcpStream::connect(addr).await.unwrap();
-    let login = say(
-        &mut peer,
-        "l LOGIN alice@imap3.test imap3-app-token-alice\r\n",
-        "l ",
-    )
+    let mut task = tokio::spawn(runtime.run(rx));
+    let outcome = AssertUnwindSafe(async {
+        owner
+            .batch_execute(&fixture("session-seed.sql"))
+            .await
+            .unwrap();
+        exercise(&mut owner, addr).await;
+    })
+    .catch_unwind()
     .await;
-    assert!(login.contains("l OK"), "{login}");
-    let selected = say(&mut peer, "s SELECT Empty\r\n", "s ").await;
-    assert!(selected.contains("* 100001 EXISTS"), "{selected}");
-    let body = say(
-        &mut peer,
-        "b UID FETCH 200002 (UID BODY.PEEK[TEXT])\r\n",
-        "b ",
-    )
+
+    let stopped = stop.send(true);
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
+    if shutdown.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+    let start = tokio::time::Instant::now();
+    owner
+        .batch_execute(&cleanup)
+        .await
+        .expect("IMAP projection cleanup");
+    eprintln!("IMAP projection cleanup elapsed {:?}", start.elapsed());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    stopped.unwrap();
+    shutdown.expect("IMAP projection shutdown").unwrap();
+}
+
+fn assert_large_selection(reply: &str) {
+    let counts: Vec<_> = reply
+        .lines()
+        .filter(|line| line.ends_with(" EXISTS"))
+        .collect();
+    assert_eq!(counts, ["* 100001 EXISTS"], "{reply}");
+    assert!(reply.contains("* OK [UIDNEXT 200003]"), "{reply}");
+}
+
+fn changed_modseq(reply: &str) -> i64 {
+    let mut fetches = reply.lines().filter(|line| line.contains(" FETCH ("));
+    let seq = fetches
+        .next()
+        .and_then(|line| line.strip_prefix("* 100001 FETCH (UID 200002 FLAGS (\\Flagged) MODSEQ ("))
+        .and_then(|line| line.strip_suffix("))"))
+        .and_then(|s| s.parse::<i64>().ok())
+        .expect("changed final UID with a numeric MODSEQ");
+    assert!(seq > 1 && fetches.next().is_none(), "{reply}");
+    assert!(!reply.contains("VANISHED"), "{reply}");
+    seq
+}
+
+#[tokio::test]
+async fn gateway_projects_sparse_fetch_store_and_qresync_beyond_100000_rows() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("imap-large-projection") else {
+        return;
+    };
+    with_projection_gateway(&db, async |owner, addr| {
+        let start = tokio::time::Instant::now();
+        seed_projection(owner, 100_000).await;
+        owner
+            .batch_execute("ANALYZE messages, message_tags, imap_membership_uid_ledger, tags")
+            .await
+            .expect("IMAP projection statistics");
+        eprintln!(
+            "IMAP projection seed and ANALYZE elapsed {:?}",
+            start.elapsed()
+        );
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        large_command(
+            &mut peer,
+            "LOGIN",
+            "l LOGIN alice@imap3.test imap3-app-token-alice\r\n",
+        )
+        .await;
+        let selected = large_command(&mut peer, "SELECT", "s SELECT Empty\r\n").await;
+        assert_large_selection(&selected);
+        let body = large_command(
+            &mut peer,
+            "UID FETCH BODY",
+            "b UID FETCH 200002 (UID BODY.PEEK[TEXT])\r\n",
+        )
+        .await;
+        assert_eq!(
+            body,
+            "* 100001 FETCH (UID 200002 BODY[TEXT] {4}\r\nlast)\r\nb OK FETCH completed\r\n"
+        );
+        let flags = large_command(&mut peer, "FETCH FLAGS", "f FETCH * (UID FLAGS)\r\n").await;
+        assert_eq!(
+            flags,
+            "* 100001 FETCH (UID 200002 FLAGS ())\r\nf OK FETCH completed\r\n"
+        );
+        let store = large_command(
+            &mut peer,
+            "UID STORE",
+            "t UID STORE 200002 +FLAGS (\\Flagged)\r\n",
+        )
+        .await;
+        assert_eq!(
+            store,
+            "* 100001 FETCH (UID 200002 FLAGS (\\Flagged))\r\nt OK STORE completed\r\n"
+        );
+        let changed = large_command(
+            &mut peer,
+            "UID FETCH CHANGEDSINCE",
+            "c UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1)\r\n",
+        )
+        .await;
+        let modseq = changed_modseq(&changed);
+        let enabled = large_command(&mut peer, "ENABLE QRESYNC", "e ENABLE QRESYNC\r\n").await;
+        assert_eq!(
+            enabled,
+            "* ENABLED QRESYNC CONDSTORE\r\ne OK ENABLE completed\r\n"
+        );
+        let resumed = large_command(
+            &mut peer,
+            "SELECT QRESYNC",
+            "q SELECT Empty (QRESYNC (6666 1 200002 (100001 200002)))\r\n",
+        )
+        .await;
+        assert_large_selection(&resumed);
+        assert_eq!(changed_modseq(&resumed), modseq);
+        let changed = large_command(
+            &mut peer,
+            "UID FETCH VANISHED",
+            "v UID FETCH 200002 (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n",
+        )
+        .await;
+        assert_eq!(changed_modseq(&changed), modseq);
+        let flagged = owner
+            .query(
+                "SELECT id FROM messages WHERE mailbox_id=9345021 AND is_flagged
+               AND folder_id=get_tag_id('Empty',9345021)",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0].get::<_, i64>(0), 9346100001);
+    })
     .await;
+}
+
+#[tokio::test]
+async fn interrupted_projection_recovers_before_retry_and_after_panic() {
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("imap-projection-retry").expect("disposable PostgreSQL");
+    let mut owner = db.connect().await.unwrap();
+    let cleanup = fixture("session-cleanup.sql");
+    owner.batch_execute(&cleanup).await.unwrap();
+    owner
+        .batch_execute(&fixture("session-seed.sql"))
+        .await
+        .unwrap();
+    // Simulate a process lost after commit. Two prefix rows exercise the
+    // same membership and ledger paths without repeating the scale test.
+    seed_projection(&mut owner, 2).await;
+    let interruption = AssertUnwindSafe(with_projection_gateway(&db, async |owner, _| {
+        seed_projection(owner, 2).await;
+        // A real final row under hold must still veto the generic deletion.
+        // Roll back this probe, then interrupt the ordinary test body.
+        let probe = owner.transaction().await.unwrap();
+        assert_eq!(
+            probe
+                .execute(
+                    "UPDATE messages SET held=true WHERE mailbox_id=9345021 AND id=9346100001",
+                    &[],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let error = probe
+            .batch_execute(&cleanup)
+            .await
+            .expect_err("held final message");
+        probe.rollback().await.unwrap();
+        assert_eq!(error.code().map(|code| code.code()), Some("BZ015"));
+        std::panic::resume_unwind(Box::new("projection interruption"));
+    }))
+    .catch_unwind()
+    .await
+    .expect_err("fixture must propagate the original panic");
     assert_eq!(
-        body,
-        "* 100001 FETCH (UID 200002 BODY[TEXT] {4}\r\nlast)\r\nb OK FETCH completed\r\n"
+        interruption.downcast_ref::<&str>(),
+        Some(&"projection interruption")
     );
-    let flags = say(&mut peer, "f FETCH * (UID FLAGS)\r\n", "f ").await;
-    assert_eq!(
-        flags,
-        "* 100001 FETCH (UID 200002 FLAGS ())\r\nf OK FETCH completed\r\n"
-    );
-    let store = say(&mut peer, "t UID STORE 200002 +FLAGS (\\Flagged)\r\n", "t ").await;
-    assert_eq!(
-        store,
-        "* 100001 FETCH (UID 200002 FLAGS (\\Flagged))\r\nt OK STORE completed\r\n"
-    );
-    let changed = say(
-        &mut peer,
-        "c UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1)\r\n",
-        "c ",
-    )
-    .await;
-    assert!(
-        changed.contains("* 100001 FETCH (UID 200002 FLAGS (\\Flagged) MODSEQ ("),
-        "{changed}"
-    );
-    assert_eq!(changed.matches(" FETCH (").count(), 1);
-    let enabled = say(&mut peer, "e ENABLE QRESYNC\r\n", "e ").await;
-    assert!(enabled.contains("e OK"), "{enabled}");
-    let resumed = say(
-        &mut peer,
-        "q SELECT Empty (QRESYNC (6666 1 200002 (100001 200002)))\r\n",
-        "q ",
-    )
-    .await;
-    assert!(resumed.contains("* 100001 EXISTS"), "{resumed}");
-    assert!(
-        resumed.contains("* 100001 FETCH (UID 200002 FLAGS (\\Flagged) MODSEQ ("),
-        "{resumed}"
-    );
-    assert!(!resumed.contains("VANISHED"), "{resumed}");
-    let changed = say(
-        &mut peer,
-        "v UID FETCH 200002 (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n",
-        "v ",
-    )
-    .await;
-    assert!(
-        changed.contains("* 100001 FETCH (UID 200002 FLAGS (\\Flagged) MODSEQ ("),
-        "{changed}"
-    );
-    assert!(!changed.contains("VANISHED"), "{changed}");
-    let count: i64 = owner
+    let remaining: i64 = owner
         .query_one(
-            "SELECT count(*) FROM messages WHERE mailbox_id=9345021 AND is_flagged
-           AND folder_id=get_tag_id('Empty',9345021)",
+            "SELECT count(*) FROM messages WHERE mailbox_id=9345021",
             &[],
         )
         .await
         .unwrap()
         .get(0);
-    assert_eq!(count, 1);
-    drop(peer);
-    stop.send(true).unwrap();
-    task.await.unwrap();
-    owner
-        .batch_execute(
-            "BEGIN; SET LOCAL session_replication_role=replica;
-         DELETE FROM imap_membership_uid_ledger WHERE tag_id=get_tag_id('Empty',9345021)
-           AND message_id BETWEEN 9346000001 AND 9346100000;
-         DELETE FROM message_tags WHERE tag_id=get_tag_id('Empty',9345021)
-           AND message_id BETWEEN 9346000001 AND 9346100000;
-         DELETE FROM messages WHERE mailbox_id=9345021 AND id BETWEEN 9346000001 AND 9346100000;
-         COMMIT;",
+    assert_eq!(remaining, 0, "panic teardown left fixture messages");
+
+    with_projection_gateway(&db, async |_, addr| {
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let login = say(
+            &mut peer,
+            "l LOGIN alice@imap3.test imap3-app-token-alice\r\n",
+            "l ",
         )
-        .await
-        .unwrap();
-    owner
-        .batch_execute(&fixture("session-cleanup.sql"))
-        .await
-        .unwrap();
+        .await;
+        assert!(login
+            .lines()
+            .next_back()
+            .is_some_and(|line| line.starts_with("l OK ")));
+        let selected = say(&mut peer, "s SELECT Empty\r\n", "s ").await;
+        assert!(
+            selected.lines().any(|line| line == "* 0 EXISTS"),
+            "{selected}"
+        );
+        assert!(
+            selected.ends_with("s OK [READ-WRITE] SELECT completed\r\n"),
+            "{selected}"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
