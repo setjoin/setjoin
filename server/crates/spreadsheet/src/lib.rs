@@ -45,7 +45,8 @@
 //!   refuse the package at open.
 //!
 //! VBA/macros, external links, pictures/OLE/controls, drawings and comments
-//! outside the [chart](charts) and [annotation](collab) profiles, worksheet-level autofilters outside tables,
+//! outside the [chart](charts) and [annotation](collab) profiles,
+//! worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system. Linked pivots refresh with charts.
@@ -79,9 +80,11 @@
 //! The original calculation methods retain the C02 recovery behavior.
 //! Explicit automatic modes refresh formulas on edits. Manual mode preserves
 //! visible caches with freshness available through [`Workbook::is_stale`].
-//! In the default batch API, editing a literal value or formula, or inserting/deleting rows or columns,
-//! discards every cached formula result on save and sets `fullCalcOnLoad`;
-//! sheet copies clear only rewritten formulas' caches and also request
+//! [`calculation_guard`] checks proposed settings and spill placements and
+//! reports the evidence available for worksheet function calls.
+//! In the default batch API, cell edits and row or column insertions and
+//! deletions discard all formula caches on save and set `fullCalcOnLoad`.
+//! Sheet copies clear only rewritten formulas' caches and also request
 //! recalculation. After a recalculation, save writes the computed caches. A
 //! clean save preserves a source `fullCalcOnLoad` request. Native
 //! Excel/LibreOffice reopen and formula parity are not proven by this crate's
@@ -99,6 +102,7 @@
 mod address;
 pub mod array_formula_budget_cap;
 mod calc_mode;
+pub mod calculation_guard;
 pub mod chart_axis_bounds;
 pub mod chart_series_budget;
 pub mod chart_series_budget_cap;
