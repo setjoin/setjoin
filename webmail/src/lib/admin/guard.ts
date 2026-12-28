@@ -6,15 +6,18 @@ const deepLinks: { id: ConsoleId; perm: string; paths: string[]; alsoRequires?: 
 	{ id: 'mail', perm: 'mam.read', paths: ['abq-quarantine', 'mdm-compliance'] },
 	{ id: 'mail', perm: 'mail.pipeline', paths: [
 		'autodiscover-srv', 'hybrid-coexistence', 'journal-envelope', 'mailflow-loop-depth',
-		'oof-loop-guard', 'public-folders'
+		'mail/accepted-domains', 'oof-loop-guard', 'public-folders'
 	] },
 	{ id: 'mail', perm: 'mail.security', paths: [
 		'dane-tlsa', 'dkim-rotation', 'mta-sts-cache', 'require-tls', 'spam-verdict-floor', 'transport-dlp'
 	] },
 	{ id: 'mail', perm: 'compliance.write', paths: [
+		'compliance/journaling', 'compliance/recoverable-quotas',
 		'dlp-rule-priority', 'ediscovery-hold', 'retention-holds', 'supervision-review'
 	] },
 	{ id: 'mail', perm: 'exchange.assessment.read', paths: ['exchange-migration'], alsoRequires: 'system' },
+	{ id: 'auth', perm: 'identity.write', paths: ['directory/address-book-policies'] },
+	{ id: 'system', perm: 'apps.manage', paths: ['system/sidecars'] },
 	{ id: 'access', perm: 'federation.manage', paths: ['federation-policy', 'guest-federation'] },
 	{ id: 'access', perm: 'chat.compliance_view', paths: ['webhook-security'] }
 ];
