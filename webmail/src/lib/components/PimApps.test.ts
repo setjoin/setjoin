@@ -86,6 +86,7 @@ vi.mock('$lib/stores/tasks', () => ({
 	statusLabel: vi.fn((s: string) => s),
 	formatDateShort: vi.fn(() => ''),
 	isOverdue: vi.fn(() => false),
+	isTaskAccessLoss: vi.fn(() => false),
 }));
 
 // ── Navigation mock (all apps) ──────────────────────────────────
