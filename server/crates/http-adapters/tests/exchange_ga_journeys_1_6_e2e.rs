@@ -226,6 +226,18 @@ impl Lab {
         Self::bound(db, tx, account, principal, email, credential)
     }
 
+    fn transport_scope(tenant: i64, mailbox: MailboxId) -> transport::Scope<'static> {
+        transport::Scope {
+            context: nspi::SessionContext::new(
+                tenant,
+                "team",
+                i128::from(mailbox.get()).to_le_bytes(),
+            )
+            .unwrap(),
+            abp_id: BOOK.abp_id,
+        }
+    }
+
     // Separate device and bound NSPI session per mailbox, even when the
     // authenticated actor and the database session are the same.
     fn bound(
@@ -247,15 +259,7 @@ impl Lab {
         else {
             panic!("expected an active partnership")
         };
-        let scope = transport::Scope {
-            context: nspi::SessionContext::new(
-                account.domain,
-                "team",
-                i128::from(principal.mailbox().get()).to_le_bytes(),
-            )
-            .unwrap(),
-            abp_id: BOOK.abp_id,
-        };
+        let scope = Self::transport_scope(account.domain, principal.mailbox());
         let session = transport::Session::new(&principal, scope).unwrap();
         Self {
             db,
@@ -990,6 +994,8 @@ async fn attachments(lab: &Lab, to: &str) {
 async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
     let db = &lab.db;
     let user = lab.account.user;
+    let mailbox = MailboxId::new(shared).unwrap();
+    let read = find("Delegated");
     assert_eq!(
         db.execute(
             "INSERT INTO mailbox_delegates(mailbox_id,user_id,granted_by,permission)
@@ -1000,8 +1006,43 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
         .unwrap(),
         1
     );
-    let delegate = lab.live(MailboxId::new(shared).unwrap()).await.unwrap();
+    let send_only = lab.live(mailbox).await.unwrap();
+    assert!(send_only.require_send_as().is_ok());
+    assert!(matches!(
+        send_only.require_read(),
+        Err(PrincipalError::Forbidden(_))
+    ));
+    let scope = Lab::transport_scope(lab.account.domain, mailbox);
+    assert!(matches!(
+        transport::Session::new(&send_only, scope),
+        Err(StatusCode::FORBIDDEN)
+    ));
+    let refused = lab.ews(&send_only, &read).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::WWW_AUTHENTICATE));
+    let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+    let fault = std::str::from_utf8(&bytes).unwrap();
+    assert!(fault.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+    assert!(!fault.contains("<t:ItemId"));
+
+    // Re-mint the principal only after a distinct read grant is visible to
+    // the app pool. The earlier send-only principal remains restricted.
+    assert_eq!(
+        db.execute(
+            "INSERT INTO mailbox_delegates(mailbox_id,user_id,granted_by,permission)
+             VALUES($1,$2,$2,'read')",
+            &[&shared, &user]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let delegate = lab.live(mailbox).await.unwrap();
     assert_eq!(delegate.actor(), lab.principal.actor());
+    assert!(send_only.require_read().is_err());
+    assert!(delegate.require_send_as().is_ok());
+    assert!(delegate.require_read().is_ok());
+    assert!(delegate.require_mutate().is_err());
     assert!(delegate.require_owner().is_err());
     let delegated = Lab::bound(
         db.clone(),
@@ -1013,35 +1054,58 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
     );
     bind_and_check_routes(&delegated).await;
     let xml = send(email, &lab.email, "Delegated", None);
-    let read = find("Delegated");
     db.batch_execute("BEGIN").await.unwrap();
     lab.submit(&delegate, &xml).await;
-    let id: i64 = db
+    let receipt = db
         .query_one(
-            "SELECT m.id FROM messages m JOIN mailbox_audit_log a
-         ON a.mailbox_id=m.mailbox_id AND a.message_id=m.id
-         WHERE m.mailbox_id=$1 AND a.actor_user_id=$2 AND a.action='delegated_send'
-         AND m.from_addr=$3 AND m.subject='Delegated'",
+            "SELECT m.id, (a.details->>'delegate_message_id')::bigint, m.message_id
+             FROM messages m JOIN mailbox_audit_log a
+               ON a.mailbox_id=m.mailbox_id AND a.message_id=m.id AND a.occurred_at=m.received_at
+             JOIN mailbox_delegates d ON d.mailbox_id=a.mailbox_id AND d.user_id=a.actor_user_id
+               AND d.permission='send_as' AND d.grant_instance::text=a.details->>'grant_instance'
+             WHERE m.mailbox_id=$1 AND a.actor_user_id=$2 AND a.action='delegated_send'
+               AND m.from_addr=$3 AND m.subject='Delegated'
+               AND a.details->>'mode'='send_as' AND a.details->>'policy'='both'
+               AND a.details->>'wire_message_id'=m.message_id
+               AND (a.details->>'shared_message_id')::bigint=m.id
+               AND (a.details->>'canonical_message_id')::bigint=m.id
+               AND (a.details->>'canonical_mailbox_id')::bigint=m.mailbox_id",
             &[&shared, &user, &email],
         )
         .await
-        .unwrap()
-        .get(0);
-    let result = success(lab.ews(&delegate, &read).await).await;
-    assert!(std::str::from_utf8(&result)
-        .unwrap()
-        .contains(&format!("<t:ItemId Id='{id}'/>")));
+        .unwrap();
+    let shared_id: i64 = receipt.get(0);
+    let personal_id: i64 = receipt.get(1);
+    let wire_id: String = receipt.get(2);
+    assert_ne!(shared_id, personal_id);
+    for (principal, id) in [(&delegate, shared_id), (&lab.principal, personal_id)] {
+        let result = success(lab.ews(principal, &read).await).await;
+        let items = std::str::from_utf8(&result).unwrap();
+        assert_eq!(items.matches("<t:ItemId ").count(), 1);
+        assert!(items.contains(&format!("<t:ItemId Id='{id}'/>")));
+    }
     db.batch_execute("ROLLBACK").await.unwrap();
+    assert!(db
+        .query(
+            "SELECT id FROM messages WHERE mailbox_id IN ($1,$2) AND message_id=$3
+             UNION ALL
+             SELECT id FROM mailbox_audit_log WHERE mailbox_id=$1 AND actor_user_id=$4
+               AND action='delegated_send' AND details->>'wire_message_id'=$3",
+            &[&shared, &lab.account.mailbox, &wire_id, &user],
+        )
+        .await
+        .unwrap()
+        .is_empty());
 
     assert_eq!(
         db.execute(
             "DELETE FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2
-         AND granted_by=$2 AND permission='send_as'",
+         AND granted_by=$2 AND permission IN ('send_as','read')",
             &[&shared, &user]
         )
         .await
         .unwrap(),
-        1
+        2
     );
     replay_denied(&delegated, StatusCode::FORBIDDEN).await;
     for operation in [&read, &xml] {
@@ -1740,10 +1804,14 @@ async fn mounted_exchange_journeys_1_to_6() {
         owner.batch_execute("ROLLBACK").await.unwrap();
 
         let email = format!("shared@{}", lab.email.split_once('@').unwrap().1);
+        // V035 defaults to sender-only. Opt this fixture into both Sent
+        // copies using the paired flags accepted at mailbox creation.
         let id: i64 = owner
             .query_one(
-                "INSERT INTO mailboxes(domain_id,email,display_name,type,is_primary)
-             VALUES($1,$2,'Shared','personal',false) RETURNING id",
+                "INSERT INTO mailboxes(domain_id,email,display_name,type,is_primary,
+                   delegated_sent_policy,message_copy_for_sent_as_enabled,
+                   message_copy_for_send_on_behalf_enabled)
+                 VALUES($1,$2,'Shared','personal',false,'both',true,true) RETURNING id",
                 &[&account.domain, &email],
             )
             .await
