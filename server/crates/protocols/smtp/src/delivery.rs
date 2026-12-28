@@ -383,6 +383,7 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
              SELECT child.email AS addr,p.sender,child.id,p.aux
              FROM public.expand_group(g.id) x JOIN public.mailboxes child ON child.id=x.mailbox_id
              WHERE g.id IS NOT NULL
+               AND public.mailbox_lifecycle_delivery_mode(child.id) <> 'rejecting'
              UNION ALL
              SELECT dest.addr,m.email,matched.id,true FROM public.vacation_settings v
              CROSS JOIN LATERAL (
@@ -395,8 +396,12 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
              ) dest
              JOIN public.domains d ON lower(d.name)=lower(split_part(dest.addr,'@',2)) AND d.is_local
              JOIN public.mailboxes matched ON matched.id=coalesce(
-                (SELECT a.mailbox_id FROM public.aliases a WHERE lower(a.email)=lower(dest.addr)),
-                (SELECT b.id FROM public.mailboxes b WHERE lower(b.email)=lower(dest.addr)),d.catch_all_mailbox_id)
+                (SELECT a.mailbox_id FROM public.aliases a WHERE lower(a.email)=lower(dest.addr)
+                   AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id) <> 'rejecting'),
+                (SELECT b.id FROM public.mailboxes b WHERE lower(b.email)=lower(dest.addr)
+                   AND public.mailbox_lifecycle_delivery_mode(b.id) <> 'rejecting'),
+                CASE WHEN public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id) <> 'rejecting'
+                     THEN d.catch_all_mailbox_id END)
              WHERE $4 AND g.id IS NULL AND v.mailbox_id=m.id AND v.enabled
                 AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
                 AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)
@@ -409,7 +414,8 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
              (SELECT b.id FROM public.mailboxes b WHERE lower(b.email)=lower(p.addr)
                 AND public.mailbox_lifecycle_delivery_mode(b.id)<>'rejecting'),
              (SELECT d.catch_all_mailbox_id FROM public.domains d WHERE lower(d.name)=lower(split_part(p.addr,'@',2))
-                AND public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id)<>'rejecting'))
+                AND public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id)<>'rejecting'
+              ORDER BY d.id LIMIT 1))
          FROM paths p JOIN public.mailboxes m ON m.id=coalesce(p.member,p.root)
          LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id",
         &[

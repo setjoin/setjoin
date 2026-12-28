@@ -184,9 +184,8 @@ impl StoredFence {
             (&sequence, Type::INT8),
             (&hash, Type::BYTEA),
             (&previous, Type::BYTEA),
-            (&state, Type::TEXT),
         ];
-        let rows = tx.query(
+        let heads = tx.query(
             "WITH changed AS (
                 UPDATE public.ews_cutover_heads SET fence_epoch=$5::numeric,authority_epoch=$6::numeric,
                   version_sha256=$7,signed_evidence=coalesce($8,signed_evidence),
@@ -199,10 +198,21 @@ impl StoredFence {
                 SELECT $1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9,$10 WHERE $11 IS NULL
                 RETURNING run_id
              )
-             SELECT public.migration_orchestrate(run_id,'progress',pg_catalog.jsonb_build_object(
-                'progress',pg_catalog.jsonb_build_object('ewsFenceV2',$12::jsonb)))->>'status'
-             FROM (SELECT run_id FROM changed UNION ALL SELECT run_id FROM created) h", args)
+             SELECT run_id FROM changed UNION ALL SELECT run_id FROM created", args)
              .await.map_err(|_| Error::Storage)?;
+        if !matches!(heads.as_slice(), [row] if row.try_get::<_, i64>(0).ok() == Some(scope.run_id))
+        {
+            return Err(Error::Storage);
+        }
+        // The progress guard must see the new head from a prior command in this transaction.
+        let rows = tx
+            .query(
+                "SELECT public.migration_orchestrate($1,'progress',pg_catalog.jsonb_build_object(
+                    'progress',pg_catalog.jsonb_build_object('ewsFenceV2',$2::jsonb)))->>'status'",
+                &[(&scope.run_id, Type::INT8), (&state, Type::TEXT)],
+            )
+            .await
+            .map_err(|_| Error::Storage)?;
         if !matches!(rows.as_slice(), [row] if matches!(row.try_get::<_,&str>(0),Ok("completed"))) {
             return Err(Error::Storage);
         }
@@ -620,7 +630,9 @@ pub async fn append_ews_write_in_tx(
     locator: Option<MessageLocator>,
 ) -> Result<FenceVersion, Error> {
     if locator.as_ref().is_some_and(|l| {
-        l.message_id <= 0 || setjoin_contracts::rfc3339::parse_strict(&l.received_at).is_none()
+        l.message_id <= 0
+            || setjoin_contracts::rfc3339::parse_strict(&l.received_at)
+                .is_none_or(|parts| parts.nanosecond % 1000 != 0)
     }) || (write.protocol == Protocol::Smtp
         && (locator.is_none() || write.before.is_some() || write.after.is_none()))
     {
