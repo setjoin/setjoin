@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -123,8 +123,9 @@ describe('Accounting live client', () => {
 		await fireEvent.click(start());
 		expect(fiscalPeriodTransition).toHaveBeenCalledOnce();
 		pending.resolve(null);
-		await tick();
-		expect(screen.getByRole('status')).toHaveTextContent('Closing started.');
+		await waitFor(() => {
+			expect(screen.getByRole('status')).toHaveTextContent('Closing started.');
+		});
 		expect(start()).toBeDisabled();
 		await rerender({ data: { ...scoped('22', '42'), liveClient } });
 		expect(screen.getByRole('status')).toHaveTextContent('Open');

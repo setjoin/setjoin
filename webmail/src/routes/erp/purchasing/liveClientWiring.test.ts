@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -289,8 +289,9 @@ describe('Purchasing live approval', () => {
 		await fireEvent.click(approve());
 		data.approval.stillCurrent.mockReturnValue(false);
 		pending.resolve();
-		await tick();
-		expectStale();
+		await waitFor(() => {
+			expectStale();
+		});
 	});
 
 	it('keeps the company-scoped snapshot preview local without a client', async () => {

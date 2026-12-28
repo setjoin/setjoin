@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { createV033OpsCnClient, JurisdictionPackActivateRequest } from '$lib/api/erp/v033OpsCn';
@@ -191,8 +191,9 @@ describe('CN compliance live activation', () => {
 		expect(screen.getByText('Activating pack…')).toBeVisible();
 		expect(screen.queryByText('Pack activated.')).toBeNull();
 		current.resolve(null);
-		await tick();
-		expect(screen.getByText('Pack activated.')).toBeVisible();
+		await waitFor(() => {
+			expect(screen.getByText('Pack activated.')).toBeVisible();
+		});
 	});
 
 	it('warns only when switching packs during activation in the same scope', async () => {
