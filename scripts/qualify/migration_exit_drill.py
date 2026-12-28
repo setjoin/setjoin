@@ -11,11 +11,17 @@ The v1 JSON example in fixture() defines the exact fields for one team batch
 The batch pins the source inventory through the freeze boundary, proposed
 named links and writer inventory. Link keys and replacement paths are hashes
 of opaque paths. Use lowercase opaque IDs throughout. Each link covers one
-file version. The source is observed before revocation. Readers include
-explicit denials. Cutover and rollback replay the same freeze. H14 measures
-recovery from the H09 rollback stop.
+file version. Each imported message reference pins the original link and
+version and needs a replacement readback. The source is observed before
+revocation. Readers include explicit denials. Cutover and rollback replay
+the same freeze. Each change sequence, including edits and deletions, needs
+a verified result and verification of every file reference on that change.
+H14 measures recovery from the H09 rollback stop.
 
-Action approvals bind the batch. Admin and member reviews bind all evidence.
+Action approvals bind the batch. Each final review binds evidence, comparison
+and review_day (the current UTC YYYY-MM-DD) as shown in review_binding().
+Comparison results are opaque references. Only 'none' and 'intentional' pass,
+and 'intentional' requires decision 'approved' and an approved_decision_ref.
 Hash each such object as sorted compact JSON (ASCII, separators ',' and ':').
 All event times are UTC seconds within seven days. Renewal is inclusive by
 UTC day, link expiry exclusive. The collector is responsible for complete
@@ -109,6 +115,15 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def review_binding(evidence, comparison, now):
+    target = {
+        "evidence": evidence,
+        "comparison": comparison,
+        "review_day": now.astimezone(UTC).date().isoformat(),
+    }
+    return digest(canonical(target))
+
+
 def unique_object(pairs):
     obj = dict(pairs)
     require(len(obj) == len(pairs), "duplicate JSON key")
@@ -146,6 +161,31 @@ class Review:
         admin = self.approval(rows["admin"], binding, start, end)
         member = self.approval(rows["member"], binding, start, end)
         require(admin != member, "independent reviewers required")
+
+    def final_reviews(self, rows, evidence, captured):
+        fields(rows, "admin member")
+        midnight = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = max(captured, midnight)
+        reviewers = set()
+        for row in rows.values():
+            require(type(row) is dict, "expected final review")
+            approval = row.copy()
+            comparison = approval.pop("comparison", None)
+            require(type(comparison) is dict, "missing comparison")
+            difference = comparison.get("difference")
+            names = "reference_ref observed_ref difference"
+            if difference == "intentional":
+                fields(comparison, names + " decision approved_decision_ref")
+                require(comparison["decision"] == "approved", "unapproved difference")
+                identifier(comparison["approved_decision_ref"])
+            else:
+                fields(comparison, names)
+                require(difference == "none", "unapproved difference")
+            identifier(comparison["reference_ref"])
+            identifier(comparison["observed_ref"])
+            binding = review_binding(evidence, comparison, self.now)
+            reviewers.add(self.approval(approval, binding, start, self.now))
+        require(len(reviewers) == 2, "independent reviewers required")
 
     def exit_drill(self, batch, data, captured):
         fields(
@@ -215,6 +255,7 @@ class Review:
             type(observed) is dict and observed.keys() == links.keys(),
             "unreconciled links",
         )
+        remaining = batch["references"].copy()
         paths = set(links)
         for old, plan in links.items():
             fingerprint(old)
@@ -223,7 +264,7 @@ class Review:
             require(replacement not in paths, "reused link path")
             paths.add(replacement)
             row = observed[old]
-            fields(row, "approval old_revoked_at issued_at target client")
+            fields(row, "approval old_revoked_at issued_at target client references")
             issued = timestamp(row["issued_at"])
             revoked = timestamp(row["old_revoked_at"])
             require(start <= revoked <= issued <= end, "unsafe reissue order")
@@ -251,13 +292,30 @@ class Review:
             check_readers(
                 source["readers"], target["readers"], plan["approved_readers"]
             )
+            readbacks = row["references"]
+            require(type(readbacks) is dict and readbacks, "missing link references")
+            messages = set()
+            for key, actual in readbacks.items():
+                ref = remaining.pop(key, None)
+                require(ref is not None, "unknown or repeated reference")
+                message = (ref["channel_id"], ref["message_id"])
+                require(message not in messages, "duplicate message reference")
+                messages.add(message)
+                require(
+                    ref["path_sha256"] == old
+                    and ref["object_id"] == source["object_id"]
+                    and ref["version_id"] == source["version_id"]
+                    and actual == {**ref, "path_sha256": replacement},
+                    "broken message reference",
+                )
+        require(not remaining, "unresolved message reference")
 
     def cutover(self, batch, data, binding, stopped):
         fields(
             data,
             "observed_batch_sha256 frozen_at reconciled_at cutover_at proofs "
             "source_sessions_drained target_closed dual_writes_prevented "
-            "scan_mode reliable_delta scanned_ids files_verified "
+            "scan_mode reliable_delta scanned_ids files_verified change_results "
             "duplicate_notifications cutover_approvals rollback_approval "
             "target_frozen target_sessions_drained target_writes_reconciled "
             "permissions_preserved pending_writes final_writer",
@@ -301,6 +359,7 @@ class Review:
             and data["files_verified"] is True,
             "incomplete cutover scan",
         )
+        check_changes(batch, data["change_results"])
         zero(data["duplicate_notifications"], "duplicate notifications")
         zero(data["pending_writes"], "outstanding writes")
         for key in (
@@ -315,6 +374,70 @@ class Review:
             require(data[key] is True, "cutover or rollback fence failed")
         require(data["final_writer"] == "source", "wrong rollback writer")
         return reconciled
+
+
+def check_references(references, migrated):
+    require(type(references) is dict and references, "missing reference inventory")
+    for key, ref in references.items():
+        identifier(key)
+        fields(ref, "channel_id message_id object_id version_id path_sha256")
+        identifier(ref["channel_id"])
+        require(identifier(ref["message_id"]) in migrated, "message not imported")
+        identifier(ref["object_id"])
+        identifier(ref["version_id"])
+        fingerprint(ref["path_sha256"])
+
+
+def check_changes(batch, results):
+    changes = batch["changes"]
+    require(type(changes) is list and changes, "missing change inventory")
+    require(type(results) is list, "missing change results")
+    identity = (
+        "seq operation writer_id channel_id message_id author_id membership_window_id"
+    )
+    remaining = {}
+    for row in results:
+        fields(row, identity + " status files")
+        seq = row["seq"]
+        positive(seq)
+        require(seq not in remaining, "duplicate change result")
+        remaining[seq] = row
+
+    references = batch["references"]
+    checked = set()
+    for change in changes:
+        fields(change, identity + " file_reference_ids")
+        seq = change["seq"]
+        positive(seq)
+        require(seq <= batch["through_seq"], "change after freeze")
+        require(change["operation"] in ("create", "edit", "delete"), "unknown change")
+        require(identifier(change["writer_id"]) in batch["writers"], "unknown writer")
+        for key in ("channel_id", "message_id", "author_id", "membership_window_id"):
+            identifier(change[key])
+        row = remaining.pop(seq, None)
+        require(
+            row is not None
+            and row["status"] == "verified"
+            and all(row[key] == change[key] for key in identity.split()),
+            "unreconciled change",
+        )
+        expected = ids(change["file_reference_ids"])
+        files = row["files"]
+        require(
+            type(files) is dict and files.keys() == expected, "file coverage mismatch"
+        )
+        for key in expected:
+            ref = references.get(key)
+            require(
+                ref is not None
+                and ref["channel_id"] == change["channel_id"]
+                and ref["message_id"] == change["message_id"]
+                and files[key] == "verified",
+                "unverified file reference",
+            )
+        checked.update(expected)
+    require(not remaining, "unexpected change result")
+    require(checked == references.keys(), "incomplete file verification")
 
 
 def check_readers(before, after, approved):
@@ -343,6 +466,7 @@ def check_readers(before, after, approved):
 
 
 def validate(raw, pin, open_export, now):
+    now = now.astimezone(UTC)
     require(len(raw) <= MAX_BYTES, "manifest too large")
     require(digest(raw) == fingerprint(pin), "manifest digest mismatch")
     root = json.loads(
@@ -362,7 +486,7 @@ def validate(raw, pin, open_export, now):
         batch,
         "tenant_id team_id batch_id epoch freeze_id membership_revision "
         "channel_revision through_seq migration_authorization max_rollback_seconds "
-        "sources links writers",
+        "sources links references writers changes",
     )
     for key in ("tenant_id", "team_id", "batch_id", "epoch", "through_seq"):
         positive(batch[key])
@@ -372,9 +496,10 @@ def validate(raw, pin, open_export, now):
     review.receipt(batch["migration_authorization"])
     binding = digest(canonical(batch))
     migrated, stopped = review.exit_drill(batch, evidence["h14"], captured)
+    check_references(batch["references"], migrated)
     start = review.cutover(batch, evidence["h09"], binding, stopped)
     review.links(batch, evidence["h07"], migrated, start, stopped, binding)
-    review.dual(root["reviews"], digest(canonical(evidence)), captured, now)
+    review.final_reviews(root["reviews"], evidence, captured)
     for sha in set(batch["sources"].values()):
         with open_export(sha) as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -396,7 +521,8 @@ def assess(raw, pin, open_export, now):
 
 
 def fixture(now):
-    """Construct a synthetic batch with one migrated and one retained object."""
+    """Construct a synthetic batch with shared file references and a retained thread."""
+    now = now.astimezone(UTC)
 
     def at(seconds):
         return (now + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -416,6 +542,18 @@ def fixture(now):
             for role in ("admin", "member")
         }
 
+    def change(seq, operation, writer, message, refs):
+        return {
+            "seq": seq,
+            "operation": operation,
+            "writer_id": writer,
+            "channel_id": "channel",
+            "message_id": message,
+            "author_id": "member",
+            "membership_window_id": "window",
+            "file_reference_ids": refs,
+        }
+
     source = {
         "object_id": "file",
         "version_id": "v1",
@@ -431,7 +569,8 @@ def fixture(now):
         "expires_at": at(1800),
         "readers": {"member": "view", "guest": "denied"},
     }
-    blobs = {digest(data): data for data in (b"file", b"thread")}
+    sources = ("file", "thread", "first", "second")
+    blobs = {digest(key.encode()): key.encode() for key in sources}
     batch = {
         "tenant_id": 1,
         "team_id": 2,
@@ -443,7 +582,7 @@ def fixture(now):
         "through_seq": 12,
         "migration_authorization": "migration-only",
         "max_rollback_seconds": 120,
-        "sources": {"file": digest(b"file"), "thread": digest(b"thread")},
+        "sources": {key: digest(key.encode()) for key in sources},
         "links": {
             old: {
                 "source": source,
@@ -451,15 +590,37 @@ def fixture(now):
                 "approved_readers": ["member"],
             }
         },
+        "references": {
+            key: {
+                "channel_id": "channel",
+                "message_id": message,
+                "object_id": "file",
+                "version_id": "v1",
+                "path_sha256": old,
+            }
+            for key, message in (("ref-a", "first"), ("ref-b", "second"))
+        },
         "writers": {"w1": "desktop", "w2": "web", "w3": "bot"},
+        "changes": [
+            change(7, "create", "w1", "first", ["ref-a"]),
+            change(9, "edit", "w2", "first", ["ref-a"]),
+            change(10, "edit", "w1", "first", ["ref-a"]),
+            change(11, "create", "w2", "second", ["ref-b"]),
+            change(12, "delete", "w3", "removed", []),
+        ],
     }
+    results = []
+    for item in batch["changes"]:
+        row = item.copy()
+        files = dict.fromkeys(row.pop("file_reference_ids"), "verified")
+        results.append({**row, "status": "verified", "files": files})
     binding = digest(canonical(batch))
     evidence = {
         "batch": batch,
         "captured_at": at(-30),
         "h14": {
             "exports": batch["sources"].copy(),
-            "migrated_ids": ["file"],
+            "migrated_ids": ["file", "first", "second"],
             "retained": {
                 "thread": {
                     "sha256": digest(b"thread"),
@@ -488,6 +649,10 @@ def fixture(now):
                 "issued_at": at(-360),
                 "target": target,
                 "client": target.copy(),
+                "references": {
+                    key: {**ref, "path_sha256": new}
+                    for key, ref in batch["references"].items()
+                },
             }
         },
         "h09": {
@@ -509,8 +674,9 @@ def fixture(now):
             "dual_writes_prevented": True,
             "scan_mode": "full",
             "reliable_delta": False,
-            "scanned_ids": ["thread", "file"],
+            "scanned_ids": list(sources),
             "files_verified": True,
+            "change_results": results,
             "duplicate_notifications": 0,
             "cutover_approvals": dual("cutover-", -420, binding),
             "rollback_approval": approval("admin", "rollback", -240, binding),
@@ -522,7 +688,18 @@ def fixture(now):
             "final_writer": "source",
         },
     }
-    reviews = dual("review-", -10, digest(canonical(evidence)))
+    reviews = {}
+    for role in ("admin", "member"):
+        comparison = {
+            "reference_ref": role + "-reference",
+            "observed_ref": role + "-observed",
+            "difference": "none",
+        }
+        binding = review_binding(evidence, comparison, now)
+        reviews[role] = {
+            **approval(role, "review-" + role, 0, binding),
+            "comparison": comparison,
+        }
     return {"schema": SCHEMA, "evidence": evidence, "reviews": reviews}, blobs
 
 
@@ -538,10 +715,10 @@ def self_test():
             raise FileNotFoundError
         return io.BytesIO(blobs[sha])
 
-    def check(data, expected="Fail", pin=None, reason=None):
+    def check(data, expected="Fail", pin=None, reason=None, instant=now):
         nonlocal count
         count += 1
-        status, message = assess(data, pin or digest(data or b""), open_blob, now)
+        status, message = assess(data, pin or digest(data or b""), open_blob, instant)
         if status != expected or (reason and message != reason):
             raise AssertionError(f"case {count} got {status} ({message})")
 
@@ -566,28 +743,130 @@ def self_test():
     check(raw, reason="export unavailable")
     blobs[sha] = b"thread"
 
-    # Re-pin mutated manifests and renew final reviews so semantic defects
-    # cannot be hidden by an earlier byte digest or final review mismatch.
-    def edited(changes, expected="Fail", renew=True):
+    def renew_reviews(doc, instant):
+        for review in doc["reviews"].values():
+            review["sha256"] = review_binding(
+                doc["evidence"], review.get("comparison"), instant
+            )
+
+    # Keep links and retention valid across midnight. Only the review day changes.
+    midnight = now.replace(minute=0)
+    before = midnight - timedelta(seconds=1)
+    rollover, _ = fixture(before)
+    rollover["evidence"]["h14"]["retained"]["thread"]["renew_on"] = "2026-01-01"
+    renew_reviews(rollover, before)
+    check(canonical(rollover), "Pass", instant=before)
+    check(canonical(rollover), reason="approval binding mismatch", instant=midnight)
+    renew_reviews(rollover, midnight)
+    check(canonical(rollover), reason="mistimed approval", instant=midnight)
+    for review in rollover["reviews"].values():
+        review["approved_at"] = "2026-01-01T00:00:00Z"
+    check(canonical(rollover), "Pass", instant=midnight)
+
+    # Re-pin mutations and renew the relevant approvals to reach semantic checks.
+    def edited(changes, expected="Fail", *, renew=True, rebind=False, reason=None):
         doc = json.loads(raw)
         for path, value in changes.items():
             obj = doc
             *parents, key = path.split(".")
             for parent in parents:
-                obj = obj[parent]
+                obj = obj[int(parent) if isinstance(obj, list) else parent]
+            if isinstance(obj, list):
+                key = int(key)
             if value is None:
                 del obj[key]
             else:
                 obj[key] = value
+        if rebind:
+            evidence = doc["evidence"]
+            binding = digest(canonical(evidence["batch"]))
+            cutover = evidence["h09"]
+            cutover["observed_batch_sha256"] = binding
+            for approval in cutover["cutover_approvals"].values():
+                approval["sha256"] = binding
+            cutover["rollback_approval"]["sha256"] = binding
+            evidence["h07"][old]["approval"]["sha256"] = binding
         if renew:
-            for review in doc["reviews"].values():
-                review["sha256"] = digest(canonical(doc["evidence"]))
-        check(canonical(doc), expected)
+            renew_reviews(doc, now)
+        check(canonical(doc), expected, reason=reason)
 
     drill = "evidence.h14."
     retained = drill + "retained.thread."
     link = f"evidence.h07.{old}."
     team = "evidence.h09."
+    for role in ("admin", "member"):
+        comparison = f"reviews.{role}.comparison"
+        for suffix, value in (
+            ("", None),
+            (".reference_ref", None),
+            (".reference_ref", ""),
+            (".observed_ref", None),
+            (".observed_ref", " "),
+            (".difference", None),
+            (".difference", "unknown"),
+            (".difference", "unexplained"),
+            (".difference", "intentional"),
+        ):
+            edited({comparison + suffix: value})
+        difference = comparison + ".difference"
+        decision = comparison + ".decision"
+        receipt = comparison + ".approved_decision_ref"
+        approved = {
+            difference: "intentional",
+            decision: "approved",
+            receipt: "decision",
+        }
+        edited(approved, "Pass")
+        edited({**approved, receipt: ""})
+        edited(
+            {difference: "intentional", decision: "approved"},
+            reason="missing approved_decision_ref",
+        )
+        edited(
+            {difference: "intentional", receipt: "decision"}, reason="missing decision"
+        )
+        edited({**approved, decision: "declined"}, reason="unapproved difference")
+        edited({**approved, difference: "unexplained"})
+        edited({comparison + ".observed_ref": "changed"}, renew=False)
+
+    refs = "evidence.batch.references"
+    changes = "evidence.batch.changes"
+    for path, value in (
+        (refs, None),
+        (refs, {}),
+        (refs + ".ref-a.path_sha256", digest(b"unknown")),
+        (refs + ".ref-a.message_id", "thread"),
+        (refs + ".ref-a.channel_id", ""),
+        (refs + ".ref-a.object_id", "second"),
+        (refs + ".ref-a.version_id", "v2"),
+        (changes, []),
+        (changes + ".1.seq", 7),
+        (changes + ".1.file_reference_ids", ["ref-a", "ref-a"]),
+        (changes + ".1.file_reference_ids", ["ref-b"]),
+        ("evidence.batch.through_seq", 11),
+    ):
+        edited({path: value}, rebind=True)
+
+    results = team + "change_results"
+    rows = example["evidence"]["h09"]["change_results"]
+    edited({results: list(reversed(rows))}, "Pass")
+    edited({results: [*rows, rows[1]]}, reason="duplicate change result")
+    edited({results: [*rows, {**rows[1], "seq": 8}]}, reason="unexpected change result")
+    edited(
+        {changes + ".3.file_reference_ids": [], results + ".3.files": {}},
+        rebind=True,
+        reason="incomplete file verification",
+    )
+    edited(
+        {changes + ".1.operation": "rename", results + ".1.operation": "rename"},
+        rebind=True,
+        reason="unknown change",
+    )
+    file_result = b'"ref-a":"verified"'
+    check(
+        raw.replace(file_result, file_result + b"," + file_result, 1),
+        reason="duplicate JSON key",
+    )
     for path, value in (
         ("schema", "unknown"),
         ("evidence.captured_at", "2025-12-01T00:00:00Z"),
@@ -605,8 +884,8 @@ def self_test():
         (drill + "exports.thread", None),
         (drill + "exports.file", "a" * 64),
         (drill + "migrated_ids", []),
-        (drill + "migrated_ids", ["file", "file"]),
-        (drill + "migrated_ids", ["file", "thread"]),
+        (drill + "migrated_ids", ["file", "first", "second", "file"]),
+        (drill + "migrated_ids", ["file", "first", "second", "thread"]),
         (drill + "migrated_ids", ["other"]),
         (drill + "unrecorded_drops", 1),
         (drill + "unrecorded_drops", False),
@@ -626,6 +905,15 @@ def self_test():
         (link + "old_revoked_at", "2026-01-01T00:00:00Z"),
         (link + "client.version_id", "v2"),
         (link + "client.revoked", 0),
+        (link + "references", None),
+        (link + "references", {}),
+        (link + "references.ref-b", None),
+        (link + "references.ref-b.message_id", "first"),
+        (link + "references.ref-b.channel_id", "other"),
+        (link + "references.ref-b.object_id", "other"),
+        (link + "references.ref-b.version_id", "v2"),
+        (link + "references.ref-b.path_sha256", old),
+        (link + "references.extra", {}),
         (team + "observed_batch_sha256", "0" * 64),
         (team + "frozen_at", "2025-12-01T00:00:00Z"),
         (team + "proofs.w1", None),
@@ -634,6 +922,23 @@ def self_test():
         (team + "scanned_ids", ["file", "file"]),
         (team + "scan_mode", "delta"),
         (team + "files_verified", False),
+        (results, None),
+        (results, []),
+        (results + ".1", None),
+        (results + ".4", None),
+        (results + ".1.seq", True),
+        (results + ".1.operation", "create"),
+        (results + ".4.operation", "edit"),
+        (results + ".1.writer_id", "w1"),
+        (results + ".1.message_id", "second"),
+        (results + ".1.status", "pending"),
+        (results + ".4.status", "pending"),
+        (results + ".1.files", None),
+        (results + ".1.files", {}),
+        (results + ".1.files.ref-b", "verified"),
+        (results + ".1.files.ref-a", "pending"),
+        (results + ".1.files.ref-a", "mismatch"),
+        (results + ".1.files.ref-a", True),
         (team + "cutover_approvals.member.reviewer_id", "admin"),
         (team + "cutover_approvals.admin.sha256", digest(b"other")),
         (team + "rollback_approval", None),
