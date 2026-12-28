@@ -41,7 +41,7 @@ impl fmt::Debug for DomainPair {
     }
 }
 
-fn canonical_domain(name: &str) -> bool {
+pub(super) fn canonical_domain(name: &str) -> bool {
     // DnsName checks label lengths, hyphens and numeric final labels, but
     // permits underscores, uppercase and a trailing dot.
     if DnsName::try_from(name).is_err()

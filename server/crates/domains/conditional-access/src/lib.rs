@@ -37,6 +37,7 @@ pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;
 pub mod dm_migration_boundary;
 pub mod exchange;
+pub mod exchange_auth_revocation;
 pub mod extension_approval;
 pub mod first_round_candidate_audit;
 pub mod impossible_travel_guard;

@@ -38,6 +38,7 @@ pub mod delegation_chain_cap_guard;
 pub mod device_cache;
 pub mod elevated_pim_window_guard;
 pub mod es256;
+pub mod exchange_delegate_matrix;
 pub mod gates;
 pub mod groups;
 pub mod impersonation_grant_guard;

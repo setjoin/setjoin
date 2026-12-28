@@ -4,7 +4,10 @@
 #![forbid(unsafe_code)]
 
 use jiff::{civil::DateTime, tz::TimeZone, Timestamp};
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 use Denial::*;
 
 mod rule;
@@ -68,16 +71,24 @@ pub fn validate_recurrence(
         || target.owner_mailbox_id <= 0
         || target.calendar_id <= 0
         || target.generation <= 0
-        || target.uid.is_empty()
-        || target.uid.len() > MAX_UID_BYTES
-        || target.uid.trim() != target.uid
-        || target.uid.chars().any(char::is_control)
-        || target.uid.contains(['\\', ';', ','])
+        || !valid_uid(target.uid)
         || authorized != Some(target)
     {
         return Err(AccessDenied);
     }
     let lines = logical_lines(payload)?;
+    parse_series(&lines, target.uid)?.validate(|_| Ok(()))
+}
+
+pub(super) fn valid_uid(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.len() <= MAX_UID_BYTES
+        && uid.trim() == uid
+        && !uid.chars().any(char::is_control)
+        && !uid.contains(['\\', ';', ','])
+}
+
+pub(super) fn parse_series<'a>(lines: &'a [String], uid: &str) -> Result<Series<'a>, Denial> {
     let mut series = Series::default();
     let mut zone = None;
     let mut lines = lines.iter().map(String::as_str).peekable();
@@ -111,19 +122,19 @@ pub fn validate_recurrence(
             if line.eq_ignore_ascii_case("END:VEVENT") {
                 break;
             }
-            event.property(line, target.uid, &mut zone)?;
+            event.property(line, uid, &mut zone)?;
         }
         series.add(event)?;
     }
     if wrapped != closed || lines.next().is_some() {
         return Err(InvalidCalendar);
     }
-    series.validate()
+    Ok(series)
 }
 
 // Bound allocation before decoding and before joining folded lines. Remove
 // exactly one continuation byte so extra spaces cannot repair invalid tokens.
-fn logical_lines(payload: &[u8]) -> Result<Vec<String>, Denial> {
+pub(super) fn logical_lines(payload: &[u8]) -> Result<Vec<String>, Denial> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(LimitExceeded);
     }
@@ -156,13 +167,18 @@ fn logical_lines(payload: &[u8]) -> Result<Vec<String>, Denial> {
 }
 
 #[derive(Default)]
-struct Series<'a> {
-    master: Option<Event<'a>>,
-    overrides: BTreeSet<Identity>,
+pub(super) struct Series<'a> {
+    pub(super) master: Option<Event<'a>>,
+    pub(super) overrides: BTreeMap<Identity, Replacement>,
+}
+
+pub(super) struct Replacement {
+    pub(super) start: Timestamp,
+    pub(super) end: Option<Timestamp>,
 }
 
 impl<'a> Series<'a> {
-    fn add(&mut self, event: Event<'a>) -> Result<(), Denial> {
+    pub(super) fn add(&mut self, event: Event<'a>) -> Result<(), Denial> {
         if !event.uid {
             return Err(InvalidCalendar);
         }
@@ -180,7 +196,11 @@ impl<'a> Series<'a> {
             if self.overrides.len() >= MAX_OVERRIDES {
                 return Err(LimitExceeded);
             }
-            if !self.overrides.insert(id) {
+            let replacement = Replacement {
+                start: start.id.at,
+                end: event.end.map(|end| end.at),
+            };
+            if self.overrides.insert(id, replacement).is_some() {
                 return Err(DuplicateInstance);
             }
         } else if self.master.replace(event).is_some() {
@@ -189,16 +209,22 @@ impl<'a> Series<'a> {
         Ok(())
     }
 
-    fn validate(self) -> Result<Summary, Denial> {
-        let master = self.master.ok_or(OrphanInstance)?;
-        let start = master.start.ok_or(InvalidTime)?;
-        let rule = rule::Rule::parse(master.rule.ok_or(InvalidRule)?, &start)?;
+    pub(super) fn validate(
+        &self,
+        mut visit: impl FnMut(Identity) -> Result<(), Denial>,
+    ) -> Result<Summary, Denial> {
+        let master = self.master.as_ref().ok_or(OrphanInstance)?;
+        let start = master.start.as_ref().ok_or(InvalidTime)?;
+        let rule = rule::Rule::parse(master.rule.ok_or(InvalidRule)?, start)?;
         let exdates = master.exdates.len();
         let overrides = self.overrides.len();
         // Test both sets against the original schedule, before any moves or exclusions.
-        let mut pending = master.exdates;
-        pending.extend(self.overrides);
-        let original_starts = rule.check(&start, &mut pending)?;
+        let mut pending = master.exdates.clone();
+        pending.extend(self.overrides.keys().copied());
+        let original_starts = rule.check(start, |id| {
+            pending.remove(&id);
+            visit(id)
+        })?;
         if !pending.is_empty() {
             return Err(OrphanInstance);
         }
@@ -211,13 +237,13 @@ impl<'a> Series<'a> {
 }
 
 #[derive(Default)]
-struct Event<'a> {
-    uid: bool,
-    start: Option<Start>,
-    end: Option<Identity>,
-    recurrence_id: Option<Identity>,
-    rule: Option<&'a str>,
-    exdates: BTreeSet<Identity>,
+pub(super) struct Event<'a> {
+    pub(super) uid: bool,
+    pub(super) start: Option<Start>,
+    pub(super) end: Option<Identity>,
+    pub(super) recurrence_id: Option<Identity>,
+    pub(super) rule: Option<&'a str>,
+    pub(super) exdates: BTreeSet<Identity>,
 }
 
 impl<'a> Event<'a> {
@@ -282,15 +308,15 @@ impl<'a> Event<'a> {
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Identity {
-    all_day: bool,
-    at: Timestamp,
+pub(super) struct Identity {
+    pub(super) all_day: bool,
+    pub(super) at: Timestamp,
 }
 
-struct Start {
-    id: Identity,
-    wall: DateTime,
-    zone: TimeZone,
+pub(super) struct Start {
+    pub(super) id: Identity,
+    pub(super) wall: DateTime,
+    pub(super) zone: TimeZone,
 }
 
 struct Form {
@@ -358,7 +384,7 @@ impl Form {
     }
 }
 
-fn named_zone(name: &str, cached: &mut Option<TimeZone>) -> Result<TimeZone, Denial> {
+pub(super) fn named_zone(name: &str, cached: &mut Option<TimeZone>) -> Result<TimeZone, Denial> {
     // One database lookup per series. Exclude paths, POSIX specifications
     // and Jiff's special unknown-zone sentinel even when they resemble UTC.
     if name.len() > MAX_TZID_BYTES

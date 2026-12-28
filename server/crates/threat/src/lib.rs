@@ -20,6 +20,7 @@ pub mod email_qr_redirect_chain_guard;
 pub mod email_svg_script_smuggle_guard;
 pub mod email_svg_script_uri_ban_guard;
 pub mod html_smuggling_guard;
+pub mod ingest_scan_budget;
 pub mod macro_doc_policy_guard;
 pub mod macro_ole_stream_guard;
 pub mod pdf_js_action_guard;

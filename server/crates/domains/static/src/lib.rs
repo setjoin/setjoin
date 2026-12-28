@@ -12,6 +12,7 @@ pub mod downloads;
 pub mod health;
 pub mod metrics;
 pub mod openapi;
+pub mod pdfset_a11y_manifest;
 pub mod sql;
 pub mod telemetry;
 pub mod website;

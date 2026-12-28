@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod apns;
 pub mod eas_ping;
+pub mod exchange_wakeup;
 mod webpush;
 use base64::{
     alphabet::URL_SAFE,

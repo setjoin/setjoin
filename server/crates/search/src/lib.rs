@@ -15,6 +15,7 @@
 pub mod chat_message_followup;
 pub mod config;
 pub mod ediscovery;
+pub mod exchange_mailbox_query;
 pub mod exchange_search_facade;
 pub mod extract;
 pub mod ha_rpc;

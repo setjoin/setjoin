@@ -8,10 +8,12 @@
 //! Key material is never logged, formatted or placed in an error.
 //!
 //! See [`pdf_envelope`] for the standalone PdfSet outer envelope and
-//! [`secret_material`] for scoped secret access and rotation.
+//! [`secret_material`] for scoped secret access and rotation. For bank and
+//! journal key epochs and EK01 metadata, see [`bank_journal_secret_policy`].
 
 #![forbid(unsafe_code)]
 
+pub mod bank_journal_secret_policy;
 mod envelope;
 pub mod pdf_envelope;
 pub mod secret_material;

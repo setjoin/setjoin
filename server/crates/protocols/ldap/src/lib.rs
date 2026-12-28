@@ -4,6 +4,7 @@
 
 pub mod abp_directory_engine;
 pub mod abp_filter;
+pub mod abp_gal_filter;
 pub mod account_lockout_eval;
 pub mod ad_schema_map;
 pub mod address_list_eval;

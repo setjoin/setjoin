@@ -7,6 +7,7 @@
 //! and [`RlsCheck`] policy verified against disposable PostgreSQL 17 in CI.
 #![forbid(unsafe_code)]
 
+pub mod erp_v030_v033_registry;
 pub mod reducer_catalog;
 
 pub use tokio_postgres::types::Type;
