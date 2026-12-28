@@ -230,7 +230,7 @@ SELECT erp_company_tx_enter(:tenant,:ca);
 SELECT throws_ok(:'exact_bill','BZ041','Vendor bill mismatch','partial receipts fail closed');
 SELECT set_config('app.current_user_id',:stock::text,true),set_config('app.erp_company_tx','',true);
 SELECT erp_company_tx_enter(:tenant,:ca);
-SELECT lives_ok(format($SELECT erp_stock_move_post(%s,%s,%s,%s,%s,'receipt',500,9007199254740993,'R2',%s)$,
+SELECT lives_ok(format($$SELECT erp_stock_move_post(%s,%s,%s,%s,%s,'receipt',500,9007199254740993,'R2',%s)$$,
   :tenant,:ca,:second_item,:wh,:second_lot,:po),'second half uses another product with the same unit');
 SELECT erp_stock_move_post(:tenant,:ca,:item,:wh,:lot,'receipt',500,1,'M1',:mixed_po);
 SELECT erp_stock_move_post(:tenant,:ca,:bulk,:wh,NULL,'receipt',500,1,'M2',:mixed_po);
