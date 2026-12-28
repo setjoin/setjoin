@@ -797,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_writes_preserve_the_token_and_bypass_mark_read() {
+    fn conditional_writes_preserve_the_token_and_bypass_the_unconditional_adapter() {
         for raw in [
             r#"{"accountId":"12","ifInState":"0","create":{"c":{}}}"#,
             r#"{"accountId":"12","ifInState":"0","update":{"5":{"keywords":{"$seen":true}}}}"#,

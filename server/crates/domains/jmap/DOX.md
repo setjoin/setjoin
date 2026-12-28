@@ -170,6 +170,8 @@ properties always include `id`. The owner's `myRights.maySubmit` is true.
 Send-only delegates can discover rights through `Mailbox/get`. They see
 `maySubmit` without `mayReadItems` or any message or thread counts, even
 when explicitly requested. Other mailbox reads require `read` or `full_access`.
+These grants and ownership confer [`maySetSeen`](methods.DOX.md#mail-command-contracts).
+Only ownership or `full_access` grants `maySetKeywords`.
 HTTP/1.1 responses larger than 2 KiB use chunked framing.
 
 `Mailbox/set` takes the mailbox lock and compares a non-null `ifInState`

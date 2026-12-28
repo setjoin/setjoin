@@ -120,7 +120,7 @@
 use crate::groups::{GroupMembership, GroupResolveError, GroupResolver};
 use setjoin_contracts::{
     command::CommandEnvelope,
-    ids::{ActorId, Generation, MailboxId, OperationId},
+    ids::{ActorId, Generation, MailboxId, MessageId, OperationId},
 };
 use setjoin_pg::{
     AdminReadTx, AdminSensitiveRead, AdminWorkerPool, AdminWriteTx, AppPool, AuditEvent,
@@ -376,6 +376,52 @@ impl ReadCapability {
     }
 }
 
+/// Proof of JMAP `maySetSeen`. This token cannot open a general write transaction.
+///
+/// ```compile_fail
+/// use setjoin_authz::principals::{SetSeenCapability, TxFactory};
+/// use setjoin_contracts::command::CommandEnvelope;
+/// use std::time::Instant;
+/// async fn escalate(factory: &TxFactory, cap: &SetSeenCapability, env: &CommandEnvelope<()>) {
+///     factory.run_mailbox_write(cap, env, Instant::now(), async |_| Ok::<_, ()>(())).await;
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetSeenCapability {
+    verified: VerifiedMailbox,
+}
+
+/// One mailbox and at most the advertised maxObjectsInSet message flags.
+/// The envelope and sealed capability supply the mailbox and actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetSeenUpdates {
+    pub flags: BTreeMap<MessageId, bool>,
+    pub if_in_state: Option<String>,
+}
+
+impl SetSeenUpdates {
+    pub const MAX_MESSAGES: usize = 128;
+}
+
+/// Registered in the JMAP catalog. Only the factory selects this statement.
+pub const SET_SEEN: SqlContract = SqlContract {
+    id: "jmap.set_seen",
+    domain: "jmap",
+    sql: "SELECT public.jmap_email_set_seen($1, $2, $3, $4, $5, $6)::text",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8_ARRAY,
+        Type::BOOL_ARRAY,
+        Type::TEXT,
+    ],
+    columns: &[setjoin_pg::ColumnSpec::unnamed(Type::TEXT)],
+    scope: setjoin_pg::SqlScope::MailboxReadWrite,
+    rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+    audit: setjoin_pg::SqlAuditPosture::Standard,
+};
+
 /// Capability proof for `Gate::Mutate` (`Owner | full_access` ONLY).
 /// The ONLY token accepted by [`TxFactory::run_mailbox_write`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,6 +430,13 @@ pub struct MutateCapability {
 }
 
 impl MutateCapability {
+    /// Narrow an existing general mutation proof for the single-message command.
+    pub fn set_seen(&self) -> SetSeenCapability {
+        SetSeenCapability {
+            verified: self.verified.clone(),
+        }
+    }
+
     pub const fn actor(&self) -> ActorId {
         self.verified.actor()
     }
@@ -614,6 +667,17 @@ impl MailboxPrincipal {
             Err(PrincipalError::Forbidden(
                 "mailbox mail-read grant required",
             ))
+        }
+    }
+
+    /// Mailbox/get grants maySetSeen to exactly the mailbox's content readers.
+    pub fn require_set_seen(&self) -> Result<SetSeenCapability, PrincipalError> {
+        if self.authority.can_read() {
+            Ok(SetSeenCapability {
+                verified: self.verified_mailbox(),
+            })
+        } else {
+            Err(PrincipalError::Forbidden("mailbox Seen grant required"))
         }
     }
 
@@ -1856,6 +1920,49 @@ SELECT ra.role_group_id, \
             .await
     }
 
+    /// No caller SQL, raw patch, transaction handle or callback crosses this boundary.
+    pub async fn run_mailbox_set_seen(
+        &self,
+        cap: &SetSeenCapability,
+        envelope: &CommandEnvelope<SetSeenUpdates>,
+        deadline: Instant,
+    ) -> CommandOutcome<String, StatementFailure> {
+        let updates = &envelope.command;
+        let invalid = || StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid Seen batch or result".into(),
+        };
+        if !(1..=SetSeenUpdates::MAX_MESSAGES).contains(&updates.flags.len()) {
+            return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+        }
+        let (ids, flags): (Vec<i64>, Vec<bool>) = updates
+            .flags
+            .iter()
+            .map(|(id, flag)| (id.get(), *flag))
+            .unzip();
+        self.pool
+            .run_mailbox_write_contract_pipelined(
+                envelope,
+                &cap.verified,
+                deadline,
+                &SET_SEEN,
+                &[
+                    &cap.verified.mailbox().get(),
+                    &cap.verified.actor().get(),
+                    &setjoin_pg::operation_hex(envelope.operation),
+                    &ids,
+                    &flags,
+                    &updates.if_in_state,
+                ],
+                |rows| match rows.as_slice() {
+                    [row] if row.len() == 1 => row.try_get(0).map_err(|_| invalid()),
+                    _ => Err(invalid()),
+                },
+            )
+            .await
+    }
+
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` mailbox [`SqlContract`] write.
     pub async fn run_mailbox_write_contract_pipelined<C, T, P>(
         &self,
@@ -2942,6 +3049,7 @@ mod tests {
         let owner = principal_with(MailboxAuthority::Owner);
         assert!(owner.require_owner().is_ok());
         assert!(owner.require_read().is_ok());
+        assert!(owner.require_set_seen().is_ok());
         assert!(owner.require_mutate().is_ok());
         assert!(owner.require_collaborate().is_ok());
         assert!(owner.require_submit().is_ok());
@@ -2953,6 +3061,7 @@ mod tests {
         ])));
         assert!(full.require_owner().is_err());
         assert!(full.require_read().is_ok());
+        assert!(full.require_set_seen().is_ok());
         assert!(full.require_mutate().is_ok());
         assert!(full.require_collaborate().is_ok());
         assert!(full.require_submit().is_err());
@@ -2964,6 +3073,7 @@ mod tests {
         ])));
         assert!(send_as.require_owner().is_err());
         assert!(send_as.require_read().is_err());
+        assert!(send_as.require_set_seen().is_err());
         assert!(send_as.require_mutate().is_err());
         assert!(send_as.require_collaborate().is_ok());
         assert!(send_as.require_submit().unwrap().can_send_as());
@@ -2975,6 +3085,7 @@ mod tests {
         ])));
         assert!(send_on_behalf.require_owner().is_err());
         assert!(send_on_behalf.require_read().is_err());
+        assert!(send_on_behalf.require_set_seen().is_err());
         assert!(send_on_behalf.require_mutate().is_err());
         assert!(send_on_behalf.require_collaborate().is_ok());
         assert!(!send_on_behalf.require_submit().unwrap().can_send_as());
@@ -2996,6 +3107,7 @@ mod tests {
         ])));
         assert!(read.require_owner().is_err());
         assert!(read.require_read().is_ok());
+        assert!(read.require_set_seen().is_ok());
         assert!(read.require_mutate().is_err());
         assert!(read.require_collaborate().is_err());
         assert!(read.require_submit().is_err());
@@ -3007,6 +3119,7 @@ mod tests {
         ])));
         assert!(cal.require_owner().is_err());
         assert!(cal.require_read().is_err());
+        assert!(cal.require_set_seen().is_err());
         assert!(cal.require_mutate().is_err());
         assert!(cal.require_collaborate().is_err());
         assert!(cal.require_submit().is_err());

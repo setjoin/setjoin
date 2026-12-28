@@ -22,13 +22,26 @@ requires a live personal contact and a verified upload by the same user.
 
 ## Mail command contracts
 
-For an unconditional, single `$seen` patch, `set_message_seen` uses the `MARK_SEEN` statement in
-[src/set_seen.rs](src/set_seen.rs). Its scoped transaction calls
-`jmap_email_set_update` and writes the actor's `email_set` audit row in one
-statement. A per-item reducer error can commit with a `notUpdated`
-entry. A repeated read writes only the audit row. An unknown commit returns
-the operation ID in `details.operation`. Use `lookup_set_seen` with the
-same actor and mailbox to resolve it.
+HTTP and WebSocket share the [Seen classifier](src/http/seen.rs) after
+reference resolution. Owners and delegates with `read` or `full_access`
+may use `Email/set` for one to 128 canonical message IDs when every patch
+contains only a boolean `keywords.$seen` or `keywords/$seen`. A null path
+value clears Seen. A null value inside the keywords object, a malformed
+flag, another property or another mutation stays on the general write
+path. A mixed method never applies just the Seen portion.
+
+The [sealed capability](../../authz/DOX.md#wave-14-shared-groupresolver-sealed-principals-and-unified-policygate-542)
+binds a single [reducer](../../../../sql/reducers/jmap_email_set_seen.sql).
+After taking the mailbox lock shared with revocation, the reducer rechecks
+the enabled actor, mailbox lifecycle and grant before comparing any
+`ifInState` token exactly. It invokes `jmap_email_set_update` once for the
+batch. Foreign messages return `notUpdated` with `notFound`. Each accepted
+call writes one actor-scoped `email_set` audit row with `details.operation`,
+including a no-op. Only actual changes advance state, journal and notify.
+An unknown commit returns the operation ID in the error detail. Use
+[`lookup_set_seen`](src/set_seen.rs) with the same actor, mailbox and live
+read access. Test both transports, cancellation and a revoke holding the
+lock in [jmap_batch_delegate](../../../bins/setjoind/tests/jmap_batch_delegate.rs).
 
 `query_email_list` and general `Email/query` use `jmap_email_query` in a
 read-only mailbox transaction. Preserve the JSON type of `inAllMail` through
@@ -48,8 +61,8 @@ with null details through `run_mailbox_audited_read_contract`. It creates no
 receipt. [Decrypt-on-read](src/http/smime_decrypt.rs) runs afterwards for
 `smime-encrypted` mail and audits `email_decrypt_read`.
 
-HTTP and WebSocket dispatch general `Email/set`, including conditional
-`$seen`, through `execute_locked`. Compare a non-null `ifInState` exactly
+HTTP and WebSocket dispatch general `Email/set` through `execute_locked`
+with owner or `full_access` authority. Compare a non-null `ifInState` exactly
 under the mailbox lock before any write. A mismatch returns `stateMismatch`
 without an audit, state bump, journal entry or scheduled action.
 Snooze, create, ordinary update and destroy share one transaction and one

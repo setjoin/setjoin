@@ -1,0 +1,128 @@
+-- Run the scoped Seen command through the application role. The owner
+-- observes both mailboxes and the committed notification intents separately.
+BEGIN;
+SELECT plan(26);
+SELECT mk_account('seen-owner') AS mb, mk_account('seen-reader') AS other \gset
+SELECT user_id AS owner_id FROM mailboxes WHERE id = :mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id = :other \gset
+SELECT get_tag_id('Inbox', :mb) AS inbox, get_tag_id('Inbox', :other) AS foreign_tag \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
+                     size_bytes, imap_uid, is_read, is_flagged)
+VALUES (:mb, :inbox, '<seen-one@test>', 'from@test', 'seen-one', 'seen-one', 50, 41, false, true)
+RETURNING id AS first_id, received_at AS first_at \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
+                     size_bytes, imap_uid, is_read)
+VALUES (:mb, :inbox, '<seen-two@test>', 'from@test', 'seen-two', 'seen-two', 60, 42, false)
+RETURNING id AS second_id, received_at AS second_at \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref,
+                     size_bytes, imap_uid, is_read)
+VALUES (:other, :foreign_tag, '<seen-other@test>', 'from@test', 'seen-other', 'seen-other', 70, 43, false)
+RETURNING id AS foreign_id \gset
+INSERT INTO message_tags(message_id, received_at, tag_id, is_primary)
+VALUES (:first_id, :'first_at', :inbox, true), (:second_id, :'second_at', :inbox, true);
+SELECT jmap_email_state AS initial FROM mailboxes WHERE id = :mb \gset
+SELECT unread_count AS unread FROM tags WHERE id = :inbox AND mailbox_id = :mb \gset
+SELECT COALESCE(max(id), 0) AS watermark FROM notify_intents \gset
+SELECT 'public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)'::regprocedure::oid AS fn \gset
+SELECT ok(has_function_privilege('setjoin_app', :fn::oid, 'EXECUTE')
+          AND NOT (SELECT prosecdef FROM pg_proc WHERE oid = :fn), 'Seen runs as the app invoker');
+SELECT ok(NOT has_function_privilege('setjoin_worker', :fn::oid, 'EXECUTE')
+          AND NOT EXISTS (SELECT 1 FROM pg_proc p, LATERAL aclexplode(p.proacl) a
+                          WHERE p.oid = :fn AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'),
+          'worker and PUBLIC cannot invoke the command');
+SELECT repeat('a',32) AS op, repeat('b',32) AS repeat_op, repeat('c',32) AS clear_op \gset
+SELECT format('SELECT jmap_email_set_seen(%s,%s,%L,ARRAY[%s],ARRAY[true],NULL)',
+              :mb,:actor,:'op',:first_id) AS mark \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :actor::text, true);
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT set_config('app.rust_operation_id', '', true);
+SELECT throws_ok(:'mark', 'BZ002', NULL, 'an unbound operation is refused');
+SELECT set_config('app.rust_operation_id', :'op', true);
+SELECT throws_ok(:'mark', 'BZ006', NULL, 'selecting a mailbox confers no grant');
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:mb,:actor,'send_as',:owner_id),(:mb,:actor,'send_on_behalf',:owner_id),
+       (:mb,:actor,'manage_calendar',:owner_id);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'mark', 'BZ006', NULL, 'combined send and calendar grants cannot mark messages');
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:mb,:actor,'read',:owner_id);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '', true);
+SELECT throws_ok(:'mark', 'BZ002', NULL, 'missing actor never implies owner');
+SELECT set_config('app.current_user_id', :owner_id::text, true);
+SELECT throws_ok(:'mark', 'BZ002', NULL, 'a caller cannot audit a change to a different actor');
+SELECT set_config('app.current_user_id', :actor::text, true);
+SELECT set_config('app.current_mailbox_id', :other::text, true);
+SELECT throws_ok(:'mark', 'BZ002', NULL, 'foreign mailbox scope cannot be borrowed');
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT set_config('app.rust_operation_id', :'repeat_op', true);
+SELECT throws_ok(:'mark', 'BZ002', NULL, 'operation ID must match the executor');
+SELECT set_config('app.rust_operation_id', :'op', true);
+SELECT throws_ok(format('SELECT jmap_email_set_seen(%s,%s,%L,ARRAY[%s],ARRAY[true,false],NULL)',
+                        :mb,:actor,:'op',:first_id), 'BZ040', NULL, 'misaligned flags fail closed');
+SELECT throws_ok(format('SELECT jmap_email_set_seen(%s,%s,%L,ARRAY[%s,%s],ARRAY[true,false],NULL)',
+                        :mb,:actor,:'op',:first_id,:first_id), 'BZ040', NULL, 'no ambiguous duplicate ID');
+SELECT throws_ok(format('SELECT jmap_email_set_seen(%s,%s,%L,ARRAY[%s],ARRAY[NULL::boolean],NULL)',
+                        :mb,:actor,:'op',:first_id), 'BZ040', NULL, 'a missing flag is invalid');
+SELECT throws_ok(format('SELECT jmap_email_set_seen(%s,%s,%L,ARRAY(SELECT generate_series(1,129)),
+                        array_fill(true,ARRAY[129]),NULL)',:mb,:actor,:'op'),
+                        'BZ040', NULL, 'the advertised batch bound applies inside the reducer');
+SELECT throws_ok(format('SELECT jmap_email_set_seen(%s,%s,%L,ARRAY[%s],ARRAY[true],%L)',
+                        :mb,:actor,:'op',:first_id,'0'||:initial::text),
+                        'BZ304', NULL, 'ifInState is an exact string');
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:mb AND action='email_set'),
+          0::bigint, 'failed calls do not write operation evidence');
+SELECT jmap_email_set_seen(:mb,:actor,:'op',ARRAY[:second_id,:foreign_id,:first_id],
+                           ARRAY[true,true,true],:initial::text) AS marked \gset
+SELECT is(:'marked'::jsonb, jsonb_build_object('accountId', :mb::text, 'oldState', :initial::text,
+          'newState', (:initial+1)::text, 'updated', jsonb_build_object(:first_id::text,NULL,:second_id::text,NULL),
+          'notUpdated',jsonb_build_object(:foreign_id::text,jsonb_build_object('type','notFound'))),
+          'read delegation changes two messages in one state and hides a foreign message');
+SELECT ok((SELECT is_read AND is_flagged FROM messages WHERE id=:first_id AND mailbox_id=:mb)
+          AND (SELECT is_read FROM messages WHERE id=:second_id AND mailbox_id=:mb)
+          AND (SELECT unread_count=:unread-2 FROM tags WHERE mailbox_id=:mb AND id=:inbox),
+          'only Seen and the corresponding counters change');
+SELECT set_config('app.rust_operation_id', :'repeat_op', true);
+SELECT is(jmap_email_set_seen(:mb,:actor,:'repeat_op',ARRAY[:first_id],ARRAY[true],NULL)->>'newState',
+          (:initial+1)::text,'a successful no-op preserves state');
+SELECT is((SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id=:mb AND datatype='email'
+           AND state_seq=:initial+1 AND op='updated' AND entity_id IN (:first_id,:second_id)),
+          2::bigint, 'one journal entry for each changed message');
+RESET ROLE;
+UPDATE users SET enabled=false WHERE id=:actor;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.rust_operation_id', :'op', true);
+SELECT throws_ok(:'mark', 'BZ006', NULL, 'disabled actor denied even for a no-op');
+RESET ROLE;
+UPDATE users SET enabled=true WHERE id=:actor;
+UPDATE mailboxes SET enabled=false WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'mark', 'BZ006', NULL, 'disabled mailbox denied');
+RESET ROLE;
+UPDATE mailboxes SET enabled=true WHERE id=:mb;
+DELETE FROM mailbox_delegates WHERE mailbox_id=:mb AND user_id=:actor AND permission='read';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'mark', 'BZ006', NULL, 'revocation removes Seen even when send rights survive');
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:mb,:actor,'full_access',:owner_id);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.rust_operation_id', :'clear_op', true);
+SELECT is(jmap_email_set_seen(:mb,:actor,:'clear_op',ARRAY[:first_id],ARRAY[false],(:initial+1)::text)->>'newState',
+          (:initial+2)::text,'full access can clear Seen');
+RESET ROLE;
+SELECT ok((SELECT NOT is_read AND is_flagged FROM messages WHERE id=:first_id AND mailbox_id=:mb)
+          AND (SELECT NOT is_read FROM messages WHERE id=:foreign_id AND mailbox_id=:other),
+          'clearing Seen preserves the flag and leaves the foreign mailbox untouched');
+SELECT is((SELECT array_agg(details->>'operation' ORDER BY id) FROM mailbox_audit_log
+           WHERE mailbox_id=:mb AND actor_user_id=:actor AND action='email_set' AND message_id IS NULL),
+          ARRAY[:'op',:'repeat_op',:'clear_op'], 'one operation audit for each accepted call including the no-op');
+SELECT ok((SELECT count(*)=2 FROM notify_intents WHERE id>:watermark AND channel='tag:'||:mb::text)
+          AND (SELECT count(*)=2 FROM notify_intents WHERE id>:watermark AND channel='sync'
+               AND payload='mailbox:'||:mb::text||':0:Email'),
+          'only two real state changes publish tag notifications and sync wakeups');
+SELECT * FROM finish();
+ROLLBACK;

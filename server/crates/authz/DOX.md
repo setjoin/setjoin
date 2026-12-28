@@ -152,6 +152,12 @@ Live mailbox minting checks enablement and lifecycle for the selected mailbox. S
   a `SendAsCapability` from `require_send_as()`. `FullAccess` alone grants
   read, mutation and calendar access without either send proof.
   General `ReadCapability` requires ownership, `read` or `full_access`.
+  `require_set_seen()` mints a separate `SetSeenCapability` for the same
+  principals. Only `TxFactory::run_mailbox_set_seen` accepts it. The factory
+  takes a typed map of message IDs to booleans and an optional state token,
+  binds the actor, mailbox and operation from the verified command, and runs
+  the [fixed Seen reducer](../../../sql/reducers/jmap_email_set_seen.sql).
+  This proof cannot open a transaction or run caller-selected SQL.
   `SubmitCapability::metadata_read` admits only the exact registered SQL
   for Mailbox/get and EmailSubmission/get or query. The factory rejects raw
   SQL, interactive transactions, audited Email reads and decrypt audit with

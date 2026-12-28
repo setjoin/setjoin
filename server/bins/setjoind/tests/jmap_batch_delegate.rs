@@ -352,6 +352,20 @@ impl Env {
         tx.batch_execute("SET LOCAL session_replication_role = replica")
             .await
             .unwrap();
+        // The revoke race commits the real reducer's audit and revocation bell.
+        tx.execute(
+            "DELETE FROM admin_audit_log WHERE user_id=$1 AND action='mailbox_delegate_revoked' \
+             AND target_type='mailbox_delegate' AND target_id=$2",
+            &[&self.b.user, &self.b.mailbox],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "WITH revoked AS (DELETE FROM scope_revocations WHERE user_id=$1 AND scope_kind='mailbox' \
+             AND scope_id=$2 AND reason='delegate_revoked' RETURNING id) \
+             DELETE FROM notify_intents n USING revoked r WHERE n.channel='scope_revoked' AND n.payload=r.id::text",
+            &[&self.a.user, &self.b.mailbox],
+        ).await.unwrap();
         for account in [&self.a, &self.b] {
             tx.execute(
                 "DELETE FROM public.recoverable_item_versions \
@@ -1782,7 +1796,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         "urn:ietf:params:jmap:error:accountNotFound"
     );
 
-    // 2. Grant = "read": read methods work on target_mb; mutators, submissions & Identity/set return forbidden (500).
+    // 2. A read grant permits content and Seen. Other mutations and submission remain forbidden.
     e.grant(e.b.mailbox, e.a.user, e.b.user, "read").await;
 
     for (using, method, args) in [
@@ -1834,7 +1848,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         (
             vec!["urn:ietf:params:jmap:mail"],
             "Email/set",
-            json!({"accountId": target_mb, "update": {e.b.inbox_only.to_string(): {"keywords": {"$seen": true}}}}),
+            json!({"accountId": target_mb, "update": {e.b.inbox_only.to_string(): {"keywords": {"$seen": true, "$flagged": true}}}}),
         ),
         (
             vec!["urn:ietf:params:jmap:mail"],
@@ -2067,6 +2081,386 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         "urn:ietf:params:jmap:error:accountNotFound"
     );
 });
+
+wave1_case!(
+    delegated_seen_batches_match_rights_and_commit_exact_effects,
+    |e| {
+        use crate::jmap_mail::{self as mail, Seen};
+        use setjoin_contracts::ids::{ActorId, MailboxId};
+        let account = e.b.mailbox.to_string();
+        let message = e.b.two_labels.to_string();
+        let other = e.b.inbox_only.to_string();
+        let foreign = e.a.inbox_only.to_string();
+        let tx = common::tx_factory(&e.exec, None);
+        let scope = mail::push_scope(&[&e.a, &e.b]);
+        let channels = mail::channels(&e.a, &e.b);
+        // The expected changes belong to B's messages and tags but are audited to A.
+        let delegated = Account {
+            user: e.a.user,
+            ..e.b.clone()
+        };
+        for websocket in [false, true] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, "read").await;
+            let principal = tx
+                .mint_capability_mailbox(
+                    ActorId::new(e.a.user).unwrap(),
+                    MailboxId::new(e.b.mailbox).unwrap(),
+                    "",
+                    "",
+                )
+                .await
+                .unwrap();
+            assert!(principal.require_set_seen().is_ok());
+            assert!(principal.require_mutate().is_err());
+            let read = principal.require_read().unwrap();
+            let initial = fixture::snapshot(&e.owner, e.b.mailbox)
+                .await
+                .unwrap()
+                .email_state
+                .to_string();
+            let mixed = json!([
+                ["Mailbox/get", {"accountId":account,"ids":[e.b.inbox.to_string()],"properties":["myRights"]}, "rights"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{"keywords":{"$seen":true,"$flagged":true}}}}, "mixed"],
+                ["Email/set", {"accountId":account,"ifInState":format!("0{initial}"),
+                    "update":{message.clone():{"keywords/$seen":true}}}, "opaque"],
+                ["Email/set", {"accountId":account,"ifInState":initial,
+                    "update":{message.clone():{"keywords":{"$seen":true}}}}, "seen"],
+                ["Email/set", {"accountId":account,"ifInState":initial,
+                    "update":{message.clone():{"keywords/$seen":false}}}, "stale"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{"keywords/$seen":false},
+                    other.clone():{"keywords/$flagged":true}}}, "mixed-items"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{
+                    "keywords/$seen":false,"mailboxIds":{e.b.label.to_string():true}}}}, "move"],
+                ["Email/set", {"accountId":account,"create":{"x":{"subject":"blocked"}},
+                    "update":{message.clone():{"keywords/$seen":false}}}, "create"],
+                ["Email/set", {"accountId":account,"destroy":[other],
+                    "update":{message.clone():{"keywords/$seen":false}}}, "destroy"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{"keywords":{"$seen":""}}}}, "malformed"]
+            ]);
+            let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+            let replies = method_responses(&e, websocket, mixed).await;
+            assert_eq!(replies[0][0], "Mailbox/get", "{replies:?}");
+            let rights = &replies[0][1]["list"][0]["myRights"];
+            assert_eq!(rights["maySetSeen"], true);
+            assert_eq!(rights["maySetKeywords"], false);
+            for index in [1, 5, 6, 7, 8, 9] {
+                assert_eq!(replies[index][0], "error", "{:?}", replies[index]);
+                assert_eq!(
+                    replies[index][1]["type"],
+                    "urn:ietf:params:jmap:error:forbidden"
+                );
+            }
+            for index in [2, 4] {
+                assert_eq!(replies[index][0], "error");
+                assert_eq!(
+                    replies[index][1]["type"],
+                    "urn:ietf:params:jmap:error:stateMismatch"
+                );
+            }
+            let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+            let expected =
+                mail::seen(&mut effects, &delegated, e.b.two_labels, Seen::Set(true)).unwrap();
+            assert_eq!(replies[3], json!(["Email/set", expected, "seen"]));
+            effects.verify().unwrap();
+            let operation = effects
+                .allocated(
+                    "mailbox_audit_log",
+                    json!({"mailbox_id":e.b.mailbox,"actor_user_id":e.a.user,"action":"email_set"}),
+                )
+                .unwrap();
+            let operation = parse_op_hex(operation["details"]["operation"].as_str().unwrap());
+            assert_eq!(
+                setjoin_jmap::lookup_set_seen(&tx, &read, operation)
+                    .await
+                    .unwrap(),
+                setjoin_jmap::OperationLookup::Committed
+            );
+            let current = expected["newState"].clone();
+            for (id, patch, action) in [
+                (
+                    message.clone(),
+                    json!({"keywords/$seen":true}),
+                    Seen::Set(true),
+                ),
+                (
+                    foreign.clone(),
+                    json!({"keywords":{"$seen":true}}),
+                    Seen::Missing,
+                ),
+                (
+                    message.clone(),
+                    json!({"keywords/$seen":null}),
+                    Seen::Set(false),
+                ),
+            ] {
+                let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+                let calls = json!([["Email/set",{"accountId":account,"ifInState":current,
+                "update":{id.clone():patch}}, "change"]]);
+                let replies = method_responses(&e, websocket, calls).await;
+                let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+                let expected =
+                    mail::seen(&mut effects, &delegated, id.parse().unwrap(), action).unwrap();
+                assert_eq!(replies, [json!(["Email/set", expected, "change"])]);
+                effects.verify().unwrap();
+            }
+            // One call includes a real change, a no-op and a foreign ID. Only
+            // the changed message advances state, and the call has one audit.
+            let change = !websocket;
+            let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+            let calls = json!([["Email/set", {"accountId":account, "ifInState":null, "update":{
+                other.clone():{"keywords/$seen":change},
+                message.clone():{"keywords":{"$seen":false}},
+                foreign.clone():{"keywords/$seen":true}
+            }}, "multi"]]);
+            let replies = method_responses(&e, websocket, calls).await;
+            let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+            let mut expected =
+                mail::seen(&mut effects, &delegated, e.b.inbox_only, Seen::Set(change)).unwrap();
+            expected["updated"][&message] = Value::Null;
+            expected["notUpdated"][&foreign] = json!({"type":"notFound"});
+            assert_eq!(replies, [json!(["Email/set", expected, "multi"])]);
+            effects.verify().unwrap();
+            e.revoke(e.b.mailbox, e.a.user).await;
+            assert_eq!(
+                setjoin_jmap::lookup_set_seen(&tx, &read, operation)
+                    .await
+                    .unwrap_err()
+                    .sqlstate
+                    .as_deref(),
+                Some("BZ006")
+            );
+        }
+    }
+);
+
+wave1_case!(seen_requires_live_read_grant_on_both_transports, |e| {
+    use crate::jmap_mail::{self as mail, Seen};
+    let scope = mail::push_scope(&[&e.a, &e.b]);
+    let channels = mail::channels(&e.a, &e.b);
+    let delegated = Account {
+        user: e.a.user,
+        ..e.b.clone()
+    };
+    let call = |value: bool| {
+        json!([["Email/set",{"accountId":e.b.mailbox.to_string(),
+        "update": {e.b.inbox_only.to_string():{"keywords":{"$seen":value}}}}, "set"]])
+    };
+    for websocket in [false, true] {
+        for grant in [
+            None,
+            Some("send_as"),
+            Some("send_on_behalf"),
+            Some("manage_calendar"),
+            Some("read"),
+        ] {
+            if let Some(permission) = grant {
+                e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            } else {
+                e.revoke(e.b.mailbox, e.a.user).await;
+            }
+            if grant == Some("read") {
+                e.set_suspended(e.b.mailbox, true).await;
+            }
+            let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+            let replies = method_responses(&e, websocket, call(true)).await;
+            assert_eq!(replies[0][0], "error", "{grant:?}: {replies:?}");
+            let kind = if grant.is_none() {
+                "accountNotFound"
+            } else {
+                "forbidden"
+            };
+            assert_eq!(
+                replies[0][1]["type"],
+                format!("urn:ietf:params:jmap:error:{kind}")
+            );
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+        e.set_suspended(e.b.mailbox, false).await;
+        for permission in ["full_access", "read"] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            for flag in [true, false] {
+                let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+                let replies = method_responses(&e, websocket, call(flag)).await;
+                let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+                let expected =
+                    mail::seen(&mut effects, &delegated, e.b.inbox_only, Seen::Set(flag)).unwrap();
+                assert_eq!(replies, [json!(["Email/set", expected, "set"])]);
+                effects.verify().unwrap();
+            }
+        }
+    }
+});
+
+async fn blocked_seen_writer(observer: &Client, blocker: i32) -> i32 {
+    const WAITING: &str = "SELECT pid FROM pg_stat_activity WHERE datname=current_database() \
+        AND usename='setjoin_app' AND wait_event_type='Lock' AND query=$2 \
+        AND $1=ANY(pg_blocking_pids(pid))";
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        loop {
+            if let Some(row) = observer
+                .query_opt(WAITING, &[&blocker, &setjoin_jmap::set_seen::SET_SEEN])
+                .await
+                .unwrap()
+            {
+                return row.get(0);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Seen command must wait for the uncommitted revoke")
+}
+
+wave1_case!(
+    seen_rechecks_revocation_after_lock_and_cancels_without_publication,
+    |e| {
+        let mut owner = e.db.connect().await.unwrap();
+        for websocket in [false, true] {
+            for cancel in [true, false] {
+                let permission = if websocket { "full_access" } else { "read" };
+                e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+                let before = fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap();
+                let audits = e.audit_rows(e.b.mailbox).await;
+                let mut events = e.db.listen(&format!("tag:{}", e.b.mailbox)).await.unwrap();
+                let revoke = owner.transaction().await.unwrap();
+                let blocker: i32 = revoke
+                    .query_one("SELECT pg_backend_pid()", &[])
+                    .await
+                    .unwrap()
+                    .get(0);
+                revoke
+                    .execute(
+                        "SELECT mailbox_delegate_revoke($1,$2,$3)",
+                        &[&e.b.user, &e.b.mailbox, &e.a.user],
+                    )
+                    .await
+                    .unwrap();
+                // The grant is still visible to admission. Force the command to reach
+                // the same mailbox lock before committing or rolling back the revoke.
+                let calls = json!([["Email/set", {"accountId":e.b.mailbox.to_string(),
+                "ifInState":before.email_state.to_string(),
+                "update":{e.b.two_labels.to_string():{"keywords/$seen":true}}}, "blocked"]]);
+                let request = method_responses(&e, websocket, calls);
+                tokio::pin!(request);
+                let waiter = tokio::select! {
+                    response = &mut request => panic!("Seen completed before the revoke settled: {response:?}"),
+                    pid = blocked_seen_writer(&e.owner,blocker) => pid,
+                };
+                let (replies, kind) = if cancel {
+                    const CANCEL: &str = "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+                        WHERE pid=$1 AND datname=current_database() AND usename='setjoin_app' \
+                        AND wait_event_type='Lock' AND query=$3 AND $2=ANY(pg_blocking_pids(pid))";
+                    let cancelled: bool = e
+                        .owner
+                        .query_one(
+                            CANCEL,
+                            &[&waiter, &blocker, &setjoin_jmap::set_seen::SET_SEEN],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    assert!(cancelled);
+                    let replies = request.await;
+                    revoke.rollback().await.unwrap();
+                    (replies, "serverFail")
+                } else {
+                    revoke.commit().await.unwrap();
+                    (request.await, "accountNotFound")
+                };
+                assert_eq!(replies[0][0], "error", "{replies:?}");
+                assert_eq!(
+                    replies[0][1]["type"],
+                    format!("urn:ietf:params:jmap:error:{kind}")
+                );
+                assert_eq!(
+                    fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap(),
+                    before
+                );
+                assert_eq!(e.audit_rows(e.b.mailbox).await, audits);
+                assert!(events.drain(&e.owner).await.unwrap().is_empty());
+            }
+        }
+    }
+);
+
+wave1_case!(
+    seen_rejects_mismatched_operation_authority_before_writing,
+    |e| {
+        use setjoin_authz::principals::SetSeenUpdates;
+        use setjoin_contracts::{
+            authority::ResourceScope,
+            command::CommandEnvelope,
+            ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId},
+        };
+        e.grant(e.b.mailbox, e.a.user, e.b.user, "read").await;
+        let tx = common::tx_factory(&e.exec, None);
+        let principal = tx
+            .mint_capability_mailbox(
+                ActorId::new(e.a.user).unwrap(),
+                MailboxId::new(e.b.mailbox).unwrap(),
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        let cap = principal.require_set_seen().unwrap();
+        let envelope = CommandEnvelope {
+            authority: setjoin_jmap::ports::JmapScope::from_principal(&principal).authority(),
+            operation: OperationId([0x51; 16]),
+            binding: setjoin_db::lifecycle::accepted_contract(),
+            payload_digest: Digest([42; 32]),
+            command: SetSeenUpdates {
+                flags: [(MessageId::new(e.b.two_labels).unwrap(), true)].into(),
+                if_in_state: None,
+            },
+        };
+        let scope = crate::jmap_mail::push_scope(&[&e.a, &e.b]);
+        let watch = scope
+            .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+            .await
+            .unwrap();
+        for change in ["actor", "scope", "generation", "operation", "binding"] {
+            let mut wrong = envelope.clone();
+            match change {
+                "actor" => wrong.authority.actor = ActorId::new(e.b.user).unwrap(),
+                "scope" => {
+                    wrong.authority.scope =
+                        ResourceScope::Mailbox(MailboxId::new(e.a.mailbox).unwrap())
+                }
+                "generation" => {
+                    wrong.authority.generation = Generation(principal.generation().0 + 1)
+                }
+                "operation" => wrong.operation = OperationId([0; 16]),
+                _ => wrong.binding.major += 1,
+            }
+            let outcome = tx
+                .run_mailbox_set_seen(
+                    &cap,
+                    &wrong,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .await;
+            assert!(
+                matches!(
+                    outcome,
+                    setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Authority(_))
+                ),
+                "{change}: {outcome:?}"
+            );
+        }
+        watch
+            .finish(&scope, &e.owner)
+            .await
+            .unwrap()
+            .verify()
+            .unwrap();
+    }
+);
 
 fn parse_op_hex(hex: &str) -> setjoin_contracts::ids::OperationId {
     assert_eq!(hex.len(), 32, "operation hex length");

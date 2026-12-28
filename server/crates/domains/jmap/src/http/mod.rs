@@ -3,13 +3,13 @@
 //! Claims qualified `POST /jmap` shapes and mounted undo/recall actions through
 //! one shared security chain:
 //! CSRF, ES256/JWKS verification, guest/session checks, security gates and
-//! primary-mailbox scope. Retired `feature.rust_mark_read` and
+//! verified mailbox scope. Retired `feature.rust_mark_read` and
 //! `feature.rust_inbox_list` flags do not affect command dispatch. The
 //! specialized mark-read and inbox-list adapters remain qualified native paths;
 //! general Email/set and Email/query use their JMAP1 adapters.
 //!
-//! Ownership comes from the verified identity; `accountId` is only compared
-//! with it (R2). Each admitted batch has one executor across its ordered calls. Each required admission read gets one bounded attempt.
+//! `accountId` selects a mailbox. Authority comes from verified ownership
+//! or a live delegation. Each admitted batch executes its calls in order.
 
 mod account;
 pub mod batch;
@@ -58,22 +58,20 @@ use crate::ports::{
 };
 use crate::{
     email_batch, email_changes, email_get, nudge_dismiss, query_email, query_email_list,
-    read_paged, set_message_seen, set_message_seen_empty, ChangesError, EmailBatch, EmailGet,
-    EmptySeen, GetOutcome, SeenEffect, SetOutcome,
+    read_paged, ChangesError, EmailBatch, EmailGet, GetOutcome, SetOutcome,
 };
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde_json::value::RawValue;
 use setjoin_authz::principals::{MailboxAuthority, ReadCapability};
-use setjoin_contracts::command::{CommandEnvelope, OperationResult, SetMessageSeen};
-use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId};
+use setjoin_contracts::command::CommandEnvelope;
+use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, OperationId};
+use setjoin_pg::{CommandOutcome, Rejection};
 use sha2::{Digest as _, Sha256};
 
-use crate::Body;
-use crate::{BoxFuture, RequestContext};
-
-use self::reply::Outcome;
+use crate::set_seen::SeenResult;
+use crate::{Body, BoxFuture, RequestContext};
 
 /// The focus endpoint has a separate 64 KiB body limit.
 pub(super) const FOCUS_BODY_CAP: usize = 64 * 1024;
@@ -87,15 +85,8 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 /// Default bound; the effective one is `setjoin_authz::precheck_timeout()`.
 pub const PRECHECK_TIMEOUT: Duration = setjoin_authz::PRECHECK_TIMEOUT;
 
-/// The authority generation of every envelope this route builds. The
-/// lifecycle compares the envelope's [`setjoin_contracts::authority::AuthorityKey`]
-/// with the executor's current one, and a generation is how a later
-/// re-authorization would make an older envelope stale. Here both keys are
-/// built from the same authorization read in the same request, and Go has
-/// no authority generation to mirror (revocation is the session denylist,
-/// checked by that read before the command runs), so the generation is a
-/// constant: it can only detect a mismatch between two values this function
-/// constructed together, never a newer authorization.
+/// Default for request metadata built before resolving a mailbox principal.
+/// The Seen command copies the generation from its resolved principal.
 const REQUEST_AUTHORITY_GENERATION: Generation = Generation(1);
 
 pub struct JmapServices {
@@ -372,7 +363,7 @@ enum Claimed {
     Blob(blob::Request),
     Other(other::OtherRequest),
     MailboxSet(mailbox_set::Request),
-    Seen(seen::SeenRequest),
+    Seen(seen::SeenBatch),
     List(list::ListRequest),
     /// #315: no feature toggle; the inventory entry is the switch.
     Changes(changes::ChangesRequest),
@@ -398,7 +389,7 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
         "Mailbox/set" | "Identity/set" => {
             mailbox_set::classify_locked_call(name, raw_args, client_id).map(Claimed::MailboxSet)
         }
-        "Email/set" => seen::classify_call(name, raw_args, client_id)
+        "Email/set" => seen::classify_batch(raw_args)
             .map(Claimed::Seen)
             .or_else(|| set::classify_locked_call(raw_args, client_id).map(Claimed::Set)),
         "Email/query" => list::classify_call(name, raw_args, client_id)
@@ -1317,12 +1308,11 @@ impl JmapCommands {
             Claimed::Seen(seen) => seen,
         };
 
-        let raw_acct = seen.account_id.to_string();
         let resolved = match account::resolve_principal(
             tx,
             authorized,
-            &raw_acct,
-            family::Gate::Mutate,
+            &seen.account_id.to_string(),
+            family::Gate::Read,
             client_ip,
         )
         .await
@@ -1330,86 +1320,67 @@ impl JmapCommands {
             Ok(r) => r,
             Err(e) => return ("error".into(), e.json()),
         };
-        let Ok(mutate_cap) = resolved.principal.require_mutate() else {
-            return ("error".into(), ws_request::server_fail());
+        let Ok(cap) = resolved.principal.require_set_seen() else {
+            return (
+                "error".into(),
+                reply::failure_or_server_fail(crate::Failure::Forbidden),
+            );
         };
-        let mailbox = resolved.mailbox;
-        let (Ok(mailbox_id), Ok(message_id)) =
-            (MailboxId::new(mailbox), MessageId::new(seen.message_id))
-        else {
-            return ("error".into(), ws_request::server_fail());
+        let envelope = CommandEnvelope {
+            operation: OperationId(operation),
+            authority: JmapScope::from_principal(&resolved.principal).authority(),
+            binding: setjoin_db::lifecycle::accepted_contract(),
+            payload_digest: digest,
+            command: seen.updates,
         };
-        let deadline = Instant::now() + COMMAND_DEADLINE;
-        let reply = match seen.seen {
-            seen::SeenValue::Flag(value) => {
-                let envelope = CommandEnvelope {
-                    operation: OperationId(operation),
-                    authority: resolved.auth.authority(),
-                    binding: setjoin_db::lifecycle::accepted_contract(),
-                    payload_digest: digest,
-                    command: SetMessageSeen {
-                        mailbox: mailbox_id,
-                        message: message_id,
-                        seen: value,
-                    },
-                };
-                set_message_seen(tx, &envelope, &mutate_cap, deadline).await
-            }
-            seen::SeenValue::EmptyString => {
-                let envelope = CommandEnvelope {
-                    operation: OperationId(operation),
-                    authority: resolved.auth.authority(),
-                    binding: setjoin_db::lifecycle::accepted_contract(),
-                    payload_digest: digest,
-                    command: EmptySeen {
-                        mailbox: mailbox_id,
-                        message: message_id,
-                    },
-                };
-                set_message_seen_empty(tx, &envelope, &mutate_cap, deadline).await
-            }
-        };
-        let outcome = match &reply.result {
-            OperationResult::Accepted(SeenEffect::Changed {
-                old_state,
-                email_state,
-            }) => Outcome::Updated {
-                old_state: *old_state,
-                new_state: *email_state,
-            },
-            OperationResult::Accepted(SeenEffect::Unchanged { email_state }) => Outcome::Updated {
-                old_state: *email_state,
-                new_state: *email_state,
-            },
-            OperationResult::Accepted(SeenEffect::NotFound { email_state }) => Outcome::NotFound {
-                state: *email_state,
-            },
-            OperationResult::Accepted(SeenEffect::NotUpdated {
-                email_state,
-                set_error,
-            }) => Outcome::NotUpdated {
-                state: *email_state,
-                set_error,
-            },
-            OperationResult::Rejected => {
-                eprintln!(
-                    "{}",
-                    rolled_back_line(reply.operation.0, reply.rejection.as_ref())
-                );
-                Outcome::Failed
-            }
-            OperationResult::Unknown | OperationResult::Pending => Outcome::Unknown {
-                operation: reply.operation.0,
-            },
-        };
+        let outcome = tx
+            .run_mailbox_set_seen(&cap, &envelope, Instant::now() + COMMAND_DEADLINE)
+            .await;
         if log_served() {
             eprintln!(
-                "setjoin-gateway: mark-read served by Rust mailbox={mailbox} message={} outcome={outcome:?}",
-                seen.message_id
+                "setjoin-gateway: mark-read served by Rust mailbox={} count={} outcome={:?}",
+                resolved.mailbox,
+                envelope.command.flags.len(),
+                outcome.observation()
             );
         }
-        let (name, args) = reply::seen_call(mailbox, seen.message_id, outcome);
-        (name.into(), args)
+        let error = match outcome {
+            CommandOutcome::Committed(raw) => {
+                let result = SeenResult::decode(
+                    &raw,
+                    resolved.principal.mailbox(),
+                    envelope.command.if_in_state.as_deref(),
+                    envelope.command.flags.keys().copied(),
+                );
+                if let Some(args) = result
+                    .ok()
+                    .and_then(|body| serde_json::to_string(&body).ok())
+                {
+                    return ("Email/set".into(), args);
+                }
+                reply::unknown_seen(operation)
+            }
+            CommandOutcome::RolledBack(rejection) => {
+                eprintln!("{}", rolled_back_line(operation, Some(&rejection)));
+                match rejection {
+                    Rejection::Statement(failure)
+                        if failure.sqlstate.as_deref() == Some("BZ304") =>
+                    {
+                        reply::jmap_error_json(
+                            "stateMismatch",
+                            400,
+                            "ifInState does not match current state",
+                        )
+                    }
+                    Rejection::Statement(failure) => {
+                        reply::failure_or_server_fail(crate::classify_failure(&failure))
+                    }
+                    _ => reply::failure_or_server_fail(crate::Failure::ServerFail),
+                }
+            }
+            CommandOutcome::Unknown { operation } => reply::unknown_seen(operation.0),
+        };
+        ("error".into(), error)
     }
 }
 

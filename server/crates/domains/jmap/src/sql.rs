@@ -836,30 +836,8 @@ pub const SESSION_PERMISSIONS: SqlContract = SqlContract {
 
 // ---- set_seen.rs ----
 
-pub const SET_SEEN: SqlContract = SqlContract {
-    id: "jmap.set_seen",
-    domain: "jmap",
-    sql: "WITH audit AS ( \
-            INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details) \
-            VALUES ($1, $2, 'email_set', NULL, jsonb_build_object('operation', $3::text)) RETURNING 1) \
-          SELECT (r->>'oldState')::bigint, (r->>'newState')::bigint, \
-            r->'updated' ? ($4::bigint::text), \
-            r->'notUpdated'->($4::bigint::text)->>'type', \
-            (r->'notUpdated'->($4::bigint::text))::text \
-          FROM jmap_email_set_update($1, jsonb_build_object($4::bigint::text, \
-            jsonb_build_object('keywords', jsonb_build_object('$seen', $5::text::jsonb)))) AS r, audit",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT],
-    columns: &[
-        ColumnSpec::unnamed(Type::INT8),
-        ColumnSpec::unnamed(Type::INT8),
-        ColumnSpec::unnamed(Type::BOOL),
-        ColumnSpec::unnamed(Type::TEXT),
-        ColumnSpec::unnamed(Type::TEXT),
-    ],
-    scope: SqlScope::MailboxReadWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
+// The sealed capability binds its own fixed contract, including every parameter.
+pub use setjoin_authz::principals::SET_SEEN;
 
 pub const SET_SEEN_LOOKUP_LOCK: SqlContract = SqlContract {
     id: "jmap.set_seen_lookup_lock",
@@ -877,7 +855,7 @@ pub const SET_SEEN_LOOKUP: SqlContract = SqlContract {
     domain: "jmap",
     sql: "SELECT EXISTS (SELECT 1 FROM mailbox_audit_log \
           WHERE mailbox_id = $1 AND actor_user_id = $2 AND action = 'email_set' \
-          AND details->>'operation' = $3)",
+          AND details->>'operation' = $3) FROM public.jmap_email_read_state($1)",
     params: &[Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::MailboxReadOnly,
