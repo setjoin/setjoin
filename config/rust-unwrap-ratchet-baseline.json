@@ -21,11 +21,6 @@
       "expect": 0,
       "panic": 0
     },
-    "server/bins/mailctl/src/client.rs": {
-      "unwrap": 4,
-      "expect": 0,
-      "panic": 0
-    },
     "server/bins/mailctl/src/direct.rs": {
       "unwrap": 2,
       "expect": 0,

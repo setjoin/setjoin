@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -114,12 +116,6 @@ impl Api {
             http: Client::builder().build().map_err(|e| e.to_string())?,
         })
     }
-    #[cfg(test)]
-    pub(super) fn at_server_with_token(server: &str, token: &str) -> Result<Self, String> {
-        let mut api = Self::at_server(server)?;
-        api.token = token.into();
-        Ok(api)
-    }
     pub fn load() -> Result<Self, String> {
         let path = account_home().join(".mailctl/config.yaml");
         let cfg: Config = match std::fs::read(&path) {
@@ -164,7 +160,7 @@ impl Api {
         let mut req = self
             .http
             .request(
-                method.parse().unwrap(),
+                parse_method(method)?,
                 format!("{}{}", self.server, api_path(path)),
             )
             .header("Content-Type", "application/json")
@@ -184,7 +180,7 @@ impl Api {
         limit: u64,
     ) -> Result<(Vec<u8>, reqwest::header::HeaderMap), Failure> {
         let mut req = self.http.request(
-            method.parse().unwrap(),
+            parse_method(method)?,
             format!("{}{}", self.server, api_path(path)),
         );
         if let Some(t) = content_type {
@@ -241,8 +237,10 @@ impl Api {
     ) -> Result<Value, Failure> {
         let path = api_path(path);
         let url = format!("{}{path}", self.server);
-        let verb = format!("{}{}", &method[..1], method[1..].to_ascii_lowercase());
+        let method = parse_method(method)?;
         if !url.starts_with("http://") && !url.starts_with("https://") {
+            let method = method.as_str();
+            let verb = format!("{}{}", &method[..1], method[1..].to_ascii_lowercase());
             let scheme = url.split_once(':').map(|(s, _)| s).unwrap_or("");
             return Err(
                 format!("http: {verb} {url:?}: unsupported protocol scheme {scheme:?}").into(),
@@ -250,7 +248,7 @@ impl Api {
         }
         let mut request = self
             .http
-            .request(method.parse().unwrap(), format!("{}{path}", self.server))
+            .request(method, url)
             .header("Content-Type", "application/json");
         if !self.token.is_empty() {
             request = request.bearer_auth(&self.token);
@@ -271,6 +269,10 @@ impl Api {
         decode_response(response, decode, limit)
     }
 }
+fn parse_method(method: &str) -> Result<reqwest::Method, Failure> {
+    method.parse().map_err(|_| "invalid HTTP method".into())
+}
+
 fn nonempty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
@@ -342,7 +344,7 @@ fn api_path(path: &str) -> String {
         "/terms",
         "/favicon.ico",
     ];
-    let path_only = path.split('?').next().unwrap();
+    let path_only = path.split_once('?').map_or(path, |(base, _)| base);
     if PINNED
         .iter()
         .any(|p| path_only == *p || path_only.starts_with(&format!("{p}/")))

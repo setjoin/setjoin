@@ -2243,7 +2243,7 @@ mod tests {
                 let mut req = post(cmd, "")?;
                 req.extensions_mut()
                     .insert(smart::SendGrant::for_test(GRANT.owner, session.sender));
-                check(ON.handle(unread(req), verify, Some(session)).await, 403).await;
+                check(ON.handle(unread(req), verify, Some(session)).await, 403).await?;
             }
         }
         store.check(&[]);
