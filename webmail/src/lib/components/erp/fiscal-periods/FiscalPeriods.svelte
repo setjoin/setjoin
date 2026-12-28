@@ -38,10 +38,34 @@
 
 	// Only a change in access or period should discard local transitions.
 	// A same-company quote refresh leaves the authorization result unchanged.
-	let preview = $derived.by(() => {
-		if (!authorized || !validPeriod(period)) return null;
-		const history: readonly AuditEntry[] = [];
-		return { period: { ...period }, scope, history };
+	let preview = $state<{
+		period: FiscalPeriod;
+		scope: CompanyScope;
+		history: readonly AuditEntry[];
+	} | null>(null);
+	let lastPreviewKey = '';
+	$effect.pre(() => {
+		if (!authorized || !validPeriod(period)) {
+			lastPreviewKey = '';
+			preview = null;
+			return;
+		}
+		const key = JSON.stringify([
+			enabled,
+			activeCompanyId,
+			actorId,
+			membership?.companyId,
+			membership?.actorId,
+			membership?.revoked,
+			period.companyId,
+			period.id,
+			period.state,
+			period.start,
+			period.end
+		]);
+		if (key === lastPreviewKey) return;
+		lastPreviewKey = key;
+		preview = { period: { ...period }, scope: { activeCompanyId, actorId, membership }, history: [] };
 	});
 	let reason = $state('');
 	$effect.pre(() => {
