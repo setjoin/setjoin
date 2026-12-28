@@ -186,15 +186,19 @@ export function createV031AccountingClient(routes: V031AccountingRoutes) {
 				})
 			};
 			const body = encodeRecord(exact(input, { tenantId, companyId, ...fields(input) }));
+			const { signal, stillCurrent } = options;
 			let response: unknown;
 			try {
 				response = await typedFetch<unknown>(path, {
 					method: 'POST', headers, body, onError: problemFromResponse,
-					signal: options.signal, stillCurrent: options.stillCurrent
+					signal, stillCurrent
 				});
 			} catch (cause) {
 				if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
 				throw new AccountingError(cause);
+			}
+			if (stillCurrent && !stillCurrent()) {
+				throw new DOMException('Operation expired', 'AbortError');
 			}
 			return result(response);
 		};

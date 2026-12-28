@@ -160,6 +160,22 @@ describe('V031 admission and wire validation', () => {
 		expect(JSON.parse(String(init?.body))).toStrictEqual(post);
 	});
 
+	it.each([
+		{ change: 'access revocation', nextCompany: null },
+		{ change: 'a company switch', nextCompany: '2' }
+	])('discards a successful posting after $change while in flight', async ({ nextCompany }) => {
+		let companyId: string | null = scope.companyId;
+		let finish!: (receipt: string) => void;
+		send.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+		const pending = client.journalEntryPost(post, {
+			...enabled, stillCurrent: () => companyId === post.companyId
+		});
+		expect(send).toHaveBeenCalledOnce();
+		companyId = nextCompany;
+		finish(maxId);
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+	});
+
 	it('refuses invalid keys and routes before dispatch', async () => {
 		await expect(client.accountCreate(account, { ...enabled, idempotencyKey: 'a\nb' }))
 			.rejects.toThrow(TypeError);
