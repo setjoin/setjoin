@@ -1,19 +1,18 @@
 //! Read-only slide builds for presenter seeking and deterministic recording.
 //!
-//! Step zero runs on entry. Each subsequent step consumes one slide click.
+//! Step zero runs on entry. Slide clicks advance the main sequence only.
 //! Recording time omits human waits and starts each step at the preceding
 //! step's latest end. Presenter time is relative to the selected click.
 //!
 //! [`TimelinePlan::from_xml`] retains the grouping of a standalone
-//! PresentationML `p:timing` tree. This projection reads preset classes and
-//! shape targets only. Use [`crate::TimingXml`] for editing and effect decoding.
-//! Shape-triggered sequences cannot be reproduced from slide clicks alone.
+//! PresentationML `p:timing` tree. Interactive sequences use the same decoder
+//! as [`crate::AnimationPlayer`]. Seek them with [`TimelinePlan::frame_after_shape_click`].
 //! A shape whose first effect is an entrance starts hidden. Entrances reveal
 //! at their start and exits hide at their end. Motion and emphasis preserve
 //! visibility. Simultaneous changes apply in document order.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use roxmltree::Node;
 
@@ -77,6 +76,7 @@ impl StepFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelinePlan {
     steps: Vec<BuildStep>,
+    slide_steps: usize,
     initially_hidden: BTreeSet<ObjectId>,
 }
 
@@ -84,21 +84,51 @@ impl TimelinePlan {
     /// Plan an already validated, flat timeline from a slide snapshot.
     pub fn from_timeline(timeline: &AnimationTimeline) -> Result<Self> {
         let mut planner = Planner::new();
-        let mut previous = Span::default();
+        // A shape click launches every group for that shape together. Keep
+        // relative followers with their head, even across the main sequence.
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        let mut shape = None;
         for step in timeline.steps() {
-            let start = planner.start(step.start, previous, step.delay_ms)?;
-            previous = planner.effect(
-                step.target,
-                step.effect.class(),
-                step.start,
-                start,
-                span_ms(step.duration_ms, step.repeat_count)?,
-            )?;
+            match step.start {
+                OnShapeClick(id) => shape = Some(id),
+                OnClick => shape = None,
+                WithPrevious | AfterPrevious => {}
+            }
+            groups.entry(shape).or_default().push(step);
         }
-        Ok(planner.finish())
+        let mut slide_steps = 1;
+        for (shape, group) in groups {
+            if shape.is_some() {
+                let at = planner.steps.last().ok_or(InvalidTiming)?.end_ms;
+                planner.steps.push(BuildStep::new(at));
+            }
+            let mut previous = Span::default();
+            for step in group {
+                let start = planner.start(step.start, previous, step.delay_ms)?;
+                previous = planner.effect(
+                    step.target,
+                    step.effect.class(),
+                    step.start,
+                    start,
+                    span_ms(step.duration_ms, step.repeat_count)?,
+                )?;
+            }
+            if shape.is_none() {
+                slide_steps = planner.steps.len();
+            }
+        }
+        // The writer stores main and interactive sequences separately. The
+        // original author order determines each target's initial visibility.
+        let hidden = initially_hidden(
+            timeline
+                .steps()
+                .iter()
+                .map(|s| (s.target, s.effect.class())),
+        );
+        Ok(planner.finish(slide_steps, hidden))
     }
 
-    /// Read slide-click builds without expanding repetitions or sampling a clock.
+    /// Read builds without expanding repetitions or sampling a clock.
     pub fn from_xml(xml: &str) -> Result<Self> {
         if xml.len() > MAX_TIMING_BYTES {
             return Err(TimingLimit);
@@ -115,26 +145,42 @@ impl TimelinePlan {
         if children(list).next().is_none() {
             return Err(InvalidTiming);
         }
+        if has_interactive_sequence(list)? {
+            // Decode the whole tree so reserved effect IDs restore author order
+            // and a nested clickEffect consumes its parent's shape gate once.
+            return Self::from_timeline(&crate::animation::parse_slide_timing(root)?);
+        }
         let mut planner = Planner::new();
         planner.group(list, false, 0, 0)?;
-        Ok(planner.finish())
+        let hidden = initially_hidden(
+            planner
+                .steps
+                .iter()
+                .flat_map(|s| &s.effects)
+                .map(|e| (e.target, e.kind)),
+        );
+        let slide_steps = planner.steps.len();
+        Ok(planner.finish(slide_steps, hidden))
     }
 
+    /// Entry and slide clicks, then independent shape builds. Include all
+    /// effects here for deck-wide target validation and resource accounting.
     pub fn steps(&self) -> &[BuildStep] {
         &self.steps
     }
 
     pub fn click_count(&self) -> usize {
-        self.steps.iter().skip(1).len()
+        self.slide_steps - 1
     }
 
+    /// Finite work including each shape build once, excluding human waits.
     pub fn total_duration_ms(&self) -> u64 {
         self.steps.last().map_or(0, |step| step.end_ms)
     }
 
-    /// One settled frame per step, including entry before the first click.
+    /// One settled frame per slide click, plus entry before the first click.
     pub fn step_frames(&self) -> impl Iterator<Item = StepFrame> + '_ {
-        self.steps.iter().enumerate().scan(
+        self.steps[..self.slide_steps].iter().enumerate().scan(
             self.initially_hidden.clone(),
             |hidden, (index, step)| {
                 step.apply(hidden, step.end_ms);
@@ -150,7 +196,7 @@ impl TimelinePlan {
     /// Seek independently of earlier calls. Waiting past the end holds the
     /// settled frame without consuming the next click, even at a shared time.
     pub fn frame_at(&self, step: usize, elapsed_ms: u64) -> Option<StepFrame> {
-        let current = self.steps.get(step)?;
+        let current = self.steps[..self.slide_steps].get(step)?;
         let duration = current.end_ms.checked_sub(current.start_ms)?;
         let time_ms = current.start_ms.checked_add(elapsed_ms.min(duration))?;
         let mut hidden = self.initially_hidden.clone();
@@ -164,6 +210,38 @@ impl TimelinePlan {
             hidden,
         })
     }
+
+    /// Preview a shape click on a settled slide step. Time is relative to
+    /// the shape click. Use [`crate::AnimationPlayer`] for a stateful visit.
+    pub fn frame_after_shape_click(
+        &self,
+        step: usize,
+        shape: ObjectId,
+        elapsed_ms: u64,
+    ) -> Option<StepFrame> {
+        let build = self.steps[self.slide_steps..].iter().find(|build| {
+            build
+                .effects
+                .first()
+                .is_some_and(|e| e.trigger == OnShapeClick(shape))
+        })?;
+        let mut frame = self.frame_at(step, u64::MAX)?;
+        let elapsed = elapsed_ms.min(build.end_ms - build.start_ms);
+        build.apply(&mut frame.hidden, build.start_ms + elapsed);
+        frame.time_ms += elapsed;
+        Some(frame)
+    }
+}
+
+fn initially_hidden(
+    effects: impl Iterator<Item = (ObjectId, AnimationClass)>,
+) -> BTreeSet<ObjectId> {
+    let mut seen = BTreeSet::new();
+    effects
+        .filter_map(|(target, kind)| {
+            (seen.insert(target) && kind == AnimationClass::Entrance).then_some(target)
+        })
+        .collect()
 }
 
 impl BuildStep {
@@ -226,16 +304,11 @@ impl Planner {
         }
     }
 
-    fn finish(mut self) -> TimelinePlan {
+    fn finish(mut self, slide_steps: usize, initially_hidden: BTreeSet<ObjectId>) -> TimelinePlan {
         // Compile once so seeking and recording never re-sort events.
-        let mut seen = BTreeSet::new();
-        let mut initially_hidden = BTreeSet::new();
         for step in &mut self.steps {
             for effect in &step.effects {
                 let target = effect.target;
-                if seen.insert(target) && effect.kind == AnimationClass::Entrance {
-                    initially_hidden.insert(target);
-                }
                 let (at, visible) = match effect.kind {
                     AnimationClass::Entrance => (effect.start_ms, true),
                     AnimationClass::Exit => (effect.end_ms, false),
@@ -251,6 +324,7 @@ impl Planner {
         }
         TimelinePlan {
             steps: self.steps,
+            slide_steps,
             initially_hidden,
         }
     }
@@ -270,7 +344,7 @@ impl Planner {
             }
             OnClick | WithPrevious => previous.start.max(current.start_ms),
             AfterPrevious => previous.end.max(current.start_ms),
-            OnShapeClick(_) => return Err(UnsupportedTiming),
+            OnShapeClick(_) => current.start_ms,
         };
         advance(base, delay.into())
     }
@@ -466,6 +540,41 @@ fn number(node: Node<'_, '_>, key: &str) -> Result<u32> {
     node.attribute(key)
         .and_then(|v| v.parse().ok())
         .ok_or(InvalidTiming)
+}
+
+// Follow only live containers. The shared decoder validates triggers and
+// followers, but its flat output cannot preserve a trailing container hold.
+fn has_interactive_sequence(list: Node<'_, '_>) -> Result<bool> {
+    let mut interactive = false;
+    let mut finite_hold = false;
+    let mut lists = vec![list];
+    while let Some(list) = lists.pop() {
+        for node in children(list) {
+            let seq = is_el(node, PM_NS, "seq");
+            if !seq && !is_el(node, PM_NS, "par") {
+                return Err(UnsupportedTiming);
+            }
+            let ct = required(node, "cTn")?;
+            if !ct.has_attribute("presetClass") {
+                finite_hold |= ct.attribute("dur").is_some_and(|v| v != "indefinite");
+                lists.push(required(ct, "childTnLst")?);
+            }
+            if ct.attribute("nodeType") == Some("interactiveSeq")
+                || node.attribute("nodeType") == Some("interactiveSeq")
+            {
+                let cond = required(required(ct, "stCondLst")?, "cond")?;
+                if !seq || cond.attribute("evt") != Some("onClick") || children(cond).count() != 1 {
+                    return Err(UnsupportedTiming);
+                }
+                required(required(cond, "tgtEl")?, "spTgt")?;
+                interactive = true;
+            }
+        }
+    }
+    if interactive && finite_hold {
+        return Err(UnsupportedTiming);
+    }
+    Ok(interactive)
 }
 
 fn condition(
@@ -769,17 +878,133 @@ mod tests {
     }
 
     #[test]
-    fn rejects_interactive_and_invalid_timing_without_partial_plans() {
-        let shape = effect(2, AnimationEffect::Appear, OnShapeClick(ObjectId(3)), 0, 20);
-        let interactive = AnimationTimeline::new(vec![shape]).unwrap();
+    fn saved_shape_entrance_waits_for_its_trigger_in_deck_playback() {
+        use crate::deck_playback_facade::DeckPlayback;
+        let slide = crate::SlideId(256);
+        let target = ObjectId(2);
+        let trigger = ObjectId(4);
+        let timeline = AnimationTimeline::new(vec![effect(
+            2,
+            AnimationEffect::Appear,
+            OnShapeClick(trigger),
+            10,
+            20,
+        )])
+        .unwrap();
+        let mut doc = crate::tests::standard_deck();
+        doc.set_slide_animations(slide, timeline.clone()).unwrap();
+        let deck = DeckPlayback::from_pptx(&doc.to_bytes().unwrap()).unwrap();
+        let plan = deck.timeline(slide).unwrap();
+        assert_eq!(plan, &TimelinePlan::from_timeline(&timeline).unwrap());
+        assert_eq!(plan.click_count(), 0);
+        assert_eq!(plan.total_duration_ms(), 30);
+        assert!(!deck
+            .frame_at(slide, 0, u64::MAX)
+            .unwrap()
+            .is_visible(target));
+        assert_eq!(deck.frame_at(slide, 1, 0), None);
+        assert_eq!(plan.frame_after_shape_click(0, target, 10), None);
+        let visible = |ms| {
+            plan.frame_after_shape_click(0, trigger, ms)
+                .unwrap()
+                .is_visible(target)
+        };
+        assert!(!visible(9));
+        assert!(visible(10));
+    }
+
+    #[test]
+    fn shape_groups_keep_followers_and_run_independently_of_slide_clicks() {
+        use AnimationEffect::*;
+        let trigger = OnShapeClick(ObjectId(4));
+        let timeline = plan(vec![
+            effect(2, Appear, trigger, 5, 10),
+            effect(3, Appear, WithPrevious, 2, 20),
+            effect(3, FadeOut, AfterPrevious, 3, 10),
+            effect(2, Spin, OnClick, 0, 12),
+            effect(5, Appear, trigger, 1, 10),
+            effect(6, Appear, OnShapeClick(ObjectId(7)), 0, 20),
+        ]);
+        assert_eq!(timeline.click_count(), 1);
+        assert_eq!(timeline.total_duration_ms(), 12 + 40 + 20);
+        let frames: Vec<_> = timeline.step_frames().collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].time_ms, 12);
+        for frame in frames {
+            assert_eq!(frame.hidden, BTreeSet::from([2, 3, 5, 6].map(ObjectId)));
+        }
+        let clicked = |ms| {
+            timeline
+                .frame_after_shape_click(1, ObjectId(4), ms)
+                .unwrap()
+        };
+        assert!(clicked(1).is_visible(ObjectId(5)));
+        assert!(!clicked(6).is_visible(ObjectId(3)));
+        assert!(clicked(7).is_visible(ObjectId(3)));
+        assert!(clicked(39).is_visible(ObjectId(3)));
         assert_eq!(
-            TimelinePlan::from_timeline(&interactive),
-            Err(UnsupportedTiming)
+            clicked(u64::MAX).hidden,
+            BTreeSet::from([ObjectId(3), ObjectId(6)])
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_shape_gates_and_excessive_trigger_work() {
+        let shape = effect(2, AnimationEffect::Appear, OnShapeClick(ObjectId(4)), 0, 20);
+        let xml = AnimationTimeline::new(vec![shape.clone()])
+            .unwrap()
+            .to_xml();
+        for bad in [
+            xml.replace(r#"evt="onClick""#, r#"evt="onNext""#),
+            xml.replace(
+                r#"nodeType="interactiveSeq""#,
+                r#"nodeType="interactiveSeq" dur="3600001""#,
+            ),
+            xml.replace(
+                r#"<p:tgtEl><p:spTgt spid="4"/>"#,
+                r#"<p:tn val="2"/><p:tgtEl><p:spTgt spid="4"/>"#,
+            ),
+            xml.replace(r#"<p:spTgt spid="4"/>"#, "<p:sldTgt/>"),
+            xml.replace(r#"spid="4""#, r#"spid="0""#),
+            xml.replace(
+                r#"<p:spTgt spid="4"/>"#,
+                r#"<p:spTgt spid="4"><p:txEl/></p:spTgt>"#,
+            ),
+            xml.replace(
+                r#"<p:spTgt spid="4"/>"#,
+                r#"<p:spTgt spid="4"/><p:sldTgt/>"#,
+            ),
+        ] {
+            assert!(TimelinePlan::from_xml(&bad).is_err(), "{bad}");
+        }
+        let over = AnimationTimeline::new(vec![
+            effect(2, AnimationEffect::Spin, OnClick, MAX_DELAY_MS - 1, 1),
+            shape,
+        ])
+        .unwrap();
+        assert_eq!(TimelinePlan::from_timeline(&over), Err(TimingLimit));
+        assert_eq!(TimelinePlan::from_xml(&over.to_xml()), Err(TimingLimit));
+    }
+
+    #[test]
+    fn facade_still_validates_shape_triggered_effect_targets() {
+        use crate::deck_playback_facade::{DeckError, DeckPlayback};
+        let mut deck = crate::tests::fixture::Fixture::standard();
+        let animation = effect(999, AnimationEffect::Fade, OnShapeClick(ObjectId(4)), 0, 20);
+        let xml = AnimationTimeline::new(vec![animation]).unwrap().to_xml();
+        deck.replace(
+            "ppt/slides/slide1.xml",
+            "</p:sld>",
+            &format!("{xml}</p:sld>"),
         );
         assert_eq!(
-            TimelinePlan::from_xml(&interactive.to_xml()),
-            Err(UnsupportedTiming)
+            DeckPlayback::from_pptx(&deck.bytes()).err(),
+            Some(DeckError::UnknownTarget(crate::SlideId(256), ObjectId(999)))
         );
+    }
+
+    #[test]
+    fn rejects_invalid_timing_without_partial_plans() {
         let xml = timing(&leaf(1, 5));
         for bad in [
             xml.replace(PM_NS, "urn:foreign"),

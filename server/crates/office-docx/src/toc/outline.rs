@@ -171,23 +171,53 @@ impl<'a> Candidate<'a> {
     }
 }
 
+// Index each control once, even when thousands of headings share its properties.
+fn content_locks(body: Node<'_, '_>) -> Result<BTreeMap<usize, usize>> {
+    let mut locks = BTreeMap::new();
+    for control in body
+        .descendants()
+        .filter(|n| n.has_tag_name((WML_NS, "sdt")))
+    {
+        let mut markers = control
+            .children()
+            .filter(|n| n.has_tag_name((WML_NS, "sdtPr")))
+            .flat_map(|props| props.children())
+            .filter(|n| n.has_tag_name((WML_NS, "lock")));
+        let Some(lock) = markers.next() else { continue };
+        if let Some(duplicate) = markers.next() {
+            return Err(invalid(duplicate, "duplicate content control lock"));
+        }
+        match attr(lock, "val") {
+            Some("unlocked" | "sdtLocked") => {}
+            Some("contentLocked" | "sdtContentLocked") => {
+                locks.insert(control.range().start, lock.range().start);
+            }
+            _ => return Err(invalid(lock, "content control lock")),
+        }
+    }
+    Ok(locks)
+}
+
 fn diagnose(
     index: usize,
     field: &Field,
+    control_lock: Option<usize>,
     paragraphs: &[Node<'_, '_>],
     targets: &BTreeMap<&str, (u8, &Heading)>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Some((paragraph, marker)) = field.paragraphs.clone().find_map(|i| {
+    let marker = field.paragraphs.clone().find_map(|i| {
         paragraphs[i]
             .descendants()
             .find(|&n| fields::locked_marker(n))
-            .map(|n| (i, n))
-    }) {
+            .map(|n| (i, n.range().start))
+    });
+    let control = control_lock.map(|byte| (field.paragraphs.start, byte));
+    if let Some((paragraph, byte)) = marker.or(control) {
         diagnostics.push(Diagnostic {
             field: index,
             paragraph,
-            byte: marker.range().start,
+            byte,
             target: None,
             problem: Problem::Locked,
         });
@@ -325,10 +355,17 @@ pub(super) fn build(
     engine: &Engine,
     input: &Input,
     paragraphs: &[Node<'_, '_>],
-    fields: Vec<Field>,
+    mut fields: Vec<Field>,
     body: Node<'_, '_>,
     write: bool,
 ) -> Result<(Report, String)> {
+    let locks = content_locks(body)?;
+    let content_lock = |i: usize| {
+        paragraphs[i]
+            .ancestors()
+            .filter(|n| n.has_tag_name((WML_NS, "sdt")))
+            .find_map(|n| locks.get(&n.range().start).copied())
+    };
     let mut books = Bookmarks::collect(body, &fields);
     let mut changes = Changes::default();
     let mut headings = Vec::new();
@@ -356,7 +393,7 @@ pub(super) fn build(
         }
         let page = &layout.pages[layout.paragraphs[placements[paragraph]].first_page_index];
         let mut bookmark = books.existing(p, leading_break(p).map_or(0, |br| br.range().end));
-        if write && bookmark.is_none() {
+        if write && bookmark.is_none() && content_lock(paragraph).is_none() {
             let (id, name) = books.allocate();
             changes.replace(p.range(), bookmark_xml(&input.xml, p, id, &name)?)?;
             bookmark = Some(name);
@@ -373,18 +410,26 @@ pub(super) fn build(
         candidates.push(candidate);
     }
     let mut count = 0;
-    for (index, field) in fields.iter().enumerate() {
+    for (index, field) in fields.iter_mut().enumerate() {
+        // fields::scan requires every paragraph in a TOC to share one parent.
+        let lock = content_lock(field.paragraphs.start);
+        field.locked |= lock.is_some();
         let mut targets = BTreeMap::new();
         let mut entries = Vec::new();
         for (heading, candidate) in headings.iter().zip(&candidates) {
             if let Some(level) = candidate.selected(&field.instruction) {
                 if let Some(name) = heading.bookmark.as_deref() {
                     targets.insert(name, (level, heading));
+                } else if write && !field.locked {
+                    return Err(invalid(
+                        paragraphs[heading.paragraph],
+                        "locked heading needs a bookmark",
+                    ));
                 }
                 entries.push((level, heading));
             }
         }
-        diagnose(index, field, paragraphs, &targets, &mut diagnostics);
+        diagnose(index, field, lock, paragraphs, &targets, &mut diagnostics);
         if write && !field.locked {
             count += entries.len();
             if count > MAX_ENTRIES {
@@ -402,4 +447,104 @@ pub(super) fn build(
         layout_diagnostics: layout.diagnostics,
     };
     Ok((report, changes.apply(&input.xml)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOC: &str = "<w:p><w:r><w:fldChar w:fldCharType='begin' w:dirty='1'/></w:r>
+        <w:r><w:instrText>TOC</w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType='separate'/></w:r></w:p>
+        <w:p><w:r><w:t>Cached</w:t></w:r><w:r><w:fldChar w:fldCharType='end'/></w:r></w:p>";
+    const HEADING: &str =
+        "<w:p><w:pPr><w:pStyle w:val='Heading1'/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p>";
+
+    fn control(lock: &str, content: &str) -> String {
+        format!(
+            "<w:sdt><w:sdtPr><w:lock w:val='{lock}'/></w:sdtPr>
+             <w:sdtContent>{content}</w:sdtContent></w:sdt>"
+        )
+    }
+
+    fn input(body: &str) -> Input {
+        Input {
+            xml: format!("<w:document xmlns:w='{WML_NS}'><w:body>{body}</w:body></w:document>"),
+            styles: source::Styles::new(),
+        }
+    }
+
+    #[test]
+    fn content_locks_preserve_the_whole_field_and_report_the_lock_location() -> Result<()> {
+        let engine = Engine::default();
+        for body in [
+            control("sdtContentLocked", TOC),
+            control("contentLocked", &control("unlocked", TOC)),
+        ] {
+            let doc = input(&body);
+            let (before, _) = engine.pass(&doc, false)?;
+            let (report, saved) = engine.pass(&doc, true)?;
+            assert_eq!(saved, doc.xml);
+            assert_eq!(report, before);
+            let field = &report.fields[0];
+            assert!(field.locked && field.dirty);
+            assert_eq!(field.paragraphs, 0..2);
+            assert_eq!(field.entries[0].text, "Cached");
+            let lock = &report.diagnostics[0];
+            assert_eq!(lock.problem, Problem::Locked);
+            assert_eq!((lock.field, lock.paragraph), (0, 0));
+            assert_eq!(Some(lock.byte), doc.xml.find("<w:lock"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrapper_lock_allows_refresh_beside_a_protected_field() -> Result<()> {
+        let engine = Engine::default();
+        let protected = control("contentLocked", TOC);
+        let editable = control("sdtLocked", TOC);
+        let mut doc = input(&format!("{protected}{editable}{HEADING}"));
+        let (_, saved) = engine.pass(&doc, true)?;
+        assert!(saved.contains(&protected));
+        doc.xml = saved;
+        let (report, stable) = engine.pass(&doc, true)?;
+        assert_eq!(stable, doc.xml);
+        assert!(report.fields[0].locked);
+        let refreshed = &report.fields[1];
+        assert!(!refreshed.locked && !refreshed.dirty);
+        assert_eq!(refreshed.entries[0].text, "Title");
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_control_locks_fail_closed() {
+        let engine = Engine::default();
+        for body in [
+            control("unknown", TOC),
+            control("unlocked", TOC)
+                .replace("</w:sdtPr>", "<w:lock w:val='contentLocked'/></w:sdtPr>"),
+        ] {
+            assert!(matches!(
+                engine.pass(&input(&body), true),
+                Err(Error::Invalid { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn refresh_never_installs_a_bookmark_inside_locked_content() -> Result<()> {
+        let engine = Engine::default();
+        let protected = control("contentLocked", &format!("{TOC}{HEADING}"));
+        let doc = input(&protected);
+        assert_eq!(engine.pass(&doc, true)?.1, doc.xml);
+        let doc = input(&format!("{TOC}{protected}"));
+        assert!(matches!(
+            engine.pass(&doc, true),
+            Err(Error::Invalid {
+                reason: "locked heading needs a bookmark",
+                ..
+            })
+        ));
+        Ok(())
+    }
 }

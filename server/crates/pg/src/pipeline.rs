@@ -239,53 +239,42 @@ pub(crate) async fn prepare_steps_before_begin(
 // Merged static preambles (1 statement, NEVER inside an RLS CTE)
 // ---------------------------------------------------------------------------
 
-const PREAMBLE_BASE: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true)";
-
-const PREAMBLE_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true), \
-            pg_advisory_xact_lock(hashtextextended($4::text, 0))";
-
-const PREAMBLE_KEYS: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true), \
-            set_config('app.encryption_key', $4, true), \
-            set_config('app.audit_hmac_key', $5, true)";
-
-const PREAMBLE_KEYS_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true), \
-            set_config('app.encryption_key', $4, true), \
-            set_config('app.audit_hmac_key', $5, true), \
-            pg_advisory_xact_lock(hashtextextended($6::text, 0))";
-
-const PREAMBLE_OP: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true), \
-            set_config('app.rust_operation_id', $4, true)";
-
-const PREAMBLE_OP_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true), \
-            set_config('app.rust_operation_id', $4, true), \
-            pg_advisory_xact_lock(hashtextextended($5::text, 0))";
-
-const PREAMBLE_OP_KEYS: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true), \
-            set_config('app.rust_operation_id', $4, true), \
-            set_config('app.encryption_key', $5, true), \
-            set_config('app.audit_hmac_key', $6, true)";
-
-const PREAMBLE_OP_KEYS_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.current_agent_grant_id', $3, true), \
-            set_config('app.rust_operation_id', $4, true), \
-            set_config('app.encryption_key', $5, true), \
-            set_config('app.audit_hmac_key', $6, true), \
-            pg_advisory_xact_lock(hashtextextended($7::text, 0))";
+// Mailbox-less transactions clear any session tenant without depending on
+// mailbox tables or reducers. Keep all parameter layouts static.
+//
+// ROWS FROM installs both verified IDs before the correlated account_scope
+// lookup runs under mailbox RLS. Sibling SELECT expressions have no such
+// ordering guarantee. Keep a dedicated pool's explicit tenant restriction
+// so a conflicting mailbox still fails the Exchange tenant checks. On
+// ordinary pools only a matching owner can supply the domain.
+macro_rules! preamble_sql {
+    ($scope:expr $(, $extra:literal)* $(,)?) => {
+        if $scope.mailbox.is_empty() || $scope.actor.is_empty() {
+            concat!(
+                "SELECT set_config('app.current_mailbox_id', $1, true), \
+                        set_config('app.current_user_id', $2, true), \
+                        set_config('app.current_agent_grant_id', $3, true), \
+                        set_config('app.current_tenant_id', '', true)",
+                $(", ", $extra,)*
+            )
+        } else {
+            concat!(
+                "SELECT set_config('app.current_agent_grant_id', $3, true), \
+                        set_config('app.current_tenant_id', COALESCE( \
+                            NULLIF(current_setting('app.current_tenant_id', true), ''), \
+                            (SELECT s.domain_id::text \
+                               FROM public.account_scope(ctx.mailbox_id::bigint) s \
+                              WHERE s.user_id = ctx.actor_id::bigint AND s.domain_id > 0), \
+                            ''), true)",
+                $(", ", $extra,)*
+                " FROM ROWS FROM ( \
+                    pg_catalog.set_config('app.current_mailbox_id', $1, true), \
+                    pg_catalog.set_config('app.current_user_id', $2, true) \
+                ) AS ctx(mailbox_id, actor_id)"
+            )
+        }
+    };
+}
 
 /// Transaction-scoped GUC/lock preamble installed as a separate statement
 /// immediately after `BEGIN` (never folded into an RLS CTE).
@@ -304,7 +293,7 @@ impl Preamble {
         let (sql, params): (&'static str, Vec<Param<'_>>) =
             match (&self.operation_id, &self.audit_keys, &self.lock_key) {
                 (None, None, None) => (
-                    PREAMBLE_BASE,
+                    preamble_sql!(self),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -312,7 +301,7 @@ impl Preamble {
                     ],
                 ),
                 (None, None, Some(lock)) => (
-                    PREAMBLE_LOCK,
+                    preamble_sql!(self, "pg_advisory_xact_lock(hashtextextended($4::text, 0))"),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -321,7 +310,11 @@ impl Preamble {
                     ],
                 ),
                 (None, Some(keys), None) => (
-                    PREAMBLE_KEYS,
+                    preamble_sql!(
+                        self,
+                        "set_config('app.encryption_key', $4, true)",
+                        "set_config('app.audit_hmac_key', $5, true)",
+                    ),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -331,7 +324,12 @@ impl Preamble {
                     ],
                 ),
                 (None, Some(keys), Some(lock)) => (
-                    PREAMBLE_KEYS_LOCK,
+                    preamble_sql!(
+                        self,
+                        "set_config('app.encryption_key', $4, true)",
+                        "set_config('app.audit_hmac_key', $5, true)",
+                        "pg_advisory_xact_lock(hashtextextended($6::text, 0))",
+                    ),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -342,7 +340,7 @@ impl Preamble {
                     ],
                 ),
                 (Some(op), None, None) => (
-                    PREAMBLE_OP,
+                    preamble_sql!(self, "set_config('app.rust_operation_id', $4, true)"),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -351,7 +349,11 @@ impl Preamble {
                     ],
                 ),
                 (Some(op), None, Some(lock)) => (
-                    PREAMBLE_OP_LOCK,
+                    preamble_sql!(
+                        self,
+                        "set_config('app.rust_operation_id', $4, true)",
+                        "pg_advisory_xact_lock(hashtextextended($5::text, 0))",
+                    ),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -361,7 +363,12 @@ impl Preamble {
                     ],
                 ),
                 (Some(op), Some(keys), None) => (
-                    PREAMBLE_OP_KEYS,
+                    preamble_sql!(
+                        self,
+                        "set_config('app.rust_operation_id', $4, true)",
+                        "set_config('app.encryption_key', $5, true)",
+                        "set_config('app.audit_hmac_key', $6, true)",
+                    ),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -372,7 +379,13 @@ impl Preamble {
                     ],
                 ),
                 (Some(op), Some(keys), Some(lock)) => (
-                    PREAMBLE_OP_KEYS_LOCK,
+                    preamble_sql!(
+                        self,
+                        "set_config('app.rust_operation_id', $4, true)",
+                        "set_config('app.encryption_key', $5, true)",
+                        "set_config('app.audit_hmac_key', $6, true)",
+                        "pg_advisory_xact_lock(hashtextextended($7::text, 0))",
+                    ),
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
@@ -386,6 +399,42 @@ impl Preamble {
             };
         EncodedStep::new_infrastructure(sql, &params)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tenant_scope_covers_every_preamble_layout() -> Result<(), StatementFailure> {
+    let keys = Arc::new(AuditKeys {
+        encryption: String::new(),
+        audit_hmac: String::new(),
+    });
+    for operation_id in [None, Some("abcd".to_owned())] {
+        for audit_keys in [None, Some(keys.clone())] {
+            for lock_key in [None, Some("lock".to_owned())] {
+                let mut preamble = Preamble {
+                    mailbox: "10".into(),
+                    actor: "20".into(),
+                    agent_grant_id: String::new(),
+                    operation_id: operation_id.clone(),
+                    audit_keys: audit_keys.clone(),
+                    lock_key,
+                };
+                let scoped = preamble.to_step()?;
+                let sql = scoped.sql;
+                assert!(sql.contains("set_config('app.current_tenant_id', COALESCE("));
+                assert!(sql.contains("public.account_scope(ctx.mailbox_id::bigint)"));
+                assert!(sql.contains("s.user_id = ctx.actor_id::bigint"));
+
+                preamble.mailbox.clear();
+                let unscoped = preamble.to_step()?;
+                assert_eq!(unscoped.types(), scoped.types());
+                let sql = unscoped.sql;
+                assert!(sql.contains("set_config('app.current_tenant_id', '', true)"));
+                assert!(!sql.contains("account_scope"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build the step-1 simple-protocol batch (`BEGIN ...; SET LOCAL ...`).

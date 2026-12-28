@@ -1317,7 +1317,20 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		expect(lockPutCalls).toEqual([]);
 	});
 
-	it('opens an Office file only after server policy authorization and never accepts a renderer path', async () => {
+	it.each([
+		{
+			name: 'opens an Office file only after server policy authorization and never accepts a renderer path',
+			localBytes: 'x', baseVersionId: 1, error: null,
+		},
+		{
+			name: 'refuses to open an Office file with a same-size local edit',
+			localBytes: 'y', baseVersionId: 1, error: 'local content differs from the synced version',
+		},
+		{
+			name: 'refuses to open an Office file when the mirrored base version is stale',
+			localBytes: 'x', baseVersionId: 2, error: 'mirrored version is stale',
+		},
+	])('$name', async ({ localBytes, baseVersionId, error }) => {
 		const native = sqliteBackedNative();
 		const opened: Array<{ appId: string; filePath: string }> = [];
 		const baseFetch = fakeFetch([{ id: 1, name: 'Team Space' }]);
@@ -1326,7 +1339,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			if (url.pathname.endsWith('/files/23/office/local-open')) {
 				expect(init?.headers).toEqual({ Authorization: expect.stringContaining('h.'), 'Content-Type': 'application/json' });
 				expect(JSON.parse(String(init?.body))).toEqual({ appId: 'libreoffice', deviceId: 'd' });
-				return jsonResponse({ accepted: true, baseVersionId: 1 });
+				return jsonResponse({ accepted: true, baseVersionId });
 			}
 			return baseFetch(input, init);
 		};
@@ -1344,20 +1357,31 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
-		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
-		await flush();
-		native.db.prepare(
-			`INSERT INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
-			 VALUES (23, 1, 'report.docx', 'sha', 1, 0, 1, NULL)`,
-		).run();
-		const expected = path.join(mirrorBase, 'Team Space', 'report.docx');
-		await writeFile(expected, 'x');
+		try {
+			await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			await flush();
+			const syncedSha = createHash('sha256').update('x').digest('hex');
+			native.db.prepare(
+				`INSERT INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
+				 VALUES (23, 1, 'report.docx', ?, 1, 0, 1, NULL)`,
+			).run(syncedSha);
+			const expected = path.join(mirrorBase, 'Team Space', 'report.docx');
+			await writeFile(expected, localBytes);
 
-		await svc.openLocalOffice(1, 23, 'libreoffice');
-		expect(opened).toEqual([{ appId: 'libreoffice', filePath: expected }]);
-		await svc.stop();
-		native.db.close();
+			const open = svc.openLocalOffice(1, 23, 'libreoffice');
+			if (error === null) {
+				await open;
+				expect(opened).toEqual([{ appId: 'libreoffice', filePath: expected }]);
+			} else {
+				await expect(open).rejects.toThrow(error);
+				expect(opened).toEqual([]);
+				expect(await readFile(expected, 'utf8')).toBe(localBytes);
+			}
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
 	});
 
 	it('runPass preserves replayStoppedChanges until scanLocal commits an unresolved inbound move and retires its stopped-watch row', async () => {

@@ -224,11 +224,126 @@ impl DecompressionBudget {
     }
 }
 
-/// Keep image admission and style reads exclusive to the editors that need them.
+/// Keep editor-specific part and relationship exceptions out of the shared lists.
 pub(crate) enum InspectionMode<'a> {
     Body,
     Toc,
     Flow(&'a mut BTreeSet<String>),
+}
+
+const HEADER_FOOTER_RELS: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+];
+
+fn header_footer_part(name: &str) -> bool {
+    name.strip_prefix("word/header")
+        .or_else(|| name.strip_prefix("word/footer"))
+        .and_then(|file| file.strip_suffix(".xml"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Check the complete chain from sectPr through document relationships to
+// the matching hdr/ftr root, including inherited and shared bindings.
+fn valid_toc_stories(
+    document: &[u8],
+    settings: Option<&[u8]>,
+    relationships: Option<&[u8]>,
+    parts: &[(String, Vec<u8>)],
+) -> Result<bool, OpenError> {
+    let mut stories = Vec::with_capacity(parts.len());
+    for (name, data) in parts {
+        stories.push((name.as_str(), part_text(name, data)?));
+    }
+    if crate::header_footer_sections::resolve(
+        part_text(DOCUMENT_PART, document)?,
+        settings.map(|s| part_text(SETTINGS_PART, s)).transpose()?,
+        relationships
+            .map(|s| part_text(DOCUMENT_RELS_PART, s))
+            .transpose()?,
+        &stories,
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
+    // The binding resolver leaves field instructions opaque. Only page
+    // counters may be carried through without evaluating or rewriting them.
+    for (name, text) in stories {
+        if !passive_story(&parse_xml(name, text)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn page_field(code: &str) -> bool {
+    let mut words = code.split_ascii_whitespace();
+    let Some(field) = words.next() else {
+        return false;
+    };
+    if !["PAGE", "NUMPAGES", "SECTIONPAGES"]
+        .iter()
+        .any(|name| field.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    while let Some(switch) = words.next() {
+        let Some(format) = words.next() else {
+            return false;
+        };
+        if switch != r"\*" || !format.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn passive_story(doc: &XmlDocument<'_>) -> bool {
+    let mut instruction = String::new();
+    let mut in_field = false;
+    let mut separated = false;
+    for node in doc.descendants().filter(Node::is_element) {
+        if node.tag_name().namespace() != Some(WML_NS) {
+            return false;
+        }
+        match node.tag_name().name() {
+            "fldSimple"
+                if !in_field && node.attribute((WML_NS, "instr")).is_some_and(page_field) => {}
+            "fldChar" => match node.attribute((WML_NS, "fldCharType")) {
+                Some("begin") if !in_field => {
+                    in_field = true;
+                    separated = false;
+                    instruction.clear();
+                }
+                Some("separate") if in_field && !separated => separated = true,
+                Some("end") if in_field && page_field(&instruction) => in_field = false,
+                _ => return false,
+            },
+            "instrText" => {
+                if !in_field || separated {
+                    return false;
+                }
+                for text in node
+                    .children()
+                    .filter(Node::is_text)
+                    .filter_map(|n| n.text())
+                {
+                    if instruction.len() + text.len() > crate::toc::MAX_INSTRUCTION_BYTES {
+                        return false;
+                    }
+                    instruction.push_str(text);
+                }
+            }
+            "hdr" | "ftr" | "p" | "pPr" | "pStyle" | "jc" | "ind" | "spacing" | "tabs" | "tab"
+            | "keepNext" | "keepLines" | "widowControl" | "r" | "rPr" | "rStyle" | "rFonts"
+            | "b" | "i" | "u" | "strike" | "color" | "highlight" | "sz" | "szCs" | "lang"
+            | "noProof" | "proofErr" | "t" | "br" | "cr" | "sdt" | "sdtPr" | "sdtEndPr"
+            | "sdtContent" | "id" | "docPartObj" | "docPartGallery" | "docPartUnique" => {}
+            _ => return false,
+        }
+    }
+    !in_field
 }
 
 fn image_part(name: &str) -> bool {
@@ -328,21 +443,27 @@ pub(crate) fn checked_archive<'a>(
     Ok((archive, names))
 }
 
-/// Only the mixed-body editor opts in to internal raster image relationships.
+/// TOC edits preserve validated headers and footers. Only the mixed-body
+/// editor opts in to internal raster image relationships.
 pub(crate) fn inspect(
     bytes: &[u8],
     limits: &Limits,
     mode: InspectionMode<'_>,
 ) -> Result<PackageInspection, OpenError> {
-    let read_styles = matches!(mode, InspectionMode::Toc);
+    let toc = matches!(mode, InspectionMode::Toc);
     let images = match mode {
         InspectionMode::Flow(images) => Some(images),
         _ => None,
     };
     let (mut archive, names) = checked_archive(bytes, limits)?;
     let mut reasons = Vec::new();
+    let mut stories = Vec::new();
     for name in archive.file_names() {
         let name = name.map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
+        if toc && header_footer_part(&name) {
+            stories.push(name.into_owned());
+            continue;
+        }
         if images.is_some() && (name == "word/media/" || image_part(&name)) {
             continue;
         }
@@ -351,8 +472,7 @@ pub(crate) fn inspect(
         }
     }
 
-    // Every part read draws from one shared actual-bytes budget, and each
-    // metadata buffer is dropped as soon as its XML has been inspected.
+    // Every part read draws from one shared actual-bytes budget.
     let mut budget = DecompressionBudget::new(limits.max_total_uncompressed_bytes);
     {
         let content_types = budget
@@ -379,28 +499,55 @@ pub(crate) fn inspect(
         )?;
     }
 
-    if let Some(document_rels) = budget.read_part(&mut archive, DOCUMENT_RELS_PART, usize::MAX)? {
+    let document_rels = budget.read_part(&mut archive, DOCUMENT_RELS_PART, usize::MAX)?;
+    if let Some(rels) = document_rels.as_deref() {
+        let toc_types =
+            (!stories.is_empty()).then(|| [DOCUMENT_REL_TYPES, HEADER_FOOTER_RELS].concat());
         inspect_relationships(
             DOCUMENT_RELS_PART,
-            part_text(DOCUMENT_RELS_PART, &document_rels)?,
+            part_text(DOCUMENT_RELS_PART, rels)?,
             &names,
-            DOCUMENT_REL_TYPES,
+            toc_types.as_deref().unwrap_or(DOCUMENT_REL_TYPES),
             &mut reasons,
             images,
         )?;
     }
+    let story_rels = document_rels.filter(|_| !stories.is_empty());
 
-    if let Some(settings) = budget.read_part(&mut archive, SETTINGS_PART, usize::MAX)? {
-        let doc = parse_xml(SETTINGS_PART, part_text(SETTINGS_PART, &settings)?)?;
+    let settings = budget.read_part(&mut archive, SETTINGS_PART, usize::MAX)?;
+    if let Some(data) = settings.as_deref() {
+        let doc = parse_xml(SETTINGS_PART, part_text(SETTINGS_PART, data)?)?;
         inspect_settings(&doc, &mut reasons)?;
     }
+    let story_settings = settings.filter(|_| !stories.is_empty());
 
-    let document_xml = if reasons.is_empty() {
+    let mut document_xml = if reasons.is_empty() {
         budget.read_part(&mut archive, DOCUMENT_PART, limits.max_document_xml_bytes)?
     } else {
         None
     };
-    let styles_xml = if read_styles && reasons.is_empty() {
+    if let Some(xml) = document_xml.as_deref().filter(|_| !stories.is_empty()) {
+        let mut parts = Vec::with_capacity(stories.len());
+        for name in stories {
+            let data = budget
+                .read_part(&mut archive, &name, limits.max_document_xml_bytes)?
+                .ok_or_else(|| OpenError::MissingPart(name.clone()))?;
+            parts.push((name, data));
+        }
+        if !valid_toc_stories(
+            xml,
+            story_settings.as_deref(),
+            story_rels.as_deref(),
+            &parts,
+        )? {
+            push_reason(
+                &mut reasons,
+                ReadOnlyReason::UnsupportedStructure("invalid or unsupported header/footer".into()),
+            );
+            document_xml = None;
+        }
+    }
+    let styles_xml = if toc && reasons.is_empty() {
         budget.read_part(
             &mut archive,
             "word/styles.xml",
@@ -584,6 +731,15 @@ fn inspect_relationships(
             );
             continue;
         };
+        if rels_part == PACKAGE_RELS_PART && header_footer_part(&resolved) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedRelationship(format!(
+                    "{rels_part}: {rel_type} -> {target}"
+                )),
+            );
+            continue;
+        }
         if image {
             if let Some(set) = &mut images {
                 if !image_part(&resolved) || set.len() >= crate::flow::MAX_IMAGES {
@@ -735,7 +891,8 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
-    use super::{resolve_relationship_target, DecompressionBudget, OpenError};
+    use super::*;
+    use crate::toc::{Engine, Error};
 
     #[test]
     fn relationship_targets_use_the_source_directory() {
@@ -767,6 +924,133 @@ mod tests {
             writer.finish().expect("finish zip");
         }
         cursor.into_inner()
+    }
+
+    const SECTION: &str = "<w:sectPr><w:headerReference w:type='default' r:id='h'/>\
+        <w:footerReference w:type='default' r:id='f'/></w:sectPr>";
+    const PAGE: &str = "<w:p><w:r><w:fldChar w:fldCharType='begin'/></w:r>\
+        <w:r><w:instrText> PAGE </w:instrText></w:r>\
+        <w:r><w:fldChar w:fldCharType='separate'/></w:r><w:r><w:t>1</w:t></w:r>\
+        <w:r><w:fldChar w:fldCharType='end'/></w:r></w:p>";
+    const FOOTER_LINK: &str = "Id='f' Target='footer1.xml'";
+
+    fn toc_package(footer_link: &str, footer: &str) -> Vec<u8> {
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let types = format!(
+            "<Types xmlns='{CONTENT_TYPES_NS}'>
+                <Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/>
+                <Override PartName='/{DOCUMENT_PART}' ContentType='{NORMAL_DOCUMENT_TYPE}'/>
+                <Override PartName='/word/header12.xml' ContentType='{mime}.header+xml'/>
+                <Override PartName='/word/footer1.xml' ContentType='{mime}.footer+xml'/>
+            </Types>"
+        );
+        let root = format!(
+            "<Relationships xmlns='{PACKAGE_RELS_NS}'>
+                <Relationship Id='main' Type='{OFFICE_DOCUMENT_REL}' Target='{DOCUMENT_PART}'/>
+            </Relationships>"
+        );
+        let links = format!(
+            "<Relationships xmlns='{PACKAGE_RELS_NS}'>
+                <Relationship Type='{rel}/header' Id='h' Target='/word/header12.xml' TargetMode='Internal'/>
+                <Relationship Type='{rel}/footer' {footer_link}/>
+            </Relationships>"
+        );
+        let document = format!(
+            "<w:document xmlns:w='{WML_NS}' xmlns:r='{rel}'><w:body>
+                <w:p><w:r><w:fldChar w:fldCharType='begin'/></w:r>
+                    <w:r><w:instrText> TOC </w:instrText></w:r>
+                    <w:r><w:fldChar w:fldCharType='separate'/></w:r>
+                    <w:r><w:t>Stale</w:t></w:r><w:r><w:fldChar w:fldCharType='end'/></w:r></w:p>
+                <w:p><w:pPr><w:pStyle w:val='Heading1'/></w:pPr><w:r><w:t>Chapter</w:t></w:r></w:p>
+                {SECTION}</w:body></w:document>"
+        );
+        let header = format!("<w:hdr xmlns:w='{WML_NS}'><w:p/></w:hdr>");
+        let footer = format!("<w:ftr xmlns:w='{WML_NS}'>{footer}</w:ftr>");
+        archive(&[
+            (CONTENT_TYPES_PART, types.as_bytes()),
+            (PACKAGE_RELS_PART, root.as_bytes()),
+            (DOCUMENT_RELS_PART, links.as_bytes()),
+            (DOCUMENT_PART, document.as_bytes()),
+            ("word/header12.xml", header.as_bytes()),
+            ("word/footer1.xml", footer.as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn toc_refresh_preserves_section_links_and_page_field() -> Result<(), Error> {
+        let input = toc_package(FOOTER_LINK, PAGE);
+        let engine = Engine::default();
+        let result = engine.refresh(&input)?;
+        assert_eq!(result.report.fields[0].entries[0].text, "Chapter");
+        assert_eq!(engine.inspect(&result.docx)?, result.report);
+        let read = |bytes: &[u8], name: &str| {
+            let mut zip = ZipArchive::new(Cursor::new(bytes)).expect("valid package");
+            let mut text = String::new();
+            zip.by_name(name)
+                .expect("part")
+                .read_to_string(&mut text)
+                .expect("XML");
+            text
+        };
+        for name in [DOCUMENT_RELS_PART, "word/header12.xml", "word/footer1.xml"] {
+            assert_eq!(read(&input, name), read(&result.docx, name));
+        }
+        let saved = read(&result.docx, DOCUMENT_PART);
+        assert!(saved.contains(SECTION));
+        assert!(!saved.contains("Stale"));
+
+        let mut images = BTreeSet::new();
+        for mode in [InspectionMode::Body, InspectionMode::Flow(&mut images)] {
+            let checked = inspect(&input, &Limits::default(), mode).map_err(Error::Open)?;
+            assert!(checked.document_xml.is_none());
+            assert!(checked
+                .reasons
+                .iter()
+                .any(|r| matches!(r, ReadOnlyReason::UnsupportedPart(_))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn toc_accepts_simple_and_split_page_counters() -> Result<(), Error> {
+        let split = PAGE.replace(
+            "PAGE",
+            r"PA</w:instrText></w:r><w:r><w:instrText>GE \* MERGEFORMAT",
+        );
+        let simple = "<w:p><w:fldSimple w:instr=' NUMPAGES '/></w:p>";
+        Engine::default().refresh(&toc_package(FOOTER_LINK, &format!("{split}{simple}")))?;
+        Ok(())
+    }
+
+    #[test]
+    fn toc_rejects_invalid_footer_bindings_and_non_page_fields() {
+        for link in [
+            "Id='f' Target='footer1.xml' TargetMode='External'",
+            "Id='f' Target='../word/footer1.xml'",
+            "Id='f' Target='header12.xml'",
+            "Id='f' Target='footer2.xml'",
+            "Id='h' Target='footer1.xml'",
+            "Id='other' Target='footer1.xml'",
+        ] {
+            assert!(matches!(
+                Engine::default().refresh(&toc_package(link, PAGE)),
+                Err(Error::ReadOnly(_))
+            ));
+        }
+        for field in [
+            PAGE.replace("PAGE", "INCLUDETEXT"),
+            PAGE.replace(
+                "PAGE",
+                "PAGE</w:instrText></w:r><w:r><w:instrText>REF target",
+            ),
+            "<w:p><w:fldSimple w:instr='LINK'/></w:p>".to_owned(),
+        ] {
+            assert!(matches!(
+                Engine::default().refresh(&toc_package(FOOTER_LINK, &field)),
+                Err(Error::ReadOnly(_))
+            ));
+        }
     }
 
     #[test]

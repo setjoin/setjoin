@@ -49,7 +49,8 @@ pub enum RunFormat {
     /// Create an unstyled run with no `w:rPr`.
     #[default]
     Plain,
-    /// Copy the raw `w:rPr` of the paragraph's original run at this index.
+    /// Copy the raw `w:rPr` of the paragraph's original run at this index
+    /// together with its run-local namespace declarations.
     ///
     /// Indices refer to the runs as they were before the edit, and preserve
     /// every raw property, including ones [`RunStyle`] does not expose. A new
@@ -194,17 +195,9 @@ impl Run {
     ) -> Result<Self, EditError> {
         let items = parse_edit_text(&draft.text)?;
         let qname = qualified(w_prefix, "r");
-        let open_tag = format!("<{qname}>");
-        match &draft.format {
-            RunFormat::Plain => Ok(Self {
-                open_tag,
-                qname,
-                rpr_raw: None,
-                items,
-                style: RunStyle::default(),
-                raw: String::new(),
-                dirty: true,
-            }),
+        let mut open_tag = format!("<{qname}");
+        let (rpr_raw, style) = match &draft.format {
+            RunFormat::Plain => (None, RunStyle::default()),
             RunFormat::Keep(index) => {
                 let Some(original) = originals.get(*index) else {
                     return Err(EditError::KeepRunOutOfRange {
@@ -213,29 +206,48 @@ impl Run {
                         count: originals.len(),
                     });
                 };
-                Ok(Self {
-                    open_tag,
-                    qname,
-                    rpr_raw: original.rpr_raw.clone(),
-                    items,
-                    style: original.style.clone(),
-                    raw: String::new(),
-                    dirty: true,
-                })
+                if original.rpr_raw.is_some() {
+                    original.push_namespace_declarations(&mut open_tag)?;
+                }
+                (original.rpr_raw.clone(), original.style.clone())
             }
-            RunFormat::Styled(style) => {
-                let rpr_raw = render_run_style(w_prefix, style)?;
-                Ok(Self {
-                    open_tag,
-                    qname,
-                    rpr_raw: Some(rpr_raw),
-                    items,
-                    style: style.clone(),
-                    raw: String::new(),
-                    dirty: true,
-                })
+            RunFormat::Styled(style) => (Some(render_run_style(w_prefix, style)?), style.clone()),
+        };
+        open_tag.push('>');
+        Ok(Self {
+            open_tag,
+            qname,
+            rpr_raw,
+            items,
+            style,
+            raw: String::new(),
+            dirty: true,
+        })
+    }
+
+    /// The copied properties inherit the same paragraph bindings, but may
+    /// also depend on declarations on this run. Skip unrelated attributes
+    /// such as w:rsidR, consuming whole quoted values in the validated tag.
+    fn push_namespace_declarations(&self, out: &mut String) -> Result<(), EditError> {
+        let invalid = || EditError::InvalidRunStyle { field: "xmlns" };
+        let mut attrs = self
+            .open_tag
+            .get(1 + self.qname.len()..)
+            .ok_or_else(invalid)?;
+        while let Some((name, value)) = attrs.split_once('=') {
+            let mut chars = value.trim_start().chars();
+            let quote = chars
+                .next()
+                .filter(|c| matches!(c, '\'' | '"'))
+                .ok_or_else(invalid)?;
+            let (_, rest) = chars.as_str().split_once(quote).ok_or_else(invalid)?;
+            let name = name.trim();
+            if name == "xmlns" || name.starts_with("xmlns:") {
+                out.push_str(&attrs[..attrs.len() - rest.len()]);
             }
+            attrs = rest;
         }
+        Ok(())
     }
 
     pub(crate) fn render(&self, w_prefix: &str) -> String {
@@ -793,4 +805,67 @@ pub(crate) fn opening_tag(raw: &str) -> Option<(String, String)> {
 /// Small helper used by the parser for structurally impossible short slices.
 pub(crate) fn invalid_document(detail: impl Into<String>) -> OpenError {
     OpenError::InvalidDocument(detail.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    use crate::package::{
+        CONTENT_TYPES_NS, CONTENT_TYPES_PART, DOCUMENT_PART, NORMAL_DOCUMENT_TYPE,
+        OFFICE_DOCUMENT_REL, PACKAGE_RELS_NS, PACKAGE_RELS_PART, WML_NS,
+    };
+    use crate::{Document, RunDraft};
+
+    #[test]
+    fn keep_roundtrips_run_local_namespaces() -> Result<(), Box<dyn std::error::Error>> {
+        let properties = "<w:rPr><x:b/></w:rPr>";
+        let xml = format!(
+            r#"<w:document xmlns:w="{WML_NS}"><w:body><w:p>
+                <w:r w:rsidR="00AA0001" xmlns:x="{WML_NS}">{properties}<w:t>old</w:t></w:r>
+                <w:r w:hint="> xmlns:x='urn:other'" xmlns = '{WML_NS}' xmlns:x = "{WML_NS}">
+                    <w:rPr><i x:val="1"/></w:rPr><w:t>second</w:t>
+                </w:r>
+            </w:p></w:body></w:document>"#
+        );
+        let types = format!(
+            r#"<Types xmlns="{CONTENT_TYPES_NS}">
+                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                <Override PartName="/{DOCUMENT_PART}" ContentType="{NORMAL_DOCUMENT_TYPE}"/>
+            </Types>"#
+        );
+        let rels = format!(
+            r#"<Relationships xmlns="{PACKAGE_RELS_NS}">
+                <Relationship Id="rId1" Type="{OFFICE_DOCUMENT_REL}" Target="{DOCUMENT_PART}"/>
+            </Relationships>"#
+        );
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, part) in [
+            (CONTENT_TYPES_PART, types),
+            (PACKAGE_RELS_PART, rels),
+            (DOCUMENT_PART, xml),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(part.as_bytes())?;
+        }
+        let mut doc = Document::open(&zip.finish()?.into_inner())?;
+        doc.set_paragraph_runs(0, &[RunDraft::keep("new", 0), RunDraft::keep("next", 1)])?;
+        doc.insert_run(0, 2, &RunDraft::keep("copy", 0))?;
+        let reopened = Document::open(&doc.save()?)?;
+        let runs = reopened.paragraphs().expect("editable copy")[0].runs();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].text(), "new");
+        assert_eq!(runs[2].text(), "copy");
+        for run in [&runs[0], &runs[2]] {
+            assert!(run.style().bold);
+            assert_eq!(run.rpr_raw.as_deref(), Some(properties));
+            assert!(!run.open_tag.contains("rsidR"));
+        }
+        assert!(runs[1].style().italic);
+        assert!(!runs[1].open_tag.contains("hint"));
+        Ok(())
+    }
 }
