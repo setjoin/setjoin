@@ -185,11 +185,10 @@ fn defaults_and_unknown_extensions() {
         assert!(tr.is_unknown());
         assert_eq!(tr.to_xml().expect("preserved"), xml);
     }
-    let alt = SlideTransition::new(TransitionEffect::Texture(TextureEffect::Crush))
-        .to_alternate_content_xml()
-        .expect("alt");
+    let crush = SlideTransition::new(TransitionEffect::Texture(TextureEffect::Crush));
+    let alt = crush.to_alternate_content_xml().expect("alt");
+    assert_eq!(parse(&alt.replace("p:fade", "p:circle")), crush);
     for xml in [
-        alt.replace("p:fade", "p:circle"),
         alt.replace(P15_NS, "urn:other"),
         alt.replace("Requires=\"p15\"", "Requires=\"p14\""),
         alt.replace(P15_NS, "urn:other").replace(
@@ -197,7 +196,9 @@ fn defaults_and_unknown_extensions() {
             &format!("<p15:prstTrans xmlns:p15=\"{P15_NS}\""),
         ),
     ] {
-        assert!(parse(&xml).is_unknown());
+        let unknown = parse(&xml);
+        assert!(unknown.is_unknown());
+        assert_eq!(unknown.to_xml().expect("verbatim"), xml);
     }
 }
 
@@ -324,10 +325,10 @@ fn opaque_pages_keep_exact_endpoint_pixels_and_never_reuse_output() {
 
 #[test]
 fn preset_namespaces_duration_and_unknown_options() {
-    for (name, effect) in [
-        ("fracture", TextureEffect::Fracture),
-        ("crush", TextureEffect::Crush),
-        ("curtains", TextureEffect::Curtains),
+    for (name, effect, preset) in [
+        ("fracture", TextureEffect::Fracture, PaperPreset::Fracture),
+        ("crush", TextureEffect::Crush, PaperPreset::Crush),
+        ("curtains", TextureEffect::Curtains, PaperPreset::Curtains),
     ] {
         let tr = SlideTransition::new(TransitionEffect::Texture(effect));
         let direct = tr.to_xml().expect("direct preset");
@@ -335,10 +336,7 @@ fn preset_namespaces_duration_and_unknown_options() {
         assert!(direct.contains(&format!("<p15:prstTrans prst=\"{name}\"/>")));
         assert!(!direct.contains("p14:"));
         assert_eq!(parse(&direct), tr);
-        assert_eq!(
-            parse(&direct.replace("/>", " invX=\"0\" invY=\"false\"/>")),
-            tr
-        );
+        assert_eq!(parse(&direct.replace("/>", " invX=\"0\"/>")), tr);
         let timed = tr.with_duration_ms(850);
         let wrapped = timed.to_alternate_content_xml().expect("timed choice");
         assert!(wrapped.contains(&format!(
@@ -348,7 +346,9 @@ fn preset_namespaces_duration_and_unknown_options() {
         assert!(wrapped.contains("p14:dur=\"850\""));
         assert_eq!(parse(&wrapped), timed);
         // These are supported by the spatial renderer, never as D07 masks.
+        let explicit_axes = format!("prst=\"{name}\" invX=\"0\" invY=\"false\"");
         for (attrs, preset, inv_x, inv_y) in [
+            (explicit_axes.as_str(), preset, false, false),
             ("prst=\"origami\"", PaperPreset::Origami, false, false),
             ("prst=\"crush\" invX=\"1\"", PaperPreset::Crush, true, false),
             ("prst=\"crush\" invY=\"1\"", PaperPreset::Crush, false, true),
