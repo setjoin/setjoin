@@ -81,3 +81,5 @@ mod wave5b_auth_identity;
 mod webauthn_faults;
 #[path = "exchange_revocation_e2e.rs"]
 mod exchange_revocation_e2e;
+#[path = "ex13_04_live_revocation_pg_e2e.rs"]
+mod ex13_04_live_revocation_pg_e2e;

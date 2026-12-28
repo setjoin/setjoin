@@ -283,3 +283,11 @@ mod in_process_boot;
 mod ex13_03_ews_gateway_pg_e2e;
 #[path = "exchange_wiring_e2e.rs"]
 mod exchange_wiring_e2e;
+#[path = "ex13_01_prod_backend_pg_e2e.rs"]
+mod ex13_01_prod_backend_pg_e2e;
+#[path = "ex13_02_dispatch_startup_pg_e2e.rs"]
+mod ex13_02_dispatch_startup_pg_e2e;
+#[path = "ex13_10_nspi_oab_pg_e2e.rs"]
+mod ex13_10_nspi_oab_pg_e2e;
+#[path = "ex13_12_13_eas_sync_push_pg_e2e.rs"]
+mod ex13_12_13_eas_sync_push_pg_e2e;
