@@ -109,7 +109,9 @@ export function confirmedRestore(history: History, selected: Selection, input: s
 	return { id: fresh.fileId, versionId: fresh.versionId, baseVersionId: fresh.baseVersionId };
 }
 
-export function restoreOutcome(history: History, selected: Selection, result: Schema['Drive.PutVersionResult']) {
+export function restoreOutcome(
+	history: History, selected: Selection, result: Schema['Drive.PutVersionResult']
+): 'uncertain' | 'conflictReplay' | 'conflict' | 'replayed' | 'restored' {
 	if (!result || history.file.nodeId !== selected.fileId || history.file.spaceId !== selected.spaceId ||
 		typeof result.conflict !== 'boolean' || (result.replayed !== undefined && typeof result.replayed !== 'boolean') ||
 		!positive(result.headVersionId) || result.versionId === selected.versionId ||
