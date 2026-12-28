@@ -4,9 +4,9 @@
 //! other critical extensions and current revocation evidence.
 //!
 //! Require explicit leaf BasicConstraints, one exact EKU and critical KeyUsage.
-//! Signing requires digitalSignature. S/MIME and document signing also permit
-//! contentCommitment. RSA server authentication also permits keyEncipherment.
-//! S/MIME encryption requires RSA keyEncipherment or EC keyAgreement alone.
+//! Signing requires digitalSignature. S/MIME signing also permits contentCommitment
+//! and RSA server authentication also permits keyEncipherment. S/MIME encryption
+//! requires RSA keyEncipherment or EC keyAgreement alone.
 //!
 //! Provision one guard per issuance, rotating the generation even on key reuse.
 //! Serialize checks and trusted observations on it and restore durable terminal
@@ -101,7 +101,6 @@ pub enum Purpose {
     ClientAuth,
     OcspSigning,
     CodeSigning,
-    DocumentSigning,
 }
 
 impl Purpose {
@@ -112,7 +111,6 @@ impl Purpose {
             Self::CodeSigning => &oid!(raw 1.3.6.1.5.5.7.3.3),
             Self::SmimeSigning | Self::SmimeEncryption => &oid!(raw 1.3.6.1.5.5.7.3.4),
             Self::OcspSigning => &oid!(raw 1.3.6.1.5.5.7.3.9),
-            Self::DocumentSigning => &oid!(raw 1.3.6.1.5.5.7.3.36), // RFC 9336
         }
     }
 }
@@ -289,13 +287,10 @@ pub(crate) fn check_extensions(
     // unknown bits or trailing octets may accompany an allowed operation.
     let allowed = match (bits.raw_bytes(), bits.unused_bits()) {
         ([0x80], 7) => signing_key && purpose != Purpose::SmimeEncryption, // digitalSignature
-        // digitalSignature with contentCommitment
-        ([0xc0], 6) => {
-            signing_key && matches!(purpose, Purpose::SmimeSigning | Purpose::DocumentSigning)
-        }
-        ([0xa0], 5) => rsa && purpose == Purpose::ServerAuth, // + keyEncipherment
-        ([0x20], 5) => rsa && purpose == Purpose::SmimeEncryption, // keyEncipherment
-        ([0x08], 3) => ec && purpose == Purpose::SmimeEncryption, // keyAgreement
+        ([0xc0], 6) => signing_key && purpose == Purpose::SmimeSigning,    // + contentCommitment
+        ([0xa0], 5) => rsa && purpose == Purpose::ServerAuth,              // + keyEncipherment
+        ([0x20], 5) => rsa && purpose == Purpose::SmimeEncryption,         // keyEncipherment
+        ([0x08], 3) => ec && purpose == Purpose::SmimeEncryption,          // keyAgreement
         _ => false,
     };
     if !allowed {
@@ -341,7 +336,7 @@ fn check_eku(value: &[u8], purpose: Purpose, policy: Policy) -> Result<(), Denia
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::{Denial::*, Purpose::*, *};
     use der::{asn1::UintRef, Encode, TagNumber};
 
@@ -417,7 +412,7 @@ pub(crate) mod tests {
         seq(&[&tbs, &signature, b"\x03\x02\x00\x01"])
     }
 
-    pub(crate) fn cert(ku: &[u8], purposes: &[&str]) -> Vec<u8> {
+    fn cert(ku: &[u8], purposes: &[&str]) -> Vec<u8> {
         leaf(&[
             &ext("2.5.29.19", true, BASIC),
             &ext("2.5.29.15", true, ku),
@@ -461,7 +456,6 @@ pub(crate) mod tests {
             (ClientAuth, CLIENT),
             (OcspSigning, OCSP),
             (CodeSigning, CODE),
-            (DocumentSigning, "1.3.6.1.5.5.7.3.36"),
         ];
         for (role, oid) in roles {
             let der = cert(SIGN, &[oid]);

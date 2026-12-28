@@ -16,7 +16,15 @@ use crate::{
     ocsp_staple_freshness_guard as ocsp, x509_eku_purpose_pin_guard as leaf,
     x509_key_len_rsa_floor_guard as key,
 };
+use der::{
+    asn1::{AnyRef, ObjectIdentifier},
+    Decode, Reader, SliceReader, Tag, Tagged,
+};
 use sha2::{Digest, Sha256};
+use x509_parser::{
+    asn1_rs::oid, certificate::X509Certificate, extensions::ParsedExtension, oid_registry as ids,
+    x509::X509Version,
+};
 
 pub use crate::ocsp_staple_freshness_guard::Status;
 
@@ -125,12 +133,67 @@ fn check_leaf(purpose: Purpose, leaf_der: &[u8], now: i64) -> Result<(), Denial>
     }
     key::check_spki(cert.public_key().raw, key::Policy::STRICT)
         .map_err(|_| Denial::Certificate(path::Denial::WeakOrUnsupportedKey))?;
-    let operation = match purpose {
-        Purpose::SmimeSigning => leaf::Purpose::SmimeSigning,
-        Purpose::SmimeEncryption => leaf::Purpose::SmimeEncryption,
-        Purpose::PdfSetOuterEnvelopeSigning => leaf::Purpose::DocumentSigning,
-    };
-    leaf::check_extensions(&cert, operation, leaf::Policy { max_ekus: 1 }).map_err(Denial::Usage)
+    let policy = leaf::Policy { max_ekus: 1 };
+    match purpose {
+        Purpose::SmimeSigning => leaf::check_extensions(&cert, leaf::Purpose::SmimeSigning, policy),
+        Purpose::SmimeEncryption => {
+            leaf::check_extensions(&cert, leaf::Purpose::SmimeEncryption, policy)
+        }
+        Purpose::PdfSetOuterEnvelopeSigning => check_document_signing(&cert),
+    }
+    .map_err(Denial::Usage)
+}
+
+// The shared profile and strict SPKI checks above already require a valid
+// RSA or EC key. Keep the PDF-specific purpose local to this policy.
+fn check_document_signing(cert: &X509Certificate<'_>) -> Result<(), leaf::Denial> {
+    use leaf::Denial::*;
+    if cert.version() != X509Version::V3
+        || cert
+            .extensions()
+            .iter()
+            .any(|ext| match ext.parsed_extension() {
+                ParsedExtension::ParseError { .. } | ParsedExtension::Unparsed => true,
+                ParsedExtension::UnsupportedExtension { .. } => ext.critical,
+                _ => false,
+            })
+    {
+        return Err(InvalidCertificate);
+    }
+    // Canonical leaf BasicConstraints omits DEFAULT FALSE and pathLenConstraint.
+    cert.get_extension_unique(&ids::OID_X509_EXT_BASIC_CONSTRAINTS)
+        .map_err(|_| BasicConstraints)?
+        .filter(|ext| ext.value == b"\x30\x00")
+        .ok_or(BasicConstraints)?;
+    // Only digitalSignature or digitalSignature with contentCommitment,
+    // including the canonical DER BIT STRING length and unused-bit count.
+    cert.get_extension_unique(&ids::OID_X509_EXT_KEY_USAGE)
+        .map_err(|_| KeyUsage)?
+        .filter(|ext| {
+            ext.critical && matches!(ext.value, b"\x03\x02\x07\x80" | b"\x03\x02\x06\xc0")
+        })
+        .ok_or(KeyUsage)?;
+    let eku = cert
+        .get_extension_unique(&ids::OID_X509_EXT_EXTENDED_KEY_USAGE)
+        .map_err(|_| ExtendedKeyUsage)?
+        .ok_or(ExtendedKeyUsage)?;
+    // Read the original sequence so duplicate OIDs cannot collapse into one.
+    let sequence = AnyRef::from_der(eku.value).map_err(|_| ExtendedKeyUsage)?;
+    if sequence.tag() != Tag::Sequence {
+        return Err(ExtendedKeyUsage);
+    }
+    let mut reader = SliceReader::new(sequence.value()).map_err(|_| ExtendedKeyUsage)?;
+    let id = ObjectIdentifier::decode(&mut reader).map_err(|_| ExtendedKeyUsage)?;
+    if !reader.is_finished() {
+        return Err(TooManyEkus);
+    }
+    if id.as_bytes() == oid!(raw 2.5.29.37.0) {
+        return Err(AnyExtendedKeyUsage);
+    }
+    if id.as_bytes() != oid!(raw 1.3.6.1.5.5.7.3.36) {
+        return Err(PurposeMismatch);
+    }
+    Ok(())
 }
 
 impl Evidence {
@@ -165,15 +228,87 @@ impl Evidence {
 
 #[cfg(test)]
 mod tests {
-    use super::{leaf::tests::cert, Denial::*, Purpose::*, *};
+    use super::{Denial::*, Purpose::*, *};
+    use der::{
+        asn1::{BitStringRef, UintRef},
+        Encode, TagNumber,
+    };
+    use p256::pkcs8::EncodePublicKey;
 
     const EMAIL: &str = "1.3.6.1.5.5.7.3.4";
     const DOCUMENT: &str = "1.3.6.1.5.5.7.3.36";
     const SIGN: &[u8] = b"\x03\x02\x07\x80";
     const COMMIT: &[u8] = b"\x03\x02\x06\xc0";
     const ENCIPHER: &[u8] = b"\x03\x02\x05\x20";
+    const AGREEMENT: &[u8] = b"\x03\x02\x03\x08";
     const NOW: i64 = 1_577_836_800; // 2020-01-01 UTC
     const END: i64 = 1_893_456_000; // 2030-01-01 UTC
+
+    fn tagged(tag: Tag, value: &[u8]) -> Vec<u8> {
+        AnyRef::new(tag, value).unwrap().to_der().unwrap()
+    }
+
+    fn seq(fields: &[&[u8]]) -> Vec<u8> {
+        tagged(Tag::Sequence, &fields.concat())
+    }
+
+    fn id(value: &str) -> Vec<u8> {
+        ObjectIdentifier::new(value).unwrap().to_der().unwrap()
+    }
+
+    fn ext(oid: &str, critical: bool, value: &[u8]) -> Vec<u8> {
+        let flag: &[u8] = if critical { b"\x01\x01\xff" } else { &[] };
+        seq(&[&id(oid), flag, &tagged(Tag::OctetString, value)])
+    }
+
+    fn rsa_spki() -> Vec<u8> {
+        let modulus = UintRef::new(&[0xff; 256]).unwrap().to_der().unwrap();
+        let key = seq(&[&modulus, &65537u32.to_der().unwrap()]);
+        seq(&[
+            &seq(&[&id("1.2.840.113549.1.1.1"), b"\x05\x00"]),
+            &BitStringRef::from_bytes(&key).unwrap().to_der().unwrap(),
+        ])
+    }
+
+    // Synthetic v3 leaf with fixed dates and a placeholder issuer signature.
+    fn synthetic_leaf(spki: &[u8], serial: &[u8], extensions: &[&[u8]]) -> Vec<u8> {
+        let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
+        let name = seq(&[&tagged(Tag::Set, &seq(&[&id("2.5.4.3"), b"\x0c\x04test"]))]);
+        let tbs = seq(&[
+            b"\xa0\x03\x02\x01\x02",
+            &tagged(Tag::Integer, serial),
+            &signature,
+            &name,
+            &seq(&[b"\x17\x0d700101000000Z", b"\x17\x0d300101000000Z"]),
+            &name,
+            spki,
+            &tagged(
+                Tag::ContextSpecific {
+                    constructed: true,
+                    number: TagNumber(3),
+                },
+                &seq(extensions),
+            ),
+        ]);
+        seq(&[&tbs, &signature, b"\x03\x02\x00\x01"])
+    }
+
+    fn cert_with(spki: &[u8], serial: &[u8], ku: &[u8], purposes: &[&str]) -> Vec<u8> {
+        let oids: Vec<u8> = purposes.iter().flat_map(|s| id(s)).collect();
+        synthetic_leaf(
+            spki,
+            serial,
+            &[
+                &ext("2.5.29.19", true, b"\x30\x00"),
+                &ext("2.5.29.15", true, ku),
+                &ext("2.5.29.37", false, &tagged(Tag::Sequence, &oids)),
+            ],
+        )
+    }
+
+    fn cert(ku: &[u8], purposes: &[&str]) -> Vec<u8> {
+        cert_with(&rsa_spki(), &[1], ku, purposes)
+    }
 
     fn crl_at(der: &[u8], start: i64) -> Evidence {
         Evidence {
@@ -216,12 +351,79 @@ mod tests {
     }
 
     #[test]
+    fn smime_encryption_requires_key_agreement_for_ec_only() {
+        let ec = p256::SecretKey::from_slice(&[1; 32])
+            .unwrap()
+            .public_key()
+            .to_public_key_der()
+            .unwrap();
+        let der = cert_with(ec.as_bytes(), &[1], AGREEMENT, &[EMAIL]);
+        let crl = crl_at(&der, NOW);
+        assert_eq!(evaluate(SmimeEncryption, &der, &[crl], NOW), Ok(()));
+        assert_eq!(
+            evaluate(SmimeSigning, &der, &[crl], NOW),
+            Err(Usage(leaf::Denial::KeyUsage))
+        );
+        for invalid in [
+            cert_with(ec.as_bytes(), &[1], ENCIPHER, &[EMAIL]),
+            cert(AGREEMENT, &[EMAIL]),
+        ] {
+            assert_eq!(
+                evaluate(SmimeEncryption, &invalid, &[crl_at(&invalid, NOW)], NOW),
+                Err(Usage(leaf::Denial::KeyUsage))
+            );
+        }
+    }
+
+    #[test]
+    fn serial_must_be_nonzero_and_at_most_twenty_octets() {
+        let check = |serial: &[u8]| {
+            let der = cert_with(&rsa_spki(), serial, SIGN, &[EMAIL]);
+            assert_eq!(
+                crate::certificate::parse(&der).unwrap().raw_serial(),
+                serial
+            );
+            evaluate(SmimeSigning, &der, &[crl_at(&der, NOW)], NOW)
+        };
+        let invalid = Err(Certificate(path::Denial::InvalidCertificate));
+        assert_eq!(check(&[0]), invalid);
+        assert_eq!(check(&[1; 20]), Ok(()));
+        assert_eq!(check(&[1; 21]), invalid);
+    }
+
+    #[test]
+    fn document_signing_requires_explicit_leaf_constraints_critical_usage_and_eku() {
+        use leaf::Denial::{BasicConstraints, ExtendedKeyUsage, InvalidCertificate, KeyUsage};
+
+        let basic = ext("2.5.29.19", true, b"\x30\x00");
+        let ca = ext("2.5.29.19", true, b"\x30\x03\x01\x01\xff");
+        let signing = ext("2.5.29.15", true, SIGN);
+        let optional = ext("2.5.29.15", false, SIGN);
+        let document = ext("2.5.29.37", false, &seq(&[&id(DOCUMENT)]));
+        let unknown = ext("1.2.3.4", true, b"\x05\x00");
+        let reject = |extensions: &[&[u8]], denial| {
+            let der = synthetic_leaf(&rsa_spki(), &[1], extensions);
+            assert_eq!(
+                evaluate(PdfSetOuterEnvelopeSigning, &der, &[crl_at(&der, NOW)], NOW),
+                Err(Usage(denial))
+            );
+        };
+        reject(&[&signing, &document], BasicConstraints);
+        reject(&[&ca, &signing, &document], BasicConstraints);
+        reject(&[&basic, &document], KeyUsage);
+        reject(&[&basic, &optional, &document], KeyUsage);
+        reject(&[&basic, &signing], ExtendedKeyUsage);
+        reject(&[&basic, &signing, &document, &unknown], InvalidCertificate);
+    }
+
+    #[test]
     fn ambiguous_or_unrelated_purposes_and_excess_key_bits_are_rejected() {
         for ekus in [
             &[][..],
             &["2.5.29.37.0"],
             &["1.3.6.1.5.5.7.3.3"],
             &[EMAIL, EMAIL],
+            &[DOCUMENT, DOCUMENT],
             &[DOCUMENT, EMAIL],
         ] {
             let der = cert(SIGN, ekus);
@@ -234,11 +436,16 @@ mod tests {
             b"\x03\x02\x02\x84",
             b"\x03\x02\x06\x40",
         ] {
-            let der = cert(bits, &[EMAIL]);
-            assert_eq!(
-                evaluate(SmimeSigning, &der, &[crl_at(&der, NOW)], NOW),
-                Err(Usage(leaf::Denial::KeyUsage))
-            );
+            for (purpose, eku) in [
+                (SmimeSigning, EMAIL),
+                (PdfSetOuterEnvelopeSigning, DOCUMENT),
+            ] {
+                let der = cert(bits, &[eku]);
+                assert_eq!(
+                    evaluate(purpose, &der, &[crl_at(&der, NOW)], NOW),
+                    Err(Usage(leaf::Denial::KeyUsage))
+                );
+            }
         }
     }
 
