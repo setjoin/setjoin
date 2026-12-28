@@ -278,5 +278,8 @@ mod workers_standalone;
 
 #[path = "in_process_boot.rs"]
 mod in_process_boot;
+
+#[path = "ex13_03_ews_gateway_pg_e2e.rs"]
+mod ex13_03_ews_gateway_pg_e2e;
 #[path = "exchange_wiring_e2e.rs"]
 mod exchange_wiring_e2e;
