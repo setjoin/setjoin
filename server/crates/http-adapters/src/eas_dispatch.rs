@@ -789,7 +789,7 @@ impl Session<'_, '_> {
                 // Only the live session may supply send authority. Let the
                 // adapter process policy and pending wipes even without it.
                 request.extensions_mut().remove::<smart::SendGrant>();
-                if let Some(ref grant) = self.send_grant {
+                if let Some(grant) = self.send_grant.clone() {
                     request.extensions_mut().insert(grant);
                 }
                 let session = smart::Session {
