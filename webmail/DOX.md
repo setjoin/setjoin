@@ -4488,6 +4488,7 @@ Visual parity: check at 360/768/1024/1440px widths, light + dark theme, EN + 中
 
 ## 7. Child DOX Index
 
+- [`src/lib/api/erp/shared-types.ts`](src/lib/api/erp/shared-types.ts) provides the default-OFF ERP capability gate, validates company and tenant IDs against the canonical positive signed 64-bit decimal format used by `CompanyTx`, and builds the `X-Company-Id` header. It also redacts `ProblemDetails` to `status`, `code`, and `retryable`, clamps pagination limits and offsets, validates idempotency keys, and sanitizes export filenames.
 - [`src/lib/erp/`](src/lib/erp/) — default-OFF ERP Stage 0 preview models ([ARCH-049](../docs/adr/ARCH-049-single-db-native-erp-companytx-and-jurisdiction-packs.md), [Stage 0 models](#erp-custom-field-lifecycle-t09); zero Odoo/LGPL assets).
 - [Notes pages and sharing](#notes-sharing) covers the editor, page hierarchy and live access changes.
 - [PdfSet signature preview](src/lib/components/erp/pdfset-sign/DOX.md) covers company grants, signing order, PDF evidence and revocation.
