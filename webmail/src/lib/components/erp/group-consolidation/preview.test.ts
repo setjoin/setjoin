@@ -74,23 +74,23 @@ describe('validateConsolidationPreview', () => {
 	});
 
 	it('distinguishes empty, matched and unresolved balances without netting unrelated references', () => {
-		expect(check()).toMatchObject({ status: 'empty', rows: [], totalMinor: 0 });
+		expect(check()).toMatchObject({ status: 'empty', rows: [], totalMinor: BigInt(0) });
 		const second = { ...balance, reference: 'IC-102', creditorId: 'West', receivableMinor: 1, payableMinor: 1 };
 		expect(check(balance, second)).toMatchObject({
-			status: 'matched', totalMinor: 123457, reviewCount: 0,
+			status: 'matched', totalMinor: BigInt(123457), reviewCount: 0,
 			rows: [{ eliminationMinor: 123456 }, { eliminationMinor: 1 }]
 		});
 		const result = check(balance, { ...second, payableMinor: 0 },
 			{ ...second, reference: 'IC-103', receivableMinor: 0 });
 		expect(result).toMatchObject({
-			status: 'review', totalMinor: 123456, reviewCount: 2,
+			status: 'review', totalMinor: BigInt(123456), reviewCount: 2,
 			rows: [{ eliminationMinor: 123456 }, { eliminationMinor: null }, { eliminationMinor: null }]
 		});
 	});
 
-	it('rejects an unsafe total even if both individual amounts are safe', () => {
+	it('sums safe balances exactly beyond the safe integer range', () => {
 		const max = Number.MAX_SAFE_INTEGER;
 		expect(check(balance, { ...balance, reference: 'IC-102', receivableMinor: max, payableMinor: max }))
-			.toEqual({ status: 'unavailable' });
+			.toMatchObject({ status: 'matched', totalMinor: BigInt(max) + BigInt(balance.receivableMinor) });
 	});
 });

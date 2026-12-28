@@ -124,6 +124,20 @@ describe('GroupConsolidationPreview', () => {
 		expect(screen.getByRole('columnheader', { name: copy.de.elimination })).toBeVisible();
 	});
 
+	it('keeps both matches visible and announces the exact total above the safe integer limit', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		const large = { ...balance, receivableMinor: max, payableMinor: max };
+		const small = { ...balance, reference: 'IC-102', receivableMinor: 2, payableMinor: 2 };
+		render(GroupConsolidationPreview, {
+			props: { ...props, snapshot: { ...snapshot, balances: [large, small] } }
+		});
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(copy.en.matched);
+		expect(status).toHaveTextContent('EUR 90,071,992,547,409.93');
+		expect(screen.getByRole('row', { name: /IC-101/ })).toBeVisible();
+		expect(screen.getByRole('row', { name: /IC-102/ })).toBeVisible();
+	});
+
 	it.each([
 		['JPY', 1234, 'JPY 1,234'],
 		['KWD', 1234, 'KWD 1.234'],

@@ -39,7 +39,7 @@
 		const digits = money.resolvedOptions().maximumFractionDigits ?? 0;
 		const scale = BigInt(10) ** BigInt(digits);
 		// Dividing large minor-unit values as floats can lose the last cent.
-		function amount(minor: number): string {
+		function amount(minor: number | bigint): string {
 			const value = BigInt(minor);
 			const fraction = (value % scale).toString().padStart(digits, '0');
 			return money.formatToParts(value / scale)

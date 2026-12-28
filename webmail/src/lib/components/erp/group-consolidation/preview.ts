@@ -41,7 +41,7 @@ export type ConsolidationPreview =
 		currency: string;
 		rows: PreviewRow[];
 		reviewCount: number;
-		totalMinor: number;
+		totalMinor: bigint;
 	};
 
 function validId(value: string): boolean {
@@ -92,7 +92,7 @@ export function validateConsolidationPreview(
 	const references = new Set<string>();
 	const rows: PreviewRow[] = [];
 	let reviewCount = 0;
-	let totalMinor = 0;
+	let totalMinor = BigInt(0);
 	for (const balance of snapshot.balances) {
 		if (!balance || balance.tenantId !== scope.tenantId || balance.currency !== snapshot.currency) {
 			return { status: 'unavailable' };
@@ -109,8 +109,7 @@ export function validateConsolidationPreview(
 		// Preview exact matches once. Unequal balances remain open for review.
 		const eliminationMinor = receivableMinor === payableMinor ? receivableMinor : null;
 		if (eliminationMinor === null) reviewCount++;
-		else totalMinor += eliminationMinor;
-		if (!Number.isSafeInteger(totalMinor)) return { status: 'unavailable' };
+		else totalMinor += BigInt(eliminationMinor);
 		rows.push({ reference, creditorId, debtorId, receivableMinor, payableMinor, eliminationMinor });
 	}
 	return {
