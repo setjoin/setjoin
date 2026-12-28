@@ -389,15 +389,17 @@ async fn dispatch_ews(
     ctx: &RequestContext,
     id: &str,
 ) -> Result<Response<Body>, ExchangeDenial> {
-    Ok(EwsDispatchService { enabled: true }
-        .handle(
-            request,
-            Some(principal),
-            ctx,
-            id,
-            host.ews_backend().ok_or(Forbidden)?,
-        )
-        .await)
+    // Check Send at the EWS boundary so the gateway connection task does not
+    // have to resolve the entire nested database future through every route.
+    let service = EwsDispatchService { enabled: true };
+    let response: AuthFuture<'_, Response<Body>> = Box::pin(service.handle(
+        request,
+        Some(principal),
+        ctx,
+        id,
+        host.ews_backend().ok_or(Forbidden)?,
+    ));
+    Ok(response.await)
 }
 
 async fn dispatch_mapi(
