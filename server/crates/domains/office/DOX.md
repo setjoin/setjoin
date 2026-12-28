@@ -53,6 +53,16 @@ Occupied slots reject replacement. Deletion requires fresh delete permission,
 an authentic envelope and no active tag, Legal Hold or WORM. Drive owns
 durable enforcement. No route or storage write is enabled.
 
+## PdfSet scoped envelopes and redaction (#1532, #1533)
+
+[`pdfset_envelope_redaction_guard`](src/pdfset_envelope_redaction_guard.rs)
+checks a fresh member grant per operation. The tenant key authenticates mailbox,
+company and Drive version with a distinct document ID. Opening checks the exact
+signed bytes against the source SHA-256. A separate unsigned copy requires a
+complete server audit of one rewritten revision, matching burns, zero faux
+redactions and zero recoverable text. Surviving probes in the PDF, extracted
+text or decoded objects block approval. The guard performs no storage writes.
+
 ## [COM add-in comparison (I12 Stage A, #1125)](OFFICE.md#com-add-in-comparison-i12-stage-a-1125)
 
 ## [PdfSet sidecar (P01)](OFFICE.md#pdfset-sidecar-p01)
