@@ -10,6 +10,24 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 ## Function Index
 
+### Exchange proxy addresses V026
+
+The [proxy address family](mailbox_proxy_addresses.sql) shares the
+[V026 scope and lookup rules](../DOX.md#exchange-proxy-addresses-v026).
+Pass a decoded DN for IMCEAEX. The caller cannot supply a tenant ID.
+Every writer, including the owner, needs an active `users.create` assignment
+covering the mailbox domain without an object restriction.
+`mailbox_proxy_address_list` and `mailbox_proxy_address_resolve` are
+`SECURITY INVOKER` helpers available only to the bound personal mailbox owner.
+For shared and resource mailboxes, `setjoin_worker` queries
+`mailbox_proxy_addresses` directly.
+
+| Function | File | Purpose | Key parameters | Effects |
+| --- | --- | --- | --- | --- |
+| `mailbox_proxy_address_set` | mailbox_proxy_addresses.sql | Return the affected ID or NULL for an absent removal | mailbox, `upsert` or `remove`, scheme, value, optional primary and current DN flags | Preserve DN history on rotation, bump Identity state, audit and notify |
+| `mailbox_proxy_address_list` | mailbox_proxy_addresses.sql | List the owner's proxies in key order | mailbox | Read only |
+| `mailbox_proxy_address_resolve` | mailbox_proxy_addresses.sql | Resolve a typed key or bare LegacyExchangeDN to current primary SMTP | mailbox, lookup key | Read only |
+
 ### Exchange assessment V022
 
 V022 adds the unassessed `EXSE-CU1-ONPREM` cell. Only waivers carry an expiry,
