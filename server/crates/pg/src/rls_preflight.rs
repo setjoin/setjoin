@@ -1788,14 +1788,6 @@ async fn provision(
         }
     }
 
-    // Step 2b: owner-safe DB-local pass (carve-outs run LAST and always win).
-    tx.batch_execute(db_local_sql).await.map_err(|e| {
-        format!(
-            "role provisioning pass 2 failed: {}",
-            redact_dsn(&pg_error(e))
-        )
-    })?;
-
     if granted_transient_create {
         tx.batch_execute("REVOKE CREATE ON SCHEMA public FROM setjoin_worker")
             .await
@@ -1806,6 +1798,14 @@ async fn provision(
                 )
             })?;
     }
+
+    // Step 2b: owner-safe DB-local pass (carve-outs run LAST and always win).
+    tx.batch_execute(db_local_sql).await.map_err(|e| {
+        format!(
+            "role provisioning pass 2 failed: {}",
+            redact_dsn(&pg_error(e))
+        )
+    })?;
     if let Some((pid, database)) = locked {
         check_schema_session(&tx, pid, database).await?;
     }

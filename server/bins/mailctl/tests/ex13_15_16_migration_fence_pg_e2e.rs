@@ -541,8 +541,65 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
             .await;
             assert_eq!(row.get::<_, &str>(0), "completed");
         };
+        let save_head = async |scope: FenceScope, stored: &StoredFence| {
+            let epoch = stored.version.fence_epoch.to_string();
+            let authority = stored.checkpoint.authority_epoch.to_string();
+            let digest = stored.version.sha256.as_slice();
+            let empty_bytes: Option<Vec<u8>> = None;
+            let zero_seq: i64 = 0;
+            let row = one(
+                db,
+                "INSERT INTO public.ews_cutover_heads (
+                    run_id, tenant_id, mailbox_id, holder_id,
+                    fence_epoch, authority_epoch, version_sha256,
+                    signed_evidence, journal_sequence, journal_sha256
+                 ) VALUES ($1, $2, $3, $4, $5::numeric, $6::numeric, $7, $8, $9, $10)
+                 RETURNING run_id",
+                &[
+                    (&scope.run_id, Type::INT8),
+                    (&scope.tenant_id, Type::INT8),
+                    (&scope.mailbox_id, Type::INT8),
+                    (&scope.holder_id, Type::INT8),
+                    (&epoch, Type::TEXT),
+                    (&authority, Type::TEXT),
+                    (&digest, Type::BYTEA),
+                    (&empty_bytes, Type::BYTEA),
+                    (&zero_seq, Type::INT8),
+                    (&empty_bytes, Type::BYTEA),
+                ],
+            )
+            .await;
+            assert_eq!(row.get::<_, i64>(0), scope.run_id);
+        };
         assert!(lock_fenced_job(db, scope).await.is_none(), "pending job");
         patch(scope, "complete", json!({})).await;
+        db.batch("SAVEPOINT missing_ews_head")
+            .await
+            .expect("savepoint missing head");
+        let missing_err = db
+            .query(
+                "SELECT public.migration_orchestrate(id, 'progress', $3::text::jsonb)->>'status'
+                 FROM public.migration_jobs WHERE id=$1 AND target_mailbox_id=$2 AND user_id=$4",
+                &[
+                    (&scope.run_id, Type::INT8),
+                    (&scope.mailbox_id, Type::INT8),
+                    (&progress.to_string(), Type::TEXT),
+                    (&scope.holder_id, Type::INT8),
+                ],
+            )
+            .await
+            .expect_err("progress with ewsFenceV2 without protected head must fail closed");
+        assert!(
+            missing_err.to_string().contains("40001")
+                || missing_err
+                    .to_string()
+                    .contains("Missing or inconsistent protected EWS head"),
+            "unexpected missing-head error: {missing_err}"
+        );
+        db.batch("ROLLBACK TO SAVEPOINT missing_ews_head; RELEASE SAVEPOINT missing_ews_head")
+            .await
+            .expect("rollback missing head savepoint");
+        save_head(scope, &stored).await;
         patch(scope, "progress", progress).await;
         patch(scope, "progress", json!({"progress":{"copied": 1}})).await;
 
@@ -619,6 +676,7 @@ fn persisted_write_fence_survives_progress_merge_and_rejects_stale_or_altered_ev
             version: next.version().expect("successor frozen version"),
             properties,
         };
+        save_head(newer, &successor).await;
         patch(
             newer,
             "progress",
