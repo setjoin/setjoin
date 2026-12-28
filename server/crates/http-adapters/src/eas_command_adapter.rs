@@ -23,6 +23,7 @@ use setjoin_http_wire::{
     wbxml::{self, Document, Element, Node},
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -59,6 +60,8 @@ pub trait SyncStore: Send + Sync {
     fn checkpoint(&self) -> Option<SyncState>;
     /// Resolve every target and case-sensitive ClientId within this grant.
     /// Return an empty delta for key zero. Never use request IDs as grants.
+    /// For pre-rendered bodies apply the selected BodyType::transfer_limit
+    /// to each full rendition before returning its data and truncation flag.
     fn collection(
         &self,
         request: sync::SyncRequest<'_>,
@@ -842,16 +845,25 @@ fn send_mail<'a>(
     let [Node::Opaque(mime)] = mime.ok_or(BAD)?.children.as_slice() else {
         return Err(BAD);
     };
+    // Check the original size and physical folds before validating logical
+    // fields. The envelope stops at the blank line, so avoid copying the body.
+    let (mut headers, _) = crate::eas_smart_reply_adapter::send_mail_parts(mime)?;
+    let validation_mime = match &mut headers {
+        Cow::Borrowed(_) => *mime,
+        Cow::Owned(headers) => {
+            headers.push_str("\r\n\r\n");
+            headers.as_bytes()
+        }
+    };
     let mail = meeting::MailEnvelope {
         command: meeting::MailCommand::SendMail,
         client_id: text(&doc, client_id.ok_or(BAD)?)?,
         save_in_sent_items: save.is_some(),
         replace_mime: false,
         source: None,
-        mime,
+        mime: validation_mime,
     };
     let client_id = mail.validate().map_err(|_| BAD)?;
-    crate::eas_smart_reply_adapter::send_mail_parts(mail.mime)?;
     match execute(Command::SendMail {
         client_id,
         save_in_sent_items: mail.save_in_sent_items,
@@ -1671,6 +1683,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_mail_validates_logical_fields_and_submits_original_folds() -> TestResult {
+        let mut device = active()?;
+        let message = b"To: a@b,\r\n c@d\r\nSubject: =?UTF-8?B?5L2g?=\r\n\
+            \t=?UTF-8?B?5aW9?=\r\n\r\n\0\xff";
+        let reply = ON
+            .handle(
+                post("SendMail", mail("Fold1", message)?)?,
+                Some(session(&mut device)),
+                |command| {
+                    let Command::SendMail { mime, .. } = command else {
+                        return None;
+                    };
+                    assert_eq!(mime, message);
+                    Some(Reply::Sent)
+                },
+            )
+            .await;
+        assert!(body(reply, 200).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn malformed_and_oversize_requests_never_dispatch() -> TestResult {
         let mut device = active()?;
         let mut invalid = wbxml::decode(MEET).map_err(diagnostic)?;
@@ -1694,6 +1728,16 @@ mod tests {
             ("SendMail", mail("bad id", b"Subject: Mail\r\n\r\n")?, 400),
             ("SendMail", mail("id", b"Subject: Mail\n\n")?, 400),
             ("SendMail", mail("id", b"Subject: a\tb\r\n\r\n")?, 400),
+            (
+                "SendMail",
+                mail("id", b"Subject: a\r\n Bcc: a@b\r\n\r\n")?,
+                400,
+            ),
+            (
+                "SendMail",
+                mail("id", b"Subject: a\r\n b\r\nTo: a@b\r\n\r\n")?,
+                400,
+            ),
             ("SendMail", mail("id", b"Content-Type: a/b/c\r\n\r\n")?, 400),
             ("SendMail", MEET.to_vec(), 400),
         ] {

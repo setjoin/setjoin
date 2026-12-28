@@ -15,10 +15,12 @@ use setjoin_contracts::ids::{Generation, MailboxId};
 use setjoin_http_wire::{
     ews_batch_item_ops as items,
     ews_conversation::FolderId,
+    ews_create_item::ItemId,
     ews_delegate_ops as delegates,
-    ews_dispatch::{Operation, Route},
-    response,
+    ews_dispatch::{self as wire, GetItemResult, Operation, Route},
+    ews_soap, input, response,
 };
+use setjoin_identity::saml_acs::xml as bounded_xml;
 
 use crate::ews_batch_item_ops_adapter as batch;
 use crate::ews_delegate_ops_adapter as delegate;
@@ -50,8 +52,9 @@ pub trait EwsHost: Sync {
         principal: &MailboxPrincipal,
     ) -> impl Future<Output = Option<AuthorityKey>> + Send;
 
-    /// Validate read fields and signed cursors for this account. ResolveNames
-    /// must apply the caller's live tenant and address book visibility policy.
+    /// Validate read fields and signed cursors for this account. GetItem
+    /// batches arrive as ordered singleton reads under the same principal.
+    /// ResolveNames must apply the caller's live tenant and address book policy.
     fn read(
         &self,
         principal: &MailboxPrincipal,
@@ -218,6 +221,187 @@ impl EwsDispatchService {
 #[derive(Clone)]
 pub(super) struct NotificationStream(());
 
+const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
+const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
+
+// Keep the host's original envelope, including version headers and namespace
+// bindings. Only the direct ItemIds children of the admitted operation vary.
+fn get_item_ranges(body: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+    let doc = bounded_xml::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let ids = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((SOAP, "Body")))?
+        .first_element_child()?
+        .children()
+        .find(|n| n.has_tag_name((MESSAGES, "ItemIds")))?;
+    Some(
+        ids.children()
+            .filter(|n| n.is_element())
+            .map(|n| n.range())
+            .collect(),
+    )
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ItemRead {
+    Found(ItemId),
+    NotFound,
+    Stale,
+    AccessDenied,
+}
+
+// A singleton read must return exactly one status and, on success, the
+// requested ID. Never infer success from the submitted ID or from NoError alone.
+fn get_item_result(bytes: &[u8], requested: &ItemId) -> Option<ItemRead> {
+    ews_soap::validate_response(bytes, Operation::GetItem).ok()?;
+    let doc = bounded_xml::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+    let response = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((SOAP, "Body")))?
+        .first_element_child()?;
+    let messages = response.first_element_child()?;
+    let message = messages.first_element_child()?;
+    if !messages.has_tag_name((MESSAGES, "ResponseMessages"))
+        || messages.next_sibling_element().is_some()
+        || !message.has_tag_name((MESSAGES, "GetItemResponseMessage"))
+        || message.next_sibling_element().is_some()
+    {
+        return None;
+    }
+    let mut fields = message.children().filter(|n| n.is_element());
+    let mut code = fields.next()?;
+    if code.has_tag_name((MESSAGES, "MessageText")) && code.first_element_child().is_none() {
+        code = fields.next()?;
+    }
+    if !code.has_tag_name((MESSAGES, "ResponseCode")) || code.first_element_child().is_some() {
+        return None;
+    }
+    match (
+        message.attribute("ResponseClass")?,
+        code.text()?,
+        fields.next(),
+    ) {
+        ("Error", "ErrorItemNotFound", None) => Some(ItemRead::NotFound),
+        ("Error", "ErrorInvalidChangeKey", None) if requested.change_key.is_some() => {
+            Some(ItemRead::Stale)
+        }
+        ("Error", "ErrorAccessDenied", None) => Some(ItemRead::AccessDenied),
+        ("Success", "NoError", Some(items)) if fields.next().is_none() => {
+            let item = items.first_element_child()?;
+            let id = item.first_element_child()?;
+            if !items.has_tag_name((MESSAGES, "Items"))
+                || !(item.has_tag_name((TYPES, "Message")) || item.has_tag_name((TYPES, "Item")))
+                || item.next_sibling_element().is_some()
+                || !id.has_tag_name((TYPES, "ItemId"))
+                || id.next_sibling_element().is_some()
+                || id.first_child().is_some()
+                || id.attribute("Id")? != requested.id
+            {
+                return None;
+            }
+            let change_key = id.attribute("ChangeKey");
+            if change_key.is_some_and(|key| key.len() > 1024)
+                || (requested.change_key.is_some() && change_key != requested.change_key.as_deref())
+            {
+                return None;
+            }
+            Some(ItemRead::Found(ItemId {
+                id: requested.id.clone(),
+                change_key: change_key.map(str::to_owned),
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn encode_get_items(call: &wire::Dispatch<'_, '_>, reads: &[ItemRead]) -> Option<String> {
+    let results: Vec<_> = reads
+        .iter()
+        .map(|read| match read {
+            ItemRead::Found(id) => GetItemResult::Found(id),
+            ItemRead::NotFound | ItemRead::Stale => GetItemResult::NotFound,
+            ItemRead::AccessDenied => GetItemResult::AccessDenied,
+        })
+        .collect();
+    let mut xml = call
+        .encode_response(wire::Response::GetItem(&results))
+        .ok()?;
+    // The typed codec has no stale-key variant. Preserve the host's more
+    // specific error only at those generated ResponseCode text positions.
+    if reads.contains(&ItemRead::Stale) {
+        let doc = bounded_xml::parse(&xml).ok()?;
+        let mut codes = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((MESSAGES, "ResponseCode")));
+        let mut stale = Vec::new();
+        for read in reads {
+            let code = codes.next()?;
+            if *read == ItemRead::Stale {
+                if code.text()? != "ErrorItemNotFound" {
+                    return None;
+                }
+                stale.push(code.first_child()?.range());
+            }
+        }
+        for range in stale.into_iter().rev() {
+            xml.replace_range(range, "ErrorInvalidChangeKey");
+        }
+    }
+    (xml.len() <= wire::MAX_BODY_BYTES).then_some(xml)
+}
+
+async fn get_items<F: Future<Output = Response<Body>>>(
+    body: Vec<u8>,
+    mailbox: MailboxId,
+    ctx: &RequestContext,
+    request_id: &str,
+    read: impl Fn(Vec<u8>) -> F,
+) -> Result<Response<Body>, StatusCode> {
+    let schema = StatusCode::UNPROCESSABLE_ENTITY;
+    let internal = StatusCode::INTERNAL_SERVER_ERROR;
+    let ranges = get_item_ranges(&body).ok_or(schema)?;
+    if ranges.len() == 1 {
+        // Single-item hosts can also support projections beyond IdOnly.
+        return Ok(read(body).await);
+    }
+    // GetItem neither signs nor verifies hierarchy cursors.
+    let call = wire::dispatch(&body, mailbox.get(), &[0; 32]).map_err(|_| schema)?;
+    let wire::Request::GetItem { item_ids } = call.request() else {
+        return Err(schema);
+    };
+    if ranges.len() != item_ids.len() {
+        return Err(schema);
+    }
+    let prefix = body
+        .get(..ranges.first().ok_or(schema)?.start)
+        .ok_or(schema)?;
+    let suffix = body.get(ranges.last().ok_or(schema)?.end..).ok_or(schema)?;
+    // The raw host stops at its first item error. Isolate the bounded reads
+    // under the same principal, including repeated IDs with different keys.
+    let mut reads = Vec::with_capacity(item_ids.len());
+    for (requested, range) in item_ids.iter().zip(ranges) {
+        let one = [prefix, body.get(range).ok_or(schema)?, suffix].concat();
+        let reply = read(one).await;
+        if reply.status() != StatusCode::OK {
+            return Err(reply.status());
+        }
+        let bytes = input::read_body(&mut Request::new(reply.into_body()), wire::MAX_BODY_BYTES)
+            .await
+            .map_err(|_| internal)?;
+        reads.push(get_item_result(&bytes, requested).ok_or(internal)?);
+    }
+    let xml = encode_get_items(&call, &reads).ok_or(internal)?;
+    Ok(response::plain_response(
+        xml,
+        StatusCode::OK,
+        ctx.identity.proto,
+        request_id,
+    ))
+}
+
 async fn call_adapter(
     target: Target,
     request: Request<Vec<u8>>,
@@ -257,6 +441,15 @@ async fn call_adapter(
         })
     };
     match operation.route() {
+        Route::Read if operation == Operation::GetItem => {
+            get_items(request.into_body(), scope.mailbox, ctx, request_id, |body| {
+                host.read(principal, operation, body)
+            })
+            .await
+            .unwrap_or_else(|status| {
+                response::empty_response(status, ctx.identity.proto, request_id)
+            })
+        }
         Route::Read => host.read(principal, operation, request.into_body()).await,
         Route::Batch => {
             batch::EwsBatchItemOpsAdapter { enabled: true }
@@ -478,6 +671,129 @@ mod tests {
         assert!(xml.contains("<s:Fault>"));
         assert!(xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
         assert!(!xml.contains("NoError"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_item_preserves_batch_positions_and_host_change_keys() -> Result<(), BoxError> {
+        let (_, scope) = account()?;
+        let ids = [
+            "<t:ItemId Id='1'/>",
+            "<t:ItemId Id='2'/>",
+            "<t:ItemId Id='1' ChangeKey='old'/>",
+            "<t:ItemId Id='3'/>",
+            "<t:ItemId Id='4'/>",
+        ];
+        let codes = [
+            "NoError",
+            "ErrorItemNotFound",
+            "ErrorInvalidChangeKey",
+            "ErrorAccessDenied",
+            "NoError",
+        ];
+        let request = |list: &str| sample("GetItem").replace("<t:ItemId Id='a'/>", list);
+        let position = Cell::new(0usize);
+        let read = |bytes: Vec<u8>| {
+            let index = position.get();
+            assert_eq!(bytes, request(ids[index]).as_bytes());
+            position.set(index + 1);
+            let detail = (index == 1).then_some("host detail");
+            let mut xml =
+                ews_soap::response_envelope(Operation::GetItem, codes[index], detail).unwrap();
+            if codes[index] == "NoError" {
+                let id = if index == 0 { "1" } else { "4" };
+                xml = xml.replace(
+                    "</m:GetItemResponseMessage>",
+                    &format!(
+                        "<m:Items><t:Message><t:ItemId Id='{id}' ChangeKey='{id}-9'/>\
+                         </t:Message></m:Items></m:GetItemResponseMessage>"
+                    ),
+                );
+            }
+            std::future::ready(response::plain_response::<BoxError>(
+                xml,
+                StatusCode::OK,
+                "https",
+                REQUEST_ID,
+            ))
+        };
+        let reply = get_items(
+            request(&ids.concat()).into_bytes(),
+            scope.mailbox,
+            &context(),
+            REQUEST_ID,
+            read,
+        )
+        .await
+        .map_err(|_| "GetItem batch rejected")?;
+        assert_eq!(position.get(), ids.len());
+        let reply = finish(Operation::GetItem, reply, &context(), REQUEST_ID).await;
+        check(&reply, StatusCode::OK);
+        let bytes = reply.into_body().collect().await?.to_bytes();
+        let xml = std::str::from_utf8(&bytes)?;
+        assert!(!xml.contains("host detail"));
+        let messages: Vec<_> = xml.split("<m:GetItemResponseMessage ").skip(1).collect();
+        assert_eq!(messages.len(), ids.len());
+        for (message, code) in messages.iter().zip(codes) {
+            assert!(message.contains(&format!("<m:ResponseCode>{code}</m:ResponseCode>")));
+            assert_eq!(message.contains("<m:Items>"), code == "NoError");
+        }
+        assert!(messages[0].contains(r#"<t:ItemId Id="1" ChangeKey="1-9"/>"#));
+        assert!(messages[4].contains(r#"<t:ItemId Id="4" ChangeKey="4-9"/>"#));
+        Ok(())
+    }
+
+    #[test]
+    fn get_item_refuses_missing_ambiguous_and_mismatched_successes() {
+        let requested = ItemId {
+            id: "1".into(),
+            change_key: Some("1-9".into()),
+        };
+        let xml = ews_soap::response_envelope(Operation::GetItem, "NoError", None).unwrap();
+        let item = "<t:Item><t:ItemId Id='1' ChangeKey='1-9'/></t:Item>";
+        for items in [
+            String::new(),
+            item.repeat(2),
+            item.replace("Id='1'", "Id='2'"),
+            item.replace("1-9", "1-8"),
+            item.replace("t:ItemId", "m:ItemId"),
+        ] {
+            let reply = xml.replace(
+                "</m:GetItemResponseMessage>",
+                &format!("<m:Items>{items}</m:Items></m:GetItemResponseMessage>"),
+            );
+            assert_eq!(get_item_result(reply.as_bytes(), &requested), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_item_stops_on_late_session_denial() -> Result<(), BoxError> {
+        let (_, scope) = account()?;
+        let id = "<t:ItemId Id='a'/>";
+        let body = sample("GetItem").replace(id, &id.repeat(3));
+        let calls = Cell::new(0);
+        let read = |_: Vec<u8>| {
+            calls.set(calls.get() + 1);
+            let reply: Response<Body> = if calls.get() == 1 {
+                let xml =
+                    ews_soap::response_envelope(Operation::GetItem, "ErrorItemNotFound", None)
+                        .unwrap();
+                response::plain_response(xml, StatusCode::OK, "https", REQUEST_ID)
+            } else {
+                response::empty_response(StatusCode::UNAUTHORIZED, "https", REQUEST_ID)
+            };
+            std::future::ready(reply)
+        };
+        let result = get_items(
+            body.into_bytes(),
+            scope.mailbox,
+            &context(),
+            REQUEST_ID,
+            read,
+        )
+        .await;
+        assert_eq!(result.err(), Some(StatusCode::UNAUTHORIZED));
+        assert_eq!(calls.get(), 2);
         Ok(())
     }
 
