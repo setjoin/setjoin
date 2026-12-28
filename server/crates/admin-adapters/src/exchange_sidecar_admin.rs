@@ -425,7 +425,7 @@ impl JournalRule {
             || !valid_destination(self.alternate)
             || self.alternate_journaled != Some(false)
             || envelope.transport_id.0 == [0; 16]
-            || envelope.sent_utc.as_second() < 0
+            || envelope.sent_utc < Timestamp::UNIX_EPOCH
             || envelope.sent_utc > now_utc
             || envelope.expected_deliveries == 0
         {
@@ -539,6 +539,9 @@ fn check_review(
     valid_from_utc: Timestamp,
     expires_utc: Timestamp,
 ) -> Result<(), Denial> {
+    if gate != AdmissionGate::Review {
+        return Err(Denial::Disabled);
+    }
     // Compare full timestamps so the last fractional second before 1970 is rejected too.
     if now_utc < Timestamp::UNIX_EPOCH
         || valid_from_utc < Timestamp::UNIX_EPOCH
@@ -546,9 +549,6 @@ fn check_review(
         || valid_from_utc >= expires_utc
     {
         return Err(Denial::Forbidden);
-    }
-    if gate != AdmissionGate::Review {
-        return Err(Denial::Disabled);
     }
     if approval.scope != target
         || approval.revoked
@@ -1161,6 +1161,10 @@ mod tests {
                 sent_utc: utc(-1),
                 ..envelope(&[EXTERNAL])
             },
+            Envelope {
+                sent_utc: Timestamp::new(0, -1).unwrap(),
+                ..envelope(&[EXTERNAL])
+            },
         ] {
             assert_eq!(
                 rule().preview(TARGET, utc(60), &invalid),
@@ -1280,6 +1284,10 @@ mod tests {
             (utc(55), utc(60), utc(50)),
         ] {
             assert_eq!(check(now, start, end), Err(Denial::Forbidden));
+            assert_eq!(
+                check_review(AdmissionGate::default(), TARGET, now, &approval(), start, end),
+                Err(Denial::Disabled)
+            );
         }
     }
 
