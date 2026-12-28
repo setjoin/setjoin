@@ -8,6 +8,15 @@ import { company, envelope, first, second, third } from './fixtures';
 const props = { enabled: true, company, envelope };
 const request = vi.fn();
 
+function expectOpaque(container: HTMLElement) {
+	expect(screen.getByRole('status').textContent?.trim()).toBe('This envelope is unavailable.');
+	expect(screen.queryByRole('list')).toBeNull();
+	expect(container.querySelector('time')).toBeNull();
+	for (const value of [envelope.documentName, first.name, second.name, third.name, first.signedAt]) {
+		expect(container.innerHTML).not.toContain(value);
+	}
+}
+
 beforeEach(() => {
 	request.mockClear();
 	vi.stubGlobal('fetch', request);
@@ -73,24 +82,28 @@ describe('PdfSetSignPreview', () => {
 		expect(screen.queryByRole('list')).toBeNull();
 	});
 
+	it.each([
+		{ change: 'authorization is revoked', grant: { ...company, authorized: false } },
+		{ change: 'the company changes', grant: { ...company, companyId: 'other' } },
+		{ change: 'the access revision changes', grant: { ...company, accessRevision: 'new' } }
+	])('clears the visible preview when $change with the same envelope', async ({ grant }) => {
+		const { rerender, container } = render(PdfSetSignPreview, props);
+		expect(screen.getByRole('status')).toHaveTextContent(envelope.documentName);
+		expect(screen.getByRole('list')).toHaveTextContent(first.name);
+		expect(container.querySelector('time')).toHaveAttribute('datetime', first.signedAt);
+
+		await rerender({ company: grant });
+		expectOpaque(container);
+	});
+
 	it('clears protected text, attributes and dates on revocation, including stale replies', async () => {
 		const { rerender, container } = render(PdfSetSignPreview, props);
-		const status = screen.getByRole('status');
-		const opaque = () => {
-			expect(status.textContent?.trim()).toBe('This envelope is unavailable.');
-			expect(screen.queryByRole('list')).toBeNull();
-			for (const value of [envelope.documentName, first.name, second.name, third.name, first.signedAt]) {
-				expect(container.innerHTML).not.toContain(value);
-			}
-		};
 		await rerender({ envelope: { ...envelope, revoked: true } });
-		opaque();
+		expectOpaque(container);
 		await rerender({ company: { ...company, accessRevision: 'new' }, envelope: { ...envelope } });
-		opaque();
-		await rerender({ company: { ...company, companyId: 'other' } });
-		opaque();
+		expectOpaque(container);
 		await rerender({ company, envelope: { ...envelope, pdf: { ...envelope.pdf, authorized: false } } });
-		opaque();
+		expectOpaque(container);
 	});
 
 	it('updates the card heading, language, UTC dates and instructions in place', async () => {
