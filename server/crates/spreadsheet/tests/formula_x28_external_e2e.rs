@@ -92,8 +92,13 @@ fn selecting_an_external_branch_invalidates_the_local_result() -> Result<()> {
         };
         cached(&book, "C1", &handled);
 
-        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
         assert_eq!(scan_workbook(&reopened), scan, "{name}");
+        if literal == "#BLOCKED!" {
+            assert!(reopened.effective_value(0, a1("B1")).is_none(), "{name}");
+            assert!(reopened.effective_value(0, a1("C1")).is_none(), "{name}");
+            reopened.recalculate()?;
+        }
         cached(&reopened, "B1", &denied);
         cached(&reopened, "C1", &handled);
         assert_eq!(reopened.evaluate_cell(0, a1("C1"))?, handled, "{name}");
