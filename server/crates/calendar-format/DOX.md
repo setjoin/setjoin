@@ -1,13 +1,36 @@
 # Shared calendar format (#526)
 The shared parser serves iCalendar imports, subscription feeds, migration JSON,
-SMTP iTIP and CalDAV. Gateway `ics` re-exports the API. `parse_itip` rejects
-duplicate METHOD, requires exact VEVENT markers and takes the first event.
-`split_and_parse` validates the complete byte slice as UTF-8 before splitting
-components. Invalid text returns no events and one error. For valid text it
-retains independent parse results and counts errors by component.
+SMTP iTIP and CalDAV. Gateway `ics` re-exports the API.
 The public `unfold` helper supplies the logical lines used by `parse_objects`
 and strict EWS validation. It joins space and tab continuations before
 property checks.
+
+`parse_itip` requires one supported METHOD, skips VTIMEZONE blocks and
+validates every VEVENT using exact component markers. A single event can
+represent a master or an individual occurrence. Only REQUEST can carry
+multiple events. They must form one recurring series with matching
+ORGANIZER and SENT-BY across the master and all exceptions, in any order.
+SMTP requires sender authentication for any bundled exceptions and skips
+the entire calendar update because its reducer applies one event at a time.
+Mail delivery is already committed.
+
+`split_and_parse` validates the complete byte slice as UTF-8 before splitting
+components. Invalid text returns no events and one error. Independent
+component errors are counted separately. A malformed or repeated
+RECURRENCE-ID, orphan exception, duplicate occurrence or ambiguous series
+invalidates the whole feed to protect the previous snapshot. Both feeds
+and iTIP require exactly one valid instant per RECURRENCE-ID. They reject
+commas in the value and the `ZERO_UNIX` sentinel (0001-01-01T00:00:00Z).
+
+Feed parsing and multi-event REQUESTs group VEVENTs by UID. Each recurring
+UID has one RRULE master. Its `Event.detached` holds exceptions sorted by
+original recurrence instant. A feed master with no exceptions has
+`Some(Vec::new())` so a refresh can clear old overrides. Single-event iTIP,
+`parse_component` and `parse_objects` leave `detached` unset.
+`events_to_json` emits one row per assembled master with `exdates` and
+`detached` arrays, including empty arrays. Each exception carries its
+original `recurrenceId` independently of its current `start`. These instants
+use UTC RFC 3339 strings. Ungrouped events omit the two arrays.
 
 TZID parsing searches the directory named by `ZONEINFO` first, then the system
 zoneinfo roots. Supply a TZif directory on hosts without system data. Missing

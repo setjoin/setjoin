@@ -13,6 +13,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_http_wire::eas_activesync_air_filter::{BodyType, SyncOptions};
 use setjoin_http_wire::eas_provision as wire;
 use setjoin_http_wire::eas_sync::{
     DeviceState, Error, ItemOperation, PolicyKey, Provision, ProvisionResponse, RemoteWipe,
@@ -40,6 +41,7 @@ const SYNC_STATUS: Tag = (0, 0x0e);
 const COLLECTION: Tag = (0, 0x0f);
 const COLLECTION_ID: Tag = (0, 0x12);
 const WINDOW_SIZE: Tag = (0, 0x15);
+const SYNC_OPTIONS: Tag = (0, 0x17);
 const COLLECTIONS: Tag = (0, 0x1c);
 const FOLDER_STATUS: Tag = (7, 0x0c);
 const FOLDER_KEY: Tag = (7, 0x12);
@@ -51,6 +53,7 @@ const FOLDERS: Tag = (13, 9);
 const FOLDER: Tag = (13, 10);
 const ID: Tag = (13, 11);
 const CLASS: Tag = (13, 12);
+const MAX_FOLDERS: Tag = (13, 13);
 const PROVISION: Tag = (14, 5);
 const POLICIES: Tag = (14, 6);
 const POLICY: Tag = (14, 7);
@@ -60,16 +63,26 @@ const DATA: Tag = (14, 10);
 const PROVISION_STATUS: Tag = (14, 11);
 const REMOTE_WIPE: Tag = (14, 12);
 const POLICY_DOC: Tag = (14, 13);
+const BODY_PREFERENCE: Tag = (17, 5);
 const FILE_REFERENCE: Tag = (17, 0x11);
 const ITEM_OPERATIONS: Tag = (20, 5);
 const FETCH: Tag = (20, 6);
 const STORE: Tag = (20, 7);
+const FETCH_OPTIONS: Tag = (20, 8);
 
 #[derive(Default)]
 pub struct EasHandler<'a> {
     pub enabled: bool,
     /// Live mailbox grants supplied by the host for this request.
     pub collections: &'a [&'a str],
+}
+
+/// A message body request, subject to the host's authorization and transfer limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BodyPreference {
+    pub body_type: BodyType,
+    /// Absent requests the whole body. Zero requests an empty prefix.
+    pub truncation_size: Option<u32>,
 }
 
 /// Work remaining after protocol validation. Return the children of
@@ -93,6 +106,12 @@ pub enum MailboxCommand<'a> {
         folders: Vec<&'a str>,
     },
     ItemOperations(Vec<ItemOperation<'a>>),
+    /// Preferences are keyed by zero-based operation index, even for repeated IDs.
+    /// Hosts that cannot honor them must fail closed.
+    ItemOperationsWithPreferences {
+        operations: Vec<ItemOperation<'a>>,
+        preferences: Vec<(usize, BodyPreference)>,
+    },
 }
 
 impl EasHandler<'_> {
@@ -184,14 +203,8 @@ impl EasHandler<'_> {
             FOLDER_SYNC | SYNC => self.sync(device, policy, &doc, execute),
             PING => self.ping(device, policy, &doc, execute),
             ITEM_OPERATIONS => {
-                let operations = self.fetches(&doc)?;
-                device
-                    .item_operations(policy, &operations)
-                    .map_err(refusal)?;
-                encode(
-                    ITEM_OPERATIONS,
-                    execute(MailboxCommand::ItemOperations(operations))?,
-                )
+                let batch = self.fetches(device, policy, &doc)?;
+                encode(ITEM_OPERATIONS, execute(batch)?)
             }
             _ => Err(BAD),
         }
@@ -209,8 +222,17 @@ impl EasHandler<'_> {
         let mut ids = Vec::new();
         if let Some(folders) = folders {
             // Count every entry before deduplication to bound validation work.
-            if folders.children.is_empty() || folders.children.len() > MAX_PING_FOLDERS {
+            if folders.children.is_empty() {
                 return Err(BAD);
+            }
+            if folders.children.len() > MAX_PING_FOLDERS {
+                return encode(
+                    PING,
+                    vec![
+                        value(PING_STATUS, "6"),
+                        value(MAX_FOLDERS, &MAX_PING_FOLDERS.to_string()),
+                    ],
+                );
             }
             let mut seen = HashSet::new();
             for child in &folders.children {
@@ -241,32 +263,62 @@ impl EasHandler<'_> {
         }
     }
 
-    fn fetches<'a>(&self, doc: &'a Document<'a>) -> Result<Vec<ItemOperation<'a>>> {
+    fn fetches<'a>(
+        &self,
+        device: &DeviceState,
+        policy: PolicyKey,
+        doc: &'a Document<'a>,
+    ) -> Result<MailboxCommand<'a>> {
         let children = &doc.root.children;
         if children.len() > MAX_ITEM_OPERATIONS {
             return Err(BAD);
         }
         let mut operations = Vec::new();
+        let mut preferences = Vec::new();
         for child in children {
-            let [store, collection, server, file] = fields(
+            let [store, collection, server, file, options] = fields(
                 element(child, FETCH)?,
-                [STORE, COLLECTION_ID, SERVER_ID, FILE_REFERENCE],
+                [
+                    STORE,
+                    COLLECTION_ID,
+                    SERVER_ID,
+                    FILE_REFERENCE,
+                    FETCH_OPTIONS,
+                ],
             )?;
             if text(doc, store)? != "Mailbox" {
                 return Err(BAD);
             }
-            operations.push(match (collection, server, file) {
-                (Some(_), Some(_), None) => ItemOperation::Fetch {
-                    collection_id: self.authorize(text(doc, collection)?)?,
-                    server_id: text(doc, server)?,
-                },
-                (None, None, Some(_)) => ItemOperation::FetchAttachment {
+            let operation = match (collection, server, file, options) {
+                (Some(_), Some(_), None, options) => {
+                    let collection_id = self.authorize(text(doc, collection)?)?;
+                    let server_id = text(doc, server)?;
+                    if let Some(options) = options {
+                        preferences.push((operations.len(), body_preference(doc, options)?));
+                    }
+                    ItemOperation::Fetch {
+                        collection_id,
+                        server_id,
+                    }
+                }
+                (None, None, Some(_), None) => ItemOperation::FetchAttachment {
                     file_reference: text(doc, file)?,
                 },
                 _ => return Err(BAD),
-            });
+            };
+            operations.push(operation);
         }
-        Ok(operations)
+        device
+            .item_operations(policy, &operations)
+            .map_err(refusal)?;
+        Ok(if preferences.is_empty() {
+            MailboxCommand::ItemOperations(operations)
+        } else {
+            MailboxCommand::ItemOperationsWithPreferences {
+                operations,
+                preferences,
+            }
+        })
     }
 
     fn authorize<'a>(&self, id: &'a str) -> Result<&'a str> {
@@ -338,6 +390,18 @@ impl EasHandler<'_> {
         *device = staged;
         Ok(bytes)
     }
+}
+
+fn body_preference(doc: &Document<'_>, options: &Element<'_>) -> Result<BodyPreference> {
+    // Only the BodyPreference subtree is shared with Sync. Exclude all
+    // Sync-specific options before adapting the outer code page.
+    only(options, BODY_PREFERENCE)?;
+    let nodes = [node(SYNC_OPTIONS, options.children.clone())];
+    let parsed = SyncOptions::from_wbxml(doc, &nodes).map_err(|_| BAD)?;
+    Ok(BodyPreference {
+        body_type: parsed.body_type.ok_or(BAD)?,
+        truncation_size: parsed.truncation_size,
+    })
 }
 
 pub(crate) fn response(result: Result<Vec<u8>>) -> Response<Body> {
@@ -1015,7 +1079,6 @@ mod tests {
         };
         for (folders, status) in [
             (vec![], 400),
-            (vec![folder("inbox"); MAX_PING_FOLDERS + 1], 400),
             (vec![folder("sent"), folder("other")], 403),
             (
                 vec![folder("sent"), node(FOLDER, vec![value(ID, "sent")])],
@@ -1030,6 +1093,14 @@ mod tests {
             )
             .await?;
         }
+
+        let oversized = ping(vec![folder("inbox"); 101])?;
+        let reply = handler.handle(oversized, &mut device, unexpected).await;
+        let bytes = check(reply, 200).await?;
+        assert_eq!(
+            &bytes[..],
+            &[3, 1, 106, 0, 0, 13, 0x45, 0x47, 3, b'6', 0, 1, 0x4d, 3, b'1', b'0', b'0', 0, 1, 1]
+        );
 
         let mut folders = vec![folder("sent"), folder("inbox")];
         folders.resize(MAX_PING_FOLDERS, folder("sent"));
@@ -1076,36 +1147,128 @@ mod tests {
         Ok(())
     }
 
+    fn item_request(items: Vec<Node<'_>>) -> TestResult<RequestBody> {
+        request(
+            "ItemOperations",
+            encode(ITEM_OPERATIONS, items).map_err(|e| format!("{e:?}"))?,
+        )
+    }
+
+    fn message_fetch<'a>(collection: &'a str, options: Vec<Node<'a>>) -> Node<'a> {
+        let mut fields = vec![
+            value(STORE, "Mailbox"),
+            value(COLLECTION_ID, collection),
+            value(SERVER_ID, "item"),
+        ];
+        fields.extend(options);
+        node(FETCH, fields)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_preserves_full_and_limited_body_preferences_by_position() -> TestResult {
+        let options = |fields| node(FETCH_OPTIONS, vec![node(BODY_PREFERENCE, fields)]);
+        let req = item_request(vec![
+            message_fetch("inbox", vec![]),
+            message_fetch("inbox", vec![options(vec![value((17, 6), "1")])]),
+            message_fetch(
+                "inbox",
+                vec![options(vec![value((17, 6), "4"), value((17, 7), "512")])],
+            ),
+        ])?;
+        let reply = ON
+            .handle(req, &mut active(), |op| {
+                let MailboxCommand::ItemOperationsWithPreferences {
+                    operations,
+                    preferences,
+                } = op
+                else {
+                    return None;
+                };
+                assert_eq!(
+                    operations,
+                    [ItemOperation::Fetch {
+                        collection_id: "inbox",
+                        server_id: "item",
+                    }; 3]
+                );
+                let full = BodyPreference {
+                    body_type: BodyType::PlainText,
+                    truncation_size: None,
+                };
+                let limited = BodyPreference {
+                    body_type: BodyType::Mime,
+                    truncation_size: Some(512),
+                };
+                assert_eq!(preferences, [(1, full), (2, limited)]);
+                Some(vec![value((20, 13), "1")])
+            })
+            .await;
+        check(reply, 200).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn invalid_fetch_preferences_reject_the_whole_batch() -> TestResult {
+        let kind = value((17, 6), "1");
+        let preference = node(BODY_PREFERENCE, vec![kind.clone()]);
+        let options = node(FETCH_OPTIONS, vec![preference.clone()]);
+        let mut device = active();
+        for fields in [
+            vec![],
+            vec![preference.clone(), preference.clone()],
+            vec![preference.clone(), value((0, 0x18), "1")],
+            vec![node(BODY_PREFERENCE, vec![kind.clone(), kind.clone()])],
+            vec![node(BODY_PREFERENCE, vec![value((20, 6), "1")])],
+            vec![node(BODY_PREFERENCE, vec![value((17, 6), "99")])],
+            vec![node(BODY_PREFERENCE, vec![kind, value((17, 7), "-1")])],
+        ] {
+            let bad = message_fetch("inbox", vec![node(FETCH_OPTIONS, fields)]);
+            let req = item_request(vec![message_fetch("inbox", vec![options.clone()]), bad])?;
+            check(ON.handle(req, &mut device, unexpected).await, 400).await?;
+        }
+        for (item, status) in [
+            (message_fetch("other", vec![options.clone()]), 403),
+            (message_fetch("inbox", vec![options.clone(); 2]), 400),
+            (
+                message_fetch("inbox", vec![node(SYNC_OPTIONS, vec![preference])]),
+                400,
+            ),
+            (
+                node(
+                    FETCH,
+                    vec![
+                        value(STORE, "Mailbox"),
+                        value(FILE_REFERENCE, "part"),
+                        options,
+                    ],
+                ),
+                400,
+            ),
+        ] {
+            let req = item_request(vec![item])?;
+            check(ON.handle(req, &mut device, unexpected).await, status).await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn validates_whole_item_batch_before_fetching() -> TestResult {
         let mut device = active();
-        let item = node(
-            FETCH,
-            vec![
-                value(STORE, "Mailbox"),
-                value(COLLECTION_ID, "inbox"),
-                value(SERVER_ID, "item"),
-            ],
-        );
+        let item = message_fetch("inbox", vec![]);
         let attachment = node(
             FETCH,
             vec![value(STORE, "Mailbox"), value(FILE_REFERENCE, "part")],
         );
-        let req = |items| {
-            request(
-                "ItemOperations",
-                encode(ITEM_OPERATIONS, items).map_err(|e| format!("{e:?}"))?,
-            )
-        };
         for invalid in [
             vec![],
             vec![item.clone(), node(FETCH, vec![])],
             vec![item.clone(); MAX_ITEM_OPERATIONS + 1],
         ] {
-            check(ON.handle(req(invalid)?, &mut device, unexpected).await, 400).await?;
+            let req = item_request(invalid)?;
+            check(ON.handle(req, &mut device, unexpected).await, 400).await?;
         }
         let response = ON
-            .handle(req(vec![item, attachment])?, &mut device, |op| {
+            .handle(item_request(vec![item, attachment])?, &mut device, |op| {
                 let MailboxCommand::ItemOperations(batch) = op else {
                     return None;
                 };

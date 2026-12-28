@@ -4,12 +4,74 @@ use ews::EwsConfig;
 fn string(v: &Value, key: &str) -> String {
     codec::field(v, key).unwrap_or_default()
 }
-fn strings(v: &Value, key: &str) -> Vec<String> {
-    codec::list_field(v, key).unwrap_or_default()
+
+fn merge_ews_config(job: &Value, global: Option<&Value>) -> Result<EwsConfig, String> {
+    let inner = job.get("ews").unwrap_or(job);
+    let mut cfg = codec::Ews::from_value(inner).map_err(|_| "invalid EWS job config")?;
+    let impersonate_as = match inner.get("impersonateAs") {
+        None => "",
+        Some(Value::String(address)) if !address.trim().is_empty() => address.trim(),
+        Some(_) => return Err("invalid EWS impersonation mailbox".into()),
+    };
+    let self_service = job.get("self_service").and_then(Value::as_bool);
+    if self_service != Some(false) && !impersonate_as.is_empty() {
+        return Err("EWS impersonation is admin-only".into());
+    }
+
+    if let Some(value) = global {
+        let self_service = self_service.ok_or(
+            "merge global config: legacy migration job predates credential provenance; re-create the job",
+        )?;
+        let profile = codec::Ews::from_value(value)
+            .map_err(|_| "merge global config: invalid EWS profile")?;
+        if profile.url.is_empty() {
+            return Err("merge global config: EWS server URL is required".into());
+        }
+        cfg.url = profile.url;
+        cfg.insecure = profile.insecure;
+        cfg.hosts = profile.hosts;
+        cfg.cidrs = profile.cidrs;
+
+        // Admin start stores the requested source in username for per-user jobs
+        // and in impersonateAs otherwise. Never lose it when the profile changes.
+        if !self_service {
+            match profile.auth_mode.as_str() {
+                "per_user" if impersonate_as.is_empty() => {}
+                "impersonation" if !impersonate_as.is_empty() => {
+                    cfg.username = profile.username;
+                    cfg.password = profile.password;
+                }
+                _ => return Err("merge global config: incompatible EWS authentication mode".into()),
+            }
+        }
+    } else if !cfg.hosts.is_empty() || !cfg.cidrs.is_empty() {
+        return Err("migration private-network policy is administrator-owned; per-job privateHosts/privateCIDRs are not accepted".into());
+    }
+    if cfg.username.trim().is_empty() || cfg.password.is_empty() {
+        return Err("EWS migration requires a username and password".into());
+    }
+
+    // Both job writers serialize omitted options as three false values.
+    // Until the connector can filter folders, never expand a subset to all.
+    let selection = ["includeMail", "includeCalendar", "includeContacts"].map(|key| inner.get(key));
+    match selection {
+        [None, None, None] => {}
+        [Some(Value::Bool(mail)), Some(Value::Bool(calendar)), Some(Value::Bool(contacts))]
+            if mail == calendar && calendar == contacts => {}
+        _ => return Err("EWS migration requires a full mailbox selection".into()),
+    }
+
+    Ok(EwsConfig {
+        server_url: cfg.url,
+        username: cfg.username,
+        password: cfg.password,
+        impersonate_as: impersonate_as.to_owned(),
+        insecure_skip_verify: cfg.insecure,
+        private_hosts: cfg.hosts,
+        private_cidrs: cfg.cidrs,
+    })
 }
-fn bool_(v: &Value, key: &str) -> bool {
-    codec::bool_field(v, key).unwrap_or_default()
-}
+
 impl Inner {
     async fn global(&self, db: &Db, key: &str, name: &str) -> Result<Value, String> {
         let rows = db
@@ -45,12 +107,6 @@ impl Inner {
         job: &Value,
         global: bool,
     ) -> Result<EwsConfig, String> {
-        let inner = job
-            .get("ews")
-            .filter(|v| !v.is_null())
-            .or_else(|| job.get("imap").filter(|v| !v.is_null()))
-            .or_else(|| job.get("m365").filter(|v| !v.is_null()))
-            .unwrap_or(job);
         let global_value = if global {
             Some(
                 self.global(db, "ews.global", "EWS")
@@ -60,45 +116,7 @@ impl Inner {
         } else {
             None
         };
-        let value = global_value.as_ref().unwrap_or(inner);
-        let mut cfg = EwsConfig {
-            server_url: string(value, "serverURL"),
-            username: string(value, "username"),
-            password: string(value, "password"),
-            impersonate_as: if global {
-                String::new()
-            } else {
-                string(value, "impersonateAs")
-            },
-            insecure_skip_verify: bool_(value, "insecureSkipVerify"),
-            private_hosts: strings(value, "privateHosts"),
-            private_cidrs: strings(value, "privateCIDRs"),
-        };
-        if global {
-            let marker=job.get("self_service").and_then(Value::as_bool).ok_or("merge global config: legacy migration job predates credential provenance; re-create the job")?;
-            if marker {
-                if string(inner, "username").is_empty() || string(inner, "password").is_empty() {
-                    return Err("merge global config: self-service EWS migration requires the caller's username and password".into());
-                }
-                cfg.username = string(inner, "username");
-                cfg.password = string(inner, "password");
-            } else {
-                if string(value, "authMode") == "per_user" && !string(inner, "username").is_empty()
-                {
-                    cfg.username = string(inner, "username");
-                    cfg.password = string(inner, "password");
-                }
-                if string(value, "authMode") == "impersonation" {
-                    cfg.impersonate_as = string(inner, "impersonateAs");
-                }
-            }
-            if cfg.server_url.is_empty() {
-                return Err("merge global config: EWS server URL is required".into());
-            }
-        } else if !cfg.private_hosts.is_empty() || !cfg.private_cidrs.is_empty() {
-            return Err("migration private-network policy is administrator-owned; per-job privateHosts/privateCIDRs are not accepted".into());
-        }
-        Ok(cfg)
+        merge_ews_config(job, global_value.as_ref())
     }
     pub(super) async fn m365_config(
         &self,
@@ -640,5 +658,119 @@ impl Inner {
             json!({"imported":imported,"skipped":skipped}),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(mode: &str) -> Value {
+        json!({
+            "serverURL": "https://exchange.example.test/EWS",
+            "authMode": mode, "username": "service", "password": "service-fixture",
+            "privateHosts": ["exchange.example.test"]
+        })
+    }
+
+    fn user_job(self_service: bool) -> Value {
+        json!({"self_service": self_service, "ews": {
+            "serverURL": "https://source.example.test/EWS",
+            "username": "source@example.test", "password": "user-fixture",
+            "includeMail": false, "includeCalendar": false, "includeContacts": false
+        }})
+    }
+
+    #[test]
+    fn admin_credentials_must_match_the_source_selector() -> Result<(), String> {
+        let per_user = profile("per_user");
+        let service = profile("impersonation");
+        let mut job = user_job(false);
+        assert!(merge_ews_config(&job, Some(&service)).is_err());
+        assert!(merge_ews_config(&job, Some(&profile("unknown"))).is_err());
+        let cfg = merge_ews_config(&job, Some(&per_user))?;
+        assert_eq!(cfg.username, "source@example.test");
+        assert_eq!(cfg.password, "user-fixture");
+        assert!(cfg.impersonate_as.is_empty());
+
+        job["ews"]["impersonateAs"] = json!("other@example.test");
+        assert!(merge_ews_config(&job, Some(&per_user)).is_err());
+        // Resumed jobs may have only the selector and no local credentials.
+        job["ews"] = json!({"impersonateAs": "other@example.test"});
+        let cfg = merge_ews_config(&job, Some(&service))?;
+        assert_eq!(cfg.username, "service");
+        assert_eq!(cfg.password, "service-fixture");
+        assert_eq!(cfg.impersonate_as, "other@example.test");
+        for invalid in [json!(""), json!("  "), Value::Null, json!(false)] {
+            job["ews"]["impersonateAs"] = invalid;
+            assert!(merge_ews_config(&job, Some(&service)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_global_impersonation_requires_explicit_admin_marker() -> Result<(), String> {
+        let mut job = json!({"ews": user_job(false)["ews"]});
+        job["ews"]["impersonateAs"] = json!("other@example.test");
+        assert!(merge_ews_config(&job, None).is_err());
+
+        job["self_service"] = json!("false");
+        assert!(merge_ews_config(&job, None).is_err());
+
+        job["self_service"] = json!(false);
+        let cfg = merge_ews_config(&job, None)?;
+        assert_eq!(cfg.impersonate_as, "other@example.test");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_job_credentials_never_fall_back_to_the_service_account() {
+        for field in ["username", "password"] {
+            let mut job = user_job(false);
+            job["ews"][field] = json!("");
+            assert!(merge_ews_config(&job, Some(&profile("per_user"))).is_err());
+            job["self_service"] = json!(true);
+            assert!(merge_ews_config(&job, Some(&profile("impersonation"))).is_err());
+        }
+    }
+
+    #[test]
+    fn self_service_uses_only_the_global_endpoint_and_policy() -> Result<(), String> {
+        let service = profile("impersonation");
+        let mut job = user_job(true);
+        let cfg = merge_ews_config(&job, Some(&service))?;
+        assert_eq!(cfg.server_url, "https://exchange.example.test/EWS");
+        assert_eq!(cfg.private_hosts, ["exchange.example.test"]);
+        assert_eq!(cfg.username, "source@example.test");
+        assert_eq!(cfg.password, "user-fixture");
+        assert!(cfg.impersonate_as.is_empty());
+        job["ews"]["privateHosts"] = json!(["source.example.test"]);
+        assert!(merge_ews_config(&job, None).is_err());
+        job["ews"]["privateHosts"] = json!([]);
+        job["ews"]["impersonateAs"] = json!("other@example.test");
+        assert!(merge_ews_config(&job, Some(&service)).is_err());
+        assert!(merge_ews_config(&job, None).is_err());
+        job["self_service"] = Value::Null;
+        assert!(merge_ews_config(&job, Some(&service)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_ews_selections_cannot_start_a_full_import() {
+        let service = profile("impersonation");
+        let mut job = user_job(true);
+        for mask in 0..8 {
+            job["ews"]["includeMail"] = json!(mask & 1 != 0);
+            job["ews"]["includeCalendar"] = json!(mask & 2 != 0);
+            job["ews"]["includeContacts"] = json!(mask & 4 != 0);
+            for global in [None, Some(&service)] {
+                assert_eq!(
+                    merge_ews_config(&job, global).is_ok(),
+                    matches!(mask, 0 | 7)
+                );
+            }
+        }
+        job["ews"]["includeMail"] = json!("false");
+        assert!(merge_ews_config(&job, None).is_err());
     }
 }
