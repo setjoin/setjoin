@@ -2,6 +2,7 @@ import type { Locale } from '$lib/i18n';
 import type { Posting, ValuationError, ValuationInput } from './inventoryValuation';
 
 const en = {
+	unavailable: 'Content unavailable.',
 	title: 'Inventory valuation',
 	guide: 'You can edit the example for one item. Enter amounts in minor units of one currency. This preview does not post to the ledger.',
 	method: 'Valuation method',
@@ -45,6 +46,7 @@ const en = {
 } satisfies Record<ValuationError | Posting['account'] | ValuationInput['method'], string> & Record<string, string>;
 
 const zh: typeof en = {
+	unavailable: '内容不可用。',
 	title: '存货计价',
 	guide: '您可以修改以下单个商品的示例数据。请以同一币种的最小货币单位输入金额。预览不会写入总账。',
 	method: '计价方法',
@@ -88,6 +90,7 @@ const zh: typeof en = {
 };
 
 const de: typeof en = {
+	unavailable: 'Inhalt nicht verfügbar.',
 	title: 'Bestandsbewertung',
 	guide: 'Sie können das Beispiel für einen Artikel bearbeiten. Geben Sie Beträge in der kleinsten Einheit einer Währung ein. Die Vorschau erzeugt keine Buchungen im Hauptbuch.',
 	method: 'Bewertungsverfahren',

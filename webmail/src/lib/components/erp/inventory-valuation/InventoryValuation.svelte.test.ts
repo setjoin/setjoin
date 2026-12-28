@@ -22,18 +22,123 @@ function quantityIn(group: string) {
 	return within(screen.getByRole('group', { name: group })).getByLabelText('Quantity');
 }
 
+function granted(activeCompanyId = 'company-a', identityId = 'identity-a') {
+	return {
+		enabled: true,
+		activeCompanyId,
+		identityId,
+		capability: { companyId: activeCompanyId, identityId, revoked: false }
+	};
+}
+
+async function editDraft() {
+	await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'standard' } });
+	await fireEvent.input(screen.getByLabelText('Standard unit cost'), { target: { value: '98765' } });
+	await fireEvent.input(quantityIn('1 · Receipt'), { target: { value: '42' } });
+	await fireEvent.click(screen.getByRole('button', { name: 'Add issue' }));
+	expect(screen.getByRole('status')).toHaveTextContent('Movement 4');
+}
+
+async function expectFreshDraft() {
+	const method = screen.getByRole('combobox');
+	expect(method).toHaveValue('fifo');
+	expect(screen.getAllByRole('group')).toHaveLength(3);
+	expect(quantityIn('1 · Receipt')).toHaveValue('10');
+	expect(screen.getByRole('status')).toHaveTextContent(/Inventory value\s*480/);
+	expect(screen.getByRole('table')).toBeInTheDocument();
+	await fireEvent.change(method, { target: { value: 'standard' } });
+	expect(screen.getByLabelText('Standard unit cost')).toHaveValue('125');
+}
+
 describe('inventory valuation preview', () => {
-	it('renders nothing by default and withdraws the preview when disabled', async () => {
+	it('fails closed without a matching active company, identity and capability', async () => {
 		const { container, rerender } = render(InventoryValuation);
 		expect(container.childElementCount).toBe(0);
 		await rerender({ enabled: true });
-		expect(screen.getByRole('heading', { name: 'Inventory valuation' })).toBeInTheDocument();
+		expect(container.childElementCount).toBe(0);
+		for (const props of [
+			{ ...granted(), capability: null },
+			{ ...granted(), activeCompanyId: null },
+			{ ...granted(), identityId: null },
+			granted('  '),
+			granted('company-a', ''),
+			{ ...granted(), activeCompanyId: 'company-b' },
+			{ ...granted(), identityId: 'identity-b' }
+		]) {
+			await rerender(props);
+			expect(container.childElementCount).toBe(0);
+		}
+	});
+
+	it('wraps the preview in a card inside the localized section', () => {
+		render(InventoryValuation, granted());
+		const section = screen.getByRole('region', { name: 'Inventory valuation' });
+		expect(section.tagName).toBe('SECTION');
+		expect(section).toHaveAttribute('lang', 'en');
+		const card = section.firstElementChild;
+		expect(card).toHaveClass('card');
+		expect(card).toContainElement(screen.getByRole('heading', { name: 'Inventory valuation' }));
+		expect(card).toContainElement(screen.getByRole('status'));
+		expect(card).toContainElement(screen.getByRole('table'));
+	});
+
+	it('discards all edits before re-enabling the same session', async () => {
+		const { container, rerender } = render(InventoryValuation, granted());
+		await editDraft();
 		await rerender({ enabled: false });
 		expect(container.childElementCount).toBe(0);
+		await rerender({ enabled: true });
+		await expectFreshDraft();
+	});
+
+	it('withdraws the draft while the capability belongs to the previous company', async () => {
+		const { container, rerender } = render(InventoryValuation, granted());
+		await editDraft();
+		await rerender({ activeCompanyId: 'company-b' });
+		expect(container.childElementCount).toBe(0);
+		await rerender({ capability: granted('company-b').capability });
+		await expectFreshDraft();
+	});
+
+	it.each([
+		{ field: 'company', next: granted('company-b') },
+		{ field: 'identity', next: granted('company-a', 'identity-b') }
+	])('resets the draft on a direct $field switch and on return', async ({ next }) => {
+		const { rerender } = render(InventoryValuation, granted());
+		await editDraft();
+		await rerender(next);
+		await expectFreshDraft();
+		await rerender(granted());
+		await expectFreshDraft();
+	});
+
+	it('replaces revoked content with only an opaque localized status until regranted', async () => {
+		const { capability } = granted();
+		const { container, rerender } = render(InventoryValuation, granted());
+		await editDraft();
+		await rerender({ capability: { ...capability, revoked: true } });
+		for (const [language, message] of [
+			['en', 'Content unavailable.'],
+			['zh', '内容不可用。'],
+			['de', 'Inhalt nicht verfügbar.']
+		] as const) {
+			setLocale(language);
+			await tick();
+			const status = screen.getByRole('status');
+			expect(container.childElementCount).toBe(1);
+			expect(container.firstElementChild).toBe(status);
+			expect(status.childElementCount).toBe(0);
+			expect(status).toHaveAttribute('lang', language);
+			expect(status.textContent).toBe(message);
+			expect(container.innerHTML).not.toMatch(/company-a|identity-a|98765/);
+		}
+		setLocale('en');
+		await rerender({ capability });
+		await expectFreshDraft();
 	});
 
 	it('updates the same live status and journal when changing methods and costs', async () => {
-		render(InventoryValuation, { enabled: true });
+		render(InventoryValuation, granted());
 		const status = screen.getByRole('status');
 		expect(status).toHaveAttribute('aria-live', 'polite');
 		expect(status).toHaveAttribute('aria-atomic', 'true');
@@ -61,7 +166,7 @@ describe('inventory valuation preview', () => {
 	});
 
 	it('links errors to their field, removes stale results and recovers on edit', async () => {
-		render(InventoryValuation, { enabled: true });
+		render(InventoryValuation, granted());
 		const status = screen.getByRole('status');
 		const quantity = quantityIn('3 · Issue');
 		await fireEvent.input(quantity, { target: { value: '16' } });
@@ -78,7 +183,7 @@ describe('inventory valuation preview', () => {
 	});
 
 	it('adds and removes movements, including a complete restart', async () => {
-		render(InventoryValuation, { enabled: true });
+		render(InventoryValuation, granted());
 		const status = screen.getByRole('status');
 		for (const name of ['Remove · Issue 3', 'Remove · Receipt 2', 'Remove · Receipt 1']) {
 			await fireEvent.click(screen.getByRole('button', { name }));
@@ -98,7 +203,7 @@ describe('inventory valuation preview', () => {
 	});
 
 	it('switches language, UTC dates and numbers without replacing the draft', async () => {
-		render(InventoryValuation, { enabled: true });
+		render(InventoryValuation, granted());
 		const region = screen.getByRole('region', { name: 'Inventory valuation' });
 		const status = screen.getByRole('status');
 		const quantity = quantityIn('3 · Issue');

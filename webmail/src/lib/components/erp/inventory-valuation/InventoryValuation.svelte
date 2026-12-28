@@ -1,21 +1,58 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Button, Input, Select, Table } from '$lib/components/ui';
+	import { Button, Card, Input, Select, Table } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { validateInventoryValuation, type Movement, type ValuationInput } from './inventoryValuation';
 	import { messages } from './messages';
 
-	let { enabled = false }: { enabled?: boolean } = $props();
+	interface Props {
+		enabled?: boolean;
+		activeCompanyId?: string | null;
+		identityId?: string | null;
+		/** The host supplies the effective valuation capability for this session. */
+		capability?: {
+			companyId: string;
+			identityId: string;
+			revoked: boolean;
+		} | null;
+	}
+
+	let { enabled = false, activeCompanyId, identityId, capability }: Props = $props();
 	const statusId = $props.id();
+
+	function validId(value: unknown): value is string {
+		return typeof value === 'string' && value.length > 0 && value === value.trim();
+	}
+
+	// Keep the scope reactive across direct switches between two authorized sessions.
+	const scope = $derived(
+		enabled === true && capability?.revoked === false
+			&& validId(activeCompanyId) && capability.companyId === activeCompanyId
+			&& validId(identityId) && capability.identityId === identityId
+			? { companyId: activeCompanyId, identityId }
+			: null
+	);
+
+	function exampleMovements(): (Movement & { id: number })[] {
+		return [
+			{ id: 1, date: '2026-01-02', kind: 'receipt', quantity: '10', unitCostMinor: '100' },
+			{ id: 2, date: '2026-01-03', kind: 'receipt', quantity: '5', unitCostMinor: '160' },
+			{ id: 3, date: '2026-01-04', kind: 'issue', quantity: '12' }
+		];
+	}
+
 	let method = $state<ValuationInput['method']>('fifo');
 	let standardCostMinor = $state('125');
-	let movements = $state<(Movement & { id: number })[]>([
-		{ id: 1, date: '2026-01-02', kind: 'receipt', quantity: '10', unitCostMinor: '100' },
-		{ id: 2, date: '2026-01-03', kind: 'receipt', quantity: '5', unitCostMinor: '160' },
-		{ id: 3, date: '2026-01-04', kind: 'issue', quantity: '12' }
-	]);
+	let movements = $state(exampleMovements());
 	let nextId = 4;
+
+	$effect.pre(() => {
+		movements = scope ? exampleMovements() : [];
+		method = 'fifo';
+		standardCostMinor = '125';
+		nextId = 4;
+	});
 
 	function add(kind: Movement['kind']) {
 		const date = movements.at(-1)?.date ?? '';
@@ -42,8 +79,20 @@
 	) : []);
 </script>
 
-{#if enabled === true}
+{#if scope}
 	<section lang={$locale} aria-label={copy.title}>
+		<Card>
+			{#key scope}
+				{@render preview()}
+			{/key}
+		</Card>
+	</section>
+{:else if enabled === true && capability?.revoked === true}
+	<p lang={$locale} role="status">{copy.unavailable}</p>
+{/if}
+
+{#snippet preview()}
+	<div class="preview">
 		<header>
 			<h2>{copy.title}</h2>
 			<p>{copy.guide}</p>
@@ -162,17 +211,17 @@
 				/>
 			</div>
 		{/if}
-	</section>
-{/if}
+	</div>
+{/snippet}
 
 <style>
-	section, header, .movements, .ledger, [role='status'] {
+	.preview, header, .movements, .ledger, [role='status'] {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: var(--space-3);
 	}
 
-	section {
+	.preview {
 		gap: var(--space-5);
 		font-size: var(--text-md);
 		color: var(--text-primary);
