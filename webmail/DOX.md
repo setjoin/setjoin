@@ -2587,6 +2587,25 @@ permission, on explicit activation. Failed reads do not authorize saving default
 Delegation and automatic replies retain the submitted snapshot across concurrent
 edits. Enabling undated, previously disabled replies requires a duration choice.
 
+**Automatic reply schedules (#1562)**
+
+[Schedule validation](src/lib/mail/oofSchedule.ts) requires the end to follow
+the start. The [Exchange panel](src/lib/components/mail/ExchangeOofSchedulePanel.svelte)
+accepts ISO 8601 UTC seconds with a trailing `Z` and up to nine fractional
+digits. The [schedule route](src/routes/settings/oof-schedule/+page.svelte)
+stays read-only and shows the unavailable state until an exact schedule source
+exists. It links Mail users to [Automatic replies](src/routes/settings/automatic-replies/+page.svelte),
+which saves inclusive server calendar dates as `YYYY-MM-DD`. The date API
+cannot supply Exchange instants.
+
+Enabled replies require an internal message. External delivery requires a
+selected audience and a separate nonblank message that differs after trimming
+and normalizing line endings. Switching replies off clears the external choice
+and message. An active saved audience without a separate message prompts a
+review and defaults to no external replies in the editor. Only Save changes
+delivery settings. Both views explain the server's daily limit per sender
+for loop prevention.
+
 `WindowPreference` reads the selected stop from `/api/settings/view`, serializes
 writes within a mounted editor, and restores the last confirmed stop on failure.
 New loads and selections invalidate older reads. The editor checks the account,
