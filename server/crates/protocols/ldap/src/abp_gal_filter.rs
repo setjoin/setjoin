@@ -233,7 +233,7 @@ fn collision_key(dn: &str) -> Result<String, GalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abp_filter::Membership;
+    use crate::abp_filter::{Membership, Recipient};
     use crate::attr_redaction_acl::ReadGrants;
     use ldap3_proto::proto::{LdapDerefAliases, LdapFilter, LdapPartialAttribute, LdapSearchScope};
     use GalError::*;
