@@ -136,7 +136,7 @@ use std::{
 };
 
 /// Global-only admin permissions refused to any domain-scoped admin principal.
-const GLOBAL_ONLY_PERMISSIONS: [&str; 2] = ["audit.read", "audit.export"];
+pub(crate) const GLOBAL_ONLY_PERMISSIONS: [&str; 2] = ["audit.read", "audit.export"];
 
 /// Audit metadata carried from verified session/request state (never grants authority).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2688,6 +2688,142 @@ SELECT ra.role_group_id, \
             return Ok(None);
         };
         Ok(Some((row.get(0), row.get(1))))
+    }
+}
+
+#[cfg(test)]
+mod mixed_role_parity {
+    use super::*;
+    use crate::authz_mixed_role_parity_guard::{
+        Action, Assignment, AuthzMixedRoleParityGuard, Binding, Denial, Scope,
+    };
+
+    const LOCAL: Action = Action::Domain(5);
+    const DENIED: Result<(), Denial> = Err(Denial::Forbidden);
+
+    fn global_admin() -> (AdminPrincipal, Assignment) {
+        let binding = Binding {
+            tenant_id: 11,
+            owner_id: ActorId::new(12).unwrap(),
+            assignment_generation: Generation(13),
+        };
+        let global = Assignment {
+            binding,
+            assignment_id: 1,
+            role_group_id: 7,
+            scope: Scope::Global,
+        };
+        let global_permissions = BTreeSet::from([
+            "users.read".to_owned(),
+            "audit.read".to_owned(),
+            "audit.export".to_owned(),
+        ]);
+        let admin = AdminPrincipal {
+            actor: binding.owner_id,
+            generation: Generation(2),
+            role_group_ids: vec![7],
+            permissions: global_permissions.clone(),
+            global_permissions,
+            enforced_domain_scope: None,
+            broadest_scope: None,
+            ou_reach: None,
+            is_unconfined: true,
+            sod_enforced: true,
+            active_sod_classes: BTreeSet::from(["audit".to_owned()]),
+            groups: Arc::new(GroupMembership::default()),
+            audit_meta: AuditMeta::new("", ""),
+        };
+        (admin, global)
+    }
+
+    #[test]
+    fn mixed_assignments_constrain_even_an_unrestricted_grant() {
+        let (mut admin, global) = global_admin();
+        let binding = global.binding;
+        let restricted = Assignment {
+            assignment_id: 2,
+            role_group_id: 8,
+            scope: Scope::Domain(5),
+            ..global
+        };
+        let mut mixed =
+            AuthzMixedRoleParityGuard::new(binding, admin.generation(), &[global, restricted])
+                .unwrap();
+        admin.role_group_ids.push(8);
+        admin.enforced_domain_scope = Some(5);
+        assert_eq!(admin.broadest_scope(), None);
+        assert_eq!(mixed.check(binding, &admin, LOCAL, "users.read"), Ok(()));
+        for permission in ["users.read", "audit.read", "audit.export"] {
+            assert!(admin.global_any(&[permission]));
+            assert_eq!(
+                mixed.check(binding, &admin, Action::GlobalOnly, permission),
+                DENIED
+            );
+        }
+        for permission in ["audit.read", "audit.export", "mam.read"] {
+            assert_eq!(mixed.check(binding, &admin, LOCAL, permission), DENIED);
+        }
+
+        // Dropping a role or its restriction on either side breaks parity.
+        let mut partial =
+            AuthzMixedRoleParityGuard::new(binding, admin.generation(), &[global]).unwrap();
+        assert_eq!(partial.check(binding, &admin, LOCAL, "users.read"), DENIED);
+        admin.enforced_domain_scope = None;
+        assert_eq!(mixed.check(binding, &admin, LOCAL, "users.read"), DENIED);
+        assert_eq!(partial.check(binding, &admin, LOCAL, "users.read"), DENIED);
+    }
+
+    #[test]
+    fn all_global_still_requires_the_exact_route_permission() {
+        let (mut admin, global) = global_admin();
+        let binding = global.binding;
+        let mut guard =
+            AuthzMixedRoleParityGuard::new(binding, admin.generation(), &[global]).unwrap();
+        assert_eq!(guard.check(binding, &admin, LOCAL, "users.read"), Ok(()));
+        for permission in GLOBAL_ONLY_PERMISSIONS {
+            assert_eq!(
+                guard.check(binding, &admin, Action::GlobalOnly, permission),
+                Ok(())
+            );
+            assert_eq!(guard.check(binding, &admin, LOCAL, permission), DENIED);
+        }
+        admin.global_permissions.remove("audit.export");
+        assert_eq!(
+            guard.check(binding, &admin, Action::GlobalOnly, "audit.export"),
+            DENIED
+        );
+        for invalid in [
+            "",
+            "*",
+            "users.*",
+            "users.read ",
+            "unknown",
+            "users.impersonate",
+        ] {
+            admin.permissions.insert(invalid.to_owned());
+            assert_eq!(guard.check(binding, &admin, LOCAL, invalid), DENIED);
+        }
+    }
+
+    #[test]
+    fn generation_advance_retires_the_guard_even_on_an_unauthorized_request() {
+        let (mut admin, global) = global_admin();
+        let binding = global.binding;
+        let session = admin.generation();
+        let mut guard = AuthzMixedRoleParityGuard::new(binding, session, &[global]).unwrap();
+        admin.generation = binding.assignment_generation;
+        assert_eq!(guard.check(binding, &admin, LOCAL, "users.read"), DENIED);
+        admin.generation = session;
+        admin.actor = ActorId::new(14).unwrap();
+        assert_eq!(guard.check(binding, &admin, LOCAL, "users.read"), DENIED);
+        let successor = Binding {
+            assignment_generation: Generation(14),
+            ..binding
+        };
+        let stale = Err(Denial::StaleGeneration);
+        assert_eq!(guard.check(successor, &admin, LOCAL, "users.read"), stale);
+        admin.actor = binding.owner_id;
+        assert_eq!(guard.check(binding, &admin, LOCAL, "users.read"), stale);
     }
 }
 
