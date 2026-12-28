@@ -8,6 +8,7 @@ pub mod admin_identity;
 pub mod admin_identity_v2;
 pub mod admin_identity_v2_upgrade;
 pub mod admin_org_policies;
+pub mod admin_request_scope;
 pub mod admin_scope_sets;
 pub mod admin_sod;
 pub mod admin_users_lifecycle;
