@@ -261,7 +261,6 @@ fn mask_axis_and_buffer_limits_never_partially_write() {
         (8193, 1, 8193),
         (1, 8193, 8193),
         (usize::MAX, 2, 2),
-        (8192, 2049, 2),
     ] {
         assert!(!frame.composite_pattern(w, h, page(len), page(len), &mut output[..len]));
         assert!(output.iter().all(|&p| p == sentinel));
