@@ -22,7 +22,7 @@ pub(super) fn feature(
     args: &[String],
 ) -> Result<(), Failure> {
     if action == "set" {
-        if args.len() < 2 {
+        if args.len() != 2 || args[0].trim().is_empty() {
             return Err("usage: mailctl feature set <key> <on|off>".into());
         }
         let (key, val) = (&args[0], &args[1]);
@@ -174,11 +174,9 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         let id = &a[1];
         match a[0].as_str() {
             "set" => {
-                need(
-                    a,
-                    4,
-                    "usage: mailctl device policy set <device_id> <key> <value>",
-                )?;
+                if a.len() != 4 {
+                    return Err("usage: mailctl device policy set <device_id> <key> <value>".into());
+                }
                 api.request(
                     "PUT",
                     &format!("/admin/mam/devices/{id}/policy"),
@@ -187,7 +185,9 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
                 )?;
             }
             "unset" => {
-                need(a, 3, "usage: mailctl device policy unset <device_id> <key>")?;
+                if a.len() != 3 {
+                    return Err("usage: mailctl device policy unset <device_id> <key>".into());
+                }
                 api.request(
                     "DELETE",
                     &format!("/admin/mam/devices/{id}/policy/{}", a[2]),
@@ -234,6 +234,12 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
     )
     .into())
 }
+fn decimal_id(raw: &str, name: &str) -> Result<i64, Failure> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| format!("{name} must be a positive decimal identifier").into())
+}
 fn policy(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
     if action == "list" {
         let v = api.request("GET", "/admin/mam/policies", None, true)?;
@@ -248,11 +254,13 @@ fn policy(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         return Ok(());
     }
     if action == "set" {
-        let a = need(args, 2, "usage: mailctl policy set <key> <value>")?;
+        let [key, value] = args else {
+            return Err("usage: mailctl policy set <key> <value>".into());
+        };
         api.request(
             "PUT",
             "/admin/mam/policies",
-            Some(serde_json::json!({"policies":{&a[0]:&a[1]}})),
+            Some(serde_json::json!({"policies":{(key):value}})),
             true,
         )?;
         return Ok(());
@@ -269,22 +277,32 @@ fn policy(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
                 o.output(&v["groups"]);
             }
             "set" => {
-                need(
-                    a,
-                    5,
-                    "usage: mailctl policy group set <group_type> <group_id> <key> <value>",
+                let [_, group, id, key, value] = a else {
+                    return Err(
+                        "usage: mailctl policy group set <group_type> <group_id> <key> <value>"
+                            .into(),
+                    );
+                };
+                let id = decimal_id(id, "group ID")?;
+                api.request(
+                    "PUT",
+                    "/admin/mam/policies/group",
+                    Some(serde_json::json!({
+                        "group_type": group, "group_id": id, "policies": {(key): value}
+                    })),
+                    true,
                 )?;
-                api.request("PUT","/admin/mam/policies/group",Some(serde_json::json!({"group_type":a[1],"group_id":a[2].parse::<i64>().unwrap_or(0),"policies":{&a[3]:&a[4]}})),true)?;
             }
             "unset" => {
-                need(
-                    a,
-                    4,
-                    "usage: mailctl policy group unset <group_type> <group_id> <key>",
-                )?;
+                let [_, group, id, key] = a else {
+                    return Err(
+                        "usage: mailctl policy group unset <group_type> <group_id> <key>".into(),
+                    );
+                };
+                let id = decimal_id(id, "group ID")?;
                 api.request(
                     "DELETE",
-                    &format!("/admin/mam/policies/group/{}/{}/{}", a[1], a[2], a[3]),
+                    &format!("/admin/mam/policies/group/{group}/{id}/{key}"),
                     None,
                     true,
                 )?;
@@ -456,6 +474,12 @@ fn truncate(raw: &str, n: usize) -> String {
         raw.into()
     }
 }
+fn quarantine_id(action: &str, args: &[String]) -> Result<i64, Failure> {
+    let [id] = args else {
+        return Err(format!("usage: mailctl quarantine {action} <id>").into());
+    };
+    decimal_id(id, "quarantine ID")
+}
 fn quarantine(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
     if action == "list" {
         let fs = crate::flags::parse(
@@ -526,7 +550,7 @@ fn quarantine(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(
         return Ok(());
     }
     if action == "preview" {
-        let id = &need(args, 1, "usage: mailctl quarantine preview <id>")?[0];
+        let id = quarantine_id(action, args)?;
         let v = api.request(
             "GET",
             &format!("/admin/quarantine/{id}/preview"),
@@ -550,7 +574,7 @@ fn quarantine(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(
         return Ok(());
     }
     if action == "release" {
-        let id = &need(args, 1, "usage: mailctl quarantine release <id>")?[0];
+        let id = quarantine_id(action, args)?;
         o.confirm(&format!(
             "Release quarantined message {id} to the recipient's inbox"
         ))?;
@@ -564,7 +588,7 @@ fn quarantine(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(
         return Ok(());
     }
     if action == "reject" {
-        let id = &need(args, 1, "usage: mailctl quarantine reject <id>")?[0];
+        let id = quarantine_id(action, args)?;
         o.confirm(&format!(
             "Reject (permanently delete) quarantined message {id}"
         ))?;
@@ -3250,7 +3274,7 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         .iter()
         .rev()
         .find(|r| text(r, "key") == "feature.drive");
-    let drive_off = drive.is_some_and(|r| {
+    let drive_off = drive.is_none_or(|r| {
         !r["gatewayEffective"]
             .as_bool()
             .unwrap_or(boolean(r, "enabled"))
@@ -3315,6 +3339,9 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         statuses.push(status);
     }
     let doctor = action == "doctor";
+    if blockers > 0 && drive.is_none() {
+        missing += 1;
+    }
     let mut hints = Vec::new();
     if missing > 0 {
         hints.push("The server must expose all three Office/History flags before this command can verify configuration.".to_owned());

@@ -155,19 +155,57 @@ def upload(case, got, raw, doc):
 
 def check_assessment_boundaries(binary, observe, cases):
     fixtures = {c["name"]: c for c in cases}
+    attest = fixtures["c-exchange-a0-attest"]
+    for kind in ([], ["--kind", "unknown"], ["--kind", "decision-use"]):
+        args = attest["args"].copy()
+        index = args.index("--kind")
+        args[index : index + 2] = kind
+        failed(
+            observe(binary, dict(attest, args=args)),
+            "invalid receipt kind or decision",
+            files={"receipt.json": None},
+        )
+    args = attest["args"].copy()
+    index = args.index("--retention-days")
+    del args[index : index + 2]
+    failed(
+        observe(binary, dict(attest, args=args)),
+        "usage: exchange-a0 attest --kind handling|decision-use --report report.json "
+        "--organization TEXT --actor TEXT --decision VALUE --purpose TEXT "
+        "--retention-days N --issued-at UTC --output <new-file>",
+        files={"receipt.json": None},
+    )
+
     for action, usage in (
+        ("preflight", "[--offline] [--doctor] [--json] [--write-config <new-file>]"),
+        ("sample", "--output <new-dir> [--json]"),
         ("inspect", "<bundle.sja> [--json]"),
         ("diagnose", "<bundle.sja> --output <new-file>"),
         ("report", "<bundle.sja> --output <new-dir> [--format html,json] [--inventory <independent-counts.json>]"),
         ("collect", "--input collector.json --output DIR [--resume checkpoint.json]"),
     ):
         case = fixtures[f"c-exchange-{action}"]
-        failed(
-            observe(binary, dict(case, args=[*case["args"], "extra.sja"])),
-            f"usage: mailctl exchange assess {action} {usage}",
-            code=2,
-            files=dict.fromkeys(case.get("capture_files", [])) or None,
-        )
+        extras = ["extra.sja"]
+        if action == "preflight":
+            extras.append("--write-config=")
+        if action == "report":
+            extras.append("--format=pdf")
+        for extra in extras:
+            failed(
+                observe(binary, dict(case, args=[*case["args"], extra])),
+                f"usage: mailctl exchange assess {action} {usage}",
+                code=2,
+                files=dict.fromkeys(case.get("capture_files", [])) or None,
+            )
+
+    case = fixtures["c-exchange-collect"]
+    failed(
+        observe(binary, dict(case, args=[*case["args"], "--resume="])),
+        "COLLECT-005: resumable collection is not available in the bounded V1A "
+        "file-conversion lane; rerun the fixed source collector and collect into a new output directory",
+        code=2,
+        files=dict.fromkeys(case["capture_files"]),
+    )
 
     case = fixtures["c-exchange-import"]
     prefix = ["exchange", "assess", "import"]
@@ -185,9 +223,22 @@ def check_assessment_boundaries(binary, observe, cases):
 
     raw = case["files"]["bundle.sja"]
     run = case["responses"][0]
-    calls = upload_calls(case, raw, json.loads(raw), json.loads(run["body"]))
+    doc = json.loads(raw)
+    receipt = json.loads(run["body"])
+    calls = upload_calls(case, raw, doc, receipt)
     valid = dict(case, args=[*prefix, "--project-id", "17", "--json", path])
-    upload(valid, observe(binary, valid), raw, json.loads(raw))
+    upload(valid, observe(binary, valid), raw, doc)
+    generation = receipt["generation"]
+    artifact = {"id": 9, "sha256": sha(raw), "runGeneration": generation}
+    real = dict(case, responses=[run, {"body": compact(artifact)}])
+    upload(real, observe(binary, real), raw, doc)
+    bad_run = {"body": compact(dict(receipt, error="rejected"))}
+    failed(
+        observe(binary, dict(case, responses=[bad_run])),
+        "IMPORT-004: server returned an invalid run receipt",
+        calls=calls[:1],
+        code=10,
+    )
     invalid = "IMPORT-004: server returned an invalid artifact receipt"
     for body, code, error in (
         ('{"stored":false,"stored":true}', 6, 'duplicate JSON key "stored"'),
@@ -195,6 +246,14 @@ def check_assessment_boundaries(binary, observe, cases):
         ("{}", 10, invalid),
         ('{"stored":false}', 10, invalid),
         ('{"stored":"true"}', 10, invalid),
+        ('{"error":"rejected"}', 10, invalid),
+        ('{"stored":true,"error":"rejected"}', 10, invalid),
+        (compact(dict(artifact, error="rejected")), 10, invalid),
+        (compact(dict(artifact, stored=False)), 10, invalid),
+        (compact(dict(artifact, id=0)), 10, invalid),
+        (compact(dict(artifact, sha256=doc["originDigest"])), 10, invalid),
+        (compact(dict(artifact, runGeneration=generation - 1)), 10, invalid),
+        (compact({"id": 9}), 10, invalid),
     ):
         failed(
             observe(binary, dict(case, responses=[run, {"body": body}])),

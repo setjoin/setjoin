@@ -127,6 +127,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
                 "organization",
                 "actor",
                 "purpose",
+                "retention-days",
                 "output",
                 "issued-at",
             ]
@@ -137,9 +138,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let kind = f.get("kind");
         let decision = f.get("decision");
-        if (kind == "handling" && !matches!(decision, "accepted" | "rejected"))
-            || (kind == "decision-use" && !matches!(decision, "go" | "no-go" | "defer"))
-        {
+        if !valid_decision(kind, decision) {
             return Err("invalid receipt kind or decision".into());
         }
         if !text(f.get("organization"), 256)
@@ -201,14 +200,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let raw = crate::offline::bounded(f.get("receipt"), 16 << 20)?;
         let mut receipt: Receipt = decode(&raw).map_err(|e| format!("decode A0 receipt: {e}"))?;
-        let valid_decision = (receipt.receipt_kind == "handling"
-            && matches!(receipt.decision.as_str(), "accepted" | "rejected"))
-            || (receipt.receipt_kind == "decision-use"
-                && matches!(receipt.decision.as_str(), "go" | "no-go" | "defer"));
         if receipt.schema_version != "setjoin.exchange.a0.receipt/v0"
             || receipt.importable
             || receipt.signature_status != "unsigned_customer_attestation"
-            || !valid_decision
+            || !valid_decision(&receipt.receipt_kind, &receipt.decision)
             || !crate::identity_checks::hex(&receipt.receipt_id, 64)
             || !crate::identity_checks::hex(&receipt.report_digest, 64)
             || !text(&receipt.organization, 256)
@@ -575,6 +570,12 @@ struct Receipt {
     issued_at: String,
     signature_status: String,
     importable: bool,
+}
+fn valid_decision(kind: &str, decision: &str) -> bool {
+    matches!(
+        (kind, decision),
+        ("handling", "accepted" | "rejected") | ("decision-use", "go" | "no-go" | "defer")
+    )
 }
 fn valid_report(r: &Report) -> Result<(), Failure> {
     let registry: serde_json::Value = serde_json::from_slice(REGISTRY).unwrap();

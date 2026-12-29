@@ -29,6 +29,12 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             &["json", "offline", "doctor"],
             false,
         );
+        if !f.positional.is_empty() || (f.set("write-config") && f.get("write-config").is_empty()) {
+            return Err(Failure::from(
+                "usage: mailctl exchange assess preflight [--offline] [--doctor] [--json] [--write-config <new-file>]",
+            )
+            .exit(2));
+        }
         let registry: Value = serde_json::from_slice(REGISTRY).unwrap();
         let runtime = format!(
             "{}/{}",
@@ -73,7 +79,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     }
     if verb == "sample" {
         let f = crate::flags::parse("exchange assess sample", a, &["output"], &["json"], false);
-        if f.get("output").is_empty() {
+        if !f.positional.is_empty() || f.get("output").is_empty() {
             return Err(Failure::from(
                 "usage: mailctl exchange assess sample --output <new-dir> [--json]",
             )
@@ -179,6 +185,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         );
         let path = bundle_path(path, &f.positional)
             .filter(|_| !f.get("output").is_empty())
+            .filter(|_| !f.set("format") || matches!(f.get("format"), "html,json" | "json,html"))
             .ok_or_else(|| {
                 Failure::from(concat!(
                     "usage: mailctl exchange assess report <bundle.sja> --output <new-dir> ",
@@ -235,7 +242,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         if !f.positional.is_empty() || f.get("input").is_empty() || f.get("output").is_empty() {
             return Err(Failure::from("usage: mailctl exchange assess collect --input collector.json --output DIR [--resume checkpoint.json]").exit(2));
         }
-        if !f.get("resume").is_empty() {
+        if f.set("resume") {
             return Err(Failure::from("COLLECT-005: resumable collection is not available in the bounded V1A file-conversion lane; rerun the fixed source collector and collect into a new output directory").exit(2));
         }
         #[derive(Default, serde::Deserialize)]
@@ -335,35 +342,40 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             .map_err(api_exit)?;
         let id = run["id"].as_i64().unwrap_or(0);
         let generation = run["generation"].as_i64().unwrap_or(0);
-        if id < 1 || generation < 1 {
+        if run.get("error").is_some() || id < 1 || generation < 1 {
             return Err(
                 Failure::from("IMPORT-004: server returned an invalid run receipt").exit(10),
             );
         }
+        let sha256 = crate::offline::digest(&raw);
         let (response, _) = api
             .bytes(
                 "PUT",
                 &format!("/admin/exchange-replacement/runs/{id}/bundle"),
                 Some("application/vnd.setjoin.exchange-bundle+json"),
-                Some(raw.clone()),
+                Some(raw),
                 &[
                     (
                         "X-Audit-Reason",
                         "Upload verified Exchange assessment bundle".into(),
                     ),
                     ("X-Run-Generation", generation.to_string()),
-                    ("X-Content-SHA256", crate::offline::digest(&raw)),
+                    ("X-Content-SHA256", sha256.clone()),
                 ],
                 1 << 20,
             )
             .map_err(api_exit)?;
         let artifact: Value =
             crate::offline::strict(&response).map_err(|e| Failure::from(e).exit(6))?;
-        if artifact.as_object().is_none_or(|obj| obj.is_empty())
-            || artifact
-                .get("stored")
-                .is_some_and(|v| v.as_bool() != Some(true))
-        {
+        let stored = match artifact.get("stored") {
+            Some(value) => value.as_bool() == Some(true),
+            None => {
+                artifact["id"].as_i64().is_some_and(|id| id > 0)
+                    && artifact["sha256"].as_str() == Some(sha256.as_str())
+                    && artifact["runGeneration"].as_i64() == Some(generation)
+            }
+        };
+        if artifact.get("error").is_some() || !stored {
             return Err(
                 Failure::from("IMPORT-004: server returned an invalid artifact receipt").exit(10),
             );

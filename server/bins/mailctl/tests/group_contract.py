@@ -218,7 +218,7 @@ def policy(t):
                 "PUT",
                 path + "/group",
                 {
-                    "group_id": int(group_id) if group_id.isdecimal() else 0,
+                    "group_id": int(group_id),
                     "group_type": group,
                     "policies": {key: value[0]},
                 },

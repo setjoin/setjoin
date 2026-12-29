@@ -186,6 +186,48 @@ def check_dane_bounds(binary, observe, cases):
 
 def check_admin_mutations(binary, observe, cases):
     fixtures = {case["name"]: case for case in cases}
+    for tail in (["feature.demo", "off", "on"], [" ", "off"]):
+        check(
+            observe(binary, {"args": ["feature", "set", "--yes", *tail]}),
+            code=1,
+            err="Error: usage: mailctl feature set <key> <on|off>\n",
+        )
+    for command, usage in (
+        ("policy set", "<key> <value>"),
+        ("device policy set", "<device_id> <key> <value>"),
+        ("device policy unset", "<device_id> <key>"),
+        ("policy group set", "<group_type> <group_id> <key> <value>"),
+        ("policy group unset", "<group_type> <group_id> <key>"),
+    ):
+        args = fixtures["b-" + command.replace(" ", "-")]["args"]
+        check(
+            observe(binary, {"args": [*args, "extra"]}),
+            code=1,
+            err=f"Error: usage: mailctl {command} {usage}\n",
+        )
+    for action in ("set", "unset"):
+        args = fixtures[f"b-policy-group-{action}"]["args"]
+        for target in ("bad-id", "0", "-1", "+7", "9223372036854775808"):
+            invalid = args.copy()
+            invalid[4] = target
+            check(
+                observe(binary, {"args": invalid}),
+                code=1,
+                err="Error: group ID must be a positive decimal identifier\n",
+            )
+    for action in ("preview", "release", "reject"):
+        args = ["quarantine", action, "--yes"]
+        check(
+            observe(binary, {"args": [*args, "7", "8"]}),
+            code=1,
+            err=f"Error: usage: mailctl quarantine {action} <id>\n",
+        )
+        for target in ("0", "7x"):
+            check(
+                observe(binary, {"args": [*args, target]}),
+                code=1,
+                err="Error: quarantine ID must be a positive decimal identifier\n",
+            )
     for args in (
         ["domain", "add", "one.test", "two.test"],
         ["user", "bulk-create", "users.csv", "--dry-run"],
@@ -209,6 +251,20 @@ def check_admin_mutations(binary, observe, cases):
             code=1,
             err=f"Error: {args[0]} {args[1]} accepts flags only\n",
         )
+    flags = [
+        {"key": "feature.office_editing", "enabled": True},
+        {"key": "feature.office_local_open", "enabled": False},
+    ]
+    doctor = {"args": ["office", "doctor", "--quiet"], "responses": [{"body": json.dumps(flags)}]}
+    check(
+        observe(binary, doctor),
+        calls=[admin("GET", "features")],
+        code=1,
+        err="Error: office doctor: server did not report 1 required Office/History feature flag(s)\n",
+    )
+    flags.append({"key": "feature.drive", "enabled": True})
+    doctor["responses"] = [{"body": json.dumps(flags)}]
+    check(observe(binary, doctor), calls=[admin("GET", "features")])
     activate = fixtures["b-office-activate"]["args"].copy()
     activate[activate.index("--scope") + 1] = "null"
     check(
