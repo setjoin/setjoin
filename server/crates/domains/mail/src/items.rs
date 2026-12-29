@@ -113,6 +113,8 @@ fn valid_forward_parts(user: &str, domain: &str) -> bool {
                     && wire_len <= 255
                     && !label.starts_with('-')
                     && !label.ends_with('-')
+                    // RFC 5891 §5.4 reserves positions 3–4 in U-labels, counted in code points.
+                    && (label.is_ascii() || !label.chars().skip(2).take(2).eq(['-', '-']))
                     && label
                         .bytes()
                         .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'-')

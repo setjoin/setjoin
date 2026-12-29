@@ -305,15 +305,16 @@ pub fn compare(
     reference: &Record<'_>,
     candidate: &Record<'_>,
 ) -> Result<(), Error> {
-    reference.run.validate(policy)?;
     candidate.run.validate(policy)?;
     let case = reference.run.scenario;
     if case != candidate.run.scenario {
+        reference.run.validate(policy)?;
         return Err(Error::DifferentScenario);
     }
     if reference.run.copy_id == candidate.run.copy_id {
         return Err(Error::ReusedCopy);
     }
+    // For the same scenario, missing reference metadata cannot clear a recovery obligation.
     let actual = candidate.result.map_err(|failure| {
         let recovery = match failure {
             Failure::AuthenticationDenied => Recovery::Reauthenticate,
@@ -323,6 +324,7 @@ pub fn compare(
         };
         Error::RecoveryRequired(recovery)
     })?;
+    reference.run.validate(policy)?;
     let expected = reference.result.map_err(|_| Error::Pending)?;
     validate_value(case, expected)?;
     validate_value(case, actual)?;
@@ -661,6 +663,31 @@ mod tests {
             compare(&POLICY, &reference, &actual),
             Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
         );
+    }
+
+    #[test]
+    fn missing_reference_ids_cannot_mask_an_uncertain_submission() {
+        let [reference, actual] = pair(SmtpSubmission, Submit, Value::Message([3; 32]));
+        for (copy_id, build_id) in [(0, 1), (1, 0)] {
+            let mut incomplete = reference;
+            incomplete.run.copy_id = copy_id;
+            incomplete.run.build_id = build_id;
+            assert_eq!(
+                compare(&POLICY, &incomplete, &actual),
+                Err(Error::InvalidEvidence)
+            );
+            let mut uncertain = actual;
+            uncertain.result = Err(Failure::UnknownCommit);
+            assert_eq!(
+                compare(&POLICY, &incomplete, &uncertain),
+                Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
+            );
+            uncertain.run.scenario.scope.tenant += 1;
+            assert_eq!(
+                compare(&POLICY, &incomplete, &uncertain),
+                Err(Error::ScopeMismatch)
+            );
+        }
     }
 
     #[test]
