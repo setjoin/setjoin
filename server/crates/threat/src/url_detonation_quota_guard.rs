@@ -277,11 +277,11 @@ impl UrlDetonationQuotaGuard {
         now_ms: i64,
         phase: Phase,
     ) -> Result<Duration, Denial> {
-        if self.last_ms >= attempt.deadline_ms {
-            attempt.timeout();
-            return Err(Denial::TimedOut);
-        }
         if now_ms < 0 || now_ms < self.last_ms || now_ms.checked_add(DAY_MS).is_none() {
+            if self.last_ms >= attempt.deadline_ms {
+                attempt.timeout();
+                return Err(Denial::TimedOut);
+            }
             return Err(Denial::InvalidTime);
         }
         if now_ms >= attempt.deadline_ms {
@@ -899,6 +899,19 @@ mod tests {
             guard.admit(other, URL, DAY_MS).err(),
             Some(Denial::AtCapacity)
         );
+    }
+
+    #[test]
+    fn late_completion_advances_the_clock_for_other_attempts() {
+        let mut guard = UrlDetonationQuotaGuard::default();
+        let mut first = guard.admit(POLICY, URL, 0).unwrap();
+        guard.dispatch(&mut first, &[PUBLIC], 0).unwrap();
+        let mut second = guard.admit(POLICY, NEXT, 50).unwrap();
+        guard.dispatch(&mut second, &[PUBLIC], 100).unwrap();
+
+        assert_eq!(guard.finish(&mut first, 150), Err(Denial::TimedOut));
+        assert_eq!(guard.finish(&mut second, 149), Err(Denial::TimedOut));
+        assert_eq!(guard.finish(&mut second, 150), Err(Denial::TimedOut));
     }
 
     #[test]
