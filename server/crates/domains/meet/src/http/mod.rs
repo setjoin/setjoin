@@ -68,6 +68,25 @@ impl MintFence {
         Self::allow_at(&mut open, request, Instant::now())
     }
 
+    fn mint(
+        &self,
+        request: i64,
+        livekit: &LiveKit,
+        spec: &GrantSpec,
+    ) -> Result<Option<(String, String)>, ()> {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !open.contains_key(&request);
+        if !Self::allow_at(&mut open, request, Instant::now()) {
+            return Ok(None);
+        }
+        // Signing is local. Roll back only this reservation before another poll can use it.
+        let result = livekit.mint(spec);
+        if first && result.is_err() {
+            open.remove(&request);
+        }
+        result.map(Some)
+    }
+
     fn allow_at(open: &mut HashMap<i64, Instant>, request: i64, at: Instant) -> bool {
         let within_window = |first| {
             at.checked_duration_since(first)
@@ -480,6 +499,12 @@ pub(crate) fn number_field(fields: &Fields, key: &str) -> Result<i64, ()> {
         }
     }
     Ok(value)
+}
+
+fn breakout_count(fields: &Fields) -> Result<i64, ()> {
+    let count = number_field(fields, "count")?;
+    // Keep the reducer's checks in order even when the int4 cast would overflow.
+    Ok(i64::from(i32::try_from(count).unwrap_or(-1)))
 }
 
 pub(crate) fn optional_field<T: serde::de::DeserializeOwned>(
@@ -964,7 +989,7 @@ impl Authed<'_> {
                 let meeting = meeting_id()?;
                 let fields = self.fields(r).await?;
                 let invalid = |()| self.problem(400, "invalid JSON");
-                let count = number_field(&fields, "count").map_err(invalid)?;
+                let count = breakout_count(&fields).map_err(invalid)?;
                 let titles = strings_field(&fields, "titles").map_err(invalid)?;
                 let auto = bool_field(&fields, "autoAssign").map_err(invalid)?;
                 let out = self.commit(
@@ -1416,10 +1441,9 @@ pub(crate) fn strip_and_mint(
         {
             return Err(());
         }
-        if !mints.allow(request) {
+        let Some((token, expires)) = mints.mint(request, livekit, &spec)? else {
             return Ok("{\"state\":\"expired\"}\n".into());
-        }
-        let (token, expires) = livekit.mint(&spec)?;
+        };
         extra.insert("token", serde_json::Value::String(token).to_string());
         extra.insert("wsPath", "\"/rtc\"".into());
         extra.insert("expiresAt", serde_json::Value::String(expires).to_string());
@@ -1501,6 +1525,43 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn breakout_count_preserves_int4_values_and_rejects_overflow_without_wrapping() {
+        let count = |value: i64| {
+            let fields = super::decode_fields(json!({"count": value}).to_string().as_bytes())?;
+            super::breakout_count(&fields)
+        };
+        let (min, max) = (i64::from(i32::MIN), i64::from(i32::MAX));
+        for value in [min, 0, 2, 20, max] {
+            assert_eq!(count(value), Ok(value));
+        }
+        for value in [i64::MIN, min - 1, max + 1, (1_i64 << 32) + 2, i64::MAX] {
+            assert_eq!(count(value), Ok(-1));
+        }
+    }
+
+    #[test]
+    fn failed_lobby_mint_neither_opens_nor_resets_the_window() {
+        let key = format!("{:x}", u128::from_be_bytes(super::random_16().unwrap()));
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mints = MintFence::default();
+        let poll = |ttl: i64| {
+            let body = json!({
+                "state": "admitted",
+                "grant": {"room": "main", "identity": "g:7", "ttlSeconds": ttl}
+            });
+            strip_and_mint(&livekit, &mints, 7, &body.to_string())
+        };
+        for ttl in [0, i64::MAX / 2, i64::MAX] {
+            assert!(poll(ttl).is_err());
+            assert!(mints.0.lock().unwrap().is_empty());
+        }
+        assert!(poll(900).is_ok());
+        let first = mints.0.lock().unwrap()[&7];
+        assert!(poll(0).is_err());
+        assert_eq!(mints.0.lock().unwrap()[&7], first);
+    }
 
     #[test]
     fn lobby_repoll_never_extends_the_first_mint_or_includes_the_deadline() {

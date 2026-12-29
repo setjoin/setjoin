@@ -112,6 +112,7 @@ struct MockDb {
     failed_unbound_called: AtomicBool,
     semantic_pending: bool,
     breakouts: Result<Vec<OpenBreakout>, String>,
+    initial_assignments: Mutex<Option<Vec<BreakoutAssignment>>>,
     assignments: Result<Vec<BreakoutAssignment>, String>,
     main_room: Result<Option<String>, String>,
     main_version: String,
@@ -135,6 +136,7 @@ impl MockDb {
             failed_unbound_called: AtomicBool::new(false),
             semantic_pending: true,
             breakouts: Ok(Vec::new()),
+            initial_assignments: Mutex::new(None),
             assignments: Ok(Vec::new()),
             main_room: Ok(None),
             main_version: "1".into(),
@@ -354,7 +356,12 @@ impl MeetWorkerStore for MockDb {
     fn list_active_breakout_assignments(
         &self,
     ) -> BoxFuture<'_, Result<Vec<BreakoutAssignment>, String>> {
-        Box::pin(async { self.assignments.clone() })
+        Box::pin(async {
+            if let Some(rows) = self.initial_assignments.lock().unwrap().take() {
+                return Ok(rows);
+            }
+            self.assignments.clone()
+        })
     }
     fn mark_participant_left<'a>(
         &'a self,
@@ -551,6 +558,37 @@ async fn livekit_peer(
 }
 
 #[tokio::test]
+async fn egress_start_without_timestamps_survives_the_first_sweep() {
+    let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let (livekit, peer) = livekit_peer(true, false, move |path, body| {
+        if path == "/twirp/livekit.Egress/ListEgress" {
+            return (
+                200,
+                r#"{"items":[
+                    {"egressId":"EG_starting"},
+                    {"egressId":"EG_recording","startedAt":"1"},
+                    {"egressId":"EG_orphan","startedAt":"1"}
+                ]}"#,
+            );
+        }
+        log.lock().unwrap().push((path.to_owned(), body));
+        (200, "{}")
+    })
+    .await;
+    let runner = MeetReconcileRunner::<_, MockStore>::new(MockDb::new(false), livekit, None);
+    runner.tick().await;
+    peer.abort();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(
+            "/twirp/livekit.Egress/StopEgress".to_owned(),
+            serde_json::json!({"egressId": "EG_orphan"})
+        )]
+    );
+}
+
+#[tokio::test]
 async fn vanished_egress_needs_confirmed_absence_before_recording_failure() {
     let (livekit, peer) = livekit_peer(true, false, |path, _| {
         assert_eq!(path, "/twirp/livekit.Egress/ListEgress");
@@ -708,6 +746,53 @@ impl RoomSweep {
 }
 
 const BOTH_EMPTY: &[(&str, Reply)] = &[("main", EMPTY), ("child", EMPTY)];
+
+#[tokio::test]
+async fn breakout_eviction_requires_the_same_assignment_after_polling() {
+    let mut sweep = RoomSweep::breakout().await;
+    let initial = sweep.runner.db.assignments.clone().unwrap();
+    let mut moved = initial[0].clone();
+    moved.breakout_id = None;
+    moved.version = "2".into();
+    let mut rejoined = initial[0].clone();
+    rejoined.version = "3".into();
+    let both = [("main", PRESENT), ("child", PRESENT)];
+    for current in [
+        Ok(vec![moved]),
+        Ok(vec![rejoined]),
+        Ok(Vec::new()),
+        Err("lookup failed".into()),
+    ] {
+        sweep.runner.db.initial_assignments = Mutex::new(Some(initial.clone()));
+        sweep.runner.db.assignments = current;
+        assert!(sweep.tick(OPEN, &both).await.is_empty());
+    }
+    sweep.runner.db.assignments = Ok(initial);
+    assert!(sweep
+        .tick_with_removals(OPEN, &both, &[("main", "alex")])
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn breakout_assignment_cannot_resolve_a_child_in_another_meeting() {
+    let mut sweep = RoomSweep::breakout().await;
+    let children = sweep.runner.db.breakouts.as_mut().unwrap();
+    children.push(OpenBreakout {
+        id: 10,
+        meeting_id: 43,
+        room_name: "other-child".into(),
+        main_room_name: "other-main".into(),
+    });
+    sweep.runner.db.assignments.as_mut().unwrap()[0].breakout_id = Some(10);
+    let rooms = [
+        ("main", PRESENT),
+        ("child", EMPTY),
+        ("other-main", EMPTY),
+        ("other-child", EMPTY),
+    ];
+    assert!(sweep.tick(OPEN, &rooms).await.is_empty());
+}
 
 #[tokio::test]
 async fn breakout_move_evicts_only_the_stale_room_on_each_side_of_reassignment() {

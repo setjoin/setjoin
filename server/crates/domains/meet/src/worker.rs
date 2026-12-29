@@ -24,7 +24,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const NAME: &str = "meet-reconcile";
@@ -86,7 +86,7 @@ pub struct OpenBreakout {
     pub main_room_name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BreakoutAssignment {
     pub meeting_id: i64,
     pub identity: String,
@@ -296,6 +296,7 @@ pub struct MeetReconcileRunner<DB, S> {
     pub livekit: LiveKit,
     pub store: Option<S>,
     absent: Mutex<HashMap<String, BreakoutAssignment>>,
+    untimed_egress: Mutex<HashMap<String, Instant>>,
 }
 
 fn warn(what: &str, error: impl std::fmt::Display) {
@@ -363,6 +364,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             livekit,
             store,
             absent: Mutex::new(HashMap::new()),
+            untimed_egress: Mutex::new(HashMap::new()),
         }
     }
 
@@ -490,6 +492,11 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             Ok(l) => l,
             Err(()) => return warn("ListEgress failed", "twirp"),
         };
+        // Time spent processing other recordings cannot age this snapshot.
+        let observed = Instant::now();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
         let active: HashSet<&str> = live.iter().filter(|e| e.1).map(|e| e.0.as_str()).collect();
         let rows = match self
             .db
@@ -538,16 +545,17 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                 }
             }
         }
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as i64);
-        for (id, is_active, started) in &live {
-            if !is_active || known.contains(id) {
-                continue;
-            }
-            if *started != 0 && now_ns - started < REQUESTED_GRACE * 1_000_000_000 {
-                continue;
-            }
+        let orphans = overdue_egress(
+            &live,
+            &known,
+            &mut self
+                .untimed_egress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            observed,
+            now_ns,
+        );
+        for id in orphans {
             if self.livekit.stop_egress(id).await.is_err() {
                 warn("belt StopEgress failed", id);
             }
@@ -796,13 +804,13 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         };
         let mut main_room: HashMap<i64, String> = HashMap::new();
         let mut kids: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut room_by_id: HashMap<i64, String> = HashMap::new();
+        let mut room_by_id = HashMap::new();
         for r in &children {
             main_room.insert(r.meeting_id, r.main_room_name.clone());
             kids.entry(r.meeting_id)
                 .or_default()
                 .push(r.room_name.clone());
-            room_by_id.insert(r.id, r.room_name.clone());
+            room_by_id.insert((r.meeting_id, r.id), r.room_name.clone());
         }
         let mut presence = HashMap::new();
         let mut meetings: Vec<_> = main_room.iter().collect();
@@ -816,10 +824,11 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             }
             presence.insert(*meeting, p);
         }
-        for a in assignments {
+        let mut removals = Vec::new();
+        for a in &assignments {
             let assigned = match a.breakout_id {
                 None => main_room.get(&a.meeting_id),
-                Some(b) => room_by_id.get(&b),
+                Some(b) => room_by_id.get(&(a.meeting_id, b)),
             };
             let Some(assigned) = assigned else { continue };
             let Some(rooms) = presence
@@ -830,7 +839,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             };
             let key = format!("{}/{}", a.meeting_id, a.identity);
             if rooms.is_empty() {
-                self.mark_absent_or_stamp(key, a).await;
+                self.mark_absent_or_stamp(key, a.clone()).await;
                 continue;
             }
             self.absent
@@ -838,15 +847,29 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
             for room in rooms {
-                if room != assigned
-                    && self
-                        .livekit
-                        .remove_participant(room, &a.identity)
-                        .await
-                        .is_err()
-                {
-                    warn("breakout presence-heal RemoveParticipant failed", room);
+                if room != assigned {
+                    removals.push((room, a));
                 }
+            }
+        }
+        if removals.is_empty() {
+            return;
+        }
+        // A move or rejoin during ListParticipants can make a stale room the
+        // current destination. Only evict against an unchanged participant row.
+        let current: HashSet<_> = match self.db.list_active_breakout_assignments().await {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => return warn("breakout assignment recheck failed", e),
+        };
+        for (room, a) in removals {
+            if current.contains(a)
+                && self
+                    .livekit
+                    .remove_participant(room, &a.identity)
+                    .await
+                    .is_err()
+            {
+                warn("breakout presence-heal RemoveParticipant failed", room);
             }
         }
     }
@@ -977,6 +1000,36 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 }
 
+fn overdue_egress<'a>(
+    live: &'a [(String, bool, i64)],
+    known: &HashSet<String>,
+    untimed: &mut HashMap<String, Instant>,
+    now: Instant,
+    now_ns: i64,
+) -> Vec<&'a str> {
+    // STARTING can appear without either timestamp before the start call
+    // returns its ID for binding. Give it the same grace from first sight.
+    let mut pending = HashMap::new();
+    let mut overdue = Vec::new();
+    for (id, active, started) in live {
+        if !active || known.contains(id) {
+            continue;
+        }
+        let due = if *started == 0 {
+            let first = untimed.get(id).copied().unwrap_or(now);
+            pending.insert(id.clone(), first);
+            now.duration_since(first) >= Duration::from_secs(REQUESTED_GRACE as u64)
+        } else {
+            now_ns - started >= REQUESTED_GRACE * 1_000_000_000
+        };
+        if due {
+            overdue.push(id.as_str());
+        }
+    }
+    *untimed = pending;
+    overdue
+}
+
 async fn finish_missing_meetings<'a>(
     rows: &'a [StaleLiveMeeting],
     live: &HashSet<String>,
@@ -1028,6 +1081,38 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untimed_egress_gets_binding_grace_and_only_persistent_orphans_are_stopped() {
+        let first = Instant::now();
+        let deadline = first + Duration::from_secs(REQUESTED_GRACE as u64);
+        let mut untimed = HashMap::new();
+        let live = [
+            ("binding".to_owned(), true, 0),
+            ("orphan".to_owned(), true, 0),
+            ("old".to_owned(), true, 1),
+            ("finished".to_owned(), false, 0),
+        ];
+        let now_ns = REQUESTED_GRACE * 1_000_000_000 + 1;
+        let mut known = HashSet::new();
+        assert_eq!(
+            overdue_egress(&live, &known, &mut untimed, first, now_ns),
+            ["old"]
+        );
+        known.insert("binding".into());
+        let before = deadline - Duration::from_nanos(1);
+        assert_eq!(
+            overdue_egress(&live, &known, &mut untimed, before, now_ns),
+            ["old"]
+        );
+        assert_eq!(
+            overdue_egress(&live, &known, &mut untimed, deadline, now_ns),
+            ["orphan", "old"]
+        );
+        assert_eq!(untimed, HashMap::from([("orphan".into(), first)]));
+        assert!(overdue_egress(&[], &known, &mut untimed, deadline, now_ns).is_empty());
+        assert!(untimed.is_empty());
+    }
 
     #[tokio::test]
     async fn missing_meetings_keep_the_room_and_window_for_the_final_recheck() {
