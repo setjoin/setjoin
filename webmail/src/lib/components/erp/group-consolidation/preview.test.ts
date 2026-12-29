@@ -147,6 +147,60 @@ describe('validateConsolidationPreview', () => {
 		expect(validateConsolidationPreview(true, scope, report)).toEqual({ status: 'unavailable' });
 	});
 
+	function mutableInputs() {
+		return {
+			grant: { ...scope, companyIds: [...scope.companyIds] },
+			report: { ...snapshot, balances: [{ ...balance }, { ...balance, reference: 'IC-102' }] }
+		};
+	}
+
+	it.each<[string, (inputs: ReturnType<typeof mutableInputs>) => void]>([
+		['role', ({ grant }) => { grant.role = 'admin'; }],
+		['read-only access', ({ grant }) => { grant.readOnly = false; }],
+		['grant key', ({ grant }) => { grant.scopeKey = 'group-v2'; }],
+		['active company', ({ grant }) => { grant.activeCompanyId = 'West'; }],
+		['report key', ({ report }) => { report.scopeKey = 'group-v2'; }],
+		['report company', ({ report }) => { report.activeCompanyId = 'West'; }],
+		['both keys', ({ grant, report }) => {
+			grant.scopeKey = 'group-v2';
+			report.scopeKey = 'group-v2';
+		}],
+		['report date', ({ report }) => { report.asOf = '2028-03-01'; }],
+		['grant array', ({ grant }) => { grant.companyIds = [...grant.companyIds]; }],
+		['balance array', ({ report }) => { report.balances = [...report.balances]; }],
+		['granted debtor', ({ grant }) => { grant.companyIds[1] = 'East'; }],
+		['grant length', ({ grant }) => { grant.companyIds.pop(); }],
+		['balance length', ({ report }) => { report.balances.pop(); }],
+		['prior balance', ({ report }) => { report.balances[0] = { ...balance }; }],
+		['balance order', ({ report }) => { report.balances.reverse(); }],
+		['prior tenant', ({ report }) => { report.balances[0].tenantId = 'tenant-b'; }],
+		['prior amount', ({ report }) => { report.balances[0].payableMinor = 1; }],
+		['prior balance ownership', ({ report }) => {
+			Object.setPrototypeOf(report.balances, [...report.balances]);
+			Reflect.deleteProperty(report.balances, '0');
+		}]
+	])('withholds all fields if %s changes during the last amount read', (_, change) => {
+		const inputs = mutableInputs();
+		Object.defineProperty(inputs.report.balances[1], 'payableMinor', {
+			get() {
+				change(inputs);
+				return balance.payableMinor;
+			}
+		});
+		expect(validateConsolidationPreview(true, inputs.grant, inputs.report))
+			.toEqual({ status: 'unavailable' });
+	});
+
+	it('rejects inherited company and balance slots even when their values match', () => {
+		const { grant, report } = mutableInputs();
+		Object.setPrototypeOf(grant.companyIds, scope.companyIds);
+		Reflect.deleteProperty(grant.companyIds, '1');
+		expect(validateConsolidationPreview(true, grant, snapshot)).toEqual({ status: 'unavailable' });
+		Object.setPrototypeOf(report.balances, snapshot.balances);
+		Reflect.deleteProperty(report.balances, '0');
+		expect(validateConsolidationPreview(true, scope, report)).toEqual({ status: 'unavailable' });
+	});
+
 	it.each([
 		{ tenantId: 'tenant-b' },
 		{ creditorId: 'East' },
