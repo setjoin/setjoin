@@ -26,7 +26,7 @@ use zip::result::ZipError;
 use zip::ZipArchive;
 
 /// Current schema extractor version stamped into `public.search_extracted_text`.
-pub const EXTRACTOR_VERSION: i16 = 5;
+pub const EXTRACTOR_VERSION: i16 = 6;
 
 /// Hard input payload cap (20 MiB). Inputs larger than this yield `TruncatedLimit`.
 pub const MAX_EXTRACT_INPUT_BYTES: usize = 20 * 1024 * 1024;
@@ -1340,7 +1340,7 @@ fn extract_odf_content_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                     out.push(' ');
                 }
             }
-            Ok(Event::Empty(e)) => {
+            Ok(Event::Start(e) | Event::Empty(e)) => {
                 let qname = e.name();
                 let local = xml_local_name(qname.as_ref());
                 if local == b"s" || local == b"tab" {
@@ -1417,8 +1417,11 @@ fn is_pdf_encrypt_name(mut name: &[u8]) -> bool {
             _ => return false,
         };
     }
-    name.first()
-        .is_none_or(|b| b.is_ascii_whitespace() || b"\0()<>[]{}/%".contains(b))
+    name.first().is_none_or(is_pdf_name_boundary)
+}
+
+fn is_pdf_name_boundary(b: &u8) -> bool {
+    b.is_ascii_whitespace() || b"\0()<>[]{}/%".contains(b)
 }
 
 fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
@@ -1556,6 +1559,14 @@ fn parse_pdf_content_stream(stream: &[u8], out: &mut String) {
         // Single-line PDF comment `% ...`
         if b == b'%' {
             while i < n && stream[i] != b'\n' && stream[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Resource names such as /ET are operands, never text operators.
+        if b == b'/' {
+            i += 1;
+            while i < n && !is_pdf_name_boundary(&stream[i]) {
                 i += 1;
             }
             continue;
@@ -1982,6 +1993,16 @@ mod tests {
     }
 
     #[test]
+    fn odf_paired_separators_match_empty_elements() {
+        let xml = b"<text:p xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\
+                    A<text:s></text:s>B<text:tab></text:tab>C<text:line-break></text:line-break>\
+                    D<text:s/>E<text:tab/>F<text:line-break/>G</text:p>";
+        let result = extract_bytes(&make_zip(&[("content.xml", xml)]), None, Some("memo.odt"));
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(result.extracted_text.as_deref(), Some("A B C\nD E F\nG"));
+    }
+
+    #[test]
     fn xml_padding_does_not_exhaust_the_text_budget_before_a_reference() {
         let padding = " ".repeat(MAX_EXTRACTED_TEXT_BYTES + 257);
         let xml = format!("<p>First{padding}&#83;econd</p>");
@@ -2057,6 +2078,14 @@ mod tests {
         let r = extract_bytes(&scanned_pdf, Some("application/pdf"), Some("scan.pdf"));
         assert_eq!(r.status, ExtractionStatus::Unsupported);
         assert_eq!(r.extracted_text, None);
+    }
+
+    #[test]
+    fn pdf_font_names_do_not_end_text_objects() {
+        let pdf = make_minimal_pdf(b"BT /ET 12 Tf (Invoice) Tj ET", false);
+        let result = extract_bytes(&pdf, None, None);
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(result.extracted_text.as_deref(), Some("Invoice"));
     }
 
     #[test]
