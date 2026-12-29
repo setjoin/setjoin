@@ -120,6 +120,7 @@ describe('PromoteDialog impact gate', () => {
 		[200, { ...preview, would_block_users: -1, total: -1 }],
 		[200, { ...preview, shown: 0.5 }],
 		[200, { ...preview, would_block_admins: -1 }],
+		[200, { ...preview, self_locked_out: true }],
 		[200, { ...preview, total: 1 }],
 		[200, danger],
 		[202, preview],

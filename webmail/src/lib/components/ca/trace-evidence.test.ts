@@ -240,6 +240,17 @@ describe('trace-evidence', () => {
 		})).toBeNull();
 	});
 
+	it('rejects legacy highlights that contradict the first report-only decision', () => {
+		const result = { matched_policy: null, decision: 'applied' };
+		const skipped = { policy_id: 1, name: 'Skipped', priority: 1, outcome: 'skipped', matched: true };
+		const first = { policy_id: 2, name: 'First', priority: 2, outcome: 'would_block' };
+		const later = { policy_id: 3, name: 'Later', priority: 3, outcome: 'would_notify', matched: true };
+		expect(readSimulateEvidence({ ...result, evaluated: [skipped, first] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [first, later] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...first, matched: true }, later] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [later] })?.reportOnly?.policyId).toBe(3);
+	});
+
 	it('rejects conflicting report-only outcomes for the same policy before choosing the first', () => {
 		const first = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'would_allow' };
 		expect(readSimulateEvidence({
