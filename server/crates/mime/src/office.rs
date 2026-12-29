@@ -77,6 +77,8 @@ const SHEET_STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
 const PRESENTATION_TRANSITIONAL: &str =
     "http://schemas.openxmlformats.org/presentationml/2006/main";
 const PRESENTATION_STRICT: &str = "http://purl.oclc.org/ooxml/presentationml/main";
+const OPC_CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const OPC_RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 
 /// Office document family (`word`, `sheet`, `presentation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -1682,7 +1684,7 @@ fn walk_elements(
     xml: &[u8],
     mut visit: impl FnMut(&[u8], &BytesStart<'_>) -> Result<(), ()>,
 ) -> Result<(), ()> {
-    walk_xml(xml, |event| {
+    walk_xml(xml, |event, _| {
         if let Event::Start(element) | Event::Empty(element) = event {
             visit(local_name(element.name().as_ref()), element)?;
         }
@@ -1720,7 +1722,10 @@ fn validate_declaration(decl: &BytesDecl<'_>) -> Result<(), ()> {
     Ok(())
 }
 
-fn walk_xml(xml: &[u8], mut visit: impl FnMut(&Event<'_>) -> Result<(), ()>) -> Result<(), ()> {
+fn walk_xml(
+    xml: &[u8],
+    mut visit: impl FnMut(&Event<'_>, usize) -> Result<(), ()>,
+) -> Result<(), ()> {
     let source = std::str::from_utf8(xml).map_err(|_| ())?;
     if source.chars().any(|ch| {
         (ch < ' ' && !matches!(ch, '\t' | '\r' | '\n')) || matches!(ch, '\u{fffe}' | '\u{ffff}')
@@ -1733,6 +1738,7 @@ fn walk_xml(xml: &[u8], mut visit: impl FnMut(&Event<'_>) -> Result<(), ()>) -> 
     let mut first_event = true;
     loop {
         let event = reader.read_event().map_err(|_| ())?;
+        let depth_before = depth;
         match &event {
             Event::Decl(decl) if first_event => validate_declaration(decl)?,
             Event::Decl(_) | Event::DocType(_) => return Err(()),
@@ -1769,21 +1775,66 @@ fn walk_xml(xml: &[u8], mut visit: impl FnMut(&Event<'_>) -> Result<(), ()>) -> 
                 let _ = attribute.unescape_value().map_err(|_| ())?;
             }
         }
-        visit(&event)?;
+        visit(&event, depth_before)?;
         first_event = false;
     }
 }
 
+fn namespace_binding(name: &[u8]) -> Result<String, ()> {
+    match std::str::from_utf8(name).map_err(|_| ())?.split_once(':') {
+        Some(("" | "xml" | "xmlns", _)) => Err(()),
+        Some((prefix, tail)) if !tail.contains(':') => Ok(format!("xmlns:{prefix}")),
+        Some(_) => Err(()),
+        None => Ok("xmlns".to_owned()),
+    }
+}
+
+fn walk_opc_entries(
+    xml: &[u8],
+    root: &[u8],
+    namespace: &str,
+    mut visit: impl FnMut(&[u8], &BytesStart<'_>) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let mut root_bindings = HashSet::new();
+    walk_xml(xml, |event, depth| {
+        let (Event::Start(element) | Event::Empty(element)) = event else {
+            return Ok(());
+        };
+        let name = element.name();
+        let local = local_name(name.as_ref());
+        if depth > 1 || (depth == 0 && local != root) {
+            return Err(());
+        }
+        let binding = namespace_binding(name.as_ref())?;
+        let mut bound = root_bindings.contains(binding.as_bytes());
+        for attribute in element.attributes() {
+            let attribute = attribute.map_err(|_| ())?;
+            let key = attribute.key.as_ref();
+            if key != b"xmlns" && !key.starts_with(b"xmlns:") {
+                continue;
+            }
+            #[allow(deprecated)]
+            let matches = attribute.unescape_value().map_err(|_| ())? == namespace;
+            if depth == 0 && matches {
+                root_bindings.insert(key.to_vec());
+            }
+            if key == binding.as_bytes() {
+                bound = matches;
+            }
+        }
+        if !bound {
+            return Err(());
+        }
+        if depth == 1 {
+            visit(local, element)?;
+        }
+        Ok(())
+    })
+}
+
 fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
     let mut content_types = ContentTypes::default();
-    let mut root_seen = false;
-    walk_elements(xml, |local, element| {
-        if !root_seen {
-            if local != b"Types" {
-                return Err(());
-            }
-            root_seen = true;
-        }
+    walk_opc_entries(xml, b"Types", OPC_CONTENT_TYPES, |local, element| {
         if local == b"Override" {
             let attrs = read_attributes(element, &["PartName", "ContentType"])?;
             let part = attr(&attrs, "partname").ok_or(())?;
@@ -1817,28 +1868,29 @@ fn parse_content_types(xml: &[u8]) -> Result<ContentTypes, ()> {
             {
                 return Err(());
             }
+        } else {
+            return Err(());
         }
         Ok(())
     })?;
-    if !root_seen {
-        return Err(());
-    }
     Ok(content_types)
+}
+
+fn walk_relationships(
+    xml: &[u8],
+    mut visit: impl FnMut(&BytesStart<'_>) -> Result<(), ()>,
+) -> Result<(), ()> {
+    walk_opc_entries(xml, b"Relationships", OPC_RELATIONSHIPS, |local, element| {
+        if local != b"Relationship" {
+            return Err(());
+        }
+        visit(element)
+    })
 }
 
 fn office_document_target(xml: &[u8]) -> Result<Option<String>, ()> {
     let mut target: Option<String> = None;
-    let mut root_seen = false;
-    walk_elements(xml, |local, element| {
-        if !root_seen {
-            if local != b"Relationships" {
-                return Err(());
-            }
-            root_seen = true;
-        }
-        if local != b"Relationship" {
-            return Ok(());
-        }
+    walk_relationships(xml, |element| {
         let attrs = relationship_attributes(element)?;
         let relationship_type = attr(&attrs, "type").ok_or(())?;
         if !matches!(
@@ -1860,9 +1912,6 @@ fn office_document_target(xml: &[u8]) -> Result<Option<String>, ()> {
         target = Some(value.to_owned());
         Ok(())
     })?;
-    if !root_seen {
-        return Err(());
-    }
     Ok(target)
 }
 
@@ -1932,14 +1981,7 @@ fn parse_ooxml_root(xml: &[u8]) -> Result<(OfficeFamily, OoxmlVersion), RootErro
                 let qname = element.name();
                 let local = local_name(qname.as_ref());
                 // Only the declaration binding the root QName identifies its format.
-                let name =
-                    std::str::from_utf8(qname.as_ref()).map_err(|_| RootError::InvalidXml)?;
-                let binding = match name.split_once(':') {
-                    Some(("" | "xml" | "xmlns", _)) => return Err(RootError::InvalidXml),
-                    Some((prefix, tail)) if !tail.contains(':') => format!("xmlns:{prefix}"),
-                    Some(_) => return Err(RootError::InvalidXml),
-                    None => "xmlns".to_owned(),
-                };
+                let binding = namespace_binding(qname.as_ref()).map_err(|_| RootError::InvalidXml)?;
                 let mut detected = None;
                 for attribute in element.attributes() {
                     let attribute = attribute.map_err(|_| RootError::InvalidXml)?;
@@ -2343,7 +2385,7 @@ fn scan_custom_properties(
     let mut in_bool = false;
     let mut bool_text = String::new();
     let mut found = false;
-    walk_xml(xml, |event| {
+    walk_xml(xml, |event, _| {
         match event {
             Event::Start(element) => {
                 let qname = element.name();
@@ -2436,18 +2478,8 @@ fn relationship_active_kind(suffix: &str) -> Option<ActiveContentKind> {
 }
 
 fn scan_rels_xml(xml: &[u8], part: &str, active: &mut Vec<ActiveContentFinding>) -> Result<(), ()> {
-    let mut root_seen = false;
     let mut ids = HashSet::new();
-    walk_elements(xml, |local, element| {
-        if !root_seen {
-            if local != b"Relationships" {
-                return Err(());
-            }
-            root_seen = true;
-        }
-        if local != b"Relationship" {
-            return Ok(());
-        }
+    walk_relationships(xml, |element| {
         let attrs = relationship_attributes(element)?;
         let id = attr(&attrs, "id").ok_or(())?.trim();
         let relationship_type = attr(&attrs, "type").ok_or(())?.trim();
