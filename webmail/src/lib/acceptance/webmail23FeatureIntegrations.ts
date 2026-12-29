@@ -24,7 +24,7 @@ function approval(decision: Decision, permission: Permission) {
 }
 
 function unique(values: readonly string[]) {
-	return !hasMissingEntry(values) && values.every(value => value.trim() !== '')
+	return !hasMissingEntry(values) && values.every(value => typeof value === 'string' && value.trim() !== '')
 		&& new SvelteSet(values).size === values.length;
 }
 
@@ -65,8 +65,13 @@ function featureRow(row: Feature) {
 
 export function registry(result: ReadResult<Feature>, permissions: readonly Permission[] = []) {
 	const features = typeof result === 'string' ? [] : result;
-	const status = typeof result === 'string' ? result
-		: !hasMissingEntry(features) && unique(features.map(row => row.key)) ? 'ready' : 'failed';
+	const valid = typeof result !== 'string' && !hasMissingEntry(features) &&
+		unique(features.map(row => row.key)) && features.every(row =>
+			['protocol', 'workload', 'security_policy', 'unknown'].includes(row.category) &&
+			typeof row.name === 'string' && typeof row.defaultEnabled === 'boolean' &&
+			(row.storedEnabled === null || typeof row.storedEnabled === 'boolean') &&
+			(row.gatewayEffective === null || typeof row.gatewayEffective === 'boolean'));
+	const status = result === 'loading' ? 'loading' : valid ? 'ready' : 'failed';
 	const rows = Object.freeze(status === 'ready' ? features.map(featureRow) : []);
 	const canEdit = status === 'ready' && hasGrant(permissions, 'system.config');
 	return Object.freeze({ status, rows, canEdit, canRetry: status === 'failed',
@@ -89,7 +94,7 @@ export function previewPreset(view: Registry, targets: readonly Target[], trigge
 	const byKey = new Map(view.rows.map(row => [row.key, row]));
 	const items = targets.flatMap(({ key, enabled }) => {
 		const row = byKey.get(key);
-		if (!row || row.category === 'unknown' || key === 'dengbao.sod_mode') return [];
+		if (!row || row.category === 'unknown' || key === 'dengbao.sod_mode' || typeof enabled !== 'boolean') return [];
 		const current = row.storedEnabled ?? row.defaultEnabled;
 		const direction = current === enabled ? 'unchanged' : enabled ? 'enable' : 'disable';
 		return [Object.freeze({ row, enabled, direction })];
@@ -280,7 +285,7 @@ export function subscriptions(result: ReadResult<Subscription>): Hooks {
 // The frozen loading snapshot identifies a request even for A -> B -> A.
 export function openLog(state: Hooks, id: number, systemConsole: boolean): Hooks {
 	const row = state.rows.find(item => item.id === id);
-	const log: Log | null = systemConsole && row
+	const log: Log | null = systemConsole === true && row
 		? Object.freeze({ id, url: row.url, status: 'loading', rows: Object.freeze([]) }) : null;
 	return Object.freeze({ ...state, log });
 }
@@ -346,7 +351,7 @@ export function settleWebhook(state: Hooks, request: Request, receipt: HookRecei
 		url !== review.url || !['self', 'organization'].includes(receipt.scope)) return failed;
 	const created = Object.freeze({ id, url, scope: receipt.scope });
 	if (!reloaded || reloaded.id !== id || reloaded.url !== url || typeof reloaded.isActive !== 'boolean' ||
-		reloaded.eventTypes.length !== review.eventTypes.length ||
+		hasMissingEntry(reloaded.eventTypes) || reloaded.eventTypes.length !== review.eventTypes.length ||
 		!review.eventTypes.every(event => reloaded.eventTypes.includes(event))) {
 		return Object.freeze({ ...done, created, result: 'unconfirmed', oneTimeSecret });
 	}

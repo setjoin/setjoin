@@ -77,6 +77,9 @@ describe('W18 Stage 0 — scoped reads (T37, T39)', () => {
 		expect(reviewGuestProfile({ ...viewer, gate: 'feature-off' }, profile)).toEqual({ state: 'unavailable' });
 		expect(reviewGuestProfile(viewer, { ...profile, apps: 'chat-extra' as unknown as typeof profile.apps }))
 			.toEqual({ state: 'unavailable' });
+		for (const key of ['canPost', 'allowDownload', 'allowMeetCreate', 'allowMeetHost', 'allowNativeShell']) {
+			expect(reviewGuestProfile(viewer, { ...profile, [key]: 'false' })).toEqual({ state: 'unavailable' });
+		}
 	});
 
 	it('distinguishes retry, successful empty, no match and per-row unknown scope', () => {

@@ -263,6 +263,9 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
 		expect(folderStatus(captured, { ...reply, folders: conflicting }, review))
 			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
+		const path = '   ';
+		expect(folderStatus(captured, { ...reply, folders: [{ ...folder, path }] }, { ...review, path }))
+			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
 		expect(folderStatus(captured, reply, review).deleteReview).toMatchObject({
 			folder: { path: folder.path }, descendants: 'removed', messages: 'retained'
 		});
@@ -417,6 +420,22 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 			expect(review.targets).toEqual([]);
 			expect(cancellationStatus(review, 'confirming', list, true).canConfirm).toBe(false);
 		}
+	});
+
+	it('does not reselect confirmed jobs or submit a subset when cancellation IDs are malformed', () => {
+		for (const ids of ['1' as unknown as number[], ['1'] as unknown as number[], [1, 0]]) {
+			expect(cancelReview(list, 42, 'all', true, ids).targets).toEqual([]);
+			expect(cancelReview(list, 42, ids, true).targets).toEqual([]);
+		}
+	});
+
+	it('keeps unknown cancellation outcomes pending for reconciliation', () => {
+		const reply = { batchId: 42, id: 1, status: 'unknown' as unknown as 'unconfirmed' };
+		const result = cancellationStatus(batch, 'finished', list, true, [reply]);
+		expect(result.items[0]).toEqual({ id: 1, status: 'unconfirmed' });
+		expect(result.remaining).toEqual([1, 2, 3]);
+		const fresh = jobsStatus(2, { ...read, sequence: 2 });
+		expect(cancellationStatus(batch, 'finished', fresh, true, [reply]).retry).toEqual([1, 2, 3]);
 	});
 
 	it('keeps conflicting cancellation replies unconfirmed in either order within one batch and job', () => {

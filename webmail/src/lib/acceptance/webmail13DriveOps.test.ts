@@ -375,6 +375,10 @@ describe('W13 T38 · space locks and sharing administration', () => {
 		expect(verifiedLock(current, fresh, 'false' as unknown as boolean, now)).toBeNull();
 		expect(verifiedLock(current, fresh, true, now + 0.5)).toBeNull();
 		expect(verifiedLock(current, fresh, true, Date.parse(lock.expiresAt))).toBeNull();
+		const other = { ...lock, acquiredAt: '2024-06-15T09:30:00Z' };
+		const ambiguous = read(a.target, { ...reply, rows: [lock, other] });
+		if (ambiguous.data?.kind !== 'locks') throw new Error('Expected lock observations');
+		for (const row of ambiguous.data.rows) expect(verifiedLock(ambiguous, row, true, now)).toBeNull();
 		for (const change of [
 			{ acquiredAt: '2024-02-30T09:00:00Z' }, { expiresAt: '2025-02-29T11:00:00Z' },
 			{ acquiredAt: '2024-06-15T10:00:00.000001Z' }, { holderId: Number.MAX_SAFE_INTEGER + 1 }

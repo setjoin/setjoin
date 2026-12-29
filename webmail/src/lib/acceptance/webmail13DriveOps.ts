@@ -295,6 +295,7 @@ export function removalStatus(
 
 export function verifiedLock(view: DriveView, selection: Lock, canBreak: boolean, now: number) {
 	if (canBreak !== true || !Number.isSafeInteger(now) || view.data?.kind !== 'locks' || !view.data.rows.includes(selection) ||
+		view.data.rows.some(row => row !== selection && row.nodeId === selection.nodeId && row.holderId === selection.holderId) ||
 		!Number.isSafeInteger(selection.nodeId) || selection.nodeId <= 0 ||
 		!Number.isSafeInteger(selection.holderId) || selection.holderId <= 0 ||
 		!(compareInstants(selection.acquiredAt, now) <= 0 && compareInstants(selection.expiresAt, now) > 0)) return null;

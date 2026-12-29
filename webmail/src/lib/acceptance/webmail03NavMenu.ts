@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { CONSOLES, type ConsoleId } from '../admin/consoles';
 import { GUEST_APPS, RAIL_ADMIN, RAIL_APPS } from '../nav/navConfig';
 import type { AppId } from '../types/jmap';
@@ -223,13 +224,13 @@ function validProtectedArea(box: Box): boolean {
 
 /** A synthetic check of one supplied page, including one reply followed by one failure for Assist. */
 export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMenu>, page: Webmail03Page) {
-	const failures = new Set<string>();
+	const failures = new SvelteSet<string>();
 	const narrow = page.width < 768;
 	const touch = narrow || page.coarsePointer;
 	const controls = page.controls.filter(box => box != null);
 	if (controls.length !== page.controls.length) failures.add('hit-area');
 	if (!atLeast(page.width, 1) || !atLeast(page.height, 1)) failures.add('viewport');
-	if (!page.navigationEndReachable) failures.add('navigation-clipped');
+	if (page.navigationEndReachable !== true) failures.add('navigation-clipped');
 	for (const menu of ['global', 'console'] as const) {
 		const drawer = page.drawers?.[menu];
 		const visible = menu === 'global' ? nav.globalMenuKey : nav.consoleMenuKey;
@@ -237,7 +238,7 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 		if (!drawer) continue;
 		if (!visible) failures.add('unexpected-trigger');
 		controls.push(drawer.trigger);
-		if (!drawer.focusEntered || !drawer.tabContained || drawer.escapeReturnedTo !== menu) {
+		if (drawer.focusEntered !== true || drawer.tabContained !== true || drawer.escapeReturnedTo !== menu) {
 			failures.add('drawer-focus');
 		}
 	}
@@ -251,12 +252,12 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 		)) {
 			failures.add('assist-obstruction');
 		}
-		if (!assist.forcedColorsUsable || !atLeast(assist.fontPx, 13)
+		if (assist.forcedColorsUsable !== true || !atLeast(assist.fontPx, 13)
 			|| ![assist.lightContrast, assist.darkContrast].every(ratio => atLeast(ratio, 4.5) && ratio <= 21)) {
 			failures.add('assist-readability');
 		}
 		const [reply, error] = assist.announcements;
-		if (assist.replyLocale !== nav.assist.replyLocale || !assist.focusRestored
+		if (assist.replyLocale !== nav.assist.replyLocale || assist.focusRestored !== true
 			|| assist.announcements.length !== 2 || reply !== 'reply' || error !== 'error') {
 			failures.add('assist-feedback');
 		}
@@ -270,7 +271,7 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 		}
 		if (controls.some((other, i) => i < index && overlaps(box, other))) failures.add('overlap');
 	}
-	if (page.mainCount !== 1 || !page.skipFocusedMain) failures.add('main-focus');
+	if (page.mainCount !== 1 || page.skipFocusedMain !== true) failures.add('main-focus');
 	const levels = page.headingLevels;
 	if (levels[0] !== 1 || hasMissingEntry(levels) || levels.some((level, i) =>
 		!Number.isInteger(level) || level < 1 || level > 6
@@ -278,18 +279,18 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 	)) failures.add('heading');
 	const notice = page.notification;
 	if (notice && (notice.visible !== 1 || notice.announcements !== 1
-		|| notice.undoTabStops !== (notice.undoOffered ? 1 : 0))) failures.add('notification');
+		|| typeof notice.undoOffered !== 'boolean' || notice.undoTabStops !== (notice.undoOffered ? 1 : 0))) failures.add('notification');
 	for (const region of page.scrollRegions) {
 		if (!region) {
 			failures.add('scroll-region');
 			continue;
 		}
-		if (!region.name.trim() || region.tabStops !== 1 || !region.keyboardReachedEnd
-			|| !region.touchReachedEnd || !region.canExit) failures.add('scroll-region');
+		if (!region.name.trim() || region.tabStops !== 1 || region.keyboardReachedEnd !== true
+			|| region.touchReachedEnd !== true || region.canExit !== true) failures.add('scroll-region');
 		const table = region.table;
 		if (!table) continue;
 		const labels = [table.actionsLabel, table.selectRowLabel, table.selectAllLabel].map((label) => label.trim());
-		if (labels.includes('') || new Set(labels).size !== 3 || !table.selectionScopePreserved) {
+		if (labels.includes('') || new SvelteSet(labels).size !== 3 || table.selectionScopePreserved !== true) {
 			failures.add('table-actions');
 		}
 	}

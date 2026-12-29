@@ -18,6 +18,18 @@ const checks = [
 const health = { action: 'verify', domain, allPass: true, checks } as const;
 
 describe('W21 T50 · DNS and delivery policy', () => {
+	it('requires explicit boolean grants for delivery operations and polling', () => {
+		const denied = 'false' as unknown as boolean;
+		const initial = dnsInput(domain, null);
+		expect(startDns(initial, 'verify', denied)).toBe(initial);
+		const policy = verified({ enforce_domains: [], skip_domains: [] });
+		expect(policyEntry(domain, 'skip', policy, denied)).toMatchObject({ state: 'restricted', problem: 'unavailable' });
+		const change = { action: 'delete-domain', target: domain, impact: 'Stop delivery' } as const;
+		expect(changeReview(change, { state: 'confirm' }, denied).state).toBe('blocked');
+		expect(tlsReview(verified('v1'), denied, null, null).canSave).toBe(false);
+		expect(dmarcPoll(denied)).toEqual([]);
+	});
+
 	it('keeps the stage off and blocks restricted, invalid and competing actions', () => {
 		expect(webmail21Enabled).toBe(false);
 		const initial = dnsInput(' Alpha.Test ', null);
