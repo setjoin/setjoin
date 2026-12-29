@@ -23,6 +23,19 @@ describe('critical shell manifest validation', () => {
 	});
 
 	it.each([
+		'/api/me', '/jmap', '/auth/me', '/downloads/desktop', '/mail-attachment/file',
+		'', '  ', '/index.html?', '/index.html#', 'https://mail.example.com//other.invalid/x.js',
+	])('rejects the entire manifest if a member is not a public same-origin asset: %s', (path) => {
+		expect(validateCriticalShellManifest({
+			schemaVersion: 1, protocolVersion: 1, buildId: 'b1',
+			members: [
+				{ path: '/main.js', identityBytes: 10, sha256: hash },
+				{ path, identityBytes: 10, sha256: hash },
+			],
+		}, 'b1', 'https://mail.example.com')).toBeNull();
+	});
+
+	it.each([
 		['wrong build', { schemaVersion: 1, protocolVersion: 1, buildId: 'old', members: [{ path: '/index.html', identityBytes: 10, sha256: hash }] }],
 		['external URL', { schemaVersion: 1, protocolVersion: 1, buildId: 'b1', members: [{ path: 'https://evil.invalid/x.js', identityBytes: 10, sha256: hash }] }],
 		['query token', { schemaVersion: 1, protocolVersion: 1, buildId: 'b1', members: [{ path: '/x.js?token=secret', identityBytes: 10, sha256: hash }] }],
@@ -62,6 +75,30 @@ describe('shell generation state', () => {
 		expect(state.failedBuildId).toBe('b2');
 		expect(state.candidateBuildId).toBeNull();
 		expect(state.generations.b2).toBeUndefined();
+	});
+
+	it('preserves the previous acknowledgement when a rollback candidate fails', () => {
+		let state = emptyShellGenerationState();
+		for (const buildId of ['b1', 'b2']) {
+			state = reduceShellGenerationState(state, { type: 'installed', buildId, members: ['/index.html'] });
+			state = reduceShellGenerationState(state, { type: 'activated', buildId, activatedAtMs: 10 });
+			state = reduceShellGenerationState(state, { type: 'mounted', buildId });
+		}
+		const rollback = reduceShellGenerationState(state, { type: 'installed', buildId: 'b1', members: ['/index.html'] });
+		const failed = reduceShellGenerationState(rollback, { type: 'failed', buildId: 'b1' });
+		expect(failed).toEqual({ ...state, failedBuildId: 'b1' });
+	});
+
+	it('refuses to promote a missing or mismatched generation after activation', () => {
+		const installed = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId: 'b1', members: ['/index.html'],
+		});
+		const active = reduceShellGenerationState(installed, { type: 'activated', buildId: 'b1', activatedAtMs: 10 });
+		const mounted = { type: 'mounted', buildId: 'b1' } as const;
+		const missing = { ...active, generations: {} };
+		const mismatched = { ...active, generations: { b1: { ...active.generations.b1, buildId: 'b2' } } };
+		expect(reduceShellGenerationState(missing, mounted)).toEqual(missing);
+		expect(reduceShellGenerationState(mismatched, mounted)).toEqual(mismatched);
 	});
 
 	it('starts expiry at activation, persists it across worker termination, and rejects clock rollback', () => {

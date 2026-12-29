@@ -14,8 +14,9 @@ function worker() {
 function setupPage(
 	controller: ReturnType<typeof worker> | null = null,
 	waiting: ReturnType<typeof worker> | null = null,
+	installing: EventTarget | null = null,
 ) {
-	const registration = Object.assign(new EventTarget(), { waiting, installing: null });
+	const registration = Object.assign(new EventTarget(), { waiting, installing });
 	const serviceWorker = Object.assign(new EventTarget(), {
 		controller,
 		ready: Promise.resolve(registration),
@@ -24,8 +25,10 @@ function setupPage(
 	const frames: FrameRequestCallback[] = [];
 	vi.stubGlobal('navigator', { serviceWorker });
 	vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
-	vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+	const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
 	return {
+		registration,
+		visibility,
 		claim(next: ReturnType<typeof worker>) {
 			serviceWorker.controller = next;
 			serviceWorker.dispatchEvent(new Event('controllerchange'));
@@ -39,6 +42,14 @@ function setupPage(
 }
 
 const mounted = { type: 'SETJOIN_SHELL_MOUNTED', protocolVersion: 1, buildId: 'build-1' };
+
+function stubCandidate() {
+	const json = vi.fn().mockResolvedValue({ protocolVersion: 1, buildId: 'build-2' });
+	vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+		ok: true, redirected: false, url: location.origin + '/critical-shell.v1.json', json,
+	}));
+	return json;
+}
 
 describe('service worker generation coordinator', () => {
 	it('acknowledges the mounted executable build without exposing identity', async () => {
@@ -101,6 +112,76 @@ describe('service worker generation coordinator', () => {
 		page.paintFrame();
 		page.claim(controller);
 		expect(controller.postMessage).not.toHaveBeenCalled();
+	});
+
+	it.each(['hidden', 'replaced'])('rechecks the activation boundary after discovery (%s)', async (change) => {
+		const controller = worker();
+		const waiting = worker();
+		const page = setupPage(controller, waiting);
+		const json = stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await Promise.resolve();
+		if (change === 'hidden') page.visibility.mockReturnValue('hidden');
+		else page.registration.waiting = worker();
+		await vi.waitFor(() => expect(json).toHaveBeenCalledOnce());
+		page.paintFrame();
+		page.paintFrame();
+		expect(waiting.postMessage).not.toHaveBeenCalled();
+		expect(controller.postMessage.mock.calls).toEqual([[mounted]]);
+		coordinator.dispose();
+	});
+
+	it('observes an installation already in progress and requests activation once across overlapping checks', async () => {
+		const installing = new EventTarget();
+		const page = setupPage(null, null, installing);
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await Promise.resolve();
+		const waiting = worker();
+		page.registration.waiting = waiting;
+		installing.dispatchEvent(new Event('statechange'));
+		expect(fetch).toHaveBeenCalledOnce();
+		coordinator.setSafeToActivate(true);
+		await vi.waitFor(() => expect(waiting.postMessage.mock.calls).toEqual([[
+			{ type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2' },
+		]]));
+		coordinator.dispose();
+	});
+
+	it('does not reload for a controller other than the requested worker', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+		const other = worker();
+		page.claim(other);
+		page.paintFrame();
+		page.paintFrame();
+		expect(reload).not.toHaveBeenCalled();
+		expect(other.postMessage.mock.calls).toEqual([[mounted]]);
+		coordinator.dispose();
+	});
+
+	it('defers reload if work starts between the activation request and control change', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+		coordinator.setSafeToActivate(false);
+		page.claim(waiting);
+		expect(reload).not.toHaveBeenCalled();
+		coordinator.setSafeToActivate(true);
+		expect(reload).toHaveBeenCalledOnce();
+		expect(waiting.postMessage).toHaveBeenCalledOnce();
+		coordinator.dispose();
 	});
 
 	it.each([

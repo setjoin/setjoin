@@ -280,7 +280,7 @@ export function createContractBridge(options: {
 		return table;
 	}
 
-	function engineRefusal(sql: string): string | null {
+	function engineRefusal(sql: string, batch = false): string | null {
 		const tokenized = tokenizeStatement(sql);
 		if (tokenized.unterminated) return 'unterminated-literal';
 		if (tokenized.hasStatementSeparator) return 'multi-statement';
@@ -290,6 +290,7 @@ export function createContractBridge(options: {
 			return 'transaction-control';
 		}
 		if (['pragma', 'attach', 'detach', 'vacuum'].includes(keyword)) return 'forbidden-keyword';
+		if (batch && ['create', 'alter', 'drop'].includes(keyword)) return 'schema-ddl';
 		return null;
 	}
 
@@ -334,14 +335,23 @@ export function createContractBridge(options: {
 		}
 	}
 
-	function commitBatch(appKey: NativeDbAppKey, statements: readonly NativeBatchStatement[]): number {
+	function commitBatch(appKey: NativeDbAppKey, statements: readonly NativeBatchStatement[], budget?: NativeBatchBudget): number {
+		let bytes = 0;
 		for (const statement of statements) {
-			const refusal = engineRefusal(statement.sql);
-			if (refusal !== null) throw new Error(`native batch refused: ${refusal}`);
+			const refusal = engineRefusal(statement.sql, budget !== undefined);
+			if (refusal !== null) {
+				if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'refused', reason: refusal });
+				throw new Error(`native batch refused: ${refusal}`);
+			}
+			if (budget) {
+				bytes += Buffer.byteLength(statement.sql) + Buffer.byteLength(JSON.stringify(statement.params ?? []));
+				if (bytes > budget.maxParamBytes) refuse('transactionBatch', appKey, 'too-many-bytes');
+			}
 		}
 		// Crash injection models a native rollback: the whole batch applies
 		// nothing. A crash before commit exposes neither page nor checkpoint.
 		if (fault.crashBatchAtStatement !== undefined && statements.length > fault.crashBatchAtStatement) {
+			if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'crashed', statementCount: statements.length });
 			throw new Error('native batch crashed before commit; nothing applied');
 		}
 		for (const statement of statements) {
@@ -367,12 +377,12 @@ export function createContractBridge(options: {
 		async isOpen(appKey) {
 			return authorized.has(appKey) && (stores.get(appKey)?.has('__open') ?? false);
 		},
-		async exec(appKey, sql) {
+		async exec(appKey, sql, params = []) {
 			if (!authorized.has(appKey)) refuse('exec', appKey, 'foreign-app-handle');
 			const refusal = engineRefusal(sql);
 			if (refusal !== null) refuse('exec', appKey, refusal);
 			log.push({ entry: 'exec', appKey, disposition: 'admitted', statementCount: 1 });
-			applyStatement(appKey, { sql });
+			applyStatement(appKey, { sql, params });
 			return 1;
 		},
 		async query<T = Record<string, unknown>>(appKey: NativeDbAppKey, sql: string, params: unknown[] = []): Promise<T[]> {
@@ -388,21 +398,26 @@ export function createContractBridge(options: {
 			if (lower.includes('meta_mail')) {
 				const rows = tableOf(appKey, 'meta_mail');
 				const key = params[0];
-				return rows.filter((row) => row.key === key || key === undefined) as T[];
+				return rows.filter((row) => row.key === key || key === undefined).map((row) => ({ ...row })) as T[];
 			}
 			return [] as T[];
 		},
 		async transactionBatch(appKey, statements, budget: NativeBatchBudget) {
 			if (!authorized.has(appKey)) refuse('transactionBatch', appKey, 'foreign-app-handle');
 			if (statements.length === 0) refuse('transactionBatch', appKey, 'empty-batch');
+			if (!budget || !Number.isSafeInteger(budget.maxStatements) || budget.maxStatements < 1 ||
+				!Number.isSafeInteger(budget.maxParamBytes) || budget.maxParamBytes < 1) {
+				refuse('transactionBatch', appKey, 'invalid-budget');
+			}
 			if (statements.length > budget.maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
+			const changed = commitBatch(appKey, statements, budget);
 			log.push({
 				entry: 'transactionBatch',
 				appKey,
 				disposition: 'admitted',
 				statementCount: statements.length,
 			});
-			return commitBatch(appKey, statements);
+			return changed;
 		},
 		async migrateStore(appKey, targetVersion) {
 			if (!authorized.has(appKey)) refuse('migrateStore', appKey, 'foreign-app-handle');
@@ -440,6 +455,7 @@ export function createContractBridge(options: {
 					refuse('execSchemaInit', appKey, 'transaction-control');
 				}
 			}
+			if (appKey === 'mail') refuse('execSchemaInit', appKey, 'managed-store');
 			schemaInitConsumed.add(appKey);
 			log.push({ entry: 'execSchemaInit', appKey, disposition: 'admitted' });
 			for (const statement of statements) {

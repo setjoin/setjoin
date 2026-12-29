@@ -15,6 +15,10 @@ describe('chooseStrategy', () => {
 		expect(chooseStrategy(new URL('https://h/_app/immutable/chunk.js?token=secret'), 'GET', publicAssets)).toBe('network-only');
 	});
 
+	it.each(['?', '#', '#section'])('keeps a non-exact manifest URL network-only (%s)', (suffix) => {
+		expect(chooseStrategy(new URL('https://h/manifest.webmanifest' + suffix), 'GET', publicAssets)).toBe('network-only');
+	});
+
 	it('serves JMAP / API / auth network-only', () => {
 		expect(chooseStrategy(new URL('https://h/jmap/'), 'GET')).toBe('network-only');
 		expect(chooseStrategy(new URL('https://h/.well-known/jmap'), 'GET')).toBe('network-only');
@@ -23,6 +27,9 @@ describe('chooseStrategy', () => {
 
 	it('does not let a malformed public manifest override sensitive route classes', () => {
 		const poisoned = new Set(['/api/me/approvals', '/jmap/download/x', '/blobs/x']);
+		poisoned.add('/downloads').add('/downloads/desktop');
+		expect(chooseStrategy(new URL('https://h/downloads'), 'GET', poisoned)).toBe('network-only');
+		expect(chooseStrategy(new URL('https://h/downloads/desktop'), 'GET', poisoned)).toBe('network-only');
 		expect(chooseStrategy(new URL('https://h/api/me/approvals'), 'GET', poisoned)).toBe('network-only');
 		expect(chooseStrategy(new URL('https://h/jmap/download/x'), 'GET', poisoned)).toBe('network-only');
 		expect(chooseStrategy(new URL('https://h/blobs/x'), 'GET', poisoned)).toBe('network-only');

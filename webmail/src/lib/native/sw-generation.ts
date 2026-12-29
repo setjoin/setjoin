@@ -1,3 +1,5 @@
+import { isSensitivePath } from './sw-strategy';
+
 export const SHELL_PROTOCOL_VERSION = 1 as const;
 export const SHELL_MANIFEST_PATH = '/critical-shell.v1.json';
 export const SHELL_CACHE_PREFIX = 'setjoin-shell-v1-';
@@ -56,10 +58,14 @@ export function shellCacheName(buildId: string): string {
 }
 
 export function normalizePublicPath(input: string, origin = 'https://setjoin.invalid'): string | null {
+	if (typeof input !== 'string' || !input.trim()) return null;
 	try {
 		const url = new URL(input, origin);
-		if (url.origin !== new URL(origin).origin || url.username || url.password || url.search || url.hash) return null;
-		if (!url.pathname.startsWith('/') || url.pathname.includes('\\') || url.pathname.split('/').includes('..')) return null;
+		if (url.origin !== new URL(origin).origin || url.username || url.password) return null;
+		if (url.href.includes('?') || url.href.includes('#')) return null;
+		// The stored pathname must still resolve to this origin when fetched.
+		if (!url.pathname.startsWith('/') || url.pathname.startsWith('//')) return null;
+		if (url.pathname.includes('\\') || url.pathname.split('/').includes('..')) return null;
 		return url.pathname;
 	} catch {
 		return null;
@@ -88,6 +94,7 @@ export function validateCriticalShellManifest(
 		const path = typeof member.path === 'string' ? normalizePublicPath(member.path, origin) : null;
 		if (
 			!path ||
+			isSensitivePath(path) ||
 			path === SHELL_MANIFEST_PATH ||
 			path === '/service-worker.js' ||
 			seen.has(path) ||
@@ -121,7 +128,7 @@ export function reduceShellGenerationState(
 		state.generations[event.buildId] = {
 			buildId: event.buildId,
 			members: [...new Set(event.members)].sort(),
-			acknowledged: state.currentBuildId === event.buildId,
+			acknowledged: state.generations[event.buildId]?.acknowledged === true,
 		};
 	} else if (
 		event.type === 'activated' &&
@@ -134,6 +141,7 @@ export function reduceShellGenerationState(
 	} else if (
 		event.type === 'mounted' &&
 		state.candidateBuildId === event.buildId &&
+		state.generations[event.buildId]?.buildId === event.buildId &&
 		Number.isFinite(state.candidateActivatedAtMs)
 	) {
 		if (state.currentBuildId && state.currentBuildId !== event.buildId) state.previousBuildId = state.currentBuildId;
@@ -141,8 +149,7 @@ export function reduceShellGenerationState(
 		state.candidateBuildId = null;
 		state.candidateActivatedAtMs = null;
 		state.failedBuildId = null;
-		const generation = state.generations[event.buildId];
-		if (generation) generation.acknowledged = true;
+		state.generations[event.buildId].acknowledged = true;
 	} else if (event.type === 'failed' && state.candidateBuildId === event.buildId) {
 		state.candidateBuildId = null;
 		state.candidateActivatedAtMs = null;
