@@ -288,6 +288,15 @@ mod tests {
     }
 
     #[test]
+    fn missing_scheme_slots_stay_unresolved_even_with_a_white_tint() {
+        let scheme = ColorScheme::from_array([RED; 12]);
+        let map = ColorMap::from([("bg1", "accent7"), ("accent1", "missing")]);
+        for name in ["accent7", "bg1", "accent1", "phClr", ""] {
+            assert_eq!(resolve_theme_color(&scheme, &map, name, &[Tint(0)]), None);
+        }
+    }
+
+    #[test]
     fn decodes_drawingml_transform_names_exactly() {
         for (name, transform) in [
             ("lumMod", LumMod(42)),
@@ -333,6 +342,52 @@ mod tests {
             apply_transforms(RgbColor::WHITE, &[LumOff(i32::MAX), LumMod(50_000)]).to_rgb(),
             RgbColor::new(128, 128, 128)
         );
+    }
+
+    #[test]
+    fn signed_hsl_extremes_clamp_before_the_next_operation() {
+        // Moving back from either lightness limit must recover the red hue.
+        for low in [LumMod(i32::MIN), LumOff(i32::MIN)] {
+            assert_eq!(
+                apply_transforms(RED, &[low, LumOff(20_000)]),
+                ResolvedColor::new(102, 0, 0, 255)
+            );
+        }
+        for high in [LumMod(i32::MAX), LumOff(i32::MAX)] {
+            assert_eq!(
+                apply_transforms(RED, &[high, LumOff(-20_000)]),
+                ResolvedColor::new(255, 153, 153, 255)
+            );
+        }
+
+        // Lightness is 120/255 and saturation starts at 50%.
+        let blue = RgbColor::new(60, 120, 180);
+        for (ops, [r, g, b]) in [
+            ([SatMod(i32::MIN), SatMod(-100_000)], [120, 120, 120]),
+            ([SatMod(i32::MAX), SatMod(50_000)], [60, 120, 180]),
+            ([SatMod(150_000), LumMod(150_000)], [124, 180, 236]),
+        ] {
+            assert_eq!(
+                apply_transforms(blue, &ops),
+                ResolvedColor::new(r, g, b, 255),
+                "{ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tint_and_shade_clamp_the_retained_fraction_before_mixing() {
+        let base = RgbColor::new(30, 120, 210);
+        for (op, expected) in [
+            (Tint(i32::MIN), RgbColor::WHITE),
+            (Shade(i32::MIN), RgbColor::BLACK),
+            (Tint(100_001), base),
+            (Shade(100_001), base),
+            (Tint(i32::MAX), base),
+            (Shade(i32::MAX), base),
+        ] {
+            assert_eq!(apply_transforms(base, &[op]).to_rgb(), expected, "{op:?}");
+        }
     }
 
     #[test]
