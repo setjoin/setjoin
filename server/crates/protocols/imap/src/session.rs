@@ -48,6 +48,7 @@ pub(crate) struct Session {
     pub(crate) user_email: String,
     pub(crate) client_ip: String,
     pub(crate) user_principal: Option<UserPrincipal>,
+    pub(crate) primary_principal: Option<MailboxPrincipal>,
     pub(crate) principal: Option<MailboxPrincipal>,
     pub(crate) release: Option<UserSlot>,
     pub(crate) session_release: Option<SessionRelease>,
@@ -98,6 +99,7 @@ fn new_session(server: Arc<Server>, io: Io, peer: Option<SocketAddr>) -> Session
         user_email: String::new(),
         client_ip: String::new(),
         user_principal: None,
+        primary_principal: None,
         principal: None,
         release: None,
         session_release: None,
@@ -239,6 +241,7 @@ impl Session {
     /// IMAP4rev2, CONDSTORE and QRESYNC persist across mailbox selections
     /// within the same authenticated session.
     pub(crate) fn reset_selected(&mut self) {
+        self.principal.clone_from(&self.primary_principal);
         self.selected.clear();
         self.mailbox_id = 0;
         self.tag_id = 0;

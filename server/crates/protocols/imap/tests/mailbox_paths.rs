@@ -190,6 +190,22 @@ async fn assert_deleted_uids(client: &mut peer::Peer, uids: &str) {
 }
 
 #[tokio::test]
+async fn create_requires_one_complete_mailbox_and_decodes_escapes() {
+    exercise("imap-create-name", None, async |_, client| {
+        for name in [r#""Open"#, r#""Folder" extra"#, r#""Bad\q""#, "One Two"] {
+            client.send(format!("c CREATE {name}\r\n")).await;
+            client.expect(name, "c BAD Invalid mailbox name").await;
+        }
+        let name = r#""Team  \"A\"\\Notes""#;
+        client.send(format!("c CREATE {name}\r\n")).await;
+        client.expect("create", "c OK CREATE completed").await;
+        client.send(format!("d DELETE {name}\r\n")).await;
+        client.expect("same name", "d OK DELETE completed").await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn delete_clears_the_selected_alias_only_after_a_valid_mutation() {
     exercise("imap-delete-alias", None, async |_, client| {
         client.send("s SELECT Work\r\n").await;
@@ -1326,6 +1342,12 @@ async fn nested_mime_fetch_preflights_all_rows_and_marks_only_downloaded_message
         }
         client.send("i UID FETCH 2 (BODY[2.1] BODY[2.0.HEADER])\r\n").await;
         client.expect("invalid path before mutation", "i BAD Unsupported BODY section").await;
+        for command in ["FETCH 1 BODY[] FLAGS", "UID FETCH 2 (FAST BODY[])"] {
+            client.send(format!("i {command}\r\n")).await;
+            client.expect(command, "i BAD Invalid FETCH data item").await;
+        }
+        client.send("i UID FETCH 2 BODY[](CHANGEDSINCE 1)\r\n").await;
+        client.expect("missing separator", "i BAD Invalid FETCH modifier").await;
         check_nested_mime_seen(owner, false).await;
         // A valid part on UID 2 and an absent path on UID 4 in the same command.
         for implicit in [" FLAGS (\\Seen)", ""] {

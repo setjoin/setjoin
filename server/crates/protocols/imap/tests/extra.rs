@@ -380,6 +380,20 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
             primary.contains("* 0 EXISTS\r\n") && primary.contains("[UIDVALIDITY 4444]"),
             "{primary}"
         );
+        assert_eq!(
+            say(&mut socket, "w CREATE PrimaryOnly\r\n", "w ").await,
+            "w OK CREATE completed\r\n"
+        );
+        let secondary = say(&mut socket, "e EXAMINE SecondaryBox/Review\r\n", "e ").await;
+        assert!(secondary.contains("e OK") && secondary.contains("[UIDVALIDITY 8181]"));
+        assert_eq!(
+            say(&mut socket, "v UNSELECT\r\n", "v ").await,
+            "* OK [CLOSED] Previous mailbox closed\r\nv OK UNSELECT completed\r\n"
+        );
+        assert_eq!(
+            say(&mut socket, "x DELETE PrimaryOnly\r\n", "x ").await,
+            "x OK DELETE completed\r\n"
+        );
         let _ = say(&mut socket, "a6 LOGOUT\r\n", "a6 ").await;
     });
     let outcome = client.await;
