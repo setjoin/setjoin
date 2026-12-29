@@ -111,15 +111,22 @@ function retainedIds(state: ShellGenerationState): Set<string> {
 	return new Set([state.currentBuildId, state.previousBuildId, state.candidateBuildId].filter((id): id is string => Boolean(id)));
 }
 
+function hasMemberList(members: unknown): members is string[] {
+	return Array.isArray(members) && members.length > 0 && members.every(path => typeof path === 'string' && path.startsWith('/'));
+}
+
 export function reduceShellGenerationState(
 	input: ShellGenerationState,
 	event: ShellGenerationEvent,
 ): ShellGenerationState {
 	const state: ShellGenerationState = {
 		...input,
-		generations: Object.fromEntries(Object.entries(input.generations).map(([id, generation]) => [id, { ...generation, members: [...generation.members] }])),
+		generations: Object.fromEntries(Object.entries(input.generations)
+			.filter(([, generation]) => hasMemberList(generation?.members))
+			.map(([id, generation]) => [id, { ...generation, members: [...generation.members] }])),
 	};
 	if (event.type === 'installed') {
+		if (!hasMemberList(event.members)) return state;
 		const retained = state.generations[event.buildId];
 		const members = [...event.members].sort().filter((path, index, sorted) => index === 0 || path !== sorted[index - 1]);
 		if (retained?.acknowledged === true && (
@@ -183,7 +190,7 @@ export function retainedMemberBuilds(state: ShellGenerationState, path: string):
 			const generation = state.generations[id];
 			return generation?.buildId === id &&
 				(id === state.candidateBuildId || generation.acknowledged === true) &&
-				Array.isArray(generation.members) && generation.members.includes(normalized);
+				hasMemberList(generation.members) && generation.members.includes(normalized);
 		});
 }
 

@@ -184,6 +184,35 @@ describe('service worker generation coordinator', () => {
 		coordinator.dispose();
 	});
 
+	it('defers reload while a shadow host contains the focused editor', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const host = document.createElement('div');
+		const root = host.attachShadow({ mode: 'open' });
+		const editor = document.createElement('textarea');
+		root.append(editor);
+		document.body.append(host);
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+			editor.focus();
+			expect(document.activeElement).toBe(host);
+			expect(root.activeElement).toBe(editor);
+			page.claim(waiting);
+			expect(reload).not.toHaveBeenCalled();
+			editor.blur();
+			coordinator.setSafeToActivate(true);
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+			host.remove();
+		}
+	});
+
 	it.each(['', 'plaintext-only'])('waits for focus to leave editable work before reloading (contenteditable=%j)', async (mode) => {
 		const waiting = worker();
 		const page = setupPage(null, waiting);

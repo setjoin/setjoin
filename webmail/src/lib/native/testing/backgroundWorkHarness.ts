@@ -462,11 +462,10 @@ export function createContractBridge(options: {
 			// The authorized init seam validates statement-by-statement: DDL is
 			// batch-valid here, transaction control never is.
 			const statements = sql.split(';').map((part) => part.trim()).filter(Boolean);
+			if (statements.length === 0) refuse('execSchemaInit', appKey, 'empty-statement');
 			for (const statement of statements) {
-				const keyword = tokenizeStatement(statement).leadingKeyword;
-				if (keyword !== null && ['begin', 'commit', 'end', 'rollback', 'savepoint', 'release'].includes(keyword)) {
-					refuse('execSchemaInit', appKey, 'transaction-control');
-				}
+				const refusal = engineRefusal(statement);
+				if (refusal !== null) refuse('execSchemaInit', appKey, refusal);
 			}
 			if (appKey === 'mail') refuse('execSchemaInit', appKey, 'managed-store');
 			schemaInitConsumed.add(appKey);
