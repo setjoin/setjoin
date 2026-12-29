@@ -778,7 +778,7 @@ describe('calendar store — A3 actions', () => {
 	});
 
 	it.each([
-		'changed user', 'changed primary', 'missing username', 'missing grants',
+		'changed user', 'changed primary', 'changed mail primary', 'missing username', 'missing grants',
 		'mismatched contacts', 'missing contacts capability', 'missing calendar capability',
 		'calendar absent', 'calendar off', 'contacts absent', 'contacts off'
 	])('stops both scheduling reads before dispatch on %s', async (condition) => {
@@ -794,6 +794,10 @@ describe('calendar store — A3 actions', () => {
 			case 'changed primary':
 				session.accounts[delegatedAccountId].isPersonal = true;
 				for (const key of Object.keys(primary)) primary[key] = delegatedAccountId;
+				break;
+			case 'changed mail primary':
+				session.accounts[delegatedAccountId].isPersonal = true;
+				primary['urn:ietf:params:jmap:mail'] = delegatedAccountId;
 				break;
 			case 'missing username': session.username = ''; break;
 			case 'missing grants': delete session.effectiveCapabilities; break;

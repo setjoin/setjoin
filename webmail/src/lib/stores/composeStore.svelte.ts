@@ -1755,7 +1755,7 @@ export class ComposeStore {
 			if (!this.subject && !this.to) return 'skipped';
 			if (/<(?:img|table|hr)\b/i.test(this.getBodyHTML(editor))) return 'skipped';
 		}
-		if (this.provisionalDraftId || this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
+		if (this.provisionalDraftId || this.expandingGroup || this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
 			(this.sharedAccountId && this.editingDraftId && this.sharedDraftSession?.messageId !== this.editingDraftId) ||
 			this.sharedDraftReadOnly || !allowed()) return 'skipped';
 		const { current, ownsDraft, account, ticket, draft, shared, setDraft, replace, replyAccountId, verifySession } =
@@ -1765,6 +1765,8 @@ export class ComposeStore {
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		try {
 			verifySession(await loadSession(replyAccountId ? { fresh: true, stillCurrent: current } : undefined));
+			// A group pick can start during discovery without changing the address text.
+			if (this.expandingGroup) return 'skipped';
 			if (!this.getDraftsId()) throw new MailWriteIssue('unavailable');
 			const msg = this.buildMsg(editor, userEmail);
 			if (account && shared) {

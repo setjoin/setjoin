@@ -625,7 +625,21 @@ export class EmailActionStore {
 		try {
 			await loadSession();
 			requireCurrent(scope.current);
-			if (await edit(scope, { [email.id]: { mailboxIds: next } })) return pendingEdit;
+			const pending = await edit(scope, { [email.id]: { mailboxIds: next } });
+			requireCurrent(scope.current);
+			// The next serialized toggle may come from a different copy of this message.
+			const apply = (copy: Email) => {
+				if (!!copy.mailboxIds?.[tagId] !== wasRemoved) return;
+				const ids = { ...copy.mailboxIds };
+				if (wasRemoved) delete ids[tagId];
+				else ids[tagId] = true;
+				copy.mailboxIds = ids;
+			};
+			if (pending) {
+				this.emailCopies(email).forEach(apply);
+				return pendingEdit;
+			}
+			this.confirmFlag(email, apply);
 			// Only removal offers an Undo (adding a tag is trivially reversible by the user).
 			return wasRemoved ? { emailId: email.id, prevMailboxIds: prev } : null;
 		} catch (e) {

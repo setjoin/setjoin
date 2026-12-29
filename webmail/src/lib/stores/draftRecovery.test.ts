@@ -179,6 +179,7 @@ describe('draftRecovery store', () => {
 		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts[0].delegateMode).toBe('send_on_behalf');
 		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts[0]).toMatchObject({
 			replyTo: '52', replyAccountId: '42', replyToAddr: 'reply@example.com',
+			voteResponse: 'Approve',
 		});
 		expect(parsed.drafts[0]).toEqual({
 			accountId: '42',
@@ -196,6 +197,7 @@ describe('draftRecovery store', () => {
 			categories: ['Finance'],
 			scheduledAt: '2026-12-10T09:00',
 			readReceipt: true,
+			voteResponse: 'Approve',
 			draftId: 'draft-99'
 		});
 		// voteOptions omitted because useVoting is false

@@ -717,6 +717,25 @@ describe('EmailActionStore.dispatch — toggleTag', () => {
 		expect(patchB['e1'].mailboxIds).toEqual({ 'tag-a': true, 'tag-b': true });
 		expect(target.mailboxIds).toEqual({ 'tag-a': true, 'tag-b': true });
 	});
+
+	it.each(['online', 'queued'])('carries a %s tag removal across pane and list toggles', async kind => {
+		const pane = em('e1', { mailboxIds: { inbox: true, old: true } });
+		const row = em('e1', { mailboxIds: { inbox: true, old: true } });
+		const host = makeHost({ selectedEmail: pane, emails: [row] });
+		const store = new EmailActionStore(host);
+		if (kind === 'queued') emailSet.mockResolvedValue({ kind, operation: 'edit' });
+
+		await Promise.all([
+			store.dispatch({ type: 'toggleTag', email: pane, tagId: 'old' }),
+			store.dispatch({ type: 'toggleTag', email: row, tagId: 'new' }),
+		]);
+
+		const expected = { inbox: true, new: true };
+		expect(emailSet.mock.calls[1][1]).toEqual({ e1: { mailboxIds: expected } });
+		expect(row.mailboxIds).toEqual(expected);
+		expect(pane.mailboxIds).toEqual(expected);
+		expect(host.recordFlagChange).toHaveBeenCalledTimes(kind === 'queued' ? 0 : 2);
+	});
 });
 
 describe('EmailActionStore.dispatch — setRead', () => {

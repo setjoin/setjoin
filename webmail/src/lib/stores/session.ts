@@ -247,7 +247,8 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			(member || (!get(jmapSession) && (desktop ? replaceDesktop() : hasMailMember())))) {
 			// A reconnect can rotate credentials while older UI data is still
 			// visible. Replace the obsolete request once, never revive old proof.
-			await discoverSession(false, live);
+			if (expectedSession === sessionRevision) await discoverSession(false, live);
+			else sessionResolved.set(true); // Explicit browser withdrawal already settled the grants.
 		}
 	}
 }

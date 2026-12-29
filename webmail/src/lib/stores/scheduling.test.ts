@@ -159,6 +159,17 @@ describe('toBuckets', () => {
 		expect(buckets[3].status).toBe('tentative');
 	});
 
+	it('limits busy precedence to the buckets that overlap the busy interval', () => {
+		const intervals = [
+			busy('2026-06-01', '08:00', '08:30', 'tentative'),
+			busy('2026-06-01', '08:30', '09:00'),
+			busy('2026-06-01', '09:05', '09:10', 'tentative'),
+			busy('2026-06-01', '09:15', '09:20')
+		];
+		expect(toBuckets(intervals, rangeStart, '2026-06-01T09:30:00Z', 30).map(b => b.status))
+			.toEqual(['tentative', 'busy', 'busy']);
+	});
+
 	it('handles interval starting before range', () => {
 		const intervals: BusyInterval[] = [busy('2026-06-01', '07:00', '09:00')];
 		const buckets = toBuckets(intervals, rangeStart, rangeEnd, 30);
