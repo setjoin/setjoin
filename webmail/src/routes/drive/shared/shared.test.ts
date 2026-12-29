@@ -75,10 +75,13 @@ describe('permission-scoped Drive filters', () => {
 		]);
 		expect(nodes).toHaveLength(1);
 		const outgoing = { ...entry, kind: 'share' } as const;
+		const managed: DriveNodeMeta = { ...meta, capabilities: ['read_metadata', 'manage_acl'] };
 		expect(resolveQuickView(scope.accountId, 'shares', [outgoing], [meta])).toEqual([]);
-		expect(resolveQuickView(scope.accountId, 'shares', [outgoing], [
-			{ ...meta, capabilities: ['read_metadata', 'manage_acl'] }
-		])).toMatchObject([{ sharedWithMe: false, sharedByMe: true }]);
+		expect(resolveQuickView(scope.accountId, 'shares', [outgoing], [managed]))
+			.toMatchObject([{ sharedWithMe: false, sharedByMe: true }]);
+		for (const conflicting of [[managed, meta], [meta, managed]]) {
+			expect(resolveQuickView(scope.accountId, 'shares', [outgoing], conflicting)).toEqual([]);
+		}
 		expect(projectRows(scope, { ...scope, nodes }, 'shared', 100)).toMatchObject([{ name: 'Draft', link: null }]);
 		for (const view of ['shares', 'recent', 'starred'] as const) {
 			expect(projectRows(scope, { ...scope, nodes }, view, 100)).toEqual([]);
