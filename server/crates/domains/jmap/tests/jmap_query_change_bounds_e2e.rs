@@ -282,8 +282,8 @@ async fn email_changes_pages_only_local_commits_and_rejects_future_state() -> Re
         let before = fixture::snapshot(client, a.mailbox).await.unwrap();
         assert_eq!(before.email_state, head);
         for (old, new, more, updated) in [
-            (start, middle, true, vec![a.two_labels]),
-            (middle, head, false, vec![a.inbox_only]),
+            (start, middle, true, vec![a.two_labels.to_string()]),
+            (middle, head, false, vec![a.inbox_only.to_string()]),
             (head, head, false, vec![]),
         ] {
             let raw = email_changes(tx, &read, &old.to_string(), Some(1))
