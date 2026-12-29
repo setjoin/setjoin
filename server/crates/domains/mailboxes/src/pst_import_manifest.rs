@@ -281,6 +281,7 @@ impl Manifest {
     /// Do not apply this reservation to the original source pin on restart.
     /// Settled rows in an older checkpoint already include their actual costs.
     pub fn checkpoint_bytes(&self, bad_item_limit: u32) -> Result<Vec<u8>, Error> {
+        self.destination_digests(&[])?;
         let growth = self.reconcile_counts()?.pending_growth(bad_item_limit)?;
         let limit = MAX_CHECKPOINT_BYTES
             .checked_sub(growth)
@@ -309,7 +310,34 @@ impl Manifest {
         let snapshot = parse_json(bytes).map_err(|_| Error::InvalidCheckpoint)?;
         let manifest = Self::validate(snapshot)?;
         manifest.check_header(current)?;
+        manifest.destination_digests(&[])?;
         Ok(manifest)
+    }
+
+    fn destination_digests(
+        &self,
+        existing: &[MailboxMessage],
+    ) -> Result<HashMap<i64, [u8; 32]>, Error> {
+        let saved = self.items().values().filter_map(|entry| {
+            entry
+                .state
+                .destination()
+                .map(|id| (id, entry.source.content_sha256))
+        });
+        let observed = existing
+            .iter()
+            .filter(|message| {
+                message.tenant_id == self.header().tenant_id
+                    && message.mailbox_id == self.header().target_mailbox_id
+            })
+            .map(|message| (message.dest_message_id, message.content_sha256));
+        let mut digests = HashMap::new();
+        for (id, digest) in saved.chain(observed) {
+            if id <= 0 || digests.insert(id, digest).is_some_and(|old| old != digest) {
+                return Err(Error::InvalidDestination);
+            }
+        }
+        Ok(digests)
     }
 
     /// One action per pending key. Planning is read-only. Record a skip only
@@ -322,24 +350,9 @@ impl Manifest {
         self.check_header(current)?;
         let mut destinations = HashMap::new();
         // Prefer the lowest committed ID regardless of inventory order.
-        let mut remember = |digest: [u8; 32], id: i64| {
+        for (id, digest) in self.destination_digests(existing)? {
             let best = destinations.entry(digest).or_insert(id);
             *best = (*best).min(id);
-        };
-        for message in existing {
-            if message.tenant_id == current.tenant_id
-                && message.mailbox_id == current.target_mailbox_id
-            {
-                if message.dest_message_id <= 0 {
-                    return Err(Error::InvalidDestination);
-                }
-                remember(message.content_sha256, message.dest_message_id);
-            }
-        }
-        for entry in self.items().values() {
-            if let Some(id) = entry.state.destination() {
-                remember(entry.source.content_sha256, id);
-            }
         }
 
         let mut scheduled = HashSet::new();
@@ -584,6 +597,65 @@ mod tests {
         existing.reverse();
         assert_eq!(manifest.plan_resume(&HEADER, &existing)?, plan);
         assert_eq!(manifest.reconcile_counts()?.pending, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn resume_rejects_conflicting_contents_for_one_destination() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 2)])?;
+        let first = MailboxMessage {
+            tenant_id: HEADER.tenant_id,
+            mailbox_id: HEADER.target_mailbox_id,
+            content_sha256: [1; 32],
+            dest_message_id: 23,
+        };
+        let second = MailboxMessage {
+            content_sha256: [2; 32],
+            ..first
+        };
+        for receipts in [[first, second], [second, first]] {
+            assert_eq!(
+                manifest.plan_resume(&HEADER, &receipts),
+                Err(Error::InvalidDestination)
+            );
+        }
+        manifest.record_outcome(
+            "a",
+            ItemState::Imported {
+                dest_message_id: 23,
+            },
+        )?;
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[second]),
+            Err(Error::InvalidDestination)
+        );
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[first])?["b"],
+            ResumeAction::Import
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_settled_destinations_cannot_be_saved_or_restored() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 2)])?;
+        manifest.record_outcome(
+            "a",
+            ItemState::Imported {
+                dest_message_id: 23,
+            },
+        )?;
+        manifest.record_outcome(
+            "b",
+            ItemState::SkippedDuplicate {
+                existing_dest_message_id: 23,
+            },
+        )?;
+        assert_eq!(manifest.checkpoint_bytes(0), Err(Error::InvalidDestination));
+        assert_eq!(
+            Manifest::restore(&HEADER, &manifest.canonical_bytes()?, manifest.digest()?).err(),
+            Some(Error::InvalidDestination)
+        );
         Ok(())
     }
 
