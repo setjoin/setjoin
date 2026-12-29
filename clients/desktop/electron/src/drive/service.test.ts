@@ -106,9 +106,10 @@ function fakeNative(dbOpenThrows = false): NativeBinding {
  *  rows to resolve nodeId<->relPath for chmod/soft-checkout — the always-empty
  *  `fakeNative()` above can't express that). `db` is exposed so a test can
  *  seed rows directly through the SAME connection MirrorService's
- *  `nativeDbLike` wrapper reads via native.dbExec/dbQuery. */
-function sqliteBackedNative(): NativeBinding & { db: DatabaseSync } {
-	const db = new DatabaseSync(':memory:');
+ *  `nativeDbLike` wrapper reads via native.dbExec/dbQuery. A temporary
+ *  filename lets restart tests close and reopen an actual SQLite file. */
+function sqliteBackedNative(filename = ':memory:'): NativeBinding & { db: DatabaseSync } {
+	const db = new DatabaseSync(filename);
 	const base = fakeNative();
 	return {
 		...base,
@@ -881,6 +882,259 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			return forward();
 		};
 	}
+
+	// F07 (#1150): a stopped watcher cannot attest which file was renamed.
+	// Use a real stopped service and reopen SQLite as well as the folder.
+	describe('Windows offline rename review', () => {
+		const serverOrigin = 'https://drive.example.test';
+		let native: ReturnType<typeof sqliteBackedNative>;
+		let server: FakeDriveServer;
+		let service: MirrorService;
+		let original: string;
+		let alternative: string;
+		let nodeId: number;
+		let database: string;
+		let revoked: boolean;
+		let beforeCheck: (() => void) | undefined;
+		let downloads: string[];
+		let writes: string[];
+
+		async function publish(text: string, baseVersionId: number | null) {
+			const bytes = new TextEncoder().encode(text);
+			const sha = createHash('sha256').update(bytes).digest('hex');
+			await server.fetch(`/chunks/${sha}?space=1`, { method: 'PUT', body: bytes });
+			const response = await server.fetch(`/files/${nodeId}/versions`, {
+				method: 'POST', body: JSON.stringify({
+					contentSha256: sha, size: bytes.length, baseVersionId,
+					manifest: [{ sha256: sha, size: bytes.length }], deviceLabel: 'other-device',
+				}),
+			});
+			expect(await response.json()).toMatchObject({ conflict: false });
+		}
+
+		async function open(excludes: string[] = []) {
+			const windowsRoots = new WindowsRoots(userDataDir, {
+				choose: async () => mirrorBase, review: async () => true, failed: async () => {},
+			});
+			vi.spyOn(windowsRoots, 'select').mockImplementation(async ({ http }) => ({
+				root: mirrorBase,
+				async refresh() { await http.visibilitySnapshot(1, '0', null); },
+				includes: () => !revoked,
+				downloadRevoked: () => revoked,
+				async check() {
+					beforeCheck?.();
+					if (revoked) throw new Error('Download revoked');
+				},
+			}));
+			const forward = wrapFakeDriveForService(server);
+			service = new MirrorService({
+				native, userDataDir, mirrorBase, windowsRoots, serverOrigin,
+				fetchFn: async (input, init) => {
+					const endpoint = new URL(input).pathname;
+					if (endpoint.endsWith('/content')) downloads.push(endpoint);
+					if ((init?.method ?? 'GET') !== 'GET') writes.push(`${init?.method} ${endpoint}`);
+					return forward(input, init);
+				},
+				deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+			});
+			await service.configure({ serverOrigin, spaces: [{ spaceId: 1, excludes, acceptUnmanagedAclRisk: true }] });
+			await service.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			await service.flushSyncCoordinator();
+			expect(rootOf(service)).toBe(mirrorBase);
+		}
+
+		async function stopAndReopenDatabase() {
+			await service.stop();
+			native.db.close();
+			native = sqliteBackedNative(database);
+		}
+
+		beforeEach(async () => {
+			database = path.join(userDataDir, 'rename.sqlite');
+			native = sqliteBackedNative(database);
+			server = new FakeDriveServer();
+			server.addSpace(1, 'Team');
+			const created = await server.fetch('/nodes', {
+				method: 'POST', body: JSON.stringify({ spaceId: 1, parentId: null, kind: 'file', name: 'before.txt' }),
+			});
+			nodeId = (await created.json() as { id: number }).id;
+			await publish('memo', null);
+			original = path.join(mirrorBase, 'before.txt');
+			alternative = path.join(mirrorBase, 'after.txt');
+			revoked = false;
+			beforeCheck = undefined;
+			downloads = [];
+			writes = [];
+			await open();
+			expect(await readFile(original, 'utf8')).toBe('memo');
+			await stopAndReopenDatabase();
+			downloads.length = 0;
+		});
+
+		afterEach(async () => {
+			await service.stop();
+			native.db.close();
+		});
+
+		function expectNoWrites() {
+			expect(writes).toEqual([]);
+			expect(native.db.prepare('SELECT kind FROM dc_outbound WHERE space_id = 1').all()).toEqual([]);
+		}
+
+		it.each(['rename', 'multiple alternatives', 'replacement with the same bytes'])(
+			'reports one unresolved %s across two restarts without assigning an identity', async scenario => {
+				const initialCursor = native.db.prepare("SELECT v FROM dc_meta WHERE k = 'sync-v2:1'").get();
+				expect(initialCursor).toBeDefined();
+				const initial = await stat(original);
+				if (scenario === 'replacement with the same bytes') {
+					await writeFile(alternative, 'memo');
+					await rm(original);
+				} else {
+					await rename(original, alternative);
+					expect(await stat(alternative)).toMatchObject({ dev: initial.dev, ino: initial.ino });
+				}
+				const second = path.join(mirrorBase, 'another.txt');
+				if (scenario === 'multiple alternatives') await writeFile(second, 'memo');
+				let firstIssue: unknown;
+				for (const restart of [1, 2]) {
+					if (restart === 2) await stopAndReopenDatabase();
+					await open();
+					await service.resync(1);
+					const status = await service.status();
+					expect(status.perSpace[0]).toMatchObject({ state: 'error', pendingUploads: 0, issues: 1 });
+					expect(status.issues).toEqual([expect.objectContaining({
+						code: 'unsynced-local-edit', relPath: 'before.txt', detail: expect.stringContaining('Possible offline rename'),
+					})]);
+					if (restart === 1) firstIssue = status.issues;
+					else expect(status.issues).toEqual(firstIssue);
+					expect(native.db.prepare("SELECT v FROM dc_meta WHERE k = 'sync-v2:1'").get()).toEqual(initialCursor);
+					expect(native.db.prepare('SELECT node_id, rel_path FROM dc_mirror WHERE space_id = 1').all())
+						.toEqual([{ node_id: nodeId, rel_path: 'before.txt' }]);
+					await expect(stat(original)).rejects.toMatchObject({ code: 'ENOENT' });
+					expect(await readFile(alternative, 'utf8')).toBe('memo');
+					if (scenario === 'multiple alternatives') expect(await readFile(second, 'utf8')).toBe('memo');
+					expect(downloads).toEqual([]);
+					expectNoWrites();
+				}
+			},
+		);
+
+		it.each(['source restored', 'different bytes', 'excluded subtree', 'control directory', 'new remote version'])(
+			'does not infer a move for %s', async scenario => {
+				if (scenario === 'excluded subtree' || scenario === 'control directory') {
+					const directory = path.join(mirrorBase, scenario === 'excluded subtree' ? 'Private' : '.setjoin-quarantine');
+					await mkdir(directory);
+					alternative = path.join(directory, 'after.txt');
+				}
+				await rename(original, alternative);
+				if (scenario === 'source restored') await writeFile(original, 'memo');
+				if (scenario === 'different bytes') await writeFile(alternative, 'edit');
+				if (scenario === 'new remote version') await publish('next', 1);
+				await open(['private']);
+				expect((await service.status()).issues).toEqual([]);
+				expect(await readFile(original, 'utf8')).toBe(scenario === 'new remote version' ? 'next' : 'memo');
+				expect(await readFile(alternative, 'utf8')).toBe(scenario === 'different bytes' ? 'edit' : 'memo');
+				expect(downloads).toHaveLength(scenario === 'source restored' ? 0 : 1);
+				expectNoWrites();
+			},
+		);
+
+		it('commits loss of download rights before considering local alternatives', async () => {
+			await rename(original, alternative);
+			revoked = true;
+			await open();
+			expect(native.db.prepare('SELECT node_id FROM dc_mirror WHERE space_id = 1').all()).toEqual([]);
+			expect((await service.status()).issues).toEqual([]);
+			await expect(stat(original)).rejects.toMatchObject({ code: 'ENOENT' });
+			expect(await readFile(alternative, 'utf8')).toBe('memo');
+			expect(downloads).toEqual([]);
+			expectNoWrites();
+		});
+
+		it('does not search outside the admitted tree through a directory link', async () => {
+			const outside = path.join(userDataDir, 'outside');
+			await mkdir(outside);
+			const target = path.join(outside, 'after.txt');
+			await rename(original, target);
+			await symlink(outside, path.join(mirrorBase, 'linked'), 'junction');
+			await open();
+			expect(await readFile(original, 'utf8')).toBe('memo');
+			expect(await readFile(target, 'utf8')).toBe('memo');
+			expect((await service.status()).issues.some(row => row.code === 'unsynced-local-edit')).toBe(false);
+			expect(downloads).toHaveLength(1);
+			expectNoWrites();
+		});
+
+		it('allows manual resync after the original path is restored without another restart', async () => {
+			await rename(original, alternative);
+			await open();
+			expect((await service.status()).perSpace[0].state).toBe('error');
+			await writeFile(original, 'memo');
+			await service.resync(1);
+			expect((await service.status()).perSpace[0].state).toBe('idle');
+			expect(await readFile(original, 'utf8')).toBe('memo');
+			expect(await readFile(alternative, 'utf8')).toBe('memo');
+			expect(downloads).toEqual([]);
+			expectNoWrites();
+		});
+
+		it('rechecks the grant before recording a possible rename', async () => {
+			await rename(original, alternative);
+			let checks = 0;
+			beforeCheck = () => {
+				checks += 1;
+				if (checks === 2) revoked = true;
+			};
+			await open();
+			expect(revoked).toBe(true);
+			expect((await service.status()).issues).toEqual([]);
+			await service.resync(1);
+			expect(native.db.prepare('SELECT node_id FROM dc_mirror WHERE space_id = 1').all()).toEqual([]);
+			expect(await readFile(alternative, 'utf8')).toBe('memo');
+			expect(downloads).toEqual([]);
+			expectNoWrites();
+		});
+
+		it('retains earlier unsettled observations without replaying a delete or uploading an alternative', async () => {
+			await rename(original, alternative);
+			const prefix = `watch:${encodeURIComponent(serverOrigin)}:1:1:${encodeURIComponent(mirrorBase)}:`;
+			const save = native.db.prepare('INSERT OR REPLACE INTO dc_meta (k, v) VALUES (?, ?)');
+			for (const rel of ['before.txt', 'after.txt']) save.run(prefix + rel, rel);
+			await open();
+			await service.resync(1);
+			expect((await service.status()).issues).toHaveLength(1);
+			expect(native.db.prepare('SELECT v FROM dc_meta WHERE instr(k, ?) = 1 ORDER BY v').all(prefix))
+				.toEqual([{ v: 'after.txt' }, { v: 'before.txt' }]);
+			expect(await readFile(alternative, 'utf8')).toBe('memo');
+			expect(downloads).toEqual([]);
+			expectNoWrites();
+		});
+
+		it('rolls back an interrupted issue write and retries before any redownload', async () => {
+			await rename(original, alternative);
+			const execute = native.dbExec;
+			let interrupted = false;
+			native.dbExec = (app, sql, params) => {
+				const result = execute(app, sql, params);
+				if (sql.includes('INSERT INTO dc_issues')) {
+					interrupted = true;
+					throw new Error('Interrupted SQLite write');
+				}
+				return result;
+			};
+			await open();
+			expect(interrupted).toBe(true);
+			expect((await service.status()).issues).toEqual([]);
+			await expect(stat(original)).rejects.toMatchObject({ code: 'ENOENT' });
+			await stopAndReopenDatabase();
+			await open();
+			expect((await service.status()).issues).toHaveLength(1);
+			await expect(stat(original)).rejects.toMatchObject({ code: 'ENOENT' });
+			expect(await readFile(alternative, 'utf8')).toBe('memo');
+			expect(downloads).toEqual([]);
+			expectNoWrites();
+		});
+	});
 
 	it.each([
 		'membership loss', 'poll loss', 'snapshot loss', 'restart loss', 'unverified root',

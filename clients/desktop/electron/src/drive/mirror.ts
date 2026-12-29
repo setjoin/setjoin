@@ -6,7 +6,9 @@
 // frozen contract, not modified here). `index` is the SAME SqlMirrorIndex
 // instance the engine uses (service.ts wires one DB per space to both), which
 // is how a nodeId-keyed ContentStore call resolves a disk path.
-import { isReservedRootEntryName } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
+import {
+	isReservedRootEntryName, isSafeWindowsSegment, type PlannedDownload, windowsPathKey,
+} from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
 import type { RootSession } from './windowsRoot.js';
 import { randomUUID } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
@@ -19,6 +21,7 @@ import type {
 	LocalChange,
 	Manifest,
 	MirrorContentStore,
+	NodeMeta,
 	RevocationOutcome,
 	SyncIssue,
 } from '../../../../../webmail/src/lib/drive/sync/types.js';
@@ -144,6 +147,8 @@ export class FolderMirror implements MirrorContentStore {
 	private pendingReplayScope: WatchScope | null = null;
 	private committedInboundRelsThisSession = new Set<string>();
 	private hasPendingRecoveryBarrier = false;
+	private missingHeads = new Map<number, PlannedDownload>();
+	private heldReplayPaths = new Set<string>();
 
 	hasUnresolvedInboundMoves(): boolean {
 		return this.unresolvedInboundRels.size > 0 || this.hasPendingRecoveryBarrier;
@@ -362,7 +367,9 @@ export class FolderMirror implements MirrorContentStore {
 		);
 		let retainedUnresolved = false;
 		for (const relPath of await this.deps.index.stoppedWatchPaths(scope)) {
-			if (this.isPathShieldedByRecovery(relPath)) {
+			// An old checkpoint does not establish that the current absence is a
+			// delete or that a possible rename destination is a new upload.
+			if (this.heldReplayPaths.has(relPath.toLowerCase()) || this.isPathShieldedByRecovery(relPath)) {
 				retainedUnresolved = true;
 				continue;
 			}
@@ -2863,18 +2870,126 @@ export class FolderMirror implements MirrorContentStore {
 
 	// ── lifecycle: startup reconcile + full re-verify ────────────────────────
 
-	private async walkDisk(cb: (relPath: string, abs: string) => Promise<void>): Promise<void> {
+	// A stopped watcher provides no move pair. Only remember the absence of
+	// previously indexed heads here. No untracked bytes are read before ACL cleanup.
+	async rememberMissingHeads(resident: ReadonlyMap<number, PlannedDownload>): Promise<void> {
+		for (const row of resident.values()) {
+			this.deps.downloadSignal?.throwIfAborted();
+			if (row.spaceId !== String(this.deps.spaceId) || !row.headVersionId || !row.contentSha256
+				|| !Number.isSafeInteger(row.bytes) || row.bytes < 0) continue;
+			if (await this.sourceMissing(row.relPath)) this.missingHeads.set(row.nodeId, row);
+		}
+	}
+
+	hasMissingHeads(): boolean {
+		return this.missingHeads.size > 0;
+	}
+
+	// Called only after Windows root policy admits this head. Keep the engine
+	// from treating a deferred file as a completed download or updating its base.
+	deferMissingHead(meta: NodeMeta, relPath: string): boolean {
+		const row = this.missingHeads.get(meta.nodeId);
+		return !!row && meta.spaceId === this.deps.spaceId && row.relPath === relPath && row.headVersionId === meta.headVersionId
+			&& row.contentSha256 === meta.contentSha256 && row.bytes === meta.sizeBytes;
+	}
+
+	/** Returns true if a deferred download needs a normal visibility pass.
+	 * Matching bytes can suggest a rename, never identify its destination. */
+	async reviewMissingHeads(excludes: readonly string[], guard: () => void): Promise<boolean> {
+		const selection = this.deps.selection;
+		if (!selection) return false;
+		const excluded = excludes.map(prefix => windowsPathKey('C:/' + prefix));
+		const inScope = (relPath: string) => {
+			const key = windowsPathKey('C:/' + relPath);
+			return !!key && !excluded.some(prefix => prefix && (key === prefix || key.startsWith(prefix + '\\')));
+		};
+		const verify = async (row: PlannedDownload) => {
+			guard();
+			await selection.check(row.nodeId, row.relPath, {
+				headVersionId: row.headVersionId, size: row.bytes, contentSha256: row.contentSha256,
+			});
+			guard();
+		};
+		const admitted: PlannedDownload[] = [];
+		for (const row of this.missingHeads.values()) {
+			guard();
+			const mirror = await this.deps.index.getMirror(row.nodeId);
+			if (mirror?.spaceId !== this.deps.spaceId || mirror.relPath !== row.relPath
+				|| mirror.baseVersionId !== row.headVersionId || mirror.diskSha256 !== row.contentSha256
+				|| mirror.diskSize !== row.bytes || !inScope(row.relPath)) continue;
+			const meta = await this.deps.index.getNode(row.nodeId);
+			if (!meta || meta.deletedAt || !this.deferMissingHead(meta, row.relPath)
+				|| !selection.includes(meta, row.relPath)) continue;
+			await verify(row);
+			admitted.push(row);
+		}
+		const sizes = new Set(admitted.map(row => row.bytes));
+		const matches = new Map(admitted.map(row => [row.contentSha256, new Set<string>()]));
+		if (admitted.length) {
+			await this.walkDisk(async (relPath) => {
+				guard();
+				const abs = this.absPath(relPath);
+				const before = await fsp.lstat(abs);
+				if (!before.isFile() || before.nlink !== 1 || !sizes.has(before.size)) return;
+				if (await this.deps.index.findByPathCI(this.deps.spaceId, relPath)
+					|| await this.deps.index.findBranchMirrorByPath(this.deps.spaceId, relPath)) return;
+				guard();
+				const manifest = await hashFile(abs);
+				const after = await fsp.lstat(this.absPath(relPath));
+				if (!sameFile(before, after) || before.ctimeMs !== after.ctimeMs) {
+					throw new Error('Local file changed during rename review');
+				}
+				matches.get(manifest.contentSha256)?.add(relPath.toLowerCase());
+			}, (relPath) => inScope(relPath) && !this.isPathShieldedByRecovery(relPath));
+		}
+
+		const held = new Map<number, PlannedDownload>();
+		const heldPaths = new Set<string>();
+		for (const row of admitted) {
+			const alternatives = matches.get(row.contentSha256);
+			if (!alternatives?.size) continue;
+			await verify(row);
+			if ((await this.changeOnDisk(row.relPath))?.kind !== 'delete') continue;
+			held.set(row.nodeId, row);
+			heldPaths.add(row.relPath.toLowerCase());
+			for (const alternative of alternatives) heldPaths.add(alternative);
+		}
+		guard();
+		if (held.size) {
+			const detail = 'Possible offline rename. The original is missing and matching local content exists. Review before restoring.';
+			await this.deps.index.transaction(async () => {
+				const issues = await this.deps.index.issues(this.deps.spaceId);
+				for (const { relPath } of held.values()) {
+					guard();
+					if (!issues.some(i => i.code === 'unsynced-local-edit' && i.relPath === relPath && i.detail === detail)) {
+						await this.recordIssue('unsynced-local-edit', relPath, detail);
+					}
+				}
+				guard();
+			});
+		}
+		this.missingHeads = held;
+		this.heldReplayPaths = heldPaths;
+		return held.size < admitted.length;
+	}
+
+	private async walkDisk(
+		cb: (relPath: string, abs: string) => Promise<void>,
+		reviewPath?: (relPath: string) => boolean,
+	): Promise<void> {
 		const readdirFn = this.deps.readdirFn ?? ((d: string) => fsp.readdir(d, { withFileTypes: true }));
 		const walk = async (dir: string, prefix: string): Promise<void> => {
 			let entries: fs.Dirent[];
 			try {
 				entries = await readdirFn(dir);
-			} catch {
+			} catch (error) {
+				if (reviewPath) throw error;
 				return;
 			}
 			for (const e of entries) {
 				if (isIgnoredMirrorName(e.name)) continue;
 				const rel = prefix ? `${prefix}/${e.name}` : e.name;
+				if (reviewPath && (!isSafeWindowsSegment(e.name) || !reviewPath(rel))) continue;
 				const abs = path.join(dir, e.name);
 				if (e.isDirectory()) {
 					await walk(abs, rel);

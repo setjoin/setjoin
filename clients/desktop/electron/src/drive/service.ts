@@ -321,6 +321,7 @@ export class MirrorService {
 		// coalescing, shared-DB serialization, and revocation fencing (#555).
 		for (const rt of targets) {
 			rt.verifyBeforeNextPass = true;
+			if (rt.mirror.hasMissingHeads()) rt.reconcileOnNextPass = true;
 			rt.manualResyncRequested = true;
 			this.syncCoordinator.trigger({ kind: 'space', id: String(rt.spaceId) }, { immediate: true });
 		}
@@ -857,6 +858,15 @@ export class MirrorService {
 		return pending;
 	}
 
+	private async residentHeads(spaceId: number): Promise<Map<number, PlannedDownload>> {
+		const rows = await nativeDbLike(this.deps.native).query<PlannedDownload>(
+			`SELECT node_id AS nodeId, CAST(space_id AS TEXT) AS spaceId, rel_path AS relPath,
+			 base_version_id AS headVersionId, disk_sha256 AS contentSha256, disk_size AS bytes
+			 FROM dc_mirror WHERE space_id = ? AND materialized_of_version IS NULL`, [spaceId],
+		);
+		return new Map(rows.map((row) => [row.nodeId, row]));
+	}
+
 	private async applySpaces(): Promise<void> {
 		if (!this.index || this.shutdown.signal.aborted) return;
 		const wanted = new Set(this.pendingSpaces.map((s) => s.spaceId));
@@ -939,14 +949,7 @@ export class MirrorService {
 						return space;
 					},
 					excludes: () => this.pendingSpaces.find((s) => s.spaceId === cfg.spaceId)?.excludes ?? [],
-					resident: async () => {
-						const rows = await nativeDbLike(this.deps.native).query<PlannedDownload>(
-							`SELECT node_id AS nodeId, CAST(space_id AS TEXT) AS spaceId, rel_path AS relPath,
-							 base_version_id AS headVersionId, disk_sha256 AS contentSha256, disk_size AS bytes
-							 FROM dc_mirror WHERE space_id = ? AND materialized_of_version IS NULL`, [cfg.spaceId],
-						);
-						return new Map(rows.map((row) => [row.nodeId, row]));
-					},
+					resident: () => this.residentHeads(cfg.spaceId),
 					current: () => !this.shutdown.signal.aborted && this.serverOrigin === checkedOrigin &&
 						this.selfUserId() === userId && this.pendingSpaces.some((s) =>
 							s.spaceId === cfg.spaceId && s.acceptUnmanagedAclRisk === true),
@@ -971,6 +974,10 @@ export class MirrorService {
 				root, selection, spaceId: cfg.spaceId, http, index: this.index,
 				readdirFn: this.deps.mirrorReaddirFn, downloadSignal: this.shutdown.signal,
 			});
+			if (selection) {
+				await mirror.rememberMissingHeads(await this.residentHeads(cfg.spaceId));
+				if (!current()) return;
+			}
 			await mirror.start();
 			if (!current()) {
 				await mirror.stop();
@@ -983,7 +990,8 @@ export class MirrorService {
 				store: mirror,
 				spaceId: cfg.spaceId,
 				deviceLabel: this.deps.deviceLabel,
-				includesHead: selection?.includes,
+				includesHead: selection && ((meta, relPath) =>
+					selection.includes(meta, relPath) && !mirror.deferMissingHead(meta, relPath)),
 				downloadRevoked: selection?.downloadRevoked,
 				isExcluded: (relPath) => (this.spaces.get(cfg.spaceId)?.excludes ?? excludes).some((ex) => relPath === ex || relPath.startsWith(`${ex}/`)),
 				todayYmd: () => new Date().toISOString().slice(0, 10),
@@ -1257,6 +1265,21 @@ export class MirrorService {
 				rt.reconcileOnNextPass = false;
 				try {
 					await rt.engine.reconcileVisibility(exec);
+					if (rt.selection && rt.mirror.hasMissingHeads()) {
+						// Cleanup has committed. Only inspect local alternatives for heads
+						// still admitted by the complete visibility snapshot.
+						const guard = () => {
+							exec?.fence?.assertCommitAllowed();
+							this.shutdown.signal.throwIfAborted();
+							if (generation !== this.tokenGeneration || !this.currentWatchScope(rt)
+								|| this.spaces.get(rt.spaceId) !== rt) throw new Error('Drive session changed');
+						};
+						guard();
+						if (await rt.mirror.reviewMissingHeads(rt.excludes, guard)) {
+							guard();
+							await rt.engine.reconcileVisibility(exec);
+						}
+					}
 				} catch (error) {
 					rt.reconcileOnNextPass = true;
 					throw error;
@@ -1300,7 +1323,7 @@ export class MirrorService {
 			hasMore = Boolean(res.hasMore);
 			exec?.fence?.assertCommitAllowed();
 			await this.applyLockChmods(rt);
-			rt.state = 'idle';
+			rt.state = rt.mirror.hasMissingHeads() ? 'error' : 'idle';
 			rt.lastSyncMs = Date.now();
 		} catch (err) {
 			if (err instanceof Error && (err.name === 'SyncFenceAbortedError' || err.name === 'AbortError')) {
