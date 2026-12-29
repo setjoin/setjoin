@@ -365,7 +365,8 @@ impl Guard {
         live: Live,
         access: Access<'_>,
         request: Request,
-    ) -> Result<(), Denial> {
+        now: i64,
+    ) -> Result<i64, Denial> {
         let delivery = request.event.delivery();
         if request.binding != self.binding || delivery.is_some_and(|d| !self.matches_wipe(d.wipe)) {
             return Err(Denial::BindingMismatch);
@@ -376,25 +377,27 @@ impl Guard {
             result => result?,
         }
         access.authorize(self.binding, request.event)?;
+        // Record trusted deadlines even when transient evidence denies this exchange.
+        let deadline = self.check_window(live.policy, request.event, now);
         if delivery.is_some() != live.wipe.is_some() {
             return Err(Denial::InvalidEvidence);
         }
         match live.device.state {
             Some(State::Quarantined) => Err(Denial::Quarantined),
-            Some(State::Allowed) if delivery.is_none() => Ok(()),
+            Some(State::Allowed) if delivery.is_none() => deadline,
             Some(State::WipeRequested(Some(WipeLevel::Device)))
                 if matches!(
                     request.event,
                     Event::Requested(_) | Event::Acknowledged { .. }
                 ) =>
             {
-                Ok(())
+                deadline
             }
             Some(State::WipeAcknowledged(WipeLevel::Device))
                 if matches!(request.event, Event::Executed { .. })
                     && live.device.remote_wipe != RemoteWipe::Pending =>
             {
-                Ok(())
+                deadline
             }
             _ if delivery.is_some() => Err(Denial::InvalidTransition),
             _ => Err(Denial::DeviceNotAllowed),
@@ -455,9 +458,8 @@ impl Guard {
         request: Request,
         now: i64,
     ) -> Result<(), Denial> {
-        self.check_access(live, access, request)?;
+        let deadline = self.check_access(live, access, request, now)?;
         let policy = live.policy;
-        let deadline = self.check_window(policy, request.event, now)?;
         // A stale echo for this enrollment cannot undo a tighter live deadline.
         if request.event.delivery().map(|d| d.wipe) != live.wipe {
             return Err(Denial::InvalidEvidence);
@@ -900,6 +902,20 @@ mod tests {
     }
 
     #[test]
+    fn blocked_device_cannot_restore_an_offer_after_policy_change() {
+        let mut g = guard();
+        g.apply(live(), owner(), offer(1), 10).unwrap();
+        let mut blocked = live();
+        blocked.device.state = Some(State::Blocked);
+        blocked.policy.provision.min_pin_length = 8;
+        assert_eq!(
+            g.apply(blocked, owner(), ack(1, 2), 11),
+            Err(Denial::DeviceNotAllowed)
+        );
+        assert_eq!(g.apply(live(), owner(), ack(1, 2), 12), Err(Denial::Replay));
+    }
+
+    #[test]
     fn policy_change_negative_status_and_invalid_successor_spend_the_offer() {
         let mut changed = live();
         changed.policy.provision.min_pin_length = 8;
@@ -1125,6 +1141,27 @@ mod tests {
             Err(Denial::InvalidEvidence)
         );
         assert_eq!(g.apply(pending(), owner(), receipt(retry), 21), Ok(()));
+    }
+
+    #[test]
+    fn missing_device_state_cannot_revive_a_wipe_delivery() {
+        let mut g = guard();
+        deliver(&mut g, sent()).unwrap();
+        let mut missing = pending();
+        missing.device.state = None;
+        missing.policy.ack_ttl_secs = 2;
+        assert_eq!(
+            g.apply(missing, owner(), receipt(sent()), 12),
+            Err(Denial::InvalidTransition)
+        );
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 11),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 13),
+            Err(Denial::Expired)
+        );
     }
 
     #[test]
