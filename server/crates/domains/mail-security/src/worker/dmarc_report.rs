@@ -4,6 +4,7 @@
 //! and base64-encodes the XML attachment, queues it as an inline-raw outbound
 //! email, and deletes that domain's rows via an injected [`DmarcReportStore`].
 
+use crate::dmarc_report_quota::{parse_destination, Destination};
 use flate2::{Compression, GzBuilder};
 use setjoin_http_wire::xml_escape as escape;
 use std::{future::Future, io::Write, net::IpAddr, pin::Pin, time::Duration};
@@ -61,13 +62,20 @@ fn warn(what: &str, error: impl std::fmt::Display) {
 }
 
 pub fn parse_rua(rua: &str) -> String {
+    report_destination(rua).map_or_else(String::new, |target| target.mailbox)
+}
+
+fn report_destination(rua: &str) -> Option<Destination> {
     for uri in rua.split(',') {
-        let uri = uri.trim();
-        if let Some(email) = uri.strip_prefix("mailto:") {
-            return email.split('!').next().unwrap_or("").to_owned();
+        let uri = uri.trim_matches(' ');
+        if uri
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("mailto"))
+        {
+            return parse_destination(uri).ok();
         }
     }
-    String::new()
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +210,33 @@ pub fn aggregate_xml(
     pct: i32,
     records: &[ReportRecord],
 ) -> String {
-    let org = escape(org);
+    let policy = DomainReportData {
+        policy_domain: org.to_owned(),
+        policy_pct: pct,
+        policy_p: "none".into(),
+        policy_sp: String::new(),
+        policy_adkim: "r".into(),
+        policy_aspf: "r".into(),
+        rows: Vec::new(),
+    };
+    render_aggregate_xml(hostname, domain, now_unix, begin, end, &policy, records)
+}
+
+fn render_aggregate_xml(
+    hostname: &str,
+    domain: &str,
+    now_unix: i64,
+    begin: i64,
+    end: i64,
+    policy: &DomainReportData,
+    records: &[ReportRecord],
+) -> String {
+    let org = escape(if policy.policy_domain.is_empty() {
+        domain
+    } else {
+        &policy.policy_domain
+    });
+    let header_from = escape(domain);
     let mut lines: Vec<(usize, String)> = vec![
         (0, "<feedback>".into()),
         (1, "<version>1</version>".into()),
@@ -229,12 +263,19 @@ pub fn aggregate_xml(
         (1, "</report_metadata>".into()),
         (1, "<policy_published>".into()),
         (2, format!("<domain>{org}</domain>")),
-        (2, "<adkim>r</adkim>".into()),
-        (2, "<aspf>r</aspf>".into()),
-        (2, "<p>none</p>".into()),
-        (2, format!("<pct>{pct}</pct>")),
-        (1, "</policy_published>".into()),
     ];
+    for (tag, value) in [
+        ("adkim", &policy.policy_adkim),
+        ("aspf", &policy.policy_aspf),
+        ("p", &policy.policy_p),
+        ("sp", &policy.policy_sp),
+    ] {
+        if !value.is_empty() {
+            lines.push((2, format!("<{tag}>{value}</{tag}>")));
+        }
+    }
+    lines.push((2, format!("<pct>{}</pct>", policy.policy_pct)));
+    lines.push((1, "</policy_published>".into()));
     for rec in records {
         lines.extend([
             (1, "<record>".into()),
@@ -250,6 +291,9 @@ pub fn aggregate_xml(
             (4, format!("<spf>{}</spf>", rec.eval_spf)),
             (3, "</policy_evaluated>".into()),
             (2, "</row>".into()),
+            (2, "<identifiers>".into()),
+            (3, format!("<header_from>{header_from}</header_from>")),
+            (2, "</identifiers>".into()),
             (2, "<auth_results>".into()),
             (3, "<dkim>".into()),
             (4, format!("<domain>{org}</domain>")),
@@ -343,11 +387,10 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             Err(e) => return warn("query failed", e),
         };
         for (uri, domain) in rows {
-            let email = parse_rua(&uri);
-            if email.is_empty() {
-                eprintln!("dmarc report worker: skipping non-mailto RUA");
+            let Some(target) = report_destination(&uri) else {
+                eprintln!("dmarc report worker: skipping invalid or unsupported RUA");
                 continue;
-            }
+            };
             let Some(xml) = self.build(&domain).await else {
                 continue;
             };
@@ -359,7 +402,7 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             );
             let Ok(raw) = raw_message(
                 &self.hostname,
-                &email,
+                &target.mailbox,
                 &domain,
                 &message_id,
                 &xml,
@@ -371,8 +414,12 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
                 eprintln!("dmarc report worker: report encoding failed");
                 continue;
             };
+            if raw.len() as u64 > target.max_bytes {
+                eprintln!("dmarc report worker: encoded report exceeds RUA size limit");
+                continue;
+            }
             let from = format!("dmarc-reports@{}", self.hostname);
-            let rcpts = vec![email.clone()];
+            let rcpts = vec![target.mailbox];
             if let Err(e) = self
                 .store
                 .enqueue_and_delete(&domain, &message_id, &from, &rcpts, &raw)
@@ -384,15 +431,21 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
     }
 
     async fn build(&self, domain: &str) -> Option<String> {
-        let data = self.store.load_domain_report(domain).await.ok().flatten()?;
-        if data.rows.is_empty() {
+        let mut data = self.store.load_domain_report(domain).await.ok().flatten()?;
+        data.policy_p.make_ascii_lowercase();
+        data.policy_sp.make_ascii_lowercase();
+        data.policy_adkim.make_ascii_lowercase();
+        data.policy_aspf.make_ascii_lowercase();
+        let disposition = |v: &str| matches!(v, "none" | "quarantine" | "reject");
+        if data.rows.is_empty()
+            || !(0..=100).contains(&data.policy_pct)
+            || !disposition(&data.policy_p)
+            || (!data.policy_sp.is_empty() && !disposition(&data.policy_sp))
+            || !matches!(data.policy_adkim.as_str(), "" | "r" | "s")
+            || !matches!(data.policy_aspf.as_str(), "" | "r" | "s")
+        {
             return None;
         }
-        let org = if data.policy_domain.is_empty() {
-            domain
-        } else {
-            data.policy_domain.as_str()
-        };
         let mut total_all = 0i64;
         let mut min_begin = i64::MAX;
         let mut max_end = i64::MIN;
@@ -419,14 +472,13 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
         if total_all == 0 || records.is_empty() {
             return None;
         }
-        Some(aggregate_xml(
-            org,
+        Some(render_aggregate_xml(
             &self.hostname,
             domain,
             jiff::Timestamp::now().as_second(),
             min_begin,
             max_end,
-            data.policy_pct,
+            &data,
             &records,
         ))
     }
@@ -438,6 +490,17 @@ mod tests {
     use base64::Engine as _;
     use flate2::read::GzDecoder;
     use std::io::Read;
+
+    #[test]
+    fn rua_preserves_the_first_mailbox_and_its_binary_size_limit() {
+        let rua = "https://example.test, MAILTO:Reports@example.test!2K,mailto:b@example.test";
+        let target = report_destination(rua).unwrap();
+        assert_eq!(target.mailbox, "Reports@example.test");
+        assert_eq!(target.max_bytes, 2048);
+        assert_eq!(parse_rua(rua), target.mailbox);
+        assert_eq!(parse_rua("mailto:a@example.test"), "a@example.test");
+        assert!(parse_rua("mailto:a@example.test!bad,mailto:b@example.test").is_empty());
+    }
 
     #[test]
     fn raw_message_gzips_and_base64_encodes_xml() {
@@ -495,6 +558,9 @@ mod tests {
             .read_to_string(&mut decoded)
             .expect("valid gzip");
         assert_eq!(decoded, xml);
+        let summary = crate::dmarc_rua_parser::parse_report(decoded.as_bytes()).unwrap();
+        assert_eq!(summary.record_count, 2);
+        assert_eq!((summary.dmarc_pass, summary.dmarc_fail), (3, 2));
     }
 
     #[test]

@@ -251,17 +251,16 @@ impl DmarcReportStore for MockDmarcStore {
     }
 }
 
-#[tokio::test]
-async fn dmarc_report_worker_builds_and_enqueues_mailto_report_and_skips_https() {
+fn dmarc_report_store() -> MockDmarcStore {
     let mut report_data = HashMap::new();
     report_data.insert(
-        "example.com".into(),
+        "news.example.com".into(),
         DomainReportData {
             policy_domain: "example.com".into(),
-            policy_pct: 100,
+            policy_pct: 75,
             policy_p: "reject".into(),
             policy_sp: "none".into(),
-            policy_adkim: "r".into(),
+            policy_adkim: "S".into(),
             policy_aspf: "r".into(),
             rows: vec![DmarcRowAggregate {
                 total: 2,
@@ -271,33 +270,88 @@ async fn dmarc_report_worker_builds_and_enqueues_mailto_report_and_skips_https()
                 count_temperror: 0,
                 count_permerror: 0,
                 spf_pass: 2,
-                dkim_pass: 2,
+                dkim_pass: 0,
                 begin_epoch: 1_700_000_000,
                 end_epoch: 1_700_003_600,
                 source_ip: "198.51.100.10".into(),
             }],
         },
     );
-    let store = MockDmarcStore {
+    MockDmarcStore {
         pairs: vec![
-            ("mailto:dmarc@example.com!10m".into(), "example.com".into()),
+            (
+                "mailto:dmarc@example.com!10m".into(),
+                "news.example.com".into(),
+            ),
             ("https://ignored.example/rua".into(), "other.com".into()),
         ],
         report_data,
         enqueued: Mutex::new(Vec::new()),
         deleted: Mutex::new(Vec::new()),
-    };
+    }
+}
+
+#[tokio::test]
+async fn dmarc_report_worker_builds_and_enqueues_mailto_report_and_skips_https() {
+    use setjoin_mail_security::dmarc_rua_parser::{parse_report, ReportSummary};
+    use std::io::Read;
+
+    let store = dmarc_report_store();
     let runner = DmarcReportRunner::new(store, "mail.test.internal".into());
     runner.tick().await;
+    let enqueued = runner.store().enqueued.lock().unwrap();
     assert_report(
-        &runner.store().enqueued.lock().unwrap(),
+        &enqueued,
         "dmarc-reports@mail.test.internal",
         "dmarc@example.com",
     );
+    let mail = mailparse::parse_mail(enqueued[0].raw.as_bytes()).unwrap();
+    let compressed = mail.subparts[1].get_body_raw().unwrap();
+    let mut xml = String::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert_eq!(
+        parse_report(xml.as_bytes()),
+        Ok(ReportSummary {
+            record_count: 1,
+            message_count: 2,
+            disposition_none: 2,
+            spf_aligned: 2,
+            dmarc_pass: 2,
+            ..ReportSummary::default()
+        })
+    );
+    let compact = xml.split_whitespace().collect::<String>();
+    assert!(compact.contains(concat!(
+        "<policy_published><domain>example.com</domain><adkim>s</adkim><aspf>r</aspf>",
+        "<p>reject</p><sp>none</sp><pct>75</pct></policy_published>"
+    )));
+    assert!(xml.contains("<header_from>news.example.com</header_from>"));
     assert_eq!(
         *runner.store().deleted.lock().unwrap(),
-        vec!["example.com".to_owned()]
+        vec!["news.example.com".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn dmarc_report_worker_keeps_rows_for_invalid_policy_or_unusable_size_limit() {
+    for (policy, limit) in [
+        ("invalid", "10m"),
+        ("reject", "1"),
+        ("reject", "0"),
+        ("reject", "10mb"),
+        ("reject", "18446744073709551615t"),
+    ] {
+        let mut store = dmarc_report_store();
+        let data = store.report_data.get_mut("news.example.com").unwrap();
+        data.policy_p = policy.into();
+        store.pairs[0].0 = format!("mailto:dmarc@example.com!{limit}");
+        let runner = DmarcReportRunner::new(store, "mx.example.test".into());
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
 }
 
 struct MockTlsRptStore {
