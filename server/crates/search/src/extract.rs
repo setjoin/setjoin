@@ -26,7 +26,7 @@ use zip::result::ZipError;
 use zip::ZipArchive;
 
 /// Current schema extractor version stamped into `public.search_extracted_text`.
-pub const EXTRACTOR_VERSION: i16 = 2;
+pub const EXTRACTOR_VERSION: i16 = 3;
 
 /// Hard input payload cap (20 MiB). Inputs larger than this yield `TruncatedLimit`.
 pub const MAX_EXTRACT_INPUT_BYTES: usize = 20 * 1024 * 1024;
@@ -313,11 +313,11 @@ pub fn extract_bytes(
         || ext.as_deref() == Some("xml")
     {
         let decoded = decode_text_bytes(bytes, content_type);
-        let text = extract_generic_xml_text(&decoded).unwrap_or(decoded);
-        return ExtractionResult::extracted(
-            text,
-            base_mime.or_else(|| Some("application/xml".to_owned())),
-        );
+        let mime = base_mime.or_else(|| Some("application/xml".to_owned()));
+        return match extract_generic_xml_text(&decoded) {
+            Ok(text) => ExtractionResult::extracted(text, mime),
+            Err(()) => ExtractionResult::failed(mime, "xml_parse_failed"),
+        };
     }
 
     // 10. Plain text / Markdown / CSV / TSV / JSON / source files.
@@ -357,8 +357,13 @@ pub fn truncate_utf8_owned(mut input: String, max_bytes: usize) -> (String, bool
 
 fn sanitize_extracted_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_EXTRACTED_TEXT_BYTES + 256));
-    let mut last_was_space = true;
-    for ch in raw.chars() {
+    append_sanitized_text(&mut out, raw.chars(), MAX_EXTRACTED_TEXT_BYTES + 64);
+    out.trim().to_owned()
+}
+
+fn append_sanitized_text(out: &mut String, chars: impl Iterator<Item = char>, limit: usize) {
+    let mut last_was_space = out.is_empty() || out.ends_with(char::is_whitespace);
+    for ch in chars {
         if ch == '\0' {
             continue;
         }
@@ -377,11 +382,10 @@ fn sanitize_extracted_text(raw: &str) -> String {
             last_was_space = false;
         }
         // Early stop slightly past cap so callers still know truncation occurred.
-        if out.len() > MAX_EXTRACTED_TEXT_BYTES + 64 {
+        if out.len() > limit {
             break;
         }
     }
-    out.trim().to_owned()
 }
 
 fn normalize_mime(content_type: Option<&str>) -> Option<String> {
@@ -1180,17 +1184,24 @@ fn xml_local_name(raw: &[u8]) -> &[u8] {
 }
 
 fn append_ooxml_text(event: Event<'_>, out: &mut String) -> Result<(), ()> {
+    let limit = MAX_EXTRACTED_TEXT_BYTES + 256;
     match event {
-        Event::Text(e) => out.push_str(&e.decode().map_err(|_| ())?),
-        Event::CData(e) => out.push_str(std::str::from_utf8(e.as_ref()).map_err(|_| ())?),
-        Event::GeneralRef(e) => out.push(match e.as_ref() {
-            b"amp" => '&',
-            b"lt" => '<',
-            b"gt" => '>',
-            b"quot" => '"',
-            b"apos" => '\'',
-            _ => e.resolve_char_ref().map_err(|_| ())?.ok_or(())?,
-        }),
+        Event::Text(e) => append_sanitized_text(out, e.decode().map_err(|_| ())?.chars(), limit),
+        Event::CData(e) => {
+            let text = std::str::from_utf8(e.as_ref()).map_err(|_| ())?;
+            append_sanitized_text(out, text.chars(), limit);
+        }
+        Event::GeneralRef(e) => {
+            let ch = match e.as_ref() {
+                b"amp" => '&',
+                b"lt" => '<',
+                b"gt" => '>',
+                b"quot" => '"',
+                b"apos" => '\'',
+                _ => e.resolve_char_ref().map_err(|_| ())?.ok_or(())?,
+            };
+            append_sanitized_text(out, std::iter::once(ch), limit);
+        }
         _ => {}
     }
     Ok(())
@@ -1337,18 +1348,9 @@ fn extract_odf_content_text(xml: &[u8], out: &mut String) -> Result<(), ()> {
                     out.push('\n');
                 }
             }
-            Ok(Event::Text(e)) => {
-                if let Ok(text) = e.decode() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        out.push_str(trimmed);
-                        out.push(' ');
-                    }
-                }
-            }
             Ok(Event::Eof) => break,
+            Ok(event) => append_ooxml_text(event, out)?,
             Err(_) => return Err(()),
-            _ => {}
         }
         buf.clear();
         if out.len() > MAX_EXTRACTED_TEXT_BYTES + 256 {
@@ -1363,24 +1365,14 @@ fn extract_generic_xml_text(xml: &str) -> Result<String, ()> {
     let mut out = String::new();
     loop {
         match reader.read_event() {
-            Ok(Event::Text(e)) => {
-                if let Ok(text) = e.decode() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        out.push_str(trimmed);
-                        out.push(' ');
-                    }
-                }
-            }
-            Ok(Event::CData(e)) => {
-                if let Ok(text) = std::str::from_utf8(e.as_ref()) {
-                    out.push_str(text);
+            Ok(Event::Start(_) | Event::End(_) | Event::Empty(_)) => {
+                if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
                 }
             }
             Ok(Event::Eof) => break,
+            Ok(event) => append_ooxml_text(event, &mut out)?,
             Err(_) => return Err(()),
-            _ => {}
         }
         if out.len() > MAX_EXTRACTED_TEXT_BYTES + 256 {
             break;
@@ -1399,30 +1391,33 @@ fn has_pdf_header(bytes: &[u8]) -> bool {
 }
 
 fn has_pdf_encrypt_dict(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    let mut scan = 0usize;
     let mut in_comment = false;
-    while let Some(idx) = find_subslice(&bytes[pos..], b"/Encrypt") {
-        let abs = pos + idx;
-        for &b in &bytes[scan..abs] {
-            if b == b'\n' || b == b'\r' {
-                in_comment = false;
-            } else if b == b'%' {
-                in_comment = true;
-            }
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\n' | b'\r' => in_comment = false,
+            b'%' => in_comment = true,
+            b'/' if !in_comment && is_pdf_encrypt_name(&bytes[i + 1..]) => return true,
+            _ => {}
         }
-        scan = abs;
-        let after = abs + b"/Encrypt".len();
-        // Ensure `/Encrypt` is a full PDF name token (not `/EncryptedSomething`).
-        let boundary_ok = bytes
-            .get(after)
-            .is_none_or(|b| b.is_ascii_whitespace() || b"\0()<>[]{}/%".contains(b));
-        if boundary_ok && !in_comment {
-            return true;
-        }
-        pos = after;
     }
     false
+}
+
+fn is_pdf_encrypt_name(mut name: &[u8]) -> bool {
+    for &expected in b"Encrypt" {
+        name = match name {
+            [byte, rest @ ..] if *byte == expected => rest,
+            [b'#', hi, lo, rest @ ..]
+                if hex_nibble(*hi) == Some(expected >> 4)
+                    && hex_nibble(*lo) == Some(expected & 0x0f) =>
+            {
+                rest
+            }
+            _ => return false,
+        };
+    }
+    name.first()
+        .is_none_or(|b| b.is_ascii_whitespace() || b"\0()<>[]{}/%".contains(b))
 }
 
 fn extract_pdf(bytes: &[u8], base_mime: Option<String>) -> ExtractionResult {
@@ -1921,6 +1916,46 @@ mod tests {
     }
 
     #[test]
+    fn odf_and_generic_xml_preserve_references_cdata_and_element_boundaries() {
+        let xml = b"<doc><p>R&amp;D &#65;&#x42;<![CDATA[<&>]]>&amp;lt;</p><p>Next</p></doc>";
+        let odf = extract_bytes(&make_zip(&[("content.xml", xml)]), None, Some("memo.odt"));
+        assert_eq!(odf.status, ExtractionStatus::Extracted);
+        assert_eq!(odf.extracted_text.as_deref(), Some("R&D AB<&>&lt;\nNext"));
+
+        let generic = extract_bytes(xml, Some("application/xml"), None);
+        assert_eq!(generic.status, ExtractionStatus::Extracted);
+        assert_eq!(generic.extracted_text.as_deref(), Some("R&D AB<&>&lt; Next"));
+    }
+
+    #[test]
+    fn xml_padding_does_not_exhaust_the_text_budget_before_a_reference() {
+        let padding = " ".repeat(MAX_EXTRACTED_TEXT_BYTES + 257);
+        let xml = format!("<p>First{padding}&#83;econd</p>");
+        let result = extract_bytes(xml.as_bytes(), Some("text/xml"), None);
+        assert_eq!(result.status, ExtractionStatus::Extracted);
+        assert_eq!(result.extracted_text.as_deref(), Some("First Second"));
+    }
+
+    #[test]
+    fn odf_and_generic_xml_reject_invalid_references_without_indexing_partial_or_raw_text() {
+        for xml in [
+            &b"<p>partial&unknown;</p>"[..],
+            b"<p>partial&#x110000;</p>",
+            b"<p>partial</wrong>",
+        ] {
+            for result in [
+                extract_bytes(&make_zip(&[("content.xml", xml)]), None, Some("memo.odt")),
+                extract_bytes(xml, None, Some("memo.xml")),
+            ] {
+                assert_eq!(result.status, ExtractionStatus::Failed);
+                assert_eq!(result.error_code.as_deref(), Some("xml_parse_failed"));
+                assert_eq!(result.extracted_text, None);
+                assert_eq!(result.extracted_bytes, 0);
+            }
+        }
+    }
+
+    #[test]
     fn extracts_html_text_csv_gb18030_eml_and_pdf() {
         let html = b"<html><head><style>body{color:red}</style><script>evil()</script></head><body><h1>Notice</h1><p>Hello <b>World</b></p></body></html>";
         let r = extract_bytes(html, Some("text/html; charset=utf-8"), Some("note.html"));
@@ -1992,6 +2027,19 @@ mod tests {
             let result = extract_bytes(pdf.as_bytes(), None, None);
             assert_eq!(result.status, ExtractionStatus::Encrypted);
             assert_eq!(result.extracted_text, None);
+        }
+    }
+
+    #[test]
+    fn pdf_encrypt_name_recognizes_hex_escapes_only_for_complete_names() {
+        for name in ["/Encr#79pt", "/#45#6e#63#72#79#70#74"] {
+            let pdf = format!("%PDF-1.7\ntrailer\n<< {name} 2 0 R >>\n%%EOF");
+            let result = extract_bytes(pdf.as_bytes(), None, None);
+            assert_eq!(result.status, ExtractionStatus::Encrypted);
+            assert_eq!(result.extracted_text, None);
+        }
+        for other in ["/Encr#79pted", "/Encr#79pt#41", "/Encr#7", "% /Encr#79pt\n"] {
+            assert!(!has_pdf_encrypt_dict(other.as_bytes()));
         }
     }
 
