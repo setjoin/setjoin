@@ -309,11 +309,13 @@ describe('inventory live stock moves', () => {
 		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
 	});
 
-	it('ignores a late failure after disabling and treats a current denial as lost access', async () => {
+	it.each([
+		new TradeError({ status: 403 }), { status: 401 }, { status: 403 }
+	])('ignores a late failure after disabling and treats a current denial as lost access (%s)', async denial => {
 		const data = inventory();
 		const pending = Promise.withResolvers<string>();
 		const post = data.liveClient.stockMovePost.mockReturnValueOnce(pending.promise)
-			.mockRejectedValueOnce(new TradeError({ status: 403 }));
+			.mockRejectedValueOnce(denial);
 		const { container, rerender } = render(Page, { props: { data } });
 		await fireEvent.click(screen.getByRole('button', action));
 		await rerender({ data: { ...data, enabled: false } });

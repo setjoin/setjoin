@@ -16,7 +16,7 @@
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { documentIdentity } from '../documentIdentity.svelte';
-	import { routeEnabled } from '../ownData';
+	import { isAccessDenied, routeEnabled } from '../ownData';
 
 	interface PurchasingSnapshot {
 		rfq?: Omit<ComponentProps<typeof VendorRfq>, 'enabled'>;
@@ -136,7 +136,7 @@
 			});
 			result = 'approved';
 		} catch (error) {
-			const denied = error instanceof TradeError && [401, 403].includes(error.problem.status);
+			const denied = isAccessDenied(error instanceof TradeError ? error.problem : error);
 			result = denied || (error instanceof DOMException && error.name === 'AbortError') ? 'stale' : 'error';
 		}
 		if (signal.aborted || scope !== live) return;

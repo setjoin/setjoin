@@ -16,7 +16,7 @@
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { documentIdentity } from '../documentIdentity.svelte';
-	import { routeEnabled } from '../ownData';
+	import { isAccessDenied, routeEnabled } from '../ownData';
 
 	// The host supplies current access independently of any retained inventory records.
 	interface InventoryData {
@@ -198,7 +198,7 @@
 		} catch (error) {
 			if (!stillCurrent()) return;
 			const expired = (error instanceof DOMException && error.name === 'AbortError')
-				|| (error instanceof TradeError && [401, 403].includes(error.problem.status));
+				|| isAccessDenied(error instanceof TradeError ? error.problem : error);
 			status = expired ? 'stale' : 'error';
 		}
 	}

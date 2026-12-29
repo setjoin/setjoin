@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { V034RequestError, type createV034Phase2Client, type V034Request } from '$lib/api/erp/v034Phase2';
 	import HrLeavePreview from '$lib/components/erp/hr-leave/HrLeavePreview.svelte';
@@ -13,7 +13,7 @@
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { documentIdentity } from '../documentIdentity.svelte';
-	import { routeEnabled } from '../ownData';
+	import { isAccessDenied, routeEnabled } from '../ownData';
 
 	// The host supplies a separately authorized payroll action with its original session
 	// and grant keys. None of the local preview drafts are payroll inputs.
@@ -84,6 +84,19 @@
 
 	// A directory key belongs to one CompanyTx. Keep only its binding, never employee rows.
 	const directoryOwners = new SvelteMap<string, string>();
+	const employeeOwners = new WeakMap<object, string>();
+	const employeeRecords = $derived.by(() => {
+		const rows = snapshot?.employees;
+		if (!Array.isArray(rows)) return null;
+		const records: object[] = [];
+		for (let i = 0; i < rows.length; i++) {
+			const row = own(rows, i);
+			const key = row && documentIdentity(row);
+			if (!key) return null;
+			records.push(key);
+		}
+		return records;
+	});
 	const directoryOwner = $derived.by(() => {
 		if (!previewsAgree) return null;
 		const keys = [context?.tenantId, context?.companyId ?? scope?.companyId,
@@ -102,8 +115,11 @@
 		return records;
 	});
 	$effect.pre(() => {
-		if (snapshot && directoryOwner && !directoryOwners.has(snapshot.scopeKey)) {
-			directoryOwners.set(snapshot.scopeKey, directoryOwner);
+		if (snapshot && directoryOwner && employeeRecords) {
+			if (!directoryOwners.has(snapshot.scopeKey)) directoryOwners.set(snapshot.scopeKey, directoryOwner);
+			for (const key of employeeRecords) {
+				if (!employeeOwners.has(key)) employeeOwners.set(key, directoryOwner);
+			}
 		}
 		if (!scope || !directoryOwner) return;
 		for (const key of projectRecords) {
@@ -118,7 +134,8 @@
 		return billableCap === undefined ? { id, name, tasks } : { id, name, tasks, billableCap };
 	});
 	const directory = $derived.by(() => {
-		if (!snapshot || !directoryOwner) return null;
+		if (!snapshot || !directoryOwner || !employeeRecords ||
+			employeeRecords.some(key => employeeOwners.has(key) && employeeOwners.get(key) !== directoryOwner)) return null;
 		const owner = directoryOwners.get(snapshot.scopeKey);
 		return owner === undefined || owner === directoryOwner ? snapshot : null;
 	});
@@ -148,24 +165,29 @@
 	function sameAction(a: typeof candidate, b: typeof candidate) {
 		if (!a || !b) return a === b;
 		const fields = Object.keys(a.request) as (keyof typeof a.request)[];
+		function comparable(value: unknown) {
+			return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value;
+		}
 		return a.client === b.client && a.send === b.send && a.identityId === b.identityId &&
 			a.scopeKey === b.scopeKey && a.capabilityKey === b.capabilityKey && a.idempotencyKey === b.idempotencyKey &&
-			fields.every(key => Object.is(a.request[key], b.request[key]));
+			fields.every(key => key.endsWith('Minor')
+				? Object.is(comparable(a.request[key]), comparable(b.request[key]))
+				: Object.is(a.request[key], b.request[key]));
 	}
 
-	let action = $state.raw(untrack(() => candidate));
-	$effect.pre(() => {
-		if (!sameAction(action, candidate)) action = candidate;
-	});
-
+	let prevKey = untrack(() => candidate);
+	let action = $state.raw(prevKey);
 	let status = $state<'idle' | 'pending' | 'failed' | 'prepared' | 'stale'>('idle');
 	let runId = $state('');
 	$effect.pre(() => {
-		const current = action;
+		if (sameAction(prevKey, candidate)) return;
+		prevKey?.controller.abort();
+		prevKey = candidate;
+		action = candidate;
 		status = 'idle';
 		runId = '';
-		return () => current?.controller.abort();
 	});
+	onDestroy(() => prevKey?.controller.abort());
 
 	async function prepare() {
 		const current = action;
@@ -187,7 +209,7 @@
 			status = 'prepared';
 		} catch (error) {
 			if (!stillCurrent()) return;
-			if (error instanceof V034RequestError && [401, 403].includes(error.problem.status)) {
+			if (isAccessDenied(error instanceof V034RequestError ? error.problem : error)) {
 				current.controller.abort();
 				status = 'stale';
 			} else {

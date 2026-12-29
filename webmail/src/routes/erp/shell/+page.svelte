@@ -7,7 +7,7 @@
 	import { validateErpShell, type ErpRole, type ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
 	import { Button } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
-	import { ownData, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData, routeEnabled } from '../ownData';
 
 	// Forward the originating V030 session's signal and abort it on revocation.
 	// The reducer methods alone cannot withdraw an already displayed preview.
@@ -123,7 +123,7 @@
 			return { status: 'ready', snapshot: { ...snapshot, bindings } };
 		} catch (error) {
 			const stale = (error instanceof DOMException && error.name === 'AbortError')
-				|| (error instanceof V030RequestError && [401, 403].includes(error.problem.status));
+				|| isAccessDenied(error instanceof V030RequestError ? error.problem : error);
 			return { status: stale ? 'stale' : 'error' };
 		}
 	}

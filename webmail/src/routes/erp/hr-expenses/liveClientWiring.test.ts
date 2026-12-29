@@ -208,6 +208,42 @@ describe('HR expenses live client', () => {
 		expect(panel().queryByText(/709|2026-01/)).toBeNull();
 	});
 
+	it('keeps the pending and prepared run locked across equivalent monetary representations', async () => {
+		const response = Promise.withResolvers<string>();
+		prepare.mockReturnValueOnce(response.promise);
+		const { rerender } = render(Page, { props: { data } });
+		await fireEvent.click(button());
+		const options = prepare.mock.calls[0][1];
+		const equivalent = { ...request, grossMinor: 10000, socialMinor: 1000n, taxMinor: 500n, netMinor: 8500 };
+		await rerender({ data: { ...data, payroll: { ...data.payroll, request: equivalent } } });
+		expect(options?.signal?.aborted).toBe(false);
+		expect(options?.stillCurrent?.()).toBe(true);
+		expect(button()).toBeDisabled();
+		await fireEvent.click(button());
+		expect(prepare).toHaveBeenCalledOnce();
+		response.resolve('709');
+		await response.promise;
+		await tick();
+		await rerender({ data });
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 709');
+		expect(button()).toBeDisabled();
+	});
+
+	it('retires a prepared run when large amounts change by one minor unit', async () => {
+		const payroll = (grossMinor: bigint) => ({
+			...data.payroll, request: { ...request, grossMinor, netMinor: grossMinor - 1500n }
+		});
+		prepare.mockResolvedValueOnce('709');
+		const { rerender } = render(Page, { props: { data: { ...data, payroll: payroll(9007199254742492n) } } });
+		await fireEvent.click(button());
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 709');
+		expect(button()).toBeDisabled();
+		await rerender({ data: { ...data, payroll: payroll(9007199254742493n) } });
+		expect(prepare.mock.calls[0][1]?.signal?.aborted).toBe(true);
+		expect(panel().queryByText(/709/)).toBeNull();
+		expect(button()).toBeEnabled();
+	});
+
 	it('keeps payroll unconfirmed when the run ID is blank', async () => {
 		prepare.mockResolvedValueOnce(' ');
 		render(Page, { props: { data } });
@@ -217,9 +253,11 @@ describe('HR expenses live client', () => {
 		expect(button()).toBeEnabled();
 	});
 
-	it('redacts errors, reuses the request key on retry and withdraws the action on denial', async () => {
+	it.each([
+		new V034RequestError({ cause: { status: 403 } }), { status: 401 }, { status: 403 }
+	])('redacts errors, reuses the request key on retry and withdraws the action on denial (%s)', async denial => {
 		prepare.mockRejectedValueOnce(new Error('internal detail'))
-			.mockRejectedValueOnce(new V034RequestError({ cause: { status: 403 } }));
+			.mockRejectedValueOnce(denial);
 		const { rerender } = render(Page, { props: { data } });
 		await fireEvent.click(button());
 		expect(panel().getByRole('alert')).toHaveTextContent('Payroll preparation could not be confirmed');
@@ -231,6 +269,9 @@ describe('HR expenses live client', () => {
 		expect(panel().queryByRole('button')).toBeNull();
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
 		await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request } } } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request, netMinor: 8500 } } } });
 		expect(panel().queryByRole('button')).toBeNull();
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
 	});
@@ -356,6 +397,23 @@ describe('HR expenses live client', () => {
 		expect(directory().getByRole('option', { name: /Kai Hart/ })).toBeInTheDocument();
 		expect(directory().queryByText(/Toni Lin/)).toBeNull();
 		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each(['tenantId', 'companyId'] as const)('rejects retained employees under a fresh directory key after a %s switch', async key => {
+		const local = { enabled: true, context: data.context, snapshot: { scopeKey: 'directory-a', employees: [employee] } };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(directory().getByRole('option', { name: /Toni Lin/ })).toBeInTheDocument();
+		const next = {
+			...local, context: { ...data.context, [key]: '23' },
+			snapshot: { scopeKey: 'directory-b', employees: [...local.snapshot.employees] }
+		};
+		await rerender({ data: next });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(directory().queryByText(/Toni Lin/)).toBeNull();
+		await rerender({ data: {
+			...next, snapshot: { ...next.snapshot, employees: [{ ...employee, name: 'Kai Hart' }] }
+		} });
+		expect(directory().getByRole('option', { name: /Kai Hart/ })).toBeInTheDocument();
 	});
 
 	it.each(['identityId', 'scopeKey', 'capabilityKey'] as const)(

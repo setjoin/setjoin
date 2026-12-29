@@ -145,6 +145,31 @@ describe('Sales live confirmation', () => {
 		expect(confirmation().getByRole('button')).toBeDisabled();
 	});
 
+	it('keeps the confirmation lock and retry key when only the client wrapper changes', async () => {
+		const data = liveSales();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.salesOrderConfirm.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+		const { rerender } = render(Page, { props: { data } });
+		await submit();
+		const [, options] = send.mock.calls[0];
+		await rerender({ data: { ...data, liveClient: { ...data.liveClient } } });
+		expect(options.signal?.aborted).toBe(false);
+		expect(options.stillCurrent()).toBe(true);
+		expect(confirmation().getByRole('button')).toBeDisabled();
+		await submit();
+		expect(send).toHaveBeenCalledOnce();
+		pending.reject(new Error('unconfirmed'));
+		expect(await confirmation().findByText(/The request failed/)).toBeVisible();
+		await rerender({ data });
+		await submit();
+		expect(send.mock.calls[1][1].idempotencyKey).toBe(options.idempotencyKey);
+		expect(await confirmation().findByText('Confirmation requested.')).toBeVisible();
+
+		await rerender({ data: { ...data, liveClient: liveSales().liveClient } });
+		expect(options.signal?.aborted).toBe(true);
+		expect(confirmation().getByRole('button')).toBeEnabled();
+	});
+
 	it('cancels a pending command when disabled and starts clean on re-enable', async () => {
 		const data = liveSales();
 		const pending = Promise.withResolvers<void>();
@@ -255,9 +280,13 @@ describe('Sales live confirmation', () => {
 		expect(confirmation().getByRole('button')).toBeEnabled();
 	});
 
-	it.each([401, 403])('keeps a %i denial across client replacements until a fresh grant', async status => {
+	it.each([
+		{ source: 'trade', status: 401 }, { source: 'trade', status: 403 },
+		{ source: 'transport', status: 401 }, { source: 'transport', status: 403 }
+	])('keeps a $source $status denial across client replacements until a fresh grant', async ({ source, status }) => {
 		const data = liveSales();
-		const send = data.liveClient.salesOrderConfirm.mockRejectedValueOnce(new TradeError({ status }));
+		const denial = source === 'trade' ? new TradeError({ status }) : { status };
+		const send = data.liveClient.salesOrderConfirm.mockRejectedValueOnce(denial);
 		const { container, rerender } = render(Page, { props: { data } });
 		await submit();
 		expect(await confirmation().findByText(/unavailable/)).toBeVisible();
