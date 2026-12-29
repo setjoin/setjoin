@@ -419,7 +419,7 @@ pub fn validate_href(href: &str) -> Result<(), NotesError> {
                 return Err(NotesError::InvalidLink);
             }
             let rest = &trimmed[prefix.len()..];
-            let authority = rest.split('/').next().unwrap_or("");
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
             if authority.is_empty() {
                 return Err(NotesError::InvalidLink);
             }

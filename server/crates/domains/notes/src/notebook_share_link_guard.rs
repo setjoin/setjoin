@@ -192,6 +192,9 @@ impl<'a> NotebookShareLinkGuard<'a> {
         self.last_seen = now;
         let role = match self.audience {
             Audience::Internal if access.user_id != self.owner => {
+                if self.acl_version == 0 {
+                    return Err(Denied);
+                }
                 self.role.min(access.membership.ok_or(Denied)?)
             }
             _ => self.role,
@@ -403,6 +406,24 @@ mod tests {
                 assert_eq!(link.authorize(actor, &BOOK, 1, &TOKEN, None), Err(Denied));
             }
         }
+    }
+
+    #[test]
+    fn initial_acl_cannot_authorize_an_internal_link_member() {
+        let book = Notebook {
+            acl_version: 0,
+            ..BOOK
+        };
+        let internal = Request {
+            audience: Audience::Internal,
+            ..PUBLIC
+        };
+        let mut link = issue(OWNER, &book, internal, 0).unwrap();
+        assert_eq!(link.authorize(EDITOR, &book, 0, &TOKEN, None), Err(Denied));
+        assert_eq!(
+            link.authorize(OWNER, &book, 0, &TOKEN, None),
+            Ok(Role::Editor)
+        );
     }
 
     #[test]
