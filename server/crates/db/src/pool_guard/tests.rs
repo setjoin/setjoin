@@ -282,6 +282,50 @@ fn refuses_session_local_sequence_reads_on_pooled_connections() -> Result<(), Gu
 }
 
 #[test]
+fn refuses_sql_text_arguments_on_static_read_pools() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT query_to_xml($1, true, false, '')",
+            "SELECT pg_catalog.QUERY_TO_XMLSCHEMA($1, true, false, '')",
+            "SELECT query_to_xml_and_xmlschema($1, true, false, '')",
+            "SELECT * FROM pg_catalog.Ts_Stat($1)",
+            "SELECT ts_rewrite($1::tsquery, $2::text)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT xml_is_well_formed($1)")?;
+        guard.check_query(pool, &observed, "SELECT plainto_tsquery($1)")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_held_cursor_exports_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT cursor_to_xml($1::refcursor, 1, true, false, '')",
+            "SELECT pg_catalog.CURSOR_TO_XMLSCHEMA($1::refcursor, true, false, '')",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT $1::text AS cursor_to_xml_label")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_session_statement_text_on_pooled_reads() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for pool in [Request, Worker] {

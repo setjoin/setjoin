@@ -181,11 +181,20 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "reset",
         "set_config",
         "setseed",
+        // These built-ins accept SQL text that is invisible to the static statement check.
+        "query_to_xml",
+        "query_to_xmlschema",
+        "query_to_xml_and_xmlschema",
+        "ts_stat",
+        "ts_rewrite",
         "nextval",
         "setval",
         // Session-local sequence values can outlive the previous borrower's transaction.
         "currval",
         "lastval",
+        // A held cursor can supply rows or metadata from a previous transaction.
+        "cursor_to_xml",
+        "cursor_to_xmlschema",
         // Both the views and their backing functions expose SQL from held cursors
         // and named statements that can survive a previous borrower's commit.
         "pg_cursors",
