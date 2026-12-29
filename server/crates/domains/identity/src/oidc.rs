@@ -351,9 +351,18 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
     const MISSING:&str="The requested redirect_uri is missing in the client configuration. If you have any questions, you may contact the administrator of the application.";
     const HTTP:&str="This client's redirect_uri is http and is not allowed. If you have any questions, you may contact the administrator of the application.";
     const CUSTOM:&str="This client's redirect_uri is using a custom schema and is not allowed. If you have any questions, you may contact the administrator of the application.";
-    fn loopback(uri: &str) -> Option<url::Url> {
+    fn loopback_target(uri: &str) -> Option<&str> {
         let u = url::Url::parse(uri).ok()?;
         if u.fragment().is_some() || !matches!(u.scheme(), "http" | "https") {
+            return None;
+        }
+        let (scheme, rest) = uri.split_once("://")?;
+        let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        if !scheme.eq_ignore_ascii_case(u.scheme())
+            || authority.is_empty()
+            || authority.contains(['@', '\\'])
+            || uri.chars().any(char::is_control)
+        {
             return None;
         }
         let host = u.host_str()?.trim_matches(['[', ']']);
@@ -361,27 +370,29 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback()))
-        .then_some(u)
+        .then_some(target)
     }
     if uri.contains('#') {
         return Some("The requested redirect_uri must not contain a fragment.");
     }
     let registered = client.redirects.iter().any(|s| s == uri);
     if client.public {
-        let parsed = loopback(uri);
+        let target = loopback_target(uri);
         if registered {
-            return if parsed.is_some() || !uri.starts_with("http://") {
+            return if target.is_some() || !uri.starts_with("http://") {
                 None
             } else {
                 Some(HTTP)
             };
         }
-        let Some(parsed) = parsed else {
+        let Some(target) = target else {
             return Some(MISSING);
         };
-        return if client.redirects.iter().any(|s| {
-            loopback(s).is_some_and(|u| u.path() == parsed.path() && u.query() == parsed.query())
-        }) {
+        return if client
+            .redirects
+            .iter()
+            .any(|s| loopback_target(s) == Some(target))
+        {
             None
         } else {
             Some(MISSING)
@@ -429,6 +440,31 @@ mod tests {
         assert!(redirect_error(&client, &format!("{callback}#section"), "code").is_some());
         let client = registered(true, "http://localhost/cb?tag=%23#section");
         assert!(redirect_error(&client, callback, "code").is_some());
+    }
+
+    #[test]
+    fn loopback_redirects_compare_the_original_path_and_query() {
+        use super::{redirect_error, Client};
+
+        let client = Client {
+            id: "native".into(),
+            redirects: vec!["http://localhost/cb?tag=%27".into()],
+            scopes: vec![],
+            grants: vec![],
+            public: true,
+        };
+        let callback = "http://localhost:3456/cb?tag=%27";
+        assert_eq!(redirect_error(&client, callback, "code"), None);
+        for uri in [
+            "http://localhost:3456/other/../cb?tag=%27",
+            "http://localhost:3456/cb?tag='",
+            "http://localhost:3456/cb?tag=%27 ",
+            "http://user@localhost:3456/cb?tag=%27",
+            "http://localhost:3456\\other/cb?tag=%27",
+            "http://local\thost:3456/cb?tag=%27",
+        ] {
+            assert!(redirect_error(&client, uri, "code").is_some(), "{uri}");
+        }
     }
 
     #[test]

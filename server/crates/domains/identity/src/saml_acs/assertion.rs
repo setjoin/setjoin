@@ -154,21 +154,22 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
             "bearer confirmation must not carry NotBefore",
         ));
     }
+    let nanos = |seconds: i64| i128::from(seconds) * 1_000_000_000;
     let scd_end = data
         .attribute("NotOnOrAfter")
-        .and_then(time)
+        .and_then(|value| value.parse::<jiff::Timestamp>().ok())
         .ok_or_else(|| {
             bad(
                 "conditions",
                 "bearer confirmation has no valid NotOnOrAfter",
             )
         })?;
-    if expect.now >= scd_end.saturating_add(skew) {
+    if expect.now >= scd_end.as_second().saturating_add(skew) {
         return Err(bad("conditions", "the assertion has expired"));
     }
     // The replay cache keeps a row until the assertion can no longer be presented, so
     // an assertion that could be presented for years is refused instead.
-    if scd_end > expect.now.saturating_add(MAX_LIFETIME + skew) {
+    if scd_end.as_nanosecond() > nanos(expect.now.saturating_add(MAX_LIFETIME + skew)) {
         return Err(bad(
             "conditions",
             "the assertion's validity is unreasonably long",
@@ -201,7 +202,6 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     if matches!((start, end), (Some(start), Some(end)) if start >= end) {
         return Err(bad("conditions", "empty assertion validity interval"));
     }
-    let nanos = |seconds: i64| i128::from(seconds) * 1_000_000_000;
     if end.is_some_and(|t| t.as_nanosecond() <= nanos(expect.now.saturating_sub(skew))) {
         return Err(bad("conditions", "the assertion has expired"));
     }
@@ -209,6 +209,7 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
         return Err(bad("conditions", "the assertion is not yet valid"));
     }
     let mut restrictions = 0;
+    let mut one_time_use = false;
     for condition in conditions.children().filter(Node::is_element) {
         if is_el(condition, SAML, "AudienceRestriction") {
             restrictions += 1;
@@ -221,7 +222,12 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
             if !accepted {
                 return Err(bad("audience", "the assertion is not for this SP"));
             }
-        } else if !is_el(condition, SAML, "OneTimeUse") {
+        } else if is_el(condition, SAML, "OneTimeUse") {
+            if one_time_use {
+                return Err(bad("conditions", "duplicate OneTimeUse"));
+            }
+            one_time_use = true;
+        } else {
             return Err(bad("conditions", "unknown condition"));
         }
     }
@@ -268,7 +274,7 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
         assertion_id: id.to_owned(),
         name_id,
         in_response_to: irt.map(str::to_owned),
-        not_on_or_after: scd_end,
+        not_on_or_after: scd_end.as_second(),
         attributes,
     })
 }
