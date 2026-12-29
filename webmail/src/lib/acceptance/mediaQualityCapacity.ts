@@ -54,12 +54,7 @@ export type MediaPlan = Readonly<{
 	candidate: Endpoint & { readonly client: 'setjoin'; readonly videoCodec: MeetCodec };
 }>;
 
-export type MediaMeasurement = Network & Readonly<{
-	conditions: Conditions;
-	/** Snapshot recorded with this copy, before sampling. */
-	registeredThresholds: MediaThresholds;
-	endpoint: Endpoint;
-	copyId: string;
+type Observation = Network & Readonly<{
 	startedAtMs: number;
 	operation: 'completed' | 'failed';
 }> & (
@@ -67,11 +62,23 @@ export type MediaMeasurement = Network & Readonly<{
 	| Readonly<{ outcome: 'rejected'; session: null }>
 );
 
+export type MediaMeasurement = Observation & Readonly<{
+	conditions: Conditions;
+	/** Snapshot recorded with this copy, before sampling. */
+	registeredThresholds: MediaThresholds;
+	endpoint: Endpoint;
+	copyId: string;
+}>;
+
 export type MediaReview = Readonly<{
 	registrationId: string;
 	candidateCopyId: string;
 	referenceCopyId: string;
 	reviewerId: string;
+	/** Independent snapshots captured when the reviewer made this decision. */
+	reviewedPlan: MediaPlan;
+	reviewedCandidate: Observation;
+	reviewedReference: Observation;
 	conclusion: 'matched' | 'explained' | 'intentional' | 'failed';
 	explanationId?: string;
 	approvedDecisionId?: string;
@@ -144,7 +151,7 @@ function matches(plan: MediaPlan, endpoint: Endpoint, run: MediaMeasurement): bo
 		&& validObservation(run);
 }
 
-function reading(run: MediaMeasurement, key: Metric): number | null {
+function reading(run: Observation, key: Metric): number | null {
 	if (key === 'bandwidthKbps' || key === 'jitterMs') return run[key];
 	return run.session ? run.session[key] : null;
 }
@@ -188,6 +195,24 @@ function compare(reference: MediaMeasurement, candidate: MediaMeasurement, limit
 	}));
 }
 
+function sameObservation(reviewed: Observation, run: MediaMeasurement): boolean {
+	return reviewed?.startedAtMs === run.startedAtMs && reviewed.operation === run.operation
+		&& reviewed.outcome === run.outcome && (run.session !== null || reviewed.session === null)
+		&& metrics.every((key) => reading(reviewed, key) === reading(run, key));
+}
+
+function coversPair(review: MediaReview, plan: MediaPlan, candidate: MediaMeasurement, reference: MediaMeasurement): boolean {
+	const prior = review.reviewedPlan;
+	// An identifier alone cannot distinguish a revised registration or a rerun.
+	return review.reviewerId === plan.reviewerId && review.registrationId === plan.conditions.registrationId
+		&& review.candidateCopyId === candidate.copyId && review.referenceCopyId === reference.copyId
+		&& !!prior && validPlan(prior) && prior.reviewerId === plan.reviewerId
+		&& prior.authorizationId === plan.authorizationId && prior.registeredAtMs === plan.registeredAtMs
+		&& prior.reference.licenseId === plan.reference.licenseId
+		&& matches(prior, prior.candidate, candidate) && matches(prior, prior.reference, reference)
+		&& sameObservation(review.reviewedCandidate, candidate) && sameObservation(review.reviewedReference, reference);
+}
+
 function reviewCase(review: MediaReview, differs: boolean) {
 	switch (review.conclusion) {
 		case 'failed': return 'blocked';
@@ -218,10 +243,7 @@ export function assessMediaQualityCapacity(
 	const readings = compare(reference, candidate, plan.thresholds);
 	const differs = candidate.outcome !== reference.outcome
 		|| readings.some((row) => row.candidate !== row.reference);
-	const boundReview = review && review.reviewerId === plan.reviewerId
-		&& review.registrationId === plan.conditions.registrationId
-		&& review.candidateCopyId === candidate.copyId && review.referenceCopyId === reference.copyId
-		? review : null;
+	const boundReview = review && coversPair(review, plan, candidate, reference) ? review : null;
 	const comparison = local.boundary === 'failed' || original.boundary === 'failed'
 		? 'blocked' : boundReview ? reviewCase(boundReview, differs) : 'pending';
 	return Object.freeze({ ...pending, comparison, candidate: local, reference: original, readings });

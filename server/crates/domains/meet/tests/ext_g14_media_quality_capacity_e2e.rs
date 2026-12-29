@@ -21,6 +21,18 @@ struct Evidence {
     review: Value,
 }
 
+impl Evidence {
+    fn record_matched_review(&mut self) {
+        self.review = json!({
+            "registrationId": self.plan["conditions"]["registrationId"],
+            "reviewerId": self.plan["reviewerId"],
+            "candidateCopyId": self.candidate["copyId"], "referenceCopyId": self.reference["copyId"],
+            "reviewedPlan": self.plan, "reviewedCandidate": self.candidate,
+            "reviewedReference": self.reference, "conclusion": "matched"
+        });
+    }
+}
+
 fn fixture(scenario: &str, load: i64) -> Evidence {
     let conditions = json!({
         "registrationId": "synthetic-g14", "scenario": scenario, "load": load,
@@ -55,15 +67,14 @@ fn fixture(scenario: &str, load: i64) -> Evidence {
             }
         })
     };
-    Evidence {
+    let mut evidence = Evidence {
         candidate: measurement("candidate"),
         reference: measurement("reference"),
         plan,
-        review: json!({
-            "registrationId": "synthetic-g14", "reviewerId": "fixture-reviewer",
-            "candidateCopyId": "candidate", "referenceCopyId": "reference", "conclusion": "matched"
-        }),
-    }
+        review: Value::Null,
+    };
+    evidence.record_matched_review();
+    evidence
 }
 
 // Run the actual Stage 0 evaluator with the CI image's Node 26. JSON cannot
@@ -122,6 +133,7 @@ fn exact_limits_are_inclusive_and_each_breach_has_the_right_direction() {
         }
         cases.push(run.clone());
         run.candidate["outcome"] = json!("degraded");
+        run.record_matched_review();
         cases.push(run);
     }
     let results = assess(&cases);
@@ -220,6 +232,7 @@ fn a_valid_local_reading_cannot_replace_a_distinct_copy_or_bound_review() {
     local.candidate["bandwidthKbps"] = json!(513);
     local.candidate["session"]["disconnects"] = json!(0);
     local.candidate["session"]["reconnectMs"] = json!(0);
+    local.record_matched_review();
     let mut missing = local.clone();
     missing.reference = Value::Null;
     let mut reused = local.clone();
@@ -239,6 +252,29 @@ fn a_valid_local_reading_cannot_replace_a_distinct_copy_or_bound_review() {
     assert!(results[3]["readings"].as_array().unwrap().contains(&json!({
         "metric": "bandwidthKbps", "limit": 512, "candidate": 513, "reference": 512, "delta": 1
     })));
+}
+
+#[test]
+fn review_requires_independent_snapshots_of_the_current_pair() {
+    let original = fixture("weak-network", SEATS);
+    let mut cases = Vec::new();
+    for key in ["reviewedPlan", "reviewedCandidate", "reviewedReference"] {
+        let mut incomplete = original.clone();
+        incomplete.review.as_object_mut().unwrap().remove(key);
+        cases.push(incomplete);
+    }
+    let mut skype = original;
+    skype.plan["reference"]["client"] = json!("skype-for-business");
+    skype.reference["endpoint"] = skype.plan["reference"].clone();
+    cases.push(skype.clone());
+    skype.record_matched_review();
+    cases.push(skype);
+    let results = assess(&cases);
+    for result in &results[..4] {
+        assert_eq!(result["comparison"], "pending");
+        assert_eq!(result["readings"].as_array().unwrap().len(), 7);
+    }
+    assert_eq!(results[4]["comparison"], "consistent");
 }
 
 #[test]
@@ -295,6 +331,7 @@ fn rtc_refusal_preserves_attempted_load_and_only_bounded_degradation_is_containe
         copy["outcome"] = json!("rejected");
         copy["session"] = Value::Null;
     }
+    refused.record_matched_review();
     let mut excess = fixture("load-limit", load);
     excess.candidate["outcome"] = json!("degraded");
     excess.reference = refused.reference.clone();

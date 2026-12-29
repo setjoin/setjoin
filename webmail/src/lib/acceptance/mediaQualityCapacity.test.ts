@@ -57,13 +57,21 @@ const candidate = {
 } as const satisfies MediaMeasurement;
 
 const reference = { ...candidate, endpoint: plan.reference, copyId: 'copy-r' } as const;
-const review: MediaReview = {
-	registrationId: conditions.registrationId,
-	candidateCopyId: candidate.copyId,
-	referenceCopyId: reference.copyId,
-	reviewerId: plan.reviewerId,
-	conclusion: 'matched'
-};
+
+function reviewOf(registration: MediaPlan, local: MediaMeasurement, original: MediaMeasurement): MediaReview {
+	return structuredClone({
+		registrationId: registration.conditions.registrationId,
+		candidateCopyId: local.copyId,
+		referenceCopyId: original.copyId,
+		reviewerId: registration.reviewerId,
+		reviewedPlan: registration,
+		reviewedCandidate: local,
+		reviewedReference: original,
+		conclusion: 'matched' as const
+	});
+}
+
+const review = reviewOf(plan, candidate, reference);
 
 describe('G14 synthetic SP-B case', () => {
 	it('includes exact limits and freezes every output without qualifying a supported scale', () => {
@@ -125,8 +133,56 @@ describe('G14 synthetic SP-B case', () => {
 		}
 		const skype = { ...plan.reference, client: 'skype-for-business', build: '16.0' } as const;
 		const skypePlan = { ...plan, reference: skype };
+		const skypeRun = { ...reference, endpoint: skype };
 		expect(assess(skypePlan, candidate, reference, review).comparison).toBe('pending');
-		expect(assess(skypePlan, candidate, { ...reference, endpoint: skype }, review).comparison).toBe('consistent');
+		expect(assess(skypePlan, candidate, skypeRun, review).comparison).toBe('pending');
+		expect(assess(skypePlan, candidate, skypeRun, reviewOf(skypePlan, candidate, skypeRun)))
+			.toMatchObject({ comparison: 'consistent', status: 'unverified', supportedParticipants: null });
+	});
+
+	it('does not reuse a decision when the same IDs describe a different registered pair', () => {
+		const revisions: MediaPlan[] = [
+			{ ...plan, reference: { ...plan.reference, client: 'skype-for-business' } },
+			{ ...plan, reference: { ...plan.reference, build: '1.2.4' } },
+			{ ...plan, reference: { ...plan.reference, audioCodec: 'opus' } },
+			{ ...plan, reference: { ...plan.reference, licenseId: 'another-license' } },
+			{ ...plan, candidate: { ...plan.candidate, build: '4.5.7' } },
+			{ ...plan, candidate: { ...plan.candidate, videoCodec: 'vp8' } },
+			{ ...plan, candidate: { ...plan.candidate, configId: 'config-2' } },
+			{ ...plan, candidate: { ...plan.candidate, isolatedLabId: 'another-lab' } },
+			{ ...plan, authorizationId: 'another-authorization' },
+			{ ...plan, registeredAtMs: plan.registeredAtMs + 1 },
+			{ ...plan, conditions: { ...conditions, scenario: 'device-hotplug' } },
+			{ ...plan, conditions: { ...conditions, cameraId: 'camera-2' } },
+			{ ...plan, conditions: { ...conditions, windowMs: 59_999 } },
+			{ ...plan, thresholds: { ...plan.thresholds, jitterMs: 40 } }
+		];
+		for (const revised of revisions) {
+			const context = { conditions: revised.conditions, registeredThresholds: revised.thresholds };
+			const local = { ...candidate, ...context, endpoint: revised.candidate };
+			const original = { ...reference, ...context, endpoint: revised.reference };
+			const stale = assess(revised, local, original, review);
+			expect(stale.comparison).toBe('pending');
+			expect(stale.readings).toHaveLength(7);
+			expect(assess(revised, local, original, reviewOf(revised, local, original)).comparison).toBe('consistent');
+		}
+	});
+
+	it('keeps explanations and approvals specific to the reviewed observations on both copies', () => {
+		const local = { ...candidate, jitterMs: 25 };
+		const reviewed = reviewOf(plan, local, reference);
+		for (const decision of [
+			{ ...reviewed, conclusion: 'explained', explanationId: 'explanation-1' },
+			{ ...reviewed, conclusion: 'intentional', approvedDecisionId: 'decision-1' }
+		] as const) {
+			expect(assess(plan, local, reference, decision).comparison).toBe('consistent');
+			expect(assess(plan, { ...local, jitterMs: 24 }, reference, decision).comparison).toBe('pending');
+			const other = { ...reference, session: { ...reference.session, latencyMs: 145 } };
+			expect(assess(plan, local, other, decision).comparison).toBe('pending');
+			const rerun = { ...local, startedAtMs: local.startedAtMs + 1 };
+			expect(assess(plan, rerun, reference, decision).comparison).toBe('pending');
+			expect(assess(plan, local, { ...reference, outcome: 'degraded' }, decision).comparison).toBe('pending');
+		}
 	});
 
 	it('never interpolates a load or combines different samples, steps, devices or windows', () => {
@@ -159,7 +215,9 @@ describe('G14 synthetic SP-B case', () => {
 			...candidate, bandwidthKbps: 511, jitterMs: 31,
 			session: { ...candidate.session, latencyMs: 151, droppedFrames: 5, disconnects: 2, reconnectMs: 2001 }
 		};
-		const explained = { ...review, conclusion: 'explained', explanationId: 'review-1' } as const;
+		const explained = {
+			...reviewOf(plan, weak, reference), conclusion: 'explained', explanationId: 'review-1'
+		} as const;
 		expect(assess(plan, weak, reference, explained)).toMatchObject({
 			candidate: {
 				boundary: 'failed',
@@ -168,7 +226,11 @@ describe('G14 synthetic SP-B case', () => {
 			comparison: 'blocked'
 		});
 		const degraded = { ...weak, outcome: 'degraded' } as const;
-		expect(assess(plan, degraded, reference, explained).candidate?.boundary).toBe('contained');
+		expect(assess(plan, degraded, reference, explained)).toMatchObject({
+			candidate: { boundary: 'contained' }, comparison: 'pending'
+		});
+		const updated = { ...explained, reviewedCandidate: degraded };
+		expect(assess(plan, degraded, reference, updated).comparison).toBe('consistent');
 		const lost = { ...degraded, session: { ...weak.session, reconnectMs: null } };
 		expect(assess(plan, lost, reference, explained).comparison).toBe('blocked');
 	});
@@ -178,7 +240,9 @@ describe('G14 synthetic SP-B case', () => {
 		const loadPlan = { ...plan, conditions: overload };
 		const rejected = { ...candidate, conditions: overload, outcome: 'rejected', session: null } as const;
 		const other = { ...rejected, endpoint: reference.endpoint, copyId: reference.copyId };
-		const result = assess(loadPlan, rejected, other, review);
+		expect(assess(loadPlan, rejected, other, review).comparison).toBe('pending');
+		const refusalReview = reviewOf(loadPlan, rejected, other);
+		const result = assess(loadPlan, rejected, other, refusalReview);
 		expect(result).toMatchObject({
 			candidate: { boundary: 'contained', breaches: ['participants'] },
 			comparison: 'consistent', supportedParticipants: null
@@ -186,6 +250,11 @@ describe('G14 synthetic SP-B case', () => {
 		expect(result.readings).toContainEqual({
 			metric: 'latencyMs', limit: 150, candidate: null, reference: null, delta: null
 		});
+		const larger = { ...overload, load: 10 };
+		expect(assess(
+			{ ...loadPlan, conditions: larger }, { ...rejected, conditions: larger },
+			{ ...other, conditions: larger }, refusalReview
+		)).toMatchObject({ comparison: 'pending', candidate: { load: 10, boundary: 'contained' } });
 		const bounded = { ...candidate, conditions: overload, outcome: 'degraded' } as const;
 		expect(assess(loadPlan, bounded, other, review).candidate?.boundary).toBe('contained');
 		const unsafe = { ...bounded, session: { ...candidate.session, participants: 9 } };
@@ -204,18 +273,19 @@ describe('G14 synthetic SP-B case', () => {
 
 	it('requires review of this exact pair and an approved decision for intentional differences', () => {
 		const faster = { ...candidate, session: { ...candidate.session, latencyMs: 140 } };
-		const result = assess(plan, faster, reference, review);
+		const fresh = reviewOf(plan, faster, reference);
+		const result = assess(plan, faster, reference, fresh);
 		expect(result.readings).toContainEqual({
 			metric: 'latencyMs', limit: 150, candidate: 140, reference: 150, delta: -10
 		});
 		expect(result.comparison).toBe('blocked');
 		for (const stale of [
-			null, { ...review, reviewerId: 'other' }, { ...review, candidateCopyId: 'other' },
-			{ ...review, referenceCopyId: 'other' }, { ...review, registrationId: 'older' }
+			null, review, { ...fresh, reviewerId: 'other' }, { ...fresh, candidateCopyId: 'other' },
+			{ ...fresh, referenceCopyId: 'other' }, { ...fresh, registrationId: 'older' }
 		]) expect(assess(plan, faster, reference, stale).comparison).toBe('pending');
-		const intentional = { ...review, conclusion: 'intentional' } as const;
+		const intentional = { ...fresh, conclusion: 'intentional' } as const;
 		expect(assess(plan, faster, reference, intentional).comparison).toBe('blocked');
-		expect(assess(plan, faster, reference, { ...review, conclusion: 'explained' }).comparison).toBe('blocked');
+		expect(assess(plan, faster, reference, { ...fresh, conclusion: 'explained' }).comparison).toBe('blocked');
 		expect(assess(plan, candidate, reference, { ...review, conclusion: 'failed' }).comparison).toBe('blocked');
 		expect(assess(plan, faster, reference, { ...intentional, approvedDecisionId: 'decision-1' }))
 			.toMatchObject({ comparison: 'consistent', status: 'unverified', supportedParticipants: null });
