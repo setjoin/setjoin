@@ -215,13 +215,24 @@ fn execute<S: RecordingStore>(
             return Ok(Staged::Reconcile);
         }
         let facts = tx.facts()?;
-        let verified = tx.verify_content(q)?;
+        let ready = facts.state == RecordingState::Ready;
+        let verified = if ready {
+            // Only reconcile the exact prior acceptance. Staging may already be gone.
+            facts
+                .accepted
+                .filter(|p| *p == q.publish.publication)
+                .ok_or(Error::Conflict)?
+                .content
+        } else {
+            tx.verify_content(q)?
+        };
         match q.publish.plan(facts, current, verified)? {
             PublicationDecision::AlreadyAccepted(_) => {
                 // Never synthesize a lost original receipt or reattach a reference.
                 tx.commit_fence(q, action)?;
                 Ok(Staged::Reconcile)
             }
+            PublicationDecision::AtomicPublish(_) if ready => Err(Error::Conflict),
             PublicationDecision::AtomicPublish(publication) => {
                 let state = tx.reference(publication)?;
                 let reference = state.plan(q.reference_revision, ReferenceIntent::Attach)?;

@@ -114,12 +114,7 @@ pub fn build_webvtt(
         remaining = remaining
             .checked_sub(cue.text.len())
             .ok_or(CaptionError::TrackTooLarge)?;
-        // Joiners can shape visible text but cannot supply speech on their own.
-        if !cue
-            .text
-            .chars()
-            .any(|c| !strip(c) && !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}'))
-        {
+        if !has_caption_text(cue.text) {
             return Err(CaptionError::InvalidText { index });
         }
 
@@ -130,6 +125,12 @@ pub fn build_webvtt(
         write_cue(&mut output, start_ms, end_ms, cue.text)?;
     }
     Ok(output)
+}
+
+// Joiners can shape visible text but cannot supply speech on their own.
+pub(super) fn has_caption_text(text: &str) -> bool {
+    text.chars()
+        .any(|c| !strip(c) && !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}'))
 }
 
 fn strip(c: char) -> bool {
