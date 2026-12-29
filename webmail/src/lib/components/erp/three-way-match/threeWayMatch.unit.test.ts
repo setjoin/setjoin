@@ -17,7 +17,8 @@ describe('validateThreeWayMatch', () => {
 			expect(validateThreeWayMatch(input, company)).toEqual(unavailable);
 		}
 		for (const company of [
-			' ', '\u0085', '\u200B', '\u034F \uFE0F', 'C-17\u0085', '\u200BC-17', 'C\u0000-17', 'C\uD800-17'
+			' ', '\u0085', '\u200B', '\u034F \uFE0F', 'C-17\u0085', '\u200BC-17', 'C\u0000-17', 'C\uD800-17',
+			'\u2800', 'C\u2800-17', 'C\u2028-17', 'C\u2029-17'
 		]) {
 			input.companyId = company;
 			expect(validateThreeWayMatch(input, company)).toEqual(unavailable);
@@ -141,14 +142,19 @@ describe('validateThreeWayMatch', () => {
 		expect(validateThreeWayMatch(input, companyId).canRelease).toBe(false);
 	});
 
-	it('blocks an invisible bill ID and matching invisible line IDs', () => {
+	it.each([
+		['zero-width characters', '\u200B', '\u2060'],
+		['Braille blank', '\u2800', 'A\u2800-1'],
+		['embedded line separator', 'B\u2028-37', 'A\u2028-1'],
+		['embedded paragraph separator', 'B\u2029-37', 'A\u2029-1']
+	])('blocks bill and matching line IDs with %s', (_, billId, lineId) => {
 		const input = documents();
-		input.vendorBill.id = '\u200B';
+		input.vendorBill.id = billId;
 		expect(validateThreeWayMatch(input, companyId)).toStrictEqual({
 			result: 'invalid', canRelease: false, rows: []
 		});
 		const lines = documents();
-		for (const source of sources) lines[source].lines[0].lineId = '\u2060';
+		for (const source of sources) lines[source].lines[0].lineId = lineId;
 		expect(validateThreeWayMatch(lines, companyId)).toStrictEqual({
 			result: 'lines', canRelease: false, rows: []
 		});
