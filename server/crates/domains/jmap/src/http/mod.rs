@@ -478,6 +478,40 @@ fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
     }
 }
 
+// Some classifiers discard the account on a field error. Recover it from
+// the resolved arguments so an inaccessible account wins over that error.
+fn rejected_account(claimed: &Claimed, raw_args: &str) -> Option<(family::Gate, String)> {
+    use family::Gate;
+
+    let gate = match claimed {
+        Claimed::Changes(r) if matches!(r.args, changes::ChangesArgs::Invalid(_)) => Gate::Read,
+        Claimed::Get(r) if matches!(r.args, get::GetArgs::Invalid(_)) => Gate::Read,
+        Claimed::Other(r) if matches!(r.args, other::OtherArgs::Invalid(_)) => Gate::Read,
+        Claimed::Query(r) if matches!(r.args, query::QueryArgs::Invalid(_)) => Gate::Read,
+        Claimed::Paged(r) if matches!(r.args, batch::PagedArgs::Invalid(_)) => Gate::Read,
+        Claimed::Set(r) if matches!(r.args, set::SetArgs::Invalid(_)) => Gate::Mutate,
+        Claimed::Batch(r) if matches!(r.args, batch::BatchArgs::Invalid(_)) => Gate::Mutate,
+        Claimed::Dismiss(r) if matches!(r.args, batch::DismissArgs::Invalid(_)) => Gate::Mutate,
+        Claimed::Identity(r) if matches!(r.args, identity::Args::Invalid(_)) => Gate::Personal,
+        Claimed::MailboxSet(r) if matches!(r.args, mailbox_set::MailboxSetArgs::Invalid(_)) => {
+            if r.method == "Identity/set" {
+                Gate::Personal
+            } else {
+                Gate::Mutate
+            }
+        }
+        Claimed::Submission(r) if r.early_error().is_some() => Gate::Submit,
+        _ => return None,
+    };
+    #[derive(serde::Deserialize)]
+    struct Target {
+        #[serde(rename = "accountId")]
+        account: Option<String>,
+    }
+    let target: Target = serde_json::from_str(raw_args).ok()?;
+    Some((gate, target.account.unwrap_or_default()))
+}
+
 // Mailbox/get exposes rights even to send-only delegates, with
 // counts suppressed. All content reads require an independent mail grant.
 fn mail_read_allowed(authority: &MailboxAuthority, method: &str) -> bool {
@@ -750,6 +784,20 @@ impl JmapCommands {
             Err(_) => JmapScope::for_user(actor_id, REQUEST_AUTHORITY_GENERATION),
         };
         let tx = &self.tx_factory;
+        if let Some((gate, id)) = rejected_account(&claimed, raw_args) {
+            let access = if gate == family::Gate::Read {
+                self.resolve_mail_read(authorized, client_ip, method_name, &id)
+                    .await
+                    .map(|_| ())
+            } else {
+                account::resolve_principal(tx, authorized, &id, gate, client_ip)
+                    .await
+                    .map(|_| ())
+            };
+            if let Err(e) = access {
+                return ("error".into(), e.json());
+            }
+        }
         let digest_bytes: [u8; 32] = Sha256::digest(raw_args.as_bytes()).into();
         let digest = Digest(digest_bytes);
 
@@ -912,7 +960,9 @@ impl JmapCommands {
                 let raw = crate::mailbox::read(tx, &read_cap, &read).await;
                 return match raw {
                     Ok(raw) => {
-                        if let Err(error) = other::check_change_limit(&raw, request.max_changes) {
+                        if let Err(error) =
+                            other::check_change_limit(request.method, &raw, request.max_changes)
+                        {
                             return ("error".into(), error);
                         }
                         match get::add_not_found(&raw, &bad) {
@@ -1544,6 +1594,35 @@ pub(super) async fn push_tokens(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn malformed_mail_calls_preserve_the_account_and_method_gate() {
+        use family::Gate;
+
+        for (method, key, gate) in [
+            ("Email/changes", "sinceState", Gate::Read),
+            ("Email/get", "ids", Gate::Read),
+            ("Email/query", "limit", Gate::Read),
+            ("Mailbox/queryChanges", "maxChanges", Gate::Read),
+            ("Mailbox/changes", "sinceState", Gate::Read),
+            ("Thread/changes", "sinceState", Gate::Read),
+            ("Email/deletedQuery", "limit", Gate::Read),
+            ("Email/set", "ifInState", Gate::Mutate),
+            ("Email/recover", "ids", Gate::Mutate),
+            ("Email/nudgeDismiss", "threadId", Gate::Mutate),
+            ("Identity/changes", "sinceState", Gate::Personal),
+            ("Identity/set", "ifInState", Gate::Personal),
+            ("Mailbox/set", "ifInState", Gate::Mutate),
+            ("EmailSubmission/get", "properties", Gate::Submit),
+        ] {
+            let raw = json!({"accountId":"42", (key):false}).to_string();
+            let call = claim_call(method, &raw, "c").unwrap();
+            assert_eq!(rejected_account(&call, &raw), Some((gate, "42".into())));
+        }
+        let raw = r#"{"accountId":"42","sinceState":"0"}"#;
+        let call = claim_call("Email/changes", raw, "c").unwrap();
+        assert_eq!(rejected_account(&call, raw), None);
+    }
 
     #[test]
     fn resolved_set_limit_counts_all_phases_before_classification() {
