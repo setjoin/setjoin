@@ -228,6 +228,86 @@ fn every_probe_must_scan_the_same_population_even_after_a_safe_prefix() {
 }
 
 #[test]
+fn replay_samples_must_fall_within_the_snapshot_window() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let safe = result(false);
+    let first = report(&inputs[0], &safe);
+    let mut hit = safe.clone();
+    hit.sample_matches[0].received_at = "1969-10-03T00:00:00.000000Z".into();
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &hit)]),
+        Some(&inputs[0])
+    );
+    for at in ["1969-10-02T23:59:59.999999Z", "1970-01-01T00:00:00.000001Z"] {
+        hit.sample_matches[0].received_at = at.into();
+        assert_eq!(probes.suggestion(&[report(&inputs[0], &hit)]), None);
+        assert_eq!(probes.suggestion(&[first, report(&inputs[1], &hit)]), None);
+    }
+}
+
+#[test]
+fn equal_counts_cannot_hide_disjoint_sender_and_domain_hits() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let sender = result(false);
+    let list = report(&inputs[0], &miss);
+    let address = report(&inputs[1], &sender);
+    let mut domain = sender.clone();
+    domain.sample_matches[0].message_id += 1;
+    for from in [SENDER, "other@example.org"] {
+        domain.sample_matches[0].from_addr = from.into();
+        assert_eq!(
+            probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+            None
+        );
+    }
+    domain.match_count = 2;
+    domain.sample_matches.push(sender.sample_matches[0].clone());
+    assert_eq!(
+        probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+        Some(&inputs[1])
+    );
+}
+
+#[test]
+fn domain_replay_must_cover_the_exact_sender_even_beyond_the_sample_cap() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let mut sender = result(false);
+    sender.match_count = 26;
+    sender.sample_matches = (1..=25)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            ..sender.sample_matches[0].clone()
+        })
+        .collect();
+    let mut domain = sender.clone();
+    let list = report(&inputs[0], &miss);
+    let address = report(&inputs[1], &sender);
+    assert_eq!(
+        probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+        Some(&inputs[1])
+    );
+    domain.match_count = 25;
+    assert_eq!(
+        probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+        None
+    );
+    sender.total_scanned = 26;
+    let mut sibling = result(false);
+    sibling.total_scanned = 26;
+    sibling.sample_matches[0].message_id = 26;
+    sibling.sample_matches[0].from_addr = "other@example.org".into();
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &sibling), report(&inputs[1], &sender)]),
+        None
+    );
+}
+
+#[test]
 fn equal_scan_counts_cannot_hide_incompatible_replay_samples() {
     let rows = recent_filings_of_old_mail();
     let probes = triage(NOW, rows[2], &rows, &Dismissals::new()).unwrap();
@@ -546,6 +626,12 @@ fn protected_samples_must_fit_the_match_count_even_after_the_sample_cap() {
         probes.suggestion(&[first, report(&inputs[1], &later)]),
         Some(&inputs[0])
     );
+    later.hurt_matches[1].received_at = "1969-10-02T23:59:59.999999Z".into();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+    later.hurt_matches[1].received_at = safe.sample_matches[0].received_at.clone();
     later.hurt_matches[0].message_id = 2;
     later.hurt_matches[1].message_id = 1;
     assert_eq!(
