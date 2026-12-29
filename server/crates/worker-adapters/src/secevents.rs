@@ -263,9 +263,16 @@ impl SecurityEventDelivery {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn secevents_ticks_and_sweeps_handle_unreachable_pool_and_cancellation() {
-        let fast = WorkerPool::from_dsn_with(
+    struct NoopSink;
+
+    impl Sink for NoopSink {
+        fn deliver(&self, _event: Event) -> SinkFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn unreachable_pool() -> WorkerPool {
+        WorkerPool::from_dsn_with(
             "postgres://u:p@127.0.0.1:1/db",
             1,
             setjoin_pg::Timeouts {
@@ -274,17 +281,29 @@ mod tests {
                 statement: Duration::from_millis(20),
             },
         )
-        .unwrap();
-        let d = SecurityEventDelivery::new(fast, None)
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn secevents_ticks_and_sweeps_handle_unreachable_pool_and_cancellation() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let disabled = SecurityEventDelivery::new(unreachable_pool(), None)
             .with_deliver_deadline(Duration::from_millis(50))
             .with_drain_batch(4)
             .with_retention_interval(Duration::from_secs(1));
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        d.tick(&rx).await;
-        assert!(d.0.terminalize_exhausted(&rx).await);
-        assert!(d.0.prune_delivered(&rx).await);
+        disabled.tick(&rx).await;
+        assert!(!disabled.0.terminalize_exhausted(&rx).await);
+        assert!(!disabled.0.prune_delivered(&rx).await);
+
+        let enabled = SecurityEventDelivery::new(unreachable_pool(), Some(Arc::new(NoopSink)))
+            .with_deliver_deadline(Duration::from_millis(50))
+            .with_drain_batch(4)
+            .with_retention_interval(Duration::from_secs(1));
+        enabled.tick(&rx).await;
+        assert!(enabled.0.terminalize_exhausted(&rx).await);
+        assert!(enabled.0.prune_delivered(&rx).await);
         let _ = tx.send(true);
-        assert!(d.0.terminalize_exhausted(&rx).await);
-        assert!(!d.0.prune_delivered(&rx).await);
+        assert!(!enabled.0.terminalize_exhausted(&rx).await);
+        assert!(!enabled.0.prune_delivered(&rx).await);
     }
 }

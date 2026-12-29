@@ -222,7 +222,7 @@ async fn accepted(response: Response<Body>, handles: &[u32], records: &[(RopCode
 }
 
 async fn rejected(response: Response<Body>) {
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(response.headers()["x-responsecode"], "1");
     assert!(response
         .into_body()
