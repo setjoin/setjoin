@@ -1,9 +1,10 @@
 use serde_json::{json, Value};
-use setjoin_agent::auth::random_state;
+use setjoin_agent::auth::{random_state, refresh_session};
 use setjoin_agent::config::{
     load_session, normalize_server_url, save_session, AuthKind, SessionConfig,
 };
 use setjoin_agent::error::CliError;
+use setjoin_agent::http::HttpClient;
 use setjoin_agent::skill::{BUNDLED_SKILL_MD, BUNDLED_TOOLS_MD};
 use std::fs;
 use std::net::Ipv4Addr;
@@ -138,6 +139,9 @@ fn explicit_config_wins_and_logout_removes_only_the_selected_session() {
     assert!(!other.exists());
     assert!(load_session(&path).unwrap() == f.session);
 
+    f.reject(&["logout", "--dry-run"], "unexpected logout argument");
+    assert!(load_session(&path).unwrap() == f.session);
+
     for expected in [true, false] {
         let output = f.success(&["logout", "--json"]);
         let result: Value = serde_json::from_slice(&output).unwrap();
@@ -151,6 +155,36 @@ fn explicit_config_wins_and_logout_removes_only_the_selected_session() {
         &["mail", "search"],
         "authentication error: no saved session",
     );
+}
+
+#[test]
+fn failed_refresh_persistence_keeps_the_live_session_unchanged() {
+    let f = Fixture::new();
+    let server = Server::http((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut session = f.session.clone();
+    session.server_url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let before = session.clone();
+    let responder = std::thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.url(), "/api/v1/agent/oauth/token");
+        let body = json!({
+            "access_token":random_state(), "refresh_token":random_state(),
+            "expires_in":900, "scope":"mail:read"
+        });
+        request
+            .respond(Response::from_string(body.to_string()))
+            .unwrap();
+    });
+    // The parent is an existing file, so the save must fail on every platform.
+    let blocked = f.path().join("session.json");
+    let result = refresh_session(&HttpClient::new().unwrap(), Some(&blocked), &mut session);
+    responder.join().unwrap();
+    assert!(matches!(result, Err(CliError::Io(_))));
+    assert!(session == before);
+    assert!(load_session(&f.path()).unwrap() == f.session);
 }
 
 #[test]
@@ -245,6 +279,14 @@ fn skill_rejects_invalid_arguments_before_creating_any_files() {
     let f = Fixture::new();
     let cases: &[(&[&str], &str)] = &[
         (
+            &["skill", "install", "--dir", "--force"],
+            "--dir requires a directory path",
+        ),
+        (
+            &["skill", "install", "--target", ""],
+            "--dir requires a directory path",
+        ),
+        (
             &["skill", "print", "extra"],
             "unexpected argument 'extra' for `skill print`",
         ),
@@ -262,6 +304,8 @@ fn skill_rejects_invalid_arguments_before_creating_any_files() {
         f.reject(args, &format!("invalid arguments: {reason}"));
     }
     assert!(!f.dir.path().join("bundle").exists());
+    assert!(!f.dir.path().join("--force").exists());
+    assert!(!f.dir.path().join("SKILL.md").exists());
     assert!(!f.dir.path().join(".agents").exists());
 }
 
