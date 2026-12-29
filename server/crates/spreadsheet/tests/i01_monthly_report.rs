@@ -4,12 +4,13 @@ mod support;
 use setjoin_spreadsheet::{
     charts::{ChartDefinition, ChartRange, ChartSeries, ChartSource, SeriesName},
     monthly_report::{
-        MonthlyReportError as Error, MonthlyReportRequest, MonthlyReportStore, MAX_RECIPIENTS,
+        MonthlyReportDraft, MonthlyReportError as Error, MonthlyReportRequest, MonthlyReportStore,
+        MAX_RECIPIENTS,
     },
     pivot::{PivotDefinition, PivotSource},
     print_pdf::{sha256_hex, CellRange, PrintSettings, SourceBinding},
-    CellValue::{Date, Number, Text},
-    ExcelDate,
+    CellValue::{Date, Error as CellError, Number, Text},
+    ExcelDate, SpillBlockerKind,
     TotalsRowFunction::Sum,
     Workbook,
 };
@@ -111,9 +112,7 @@ fn request(bytes: &[u8]) -> TestResult<MonthlyReportRequest> {
     })
 }
 
-#[test]
-fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestResult {
-    let mut bytes = workbook()?;
+fn poison_caches(mut bytes: Vec<u8>) -> Vec<u8> {
     for (part, from) in [
         ("xl/worksheets/sheet1.xml", ">30.75<"),
         ("xl/worksheets/sheet2.xml", ">52.75<"),
@@ -123,9 +122,20 @@ fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestRes
     ] {
         bytes = replace_part_text(&bytes, part, |xml| {
             assert!(xml.contains(from), "{part}");
-            xml.replace("30.75", "98765").replace("52.75", "98765")
+            let poisoned = xml.replace("30.75", "98765").replace("52.75", "98765");
+            assert!(
+                !poisoned.contains(from) && poisoned.contains("98765"),
+                "{part}"
+            );
+            poisoned
         });
     }
+    bytes
+}
+
+#[test]
+fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestResult {
+    let bytes = poison_caches(workbook()?);
     let loaded = Workbook::from_bytes(&bytes)?;
     assert_eq!(loaded.effective_value(0, a1("B2")), Some(&Number(98765.0)));
     assert_eq!(
@@ -141,7 +151,15 @@ fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestRes
     let approved = request(&bytes)?;
     let mut store = MonthlyReportStore::default();
     let draft = store.prepare(&bytes, &approved)?;
+    assert_june_draft(draft, &approved, "approved-42");
+    assert_eq!(store.draft_count(), 1);
+    assert_eq!(bytes, original);
+    Ok(())
+}
+
+fn assert_june_draft(draft: &MonthlyReportDraft, approved: &MonthlyReportRequest, revision: &str) {
     assert_eq!(draft.source, approved.source);
+    assert_eq!(draft.source.revision.as_deref(), Some(revision));
     assert_eq!(draft.message.recipients, approved.recipients);
     assert_eq!(draft.message.subject, "Monthly report 2024-06");
     assert_eq!(draft.as_of, "2024-06-15");
@@ -153,8 +171,8 @@ fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestRes
     assert!(draft.pdf_bytes.starts_with(b"%PDF-1.4"));
     let pdf = String::from_utf8_lossy(&draft.pdf_bytes);
     assert!(pdf.contains(&format!(
-        "setjoin-source-sha256:{};setjoin-source-revision:approved-42",
-        sha256_hex(&original)
+        "setjoin-source-sha256:{};setjoin-source-revision:{revision}",
+        approved.source.sha256
     )));
     assert!(pdf.contains("/Count 2"));
     assert!(pdf.contains("(2024-06-15) Tj"));
@@ -164,8 +182,119 @@ fn poisoned_caches_are_replaced_in_one_bound_pdf_for_all_recipients() -> TestRes
         !pdf.contains("(98765) Tj") && !pdf.contains("GETPIVOTDATA") && !pdf.contains("ROUND(")
     );
     assert!(!draft.send_allowed);
+}
+
+#[test]
+fn blocked_spill_in_poisoned_report_recovers_one_draft_after_reapproval() -> TestResult {
+    let day = ExcelDate::from_ymd(2024, 6, 15)?;
+    let open = |bytes: &[u8]| -> TestResult<Workbook> {
+        let mut book = Workbook::from_bytes(bytes)?;
+        book.set_local_clock(Some(day));
+        Ok(book)
+    };
+    let anchor = a1("A9");
+    let follower = a1("B9");
+    let assert_live = |book: &Workbook| {
+        assert_eq!(book.spill_diagnostic(1, anchor), None);
+        assert_eq!(book.spill_range(1, anchor).map(|r| r.end), Some(follower));
+        assert_eq!(book.spill_anchor_of(1, follower), Some(anchor));
+        assert_eq!(book.effective_value(1, anchor), Some(&Number(100.0)));
+        assert_eq!(book.spilled_value(1, follower), Some(&Number(125.0)));
+        assert_eq!(book.effective_value(0, a1("B2")), Some(&Number(30.75)));
+        assert_eq!(book.effective_value(0, a1("B3")), Some(&Number(22.0)));
+        assert_eq!(book.effective_value(1, a1("B2")), Some(&Number(52.75)));
+    };
+    let assert_blocked = |book: &Workbook| {
+        let diag = book.spill_diagnostic(1, anchor).expect("blocked A9");
+        assert_eq!(diag.kind, SpillBlockerKind::Occupied);
+        assert_eq!(diag.blockers, [follower]);
+        assert_eq!(
+            book.effective_value(1, anchor),
+            Some(&CellError("#SPILL!".into()))
+        );
+        assert_eq!(book.spill_anchor_of(1, follower), None);
+        let literal = book.cell(1, follower).expect("authored B9");
+        assert_eq!(literal.value, Number(125.0));
+        assert!(literal.formula.is_none());
+    };
+
+    let mut book = open(&workbook()?)?;
+    book.set_array_formula(1, anchor, "SEQUENCE(1,2,100,25)")?;
+    book.recalculate()?;
+    assert_live(&book);
+    // The literal matches the expected total, so a numeric check alone would pass.
+    book.set_cell_value(1, follower, Number(125.0))?;
+    book.recalculate_incremental()?;
+    assert_blocked(&book);
+    // Edits invalidate both pivots. Chart recalculation only refreshes Revenue.
+    book.refresh_pivot("Unlinked")?;
+    let blocked = poison_caches(book.to_bytes()?);
+    let original_blocked = blocked.clone();
+    let mut old = request(&blocked)?;
+    old.expected_totals.insert(follower, 125.0);
+
+    let mut working = open(&blocked)?;
+    assert_eq!(working.effective_value(0, a1("B2")), Some(&Number(98765.0)));
+    working.recalculate()?;
+    assert_blocked(&working);
+    let mut store = MonthlyReportStore::default();
+    for _ in 0..2 {
+        assert!(matches!(
+            store.prepare(&blocked, &old),
+            Err(Error::CalculationFailed)
+        ));
+        assert_eq!(store.draft_count(), 0);
+        assert_eq!(blocked, original_blocked);
+    }
+    let saved = open(&blocked)?;
+    assert_eq!(saved.cell(1, follower), working.cell(1, follower));
+
+    working.clear_cell(1, follower)?;
+    let mut full = working.clone();
+    working.recalculate_incremental()?;
+    assert_live(&working);
+    full.recalculate()?;
+    assert_live(&full);
+    working.refresh_pivot("Unlinked")?;
+    let recovered = working.to_bytes()?;
+    let mut reopened = open(&recovered)?;
+    reopened.recalculate()?;
+    assert_live(&reopened);
+
+    let recovered = poison_caches(recovered);
+    let original_recovered = recovered.clone();
+    assert!(matches!(
+        store.prepare(&recovered, &old),
+        Err(Error::SourceMismatch)
+    ));
+    assert_eq!(store.draft_count(), 0);
+    let mut approved = request(&recovered)?;
+    approved.source.revision = Some("approved-43".into());
+    approved.expected_totals.insert(follower, 125.0);
+    let draft = store.prepare(&recovered, &approved)?;
+    assert_june_draft(draft, &approved, "approved-43");
+    assert!(String::from_utf8_lossy(&draft.pdf_bytes).contains("(125) Tj"));
+    let key = draft.idempotency_key.clone();
+    let message = draft.message.clone();
+    let attachment = draft.pdf_bytes.clone();
     assert_eq!(store.draft_count(), 1);
-    assert_eq!(bytes, original);
+
+    let retry = store.prepare(&recovered, &approved)?;
+    assert_eq!(retry.idempotency_key, key);
+    assert_eq!(retry.pdf_bytes, attachment);
+    assert_eq!(store.draft_count(), 1);
+    assert!(matches!(
+        store.prepare(&blocked, &old),
+        Err(Error::CalculationFailed)
+    ));
+    let stored = store.get(&key).ok_or("missing reapproved draft")?;
+    assert_june_draft(stored, &approved, "approved-43");
+    assert_eq!(stored.idempotency_key, key);
+    assert_eq!(stored.message, message);
+    assert_eq!(stored.pdf_bytes, attachment);
+    assert_eq!(store.draft_count(), 1);
+    assert_eq!(blocked, original_blocked);
+    assert_eq!(recovered, original_recovered);
     Ok(())
 }
 
