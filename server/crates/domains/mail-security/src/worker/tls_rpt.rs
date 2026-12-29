@@ -55,27 +55,12 @@ pub trait TlsRptStore: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
-fn is_safe_header_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b',' | b'\\'))
-}
-
 pub fn is_valid_domain(domain: &str) -> bool {
-    is_safe_header_token(domain)
-        && !domain.contains('@')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
+    crate::tlsrpt_report_parser::valid_domain(domain)
 }
 
 pub fn is_valid_email(email: &str) -> bool {
-    if !is_safe_header_token(email) {
-        return false;
-    }
-    let Some((local, host)) = email.split_once('@') else {
-        return false;
-    };
-    !local.is_empty() && is_valid_domain(host)
+    crate::tlsrpt_report_parser::valid_mailbox(email)
 }
 
 pub fn parse_size_limit(spec: &str) -> Result<usize, String> {
@@ -256,25 +241,35 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
     }
 
     async fn build_report(&self, domain: &str, date: &str) -> Option<String> {
+        if !is_valid_domain(domain) || !is_valid_domain(&self.hostname) {
+            return None;
+        }
         let sessions = self.store.domain_sessions(domain, date).await.ok()?;
         if sessions.is_empty() {
             return None;
         }
-        let (mut success, mut failure) = (0i64, 0i64);
+        let (mut success, mut failure) = (0u64, 0u64);
         let mut failures: Vec<Value> = vec![];
         for s in &sessions {
+            let count = u64::try_from(s.session_count).ok().filter(|&n| n > 0)?;
             if s.result == "success" {
-                success += i64::from(s.session_count);
+                success = success.checked_add(count)?;
             } else {
-                failure += i64::from(s.session_count);
-                failures.push(json!({
+                failure = failure.checked_add(count)?;
+                let mut detail = json!({
                     "result-type": s.result,
-                    "sending-mta-ip": "0.0.0.0",
-                    "receiving-mx-hostname": s.mx_host,
-                    "receiving-ip": s.mx_ip,
-                    "failed-session-count": s.session_count,
-                    "additional-information": s.failure_reason,
-                }));
+                    "failed-session-count": count,
+                });
+                for (key, value) in [
+                    ("receiving-mx-hostname", &s.mx_host),
+                    ("receiving-ip", &s.mx_ip),
+                    ("failure-reason-code", &s.failure_reason),
+                ] {
+                    if !value.is_empty() {
+                        detail[key] = json!(value);
+                    }
+                }
+                failures.push(detail);
             }
         }
         let day = jiff::civil::Date::strptime("%Y-%m-%d", date).ok()?;
@@ -292,13 +287,14 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             "policies": [{
                 "policy": {
                     "policy-type": "sts",
-                    "policy-string": format!(r#""version":"STSv1","mode":"testing","mx":"*.{domain}""#),
+                    "policy-domain": domain,
+                    "policy-string": ["version: STSv1", "mode: testing", format!("mx: *.{domain}")],
                 },
                 "summary": {
                     "total-successful-session-count": success,
                     "total-failure-session-count": failure,
                 },
-                "failure-details": if failures.is_empty() { Value::Null } else { Value::Array(failures) },
+                "failure-details": failures,
             }],
         });
         serde_json::to_string_pretty(&report).ok()
@@ -309,7 +305,10 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
             return;
         }
         let mut delivered = false;
-        for entry in uri.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for entry in uri.split(',').map(|s| s.trim_matches([' ', '\t'])) {
+            if entry.chars().any(char::is_control) {
+                continue;
+            }
             if entry.starts_with("https://") {
                 match self.post_https(entry, &data).await {
                     Ok(()) => {
@@ -445,11 +444,26 @@ mod tests {
         assert!(parse_mailto_target("a@<bad>.test").is_err());
         assert!(parse_mailto_target("missing-at.test").is_err());
         assert!(parse_mailto_target("@x.test").is_err());
+        for invalid in [
+            "a..b@x.test",
+            "a@x..test!10m",
+            "a@-mx.test",
+            "a@x.test?subject=report",
+        ] {
+            assert!(parse_mailto_target(invalid).is_err(), "{invalid}");
+        }
+        assert!(parse_mailto_target("a.b+reports@mx.example.test!1m").is_ok());
     }
 
     #[test]
     fn mailto_mime_rejects_crlf_wraps_base64_and_enforces_size_limit() {
         let now = jiff::Timestamp::now();
+        for (host, domain) in [("mx..test", "ok.test"), ("mx.test", "bad-.test")] {
+            assert!(
+                build_mailto_mime(host, domain, "ops@ok.test", "{}", "2026-11-28", now, None,)
+                    .is_err()
+            );
+        }
         // CRLF / header injection in domain or recipient is refused.
         assert!(build_mailto_mime(
             "mx.test",

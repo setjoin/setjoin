@@ -494,6 +494,13 @@ impl<S: DmarcReportStore> DmarcReportRunner<S> {
             if row.total == 0 {
                 continue;
             }
+            if row.begin_epoch < 0
+                || row.end_epoch <= row.begin_epoch
+                || row.end_epoch > 253_402_300_799
+                || row.source_ip.parse::<IpAddr>().is_err()
+            {
+                return None;
+            }
             total_all = total_all.checked_add(row.total)?;
             min_begin = min_begin.min(row.begin_epoch);
             max_end = max_end.max(row.end_epoch);

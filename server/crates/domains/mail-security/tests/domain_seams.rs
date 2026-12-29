@@ -406,6 +406,30 @@ async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_counts() {
 }
 
 #[tokio::test]
+async fn dmarc_report_worker_keeps_the_whole_batch_on_invalid_window_or_source() {
+    for (begin, end, source) in [
+        (-1, 100, "2001:db8::1"),
+        (1_700_000_100, 1_700_000_100, "2001:db8::1"),
+        (1_700_000_200, 1_700_000_100, "2001:db8::1"),
+        (253_402_300_799, 253_402_300_800, "2001:db8::1"),
+        (1_700_000_100, 1_700_000_200, "mx.example.test"),
+    ] {
+        let mut store = dmarc_report_store();
+        let data = store.report_data.get_mut("news.example.com").unwrap();
+        data.rows.push(DmarcRowAggregate {
+            begin_epoch: begin,
+            end_epoch: end,
+            source_ip: source.into(),
+            ..data.rows[0].clone()
+        });
+        let runner = DmarcReportRunner::new(store, "mx.example.test".into());
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn dmarc_report_worker_keeps_rows_on_invalid_header_input() {
     let runner = DmarcReportRunner::new(dmarc_report_store(), "mx.example.test\r\n".into());
     runner.tick().await;
@@ -490,8 +514,7 @@ impl TlsRptStore for MockTlsRptStore {
     }
 }
 
-#[tokio::test]
-async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
+fn tls_rpt_store() -> MockTlsRptStore {
     let mut rows = HashMap::new();
     rows.insert(
         "partner.example".into(),
@@ -503,7 +526,7 @@ async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
             session_count: 3,
         }],
     );
-    let store = MockTlsRptStore {
+    MockTlsRptStore {
         queue_full: false,
         domains: vec![(
             "partner.example".into(),
@@ -512,7 +535,103 @@ async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
         rows,
         enqueued: Mutex::new(Vec::new()),
         deleted: Mutex::new(Vec::new()),
-    };
+    }
+}
+
+fn tls_rpt_json(report: &MailReport) -> Vec<u8> {
+    use std::io::Read;
+
+    let mail = mailparse::parse_mail(report.raw.as_bytes()).unwrap();
+    let compressed = mail.subparts[1].get_body_raw().unwrap();
+    let mut json = Vec::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_end(&mut json)
+        .unwrap();
+    json
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
+    use setjoin_mail_security::tlsrpt_report_parser::{parse_report, ReportSummary};
+
+    let store = tls_rpt_store();
+    setjoin_tls::install_default_provider();
+    let runner =
+        TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
+    runner.tick().await;
+    let enqueued = runner.store().enqueued.lock().unwrap();
+    assert_report(&enqueued, "tls-rpt@mx.self.test", "tlsrpt@partner.example");
+    let json = tls_rpt_json(&enqueued[0]);
+    assert_eq!(
+        parse_report(&json),
+        Ok(ReportSummary {
+            policy_count: 1,
+            successful_sessions: 3,
+            ..ReportSummary::default()
+        })
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(
+        report["policies"][0]["policy"]["policy-domain"],
+        "partner.example"
+    );
+    assert_eq!(
+        report["policies"][0]["failure-details"],
+        serde_json::json!([])
+    );
+    assert_eq!(runner.store().deleted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_encodes_failure_reasons_without_inventing_endpoints() {
+    use setjoin_mail_security::tlsrpt_report_parser::{parse_report, ReportSummary};
+
+    let mut store = tls_rpt_store();
+    let rows = store.rows.get_mut("partner.example").unwrap();
+    rows.push(TlsRptSessionRow {
+        mx_host: "mx.partner.example".into(),
+        mx_ip: String::new(),
+        result: "certificate-expired".into(),
+        failure_reason: "expired".into(),
+        session_count: 2,
+    });
+    setjoin_tls::install_default_provider();
+    let runner =
+        TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
+    runner.tick().await;
+    let enqueued = runner.store().enqueued.lock().unwrap();
+    let json = tls_rpt_json(&enqueued[0]);
+    assert_eq!(
+        parse_report(&json),
+        Ok(ReportSummary {
+            policy_count: 1,
+            successful_sessions: 3,
+            failed_sessions: 2,
+            failure_detail_count: 1,
+            failure_occurrences: 2,
+        })
+    );
+    let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(
+        report["policies"][0]["failure-details"],
+        serde_json::json!([{
+            "result-type": "certificate-expired",
+            "failed-session-count": 2,
+            "receiving-mx-hostname": "mx.partner.example",
+            "failure-reason-code": "expired",
+        }])
+    );
+    assert_eq!(runner.store().deleted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_skips_malformed_recipients_before_queueing() {
+    let mut store = tls_rpt_store();
+    store.domains[0].1 = concat!(
+        "mailto:a@mx..example,mailto:other@partner.example\r\n, ",
+        "mailto:reports@partner.example!1m"
+    )
+    .into();
     setjoin_tls::install_default_provider();
     let runner =
         TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
@@ -520,9 +639,33 @@ async fn tls_rpt_worker_enqueues_mailto_report_and_deletes_sessions() {
     assert_report(
         &runner.store().enqueued.lock().unwrap(),
         "tls-rpt@mx.self.test",
-        "tlsrpt@partner.example",
+        "reports@partner.example",
     );
     assert_eq!(runner.store().deleted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tls_rpt_worker_keeps_the_whole_batch_on_nonpositive_counts() {
+    setjoin_tls::install_default_provider();
+    for (result, count) in [
+        ("success", -1),
+        ("success", 0),
+        ("certificate-expired", -1),
+        ("certificate-expired", 0),
+    ] {
+        let mut store = tls_rpt_store();
+        let rows = store.rows.get_mut("partner.example").unwrap();
+        rows.push(TlsRptSessionRow {
+            result: result.into(),
+            session_count: count,
+            ..rows[0].clone()
+        });
+        let runner =
+            TlsRptRunner::with_client(store, "mx.self.test".into(), reqwest::Client::new(), true);
+        runner.tick().await;
+        assert!(runner.store().enqueued.lock().unwrap().is_empty());
+        assert!(runner.store().deleted.lock().unwrap().is_empty());
+    }
 }
 
 struct MockSpamStore {
