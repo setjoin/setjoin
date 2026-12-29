@@ -227,6 +227,30 @@ fn names_do_not_overwrite_another_template_or_rebase_a_stale_edit() -> Result<()
 }
 
 #[test]
+fn template_subject_line_breaks_block_save_and_refresh_without_losing_edits() -> Result<(), Error> {
+    let template = |subject| Row {
+        item: Item::Template {
+            subject,
+            html: "<p>First</p>\r\n<p>Second</p>",
+        },
+        ..TEMPLATE
+    };
+    let original = template("Received");
+    for subject in ["One\rTwo", "One\nTwo", "One\r\nCc: team@example.test"] {
+        let mut e = loaded(original)?;
+        let draft = template(subject);
+        e.edit(AUTH, draft)?;
+        assert_eq!(e.save(AUTH), Err(Error::Invalid));
+        let load = e.load(SCOPE)?;
+        assert_eq!(e.loaded(load, Some(&[draft])), Err(Error::Invalid));
+        assert_eq!(e.phase(), Phase::Failed);
+        assert_eq!(e.rows(), &[original]);
+        assert_eq!(e.draft(), Some(draft));
+    }
+    Ok(())
+}
+
+#[test]
 fn icon_and_action_names_are_bounded_and_target_specific() -> Result<(), Error> {
     assert!(ICONS
         .iter()

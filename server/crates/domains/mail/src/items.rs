@@ -350,6 +350,9 @@ impl Row<'_> {
     pub(super) fn check(self, scope: Scope, kind: Kind) -> Result<(), Error> {
         self.check_draft(scope, kind)?;
         label(self.name)?;
+        if matches!(self.item, Item::Template { subject, .. } if subject.contains(['\r', '\n'])) {
+            return Err(Error::Invalid);
+        }
         if let Item::Step { icon, actions, .. } = self.item {
             if !ICONS.iter().any(|(key, _)| *key == icon) || actions.is_empty() {
                 return Err(Error::Invalid);
