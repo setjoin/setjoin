@@ -143,6 +143,7 @@ DECLARE
     roster bigint;
     local_role bigint;
     global_role bigint;
+    missing_role constant bigint := 9223372036854775807;
     reader bigint;
     variant record;
     held text[];
@@ -183,6 +184,11 @@ BEGIN
     EXECUTE policy_sql INTO STRICT written USING actor,global_role,60,true;
     IF org_wide IS NOT TRUE OR visible IS NOT TRUE OR written IS DISTINCT FROM global_role THEN
         RAISE EXCEPTION 'scope check: global control failed';
+    END IF;
+    EXECUTE visible_sql INTO STRICT visible USING actor,missing_role;
+    EXECUTE policy_sql INTO written USING actor,missing_role,60,true;
+    IF visible IS NOT FALSE OR written IS NOT NULL THEN
+        RAISE EXCEPTION 'scope check: global manager admitted a missing role';
     END IF;
     DELETE FROM admin_role_assignments WHERE user_id=actor AND role_group_id=global_role;
 

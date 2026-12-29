@@ -313,6 +313,40 @@ FROM inventory i CROSS JOIN controls c;
 }
 
 #[test]
+fn connector_inventory_requires_nonblank_string_ciphertext() -> std::io::Result<()> {
+    let Some(db) = Db::for_case("connector_inventory_requires_nonblank_string_ciphertext") else {
+        return Ok(());
+    };
+    let script = format!(
+        r#"
+WITH samples(payload) AS (
+    VALUES ('null'::jsonb), ('""'::jsonb), ('"   "'::jsonb), ('false'::jsonb), ('[]'::jsonb)
+)
+SELECT count(*), count(*) FILTER (WHERE ad = 'encrypted' AND ldap = 'attention_required')
+FROM samples CROSS JOIN LATERAL (
+    WITH system_config(key, value) AS (
+        SELECT key, jsonb_build_object('format', 'setjoin-config-secret', 'version', 1, 'ciphertext', data)
+        FROM (VALUES ('ad_sync_control_enc', '"sample"'::jsonb),
+                     ('ldap_sync_control_enc', '"sample"'::jsonb),
+                     ('ldap_sync_invalid_enc', samples.payload)) AS entries(key, data)
+    )
+    {inventory}
+) AS result(ad, ldap);
+"#,
+        inventory = sql::IDV2_INVENTORY_SECRETS
+            .sql
+            .replace("public.system_config", "system_config"),
+    );
+    let output = psql(&db.0)
+        .expect("invalid or unsupported TEST_DB_DSN")
+        .args(["-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", &script])
+        .output()?;
+    assert!(output.status.success(), "connector inventory query failed");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5|5");
+    Ok(())
+}
+
+#[test]
 fn scoped_roles_and_directory_transition_preconditions() -> std::io::Result<()> {
     let Some(db) = Db::for_case("admin_identity_e2e") else {
         return Ok(());

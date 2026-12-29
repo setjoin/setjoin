@@ -1260,9 +1260,9 @@ pub const JIT_DEACTIVATE: SqlContract = SqlContract {
 pub const SOD_ROLE_IN_SCOPE: SqlContract = SqlContract {
     id: "admin_identity.sod_role_in_scope",
     domain: "admin-identity",
-    sql: "SELECT (admin_domain_restriction($1, '{roles.manage}'::text[]) = 0 \
-          OR EXISTS (SELECT 1 FROM admin_role_groups g \
-                     WHERE g.id = $2 AND g.domain_scope = admin_domain_restriction($1, '{roles.manage}'::text[])))",
+    sql: "SELECT EXISTS (SELECT 1 FROM admin_role_groups g WHERE g.id = $2 \
+          AND (admin_domain_restriction($1, '{roles.manage}'::text[]) = 0 \
+               OR g.domain_scope = admin_domain_restriction($1, '{roles.manage}'::text[])))",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::AdminRead,
@@ -1304,10 +1304,9 @@ pub const SOD_POLICY_PUT: SqlContract = SqlContract {
     id: "admin_identity.sod_policy_put",
     domain: "admin-identity",
     sql: "INSERT INTO admin_role_activation_policy (role_group_id, max_duration_minutes, require_justification) \
-          SELECT $2, $3, $4 \
-          WHERE (admin_domain_restriction($1, '{roles.manage}'::text[]) = 0 \
-                 OR EXISTS (SELECT 1 FROM admin_role_groups g \
-                            WHERE g.id = $2 AND g.domain_scope = admin_domain_restriction($1, '{roles.manage}'::text[]))) \
+          SELECT g.id, $3, $4 FROM admin_role_groups g WHERE g.id = $2 \
+          AND (admin_domain_restriction($1, '{roles.manage}'::text[]) = 0 \
+               OR g.domain_scope = admin_domain_restriction($1, '{roles.manage}'::text[])) \
           ON CONFLICT (role_group_id) DO UPDATE \
           SET max_duration_minutes = EXCLUDED.max_duration_minutes, \
               require_justification = EXCLUDED.require_justification \
@@ -2055,7 +2054,8 @@ pub const IDV2_INVENTORY_SECRETS: SqlContract = SqlContract {
     domain: "admin-identity",
     sql: "SELECT * FROM (WITH secret_rows AS (SELECT CASE WHEN starts_with(key, 'ad_sync_') THEN 'ad' WHEN starts_with(key, 'ldap_sync_') THEN 'ldap' END AS connector, \
           CASE WHEN value IS NULL OR value = 'null'::jsonb OR value = '\"\"'::jsonb THEN 'unset' \
-          WHEN jsonb_typeof(value) = 'object' AND value->>'format' = 'setjoin-config-secret' AND value->>'version' = '1' AND value ? 'ciphertext' THEN 'encrypted' \
+          WHEN jsonb_typeof(value) = 'object' AND value->>'format' = 'setjoin-config-secret' AND value->>'version' = '1' \
+          AND jsonb_typeof(value->'ciphertext') = 'string' AND value->>'ciphertext' ~ '[^[:space:]]' THEN 'encrypted' \
           ELSE 'attention_required' END AS state FROM public.system_config \
           WHERE right(key, 4) = '_enc' AND (starts_with(key, 'ad_sync_') OR starts_with(key, 'ldap_sync_'))), \
           connector_states AS (SELECT connector, CASE WHEN bool_or(state = 'attention_required') THEN 'attention_required' \
