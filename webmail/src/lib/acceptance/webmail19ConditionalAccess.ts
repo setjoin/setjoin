@@ -150,7 +150,7 @@ export function coverageDestination(link: CoverageLink, activeIds: readonly numb
 
 export function templateState(templates: readonly unknown[] | null, canWrite: boolean) {
 	return Object.freeze({
-		phase: templates === null ? 'retry' : templates.length ? 'results' : 'empty',
+		phase: templates === null || hasMissingEntry(templates) ? 'retry' : templates.length ? 'results' : 'empty',
 		manualCreate: templates?.length === 0 && canWrite === true
 	} as const);
 }
@@ -231,8 +231,12 @@ export function resourceReceipt(
 	if (!committed) return Object.freeze({
 		...identity, phase: 'failed', dialogOpen: true, reason: reply.reason, status: reply.status
 	} as const);
-	if (!refreshed || hasMissingEntry(refreshed)) {
+	if (!safePositiveInt(target.id)) return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
+	if (!refreshed || hasMissingEntry(refreshed) || refreshed.some(row => !safePositiveInt(row.id))) {
 		return Object.freeze({ ...identity, phase: 'refresh-failed', committed } as const);
+	}
+	if (action === 'restore-policy' && new SvelteSet(refreshed.map(row => row.id)).size !== refreshed.length) {
+		return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
 	}
 	const rows = refreshed.filter(row => row.id === target.id);
 	const [row] = rows;

@@ -226,7 +226,7 @@ function sameTarget(a: Target, b: Target): boolean {
 }
 
 function snapshot(items: readonly MailItem[]) {
-	return Object.freeze(items.map(item => Object.freeze({
+	return Object.freeze(items.map(item => item && Object.freeze({
 		...item, tags: Object.freeze(item.tags.map(tag => Object.freeze({ ...tag }))),
 	})));
 }
@@ -243,6 +243,7 @@ function move(
 	items: readonly MailItem[], target: Target, destination: MailTag | null,
 	receipt: MailReceipt | null, fallback: string | null,
 ) {
+	if (hasMissingEntry(items)) return report(items, 'invalid', null, fallback);
 	const [item, duplicate] = items.filter(row => sameTarget(row, target));
 	if (!item) return report(items, 'missing', null, fallback);
 	if (!target.accountId.trim() || !target.messageId.trim() || duplicate || !validMailTags(item.tags)) {
@@ -304,6 +305,7 @@ export function notificationClick(
 		return report(items, 'focus', null, link);
 	}
 	if (inFlight.includes(id)) return report(items, 'in-flight');
+	if (hasMissingEntry(inFlight)) return report(items, 'invalid', null, link);
 	const accountId = discovery?.primaryAccounts?.[MAIL];
 	const account = accountId && discovery?.accounts?.[accountId];
 	if (!discovery || discovery.path !== webmail12.discovery || discovery.redirected !== false ||

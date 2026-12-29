@@ -143,6 +143,7 @@ export function reviewOffice(draft: OfficeDraft) {
 	const { providerId, expectedGeneration, proofDiscoveryUrl, wopiPublicBaseUrl, editorUrl,
 		buildId, privateAllowHosts, privateAllowCidrs, reason } = draft;
 	if (!providerId.trim() || !reason.trim() || !Number.isSafeInteger(expectedGeneration) ||
+		hasMissingEntry(privateAllowHosts) || hasMissingEntry(privateAllowCidrs) ||
 		expectedGeneration < 0 || ![proofDiscoveryUrl, wopiPublicBaseUrl, editorUrl].every(fixtureUrl)) {
 		return null;
 	}
@@ -227,6 +228,9 @@ type Log = Readonly<{
 }>;
 
 export function eventChoices(catalog: readonly string[], selected: readonly string[], toggle?: string) {
+	if (hasMissingEntry(catalog) || hasMissingEntry(selected)) {
+		return Object.freeze({ choices: Object.freeze([]), eventTypes: Object.freeze([]), count: 0 });
+	}
 	const pressed = new Set(selected);
 	if (toggle && catalog.includes(toggle)) {
 		if (pressed.has(toggle)) pressed.delete(toggle);

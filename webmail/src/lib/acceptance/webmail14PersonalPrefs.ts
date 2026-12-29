@@ -269,7 +269,7 @@ export function finishTrusted(
 	list: TrustedList, request: TrustedList, result: readonly string[] | 'failed'
 ): TrustedList {
 	if (list !== request || list.status !== 'loading') return list;
-	if (!list.mailboxId.trim() || result === 'failed') {
+	if (!list.mailboxId.trim() || result === 'failed' || hasMissingEntry(result)) {
 		return Object.freeze({ ...list, status: 'failed', focusAfterRetry: 'retry' });
 	}
 	return Object.freeze({ ...list, status: 'ready', focusAfterRetry: 'list', senders: Object.freeze([...result]) });

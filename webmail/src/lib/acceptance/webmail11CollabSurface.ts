@@ -129,6 +129,7 @@ export function taskReceipt(
 export function taskSuggestion(
 	choices: readonly string[], active: string | null, key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Escape',
 ) {
+	if (hasMissingEntry(choices)) return Object.freeze({ expanded: false, active: null, selected: null });
 	const index = active === null ? -1 : choices.indexOf(active);
 	const expanded = choices.length > 0 && (key === 'ArrowDown' || key === 'ArrowUp');
 	const next = key === 'ArrowDown' ? index + 1 : (index < 0 ? 0 : index) + choices.length - 1;

@@ -152,6 +152,14 @@ describe('W23 T63 Office setup and activation', () => {
 		expect(reviewOffice({ ...draft, editorUrl: 'https://a.test/editor' })).not.toBeNull();
 	});
 
+	it('withholds Office review when either allowlist has a missing entry', () => {
+		for (const key of ['privateAllowHosts', 'privateAllowCidrs'] as const) {
+			const entries = [...draft[key]];
+			entries.length += 1;
+			expect(reviewOffice({ ...draft, [key]: entries })).toBeNull();
+		}
+	});
+
 	it('allows corrections before first write and after save, invalidating prior checks on edit', () => {
 		expect(first.back).toBe('endpoints');
 		expect(review).toMatchObject({ fields: corrected, firstWrite: 'confirm-save' });
@@ -234,6 +242,9 @@ describe('W23 T66 synthetic webhook operations', () => {
 		const incomplete = new Array<string>(1);
 		expect(subscriptions([{ ...a, eventTypes: incomplete }]).status).toBe('failed');
 		expect(reviewWebhook(list, { ...create, eventTypes: incomplete }).review).toBeNull();
+		expect(eventChoices(incomplete, incomplete)).toEqual({ choices: [], eventTypes: [], count: 0 });
+		expect(eventChoices(events, incomplete, 'mail.sent').count).toBe(0);
+		expect(eventChoices(incomplete, events).choices).toEqual([]);
 		const one = eventChoices(events, [], 'mail.sent');
 		const both = eventChoices(events, one.eventTypes, 'user.created');
 		expect(both.count).toBe(2);

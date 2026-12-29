@@ -396,6 +396,15 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		expect(cancelReview(jobsStatus(2, null, read), 43, 'all', true).count).toBe(0);
 	});
 
+	it('blocks cancellation with an incomplete selection or prior confirmation list', () => {
+		const ids = [1];
+		ids.length = 2;
+		for (const review of [cancelReview(list, 42, ids, true), cancelReview(list, 42, 'all', true, ids)]) {
+			expect(review.targets).toEqual([]);
+			expect(cancellationStatus(review, 'confirming', list, true).canConfirm).toBe(false);
+		}
+	});
+
 	it('keeps conflicting cancellation replies unconfirmed in either order within one batch and job', () => {
 		const confirmed = { batchId: 42, id: 1, status: 'confirmed' } as const;
 		const rejected = { ...confirmed, status: 'rejected' } as const;

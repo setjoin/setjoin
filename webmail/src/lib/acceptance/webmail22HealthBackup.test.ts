@@ -169,6 +169,28 @@ describe('T59 and T64 – run receipts', () => {
 		}
 	});
 
+	it('blocks starts after a newer list arrives without an explicit time zone', () => {
+		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		const failed = receiveRuns(ready, 3, '2024-06-15T17:00:25', { type: 'list', rows: [backup] });
+		expect(runView(failed, null, true, context)).toMatchObject({ state: 'failed', canStart: false, recheck: true });
+		expect(receiveRuns(failed, 2, later, { type: 'list', rows: [] })).toBe(failed);
+		const denied = receiveRuns(failed, 4, later, { type: 'restricted' });
+		expect(receiveRuns(denied, 5, 'invalid', { type: 'list', rows: [] })).toBe(denied);
+	});
+
+	it('keeps an accepted start locked when its timestamp is invalid', () => {
+		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		for (const id of [null, backup.id]) {
+			const unknown = receiveRuns(ready, 2, '2024-02-30T12:00:00Z', { type: 'accepted', id });
+			expect(runView(unknown, null, true, context)).toMatchObject({
+				start: 'unconfirmed', canStart: false, pollId: null, recheck: true
+			});
+			expect(receiveRuns(unknown, 2, later, { type: 'list', rows: [] })).toBe(unknown);
+			const fresh = receiveRuns(unknown, 3, later, { type: 'list', rows: [backup] });
+			expect(runView(fresh, null, true, context)).toMatchObject({ pollId: backup.id, canStart: false });
+		}
+	});
+
 	it('releases an unconfirmed start only after a fresh matching list succeeds', () => {
 		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
 		const unknown = receiveRuns(ready, 2, first, { type: 'accepted', id: null });
@@ -231,6 +253,8 @@ describe('isolated restore evidence', () => {
 
 	it('requires an eligible set and matching isolated proof with all checks', () => {
 		expect(restoreView(set, null, later, context).status).toBe('unverified');
+		expect(restoreView({ ...set, verified: 'false' as unknown as boolean }, proof, later, context).status)
+			.toBe('ineligible');
 		for (const changes of [{ verified: false }, { expiresAt: later }, { createdAt: 'invalid' }]) {
 			expect(restoreView({ ...set, ...changes }, proof, later, context).status).toBe('ineligible');
 		}

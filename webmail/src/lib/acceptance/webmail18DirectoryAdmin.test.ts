@@ -128,6 +128,21 @@ describe('T39 — least privilege and audit', () => {
 		expect(reviewDirectoryChange({ ...operator, domains: [foreign] }, role).state).toBe('blocked');
 	});
 
+	it('blocks incomplete domain lists even when the matching grant comes first', () => {
+		const domains = [...operator.domains];
+		domains.length = 2;
+		expect(reviewDirectoryChange({ ...operator, domains }, role).state).toBe('blocked');
+		expect(reviewDirectoryChange({ ...operator, domains: domains.reverse() }, role).state).toBe('blocked');
+		const permissions = [...operator.permissions];
+		permissions.length += 1;
+		expect(reviewDirectoryChange({ ...operator, permissions }, role).state).toBe('blocked');
+		const grant = operator.domains[0];
+		const delegated = [...grant.permissions];
+		delegated.length += 1;
+		expect(reviewDirectoryChange({ ...operator, domains: [{ ...grant, permissions: delegated }] }, role).state)
+			.toBe('blocked');
+	});
+
 	it('copies and freezes permission lists and rechecks them and the actor at confirmation', () => {
 		const after = [...role.after];
 		const reviewed = review({ ...role, after });

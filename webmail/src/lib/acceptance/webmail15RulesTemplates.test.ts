@@ -100,6 +100,17 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 		});
 	}
 
+	it('blocks deletion when the editor cannot verify the full list', () => {
+		const rows = [template];
+		rows.length = 2;
+		const request = { operation: 'delete', id: template.id, decision: 'confirm' } as const;
+		for (const items of [rows, rows.slice().reverse()]) {
+			const current = { ...editor(template), rows: items };
+			expect(simulateChange(current, request, { ...request, kind: 'template', ok: true }))
+				.toMatchObject({ result: 'blocked', editor: current });
+		}
+	});
+
 	it('sorts copies by position or name, breaks ties by ID and blocks a name collision', () => {
 		const rows = [step, { ...step, id: 's0' }, { ...step, id: 's2', position: 1 }];
 		expect(readList(editor(step), rows).editor.rows.map(r => r.id)).toEqual(['s2', 's0', 's1']);
@@ -182,6 +193,15 @@ describe('T35 • rule and signature fidelity', () => {
 			expect(simulateChange(editor(item), remove).result).toBe('confirm');
 			expect(simulateChange(editor(item), { ...remove, decision: 'cancel' }).editor).toEqual(editor(item));
 		}
+	});
+
+	it('withholds replay previews for incomplete rule or action lists', () => {
+		const rules = [rule];
+		rules.length = 2;
+		expect(previewReplay(rules)).toEqual([]);
+		const actions = [...rule.actions];
+		actions.length = 2;
+		expect(previewReplay([{ ...rule, actions }])).toEqual([]);
 	});
 
 	it('previews in priority and numeric ID order without executing or forwarding', () => {

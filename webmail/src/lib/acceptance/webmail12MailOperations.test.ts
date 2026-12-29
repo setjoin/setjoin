@@ -277,6 +277,19 @@ describe('W12 T73 · synthetic notification archive', () => {
 		expect(archive([...mail, mail[0]], session, archived).outcome).toBe('invalid');
 	});
 
+	it('cannot establish a unique target from an incomplete mailbox snapshot', () => {
+		const items = [mail[0]];
+		items.length = 2;
+		for (const incomplete of [items, [...items]]) {
+			expect(archive(incomplete, session, archived)).toEqual({
+				items: incomplete, outcome: 'invalid', write: null, focus: '/inbox?t=m1',
+			});
+			expect(moveToTrash(incomplete, target, true, ['bin'], moved)).toEqual({
+				items: incomplete, outcome: 'invalid', write: null, focus: null,
+			});
+		}
+	});
+
 	it('does not move a non-Inbox message or resubmit an in-flight notification', () => {
 		const items = [{ ...target, tags: [trash, ...preserved] }];
 		expect(archive(items, session, archived)).toEqual({
@@ -284,6 +297,8 @@ describe('W12 T73 · synthetic notification archive', () => {
 		});
 		expect(notificationClick(mail, click, ['m1'], origin, null, null))
 			.toEqual({ items: mail, outcome: 'in-flight', write: null, focus: null });
+		expect(notificationClick(mail, click, new Array<string>(1), origin, session, archived))
+			.toEqual({ items: mail, outcome: 'invalid', write: null, focus: '/inbox?t=m1' });
 	});
 
 	it('falls back to opening mail on failed, obsolete, redirected or incomplete discovery', () => {
