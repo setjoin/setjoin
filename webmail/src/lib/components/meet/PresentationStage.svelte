@@ -25,6 +25,7 @@
 	//    first-use notice say it is never saved to the document or a replay.
 	import type { PresentationStore } from '$lib/meet/presentationStore.svelte';
 	import type { PresentationStageController } from './presentationStageController';
+	import { eligibleHandoffTargets } from './handoffTargets';
 	import PresentationRail from './PresentationRail.svelte';
 	import { Button, Dialog, IconButton, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -63,6 +64,7 @@
 
 	const isPresenter = $derived(presentation.amPresenter);
 	const cp = $derived(presentation.checkpoint);
+	const targets = $derived(eligibleHandoffTargets(handoffTargets, cp?.myParticipantId));
 	const presenterKey = $derived(!controller && isPresenter && cp ? `${cp.presentationId}/${cp.presenterGeneration}` : null);
 	const page = $derived(presentation.currentPage);
 	const controlsDisabled = $derived(presentation.pageState === 'stale' || presentation.resyncing);
@@ -401,11 +403,11 @@
 				{#if presentation.handoffReason}
 					<p class="pres-stage__handoff-reason" role="alert" data-testid="handoff-reason">{presentation.handoffReason}</p>
 				{/if}
-				{#if handoffTargets.length === 0}
+				{#if targets.length === 0}
 					<p class="pres-stage__handoff-empty" data-testid="handoff-empty">{t('meet.presentation.stage.handoffEmpty')}</p>
 				{:else}
 					<ul class="pres-stage__handoff-list" role="list">
-						{#each handoffTargets as p (p.participantId)}
+						{#each targets as p (p.participantId)}
 							<li class="pres-stage__handoff-row">
 								<span>{p.displayName}</span>
 								<Button

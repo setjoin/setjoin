@@ -77,8 +77,14 @@
 	} = $props();
 
 	let rows = $state<Breakout[]>([]);
-	$effect(() => {
-		rows = breakouts;
+	let localAssignments = $state<Record<string, number | null>>({});
+	let prevSnapshot: { meetingId: number; breakouts: Breakout[]; assignments: Record<string, number | null> } | undefined;
+	$effect.pre(() => {
+		const next = { meetingId, breakouts, assignments };
+		const prior = prevSnapshot?.meetingId === next.meetingId ? prevSnapshot : undefined;
+		if (prior?.breakouts !== next.breakouts) rows = next.breakouts;
+		if (prior?.assignments !== next.assignments) localAssignments = next.assignments;
+		prevSnapshot = next;
 	});
 	let prevKey = '';
 	let roomGeneration = 0;
@@ -95,11 +101,6 @@
 		assigning.clear();
 	});
 	onDestroy(() => { roomGeneration++; });
-
-	let localAssignments = $state<Record<string, number | null>>({});
-	$effect(() => {
-		localAssignments = assignments;
-	});
 
 	function memberId(identity: string): number | null {
 		if (!/^u:[1-9]\d*$/.test(identity)) return null;

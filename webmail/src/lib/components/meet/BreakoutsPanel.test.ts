@@ -3,7 +3,8 @@
 // calls, and the informational-not-alarming failure copy (D3 wire note).
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import BreakoutsPanel from './BreakoutsPanel.svelte';
 import { MeetError, type Breakout } from '$lib/meet/api';
 import type { SheetParticipant } from './ControlsBar.svelte';
@@ -93,6 +94,43 @@ describe('BreakoutsPanel — open (no breakouts yet)', () => {
 });
 
 describe('BreakoutsPanel — rooms open', () => {
+	it('keeps opened rooms and a pending assignment across unrelated meeting updates', async () => {
+		const meeting = fromStore(writable(baseProps()));
+		const pending = Promise.withResolvers<void>();
+		openBreakouts.mockResolvedValueOnce({ breakouts: ROOMS });
+		assignBreakout.mockReturnValueOnce(pending.promise);
+		const panel = mount(BreakoutsPanel, {
+			target: document.body,
+			props: {
+				...baseProps(),
+				get breakouts() { return meeting.current.breakouts; },
+				get assignments() { return meeting.current.assignments; },
+				get participants() { return meeting.current.participants; },
+			},
+		});
+		try {
+			await tick();
+			await fireEvent.click(screen.getByTestId('breakouts-open'));
+			const alice = await screen.findByTestId('breakouts-assign-u:2');
+			await fireEvent.change(alice, { target: { value: '10' } });
+			meeting.current = { ...meeting.current, participants: PARTICIPANTS.slice(0, 2) };
+			await tick();
+			expect(screen.queryByTestId('breakouts-assign-u:3')).toBeNull();
+			expect(screen.getByTestId('breakouts-assign-u:2')).toHaveValue('10');
+			expect(alice).toBeDisabled();
+			meeting.current = { ...meeting.current, assignments: { 'u:2': 11 } };
+			await tick();
+			expect(alice).toHaveValue('11');
+			pending.resolve();
+			await pending.promise;
+			await tick();
+			expect(alice).toBeEnabled();
+			expect(alice).toHaveValue('11');
+		} finally {
+			await unmount(panel);
+		}
+	});
+
 	it.each(['open', 'close-all'])('accepts a pending %s after an equivalent room snapshot', async (action) => {
 		const pending = Promise.withResolvers<unknown>();
 		const request = action === 'open' ? openBreakouts : closeBreakouts;

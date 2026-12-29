@@ -3,6 +3,7 @@
 // gates behind a confirm Dialog (Leave never does — design #18).
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ControlsBar from './ControlsBar.svelte';
 import type { MeetRoom } from '$lib/meet/room.svelte';
 import { saveBlurPref } from '$lib/meet/blur';
@@ -134,6 +135,43 @@ describe('ControlsBar', () => {
 		expect(screen.getByTestId(action + '-confirm')).toBeTruthy();
 		await rerender({ room: fakeRoom() });
 		expect(screen.queryByTestId(action + '-confirm')).toBeNull();
+	});
+
+	it('isolates pending caption and recording starts across room replacement', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		const onStartRecording = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const onStartCaptions = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const { rerender } = render(ControlsBar, {
+			...baseProps, selfRole: 'host', recordingEnabled: true, captionsEnabled: true,
+			captionsConfigured: true, onStartRecording, onStartCaptions,
+		});
+		const captions = () => screen.getByLabelText('Turn on live captions');
+		const recordButton = () => screen.getByTestId('start-recording-confirm');
+		async function startBoth() {
+			expect(captions()).toBeEnabled();
+			await fireEvent.click(captions());
+			await fireEvent.click(screen.getByLabelText('Start recording'));
+			expect(recordButton()).toBeEnabled();
+			await fireEvent.click(recordButton());
+		}
+		await startBoth();
+		await rerender({ locked: true });
+		expect(recordButton()).toBeDisabled();
+		await rerender({ room: fakeRoom() });
+		await startBoth();
+		expect(onStartRecording).toHaveBeenCalledTimes(2);
+		expect(onStartCaptions).toHaveBeenCalledTimes(2);
+		old.resolve();
+		await old.promise;
+		await tick();
+		expect(recordButton()).toBeDisabled();
+		expect(captions()).toBeDisabled();
+		current.resolve();
+		await current.promise;
+		await tick();
+		expect(screen.queryByTestId('start-recording-confirm')).toBeNull();
+		expect(captions()).toBeEnabled();
 	});
 
 	it('retires end-for-all confirmation when the host loses the role', async () => {

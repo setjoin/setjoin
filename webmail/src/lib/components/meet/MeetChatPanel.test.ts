@@ -125,6 +125,31 @@ describe('MeetChatPanel', () => {
 		expect(capturedGuestChatOpen).toBeTypeOf('function');
 		applyEvent.mockRestore();
 	});
+	it('keeps the guest stream mounted across same-channel meeting updates', async () => {
+		user.set({ email: 'guest@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		const meeting = fromStore(writable({ chatChannelId: 501 }));
+		const panel = mount(MeetChatPanel, {
+			target: document.body,
+			props: { get channelId() { return meeting.current.chatChannelId; } },
+		});
+		try {
+			await tick();
+			const handler = capturedGuestChatHandler;
+			expect(handler).toBeTypeOf('function');
+			meeting.current = { chatChannelId: 501 };
+			await tick();
+			expect(guestChatSubscribeCalls).toBe(1);
+			expect(capturedGuestChatHandler).toBe(handler);
+			meeting.current = { chatChannelId: 502 };
+			await tick();
+			expect(guestChatSubscribeCalls).toBe(2);
+			expect(capturedGuestChatHandler).not.toBe(handler);
+		} finally {
+			await unmount(panel);
+		}
+		expect(capturedGuestChatHandler).toBeNull();
+	});
+
 	it('replays an older guest Meet chat pin with the page budget and cancellation signal', async () => {
 		user.set({ email: 'guest@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' });
 		listMessages.mockResolvedValue([fixtureMessage({ messageId: 9, seq: 9 })]);

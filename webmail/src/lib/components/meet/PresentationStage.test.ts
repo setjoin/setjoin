@@ -286,6 +286,18 @@ describe('PresentationStage — handoff dialog', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
+	it('excludes self and inexact participant IDs from handoff', async () => {
+		await mountedStage({ handoffTargets: [
+			{ participantId: 7, displayName: 'Self' },
+			{ participantId: Number.MAX_SAFE_INTEGER + 1, displayName: 'Invalid' },
+			{ participantId: 11, displayName: 'Bob' },
+		] });
+		await fireEvent.click(screen.getByTestId('stage-handoff'));
+		expect(screen.queryByTestId('handoff-grant-7')).toBeNull();
+		expect(screen.queryByText('Invalid')).toBeNull();
+		expect(screen.getByTestId('handoff-grant-11')).toBeEnabled();
+	});
+
 	it('an empty target list shows the explanatory empty state (no fabricated roster)', async () => {
 		await mountedStage({});
 		await fireEvent.click(screen.getByTestId('stage-handoff'));

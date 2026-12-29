@@ -1,6 +1,8 @@
 // CaptionsOverlay.test.ts — Meet B3 Task 15.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within } from '@testing-library/svelte/svelte5';
+import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import CaptionsOverlay from './CaptionsOverlay.svelte';
 import type { CaptionSegment } from '$lib/meet/room.svelte';
 
@@ -201,6 +203,37 @@ describe('CaptionsOverlay — chip (server state, degrade/fade, D8)', () => {
 		await vi.advanceTimersByTimeAsync(15000);
 		expect(screen.queryByText('Live captions on')).toBeNull();
 		expect(screen.getByText('Live captions are not available')).toBeTruthy();
+	});
+
+	it('does not postpone or reverse guest fade when only the meeting layout changes', async () => {
+		const room = fromStore(writable({ on: true, segments: [seg({})], last: 1000, collapsed: false }));
+		const overlay = mount(CaptionsOverlay, {
+			target: document.body,
+			props: {
+				get captionsOn() { return room.current.on; },
+				get segments() { return room.current.segments; },
+				get lastAttestedCcAt() { return room.current.last; },
+				get hideTranscript() { return room.current.collapsed; },
+				fadeOnDegrade: true,
+			},
+		});
+		try {
+			await tick();
+			await vi.advanceTimersByTimeAsync(10000);
+			room.current = { ...room.current, collapsed: true };
+			await tick();
+			expect(screen.getByText('Live captions on')).toBeTruthy();
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(screen.queryByRole('status')).toBeNull();
+			room.current = { ...room.current, collapsed: false };
+			await tick();
+			expect(screen.queryByRole('status')).toBeNull();
+			room.current = { ...room.current, last: 2000 };
+			await tick();
+			expect(screen.getByText('Live captions on')).toBeTruthy();
+		} finally {
+			await unmount(overlay);
+		}
 	});
 
 	it('a new attested frame (even an in-place interim replace) resets the degrade timer', async () => {

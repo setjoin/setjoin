@@ -7,6 +7,7 @@
 	import { MAX_PAGE_INDEX } from '$lib/meet/presentation';
 	import type { PresentationCheckpoint } from '$lib/meet/presentationCheckpoint';
 	import type { PresentationStore } from '$lib/meet/presentationStore.svelte';
+	import { eligibleHandoffTargets } from './handoffTargets';
 
 	interface Props {
 		presentation: Pick<PresentationStore,
@@ -80,8 +81,7 @@
 		presenterEpoch?.presentationId === cp.presentationId &&
 		presenterEpoch.presenterGeneration === cp.presenterGeneration);
 	const epoch = $derived(authorized && cp ? `${cp.presentationId}/${cp.presenterGeneration}` : null);
-	const targets = $derived(handoffTargets.filter(({ participantId }) =>
-		positiveId(participantId) && participantId !== cp?.myParticipantId));
+	const targets = $derived(eligibleHandoffTargets(handoffTargets, cp?.myParticipantId));
 	let choosingFor = $state<string | null>(null);
 	let pendingFor = $state<string | null>(null);
 	let failedFor = $state<string | null>(null);

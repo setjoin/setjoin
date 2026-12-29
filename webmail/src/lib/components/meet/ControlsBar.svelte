@@ -168,24 +168,30 @@
 	 *  the call behind confirmation, the end-for-all precedent. */
 	let showKickConfirm = $state<{ identity: string; displayName: string } | null>(null);
 	let startBusy = $state(false);
+	/** B3 Task 15: in-flight disable on the START leg only — Stop is
+	 *  idempotent server-side (D8) and MeetApp's own doStopCaptions guards
+	 *  the double-DELETE race, the recording stopBusy precedent; no visible
+	 *  disabled state needed here for stop. */
+	let captionsStartBusy = $state(false);
 	const canStartRecording = $derived(isHostOrCohost && recordingEnabled && recordingState === 'idle');
 	const canKickTarget = $derived(isHostOrCohost && showKickConfirm !== null
 		&& participants.some((p) => p.identity === showKickConfirm?.identity && p.role !== 'host'));
 
 	// Retire open confirmations when a live update withdraws the action.
 	let prevKey: MeetRoom | undefined;
+	let roomGeneration = 0;
 	$effect.pre(() => {
 		const changedRoom = prevKey !== room;
 		prevKey = room;
+		if (changedRoom) {
+			roomGeneration++;
+			startBusy = false;
+			captionsStartBusy = false;
+		}
 		if (!isHost || changedRoom) showEndConfirm = false;
 		if (!canStartRecording || changedRoom) showRecordConfirm = false;
 		if (!canKickTarget || changedRoom) showKickConfirm = null;
 	});
-	/** B3 Task 15: in-flight disable on the START leg only — Stop is
-	 *  idempotent server-side (D8) and MeetApp's own doStopCaptions guards
-	 *  the double-DELETE race, the recording stopBusy precedent; no visible
-	 *  disabled state needed here for stop. */
-	let captionsStartBusy = $state(false);
 
 	const REACTION_EMOJI = ['👍', '❤️', '😂', '🎉', '👏', '🙌'] as const;
 
@@ -228,12 +234,13 @@
 	 *  POST is possible from this control. */
 	async function confirmStartRecording(): Promise<void> {
 		if (!showRecordConfirm || !canStartRecording || startBusy) return;
+		const generation = roomGeneration;
 		startBusy = true;
 		try {
 			await onStartRecording();
-			showRecordConfirm = false;
+			if (generation === roomGeneration) showRecordConfirm = false;
 		} finally {
-			startBusy = false;
+			if (generation === roomGeneration) startBusy = false;
 		}
 	}
 
@@ -245,11 +252,13 @@
 			onStopCaptions();
 			return;
 		}
+		if (captionsStartBusy) return;
+		const generation = roomGeneration;
 		captionsStartBusy = true;
 		try {
 			await onStartCaptions();
 		} finally {
-			captionsStartBusy = false;
+			if (generation === roomGeneration) captionsStartBusy = false;
 		}
 	}
 

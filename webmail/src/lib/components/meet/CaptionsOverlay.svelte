@@ -81,12 +81,14 @@
 
 	const DEGRADE_MS = 15000;
 	let degraded = $state(false);
+	const enabled = $derived(captionsOn);
+	const frames = $derived(segments);
+	const heartbeat = $derived(lastAttestedCcAt);
 
 	$effect(() => {
-		const on = captionsOn;
-		void segments; // Each new frame or interim revision supplies a fresh array.
-		void lastAttestedCcAt; // a heartbeat-only tick (no segment change) is ALSO a live "still alive" signal
-		if (!on) {
+		void frames; // Each new frame or interim revision supplies a fresh array.
+		void heartbeat; // a heartbeat-only tick (no segment change) is ALSO a live "still alive" signal
+		if (!enabled) {
 			degraded = false;
 			return;
 		}

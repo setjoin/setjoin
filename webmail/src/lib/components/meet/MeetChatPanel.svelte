@@ -104,10 +104,11 @@
 	});
 	onDestroy(() => { channelGeneration++; });
 
+	const subscribedChannel = $derived(channelId);
 	$effect(() => {
 		const handler = (evt: ChatWireEvent) => void chatStore.applyEvent(evt);
 		const guestSession = $user?.accountType === 'guest' || $isGuestSession;
-		const cid = channelId;
+		const cid = subscribedChannel;
 		const coord = getWebmailSyncCoordinator(guestSession ? 'guest' : 'member');
 		const offSync = chatStore.replayScopes.register(coord, cid);
 		let initial = true;
