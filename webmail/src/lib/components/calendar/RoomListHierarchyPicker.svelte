@@ -100,6 +100,9 @@
 				for (const room of floor.rooms) {
 					if (roomCounts.get(room?.id) !== 1) continue;
 					if (!Number.isSafeInteger(room.capacity) || room.capacity < capacity || room.capacity > MAX_QUANTITY) continue;
+					if (typeof room.bookingPolicy !== 'string' || !Object.hasOwn(policy, room.bookingPolicy) ||
+						typeof room.availability !== 'string' || !Object.hasOwn(availability, room.availability) ||
+						!Array.isArray(room.equipment) || !room.equipment.every(feature => features.includes(feature))) continue;
 					if (!required.every((feature) => room.equipment.includes(feature))) continue;
 					if (term && !normalize(`${room.name} ${location}`).toLowerCase().includes(term)) continue;
 					matches.push({ room, location });

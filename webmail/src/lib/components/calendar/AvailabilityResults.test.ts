@@ -263,6 +263,28 @@ describe('AvailabilityResults', () => {
 		expect(screen.getAllByRole('button')).toHaveLength(2);
 	});
 
+	it('withholds suggestions beyond the directory window and participant limits', async () => {
+		const window = result.windows[0];
+		const days = Array.from({ length: 8 }, (_, index) => ({
+			...window, start: `2026-11-0${index + 1}T04:00:00Z`, end: `2026-11-0${index + 1}T08:00:00Z`
+		}));
+		const people = Array.from({ length: 34 }, (_, index) => ({ ...window.people[0], index }));
+		const { rerender } = render(AvailabilityResults, {
+			result, labels: [], checkedAt: null, zone: 'UTC', onPick: vi.fn()
+		});
+		for (const [valid, oversized] of [
+			[days.slice(0, 7), days],
+			[[{ ...window, people: people.slice(0, 33) }], [{ ...window, people }]],
+			[[{ ...window, end: '2026-11-02T06:00:00Z' }], [{ ...window, end: '2026-11-02T06:00:00.000000001Z' }]]
+		]) {
+			await rerender({ result: { ...result, windows: valid } });
+			expect(screen.getAllByRole('button')).toHaveLength(2);
+			await rerender({ result: { ...result, windows: oversized } });
+			expect(screen.getByRole('status')).toHaveTextContent('Times are hidden');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+	});
+
 	it('withholds suggestions when every window omits the last named participant', async () => {
 		const window = result.windows[0];
 		const people = [window.people[0], { ...window.people[0], index: 1 }];

@@ -50,7 +50,7 @@
 <script lang="ts">
 	import { Badge, Card } from '$lib/components/ui';
 	import { formatNumber, locale, localeCode, t } from '$lib/i18n';
-	import { validId } from './room-booking/roomBooking';
+	import { MAX_QUANTITY, validId } from './room-booking/roomBooking';
 
 	let { resource, slots, nowMs, onSelect }: {
 		resource: BookingResource;
@@ -70,6 +70,9 @@
 
 	const resourceLabel = $derived(resource.resourceType === 'room' ? label('Room', '会议室', 'Raum')
 		: resource.resourceType === 'equipment' ? label('Equipment', '设备', 'Gerät') : null);
+	const validCapacity = $derived(resource.capacity == null || (
+		Number.isSafeInteger(resource.capacity) && resource.capacity >= 0 && resource.capacity <= MAX_QUANTITY
+	));
 	const policies = $derived({
 		'auto-accept': label('Auto-accept', '自动接受', 'Automatische Zusage'),
 		manual: label('Delegate approval', '代理人审批', 'Freigabe durch Vertretung'),
@@ -148,7 +151,8 @@
 			const time = timeRange(start, parseInstant(slot.end));
 			const amount = slot.conflictPercentage;
 			const validAmount = Number.isFinite(amount) && amount >= 0 && amount <= 100;
-			const status = unique && resourceLabel && policyLabel && time && validLead && validAmount ? statusFor(slot, bookingPolicy) : null;
+			const status = unique && resourceLabel && policyLabel && validCapacity && time && validLead && validAmount
+				? statusFor(slot, bookingPolicy) : null;
 			const disabled = !status || status === 'conflict' || status === 'declined';
 			return {
 				slot, status, disabled,
@@ -176,7 +180,7 @@
 		<div class="details">
 			<span>{resourceLabel ?? t('calendar.roster.status_unknown')}</span>
 			<Badge variant="accent" label={policyLabel ?? t('calendar.roster.status_unknown')} />
-			<span>{t('calendar.rooms.capacity_label')} {resource.capacity ?? t('calendar.roster.status_unknown')}</span>
+			<span>{t('calendar.rooms.capacity_label')} {validCapacity && resource.capacity != null ? resource.capacity : t('calendar.roster.status_unknown')}</span>
 			<span>{t('calendar.scheduling.working_hours')} {resource.workingHours} ({resource.timeZone})</span>
 		</div>
 		{#if rows.length}

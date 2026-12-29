@@ -52,6 +52,31 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(card.getByRole('radio', { name: /09:00.*09:30.*Available/ })).toBeEnabled();
 	});
 
+	it.each([-1, 1.5, NaN, Infinity, 2_147_483_648, Number.MAX_SAFE_INTEGER + 1, '8'])(
+		'withholds malformed capacity %s and blocks selection', async (capacity) => {
+			const { onSelect } = setup([first], { capacity: capacity as number });
+			expect(screen.getByText('Capacity Unknown')).toBeVisible();
+			const radio = screen.getByRole('radio', { name: /Unknown/ });
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+			expect(onSelect).not.toHaveBeenCalled();
+		}
+	);
+
+	it('clears a selection on invalid capacity and recovers at both bounds', async () => {
+		const { rerender, onSelect } = setup([first], { capacity: 0 });
+		expect(screen.getByText('Capacity 0')).toBeVisible();
+		await fireEvent.click(screen.getByRole('radio', { name: /Available/ }));
+		await rerender({ resource: { ...resource, capacity: -1 } });
+		expect(screen.getByRole('radio')).not.toBeChecked();
+		await rerender({ resource: { ...resource, capacity: 2_147_483_647 } });
+		expect(screen.getByText('Capacity 2147483647')).toBeVisible();
+		const radio = screen.getByRole('radio', { name: /Available/ });
+		expect(radio).not.toBeChecked();
+		await fireEvent.click(radio);
+		expect(onSelect).toHaveBeenCalledTimes(2);
+	});
+
 	it.each([
 		['auto-accept', { tentative: true }, 'Tentative', true],
 		['manual', { tentative: true }, 'Approval required', true],
