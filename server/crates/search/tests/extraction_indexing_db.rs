@@ -569,7 +569,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     enc_zip.extend_from_slice(&format!("enc-{tag}").into_bytes());
     let sha_enc = sha256_hex(&enc_zip);
     reader.insert(&sha_enc, enc_zip.clone());
-    seed_blob_and_attachment(
+    let enc_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -585,7 +585,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     png.extend_from_slice(&format!("png-{tag}").into_bytes());
     let sha_png = sha256_hex(&png);
     reader.insert(&sha_png, png.clone());
-    seed_blob_and_attachment(
+    let png_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -599,7 +599,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     // 3. Oversized > 20 MiB declared blob
     let sha_big = sha256_hex(format!("oversized-{tag}").as_bytes());
     reader.insert(&sha_big, b"placeholder".to_vec());
-    seed_blob_and_attachment(
+    let big_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -614,7 +614,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     let bad_docx = format!("not-a-valid-zip-{tag}").into_bytes();
     let sha_bad = sha256_hex(&bad_docx);
     reader.insert(&sha_bad, bad_docx.clone());
-    seed_blob_and_attachment(
+    let bad_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -629,7 +629,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     let valid_docx = make_docx(&format!("QuarterlyAuditToken_{tag}"));
     let sha_ok = sha256_hex(&valid_docx);
     reader.insert(&sha_ok, valid_docx.clone());
-    seed_blob_and_attachment(
+    let valid_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -687,12 +687,18 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         }
     }
 
-    for fname in [
-        format!("secret_alpha_{tag}.docx"),
-        format!("diagram_bravo_{tag}.png"),
-        format!("huge_charlie_{tag}.txt"),
-        format!("broken_delta_{tag}.docx"),
-        format!("valid_echo_{tag}.docx"),
+    let attachment_key = |sub_id| DocumentKey::MailAttachment {
+        mailbox_id,
+        id: msg_id,
+        received_at: ts,
+        sub_id,
+    };
+    for (sub_id, fname) in [
+        (enc_id, format!("secret_alpha_{tag}.docx")),
+        (png_id, format!("diagram_bravo_{tag}.png")),
+        (big_id, format!("huge_charlie_{tag}.txt")),
+        (bad_id, format!("broken_delta_{tag}.docx")),
+        (valid_id, format!("valid_echo_{tag}.docx")),
     ] {
         let batch = engine
             .candidates(&CandidateQuery {
@@ -707,7 +713,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
             })
             .await
             .expect("search filename");
-        assert!(!batch.keys.is_empty(), "filename {fname} must be indexed");
+        assert_eq!(batch.keys, [attachment_key(sub_id)], "filename {fname}");
     }
 
     let ok_hits = engine
@@ -724,6 +730,41 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         .await
         .expect("search valid docx content");
     assert_eq!(ok_hits.keys.len(), 1);
+
+    let updated = owner
+        .execute(
+            "UPDATE public.messages SET is_deleted = true \
+              WHERE mailbox_id = $1 AND id = $2 AND received_at = $3 AND NOT held",
+            &[&mailbox_id, &msg_id, &ts],
+        )
+        .await
+        .expect("soft delete unheld message");
+    assert_eq!(updated, 1);
+    enqueue_outbox(
+        worker.as_ref(),
+        DocCorpus::Mail,
+        "upsert",
+        mailbox_id,
+        msg_id,
+        0,
+        Some(ts),
+        None,
+    )
+    .await
+    .expect("reindex soft-deleted parent");
+    let removed = pipeline
+        .run_batch(&SearchIndexBatchPayload {
+            corpus: Some(DocCorpus::Mail),
+            batch_limit: Some(50),
+        })
+        .await
+        .expect("parent-only reindex");
+    assert_eq!(removed.deleted_docs, 6);
+    for sub_id in [enc_id, png_id, big_id, bad_id, valid_id] {
+        assert!(!engine
+            .contains_doc_key(&attachment_key(sub_id))
+            .expect("check attachment tombstone"));
+    }
 }
 
 #[tokio::test]
@@ -1546,6 +1587,17 @@ async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_ba
     )
     .await
     .expect("anchor");
+    let bytes = format!("ephemeral attachment {tag}");
+    seed_blob_and_attachment(
+        &owner,
+        msg_id,
+        ts,
+        &sha256_hex(bytes.as_bytes()),
+        bytes.len() as i64,
+        "ephemeral.txt",
+        "text/plain",
+    )
+    .await;
     // Now enqueue upsert(msg_id) THEN delete(msg_id) in the SAME batch!
     enqueue_outbox(
         worker.as_ref(),

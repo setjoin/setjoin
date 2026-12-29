@@ -110,6 +110,10 @@ fn header_lines(headers: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Unfold continuation lines up to the first empty line, retaining field order.
 pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
+    unfold(headers, true)
+}
+
+fn unfold(headers: &[u8], collapse_whitespace: bool) -> Vec<u8> {
     if headers.len() > MAX_HEADER_BYTES {
         return Vec::new();
     }
@@ -118,8 +122,12 @@ pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
         if line.is_empty() {
             break;
         } else if matches!(line.first(), Some(b' ' | b'\t')) {
-            unfolded.push(b' ');
-            unfolded.extend_from_slice(line.trim_ascii());
+            if collapse_whitespace {
+                unfolded.push(b' ');
+                unfolded.extend_from_slice(line.trim_ascii());
+            } else {
+                unfolded.extend_from_slice(line);
+            }
         } else {
             if !unfolded.is_empty() {
                 unfolded.push(b'\n');
@@ -181,11 +189,13 @@ fn checked_fields(headers: &[u8]) -> Result<Vec<u8>, WordError> {
     if headers.len() > MAX_HEADER_BYTES {
         return Err(WordError::Invalid);
     }
+    let mut changed_fold = false;
     for (number, line) in header_lines(headers).enumerate() {
         if line.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127) {
             return Err(WordError::Invalid);
         }
         if number > 0 && matches!(line.first(), Some(b' ' | b'\t')) {
+            changed_fold |= line.strip_prefix(b" ") != Some(line.trim_ascii());
             continue;
         }
         let end = line
@@ -196,7 +206,23 @@ fn checked_fields(headers: &[u8]) -> Result<Vec<u8>, WordError> {
             return Err(WordError::Invalid);
         }
     }
-    Ok(unfold_headers(headers))
+    let fields = unfold_headers(headers);
+    if changed_fold {
+        let content = first_field(&fields, "Content-Type");
+        if is_multipart(content) {
+            // RFC 5322 removes only the line break. Collapsing whitespace
+            // inside a quoted parameter must not select a different boundary.
+            let literal = unfold(headers, false);
+            let original = first_field(&literal, "Content-Type");
+            if original != content
+                && walk::boundary_strict(original).map_err(|_| WordError::Invalid)?
+                    != walk::boundary_strict(content).map_err(|_| WordError::Invalid)?
+            {
+                return Err(WordError::Invalid);
+            }
+        }
+    }
+    Ok(fields)
 }
 
 fn header_block(message: &[u8]) -> &[u8] {

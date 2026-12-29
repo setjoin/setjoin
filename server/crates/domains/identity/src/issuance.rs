@@ -35,6 +35,19 @@ fn semver(raw: &str) -> [i64; 3] {
     }
     out
 }
+fn update_type(client: &str, latest: &str) -> &'static str {
+    let c = semver(client);
+    let l = semver(latest);
+    if c >= l {
+        "up_to_date"
+    } else if c[0] < l[0] {
+        "blocked"
+    } else if l[1].abs_diff(c[1]) >= 2 {
+        "update_required"
+    } else {
+        "update_available"
+    }
+}
 pub async fn version(exec: &AuthDb, raw: &str, host: &str) -> Result<String, StatementFailure> {
     let query = query(raw);
     let get = |k| query.get(k).map(String::as_str).unwrap_or("");
@@ -62,17 +75,7 @@ pub async fn version(exec: &AuthDb, raw: &str, host: &str) -> Result<String, Sta
         return Err(invalid_row("invalid client version row"));
     };
     let date = jiff::Timestamp::try_from(date).map_err(|_| invalid_row("invalid release date"))?;
-    let c = semver(client);
-    let l = semver(&latest);
-    let kind = if c >= l {
-        "up_to_date"
-    } else if c[0] < l[0] {
-        "blocked"
-    } else if l[1] - c[1] >= 2 {
-        "update_required"
-    } else {
-        "update_available"
-    };
+    let kind = update_type(client, &latest);
     let mut fields = vec![("server_version", json!("2.5.0"))];
     if !latest.is_empty() {
         fields.push(("latest_version", json!(latest)));
@@ -417,5 +420,20 @@ impl SessionProof {
             |_| Ok(()),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_type;
+
+    #[test]
+    fn minor_version_gap_cannot_overflow() {
+        let oldest = format!("2.{}.0", i64::MIN);
+        assert_eq!(update_type(&oldest, "2.5.0"), "update_required");
+        assert_eq!(update_type("2.3.0", "2.5.0"), "update_required");
+        assert_eq!(update_type("2.4.0", "2.5.0"), "update_available");
+        assert_eq!(update_type("2.8.0", "2.5.0"), "up_to_date");
+        assert_eq!(update_type("1.5.0", "2.5.0"), "blocked");
     }
 }

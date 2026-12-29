@@ -192,3 +192,76 @@ fn ambiguous_boundary_or_decoy_close_cannot_yield_text() {
         );
     }
 }
+
+#[test]
+fn closing_delimiter_before_first_open_cannot_be_preamble() {
+    for eol in ["\n", "\r\n"] {
+        let body = format!("--b--{eol}--b{eol}Content-Type: text/plain{eol}{eol}text{eol}--b--");
+        let mut visits = 0;
+        let result = walk_parts(
+            b"multipart/mixed; boundary=b",
+            body.as_bytes(),
+            &mut |_, _| {
+                visits += 1;
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(visits, 0);
+    }
+}
+
+#[test]
+fn folded_boundary_cannot_select_a_whitespace_normalized_delimiter() {
+    for eol in ["\r\n", "\n"] {
+        let outer = format!("Content-Type: multipart/mixed; boundary=o{eol}{eol}--o{eol}");
+        let body = format!("--A b{eol}Content-Type: text/plain{eol}{eol}text{eol}--A b--");
+        for fold in ["  ", "\t"] {
+            let inner = format!(
+                "Content-Type: multipart/mixed; boundary=\"A{eol}{fold}b\"{eol}{eol}{body}"
+            );
+            let nested = format!("{outer}{inner}{eol}--o--");
+            for (message, error) in [
+                (inner, RewriteError::Headers),
+                (nested, RewriteError::Multipart),
+            ] {
+                assert!(extract_body_text(message.as_bytes()).is_empty());
+                let mut visits = 0;
+                let result = rewrite_text_parts(message.as_bytes(), &mut |_, _| {
+                    visits += 1;
+                    Ok(None)
+                });
+                assert_eq!(result, Err(error));
+                assert_eq!(visits, 0);
+            }
+        }
+        let valid =
+            format!("Content-Type: multipart/mixed;{eol}\tboundary=\"A b\"{eol}{eol}{body}");
+        assert_eq!(extract_body_text(valid.as_bytes()), b"text");
+    }
+}
+
+#[test]
+fn rewritten_leaf_cannot_introduce_a_local_or_ancestor_delimiter() {
+    let message = nested_message(2);
+    for replacement in [
+        "--b1--",
+        "first\r\n--b1 \t\r\nContent-Type: text/plain\r\n\r\nsecond",
+        "first\r\n--b0--\t",
+    ] {
+        let mut visits = 0;
+        let result = rewrite_text_parts(message.as_bytes(), &mut |_, _| {
+            visits += 1;
+            Ok(Some(replacement.as_bytes().to_vec()))
+        });
+        assert_eq!(result, Err(RewriteError::Multipart));
+        assert_eq!(visits, 1);
+    }
+    let literal = "inline --b1--\r\n--b10\r\n--B0--";
+    let result = rewrite_text_parts(message.as_bytes(), &mut |_, _| {
+        Ok(Some(literal.as_bytes().to_vec()))
+    });
+    assert_eq!(
+        result,
+        Ok(message.replace("innermost", literal).into_bytes())
+    );
+}

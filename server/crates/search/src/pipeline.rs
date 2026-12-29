@@ -883,14 +883,8 @@ where
             DocCorpus::Mail => {
                 if entry.op == "delete" {
                     if let Some(ts) = entry.received_at {
-                        final_ops.insert(
-                            DocumentKey::Mail {
-                                mailbox_id: entry.scope_id,
-                                id: entry.entity_id,
-                                received_at: ts,
-                            },
-                            FinalOp::Delete,
-                        );
+                        self.delete_mail_docs(entry.scope_id, entry.entity_id, ts, final_ops)
+                            .await?;
                     }
                     return Ok(());
                 }
@@ -961,6 +955,52 @@ where
                 self.hydrate_drive_file_doc(entry, final_ops).await
             }
         }
+    }
+
+    async fn delete_mail_docs(
+        &self,
+        mailbox_id: i64,
+        id: i64,
+        received_at: Timestamp,
+        final_ops: &mut HashMap<DocumentKey, FinalOp>,
+    ) -> Result<(), SearchError> {
+        // Soft deletion leaves the attachment rows in place. Hard deletes also
+        // have individual outbox tombstones captured before the cascade.
+        let params: [Param<'_>; 3] = [
+            (&mailbox_id, Type::INT8),
+            (&id, Type::INT8),
+            (&received_at, Type::TIMESTAMPTZ),
+        ];
+        let rows = self
+            .db
+            .query_typed(
+                "SELECT ma.id FROM public.messages m \
+                   JOIN public.message_attachments ma \
+                     ON ma.message_id = m.id AND ma.received_at = m.received_at \
+                  WHERE m.mailbox_id = $1 AND m.id = $2 AND m.received_at = $3",
+                &params,
+            )
+            .await?;
+        for row in rows {
+            final_ops.insert(
+                DocumentKey::MailAttachment {
+                    mailbox_id,
+                    id,
+                    received_at,
+                    sub_id: col(&row, 0)?,
+                },
+                FinalOp::Delete,
+            );
+        }
+        final_ops.insert(
+            DocumentKey::Mail {
+                mailbox_id,
+                id,
+                received_at,
+            },
+            FinalOp::Delete,
+        );
+        Ok(())
     }
 
     async fn hydrate_mail_docs(
@@ -1035,15 +1075,16 @@ where
         let held: bool = col(row, 12)?;
         let crypto_sealed: bool = col(row, 13)?;
 
+        if is_deleted && !held {
+            return self
+                .delete_mail_docs(mailbox_id, id, received_at, final_ops)
+                .await;
+        }
         let key = DocumentKey::Mail {
             mailbox_id,
             id,
             received_at,
         };
-        if is_deleted && !held {
-            final_ops.insert(key, FinalOp::Delete);
-            return Ok(());
-        }
         let visibility = if is_deleted && held {
             SearchVisibility::ComplianceOnly
         } else {
@@ -1093,6 +1134,7 @@ where
             }
         }
 
+        let envelope_header_count = headers.len();
         for arow in att_rows {
             let att_id: i64 = col(&arow, 0)?;
             let blob_sha: String = col(&arow, 1)?;
@@ -1172,7 +1214,7 @@ where
                     headers: if crypto_sealed {
                         Vec::new()
                     } else {
-                        headers.clone()
+                        headers[..envelope_header_count].to_vec()
                     },
                     identifiers: att_identifiers,
                     sort_i64: received_at.as_microsecond(),

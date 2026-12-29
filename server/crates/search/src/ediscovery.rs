@@ -29,7 +29,7 @@ use crate::model::{
     CandidateQuery, DocCorpus, DocumentKey, EngineHealth, NormalizedQuery, ScopeHint, SearchEngine,
     SearchError, SearchTier, SearchVisibility, MAX_CANDIDATE_LIMIT,
 };
-use crate::pipeline::SearchPipelineDb;
+use crate::pipeline::{chat_revision_doc_id, SearchPipelineDb};
 use crate::tantivy_engine::TantivySearchEngine;
 use crate::tier1_pg::escape_like_pattern;
 use jiff::Timestamp;
@@ -84,7 +84,7 @@ pub enum SearchPurgeEvictPayload {
 impl SearchPurgeEvictPayload {
     /// Convert payload into concrete [`DocumentKey`]s for physical eviction & compaction.
     pub fn into_document_keys(self) -> Result<Vec<DocumentKey>, SearchError> {
-        let keys = match self {
+        let mut keys = match self {
             Self::Batch { keys } => keys,
             Self::Single {
                 corpus,
@@ -149,6 +149,24 @@ impl SearchPurgeEvictPayload {
             return Err(SearchError::Internal(
                 "purge requires a positive attachment or version ID".to_owned(),
             ));
+        }
+        // A chat message's edited-away text lives in a separate compliance document.
+        let mut revisions = Vec::new();
+        let mut seen = HashSet::new();
+        for key in &keys {
+            let DocumentKey::Chat { channel_id, id } = *key else {
+                continue;
+            };
+            if id > 0 {
+                revisions.push((channel_id, chat_revision_doc_id(id)));
+            } else {
+                seen.insert((channel_id, id));
+            }
+        }
+        for (channel_id, id) in revisions {
+            if seen.insert((channel_id, id)) {
+                keys.push(DocumentKey::Chat { channel_id, id });
+            }
         }
         Ok(keys)
     }
@@ -1044,6 +1062,50 @@ fn col<T: for<'a> tokio_postgres::types::FromSql<'a>>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chat_purge_includes_revision_once_in_the_same_channel() -> Result<(), SearchError> {
+        let message = DocumentKey::Chat {
+            channel_id: 7,
+            id: 42,
+        };
+        let revision = DocumentKey::Chat {
+            channel_id: 7,
+            id: chat_revision_doc_id(42),
+        };
+        let single = SearchPurgeEvictPayload::Single {
+            corpus: "chat".to_owned(),
+            scope_id: 7,
+            entity_id: 42,
+            sub_id: 0,
+            received_at: None,
+        };
+        assert_eq!(
+            single.into_document_keys()?,
+            [message.clone(), revision.clone()]
+        );
+
+        let scheduled = DocumentKey::Chat {
+            channel_id: 7,
+            id: -9,
+        };
+        let mut keys = vec![
+            message,
+            revision,
+            scheduled,
+            DocumentKey::Chat {
+                channel_id: 8,
+                id: 42,
+            },
+        ];
+        let batch = SearchPurgeEvictPayload::Batch { keys: keys.clone() };
+        keys.push(DocumentKey::Chat {
+            channel_id: 8,
+            id: chat_revision_doc_id(42),
+        });
+        assert_eq!(batch.into_document_keys()?, keys);
+        Ok(())
+    }
 
     #[test]
     fn purge_rejects_missing_or_nonpositive_child_ids_before_eviction() {

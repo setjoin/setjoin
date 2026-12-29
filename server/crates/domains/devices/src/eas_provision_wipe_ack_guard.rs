@@ -374,6 +374,13 @@ impl Guard {
         match self.observe(live) {
             Err(Denial::WipePending)
                 if delivery.is_some() && !matches!(self.wipe, WipePhase::Closed) => {}
+            Err(Denial::WipePending) if matches!(self.wipe, WipePhase::Requested { .. }) => {
+                // A delayed policy exchange still observes the live wipe deadline.
+                if access.authorize(self.binding, request.event).is_ok() {
+                    let _ = self.check_window(live.policy, request.event, now);
+                }
+                return Err(Denial::WipePending);
+            }
             result => result?,
         }
         access.authorize(self.binding, request.event)?;
@@ -1184,6 +1191,44 @@ mod tests {
             g.apply(pending(), owner(), receipt(sent()), 12),
             Err(Denial::Expired)
         );
+    }
+
+    #[test]
+    fn delayed_policy_ack_cannot_hide_a_tighter_wipe_deadline() {
+        let mut g = guard();
+        g.apply(live(), owner(), offer(1), 9).unwrap();
+        deliver(&mut g, sent()).unwrap();
+        let mut shorter = pending();
+        shorter.policy.ack_ttl_secs = 2;
+        assert_eq!(
+            g.apply(shorter, owner(), ack(1, 2), 12),
+            Err(Denial::WipePending)
+        );
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 11),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(
+            g.apply(pending(), owner(), receipt(sent()), 13),
+            Err(Denial::Expired)
+        );
+    }
+
+    #[test]
+    fn foreign_policy_ack_cannot_change_a_wipe_deadline() {
+        let mut g = guard();
+        deliver(&mut g, sent()).unwrap();
+        let mut shorter = pending();
+        shorter.policy.ack_ttl_secs = 2;
+        let foreign = Access {
+            domain_id: Some(2),
+            ..owner()
+        };
+        assert_eq!(
+            g.apply(shorter, foreign, ack(1, 2), 14),
+            Err(Denial::WipePending)
+        );
+        assert_eq!(g.apply(pending(), owner(), receipt(sent()), 13), Ok(()));
     }
 
     #[test]

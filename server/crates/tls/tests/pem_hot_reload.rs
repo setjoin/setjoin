@@ -402,6 +402,33 @@ fn malformed_der_after_a_valid_chain_never_replaces_the_served_chain() {
 }
 
 #[test]
+fn rejects_malformed_or_multiple_keys_after_a_matching_key() {
+    let dir = TempDir::new("key-tail");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let (cert, key, leaf, _) = gen_cert("original", None);
+    let (next_cert, next_key, next_leaf, _) = gen_cert("replacement", None);
+    std::fs::write(&cert_path, cert).unwrap();
+    std::fs::write(&key_path, &key).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+
+    atomic_write(&cert_path, next_cert.as_bytes());
+    let truncated = key.split_once("-----END").unwrap().0;
+    for tail in [truncated, key.as_str()] {
+        let broken = format!("{next_key}\n{tail}");
+        assert!(setjoin_tls::validate_pem_pair(next_cert.as_bytes(), broken.as_bytes()).is_err());
+        atomic_write(&key_path, broken.as_bytes());
+        assert!(ReloadingPem::load(&cert_path, &key_path).is_err());
+        assert_eq!(resolver.served_chain(), vec![leaf.clone()]);
+    }
+    atomic_write(&key_path, next_key.as_bytes());
+    assert_eq!(resolver.served_chain(), vec![next_leaf]);
+    assert_eq!(resolver.reload_attempts(), 3);
+}
+
+#[test]
 fn rejects_oversized_and_mismatched_files_at_startup() {
     let dir = TempDir::new("bounds");
     let cert_path = dir.0.join("cert.pem");
