@@ -50,10 +50,11 @@ function blocked(result: Exclude<MatchResult, LineResult>): ThreeWayMatchResult 
 }
 
 function identifier(value: string): boolean {
-	return typeof value === 'string' &&
-		!/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u2800]/u.test(value) &&
-		!/^[\s\p{Cf}]|[\s\p{Cf}]$/u.test(value) &&
-		/[^\s\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(value);
+	if (typeof value !== 'string' ||
+		/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u2800]/u.test(value) ||
+		/^\p{Cf}|\p{Cf}$/u.test(value)) return false;
+	const visible = value.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '');
+	return visible.length > 0 && visible.trim() === visible;
 }
 
 function calendarDate(value: string): boolean {
