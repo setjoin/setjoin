@@ -352,7 +352,12 @@ impl<'a> Editor<'a> {
         let request = ticket.request;
         let id = request.id.ok_or(Error::Stale)?;
         self.requests.consume(ticket)?;
-        self.requests.scope.write(access)?;
+        if let Err(error) = self.requests.scope.write(access) {
+            if success {
+                self.phase = Phase::Failed;
+            }
+            return Err(error);
+        }
         let row = match request.operation {
             Operation::Save => self.draft,
             Operation::Delete => self.find(id),

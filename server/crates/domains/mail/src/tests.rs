@@ -563,6 +563,44 @@ fn changed_rules_cannot_inherit_or_assert_recovery_evidence() -> Result<(), Erro
 }
 
 #[test]
+fn successful_save_after_revocation_invalidates_the_old_delete_review() -> Result<(), Error> {
+    let original = Row {
+        item: Item::Rule(Rule {
+            flat_lossless: true,
+            conditions: "[]",
+            ..NESTED
+        }),
+        ..RULE
+    };
+    let mut e = loaded(original)?;
+    let review = e.review(AUTH, original.id)?;
+    assert!(review.undoable);
+    e.edit(
+        AUTH,
+        Row {
+            name: "Updated",
+            ..original
+        },
+    )?;
+    let changed = e.draft().ok_or(Error::Invalid)?;
+    let save = e.save(AUTH)?;
+    assert_eq!(e.finish(READ, save, true), Err(Error::Permission));
+    assert_eq!(e.draft(), Some(changed));
+    assert_eq!(e.rows(), &[original]);
+    e.navigate(SCOPE, Destination::Back, Decision::Discard)?;
+    assert_eq!(e.delete(AUTH, &review, false), Err(Error::ReadOnly));
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[changed]))?;
+    assert_eq!(e.delete(AUTH, &review, false), Err(Error::Stale));
+    let current = e.review(AUTH, changed.id)?;
+    assert_eq!(
+        e.delete(AUTH, &current, false),
+        Err(Error::ConfirmationRequired)
+    );
+    Ok(())
+}
+
+#[test]
 fn rule_draft_cannot_reuse_undo_evidence_from_an_intermediate_refresh() -> Result<(), Error> {
     let row = |stop_processing| Row {
         item: Item::Rule(Rule {
