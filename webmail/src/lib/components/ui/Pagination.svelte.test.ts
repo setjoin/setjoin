@@ -35,6 +35,27 @@ describe('Pagination', () => {
 		expect(onPageChange).toHaveBeenLastCalledWith(3);
 	});
 
+	it('uses the same bounded page for the label, disabled controls and navigation after a result change', async () => {
+		const onPageChange = vi.fn();
+		const { rerender } = render(Pagination, { page: 5, pageSize: 50, total: 210, onPageChange });
+		await rerender({ total: 65 });
+		expect(screen.getByText('51–65 of 65')).toBeInTheDocument();
+		const prev = screen.getByLabelText('Previous page');
+		const next = screen.getByLabelText('Next page');
+		expect(next).toBeDisabled();
+		await fireEvent.click(next);
+		expect(onPageChange).not.toHaveBeenCalled();
+		await fireEvent.click(prev);
+		expect(onPageChange).toHaveBeenCalledWith(1);
+		await rerender({ page: 0 });
+		expect(screen.getByText('1–50 of 65')).toBeInTheDocument();
+		expect(prev).toBeDisabled();
+		await fireEvent.click(prev);
+		await fireEvent.click(next);
+		expect(onPageChange).toHaveBeenCalledTimes(2);
+		expect(onPageChange).toHaveBeenLastCalledWith(2);
+	});
+
 	it('emits the numeric page size from the select', async () => {
 		const onPageSizeChange = vi.fn();
 		render(Pagination, { page: 1, pageSize: 50, total: 1283, onPageSizeChange });

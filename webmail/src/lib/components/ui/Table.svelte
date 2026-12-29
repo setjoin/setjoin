@@ -2,6 +2,7 @@
 
 <script lang="ts" generics="T extends Record<string, unknown>">
 	import type { Snippet } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { t, formatNumber } from '$lib/i18n';
 	import Button from './Button.svelte';
 	import Checkbox from './Checkbox.svelte';
@@ -72,7 +73,8 @@
 		scrollLabel?: string;
 	} = $props();
 
-	let internalSelected = $state<Set<string>>(new Set());
+	let internalSelected = $state<Set<string>>(new SvelteSet<string>());
+	let scrollRegion = $state<HTMLDivElement>();
 	let headerSelectWrap = $state<HTMLElement | undefined>(undefined);
 	let lastSelectionTrigger: HTMLInputElement | null = null;
 
@@ -94,7 +96,7 @@
 	const activeSelectedKeys = $derived(selectedKeys ?? internalSelected);
 	const pageKeys = $derived(rows.map((row, idx) => getRowKey(row, idx)));
 	const selectAllState = $derived(
-		selectable
+		selectable && pageKeys.length > 0
 			? allMatchingSelected
 				? 'all'
 				: computeSelectAllState(pageKeys, activeSelectedKeys)
@@ -125,7 +127,7 @@
 	function handleToggleAllPage(e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
 		if (allMatchingSelected) {
-			updateSelection(new Set(), 'page');
+			updateSelection(new SvelteSet<string>(), 'page');
 			return;
 		}
 		const next = togglePageSelection(pageKeys, activeSelectedKeys);
@@ -134,7 +136,7 @@
 
 	function handleToggleRow(key: string, e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
-		const base = allMatchingSelected ? new Set(pageKeys) : activeSelectedKeys;
+		const base = allMatchingSelected ? new SvelteSet(pageKeys) : activeSelectedKeys;
 		const next = toggleRowSelection(base, key);
 		updateSelection(next, 'page');
 	}
@@ -142,12 +144,16 @@
 	function restoreSelectionFocus() {
 		const headerInput = headerSelectWrap?.querySelector<HTMLInputElement>('input[type="checkbox"]');
 		const target =
-			lastSelectionTrigger && lastSelectionTrigger.isConnected ? lastSelectionTrigger : headerInput;
+			lastSelectionTrigger?.isConnected && !lastSelectionTrigger.disabled ? lastSelectionTrigger : headerInput;
+		if (target?.disabled) {
+			scrollRegion?.focus();
+			return;
+		}
 		target?.focus();
 	}
 
 	function clearSelection(options?: { restoreFocus?: boolean }) {
-		updateSelection(new Set(), 'page');
+		updateSelection(new SvelteSet<string>(), 'page');
 		if (options?.restoreFocus) {
 			restoreSelectionFocus();
 		}
@@ -240,6 +246,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
 	class="sj-table-scroll"
+	bind:this={scrollRegion}
 	role="region"
 	tabindex="0"
 	aria-label={scrollLabel ?? t('table.scrollRegion')}
@@ -251,6 +258,7 @@
 					<th class="sj-table__select-col" aria-label={t('table.selectAllPage')}>
 						<div class="sj-table__select-wrap" bind:this={headerSelectWrap}>
 							<Checkbox
+								disabled={pageKeys.length === 0}
 								checked={selectAllState === 'all'}
 								indeterminate={selectAllState === 'some'}
 								ariaLabel={t('table.selectAllPage')}

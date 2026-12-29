@@ -20,6 +20,13 @@ describe('formatRange', () => {
 });
 
 describe('pageCount', () => {
+	it.each([0, -1, NaN, Infinity, 0.5])('keeps invalid counts (%s) out of page and range arithmetic', (count) => {
+		expect(pageCount(10, count)).toBe(1);
+		expect(pageCount(count, 10)).toBe(1);
+		expect(formatRange(1, count, 10)).toBe('0 of 0');
+		expect(formatRange(1, 10, count)).toBe('0 of 0');
+	});
+
 	it('rounds up and never returns less than 1', () => {
 		expect(pageCount(1283, 50)).toBe(26);
 		expect(pageCount(100, 50)).toBe(2);

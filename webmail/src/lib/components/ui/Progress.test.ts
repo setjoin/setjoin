@@ -28,6 +28,24 @@ describe('Progress', () => {
 		expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('0');
 	});
 
+	it.each([0, -1, NaN, Infinity])('keeps a valid empty range for invalid max %s', (max) => {
+		render(Progress, { value: 30, max, label: 'Upload' });
+		const bar = screen.getByRole('progressbar');
+		expect(bar).toHaveAttribute('aria-valuemax', '100');
+		expect(bar).toHaveAttribute('aria-valuenow', '0');
+		expect((bar.firstElementChild as HTMLElement).style.width).toBe('0%');
+	});
+
+	it('clears stale fill and ARIA values when progress becomes non-finite', async () => {
+		const { rerender } = render(Progress, { value: 30, max: 60, label: 'Upload' });
+		const bar = screen.getByRole('progressbar');
+		await rerender({ value: NaN });
+		expect(bar).toHaveAttribute('aria-valuenow', '0');
+		expect((bar.firstElementChild as HTMLElement).style.width).toBe('0%');
+		await rerender({ indeterminate: true });
+		expect(bar).not.toHaveAttribute('aria-valuenow');
+	});
+
 	it('respects a custom max', () => {
 		render(Progress, { value: 30, max: 60, label: 'x' });
 		const bar = screen.getByRole('progressbar');

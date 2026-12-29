@@ -78,6 +78,51 @@ describe('Toast renderer', () => {
 		expect(screen.queryByText('Task deleted')).toBeNull();
 	});
 
+	it.each(['hover', 'focus'])('keeps the remaining time while %s is still active', async (remaining) => {
+		vi.useFakeTimers();
+		render(Toast);
+		showToast('Saved', { durationMs: 1000 });
+		await tick();
+		const toast = screen.getByRole('status');
+		const dismiss = screen.getByRole('button', { name: 'Dismiss' });
+		vi.advanceTimersByTime(400);
+		await fireEvent.mouseEnter(toast);
+		await fireEvent.focusIn(dismiss);
+		if (remaining === 'focus') await fireEvent.mouseLeave(toast);
+		else await fireEvent.focusOut(dismiss);
+		vi.advanceTimersByTime(2000);
+		await tick();
+		expect(toast).toBeInTheDocument();
+		if (remaining === 'focus') await fireEvent.focusOut(dismiss);
+		else await fireEvent.mouseLeave(toast);
+		vi.advanceTimersByTime(599);
+		await tick();
+		expect(toast).toBeInTheDocument();
+		vi.advanceTimersByTime(1);
+		await tick();
+		expect(toast).not.toBeInTheDocument();
+	});
+
+	it('keeps a failed action paused until the pointer leaves', async () => {
+		vi.useFakeTimers();
+		render(Toast);
+		const onAction = vi.fn().mockRejectedValue(new Error('restore failed'));
+		showToast('Archived', { actionLabel: 'Undo', onAction, durationMs: 1000 });
+		await tick();
+		const toast = screen.getByRole('status');
+		await fireEvent.mouseEnter(toast);
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('restore failed');
+		vi.advanceTimersByTime(2000);
+		await tick();
+		expect(screen.getByRole('button', { name: 'Undo' })).toBeEnabled();
+		await fireEvent.mouseLeave(toast);
+		vi.advanceTimersByTime(1000);
+		await tick();
+		expect(toast).not.toBeInTheDocument();
+	});
+
 	it('keeps an async action visible and prevents duplicate activation until it settles', async () => {
 		let resolve!: () => void;
 		const onAction = vi.fn(() => new Promise<void>((done) => { resolve = done; }));

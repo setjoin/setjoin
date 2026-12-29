@@ -62,17 +62,18 @@
 				: Number.POSITIVE_INFINITY
 	);
 
+	const staticOverflow = $derived(overflowItems.filter((item) => item.kind !== 'separator'));
 	const partitioned = $derived(
 		partitionCommandItems(items, effectiveWidth, {
 			gap: 4,
 			overflowButtonWidth: 32,
-			hasStaticOverflow: overflowItems.length > 0,
+			hasStaticOverflow: staticOverflow.length > 0,
 			measuredWidths: measuredSlotWidths
 		})
 	);
 
 	const visibleItems = $derived(partitioned.visible);
-	const allOverflowItems = $derived([...partitioned.overflow, ...overflowItems]);
+	const allOverflowItems = $derived([...partitioned.overflow, ...staticOverflow]);
 	const hasOverflow = $derived(allOverflowItems.length > 0);
 	const firstEndAlignIndex = $derived(visibleItems.findIndex((item) => item.align === 'end'));
 
@@ -115,12 +116,13 @@
 			menuItem: MenuItem;
 			run: () => void;
 		}> = [];
+		// Tuple keys keep top-level and nested actions distinct even if IDs contain delimiters.
 		for (const item of allOverflowItems) {
 			if (item.kind === 'menu' && item.menuItems && item.menuItems.length > 0) {
 				for (const sub of item.menuItems) {
 					entries.push({
 						menuItem: {
-							id: `${item.id}::${sub.id}`,
+							id: JSON.stringify([item.id, sub.id]),
 							label: sub.label,
 							destructive: sub.destructive,
 							disabled: item.disabled || sub.disabled
@@ -131,7 +133,7 @@
 			} else if (item.kind === 'split') {
 				entries.push({
 					menuItem: {
-						id: item.id,
+						id: JSON.stringify([item.id]),
 						label: item.label,
 						destructive: item.destructive,
 						disabled: item.disabled
@@ -141,7 +143,7 @@
 				for (const sub of item.splitItems ?? []) {
 					entries.push({
 						menuItem: {
-							id: `${item.id}::${sub.id}`,
+							id: JSON.stringify([item.id, sub.id]),
 							label: sub.label,
 							destructive: sub.destructive,
 							disabled: item.disabled || sub.disabled
@@ -152,7 +154,7 @@
 			} else {
 				entries.push({
 					menuItem: {
-						id: item.id,
+						id: JSON.stringify([item.id]),
 						label: item.label,
 						destructive: item.destructive,
 						disabled: item.disabled

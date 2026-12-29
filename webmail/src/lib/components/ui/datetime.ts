@@ -1,5 +1,6 @@
 // Date/time helpers for DateTimePicker — plain module so the validation
 // and slot math are unit-testable without the DOM.
+import { SvelteDate } from 'svelte/reactivity';
 
 export interface TimeSlot {
 	value: string;
@@ -32,13 +33,15 @@ export function combineDateTime(dateStr: string, timeStr: string): Date | null {
 	const hour = Number(tm[1]);
 	const minute = Number(tm[2]);
 	if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return null;
-	const d = new Date(year, month - 1, day, hour, minute, 0, 0);
+	const d = new SvelteDate(year, month - 1, day, hour, minute, 0, 0);
 	if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) return null;
+	// A local clock jump can normalize a nonexistent time without changing the day.
+	if (d.getHours() !== hour || d.getMinutes() !== minute) return null;
 	return d;
 }
 
 /** Strictly after `now`. */
-export function isFuture(d: Date, now: Date = new Date()): boolean {
+export function isFuture(d: Date, now: Date = new SvelteDate()): boolean {
 	return d.getTime() > now.getTime();
 }
 

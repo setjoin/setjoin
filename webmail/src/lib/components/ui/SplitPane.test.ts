@@ -49,8 +49,8 @@ describe('SplitPane', () => {
 		expect(paneWrapperA().style.width).toBe('300px'); // round(0.3 * 999)
 	});
 
-	it('falls back to defaultRatio for an invalid persisted value', async () => {
-		localStorage.setItem('test.split', 'garbage');
+	it.each(['garbage', '0.3garbage'])('falls back to defaultRatio for invalid persisted value %s', async (raw) => {
+		localStorage.setItem('test.split', raw);
 		const { container } = render(SplitPane, defaults());
 		await sizeContainer(container, 1000);
 		expect(paneWrapperA().style.width).toBe('500px');

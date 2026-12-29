@@ -51,7 +51,7 @@
 	function focusFallback() {
 		if (focusFallbackEl && focusFallbackEl.isConnected) {
 			focusFallbackEl.focus();
-			return;
+			if (document.activeElement === focusFallbackEl) return;
 		}
 		const triggerBtn = triggerWrapEl?.querySelector<HTMLButtonElement>('button');
 		if (triggerBtn && triggerBtn.isConnected) {
@@ -59,7 +59,7 @@
 			return;
 		}
 		const anyControl = barEl?.querySelector<HTMLElement>(
-			'input, select, button:not([data-filter-clear="true"])',
+			'input:enabled:not([type="hidden"]), select:enabled, button:enabled:not([data-filter-clear="true"])',
 		);
 		if (anyControl && anyControl.isConnected) {
 			anyControl.focus();

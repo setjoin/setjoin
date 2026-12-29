@@ -30,6 +30,18 @@ describe('Checkbox', () => {
 		expect(input.indeterminate).toBe(true);
 	});
 
+	it('keeps the native mixed state in sync through activation until the caller clears it', async () => {
+		const onchange = vi.fn();
+		const { rerender } = render(Checkbox, { indeterminate: true, onchange });
+		const input = screen.getByRole('checkbox') as HTMLInputElement;
+		await fireEvent.click(input);
+		expect(onchange).toHaveBeenCalledTimes(1);
+		expect(input.checked).toBe(true);
+		expect(input.indeterminate).toBe(true);
+		await rerender({ indeterminate: false });
+		expect(input.indeterminate).toBe(false);
+	});
+
 	it('clears the native indeterminate property when the prop turns false', async () => {
 		const { rerender } = render(Checkbox, { props: { indeterminate: true } });
 		await tick();
