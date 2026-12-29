@@ -174,6 +174,24 @@ describe('/drive/conflicts', () => {
 		expect(onResolve).not.toHaveBeenCalled();
 	});
 
+	it('keeps a pending merge when the same member profile is republished', async () => {
+		const { onResolve, subscribe } = mountQueue('ThreeWayMerge');
+		const pending = Promise.withResolvers<void>();
+		onResolve.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Review conflict'));
+		await fireEvent.click(button('Merge changes'));
+		const dialog = screen.getByRole('dialog');
+		stores.user.set({ userId: 1, accountType: 'member' });
+		await tick();
+		expect(subscribe).toHaveBeenCalledOnce();
+		expect(onResolve.mock.calls[0][1].aborted).toBe(false);
+		expect(screen.getByRole('dialog')).toBe(dialog);
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it.each(['logout', 'account', 'generation', 'discovery', 'guest', 'disabled', 'unmount'])(
 		'aborts a pending merge and drops the old snapshot on %s', async event => {
 			const { onResolve, unmount } = mountQueue('ThreeWayMerge');

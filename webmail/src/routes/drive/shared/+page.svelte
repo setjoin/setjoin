@@ -18,9 +18,9 @@
 
 	const text = $derived(copy[$locale]);
 	const feed = getContext<Readable<SharedSnapshot | null> | undefined>(driveSharing);
-	const accountId = $derived($sessionResolved && $user?.accountType === 'member'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? authIdentity($user) : null);
-	const scope = $derived(accountId ? {
+	const accountId = $derived($user?.accountType === 'member' ? authIdentity($user) : null);
+	const allowed = $derived($sessionResolved && !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
+	const scope = $derived(allowed && accountId ? {
 		accountId, authGeneration: $authGeneration,
 		discoveryRevision: $discoveryRevision, login: mailLoginSignal()
 	} : null);
@@ -55,13 +55,14 @@
 		const session = scope;
 		filter = 'shared';
 		ended = false;
-		if (!session || !attemptScope || session.accountId !== attemptScope.accountId
-			|| session.authGeneration !== attemptScope.authGeneration || session.login !== attemptScope.login) {
+		if (attemptScope && (accountId !== attemptScope.accountId || $authGeneration !== attemptScope.authGeneration
+			|| attemptScope.login.aborted || (session && session.login !== attemptScope.login))) {
 			attempts.clear();
+			attemptScope = null;
 		}
-		attemptScope = session;
 		replace(null);
 		if (!session) return;
+		attemptScope = session;
 		const signal = getAbortSignal();
 		const { login } = session;
 		function end() {
