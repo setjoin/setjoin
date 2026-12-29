@@ -35,6 +35,23 @@ impl std::fmt::Display for RetentionError {
 
 impl std::error::Error for RetentionError {}
 
+fn parse_retention_reply(xml: &[u8]) -> Result<ObjectRetentionInfo, RetentionError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct RetentionReply {
+        mode: String,
+        retain_until_date: String,
+    }
+    let parsed: RetentionReply = quick_xml::de::from_reader(xml)
+        .map_err(|e| RetentionError::Invalid(format!("parse GetObjectRetention XML: {e}")))?;
+    let mode = crate::retention::canonical_mode(&parsed.mode)
+        .ok_or_else(|| RetentionError::Invalid("invalid retention mode".into()))?;
+    Ok(ObjectRetentionInfo {
+        mode: mode.to_owned(),
+        retain_until: parsed.retain_until_date,
+    })
+}
+
 /// Single entry returned by `GET /<bucket>?versions&prefix=<key>` (#551).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectVersionEntry {
@@ -738,12 +755,6 @@ impl S3Store {
             command::Command,
             request::{tokio_backend::ReqwestRequest, Request},
         };
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct RetentionReply {
-            mode: String,
-            retain_until_date: String,
-        }
         let mut bucket = self
             .bucket()
             .await
@@ -758,14 +769,7 @@ impl S3Store {
             Ok(resp) => {
                 let status = resp.status_code();
                 if status == 200 {
-                    let parsed: RetentionReply = quick_xml::de::from_reader(resp.as_slice())
-                        .map_err(|e| {
-                            RetentionError::Invalid(format!("parse GetObjectRetention XML: {e}"))
-                        })?;
-                    return Ok(Some(ObjectRetentionInfo {
-                        mode: parsed.mode.to_ascii_lowercase(),
-                        retain_until: parsed.retain_until_date,
-                    }));
+                    return parse_retention_reply(resp.as_slice()).map(Some);
                 }
                 if status == 404 {
                     let body = String::from_utf8_lossy(resp.as_slice());
@@ -1932,12 +1936,6 @@ impl S3Store {
         version_id: Option<&str>,
         timeout: std::time::Duration,
     ) -> Result<Option<ObjectRetentionInfo>, RetentionError> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct RetentionReply {
-            mode: String,
-            retain_until_date: String,
-        }
         let mut query = vec![("retention", "")];
         if let Some(vid) = version_id.filter(|v| !v.is_empty()) {
             query.push(("versionId", vid));
@@ -1946,18 +1944,10 @@ impl S3Store {
             .send_signed_or_unsigned(reqwest::Method::GET, key, &query, &[], timeout)
             .await
             .map_err(|e| RetentionError::Transient(0, e))?;
-        let body_str = String::from_utf8_lossy(&body);
         match status {
-            200 => {
-                let parsed: RetentionReply = quick_xml::de::from_str(&body_str).map_err(|e| {
-                    RetentionError::Invalid(format!("parse GetObjectRetention XML: {e}"))
-                })?;
-                Ok(Some(ObjectRetentionInfo {
-                    mode: parsed.mode.to_ascii_lowercase(),
-                    retain_until: parsed.retain_until_date,
-                }))
-            }
+            200 => parse_retention_reply(&body).map(Some),
             404 => {
+                let body_str = String::from_utf8_lossy(&body);
                 if body_str.contains("NoSuchObjectLockConfiguration")
                     || body_str.contains("InvalidRequest")
                 {
@@ -1966,7 +1956,9 @@ impl S3Store {
                     Err(RetentionError::NotFound)
                 }
             }
-            403 => Err(RetentionError::Forbidden(body_str.into_owned())),
+            403 => Err(RetentionError::Forbidden(
+                String::from_utf8_lossy(&body).into_owned(),
+            )),
             other => Err(RetentionError::Transient(
                 other,
                 format!("GetObjectRetention returned HTTP {other}"),
@@ -4256,7 +4248,9 @@ mod tests {
                                     .body(Full::new(Bytes::new()))
                                     .unwrap()
                             } else if method == hyper::Method::DELETE
-                                && (path.ends_with("/expired-403") || path.ends_with("/active-403"))
+                                && (path.ends_with("/expired-403")
+                                    || path.ends_with("/active-403")
+                                    || path.ends_with("/invalid-mode-403"))
                             {
                                 let xml = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
                                 Response::builder()
@@ -4274,10 +4268,16 @@ mod tests {
                                     .unwrap()
                             } else if method == hyper::Method::GET
                                 && query.contains("retention")
-                                && path.ends_with("/active-403")
+                                && (path.ends_with("/active-403")
+                                    || path.ends_with("/invalid-mode-403"))
                             {
+                                let mode = if path.ends_with("/active-403") {
+                                    "COMPLIANCE"
+                                } else {
+                                    "DISABLED"
+                                };
                                 let xml = format!(
-                                    "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>{future_r}</RetainUntilDate></Retention>"
+                                    "<Retention><Mode>{mode}</Mode><RetainUntilDate>{future_r}</RetainUntilDate></Retention>"
                                 );
                                 Response::builder()
                                     .status(200)
@@ -4330,6 +4330,16 @@ mod tests {
             matches!(expired, DeleteVersionOutcome::Error(_)),
             "expired retention must be treated as transient/IAM Error, got {expired:?}"
         );
+
+        let invalid = store
+            .delete_object_version("invalid-mode-403", Some("v1"), None, timeout)
+            .await
+            .unwrap();
+        assert!(matches!(invalid, DeleteVersionOutcome::Error(_)));
+        assert!(matches!(
+            store.get_object_retention("invalid-mode-403").await,
+            Err(super::RetentionError::Invalid(_))
+        ));
 
         // 3. Unexpired GetObjectRetention on generic 403 returns WormLocked403 with exact retain_until
         let active = store

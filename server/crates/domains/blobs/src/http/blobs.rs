@@ -188,8 +188,14 @@ pub async fn upload_blob_with_config(
 ) -> Response<Body> {
     let worm = match worm_config {
         WormConfig::Off => None,
-        WormConfig::On(worm) => Some(worm),
-        WormConfig::Invalid => return text(&req, scheme, 500, "upload failed\n"),
+        WormConfig::On(mut worm) if worm.days > 0 => {
+            let Some(mode) = retention::canonical_mode(&worm.mode) else {
+                return text(&req, scheme, 500, "upload failed\n");
+            };
+            worm.mode = mode.to_owned();
+            Some(worm)
+        }
+        _ => return text(&req, scheme, 500, "upload failed\n"),
     };
     let Some(operation) = random_bytes_16() else {
         return text(&req, scheme, 500, "upload failed\n");

@@ -12,7 +12,7 @@ use crate::mapi_rop::{
     decode_rgb_in, decode_rgb_out, RopBuffer, RopCode, RopError, RopRequest, RopResponse,
     EMPTY_HANDLE, MAX_HANDLES,
 };
-use crate::mapi_rop_codec::{MAX_PROPERTY_TAGS, MAX_STRING_BYTES};
+use crate::mapi_rop_codec::{MAX_GHOST_SERVERS, MAX_PROPERTY_TAGS, MAX_STRING_BYTES};
 
 /// Local limit including the root of an MS-OXCDATA restriction.
 pub const MAX_RESTRICTION_DEPTH: usize = 32;
@@ -223,6 +223,13 @@ impl<'a> RopChain<'a> {
                 return Err(Error::ResponseMismatch);
             }
             if reply.return_value == 0 {
+                if request.opcode == RopCode::Logon
+                    && live
+                        .as_ref()
+                        .is_some_and(|objects| objects.iter().any(|o| o.logon == request.logon_id))
+                {
+                    return Err(Error::DuplicateLogonId);
+                }
                 // A failed producer cannot supply a later successful input.
                 if matches!(input, Some(Slot::Exact(EMPTY_HANDLE))) {
                     return Err(Error::HandleMismatch);
@@ -233,7 +240,7 @@ impl<'a> RopChain<'a> {
                 {
                     return Err(Error::HandleMismatch);
                 }
-                if reply.opcode == RopCode::OpenFolder && reply.payload.get(1) != Some(&0) {
+                if reply.opcode == RopCode::OpenFolder && open_folder_is_ghosted(reply.payload)? {
                     // IsGhosted indicates a referral, never a local object.
                     if *target != Slot::Exact(EMPTY_HANDLE) {
                         return Err(Error::HandleMismatch);
@@ -286,6 +293,23 @@ impl<'a> RopChain<'a> {
             }
         }
         Ok(output)
+    }
+}
+
+fn open_folder_is_ghosted(payload: &[u8]) -> Result<bool, Error> {
+    // Framing already consumed exactly ServerCount terminated names.
+    match payload {
+        [0..=1, 0] => Ok(false),
+        [0..=1, 1, lo, hi, _, _, names @ ..]
+            if usize::from(u16::from_le_bytes([*lo, *hi])) <= MAX_GHOST_SERVERS
+                && names.is_ascii()
+                && names
+                    .split(|&b| b == 0)
+                    .all(|s| s.len() <= MAX_STRING_BYTES) =>
+        {
+            Ok(true)
+        }
+        _ => Err(Error::Wire(RopError::InvalidPayload)),
     }
 }
 
@@ -508,6 +532,32 @@ mod tests {
         assert!(preflight_rgb_in(&pair(&second), LIMIT).is_ok());
         second[2] = 0;
         rejected(&pair(&second), Error::DuplicateLogonSlot);
+    }
+
+    #[test]
+    fn retained_logon_id_is_available_only_after_release() -> Result<(), Error> {
+        let old = RetainedHandle {
+            handle: 42,
+            logon: 7,
+            root: true,
+        };
+        let new = RetainedHandle { handle: 43, ..old };
+        let mut success = [0; 166];
+        success[0] = 0xfe;
+        success[6] = 1;
+        let output = frame(&success, &[new.handle]);
+        let input = frame(LOGON, &[EMPTY_HANDLE]);
+        let chain = preflight_rgb_in(&input, LIMIT)?;
+        assert_eq!(
+            chain.preflight_retained_rgb_out(&output, &[old], &[old, new]),
+            Err(Error::DuplicateLogonId)
+        );
+        let failure = frame(&[0xfe, 0, 1, 0, 0, 0], &[EMPTY_HANDLE]);
+        chain.preflight_retained_rgb_out(&failure, &[old], &[old])?;
+
+        let released = frame(&[&[1, 7, 0][..], LOGON].concat(), &[old.handle]);
+        preflight_rgb_in(&released, LIMIT)?.preflight_retained_rgb_out(&output, &[old], &[new])?;
+        Ok(())
     }
 
     #[test]

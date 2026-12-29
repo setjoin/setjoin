@@ -234,6 +234,9 @@ pub fn classify(body: &[u8]) -> Result<Operation, Error> {
     if envelope.identity_override {
         return Err(Error::MailboxScope);
     }
+    if envelope.unsupported_mandatory_header {
+        return Err(Error::Soap(SoapError::InvalidEnvelope));
+    }
     Operation::from_element(envelope.local).map_err(Error::Soap)
 }
 
@@ -332,7 +335,10 @@ impl<'body> Dispatch<'body, '_> {
                     includes_last,
                 },
             ) => {
-                if *sync_state == Some(cursor) && (!includes_last || !changes.is_empty()) {
+                if sync_state.is_some_and(|previous| {
+                    cursor < previous
+                        || (cursor == previous && (!includes_last || !changes.is_empty()))
+                }) {
                     return Err(Error::Hierarchy(hierarchy::Error::InvalidPage));
                 }
                 self.hierarchy
@@ -1013,6 +1019,30 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_reads_reject_unknown_mandatory_soap_headers_for_this_recipient() {
+        for op in [GET, SEARCH, SYNC, RESOLVE] {
+            let request = |attrs: &str| {
+                envelope(
+                    &format!("<s:Header><x:Extension xmlns:x='urn:ext' {attrs}/></s:Header>"),
+                    op,
+                )
+            };
+            for attrs in [
+                "s:mustUnderstand='1'",
+                "s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/next'",
+            ] {
+                assert_eq!(
+                    route(&request(attrs)).err(),
+                    Some(Error::Soap(SoapError::InvalidEnvelope))
+                );
+            }
+            assert!(route(&request("s:mustUnderstand='0'")).is_ok());
+            assert!(route(&request("x:actor='metadata'")).is_ok());
+            assert!(route(&request("s:mustUnderstand='1' s:actor='urn:other'")).is_ok());
+        }
+    }
+
+    #[test]
     fn get_item_binds_ordered_results_to_body_ids() {
         let xml = envelope(&format!("<s:Header>{SYNC}</s:Header>"), GET);
         let call = route(&xml).unwrap();
@@ -1211,6 +1241,14 @@ mod tests {
                 cursor: 17,
                 includes_last,
             });
+            assert_eq!(
+                folders.encode_response(Response::SyncFolderHierarchy {
+                    changes: &folder_changes[..count],
+                    cursor: 16,
+                    includes_last,
+                }),
+                Err(Error::Hierarchy(hierarchy::Error::InvalidPage))
+            );
             if count == 0 && includes_last {
                 assert!(item_page.is_ok());
                 assert!(folder_page.is_ok());

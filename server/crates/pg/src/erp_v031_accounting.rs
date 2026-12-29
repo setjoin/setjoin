@@ -334,7 +334,7 @@ impl ToSql for JournalLines<'_> {
 #[cfg(test)]
 #[tokio::test]
 async fn caught_accounting_result_error_rolls_back() {
-    crate::tests::assert_erp_result_rollback(31, async |tx, scope, sql| {
+    crate::tests::assert_erp_result_rollback(31, ("SELECT $1 + $2", 3), async |tx, scope, sql| {
         AccountingTx { tx, scope }.scalar::<i64>(sql, &[]).await
     })
     .await;

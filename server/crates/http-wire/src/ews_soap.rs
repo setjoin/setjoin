@@ -109,6 +109,7 @@ pub fn validate_response(body: &[u8], operation: Operation) -> Result<(), SoapEr
 pub(crate) struct Envelope<'a> {
     pub local: &'a str,
     pub identity_override: bool,
+    pub unsupported_mandatory_header: bool,
     has_response_code: bool,
 }
 
@@ -263,6 +264,7 @@ struct StartTag<'a> {
     empty: bool,
     version: Option<&'a str>,
     valid_oof_header: bool,
+    unsupported_mandatory: bool,
 }
 
 struct Reader<'a> {
@@ -294,6 +296,7 @@ impl<'a> Reader<'a> {
         let mut request_version = None;
         let mut duplicate_version = false;
         let mut valid_oof_headers = true;
+        let mut unsupported_mandatory_header = false;
         let mut impersonation = false;
         let mut operation = None;
         let mut has_response_code = false;
@@ -315,9 +318,11 @@ impl<'a> Reader<'a> {
                     empty,
                     version,
                     valid_oof_header,
+                    unsupported_mandatory,
                 } = self.start_tag()?;
                 if !body && self.stack.len() == 3 {
                     valid_oof_headers &= valid_oof_header;
+                    unsupported_mandatory_header |= unsupported_mandatory;
                 }
                 self.identity_override |= identity_selector(local);
                 match (self.stack.len(), ns, local) {
@@ -363,7 +368,7 @@ impl<'a> Reader<'a> {
                     return Err(SoapError::InvalidXml);
                 }
                 let local = operation.ok_or(SoapError::InvalidEnvelope)?;
-                if !valid_oof_headers
+                if (!valid_oof_headers || unsupported_mandatory_header)
                     && matches!(
                         Operation::from_element(local),
                         Ok(Operation::GetUserOofSettings | Operation::SetUserOofSettings)
@@ -383,6 +388,7 @@ impl<'a> Reader<'a> {
                 return Ok(Envelope {
                     local,
                     identity_override: self.identity_override,
+                    unsupported_mandatory_header,
                     has_response_code,
                 });
             }
@@ -481,15 +487,15 @@ impl<'a> Reader<'a> {
                 _ => {}
             }
         }
-        if mandatory && targeted && (ns, local) != (TYPES, "RequestServerVersion") {
-            valid_oof_header = false;
-        }
         Ok(StartTag {
             ns,
             local,
             empty,
             version,
             valid_oof_header,
+            unsupported_mandatory: mandatory
+                && targeted
+                && (ns, local) != (TYPES, "RequestServerVersion"),
         })
     }
 
