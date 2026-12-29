@@ -45,6 +45,12 @@ DECLARE
   v_sent_bytes    BIGINT;
   v_sent_exists   BOOLEAN := TRUE;
   v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_requires_binarymime boolean := CASE
+    WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb IS NOT DISTINCT FROM
+        jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                           'message_id',p_message_id,'requires_binarymime',true)
+    ELSE false END;
   -- Only worker-generated vacation sends enter the scoped evidence collector.
   -- From remains the verified mailbox address for the message itself.
   v_vacation      boolean := p_user_id IS NULL AND
@@ -330,7 +336,8 @@ BEGIN
                   WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
                   ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
                 END
-              ),
+              ) || CASE WHEN v_smtp THEN jsonb_build_object('requires_binarymime',v_requires_binarymime)
+                        ELSE '{}'::jsonb END,
               v_match.winner_policy_id,
               v_akind,
               v_aref,
@@ -569,14 +576,18 @@ BEGIN
     IF array_length(v_external_rcpts, 1) > 0 THEN
       IF p_send_at IS NULL OR p_send_at <= now() THEN
         INSERT INTO outbound_queue_hot
-          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk,
+           requires_binarymime)
         VALUES
-          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id,
+           v_requires_binarymime);
       ELSE
         INSERT INTO outbound_queue
-          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk,
+           requires_binarymime)
         VALUES
-          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id,
+           v_requires_binarymime);
       END IF;
     END IF;
     -- 9. The Sent copy is provisional until every recipient is handed off.
@@ -779,6 +790,12 @@ DECLARE
   v_stage jsonb;
   v_unprocessed jsonb;
   v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_requires_binarymime boolean := CASE
+    WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb IS NOT DISTINCT FROM
+        jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                           'message_id',p_message_id,'requires_binarymime',true)
+    ELSE false END;
   v_smtp_plan jsonb;
   v_smtp_envelope jsonb;
   v_sender_alias jsonb;
@@ -973,6 +990,9 @@ BEGIN
     END IF;
   END IF;
   IF v_smtp THEN
+    IF v_requires_binarymime AND v_snapshot->>'raw_ref' IS DISTINCT FROM v_original_raw THEN
+      RAISE serialization_failure USING MESSAGE='Prepared SMTP binary object changed';
+    END IF;
     -- Effective recipients on older encrypted holds may lack optional lists.
     v_snapshot := v_snapshot || jsonb_build_object(
       'to_addrs',COALESCE(NULLIF(v_snapshot->'to_addrs','null'::jsonb),'[]'::jsonb),
@@ -1118,7 +1138,8 @@ BEGIN
                   WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
                   ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
                 END
-              ),
+              ) || CASE WHEN v_smtp THEN jsonb_build_object('requires_binarymime',v_requires_binarymime)
+                        ELSE '{}'::jsonb END,
               v_match.winner_policy_id,
               v_akind,
               v_aref,
@@ -1247,12 +1268,14 @@ BEGIN
   END IF;
   IF cardinality(v_external)>0 THEN
     INSERT INTO public.outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at,
-      mailbox_id,message_pk,dedup_key)
+      mailbox_id,message_pk,dedup_key,requires_binarymime)
     VALUES(p_message_id,v_identity->>'envelope_from',v_external,v_snapshot->>'raw_ref',
-      'pending',now(),v_dest,v_id,p_context->>'dedup_key');
+      'pending',now(),v_dest,v_id,p_context->>'dedup_key',v_requires_binarymime);
   END IF;
-  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links)
-    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true
+  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links,
+    requires_binarymime)
+    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true,
+      v_requires_binarymime
       FROM jsonb_array_elements_text(v_snapshot->'forward');
   IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true')) THEN
     IF v_mailbox.litigation_hold THEN

@@ -47,7 +47,7 @@ BEGIN
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'mail.external_send'
-     AND status = v_status AND decided_by_user_id = p_actor;
+     AND status = v_status AND decided_by_user_id = p_actor FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'approval request does not match mail.external_send' USING ERRCODE = 'BZ108';
   END IF;
@@ -62,6 +62,12 @@ BEGIN
     -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
     v_origin := v_p->>'p_webhook_origin';
     IF v_origin='smtp_submission' THEN
+      -- Legacy SMTP holds have no declaration. A corrupt present verdict
+      -- must never silently downgrade an accepted binary object to DATA.
+      IF v_p ? 'requires_binarymime'
+         AND jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean' THEN
+        RAISE EXCEPTION 'Invalid SMTP transfer mode' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+      END IF;
       -- A held submission cannot be reparsed here. Older requests without
       -- the automatic-submission verdict still release but cannot answer.
       IF v_p->'suppress_vacation' IS DISTINCT FROM 'false'::jsonb THEN
@@ -93,6 +99,11 @@ BEGIN
       PERFORM set_config('app.smtp_submission_phase','replay',true);
       v_plan := public.smtp_submission_reserve(v_submitter,v_mailbox_id,v_p->>'p_from_addr',
         v_mode,v_envelope,v_p->>'p_raw_ref');
+      IF v_p->'requires_binarymime'='true'::jsonb THEN
+        PERFORM set_config('app.smtp_submission_transfer',jsonb_build_object(
+          'xid',pg_current_xact_id()::text,'raw_ref',v_p->>'p_raw_ref',
+          'message_id',v_p->>'p_message_id','requires_binarymime',true)::text,true);
+      END IF;
     END IF;
     v_rcpts := COALESCE(NULLIF(v_p->'p_webhook_envelope_rcpts','null'::jsonb),
       COALESCE(v_p->'p_to_addrs','[]'::jsonb)
@@ -163,6 +174,7 @@ BEGIN
     );
     END IF;
     IF v_origin='smtp_submission' THEN
+      PERFORM set_config('app.smtp_submission_transfer','',true);
       IF public.smtp_submission_plan(v_submitter,v_mailbox_id,v_p->>'p_from_addr',v_mode,v_envelope)
          IS DISTINCT FROM v_plan THEN
         RAISE serialization_failure USING MESSAGE='SMTP approval routing changed';

@@ -1,11 +1,11 @@
 -- SMTP DATA confirmations are settled by the cross-tenant worker.
 BEGIN;
-SELECT plan(49);
+SELECT plan(51);
 SELECT mk_account('smtp-settle') AS mailbox \gset
 SELECT mk_account('smtp-other') AS other \gset
-INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, mailbox_id, status)
+INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, mailbox_id, status, requires_binarymime)
 VALUES ('<smtp-settle@test>', 'sender@local.test',
-        ARRAY['one@dest.test','two@dest.test','three@dest.test'], 'raw', :mailbox, 'pending')
+        ARRAY['one@dest.test','two@dest.test','three@dest.test'], 'raw', :mailbox, 'pending', true)
 RETURNING id AS queue_id, xmin::text AS version \gset
 SELECT count(*) AS prior FROM rust_operation_receipts WHERE family='smtp' AND command='outbound' \gset
 
@@ -69,6 +69,8 @@ SET LOCAL synchronous_commit = off;
 SELECT public.smtp_outbound_settle(:queue_id, :mailbox, 0, :'claim',
        ARRAY[false,true,false], 'mx.dest.test', 'retry') AS operation \gset
 SELECT is(current_setting('synchronous_commit'), 'on', 'settlement flushes the narrowed envelope and its receipt');
+SELECT ok((SELECT requires_binarymime FROM outbound_queue WHERE id=:queue_id AND mailbox_id=:mailbox),
+          'a partial retry keeps the declared binary requirement on the remaining recipients');
 SELECT is((SELECT status FROM outbound_queue WHERE id=:queue_id), 'deferred',
           'partial acceptance defers the failed recipients');
 SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE id=:queue_id),
@@ -141,6 +143,8 @@ SET LOCAL ROLE setjoin_worker;
 SELECT public.smtp_outbound_settle(:queue_id, :mailbox, 1, :'retry_claim',
        ARRAY[true,true], 'mx.dest.test', NULL) AS retry_operation \gset
 SELECT isnt(:'retry_operation'::uuid, :'operation'::uuid, 'a later attempt has its own opaque operation');
+SELECT ok((SELECT requires_binarymime FROM outbound_queue WHERE id=:queue_id AND mailbox_id=:mailbox),
+          'failed settlement, stale replay and the final successful attempt preserve the transfer mode');
 SELECT is((SELECT status FROM outbound_queue WHERE id=:queue_id), 'delivered',
           'all remaining recipients are delivered');
 SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),

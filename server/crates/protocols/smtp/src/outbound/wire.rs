@@ -129,8 +129,8 @@ impl Transfer {
             eight_bit: false,
             smtp_utf8: !from.is_ascii() || !to.is_ascii(),
         };
-        // The queue supplies signed bytes without a BODY parameter. DATA framing
-        // canonicalizes LF and terminates the final line. Bare CR needs BDAT.
+        // Infer requirements even for rows without an explicit BODY declaration.
+        // DATA canonicalizes LF and terminates the final line. Bare CR needs BDAT.
         let mut boundaries: Vec<Vec<u8>> = Vec::new();
         let mut header_start = Some(0);
         let mut offset = 0;
@@ -467,7 +467,7 @@ impl Session {
     }
     #[cfg(test)]
     async fn send(&mut self, from: &str, to: &str, raw: &[u8]) -> Result<Reply, Failure> {
-        let body = self.envelope(from, to, raw).await?;
+        let body = self.envelope(from, to, raw, false).await?;
         self.transfer(body).await
     }
 
@@ -478,6 +478,7 @@ impl Session {
         from: &str,
         to: &str,
         raw: &'a [u8],
+        requires_binarymime: bool,
     ) -> Result<Body<'a>, Failure> {
         for address in [from, to] {
             if let Some(byte) = address.bytes().find(|c| *c < 0x20 || *c == 0x7f) {
@@ -487,7 +488,9 @@ impl Session {
                 .into());
             }
         }
-        let transfer = Transfer::required(from, to, raw).map_err(str::to_owned)?;
+        let mut transfer = Transfer::required(from, to, raw).map_err(str::to_owned)?;
+        // RFC 3030 section 3. Even printable octets can require exact framing.
+        transfer.binary |= requires_binarymime;
         let mut mail = format!("MAIL FROM:<{from}>");
         if transfer.smtp_utf8 {
             if !self.extensions.smtp_utf8 {
@@ -827,6 +830,57 @@ mod tests {
             assert!(matches!(result, Err(e) if e.code == 0 && e.error.contains("BINARYMIME")));
             assert_eq!(sent(session, peer).await, b"EHLO mail.test\r\n");
         }
+    }
+
+    #[tokio::test]
+    async fn declared_binary_survives_preparation_and_requires_both_current_extensions() {
+        let raw = b"X-Prepared: yes\r\nContent-Type: application/octet-stream\r\n\r\nleft\nright";
+        let extensions = "250-mx\r\n250-CHUNKING\r\n250 BINARYMIME\r\n";
+        for capability in ["CHUNKING", "BINARYMIME", "8BITMIME"] {
+            let replies = format!("{extensions}250-mx\r\n250 {capability}\r\n");
+            let (mut session, peer) = scripted(replies.as_bytes()).await;
+            session.ehlo("mail.test").await.unwrap();
+            // As after STARTTLS, the fresh EHLO replaces all earlier capabilities.
+            session.ehlo("mail.test").await.unwrap();
+            let result = session.envelope("", "b@mx.test", raw, true).await;
+            assert!(matches!(result, Err(e) if e.code == 0 && e.error.contains("BINARYMIME")));
+            assert_eq!(
+                sent(session, peer).await,
+                b"EHLO mail.test\r\nEHLO mail.test\r\n"
+            );
+        }
+
+        // The identical object can travel under a different MAIL declaration.
+        let replies = format!(
+            "{extensions}250 ok\r\n250 ok\r\n250 accepted\r\n\
+             250 reset\r\n250 ok\r\n250 ok\r\n354 go\r\n250 accepted\r\n"
+        );
+        let (mut session, peer) = scripted(replies.as_bytes()).await;
+        session.ehlo("mail.test").await.unwrap();
+        let body = session
+            .envelope("", "b@mx.test", raw, true)
+            .await
+            .map_err(|e| e.error)
+            .unwrap();
+        session.transfer(body).await.map_err(|e| e.error).unwrap();
+        session.command("RSET").await.unwrap();
+        session
+            .send("", "b@mx.test", raw)
+            .await
+            .map_err(|e| e.error)
+            .unwrap();
+        let mut expected = format!(
+            "EHLO mail.test\r\nMAIL FROM:<> BODY=BINARYMIME\r\n\
+             RCPT TO:<b@mx.test>\r\nBDAT {} LAST\r\n",
+            raw.len()
+        )
+        .into_bytes();
+        expected.extend_from_slice(raw);
+        expected.extend_from_slice(
+            b"RSET\r\nMAIL FROM:<>\r\nRCPT TO:<b@mx.test>\r\nDATA\r\n\
+              X-Prepared: yes\r\nContent-Type: application/octet-stream\r\n\r\nleft\r\nright\r\n.\r\n",
+        );
+        assert_eq!(sent(session, peer).await, expected);
     }
 
     #[tokio::test]

@@ -107,7 +107,7 @@ impl<'a> Lease<'a> {
     ) -> Result<Reply, Failure> {
         let item = self.item;
         let body = self
-            .io(session.envelope(&item.from, to, raw))
+            .io(session.envelope(&item.from, to, raw, item.requires_binarymime))
             .await?
             .map_err(|mut e| {
                 e.tls = session.tls;

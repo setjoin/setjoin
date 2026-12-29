@@ -28,6 +28,7 @@ CREATE OR REPLACE FUNCTION smtp_submission_send(
 SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
 DECLARE
   v_plan jsonb;
+  v_transfer jsonb;
   v_message_id bigint;
   v_to jsonb;
   v_cc jsonb;
@@ -42,6 +43,10 @@ BEGIN
   -- NULL retains the short overload's existing owner/delegation selection.
   v_plan := public.smtp_submission_reserve(
     p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts,p_raw_ref);
+  v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+  IF v_transfer IS NOT NULL AND v_transfer->>'message_id' IS DISTINCT FROM p_message_id THEN
+    RAISE serialization_failure USING MESSAGE='SMTP transfer Message-ID changed';
+  END IF;
 
   -- Only RCPT TO authorizes delivery. Keep the first local spelling and
   -- use headers for display names and visibility, preferring To over Cc.
@@ -71,6 +76,7 @@ BEGIN
     p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references_hdr,
     p_body_text,p_body_html,p_size_bytes,p_has_attachments,p_send_at);
+  PERFORM set_config('app.smtp_submission_transfer','',true);
 
   IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_from_addr,NULL,p_envelope_rcpts)
      IS DISTINCT FROM v_plan THEN

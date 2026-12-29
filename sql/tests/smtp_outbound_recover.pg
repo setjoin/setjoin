@@ -3,9 +3,9 @@ BEGIN;
 SELECT plan(51);
 SELECT mk_account('smtp-recover') AS mailbox \gset
 SELECT mk_account('smtp-recover-other') AS other \gset
-INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id,queued_at)
+INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id,queued_at,requires_binarymime)
 VALUES ('<smtp-lease@test>','sender@local.test',ARRAY['a@dest.test','b@dest.test','b@dest.test'],
-        E'body\r\n',:mailbox,now()-interval '1 day')
+        E'body\r\n',:mailbox,now()-interval '1 day',true)
 RETURNING id AS q \gset
 SELECT drain_outbound_hot() AS drained \gset
 SELECT xmin::text AS selected FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox \gset
@@ -48,9 +48,9 @@ SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'claim','begin',1,NULL),
 SELECT ok(smtp_outbound_progress(:q,:mailbox,0,:'claim','unsent',1,NULL),
           'shutdown before the first write can withdraw that marker');
 SELECT is(smtp_outbound_recover(:q,:mailbox,0,:'claim'),1,'owner releases a pre-transfer cancellation');
-SELECT ok((SELECT status='pending' AND attempt_count=0 AND next_attempt_at<=now()
+SELECT ok((SELECT status='pending' AND attempt_count=0 AND next_attempt_at<=now() AND requires_binarymime
              FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox),
-          'releasing before transfer does not consume a retry');
+          'early release preserves the binary declaration without consuming a retry');
 SELECT xmin::text AS selected FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox \gset
 SELECT claim AS next_claim FROM smtp_outbound_claim(:q,:mailbox,0,:'selected') \gset
 SELECT isnt(:'claim'::text,:'next_claim'::text,'same-attempt reacquisition rotates the claim token');
@@ -85,7 +85,7 @@ SELECT count(*) AS receipts FROM rust_operation_receipts WHERE family='smtp' AND
 SET LOCAL synchronous_commit = off;
 SELECT is(smtp_outbound_recover(NULL,NULL,NULL,NULL),1,'the periodic sweep consumes the expired claim');
 SELECT is(current_setting('synchronous_commit'), 'on', 'recovery forces a durable settlement');
-SELECT ok((SELECT status='uncertain' AND attempt_count=1 AND delivered_at IS NULL
+SELECT ok((SELECT status='uncertain' AND attempt_count=1 AND delivered_at IS NULL AND requires_binarymime
             AND rcpt_addrs=ARRAY['a@dest.test','b@dest.test']
             AND last_error='SMTP delivery uncertain at remaining recipient 2. Manual reconciliation required.'
             FROM outbound_queue WHERE id=:q AND mailbox_id=:mailbox),

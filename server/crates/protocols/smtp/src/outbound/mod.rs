@@ -66,6 +66,7 @@ impl Statements {
 struct Item {
     version: String,
     forward_unwrap: bool,
+    requires_binarymime: bool,
     id: i64,
     from: String,
     recipients: Vec<String>,
@@ -79,6 +80,7 @@ impl Item {
         Some(Self {
             version: row.try_get(1).ok()?,
             forward_unwrap: row.try_get(8).ok()?,
+            requires_binarymime: row.try_get(9).ok()?,
             id: row.try_get(0).ok()?,
             from: row.try_get(2).ok()?,
             recipients: row.try_get(3).ok()?,
@@ -441,7 +443,7 @@ impl OutboundWorker {
         }
         let rows = crate::worker_query(
             &self.db,
-            "SELECT q.id,q.xmin::text,q.from_addr,q.rcpt_addrs,q.attempt_count,q.mailbox_id,q.message_pk,m.received_at::text,q.forward_unwrap_links FROM outbound_queue q LEFT JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id WHERE q.status IN ('pending','deferred') AND q.next_attempt_at<=now() ORDER BY q.queued_at ASC LIMIT 10",
+            "SELECT q.id,q.xmin::text,q.from_addr,q.rcpt_addrs,q.attempt_count,q.mailbox_id,q.message_pk,m.received_at::text,q.forward_unwrap_links,q.requires_binarymime FROM outbound_queue q LEFT JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id WHERE q.status IN ('pending','deferred') AND q.next_attempt_at<=now() ORDER BY q.queued_at ASC LIMIT 10",
             &[],
         )
         .await?;

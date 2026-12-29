@@ -100,7 +100,8 @@ impl Session<'_> {
     }
 
     async fn submit(&mut self, name: &str, from: &str, to: &[&str], expected: (u16, &str)) {
-        self.submit_from(name, from, from, to, expected).await;
+        self.submit_from(name, from, from, to, expected, false)
+            .await;
     }
 
     async fn submit_from(
@@ -110,6 +111,7 @@ impl Session<'_> {
         header_from: &str,
         to: &[&str],
         expected: (u16, &str),
+        binary: bool,
     ) {
         let puts = self.storage.puts.load(Ordering::SeqCst);
         let heads = self.storage.heads.load(Ordering::SeqCst);
@@ -119,8 +121,9 @@ impl Session<'_> {
         } else {
             None
         };
+        let option = if binary { " BODY=BINARYMIME" } else { "" };
         self.peer
-            .send(format!("MAIL FROM:<{from}>\r\n").as_bytes())
+            .send(format!("MAIL FROM:<{from}>{option}\r\n").as_bytes())
             .await;
         self.peer.reply(250, "OK").await;
         for addr in to {
@@ -129,17 +132,23 @@ impl Session<'_> {
                 .await;
             self.peer.reply(250, "OK").await;
         }
-        self.peer.send(b"DATA\r\n").await;
-        self.peer
-            .reply(354, "Start mail input; end with <CRLF>.<CRLF>")
-            .await;
         // Only the first recipient is visible. The forged header confers no authority.
         let data = format!(
             "From: <{header_from}>\r\nTo: <{}>\r\nBcc: forged@outside.example\r\n\
-             Subject: {name}\r\nMessage-Id: <{name}@smtp5.test>\r\n\r\nbody\r\n.\r\n",
+             Subject: {name}\r\nMessage-Id: <{name}@smtp5.test>\r\n\r\nbody\r\n",
             to[0]
         );
-        self.peer.send(data.as_bytes()).await;
+        if binary {
+            self.peer
+                .send(format!("BDAT {} LAST\r\n{data}", data.len()).as_bytes())
+                .await;
+        } else {
+            self.peer.send(b"DATA\r\n").await;
+            self.peer
+                .reply(354, "Start mail input; end with <CRLF>.<CRLF>")
+                .await;
+            self.peer.send(format!("{data}.\r\n").as_bytes()).await;
+        }
         self.peer.reply(expected.0, expected.1).await;
         assert_eq!(
             self.storage.puts.load(Ordering::SeqCst),
@@ -278,6 +287,7 @@ async fn clean_backend(pool: &WorkerPool) -> i32 {
         .query(
             "SELECT pg_backend_pid(),current_user='setjoin_worker'
            AND NULLIF(current_setting('app.smtp_submission_verified',true),'') IS NULL
+           AND NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NULL
            AND NULLIF(current_setting('app.smtp_submission_reservation',true),'') IS NULL
            AND NULLIF(current_setting('app.smtp_submission_creates',true),'') IS NULL",
             &[],
@@ -536,10 +546,24 @@ async fn retry(session: &mut Session<'_>) {
         ("changed-always", DEFER, 2),
         ("locked", DEFER, 1),
     ] {
-        session.submit(name, ALICE, &[BOB, REMOTE], reply).await;
+        let binary = name.starts_with("deadlock-");
+        session
+            .submit_from(name, ALICE, ALICE, &[BOB, REMOTE], reply, binary)
+            .await;
         attempts(session.db, n).await;
         if reply == OK {
             copies(session.db, name, &[A, B]).await;
+            let row = session
+                .db
+                .query_one(
+                    "SELECT q.requires_binarymime FROM outbound_queue_hot q
+                     JOIN messages m ON m.mailbox_id=q.mailbox_id AND m.id=q.message_pk
+                     WHERE q.mailbox_id=9501021 AND m.subject=$1",
+                    &[&name],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, bool>(0), binary);
         }
     }
     session
@@ -984,7 +1008,14 @@ async fn sender_copy(session: &mut Session<'_>, pool: &WorkerPool) {
     // The receipt belongs to DATA, even when a later transaction releases it.
     enable_review(session.db).await;
     session
-        .submit_from("archive-behalf", "alias@smtp5.test", BOB, &[GUEST], OK)
+        .submit_from(
+            "archive-behalf",
+            "alias@smtp5.test",
+            BOB,
+            &[GUEST],
+            OK,
+            false,
+        )
         .await;
     copies(session.db, "archive-behalf", &[]).await;
     let held = session.db.query_one(

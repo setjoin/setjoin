@@ -7,6 +7,7 @@ CREATE OR REPLACE FUNCTION public.smtp_submit_resolved(
 SET search_path = pg_catalog, public, pg_temp SET app.smtp_submission_phase = 'dispatch' AS $$
 DECLARE
   v_plan jsonb;
+  v_transfer jsonb;
   v_identity jsonb;
   v_sent bigint;
   v_to jsonb;
@@ -15,6 +16,10 @@ DECLARE
 BEGIN
   v_plan := public.smtp_submission_reserve(
     p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope,p_raw_ref);
+  v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+  IF v_transfer IS NOT NULL AND v_transfer->>'message_id' IS DISTINCT FROM p_message_id THEN
+    RAISE serialization_failure USING MESSAGE='SMTP transfer Message-ID changed';
+  END IF;
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,true);
   IF p_mode IS NULL OR p_mode NOT IN ('send_as','send_on_behalf')
       OR lower(v_identity->>'wire_from') IS DISTINCT FROM lower(p_header_from)
@@ -49,6 +54,7 @@ BEGIN
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references,p_body_text,p_body_html,
     p_size,p_has_attachments,NULL,false,false,NULL,NULL,p_mode,jsonb_build_object('authority',v_identity,
       'prepared_wire',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex')));
+  PERFORM set_config('app.smtp_submission_transfer','',true);
   IF public.smtp_submission_plan(p_user_id,p_mailbox_id,p_selector,p_mode,p_envelope)
      IS DISTINCT FROM v_plan THEN
     RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';

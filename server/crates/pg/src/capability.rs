@@ -2154,6 +2154,67 @@ impl WorkerTx {
         Ok(())
     }
 
+    /// Bind the MAIL transfer requirement to one reserved submission. The raw
+    /// reference identifies the prepared object, not the transfer mode.
+    pub async fn set_smtp_submission_transfer(
+        &mut self,
+        raw_ref: &str,
+        message_id: &str,
+        requires_binarymime: bool,
+    ) -> Result<(), StatementFailure> {
+        if self.read_only {
+            return Err(StatementFailure::refused(
+                "worker read-only transaction refuses set_smtp_submission_transfer",
+            ));
+        }
+        let invalid = || StatementFailure::refused("fresh SMTP transfer reservation required");
+        if raw_ref.is_empty() || message_id.is_empty() {
+            return Err(invalid());
+        }
+        let stream = self
+            .lease
+            .client()
+            .query_typed_raw(
+                "SELECT pg_catalog.set_config('app.smtp_submission_transfer',
+                     pg_catalog.jsonb_build_object(
+                       'xid',pg_catalog.pg_current_xact_id_if_assigned()::text,
+                       'authority',plan->'authority','envelope',plan->'envelope',
+                       'raw_ref',$1,'message_id',$2,'requires_binarymime',$3)::text,true) IS NOT NULL
+                 FROM (SELECT NULLIF(pg_catalog.current_setting(
+                     'app.smtp_submission_reservation',true),'')::jsonb AS plan) reserved
+                 WHERE plan IS NOT NULL
+                   AND pg_catalog.current_setting('app.smtp_submission_xid',true) =
+                       pg_catalog.pg_current_xact_id_if_assigned()::text
+                   AND pg_catalog.current_setting('app.smtp_submission_raw_key',true) =
+                       public.blob_gc_lock_key($1)::text
+                   AND NULLIF(pg_catalog.current_setting('app.smtp_submission_phase',true),'') IS NULL
+                   AND NULLIF(pg_catalog.current_setting('app.smtp_submission_transfer',true),'') IS NULL",
+                [
+                    (&raw_ref as &(dyn ToSql + Sync), Type::TEXT),
+                    (&message_id as &(dyn ToSql + Sync), Type::TEXT),
+                    (&requires_binarymime as &(dyn ToSql + Sync), Type::BOOL),
+                ],
+            )
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?;
+        futures_util::pin_mut!(stream);
+        let mut staged = false;
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?
+        {
+            if staged || row.try_get::<_, bool>(0).ok() != Some(true) {
+                return Err(invalid());
+            }
+            staged = true;
+        }
+        if !staged {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Pass only the restored, locked SMTP cutover versions to one dispatch.
     /// The reducer rechecks the full set of latest heads before consuming it.
     pub async fn set_smtp_submission_verified(

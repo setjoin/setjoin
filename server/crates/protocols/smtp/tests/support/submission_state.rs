@@ -188,10 +188,15 @@ impl Expected {
             _ => BOB,
         };
         let message_id = format!("<{id}@smtp5.test>");
-        let mut raw = data
-            .strip_suffix(".\r\n")
-            .unwrap()
-            .replace("\r\n..", "\r\n.");
+        let mut raw = if let Some(chunk) = data.strip_prefix("BDAT ") {
+            let (header, bytes) = chunk.split_once("\r\n").unwrap();
+            assert_eq!(header, format!("{} LAST", bytes.len()));
+            bytes.to_owned()
+        } else {
+            data.strip_suffix(".\r\n")
+                .unwrap()
+                .replace("\r\n..", "\r\n.")
+        };
         if alias {
             raw.insert_str(0, "Sender: <alice@smtp5.test>\r\n");
             // Submission strips top-level Bcc: headers before hashing/storing.

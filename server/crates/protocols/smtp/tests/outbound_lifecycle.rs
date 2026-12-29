@@ -284,22 +284,31 @@ async fn command(io: &mut BufReader<TcpStream>, prefix: &str, reply: &[u8]) -> S
     line
 }
 
-async fn interrupted_body(binary: bool, cancel: bool) {
+#[derive(Clone, Copy)]
+enum Transfer {
+    Data,
+    MimeBinary,
+    DeclaredBinary,
+}
+
+async fn interrupted_body(transfer: Transfer, cancel: bool) {
     let db = setjoin_conformance::harness::Db::for_case("smtp-uncertain").expect("test database");
     let owner = db.connect().await.unwrap();
     let cleanup = include_str!("../oracle/outbound-cleanup.sql");
     owner.batch_execute(cleanup).await.unwrap();
-    let raw = if binary {
-        "Content-Transfer-Encoding: binary\r\n\r\nbytes\r\n"
-    } else {
-        "Subject: test\r\n\r\nbody\r\n"
+    let raw = match transfer {
+        Transfer::Data => "Subject: test\r\n\r\nbody\r\n",
+        Transfer::MimeBinary => "Content-Transfer-Encoding: binary\r\n\r\nbytes\r\n",
+        Transfer::DeclaredBinary => "Content-Type: application/octet-stream\r\n\r\nleft\nright",
     };
+    let binary = !matches!(transfer, Transfer::Data);
+    let declared = matches!(transfer, Transfer::DeclaredBinary);
     owner
         .execute(
-            "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count)
+            "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,requires_binarymime)
          VALUES (9350011,'<unknown@smtp3.test>','sender@local.test',
-            ARRAY['same@dest.test','same@dest.test','later@dest.test'],$1,19)",
-            &[&raw],
+            ARRAY['same@dest.test','same@dest.test','later@dest.test'],$1,19,$2)",
+            &[&raw, &declared],
         )
         .await
         .unwrap();
@@ -389,7 +398,7 @@ async fn interrupted_body(binary: bool, cancel: bool) {
     let row = owner
         .query_one(
             "SELECT q.status,q.attempt_count,q.rcpt_addrs,q.last_error,
-            NOT EXISTS(SELECT FROM smtp_outbound_claims c WHERE c.queue_id=q.id)
+            NOT EXISTS(SELECT FROM smtp_outbound_claims c WHERE c.queue_id=q.id),q.requires_binarymime
          FROM outbound_queue q WHERE q.id=9350011",
             &[],
         )
@@ -406,6 +415,7 @@ async fn interrupted_body(binary: bool, cancel: bool) {
         "SMTP delivery uncertain at remaining recipient 1. Manual reconciliation required."
     );
     assert!(row.get::<_, bool>(4));
+    assert_eq!(row.get::<_, bool>(5), declared);
     let trace=owner.query_one(
         "SELECT event,rcpt_addr,details::text FROM message_trace WHERE message_id='<unknown@smtp3.test>'",&[],
     ).await.unwrap();
@@ -422,8 +432,12 @@ async fn interrupted_body(binary: bool, cancel: bool) {
 #[tokio::test]
 async fn lost_data_and_bdat_replies_block_pooled_and_alternate_mx_retries() {
     let _serial = SERIAL.lock().await;
-    for binary in [false, true] {
-        tokio::time::timeout(Duration::from_secs(12), interrupted_body(binary, false))
+    for transfer in [
+        Transfer::Data,
+        Transfer::MimeBinary,
+        Transfer::DeclaredBinary,
+    ] {
+        tokio::time::timeout(Duration::from_secs(12), interrupted_body(transfer, false))
             .await
             .unwrap();
     }
@@ -432,7 +446,10 @@ async fn lost_data_and_bdat_replies_block_pooled_and_alternate_mx_retries() {
 #[tokio::test]
 async fn cancellation_during_final_ack_preserves_the_accepted_subset() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(20), interrupted_body(false, true))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        interrupted_body(Transfer::Data, true),
+    )
+    .await
+    .unwrap();
 }

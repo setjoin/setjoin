@@ -15,6 +15,7 @@ DECLARE
   v_params    JSONB := p_action->'params';
   v_folder_id      BIGINT;
   v_forward_to     TEXT;
+  v_smtp_transfer  JSONB;
   v_was_primary    BOOLEAN;
   v_location_count BIGINT;
   v_muted_tag_id   BIGINT;
@@ -196,6 +197,18 @@ BEGIN
         RAISE invalid_parameter_value USING MESSAGE = 'invalid forwarding recipient';
       END IF;
 
+      -- Rules run before the surviving-copy list is recorded. Only a new
+      -- matching object in this dispatch can inherit the transfer requirement.
+      IF current_setting('app.smtp_submission_phase',true) IN ('dispatch','replay')
+         AND NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL
+         AND p_received_at=transaction_timestamp() AND public.rls_caller_is_privileged() THEN
+        v_smtp_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+        IF v_smtp_transfer IS NOT NULL THEN
+          PERFORM public.smtp_submission_assert_target(m.domain_id,m.id)
+            FROM public.mailboxes m WHERE m.id=p_mailbox_id;
+        END IF;
+      END IF;
+
       -- Queue a copy for forwarding via the outbound SMTP pipeline.
       -- LINK-PROTECT rail (security correctness): the stored raw_ref body of an
       -- inbound message has had external URLs rewritten to the RECIPIENT's
@@ -204,7 +217,8 @@ BEGIN
       -- HMAC token. forward_unwrap_links=TRUE makes SMTP egress un-rewrite those
       -- tokens back to the original URLs before signing/transmission, so the
       -- forwarded copy never re-emits the recipient's protected redirects.
-      INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links)
+      INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links,
+                                  requires_binarymime)
       SELECT message_id,
              'noreply-forward@' || COALESCE(
                (SELECT name FROM domains WHERE is_primary = TRUE LIMIT 1),
@@ -214,7 +228,11 @@ BEGIN
              ARRAY[v_forward_to],
              raw_ref,
              'pending',
-             TRUE
+             TRUE,
+             CASE WHEN v_smtp_transfer IS NULL THEN false ELSE
+               v_smtp_transfer = jsonb_build_object(
+                 'xid',pg_current_xact_id_if_assigned()::text,'raw_ref',raw_ref,
+                 'message_id',message_id,'requires_binarymime',true) END
       FROM messages
       WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
         AND raw_ref ~ '[^[:space:]]';

@@ -253,6 +253,8 @@ DECLARE
   v_versions jsonb;
   v_lock_ms integer;
   v_verified text := NULLIF(current_setting('app.smtp_submission_verified',true),'');
+  v_staged text := NULLIF(current_setting('app.smtp_submission_transfer',true),'');
+  v_transfer jsonb;
   v_try boolean := v_phase IS NOT DISTINCT FROM 'replay' OR v_prior IS NOT NULL OR
     COALESCE(current_setting('app.smtp_submission_xid',true)=pg_current_xact_id_if_assigned()::text,false);
 BEGIN
@@ -269,6 +271,24 @@ BEGIN
        current_setting('app.smtp_submission_xid',true) IS DISTINCT FROM pg_current_xact_id_if_assigned()::text OR
        current_setting('app.smtp_submission_raw_key',true) IS DISTINCT FROM public.blob_gc_lock_key(p_raw_ref)::text) THEN
     RAISE serialization_failure USING MESSAGE='SMTP submission reservation changed';
+  END IF;
+  -- Only a second entry through a worker wrapper can consume a staged
+  -- transfer. Bind the exact post-rewrite object as well as the lock key.
+  -- The wrapper checks the Message-ID before either send overload runs.
+  IF v_staged IS NOT NULL THEN
+    IF v_prior IS NULL OR v_phase IS DISTINCT FROM 'dispatch'
+       OR NOT pg_input_is_valid(v_staged,'jsonb') THEN
+      RAISE serialization_failure USING MESSAGE='Unexpected SMTP transfer metadata';
+    END IF;
+    v_transfer := v_staged::jsonb;
+    IF jsonb_typeof(v_transfer->'requires_binarymime') IS DISTINCT FROM 'boolean'
+       OR NULLIF(v_transfer->>'message_id','') IS NULL
+       OR v_transfer IS DISTINCT FROM jsonb_build_object(
+         'xid',pg_current_xact_id()::text,'authority',v_plan->'authority','envelope',p_envelope,
+         'raw_ref',p_raw_ref,'message_id',v_transfer->>'message_id',
+         'requires_binarymime',v_transfer->'requires_binarymime') THEN
+      RAISE serialization_failure USING MESSAGE='SMTP transfer metadata changed';
+    END IF;
   END IF;
   SELECT array_agg((t->>'mailbox_id')::bigint ORDER BY (t->>'mailbox_id')::bigint)
     INTO v_ids FROM jsonb_array_elements(v_plan->'targets') t;
@@ -440,6 +460,12 @@ BEGIN
   END IF;
   IF v_lock_ms=0 OR v_lock_ms>3000 THEN
     PERFORM set_config('lock_timeout',v_lock_ms::text,true);
+  END IF;
+  IF v_transfer IS NOT NULL THEN
+    -- An active transfer lacks the two reservation fields and can never
+    -- serve as the staged input to another dispatch, even in the same XID.
+    PERFORM set_config('app.smtp_submission_transfer',
+      (v_transfer - 'authority' - 'envelope')::text,true);
   END IF;
   PERFORM set_config('app.smtp_submission_verified','',true);
   PERFORM set_config('app.smtp_submission_xid',pg_current_xact_id()::text,true);

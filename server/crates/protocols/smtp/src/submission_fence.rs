@@ -230,6 +230,7 @@ impl Reservation {
             .query(
                 "SELECT pg_catalog.current_setting('app.smtp_submission_creates',true)
                  WHERE NULLIF(pg_catalog.current_setting('app.smtp_submission_verified',true),'') IS NULL
+                   AND NULLIF(pg_catalog.current_setting('app.smtp_submission_transfer',true),'') IS NULL
                    AND NULLIF(pg_catalog.current_setting('app.smtp_submission_reservation',true),'') IS NULL",
                 &[],
             )

@@ -499,8 +499,26 @@ async fn identical_submission_data_gets_a_distinct_receipt_each_time() {
 
 #[tokio::test]
 async fn lost_submission_commit_never_acknowledges_or_resubmits() {
-    for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
-        let mut case = scripts()["send-local"].clone();
+    for (cut, binary) in [
+        (CommitCut::BeforeCommit, false),
+        (CommitCut::AfterCommit, false),
+        (CommitCut::BeforeCommit, true),
+        (CommitCut::AfterCommit, true),
+    ] {
+        let (mut case, commands) = if binary {
+            let mut case = scripts()["send-external-sender-header"].clone();
+            case.steps[5].send = "MAIL FROM:<alice@smtp5.test> BODY=BINARYMIME\r\n".into();
+            let data = case.steps.remove(9).send;
+            let raw = data.strip_suffix(".\r\n").unwrap();
+            case.steps[8].send = format!("BDAT {} LAST\r\n{raw}", raw.len());
+            (case, session(&[AUTH, OK, OK, OK, Unconfirmed(cut, Alias)]))
+        } else {
+            (
+                scripts()["send-local"].clone(),
+                session(&[AUTH, OK, OK, SUBMIT, Unconfirmed(cut, Local)]),
+            )
+        };
+        let binary_rows = i64::from(binary && cut == CommitCut::AfterCommit);
         case.capture_blobs = cut == CommitCut::AfterCommit;
         // Sequence advancement survives the before-COMMIT disconnect. An
         // attempted replay must fail even if it too would have rolled back.
@@ -522,22 +540,25 @@ async fn lost_submission_commit_never_acknowledges_or_resubmits() {
             DROP SEQUENCE public.smtp36_commit_attempts;"
                 .into(),
         );
-        run_with_post(
-            &case,
-            session(&[AUTH, OK, OK, SUBMIT, Unconfirmed(cut, Local)]),
-            |db| {
-                Box::pin(async move {
-                    let row = db
-                        .query_one(
-                            "SELECT is_called AND last_value=1 FROM public.smtp36_commit_attempts",
-                            &[],
-                        )
-                        .await
-                        .unwrap();
-                    assert!(row.get::<_, bool>(0), "ambiguous COMMIT must not replay");
-                })
-            },
-        )
+        run_with_post(&case, commands, move |db| {
+            Box::pin(async move {
+                let row = db
+                    .query_one(
+                        "SELECT is_called AND last_value=1,
+                           (SELECT count(*) FROM outbound_queue_hot q
+                             WHERE q.mailbox_id=9501021 AND q.message_id='<2@smtp5.test>'
+                               AND q.requires_binarymime AND EXISTS (
+                                 SELECT FROM rust_operation_receipts r
+                                 WHERE r.family='smtp' AND r.command='submission' AND r.xmin=q.xmin))
+                         FROM public.smtp36_commit_attempts",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert!(row.get::<_, bool>(0), "ambiguous COMMIT must not replay");
+                assert_eq!(row.get::<_, i64>(1), binary_rows);
+            })
+        })
         .await;
     }
 }

@@ -211,6 +211,15 @@ async fn read_only_submission_refuses_dlp_attachment_metadata() {
             "refused by executor: worker read-only transaction refuses set_smtp_dlp_attachments"
         );
         let refusal = tx
+            .set_smtp_submission_transfer("object", "<mail@fixture.test>", true)
+            .await
+            .expect_err("a read-only worker cannot declare a binary submission");
+        assert_eq!(refusal.sqlstate, None);
+        assert_eq!(
+            refusal.message,
+            "refused by executor: worker read-only transaction refuses set_smtp_submission_transfer"
+        );
+        let refusal = tx
             .set_smtp_submission_verified("{}")
             .await
             .expect_err("read-only worker cannot authorize a dispatch");
@@ -232,7 +241,11 @@ async fn smtp_verification_requires_one_reservation_and_never_leaks_to_the_next_
         let proof = format!(r#"{{"123":"{}"}}"#, "ab".repeat(32));
         let state = "SELECT pg_backend_pid(),
                      NULLIF(current_setting('app.smtp_submission_verified',true),''),
-                     NULLIF(current_setting('app.smtp_submission_reservation',true),'')";
+                     NULLIF(current_setting('app.smtp_submission_reservation',true),''),
+                     NULLIF(current_setting('app.smtp_submission_transfer',true),''),
+                     NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb->>'raw_ref',
+                     NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb->>'message_id',
+                     (NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb->>'requires_binarymime')::boolean";
         for commit in [false, true] {
             let mut tx = pool.begin_read_write().await.unwrap();
             let rows = tx.query(state, &[]).await.unwrap();
@@ -240,6 +253,10 @@ async fn smtp_verification_requires_one_reservation_and_never_leaks_to_the_next_
             assert_eq!(*backend.get_or_insert(pid), pid);
             assert_eq!(rows[0].get::<_, Option<String>>(1), None);
             assert_eq!(rows[0].get::<_, Option<String>>(2), None);
+            assert_eq!(rows[0].get::<_, Option<String>>(3), None);
+            let raw = "smtp-verification-test";
+            let id = "<transfer@fixture.test>";
+            assert!(tx.set_smtp_submission_transfer(raw, id, true).await.is_err());
             let refused = tx
                 .query(
                     "SELECT set_config('app.smtp_submission_verified',$1,true)",
@@ -271,10 +288,26 @@ async fn smtp_verification_requires_one_reservation_and_never_leaks_to_the_next_
             ] {
                 assert!(tx.set_smtp_submission_verified(&invalid).await.is_err());
             }
+            for (object, message) in [("", id), ("different", id), (raw, "")] {
+                assert!(tx
+                    .set_smtp_submission_transfer(object, message, true)
+                    .await
+                    .is_err());
+            }
+            tx.set_smtp_submission_transfer(raw, id, commit)
+                .await
+                .unwrap();
+            assert!(tx
+                .set_smtp_submission_transfer(raw, id, !commit)
+                .await
+                .is_err());
             tx.set_smtp_submission_verified(&proof).await.unwrap();
             assert!(tx.set_smtp_submission_verified(&proof).await.is_err());
             let rows = tx.query(state, &[]).await.unwrap();
             assert_eq!(rows[0].get::<_, String>(1), proof);
+            assert_eq!(rows[0].get::<_, &str>(4), raw);
+            assert_eq!(rows[0].get::<_, &str>(5), id);
+            assert_eq!(rows[0].get::<_, bool>(6), commit);
             if commit {
                 tx.commit().await.unwrap();
             } else {
@@ -286,6 +319,7 @@ async fn smtp_verification_requires_one_reservation_and_never_leaks_to_the_next_
         assert_eq!(Some(rows[0].get::<_, i32>(0)), backend);
         assert_eq!(rows[0].get::<_, Option<String>>(1), None);
         assert_eq!(rows[0].get::<_, Option<String>>(2), None);
+        assert_eq!(rows[0].get::<_, Option<String>>(3), None);
         tx.rollback().await.unwrap();
     })
     .await;

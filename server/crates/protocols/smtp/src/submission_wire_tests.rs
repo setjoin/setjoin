@@ -1,8 +1,9 @@
 //! Exercise the MSA on an in-memory stream with the normal mailbox and worker pools.
 use super::*;
+use crate::outbound::{Network, OutboundWorker, RawSource};
 use futures_util::FutureExt;
 use setjoin_conformance::harness::Db;
-use tokio::io::{AsyncBufReadExt, DuplexStream};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, DuplexStream};
 
 mod auth_blobs {
     use crate as setjoin_smtp;
@@ -85,21 +86,35 @@ async fn submission_message_id_binds_wire_blob_queue_and_all_mailbox_copies() {
     };
     let owner = db.connect().await.unwrap();
     const CLEANUP: &str = concat!(
+        "DELETE FROM public.message_trace WHERE message_id='<printable-bdat@smtp5.test>';\n",
         "DELETE FROM public.admin_role_groups
            WHERE domain_scope=9501001 AND name='smtp5-message-id-sharing';\n",
         include_str!("../oracle/submission-cleanup.sql")
     );
     owner.batch_execute(CLEANUP).await.unwrap();
-    let outcome = std::panic::AssertUnwindSafe(exercise_submission(&db, &owner))
-        .catch_unwind()
-        .await;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let (sent, expected) = printable_binary_handoff(&db, &owner).await;
+        owner.batch_execute(CLEANUP).await.unwrap();
+        exercise_submission(&db, &owner).await;
+        assert_eq!(sent, expected, "accepted BINARYMIME changed during relay");
+    })
+    .catch_unwind()
+    .await;
     owner.batch_execute(CLEANUP).await.unwrap();
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
 }
 
-async fn exercise_submission(db: &Db, owner: &tokio_postgres::Client) {
+async fn submission_fixture(
+    db: &Db,
+    owner: &tokio_postgres::Client,
+) -> (
+    Submission,
+    State,
+    BufReader<DuplexStream>,
+    Arc<auth_blobs::Blobs>,
+) {
     let blobs = Arc::new(auth_blobs::Blobs::default());
     // One worker connection also checks that vacation suppression does not
     // leak into the following ordinary submission.
@@ -164,6 +179,11 @@ async fn exercise_submission(db: &Db, owner: &tokio_postgres::Client) {
         .unwrap();
     reply(&mut peer, "235 Authentication successful\r\n").await;
 
+    (server, state, peer, blobs)
+}
+
+async fn exercise_submission(db: &Db, owner: &tokio_postgres::Client) {
+    let (server, mut state, mut peer, blobs) = submission_fixture(db, owner).await;
     let mut generated = std::collections::BTreeSet::new();
     let mut accepted = 0;
     for (name, from, id_field, extra) in [
@@ -327,4 +347,212 @@ async fn exercise_submission(db: &Db, owner: &tokio_postgres::Client) {
             .unwrap();
         assert_eq!(replies.len(), usize::from(name != "missing"), "{name}");
     }
+}
+
+// RFC 3030 section 3 (docs/ref/rfcs/rfc3030-bdat-chunking.txt) and
+// src/outbound/DOX.md require byte-preserving relay after accepting BINARYMIME.
+// The only declaration here is on MAIL. Neither the printable body nor its
+// MIME headers tell the queue reader to preserve LF and the missing final CRLF.
+async fn printable_binary_handoff(db: &Db, owner: &tokio_postgres::Client) -> (String, String) {
+    let (server, mut state, mut peer, blobs) = submission_fixture(db, owner).await;
+    let raw = format!(
+        "From: {ALICE}\r\nTo: receiver@dest.test\r\n{DATE}\
+         Message-ID: <printable-bdat@smtp5.test>\r\nSubject: printable binary\r\n\
+         MIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\n\r\nleft\nright"
+    );
+    server
+        .mail(&mut state, &format!("FROM:<{ALICE}> BODY=BINARYMIME"))
+        .await
+        .unwrap();
+    reply(&mut peer, "250 OK\r\n").await;
+    server
+        .rcpt(&mut state, "TO:<receiver@dest.test>")
+        .await
+        .unwrap();
+    reply(&mut peer, "250 OK\r\n").await;
+    peer.get_mut().write_all(raw.as_bytes()).await.unwrap();
+    assert!(server
+        .data(&mut state, "BDAT", &format!("{} LAST", raw.len()))
+        .await
+        .unwrap());
+    reply(&mut peer, "250 OK\r\n").await;
+
+    let queued = owner
+        .query_one(
+            "SELECT q.id,q.raw_ref,q.from_addr='alice@smtp5.test'
+                AND q.rcpt_addrs=ARRAY['receiver@dest.test'] AND q.status='pending'
+                AND q.attempt_count=0 AND q.requires_binarymime
+                AND m.raw_ref=q.raw_ref AND m.message_id=q.message_id
+                AND (SELECT count(*) FROM rust_operation_receipts r
+                     WHERE r.family='smtp' AND r.command='submission' AND r.xmin=q.xmin)=1
+             FROM outbound_queue_hot q JOIN messages m
+               ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id
+             WHERE q.mailbox_id=9501021 AND q.message_id='<printable-bdat@smtp5.test>'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let id: i64 = queued.get(0);
+    let key: &str = queued.get(1);
+    assert!(queued.get::<_, bool>(2));
+    assert_eq!(blobs.get(key).await.unwrap(), raw.as_bytes());
+    owner
+        .batch_execute("SELECT drain_outbound_hot()")
+        .await
+        .unwrap();
+
+    const RECEIPTS: &str = "SELECT count(*) FROM rust_operation_receipts
+                            WHERE family='smtp' AND command='outbound'";
+    let before: i64 = owner.query_one(RECEIPTS, &[]).await.unwrap().get(0);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = OutboundWorker::new(
+        server.db.clone(),
+        blobs,
+        Arc::new(Loopback(listener.local_addr().unwrap())),
+        "fixture.local".into(),
+    );
+    let sent = tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, sent) = tokio::join!(worker.tick(), capture_relay(listener));
+        result.unwrap();
+        worker.tick().await.unwrap();
+        worker.close().await;
+        sent
+    })
+    .await
+    .expect("bounded loopback delivery");
+    let after: i64 = owner.query_one(RECEIPTS, &[]).await.unwrap().get(0);
+    assert_eq!(after, before + 1);
+    let row = owner
+        .query_one(
+            "SELECT q.status='delivered' AND q.attempt_count=1 AND q.requires_binarymime
+                AND NOT EXISTS (SELECT FROM smtp_outbound_claims c WHERE c.queue_id=q.id)
+                AND (SELECT count(*) FROM rust_operation_receipts r
+                     WHERE r.family='smtp' AND r.command='outbound' AND r.xmin=q.xmin)=1
+                AND (SELECT count(*) FROM delivery_attempts a
+                     WHERE a.mailbox_id=q.mailbox_id AND a.message_pk=q.message_pk
+                       AND a.recipient_email='receiver@dest.test' AND a.outcome='accepted')=1
+             FROM outbound_queue q WHERE q.id=$1 AND q.mailbox_id=9501021 AND q.raw_ref=$2",
+            &[&id, &key],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    simultaneous_modes(db, owner, key).await;
+    let expected = format!(
+        "EHLO fixture.local\r\nMAIL FROM:<{ALICE}> BODY=BINARYMIME\r\n\
+         RCPT TO:<receiver@dest.test>\r\nBDAT {} LAST\r\n{raw}",
+        raw.len()
+    );
+    (sent, expected)
+}
+
+// Hold two independent backend leases before either reservation starts.
+// Neither the shared blob key nor the repeated Message-ID determines BODY.
+async fn simultaneous_modes(db: &Db, owner: &tokio_postgres::Client, raw_ref: &str) {
+    let pool = WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+    let begin = || pool.begin_read_committed_write_bounded(Duration::from_secs(10));
+    let (a, b) = tokio::try_join!(begin(), begin()).unwrap();
+    let submit = async |mut tx: setjoin_pg::WorkerTx, binary: bool| {
+        let id = "<printable-bdat@smtp5.test>";
+        let rows = tx
+            .query(
+                "SELECT pg_backend_pid(),public.smtp_submission_reserve(
+                   9501011,9501021,'alice@smtp5.test','owner','[\"receiver@dest.test\"]',$1)::text",
+                &[(&raw_ref, Type::TEXT)],
+            )
+            .await
+            .unwrap();
+        let pid: i32 = rows[0].get(0);
+        tx.set_smtp_submission_transfer(raw_ref, id, binary)
+            .await
+            .unwrap();
+        let rows = tx
+            .query(
+                "SELECT message_id FROM public.smtp_submission_send(
+                   9501011,9501021,$1,$2,'alice@smtp5.test','[]','[]','[]',
+                   'paired submission',NULL,NULL,'body',NULL,4,false,NULL,'[\"receiver@dest.test\"]')",
+                &[(&raw_ref, Type::TEXT), (&id, Type::TEXT)],
+            )
+            .await
+            .unwrap();
+        let message: i64 = rows[0].get(0);
+        tx.commit().await.unwrap();
+        (pid, message)
+    };
+    let ((left, marked), (right, ordinary)) = tokio::join!(submit(a, true), submit(b, false));
+    assert_ne!(left, right);
+    assert_ne!(marked, ordinary);
+    for (message, binary) in [(marked, true), (ordinary, false)] {
+        let row = owner
+            .query_one(
+                "SELECT requires_binarymime FROM outbound_queue_hot WHERE mailbox_id=9501021
+                 AND message_pk=$1 AND raw_ref=$2 AND message_id='<printable-bdat@smtp5.test>'",
+                &[&message, &raw_ref],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, bool>(0), binary);
+    }
+}
+
+impl RawSource for auth_blobs::Blobs {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let data = self.0.lock().unwrap();
+            let encoded = data.get(key).ok_or("missing submission blob")?;
+            STANDARD.decode(encoded).map_err(|e| e.to_string())
+        })
+    }
+}
+
+struct Loopback(std::net::SocketAddr);
+
+impl Network for Loopback {
+    fn mx<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+        assert_eq!(domain, "dest.test");
+        Box::pin(async { Ok(vec!["mx.dest.test.".into()]) })
+    }
+
+    fn connect<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<TcpStream, String>> {
+        Box::pin(async move { TcpStream::connect(self.0).await.map_err(|e| e.to_string()) })
+    }
+}
+
+// Accept both wire formats through their final reply. Checking the transcript
+// after settlement keeps a DATA regression from stranding a live queue claim.
+async fn capture_relay(listener: TcpListener) -> String {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut io = BufReader::new(stream);
+    io.write_all(b"220 loopback ready\r\n").await.unwrap();
+    let mut wire = String::new();
+    for reply in [
+        "250-mx\r\n250-CHUNKING\r\n250 BINARYMIME\r\n",
+        "250 sender\r\n",
+        "250 recipient\r\n",
+    ] {
+        io.read_line(&mut wire).await.unwrap();
+        io.write_all(reply.as_bytes()).await.unwrap();
+    }
+    let start = wire.len();
+    io.read_line(&mut wire).await.unwrap();
+    let transfer = &wire[start..];
+    if transfer == "DATA\r\n" {
+        io.write_all(b"354 continue\r\n").await.unwrap();
+        while !wire.ends_with("\r\n.\r\n") {
+            let n = io.read_line(&mut wire).await.unwrap();
+            assert!(n > 0 && wire.len() <= 4096, "invalid fixture DATA");
+        }
+    } else {
+        let count: usize = transfer
+            .strip_prefix("BDAT ")
+            .and_then(|s| s.strip_suffix(" LAST\r\n"))
+            .and_then(|s| s.parse().ok())
+            .filter(|&size| size <= 4096)
+            .expect("bounded fixture BDAT");
+        let mut body = vec![0; count];
+        io.read_exact(&mut body).await.unwrap();
+        wire.push_str(std::str::from_utf8(&body).unwrap());
+    }
+    io.write_all(b"250 accepted\r\n").await.unwrap();
+    wire
 }

@@ -1074,6 +1074,7 @@ impl Submission {
         }
         let attachments =
             (!dlp_attachments.is_empty()).then(|| Value::Array(dlp_attachments).to_string());
+        let requires_binarymime = c.envelope.binary();
         let envelope = Value::from(c.envelope.to.clone()).to_string();
         let (body_text, body_html) = message::body(&msg);
         let size = msg.len() as i64;
@@ -1120,6 +1121,9 @@ impl Submission {
                 // Recheck the live actor, selector, grants and all routing on
                 // each attempt before either send wrapper can lock its sender.
                 let reservation = scope.reserve(&mut tx, self.ews_keys.as_deref()).await?;
+                tx.set_smtp_submission_transfer(&raw_ref, &message_id, requires_binarymime)
+                    .await
+                    .map_err(Failure::FenceDatabase)?;
                 let rows = if delegated {
                     tx.query(
                         "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
