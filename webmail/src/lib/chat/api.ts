@@ -2,6 +2,7 @@
 // route (Tasks 9-11, locked shapes). Reuses $lib/http's timeout/auth/DPoP
 // machinery (httpRequest/typedFetch) rather than re-implementing it.
 import { problemFetch, ProblemError, problemFromPayload, type HttpOptions } from '$lib/http';
+import { SvelteSet } from 'svelte/reactivity';
 
 const BASE = '/api/chat';
 
@@ -488,12 +489,27 @@ export const sendMessage = (
 export const ensureSpace = (channelId: number) =>
 	chatFetch<{ spaceId: number }>(`/channels/${channelId}/space`, { method: 'POST' });
 
+// Reject the entire page before a mismatched row or a synthetic sequence
+// can be committed to the requested channel's timeline and replay cursor.
+function channelMessages(channelId: number, rows: ChatMessage[] | undefined): ChatMessage[] {
+	if (!Array.isArray(rows)) throw new Error('Invalid chat message page');
+	const seen = new SvelteSet<number>();
+	for (const row of rows) {
+		if (row?.channelId !== channelId || !Number.isSafeInteger(row.messageId) || row.messageId <= 0 ||
+			seen.has(row.messageId) || !Number.isSafeInteger(row.seq) || row.seq <= 0 || row.seq >= Number.MAX_SAFE_INTEGER) {
+			throw new Error('Invalid chat message page');
+		}
+		seen.add(row.messageId);
+	}
+	return rows;
+}
+
 /** Newest-first keyset page (chat_messages_list) — beforeSeq/limit both
  *  optional. `aroundSeq` (A3 QoL Task 10) switches the reducer into its
  *  jump-to-message mode instead (target row + up to `limit` per side,
  *  ASCENDING — NOT the normal DESC page); ChatStore.openChannelAt is the
  *  only caller that passes it. */
-export const listMessages = (
+export const listMessages = async (
 	channelId: number,
 	opts: { beforeSeq?: number; limit?: number; aroundSeq?: number; signal?: AbortSignal } = {},
 ) => {
@@ -503,7 +519,8 @@ export const listMessages = (
 	if (opts.aroundSeq != null) params.set('aroundSeq', String(opts.aroundSeq));
 	const qs = params.toString();
 	const path = `/channels/${channelId}/messages${qs ? '?' + qs : ''}`;
-	return opts.signal ? chatFetch<ChatMessage[]>(path, { signal: opts.signal }) : chatFetch<ChatMessage[]>(path);
+	const rows = opts.signal ? await chatFetch<ChatMessage[]>(path, { signal: opts.signal }) : await chatFetch<ChatMessage[]>(path);
+	return channelMessages(channelId, rows);
 };
 
 export interface ChatReplay {
@@ -534,19 +551,15 @@ export const sinceMessages = async (
 	const body = (await res.json()) as ChatMessage[] | { messages?: ChatMessage[]; cursor?: number; resync?: boolean };
 	const headerResync = res.headers.get('X-Setjoin-Chat-Resync') === '1';
 	const isEnvelope = !Array.isArray(body) && typeof body === 'object' && body !== null;
-	const messages: ChatMessage[] = Array.isArray(body)
-		? body
-		: Array.isArray(body?.messages)
-			? body.messages
-			: [];
+	const messages = channelMessages(channelId, Array.isArray(body) ? body : body?.messages);
 	const rawCursor = res.headers.get('X-Setjoin-Chat-Cursor');
-	const parsedCursor = rawCursor == null ? Number.NaN : Number(rawCursor);
+	const parsedCursor = rawCursor != null && /^\d+$/.test(rawCursor) ? Number(rawCursor) : Number.NaN;
 	const bodyCursor = isEnvelope && typeof body.cursor === 'number' ? body.cursor : Number.NaN;
 	const rowCursor = messages.reduce((max, message) => Math.max(max, message.seq), seq);
-	const effectiveCursor = Number.isSafeInteger(parsedCursor) && parsedCursor >= 0
-		? Math.max(seq, parsedCursor)
-		: Number.isSafeInteger(bodyCursor) && bodyCursor >= 0
-			? Math.max(seq, bodyCursor)
+	const effectiveCursor = Number.isSafeInteger(parsedCursor) && parsedCursor < Number.MAX_SAFE_INTEGER
+		? Math.max(rowCursor, parsedCursor)
+		: Number.isSafeInteger(bodyCursor) && bodyCursor >= 0 && bodyCursor < Number.MAX_SAFE_INTEGER
+			? Math.max(rowCursor, bodyCursor)
 			: rowCursor;
 	const resync = headerResync || (isEnvelope && body.resync === true);
 	return {
@@ -577,26 +590,28 @@ export async function readChatPage(
 	}
 	const more = res.headers.get('X-Setjoin-Chat-More');
 	const cursorHeader = res.headers.get('X-Setjoin-Chat-Cursor');
-	if ((more !== '0' && more !== '1') || cursorHeader === null) {
+	if ((more !== '0' && more !== '1') || cursorHeader === null || !/^\d+$/.test(cursorHeader)) {
 		await res.body?.cancel();
 		throw new Error('Chat replay pagination is unavailable');
 	}
 	const encoded = await res.arrayBuffer();
 	if (encoded.byteLength > budget.maxBytes) throw new Error('Chat replay exceeded its byte budget');
-	const messages = JSON.parse(new TextDecoder().decode(encoded)) as ChatMessage[];
+	const messages = channelMessages(channelId, JSON.parse(new TextDecoder().decode(encoded)) as ChatMessage[]);
 	const cursor = Number(cursorHeader);
-	if (!Array.isArray(messages) || messages.length > budget.maxRecords || !Number.isSafeInteger(cursor)) {
+	if (messages.length > budget.maxRecords || !Number.isSafeInteger(cursor) || cursor >= Number.MAX_SAFE_INTEGER) {
 		throw new Error('Invalid Chat replay page');
 	}
 	let last = start ?? Infinity;
 	for (const row of messages) {
-		if (!Number.isSafeInteger(row.seq) || (start === null ? row.seq >= last : row.seq <= last)) {
+		if (start === null ? row.seq >= last : row.seq <= last) {
 			throw new Error('Chat replay is out of order');
 		}
 		last = row.seq;
 	}
 	const prefix = start === null ? (messages[0]?.seq ?? 0) : last;
-	if (cursor < prefix || (more === '1' && cursor !== prefix)) throw new Error('Invalid Chat replay cursor');
+	if (cursor < prefix || (more === '1' && (messages.length === 0 || cursor !== prefix))) {
+		throw new Error('Invalid Chat replay cursor');
+	}
 	return {
 		messages, cursor, hasMore: more === '1', bytes: encoded.byteLength,
 		resync: res.headers.get('X-Setjoin-Chat-Resync') === '1',
