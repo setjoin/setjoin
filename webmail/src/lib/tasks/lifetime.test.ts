@@ -16,7 +16,8 @@ type FakeUser = {
 type FakeSession = {
 	username: string;
 	isGuest?: boolean;
-	primaryAccounts: { mail: string };
+	apiUrl: string;
+	primaryAccounts: { mail: string; 'urn:ietf:params:jmap:tasks'?: string };
 	effectiveCapabilities?: { apps?: { tasks?: boolean } };
 };
 
@@ -111,7 +112,8 @@ function session(overrides: Partial<FakeSession> = {}): FakeSession {
 	return {
 		username: MEMBER_EMAIL,
 		isGuest: false,
-		primaryAccounts: { mail: '101' },
+		apiUrl: '/first/jmap',
+		primaryAccounts: { mail: '101', 'urn:ietf:params:jmap:tasks': '101' },
 		effectiveCapabilities: { apps: { tasks: true } },
 		...overrides
 	};
@@ -166,7 +168,19 @@ describe('task lifetime', () => {
 	const revocations: Array<[string, () => void]> = [
 		[
 			'the delegated primary changes',
-			() => h.jmapSession.set(session({ primaryAccounts: { mail: '202' } }))
+			() => h.jmapSession.set(session({ primaryAccounts: { mail: '202', 'urn:ietf:params:jmap:tasks': '101' } }))
+		],
+		[
+			'the Tasks primary changes with the same mail primary',
+			() => h.jmapSession.set(session({ primaryAccounts: { mail: '101', 'urn:ietf:params:jmap:tasks': '202' } }))
+		],
+		[
+			'the Tasks primary disappears',
+			() => h.jmapSession.set(session({ primaryAccounts: { mail: '101' } }))
+		],
+		[
+			'the JMAP endpoint changes with the same username and mailbox IDs',
+			() => h.jmapSession.set(session({ apiUrl: '/second/jmap' }))
 		],
 		[
 			'impersonation begins',
