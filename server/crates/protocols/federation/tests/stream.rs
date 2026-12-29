@@ -60,6 +60,22 @@ async fn partial_typing_timeout_prevents_followup_frames() {
 }
 
 #[tokio::test]
+async fn cancelling_a_partial_write_prevents_followup_frames() {
+    let (stream, mut peer) = bounded_stream();
+    let frame = Hello::new("local.test").frame();
+    assert!(stream.write_frame(&frame).now_or_never().is_none());
+    assert_eq!(
+        peer.read_u32().now_or_never().unwrap().unwrap(),
+        frame.encode().len() as u32
+    );
+    assert!(stream.is_closed());
+    assert!(matches!(
+        stream.write_frame(&frame).now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+}
+
+#[tokio::test]
 async fn busy_typing_drop_preserves_stream_and_close_wakes_blocked_writer() {
     let (stream, _peer) = bounded_stream();
     let frame = Hello::new("local.test").frame();

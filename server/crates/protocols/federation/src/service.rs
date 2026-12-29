@@ -894,22 +894,52 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn late_start_of_superseded_stream_preserves_current_sender() {
+    fn pending_service() -> Arc<Service> {
         let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("oracle/certs");
         let identity = Identity::load(
             certs.join("zulu.crt").to_str().unwrap(),
             certs.join("zulu.key").to_str().unwrap(),
         )
         .unwrap();
-        let service = Service::new(
+        Service::new(
             Config::new("zulu.test"),
             Arc::new(PendingDb),
             Arc::new(AtomicBool::new(true)),
             identity,
             Logger::discard(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_eviction_unregister_a_sender_blocked_on_initial_cursors() {
+        let service = pending_service();
+        let peer = "alpha.test";
+        for cancel in [true, false] {
+            let ctx = CancellationToken::new();
+            let stream = PeerStream::new(
+                peer,
+                Hello::new(peer),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            );
+            let mut run = std::pin::pin!(service.wire_and_run(&ctx, stream));
+            assert!(run.as_mut().now_or_never().is_none());
+            assert!(service.senders.lock().unwrap().contains_key(peer));
+            if cancel {
+                ctx.cancel();
+            } else {
+                assert!(service.close_stream(peer));
+            }
+            assert!(matches!(run.as_mut().now_or_never(), Some(Err(_))));
+            assert!(service.live_streams().is_empty());
+            assert!(service.senders.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn late_start_of_superseded_stream_preserves_current_sender() {
+        let service = pending_service();
         let peer = "alpha.test";
         let register = || {
             let stream = Arc::new(PeerStream::new(

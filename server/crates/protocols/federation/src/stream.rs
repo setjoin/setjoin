@@ -71,6 +71,36 @@ pub struct PeerStream {
     slot: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
+pub(super) struct FrameWriter<'a> {
+    stream: &'a PeerStream,
+    writer: tokio::sync::MutexGuard<'a, Writer>,
+    close_on_drop: bool,
+}
+
+impl FrameWriter<'_> {
+    pub(super) async fn write(mut self, f: &Frame) -> Result<(), WireError> {
+        // Cancellation after a partial write must close before releasing the writer.
+        self.close_on_drop = true;
+        let result = tokio::select! {
+            biased;
+            _ = self.stream.closed.cancelled() => {
+                return Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()));
+            }
+            result = wire::write_frame(&mut *self.writer, f) => result,
+        };
+        self.close_on_drop = matches!(result, Err(WireError::Io(_)));
+        result
+    }
+}
+
+impl Drop for FrameWriter<'_> {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            self.stream.close();
+        }
+    }
+}
+
 impl PeerStream {
     pub fn new(
         domain: &str,
@@ -110,41 +140,32 @@ impl PeerStream {
     }
 
     pub async fn write_frame(&self, f: &Frame) -> Result<(), WireError> {
-        let mut w = self.writer.lock().await;
-        self.write_locked(&mut w, f).await
+        self.reserve_writer().await.write(f).await
     }
 
-    async fn write_locked(
-        &self,
-        w: &mut tokio::sync::MutexGuard<'_, Writer>,
-        f: &Frame,
-    ) -> Result<(), WireError> {
-        let result = tokio::select! {
-            biased;
-            _ = self.closed.cancelled() => {
-                return Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()));
-            }
-            result = wire::write_frame(&mut **w, f) => result,
-        };
-        if matches!(result, Err(WireError::Io(_))) {
-            self.close();
+    pub(super) async fn reserve_writer(&self) -> FrameWriter<'_> {
+        FrameWriter {
+            stream: self,
+            writer: self.writer.lock().await,
+            close_on_drop: false,
         }
-        result
     }
 
     /// Fire-and-forget write: dropped (Ok(false)) when another writer holds the
     /// stream. Expiry during a write also returns Ok(false) but closes the
     /// stream because a length prefix or part of the body may already be out.
     pub async fn try_write_frame(&self, f: &Frame, deadline: Duration) -> Result<bool, WireError> {
-        let Ok(mut w) = self.writer.try_lock() else {
+        let Ok(writer) = self.writer.try_lock() else {
             return Ok(false);
         };
-        match timeout(deadline, self.write_locked(&mut w, f)).await {
+        let reserved = FrameWriter {
+            stream: self,
+            writer,
+            close_on_drop: false,
+        };
+        match timeout(deadline, reserved.write(f)).await {
             Ok(r) => r.map(|_| true),
-            Err(_) => {
-                self.close();
-                Ok(false)
-            }
+            Err(_) => Ok(false),
         }
     }
 
@@ -164,6 +185,10 @@ impl PeerStream {
 
     pub fn is_closed(&self) -> bool {
         self.closed.is_cancelled()
+    }
+
+    pub(super) async fn closed(&self) {
+        self.closed.cancelled().await;
     }
 
     fn attach_slot(&self, p: OwnedSemaphorePermit) {
