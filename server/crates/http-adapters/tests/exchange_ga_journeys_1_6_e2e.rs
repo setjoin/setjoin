@@ -1142,6 +1142,15 @@ fn shared_calendar_occurrence_names_survive_ews_request_and_cancel() {
         let mail = Imip::invite(&payload.to_string()).unwrap();
         assert_eq!(mail.from, "writer@example.test");
         assert_eq!(mail.recipients, ["guest@example.test"]);
+        // The SOAP fixture uses the envelope. Check the RFC 5322 headers
+        // independently on both the original and the regenerated message.
+        let imported = setjoin_mime::ImportFields::parse(mail.mime.as_bytes());
+        assert_eq!(imported.from_addr, b"writer@example.test");
+        assert_eq!(imported.from_name, b"writer@example.test");
+        assert_eq!(
+            serde_json::from_str::<Value>(&imported.to_json).unwrap(),
+            json!([{"email": "guest@example.test", "name": "Lee, Alex"}])
+        );
         let mime = mailparse::parse_mail(mail.mime.as_bytes()).unwrap();
         let calendar = mime
             .subparts

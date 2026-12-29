@@ -86,6 +86,9 @@ target and [pgTAP](../../../../sql/tests/calendar_subscription_refresh.pg).
   JMAP enqueues once per revision after storage and rechecks shared writes.
   The writer sends as themselves with the owner as ORGANIZER and the writer
   in SENT-BY. A writer who is an attendee remains in the envelope and To header.
+  From and To quote display names containing RFC 5322 specials independently
+  of calendar CN parameters. A comma in a name stays part of one mailbox
+  when importing a REQUEST, CANCEL or COUNTER.
   Timed invitations use the named Jiff zone for human text and TZID fields
   and emit a matching `VTIMEZONE` before `VEVENT`. UTC, unrecognized and
   empty zones use UTC instants without `VTIMEZONE`. Timed `RECURRENCE-ID`

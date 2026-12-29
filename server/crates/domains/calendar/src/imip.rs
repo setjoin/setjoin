@@ -415,13 +415,39 @@ struct RenderParams<'a> {
     from_name: &'a str,
 }
 
+/// RFC 5322 sections 3.2 and 3.4. Keep simple phrases readable and quote
+/// names whose punctuation, spacing or encoded words would change on import.
+fn mime_display_name(name: &str) -> String {
+    const SPECIALS: &str = "()<>[]:;@\\,.\"";
+    let name = strip_header_ctrl(name);
+    if name.is_empty()
+        || name.split(' ').all(|word| {
+            !word.is_empty()
+                && !word.starts_with("=?")
+                && !word.chars().any(|ch| SPECIALS.contains(ch))
+        })
+    {
+        return name;
+    }
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for ch in name.chars() {
+        if matches!(ch, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
 fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
     let now = Timestamp::now();
     let nanos = i64::try_from(now.as_nanosecond()).unwrap_or(0);
     let mut boundary = String::from("mailserver-imip-");
     let _ = write!(&mut boundary, "{nanos}");
 
-    let safe_from_name = strip_header_ctrl(p.from_name);
+    let safe_from_name = mime_display_name(p.from_name);
     let safe_from_email = strip_header_ctrl(p.from_email);
     let safe_title = strip_header_ctrl(p.title);
     let label = match p.method {
@@ -480,7 +506,7 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
 
     let mut to_addrs = Vec::new();
     if p.method == "COUNTER" && !p.organizer_email.eq_ignore_ascii_case(p.from_email) {
-        let mut entry = strip_header_ctrl(p.organizer_name);
+        let mut entry = mime_display_name(p.organizer_name);
         entry.push_str(" <");
         entry.push_str(&strip_header_ctrl(p.organizer_email));
         entry.push('>');
@@ -493,7 +519,7 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> Result<String, &'static str> {
             && !att.email.is_empty()
             && !att.email.eq_ignore_ascii_case(p.organizer_email)
         {
-            let mut entry = strip_header_ctrl(&att.name);
+            let mut entry = mime_display_name(&att.name);
             entry.push_str(" <");
             entry.push_str(&strip_header_ctrl(&att.email));
             entry.push('>');
@@ -1096,6 +1122,77 @@ mod tests {
         assert!(built
             .mime
             .contains("ATTENDEE;CN=Att:mailto:att@setjoin.test\r\n"));
+    }
+
+    #[test]
+    fn counter_import_preserves_both_names_from_the_parsed_request() {
+        let (_, event) = setjoin_calendar_format::parse_itip(concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n",
+            "UID:review@example.test\r\nDTSTART:20261123T140000Z\r\nDTEND:20261123T150000Z\r\n",
+            "ORGANIZER;CN=\"Chan, Dana\":mailto:host@example.test\r\n",
+            "ATTENDEE;CN=\"Lee, Alex\":mailto:guest@example.test\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))
+        .unwrap();
+        let counter = serde_json::json!({
+            "uid": event.uid,
+            "start": "2026-11-23T15:00:00Z", "end": "2026-11-23T16:00:00Z",
+            "organizerEmail": event.migration["organizer_email"],
+            "organizerName": event.migration["organizer_name"],
+            "attendeeEmail": event.attendees[0]["email"],
+            "attendeeName": event.attendees[0]["name"]
+        });
+        let mail = Imip::counter(&counter.to_string()).unwrap();
+        assert_eq!(mail.from, "guest@example.test");
+        assert_eq!(mail.recipients, ["host@example.test"]);
+        assert_eq!(well_formed(&mail), Ok(()));
+        let imported = setjoin_mime::ImportFields::parse(mail.mime.as_bytes());
+        assert_eq!(imported.from_addr, b"guest@example.test");
+        assert_eq!(imported.from_name, b"Lee, Alex");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&imported.to_json).unwrap(),
+            serde_json::json!([{"email": "host@example.test", "name": "Chan, Dana"}])
+        );
+    }
+
+    #[test]
+    fn invite_import_keeps_display_names_and_mailbox_boundaries() {
+        // RFC 5322 sections 3.2.4 and 3.4. Only commas outside a quoted
+        // display name separate mailboxes. Quoted pairs preserve literals.
+        let mut event = serde_json::json!({
+            "uid": "team", "start": "2026-11-23T14:00:00Z", "end": "2026-11-23T15:00:00Z",
+            "organizerEmail": "host@example.test", "organizerName": "Chan,\r\n Dana\0",
+            "attendees": [
+                {"email": "a@example.test", "name": "Lee, \"Alex\"\\QA\r\n\0"},
+                {"email": "b@example.test", "name": " 東京  QA "},
+                {"email": "c@example.test", "name": "=?UTF-8?Q?Alex?="},
+                {"email": "d@example.test", "name": "Sam Lee"},
+                {"email": "e@example.test", "name": ""}
+            ]
+        });
+        let mail = Imip::invite(&event.to_string()).unwrap();
+        assert_eq!(well_formed(&mail), Ok(()));
+        assert!(mail.mime.starts_with(concat!(
+            "From: \"Chan, Dana\" <host@example.test>\r\n",
+            r#"To: "Lee, \"Alex\"\\QA" <a@example.test>, "#
+        )));
+        let imported = setjoin_mime::ImportFields::parse(mail.mime.as_bytes());
+        assert_eq!(imported.from_addr, b"host@example.test");
+        assert_eq!(imported.from_name, b"Chan, Dana");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&imported.to_json).unwrap(),
+            serde_json::json!([
+                {"email": "a@example.test", "name": "Lee, \"Alex\"\\QA"},
+                {"email": "b@example.test", "name": " 東京  QA "},
+                {"email": "c@example.test", "name": "=?UTF-8?Q?Alex?="},
+                {"email": "d@example.test", "name": "Sam Lee"},
+                {"email": "e@example.test"}
+            ])
+        );
+
+        event["organizerName"] = "Dana <other@example.test>".into();
+        let angled = Imip::invite(&event.to_string()).unwrap();
+        assert_eq!(well_formed(&angled), Err("From header"));
     }
 
     #[test]
