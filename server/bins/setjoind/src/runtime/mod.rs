@@ -134,6 +134,24 @@ fn listener_setting(
     }
 }
 
+fn listen_hub_plan(
+    injected: bool,
+    build_factory: bool,
+    direct: impl FnOnce() -> Result<String, std::env::VarError>,
+) -> Result<(Option<String>, Duration), String> {
+    let local = if !injected && build_factory {
+        listener_setting("DB_DIRECT_DSN", direct())?.filter(|dsn| !dsn.is_empty())
+    } else {
+        None
+    };
+    let reserve = if injected || local.is_some() {
+        Duration::from_secs(2)
+    } else {
+        Duration::ZERO
+    };
+    Ok((local, reserve))
+}
+
 /// Run the selected non-standalone-auth subsystems (`http`, `protocols`,
 /// `workers`) with shared [`AuthAuthority`], shared [`ListenHub`], socket
 /// activation, `sd_notify`, and a unified concurrent graceful drain.
@@ -364,11 +382,13 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let hub_reserve = if options.listen_hub.is_some() {
-        Duration::from_secs(2)
-    } else {
-        Duration::ZERO
-    };
+    let build_factory = options.tx_factory.is_none()
+        && (subsystems.http || subsystems.protocols)
+        && configuration_exec.is_some();
+    let (local_hub_dsn, hub_reserve) =
+        listen_hub_plan(options.listen_hub.is_some(), build_factory, || {
+            std::env::var("DB_DIRECT_DSN")
+        })?;
     let promote_store = blob_cleanup_store
         .clone()
         .or_else(|| crate::blob_store::S3Store::from_env().ok().map(Arc::new));
@@ -703,7 +723,7 @@ pub async fn run_with_options(
     let mut _local_hub_guard = None;
     let shared_tx_factory = match options.tx_factory.clone() {
         Some(tx) => Some(tx),
-        None if (subsystems.http || subsystems.protocols) && configuration_exec.is_some() => {
+        None if build_factory => {
             let app_dsn = std::env::var("DB_DSN").map_err(|e| format!("DB_DSN: {e}"))?;
             let pool_size = std::env::var("GATEWAY_DB_POOL")
                 .ok()
@@ -728,16 +748,11 @@ pub async fn run_with_options(
                         .with_audit_keys(enc, hmac)
                 }
             };
-            if options.listen_hub.is_none() {
-                if let Some(direct) = std::env::var("DB_DIRECT_DSN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                {
-                    let (hub, guard) =
-                        spawn_listen_hub(direct).map_err(|e| format!("open LISTEN hub: {e}"))?;
-                    _local_hub_guard = Some(guard);
-                    options.listen_hub = Some(hub);
-                }
+            if let Some(direct) = local_hub_dsn {
+                let (hub, guard) =
+                    spawn_listen_hub(direct).map_err(|e| format!("open LISTEN hub: {e}"))?;
+                _local_hub_guard = Some(guard);
+                options.listen_hub = Some(hub);
             }
             let (tx, rx) = tokio::sync::watch::channel(false);
             let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
@@ -1975,6 +1990,34 @@ mod tests {
                 Err(format!("{name} must be UTF-8"))
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_listen_hub_reserves_the_same_shutdown_time_as_an_injected_hub() {
+        use std::env::VarError;
+        use std::os::unix::ffi::OsStringExt;
+
+        let direct = || Ok("direct".to_owned());
+        let reserve = Duration::from_secs(2);
+        assert_eq!(
+            listen_hub_plan(false, true, direct),
+            Ok((Some("direct".to_owned()), reserve))
+        );
+        assert_eq!(listen_hub_plan(true, true, direct), Ok((None, reserve)));
+        assert_eq!(
+            listen_hub_plan(false, false, direct),
+            Ok((None, Duration::ZERO))
+        );
+        assert_eq!(
+            listen_hub_plan(false, true, || Err(VarError::NotPresent)),
+            Ok((None, Duration::ZERO))
+        );
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        assert_eq!(
+            listen_hub_plan(false, true, || Err(VarError::NotUnicode(invalid))),
+            Err("DB_DIRECT_DSN must be UTF-8".to_owned())
+        );
     }
 
     #[test]
