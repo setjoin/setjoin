@@ -29,8 +29,8 @@ interface LineIssue {
 	fields: (keyof VoucherLine)[];
 }
 
-export function isNonblank(value: unknown): boolean {
-	return typeof value === 'string' && /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(value);
+export function isNonblank(value: unknown): value is string {
+	return typeof value === 'string' && /[^\s\p{Cc}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
 }
 
 export function validateVoucherHeader({ companyId, reference, currency, date }: Voucher) {

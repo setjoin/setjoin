@@ -52,12 +52,20 @@ describe('double-entry validation', () => {
 		}
 	});
 
-	it('requires account content beyond whitespace and invisible formatting for balanced entries', () => {
-		const lines = [{ ...debit, account: ' \u200b\u0085 ' }, credit];
+	it.each([
+		' \u200b\u0085 ', '\ud800', '\udfff', ' \u2800\u200b '
+	])('rejects a blank account %j even when balanced', account => {
+		const lines = [{ ...debit, account }, credit];
 		expect(validateVoucher(lines)).toMatchObject({
 			valid: false, issues: [{ code: 'missing', fields: ['account'] }, null]
 		});
 		expect(previewReversal({ ...posted, lines }, 'credit-note')).toBeNull();
+	});
+
+	it('preserves a valid surrogate pair as account content', () => {
+		const account = '\u{20000}';
+		const lines = [{ ...debit, account }, credit];
+		expect(previewReversal({ ...posted, lines }, 'credit-note')?.lines[0].account).toBe(account);
 	});
 
 	it('rejects empty, zero, two-sided, and unassigned lines even if the totals match', () => {
@@ -80,7 +88,8 @@ describe('posted voucher reversals', () => {
 	it.each([
 		{ date: '2026-02-29' }, { date: '2026-04-31' }, { date: '2026-13-01' },
 		{ date: '2026-01' }, { date: '0000-01-01' }, { companyId: ' ' },
-		{ reference: '' }, { currency: ' ' }, { reference: '\u200b' }, { currency: '\u0085' }
+		{ reference: '' }, { currency: ' ' }, { reference: '\u200b' }, { currency: '\u0085' },
+		{ reference: '\ud800' }, { currency: '\u2800' }
 	])('rejects an invalid posting header %j', header => {
 		expect(previewReversal({ ...posted, ...header }, 'credit-note')).toBeNull();
 	});
