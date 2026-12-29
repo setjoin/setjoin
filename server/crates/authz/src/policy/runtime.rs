@@ -242,7 +242,10 @@ fn enforcing(actions: &serde_json::Value) -> bool {
                     | "require_risk_remediation"
             )
     };
-    if actions["require_compliant_device"] == true || is(text(actions, "action")) {
+    if actions["require_compliant_device"] == true
+        || is(text(actions, "action"))
+        || is(text(actions, "type"))
+    {
         return true;
     }
     if let Some(value) = actions.get("grants") {
@@ -343,6 +346,7 @@ mod tests {
     fn evaluation_failure_respects_enforced_limited_web() {
         for actions in [
             json!({"action": "limited_web"}),
+            json!({"type": "limited_web"}),
             json!({"grants": [{"type": "limited_web"}]}),
         ] {
             for (state, open, expected) in [

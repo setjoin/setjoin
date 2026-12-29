@@ -213,6 +213,9 @@ fn validate_kind(key: &str, kind: Kind, raw: &Value) -> Result<(), SchemaError> 
                     format!("want an integer, got non-integral float64 {}", go_g(number)),
                 ));
             }
+            if eval::condition_id(raw).is_none() {
+                return Err(SchemaError::new(key, "decimal ID out of safe range"));
+            }
         }
         Kind::TimeRange => {
             let Some(object) = raw.as_object() else {
@@ -456,6 +459,18 @@ mod tests {
         assert!(check(r#"{"user_group":1e30}"#, "null")
             .unwrap_err()
             .contains("float64 1e+30"));
+    }
+
+    #[test]
+    fn condition_ids_must_be_representable_by_the_evaluator() {
+        for key in ["user_group", "location_in"] {
+            for id in ["9007199254740992.0", "-9007199254740992.0"] {
+                assert!(check(&format!(r#"{{"{key}":{id}}}"#), "null").is_err());
+            }
+            for id in ["9007199254740991.0", "9007199254740993"] {
+                assert_eq!(check(&format!(r#"{{"{key}":{id}}}"#), "null"), Ok(()));
+            }
+        }
     }
 
     #[test]
