@@ -164,6 +164,33 @@ describe('Templates settings page', () => {
 		expect(screen.getByText(TEMPLATES[1].name)).toBeInTheDocument();
 	});
 
+	it('keeps a new draft but requires a successful name lookup before allowing replacement', async () => {
+		const retry = Promise.withResolvers<EmailTemplate[]>();
+		emailTemplateList.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(retry.promise);
+		render(TemplatesPage);
+		const alert = await screen.findByRole('alert');
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: TEMPLATES[0].name },
+		});
+		const save = screen.getByTestId('tpl-save-btn');
+		expect(save).toBeDisabled();
+		await fireEvent.click(within(alert).getByRole('button', { name: i18n.t('templates.retry') }));
+		expect(save).toBeDisabled();
+		save.removeAttribute('disabled');
+		await fireEvent.click(save);
+		save.setAttribute('disabled', '');
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+
+		retry.resolve(cloneTemplates(TEMPLATES));
+		await screen.findByTestId('tpl-delete-tpl-101');
+		expect(save).toBeEnabled();
+		await fireEvent.click(save);
+		expect(await screen.findByRole('dialog', { name: i18n.t('templates.replace_title') })).toBeVisible();
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+	});
+
 	it('hides the empty state while reloading after an initially empty load', async () => {
 		let resolveReload!: (rows: EmailTemplate[]) => void;
 		const reloadPending = new Promise<EmailTemplate[]>((resolve) => { resolveReload = resolve; });

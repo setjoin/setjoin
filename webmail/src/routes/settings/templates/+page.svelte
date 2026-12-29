@@ -41,6 +41,7 @@
 				editing.bodyHtml !== baseline.bodyHtml)
 	);
 	const unsavedGuard = useUnsavedGuard(() => dirty);
+	const canSave = $derived(loaded && !loading && !loadError && !saving && !deleting);
 
 	function isDeleteConfirmed(value: unknown, id: string): boolean {
 		if (!value || typeof value !== 'object') return false;
@@ -203,7 +204,7 @@
 	}
 
 	function requestSave(trigger: HTMLElement | null) {
-		if (!editing || saving || deleting || switchPrompt || replacePrompt || deletePrompt) return;
+		if (!editing || !canSave || switchPrompt || replacePrompt || deletePrompt) return;
 		formError = '';
 		const name = editing.name.trim();
 		if (!name) {
@@ -221,7 +222,7 @@
 	}
 
 	async function performSave(payload: SavePayload) {
-		if (saving || deleting) return;
+		if (!canSave) return;
 		const epoch = editorEpoch;
 		// Capture the draft exactly as submitted so an edit arriving mid-save is
 		// not mistaken for the state the server just persisted.
@@ -449,7 +450,7 @@
 
 					<div class="sj-tpl-editor-actions">
 						<Button size="sm" variant="ghost" disabled={saving || deleting} onclick={requestCancel}>{t('templates.cancel')}</Button>
-						<Button size="sm" variant="primary" data-testid="tpl-save-btn" disabled={saving || deleting} onclick={(event) => requestSave(event.currentTarget)}>
+						<Button size="sm" variant="primary" data-testid="tpl-save-btn" disabled={!canSave} onclick={(event) => requestSave(event.currentTarget)}>
 							{t('templates.save')}
 						</Button>
 					</div>

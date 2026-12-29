@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import type { AuthUser } from '$lib/stores/auth';
 
 // Possession scheme v7 §3.1: the /settings general page routes passkey
@@ -80,6 +81,61 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 	});
 
 	afterEach(() => vi.unstubAllGlobals());
+
+	it('keeps newer profile edits across the save refresh and clears them on account change', async () => {
+		const refresh = Promise.withResolvers<void>();
+		mocks.checkAuth.mockImplementationOnce(async () => {
+			await refresh.promise;
+			mocks.user.update((account) => account && { ...account, displayName: 'Submitted' });
+		});
+		render(Page);
+		const name = screen.getByLabelText('Display name');
+		const unload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+		await fireEvent.input(name, { target: { value: 'Submitted' } });
+		await fireEvent.click(screen.getByRole('button', { name: /Save changes/ }));
+		await waitFor(() => expect(mocks.checkAuth).toHaveBeenCalledTimes(1));
+		await fireEvent.input(name, { target: { value: 'Later draft' } });
+		refresh.resolve();
+		await screen.findByRole('button', { name: /Save changes/ });
+		expect(name).toHaveValue('Later draft');
+		expect(unload()).toBe(false);
+		await fireEvent.input(name, { target: { value: 'Submitted' } });
+		expect(unload()).toBe(true);
+
+		await fireEvent.input(name, { target: { value: 'Local draft' } });
+		mocks.user.update((account) => account && { ...account, totp_enabled: true });
+		await tick();
+		expect(name).toHaveValue('Local draft');
+		mocks.user.set({ email: 'other@example.test', isAdmin: false, hasMailbox: true });
+		await waitFor(() => expect(name).toHaveValue('other'));
+		expect(unload()).toBe(true);
+	});
+
+	it('cancels a pending profile save on account change and ignores a late error', async () => {
+		const pending = Promise.withResolvers<Response>();
+		const signals: AbortSignal[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/user/profile' && init?.signal) {
+				signals.push(init.signal);
+				return pending.promise;
+			}
+			return Response.json({});
+		}));
+		render(Page);
+		await fireEvent.input(screen.getByLabelText('Display name'), { target: { value: 'Old draft' } });
+		const save = screen.getByRole('button', { name: /Save changes/ });
+		await fireEvent.click(save);
+		await waitFor(() => expect(signals).toHaveLength(1));
+		expect(save).toBeDisabled();
+		mocks.user.set({ email: 'other@example.test', isAdmin: false, hasMailbox: true });
+		await waitFor(() => expect(screen.getByLabelText('Display name')).toHaveValue('other'));
+		expect(signals[0].aborted).toBe(true);
+		expect(save).toBeEnabled();
+		pending.resolve(Response.json({ error: 'Previous profile error' }, { status: 503 }));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(screen.queryByText('Previous profile error')).toBeNull();
+		expect(mocks.checkAuth).not.toHaveBeenCalled();
+	});
 
 	it('retries the failed passkey list without starting a new enrollment', async () => {
 		mocks.fetchPasskeyCredentials.mockRejectedValueOnce(new Error('Unavailable'));
