@@ -328,20 +328,33 @@ pub fn split(data: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current = None;
     let mut depth = 0usize;
-    for line in data.split_inclusive('\n') {
-        let up = upper(line.trim_end_matches(['\r', '\n']));
-        if up == "BEGIN:VCARD" {
-            current = (depth == 0).then(String::new);
-            depth += 1;
+    let mut lines = data.split_inclusive('\n').peekable();
+    let mut offset = 0;
+    while let Some(line) = lines.next() {
+        let start = offset;
+        offset += line.len();
+        while let Some(next) = lines.next_if(|s| s.starts_with([' ', '\t'])) {
+            offset += next.len();
         }
-        if let Some(block) = &mut current {
-            block.push_str(line);
-        }
-        if up == "END:VCARD" {
-            depth = depth.saturating_sub(1);
-            if let Some(block) = current.take() {
-                blocks.push(block);
+        let marker = if offset - start == line.len() {
+            boundary(line.trim_end_matches(['\r', '\n']))
+        } else {
+            unfold(&data[start..offset])
+                .first()
+                .and_then(|s| boundary(s))
+        };
+        match marker {
+            Some(Boundary::Begin) => {
+                current = (depth == 0).then_some(start);
+                depth += 1;
             }
+            Some(Boundary::End) => {
+                depth = depth.saturating_sub(1);
+                if let Some(begin) = current.take() {
+                    blocks.push(data[begin..offset].to_owned());
+                }
+            }
+            None => {}
         }
     }
     blocks
@@ -819,6 +832,24 @@ mod tests {
             "BEGIN:VCARD\nUID:one\nEND:VCARD\nEMAIL:other@example.test",
         ] {
             assert!(parse_resource(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn bulk_import_keeps_contacts_separate_across_grouped_and_folded_boundaries() {
+        for (end, begin) in [("a.END", "b.BEGIN"), ("E\r\n ND", "BE\r\n\tGIN")] {
+            let first = format!("BEGIN:VCARD\r\nUID:a\r\nEMAIL:a@example.test\r\n{end}:VCARD\r\n");
+            let second =
+                format!("{begin}:VCARD\r\nUID:b\r\nNOTE:see \r\n a.END:VCARD\r\nEND:VCARD");
+            let blocks = split(&format!("{first}{second}"));
+            assert_eq!(blocks, [first, second]);
+            let a = parse_for_import(&blocks[0], true).unwrap();
+            let b = parse_for_import(&blocks[1], true).unwrap();
+            assert_eq!(a.uid, "a");
+            assert_eq!(a.emails[0].value, "a@example.test");
+            assert_eq!(b.uid, "b");
+            assert!(b.emails.is_empty());
+            assert_eq!(b.note, "see a.END:VCARD");
         }
     }
 

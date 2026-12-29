@@ -143,7 +143,10 @@ fn extract_query_filters<'a>(
             }
         } else if child.name == "comp-filter" {
             let comp = child.attr("name").trim().to_ascii_uppercase();
-            if !comp.is_empty() && comp != "VCALENDAR" && !comp_types.contains(&comp) {
+            if comp.is_empty() {
+                return Err(FilterError::Invalid);
+            }
+            if comp != "VCALENDAR" && !comp_types.contains(&comp) {
                 comp_types.push(comp);
             }
             extract_query_filters(child, time_range, comp_types)?;
@@ -523,6 +526,29 @@ mod tests {
     }
 
     #[test]
+    fn component_filters_require_an_unqualified_nonempty_name() {
+        for attrs in [
+            "",
+            r#"name="""#,
+            r#"name=" ""#,
+            r#"d:name="VEVENT""#,
+            r#"xmlns:name="urn:x""#,
+        ] {
+            let doc = format!(
+                r#"<calendar-query xmlns="{}" xmlns:d="DAV:">
+                <filter><comp-filter name="VCALENDAR"><comp-filter {attrs}/></comp-filter></filter>
+                </calendar-query>"#,
+                xml::CAL
+            );
+            assert_eq!(
+                query_filters(&xml::parse(doc.as_bytes()).unwrap()).err(),
+                Some(FilterError::Invalid),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
     fn free_busy_requires_exactly_one_caldav_time_range() {
         let parse = |ranges: &str| {
             let doc = format!(
@@ -572,6 +598,7 @@ mod tests {
         }
         for invalid in [
             "<time-range/>",
+            r#"<time-range xmlns:d="DAV:" d:start="20261201T000000Z" d:end="20261202T000000Z"/>"#,
             r#"<time-range start="20261201T000000Z" end=""/>"#,
             r#"<time-range start="20261201T000000Z" end="20261201T000000Z"/>"#,
             r#"<time-range start="20261202T000000Z" end="20261201T000000Z"/>"#,

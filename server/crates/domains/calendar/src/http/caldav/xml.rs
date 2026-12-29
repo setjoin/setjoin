@@ -151,7 +151,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Input, ()> {
                     .map(|a| {
                         let a = a.map_err(|_| ())?;
                         Ok((
-                            String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned(),
+                            String::from_utf8_lossy(a.key.as_ref()).into_owned(),
                             a.decoded_and_normalized_value(
                                 quick_xml::XmlVersion::Implicit1_0,
                                 reader.decoder(),
