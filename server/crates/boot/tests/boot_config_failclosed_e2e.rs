@@ -202,6 +202,44 @@ fn malformed_yaml_cannot_disable_worm_or_drop_a_scoped_secret() {
 }
 
 #[test]
+fn approval_links_reject_current_and_previous_token_keys() {
+    let http = Subsystems::parse("http").unwrap();
+    let root = "6b".repeat(32);
+    for name in [
+        "JWT_SECRET",
+        "JWT_MAIL_ATTACHMENT_SECRET",
+        "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
+        "JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET",
+        "MAIL_ATTACHMENT_TOKEN_SECRET",
+        "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
+        "DRIVE_NATIVE_TOKEN_SECRET",
+    ] {
+        for (key, reused) in [
+            ("k".repeat(32), true),
+            (root.clone(), true),
+            (root.to_ascii_uppercase(), true),
+            ("x".repeat(32), false),
+        ] {
+            let host = config(&[
+                ("DB_DSN", APP),
+                ("MINIO_ACCESS_KEY", "access"),
+                ("MINIO_SECRET_KEY", "secret"),
+                ("JWT_LINK_PROTECT_TOKEN_VERSION", "2"),
+                ("APPROVAL_LINK_SECRET", &root),
+                (name, &key),
+            ]);
+            if reused {
+                let error = host.validate_for(http).unwrap_err();
+                assert!(error.starts_with("APPROVAL_LINK_SECRET"), "{name}");
+                assert!(!error.contains(&key));
+            } else {
+                host.validate_for(http).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn malformed_yaml_policies_cannot_silently_select_defaults() {
     let http = Subsystems::parse("http").unwrap();
     let key = "x".repeat(32);
@@ -213,6 +251,9 @@ fn malformed_yaml_policies_cannot_silently_select_defaults() {
     for (section, field, valid) in [
         ("crypto", "algorithm_profile", "standard"),
         ("db", "encryption_key", key.as_str()),
+        ("jwt", "mail_attachment_secret", key.as_str()),
+        ("jwt", "mail_attachment_previous_secret", key.as_str()),
+        ("jwt", "link_protect_token_previous_secret", key.as_str()),
         ("jwt", "link_protect_token_version", "2"),
         ("sandbox", "fail_mode", "closed"),
         ("smime", "encrypt_algorithm", "aes-256-gcm"),
@@ -220,6 +261,9 @@ fn malformed_yaml_policies_cannot_silently_select_defaults() {
         let name = format!("{section}_{field}").to_ascii_uppercase();
         let mut overrides = env.to_vec();
         overrides.push((name.clone(), valid.into()));
+        if field == "link_protect_token_previous_secret" {
+            overrides.push(("JWT_LINK_PROTECT_TOKEN_VERSION".into(), "2".into()));
+        }
         for bad in ["{value: invalid}", "[invalid]", "null"] {
             let yaml = format!("{section}:\n  {field}: {bad}\n");
             let host = HostConfig::parse_ordered(&yaml, &env).unwrap();

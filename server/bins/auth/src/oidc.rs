@@ -125,8 +125,6 @@ impl AuthServer {
             }),
         )
     }
-    /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
-    /// responses, errors included, must never be cached.
     fn oidc_finish(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
         // RFC 9110 §15.5.2 and RFC 6749 §5.2 require a challenge on 401.
         if reply.status() == 401 {
@@ -144,16 +142,6 @@ impl AuthServer {
                 );
             }
         }
-        if req.uri().path() == "/oauth/token" {
-            reply.headers_mut().insert(
-                "cache-control",
-                hyper::header::HeaderValue::from_static("no-store"),
-            );
-            reply.headers_mut().insert(
-                "pragma",
-                hyper::header::HeaderValue::from_static("no-cache"),
-            );
-        }
         self.oidc_cors(req, reply)
     }
     fn oidc_error(error: oidc::OAuthError) -> Response<Body> {
@@ -162,6 +150,8 @@ impl AuthServer {
             .header("content-type", "application/json");
         finish_response(reply, body(error.wire()))
     }
+    /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
+    /// responses, errors included, must never be cached.
     pub(super) async fn oidc_oauth(&self, req: Request<Body>) -> Response<Body> {
         if !self.config.oidc_enabled {
             return Self::not_found();
@@ -171,6 +161,21 @@ impl AuthServer {
         {
             return self.oidc_cors(&req, Response::new(body("")));
         }
+        let token_endpoint = req.uri().path() == "/oauth/token";
+        let mut reply = self.oidc_oauth_with_admission(req).await;
+        if token_endpoint {
+            reply.headers_mut().insert(
+                "cache-control",
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
+            reply.headers_mut().insert(
+                "pragma",
+                hyper::header::HeaderValue::from_static("no-cache"),
+            );
+        }
+        reply
+    }
+    async fn oidc_oauth_with_admission(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
             Err(reply) => return reply,

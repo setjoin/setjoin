@@ -151,7 +151,23 @@ async fn token_endpoint_responses_are_never_cacheable() {
         assert_eq!(replay.0, 400);
         let unsupported = token(&env, "grant_type=password".into()).await;
         assert_eq!(unsupported.0, 400);
-        for (label, r) in [("success", success), ("error", replay), ("unsupported", unsupported)] {
+        let oversized = request(
+            env.auth.addr,
+            "POST",
+            "/oauth/token",
+            "x".repeat((1 << 20) + 1),
+            &[FORM],
+        )
+        .await
+        .unwrap();
+        assert_eq!(oversized.0, 413);
+        assert_eq!(oversized.1["x-threat-reason"], "body_too_large");
+        for (label, r) in [
+            ("success", success),
+            ("error", replay),
+            ("unsupported", unsupported),
+            ("oversized", oversized),
+        ] {
             assert_eq!(r.1["cache-control"], "no-store", "{label}");
             assert_eq!(r.1["pragma"], "no-cache", "{label}");
         }

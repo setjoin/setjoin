@@ -251,11 +251,24 @@ async fn build_pc(
 }
 
 fn decode_signal(message: Message) -> Option<Result<lk::SignalResponse, LkError>> {
-    match message {
-        Message::Binary(bytes) => Some(lk::SignalResponse::decode(bytes.as_ref()).map_err(err)),
-        Message::Text(text) => Some(serde_json::from_str(text.as_str()).map_err(err)),
-        _ => None,
-    }
+    let decoded = match message {
+        Message::Binary(bytes) => lk::SignalResponse::decode(bytes.as_ref()).map_err(err),
+        Message::Text(text) => serde_json::from_str(text.as_str()).map_err(err),
+        _ => return None,
+    };
+    Some(decoded.and_then(|response| {
+        let participants = match &response.message {
+            Some(Resp::Join(join)) => &join.other_participants,
+            Some(Resp::Update(update)) => &update.participants,
+            _ => return Ok(response),
+        };
+        for p in participants {
+            if p.sid.is_empty() || lk::participant_info::State::try_from(p.state).is_err() {
+                return Err(LkError("invalid LiveKit participant update".into()));
+            }
+        }
+        Ok(response)
+    }))
 }
 
 impl Room {
@@ -963,6 +976,36 @@ mod tests {
         assert!(PeerEvents::channel().1.reserve_track().is_some());
         drop(waiting.pop());
         assert!(events.reserve_track().is_some());
+    }
+
+    #[test]
+    fn ambiguous_or_unroutable_participant_signals_fail_closed() {
+        for text in [
+            r#"{"update":{"participants":[{"sid":"p","state":"DISCONNECTED"}]},"update":{}}"#,
+            r#"{"update":{"participants":[{"state":"DISCONNECTED"}]}}"#,
+            r#"{"update":{"participants":[{"sid":"p","state":"UNKNOWN"}]}}"#,
+            r#"{"join":{"otherParticipants":[{"sid":"p","state":-1}]}}"#,
+        ] {
+            assert!(matches!(decode_signal(Message::text(text)), Some(Err(_))));
+        }
+        let update = lk::SignalResponse {
+            message: Some(Resp::Update(lk::ParticipantUpdate {
+                participants: vec![lk::ParticipantInfo {
+                    sid: "p".into(),
+                    state: 99,
+                    ..Default::default()
+                }],
+            })),
+        };
+        assert!(matches!(
+            decode_signal(Message::binary(prost::Message::encode_to_vec(&update))),
+            Some(Err(_))
+        ));
+        let valid = Message::text(r#"{"extension":{},"leave":{},"extra":true}"#);
+        assert!(matches!(
+            decode_signal(valid).unwrap().unwrap().message,
+            Some(Resp::Leave(_))
+        ));
     }
 
     #[test]

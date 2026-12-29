@@ -169,7 +169,7 @@ fn time_matches(v: &Value, c: &Context) -> bool {
         minute >= s || minute < e
     }
 }
-fn condition_id(value: &Value) -> Option<i64> {
+pub(super) fn condition_id(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| {
         // Kind::Int also accepts 2.0. Only convert floats where adjacent IDs remain distinct.
         let n = value.as_f64()?;

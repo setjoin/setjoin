@@ -64,6 +64,14 @@ async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_signal_cannot_overwrite_a_server_leave() {
+    let message = tokio_tungstenite::tungstenite::Message::text(
+        r#"{"leave":{"reason":"PARTICIPANT_REMOVED"},"update":{"participants":[]}}"#,
+    );
+    assert_media_stopped(Some(message)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_participant_batch_cannot_hide_a_disconnect() {
     let update = serde_json::json!({"update": {"participants": [
         {"sid": support::fake_sfu::SPEAKER_PARTICIPANT_SID, "state": "DISCONNECTED"},

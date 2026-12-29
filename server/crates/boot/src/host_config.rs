@@ -3,6 +3,18 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+const OPTIONAL_JWT_SECRETS: [(&str, &str); 3] = [
+    ("JWT_MAIL_ATTACHMENT_SECRET", "jwt.mail_attachment_secret"),
+    (
+        "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
+        "jwt.mail_attachment_previous_secret",
+    ),
+    (
+        "JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET",
+        "jwt.link_protect_token_previous_secret",
+    ),
+];
+
 const SCOPED_SECRET_ENV_KEYS: [&str; 6] = [
     "MAIL_ATTACHMENT_TOKEN_SECRET",
     "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
@@ -614,6 +626,7 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
             "SMIME_ENCRYPT_ALGORITHM",
         ]
         .contains(&name.as_str())
+            || OPTIONAL_JWT_SECRETS.iter().any(|(env, _)| *env == name)
             || SCOPED_SECRET_ENV_KEYS.contains(&name.as_str())
         {
             out.insert(prefix.into(), value.clone());
@@ -721,14 +734,20 @@ impl HostConfig {
             *slot = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| INVALID)?, 16)
                 .map_err(|_| INVALID)?;
         }
+        let jwt_keys = std::iter::once("jwt.secret")
+            .chain(OPTIONAL_JWT_SECRETS.map(|(_, key)| key))
+            .filter_map(|key| self.values.get(key).and_then(Value::as_str));
+        let token_keys = [
+            "MAIL_ATTACHMENT_TOKEN_SECRET",
+            "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
+            "DRIVE_NATIVE_TOKEN_SECRET",
+        ]
+        .into_iter()
+        .filter_map(|name| self.scoped_secrets.get(name).map(String::as_str));
         if *root == [0; 32]
-            || self
-                .values
-                .get("jwt.secret")
-                .and_then(Value::as_str)
-                .is_some_and(|jwt| {
-                    jwt.eq_ignore_ascii_case(value) || jwt.as_bytes() == root.as_slice()
-                })
+            || jwt_keys
+                .chain(token_keys)
+                .any(|key| key.eq_ignore_ascii_case(value) || key.as_bytes() == root.as_slice())
         {
             return Err(INVALID.into());
         }
@@ -752,18 +771,8 @@ impl HostConfig {
         }
         if subsystems.http || subsystems.workers {
             self.approval_link_root()?;
-            for (name, key) in [
-                ("JWT_MAIL_ATTACHMENT_SECRET", "jwt.mail_attachment_secret"),
-                (
-                    "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
-                    "jwt.mail_attachment_previous_secret",
-                ),
-                (
-                    "JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET",
-                    "jwt.link_protect_token_previous_secret",
-                ),
-            ] {
-                let secret = get(key);
+            for (name, key) in OPTIONAL_JWT_SECRETS {
+                let secret = self.policy_scalar(key)?;
                 if !secret.is_empty() && secret.len() < floor {
                     return Err(format!(
                         "{name} must be at least {floor} characters for profile {profile}"
