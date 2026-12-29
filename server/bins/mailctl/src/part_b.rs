@@ -631,7 +631,9 @@ fn audit(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fa
             format!("/admin/audit/verify?{q}")
         };
         let v = api.request("GET", &path, None, true)?;
-        let rows = array(&v["chain"]);
+        let rows = v["chain"]
+            .as_array()
+            .ok_or("invalid response: expected an audit chain array")?;
         let broken = rows
             .iter()
             .filter(|r| !boolean(r, "valid"))

@@ -113,7 +113,10 @@ impl Api {
         Ok(Self {
             server: server.into(),
             token: String::new(),
-            http: Client::builder().build().map_err(|e| e.to_string())?,
+            http: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())?,
         })
     }
     pub fn load() -> Result<Self, String> {
@@ -139,7 +142,10 @@ impl Api {
         Ok(Self {
             server,
             token,
-            http: Client::builder().build().map_err(|e| e.to_string())?,
+            http: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())?,
         })
     }
 
@@ -358,7 +364,7 @@ fn api_path(path: &str) -> String {
 fn checked_response(
     response: reqwest::blocking::Response,
 ) -> Result<reqwest::blocking::Response, Failure> {
-    if response.status().as_u16() >= 400 {
+    if !response.status().is_success() {
         let status = response.status();
         let retry = response
             .headers()

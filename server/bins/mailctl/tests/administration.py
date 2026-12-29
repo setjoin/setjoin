@@ -198,6 +198,12 @@ def directory(got, calls, op, reply, as_json):
 def format_success(command, data, arg, args):
     if command in ("migration cancel", "domain delete"):
         return ""
+    if "--quiet" in args and command in (
+        "user create",
+        "webhook create",
+        "system restart",
+    ):
+        return ""
     if "--json" in args:
         return pretty(
             data if command in ("tls status", "spam status") else ordered(data)
@@ -274,7 +280,7 @@ def verify_admin(case, got, actions):
         return quota(case, got, values)
     if command == "user bulk-create":
         return bulk(case, got)
-    mode = "full_restart" if tail and tail[0] == "--full" else "hot_reload"
+    mode = "full_restart" if values == ["--full"] else "hot_reload"
     labels = {
         "domain delete": f"Delete domain {arg}",
         "user delete": f"Delete user {arg}",
