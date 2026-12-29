@@ -211,23 +211,10 @@ fn s3_config(access: &str, secret: &str) -> Result<String, String> {
 pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec<Job>, String> {
     let mut jobs = vec![];
     // Defence in depth behind the request-time validation: no unvalidated host reaches a command.
-    if nodes.iter().any(|n| !super::valid_host(&n.host)) {
-        return Err(
-            "refusing to build remote commands: a node host is not a plain hostname or IP literal"
-                .into(),
-        );
+    if nodes.len() != 3 {
+        return Err("exactly 3 nodes required for HA deployment".into());
     }
-    let primary = nodes
-        .iter()
-        .enumerate()
-        .rfind(|(_, n)| n.role == "primary")
-        .map(|(i, _)| i);
-    let standbys = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.role != "primary")
-        .map(|(i, _)| i)
-        .collect::<Vec<_>>();
+    let (primary, standbys) = super::deployment_roles(nodes)?;
     match stage {
         0 => {
             for (i, n) in nodes.iter().enumerate() {
@@ -261,7 +248,6 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
             }
         }
         2 => {
-            let primary = primary.ok_or("no primary node found")?;
             // #323: strip optional SSH `:port` (and IPv6 brackets) for PostgreSQL `-h`/`host=`,
             // and use each standby node's own SSH credentials (`i`, not `0`).
             let pg_host = super::host_only(&nodes[primary].host);
@@ -304,7 +290,7 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
             let mut known = String::new();
             let mut hosts = std::collections::BTreeSet::new();
             for n in nodes {
-                let host = n.host.trim();
+                let host = super::host_only(&n.host);
                 if host.is_empty() {
                     return Err("pgpool failover provisioning: empty node host in deployment inventory — refusing to write /etc/pgpool2/known_hosts".into());
                 }
@@ -324,20 +310,20 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != i)
-                    .map(|(_, n)| n.host.clone())
+                    .map(|(_, n)| super::host_only(&n.host))
                     .collect::<Vec<_>>();
                 let values = std::collections::BTreeMap::from([
-                    ("MyHost", n.host.clone()),
-                    ("Node1", nodes[0].host.clone()),
-                    ("Node2", nodes[1].host.clone()),
-                    ("Node3", nodes[2].host.clone()),
-                    ("Peer1", peers[0].clone()),
-                    ("Peer2", peers[1].clone()),
-                    ("PgpoolPass", pass.clone()),
+                    ("MyHost", super::host_only(&n.host)),
+                    ("Node1", super::host_only(&nodes[primary].host)),
+                    ("Node2", super::host_only(&nodes[standbys[0]].host)),
+                    ("Node3", super::host_only(&nodes[standbys[1]].host)),
+                    ("Peer1", peers[0]),
+                    ("Peer2", peers[1]),
+                    ("PgpoolPass", pass.as_str()),
                 ]);
                 let conf = pattern.replace_all(
                     include_str!("assets/pgpool.conf"),
-                    |m: &regex::Captures<'_>| values.get(&m[1]).cloned().unwrap_or_default(),
+                    |m: &regex::Captures<'_>| values.get(&m[1]).copied().unwrap_or_default(),
                 );
                 let failover = include_str!("assets/failover.sh");
                 let command=format!("set -e\ninstall -d -o root -g root -m 0755 /etc/pgpool2\ncat > /etc/pgpool2/failover.sh << 'ENDOFFAILOVER'\n{failover}\nENDOFFAILOVER\nchown root:root /etc/pgpool2/failover.sh\nchmod 0700 /etc/pgpool2/failover.sh\ncat > /etc/pgpool2/known_hosts << 'ENDOFKNOWNHOSTS'\n{known}ENDOFKNOWNHOSTS\nchown root:root /etc/pgpool2/known_hosts\nchmod 0644 /etc/pgpool2/known_hosts\ncat > /etc/pgpool2/pgpool.conf << 'ENDOFCONFIG'\n{conf}\nENDOFCONFIG\nchown root:postgres /etc/pgpool2/pgpool.conf\nchmod 0640 /etc/pgpool2/pgpool.conf\nsystemctl restart pgpool2 2>/dev/null || systemctl restart pgpool 2>/dev/null");
@@ -368,7 +354,7 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                 .map_err(|e| format!("seaweedfs s3 identity (no node contacted): {e}"))?;
             let peers = nodes
                 .iter()
-                .map(|n| format!("{}:9333", n.host))
+                .map(|n| format!("{}:9333", super::service_host(&n.host)))
                 .collect::<Vec<_>>()
                 .join(",");
             for (i, n) in nodes.iter().enumerate() {
@@ -400,7 +386,7 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                 task.secrets = vec![access.clone(), secret.clone()];
                 jobs.push(task);
             }
-            let master = &nodes[0].host;
+            let master = super::service_host(&nodes[0].host);
             for command in [
                 format!(
                     "weed shell {} volume.configure.replication 001",
@@ -429,21 +415,16 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
             }
         }
         6 => {
-            if primary.is_none() && standbys.is_empty() {
-                return Err("no nodes to verify".into());
-            }
-            if let Some(i) = primary {
-                let mut task = job(
-                    i,
-                    i,
-                    "psql -U mail -d mailserver -c \"SELECT usename, application_name, state, sync_state, sync_priority FROM pg_stat_replication;\"".into(),
-                    format!("verify replication on primary {}: ", nodes[i].host),
-                    "\n",
-                    "",
-                );
-                task.verify = VerifyKind::PrimaryReplication;
-                jobs.push(task);
-            }
+            let mut task = job(
+                primary,
+                primary,
+                "psql -U mail -d mailserver -c \"SELECT usename, application_name, state, sync_state, sync_priority FROM pg_stat_replication;\"".into(),
+                format!("verify replication on primary {}: ", nodes[primary].host),
+                "\n",
+                "",
+            );
+            task.verify = VerifyKind::PrimaryReplication;
+            jobs.push(task);
             for i in standbys {
                 let mut task = job(
                     i,

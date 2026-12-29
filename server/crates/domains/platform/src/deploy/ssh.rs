@@ -153,6 +153,11 @@ impl russh::Signer for RsaSigner {
         result.map_err(SignError)
     }
 }
+fn ssh_address(host: &str) -> String {
+    let (name, port) = super::split_host_port(host);
+    format!("{name}:{}", port.unwrap_or("22"))
+}
+
 pub(super) async fn call(
     host: &str,
     user: &str,
@@ -182,11 +187,7 @@ pub(super) async fn call(
             Vec::new(),
         )
     })?;
-    let addr = if host.contains(':') {
-        host.to_owned()
-    } else {
-        format!("{host}:22")
-    };
+    let addr = ssh_address(host);
     let connecting = async {
         let mut client_config = client::Config::default();
         // Go offers certificate algorithms before bare keys. The callback still
@@ -304,6 +305,14 @@ pub(super) async fn call(
 #[cfg(test)]
 mod secfix11_tests {
     use super::*;
+
+    #[test]
+    fn ipv6_colons_do_not_supply_an_ssh_port() {
+        assert_eq!(ssh_address("[2001:db8::3]"), "[2001:db8::3]:22");
+        assert_eq!(ssh_address("[2001:db8::3]:2222"), "[2001:db8::3]:2222");
+        assert_eq!(ssh_address("node.example.test"), "node.example.test:22");
+    }
+
     /// #542: remote output is bounded while it is read, not only when it is reported.
     #[test]
     fn remote_output_is_capped_while_reading() {

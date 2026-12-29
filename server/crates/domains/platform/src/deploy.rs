@@ -123,11 +123,7 @@ pub enum StartError {
 pub fn valid_host(host: &str) -> bool {
     // Test-only bug restoration (deploy-node-unvalidated).
 
-    let (name, port) = match host.rsplit_once(':') {
-        Some((name, port)) if !name.ends_with(']') && !name.contains(':') => (name, Some(port)),
-        Some((name, port)) if name.ends_with(']') => (name, Some(port)),
-        _ => (host, None),
-    };
+    let (name, port) = split_host_port(host);
     if port.is_some_and(|p| {
         p.is_empty()
             || p.len() > 5
@@ -165,22 +161,43 @@ pub fn valid_user(user: &str) -> bool {
 }
 /// The request-time check of every node field that reaches a command or a connection.
 pub fn validate(nodes: &[Node]) -> Result<(), &'static str> {
-    for node in nodes {
+    deployment_roles(nodes).map(|_| ())
+}
+
+fn deployment_roles(nodes: &[Node]) -> Result<(usize, Vec<usize>), &'static str> {
+    let mut primary = None;
+    let mut standbys = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
         if !valid_host(&node.host) {
             return Err("invalid node host");
         }
         if !valid_user(&node.ssh_user) {
             return Err("invalid ssh_user");
         }
+        match node.role.as_str() {
+            "primary" if primary.is_none() => primary = Some(index),
+            "primary" => return Err("multiple primary nodes"),
+            "standby" => standbys.push(index),
+            _ => return Err("invalid node role"),
+        }
     }
-    Ok(())
+    Ok((primary.ok_or("no primary node found")?, standbys))
 }
+
+fn split_host_port(host: &str) -> (&str, Option<&str>) {
+    match host.rsplit_once(':') {
+        Some((name, port)) if name.ends_with(']') || !name.contains(':') => (name, Some(port)),
+        _ => (host, None),
+    }
+}
+
+fn service_host(host: &str) -> &str {
+    split_host_port(host).0
+}
+
 /// Strip optional SSH `:port` (and IPv6 brackets) to yield a valid PostgreSQL host (#323).
 pub fn host_only(host: &str) -> &str {
-    let bare = match host.rsplit_once(':') {
-        Some((name, _)) if name.ends_with(']') || !name.contains(':') => name,
-        _ => host,
-    };
+    let bare = service_host(host);
     bare.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(bare)
@@ -193,7 +210,14 @@ fn verify_output(kind: commands::VerifyKind, output: &[u8]) -> Result<(), String
     match kind {
         commands::VerifyKind::None => Ok(()),
         commands::VerifyKind::PrimaryReplication => {
-            if stdout.contains("(0 rows)") || !stdout.to_ascii_lowercase().contains("streaming") {
+            let streaming = stdout.lines().any(|line| {
+                let fields: Vec<_> = line.split('|').map(str::trim).collect();
+                match fields.as_slice() {
+                    [_, state] | [_, _, .., state, _, _] => state.eq_ignore_ascii_case("streaming"),
+                    _ => false,
+                }
+            });
+            if stdout.contains("(0 rows)") || !streaming {
                 Err("no active streaming replicas reported by pg_stat_replication".into())
             } else {
                 Ok(())
@@ -673,6 +697,73 @@ mod secfix11_tests {
             password: String::new(),
         }
     }
+
+    #[test]
+    fn replication_requires_streaming_in_the_state_column() {
+        let check = |output: &[u8]| verify_output(commands::VerifyKind::PrimaryReplication, output);
+        for invalid in [
+            "replicator | streaming | catchup | async | 0",
+            "streaming | receiver | startup | async | 0",
+            "replicator | receiver | not streaming | async | 0",
+            "replicator | catchup\n[stderr]\nreplicator | streaming",
+        ] {
+            assert!(check(invalid.as_bytes()).is_err());
+        }
+        assert!(check(b"replicator | receiver | streaming | async | 0\n(1 row)").is_ok());
+    }
+
+    #[test]
+    fn invalid_roles_are_rejected_before_the_first_deployment_job() {
+        let config = Config::fixed(String::new(), String::new(), Default::default());
+        for (first, second) in [
+            ("standby", "standby"),
+            ("primary", "primary"),
+            ("primary", ""),
+            ("primary", "standyb"),
+        ] {
+            let nodes = [
+                node("a.example.test", first),
+                node("b.example.test", second),
+                node("c.example.test", "standby"),
+            ];
+            assert!(validate(&nodes).is_err());
+            assert!(commands::build(0, &nodes, &config).is_err());
+        }
+        let short = [node("a.example.test", "primary")];
+        assert!(commands::build(0, &short, &config).is_err());
+    }
+
+    #[test]
+    fn pgpool_uses_the_declared_primary_and_service_hosts() -> Result<(), String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let mut public = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+        public.push(0x58);
+        public.extend([0x66; 31]);
+        let pin = format!("ssh-ed25519 {}", STANDARD.encode(public));
+        let config = Config::fixed(pin, String::new(), Default::default());
+        let nodes = [
+            node("a.example.test:2222", "standby"),
+            node("b.example.test:2223", "primary"),
+            node("[2001:db8::3]:2224", "standby"),
+        ];
+        let jobs = commands::build(3, &nodes, &config)?;
+        assert_eq!(jobs.len(), 3);
+        for job in jobs {
+            assert!(job.command.contains("backend_hostname0 = 'b.example.test'"));
+            assert!(job.command.contains("backend_hostname1 = 'a.example.test'"));
+            assert!(job.command.contains("backend_hostname2 = '2001:db8::3'"));
+            assert!(job.command.contains("b.example.test ssh-ed25519 "));
+            for node in &nodes {
+                assert!(!job.command.contains(&node.host));
+            }
+        }
+        let verify = commands::build(6, &nodes, &config)?;
+        assert_eq!(verify[0].node, 1);
+        assert_eq!(verify[0].verify, commands::VerifyKind::PrimaryReplication);
+        Ok(())
+    }
+
     /// #542: only hostnames, IPv4 and bracketed IPv6 literals (optional port) and POSIX user
     /// names reach a command or a connection.
     #[test]
@@ -751,10 +842,17 @@ mod secfix11_tests {
             "standby commands must use each standby node's own credentials"
         );
         let stage4 = commands::build(4, &nodes, &config).expect("seaweedfs commands");
+        for job in &stage4 {
+            assert!(!job.command.contains(":2222:9333"));
+        }
+        assert!(stage4[0].command.contains("-master.peers=[::1]:9333,"));
+        assert!(stage4
+            .iter()
+            .any(|j| j.command.contains("'http://[::1]:9333/cluster/status'")));
         assert!(
             stage4
                 .iter()
-                .any(|j| j.command.contains("'-master=[::1]:2222:9333'")),
+                .any(|j| j.command.contains("'-master=[::1]:9333'")),
             "the primary host must be one quoted shell word"
         );
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
