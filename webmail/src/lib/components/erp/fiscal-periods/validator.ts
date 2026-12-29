@@ -99,6 +99,11 @@ export function validPeriod(period?: FiscalPeriod): period is FiscalPeriod {
 		['open', 'closing', 'closed'].includes(period.state) && utcDay(period.start) <= utcDay(period.end);
 }
 
+export function snapshotPeriod(period: FiscalPeriod): FiscalPeriod {
+	const { companyId, id, start, end, state } = period;
+	return { companyId, id, start, end, state };
+}
+
 export function canPost(period: FiscalPeriod, postedAt: string, enabled = false, scope?: CompanyScope): boolean {
 	if (enabled !== true || !canAccessPeriod(scope, period) || !validPeriod(period) || period.state !== 'open') {
 		return false;
@@ -196,7 +201,7 @@ export function transitionPeriod(change: Transition): Result {
 	const reason = to === 'open' ? change.reason?.trim() ?? null : null;
 	return {
 		ok: true,
-		period: { ...period, state: to },
+		period: { ...snapshotPeriod(period), state: to },
 		audit: Object.freeze({
 			companyId: period.companyId, periodId: period.id, from: period.state, to, actorId, at, reason
 		})

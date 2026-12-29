@@ -115,6 +115,16 @@ describe('period transitions and audit', () => {
 		});
 	});
 
+	it('preserves inherited company and posting boundaries when reopening', () => {
+		const model = Object.create(reopen.period) as FiscalPeriod;
+		const opened = transitionPeriod({ ...reopen, period: model });
+		if (!opened.ok) throw new Error(opened.issue.code);
+		expect(opened.period).toEqual(period);
+		expect(opened.audit).toMatchObject({ companyId, periodId: period.id, to: 'open' });
+		expect(canPost(opened.period, '2024-02-29T23:59:59.999Z', true, scope)).toBe(true);
+		expect(canPost(opened.period, asOf, true, scope)).toBe(false);
+	});
+
 	it('rejects skipped, backward and repeated transitions even with reopening permission', () => {
 		for (const state of ['open', 'closing', 'closed'] as const) {
 			const illegal = {

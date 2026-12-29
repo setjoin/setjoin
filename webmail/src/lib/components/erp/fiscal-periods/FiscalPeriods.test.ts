@@ -157,6 +157,15 @@ describe('FiscalPeriods', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
+	it('renders inherited period dates and keeps the company scope when closing', async () => {
+		const model = Object.create(period) as FiscalPeriod;
+		render(FiscalPeriods, { ...props, period: model });
+		expect(screen.getByText('Mar 31, 2024')).toHaveAttribute('datetime', period.end);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start closing' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Close period' }));
+		expect(screen.getByRole('status')).toHaveTextContent('Closed');
+	});
+
 	it('consumes only one transition per double-click or synchronous repeat', async () => {
 		render(FiscalPeriods, props);
 		const start = screen.getByRole('button', { name: 'Start closing' });

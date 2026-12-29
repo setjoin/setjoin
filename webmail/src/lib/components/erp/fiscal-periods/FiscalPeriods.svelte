@@ -6,7 +6,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
-		canAccessPeriod, hasRateLists, nextState, transitionPeriod, utcInstant,
+		canAccessPeriod, hasRateLists, nextState, snapshotPeriod, transitionPeriod, utcInstant,
 		validateFxRates, validateTransition, validPeriod
 	} from './validator';
 	import type { AuditEntry, CompanyScope, FiscalPeriod, FxSnapshot } from './validator';
@@ -65,7 +65,7 @@
 		]);
 		if (key === lastPreviewKey) return;
 		lastPreviewKey = key;
-		preview = { period: { ...period }, actorId, history: [] };
+		preview = { period: snapshotPeriod(period), actorId, history: [] };
 	});
 	let reason = $state('');
 	let advancing = false;
