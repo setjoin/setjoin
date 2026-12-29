@@ -8,6 +8,7 @@ SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_identity jsonb;
   v_policy text;
+  v_recipients jsonb;
   v_routes jsonb;
   v_targets jsonb;
   v_bad boolean;
@@ -29,6 +30,20 @@ BEGIN
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_selector,p_mode,false);
   SELECT public.mail_sent_policy(m,v_identity->>'mode') INTO STRICT v_policy
     FROM public.mailboxes m WHERE m.id=p_mailbox_id;
+
+  -- RFC 5321 section 2.4. Only a local domain authorizes treating its
+  -- mailbox names as case-insensitive. Both wrappers use these same keys
+  -- for matching visible headers. Keep every original ordinal separately.
+  WITH addresses AS (
+    SELECT btrim(value) AS addr,n FROM jsonb_array_elements_text(p_envelope) WITH ORDINALITY r(value,n)
+  ), recipients AS (
+    SELECT CASE WHEN d.is_local THEN lower(addr)
+                ELSE split_part(addr,'@',1)||'@'||lower(split_part(addr,'@',2)) END AS email,
+           d.is_local IS TRUE AS is_local,min(n) AS ord
+      FROM addresses LEFT JOIN public.domains d ON d.is_local AND lower(d.name)=lower(split_part(addr,'@',2))
+     GROUP BY 1,2
+  )
+  SELECT jsonb_agg(to_jsonb(r) ORDER BY ord) INTO v_recipients FROM recipients r;
 
   -- Validate configured destinations using the same predicate as the
   -- transport evaluator. A forward_to creates a queue entry only.
@@ -80,7 +95,7 @@ BEGIN
         SELECT dest.addr,CASE WHEN w.depth=-1 THEN w.sender ELSE lower(m.email) END,
                NULL::bigint,0,w.depth>=0,NULL::bigint
           FROM LATERAL (
-            SELECT lower(btrim(value)) AS addr FROM jsonb_array_elements_text(p_envelope) WHERE w.depth=-1
+            SELECT value->>'email' AS addr FROM jsonb_array_elements(v_recipients) WHERE w.depth=-1
             -- A delegated From can name a shared mailbox. The reply goes
             -- to the authorized envelope, including a personal alias.
             UNION SELECT lower(v_identity->>'envelope_from') WHERE w.depth>=0
@@ -138,7 +153,7 @@ BEGIN
   END IF;
   RETURN jsonb_build_object('authority',v_identity,'sent_policy',v_policy,
     'policy',public.mail_policy_fingerprint(p_mailbox_id),'envelope',p_envelope,
-    'targets',v_targets,'routes',v_routes);
+    'recipients',v_recipients,'targets',v_targets,'routes',v_routes);
 END;
 $$;
 

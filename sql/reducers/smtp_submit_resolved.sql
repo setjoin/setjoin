@@ -24,21 +24,20 @@ BEGIN
   END IF;
   -- SMTP RCPT TO is authoritative. Preserve recipient display names only for
   -- addresses that were actually present on the corresponding visible header.
-  WITH recipients AS (
-    SELECT lower(btrim(addr)) email,min(n) ord
-    FROM jsonb_array_elements_text(p_envelope) WITH ORDINALITY r(addr,n) GROUP BY lower(btrim(addr))
-  ), headers AS (
-    SELECT DISTINCT ON (lower(btrim(item->>'email')))
-      lower(btrim(item->>'email')) AS email,priority,item
+  WITH headers AS (
+    SELECT btrim(item->>'email') AS email,priority,item,n
     FROM (VALUES (1,p_to),(2,p_cc)) AS h(priority,addrs)
     CROSS JOIN LATERAL jsonb_array_elements(
       COALESCE(NULLIF(addrs,'null'::jsonb),'[]'::jsonb)
     ) WITH ORDINALITY AS a(item,n)
-    ORDER BY lower(btrim(item->>'email')),priority,n
   ), resolved AS (
-    SELECT r.ord,COALESCE(h.priority,3) AS priority,
-           COALESCE(h.item,jsonb_build_object('email',r.email)) AS recipient
-      FROM recipients r LEFT JOIN headers h ON h.email=r.email
+    SELECT DISTINCT ON (r.ord) r.ord,COALESCE(h.priority,3) AS priority,
+           CASE WHEN r.is_local AND h.item IS NOT NULL THEN h.item
+                ELSE COALESCE(h.item,'{}'::jsonb)||jsonb_build_object('email',r.email) END AS recipient
+      FROM jsonb_to_recordset(v_plan->'recipients') r(email text,is_local boolean,ord integer)
+      LEFT JOIN headers h ON lower(h.email)=lower(r.email)
+        AND (r.is_local OR split_part(h.email,'@',1)=split_part(r.email,'@',1))
+     ORDER BY r.ord,h.priority,h.n
   )
   SELECT COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=1),'[]'::jsonb),
          COALESCE(jsonb_agg(recipient ORDER BY ord) FILTER(WHERE priority=2),'[]'::jsonb),

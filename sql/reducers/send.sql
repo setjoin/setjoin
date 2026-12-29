@@ -939,10 +939,21 @@ BEGIN
   v_evidence := v_evidence || jsonb_build_object('verdict',v_verdict,'effective',
     jsonb_build_object('to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs,
       'forward',COALESCE(v_snapshot->'forward','[]')));
-  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM (
-    SELECT lower(btrim(r->>'email')) addr,min(n) ord
-    FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
-    GROUP BY lower(btrim(r->>'email'))) x;
+  -- Transport may have changed the recipients. Recompute SMTP keys with
+  -- the same local-domain rule as reservation, including approval replay.
+  -- Keep malformed addresses intact for the validation below.
+  WITH addresses AS (
+    SELECT btrim(r->>'email') AS email,n
+      FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
+  ), recipients AS (
+    SELECT CASE WHEN NOT v_smtp OR d.is_local THEN lower(a.email)
+                ELSE left(a.email,-length(split_part(a.email,'@',-1)))||lower(split_part(a.email,'@',-1))
+           END AS addr,min(n) AS ord
+      FROM addresses a LEFT JOIN public.domains d
+        ON v_smtp AND d.is_local AND lower(d.name)=lower(split_part(a.email,'@',-1))
+     GROUP BY 1
+  )
+  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM recipients;
   IF COALESCE(cardinality(v_rcpts),0)=0 OR EXISTS (SELECT 1 FROM unnest(v_rcpts) addr
       WHERE addr IS NULL OR (addr !~ '^[^@[:space:]]+@[^@[:space:]]+$'
         AND (NOT v_smtp OR public.rule_forwarding_address_valid(to_jsonb(addr)) IS NOT TRUE))) THEN

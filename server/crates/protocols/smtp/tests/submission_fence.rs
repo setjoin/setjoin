@@ -40,6 +40,7 @@ pub(crate) enum Check {
     Approval,
     Fanout,
     Delegation,
+    RecipientCase,
     Durability,
 }
 
@@ -889,6 +890,55 @@ async fn delegation(session: &mut Session<'_>, pool: &WorkerPool) {
     journal(session.db, &[(A, 2), (B, 2)]).await;
 }
 
+// RFC 5321 section 2.4. The server can fold a local mailbox name but cannot
+// assume that a remote domain delivers Alice and alice to the same mailbox.
+async fn recipient_case(session: &mut Session<'_>) {
+    session
+        .db
+        .batch_execute(
+            "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+             VALUES (9501022,9501011,'send_as',9501012)",
+        )
+        .await
+        .unwrap();
+    for (name, from, mailbox, expected) in [
+        ("case-owner", ALICE, A, &[A, C][..]),
+        ("case-delegated", BOB, B, &[A, B, C]),
+    ] {
+        session
+            .submit(
+                name,
+                from,
+                &[
+                    "A@X.test",
+                    "a@x.TEST",
+                    "A@x.test",
+                    GUEST,
+                    "GUEST@SMTP5.TEST",
+                ],
+                OK,
+            )
+            .await;
+        copies(session.db, name, expected).await;
+        let row = session
+            .db
+            .query_one(
+                "SELECT q.rcpt_addrs, m.to_addrs=jsonb_build_array(jsonb_build_object('email','A@x.test'))
+                   AND m.cc_addrs='[]' AND m.bcc_addrs=jsonb_build_array(
+                     jsonb_build_object('email','a@x.test'),jsonb_build_object('email','guest@smtp5.test'))
+                   AND EXISTS (SELECT FROM messages r WHERE r.mailbox_id=9501023 AND r.subject=$1
+                     AND r.to_addrs=m.to_addrs AND r.cc_addrs='[]' AND r.bcc_addrs='[]')
+                 FROM outbound_queue_hot q JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id
+                 WHERE q.mailbox_id=$2 AND q.from_addr=$3 AND q.raw_ref=m.raw_ref AND m.subject=$1",
+                &[&name, &mailbox, &from],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Vec<String>>(0), ["A@x.test", "a@x.test"]);
+        assert!(row.get::<_, bool>(1), "wrong header visibility for {name}");
+    }
+}
+
 const CRASH_ENV: &str = "SETJOIN_SMTP_CRASH_PHASE";
 
 // Regular runs exercise a complete DATA-to-queue handoff. In the isolated
@@ -1061,6 +1111,7 @@ pub(crate) async fn run(db: &Db, factory: TxFactory, check: Check) {
             Check::Approval => approval(&mut session, &pool).await,
             Check::Fanout => fanout(&mut session, &pool).await,
             Check::Delegation => delegation(&mut session, &pool).await,
+            Check::RecipientCase => recipient_case(&mut session).await,
             Check::Durability => {
                 session
                     .submit("durable", ALICE, &["first@outside.example", REMOTE], OK)
