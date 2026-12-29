@@ -281,7 +281,7 @@ pub fn open_column(envelope: &[u8], master: &[u8]) -> Result<Vec<u8>, EnvelopeEr
 /// Identify the record before decoding it. A malformed payload with the correct
 /// discriminator must still go through decryption, never the plain-value path.
 pub fn is_config_secret_envelope(value: &[u8]) -> bool {
-    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
     struct Discriminator;
 
@@ -296,9 +296,16 @@ pub fn is_config_secret_envelope(value: &[u8]) -> bool {
             // A later duplicate must not mask a match before strict decoding.
             let mut format = false;
             let mut version = false;
-            while let Some((name, field)) = map.next_entry::<String, Value>()? {
-                format |= name == "format" && field == ENVELOPE_FORMAT;
-                version |= name == "version" && field == ENVELOPE_VERSION;
+            while let Some(name) = map.next_key::<String>()? {
+                match name.as_str() {
+                    "format" if !format => format = map.next_value::<Value>()? == ENVELOPE_FORMAT,
+                    "version" if !version => {
+                        version = map.next_value::<Value>()? == ENVELOPE_VERSION
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
             }
             Ok(format && version)
         }
@@ -446,10 +453,10 @@ impl ConfigSecretCodec {
                 version: record.key_version,
             });
         };
-        let sealed = RAW_URL.decode(record.ciphertext.as_bytes()).map_err(|e| {
+        let sealed = RAW_URL.decode(record.ciphertext.as_bytes()).map_err(|_| {
             ConfigSecretError::InvalidCiphertextEncoding {
                 config_key: owned(),
-                detail: e.to_string(),
+                detail: "expected unpadded base64url".into(),
             }
         })?;
         let aad = self.aad(&record.source_key, config_key, record.key_version);
