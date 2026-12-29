@@ -603,7 +603,17 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
     if let Value::Object(map) = value {
         // Keep malformed scalar settings visible to admission after env overrides.
         let name = prefix.replace('.', "_").to_ascii_uppercase();
-        if ["DB_OWNER_DSN", "WORM_MODE", "WORM_RETENTION_DAYS"].contains(&name.as_str())
+        if [
+            "DB_OWNER_DSN",
+            "WORM_MODE",
+            "WORM_RETENTION_DAYS",
+            "CRYPTO_ALGORITHM_PROFILE",
+            "DB_ENCRYPTION_KEY",
+            "JWT_LINK_PROTECT_TOKEN_VERSION",
+            "SANDBOX_FAIL_MODE",
+            "SMIME_ENCRYPT_ALGORITHM",
+        ]
+        .contains(&name.as_str())
             || SCOPED_SECRET_ENV_KEYS.contains(&name.as_str())
         {
             out.insert(prefix.into(), value.clone());
@@ -650,13 +660,23 @@ impl HostConfig {
         .map(|_| ())
     }
 
+    fn policy_scalar(&self, key: &str) -> Result<String, String> {
+        match self.values.get(key) {
+            Some(Value::String(_) | Value::Number(_) | Value::Bool(_)) => Ok(self.string(key)),
+            _ => Err(format!(
+                "{} must be a scalar",
+                key.replace('.', "_").to_ascii_uppercase()
+            )),
+        }
+    }
+
     /// Legacy host credential checks. Stage B also requires [Self::validate_runtime_dsns].
     pub fn validate_credentials(&self, auth: bool) -> Result<usize, String> {
         let get = |key| self.string(key);
-        let profile = get("crypto.algorithm_profile");
         if get("db.dsn").trim().is_empty() {
             return Err("DB_DSN is required".into());
         }
+        let profile = self.policy_scalar("crypto.algorithm_profile")?;
         if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {
             return Err("CRYPTO_ALGORITHM_PROFILE must be standard, smx, or hybrid".into());
         }
@@ -666,7 +686,7 @@ impl HostConfig {
                 "JWT_SECRET must be at least {floor} characters for profile {profile}"
             ));
         }
-        let key = get("db.encryption_key");
+        let key = self.policy_scalar("db.encryption_key")?;
         if !key.is_empty() && key.len() < floor {
             return Err(if profile == "smx" {
                 "DB_ENCRYPTION_KEY must be at least 16 characters for profile smx"
@@ -759,7 +779,7 @@ impl HostConfig {
                     }
                 }
             }
-            let raw = get("jwt.link_protect_token_version");
+            let raw = self.policy_scalar("jwt.link_protect_token_version")?;
             let raw = raw.trim();
             let version = if raw.is_empty() {
                 0
@@ -775,11 +795,11 @@ impl HostConfig {
             if get("s3.access_key").is_empty() || get("s3.secret_key").is_empty() {
                 return Err("MINIO_ACCESS_KEY and MINIO_SECRET_KEY must be set".into());
             }
-            let mode = get("sandbox.fail_mode");
+            let mode = self.policy_scalar("sandbox.fail_mode")?;
             if !matches!(mode.as_str(), "" | "open" | "closed") {
                 return Err(format!("SANDBOX_FAIL_MODE must be \"open\" or \"closed\" (got {}) — an unknown spelling must not fail open",setjoin_contracts::go_quote::quote(mode.as_bytes())));
             }
-            let algorithm = get("smime.encrypt_algorithm");
+            let algorithm = self.policy_scalar("smime.encrypt_algorithm")?;
             if !matches!(algorithm.as_str(), "" | "aes-256-gcm" | "aes-256-cbc") {
                 return Err(format!(
                     "SMIME_ENCRYPT_ALGORITHM must be \"aes-256-gcm\" or \"aes-256-cbc\" (got {})",

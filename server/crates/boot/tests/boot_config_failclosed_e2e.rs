@@ -202,6 +202,39 @@ fn malformed_yaml_cannot_disable_worm_or_drop_a_scoped_secret() {
 }
 
 #[test]
+fn malformed_yaml_policies_cannot_silently_select_defaults() {
+    let http = Subsystems::parse("http").unwrap();
+    let key = "x".repeat(32);
+    let env = [
+        ("DB_DSN".into(), APP.into()),
+        ("MINIO_ACCESS_KEY".into(), "access".into()),
+        ("MINIO_SECRET_KEY".into(), "secret".into()),
+    ];
+    for (section, field, valid) in [
+        ("crypto", "algorithm_profile", "standard"),
+        ("db", "encryption_key", key.as_str()),
+        ("jwt", "link_protect_token_version", "2"),
+        ("sandbox", "fail_mode", "closed"),
+        ("smime", "encrypt_algorithm", "aes-256-gcm"),
+    ] {
+        let name = format!("{section}_{field}").to_ascii_uppercase();
+        let mut overrides = env.to_vec();
+        overrides.push((name.clone(), valid.into()));
+        for bad in ["{value: invalid}", "[invalid]", "null"] {
+            let yaml = format!("{section}:\n  {field}: {bad}\n");
+            let host = HostConfig::parse_ordered(&yaml, &env).unwrap();
+            assert_eq!(
+                host.validate_for(http),
+                Err(format!("{name} must be a scalar"))
+            );
+            let host = HostConfig::parse_ordered(&yaml, &overrides).unwrap();
+            assert_eq!(host.string(&format!("{section}.{field}")), valid);
+            host.validate_for(http).unwrap();
+        }
+    }
+}
+
+#[test]
 fn yaml_cannot_publish_a_second_value_for_a_validated_setting() {
     let settings = [
         ("DB_DSN".into(), APP.into()),
