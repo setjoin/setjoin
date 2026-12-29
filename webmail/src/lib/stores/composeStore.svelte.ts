@@ -53,7 +53,7 @@ import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putB
 import { emailSet, emailSubmissionSet, mailWriteOnline } from '$lib/jmap/offline-client';
 import { mailDraftLease, mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
 import { SentCopy, SentCopyUnavailable } from '$lib/mail/sentCopy.svelte';
-import { isUserTag } from './tagHelpers';
+import { isSystemLocation, isUserTag } from './tagHelpers';
 import {
 	suggestRecipients,
 	removeRecipient,
@@ -234,7 +234,7 @@ class ComposeSentCopy extends SentCopy {
 			const patch: Record<string, true | null> = {};
 			for (const id of this.#labels) patch[path(id)] = true;
 			if (this.custom) {
-				const sent = this.folders.find(folder => folder.role === 'sent');
+				const sent = this.folders.find(folder => folder.role === 'sent' && isSystemLocation(folder));
 				if (!sent || !this.destination) throw new SentCopyUnavailable();
 				patch[path(sent.id)] = null;
 				patch[path(this.destination)] = true;
@@ -388,6 +388,7 @@ export class ComposeStore {
 	#recipientSources = new SvelteMap<string, RecipientCacheSource>();
 	#recipientMeta = new SvelteMap<string, { displayName: string; source: RecipientSource; visibility: RecipientVisibility }>();
 	#mailtipsTimer: ReturnType<typeof setTimeout> | null = null;
+	#mailtipsSeq = 0;
 	#dlpTimer: ReturnType<typeof setTimeout> | null = null;
 	#dlpSeq = 0;
 
@@ -449,7 +450,7 @@ export class ComposeStore {
 		// mailboxGet scopes the list before it reaches the editor. Never use
 		// submission rights or list order to break a tie between system tags.
 		const account = this.sharedAccountId ?? this.primaryId;
-		const candidates = this.mailboxes.filter(m => m.role === role &&
+		const candidates = this.mailboxes.filter(m => m.role === role && isSystemLocation(m) &&
 			(m.accountId === account || (!this.primaryId && m.accountId === undefined)));
 		return candidates.length === 1 ? candidates[0].id : null;
 	}
@@ -724,9 +725,17 @@ export class ComposeStore {
 		try {
 			for (let step = 0; step < steps && current(); step++) {
 				const result = await emailSet(null, null, [id], account ?? replyAccountId, { onlineOnly: true, current });
-				if (result.kind !== 'online' || result.response.notDestroyed?.[id] ||
-					!result.response.destroyed?.includes(id)) return;
+				if (result.kind !== 'online') return;
 				checkWriteAccount(result.response, account, replyAccountId);
+				const { type, destroyed, created, updated, notCreated, notUpdated, notDestroyed } = result.response;
+				if (type !== undefined || !Array.isArray(destroyed) || destroyed.length !== 1 || destroyed[0] !== id) return;
+				// Only an unambiguous first destroy permits the permanent second one.
+				for (const bucket of [created, updated, notCreated, notUpdated, notDestroyed]) {
+					if (bucket == null) continue;
+					if (typeof bucket !== 'object' || Array.isArray(bucket) || Object.keys(bucket).length) return;
+					const prototype = Object.getPrototypeOf(bucket);
+					if (prototype !== Object.prototype && prototype !== null) return;
+				}
 			}
 		} catch {
 			/* Preserve the original submission outcome. */
@@ -1300,9 +1309,13 @@ export class ComposeStore {
 	}
 
 	async fetchMailTips() {
+		const seq = ++this.#mailtipsSeq;
 		const signal = this.mailboxSignal;
 		const allRecipients = [this.to, this.cc, this.bcc].filter(Boolean).join(',');
-		if (!allRecipients && !this.fromEmail) return;
+		if (!allRecipients && !this.fromEmail) {
+			this.mailtipsWarnings = [];
+			return;
+		}
 		const params = new URLSearchParams();
 		params.set('recipients', allRecipients);
 		if (this.fromEmail) params.set('from', this.fromEmail);
@@ -1311,17 +1324,18 @@ export class ComposeStore {
 				`/auth/me/mailtips?${params.toString()}`,
 				{ loginRedirect: null, signal },
 			);
-			if (signal.aborted) return;
+			if (signal.aborted || seq !== this.#mailtipsSeq) return;
 			this.mailtipsWarnings = data.warnings ?? [];
 		} catch {
-			if (!signal.aborted) this.mailtipsWarnings = [];
+			if (!signal.aborted && seq === this.#mailtipsSeq) this.mailtipsWarnings = [];
 		}
 	}
 
 	debounceMailTips() {
+		const seq = ++this.#mailtipsSeq;
 		if (this.#mailtipsTimer) clearTimeout(this.#mailtipsTimer);
 		this.#mailtipsTimer = setTimeout(() => {
-			void this.fetchMailTips();
+			if (seq === this.#mailtipsSeq) void this.fetchMailTips();
 		}, 500);
 	}
 
@@ -1366,9 +1380,10 @@ export class ComposeStore {
 
 	// Body payload (vs mailtips' recipient-only GET) → a longer 1s debounce.
 	debounceDlpCheck() {
+		const seq = ++this.#dlpSeq;
 		if (this.#dlpTimer) clearTimeout(this.#dlpTimer);
 		this.#dlpTimer = setTimeout(() => {
-			void this.fetchDlpCheck();
+			if (seq === this.#dlpSeq) void this.fetchDlpCheck();
 		}, 1000);
 	}
 
@@ -1488,7 +1503,7 @@ export class ComposeStore {
 	// One chip's upload: hash ('preparing', indeterminate — the whole-file digest
 	// blocks before progress can move) → dedupe fast-path → XHR PUT ('uploading',
 	// real onprogress) → 'done' at 100 / 'failed'. A cancelled chip was already
-	// removed by cancelUpload; every exit bumps the batch counter.
+	// removed from the batch by cancelUpload and must not count as done.
 	async #uploadOne(id: string): Promise<void> {
 		const file = this.#files.get(id);
 		if (!file || this.#chipIndex(id) < 0) return;
@@ -1518,7 +1533,7 @@ export class ComposeStore {
 			this.#patchChip(id, { status: 'failed' });
 		} finally {
 			this.#aborts.delete(id);
-			this.batchDone += 1;
+			if (this.#chipIndex(id) >= 0) this.batchDone += 1;
 			if (!this.uploading) {
 				// Batch drained (all done/failed/cancelled) — reset the N-of-M copy.
 				this.batchDone = 0;
@@ -1529,12 +1544,16 @@ export class ComposeStore {
 
 	/** Cancel an in-flight chip: abort the XHR AND remove the chip (un-gates Send). */
 	cancelUpload(id: string) {
-		this.#revokeInlinePreview(this.attachments.find((a) => a.uploadId === id));
+		const chip = this.attachments.find((a) => a.uploadId === id);
+		if (!chip) return;
+		this.#revokeInlinePreview(chip);
 		this.#aborts.get(id)?.abort();
 		this.#aborts.delete(id);
 		this.#files.delete(id);
 		this.attachments = this.attachments.filter((a) => a.uploadId !== id);
-		this.batchTotal = Math.max(0, this.batchTotal - 1);
+		if (chip.status === 'preparing' || chip.status === 'uploading') {
+			this.batchTotal = Math.max(0, this.batchTotal - 1);
+		}
 		if (!this.uploading) {
 			this.batchDone = 0;
 			this.batchTotal = 0;
@@ -1613,6 +1632,7 @@ export class ComposeStore {
 
 	#clearSuggestions() {
 		this.#recipientEdit = null;
+		this.#mailtipsSeq++;
 		this.mailtipsWarnings = [];
 		this.#dlpSeq++;
 		this.dlpTip = { violated: false };

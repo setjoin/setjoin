@@ -87,8 +87,17 @@ describe('composeStore — multi-compose sessions (QoL #18)', () => {
 		const a = composeStore.open()!;
 		composeStore.setMeta(a, { subject: 'x' });
 		const before = get(composeStore).sessions;
-		composeStore.setMeta(a, { subject: 'x' }); // identical → no-op
-		expect(get(composeStore).sessions).toBe(before);
+		let notifications = 0;
+		const stop = composeStore.subscribe(() => { notifications++; });
+		try {
+			composeStore.setMeta(a, { subject: 'x' });
+			expect(get(composeStore).sessions).toBe(before);
+			expect(notifications).toBe(1);
+			composeStore.setMeta(a, { subject: 'y' });
+			expect(notifications).toBe(2);
+		} finally {
+			stop();
+		}
 	});
 
 	it('registerSnapshotReader captures live state for maximized and minimized sessions and unregisters cleanly', () => {

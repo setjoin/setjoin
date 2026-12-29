@@ -373,6 +373,33 @@ describe('setAssignedStatus — optimistic update with rollback', () => {
 		await expect(setAssignedStatus('a1', 'in-progress')).rejects.toThrow('denied');
 		expect(get(assignedTasks)[0].status).toBe('needs-action');
 	});
+
+	it.each(['confirmed', 'rejected', 'refreshed'])('restores only the valid row on overlapping edits (%s)', async outcome => {
+		const original = assignedRow('a1');
+		let expected = original;
+		assignedTasks.set([original]);
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		taskAssignedSetStatus.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const editing = setAssignedStatus('a1', 'in-progress');
+		const completing = setAssignedStatus('a1', 'completed');
+		if (outcome === 'confirmed') {
+			first.resolve();
+			await editing;
+			expected = { ...original, status: 'in-progress' };
+		} else {
+			first.reject(new Error('edit failed'));
+			await expect(editing).rejects.toThrow('edit failed');
+		}
+		expect(get(assignedTasks)[0].status).toBe('completed');
+		if (outcome === 'refreshed') {
+			expected = assignedRow('a1', { title: 'Fresh' });
+			assignedTasks.set([expected]);
+		}
+		second.reject(new Error('completion failed'));
+		await expect(completing).rejects.toThrow('completion failed');
+		expect(get(assignedTasks)).toEqual([expected]);
+	});
 });
 
 describe('loadLists', () => {
@@ -677,6 +704,52 @@ describe('shared task list member write confirmation (#901)', () => {
 });
 
 describe('independent membership retirement (#901)', () => {
+	it('filters assigned rows from a retired membership even after readmission', async () => {
+		const lists = [listRow('L1'), listRow('L2')];
+		taskLists.set(lists);
+		activeView.set({ kind: 'assigned' });
+		const pending = Promise.withResolvers<AssignedTask[]>();
+		taskAssignedGet.mockReturnValueOnce(pending.promise);
+		const reading = loadActiveView();
+		taskListGet.mockResolvedValueOnce([lists[1]]).mockResolvedValueOnce(lists);
+		await loadLists();
+		await loadLists();
+		expect(get(taskLists)).toEqual(lists);
+
+		const personal = assignedRow('personal');
+		const kept = assignedRow('kept', { listId: 'L2' });
+		pending.resolve([personal, assignedRow('stale', { listId: 'L1' }), kept]);
+		await reading;
+		expect(get(assignedTasks)).toEqual([personal, kept]);
+		const fresh = assignedRow('fresh', { listId: 'L1' });
+		taskAssignedGet.mockResolvedValueOnce([personal, fresh, kept]);
+		await loadActiveView();
+		expect(get(assignedTasks)).toEqual([personal, fresh, kept]);
+	});
+
+	it('withdraws only a confirmed deletion even if refreshing the summary fails', async () => {
+		const lists = [listRow('L1'), listRow('L2')];
+		const rows = [assignedRow('removed', { listId: 'L1' }), assignedRow('kept', { listId: 'L2' })];
+		taskLists.set(lists);
+		assignedTasks.set(rows);
+		activeView.set({ kind: 'list', listId: 'L1' });
+		listTasks.set([taskRow('visible')]);
+		listState.set('2');
+		taskListSet.mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce({ destroyed: ['L1'] });
+		await expect(deleteTaskList('L1')).rejects.toThrow('denied');
+		expect(get(taskLists)).toEqual(lists);
+		expect(get(assignedTasks)).toEqual(rows);
+		expect(taskListGet).not.toHaveBeenCalled();
+
+		taskListGet.mockRejectedValueOnce(new Error('offline'));
+		await expect(deleteTaskList('L1')).rejects.toThrow('offline');
+		expect(get(taskLists)).toEqual([lists[1]]);
+		expect(get(assignedTasks)).toEqual([rows[1]]);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+	});
+
 	it('refreshes granted list A after a write when another list B is withdrawn', async () => {
 		const listA = listRow('granted-list-a-901.test');
 		const listB = listRow('withdrawn-list-b-901.test');

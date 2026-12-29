@@ -199,7 +199,7 @@ export class InboxStore {
 	mutedTagId = $state<string | null>(null);
 	/** Focused/Other inbox-split tab (V078). Only meaningful on the plain Inbox view. */
 	focusTab = $state<'focused' | 'other'>('focused');
-	mutating = $state<Set<string>>(new Set());
+	mutating = $state<Set<string>>(new SvelteSet<string>());
 	/** Maps emailId → sendAt (ISO) for the Scheduled view. Populated by loadEmails. */
 	scheduledMap = $state<Record<string, string>>({});
 	/** Newsletter bundles from Email/bundles (B5). */
@@ -326,6 +326,7 @@ export class InboxStore {
 	#loadGen = 0;
 	#threadGen = 0;
 	#foldersGen = 0;
+	#bundlesGen = 0;
 	#pageAccount: string | null = null;
 	#pageState: string | undefined;
 	#pageTotal: number | undefined;
@@ -436,6 +437,8 @@ export class InboxStore {
 		syncExec?: { signal?: AbortSignal; fence?: { assertCommitAllowed(): void } },
 	): Promise<void> {
 		syncExec?.fence?.assertCommitAllowed();
+		// A cancelled wakeup must not supersede the read that owns the loading flags.
+		if (syncExec?.signal?.aborted) return;
 		const account = this.accountOverride;
 		const allMail = this.view === 'all';
 		if (this.workspaceSignal.aborted || this.accessRevoked || ((allMail || this.isScheduled) && account)) return;
@@ -467,13 +470,7 @@ export class InboxStore {
 		const current = () => ownsLoad() && !signal.aborted && !this.accessRevoked && criteria === this.#criteria &&
 			(!allMail || (connected() && primary === onlineMailPrimary(get(jmapSession))));
 		const onExternalAbort = () => controller.abort();
-		if (syncExec?.signal) {
-			if (syncExec.signal.aborted) {
-				controller.abort();
-				return;
-			}
-			syncExec.signal.addEventListener('abort', onExternalAbort, { once: true });
-		}
+		syncExec?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 		this.error = '';
 		this.listIssue = null;
 		if (reset) {
@@ -743,18 +740,20 @@ export class InboxStore {
 
 	/** Load the newsletter bundles (B5) when bundling is enabled for the user. */
 	async loadBundles(bundlingEnabled: boolean): Promise<void> {
+		const ticket = ++this.#bundlesGen;
 		const signal = this.workspaceSignal;
 		if (signal.aborted || this.accountOverride || !bundlingEnabled) {
 			this.bundles = [];
 			return;
 		}
+		const current = () => !signal.aborted && ticket === this.#bundlesGen;
 		try {
 			await loadSession({ signal });
-			if (signal.aborted) return;
+			if (!current()) return;
 			const result = await emailBundles(50, 0, signal);
-			if (!signal.aborted) this.bundles = result.bundles;
+			if (current()) this.bundles = result.bundles;
 		} catch {
-			if (!signal.aborted) this.bundles = [];
+			if (current()) this.bundles = [];
 		}
 	}
 
@@ -898,6 +897,7 @@ export class InboxStore {
 	): Promise<void> {
 		await this.loadEmails(true, syncExec);
 		syncExec?.fence?.assertCommitAllowed();
+		if (syncExec?.signal?.aborted) return;
 		this.onAfterPushReload?.();
 	}
 

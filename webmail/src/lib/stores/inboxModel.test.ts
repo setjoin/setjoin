@@ -27,6 +27,16 @@ const FIXTURE: Mailbox[] = [
 ];
 
 describe('resolveViewMailbox', () => {
+	it.each(['inbox', 'sent', 'drafts', 'trash'] as const)('ignores a user label with the %s role', (view) => {
+		const label = makeMailbox('label', { role: view, myRights: { mayRename: true } });
+		const folder = makeMailbox('system', { role: view });
+		expect(resolveViewMailbox(view, [label, folder])).toBe(folder);
+		expect(resolveViewMailbox(view, [label])).toBeNull();
+		expect(computeListFilter({
+			view, mailboxes: [label], tagFilter: null, searchFilter: {},
+		})).toEqual({ inMailbox: '__no_match__' });
+	});
+
 	it('maps inbox to role=inbox mailbox', () => {
 		const mb = resolveViewMailbox('inbox', FIXTURE);
 		expect(mb?.id).toBe('mb1');
@@ -318,6 +328,14 @@ describe('computeListFilter', () => {
 });
 
 describe('computeCounts', () => {
+	it('counts a user label with the Inbox role separately from Inbox unread mail', () => {
+		const label = makeMailbox('label', { role: 'inbox', tagType: 'user', unreadEmails: 9, totalEmails: 12 });
+		const folder = makeMailbox('system', { role: 'inbox', unreadEmails: 2 });
+		expect(computeCounts([label, folder])).toEqual({
+			inboxUnread: 2, snoozedTotal: 0, tagCounts: { label: 12 },
+		});
+	});
+
 	it('inboxUnread from Inbox mailbox unreadEmails', () => {
 		const mailboxes: Mailbox[] = [
 			makeMailbox('mb-inbox', { role: 'inbox', name: 'Inbox', unreadEmails: 7 }),

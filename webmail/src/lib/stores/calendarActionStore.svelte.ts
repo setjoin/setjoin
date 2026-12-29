@@ -408,6 +408,7 @@ export class CalendarActionStore {
 		const dragPatch = pending.dragPatch;
 		const snap = pending.snapshot;
 		const original = pending.event[originalSlot];
+		let committed = false;
 		if (dragPatch && snap) {
 			this.#applyingScopeDrag = {
 				id: snap.id,
@@ -442,10 +443,12 @@ export class CalendarActionStore {
 					await updateOccurrence(pending.event.id, recurrenceId, scope, patch);
 				}
 			}
+			committed = true;
 			this.scopePending = null;
 			await this.#host.reload();
 			return null;
 		} catch (e) {
+			if (committed) throw e; // A failed refresh cannot undo the write.
 			// INVARIANT (a) — drag rollback path 2 of 3: a rejected scope-apply for a
 			// dragged occurrence restores the pre-drag times. Rethrown for the banner.
 			if (dragPatch && snap) {

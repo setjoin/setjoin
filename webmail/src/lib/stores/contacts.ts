@@ -212,6 +212,7 @@ export async function updateContact(id: string, contactData: Partial<ContactCard
 	}
 	if (owner !== ownerRevision) return;
 	contactsLoadSeq++;
+	clearDuplicates();
 	contacts.update((list) =>
 		list.map((card) => (card.id === id ? { ...card, ...contactData } : card))
 	);

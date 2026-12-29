@@ -429,6 +429,19 @@ describe('InboxStore.selectTag', () => {
 });
 
 describe('InboxStore — derived reactivity', () => {
+	it('reacts to the first workspace’s in-place mutation locks', () => {
+		const cleanup = $effect.root(() => {
+			const s = new InboxStore();
+			const busy = $derived(s.mutating.has('thread'));
+			expect(busy).toBe(false);
+			s.mutating.add('thread');
+			expect(busy).toBe(true);
+			s.mutating.delete('thread');
+			expect(busy).toBe(false);
+		});
+		cleanup();
+	});
+
 	it('counts, flatForView, effectiveViewMode, selectedRole, and threadList recompute on state change', () => {
 		const cleanup = $effect.root(() => {
 			const s = new InboxStore();
@@ -494,6 +507,27 @@ describe('InboxStore — derived reactivity', () => {
 });
 
 describe('InboxStore.handleSyncWakeup & teardown', () => {
+	it('leaves the active read in control when a cancelled wakeup arrives', async () => {
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(query.promise);
+		emailGet.mockResolvedValueOnce([em('current')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.onAfterPushReload = vi.fn();
+		const active = s.loadEmails();
+		const cancelled = new AbortController();
+		cancelled.abort();
+		await s.handleSyncWakeup({ Email: '2' }, { signal: cancelled.signal });
+		expect(emailQuery).toHaveBeenCalledOnce();
+		expect(s.onAfterPushReload).not.toHaveBeenCalled();
+		expect(s.loading).toBe(true);
+		query.resolve({ ids: ['current'] });
+		await active;
+		expect(s.emails.map(row => row.id)).toEqual(['current']);
+		expect(s.loading).toBe(false);
+		expect(s.loadingMore).toBe(false);
+	});
+
 	it('ignores own-mail wakeups in shared context and runs the post-reload hook otherwise', async () => {
 		emailQuery.mockResolvedValue({ ids: [], total: 0, position: 0 });
 		const s = new InboxStore();
@@ -540,6 +574,39 @@ describe('InboxStore ancillary data and controls', () => {
 		emailBundles.mockRejectedValueOnce(new Error('offline'));
 		await s.loadBundles(true);
 		expect(s.bundles).toEqual([]);
+	});
+
+	it('stops a disabled bundle read during discovery', async () => {
+		const session = Promise.withResolvers<void>();
+		loadSession.mockReturnValueOnce(session.promise);
+		const s = new InboxStore();
+		const read = s.loadBundles(true);
+		await s.loadBundles(false);
+		session.resolve();
+		await read;
+		expect(emailBundles).not.toHaveBeenCalled();
+		expect(s.bundles).toEqual([]);
+	});
+
+	it('ignores a late bundle response after opt-out and a stale failure after refresh', async () => {
+		const first = Promise.withResolvers<{ bundles: { id: string }[] }>();
+		const second = Promise.withResolvers<never>();
+		emailBundles.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+			.mockResolvedValueOnce({ bundles: [{ id: 'latest' }] });
+		const s = new InboxStore();
+		const beforeDisable = s.loadBundles(true);
+		await vi.waitFor(() => expect(emailBundles).toHaveBeenCalledOnce());
+		await s.loadBundles(false);
+		first.resolve({ bundles: [{ id: 'old' }] });
+		await beforeDisable;
+		expect(s.bundles).toEqual([]);
+
+		const beforeRefresh = s.loadBundles(true);
+		await vi.waitFor(() => expect(emailBundles).toHaveBeenCalledTimes(2));
+		await s.loadBundles(true);
+		second.reject(new Error('offline'));
+		await beforeRefresh;
+		expect(s.bundles).toEqual([{ id: 'latest' }]);
 	});
 
 	it('refreshes own and shared mailboxes with fail-closed shared access handling', async () => {

@@ -870,7 +870,11 @@ export async function enrollPasskey(reauthToken?: string): Promise<void> {
 	await enrollPasskeyInner(reauthToken);
 }
 
-let retainedRegistrationOptions: PublicKeyCredentialCreationOptions | null = null;
+let retainedRegistrationOptions: {
+	signal: AbortSignal;
+	grantId: string;
+	publicKey: PublicKeyCredentialCreationOptions;
+} | null = null;
 
 interface RegistrationBeginBody {
 	status?: string;
@@ -898,9 +902,11 @@ function creationOptionsFromBegin(publicKey: NonNullable<RegistrationBeginBody['
 }
 
 async function enrollPasskeyInner(reauthToken?: string): Promise<void> {
+	const signal = mailLoginSignal();
 	const { data: rawBeginData } = await runAuthCall(
 		() =>
 			authEdge.GET('/auth/webauthn/register/begin', {
+				signal,
 				params: {
 					header: reauthToken ? { 'X-MFA-Reauth': reauthToken } : undefined
 				}
@@ -909,26 +915,33 @@ async function enrollPasskeyInner(reauthToken?: string): Promise<void> {
 		{ allowReauth: true }
 	);
 	const beginData = (rawBeginData ?? {}) as RegistrationBeginBody;
+	// Bind retries to the issuing login and proof without retaining a bearer token.
+	const grantId = reauthToken && globalThis.crypto?.subtle
+		? bufferToBase64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(reauthToken)))
+		: null;
+	signal.throwIfAborted();
 
 	let publicKey: PublicKeyCredentialCreationOptions;
 	if (beginData.status === 'bound') {
-		if (!retainedRegistrationOptions) {
+		if (!retainedRegistrationOptions || retainedRegistrationOptions.signal !== signal ||
+			retainedRegistrationOptions.grantId !== grantId) {
 			throw new ReauthRequiredError();
 		}
-		publicKey = retainedRegistrationOptions;
+		publicKey = retainedRegistrationOptions.publicKey;
 	} else {
 		if (!beginData.publicKey) throw new Error('Passkey enrollment unavailable');
 		publicKey = creationOptionsFromBegin(beginData.publicKey);
-		retainedRegistrationOptions = publicKey;
+		retainedRegistrationOptions = grantId ? { signal, grantId, publicKey } : null;
 	}
 
 	let cred: PublicKeyCredential | null;
 	try {
-		cred = await navigator.credentials.create({ publicKey }) as PublicKeyCredential | null;
+		cred = await navigator.credentials.create({ publicKey, signal }) as PublicKeyCredential | null;
 	} catch {
 		throw new Error('Passkey enrollment cancelled');
 	}
 	if (!cred) throw new Error('Passkey enrollment cancelled');
+	signal.throwIfAborted();
 
 	const att = cred.response as AuthenticatorAttestationResponse;
 	const serialized = {
@@ -942,11 +955,12 @@ async function enrollPasskeyInner(reauthToken?: string): Promise<void> {
 		...(reauthToken ? { reauth_token: reauthToken } : {})
 	};
 	await runAuthCall(
-		() => authEdge.POST('/auth/webauthn/register/finish', { body: serialized }),
+		() => authEdge.POST('/auth/webauthn/register/finish', { body: serialized, signal }),
 		'Failed to register passkey',
 		{ allowReauth: true }
 	);
-	retainedRegistrationOptions = null;
+	signal.throwIfAborted();
+	if (retainedRegistrationOptions?.publicKey === publicKey) retainedRegistrationOptions = null;
 }
 
 export async function generateBackupCodes(reauthToken?: string): Promise<string[]> {

@@ -721,6 +721,17 @@ describe('CalendarEventsStore personal windows', () => {
 		rows([detached, master]);
 		await store.load(RANGE.start, july15);
 		expect(store.events.map(event => event.start)).toEqual([nextStart]);
+		rows([master]);
+		jmapCall.mockResolvedValueOnce(reply('get', { list: [detached] }));
+		await store.reload();
+		expect(jmapCall.mock.calls.slice(2).map(([calls]) => calls[0])).toEqual([
+			queryCall(RANGE.start, july15), getCall(master.id), getCall(detached.id)
+		]);
+		expect(store.events.map(event => event.start)).toEqual([nextStart]);
+		rows([master]);
+		jmapCall.mockResolvedValueOnce(reply('get', { list: [ev(detached.id, { start: detached.start })] }));
+		await expect(store.reload()).rejects.toThrow('Inconsistent calendar exception');
+		expect(store.events.map(event => event.start)).toEqual([nextStart]);
 	});
 
 	it('keeps an overnight move once on reload, fallback and adjoining windows with the same state', async () => {

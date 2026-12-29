@@ -71,12 +71,14 @@ afterEach(() => {
 describe('same-origin cursor discovery', () => {
 	it.each([false, true])('admits only a fresh response with explicit member type = %s', async explicit => {
 		const host = bridge();
-		const { auth, loadSessionStore, metadataSession, jmapSession } = await start(host, origin, explicit);
+		const { auth, loadSessionStore, metadataSession, jmapSession, discoveryRevision } = await start(host, origin, explicit);
 		const data = discovery();
 		jmapSession.set(data as unknown as JmapSession);
 		expect(get(metadataSession)).toBeNull();
+		const before = get(discoveryRevision);
 		request.mockResolvedValueOnce(reply(data));
 		await loadSessionStore();
+		expect(get(discoveryRevision)).toBeGreaterThan(before);
 		const proof = get(metadataSession)!;
 		expect(request).toHaveBeenCalledWith('/.well-known/jmap', {
 			cache: 'no-store', loginRedirect: null, signal: expect.any(AbortSignal), stillCurrent: expect.any(Function)
@@ -163,7 +165,7 @@ describe('same-origin cursor discovery', () => {
 		expect(get(metadataSession)).toBeNull();
 	});
 
-	it('denies unsafe identities, malformed projections and unapproved grants', async () => {
+	it('denies invalid identities, malformed projections and unapproved grants', async () => {
 		const { loadSessionStore, metadataSession } = await start();
 		const policy = discovery().effectiveCapabilities.offline;
 		const invalid = [

@@ -472,6 +472,28 @@ describe('CalendarActionStore.dispatch — applyScope', () => {
 		expect(host.reload).not.toHaveBeenCalled();
 	});
 
+	it('preserves a committed recurring drag when the subsequent reload fails', async () => {
+		const host = makeHost();
+		host.reload.mockRejectedValueOnce(new Error('refresh failed'));
+		const store = new CalendarActionStore(host);
+		await store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', { ...MOVED, recurrenceRule: 'FREQ=WEEKLY' }),
+			patch: { ...MOVED },
+			snapshot: SNAP,
+		});
+
+		await expect(
+			store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({}) }),
+		).rejects.toThrow('refresh failed');
+
+		expect(updateOccurrence).toHaveBeenCalledWith(SNAP.id, SNAP.start, 'this', MOVED);
+		expect(host.patchEventTimes).not.toHaveBeenCalled();
+		expect(store.scopePending).toBeNull();
+		expect(store.saving).toBe(false);
+		expect(store.isDragBusy(SNAP.id)).toBe(false);
+	});
+
 	it('a rejected scope-apply from the edit-form entry does NOT patch the grid (nothing was dragged)', async () => {
 		updateOccurrence.mockRejectedValueOnce(new Error('rejected'));
 		const host = makeHost();

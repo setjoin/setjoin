@@ -679,7 +679,7 @@ export class EmailActionStore {
 	}
 
 	private async blockSender(scope: Scope, email: Email): Promise<Snapshot | null | PendingEdit> {
-		const spamMb = this.host.mailboxes.find((m) => m.role === 'spam' || m.role === 'junk');
+		const spamMb = this.host.mailboxes.find((m) => (m.role === 'spam' || m.role === 'junk') && isSystemLocation(m));
 		if (!spamMb) return null;
 		const prevMailboxIds = { ...(email.mailboxIds ?? {}) };
 		await loadSession();
@@ -694,7 +694,7 @@ export class EmailActionStore {
 	}
 
 	private async notSpam(scope: Scope, email: Email): Promise<null | PendingEdit> {
-		const inboxMb = this.host.mailboxes.find((m) => m.role === 'inbox');
+		const inboxMb = this.host.mailboxes.find((m) => m.role === 'inbox' && isSystemLocation(m));
 		if (!inboxMb) return null;
 		if (await edit(scope, { [email.id]: { mailboxIds: { [inboxMb.id]: true } } })) return pendingEdit;
 		await this.host.loadEmails();
@@ -748,7 +748,7 @@ export class EmailActionStore {
 		// settle the original mailbox's receipt independently of selection.
 		const preparing = () => scope.current() && (paneCurrent?.() ?? true);
 		const recipients = replyRecipients(email, selfEmail).to.map(email => ({ email }));
-		const draftsMb = this.host.mailboxes.find((m) => m.role === 'drafts');
+		const draftsMb = this.host.mailboxes.find((m) => m.role === 'drafts' && isSystemLocation(m));
 		const subject = email.subject?.startsWith('Re:')
 			? email.subject
 			: 'Re: ' + (email.subject || '');

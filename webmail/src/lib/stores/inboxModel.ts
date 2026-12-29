@@ -1,5 +1,5 @@
 import type { Email, EmailAddress, Mailbox } from '$lib/types/jmap';
-import type { SearchFilter } from '$lib/stores/searchQuery';
+import { NO_MATCH_SENTINEL, type SearchFilter } from '$lib/stores/searchQuery';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 import { isSystemLocation, isUserTag } from '$lib/stores/tagHelpers';
 import { composeSensitivity, type SensitivityChoice } from '$lib/mail/sensitivity';
@@ -170,7 +170,7 @@ const SYSTEM_NAMES = new Set(['Snoozed', 'Scheduled', 'Muted', 'Other']);
  * - tagCounts[id] = totalEmails for each user label, excluding system tags.
  */
 export function computeCounts(mailboxes: Mailbox[]): MailCounts {
-	const inboxUnread = mailboxes.find((m) => m.role === 'inbox')?.unreadEmails ?? 0;
+	const inboxUnread = resolveViewMailbox('inbox', mailboxes)?.unreadEmails ?? 0;
 	const snoozedTotal = mailboxes.find((m) => m.name === 'Snoozed')?.totalEmails ?? 0;
 	const tagCounts: Record<string, number> = {};
 
@@ -205,13 +205,10 @@ export interface ThreadItem {
 export function resolveViewMailbox(view: ViewId, mailboxes: Mailbox[]): Mailbox | null {
 	switch (view) {
 		case 'inbox':
-			return mailboxes.find((m) => m.role === 'inbox') ?? null;
 		case 'sent':
-			return mailboxes.find((m) => m.role === 'sent') ?? null;
 		case 'drafts':
-			return mailboxes.find((m) => m.role === 'drafts') ?? null;
 		case 'trash':
-			return mailboxes.find((m) => m.role === 'trash') ?? null;
+			return mailboxes.find((m) => m.role === view && isSystemLocation(m)) ?? null;
 		case 'snoozed':
 			return mailboxes.find((m) => m.name === 'Snoozed') ?? null;
 		case 'scheduled':
@@ -274,9 +271,9 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 		inArchive = true;
 	} else if (view === 'starred') {
 		starred = true;
-	} else {
-		const viewMb = resolveViewMailbox(view, mailboxes);
-		inMailbox = viewMb?.id;
+	} else if (view !== 'all') {
+		// A missing system folder must not turn a folder view into an unfiltered query.
+		inMailbox = resolveViewMailbox(view, mailboxes)?.id || NO_MATCH_SENTINEL;
 	}
 
 	const filter: Record<string, unknown> = {};

@@ -719,6 +719,32 @@ describe('EmailActionStore.dispatch — setRead', () => {
 	});
 });
 
+describe('EmailActionStore system destinations', () => {
+	it.each([
+		['blockSender', 'spam'], ['blockSender', 'junk'], ['notSpam', 'inbox'],
+	] as const)('keeps %s out of a user label with the %s role', async (type, role) => {
+		const label = mb('label', { role, myRights: { mayDelete: true } });
+		const host = makeHost({ mailboxes: [label] });
+		const store = new EmailActionStore(host);
+		const email = em('e1');
+		expect(await store.dispatch({ type, email })).toBeNull();
+		expect(emailSet).not.toHaveBeenCalled();
+		host.mailboxes = [label, mb('system', { role })];
+		await store.dispatch({ type, email });
+		expect(emailSet).toHaveBeenCalledOnce();
+		expect(emailSet.mock.calls[0][1]).toEqual({ e1: { mailboxIds: { system: true } } });
+	});
+
+	it('stages inline replies in system Drafts even when a Drafts label appears first', async () => {
+		const label = mb('label', { role: 'drafts', tagType: 'user' });
+		const store = new EmailActionStore(makeHost({ mailboxes: [label, ...MAILBOXES] }));
+		emailSet.mockResolvedValueOnce({ kind: 'queued', offline: true, operation: 'create' });
+		const email = em('e1', { from: [{ email: 'author@example.test' }] });
+		await store.dispatch({ type: 'sendReply', email, selfEmail: 'me@example.test', text: 'Thanks' });
+		expect(emailSet.mock.calls[0][0]['reply-1'].mailboxIds).toEqual({ 'mb-drafts': true });
+	});
+});
+
 describe('EmailActionStore.dispatch — blockSender', () => {
 	it('moves the email to Spam and returns an undo snapshot', async () => {
 		const target = em('e1', { mailboxIds: { 'mb-inbox': true } });

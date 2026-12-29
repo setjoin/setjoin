@@ -235,20 +235,16 @@ function createComposeStore() {
 			});
 		},
 		restore,
-		/** Merge dock-bar display metadata pushed by a mounted ComposeScreen. Returns
-		 *  the SAME array reference when nothing changed, so a no-op push does not
-		 *  churn subscribers (prevents the meta-effect ↔ store-update feedback loop). */
+		/** Skip no-op writes. Svelte notifies object subscribers even for the same reference. */
 		setMeta(id: number, patch: Partial<Pick<ComposeSession, 'subject' | 'recipient' | 'saveError'>>) {
-			update((s) => {
-				const cur = s.sessions.find((x) => x.id === id);
-				if (!cur) return s;
-				const changed =
-					(patch.subject !== undefined && patch.subject !== cur.subject) ||
-					(patch.recipient !== undefined && patch.recipient !== cur.recipient) ||
-					(patch.saveError !== undefined && patch.saveError !== cur.saveError);
-				if (!changed) return s;
-				return { sessions: s.sessions.map((x) => (x.id === id ? { ...x, ...patch } : x)) };
-			});
+			const { sessions } = get(store);
+			const cur = sessions.find((x) => x.id === id);
+			if (!cur) return;
+			const changed =
+				(patch.subject !== undefined && patch.subject !== cur.subject) ||
+				(patch.recipient !== undefined && patch.recipient !== cur.recipient) ||
+				(patch.saveError !== undefined && patch.saveError !== cur.saveError);
+			if (changed) set({ sessions: sessions.map((x) => (x.id === id ? { ...x, ...patch } : x)) });
 		},
 		/** Close every session (test teardown / hard reset). */
 		reset() {

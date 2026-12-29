@@ -144,6 +144,55 @@ describe('imageTrust store', () => {
 		expect(imageTrust.senders).toEqual([sender('alice@example.test')]);
 	});
 
+	it('does not restore a sender after a newer removal of the same address succeeded', async () => {
+		const alice = 'alice@example.test';
+		imageTrust.loaded = true;
+		imageTrust.senders = [sender(alice)];
+		const first = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn()
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(response({})));
+
+		const pending = imageTrust.remove(alice);
+		await imageTrust.remove(alice.toUpperCase());
+		first.resolve(response({}, false, 400));
+		await expect(pending).rejects.toThrow('Request failed (400)');
+		expect(imageTrust.has(alice)).toBe(false);
+		expect(imageTrust.loaded).toBe(true);
+	});
+
+	it.each([
+		{ starts: 'before', ends: 'after' },
+		{ starts: 'during', ends: 'during' },
+		{ starts: 'during', ends: 'after' }
+	])(
+		'discards a GET starting $starts and ending $ends an uncached DELETE',
+		async ({ starts, ends }) => {
+			const alice = 'alice@example.test';
+			const read = Promise.withResolvers<Response>();
+			const deletion = Promise.withResolvers<Response>();
+			vi.stubGlobal('fetch', vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+				init?.method === 'DELETE' ? deletion.promise : read.promise
+			));
+
+			const earlier = starts === 'before' ? imageTrust.ensureLoaded() : null;
+			const removing = imageTrust.remove(alice);
+			const loading = earlier ?? imageTrust.ensureLoaded();
+			if (ends === 'after') {
+				deletion.resolve(response({}));
+				await removing;
+			}
+			read.resolve(response({ senders: [sender(alice)] }));
+			await loading;
+			expect(imageTrust.has(alice)).toBe(false);
+			expect(imageTrust.loaded).toBe(false);
+			if (ends === 'during') {
+				deletion.resolve(response({}));
+				await removing;
+			}
+		}
+	);
+
 	it('rolls back only the sender whose removal failed without resurrecting another removal', async () => {
 		imageTrust.loaded = true;
 		imageTrust.senders = [sender('alice@example.test'), sender('bob@example.test')];
