@@ -29,10 +29,17 @@ export interface PreviewStep {
 
 type Preview = PreviewStep | { readonly ok: false; readonly error: PreviewError };
 
+function hasVisibleText(value: string): boolean {
+	return /[^\s\u2800\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u.test(value);
+}
+
+export function validScopeId(value: string): boolean {
+	return typeof value === 'string' && value.trim() === value && hasVisibleText(value);
+}
+
 /** The host supplies the active company independently of the records. */
 export function inCompany(companyId: string, record: { readonly companyId: string }): boolean {
-	return typeof companyId === 'string' && companyId.length > 0 &&
-		companyId.trim() === companyId && record.companyId === companyId;
+	return validScopeId(companyId) && record.companyId === companyId;
 }
 
 /** Incomplete host records cannot safely populate the bound form controls. */
@@ -45,7 +52,7 @@ export function hasPartyFields(party: Party): boolean {
 /** Optional, jurisdiction-neutral syntax check only. */
 export function validateParty(companyId: string, party: Party): PartyError | null {
 	if (!inCompany(companyId, party) || !hasPartyFields(party)) return 'unavailable';
-	if (!party.name.trim()) return 'missingName';
+	if (!hasVisibleText(party.name)) return 'missingName';
 	if (party.customer !== true && party.vendor !== true && party.employee !== true) return 'missingRole';
 	const id = party.taxId.trim();
 	if (id && (!/^[A-Za-z0-9]{6,20}$/.test(id) || !/[0-9]/.test(id))) return 'invalidTaxId';
