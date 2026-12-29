@@ -89,7 +89,13 @@ impl CapabilitySession {
 
     /// Availability to unscoped callers. Scoped access always requires a fresh check.
     pub fn is_unlocked(&self) -> bool {
-        !self.fence.is_scoped() && self.guard.is_some()
+        self.unlocked_guard().is_some()
+    }
+
+    fn unlocked_guard(&self) -> Option<&Arc<GuardCore>> {
+        self.guard
+            .as_ref()
+            .filter(|guard| !self.fence.is_scoped() && !guard.is_wiped())
     }
 
     /// Trusted native capabilities such as TOTP, push, and MAM may borrow the
@@ -101,14 +107,11 @@ impl CapabilitySession {
     /// Null form used only by operations whose established locked contract is
     /// an absent result rather than an exception.
     pub fn guard_core_if_unlocked(&self) -> Option<Arc<GuardCore>> {
-        self.guard
-            .as_ref()
-            .filter(|_| !self.fence.is_scoped())
-            .cloned()
+        self.unlocked_guard().cloned()
     }
 
     pub fn offline_core(&mut self) -> Result<Arc<OfflineCore>, SessionError> {
-        if self.fence.is_scoped() {
+        if !self.is_unlocked() {
             return Err(SessionError::Locked);
         }
         self.cached_offline().cloned()
