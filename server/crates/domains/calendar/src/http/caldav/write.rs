@@ -36,9 +36,6 @@ pub(in crate::http) fn etag_preconditions(
     headers: &hyper::HeaderMap,
     current: Option<&str>,
 ) -> bool {
-    let tag = current
-        .filter(|tag| !tag.is_empty())
-        .map(|tag| format!("\"{tag}\""));
     for name in ["if-match", "if-none-match"] {
         let mut fields = headers.get_all(name).iter();
         let Some(field) = fields.next() else {
@@ -47,22 +44,28 @@ pub(in crate::http) fn etag_preconditions(
         let Ok(value) = field.to_str() else {
             return false;
         };
-        if fields.next().is_some() || value.trim().is_empty() {
+        if fields.next().is_some() || value.trim_matches([' ', '\t', ',']).is_empty() {
             return false;
         }
         let positive = name == "if-match";
         let matches = if value.trim() == "*" {
             current.is_some()
         } else {
-            value.split(',').any(|item| {
-                let item = item.trim();
-                let item = if positive {
-                    item
-                } else {
-                    item.strip_prefix("W/").unwrap_or(item)
+            let mut matched = false;
+            for item in value.split(unquoted(',')).map(str::trim) {
+                if item.is_empty() {
+                    continue;
+                }
+                let strong = item.strip_prefix("W/").unwrap_or(item);
+                let Some(raw) = strong.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                    return false;
                 };
-                tag.as_deref() == Some(item)
-            })
+                if !raw.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
+                    return false;
+                }
+                matched |= (!positive || item == strong) && !raw.is_empty() && current == Some(raw);
+            }
+            matched
         };
         if positive != matches {
             return false;
@@ -865,11 +868,8 @@ pub(super) async fn put(
             {
                 return Err(WriteError::Invalid);
             }
-            let etag = saved["etag"]
-                .as_str()
-                .filter(|tag| !tag.is_empty())
-                .ok_or_else(crate::invalid)?;
-            format!("\"{etag}\"")
+            super::resource_etag(&saved)
+                .ok_or_else(crate::invalid)?
                 .parse::<hyper::header::HeaderValue>()
                 .map_err(|_| WriteError::Invalid)
         })
@@ -1202,6 +1202,22 @@ mod tests {
     fn appointment(fields: &str) -> Option<Value> {
         let text = format!("BEGIN:VEVENT\nUID:one\n{fields}\nEND:VEVENT");
         Some(object(prepared(&text)?.first()?))
+    }
+
+    #[test]
+    fn conditional_writes_keep_commas_inside_opaque_etags() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("if-match", r#""old", "a,b""#.parse().unwrap());
+        assert!(etag_preconditions(&headers, Some("a,b")));
+        assert!(!etag_preconditions(&headers, Some("a")));
+        headers.clear();
+        headers.insert("if-none-match", r#"W/"a,b", "old""#.parse().unwrap());
+        assert!(!etag_preconditions(&headers, Some("a,b")));
+        assert!(etag_preconditions(&headers, Some("b")));
+        for invalid in [r#""unclosed, "a,b""#, r#"*, "old""#, r#""old", bare"#, ",,"] {
+            headers.insert("if-none-match", invalid.parse().unwrap());
+            assert!(!etag_preconditions(&headers, Some("a,b")), "{invalid}");
+        }
     }
 
     #[test]

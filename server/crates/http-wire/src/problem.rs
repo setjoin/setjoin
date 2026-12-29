@@ -120,6 +120,7 @@ pub fn set_body<E>(
     for name in ["content-length", "transfer-encoding", "trailer"] {
         response.headers_mut().remove(name);
     }
+    let text = crate::response::body_for_status(response.status(), text);
     *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(text))
         .map_err(|never| match never {})
         .boxed();

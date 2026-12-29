@@ -465,16 +465,19 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         let cfg = self.worm_override.clone().unwrap_or_else(retention::config);
         match cfg {
             WormConfig::Off => Ok(0),
-            WormConfig::On(w) => i32::try_from(w.days)
-                .ok()
-                .filter(|d| *d >= 1)
-                .ok_or_else(|| {
-                    METRICS
-                        .sweep_worm_invalid_refusals_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    "WORM_RETENTION_DAYS out of range; refusing blob GC sweep (fail-closed)".into()
-                }),
-            WormConfig::Invalid => {
+            WormConfig::On(w) if matches!(w.mode.as_str(), "governance" | "compliance") => {
+                i32::try_from(w.days)
+                    .ok()
+                    .filter(|d| *d >= 1)
+                    .ok_or_else(|| {
+                        METRICS
+                            .sweep_worm_invalid_refusals_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        "WORM_RETENTION_DAYS out of range; refusing blob GC sweep (fail-closed)"
+                            .into()
+                    })
+            }
+            WormConfig::On(_) | WormConfig::Invalid => {
                 METRICS
                     .sweep_worm_invalid_refusals_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -526,6 +529,13 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         let started = Instant::now();
         self.db.verify_worker().await?;
         let cfg = self.resolve_config(forced_mode).await?;
+        if cfg.mode != GcMode::Off && self.should_stop(started) {
+            return Ok(TickSummary {
+                mode: Some(cfg.mode),
+                budget_exhausted: true,
+                ..TickSummary::default()
+            });
+        }
         match cfg.mode {
             GcMode::Off => Ok(TickSummary {
                 mode: Some(GcMode::Off),
@@ -592,6 +602,10 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
             .mark_reactivated_total
             .fetch_add(mark.reactivated, Ordering::Relaxed);
 
+        if self.should_stop(started) {
+            summary.budget_exhausted = true;
+            return Ok(summary);
+        }
         let batch = self
             .db
             .scan_purging_and_candidates(cfg.cooldown_minutes, cfg.batch_size)

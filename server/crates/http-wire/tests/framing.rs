@@ -125,6 +125,30 @@ fn large_json_marks_the_transfer_before_header_inspection() {
 }
 
 #[tokio::test]
+async fn bodyless_statuses_suppress_json_and_replacement_content() {
+    use http_body_util::BodyExt;
+    use setjoin_http_wire::problem::set_body;
+
+    for status in [100, 204, 205, 304] {
+        for size in [2048, 2049] {
+            let mut reply =
+                response::chunked_json_response("x".repeat(size), status, false, "https", "id");
+            assert_eq!(reply.status(), status);
+            assert!(!reply.headers().contains_key("transfer-encoding"));
+            assert!(reply.body_mut().frame().await.is_none());
+
+            reply
+                .headers_mut()
+                .insert("content-length", "7".parse().unwrap());
+            set_body(&mut reply, "problem".into());
+            assert_eq!(reply.status(), status);
+            assert!(!reply.headers().contains_key("content-length"));
+            assert!(reply.body_mut().frame().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn empty_successes_keep_their_status_without_a_json_media_type() {
     use http_body_util::BodyExt;
     for status in [StatusCode::OK, StatusCode::ACCEPTED] {

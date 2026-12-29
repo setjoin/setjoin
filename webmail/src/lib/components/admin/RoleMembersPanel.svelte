@@ -46,7 +46,7 @@
 	const previewBlocked = $derived(scopeMode === 'set' && setScopeIdStr !== '' && compositionStatus !== 'ready');
 	let setMembers = $state<ScopeSetMember[]>([]);
 	// ponytail: flat dept id→name lookup for scope column labels; populated once on mount
-	let deptMap = $state(new SvelteMap<number, string>());
+	let deptMap = $state.raw(new SvelteMap<number, string>());
 
 	// ── Audit policy: reason-required gate ──
 	// ponytail: fetched once on mount; false = no prompt (default policy)

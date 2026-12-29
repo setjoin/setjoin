@@ -123,11 +123,13 @@ function qualified(worker: ReturnType<typeof heldWorker>, page = 1, pdf = contex
 
 function capturePaint() {
 	const putImageData = vi.fn();
+	const clearRect = vi.fn();
 	const context = {
 		createImageData(width: number, height: number) {
 			return { width, height, data: new Uint8ClampedArray(width * height * 4) };
 		},
-		putImageData
+		putImageData,
+		clearRect
 	};
 	vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D);
 	return putImageData;

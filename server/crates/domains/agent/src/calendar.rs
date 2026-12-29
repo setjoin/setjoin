@@ -974,12 +974,12 @@ pub async fn calendar_freebusy(
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!([]));
         if let Some(intervals) = known_intervals(&fb_json[0]) {
-            entries.push(AgentCalendarFreeBusyEntry {
-                target_type: "user".to_owned(),
-                target_id: mb_id.to_string(),
-                email: Some(admission.email().to_owned()),
+            entries.push(default_freebusy_entry(
+                mb_id,
+                admission.primary_mailbox().map(MailboxId::get),
+                admission.email(),
                 intervals,
-            });
+            ));
         } else {
             truncated = true;
         }
@@ -1153,6 +1153,20 @@ pub async fn calendar_freebusy(
     .await;
 
     Ok(resp)
+}
+
+fn default_freebusy_entry(
+    mailbox_id: i64,
+    primary_mailbox: Option<i64>,
+    actor_email: &str,
+    intervals: Vec<AgentCalendarBusyInterval>,
+) -> AgentCalendarFreeBusyEntry {
+    AgentCalendarFreeBusyEntry {
+        target_type: "user".to_owned(),
+        target_id: mailbox_id.to_string(),
+        email: (primary_mailbox == Some(mailbox_id)).then(|| actor_email.to_owned()),
+        intervals,
+    }
 }
 
 fn known_intervals(item: &Value) -> Option<Vec<AgentCalendarBusyInterval>> {
@@ -1794,6 +1808,18 @@ mod tests {
             calendar_time_order("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000Z"),
             Ok(Ordering::Equal)
         );
+    }
+
+    #[test]
+    fn default_freebusy_only_labels_the_primary_mailbox_with_the_actor_email() {
+        let actor = "owner@example.test";
+        let primary = default_freebusy_entry(42, Some(42), actor, vec![]);
+        assert_eq!(primary.email.as_deref(), Some(actor));
+        for primary_id in [Some(42), None] {
+            let delegated = default_freebusy_entry(99, primary_id, actor, vec![]);
+            assert_eq!(delegated.target_id, "99");
+            assert_eq!(delegated.email, None);
+        }
     }
 
     #[test]

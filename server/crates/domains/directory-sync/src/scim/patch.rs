@@ -119,7 +119,7 @@ fn replace(
                 Some(v) => wire::emails(v),
             }
             .map_err(|_| invalid("emails"))?;
-            if emails.first().is_some_and(|e| !e.value.is_empty()) {
+            if wire::primary_email(&emails).is_some_and(|e| !e.value.is_empty()) {
                 user.emails = emails;
             }
         }

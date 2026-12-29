@@ -848,9 +848,7 @@ fn mailbox(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
         }
         positive(f.get("generation"), "generation")?;
         positive(f.get("approver-user"), "approver-user")?;
-        if f.get("preview-digest").len() != 64 {
-            return Err("--preview-digest must be a 64-character SHA-256 digest".into());
-        }
+        let digest = mailbox_digest(&f, "preview-digest")?;
         safe_reason(f.get("reason"))?;
         o.confirm(&format!("schedule permanent purge for mailbox {id}"))?;
         let key = new_uuid()?;
@@ -860,7 +858,7 @@ fn mailbox(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
             &format!("/admin/mailboxes/{id}/purge"),
             f.get("reason"),
             &key,
-            serde_json::json!({"expectedGeneration":f.get("generation"),"previewDigest":f.get("preview-digest").to_lowercase(),"approverUserId":f.get("approver-user"),"reason":f.get("reason"),"idempotencyKey":key}),
+            serde_json::json!({"expectedGeneration":f.get("generation"),"previewDigest":digest,"approverUserId":f.get("approver-user"),"reason":f.get("reason"),"idempotencyKey":key}),
         );
     }
     if action == "purge-approve" {
@@ -965,6 +963,14 @@ fn mailbox(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
     }
     // mailbox actions
     Err(format!("unknown mailbox action: {action}").into())
+}
+
+fn mailbox_digest(flags: &crate::flags::Flags, name: &str) -> Result<String, Failure> {
+    let raw = flags.get(name);
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("--{name} must be a 64-character SHA-256 digest").into());
+    }
+    Ok(raw.to_ascii_lowercase())
 }
 
 fn positive(raw: &str, name: &str) -> Result<String, Failure> {
@@ -1081,12 +1087,9 @@ fn mailbox_transition(
         if kind == "identity_link" {
             positive(f.get("identity-link"), "identity-link")?;
             positive(f.get("link-generation"), "link-generation")?;
-            if f.get("source-key-digest").len() != 64 {
-                return Err("--source-key-digest must be a 64-character SHA-256 digest".into());
-            }
             body["identityLinkId"] = f.get("identity-link").into();
             body["linkGeneration"] = f.get("link-generation").into();
-            body["sourceKeyDigest"] = f.get("source-key-digest").to_lowercase().into();
+            body["sourceKeyDigest"] = mailbox_digest(&f, "source-key-digest")?.into();
         }
     }
     if ["suspend", "detach-retain"].contains(&action) {

@@ -417,13 +417,14 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     let zone = named_invite_zone(tzid, all_day);
     let tz = if zone.is_some() { tzid } else { "UTC" };
     let local = zone.unwrap_or(jiff::tz::TimeZone::UTC);
-    let parse = |value: &Option<String>| -> Result<jiff::civil::DateTime, String> {
+    let parse = |value: &Option<String>| {
         let (dt, _, ts) = go_time::parse_rfc3339_jiff(value.as_deref().unwrap_or(""))
             .ok_or_else(|| "parse time: invalid RFC 3339".to_owned())?;
-        Ok(if all_day { dt } else { local.to_datetime(ts) })
+        let wall = if all_day { dt } else { local.to_datetime(ts) };
+        Ok::<_, String>((wall, ts))
     };
-    let start_dt = parse(&p.start)?;
-    let end_dt = parse(&p.end)?;
+    let (start_dt, start) = parse(&p.start)?;
+    let (end_dt, end) = parse(&p.end)?;
     let uid = p.uid.clone().unwrap_or_default();
     let title = p.title.clone().unwrap_or_default();
     let description = p.description.clone().unwrap_or_default();
@@ -438,16 +439,25 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     };
     let nanos = i64::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap_or(0);
     let boundary = format!("mailserver-imip-{nanos}");
-    let safe_name = strip_header(&organizer_name);
+    let safe_name = crate::imip::mime_display_name(&organizer_name);
     let safe_email = strip_header(&organizer_email);
     let safe_title = strip_header(&title);
 
-    let mut text = format!(
-        "Invitation: {safe_title}\nWhen: {}",
-        describe(&start_dt, all_day, tz)
-    );
+    let when = |wall, instant| {
+        let mut label = describe(&wall, all_day, tz);
+        if !all_day
+            && matches!(
+                local.to_ambiguous_timestamp(wall).offset(),
+                jiff::tz::AmbiguousOffset::Fold { .. }
+            )
+        {
+            label += &format!(" (UTC{})", local.to_offset(instant));
+        }
+        label
+    };
+    let mut text = format!("Invitation: {safe_title}\nWhen: {}", when(start_dt, start));
     if !all_day {
-        text += &format!(" - {}", describe(&end_dt, all_day, tz));
+        text += &format!(" - {}", when(end_dt, end));
     }
     text.push('\n');
     if !location.is_empty() {
@@ -469,7 +479,14 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
         text += &format!("\n{description}\n");
     }
 
-    let mut calendar = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nPRODID:-//Mailserver//iMIP//EN\r\nBEGIN:VEVENT\r\n");
+    let mut calendar = String::from(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nPRODID:-//Mailserver//iMIP//EN\r\n",
+    );
+    if tz != "UTC" {
+        crate::imip::push_vtimezone(&mut calendar, tz, &local, start, end, false)
+            .map_err(|e| e.to_string())?;
+    }
+    calendar += "BEGIN:VEVENT\r\n";
     calendar += &format!(
         "DTSTAMP:{}\r\n",
         jiff::Timestamp::now()
@@ -488,23 +505,20 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     if all_day {
         calendar += &format!("DTSTART;VALUE=DATE:{}\r\n", start_dt.strftime("%Y%m%d"));
         calendar += &format!("DTEND;VALUE=DATE:{}\r\n", end_dt.strftime("%Y%m%d"));
-    } else if tz != "UTC" {
-        calendar += &format!(
-            "DTSTART;TZID={}:{}\r\n",
-            param_value(tz),
-            start_dt.strftime("%Y%m%dT%H%M%S")
-        );
-        calendar += &format!(
-            "DTEND;TZID={}:{}\r\n",
-            param_value(tz),
-            end_dt.strftime("%Y%m%dT%H%M%S")
-        );
     } else {
-        calendar += &format!(
-            "DTSTART:{}\r\nDTEND:{}\r\n",
-            start_dt.strftime("%Y%m%dT%H%M%SZ"),
-            end_dt.strftime("%Y%m%dT%H%M%SZ")
-        );
+        for (property, wall, instant) in [("DTSTART", start_dt, start), ("DTEND", end_dt, end)] {
+            // RFC 5545 resolves a repeated local time to its first instant.
+            if tz != "UTC" && local.to_timestamp(wall).ok() == Some(instant) {
+                calendar += &format!(
+                    "{property};TZID={}:{}\r\n",
+                    param_value(tz),
+                    wall.strftime("%Y%m%dT%H%M%S")
+                );
+            } else {
+                let utc = jiff::tz::TimeZone::UTC.to_datetime(instant);
+                calendar += &format!("{property}:{}\r\n", utc.strftime("%Y%m%dT%H%M%SZ"));
+            }
+        }
     }
     if let Some(status) = p.status.as_deref().filter(|s| !s.is_empty()) {
         calendar += &format!("STATUS:{}\r\n", status.to_uppercase());
@@ -528,7 +542,7 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
         if email != organizer_email {
             to.push(format!(
                 "{} <{}>",
-                strip_header(&a.name.clone().unwrap_or_default()),
+                crate::imip::mime_display_name(a.name.as_deref().unwrap_or_default()),
                 strip_header(&email)
             ));
         }
@@ -691,6 +705,54 @@ mod tests {
         assert!(alone.mime.contains("\r\nTo: host@example.test\r\n"));
         event["attendees"] = serde_json::json!([]);
         assert!(invite(&event.to_string()).unwrap().is_none());
+    }
+
+    #[test]
+    fn booking_import_keeps_organizer_and_attendee_names_in_one_mailbox_each() {
+        let event = serde_json::json!({
+            "uid": "slot", "start": "2026-11-23T14:00:00Z", "end": "2026-11-23T15:00:00Z",
+            "organizerEmail": "host@example.test", "organizerName": "Chan, Dana",
+            "attendees": [{"email": "guest@example.test", "name": "Lee, \"Alex\""}]
+        });
+        let mail = invite(&event.to_string()).unwrap().unwrap();
+        let imported = setjoin_mime::ImportFields::parse(mail.mime.as_bytes());
+        assert_eq!(imported.from_addr, b"host@example.test");
+        assert_eq!(imported.from_name, b"Chan, Dana");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&imported.to_json).unwrap(),
+            event["attendees"]
+        );
+    }
+
+    #[test]
+    fn booking_preserves_both_instants_in_the_repeated_hour() {
+        let mut event = serde_json::json!({
+            "uid": "slot", "timezone": "America/New_York",
+            "start": "2026-11-01T05:45:00Z", "end": "2026-11-01T06:15:00Z",
+            "organizerEmail": "host@example.test", "attendees": [{"email": "guest@example.test"}]
+        });
+        let mail = invite(&event.to_string()).unwrap().unwrap();
+        let (header, _) = mail.mime.split_once("BEGIN:VEVENT\r\n").unwrap();
+        let definition = &header[header.find("BEGIN:VTIMEZONE").unwrap()..];
+        let start = "2026-11-01T05:45:00Z".parse().unwrap();
+        let end = "2026-11-01T06:15:00Z".parse().unwrap();
+        let zone = crate::vtimezone_validator::validate_vtimezone(definition, start..end).unwrap();
+        assert_eq!(zone.tzid(), "America/New_York");
+        assert_eq!(zone.transitions().len(), 1);
+        assert_eq!(zone.transitions()[0].from.seconds(), -4 * 3600);
+        assert_eq!(zone.transitions()[0].to.seconds(), -5 * 3600);
+        assert!(mail.mime.contains(concat!(
+            "DTSTART;TZID=America/New_York:20261101T014500\r\n",
+            "DTEND:20261101T061500Z\r\n"
+        )));
+        assert!(mail.mime.contains("1:45 AM (America/New_York) (UTC-04"));
+        assert!(mail.mime.contains("1:15 AM (America/New_York) (UTC-05"));
+
+        event["start"] = "2026-11-01T06:00:00Z".into();
+        let later = invite(&event.to_string()).unwrap().unwrap();
+        assert!(later
+            .mime
+            .contains("DTSTART:20261101T060000Z\r\nDTEND:20261101T061500Z\r\n"));
     }
 
     #[test]

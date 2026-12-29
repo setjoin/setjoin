@@ -1671,8 +1671,10 @@ async fn settle_drain(
     let tls_error = Arc::new(std::sync::Mutex::new(None::<String>));
     let mut tls_handle = Some(tokio::spawn(tls_shutdown));
 
-    // The 50 ms minimum and time spent initiating shutdown cannot extend the hard deadline.
-    let coop_deadline = (tokio::time::Instant::now() + coop_budget).min(hard_deadline.into());
+    // Charge shutdown setup to the cooperative window so it cannot consume the reap reserve.
+    let coop_deadline = tokio::time::Instant::from_std(hard_deadline)
+        .checked_sub(drain_timeout.saturating_sub(coop_budget))
+        .unwrap_or_else(tokio::time::Instant::now);
     let coop_result = tokio::time::timeout_at(coop_deadline, async {
         let bg_drain = async {
             while let Some(joined) = bg_tasks.join_next().await {
@@ -1943,6 +1945,32 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(drain_deadline(start, Duration::MAX).is_err());
         assert_eq!(drain_deadline(start, Duration::ZERO), Ok(start));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_setup_counts_toward_the_cooperative_drain_budget() {
+        let mut bg_tasks = JoinSet::new();
+        let start = tokio::time::Instant::now();
+        let budget = Duration::from_secs(30);
+        let cooperative = Duration::from_secs(25);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let error = settle_drain(
+            std::future::pending(),
+            &mut bg_tasks,
+            std::future::ready(()),
+            std::future::ready(Ok(())),
+            std::future::ready(()),
+            None,
+            Some(Box::pin(std::future::ready(()))),
+            budget,
+            cooperative,
+            (start + budget).into_std(),
+            Duration::from_secs(2),
+            || tokio::time::Instant::now().into_std(),
+        )
+        .await;
+        assert_eq!(error, None);
+        assert!((cooperative..=cooperative + Duration::from_millis(1)).contains(&start.elapsed()));
     }
 
     #[tokio::test(start_paused = true)]

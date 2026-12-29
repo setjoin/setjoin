@@ -228,12 +228,24 @@ pub async fn read_multipart(
     request: &mut Request<impl Body<Data = Bytes> + Unpin>,
     cap: usize,
 ) -> Result<multer::Multipart<'static>, ()> {
-    let content_type = request
+    let mut types = request
         .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .ok_or(())?;
+        .get_all(hyper::header::CONTENT_TYPE)
+        .iter();
+    let content_type = types.next().ok_or(())?.to_str().map_err(|_| ())?;
+    if types.next().is_some() {
+        return Err(());
+    }
     let boundary = multer::parse_boundary(content_type).map_err(|_| ())?;
+    // RFC 2046 section 5.1.1 applies to the unquoted delimiter value.
+    if !(1..=70).contains(&boundary.len())
+        || boundary.ends_with(' ')
+        || !boundary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b))
+    {
+        return Err(());
+    }
     let bytes = read_body(request, cap).await.map_err(|_| ())?;
     let stream =
         futures_util::stream::once(

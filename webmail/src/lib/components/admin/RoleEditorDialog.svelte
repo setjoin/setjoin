@@ -37,7 +37,7 @@
 	let catalog = $state<PermissionCatalogEntry[]>([]);
 	let name = $state('');
 	let description = $state('');
-	let selected = $state(new SvelteSet<string>());
+	let selected = $state.raw(new SvelteSet<string>());
 	// Select uses bind:value (string), so we keep a string representation for the native select.
 	let domainScopeStr = $state('');
 	let loading = $state(true);

@@ -176,13 +176,18 @@ impl LdapRuntime {
                 Ok(Some(Loaded {
                     worker,
                     enabled: true,
-                })) => {
-                    match worker.sync().await {
-                        Ok(_) => {}
-                        Err(e) => log_warn(&format!("LDAP sync cycle failed: {e}")),
+                })) => match super::sync_interval(worker.interval_min) {
+                    Ok(interval) => {
+                        if let Err(e) = worker.sync().await {
+                            log_warn(&format!("LDAP sync cycle failed: {e}"));
+                        }
+                        interval
                     }
-                    Duration::from_secs(worker.interval_min.max(1) as u64 * 60)
-                }
+                    Err(e) => {
+                        log_warn(&e);
+                        Duration::from_secs(60)
+                    }
+                },
                 Ok(_) => Duration::from_secs(60),
                 Err(e) => {
                     log_warn(&format!("stored LDAP config could not be activated: {e}"));

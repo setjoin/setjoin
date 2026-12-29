@@ -60,7 +60,7 @@
 	let rovingIdx = $state(0);
 
 	// which node ids are expanded
-	let expanded = $state(new SvelteSet<number>());
+	let expanded = $state.raw(new SvelteSet<number>());
 
 	// search filter (shown when total nodes > SEARCH_THRESHOLD)
 	const SEARCH_THRESHOLD = 50;

@@ -3250,6 +3250,7 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
     if s.is_empty() {
         return Err("BAD Missing FETCH items");
     }
+    let mut list = false;
     if s.starts_with('(') && s.ends_with(')') {
         // Only strip outer parens if the opening '(' matches the final ')'.
         let mut depth = 0usize;
@@ -3268,6 +3269,7 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
             }
         }
         if wraps_all && depth == 0 {
+            list = true;
             s = s[1..s.len() - 1].trim();
         }
     }
@@ -3283,6 +3285,9 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
         }
         if i >= bytes.len() {
             break;
+        }
+        if !list && !out.is_empty() {
+            return Err("BAD Invalid FETCH data item");
         }
         let start = i;
         // Scan atom up to whitespace or '['.
@@ -3346,6 +3351,7 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
             continue;
         }
         match head_upper.as_str() {
+            "ALL" | "FAST" | "FULL" if list => return Err("BAD Invalid FETCH data item"),
             "ALL" => out.extend([
                 FetchItem::Flags,
                 FetchItem::InternalDate,
@@ -3388,6 +3394,9 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
 }
 
 fn parse_fetch_args(args: &str, is_uid: bool) -> Result<FetchRequest, &'static str> {
+    if args.chars().any(|c| c != ' ' && c.is_whitespace()) {
+        return Err("BAD Invalid FETCH arguments");
+    }
     let args = args.trim_start();
     let Some(first) = args.split_whitespace().next() else {
         return Err("BAD Missing arguments");
@@ -3409,6 +3418,9 @@ fn parse_fetch_args(args: &str, is_uid: bool) -> Result<FetchRequest, &'static s
                 tok.eq_ignore_ascii_case("CHANGEDSINCE") || tok.eq_ignore_ascii_case("VANISHED")
             });
             if is_mod_list {
+                if open > 0 && !rest[..open].ends_with(' ') {
+                    return Err("BAD Invalid FETCH modifier");
+                }
                 let mut idx = 0usize;
                 while idx < mods.len() {
                     if mods[idx].eq_ignore_ascii_case("CHANGEDSINCE") {
@@ -4906,6 +4918,23 @@ mod tests {
         }];
         assert!(resolve_seq_set(&parse_seq_set("1:*"), &only_null, true).is_empty());
         assert!(resolve_seq_set(&parse_seq_set("*"), &only_null, true).is_empty());
+    }
+
+    #[test]
+    fn fetch_requires_a_single_item_or_a_list_and_separate_modifiers() {
+        for args in [
+            "1 BODY[] FLAGS",
+            "1 (FULL BODY[])",
+            "1 BODY[](CHANGEDSINCE 1)",
+            "1 (BODY[] FLAGS)(CHANGEDSINCE 1)",
+            "1\tBODY[]",
+            "1 (FLAGS\tBODY[])",
+        ] {
+            assert!(parse_fetch_args(args, true).is_err(), "{args}");
+        }
+        for args in ["1 FULL", "1 BODY[] (CHANGEDSINCE 1)", "1 (BODY[] FLAGS)"] {
+            assert!(parse_fetch_args(args, true).is_ok(), "{args}");
+        }
     }
 
     #[test]

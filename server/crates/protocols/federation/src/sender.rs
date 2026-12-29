@@ -152,9 +152,19 @@ impl Sender {
         if !self.flags.federation_enabled() {
             return Err(FedError::Disabled);
         }
-        self.init_cursors().await.map_err(|e| {
-            FedError::other(format!("federation: init cursors for {}: {e}", self.peer))
-        })?;
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => {
+                self.stream.close();
+                return Err(FedError::other("context canceled"));
+            }
+            _ = self.stream.closed() => {
+                return Err(FedError::other("federation: stream closed during cursor initialization"));
+            }
+            result = self.init_cursors() => result.map_err(|e| {
+                FedError::other(format!("federation: init cursors for {}: {e}", self.peer))
+            })?,
+        }
 
         let reader = {
             let s = self.clone();
@@ -319,6 +329,8 @@ impl Sender {
             payload,
         };
         let f = Frame::new(KIND_MSG, stanza, Some(env.encode()));
+        // A queued frame cannot be acknowledged while an earlier write owns the stream.
+        let writer = self.stream.reserve_writer().await;
         let prev_sent = {
             let mut c = self
                 .cursors
@@ -339,7 +351,7 @@ impl Sender {
             }
             prev
         };
-        if let Err(e) = self.send(&f).await {
+        if let Err(e) = writer.write(&f).await {
             let mut c = self
                 .cursors
                 .lock()
@@ -347,7 +359,7 @@ impl Sender {
             if c.sent == seq {
                 c.sent = prev_sent.max(c.acked);
             }
-            return Err(e);
+            return Err(FedError::other(e.to_string()));
         }
         *expected_sent = seq;
         Ok(true)
@@ -464,9 +476,9 @@ impl Sender {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sent = c.sent;
-        if peer_seq < 0 || peer_seq - 1 > sent {
+        if peer_seq <= 0 || peer_seq - 1 > sent {
             return Err(FedError::other(format!(
-                "federation: forged replay_req {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
+                "federation: forged replay_req {peer_seq} from {}: invalid resume point for sent seq {sent} — stream halted",
                 self.peer
             )));
         }
@@ -738,6 +750,9 @@ mod tests {
             c.sent = 3;
         }
         let tokens = || sender.replay_in.inner.lock().unwrap().0;
+        assert!(sender.apply_replay_req(0).is_err());
+        assert_eq!(sender.cursors.lock().unwrap().sent, 3);
+        assert_eq!(tokens(), REPLAY_BUCKET);
         assert_eq!(sender.apply_replay_req(4), Ok(false));
         assert_eq!(tokens(), REPLAY_BUCKET);
         assert_eq!(sender.apply_replay_req(1), Ok(true));
@@ -800,6 +815,39 @@ mod tests {
             assert_eq!(result, Err(FedError::other(reason)));
             assert!(stream.is_closed());
         }
+    }
+
+    #[tokio::test]
+    async fn ack_fails_while_outbox_row_waits_for_writer() {
+        use futures_util::FutureExt;
+
+        let (writer, _peer) = tokio::io::duplex(4);
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            writer,
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(db, flags, "peer.test", stream, receiver, Logger::discard());
+        let mut typing = std::pin::pin!(sender.send_ephemeral(encode_ephemeral("typing", "room")));
+        assert!(typing.as_mut().now_or_never().is_none());
+        let mut expected = 0;
+        let mut queued = std::pin::pin!(sender.send_outbox_row(
+            1,
+            "s1",
+            "text/plain",
+            None,
+            "opaque".into(),
+            &mut expected,
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        assert!(sender.apply_ack(1).await.is_err());
+        let cursors = sender.cursors.lock().unwrap();
+        assert_eq!((cursors.sent, cursors.acked), (0, 0));
+        assert!(cursors.pending.is_empty());
     }
 
     #[tokio::test]

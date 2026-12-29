@@ -49,6 +49,11 @@ use std::task::{Context, Poll};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+// A budget that fit at startup may overflow when a later request starts.
+fn deadline(start: Instant, budget: Duration) -> Instant {
+    start.checked_add(budget).unwrap_or(start)
+}
+
 #[derive(Clone, Copy)]
 struct Deadlines {
     read: Option<Instant>,
@@ -81,7 +86,7 @@ impl Activity {
                 first_http1_bytes: false,
                 requests: Default::default(),
                 idle_since: Instant::now(),
-                header: Some(Instant::now() + limits.read),
+                header: Some(deadline(Instant::now(), limits.read)),
                 pending_write: None,
                 last_write: None,
                 response_unflushed: false,
@@ -95,16 +100,18 @@ impl Activity {
         self.state.send_modify(|state| {
             id = state.next_id;
             state.next_id += 1;
-            state.last_write = Some(Instant::now() + self.limits.write);
-            let deadline = state
+            let now = Instant::now();
+            let write = deadline(now, self.limits.write);
+            state.last_write = Some(write);
+            let read = state
                 .header
                 .take()
-                .unwrap_or_else(|| Instant::now() + self.limits.read);
+                .unwrap_or_else(|| deadline(now, self.limits.read));
             state.requests.insert(
                 id,
                 Deadlines {
-                    read: (!empty).then_some(deadline),
-                    write: Instant::now() + self.limits.write,
+                    read: (!empty).then_some(read),
+                    write,
                 },
             );
         });
@@ -148,7 +155,7 @@ impl Activity {
                     .values()
                     .all(|request| request.read.is_none())
             {
-                state.header = Some(Instant::now() + self.limits.read);
+                state.header = Some(deadline(Instant::now(), self.limits.read));
                 true
             } else {
                 false
@@ -168,7 +175,7 @@ impl Activity {
                     .map(|request| request.write)
                     .min()
                     .or(state.last_write)
-                    .unwrap_or_else(|| Instant::now() + self.limits.write),
+                    .unwrap_or_else(|| deadline(Instant::now(), self.limits.write)),
             );
             true
         });
@@ -206,7 +213,7 @@ impl Activity {
                             (state.requests.is_empty()
                                 && (state.pending_write.is_none() || !state.response_unflushed)
                                 && state.header.is_none())
-                            .then_some(state.idle_since + self.limits.idle),
+                            .then_some(deadline(state.idle_since, self.limits.idle)),
                         )
                         .min()
                 };
@@ -239,7 +246,7 @@ impl ActiveRequest {
     /// survive past the 120 s per-write budget while stalled writers still abort (#390).
     pub(crate) fn refresh_write(&self) {
         self.activity.state.send_modify(|state| {
-            let next = Instant::now() + self.activity.limits.write;
+            let next = deadline(Instant::now(), self.activity.limits.write);
             state.last_write = Some(next);
             if let Some(request) = state.requests.get_mut(&self.id) {
                 request.write = next;
@@ -501,6 +508,30 @@ mod tests {
         ] {
             assert!(invalid.validate().is_err());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_deadlines_expire_if_the_clock_outgrows_a_validated_budget() {
+        let start = Instant::now();
+        // Find the last representable whole-second offset on this platform.
+        let mut seconds = 0_u64;
+        for bit in (0..64).rev() {
+            let candidate = seconds | (1_u64 << bit);
+            if start.checked_add(Duration::from_secs(candidate)).is_some() {
+                seconds = candidate;
+            }
+        }
+        let limits = HttpLimits {
+            read: Duration::from_secs(seconds),
+            ..HttpLimits::default()
+        };
+        assert!(limits.validate().is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = Instant::now();
+        assert!(now.checked_add(limits.read).is_none());
+        let activity = Activity::new(limits);
+        activity.expired().await;
+        assert_eq!(Instant::now(), now);
     }
 
     #[tokio::test(start_paused = true)]

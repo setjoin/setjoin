@@ -64,6 +64,7 @@ struct State {
     intent_uncertain: bool,
     stale: bool,
     lease_lost: AtomicBool,
+    cancel_on_mark: Option<CancellationToken>,
     cancel_on_delete: Option<CancellationToken>,
     scanned: Arc<AtomicBool>,
     resume: Vec<String>,
@@ -85,6 +86,9 @@ impl BlobGcStore for State {
     }
     fn run_mark(&self, _: i32, _: i32, _: i32) -> BoxFuture<'_, Result<MarkResult, String>> {
         Box::pin(async {
+            if let Some(cancel) = &self.cancel_on_mark {
+                cancel.cancel();
+            }
             Ok(MarkResult {
                 marked_eligible: 1,
                 reactivated: 0,
@@ -281,6 +285,32 @@ async fn staging_must_outlive_an_uncertain_intent_check_and_a_stale_worker() {
 }
 
 #[tokio::test]
+async fn cancellation_before_or_during_mark_stops_the_next_gc_phase() {
+    for (mode, before_mark) in [
+        (GcMode::Shadow, true),
+        (GcMode::Live, true),
+        (GcMode::Live, false),
+    ] {
+        let cancel = CancellationToken::new();
+        if before_mark {
+            cancel.cancel();
+        }
+        let state = State {
+            cancel_on_mark: Some(cancel.clone()),
+            ..State::default()
+        };
+        let scanned = state.scanned.clone();
+        let runner = BlobGcRunner::new(state, Arc::new(Storage::default()))
+            .with_worm_config(Config::Off)
+            .with_cancel(cancel);
+        let summary = runner.tick_with_mode(mode).await.unwrap();
+        assert_eq!(summary.marked_eligible, u64::from(!before_mark));
+        assert!(summary.budget_exhausted);
+        assert!(!scanned.load(Ordering::Relaxed));
+    }
+}
+
+#[tokio::test]
 async fn shadow_only_marks_and_live_requires_a_purging_claim_for_new_deletes() {
     let resumed = "a".repeat(64);
     let claimed = "b".repeat(64);
@@ -409,7 +439,11 @@ async fn invalid_retention_rejects_live_cleanup_before_any_storage_effect() {
     for invalid in [
         Config::Invalid,
         Config::On(setjoin_blobs::retention::Worm {
-            mode: "GOVERNANCE".into(),
+            mode: "legal".into(),
+            days: 7,
+        }),
+        Config::On(setjoin_blobs::retention::Worm {
+            mode: "governance".into(),
             days: 0,
         }),
     ] {

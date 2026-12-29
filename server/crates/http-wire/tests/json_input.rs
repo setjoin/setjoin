@@ -198,6 +198,39 @@ async fn multipart_checks_boundary_and_transport_limit_before_returning_fields()
 
 #[cfg(feature = "multipart")]
 #[tokio::test]
+async fn multipart_requires_one_content_type_and_a_valid_mime_boundary() {
+    use setjoin_http_wire::input::read_multipart;
+
+    let request = |boundary: &str| {
+        let data = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--{boundary}--\r\n"
+        );
+        Request::builder()
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary=\"{boundary}\""),
+            )
+            .body(Full::new(Bytes::from(data)))
+            .unwrap()
+    };
+    let mut duplicate = request("a");
+    duplicate.headers_mut().append(
+        "content-type",
+        "multipart/form-data; boundary=b".parse().unwrap(),
+    );
+    assert!(read_multipart(&mut duplicate, 512).await.is_err());
+
+    let limit = format!("a {}", "b".repeat(68));
+    for invalid in ["", "a ", "a@b", &format!("{limit}b")] {
+        assert!(read_multipart(&mut request(invalid), 512).await.is_err());
+    }
+    let mut form = read_multipart(&mut request(&limit), 512).await.unwrap();
+    let field = form.next_field().await.unwrap().unwrap();
+    assert_eq!(field.bytes().await.unwrap(), "x");
+}
+
+#[cfg(feature = "multipart")]
+#[tokio::test]
 async fn multipart_requires_a_complete_transport_even_after_the_last_boundary() {
     use http_body_util::StreamBody;
     use hyper::body::Frame;

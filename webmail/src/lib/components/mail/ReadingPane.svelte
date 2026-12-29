@@ -167,7 +167,7 @@
 	// Expanded cards. Seed to the newest message; reset whenever the newest changes
 	// (thread switch, or the thread finishing its cross-folder fetch). Uses the same
 	// track-last-id pattern as the read-receipt $effect below.
-	let expandedIds = $state(new SvelteSet<string>());
+	let expandedIds = $state.raw(new SvelteSet<string>());
 	let lastNewestKey: string | null = null;
 	$effect(() => {
 		const newest = cards[cards.length - 1];

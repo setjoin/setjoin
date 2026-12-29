@@ -330,16 +330,31 @@ impl<'a> Parser<'a> {
             self.required('=')?;
             if self.consume('"') {
                 self.delimited('"')?;
-            } else if reason {
-                // RFC 8601 reasonspec uses an RFC 2045 token or quoted-string.
-                self.token(|c| c.is_ascii_graphic() && !"()<>@,;:\\\"/[]?=".contains(c))?;
             } else {
-                self.token(|c| {
-                    c.is_ascii_graphic() && !matches!(c, '(' | ')' | '"' | '\\' | ';' | '=' | ',')
-                })?;
+                let value = self.token(|c| c.is_ascii_graphic() && !matches!(c, '(' | ';'))?;
+                if !valid_unquoted(value, reason) {
+                    return Err(Denial::InvalidHeader);
+                }
             }
         }
     }
+}
+
+// RFC 8601 permits an address in a typed property only. Other unquoted
+// values, including reasons, must be RFC 2045 tokens.
+fn valid_unquoted(value: &str, reason: bool) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return !value.chars().any(|c| "()<>@,;:\\\"/[]?=".contains(c));
+    };
+    !reason
+        && valid_id(domain)
+        && (local.is_empty()
+            || local.split('.').all(|atom| {
+                !atom.is_empty()
+                    && atom
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/?^_`{|}~".contains(&b))
+            }))
 }
 
 #[cfg(test)]

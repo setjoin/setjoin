@@ -41,8 +41,10 @@ impl Action<'_> {
             Self::ForwardTo(v) => {
                 text(v, 320)?;
                 let (user, domain) = v.split_once('@').ok_or(Error::Invalid)?;
-                if user.is_empty()
-                    || domain.is_empty()
+                let quoted = user.starts_with('"') && user.ends_with('"');
+                let literal = domain.starts_with('[') && domain.ends_with(']');
+                if (!quoted && user.split('.').any(str::is_empty))
+                    || (!literal && domain.split('.').any(str::is_empty))
                     || domain.contains('@')
                     || v.contains([',', ';'])
                     || v.contains(char::is_whitespace)

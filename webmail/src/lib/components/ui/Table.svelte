@@ -73,7 +73,7 @@
 		scrollLabel?: string;
 	} = $props();
 
-	let internalSelected = $state<Set<string>>(new SvelteSet<string>());
+	let internalSelected = $state.raw<Set<string>>(new SvelteSet<string>());
 	let scrollRegion = $state<HTMLDivElement>();
 	let headerSelectWrap = $state<HTMLElement | undefined>(undefined);
 	let lastSelectionTrigger: HTMLInputElement | null = null;

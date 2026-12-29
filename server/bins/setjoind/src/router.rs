@@ -471,10 +471,32 @@ fn registered_method_error(method: &Method, path: &str) -> Option<Response<Body>
     Some(response)
 }
 
+// RFC 3986 §3.2.2 permits only IPv6 or IPvFuture inside brackets.
+fn valid_ip_literal(literal: &str) -> bool {
+    if literal.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    let Some((version, address)) = literal
+        .strip_prefix(['v', 'V'])
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return false;
+    };
+    !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_hexdigit())
+        && !address.is_empty()
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&b))
+}
+
 fn http_host_port(uri: &Uri, default_port: Option<u16>) -> Option<(&str, Option<u16>)> {
     let authority = uri.authority()?;
     let host = authority.host();
     if host.is_empty() || authority.as_str().contains('@') {
+        return None;
+    }
+    if host.contains(['[', ']']) && !valid_ip_literal(host.strip_prefix('[')?.strip_suffix(']')?) {
         return None;
     }
     let port = match authority.as_str().strip_prefix(host)? {
@@ -1201,6 +1223,10 @@ mod authority_tests {
             ),
             ("https://user@mail.example/healthz", &[], invalid),
             ("https://mail.example:65536/healthz", &[], invalid),
+            ("https://[2001:db8::1::2]/healthz", &[], invalid),
+            ("/healthz", &["[mail.example]:443"], invalid),
+            ("/healthz", &["[v1.]"], invalid),
+            ("/healthz", &["[v1.a:b]:443"], StatusCode::OK),
             (
                 "https://[2001:db8::1]/healthz",
                 &["[2001:db8::1]:443"],

@@ -27,7 +27,7 @@ impl Mailbox {
             }
             "LIST" => Ok(self.list(tag)),
             "STATUS" => self.status(tag, args),
-            "CREATE" => self.create(tag, args.trim_matches('"')),
+            "CREATE" => self.create(tag, args),
             "DELETE" => self.delete(tag, args.trim_matches('"')),
             "RENAME" => self.rename(tag, args),
             _ => panic!("unknown folder action {verb}"),
@@ -199,7 +199,14 @@ impl Mailbox {
             .map(|f| f.id)
     }
 
-    fn create(&mut self, tag: &str, name: &str) -> Reply {
+    fn create(&mut self, tag: &str, args: &str) -> Reply {
+        let name = if let Some(quoted) = args.strip_prefix('"') {
+            quoted.strip_suffix('"').ok_or("BAD Invalid mailbox name")?
+        } else if args.contains([' ', '"']) {
+            return Err("BAD Invalid mailbox name");
+        } else {
+            args
+        };
         if name.is_empty() {
             return Err("BAD Missing mailbox name");
         }

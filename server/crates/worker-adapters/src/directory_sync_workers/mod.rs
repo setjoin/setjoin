@@ -17,6 +17,13 @@ pub use setjoin_directory_sync::ldap::{
     SyncResult,
 };
 
+fn sync_interval(minutes: i64) -> Result<std::time::Duration, String> {
+    (minutes.max(1) as u64)
+        .checked_mul(60)
+        .map(std::time::Duration::from_secs)
+        .ok_or_else(|| "directory sync interval overflows seconds".to_owned())
+}
+
 pub(crate) fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
     match err.sqlstate.as_deref() {
         Some(code) => format!("ERROR: {} (SQLSTATE {code})", err.message),
@@ -50,4 +57,18 @@ pub(crate) fn log_warn_ad(message: &str) {
 
 pub(crate) fn log_warn_ldap(message: &str) {
     eprintln!("setjoin-gateway: ldap-sync: {message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_interval;
+    use std::time::Duration;
+
+    #[test]
+    fn sync_interval_rejects_overflow_instead_of_wrapping_to_zero() {
+        assert_eq!(sync_interval(0), Ok(Duration::from_secs(60)));
+        assert_eq!(sync_interval(15), Ok(Duration::from_secs(900)));
+        assert!(sync_interval((u64::MAX / 60) as i64 + 1).is_err());
+        assert!(sync_interval(1_i64 << 62).is_err());
+    }
 }

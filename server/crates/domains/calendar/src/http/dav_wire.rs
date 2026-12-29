@@ -28,6 +28,12 @@ pub fn reply(
 
 pub(super) const SYNC_TOKEN: &str = "https://setjoin.invalid/ns/sync/";
 
+// Legacy rows may lack validators. Never advertise a shared empty tag.
+pub(super) fn quoted_etag(tag: &str) -> Option<String> {
+    (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+        .then(|| format!("\"{tag}\""))
+}
+
 /// CalDAV and CardDAV use the same collection reducer. A resync demand
 /// carries no usable token. Never let a client advance past a broken row.
 pub(super) fn sync_response(
@@ -62,9 +68,10 @@ pub(super) fn sync_response(
     }
     let mut responses = Vec::with_capacity(changes.changed.len() + changes.removed.len());
     for row in changes.changed {
+        let tag = quoted_etag(&row.etag).ok_or_else(crate::invalid)?;
         responses.push(xml::response(
             &href(&row.uid),
-            vec![xml::text("getetag", format!("\"{}\"", row.etag))],
+            vec![xml::text("getetag", tag)],
             vec![],
             false,
         ));
@@ -144,5 +151,32 @@ impl Mount {
             response.headers_mut().insert("content-language", lang);
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::caldav::xml;
+
+    #[test]
+    fn sync_withholds_the_entire_delta_for_an_unusable_etag() {
+        let render = |tag: &str| {
+            let raw = serde_json::json!({
+                "resync": false, "newToken": "9", "removed": [],
+                "changed": [{"uid": "one", "etag": "v1"}, {"uid": "two", "etag": tag}]
+            });
+            sync_response(
+                &raw.to_string(),
+                |uid| format!("/1/{uid}.ics"),
+                xml::multistatus,
+            )
+        };
+        for tag in ["", "a b", "a\"b", "a\nb"] {
+            assert!(render(tag).is_err(), "{tag:?}");
+        }
+        let response = render("a,b").unwrap().unwrap();
+        assert!(response.contains("/1/two.ics"));
+        assert!(response.contains(&format!("{SYNC_TOKEN}9")));
     }
 }

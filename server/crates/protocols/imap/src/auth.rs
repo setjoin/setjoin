@@ -399,6 +399,7 @@ async fn admit(
         .users
         .try_acquire(user)
         .map_err(|()| "NO Too many connections from this account")?;
+    s.primary_principal = Some(principal);
     s.reset_selected();
     s.release = Some(slot);
     s.authed = true;
@@ -406,7 +407,6 @@ async fn admit(
     s.user_principal = Some(user_principal);
     s.user_email = email.to_owned();
     s.client_ip = client_ip.to_owned();
-    s.principal = Some(principal);
     s.session_release = s
         .server
         .registry

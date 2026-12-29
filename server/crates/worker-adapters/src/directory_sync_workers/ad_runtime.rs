@@ -138,12 +138,18 @@ impl AdRuntime {
         tokio::pin!(shutdown);
         loop {
             let wait = match self.reload().await {
-                Ok(Some(Loaded { worker })) => {
-                    if let Err(e) = worker.sync().await {
-                        log_warn(&format!("AD sync cycle failed: {e}"));
+                Ok(Some(Loaded { worker })) => match super::sync_interval(worker.interval_min) {
+                    Ok(interval) => {
+                        if let Err(e) = worker.sync().await {
+                            log_warn(&format!("AD sync cycle failed: {e}"));
+                        }
+                        interval
                     }
-                    Duration::from_secs(worker.interval_min.max(1) as u64 * 60)
-                }
+                    Err(e) => {
+                        log_warn(&e);
+                        Duration::from_secs(60)
+                    }
+                },
                 Ok(None) => Duration::from_secs(60),
                 Err(e) => {
                     log_warn(&format!("stored AD config could not be activated: {e}"));

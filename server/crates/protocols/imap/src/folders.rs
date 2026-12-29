@@ -166,7 +166,10 @@ impl Session {
             self.reply(tag, "NO Authentication required");
             return;
         }
-        let name = crate::session::canonical_mailbox(args.trim_matches('"'));
+        let Some((name, "")) = folder_argument(args) else {
+            self.reply(tag, "BAD Invalid mailbox name");
+            return;
+        };
         if name.is_empty() {
             self.reply(tag, "BAD Missing mailbox name");
             return;

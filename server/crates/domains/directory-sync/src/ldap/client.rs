@@ -338,6 +338,15 @@ impl LdapClient {
 
     fn user_from_entry(&self, entry: &SearchEntry) -> Result<LdapUser, ClientError> {
         validate_text(entry, None)?;
+        for name in [
+            self.subject_attribute.as_str(),
+            "modifyTimestamp",
+            "nsAccountLock",
+            "pwdAccountLockedTime",
+            "userAccountControl",
+        ] {
+            validate_scalar(entry, name)?;
+        }
         let get = |name: &str| first_value(entry, name);
         Ok(LdapUser {
             dn: entry.dn.clone(),
@@ -399,6 +408,7 @@ impl LdapClient {
             for entry in entries {
                 let entry = SearchEntry::construct(entry);
                 validate_text(&entry, None)?;
+                validate_scalar(&entry, &self.subject_attribute)?;
                 let subject = first_value(&entry, &self.subject_attribute);
                 if !subject.is_empty() {
                     by_dn.insert(normalize_dn(&entry.dn), subject);
@@ -504,6 +514,25 @@ pub(crate) fn validate_text(entry: &SearchEntry, binary: Option<&str>) -> Result
     Ok(())
 }
 
+// LDAP values are unordered. A scalar cannot be selected by position or
+// by the iteration order of differently cased attribute descriptions.
+pub(crate) fn validate_scalar(entry: &SearchEntry, name: &str) -> Result<(), ClientError> {
+    let text = entry.attrs.iter().map(|(key, values)| (key, values.len()));
+    let binary = entry
+        .bin_attrs
+        .iter()
+        .map(|(key, values)| (key, values.len()));
+    let mut counts = text
+        .chain(binary)
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    if counts.next().is_some_and(|(_, count)| count > 1) || counts.next().is_some() {
+        return Err(ClientError::Search(format!(
+            "ambiguous LDAP attribute {name}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn first_value(entry: &SearchEntry, name: &str) -> String {
     if name.is_empty() {
         return String::new();
@@ -566,6 +595,9 @@ fn discovery_facts(entries: &[SearchEntry], candidates: &[String]) -> Vec<Anchor
             };
             let mut values: HashMap<String, usize> = HashMap::new();
             for entry in entries {
+                if validate_scalar(entry, attribute).is_err() {
+                    continue;
+                }
                 let value = first_value(entry, attribute);
                 if value.is_empty() {
                     continue;
@@ -587,6 +619,42 @@ fn discovery_facts(entries: &[SearchEntry], candidates: &[String]) -> Vec<Anchor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_sync_fields_fail_and_cannot_qualify_as_anchors() {
+        let mut client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        client.set_subject_attribute("entryUUID").unwrap();
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::from([("entryUUID".into(), vec!["a".into()])]),
+            bin_attrs: HashMap::new(),
+        };
+        let candidates = ["entryUUID".into()];
+        assert!(discovery_facts(std::slice::from_ref(&entry), &candidates)[0].ready);
+        for (key, values) in [
+            (
+                "modifyTimestamp",
+                vec!["20260101000000Z", "20260102000000Z"],
+            ),
+            ("nsAccountLock", vec!["FALSE", "TRUE"]),
+            ("ENTRYuuid", vec!["b"]),
+        ] {
+            let values = values.into_iter().map(String::from).collect();
+            entry.attrs.insert(key.into(), values);
+            assert!(matches!(
+                client.user_from_entry(&entry),
+                Err(ClientError::Search(_))
+            ));
+            if key == "ENTRYuuid" {
+                assert!(!discovery_facts(std::slice::from_ref(&entry), &candidates)[0].ready);
+            }
+            entry.attrs.remove(key);
+        }
+        assert_eq!(
+            client.user_from_entry(&entry).unwrap().immutable_subject,
+            "a"
+        );
+    }
 
     #[test]
     fn undecodable_user_attributes_are_not_missing_values() {

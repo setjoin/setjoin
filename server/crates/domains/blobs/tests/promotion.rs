@@ -345,6 +345,17 @@ async fn storage_failures_retain_bytes_and_use_the_original_durable_retry_reason
 }
 
 #[tokio::test]
+async fn unrelated_job_kinds_cannot_promote_or_release_valid_staging() {
+    for kind in ["", "blob.worm_arm", "blob.promote_verify.extra"] {
+        let peer = Peer::default();
+        let mut claim = Claim::new(&peer);
+        assert_eq!(claim.run(kind).await, Ok(()));
+        assert!(matches!(claim.failure, Some(PromotionFailure::Invalid(_))));
+        peer.assert_calls(&[DeadLetter]);
+    }
+}
+
+#[tokio::test]
 async fn malformed_payloads_are_dead_lettered_before_any_blob_or_object_io() {
     for payload in [
         Value::Null,
