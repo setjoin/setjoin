@@ -22,22 +22,25 @@ ALLOWLIST_PATH = Path("scripts/guards/conformance-future-dates-allowlist.txt")
 RUST_TEST_ROOT_GLOBS = ("server/bins/*/tests", "server/crates/*/tests")
 
 ISO_RE = re.compile(
-    r"(?<![0-9A-Za-z-])(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?![0-9A-Fa-f-])"
+    r"(?<![0-9A-Za-z-])([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?![0-9A-Fa-f-])"
 )
 ICAL_TS_RE = re.compile(
-    r"(?<![0-9A-Za-z])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])T\d{6}"
+    r"(?<![0-9A-Za-z])(\d{4})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])T\d{6}",
+    re.ASCII | re.IGNORECASE,
 )
 ICAL_PROP_RE = re.compile(
-    r"(?:DTSTART|DTEND|EXDATE|RDATE|DUE|RECURRENCE-ID|DTSTAMP|REV)"
-    r"(?:;[^:\r\n\\\"]*)*:([^\r\n\\\"]*)"
+    r"(?:(?<![0-9A-Za-z-])|\\n)(?:DTSTART|DTEND|EXDATE|RDATE|DUE|RECURRENCE-ID|DTSTAMP|REV)"
+    r"(?:;[^:\r\n\\\"]*)?:([^\r\n\\\"]*)",
+    re.ASCII | re.IGNORECASE,
 )
 ICAL_DATE_RE = re.compile(
-    r"(?<![0-9])(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?![0-9])"
+    r"(?<![0-9])([0-9]{4})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?![0-9])"
 )
 RFC2822_RE = re.compile(
     r"(?<![0-9A-Za-z])([0-3]?\d)\s+"
     r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
-    r"(20\d{2})(?![0-9A-Za-z])"
+    r"(\d{4})(?![0-9A-Za-z])",
+    re.ASCII | re.IGNORECASE,
 )
 RFC2822_MONTHS = {
     name: number
@@ -81,7 +84,7 @@ def find_near_future_dates(text: str, start: dt.date, deadline: dt.date) -> list
             record(*map(int, match.groups()), match.group(0))
     for match in RFC2822_RE.finditer(text):
         day, month, year = match.groups()
-        record(int(year), RFC2822_MONTHS[month], int(day), match.group(0))
+        record(int(year), RFC2822_MONTHS[month.title()], int(day), match.group(0))
     return list(hits)
 
 
