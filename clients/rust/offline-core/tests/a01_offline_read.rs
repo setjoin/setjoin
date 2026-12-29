@@ -129,6 +129,28 @@ fn cached_inbox_message(
 }
 
 #[test]
+fn owner_registration_cannot_join_a_renderer_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a01-registration");
+    let record = A01OwnerRecord::new(ORIGIN, 1, "7", "a@example.test", SYNC_AT, SYNC_AT);
+    core.exec("mail".into(), "BEGIN".into(), "[]".into())
+        .unwrap();
+    assert!(matches!(
+        core.a01_register_owner(&record),
+        Err(offline_core::OfflineError::Database(_))
+    ));
+    core.exec("mail".into(), "ROLLBACK".into(), "[]".into())
+        .unwrap();
+    let owner = core.a01_register_owner(&record).unwrap();
+    drop(core);
+
+    let reopened = open_core(&dir, "a01-registration");
+    reopened
+        .a01_set_offline_license(&owner, "7", SYNC_AT + DAY_MS, false, SYNC_AT)
+        .unwrap();
+}
+
+#[test]
 fn cold_start_coverage_search_and_uncached_notice_cover_w01() {
     let dir = tempfile::tempdir().unwrap();
     let now = SYNC_AT + 5_000;
@@ -782,6 +804,41 @@ fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
     let miss = session.search("obsolete", 10, 0, now).unwrap();
     assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
     assert!(miss.uncached_notice.is_some());
+}
+
+#[test]
+fn higher_message_version_cannot_lower_the_body_eviction_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a01-version");
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", SYNC_AT);
+    let mut page = A01MessageRecord::new(&owner, "7", "m", "first", A01CacheState::MetadataOnly, 1);
+    page.tag_ids.push(inbox);
+    page.synced_at = 10;
+    core.a01_upsert_message(&page).unwrap();
+    let mut body = A01BodyRecord::new(&owner, "7", "m", "original");
+    body.downloaded_at = 20;
+    core.a01_store_body(&body).unwrap();
+    page.synced_at = 100;
+    core.a01_upsert_message(&page).unwrap();
+    page.version = 1;
+    page.synced_at = 50;
+    page.subject = "new version".into();
+    core.a01_upsert_message(&page).unwrap();
+    drop(core);
+
+    let core = open_core(&dir, "a01-version");
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    assert_eq!(session.unlock(SYNC_AT).unwrap(), A01AccessState::Allowed);
+    body.downloaded_at = 100;
+    core.a01_store_body(&body).unwrap();
+    let evicted = session.get_body("m", SYNC_AT).unwrap();
+    assert_eq!(evicted.subject.as_deref(), Some("new version"));
+    assert_eq!(evicted.state, A01BodyState::MetadataOnly);
+    assert!(evicted.body.is_none());
+    body.downloaded_at = 101;
+    core.a01_store_body(&body).unwrap();
+    let fresh = session.get_body("m", SYNC_AT).unwrap().body.unwrap();
+    assert_eq!(fresh.downloaded_at, 101);
 }
 
 #[test]

@@ -1597,7 +1597,7 @@ impl A02Session {
                 return self.with_store(|conn| {
                     let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     if !receipt_id.trim().is_empty() && attachment_digest == expected_digest {
-                        // Another attempt may have lost its response during this lookup.
+                        // Another attempt may still be waiting for its response.
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
                                 SET state = 'confirmed',
@@ -1605,7 +1605,8 @@ impl A02Session {
                                     last_error = NULL,
                                     updated_at = MAX(updated_at, ?2)
                               WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
-                                AND state IN ('queued', 'unconfirmed', 'returned_to_draft')",
+                                AND state IN ('queued', 'submitting', 'unconfirmed',
+                                              'returned_to_draft')",
                             params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
                         if changed != 0 {
@@ -1710,6 +1711,33 @@ impl A02Session {
         // re-check access BEFORE reading/returning protected item data.
         self.with_store(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
+            let already_confirmed: bool = tx.query_row(
+                "SELECT state = 'confirmed' FROM a02_outbox_items
+                  WHERE owner_id = ?1 AND account_id = ?2 AND queue_id = ?3 AND operation_id = ?4",
+                params![self.owner_id, self.account_id, queue_id, operation_id],
+                |row| row.get(0),
+            )?;
+            if already_confirmed {
+                claim.remove_under_write(&tx);
+                tx.commit()?;
+                let settled = self.read_settlement(
+                    conn,
+                    queue_id,
+                    &operation_id,
+                    now_ms,
+                    &sender_mailbox_id,
+                )?;
+                return match outcome {
+                    SubmitOutcome::Confirmed {
+                        receipt_id,
+                        attachment_digest,
+                    } => verify_confirmation(settled, &receipt_id, &attachment_digest),
+                    SubmitOutcome::UnknownLostResponse => Ok(settled),
+                    SubmitOutcome::Rejected { .. } => {
+                        Err(A02Error::Integrity("rejection after confirmation".into()))
+                    }
+                };
+            }
             match outcome {
                 SubmitOutcome::Confirmed {
                     receipt_id,
@@ -1822,7 +1850,7 @@ impl A02Session {
             if !has_send_right(&tx, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
                 let changed = tx.execute(
                     "UPDATE a02_outbox_items
-                        SET last_error = 'auth_revoked', updated_at = ?1
+                        SET last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                       WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                         AND state IN ('unconfirmed', 'returned_to_draft')",
                     params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1853,7 +1881,7 @@ impl A02Session {
                 )?;
                 let _ = tx.execute(
                     "UPDATE a02_outbox_items
-                        SET last_error = 'auth_revoked', updated_at = ?1
+                        SET last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                       WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                         AND state IN ('unconfirmed', 'returned_to_draft')",
                     params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1898,7 +1926,7 @@ impl A02Session {
                             SET state = 'confirmed',
                                 receipt_id = ?1,
                                 last_error = NULL,
-                                updated_at = ?2
+                                updated_at = MAX(updated_at, ?2)
                           WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                             AND state IN ('unconfirmed', 'returned_to_draft')",
                         params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
@@ -1922,7 +1950,7 @@ impl A02Session {
                     if !has_send_right(&tx, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
-                                SET last_error = 'auth_revoked', updated_at = ?1
+                                SET last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                               WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                 AND state IN ('unconfirmed', 'returned_to_draft')",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1934,11 +1962,12 @@ impl A02Session {
                         tx.commit()?;
                         return Err(A02Error::AuthRevoked);
                     }
-                    match other {
+                    let reason = match other {
                         ReceiptLookup::Committed { .. } => {
                             let changed = tx.execute(
                                 "UPDATE a02_outbox_items
-                                    SET last_error = 'receipt_integrity_mismatch', updated_at = ?1
+                                    SET last_error = 'receipt_integrity_mismatch',
+                                        updated_at = MAX(updated_at, ?1)
                                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                     AND state IN ('unconfirmed', 'returned_to_draft')",
                                 params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1952,28 +1981,35 @@ impl A02Session {
                                 "lookup receipt integrity mismatch".into(),
                             ));
                         }
-                        ReceiptLookup::Absent => {
-                            let changed = tx.execute(
-                                "UPDATE a02_outbox_items
-                                    SET last_error = 'receipt_absent', updated_at = ?1
-                                  WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                                    AND state IN ('unconfirmed', 'returned_to_draft')",
-                                params![now_ms, self.owner_id, self.account_id, queue_id],
-                            )?;
-                            assert_single_change(changed, "reconcile_unconfirmed absent")?;
-                        }
-                        ReceiptLookup::Unavailable { reason } => {
-                            let changed = tx.execute(
-                                "UPDATE a02_outbox_items
-                                    SET last_error = ?1, updated_at = ?2
-                                  WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
-                                    AND state IN ('unconfirmed', 'returned_to_draft')",
-                                params![reason, now_ms, self.owner_id, self.account_id, queue_id],
-                            )?;
-                            assert_single_change(changed, "reconcile_unconfirmed unavailable")?;
-                        }
+                        ReceiptLookup::Absent => "receipt_absent".into(),
+                        ReceiptLookup::Unavailable { reason } => reason,
                         ReceiptLookup::AuthDenied => unreachable!("handled above"),
+                    };
+                    let changed = tx.execute(
+                        "UPDATE a02_outbox_items
+                            SET last_error = ?1, updated_at = ?2
+                          WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
+                            AND state IN ('unconfirmed', 'returned_to_draft') AND updated_at <= ?2",
+                        params![reason, now_ms, self.owner_id, self.account_id, queue_id],
+                    )?;
+                    if changed == 0 {
+                        // An inconclusive lookup cannot supersede a receipt or a newer observation.
+                        let item =
+                            read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
+                                .ok_or(A02Error::NotFound)?;
+                        let superseded = match item.state {
+                            A02OutboxState::Confirmed => true,
+                            A02OutboxState::Unconfirmed | A02OutboxState::ReturnedToDraft => {
+                                item.updated_at > now_ms
+                            }
+                            _ => false,
+                        };
+                        if superseded && item.operation_id == operation_id {
+                            tx.commit()?;
+                            return Ok(item);
+                        }
                     }
+                    assert_single_change(changed, "reconcile_unconfirmed lookup")?;
                     tx.commit()?;
                 }
             }

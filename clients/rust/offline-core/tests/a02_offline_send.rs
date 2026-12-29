@@ -2385,6 +2385,71 @@ fn a02_presubmit_lookup_settles_an_overlapping_send_only_for_the_same_receipt() 
 }
 
 #[test]
+fn a02_receipt_during_live_submit_survives_the_submit_response() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for response in [None, Some("receipt"), Some("conflict"), Some("rejected")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-live-lookup"));
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        let marker = marker_path(&dir, "mail.db", &queued.operation_id);
+        let result = std::thread::scope(|scope| {
+            let (looking, ready) = mpsc::channel();
+            let (delivered, wait) = mpsc::channel();
+            let (settled, done) = mpsc::channel();
+            let peer = &session;
+            let digest = queued.attachment_digest.clone();
+            scope.spawn(move || {
+                let lookup = || {
+                    looking.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                };
+                let transport = RetiringTransport {
+                    retire: &lookup,
+                    deny_verify: false,
+                    retire_on_lookup: Some(ReceiptLookup::Committed {
+                        receipt_id: "receipt".into(),
+                        attachment_digest: digest,
+                    }),
+                };
+                let result = peer.attempt_send_queued("q", &transport, NOW_MS + 1);
+                settled.send(result).unwrap();
+            });
+            ready.recv().unwrap();
+            let submit = |req: &A02SubmitRequest| {
+                assert_eq!(req.operation_id, queued.operation_id);
+                delivered.send(()).unwrap();
+                let item = done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                assert_eq!(item.state, A02OutboxState::Confirmed);
+                assert!(marker.exists());
+                match response {
+                    None => SubmitOutcome::UnknownLostResponse,
+                    Some("rejected") => SubmitOutcome::Rejected {
+                        reason: "rejected".into(),
+                    },
+                    Some(id) => SubmitOutcome::Confirmed {
+                        receipt_id: id.into(),
+                        attachment_digest: req.attachment_digest.clone(),
+                    },
+                }
+            };
+            session.attempt_send_queued("q", &DuringSubmit(&submit), NOW_MS + 2)
+        });
+        assert!(!marker.exists());
+        let stored = session.get_outbox("q", NOW_MS + 3).unwrap().unwrap();
+        assert_eq!(stored.operation_id, queued.operation_id);
+        assert_eq!(stored.receipt_id.as_deref(), Some("receipt"));
+        assert_eq!(stored.updated_at, NOW_MS + 2);
+        if matches!(response, Some("conflict" | "rejected")) {
+            assert!(matches!(result, Err(A02Error::Integrity(_))));
+        } else {
+            assert_eq!(result, Ok(stored));
+        }
+    }
+}
+
+#[test]
 fn a02_overlapping_reconciliation_accepts_only_the_same_receipt() {
     for matching in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -2433,6 +2498,90 @@ fn a02_overlapping_reconciliation_accepts_only_the_same_receipt() {
             Err(A02Error::AuthRevoked)
         );
     }
+}
+
+#[test]
+fn a02_slow_inconclusive_lookup_preserves_newer_evidence() {
+    for confirmed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-late-lookup"));
+        let inbox = SyntheticInbox::default();
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        session
+            .attempt_send_queued("q", &inbox, NOW_MS + 1)
+            .unwrap();
+        let newer = || {
+            if confirmed {
+                session
+                    .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+                    .unwrap();
+            } else {
+                let mismatch = MockTransport::new(None);
+                mismatch.push_verify(Ok(true));
+                mismatch.push_lookup(ReceiptLookup::Committed {
+                    receipt_id: "receipt".into(),
+                    attachment_digest: "0".repeat(64),
+                });
+                assert!(matches!(
+                    session.reconcile_unconfirmed("q", &mismatch, NOW_MS + 3),
+                    Err(A02Error::Integrity(_))
+                ));
+            }
+        };
+        let slow = RetiringTransport {
+            retire: &newer,
+            deny_verify: false,
+            retire_on_lookup: Some(if confirmed {
+                ReceiptLookup::Unavailable {
+                    reason: "offline".into(),
+                }
+            } else {
+                ReceiptLookup::Absent
+            }),
+        };
+        let result = session
+            .reconcile_unconfirmed("q", &slow, NOW_MS + 2)
+            .unwrap();
+        let stored = session.get_outbox("q", NOW_MS + 4).unwrap().unwrap();
+        assert_eq!(result, stored);
+        assert_eq!(stored.operation_id, queued.operation_id);
+        assert_eq!(stored.updated_at, NOW_MS + 3);
+        if confirmed {
+            assert_eq!(stored.state, A02OutboxState::Confirmed);
+            assert!(stored.last_error.is_none());
+        } else {
+            assert_eq!(stored.state, A02OutboxState::Unconfirmed);
+            assert_eq!(
+                stored.last_error.as_deref(),
+                Some("receipt_integrity_mismatch")
+            );
+        }
+        assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a02_late_receipt_after_return_preserves_the_newer_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, session) = stage_sample(open_core(&dir, "a02-late-return"));
+    let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+    let restore = || {
+        session
+            .return_unconfirmed_to_draft("q", "copy", true, NOW_MS + 3)
+            .unwrap();
+    };
+    let mut inbox = SyntheticInbox::default();
+    session
+        .attempt_send_queued("q", &inbox, NOW_MS + 1)
+        .unwrap();
+    inbox.during_lookup = Some(&restore);
+    let settled = session
+        .reconcile_unconfirmed("q", &inbox, NOW_MS + 2)
+        .unwrap();
+    assert_eq!(settled.operation_id, queued.operation_id);
+    assert_eq!(settled.state, A02OutboxState::Confirmed);
+    assert_eq!(settled.updated_at, NOW_MS + 3);
+    assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
 }
 
 #[test]
