@@ -247,7 +247,7 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
 
     // Apply the same bounded admission to every engine's PDF, never to raster output.
     fn pdf_output(&self, expected: &Path, output: PdfOutput) -> PdfResult<PdfOutput> {
-        if output.path != expected {
+        if output.path.as_os_str() != expected.as_os_str() {
             return Err(PdfSidecarError::PathOutsideRoot);
         }
         let resolved = self.resolve(expected).map_err(|error| match error {

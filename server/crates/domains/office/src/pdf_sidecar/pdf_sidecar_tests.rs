@@ -297,6 +297,21 @@ fn disabled_cli_still_requires_admission() -> PdfResult<()> {
 }
 
 #[test]
+fn pdf_output_rejects_a_trailing_separator_on_a_regular_file() -> PdfResult<()> {
+    let workspace = Workspace::new()?;
+    let service = workspace.service(Spy::default())?;
+    let expected = service.work_root.join("copy.pdf");
+    fs::write(&expected, SAFE_PDF)?;
+    let mut path = expected.clone();
+    path.as_mut_os_string().push(std::path::MAIN_SEPARATOR_STR);
+    assert_eq!(
+        service.pdf_output(&expected, PdfOutput { path }),
+        Err(PathOutsideRoot)
+    );
+    Ok(())
+}
+
+#[test]
 fn missing_pdf_output_is_malformed() -> PdfResult<()> {
     let workspace = Workspace::new()?;
     let service = workspace.service(Spy::default())?;
