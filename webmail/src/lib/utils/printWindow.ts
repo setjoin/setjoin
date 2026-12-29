@@ -28,9 +28,10 @@ export function openPrintWindow(doc: string): void {
 	const win = window.open('', '_blank');
 	if (!win) return; // popup blocked — nothing we can do without a user gesture window
 	win.document.write(doc);
-	win.document.close();
 	win.addEventListener('load', () => {
 		win.focus();
 		win.print();
 	}, { once: true });
+	// Closing a document with no pending resources can fire load immediately.
+	win.document.close();
 }

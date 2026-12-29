@@ -1,5 +1,6 @@
 import { mailLoginGeneration } from '$lib/offline/personalSession';
 import { user, registerAuthSessionTeardown, type AuthUser } from '$lib/stores/auth';
+import { SvelteSet } from 'svelte/reactivity';
 
 const STORAGE_KEY_PREFIX = 'setjoin-contact-frequencies';
 // Pre-namespacing key: account-INDEPENDENT, i.e. exactly the cross-identity
@@ -64,14 +65,19 @@ function storageKey(mailbox: string | null): string | null {
  * or abandoned label ages out of the cache instead of persisting forever.
  */
 function prune(map: FrequencyMap): FrequencyMap {
-  const cutoff = nowMs() - RETENTION_MS;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return {};
+  const now = nowMs();
+  const cutoff = now - RETENTION_MS;
   const survivors = Object.entries(map)
-    .filter(([_, v]) => {
-      if (typeof v === 'number') return Number.isFinite(v);
-      if (v === null || typeof v !== 'object' || typeof v.count !== 'number' || !Number.isFinite(v.count)) return false;
+    .filter(([email, v]) => {
+      // Removal uses normalized keys and directory validation needs a parseable domain.
+      if (email !== normalizeEmail(email) || !emailDomain(email)) return false;
+      if (typeof v === 'number') return Number.isSafeInteger(v) && v > 0;
+      if (!v || typeof v !== 'object' || !Number.isSafeInteger(v.count) || v.count <= 0) return false;
+      if (v.name !== undefined && typeof v.name !== 'string') return false;
       // Entries without an `at` stamp predate bounded retention: treat them as
       // already-expired (they re-learn on the next send to the address).
-      return typeof v.at === 'number' && v.at >= cutoff;
+      return typeof v.at === 'number' && Number.isSafeInteger(v.at) && v.at >= cutoff && v.at <= now;
     })
     .map(([email, v]) => ({ email, count: entryCount(v as Entry) }))
     .sort((a, b) => b.count - a.count || a.email.localeCompare(b.email))
@@ -178,7 +184,7 @@ export function emailDomain(email: string): string {
 export interface CardEmailSource {
   email?: string;
   emails?: Array<{ address?: string; is_primary?: boolean }>;
-  addresses?: Array<{ email?: string; isPrimary?: boolean }>;
+  addresses?: Array<{ email?: string; isPrimary?: boolean; type?: string }>;
 }
 
 /**
@@ -186,7 +192,7 @@ export interface CardEmailSource {
  * covering bare `email`, personal `emails[]`, and GAL `addresses[]`.
  */
 export function extractCardEmails(card: CardEmailSource): string[] {
-  const seen = new Set<string>();
+  const seen = new SvelteSet<string>();
   const add = (raw?: string) => {
     const norm = raw?.toLowerCase().trim();
     if (norm) seen.add(norm);
@@ -216,8 +222,9 @@ export function cardPrimaryEmail(card: CardEmailSource): string {
     if (first) return first;
   }
   if (Array.isArray(card.addresses)) {
-    const primary = card.addresses.find((a) => a?.isPrimary && a.email?.trim())?.email?.trim();
-    if (primary) return primary;
+    const primary = card.addresses.find((a) => a?.isPrimary && a.type === 'primary' && a.email?.trim())
+      ?? card.addresses.find((a) => a?.isPrimary && a.email?.trim());
+    if (primary?.email) return primary.email.trim();
     const first = card.addresses.find((a) => a?.email?.trim())?.email?.trim();
     if (first) return first;
   }
@@ -233,7 +240,7 @@ export function collectLocalOrgDomains(
   seedEmails: Iterable<string>,
   galCards: CardEmailSource[]
 ): Set<string> {
-  const domains = new Set<string>();
+  const domains = new SvelteSet<string>();
   for (const d of configuredDomains) {
     const norm = d.toLowerCase().trim();
     if (norm) domains.add(norm);
@@ -259,7 +266,7 @@ export function isEmailInDomainSet(email: string, domains: ReadonlySet<string>):
 
 /** Build a normalized lowercased set of all email addresses across `cards`. */
 export function collectCardEmailSet(cards: CardEmailSource[]): Set<string> {
-  const emails = new Set<string>();
+  const emails = new SvelteSet<string>();
   for (const card of cards) {
     for (const addr of extractCardEmails(card)) emails.add(addr);
   }
@@ -268,7 +275,7 @@ export function collectCardEmailSet(cards: CardEmailSource[]): Set<string> {
 
 /** Build a normalized lowercased set of only the primary email displayed per card. */
 export function collectCardPrimaryEmailSet(cards: CardEmailSource[]): Set<string> {
-  const emails = new Set<string>();
+  const emails = new SvelteSet<string>();
   for (const card of cards) {
     const primary = cardPrimaryEmail(card).toLowerCase().trim();
     if (primary) emails.add(primary);
@@ -307,7 +314,7 @@ export function recordSend(email: string, name?: string, source?: RecipientCache
   if (!norm) return;
   const map = load(mailbox);
   const prev = map[norm];
-  const count = entryCount(prev) + 1;
+  const count = Math.min(entryCount(prev) + 1, Number.MAX_SAFE_INTEGER);
   const resolvedName = (name && name.trim()) || entryName(prev);
   const prevSource = entrySource(prev);
   const incomingSource = isValidSource(source) ? source : undefined;
@@ -363,6 +370,7 @@ export interface RecipientSuggestion {
  * frequent recipients. Used by the compose recipient auto-complete alongside the GAL.
  */
 export function suggestRecipients(query: string, limit = 5, mailbox: string | null = null): RecipientSuggestion[] {
+  if (!(limit > 0)) return [];
   const q = query.toLowerCase().trim();
   const map = load(mailbox);
   return Object.entries(map)

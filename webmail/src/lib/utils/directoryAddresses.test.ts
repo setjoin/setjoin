@@ -37,6 +37,15 @@ describe('normalizeAddresses (ARCH-004 directory/GAL address set)', () => {
 		expect(r.hasMultiple).toBe(false);
 	});
 
+	it('retains an explicit primary that follows a duplicate alias', () => {
+		const other = { email: 'other@example.com', type: 'alias', isPrimary: false } as const;
+		expect(normalizeAddresses(set(
+			other,
+			{ email: 'person@example.com', type: 'alias', isPrimary: false },
+			{ email: ' Person@Example.com ', type: 'primary', isPrimary: true }
+		))).toEqual({ primary: 'Person@Example.com', secondary: [other], hasMultiple: true });
+	});
+
 	it('uses the first entry as primary when none is flagged', () => {
 		const r = normalizeAddresses(
 			set(
@@ -68,6 +77,17 @@ describe('normalizeAddresses (ARCH-004 directory/GAL address set)', () => {
 });
 
 describe('directory to personal contact conversion', () => {
+	it('does not promote an earlier mailbox-primary alias to the personal primary', () => {
+		const addresses = set(
+			{ email: 'alias@example.com', type: 'alias', isPrimary: true },
+			{ email: 'person@example.com', type: 'primary', isPrimary: true }
+		);
+		expect(personalContactChannels({ id: '33', addresses }).emails).toEqual([
+			{ type: 'work', address: 'person@example.com', is_primary: true },
+			{ type: 'work', address: 'alias@example.com', is_primary: false }
+		]);
+	});
+
 	it('preserves directory metadata while giving only the user primary address the personal primary flag', () => {
 		const addresses = set(
 			{ email: 'person@example.com', type: 'primary', isPrimary: true },

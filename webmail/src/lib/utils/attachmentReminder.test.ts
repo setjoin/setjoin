@@ -17,6 +17,10 @@ describe('mentionsAttachment (Task 5)', () => {
 	it('flags German anbei', () => {
 		expect(mentionsAttachment('', 'Den Bericht finden Sie anbei', 'de')).toBe(true);
 	});
+	it('falls back to English when a locale matches an inherited property', () => {
+		expect(mentionsAttachment('', 'See attached', 'constructor')).toBe(true);
+		expect(mentionsAttachment('', 'Lunch', '__proto__')).toBe(false);
+	});
 	it('ignores "attachment" inside a URL token', () => {
 		expect(mentionsAttachment('', 'visit https://x.test/attachments/page', 'en')).toBe(false);
 	});

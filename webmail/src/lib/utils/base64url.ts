@@ -13,18 +13,21 @@ export class Base64UrlDecodeError extends Error {
 }
 
 export function base64urlToBuffer(b64url: string): ArrayBuffer {
-	// The backend emits Go base64.RawURLEncoding — UNPADDED, url-safe alphabet —
-	// while atob speaks padded standard base64. Translate the alphabet, strip
-	// any padding, then re-pad canonically so padded and unpadded input both
-	// decode; a length%4===1 input still fails atob and lands on the typed error.
-	const base64 = b64url.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-	const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+	// atob tolerates whitespace and the standard base64 alphabet. Only
+	// supply missing padding for completely unpadded base64url input.
+	if (typeof b64url !== 'string' || !/^[A-Za-z0-9_-]*={0,2}$/.test(b64url)) {
+		throw new Base64UrlDecodeError('malformed base64url input');
+	}
+	const base64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
+	const padded = base64.endsWith('=') ? base64 : base64 + '='.repeat((4 - (base64.length % 4)) % 4);
 	let binary: string;
 	try {
 		binary = window.atob(padded);
 	} catch {
 		throw new Base64UrlDecodeError('malformed base64url input');
 	}
+	// RFC 4648 §3.5 requires zero pad bits for a canonical encoding.
+	if (window.btoa(binary) !== padded) throw new Base64UrlDecodeError('malformed base64url input');
 	// atob yields one Latin-1 char per byte; charCodeAt preserves that exact
 	// byte mapping — no UTF-8 reinterpretation to corrupt the decoded bytes.
 	const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
