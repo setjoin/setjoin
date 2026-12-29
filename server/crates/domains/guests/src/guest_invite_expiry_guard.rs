@@ -44,6 +44,16 @@ pub struct LiveInvite<'a> {
     pub revoked: bool,
 }
 
+impl LiveInvite<'_> {
+    fn expiry_limit(self) -> Result<i64, Denied> {
+        match self.guest_expires_at {
+            None => Ok(MAX_UTC_SECS),
+            Some(end @ 0..=MAX_UTC_SECS) => Ok(end),
+            Some(_) => Err(Denied),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct TenantPolicy<'a> {
     pub tenant_id: i64,
@@ -282,12 +292,7 @@ impl GuestInviteExpiryGuard {
             self.retire(binding);
             return Err(Denied);
         }
-        if policy.tenant_id != self.tenant_id
-            || !(self.last_seen..=MAX_UTC_SECS).contains(&now)
-            || live
-                .guest_expires_at
-                .is_some_and(|end| !(0..=MAX_UTC_SECS).contains(&end))
-        {
+        if policy.tenant_id != self.tenant_id || !(self.last_seen..=MAX_UTC_SECS).contains(&now) {
             return Err(Denied);
         }
         Ok(())
@@ -317,7 +322,7 @@ impl GuestInviteExpiryGuard {
             return Err(Denied);
         }
         let expires_at = now.checked_add(ttl_secs).ok_or(Denied)?;
-        if expires_at > MAX_UTC_SECS || live.guest_expires_at.is_some_and(|end| expires_at > end) {
+        if expires_at > live.expiry_limit()? {
             return Err(Denied);
         }
         let mailbox = policy.mailbox(live.email)?;
@@ -360,6 +365,7 @@ impl GuestInviteExpiryGuard {
         now: i64,
     ) -> Result<(), Denied> {
         self.check_live(live, policy, now)?;
+        let guest_limit = live.expiry_limit();
         let validated = policy.validate().map(|()| policy);
         let mailbox = validated.and_then(|p| p.allowed_mailbox(live.email));
         let token = token_hash(token);
@@ -372,16 +378,14 @@ impl GuestInviteExpiryGuard {
             known_binding |= bound;
             let token_matches = token.as_ref().is_ok_and(|hash| entry.token == *hash);
             let mailbox_matches = mailbox.as_ref().is_ok_and(|hash| entry.mailbox == *hash);
-            let credentials = token_matches & mailbox_matches;
+            let credentials = token_matches & mailbox_matches & guest_limit.is_ok();
             let expired = now >= entry.expires_at
                 || validated.is_ok_and(|p| entry.ttl_secs > p.max_ttl_secs)
-                || live
-                    .guest_expires_at
-                    .is_some_and(|end| entry.expires_at > end);
+                || guest_limit.is_ok_and(|end| entry.expires_at > end);
             redeemed |= bound & credentials & !expired;
             !(bound && (credentials || expired))
         });
-        if known_binding && mailbox.is_ok() && token.is_ok() {
+        if known_binding && guest_limit.is_ok() && mailbox.is_ok() && token.is_ok() {
             self.advance(now);
         }
         redeemed.then_some(()).ok_or(Denied)
@@ -644,6 +648,24 @@ mod tests {
             Err(Denied)
         );
         assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 10), Ok(()));
+    }
+
+    #[test]
+    fn invalid_guest_deadline_cannot_mask_invite_expiry_or_a_tighter_policy() {
+        for (end, now, max_ttl_secs) in [(-1, 70, 60), (MAX_UTC_SECS + 1, 11, 59)] {
+            let mut guard = issued();
+            let live = LiveInvite {
+                guest_expires_at: Some(end),
+                ..LIVE
+            };
+            let policy = TenantPolicy {
+                max_ttl_secs,
+                ..POLICY
+            };
+            assert_eq!(guard.redeem(live, &policy, &token(), now), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
     }
 
     #[test]
