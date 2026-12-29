@@ -289,7 +289,7 @@ fn https_endpoint(url: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("https")
         || !url
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$&'()*+,;=%".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?@!$&'()*+,;=%".contains(&b))
     {
         return false;
     }
@@ -809,6 +809,15 @@ mod tests {
             assert_invalid_url(&format!("https://mail.example.org/?q=%{byte:02x}"));
         }
         let url = "https://mail.example.org/a%20b?q=%C3%A9";
+        let xml = build_get_user_settings_request(settings().email, url).unwrap();
+        assert!(xml.contains(url));
+    }
+
+    #[test]
+    fn endpoint_brackets_require_percent_encoding_in_paths_and_queries() {
+        assert_invalid_url("https://mail.example.org/[ews]");
+        assert_invalid_url("https://mail.example.org/ews?q[]=a");
+        let url = "https://mail.example.org/%5Bews%5D?q%5B%5D=a";
         let xml = build_get_user_settings_request(settings().email, url).unwrap();
         assert!(xml.contains(url));
     }

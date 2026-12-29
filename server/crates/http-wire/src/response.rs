@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use hyper::body::Body as _;
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
 
@@ -81,6 +82,19 @@ pub fn request_id(inbound: Option<&HeaderValue>, random: [u8; 16]) -> String {
     )
 }
 
+pub(crate) fn body_for_status(status: StatusCode, body: String) -> String {
+    if status.is_informational()
+        || matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        String::new()
+    } else {
+        body
+    }
+}
+
 fn build<E: Send + Sync + 'static>(
     body: String,
     status: StatusCode,
@@ -88,7 +102,7 @@ fn build<E: Send + Sync + 'static>(
     scheme: &str,
     request_id: &str,
 ) -> Response<BoxBody<Bytes, E>> {
-    let mut response = Response::new(framed_body(body));
+    let mut response = Response::new(framed_body(body_for_status(status, body)));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     security_headers(headers, scheme);
@@ -133,7 +147,7 @@ pub fn chunked_json_response(
         scheme,
         id,
     );
-    if chunked {
+    if chunked && !response.body().is_end_stream() {
         response
             .headers_mut()
             .insert("transfer-encoding", HeaderValue::from_static("chunked"));

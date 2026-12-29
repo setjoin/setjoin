@@ -77,6 +77,15 @@ where
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
             .unwrap_or_default()
     };
+    let get_tags = |name: &str| {
+        let mut values = req.headers().get_all(name).iter();
+        let mut tags = String::from_utf8_lossy(values.next()?.as_bytes()).into_owned();
+        for value in values {
+            tags.push_str(", ");
+            tags.push_str(&String::from_utf8_lossy(value.as_bytes()));
+        }
+        Some(tags)
+    };
     let etag = response
         .headers()
         .get("etag")
@@ -88,8 +97,7 @@ where
         .get("last-modified")
         .and_then(|v| v.to_str().ok())
         .and_then(http_timestamp);
-    let im = get("if-match");
-    let failed = if !im.is_empty() {
+    let failed = if let Some(im) = get_tags("if-match") {
         !etag_matches(&im, &etag, false)
     } else {
         modified
@@ -106,8 +114,7 @@ where
         *response.body_mut() = empty_body();
         return None;
     }
-    let inm = get("if-none-match");
-    let not_modified = if !inm.is_empty() {
+    let not_modified = if let Some(inm) = get_tags("if-none-match") {
         etag_matches(&inm, &etag, true)
     } else {
         modified
@@ -160,26 +167,27 @@ fn scan_etag(raw: &str) -> Option<(&str, &str)> {
     Some((&raw[..end], &raw[end..]))
 }
 fn etag_matches(mut raw: &str, expected: &str, weak: bool) -> bool {
+    if raw.trim_matches([' ', '\t']) == "*" {
+        return true;
+    }
+    let mut matched = false;
     loop {
-        raw = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-        if let Some(rest) = raw.strip_prefix(',') {
-            raw = rest;
-            continue;
-        }
-        if raw.starts_with('*') {
-            return true;
+        raw = raw.trim_start_matches([' ', '\t', ',']);
+        if raw.is_empty() {
+            return matched;
         }
         let Some((tag, rest)) = scan_etag(raw) else {
             return false;
         };
-        if if weak {
+        matched |= if weak {
             tag.strip_prefix("W/").unwrap_or(tag) == expected.strip_prefix("W/").unwrap_or(expected)
         } else {
             !tag.starts_with("W/") && tag == expected
-        } {
-            return true;
+        };
+        raw = rest.trim_start_matches([' ', '\t']);
+        if !raw.is_empty() && !raw.starts_with(',') {
+            return false;
         }
-        raw = rest;
     }
 }
 

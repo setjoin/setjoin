@@ -55,6 +55,44 @@ fn byte_ranges_preserve_the_download_and_static_file_grammar() {
 }
 
 #[test]
+fn conditional_tags_require_complete_lists_across_header_lines() {
+    let check = |name: &str, fields: &[&str]| {
+        let mut request = Request::builder();
+        for value in fields {
+            request = request.header(name, *value);
+        }
+        let request = request.body(Full::new(Bytes::new()).boxed()).unwrap();
+        let mut response = Response::builder()
+            .header("etag", "\"a,b\"")
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap();
+        let _ = preconditions(&request, &mut response);
+        response.status()
+    };
+    assert_eq!(check("if-match", &[" * "]), StatusCode::OK);
+    assert_eq!(check("if-match", &["\"old\"", "\"a,b\""]), StatusCode::OK);
+    assert_eq!(
+        check("if-none-match", &["\"old\"", "W/\"a,b\""]),
+        StatusCode::NOT_MODIFIED
+    );
+    for invalid in [
+        "",
+        "*suffix",
+        "*, \"a,b\"",
+        "\"a,b\"extra",
+        "\"old\"\"a,b\"",
+        "\"a,b\", bad",
+    ] {
+        assert_eq!(
+            check("if-match", &[invalid]),
+            StatusCode::PRECONDITION_FAILED,
+            "{invalid}"
+        );
+        assert_eq!(check("if-none-match", &[invalid]), StatusCode::OK);
+    }
+}
+
+#[test]
 fn validators_precede_ranges_and_require_a_strong_if_range_match() {
     let mut request = Request::builder()
         .header("range", "bytes=3-")
