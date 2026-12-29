@@ -123,6 +123,17 @@ impl RuntimeOptions {
     }
 }
 
+fn listener_setting(
+    name: &str,
+    setting: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match setting {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be UTF-8")),
+    }
+}
+
 /// Run the selected non-standalone-auth subsystems (`http`, `protocols`,
 /// `workers`) with shared [`AuthAuthority`], shared [`ListenHub`], socket
 /// activation, `sd_notify`, and a unified concurrent graceful drain.
@@ -165,8 +176,9 @@ pub async fn run_with_options(
         .filter(|s| !s.is_empty())
         .map(|dsn| AppPool::from_dsn(&dsn, 2).map_err(|e| e.0))
         .transpose()?;
-    let listen = std::env::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8090".into());
-    let trusted = std::env::var("GATEWAY_TRUSTED_PROXIES").unwrap_or_default();
+    let listener_env = |name: &str| listener_setting(name, std::env::var(name));
+    let listen = listener_env("GATEWAY_LISTEN")?
+        .unwrap_or_else(|| format!("{}:8090", std::net::Ipv4Addr::LOCALHOST));
     let has_https = options.activated.https.is_some();
     if subsystems.http {
         crate::tls_runtime::guard_activation(&|name| std::env::var(name).ok(), has_https)?;
@@ -798,6 +810,7 @@ pub async fn run_with_options(
             chain_ready = Some((app_pool, direct));
         }
 
+        let trusted = listener_env("GATEWAY_TRUSTED_PROXIES")?.unwrap_or_default();
         let config = Config {
             trusted_proxies: TrustedProxies::parse(&trusted)
                 .map_err(|e| format!("GATEWAY_TRUSTED_PROXIES: {e}"))?,
@@ -805,7 +818,7 @@ pub async fn run_with_options(
             edge_limit,
         };
         let mut http_limits = crate::http_limits::HttpLimits::default();
-        if let Ok(value) = std::env::var("GATEWAY_MAX_CONNECTIONS") {
+        if let Some(value) = listener_env("GATEWAY_MAX_CONNECTIONS")? {
             http_limits.max_connections = value
                 .parse()
                 .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?;
@@ -1520,9 +1533,7 @@ pub async fn run_with_options(
         });
     }
     // All active listeners are bound and initialized; notify systemd READY=1.
-    if !root_stop.is_cancelled() {
-        let _ = options.sd_notify.notify_ready();
-    }
+    let readiness = options.sd_notify.notify_ready_or_cancel(&root_stop);
 
     // Serve HTTP/HTTPS (or wait for shutdown when HTTP subsystem is disabled).
     let serve_stop = root_stop.clone();
@@ -1632,6 +1643,7 @@ pub async fn run_with_options(
     }
 
     eprintln!("setjoind: shutting down");
+    readiness.map_err(|err| format!("sd_notify READY failed: {err}"))?;
     tls_failure.map_or(Ok(()), Err)
 }
 
@@ -1939,6 +1951,30 @@ pub fn build_supervised_schedule_tasks_with_extras<S: crate::blob_store::ObjectS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn listener_settings_only_default_when_absent() {
+        use std::env::VarError;
+        use std::os::unix::ffi::OsStringExt;
+
+        for name in [
+            "GATEWAY_LISTEN",
+            "GATEWAY_TRUSTED_PROXIES",
+            "GATEWAY_MAX_CONNECTIONS",
+        ] {
+            assert_eq!(listener_setting(name, Err(VarError::NotPresent)), Ok(None));
+            assert_eq!(
+                listener_setting(name, Ok(String::new())),
+                Ok(Some(String::new()))
+            );
+            let invalid = std::ffi::OsString::from_vec(b"invalid-marker-\xff".to_vec());
+            assert_eq!(
+                listener_setting(name, Err(VarError::NotUnicode(invalid))),
+                Err(format!("{name} must be UTF-8"))
+            );
+        }
+    }
 
     #[test]
     fn drain_deadline_rejects_unrepresentable_timeouts() {

@@ -646,9 +646,7 @@ pub async fn run_subsystems(
                 .await;
         });
         eprintln!("setjoind: auth listening on {bound}");
-        if !shutdown.is_cancelled() {
-            let _ = sd_notify.notify_ready();
-        }
+        let readiness = sd_notify.notify_ready_or_cancel(&shutdown);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -679,7 +677,7 @@ pub async fn run_subsystems(
         .await
         .map_err(|_| "auth shutdown deadline expired")??;
         eprintln!("setjoind: shutting down");
-        return Ok(());
+        return readiness.map_err(|err| format!("sd_notify READY failed: {err}"));
     }
 
     // Co-located auth (when `subsystems.auth` is active alongside other subsystems)

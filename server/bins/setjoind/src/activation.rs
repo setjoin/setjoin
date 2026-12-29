@@ -520,8 +520,8 @@ impl SdNotify {
             return Ok(false);
         };
         let sock = UnixDatagram::unbound()?;
-        if state == "STOPPING=1" {
-            // A full notification queue must not stall the shutdown deadline.
+        if matches!(state, "READY=1" | "STOPPING=1") {
+            // Signal handlers are already installed when readiness is sent.
             sock.set_nonblocking(true)?;
         }
         #[cfg(target_os = "linux")]
@@ -538,6 +538,16 @@ impl SdNotify {
     /// Signal systemd that startup and pre-bind checks completed (`READY=1`).
     pub fn notify_ready(&self) -> std::io::Result<bool> {
         self.notify("READY=1")
+    }
+
+    pub(crate) fn notify_ready_or_cancel(
+        &self,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<()> {
+        if !stop.is_cancelled() {
+            self.notify_ready().inspect_err(|_| stop.cancel())?;
+        }
+        Ok(())
     }
 
     /// Signal systemd that graceful drain has begun (`STOPPING=1`).
@@ -715,6 +725,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn stopping_does_not_wait_for_a_full_notification_queue() -> std::io::Result<()> {
+        check_full_notification_queue(|notify| notify.notify_stopping().map(|_| ()))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_notification_queue_cancels_startup_without_blocking() -> std::io::Result<()> {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let token = stop.clone();
+        check_full_notification_queue(move |notify| notify.notify_ready_or_cancel(&token))?;
+        assert!(stop.is_cancelled());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_full_notification_queue(
+        send: impl FnOnce(SdNotify) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("notify.sock");
         let server = UnixDatagram::bind(&path)?;
@@ -746,7 +773,7 @@ mod tests {
         let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
         let (tx, rx) = std::sync::mpsc::channel();
         let sender = std::thread::spawn(move || {
-            let _ = tx.send(notify.notify_stopping());
+            let _ = tx.send(send(notify));
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(2));
         // Release a blocked sender even if the regression returns.

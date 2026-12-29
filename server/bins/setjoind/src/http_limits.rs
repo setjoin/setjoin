@@ -68,8 +68,7 @@ struct State {
     idle_since: Instant,
     header: Option<Instant>,
     pending_write: Option<Instant>,
-    last_write: Option<Instant>,
-    response_unflushed: bool,
+    unflushed_write: Option<Instant>,
 }
 
 pub(crate) struct Activity {
@@ -88,8 +87,7 @@ impl Activity {
                 idle_since: Instant::now(),
                 header: Some(deadline(Instant::now(), limits.read)),
                 pending_write: None,
-                last_write: None,
-                response_unflushed: false,
+                unflushed_write: None,
             })
             .0,
         })
@@ -102,7 +100,6 @@ impl Activity {
             state.next_id += 1;
             let now = Instant::now();
             let write = deadline(now, self.limits.write);
-            state.last_write = Some(write);
             let read = state
                 .header
                 .take()
@@ -173,8 +170,8 @@ impl Activity {
                     .requests
                     .values()
                     .map(|request| request.write)
+                    .chain(state.unflushed_write)
                     .min()
-                    .or(state.last_write)
                     .unwrap_or_else(|| deadline(Instant::now(), self.limits.write)),
             );
             true
@@ -185,11 +182,8 @@ impl Activity {
         self.state.send_if_modified(|state| {
             let pending = state.pending_write.take().is_some();
             // Control frames (including PING ACKs) must never refresh idle.
-            if state.response_unflushed && state.requests.is_empty() {
-                // Later HTTP/2 control writes must not reuse a finished response's deadline.
-                state.last_write = None;
+            if state.unflushed_write.take().is_some() && state.requests.is_empty() {
                 state.idle_since = Instant::now();
-                state.response_unflushed = false;
                 return true;
             }
             pending
@@ -199,24 +193,25 @@ impl Activity {
     pub(crate) async fn expired(&self) {
         let mut receiver = self.state.subscribe();
         loop {
-            let deadline =
-                {
-                    let state = receiver.borrow_and_update();
-                    state
-                        .header
-                        .into_iter()
-                        .chain(state.pending_write)
-                        .chain(state.requests.values().flat_map(|request| {
+            let deadline = {
+                let state = receiver.borrow_and_update();
+                state
+                    .header
+                    .into_iter()
+                    .chain(state.pending_write)
+                    .chain(
+                        state.requests.values().flat_map(|request| {
                             request.read.into_iter().chain(Some(request.write))
-                        }))
-                        .chain(
-                            (state.requests.is_empty()
-                                && (state.pending_write.is_none() || !state.response_unflushed)
-                                && state.header.is_none())
-                            .then_some(deadline(state.idle_since, self.limits.idle)),
-                        )
-                        .min()
-                };
+                        }),
+                    )
+                    .chain(
+                        (state.requests.is_empty()
+                            && (state.pending_write.is_none() || state.unflushed_write.is_none())
+                            && state.header.is_none())
+                        .then_some(deadline(state.idle_since, self.limits.idle)),
+                    )
+                    .min()
+            };
             match deadline {
                 Some(deadline) if deadline <= Instant::now() => return,
                 Some(deadline) => tokio::select! {
@@ -247,7 +242,6 @@ impl ActiveRequest {
     pub(crate) fn refresh_write(&self) {
         self.activity.state.send_modify(|state| {
             let next = deadline(Instant::now(), self.activity.limits.write);
-            state.last_write = Some(next);
             if let Some(request) = state.requests.get_mut(&self.id) {
                 request.write = next;
             }
@@ -257,9 +251,15 @@ impl ActiveRequest {
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
         self.activity.state.send_modify(|state| {
-            state.requests.remove(&self.id);
+            // Multiple HTTP/2 responses can finish before a single socket flush.
+            if let Some(request) = state.requests.remove(&self.id) {
+                state.unflushed_write = Some(
+                    state
+                        .unflushed_write
+                        .map_or(request.write, |at| at.min(request.write)),
+                );
+            }
             state.idle_since = Instant::now();
-            state.response_unflushed = true;
         });
     }
 }
@@ -557,6 +557,28 @@ mod tests {
             let budget = if control { limits.idle } else { limits.write };
             assert!((budget..=budget + Duration::from_millis(1)).contains(&start.elapsed()));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_h2_responses_keep_the_earliest_write_deadline_until_flush() {
+        let limits = HttpLimits::default();
+        let activity = Activity::new(limits);
+        activity.input(true);
+        let (first, _) = activity.start(true);
+        let first_deadline = Instant::now() + limits.write;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (batched, _) = activity.start(true);
+        let (later, _) = activity.start(true);
+        let later_deadline = Instant::now() + limits.write;
+
+        drop(first);
+        drop(batched);
+        activity.write_started();
+        assert_eq!(activity.state.borrow().pending_write, Some(first_deadline));
+        activity.write_flushed();
+        drop(later);
+        activity.write_started();
+        assert_eq!(activity.state.borrow().pending_write, Some(later_deadline));
     }
 
     #[tokio::test(start_paused = true)]

@@ -30,6 +30,44 @@ async fn greeting_and_reset() {
 }
 
 #[tokio::test]
+async fn helo_disables_esmtp_envelope_parameters_and_chunking() {
+    let case = json!({
+        "name": "helo-after-ehlo",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO peer.test\r\n"},
+            {"send": "MAIL FROM:<> SIZE=20\r\n"},
+            {"send": "HELO peer.test\r\n"},
+            {"send": "RSET\r\n"},
+            {"send": "MAIL FROM:<> SIZE=20\r\n"},
+            {"send": "MAIL FROM:<>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test> NOTIFY=NEVER\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "BDAT 6 LAST\r\nNOOP\r\n"},
+            {"send": ""}
+        ]
+    });
+    let helo = Code(250, "mailserver");
+    conversation(
+        &case,
+        one(&[
+            HELLO,
+            Capabilities,
+            OK,
+            helo,
+            OK,
+            SYNTAX,
+            OK,
+            SYNTAX,
+            OK,
+            WRONG_PHASE,
+            End,
+        ]),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn sequencing_and_bounds() {
     group(
         include_str!("../../../oracle/commands-requests.json"),

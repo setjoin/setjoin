@@ -5,26 +5,24 @@ use setjoin_pg::Type;
 pub async fn allow(server: &Server, ip: &str) -> bool {
     let Some(db) = &server.db else { return true };
     let key = format!("smtp:conn:{ip}");
-    let allowed = crate::worker_query(
+    // Competing listeners must claim the last slot under the same row lock.
+    match crate::worker_query(
         db,
-        "SELECT count < $1 FROM rate_limit_counters WHERE key=$2 AND window_start>now()-INTERVAL '1 minute' UNION ALL SELECT TRUE LIMIT 1",
-        &[(&20i32, Type::INT4), (&key, Type::TEXT)],
-    )
-    .await
-    .ok()
-    .and_then(|rows| rows.first().map(|r| r.get::<_, bool>(0)))
-    .unwrap_or(true);
-    if !allowed {
-        return false;
-    }
-    // #271 item 5: reset count to 1 when the 1-minute window has expired.
-    let _ = crate::worker_query(
-        db,
-        "INSERT INTO rate_limit_counters(key,count,window_start) VALUES ($1,1,now()) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limit_counters.window_start<now()-INTERVAL '1 minute' THEN 1 ELSE rate_limit_counters.count+1 END,window_start=CASE WHEN rate_limit_counters.window_start<now()-INTERVAL '1 minute' THEN now() ELSE rate_limit_counters.window_start END",
+        "INSERT INTO rate_limit_counters AS budget(key,count,window_start) VALUES ($1,1,now()) \
+         ON CONFLICT(key) DO UPDATE SET \
+           count=CASE WHEN budget.window_start <= now()-INTERVAL '1 minute' \
+                      THEN 1 ELSE budget.count+1 END, \
+           window_start=CASE WHEN budget.window_start <= now()-INTERVAL '1 minute' \
+                             THEN now() ELSE budget.window_start END \
+         WHERE budget.count < 20 OR budget.window_start <= now()-INTERVAL '1 minute' \
+         RETURNING 1",
         &[(&key, Type::TEXT)],
     )
-    .await;
-    true
+    .await
+    {
+        Ok(rows) => rows.len() == 1,
+        Err(_) => true,
+    }
 }
 
 pub fn session_id(ip: &str) -> String {
@@ -83,5 +81,41 @@ pub async fn close(server: &Server, id: &str) {
             &[(&id, Type::TEXT)],
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_admissions_share_the_last_peer_slot() {
+        let Some(db) = setjoin_conformance::harness::Db::for_case("smtp-peer-budget") else {
+            return;
+        };
+        let owner = db.connect().await.unwrap();
+        // A one-connection pool queues the second caller before the first
+        // can issue a separate increment following a read.
+        let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 1).unwrap();
+        let server = Server::new().with_database(pool);
+        let peer = session_id("peer-budget");
+        let key = format!("smtp:conn:{peer}");
+        owner
+            .execute(
+                "INSERT INTO rate_limit_counters(key,count,window_start) VALUES ($1,19,now())",
+                &[&key],
+            )
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(allow(&server, &peer), allow(&server, &peer));
+        let row = owner
+            .query_one(
+                "DELETE FROM rate_limit_counters WHERE key=$1 RETURNING count",
+                &[&key],
+            )
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(row.get::<_, i32>(0), 20);
     }
 }
