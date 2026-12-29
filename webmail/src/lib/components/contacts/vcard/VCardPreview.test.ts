@@ -118,6 +118,31 @@ describe('VCardPreview', () => {
 		expect(button('Download vCard')).toBeEnabled();
 	});
 
+	it('keeps a pending export across equivalent MIME types until the card becomes unsupported', async () => {
+		const { onCopy, onDownload, rerender } = show();
+		let finish!: () => void;
+		const request = new Promise<void>((resolve) => { finish = resolve; });
+		onDownload.mockReturnValueOnce(request);
+		await fireEvent.click(button('Download vCard'));
+		for (const mimeType of ['TEXT/VCARD', 'text/vcard; charset=UTF-8']) {
+			await rerender({ mimeType });
+			expect(button('Download vCard')).toBeDisabled();
+			expect(button('Copy vCard')).toBeDisabled();
+			await fireEvent.click(button('Download vCard'));
+			await fireEvent.click(button('Copy vCard'));
+		}
+		expect(onDownload).toHaveBeenCalledTimes(1);
+		expect(onCopy).not.toHaveBeenCalled();
+		await rerender({ mimeType: 'text/html' });
+		expect(screen.getByRole('alert')).toHaveTextContent('Unsupported file type.');
+		await rerender({ mimeType: 'text/vcard' });
+		expect(button('Download vCard')).toBeEnabled();
+		finish();
+		await request;
+		await tick();
+		expect(screen.getByRole('status').textContent).toBe('');
+	});
+
 	it('ignores a pending address copy after the postal selection changes', async () => {
 		let finish!: () => void;
 		const request = new Promise<void>((resolve) => { finish = resolve; });

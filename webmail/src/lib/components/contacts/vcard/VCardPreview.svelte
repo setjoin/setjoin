@@ -34,16 +34,17 @@
 	let pending = $state.raw<AddressMapReview | null>(null);
 
 	function makeReceipt(status: Status, postalAddress?: string) {
-		return { vCardText, mimeType, address: postalAddress, status };
+		return { address: postalAddress, status };
 	}
 
-	// A map policy refresh can rebuild the review without changing the export selection.
+	// Equivalent accepted MIME types and map policy refreshes keep the same export selection.
+	let prevKey: string | null = null;
 	$effect.pre(() => {
-		if (!receipt) return;
-		if (receipt.vCardText !== vCardText || receipt.mimeType !== mimeType ||
-			(receipt.address !== undefined && receipt.address !== address)) {
+		const key = card.kind === 'ready' ? vCardText : null;
+		if (receipt && (key !== prevKey || (receipt.address !== undefined && receipt.address !== address))) {
 			receipt = null;
 		}
+		prevKey = key;
 	});
 
 	async function exchange(action: 'copy' | 'download' | 'copyAddress') {

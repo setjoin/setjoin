@@ -65,7 +65,7 @@
 
 	function parseProvider(value?: string | null) {
 		if (!value || !/^https:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value) ||
-			/[\s\\\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(value)) return null;
+			/[\s\\\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(value) || /%(?![a-f0-9]{2})/i.test(value)) return null;
 		try {
 			const url = new SvelteURL(value);
 			if (url.protocol !== 'https:' || url.username || url.password) return null;
