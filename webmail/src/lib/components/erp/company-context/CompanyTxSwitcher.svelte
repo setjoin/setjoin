@@ -28,15 +28,25 @@
 	const snapshotMs = $derived(
 		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15 ? checkedAtMs : null
 	);
-	const latestCheckByUser = new SvelteMap<string, number>();
+	const snapshotCompanies = $derived(companyMatrix({ enabled: true, userId, memberships }));
+	const snapshotGrants = $derived(
+		snapshotCompanies
+			.map(({ companyId, roles }) => JSON.stringify([companyId, [...roles].sort()]))
+			.sort()
+			.join('\n')
+	);
+	const latestCheckByUser = new SvelteMap<string, { ms: number; grants: string | null }>();
 	const latestCheck = $derived(latestCheckByUser.get(userId) ?? null);
+	const conflict = $derived(
+		latestCheck !== null && snapshotMs === latestCheck.ms && snapshotGrants !== latestCheck.grants
+	);
 	const stale = $derived(
 		snapshotMs === null
 			? checkedAtMs !== undefined || latestCheck !== null
-			: latestCheck !== null && snapshotMs < latestCheck
+			: conflict || (latestCheck !== null && snapshotMs < latestCheck.ms)
 	);
 	const context = $derived({ enabled: enabled === true && !stale, userId, memberships });
-	const companies = $derived(companyMatrix(context));
+	const companies = $derived(context.enabled ? snapshotCompanies : []);
 	const showCompanyIds = $derived.by(() => {
 		const names = companies.map(({ companyName }) => companyName.trim().replace(/\s+/g, ' ').normalize());
 		return new SvelteSet(names).size < names.length;
@@ -62,8 +72,11 @@
 	$effect.pre(() => {
 		if (enabled !== true || userId !== previousUserId) selection = null;
 		previousUserId = userId;
-		if (snapshotMs !== null && (latestCheck === null || snapshotMs > latestCheck)) {
-			latestCheckByUser.set(userId, snapshotMs);
+		if (snapshotMs !== null && (latestCheck === null || snapshotMs > latestCheck.ms)) {
+			latestCheckByUser.set(userId, { ms: snapshotMs, grants: snapshotGrants });
+		} else if (conflict && latestCheck !== null && latestCheck.grants !== null) {
+			// Neither grant set can establish freshness until a newer check arrives.
+			latestCheckByUser.set(userId, { ms: latestCheck.ms, grants: null });
 		}
 		if (selection && selection !== 'denied' && !tx) {
 			// Drop revoked IDs so a refreshed grant still requires an explicit choice.
