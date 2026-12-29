@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import type { AvailabilityInterval, CalendarResource } from '$lib/types/jmap';
 
 	export interface BookingResource extends Omit<CalendarResource, 'email'> {
@@ -22,8 +23,13 @@
 	export type BookingStatus = 'available' | 'tentative' | 'conflict' | 'approval_required' | 'declined';
 
 	function parseInstant(value: string): number {
-		// Date.parse otherwise interprets an offset-free time in the viewer's zone.
-		return /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Date.parse(value) : NaN;
+		if (typeof value !== 'string' ||
+			!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)) return NaN;
+		// Check the written day before applying its offset. Date.parse rolls February 30 into March.
+		const day = value.slice(0, 10);
+		const midnight = Date.parse(day);
+		return Number.isFinite(midnight) && new SvelteDate(midnight).toISOString().startsWith(day)
+			? Date.parse(value) : NaN;
 	}
 
 	// Preview only. Selecting a time never authorizes or submits a booking.

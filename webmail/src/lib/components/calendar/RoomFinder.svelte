@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { Dialog, Button, Input, Spinner, EmptyState } from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { listResources } from '$lib/stores/calendar';
 	import type { CalendarResource, EventAttendee } from '$lib/types/jmap';
 
@@ -20,25 +20,30 @@
 
 	let rooms = $state<CalendarResource[]>([]);
 	let loading = $state(false);
-	// Seed the capacity filter once from the prop (a plain function read = one-time snapshot).
-	const initialCapacity = (() => requiredCapacity)();
-	let capacityFilter = $state<number>(initialCapacity);
+	let failed = $state(false);
+	let capacityFilter = $state(0);
 
 	$effect(() => {
-		if (open) void load();
+		if (open) capacityFilter = requiredCapacity;
 	});
 
-	async function load() {
+	$effect(() => {
+		rooms = [];
+		if (!open) return;
+		let active = true;
 		loading = true;
-		try {
-			rooms = await listResources();
-		} finally {
-			loading = false;
-		}
-	}
+		failed = false;
+		listResources()
+			.then((result) => { if (active) rooms = result; })
+			.catch(() => { if (active) failed = true; })
+			.finally(() => { if (active) loading = false; });
+		return () => { active = false; };
+	});
 
 	const visibleRooms = $derived(
-		rooms.filter((r) => !capacityFilter || (r.capacity ?? 0) >= capacityFilter)
+		Number.isSafeInteger(capacityFilter) && capacityFilter >= 0
+			? rooms.filter((r) => !capacityFilter || (Number.isSafeInteger(r.capacity) && (r.capacity ?? 0) >= capacityFilter))
+			: []
 	);
 
 	function pick(room: CalendarResource) {
@@ -57,11 +62,13 @@
 			label={t('calendar.rooms.capacity')}
 			type="number"
 			min={0}
-			value={String(capacityFilter)}
-			oninput={(e: Event) => (capacityFilter = Math.max(0, parseInt((e.currentTarget as HTMLInputElement).value, 10) || 0))}
+			value={Number.isNaN(capacityFilter) ? '' : String(capacityFilter)}
+			oninput={(e: Event) => (capacityFilter = (e.currentTarget as HTMLInputElement).valueAsNumber)}
 		/>
 		{#if loading}
 			<div class="rf-loading"><Spinner size={16} label={t('calendar.rooms.title')} /></div>
+		{:else if failed}
+			<p role="alert">{{ en: 'Could not load rooms.', zh: '无法加载会议室。', de: 'Räume konnten nicht geladen werden.' }[$locale]}</p>
 		{:else if visibleRooms.length === 0}
 			<EmptyState title={t('calendar.rooms.none')} />
 		{:else}

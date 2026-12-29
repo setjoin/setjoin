@@ -43,6 +43,25 @@ describe('RecurrenceEditor', () => {
 		expect(buildRrule(last!)).toBe('FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;UNTIL=20261231T000000Z');
 	});
 
+	it('uses the entire numeric value and bounds both RRULE integers', async () => {
+		const onChange = vi.fn();
+		render(RecurrenceEditor, {
+			value: { freq: 'DAILY', interval: 1, end: { type: 'count', count: 5 } },
+			onChange
+		});
+		const [interval, count] = screen.getAllByRole('spinbutton');
+		await fireEvent.input(interval, { target: { value: '1e1' } });
+		await fireEvent.input(count, { target: { value: '2147483648' } });
+		expect(onChange).toHaveBeenLastCalledWith({
+			freq: 'DAILY', interval: 10, end: { type: 'count', count: 2_147_483_647 }
+		});
+		await fireEvent.input(interval, { target: { value: '2147483648' } });
+		await fireEvent.input(count, { target: { value: '0' } });
+		expect(onChange).toHaveBeenLastCalledWith({
+			freq: 'DAILY', interval: 2_147_483_647, end: { type: 'count', count: 1 }
+		});
+	});
+
 	it('emits null when the frequency is set back to "none"', async () => {
 		const onChange = vi.fn();
 		render(RecurrenceEditor, {

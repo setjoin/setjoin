@@ -2,7 +2,8 @@
 
 <script lang="ts">
 	import { Dialog, Button, Input, Select, Spinner, showToast } from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
+	import { isEmail } from '$lib/validation';
 	import { loadShares, shareCalendar, revokeShare } from '$lib/stores/calendar';
 	import type { CalendarShare, CalendarShareLevel } from '$lib/types/jmap';
 	import {
@@ -33,6 +34,10 @@
 	let newEmail = $state('');
 	let newLevel = $state<CalendarShareLevel>('read');
 	let busy = $state(false);
+	let loadFailed = $state(false);
+	let writeFailed = $state(false);
+	let invalidEmail = $state(false);
+	const validateEmail = isEmail();
 
 	// ── Default visibility (§6-A) — hidden when sharing.defaults is OFF (D11) ──
 	let defaultsEnabled = $state(false);
@@ -41,57 +46,84 @@
 	let defAudience = $state<SharingAudience>('everyone');
 	let defLevel = $state<SharingLevel>('none');
 	let defDeptId = $state('');
-	let departments = $state<DirectoryNode[]>([]);
+	let departments = $state<DirectoryNode[] | null>(null);
 	let defSaving = $state(false);
 	let defError = $state('');
 
-	$effect(() => {
-		if (open && calendarId) {
-			void refresh();
-			void loadDefaults();
-		}
+	// Each opening owns its requests, even when reopening the same calendar.
+	let session: { id: string } | undefined;
+	$effect.pre(() => {
+		const id = open ? calendarId : '';
+		shares = [];
+		newEmail = '';
+		newLevel = 'read';
+		busy = false;
+		loading = false;
+		loadFailed = false;
+		writeFailed = false;
+		invalidEmail = false;
+		defaultsEnabled = false;
+		defSaving = false;
+		defError = '';
+		departments = null;
+		if (!id) return;
+		const current = { id };
+		session = current;
+		void refresh(current);
+		void loadDefaults(current);
+		return () => { session = undefined; };
 	});
 
-	async function refresh() {
+	async function refresh(current: { id: string }) {
 		loading = true;
+		loadFailed = false;
 		try {
-			shares = await loadShares(calendarId);
+			const grants = await loadShares(current.id);
+			if (session === current) shares = grants;
 		} catch {
-			// keep prior share list cleanly without blocking dialog
+			if (session === current) {
+				shares = [];
+				loadFailed = true;
+			}
 		} finally {
-			loading = false;
+			if (session === current) loading = false;
 		}
 	}
 
-	async function loadDefaults() {
+	function restoreDefault() {
+		defAudience = myDefault?.audience ?? 'everyone';
+		defLevel = myDefault?.level ?? 'none';
+		defDeptId = myDefault?.audience === 'ou' ? String(myDefault.audienceRef) : '';
+	}
+
+	async function loadDefaults(current: { id: string }) {
 		try {
 			const ov = await getSharingOverview();
+			if (session !== current) return;
 			defaultsEnabled = ov.defaultsEnabled;
 			inherited = ov.inheritedDefaults;
 			myDefault = ov.myDefaults[0] ?? null;
-			if (myDefault) {
-				defAudience = myDefault.audience;
-				defLevel = myDefault.level;
-				if (myDefault.audience === 'ou') defDeptId = String(myDefault.audienceRef);
-			}
+			restoreDefault();
 		} catch {
-			defaultsEnabled = false; // fail closed — section hidden
+			if (session === current) defaultsEnabled = false;
 		}
 	}
 
 	// Departments for the "A department" audience, from the user-facing
 	// directory tree (flat list with depth for indentation).
 	$effect(() => {
-		if (defaultsEnabled && defAudience === 'ou' && departments.length === 0) {
+		if (defaultsEnabled && defAudience === 'ou' && departments === null) {
+			let active = true;
 			setDirectoryAccountId('-1');
 			directoryTree()
-				.then((nodes) => (departments = nodes))
-				.catch(() => (defError = t('sharing.departments_failed')));
+				.then((nodes) => { if (active) departments = nodes; })
+				.catch(() => { if (active) defError = t('sharing.departments_failed'); });
+			return () => { active = false; };
 		}
 	});
 
 	const departmentOptions = $derived(
-		departments.map((d) => ({ value: d.id, label: `${' '.repeat(d.depth)}${d.name}` }))
+		(departments ?? []).map((d) => ({ value: d.id, label: `${' '.repeat(d.depth)}${d.name}` }))
 	);
 
 	// 'group' is not user-settable (no user-facing group source) — offered only
@@ -112,33 +144,34 @@
 	});
 
 	async function saveDefault() {
-		if (defSaving) return;
+		const current = session;
+		if (!current || !defaultsEnabled || defSaving) return;
 		if (defAudience === 'ou' && !defDeptId) {
 			defError = t('sharing.pick_department');
 			return;
 		}
 		defSaving = true;
 		defError = '';
-		const audienceRef = defAudience === 'ou' ? Number(defDeptId) : defAudience === 'group' ? (myDefault?.audienceRef ?? 0) : 0;
+		const audience = defAudience;
+		const level = defLevel;
+		const audienceRef = audience === 'ou' ? Number(defDeptId) : audience === 'group' ? (myDefault?.audienceRef ?? 0) : 0;
 		try {
-			const id = await setMyDefault(defAudience, audienceRef, defLevel);
-			myDefault = { id, ownerScope: 'user', audience: defAudience, audienceRef, level: defLevel };
+			const id = await setMyDefault(audience, audienceRef, level);
+			if (session !== current) return;
+			myDefault = { id, ownerScope: 'user', audience, audienceRef, level };
 			showToast(
 				t('sharing.default_saved', {
-					audience: t(`sharing.audience.${defAudience}`),
-					level: t(`sharing.level.${defLevel}`)
+					audience: t(`sharing.audience.${audience}`),
+					level: t(`sharing.level.${level}`)
 				})
 			);
 		} catch (e) {
+			if (session !== current) return;
 			defError = parseError(e).message;
 			// §6-D: the prior (persisted) value stays selected on failure.
-			if (myDefault) {
-				defAudience = myDefault.audience;
-				defLevel = myDefault.level;
-				if (myDefault.audience === 'ou') defDeptId = String(myDefault.audienceRef);
-			}
+			restoreDefault();
 		} finally {
-			defSaving = false;
+			if (session === current) defSaving = false;
 		}
 	}
 
@@ -159,27 +192,38 @@
 	}
 
 	async function add() {
+		const current = session;
+		if (!current || busy || loading || loadFailed) return;
 		const email = newEmail.trim();
-		if (!email || busy) return;
+		invalidEmail = !email || !!validateEmail(email);
+		if (invalidEmail) return;
 		busy = true;
+		writeFailed = false;
 		try {
-			await shareCalendar(calendarId, email, newLevel);
+			await shareCalendar(current.id, email, newLevel);
+			if (session !== current) return;
 			newEmail = '';
 			newLevel = 'read';
-			await refresh();
+			await refresh(current);
+		} catch {
+			if (session === current) writeFailed = true;
 		} finally {
-			busy = false;
+			if (session === current) busy = false;
 		}
 	}
 
 	async function revoke(email: string) {
-		if (busy) return;
+		const current = session;
+		if (!current || busy || loading || loadFailed) return;
 		busy = true;
+		writeFailed = false;
 		try {
-			await revokeShare(calendarId, email);
-			await refresh();
+			await revokeShare(current.id, email);
+			if (session === current) await refresh(current);
+		} catch {
+			if (session === current) writeFailed = true;
 		} finally {
-			busy = false;
+			if (session === current) busy = false;
 		}
 	}
 </script>
@@ -228,6 +272,8 @@
 		<h4 class="share-section">{t('calendar.share.existing')}</h4>
 		{#if loading}
 			<div class="sd-loading"><Spinner size={16} label={t('calendar.share.title')} /></div>
+		{:else if loadFailed}
+			<p role="alert">{{ en: 'Could not load calendar access.', zh: '无法加载日历权限。', de: 'Kalenderzugriff konnte nicht geladen werden.' }[$locale]}</p>
 		{:else if shares.length === 0}
 			<p class="sd-empty">{t('calendar.share.empty')}</p>
 		{:else}
@@ -255,15 +301,20 @@
 			</ul>
 		{/if}
 
+		{#if writeFailed}
+			<p role="alert">{t('mail.write_failed')}</p>
+		{/if}
 		<div class="sd-add">
-			<Input label={t('calendar.share.add_email')} type="email" bind:value={newEmail} />
+			<Input label={t('calendar.share.add_email')} type="email" bind:value={newEmail} disabled={busy}
+				error={invalidEmail ? t('contacts.editor.emailError') : ''} oninput={() => (invalidEmail = false)} />
 			<Select
 				aria-label={t('calendar.share.access_level')}
+				disabled={busy}
 				value={newLevel}
 				options={levelOptions}
 				onchange={(e: Event) => (newLevel = (e.currentTarget as HTMLSelectElement).value as CalendarShareLevel)}
 			/>
-			<Button variant="primary" size="sm" disabled={busy} onclick={add}>
+			<Button variant="primary" size="sm" disabled={busy || loading || loadFailed || !calendarId} onclick={add}>
 				{t('calendar.share.add')}
 			</Button>
 		</div>
