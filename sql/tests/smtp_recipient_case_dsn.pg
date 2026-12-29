@@ -77,12 +77,15 @@ SELECT is((SELECT array_agg(l.outcome ORDER BY l.id)
   FROM scheduled_action_log l JOIN scheduled_actions a ON a.id=l.action_id
   WHERE a.id=:'action_id' AND a.mailbox_id=:mb AND a.status='done' AND a.attempts=2),
   ARRAY['claimed','retry','claimed','done'],'the same DSN action succeeds on its second dispatch');
-SELECT is(ARRAY(SELECT parts[1] FROM messages m
-  CROSS JOIN LATERAL regexp_matches(split_part(m.body_text,'Error:',1),
-    '([[:alpha:]]+@dest[.]test)','g') WITH ORDINALITY AS recipients(parts,n)
+-- Compare the whole block so mixed-case domains cannot hide extra recipients.
+-- The report may use literal \r\n separators or actual line breaks.
+SELECT is((SELECT substring(
+    replace(replace(m.body_text, $$\r\n$$, E'\n'), E'\r\n', E'\n')
+    FROM E'Your message could not be delivered to:\n\n  (.*)\n\nError:')
+  FROM messages m
   WHERE m.mailbox_id=:mb AND m.message_id=:'report_id' AND m.from_addr='mailer-daemon@mailserver.local'
-    AND m.to_addrs=jsonb_build_array(jsonb_build_object('email',:'sender'))
-  ORDER BY n),ARRAY['Case@dest.test','Other@dest.test'],
+    AND m.to_addrs=jsonb_build_array(jsonb_build_object('email',:'sender'))),
+  'Case@dest.test, Other@dest.test',
   'the sender sees exactly the two failed addresses in order, with original local-part case');
 SELECT is((SELECT scheduled_action_dsn(a)->>'status' FROM scheduled_actions a
   WHERE a.id=:'action_id' AND a.mailbox_id=:mb),'ok','replaying the same report succeeds');

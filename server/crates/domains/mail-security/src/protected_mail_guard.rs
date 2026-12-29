@@ -395,6 +395,10 @@ pub(crate) mod tests {
             recipients: &[NO_CERT],
         };
         let delegated = |permission| MailboxAuthority::Delegated([permission].into());
+        let read_and_send_as =
+            MailboxAuthority::Delegated([Permission::Read, Permission::SendAs].into());
+        let full_access_and_send_on_behalf =
+            MailboxAuthority::Delegated([Permission::FullAccess, Permission::SendOnBehalf].into());
         let empty = MailboxAuthority::Delegated(Default::default());
         let denied = Err(Denial::Unauthorized);
         for (authority, expected_send, expected_read) in [
@@ -402,9 +406,13 @@ pub(crate) mod tests {
             (empty, denied, denied),
             (delegated(Permission::Read), denied, Ok(())),
             (delegated(Permission::ManageCalendar), denied, denied),
-            (delegated(Permission::SendAs), Ok(()), Ok(())),
-            (delegated(Permission::SendOnBehalf), Ok(()), Ok(())),
+            // authz/DOX.md (V025, #419) separates submission from content access.
+            // Delegates need Read or FullAccess to open a protected body.
+            (delegated(Permission::SendAs), Ok(()), denied),
+            (delegated(Permission::SendOnBehalf), Ok(()), denied),
             (delegated(Permission::FullAccess), denied, Ok(())),
+            (read_and_send_as, Ok(()), Ok(())),
+            (full_access_and_send_on_behalf, Ok(()), Ok(())),
         ] {
             let admit = |intent| Request::from_scope(scope, &authority, intent).map(|_| ());
             assert_eq!(
