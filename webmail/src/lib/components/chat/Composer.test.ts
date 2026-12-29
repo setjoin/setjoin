@@ -897,6 +897,23 @@ describe('Composer — A3 QoL Task 15: send-later + scheduled queue', () => {
 		expect(chatStore.cancelScheduled).toHaveBeenCalledWith('a1');
 	});
 
+	it('closes the scheduled queue before a channel switch can retarget Cancel', async () => {
+		chatStore.scheduled = [
+			{ actionId: 'a1', channelId: 1, body: 'first channel', fireAt: '2026-08-01T00:00:00Z', status: 'pending', failureCode: null, lastError: null },
+			{ actionId: 'a2', channelId: 2, body: 'second channel', fireAt: '2026-08-02T00:00:00Z', status: 'pending', failureCode: null, lastError: null },
+		];
+		const { rerender } = render(Composer, { channelId: 1 });
+		await fireEvent.click(screen.getByText('1 scheduled'));
+		expect(screen.getByText('first channel')).toBeTruthy();
+		chatStore.activeChannelId = 2;
+		await rerender({ channelId: 2 });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('second channel')).toBeNull();
+		await fireEvent.click(screen.getByText('1 scheduled'));
+		await fireEvent.click(screen.getByLabelText('Cancel'));
+		expect(chatStore.cancelScheduled).toHaveBeenCalledExactlyOnceWith('a2');
+	});
+
 	it('a failed row with an unmapped failure code falls back to the raw code, never the English lastError text', async () => {
 		chatStore.scheduled = [
 			{

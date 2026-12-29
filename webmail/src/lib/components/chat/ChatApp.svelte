@@ -52,15 +52,15 @@
 		return t('common.error');
 	}
 
-	async function loadConversations() {
-		loading = true;
+	async function loadConversations(background = false) {
+		if (!background) loading = true;
 		try {
 			await chatStore.loadConversations();
 			bannerError = '';
 		} catch (e) {
 			bannerError = errorMessage(e);
 		} finally {
-			loading = false;
+			if (!background) loading = false;
 		}
 	}
 
@@ -224,8 +224,7 @@
 	// it reuses the SAME `.chat-app__thread-region` slide-in ThreadPane uses).
 	type MainView = 'conversation' | 'saved' | 'threads' | 'search';
 	let mainView = $state<MainView>('conversation');
-	let searchInitialQuery = $state('');
-	let searchInitialChannelId = $state<number | null>(null);
+	let searchRequest = $state.raw<{ query: string; channelId: number | null }>({ query: '', channelId: null });
 	let showPinsPanel = $state(false);
 	let showSettingsSheet = $state(false);
 
@@ -243,8 +242,7 @@
 	}
 	function openSearch(scopeChannelId: number | null, query = ''): void {
 		mainView = 'search';
-		searchInitialChannelId = scopeChannelId;
-		searchInitialQuery = query;
+		searchRequest = { query, channelId: scopeChannelId };
 		showPinsPanel = false;
 		openThreadId = null;
 		chatStore.activeChannelId = null;
@@ -609,8 +607,7 @@
 	function retireSession() {
 		retireActions();
 		mainView = 'conversation';
-		searchInitialQuery = '';
-		searchInitialChannelId = null;
+		searchRequest = { query: '', channelId: null };
 		presenceByUserId = {};
 		openThreadId = null;
 		showPinsPanel = false;
@@ -828,7 +825,9 @@
 					<div class="chat-app__conv-header">
 						<span class="chat-app__conv-title">{t('chat.search.title')}</span>
 					</div>
-					<SearchView initialQuery={searchInitialQuery} initialChannelId={searchInitialChannelId} onJump={jumpTo} />
+					{#key searchRequest}
+						<SearchView initialQuery={searchRequest.query} initialChannelId={searchRequest.channelId} onJump={jumpTo} />
+					{/key}
 				{:else if activeConversation}
 					{@const conv = activeConversation}
 					<div class="chat-app__conv-header">
@@ -1003,7 +1002,7 @@
 		roster={activeRoster}
 		onClose={() => (showSettingsSheet = false)}
 		onSaved={() => {
-			void loadConversations();
+			void loadConversations(true);
 			refreshFedRoom();
 		}}
 	/>

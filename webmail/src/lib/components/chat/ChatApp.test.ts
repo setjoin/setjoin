@@ -794,6 +794,22 @@ describe('ChatApp', () => {
 		expect(screen.queryByText('Select a conversation')).toBeNull();
 	});
 
+	it('preserves the composer draft while saving channel settings refreshes conversations', async () => {
+		const refresh = Promise.withResolvers<{ conversations: Conversation[]; attachmentsEnabled: boolean }>();
+		listConversations.mockResolvedValueOnce({ conversations: [conv()], attachmentsEnabled: true })
+			.mockReturnValueOnce(refresh.promise);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await fireEvent.input(await screen.findByTestId('composer-input'), { target: { value: 'unfinished' } });
+		await fireEvent.click(screen.getByRole('button', { name: /settings/i }));
+		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Save' }));
+		expect(listConversations).toHaveBeenCalledTimes(2);
+		expect(screen.getByTestId('composer-input')).toHaveValue('unfinished');
+		refresh.resolve({ conversations: [conv({ name: 'renamed' })], attachmentsEnabled: true });
+		await screen.findAllByText('renamed');
+		expect(screen.getByTestId('composer-input')).toHaveValue('unfinished');
+	});
+
 	it('keeps the next draft and the send lock through a same-channel metadata refresh', async () => {
 		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
 		const receipt = Promise.withResolvers<Awaited<ReturnType<typeof chatStore.send>>>();
@@ -1088,6 +1104,23 @@ describe('ChatApp', () => {
 		expect(localSubmit(dialog)).toBeDisabled();
 		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
 		expect(dialog.getByLabelText('Address')).toHaveValue('');
+	});
+
+	it('reruns the same sidebar search after a different query in the results pane', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		searchMessages.mockResolvedValue([]);
+		render(ChatApp);
+		const sidebar = await screen.findByPlaceholderText('Search messages');
+		await fireEvent.input(sidebar, { target: { value: 'first' } });
+		await fireEvent.keyDown(sidebar, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenCalledExactlyOnceWith('first', {});
+		const results = screen.getAllByPlaceholderText('Search messages').find((input) => input !== sidebar)!;
+		await fireEvent.input(results, { target: { value: 'second' } });
+		await fireEvent.keyDown(results, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenNthCalledWith(2, 'second', {});
+		await fireEvent.keyDown(sidebar, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenNthCalledWith(3, 'first', {});
+		expect(screen.queryByDisplayValue('second')).toBeNull();
 	});
 
 	it('does not resubmit a previous login’s chat search when the next conversation list loads', async () => {

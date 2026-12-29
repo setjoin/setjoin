@@ -47,6 +47,7 @@
 	// contentUrl(versionId) do the real fetch — no new Go/SQL route needed
 	// (chat-bound spaces are always 'regular' classification, so content.go's
 	// X-Setjoin-Render gate never applies here).
+	import { onDestroy, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import type { StoreMessage } from '$lib/chat/store.svelte';
 	import type { ChatAttachment } from '$lib/chat/api';
@@ -109,7 +110,18 @@
 	// pipeline below but render it as a native <audio> player (voiceAttachment),
 	// not the generic image/file chip UI — nonVoiceAttachments excludes it so
 	// the two rendering paths never both fire for the same attachment.
-	let liveAttachments = $derived((message.attachments ?? []).filter((a) => a.fileNodeId > 0));
+	let liveAttachments = $derived.by(() => {
+		const attachments = message.attachments;
+		if (!attachments?.length) return [];
+		const seen = new SvelteSet<number>();
+		const duplicates = new SvelteSet<number>();
+		for (const a of attachments) {
+			if (seen.has(a.id)) duplicates.add(a.id);
+			seen.add(a.id);
+		}
+		return attachments.filter((a) => Number.isSafeInteger(a.id) && a.id > 0 && !duplicates.has(a.id) &&
+			Number.isSafeInteger(a.fileNodeId) && a.fileNodeId > 0);
+	});
 	let voiceAttachment = $derived(isVoice ? liveAttachments[0] : undefined);
 	let nonVoiceAttachments = $derived(isVoice ? [] : liveAttachments);
 	let imageAttachments = $derived(nonVoiceAttachments.filter((a) => (a.contentType ?? '').startsWith('image/')));
@@ -133,16 +145,22 @@
 	// A thumbnail and its download dialog belong to one access interval.
 	// Retire queued reads and release object URLs on revocation or teardown.
 	let generation = 0;
+	let prevKey: string | undefined;
+	function retireAttachments() {
+		generation++;
+		lightboxAttachmentId = null;
+		previewAttachmentId = null;
+		for (const url of Object.values(imageBlobUrls)) URL.revokeObjectURL(url);
+		imageBlobUrls = {};
+		resolved = {};
+	}
+	onDestroy(retireAttachments);
 	$effect.pre(() => {
-		guestViewOnly;
-		return () => {
-			generation++;
-			lightboxAttachmentId = null;
-			previewAttachmentId = null;
-			for (const url of Object.values(imageBlobUrls)) URL.revokeObjectURL(url);
-			imageBlobUrls = {};
-			resolved = {};
-		};
+		const key = JSON.stringify([guestViewOnly, message.channelId, message.messageId,
+			liveAttachments.map((a) => [a.id, a.fileNodeId, a.contentType])]);
+		if (key === prevKey) return;
+		if (prevKey !== undefined) untrack(retireAttachments);
+		prevKey = key;
 	});
 
 	$effect(() => {

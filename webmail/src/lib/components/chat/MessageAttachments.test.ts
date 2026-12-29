@@ -7,6 +7,7 @@
 // keeps one thin smoke test proving the row still mounts this component;
 // every other attachment behavior lives here.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import MessageAttachments from './MessageAttachments.svelte';
 import type { StoreMessage } from '$lib/chat/store.svelte';
@@ -75,6 +76,34 @@ afterEach(() => {
 });
 
 describe('MessageAttachments — Chat A2 Task 8 attachments', () => {
+	it('rejects ambiguous attachment IDs across image and file lists before resolving content', async () => {
+		getNodesMeta.mockResolvedValue([{ nodeId: 7, headVersionId: 12, deletedAt: null }]);
+		render(MessageAttachments, { message: msg({ attachments: [
+			attachment(),
+			attachment({ fileNodeId: 6, filename: 'brief.docx', contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }),
+			attachment({ id: 2, fileNodeId: 7, filename: 'notes.pdf', contentType: 'application/pdf' }),
+			attachment({ id: 3, fileNodeId: 1.5 }),
+			attachment({ id: 0, fileNodeId: 8 }),
+		] }) });
+		expect(await screen.findByLabelText('Download')).toHaveAttribute('download', 'notes.pdf');
+		expect(getNodesMeta).toHaveBeenCalledExactlyOnceWith([7]);
+		expect(screen.queryByText('brief.docx')).toBeNull();
+	});
+
+	it('retires a pending lookup when the same attachment ID points to a different node', async () => {
+		const first = Promise.withResolvers<{ nodeId: number; headVersionId: number }[]>();
+		getNodesMeta.mockReturnValueOnce(first.promise).mockResolvedValueOnce([{ nodeId: 6, headVersionId: 10 }]);
+		const file = attachment({ filename: 'notes.pdf', contentType: 'application/pdf' });
+		const { rerender } = render(MessageAttachments, { message: msg({ attachments: [file] }) });
+		await waitFor(() => expect(getNodesMeta).toHaveBeenCalledWith([5]));
+		await rerender({ message: msg({ attachments: [{ ...file, fileNodeId: 6 }] }) });
+		expect((await screen.findByLabelText('Download')).getAttribute('href')).toContain('/versions/10/content');
+		first.resolve([{ nodeId: 5, headVersionId: 9 }]);
+		await first.promise;
+		await tick();
+		expect(screen.getByLabelText('Download').getAttribute('href')).toContain('/versions/10/content');
+	});
+
 	it.each([
 		{ nodeId: 6, headVersionId: 9 },
 		{ nodeId: 5, headVersionId: 0 },
