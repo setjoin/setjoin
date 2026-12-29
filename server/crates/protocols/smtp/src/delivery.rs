@@ -384,6 +384,7 @@ struct Target {
     group: Option<i64>,
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(PartialEq, Eq, Default)]
 struct Plan {
     targets: BTreeMap<i64, Target>,
@@ -391,24 +392,42 @@ struct Plan {
     vacation_targets: BTreeSet<(i64, i64)>,
 }
 
+// Both plans check every address against the same live route and lifecycle
+// policy. Include ownership and the match result in that statement snapshot.
+macro_rules! checked_routes {
+    () => {
+        "m.id,m.domain_id,m.user_id,m.email,g.id,p.root,p.aux,
+            m.id=coalesce(
+             (SELECT a.mailbox_id FROM public.aliases a WHERE lower(a.email)=lower(p.addr)
+                AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)<>'rejecting'),
+             (SELECT b.id FROM public.mailboxes b WHERE lower(b.email)=lower(p.addr)
+                AND public.mailbox_lifecycle_delivery_mode(b.id)<>'rejecting'),
+             (SELECT d.catch_all_mailbox_id FROM public.domains d WHERE lower(d.name)=lower(split_part(p.addr,'@',2))
+                AND public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id)<>'rejecting'
+              ORDER BY d.id LIMIT 1))
+         FROM paths p JOIN public.mailboxes m ON m.id=coalesce(p.member,p.root)
+         LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id"
+    };
+}
+
+// Ordinary recipients have no outgoing edges. Keep one row per RCPT even
+// when several addresses resolve to the same mailbox. Compiling the recursive
+// query for these roots can consume the post-rule statement budget in JIT.
+const DIRECT_ROUTES: &str = concat!(
+    "WITH paths(root,addr,sender,member,aux) AS (
+       SELECT id,addr,sender,NULL::bigint,NULL::bigint FROM unnest($1::bigint[],$2::text[],$3::text[]) r(id,addr,sender)
+     )
+     SELECT ",
+    checked_routes!(),
+    " WHERE g.id IS NULL AND (NOT $4 OR NOT EXISTS (
+        SELECT 1 FROM public.vacation_settings v WHERE v.mailbox_id=m.id AND v.enabled))"
+);
+
 // Follow the same recipient precedence on every edge, including recursive
 // group delivery by primary address. UNION bounds cycles. Forwarding queues
 // outbound mail, but a vacation send can create both Sent and local copies.
-async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Result<Plan, Failure> {
-    let roots: Vec<_> = prepared.iter().map(|p| p.mailbox_id).collect();
-    let addresses: Vec<_> = prepared.iter().map(|p| p.to.as_str()).collect();
-    let senders: Vec<_> = prepared
-        .iter()
-        .map(|p| {
-            if p.suppress_vacation {
-                ""
-            } else {
-                p.from.as_str()
-            }
-        })
-        .collect();
-    let rows = tx.query(
-        "WITH RECURSIVE paths(root,addr,sender,member,aux) AS (
+const EXPANDED_ROUTES: &str = concat!(
+    "WITH RECURSIVE paths(root,addr,sender,member,aux) AS (
            SELECT id,addr,sender,NULL::bigint,NULL::bigint FROM unnest($1::bigint[],$2::text[],$3::text[]) r(id,addr,sender)
            UNION
            SELECT p.root, edge.addr, edge.sender, edge.id, edge.aux
@@ -443,24 +462,43 @@ async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Resul
                 AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)
            ) edge
          )
-         SELECT DISTINCT m.id,m.domain_id,m.user_id,m.email,g.id,p.root,p.aux,
-            m.id=coalesce(
-             (SELECT a.mailbox_id FROM public.aliases a WHERE lower(a.email)=lower(p.addr)
-                AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)<>'rejecting'),
-             (SELECT b.id FROM public.mailboxes b WHERE lower(b.email)=lower(p.addr)
-                AND public.mailbox_lifecycle_delivery_mode(b.id)<>'rejecting'),
-             (SELECT d.catch_all_mailbox_id FROM public.domains d WHERE lower(d.name)=lower(split_part(p.addr,'@',2))
-                AND public.mailbox_lifecycle_delivery_mode(d.catch_all_mailbox_id)<>'rejecting'
-              ORDER BY d.id LIMIT 1))
-         FROM paths p JOIN public.mailboxes m ON m.id=coalesce(p.member,p.root)
-         LEFT JOIN public.distribution_groups g ON g.mailbox_id=m.id",
-        &[
-            (&roots, Type::INT8_ARRAY),
-            (&addresses, Type::TEXT_ARRAY),
-            (&senders, Type::TEXT_ARRAY),
-            (&vacation, Type::BOOL),
-        ],
-    ).await.map_err(Failure::Database)?;
+         SELECT DISTINCT ",
+    checked_routes!()
+);
+
+async fn plan(tx: &mut WorkerTx, prepared: &[Prepared], vacation: bool) -> Result<Plan, Failure> {
+    let roots: Vec<_> = prepared.iter().map(|p| p.mailbox_id).collect();
+    let addresses: Vec<_> = prepared.iter().map(|p| p.to.as_str()).collect();
+    let senders: Vec<_> = prepared
+        .iter()
+        .map(|p| {
+            if p.suppress_vacation {
+                ""
+            } else {
+                p.from.as_str()
+            }
+        })
+        .collect();
+    let params: &[setjoin_pg::Param<'_>] = &[
+        (&roots, Type::INT8_ARRAY),
+        (&addresses, Type::TEXT_ARRAY),
+        (&senders, Type::TEXT_ARRAY),
+        (&vacation, Type::BOOL),
+    ];
+    let direct = tx
+        .query(DIRECT_ROUTES, params)
+        .await
+        .map_err(Failure::Database)?;
+    // A root joins at most one mailbox and must have no group. If any
+    // root is missing, re-read the whole envelope in one fresh snapshot.
+    let rows = match direct.len().cmp(&prepared.len()) {
+        std::cmp::Ordering::Equal => direct,
+        std::cmp::Ordering::Less => tx
+            .query(EXPANDED_ROUTES, params)
+            .await
+            .map_err(Failure::Database)?,
+        std::cmp::Ordering::Greater => return Err(Failure::Changed),
+    };
     let mut plan = Plan::default();
     for row in rows {
         let t = Target {
@@ -1901,6 +1939,196 @@ mod tests {
 
     const TO: &str = "ada@example.test";
     const AT: &str = "2026-12-28T12:34:56.123456+00:00";
+
+    // The inbound DATA contract binds every RCPT to the live mailbox and
+    // owner. Commit fixture changes on a different connection between reads.
+    #[tokio::test]
+    async fn routing_rechecks_each_address_and_expands_the_whole_envelope() {
+        use futures_util::FutureExt;
+        use setjoin_conformance::harness::Db;
+
+        let Some(db) = Db::for_case("smtp-inbound-routing") else {
+            return;
+        };
+        let worker = db.worker.as_deref().expect("DB_WORKER_DSN required");
+        let pool = WorkerPool::from_dsn(worker, 1).unwrap();
+        let owner = db.connect().await.unwrap();
+        owner
+            .batch_execute(concat!(
+                include_str!("../oracle/seed.sql"),
+                "UPDATE domains SET catch_all_mailbox_id=9348023 WHERE id=9348001;
+                 INSERT INTO domains(id,name,is_local,catch_all_mailbox_id)
+                 VALUES (9348004,'SMTP1-CATCH.TEST',true,9348022);"
+            ))
+            .await
+            .unwrap();
+        let result = std::panic::AssertUnwindSafe(async {
+            let mut tx = pool
+                .begin_read_committed_write_bounded(std::time::Duration::from_secs(30))
+                .await
+                .unwrap();
+            check_routing_snapshots(&mut tx, &owner).await;
+            tx.rollback().await.unwrap();
+        })
+        .catch_unwind()
+        .await;
+        owner
+            .batch_execute(
+                "DELETE FROM distribution_groups WHERE mailbox_id IN (9348022,9348023);
+                 DELETE FROM aliases WHERE mailbox_id=9348021;
+                 UPDATE domains SET catch_all_mailbox_id=NULL WHERE id BETWEEN 9348001 AND 9348004;
+                 DELETE FROM mailboxes WHERE id BETWEEN 9348021 AND 9348023;
+                 DELETE FROM users WHERE id BETWEEN 9348011 AND 9348013;
+                 DELETE FROM domains WHERE id BETWEEN 9348001 AND 9348004;",
+            )
+            .await
+            .unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    async fn check_routing_snapshots(tx: &mut WorkerTx, owner: &tokio_postgres::Client) {
+        const A: i64 = 9348021;
+        const B: i64 = 9348022;
+        const C: i64 = 9348023;
+        let target = |mailbox, tenant, user, email: &str| Target {
+            mailbox,
+            tenant,
+            user: Some(user),
+            email: email.to_owned(),
+            group: None,
+        };
+        let alice = target(A, 9348001, 9348011, "alice@smtp1.test");
+        let mut bob = target(B, 9348002, 9348012, "bob@smtp1-other.test");
+        let mut closed = target(C, 9348001, 9348013, "closed@smtp1.test");
+        let recipient = |ordinal, root: &Target, to: &str| Prepared {
+            ordinal,
+            to: to.to_owned(),
+            from: closed.email.clone(),
+            sender: String::new(),
+            suppress_vacation: false,
+            mailbox_id: root.mailbox,
+            user_id: root.user,
+            dkim: Default::default(),
+            raw_ref: String::new(),
+            data: Vec::new(),
+            body_message: Vec::new(),
+            params: String::new(),
+            moderation: false,
+            condemned: Vec::new(),
+        };
+
+        // Explicit routes beat the other catch-all. Both spellings of the
+        // catch-all domain match, so the lower domain id must win.
+        let mut roots = [
+            recipient(0, &alice, "ALICE@SMTP1.TEST"),
+            recipient(1, &bob, &bob.email),
+            recipient(2, &alice, "ALIAS@smtp1.test"),
+            recipient(3, &alice, "ALIAS@smtp1.test"),
+            recipient(4, &alice, "other@smtp1-CATCH.test"),
+        ];
+        // A DISTINCT projection would force every duplicate or second
+        // address for A through group expansion even in an ordinary batch.
+        let ids: Vec<_> = roots.iter().map(|r| r.mailbox_id).collect();
+        let addresses: Vec<_> = roots.iter().map(|r| r.to.as_str()).collect();
+        let senders = vec![closed.email.as_str(); roots.len()];
+        let direct = tx
+            .query(
+                DIRECT_ROUTES,
+                &[
+                    (&ids, Type::INT8_ARRAY),
+                    (&addresses, Type::TEXT_ARRAY),
+                    (&senders, Type::TEXT_ARRAY),
+                    (&true, Type::BOOL),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct.len(), roots.len());
+        let ordinary = Plan {
+            targets: BTreeMap::from([(A, alice.clone()), (B, bob.clone())]),
+            leaves: BTreeSet::from([(A, A), (B, B)]),
+            vacation_targets: BTreeSet::new(),
+        };
+        assert_eq!(plan(tx, &roots, true).await.unwrap(), ordinary);
+        roots[3].user_id = bob.user;
+        assert!(matches!(
+            plan(tx, &roots, true).await,
+            Err(Failure::Changed)
+        ));
+        roots[3].user_id = alice.user;
+        roots[3].mailbox_id = 0;
+        assert!(matches!(
+            plan(tx, &roots, true).await,
+            Err(Failure::Changed)
+        ));
+        roots[3].mailbox_id = A;
+
+        // A stale alias now points to C, then to no mailbox. A valid
+        // primary for A in the same envelope cannot mask either mismatch.
+        owner
+            .batch_execute("DELETE FROM aliases WHERE mailbox_id=9348021")
+            .await
+            .unwrap();
+        assert!(matches!(
+            plan(tx, &roots, true).await,
+            Err(Failure::Changed)
+        ));
+        owner
+            .batch_execute("UPDATE domains SET catch_all_mailbox_id=NULL WHERE id=9348001")
+            .await
+            .unwrap();
+        assert!(matches!(
+            plan(tx, &roots, true).await,
+            Err(Failure::Changed)
+        ));
+
+        let roots = &mut roots[..2];
+        owner
+            .batch_execute("INSERT INTO vacation_settings(mailbox_id,enabled) VALUES(9348022,true)")
+            .await
+            .unwrap();
+        assert_eq!(plan(tx, roots, false).await.unwrap(), ordinary);
+        roots[1].suppress_vacation = true;
+        assert_eq!(plan(tx, roots, true).await.unwrap(), ordinary);
+        roots[1].suppress_vacation = false;
+        let mut expanded = ordinary;
+        expanded.targets.insert(C, closed.clone());
+        expanded.vacation_targets.insert((B, C));
+        assert_eq!(plan(tx, roots, true).await.unwrap(), expanded);
+
+        // The same B now expands through group C to A. A is both a
+        // direct recipient and a member, with no vacation edge from B.
+        owner
+            .batch_execute(
+                "INSERT INTO distribution_groups(id,mailbox_id)
+                   VALUES (9348041,9348022),(9348042,9348023);
+                 INSERT INTO distribution_group_members(group_id,mailbox_id)
+                   VALUES (9348041,9348023),(9348042,9348021);",
+            )
+            .await
+            .unwrap();
+        bob.group = Some(9348041);
+        closed.group = Some(9348042);
+        expanded.targets.insert(B, bob);
+        expanded.targets.insert(C, closed);
+        expanded.vacation_targets.clear();
+        expanded.leaves = BTreeSet::from([(A, A), (B, A)]);
+        assert_eq!(plan(tx, roots, true).await.unwrap(), expanded);
+
+        owner
+            .batch_execute(
+                "UPDATE mailboxes SET receive_enabled=false WHERE id=9348021 AND user_id=9348011;
+                 UPDATE mailbox_lifecycle SET delivery_state='rejecting' WHERE mailbox_id=9348021;",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            plan(tx, &roots[..1], true).await,
+            Err(Failure::Changed)
+        ));
+    }
 
     #[test]
     fn vacation_uses_all_unfolded_top_level_fields_only() {
