@@ -338,17 +338,6 @@ pub fn is_allowed_text_file(filename: Option<&str>, content_type: &str) -> bool 
     {
         return false;
     }
-    if matches!(
-        mime.as_str(),
-        "text/x-sh"
-            | "text/x-perl"
-            | "text/x-ruby"
-            | "text/x-php"
-            | "text/ecmascript"
-            | "application/ecmascript"
-    ) {
-        return false;
-    }
     if mime.starts_with("text/") {
         return true;
     }
@@ -431,8 +420,14 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
             | "application/x-csh"
             | "application/x-bat"
             | "application/x-powershell"
+            | "text/x-sh"
             | "text/x-shellscript"
             | "text/x-python"
+            | "text/x-perl"
+            | "text/x-ruby"
+            | "text/x-php"
+            | "text/ecmascript"
+            | "application/ecmascript"
             | "text/javascript"
             | "application/javascript"
             | "application/x-javascript"
@@ -657,6 +652,29 @@ mod tests {
         assert_eq!(env.source, "mail:smime_encrypted");
         assert!(!env.truncated);
         assert_eq!(env.content, SMIME_REDACTED_BODY);
+    }
+
+    #[test]
+    fn script_mime_alone_excludes_attachments_and_drive_text() {
+        for mime in [
+            "text/x-sh",
+            "text/x-perl",
+            "text/x-ruby",
+            "text/x-php",
+            "text/ecmascript",
+            "application/ecmascript",
+        ] {
+            let declared = format!("{}; charset=utf-8", mime.to_ascii_uppercase());
+            assert!(is_executable_attachment(None, &declared), "{mime}");
+            assert!(
+                is_executable_attachment(Some("notes.txt"), &declared),
+                "{mime}"
+            );
+            assert!(
+                !is_allowed_text_file(Some("notes.txt"), &declared),
+                "{mime}"
+            );
+        }
     }
 
     #[test]
