@@ -319,7 +319,9 @@ impl<'b> Call<'_, 'b> {
             Expr::Call { name, args } => {
                 let upper = name.to_ascii_uppercase();
                 let name = canonical(&upper);
-                if matches!(name, "OFFSET" | "INDEX" | "INDIRECT") {
+                if matches!(name, "OFFSET" | "INDEX" | "INDIRECT")
+                    && arity(name).is_some_and(|bounds| bounds.contains(&args.len()))
+                {
                     self.depth += 1;
                     let result = self.resolve(name, args);
                     self.depth -= 1;

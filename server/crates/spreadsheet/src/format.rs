@@ -366,16 +366,15 @@ pub fn is_date_format_code(code: &str) -> bool {
             '[' => {
                 // Colour, condition, locale or elapsed-time section.
                 let mut content = String::new();
-                for inner in chars.by_ref() {
-                    if inner == ']' {
-                        break;
+                loop {
+                    match chars.next() {
+                        Some(']') => break,
+                        Some(inner) => content.push(inner.to_ascii_lowercase()),
+                        None => return pending_month,
                     }
-                    content.push(inner);
                 }
-                let lowered = content.to_ascii_lowercase();
-                match lowered.as_str() {
-                    "h" | "hh" => 'h',
-                    "s" | "ss" => 's',
+                match content.chars().next() {
+                    Some(unit @ ('h' | 's')) if content.chars().all(|c| c == unit) => unit,
                     _ => continue,
                 }
             }
@@ -467,6 +466,16 @@ mod tests {
         }
         for code in ["h:mm AM/PM", "hh:mm:ss am/pm", "[hh]:mm", "mm:ss", "mmss.0"] {
             assert!(!is_date_format_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn elapsed_hours_and_seconds_disambiguate_minutes_at_any_width() {
+        for code in ["[hhh]:mm", "mm:[sss]", "[HhHH]:m", "m:[SsSs]", "mm:[ss]"] {
+            assert!(!is_date_format_code(code), "{code}");
+        }
+        for code in ["[hhs]:mm", "mm:[ssh]", "mm:[sss", "[hhh]:mmm", "mm;[sss]"] {
+            assert!(is_date_format_code(code), "{code}");
         }
     }
 

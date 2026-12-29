@@ -361,10 +361,22 @@ impl StyleTable {
             .into_iter()
             .filter(|child| child.tag_name().name() == "border")
             .count();
-        let style_xf_count = element_children(style_xfs_node)
-            .into_iter()
-            .filter(|child| child.tag_name().name() == "xf")
-            .count();
+        let xf_number_format = |xf: Node<'_, '_>| -> Result<u32> {
+            let id = u32_attr(xf, "numFmtId")?.unwrap_or(0);
+            if id >= 164 && !num_fmts.contains_key(&id) {
+                return Err(Error::Invalid(format!(
+                    "xl/styles.xml xf references missing custom numFmtId {id}"
+                )));
+            }
+            Ok(id)
+        };
+        let mut style_xf_count = 0usize;
+        for xf in element_children(style_xfs_node) {
+            if xf.tag_name().name() == "xf" {
+                xf_number_format(xf)?;
+                style_xf_count += 1;
+            }
+        }
         if fonts.is_empty() || fills.is_empty() || border_count == 0 || style_xf_count == 0 {
             return Err(Error::Invalid(
                 "xl/styles.xml must define at least one font, fill, border and cellStyleXf"
@@ -378,7 +390,7 @@ impl StyleTable {
             if xf_node.tag_name().name() != "xf" {
                 continue;
             }
-            let num_fmt_id = u32_attr(xf_node, "numFmtId")?.unwrap_or(0);
+            let num_fmt_id = xf_number_format(xf_node)?;
             let font_id = u32_attr(xf_node, "fontId")?.unwrap_or(0);
             let fill_id = u32_attr(xf_node, "fillId")?.unwrap_or(0);
             let border_id = u32_attr(xf_node, "borderId")?.unwrap_or(0);
@@ -1346,6 +1358,18 @@ mod tests {
             error.to_string(),
             "invalid spreadsheet package: xl/styles.xml cellXf references a missing font, fill, border or style xf"
         );
+    }
+
+    #[test]
+    fn missing_custom_format_cannot_be_rebound_by_a_later_edit() {
+        for section in [STYLE_XFS_ONE, XFS_ONE] {
+            let dangling = section.replace(r#"numFmtId="0""#, r#"numFmtId="164""#);
+            let body = base_style_body().replace(section, &dangling);
+            assert!(matches!(
+                StyleTable::parse(Some(&style_sheet(&body))),
+                Err(Error::Invalid(message)) if message.contains("missing custom numFmtId 164")
+            ));
+        }
     }
 
     #[test]

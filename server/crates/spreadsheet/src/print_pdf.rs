@@ -812,15 +812,16 @@ fn parse_field(
                     *index += 1;
                     terminator = Terminator::Newline;
                 }
-                other => {
+                _ => {
+                    let unexpected = std::str::from_utf8(&bytes[*index..])
+                        .ok()
+                        .and_then(|text| text.chars().next())
+                        .unwrap_or(char::REPLACEMENT_CHARACTER);
                     return Err(csv_diagnostic(
                         row,
                         column,
                         CsvDiagnosticKind::UnexpectedCharacter,
-                        format!(
-                            "unexpected character {:?} after closing quote",
-                            char::from(other)
-                        ),
+                        format!("unexpected character {unexpected:?} after closing quote"),
                     ));
                 }
             }
@@ -4482,6 +4483,20 @@ mod coverage_tests {
             }
             other => panic!("expected CSV Encoding diagnostic, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn csv_reports_the_unicode_character_after_a_closing_quote() {
+        let input = "a,b\n1,\"x\"界\n";
+        assert!(matches!(
+            parse_csv(input.as_bytes(), &CsvOptions::comma()),
+            Err(PrintPdfError::Csv(CsvDiagnostic {
+                row: 2,
+                column: 2,
+                kind: CsvDiagnosticKind::UnexpectedCharacter,
+                message,
+            })) if message.contains('界')
+        ));
     }
 
     #[test]
