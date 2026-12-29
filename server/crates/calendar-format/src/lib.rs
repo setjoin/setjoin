@@ -10,6 +10,7 @@ pub mod recurrence_guard;
 
 const ZERO_UNIX: i64 = -62_135_596_800;
 const INVALID_RRULE: &str = "invalid RRULE";
+const MAX_RRULE_BYTES: usize = 4096;
 
 #[derive(Default, Clone, Debug)]
 pub struct Event {
@@ -41,68 +42,87 @@ fn trim_space(text: &str) -> &str {
     text.trim_matches(char::is_whitespace)
 }
 
-fn split_after_newline(data: &str) -> impl Iterator<Item = &str> {
-    data.split_inclusive('\n')
+// Match whole component markers case-insensitively without changing property values.
+fn component_marker(line: &str) -> String {
+    match line.split_once(':') {
+        Some((key, _)) if key.eq_ignore_ascii_case("BEGIN") || key.eq_ignore_ascii_case("END") => {
+            line.to_ascii_uppercase()
+        }
+        _ => String::new(),
+    }
 }
 
 /// `migration.extractVTIMEZONE`'s result is only attached to `VTIMEZONE`, which the
 /// JSON never carries, so the shared block is not materialised.
 pub fn split_components(data: &str) -> Vec<String> {
+    component_blocks(data).0
+}
+
+fn component_blocks(data: &str) -> (Vec<String>, bool) {
     let mut components = Vec::new();
     let mut current = String::new();
     let mut in_tz = false;
-    let mut depth = 0i32;
-    for line in split_after_newline(data) {
-        // A continuation can consist entirely of significant whitespace.
-        if depth > 0 && line.starts_with([' ', '\t']) {
-            current.push_str(line);
-            continue;
+    let mut depth = 0usize;
+    let mut lines = data.split_inclusive('\n').peekable();
+    let mut offset = 0;
+    while let Some(first) = lines.next() {
+        // Recognize markers after unfolding, but return the original wire bytes.
+        let start = offset;
+        offset += first.len();
+        let mut logical = std::borrow::Cow::Borrowed(first.trim_end_matches(['\r', '\n']));
+        while let Some(next) = lines.next_if(|s| s.starts_with([' ', '\t'])) {
+            offset += next.len();
+            logical
+                .to_mut()
+                .push_str(next[1..].trim_end_matches(['\r', '\n']));
         }
-        let trimmed = trim_space(line);
+        let line = &data[start..offset];
+        let trimmed = trim_space(&logical);
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("BEGIN:VTIMEZONE") {
+        let normalized = component_marker(trimmed);
+        let marker = normalized.as_str();
+        if marker == "BEGIN:VTIMEZONE" {
+            if in_tz || depth != 0 {
+                return (components, false);
+            }
             in_tz = true;
             continue;
         }
-        if trimmed.starts_with("END:VTIMEZONE") {
+        if marker == "END:VTIMEZONE" {
+            if !in_tz {
+                return (components, false);
+            }
             in_tz = false;
             continue;
         }
         if in_tz {
             continue;
         }
-        if trimmed.starts_with("BEGIN:VCALENDAR")
-            || trimmed.starts_with("END:VCALENDAR")
+        if matches!(marker, "BEGIN:VCALENDAR" | "END:VCALENDAR")
             || trimmed.starts_with("VERSION:")
             || trimmed.starts_with("PRODID:")
         {
             continue;
         }
-        if trimmed.starts_with("BEGIN:VEVENT")
-            || trimmed.starts_with("BEGIN:VTODO")
-            || trimmed.starts_with("BEGIN:VJOURNAL")
-        {
+        if matches!(marker, "BEGIN:VEVENT" | "BEGIN:VTODO" | "BEGIN:VJOURNAL") {
             depth += 1;
-            if depth == 1 {
-                current.clear();
-            }
         }
         if depth > 0 {
             current.push_str(line);
         }
-        if trimmed.starts_with("END:VEVENT")
-            || trimmed.starts_with("END:VTODO")
-            || trimmed.starts_with("END:VJOURNAL")
-        {
-            if depth == 1 && !current.is_empty() {
-                components.push(current.clone());
+        if matches!(marker, "END:VEVENT" | "END:VTODO" | "END:VJOURNAL") {
+            if depth == 0 {
+                return (components, false);
             }
             depth -= 1;
+            if depth == 0 {
+                components.push(std::mem::take(&mut current));
+            }
         }
     }
-    components
+    (components, depth == 0 && !in_tz)
 }
 
 /// Return logical content lines using the same continuation handling as
@@ -170,7 +190,8 @@ fn parse_object_lines(lines: &[String]) -> Result<Vec<Event>, &'static str> {
     let mut current: Option<Event> = None;
     let (mut in_tz, mut in_alarm) = (false, false);
     for raw in lines {
-        let line = trim_space(raw);
+        let marker = component_marker(trim_space(raw));
+        let line = marker.as_str();
         if line == "BEGIN:VTIMEZONE" {
             if current.is_some() || in_tz {
                 return Err("invalid VTIMEZONE nesting");
@@ -255,7 +276,10 @@ fn finalize(event: &mut Event) {
 }
 
 fn strip<'a>(line: &'a str, prefix: &str) -> &'a str {
-    line.strip_prefix(prefix).unwrap_or(line)
+    match line.split_at_checked(prefix.len()) {
+        Some((name, value)) if name.eq_ignore_ascii_case(prefix) => value,
+        _ => line,
+    }
 }
 
 // RFC 5545 parameters can contain quoted colons and semicolons.
@@ -317,18 +341,19 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
         ev.migration
             .insert("free_busy_status".into(), serde_json::json!(status));
     } else if property == "RRULE" {
-        if !ev.rrule.is_empty() || !is("RRULE:") || is("RRULE:RRULE:") {
+        if !ev.rrule.is_empty()
+            || !is("RRULE:")
+            || is("RRULE:RRULE:")
+            || raw.len() > "RRULE:".len() + MAX_RRULE_BYTES
+        {
             return Err(INVALID_RRULE);
         }
         // Keep an explicit empty property distinguishable from an absent rule
         // so CalDAV can return the validator's missing-FREQ diagnostic.
-        ev.rrule = line
-            .strip_prefix("RRULE:")
-            .filter(|value| !value.is_empty())
-            .unwrap_or(line)
-            .to_owned();
-    } else if is("SEQUENCE:") {
-        if let Some((_, value)) = line.split_once(':') {
+        let value = strip(line, "RRULE:");
+        ev.rrule = if value.is_empty() { line } else { value }.to_owned();
+    } else if property == "SEQUENCE" {
+        if let Some((_, value)) = line.split_once(unquoted(':')) {
             if let Ok(n) = value.trim().parse::<i32>() {
                 ev.sequence = n;
             }
@@ -343,9 +368,16 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
         ev.recurrence_id = Some(recurrence_id(line).ok_or("invalid RECURRENCE-ID")?);
     } else if property == "RDATE" {
         let values = recurrence_dates(line).ok_or("invalid RDATE")?;
-        ev.migration.insert(
-            "rdate".into(),
-            serde_json::json!(values.iter().map(|v| rfc3339(*v)).collect::<Vec<_>>()),
+        let dates = ev
+            .migration
+            .entry("rdate")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or("invalid RDATE")?;
+        dates.extend(
+            values
+                .into_iter()
+                .map(|t| serde_json::Value::String(rfc3339(t))),
         );
     } else if property == "ATTENDEE" {
         let (name, value) = line.split_once(unquoted(':')).ok_or("invalid ATTENDEE")?;
@@ -434,22 +466,28 @@ fn component_line(ev: &mut Event, raw: &str) -> Result<(), &'static str> {
     } else if matches!(property, "DTSTART" | "DTEND") {
         let (name, value) = line.split_once(unquoted(':')).ok_or("invalid endpoint")?;
         let (date_only, zone) = date_parameters(name, true).ok_or("invalid endpoint parameters")?;
+        let endpoint = if property == "DTSTART" {
+            &mut ev.start
+        } else {
+            &mut ev.end
+        };
+        if endpoint.is_some() {
+            return Err("duplicate endpoint");
+        }
         let parsed = match (date_only, zone) {
             (true, Some(_)) => return Err("TZID on DATE"),
             (true, None) => {
                 ev.all_day = true;
                 parse_date(value)
             }
+            // Empty endpoint TZIDs denote UTC, with or without an explicit Z.
+            (false, Some("")) => layout_z(value).or_else(|| layout_bare(value)),
             (false, Some(zone)) => layout_bare(value).and_then(wall_to_utc(zone)),
             (false, None) => parse_date_time(value),
         };
-        if let Some(t) = parsed {
-            if property == "DTSTART" {
-                ev.timezone = canonical_tzid(zone.unwrap_or("")).to_owned();
-                ev.start = Some(t);
-            } else {
-                ev.end = Some(t);
-            }
+        *endpoint = Some(parsed.ok_or("invalid endpoint")?);
+        if property == "DTSTART" {
+            ev.timezone = canonical_tzid(zone.unwrap_or("")).to_owned();
         }
     }
     // SEQUENCE, ORGANIZER, ATTENDEE, PRIORITY, PERCENT-COMPLETE, COMPLETED and the
@@ -513,7 +551,7 @@ fn fields(c: &mut Cursor<'_>, with_time: bool) -> Option<i64> {
     if !with_time {
         return civil(y, mo, d, 0, 0, 0);
     }
-    c.byte(b'T')?;
+    c.byte(b'T').or_else(|| c.byte(b't'))?;
     let (h, mi, s) = (c.digits(2)?, c.digits(2)?, c.digits(2)?);
     civil(y, mo, d, h, mi, s)
 }
@@ -534,7 +572,7 @@ fn layout_z(text: &str) -> Option<i64> {
     };
     let t = fields(&mut c, true)?;
     c.fraction()?;
-    c.byte(b'Z')?;
+    c.byte(b'Z').or_else(|| c.byte(b'z'))?;
     c.done().then_some(t)
 }
 
@@ -568,26 +606,12 @@ fn layout_bare(text: &str) -> Option<i64> {
     c.done().then_some(t)
 }
 
-/// `caldav.parseDateTime`: fractional seconds are stripped first.
+// The time layouts consume fractional digits and reject any trailing junk.
 fn parse_date_time(value: &str) -> Option<i64> {
-    let stripped = strip_fraction(value);
-    layout_z(&stripped)
-        .or_else(|| layout_offset(&stripped))
-        .or_else(|| layout_bare(&stripped))
-        .or_else(|| parse_date(&stripped))
-}
-
-fn strip_fraction(value: &str) -> String {
-    match value.find('.') {
-        Some(i) => {
-            let rest = &value[i..];
-            match rest.find(['Z', '+', '-']) {
-                Some(next) => format!("{}{}", &value[..i], &rest[next..]),
-                None => value[..i].to_owned(),
-            }
-        }
-        None => value.to_owned(),
-    }
+    layout_z(value)
+        .or_else(|| layout_offset(value))
+        .or_else(|| layout_bare(value))
+        .or_else(|| parse_date(value))
 }
 
 // ---- `time.LoadLocation` ----
@@ -669,12 +693,15 @@ fn canonical_tzid(name: &str) -> &str {
 
 // Keep wire aliases out of load_location, which also validates raw zone
 // names for other protocols. Prefer configured TZif data, then Jiff's
-// platform database for mapped Outlook names on hosts without TZif files.
+// platform database for both IANA names and their Outlook aliases.
 fn wall_to_utc(tzid: &str) -> impl Fn(i64) -> Option<i64> {
     let name = canonical_tzid(tzid);
-    let zone = load_location(name);
-    let fallback = if name != tzid && matches!(zone, Zone::Utc) {
-        jiff::tz::TimeZone::get(name).ok()
+    wall_converter(name, load_location(name))
+}
+
+fn wall_converter(name: &str, zone: Zone) -> impl Fn(i64) -> Option<i64> {
+    let fallback = if matches!(zone, Zone::Utc) && name.contains('/') {
+        recurrence_guard::named_zone(name, &mut None).ok()
     } else {
         None
     };
@@ -719,7 +746,12 @@ pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
     };
     let mut events = Vec::new();
     let mut errors = 0;
-    for component in split_components(data) {
+    // A truncated final exception must not clear an existing override on refresh.
+    let (components, complete) = component_blocks(data);
+    if !complete {
+        return (Vec::new(), 1);
+    }
+    for component in components {
         let lines = unfold(&component);
         // A dropped or duplicate identity would turn an exception into
         // another master or remove it from the next subscription snapshot.
@@ -729,7 +761,7 @@ pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
                 line.trim()
                     .split([';', ':'])
                     .next()
-                    .is_some_and(|key| key.eq_ignore_ascii_case("RECURRENCE-ID"))
+                    .is_some_and(|key| key.trim_end().eq_ignore_ascii_case("RECURRENCE-ID"))
             })
             .count();
         match parse_object_lines(&lines) {
@@ -924,7 +956,7 @@ fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
     Some(move |value: &str| {
         if date_only {
             parse_date(value).and_then(&to_utc)
-        } else if value.ends_with('Z') {
+        } else if value.ends_with(['Z', 'z']) {
             layout_z(value)
         } else {
             layout_offset(value).or_else(|| layout_bare(value).and_then(&to_utc))
@@ -967,16 +999,13 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
             if current.is_some() {
                 return Err("misplaced METHOD");
             }
-            method = line
-                .strip_prefix("METHOD:")
-                .unwrap_or(line)
-                .to_ascii_uppercase();
+            method = strip(line, "METHOD:").to_ascii_uppercase();
             if !matches!(method.as_str(), "REQUEST" | "REPLY" | "CANCEL" | "COUNTER") {
                 return Err("unsupported METHOD");
             }
             continue;
         }
-        match line {
+        match component_marker(line).as_str() {
             "BEGIN:VEVENT" => {
                 if current.replace(index + 1).is_some() {
                     return Err("nested VEVENT");
@@ -1025,7 +1054,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
     let mut sequence = false;
     for raw in lines {
         let line = trim_space(raw);
-        match line {
+        match component_marker(line).as_str() {
             "BEGIN:VALARM" if !alarm => {
                 alarm = true;
                 continue;
@@ -1034,7 +1063,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
                 alarm = false;
                 continue;
             }
-            _ if line.starts_with("BEGIN:") || line.starts_with("END:") => {
+            marker if !marker.is_empty() => {
                 return Err("invalid VEVENT nesting");
             }
             _ if alarm => continue,
@@ -1070,7 +1099,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
                 }
             }
         } else if property.eq_ignore_ascii_case("SEQUENCE") {
-            let (_, n) = line.split_once(':').ok_or("invalid SEQUENCE")?;
+            let (_, n) = line.split_once(unquoted(':')).ok_or("invalid SEQUENCE")?;
             if sequence
                 || !n
                     .trim()
@@ -1092,6 +1121,9 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
     if event.recurrence_id.is_some() && !event.rrule.is_empty() {
         return Err("RRULE on detached occurrence");
     }
+    if event.recurrence_id.is_some() && event.migration.contains_key("rdate") {
+        return Err("RDATE on detached occurrence");
+    }
     validate_rrule(&event.rrule).map_err(|_| INVALID_RRULE)?;
     finalize(&mut event);
     Ok(event)
@@ -1102,7 +1134,7 @@ fn parse_itip_event(lines: &[String]) -> Result<Event, &'static str> {
 /// be absent. Blank input means no recurrence. An optional case-insensitive
 /// RRULE: prefix must be followed by a rule with one supported FREQ.
 pub fn validate_rrule(raw: &str) -> Result<(), String> {
-    if raw.len() > 4096 {
+    if raw.len() > MAX_RRULE_BYTES {
         return Err("RRULE exceeds 4096 bytes".to_owned());
     }
     if raw.trim().is_empty() {
@@ -1297,6 +1329,29 @@ mod tests {
     }
 
     #[test]
+    fn feed_recognizes_folded_markers_and_rejects_truncated_exceptions() {
+        let moved = MOVED
+            .replace("BEGIN:VEVENT", "begi\r\n n:vevent")
+            .replace("END:VEVENT", "end:ve\r\n\tvent")
+            .replace("UID:weekly", "UID:weekly\r\nSUMMARY:茶\r\n  📅");
+        let body = format!("{MASTER}{moved}");
+        assert_eq!(split_components(&body), [MASTER, moved.as_str()]);
+        let (events, errors) = split_and_parse(body.as_bytes());
+        assert_eq!(errors, 0);
+        assert_eq!(events.len(), 1);
+        let detached = events[0].detached.as_ref().unwrap();
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].title, "茶 📅");
+        let (_, request) = parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap();
+        assert_eq!(request.detached.unwrap()[0].title, "茶 📅");
+
+        let truncated = format!("{MASTER}{}", MOVED.trim_end_matches("END:VEVENT\n"));
+        let (events, errors) = split_and_parse(truncated.as_bytes());
+        assert!(events.is_empty());
+        assert_eq!(errors, 1);
+    }
+
+    #[test]
     fn folded_utf8_preserves_text_at_the_octet_boundary() {
         // Eight property bytes, 63 ASCII bytes and a four-byte scalar.
         let prefix = "x".repeat(63);
@@ -1452,6 +1507,26 @@ mod tests {
     }
 
     #[test]
+    fn repeated_rdates_keep_all_slots_but_cannot_recur_on_a_detached_request() {
+        let dates = "RDATE:20260302T090000Z,20260303T090000Z\nrdate:20260304T090000Z";
+        let body = format!("BEGIN:VEVENT\nUID:u\n{dates}\nEND:VEVENT\n");
+        let objects = parse_objects(&body).unwrap();
+        assert_eq!(
+            objects[0].migration["rdate"],
+            serde_json::json!([
+                "2026-03-02T09:00:00Z",
+                "2026-03-03T09:00:00Z",
+                "2026-03-04T09:00:00Z"
+            ])
+        );
+        let moved = MOVED.replace("END:VEVENT", &format!("{dates}\nEND:VEVENT"));
+        assert_eq!(
+            parse_itip(&format!("METHOD:REQUEST\n{moved}")).unwrap_err(),
+            "RDATE on detached occurrence"
+        );
+    }
+
+    #[test]
     fn invalid_identity_and_partial_date_lists_cannot_turn_into_masters() {
         for fields in [
             "UID:",
@@ -1494,6 +1569,43 @@ mod tests {
         );
         let bad = "BEGIN:VEVENT\nUID:empty-tz\nRECURRENCE-ID;TZID=:20261202T120000\nEND:VEVENT\n";
         assert!(parse_objects(bad).is_err());
+    }
+
+    #[test]
+    fn empty_endpoint_zones_accept_explicit_utc_and_fractional_seconds() {
+        let body = "BEGIN:VEVENT\nUID:u\nDTSTART;TZID=\"\":20260308t023000.125z\n\
+            DTEND;VALUE=DATE-TIME;TZID=:20260308T033000Z\nEND:VEVENT\n";
+        let objects = parse_objects(body).unwrap();
+        let (_, invite) = parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap();
+        let (feed, errors) = split_and_parse(body.as_bytes());
+        assert_eq!(errors, 0);
+        for event in [&objects[0], &invite, &feed[0]] {
+            assert_eq!(rfc3339(event.start.unwrap()), "2026-03-08T02:30:00Z");
+            assert_eq!(rfc3339(event.end.unwrap()), "2026-03-08T03:30:00Z");
+        }
+        let rows: serde_json::Value = serde_json::from_str(&events_to_json(&feed)).unwrap();
+        assert_eq!(rows[0]["timeZone"], "UTC");
+    }
+
+    #[test]
+    fn malformed_or_duplicate_endpoints_cannot_silently_change_a_move() {
+        for field in [
+            "DTSTART:20260309T110000.badZ",
+            "DTEND:20260229T120000Z",
+            "DTEND;TZID=:20260309T120000Zjunk",
+            "DTSTART:20260309T110000Z\ndtstart:20260310T110000Z",
+            "DTEND:20260309T120000Z\ndtend:20260310T120000Z",
+        ] {
+            let moved = format!("BEGIN:VEVENT\nUID:weekly\nORGANIZER:mailto:owner@example.test\n\
+                RECURRENCE-ID:20260309T130000Z\n{field}\nEND:VEVENT\n");
+            let body = format!("{MASTER}{moved}");
+            assert!(parse_component(&moved).is_err(), "{field}");
+            assert!(parse_objects(&body).is_err(), "{field}");
+            assert!(parse_itip(&format!("METHOD:REQUEST\n{body}")).is_err());
+            let (events, errors) = split_and_parse(body.as_bytes());
+            assert!(events.is_empty(), "{field}");
+            assert_eq!(errors, 1);
+        }
     }
 
     #[test]
@@ -1725,11 +1837,27 @@ mod tests {
             format!("{MASTER}{MOVED}{MOVED}"),
             format!("{MASTER}{MOVED}{MASTER}"),
             format!("{MASTER}{MOVED}").replace("20260309T090000", "invalid"),
+            format!("{MASTER}{MOVED}").replace("RECURRENCE-ID;", "RECURRENCE-ID ;"),
         ] {
             let (events, errors) = split_and_parse(body.as_bytes());
             assert!(events.is_empty());
             assert!(errors > 0);
         }
+    }
+
+    #[test]
+    fn iana_and_outlook_endpoints_share_dst_offsets() {
+        // Simulate a host without TZif files even when the test host has them.
+        let convert = super::wall_converter("America/New_York", super::Zone::Utc);
+        let fold = layout_bare("20261101T013000").and_then(convert).unwrap();
+        assert_eq!(rfc3339(fold), "2026-11-01T05:30:00Z");
+
+        let body = "METHOD:REQUEST\nBEGIN:VEVENT\nUID:dst\n\
+            DTSTART;TZID=America/New_York:20261101T013000\n\
+            DTEND;TZID=Eastern Standard Time:20261101T023000\nEND:VEVENT";
+        let (_, event) = parse_itip(body).unwrap();
+        assert_eq!(rfc3339(event.start.unwrap()), "2026-11-01T05:30:00Z");
+        assert_eq!(rfc3339(event.end.unwrap()), "2026-11-01T07:30:00Z");
     }
 
     #[test]
@@ -1780,6 +1908,22 @@ mod tests {
         assert_eq!(event.sequence, 3);
         assert_eq!(event.migration["sent_by"], "writer@example.test");
         assert_eq!(event.attendees[0]["email"], "guest@example.test");
+    }
+
+    #[test]
+    fn itip_keeps_parameterized_revisions_and_mixed_case_cancellations() {
+        let (method, event) = parse_itip(
+            "method:cancel\nBEGIN:VEVENT\nUID:u\nsequence;X-NOTE=\"a:b\":7\n\
+             status:cancelled\nEND:VEVENT\n",
+        )
+        .unwrap();
+        assert_eq!(method, "CANCEL");
+        assert_eq!(event.sequence, 7);
+        assert_eq!(event.status, "cancelled");
+        assert!(parse_itip(
+            "METHOD:CANCEL\nBEGIN:VEVENT\nUID:u\nSEQUENCE;X-NOTE=x:7\nSEQUENCE:8\nEND:VEVENT"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1858,6 +2002,27 @@ mod tests {
         assert!(validate_rrule(&full).is_ok());
         full.push('0');
         assert!(validate_rrule(&full).is_err());
+    }
+
+    #[test]
+    fn folded_rrule_limit_counts_the_value_for_every_property_case() {
+        let prefix = "FREQ=DAILY;COUNT=";
+        let full = format!("{prefix}{}1", "0".repeat(4095 - prefix.len()));
+        for name in ["RRULE", "rrule", "RrUlE"] {
+            let at_limit = format!("BEGIN:VEVENT\nUID:u\n{name}:{full}\nEND:VEVENT\n");
+            let (_, event) = parse_itip(&format!("METHOD:REQUEST\n{at_limit}")).unwrap();
+            assert_eq!(event.rrule, full);
+            for suffix in ["0", " "] {
+                let body = at_limit.replace("\nEND:", &format!("\r\n {suffix}\nEND:"));
+                assert_eq!(
+                    parse_itip(&format!("METHOD:REQUEST\n{body}")).unwrap_err(),
+                    "invalid RRULE"
+                );
+                let (feed, errors) = split_and_parse(format!("{MASTER}{body}").as_bytes());
+                assert!(feed.is_empty());
+                assert_eq!(errors, 1);
+            }
+        }
     }
 
     #[test]
