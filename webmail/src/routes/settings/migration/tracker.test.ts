@@ -27,7 +27,7 @@ function deferred<T>() {
 const httpError = (status: number, message = 'raw failure') =>
   Object.assign(new Error(message), { status });
 async function flush() {
-  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
 }
 let trackers: Tracker[] = [];
 function makeTracker() {

@@ -412,7 +412,7 @@ describe('/office/word', () => {
 		await editor();
 		vi.mocked(listVersions).mockRejectedValueOnce({ status: 403 });
 		await submitReplacement(bytes);
-		expect(await screen.findByRole('alert')).toHaveTextContent('You no longer have permission');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission'));
 		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
 		expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
@@ -785,7 +785,7 @@ describe('/office/word', () => {
 		render(WordPage);
 		await editor();
 		await fireEvent.click(button('Export'));
-		expect(await screen.findByRole('alert')).toHaveTextContent('You no longer have permission');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission'));
 		expect(screen.queryByText('First paragraph')).toBeNull();
 		expect(downloadBlob).not.toHaveBeenCalled();
 	});

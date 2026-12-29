@@ -20,7 +20,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 const httpError = (status: number) => Object.assign(new Error('raw failure'), { status });
-async function flush() { for (let i = 0; i < 4; i += 1) await Promise.resolve(); }
+async function flush() { for (let i = 0; i < 12; i += 1) await Promise.resolve(); }
 const tick = async () => { await vi.advanceTimersByTimeAsync(2000); await flush(); };
 let trackers: Tracker[] = [];
 function makeTracker() {

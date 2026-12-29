@@ -159,7 +159,7 @@ it('keeps both recordings and a picked audio file distinct through chip retry, r
 	await chatStore.retry(failed.clientId!);
 	await expectReceipt(1);
 	expect(chatStore.messagesByChannel[1]).toHaveLength(1);
-	expect(chatStore.messagesByChannel[1][0].clientId).toBe(failed.clientId);
+	expect(chatStore.messagesByChannel[1][0]).not.toHaveProperty('clientId');
 	expect(vi.mocked(api.sendMessage).mock.calls[1]).toEqual(vi.mocked(api.sendMessage).mock.calls[0]);
 	expect(drive.headChunk).toHaveBeenCalledTimes(4);
 	expect(ids()).toEqual([picked.clientId, second.clientId]);

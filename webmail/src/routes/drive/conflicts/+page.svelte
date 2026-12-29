@@ -65,6 +65,10 @@
 		}[];
 	}>();
 	let revoked = $state(false);
+	// An unavailable queue must never be mistaken for a confirmed empty queue.
+	const current = $derived(session && snapshot && session.owner === snapshot.owner
+		&& session.generation === snapshot.authGeneration && session.revision === snapshot.discoveryRevision
+		? snapshot.current : undefined);
 
 	$effect.pre(() => {
 		snapshot = null;
@@ -105,10 +109,6 @@
 		};
 	});
 
-	// An unavailable queue must never be mistaken for a confirmed empty queue.
-	const current = $derived(session && snapshot && session.owner === snapshot.owner
-		&& session.generation === snapshot.authGeneration && session.revision === snapshot.discoveryRevision
-		? snapshot.current : undefined);
 	const completedTargets = $derived(completed && session && session.login === completed.session.login
 		&& session.owner === completed.session.owner && session.generation === completed.session.generation
 		? completed.targets : []);

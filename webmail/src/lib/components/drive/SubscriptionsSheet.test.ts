@@ -57,6 +57,7 @@ describe('SubscriptionsSheet', () => {
 		expect(remove).toBeDisabled();
 
 		current.resolve();
+		await current.promise;
 		await tick();
 		expect(move).toBeEnabled();
 		expect(remove).toBeEnabled();

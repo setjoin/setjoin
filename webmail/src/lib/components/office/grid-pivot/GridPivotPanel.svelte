@@ -30,6 +30,10 @@
 		]);
 	}
 	let prevKey: string | undefined;
+	let submission = $state.raw<{
+		binding: string;
+		phase: 'applying' | 'applied' | 'failed';
+	} | null>(null);
 	$effect.pre(() => {
 		const key = configKey(config);
 		const current = untrack(() => submission);
@@ -41,10 +45,6 @@
 	});
 	const result = $derived(validateGridPivot(workbook, draft));
 	const binding = $derived(result.ok ? configKey(result.config) : null);
-	let submission = $state.raw<{
-		binding: string;
-		phase: 'applying' | 'applied' | 'failed';
-	} | null>(null);
 	const pending = $derived(submission?.phase === 'applying');
 	const phase = $derived(submission && (pending || submission.binding === binding) ? submission.phase : null);
 	const sources = $derived(workbook.sources.map(item => item.range));

@@ -245,6 +245,7 @@ describe('ActiveSync device settings', () => {
 			resolve('rejected');
 			handler.set(vi.fn<RequestWipe>());
 			await tick();
+			await tick();
 
 			expect(signal.aborted).toBe(true);
 			expect(screen.getByRole('status')).toHaveTextContent('could not be verified');

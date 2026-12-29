@@ -90,6 +90,7 @@
 </script>
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Input, Select, Spinner, Textarea } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 
@@ -132,7 +133,15 @@
 		return fields;
 	}
 	const writable = $derived(readOnly === false && typeof onChange === 'function');
-	let draft = $derived(editor(settings, writable));
+	let prevSettings = untrack(() => settings);
+	let prevWritable = untrack(() => writable);
+	let draft = $state.raw<ReturnType<typeof editor>>(untrack(() => editor(settings, writable)));
+	$effect.pre(() => {
+		if (settings === prevSettings && writable === prevWritable) return;
+		prevSettings = settings;
+		prevWritable = writable;
+		draft = editor(settings, writable);
+	});
 	const busy = $derived(draft?.status === 'busy');
 	const disabled = $derived(!draft?.writable || busy);
 	const next = $derived(draft && effective(draft.values));

@@ -79,8 +79,9 @@
 		}
 	}
 
+	const currentRoom = $derived(room);
 	$effect(() => {
-		const owner = room;
+		const owner = currentRoom;
 		let cancelled = false;
 		void (async () => {
 			try {
