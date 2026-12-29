@@ -246,8 +246,12 @@ pub async fn qualify_with_client(
         ("editor", "editorUrl", false),
         ("WOPI public base", "wopiPublicBaseUrl", false),
     ] {
-        url(target[field].as_str().unwrap_or(""), &policy, proof)
+        let parsed = url(target[field].as_str().unwrap_or(""), &policy, proof)
             .map_err(|e| format!("{name} URL: {e}"))?;
+        let has_suffix = parsed.query().is_some() || parsed.fragment().is_some();
+        if field == "wopiPublicBaseUrl" && has_suffix {
+            return Err(format!("{name} URL: query and fragment are not allowed"));
+        }
     }
     let discovery_url = target["proofDiscoveryUrl"].as_str().unwrap_or("");
     let editor = target["editorUrl"].as_str().unwrap_or("");
@@ -621,6 +625,20 @@ mod tests {
         assert!(qualify(&target)
             .await
             .is_err_and(|error| error.starts_with("proof discovery URL:")));
+    }
+
+    #[tokio::test]
+    async fn qualification_rejects_wopi_base_queries_and_fragments_before_fetch() {
+        for suffix in ["?", "?view=1", "#", "#section"] {
+            let target = serde_json::json!({
+                "proofDiscoveryUrl": "https://provider.example/discovery",
+                "editorUrl": "https://editor.example/edit?mode=write",
+                "wopiPublicBaseUrl": format!("https://files.example/prefix{suffix}")
+            });
+            assert!(qualify(&target)
+                .await
+                .is_err_and(|error| error.starts_with("WOPI public base URL:")));
+        }
     }
 
     #[tokio::test]

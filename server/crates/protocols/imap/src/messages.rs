@@ -198,8 +198,8 @@ pub(crate) fn format_uid_ranges(ranges: &[(i64, i64)]) -> String {
         .join(",")
 }
 
-/// Exact O(R + M) range subtraction `known \ live_uids` returning sorted, merged
-/// closed intervals — handles arbitrarily large UID spans with zero expansion cap.
+/// Subtract live UIDs from requested intervals within the allocation boundary.
+/// A pruned journal cannot make future UIDs count as expunged.
 pub(crate) fn subtract_live_from_ranges(
     known: &[Range],
     rows: &[FetchRow],
@@ -216,7 +216,8 @@ pub(crate) fn subtract_live_from_ranges(
             if lo > hi {
                 std::mem::swap(&mut lo, &mut hi);
             }
-            Some((lo, hi))
+            hi = hi.min(star_uid);
+            (lo <= hi).then_some((lo, hi))
         })
         .collect();
     if intervals.is_empty() {
@@ -5061,6 +5062,28 @@ mod tests {
         );
         assert_eq!(decode_addresses("[1,\"b@y\"]"), vec![unnamed("b@y")]);
         assert_eq!(decode_addresses("null"), Vec::<Recipient>::new());
+    }
+
+    #[test]
+    fn pruned_journal_never_reports_future_uids_as_vanished() {
+        let live = [FetchRow {
+            msg: Msg {
+                uid: 9,
+                ..Msg::default()
+            },
+            ..FetchRow::default()
+        }];
+        for set in ["11:4294967295", "20:11", "11"] {
+            assert!(subtract_live_from_ranges(&parse_seq_set(set), &live, 10).is_empty());
+        }
+        for set in ["8:4294967295", "12:8", "8:*,11:20"] {
+            assert_eq!(
+                subtract_live_from_ranges(&parse_seq_set(set), &live, 10),
+                [(8, 8), (10, 10)],
+                "{set}"
+            );
+        }
+        assert!(subtract_live_from_ranges(&parse_seq_set("1:5"), &[], 0).is_empty());
     }
 
     #[test]

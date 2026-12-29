@@ -270,14 +270,16 @@ impl Server {
         } else {
             Some(Arc::new(tokio::sync::Semaphore::new(cap)))
         };
+        let shutdown = stop.wait_for(|&requested| requested);
+        tokio::pin!(shutdown);
         loop {
             while sessions.try_join_next().is_some() {}
             let permit = tokio::select! {biased;
-                _=stop.changed()=>break,
+                _=&mut shutdown=>break,
                 p=async {match &slots{Some(slots)=>slots.clone().acquire_owned().await.ok(),None=>None}}=>p,
             };
             let (socket, peer) =
-                tokio::select! {biased;_=stop.changed()=>break,accept=listener.accept()=>accept?};
+                tokio::select! {biased;_=&mut shutdown=>break,accept=listener.accept()=>accept?};
             let server = self.clone();
             sessions.spawn(async move {
                 let _permit = permit;

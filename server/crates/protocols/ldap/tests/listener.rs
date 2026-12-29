@@ -1436,6 +1436,32 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
 }
 
 #[tokio::test]
+async fn listener_stops_on_true_or_channel_closure_only() {
+    use futures_util::FutureExt;
+
+    for (initial, close) in [(true, false), (false, false), (false, true)] {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server = Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate)));
+        let (stop, rx) = watch::channel(initial);
+        let serving = server.serve(listener, rx);
+        tokio::pin!(serving);
+        if !initial {
+            assert!(serving.as_mut().now_or_never().is_none());
+            stop.send(false).unwrap();
+            assert!(serving.as_mut().now_or_never().is_none());
+            if close {
+                drop(stop);
+            } else {
+                stop.send(true).unwrap();
+            }
+        }
+        assert!(matches!(serving.now_or_never(), Some(Ok(()))));
+    }
+}
+
+#[tokio::test]
 async fn listener_refuses_missing_threat_policy() {
     for server in [
         Server::default(),

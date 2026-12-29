@@ -84,7 +84,17 @@ impl StyleCascade {
         if check_visibility {
             // Do not flatten unsupported conditional rules into a visible
             // result. Paragraph marks and historical properties are inert.
-            for field in root.descendants().filter(|n| n.has_tag_name((W, "vanish"))) {
+            for field in root.descendants().filter(Node::is_element) {
+                if field.has_tag_name((W, "basedOn"))
+                    && field
+                        .parent_element()
+                        .is_none_or(|p| !p.has_tag_name((W, "style")) || p.parent() != Some(root))
+                {
+                    return Err(Error::Invalid("visibility inheritance"));
+                }
+                if !field.has_tag_name((W, "vanish")) {
+                    continue;
+                }
                 let owner = field
                     .parent_element()
                     .filter(|p| p.has_tag_name((W, "rPr")))

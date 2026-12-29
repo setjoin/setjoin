@@ -346,6 +346,62 @@ fn hidden_text_still_consumes_input_budgets_and_edits_are_atomic() -> TestResult
 }
 
 #[test]
+fn conditional_style_references_cannot_expose_hidden_text() -> TestResult {
+    let alternate = |property: &str| {
+        format!(
+            "<mc:AlternateContent xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006'
+                xmlns:w14='http://schemas.microsoft.com/office/word/2010/wordml'>
+                <mc:Choice Requires='w14'>{property}</mc:Choice>
+                <mc:Fallback>{property}</mc:Fallback>
+            </mc:AlternateContent>"
+        )
+    };
+    let character = alternate("<w:rStyle w:val='Mask'/>");
+    let paragraph = alternate("<w:pStyle w:val='Base'/>");
+    let base = alternate("<w:basedOn w:val='Base'/>");
+    let styles = format!("{STYLES}<w:style w:styleId='Derived'>{base}</w:style>");
+    for bytes in [
+        package(
+            &format!("<w:p><w:r><w:rPr>{character}</w:rPr><w:t>private</w:t></w:r></w:p>"),
+            STYLES,
+        ),
+        package(
+            &format!("<w:p><w:pPr>{paragraph}</w:pPr><w:r><w:t>private</w:t></w:r></w:p>"),
+            STYLES,
+        ),
+        package(
+            "<w:p><w:pPr><w:pStyle w:val='Derived'/></w:pPr><w:r><w:t>private</w:t></w:r></w:p>",
+            &styles,
+        ),
+    ] {
+        let doc = Document::open(&bytes)?;
+        assert!(doc.paragraphs().is_none());
+        assert!(export_document_pdf(&doc, &PdfExportOptions::default()).is_err());
+        assert!(matches!(
+            FlowDocument::open(&bytes),
+            Err(FlowError::Invalid(_))
+        ));
+        assert!(matches!(
+            toc::Engine::default().inspect(&bytes),
+            Err(toc::Error::Invalid { .. })
+        ));
+    }
+    let table = alternate("<w:tblStyle w:val='Covered'/>");
+    let bytes = package(
+        &format!(
+            "<w:tbl><w:tblPr>{table}</w:tblPr><w:tblGrid><w:gridCol w:w='2000'/></w:tblGrid>
+             <w:tr><w:tc><w:p><w:r><w:t>private</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        ),
+        "<w:style w:type='table' w:styleId='Covered'><w:rPr><w:vanish/></w:rPr></w:style>",
+    );
+    assert!(matches!(
+        FlowDocument::open(&bytes),
+        Err(FlowError::Invalid("unsupported nested visibility"))
+    ));
+    Ok(())
+}
+
+#[test]
 fn unresolved_visibility_never_falls_back_to_exposing_text() -> TestResult {
     for broken in [
         "<w:style w:styleId='A'><w:basedOn w:val='A'/><w:rPr><w:vanish/></w:rPr></w:style>",

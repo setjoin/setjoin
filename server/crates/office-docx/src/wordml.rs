@@ -396,6 +396,11 @@ fn parse_paragraph(
 }
 
 pub(crate) fn paragraph_style_id<'a>(ppr: Node<'a, '_>) -> Result<Option<&'a str>, &'static str> {
+    if ppr.children().any(|child| {
+        !is_wml(child, "pPrChange") && child.descendants().skip(1).any(|n| is_wml(n, "pStyle"))
+    }) {
+        return Err("unsupported nested visibility");
+    }
     let mut styles = ppr.children().filter(|n| is_wml(*n, "pStyle"));
     let Some(style) = styles.next() else {
         return Ok(None);
@@ -661,7 +666,12 @@ pub(crate) fn parse_run_properties(
     let mut style = RunStyle::default();
     let mut hidden = None;
     for child in rpr.children().filter(Node::is_element) {
-        if !is_wml(child, "rPrChange") && child.descendants().skip(1).any(|n| is_wml(n, "vanish")) {
+        if !is_wml(child, "rPrChange")
+            && child
+                .descendants()
+                .skip(1)
+                .any(|n| is_wml(n, "vanish") || is_wml(n, "rStyle"))
+        {
             return Err("unsupported nested visibility");
         }
         if child.tag_name().namespace() != Some(WML_NS) {
@@ -751,13 +761,15 @@ fn inspect_rpr(xml: &str, rpr: Node<'_, '_>, location: &str, reasons: &mut Vec<R
                 );
             }
         } else if child.is_element() {
-            let tag = child.tag_name();
-            if tag.namespace() == Some(WML_NS) && is_tracked_change_name(tag.name()) {
+            if let Some(change) = child.descendants().find(|node| {
+                let tag = node.tag_name();
+                tag.namespace() == Some(WML_NS) && is_tracked_change_name(tag.name())
+            }) {
                 push_reason(
                     reasons,
                     ReadOnlyReason::TrackedChanges(format!(
                         "{location}/w:rPr/{}",
-                        raw_qname(xml, child)
+                        raw_qname(xml, change)
                     )),
                 );
             }

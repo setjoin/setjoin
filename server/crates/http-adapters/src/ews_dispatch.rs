@@ -649,7 +649,15 @@ async fn call_adapter(
                     admitted,
                     ctx,
                     request_id,
-                    async |p, id| host.resolve_folder(p, id).await,
+                    async |p, id| {
+                        let snapshot = host.resolve_folder(p, id).await?;
+                        if snapshot.caller.principal.tenant_id != scope.tenant_id
+                            || snapshot.folder.owner.tenant_id != scope.tenant_id
+                        {
+                            return Err(DispatchError::Forbidden);
+                        }
+                        Ok(snapshot)
+                    },
                     async |p, id, op| host.folder(p, id, op).await,
                 )
                 .await

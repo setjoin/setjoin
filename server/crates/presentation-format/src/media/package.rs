@@ -287,6 +287,30 @@ fn in_alternate_content(node: Node<'_, '_>) -> bool {
         .any(|n| is_el(n, MC_NS, "AlternateContent"))
 }
 
+fn is_shape_property(node: Node<'_, '_>) -> bool {
+    let Some(nv) = node.parent_element() else {
+        return false;
+    };
+    let Some(shape) = nv.parent_element() else {
+        return false;
+    };
+    let paired = [
+        ("pic", "nvPicPr"),
+        ("sp", "nvSpPr"),
+        ("grpSp", "nvGrpSpPr"),
+        ("cxnSp", "nvCxnSpPr"),
+        ("graphicFrame", "nvGraphicFramePr"),
+    ]
+    .iter()
+    .any(|&(kind, props)| is_el(shape, PM_NS, kind) && is_el(nv, PM_NS, props));
+    paired
+        && shape
+            .ancestors()
+            .skip(1)
+            .find(|n| !is_el(*n, PM_NS, "grpSp"))
+            .is_some_and(|n| is_el(n, PM_NS, "spTree"))
+}
+
 fn source<'a, 'i>(properties: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
     let mut sources = properties
         .descendants()
@@ -295,7 +319,7 @@ fn source<'a, 'i>(properties: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
     if sources.next().is_some() || media.has_attribute((R_NS, "link")) {
         return Err(MediaError::ExternalOrLinked);
     }
-    if in_alternate_content(media) {
+    if !is_shape_property(properties) {
         return Err(MediaError::InvalidRelationship);
     }
     let parent = media
@@ -419,11 +443,7 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
             match clip {
                 Ok(clip) => {
                     if let super::Start::OnClick(Some(target)) = clip.start {
-                        if objects
-                            .get(&target)
-                            .copied()
-                            .is_none_or(in_alternate_content)
-                        {
+                        if !objects.get(&target).copied().is_some_and(is_shape_property) {
                             deck.diagnostics.push(MediaDiagnostic {
                                 id: Some(id),
                                 error: MediaError::InvalidTiming,
@@ -917,6 +937,39 @@ mod tests {
         assert_eq!(deck.payload(CUE), None);
         assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
         assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn media_and_click_targets_must_belong_to_slide_shapes() {
+        for (tag, error) in [
+            ("pic", MediaError::InvalidRelationship),
+            ("nvPicPr", MediaError::InvalidRelationship),
+            ("sp", MediaError::InvalidTiming),
+        ] {
+            let mut package = mp3_package();
+            package.replace(
+                SLIDE,
+                r#"<p:cTn repeatCount="indefinite"/>"#,
+                r#"<p:cTn><p:stCondLst><p:cond evt="onClick">
+                <p:tgtEl><p:spTgt spid="2"/></p:tgtEl>
+                </p:cond></p:stCondLst></p:cTn>"#,
+            );
+            if tag == "nvPicPr" {
+                package.replace(SLIDE, "<p:nvPicPr>", "<p:nvSpPr>");
+                package.replace(SLIDE, "</p:nvPicPr>", "</p:nvSpPr>");
+            } else {
+                let open = format!("<p:{tag}>");
+                let close = format!("</p:{tag}>");
+                package.replace(SLIDE, &open, &format!("<p:spPr>{open}"));
+                package.replace(SLIDE, &close, &format!("{close}</p:spPr>"));
+            }
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert!(deck.clips().is_empty());
+            assert_eq!(deck.to_bytes(), Err(error));
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.original_bytes(), bytes);
+        }
     }
 
     #[test]

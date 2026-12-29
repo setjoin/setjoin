@@ -1030,7 +1030,7 @@ async fn owner_settings_and_delegate_requests_reach_the_typed_adapters() {
 
 #[tokio::test]
 async fn folder_adapter_evaluates_owner_permissions_without_delegated_send() {
-    with_host("ewsrights", async |host| {
+    with_fixture("ewsrights", async |host, _| {
         let get = format!(
             "<m:GetFolder><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape>\
             <t:AdditionalProperties><t:FieldURI FieldURI='folder:EffectiveRights'/>\
@@ -1040,6 +1040,10 @@ async fn folder_adapter_evaluates_owner_permissions_without_delegated_send() {
         );
         let xml = host.post(&host.principal, &get, StatusCode::OK).await;
         assert!(xml.contains("<t:CreateContents>true</t:CreateContents>"));
+
+        host.directory[0].principal.tenant_id = if host.account.domain == 1 { 2 } else { 1 };
+        host.post(&host.principal, &get, StatusCode::FORBIDDEN)
+            .await;
     })
     .await;
 }

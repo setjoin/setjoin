@@ -15,6 +15,7 @@ use setjoin_contracts::{
     authority::AuthorityKey,
     ids::{Digest, Generation},
 };
+use std::sync::Arc;
 
 /// Trusted live facts for the authenticated viewer. The playlist must be
 /// resolved in this tenant and recording, independently of the requested name.
@@ -51,7 +52,7 @@ pub struct HlsSegmentAclGuard {
 struct LiveSession {
     grant: PlaybackGrant,
     window: DvrSeekWindow,
-    sequences: Option<(u64, u64)>,
+    playlist: Option<Arc<[ManifestEntry]>>,
     cached: Option<Segment>,
 }
 
@@ -93,7 +94,7 @@ impl HlsSegmentAclGuard {
             live: Some(LiveSession {
                 grant,
                 window,
-                sequences: None,
+                playlist: None,
                 cached: None,
             }),
         })
@@ -171,16 +172,25 @@ impl HlsSegmentAclGuard {
         }
         // Playlist membership may narrow independently of the DVR clock.
         // Preserve its new floor even when the requested segment just aged out.
-        let rows = current.playlist.entries();
-        let first = rows.first().ok_or(Denied)?.segment.sequence;
-        let last = rows.last().ok_or(Denied)?.segment.sequence;
-        if live
-            .sequences
-            .is_some_and(|(lo, hi)| first < lo || last < hi)
-        {
-            return Err(Denied);
+        let rows = current.playlist.shared_entries();
+        if let Some(previous) = &live.playlist {
+            let first = rows.first().ok_or(Denied)?.segment.sequence;
+            let last = rows.last().ok_or(Denied)?.segment.sequence;
+            if first < previous.first().ok_or(Denied)?.segment.sequence
+                || last < previous.last().ok_or(Denied)?.segment.sequence
+            {
+                return Err(Denied);
+            }
+            // A withdrawal can evict the cache, but never the sequence bindings.
+            if !Arc::ptr_eq(previous, &rows) {
+                let offset = previous.partition_point(|row| row.segment.sequence < first);
+                if !rows.starts_with(&previous[offset..]) {
+                    self.revoke();
+                    return Err(Denied);
+                }
+            }
         }
-        live.sequences = Some((first, last));
+        live.playlist = Some(rows);
         let decision = seek.map_err(|_| Denied)?;
         let entry = entry.ok_or(Denied)?;
         let segment = &entry.segment;
@@ -528,6 +538,31 @@ mod tests {
                 .is_err());
             assert!(guard.live.is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawal_keeps_sequence_timing_after_cache_eviction() -> Result<(), ManifestError> {
+        let list = playlist();
+        let f = fence();
+        let mut segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
+        segments[0].pts_us = 11;
+        segments[0].duration_us = 9;
+        let shifted = build_segment_manifest(f.recording, f.authority, &segments, |_| Some(f))?;
+        let gap = 10..11;
+        let gaps = std::slice::from_ref(&gap);
+        let mut guard = guard();
+        warm(&mut guard, &list);
+        assert!(guard
+            .admit(FIRST, 2, |_| Some(snapshot(&list, gaps)), no_read)
+            .is_err());
+        assert!(guard
+            .admit(SECOND, 3, |_| Some(snapshot(&list, gaps)), measure)
+            .is_ok());
+        assert!(guard
+            .admit(FIRST, 4, |_| Some(snapshot(&shifted, gaps)), no_read)
+            .is_err());
+        assert!(guard.live.is_none());
         Ok(())
     }
 

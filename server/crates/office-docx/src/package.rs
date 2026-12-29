@@ -1000,7 +1000,9 @@ pub(crate) fn inspect_settings(
             detail: "root element is not a WordprocessingML settings element".to_string(),
         });
     }
-    for child in root.children().filter(Node::is_element) {
+    // We cannot predict which compatibility branch a reader will select.
+    // Honor restrictions in both mc:Choice and mc:Fallback.
+    for child in root.descendants().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(WML_NS) {
             continue;
         }

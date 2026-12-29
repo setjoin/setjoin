@@ -212,14 +212,13 @@ impl EasHandler<'_> {
             ITEM_OPERATIONS => {
                 let batch = self.fetches(device, policy, &doc)?;
                 // The host consumes the batch. Retain only the bounded bindings
-                // needed to check complete renditions in its ordered reply.
+                // needed to check each requested rendition in its ordered reply.
                 let checks = match &batch {
                     MailboxCommand::ItemOperationsWithPreferences {
                         operations,
                         preferences,
                     } => preferences
                         .iter()
-                        .filter(|(_, pref)| pref.body_type.all_or_none())
                         .map(|&(index, pref)| Ok((index, *operations.get(index).ok_or(BAD)?, pref)))
                         .collect::<Result<Vec<_>>>()?,
                     _ => Vec::new(),
@@ -1383,6 +1382,26 @@ mod tests {
         node(FETCH, fields)
     }
 
+    fn fetched<'a>(kind: &'a str, truncated: &'a str, data: Option<Node<'a>>) -> Node<'a> {
+        let mut fields = vec![
+            value((17, 6), kind),
+            value((17, 12), if truncated == "1" { "3" } else { "2" }),
+            value((17, 13), truncated),
+        ];
+        if let Some(data) = data {
+            fields.push(node((17, 11), vec![data]));
+        }
+        node(
+            FETCH,
+            vec![
+                value(ITEM_STATUS, "1"),
+                value(COLLECTION_ID, "inbox"),
+                value(SERVER_ID, "item"),
+                node(FETCH_PROPERTIES, vec![node((17, 10), fields)]),
+            ],
+        )
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_preserves_full_and_limited_body_preferences_by_position() -> TestResult {
         let options = |fields| node(FETCH_OPTIONS, vec![node(BODY_PREFERENCE, fields)]);
@@ -1419,10 +1438,36 @@ mod tests {
                     truncation_size: Some(512),
                 };
                 assert_eq!(preferences, [(1, full), (2, limited)]);
-                Some(vec![value((20, 13), "1")])
+                let results = vec![
+                    node(FETCH, vec![value(ITEM_STATUS, "6")]),
+                    fetched("1", "0", Some(Node::Text("é"))),
+                    fetched("4", "0", Some(Node::Opaque(b"ab"))),
+                ];
+                Some(vec![value(ITEM_STATUS, "1"), node(ITEM_RESPONSE, results)])
             })
             .await;
         check(reply, 200).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_checks_prefix_limits_even_without_all_or_none() -> TestResult {
+        for (cap, status) in [("2", 200), ("1", 503), ("0", 503)] {
+            let fields = vec![value((17, 6), "1"), value((17, 7), cap)];
+            let preference = node(BODY_PREFERENCE, fields);
+            let options = node(FETCH_OPTIONS, vec![preference]);
+            let req = item_request(vec![message_fetch("inbox", vec![options])])?;
+            let reply = ON
+                .handle(req, &mut active(), |_| {
+                    let prefix = fetched("1", "1", Some(Node::Text("é")));
+                    Some(vec![
+                        value(ITEM_STATUS, "1"),
+                        node(ITEM_RESPONSE, vec![prefix]),
+                    ])
+                })
+                .await;
+            check(reply, status).await?;
+        }
         Ok(())
     }
 
@@ -1445,25 +1490,6 @@ mod tests {
                 fetch("4", Some("2"), "1"),
                 fetch("4", None, "1"),
             ])
-        };
-        let fetched = |kind, truncated, data: Option<Node<'static>>| {
-            let mut fields = vec![
-                value((17, 6), kind),
-                value((17, 12), if truncated == "1" { "3" } else { "2" }),
-                value((17, 13), truncated),
-            ];
-            if let Some(data) = data {
-                fields.push(node((17, 11), vec![data]));
-            }
-            node(
-                FETCH,
-                vec![
-                    value(ITEM_STATUS, "1"),
-                    value(COLLECTION_ID, "inbox"),
-                    value(SERVER_ID, "item"),
-                    node(FETCH_PROPERTIES, vec![node((17, 10), fields)]),
-                ],
-            )
         };
         let partial = fetched("1", "1", Some(Node::Text("é")));
         let text = fetched("1", "0", Some(Node::Text("é")));

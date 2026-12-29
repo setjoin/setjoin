@@ -894,6 +894,9 @@ fn structured_decode(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> 
     Ok(Value::Object(out))
 }
 fn editor_url(raw: &str, test: bool, wopi: &str) -> Option<String> {
+    if wopi.contains(['?', '#']) {
+        return None;
+    }
     fn escapes(raw: &str) -> bool {
         let bytes = raw.as_bytes();
         let mut i = 0;
@@ -1352,6 +1355,23 @@ mod response_projection {
     use http_body_util::BodyExt;
     use serde_json::json;
     use setjoin_pg::{CommandOutcome, Rejection};
+
+    #[test]
+    fn office_launch_requires_the_wopi_file_id_in_the_path() {
+        let editor = "https://editor.example/edit?mode=write";
+        for suffix in ["?", "?view=1", "#", "#section"] {
+            let wopi = format!("https://files.example/prefix{suffix}/api/office/wopi/files/7");
+            assert!(super::editor_url(editor, false, &wopi).is_none());
+        }
+        let wopi = "https://files.example/prefix%23a/api/office/wopi/files/7";
+        assert_eq!(
+            super::editor_url(editor, false, wopi).as_deref(),
+            Some(concat!(
+                "https://editor.example/edit?WOPISrc=https%3A%2F%2Ffiles.example",
+                "%2Fprefix%2523a%2Fapi%2Foffice%2Fwopi%2Ffiles%2F7&mode=write"
+            ))
+        );
+    }
 
     #[test]
     fn version_protection_requires_one_boolean_and_no_actor() {

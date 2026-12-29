@@ -54,40 +54,78 @@ fn special_use(name: &str) -> &'static str {
     }
 }
 
+// Return whether the word was an empty quoted string and the unconsumed suffix.
+fn list_word(raw: &str) -> Option<(bool, &str)> {
+    if raw.starts_with('"') {
+        let (name, tail) = quoted_name(raw)?;
+        return Some((name.is_empty(), tail));
+    }
+    // Unlike a mailbox atom, a LIST pattern can contain '*' and '%'.
+    let (atom, tail) = raw.split_at(raw.find([' ', ')']).unwrap_or(raw.len()));
+    let reserved = ['(', '{', '"', '\\'];
+    if atom.is_empty() || atom.contains(reserved) || atom.chars().any(char::is_control) {
+        return None;
+    }
+    Some((false, tail))
+}
+
+// Consume exactly one group. Options can nest (e.g. STATUS (MESSAGES)),
+// while a pattern list is flat and requires at least one pattern.
+fn list_group(raw: &str, patterns: bool) -> Option<&str> {
+    let mut rest = raw.strip_prefix('(')?;
+    if !patterns && rest.starts_with(')') {
+        return rest.strip_prefix(')');
+    }
+    let mut depth = 1usize;
+    loop {
+        if let Some(tail) = rest.strip_prefix('(') {
+            if patterns {
+                return None;
+            }
+            depth += 1;
+            rest = tail;
+            continue;
+        }
+        rest = list_word(rest)?.1;
+        while let Some(tail) = rest.strip_prefix(')') {
+            depth -= 1;
+            if depth == 0 {
+                return Some(tail);
+            }
+            rest = tail;
+        }
+        rest = rest.strip_prefix(' ')?.trim_start_matches(' ');
+    }
+}
+
 // RFC 5258 §3 distinguishes basic delimiter discovery from extended LIST.
 // The personal namespace has an empty reference and an unnamed root.
 fn list_delimiter_requested(args: &str) -> Option<bool> {
-    // Preserve bare LIST and extended selection options.
-    if args.is_empty() || args.starts_with('(') {
+    if args.is_empty() {
         return Some(false);
     }
+    let extended = args.starts_with('(');
+    let args = if extended {
+        list_group(args, false)?
+            .strip_prefix(' ')?
+            .trim_start_matches(' ')
+    } else {
+        args
+    };
     let (reference, rest) = folder_argument(args)?;
     let pattern = rest.strip_prefix(' ')?.trim_start_matches(' ');
-    if pattern.starts_with('(') {
-        return Some(false);
-    }
-    let (empty, tail) = if pattern.starts_with('"') {
-        let (name, tail) = quoted_name(pattern)?;
-        (name.is_empty(), tail)
+    let (empty, tail) = if pattern.starts_with('(') {
+        (false, list_group(pattern, true)?)
     } else {
-        // Unlike a mailbox atom, a LIST pattern can contain '*' and '%'.
-        let (atom, tail) = pattern.split_at(pattern.find(' ').unwrap_or(pattern.len()));
-        if atom.is_empty()
-            || atom.contains(['(', ')', '{', '"', '\\'])
-            || atom.chars().any(char::is_control)
-        {
-            return None;
-        }
-        (false, tail)
+        list_word(pattern)?
     };
     if tail.is_empty() {
-        return Some(reference.is_empty() && empty);
+        return Some(!extended && reference.is_empty() && empty);
     }
     let options = tail.strip_prefix(' ')?.trim_start_matches(' ');
     let (keyword, list) = options.split_once(' ')?;
     (keyword.eq_ignore_ascii_case("RETURN")
-        && list.trim_start_matches(' ').starts_with('(')
-        && list.ends_with(')'))
+        && list_group(list.trim_start_matches(' '), false)?.is_empty())
     .then_some(false)
 }
 
@@ -675,6 +713,23 @@ mod tests {
         ] {
             assert_eq!(list_delimiter_requested(args), None, "{args}");
         }
+    }
+
+    #[test]
+    fn extended_list_checks_quoted_patterns_and_complete_groups() {
+        for args in [
+            r#"(SUBSCRIBED) "" "bad\q""#,
+            r#"(SUBSCRIBED "" "*""#,
+            r#""" ("open)"#,
+            r#""" ("a""b")"#,
+            r#""" ("a" "b") extra"#,
+            r#""" * RETURN (CHILDREN))"#,
+            r#""" * RETURN (STATUS (MESSAGES)"#,
+        ] {
+            assert_eq!(list_delimiter_requested(args), None, "{args}");
+        }
+        let valid = r#"(SUBSCRIBED) "" ("a)\"b" "c\\d" %) RETURN (STATUS (MESSAGES UIDNEXT))"#;
+        assert_eq!(list_delimiter_requested(valid), Some(false));
     }
 
     #[test]

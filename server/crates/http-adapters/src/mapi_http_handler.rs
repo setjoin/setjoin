@@ -133,7 +133,18 @@ async fn authenticated_with(
     let Ok(request_id) = HeaderValue::from_str(headers.request_id) else {
         return refusal(StatusCode::BAD_REQUEST);
     };
+    let allow_chunked = request.version() == hyper::Version::HTTP_11;
+    let declared = match crate::mapi_emsmdb_adapter::frame_length(&fields, allow_chunked) {
+        Ok(Some(n)) if n > mapi_http::MAX_FRAME_BYTES => {
+            return refusal(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Ok(length) => length,
+        Err(status) => return refusal(status),
+    };
     let bytes = match read_body(&mut request, mapi_http::MAX_FRAME_BYTES).await {
+        Ok(bytes) if declared.is_some_and(|n| n != bytes.len()) => {
+            return refusal(StatusCode::BAD_REQUEST)
+        }
         Ok(bytes) => Bytes::from(bytes),
         Err(413) => return refusal(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return refusal(StatusCode::BAD_REQUEST),
@@ -733,6 +744,40 @@ mod tests {
         reject(req, 431).await;
     }
 
+    #[tokio::test]
+    async fn validates_framing_before_dispatch_or_execute_forwarding() {
+        for length in ["3", "5", "+4"] {
+            let mut req = request("Disconnect", vec![0; 4]);
+            req.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
+            reject(req, 400).await;
+        }
+        let mut req = execute(512);
+        req.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(mapi_http::MAX_FRAME_BYTES + 1),
+        );
+        reject(req, 413).await;
+        for (name, value) in [
+            (header::CONTENT_LENGTH, "4"),
+            (header::TRANSFER_ENCODING, "chunked"),
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::TRAILER, "x-requestid"),
+        ] {
+            let mut req = request("Disconnect", vec![0; 4]);
+            req.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+            req.headers_mut()
+                .append(name, HeaderValue::from_static(value));
+            reject(req, 400).await;
+        }
+        let mut req = request("Disconnect", vec![0; 4]);
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+        let reply = authenticated(req, async |_| encode(Reply::Disconnect { error_code: 0 })).await;
+        assert_eq!(completed(reply).await, [0; 12]);
+    }
+
     // One RopRelease targeting slot zero, followed by its handle table.
     fn execute(max_out: u32) -> Request<Body> {
         let mut bytes = vec![
@@ -1052,17 +1097,23 @@ mod tests {
             }],
         })
         .unwrap();
-        let mut request = request("Execute", bytes.clone());
+        for (name, value) in [
+            (
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            ),
+            (header::CONTENT_LENGTH, HeaderValue::from(bytes.len())),
+        ] {
+            let mut post = request("Execute", bytes.clone());
+            post.headers_mut().insert(name, value);
+            check_retained_execute(post, &bytes).await;
+        }
+    }
+
+    async fn check_retained_execute(mut request: Request<Body>, bytes: &[u8]) {
         request
             .headers_mut()
             .insert(header::COOKIE, HeaderValue::from_static("unused=1"));
-        request.headers_mut().insert(
-            header::TRANSFER_ENCODING,
-            HeaderValue::from_static("chunked"),
-        );
-        request
-            .headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("20"));
         let response = authenticated_with(request, async |_, check| {
             let post = check.execute_request()?;
             assert_eq!(post.uri().path(), "/mapi/emsmdb/");

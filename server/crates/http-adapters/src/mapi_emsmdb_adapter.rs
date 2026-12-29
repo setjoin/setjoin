@@ -564,6 +564,36 @@ enum Kind {
     Patch,
 }
 
+pub(crate) fn frame_length(
+    fields: &hyper::HeaderMap,
+    allow_chunked: bool,
+) -> Result<Option<usize>> {
+    if fields.contains_key(header::CONTENT_ENCODING) || fields.contains_key(header::TRAILER) {
+        return Err(BAD);
+    }
+    // Hyper already decoded HTTP/1.1 chunks. Reject ambiguous or stacked framing.
+    let mut encodings = fields.get_all(header::TRANSFER_ENCODING).iter();
+    if let Some(raw) = encodings.next() {
+        let encoding = raw.to_str().map_err(|_| BAD)?;
+        if !allow_chunked
+            || fields.contains_key(header::CONTENT_LENGTH)
+            || encodings.next().is_some()
+            || !encoding.trim_ascii().eq_ignore_ascii_case("chunked")
+        {
+            return Err(BAD);
+        }
+    }
+    let mut lengths = fields.get_all(header::CONTENT_LENGTH).iter();
+    let Some(raw) = lengths.next() else {
+        return Ok(None);
+    };
+    let value = raw.to_str().map_err(|_| BAD)?;
+    if lengths.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD);
+    }
+    value.parse().map(Some).map_err(|_| BAD)
+}
+
 fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kind, Option<usize>)> {
     let fields = request.headers();
     if fields.len() > mapi::MAX_HEADERS {
@@ -576,7 +606,6 @@ fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kin
     }
     let mut budget = mapi::MAX_HEADER_BYTES;
     let mut common = Vec::with_capacity(fields.len());
-    let mut length = None;
     let mut directory_kind = None;
     for (name, raw) in fields {
         budget = budget
@@ -585,21 +614,6 @@ fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kin
             .ok_or(HEADER_LIMIT)?;
         let value = raw.to_str().map_err(|_| BAD)?;
         match name.as_str() {
-            "content-length" => {
-                if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(BAD);
-                }
-                length = Some(value.parse::<usize>().map_err(|_| BAD)?);
-            }
-            // Hyper already decoded HTTP/1.1 chunks. Reject ambiguous or
-            // stacked framing and still bound every data frame in read_body.
-            "transfer-encoding"
-                if !patch
-                    && request.version() == hyper::Version::HTTP_11
-                    && !fields.contains_key(header::CONTENT_LENGTH)
-                    && fields.get_all(header::TRANSFER_ENCODING).iter().count() == 1
-                    && value.trim_ascii().eq_ignore_ascii_case("chunked") => {}
-            "content-encoding" | "transfer-encoding" | "trailer" => return Err(BAD),
             "content-type"
                 if !patch && !value.trim_ascii().eq_ignore_ascii_case(mapi::CONTENT_TYPE) =>
             {
@@ -621,6 +635,10 @@ fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kin
         }
         common.push((name.as_str(), value));
     }
+    let length = frame_length(
+        fields,
+        !patch && request.version() == hyper::Version::HTTP_11,
+    )?;
     if patch {
         return Ok((Kind::Patch, length));
     }

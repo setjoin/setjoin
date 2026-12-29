@@ -592,6 +592,9 @@ impl DispatcherRunner {
     }
 
     pub async fn enqueue_durable(&self, event: &CloudEvent) -> Result<(), String> {
+        if event.id.trim().is_empty() || event.kind.trim().is_empty() {
+            return Err("invalid durable event identity".into());
+        }
         let body = event.marshal();
         let types = format!("[{}]", json_string(&event.kind));
         self.inner
@@ -985,7 +988,7 @@ impl PublicationWorkerRunner {
         };
         for claim in claims {
             if claim.id <= 0
-                || claim.event_id.is_empty()
+                || claim.event_id.trim().is_empty()
                 || claim.attempt_count < 1
                 || claim.attempt_count > 12
             {

@@ -556,7 +556,9 @@ fn shape_transform<'a, 'input>(
     Ok(transform)
 }
 
-fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, EditError> {
+pub(crate) fn parse_geometry_from_shape(
+    shape: Node<'_, '_>,
+) -> Result<Option<Geometry>, EditError> {
     let Some(xfrm) = shape_transform(shape)? else {
         return Ok(None);
     };

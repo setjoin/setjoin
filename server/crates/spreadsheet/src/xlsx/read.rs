@@ -201,6 +201,15 @@ struct WorkbookRels {
     themes: Vec<(String, String)>,
 }
 
+fn relationship_id<'a>(node: Node<'a, '_>, part: &str) -> Result<&'a str> {
+    let id = attr_value(node, "Id")
+        .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Id")))?;
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return Err(Error::Invalid(format!("{part}: invalid relationship Id")));
+    }
+    Ok(id)
+}
+
 /// Parse `xl/_rels/workbook.xml.rels`.
 fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
     let document = parse_xml(xml, WORKBOOK_RELS_PART)?;
@@ -229,11 +238,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
                 child.tag_name().name()
             )));
         }
-        let id = attr_value(child, "Id")
-            .ok_or_else(|| {
-                Error::Invalid(format!("{WORKBOOK_RELS_PART}: Relationship without Id"))
-            })?
-            .to_owned();
+        let id = relationship_id(child, WORKBOOK_RELS_PART)?.to_owned();
         if !seen_ids.insert(id.clone()) {
             return Err(Error::Invalid(format!(
                 "{WORKBOOK_RELS_PART}: duplicate relationship id {id:?}"
@@ -299,7 +304,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
                 shared_strings = Some((id, resolved));
             }
             REL_TYPE_METADATA => {
-                if resolved != METADATA_PART || id.is_empty() {
+                if resolved != METADATA_PART {
                     return Err(Error::Unsupported(format!(
                         "{WORKBOOK_RELS_PART}: non-canonical sheetMetadata relationship"
                     )));
@@ -368,8 +373,7 @@ fn parse_root_rels(xml: &str) -> Result<RootRels> {
                 child.tag_name().name()
             )));
         }
-        let id = attr_value(child, "Id")
-            .ok_or_else(|| Error::Invalid(format!("{ROOT_RELS_PART}: Relationship without Id")))?;
+        let id = relationship_id(child, ROOT_RELS_PART)?;
         if !seen.insert(id.to_owned()) {
             return Err(Error::Invalid(format!(
                 "{ROOT_RELS_PART}: duplicate relationship id {id:?}"
@@ -455,6 +459,8 @@ fn validate_content_types(xml: &str) -> Result<bool> {
     }
     let mut workbook_type: Option<String> = None;
     let mut metadata = false;
+    let mut overrides = BTreeSet::new();
+    let mut defaults = BTreeSet::new();
     for child in element_children(root) {
         if child.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
             return Err(Error::Unsupported(format!(
@@ -464,9 +470,11 @@ fn validate_content_types(xml: &str) -> Result<bool> {
         }
         match child.tag_name().name() {
             "Override" => {
-                let part_name = attr_value(child, "PartName").ok_or_else(|| {
-                    Error::Invalid(format!("{CONTENT_TYPES_PART}: Override without PartName"))
-                })?;
+                let part_name = attr_value(child, "PartName")
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("{CONTENT_TYPES_PART}: Override without PartName"))
+                    })?;
                 let content_type = attr_value(child, "ContentType").ok_or_else(|| {
                     Error::Invalid(format!(
                         "{CONTENT_TYPES_PART}: Override without ContentType"
@@ -488,12 +496,27 @@ fn validate_content_types(xml: &str) -> Result<bool> {
                     }
                     metadata = true;
                 }
+                if !overrides.insert(part_name.to_ascii_lowercase()) {
+                    return Err(Error::Invalid(format!(
+                        "{CONTENT_TYPES_PART}: duplicate Override for {part_name:?}"
+                    )));
+                }
             }
             "Default" => {
                 let content_type = attr_value(child, "ContentType").ok_or_else(|| {
                     Error::Invalid(format!("{CONTENT_TYPES_PART}: Default without ContentType"))
                 })?;
                 reject_macro_content_type(content_type)?;
+                let extension = attr_value(child, "Extension")
+                    .filter(|ext| !ext.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("{CONTENT_TYPES_PART}: Default without Extension"))
+                    })?;
+                if !defaults.insert(extension.to_ascii_lowercase()) {
+                    return Err(Error::Invalid(format!(
+                        "{CONTENT_TYPES_PART}: duplicate Default for {extension:?}"
+                    )));
+                }
             }
             other => {
                 return Err(Error::Unsupported(format!(
@@ -817,9 +840,7 @@ fn parse_sheet_rels(
                 child.tag_name().name()
             )));
         }
-        let id = attr_value(child, "Id")
-            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Id")))?
-            .to_owned();
+        let id = relationship_id(child, part)?.to_owned();
         if !seen_ids.insert(id.clone()) {
             return Err(Error::Invalid(format!(
                 "{part}: duplicate relationship id {id:?}"
@@ -949,6 +970,15 @@ fn parse_sheet(
     for child in element_children(root) {
         require_main_element(child, part)?;
         let name = child.tag_name().name();
+        if matches!(
+            name,
+            "dimension" | "dataValidations" | "conditionalFormatting"
+        ) && has_relationship_attr_deep(child)
+        {
+            return Err(Error::Unsupported(format!(
+                "{part}: unexpected relationship reference in <{name}>"
+            )));
+        }
         match name {
             // Derived metadata: regenerated from the explicit cells on write.
             "dimension" => {
@@ -1043,6 +1073,11 @@ fn parse_sheet(
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
                 }
+                if has_relationship_attr(child) {
+                    return Err(Error::Unsupported(format!(
+                        "{part}: unexpected relationship reference on <tableParts>"
+                    )));
+                }
                 for tp in element_children(child) {
                     require_main_element(tp, part)?;
                     if tp.tag_name().name() != "tablePart" {
@@ -1053,6 +1088,11 @@ fn parse_sheet(
                     }
                     let rid = rel_id(tp)
                         .ok_or_else(|| Error::Invalid(format!("{part}: tablePart missing r:id")))?;
+                    if tp.attributes().len() != 1 || tp.children().any(|node| node.is_element()) {
+                        return Err(Error::Unsupported(format!(
+                            "{part}: unsupported tablePart content"
+                        )));
+                    }
                     table_part_rel_ids.push(rid.to_owned());
                 }
                 crate::table::validate_table_count(child, table_part_rel_ids.len(), part)?;
@@ -1906,11 +1946,14 @@ fn parse_workbook_xml(
     for child in element_children(root) {
         require_main_element(child, WORKBOOK_PART)?;
         let name = child.tag_name().name();
-        if matches!(
-            name,
-            "fileVersion" | "workbookPr" | "definedNames" | "calcPr"
-        ) && has_relationship_attr_deep(child)
-        {
+        let unexpected_relationship = match name {
+            "fileVersion" | "workbookPr" | "definedNames" | "calcPr" => {
+                has_relationship_attr_deep(child)
+            }
+            "bookViews" | "sheets" => has_relationship_attr(child),
+            _ => false,
+        };
+        if unexpected_relationship {
             return Err(Error::Unsupported(format!(
                 "{WORKBOOK_PART}: unexpected relationship reference in <{name}>"
             )));
@@ -2017,16 +2060,28 @@ fn parse_workbook_xml(
                         "{WORKBOOK_PART}: duplicate <sheets>"
                     )));
                 }
+                let sheet_count = child.children().filter(Node::is_element).count();
+                if sheet_count > limits.max_sheets {
+                    return Err(Error::LimitExceeded(format!(
+                        "workbook has {sheet_count} sheets; limit is {}",
+                        limits.max_sheets
+                    )));
+                }
                 let mut raw_sheets: Vec<RawSheet> = Vec::new();
-                let mut seen_names: Vec<String> = Vec::new();
+                let mut seen_names = BTreeSet::new();
                 let mut seen_ids: BTreeSet<u32> = BTreeSet::new();
                 let mut seen_parts: BTreeSet<String> = BTreeSet::new();
-                for sheet_node in element_children(child) {
+                for sheet_node in child.children().filter(Node::is_element) {
                     require_main_element(sheet_node, WORKBOOK_PART)?;
                     if sheet_node.tag_name().name() != "sheet" {
                         return Err(Error::Unsupported(format!(
                             "{WORKBOOK_PART}: <sheets> child <{}> is not supported",
                             sheet_node.tag_name().name()
+                        )));
+                    }
+                    if sheet_node.children().any(|node| node.is_element()) {
+                        return Err(Error::Unsupported(format!(
+                            "{WORKBOOK_PART}: <sheet> child elements are not supported"
                         )));
                     }
                     if let Some(attribute) =
@@ -2051,10 +2106,7 @@ fn parse_workbook_xml(
                         Error::Invalid(format!("{WORKBOOK_PART}: sheet without a name"))
                     })?;
                     crate::model::validate_sheet_name(sheet_name)?;
-                    if seen_names
-                        .iter()
-                        .any(|existing| sheet_names_equal(existing, sheet_name))
-                    {
+                    if !seen_names.insert(sheet_name.to_lowercase()) {
                         return Err(Error::Invalid(format!(
                             "{WORKBOOK_PART}: duplicate worksheet name {sheet_name:?}"
                         )));
@@ -2096,7 +2148,6 @@ fn parse_workbook_xml(
                             "{WORKBOOK_PART}: worksheet part {part:?} is used by two sheets"
                         )));
                     }
-                    seen_names.push(sheet_name.to_owned());
                     raw_sheets.push(RawSheet {
                         name: sheet_name.to_owned(),
                         sheet_id,
@@ -2185,13 +2236,6 @@ fn parse_workbook_xml(
     if sheets.is_empty() {
         return Err(Error::Invalid(format!(
             "{WORKBOOK_PART}: workbook must contain at least one worksheet"
-        )));
-    }
-    if sheets.len() > limits.max_sheets {
-        return Err(Error::LimitExceeded(format!(
-            "workbook has {} sheets; limit is {}",
-            sheets.len(),
-            limits.max_sheets
         )));
     }
     let active = active_tab.unwrap_or(0) as usize;
@@ -3098,6 +3142,11 @@ mod tests {
                 r#"<fileVersion><x r:embed="missing"/></fileVersion>{sheet}"#
             )),
             workbook_xml(&format!(r#"<workbookPr date1904="1" {attr}/>{sheet}"#)),
+            workbook_xml(&format!(
+                "<bookViews {attr}><workbookView/></bookViews>{sheet}"
+            )),
+            workbook_xml(&sheet.replace("<sheets>", &format!("<sheets {attr}>"))),
+            workbook_xml(&sheet.replace("/>", r#"><x r:id="missing"/></sheet>"#)),
             workbook_xml(&format!("{sheet}<definedNames {attr}/>")),
             workbook_xml(&format!("{sheet}<calcPr {attr}/>")),
         ] {
@@ -3156,6 +3205,17 @@ mod tests {
     fn worksheet_layout_rejects_dangling_relationships_by_namespace() {
         for body in [
             r#"<worksheet link:id="missing"><sheetData/></worksheet>"#,
+            r#"<worksheet><dimension ref="A1" link:id="missing"/><sheetData/></worksheet>"#,
+            r#"<worksheet><sheetData/><dataValidations>
+                <dataValidation sqref="A1" link:id="missing"/>
+            </dataValidations></worksheet>"#,
+            r#"<worksheet><sheetData/><conditionalFormatting sqref="A1">
+                <cfRule type="expression" priority="1" link:id="missing"><formula>1</formula></cfRule>
+            </conditionalFormatting></worksheet>"#,
+            r#"<worksheet><sheetData/><tableParts link:id="missing"/></worksheet>"#,
+            r#"<worksheet><sheetData/><tableParts>
+                <tablePart link:id="rId1" link:embed="missing"/>
+            </tableParts></worksheet>"#,
             r#"<worksheet><sheetData link:id="missing"/></worksheet>"#,
             r#"<worksheet><sheetData><row link:id="missing"/></sheetData></worksheet>"#,
             r#"<worksheet><sheetData/><mergeCells link:id="missing"/></worksheet>"#,
@@ -3768,6 +3828,29 @@ mod tests {
     }
 
     #[test]
+    fn relationship_ids_cannot_be_empty_or_contain_whitespace() -> Result<()> {
+        for id in ["", " ", "r Id1"] {
+            let mut entries = minimal_entries();
+            for part in [WORKBOOK_PART, WORKBOOK_RELS_PART] {
+                let xml = read_part_utf8(&entries, part)?.replace("rId1", id);
+                entries.insert(part.into(), xml.into_bytes());
+            }
+            assert!(matches!(
+                Workbook::from_bytes(&zip_map(&entries)),
+                Err(Error::Invalid(message)) if message.contains("invalid relationship Id")
+            ));
+            let root = rels(&relationship(id, REL_TYPE_OFFICE_DOCUMENT, WORKBOOK_PART));
+            assert!(matches!(parse_root_rels(&root), Err(Error::Invalid(_))));
+            let sheet = rels(&relationship(id, REL_TYPE_TABLE, "../tables/table1.xml"));
+            assert!(matches!(
+                parse_sheet_rels(&sheet, "sheet.rels", 1, &mut BTreeSet::new()),
+                Err(Error::Invalid(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workbook_rels_accepts_supported_shapes_and_reports_errors() {
         let valid = rels(&format!(
             "{}{}{}{}",
@@ -4095,6 +4178,29 @@ mod tests {
                 Err(Error::Unsupported(_))
             ));
         }
+    }
+
+    #[test]
+    fn content_types_require_unique_nonempty_mapping_keys() -> Result<()> {
+        let entries = minimal_entries();
+        let types = read_part_utf8(&entries, CONTENT_TYPES_PART)?;
+        Workbook::from_bytes(&zip_map(&entries))?;
+        for extra in [
+            r#"<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/XL/WORKBOOK.XML" ContentType="application/xml"/>"#,
+            r#"<Override PartName="" ContentType="application/xml"/>"#,
+            r#"<Default Extension="XML" ContentType="text/xml"/>"#,
+            r#"<Default Extension=" " ContentType="text/xml"/>"#,
+            r#"<Default ContentType="text/xml"/>"#,
+        ] {
+            let xml = types.replace("</Types>", &format!("{extra}</Types>"));
+            let bytes = package_with_part(CONTENT_TYPES_PART, xml.as_bytes());
+            assert!(
+                matches!(Workbook::from_bytes(&bytes), Err(Error::Invalid(_))),
+                "{extra}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -4930,6 +5036,23 @@ mod tests {
             error.to_string(),
             "unsupported spreadsheet content (keep the original): p: nested element <nested> is not supported"
         );
+    }
+
+    #[test]
+    fn sheet_limit_precedes_name_and_relationship_validation() {
+        let limits = Limits {
+            max_sheets: 1,
+            ..Limits::default()
+        };
+        let xml = workbook_xml(
+            r#"<sheets><sheet name="First" sheetId="1" r:id="rId1"/>
+            <sheet name="first" sheetId="2" r:id="missing"/></sheets>"#,
+        );
+        assert!(matches!(
+            parse_workbook_xml(&xml, &worksheet_rels_map(), &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(parse_book(&xml), Err(Error::Invalid(_))));
     }
 
     #[test]

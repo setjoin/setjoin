@@ -311,10 +311,12 @@ pub fn compare(
         reference.run.validate(policy)?;
         return Err(Error::DifferentScenario);
     }
-    if reference.run.copy_id == candidate.run.copy_id {
+    // For the same scenario, reference metadata cannot clear a recovery obligation.
+    if reference.run.copy_id == candidate.run.copy_id
+        && matches!(candidate.result, Ok(_) | Err(Failure::MissingEvidence))
+    {
         return Err(Error::ReusedCopy);
     }
-    // For the same scenario, missing reference metadata cannot clear a recovery obligation.
     let actual = candidate.result.map_err(|failure| {
         let recovery = match failure {
             Failure::AuthenticationDenied => Recovery::Reauthenticate,
@@ -686,6 +688,24 @@ mod tests {
             assert_eq!(
                 compare(&POLICY, &incomplete, &uncertain),
                 Err(Error::ScopeMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn reused_copy_cannot_mask_an_uncertain_submission() {
+        let [mut reference, mut actual] = pair(SmtpSubmission, Submit, Value::Message([3; 32]));
+        reference.run.copy_id = actual.run.copy_id;
+        actual.result = Err(Failure::UnknownCommit);
+        assert_eq!(
+            compare(&POLICY, &reference, &actual),
+            Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
+        );
+        for result in [reference.result, Err(Failure::MissingEvidence)] {
+            actual.result = result;
+            assert_eq!(
+                compare(&POLICY, &reference, &actual),
+                Err(Error::ReusedCopy)
             );
         }
     }

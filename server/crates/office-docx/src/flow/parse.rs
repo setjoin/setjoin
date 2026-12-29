@@ -382,6 +382,12 @@ fn table(n: Node<'_, '_>, budget: &mut Budget<'_>) -> Result<Table> {
     {
         return Err(Invalid("misplaced table properties or grid"));
     }
+    if props.is_some_and(|p| {
+        p.descendants()
+            .any(|n| n.has_tag_name((W, "tblStyle")) && n.parent() != Some(p))
+    }) {
+        return Err(Invalid("unsupported nested visibility"));
+    }
     let table_style = props
         .map(|props| one(props, W, "tblStyle"))
         .transpose()?

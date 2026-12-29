@@ -237,6 +237,19 @@ struct Pending {
     expires_at: i64,
 }
 
+impl Pending {
+    fn expired(
+        &self,
+        now: i64,
+        policy: Result<&TenantPolicy<'_>, Denied>,
+        guest_limit: Result<i64, Denied>,
+    ) -> bool {
+        now >= self.expires_at
+            || policy.is_ok_and(|p| self.ttl_secs > p.max_ttl_secs)
+            || guest_limit.is_ok_and(|end| self.expires_at > end)
+    }
+}
+
 pub struct GuestInviteExpiryGuard {
     tenant_id: i64,
     capacity: usize,
@@ -318,6 +331,15 @@ impl GuestInviteExpiryGuard {
             return Err(Denied);
         }
         self.check_live(live, policy, now)?;
+        if live.binding.invite_id <= self.last_issued {
+            // A rejected retry can still carry expiry evidence for the original invite.
+            let validated = policy.validate().map(|()| policy);
+            let guest_limit = live.expiry_limit();
+            self.pending.retain(|entry| {
+                entry.binding != live.binding || !entry.expired(now, validated, guest_limit)
+            });
+            return Err(Denied);
+        }
         if !(1..=policy.max_ttl_secs).contains(&ttl_secs) {
             return Err(Denied);
         }
@@ -327,9 +349,6 @@ impl GuestInviteExpiryGuard {
         }
         let mailbox = policy.mailbox(live.email)?;
         let token = token_hash(token)?;
-        if live.binding.invite_id <= self.last_issued {
-            return Err(Denied);
-        }
         self.advance(now);
         if self.pending.len() >= self.capacity {
             return Err(Denied);
@@ -379,9 +398,7 @@ impl GuestInviteExpiryGuard {
             let token_matches = token.as_ref().is_ok_and(|hash| entry.token == *hash);
             let mailbox_matches = mailbox.as_ref().is_ok_and(|hash| entry.mailbox == *hash);
             let credentials = token_matches & mailbox_matches & guest_limit.is_ok();
-            let expired = now >= entry.expires_at
-                || validated.is_ok_and(|p| entry.ttl_secs > p.max_ttl_secs)
-                || guest_limit.is_ok_and(|end| entry.expires_at > end);
+            let expired = entry.expired(now, validated, guest_limit);
             redeemed |= bound & credentials & !expired;
             !(bound && (credentials || expired))
         });
@@ -870,6 +887,48 @@ mod tests {
         assert_eq!(guard.redeem(LIVE, &POLICY, "", 70), Err(Denied));
         assert_eq!(guard.last_seen, 10);
         assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+    }
+
+    #[test]
+    fn rejected_issue_retry_cannot_hide_expiry_or_a_shorter_ceiling() {
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        let stricter = TenantPolicy {
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        for (live, policy, now) in [
+            (LIVE, POLICY, 70),
+            (shortened, POLICY, 11),
+            (LIVE, stricter, 11),
+        ] {
+            let mut guard = issued();
+            assert_eq!(
+                guard.issue(Inviter(BINDING), live, &policy, 1, &"M".repeat(43), now),
+                Err(Denied)
+            );
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
+    }
+
+    #[test]
+    fn rejected_issue_retry_only_retires_an_expired_exact_binding() {
+        let mut guard = issued();
+        let foreign = Binding {
+            guest_id: 4,
+            ..BINDING
+        };
+        for (binding, now) in [(foreign, 70), (BINDING, 69)] {
+            let live = LiveInvite { binding, ..LIVE };
+            assert_eq!(
+                guard.issue(Inviter(binding), live, &POLICY, 1, &"M".repeat(43), now),
+                Err(Denied)
+            );
+        }
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Ok(()));
     }
 
     #[test]

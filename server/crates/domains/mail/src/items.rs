@@ -105,6 +105,10 @@ fn valid_forward_parts(user: &str, domain: &str) -> bool {
     match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         Some(inner) => valid_address_literal(inner),
         None => {
+            // RFC 6531 §3.3 requires ASCII dots between U-labels.
+            if domain.contains(['\u{3002}', '\u{ff0e}', '\u{ff61}']) {
+                return false;
+            }
             let mut wire_len = 1; // terminating root label
             domain.split('.').all(|label| {
                 let len = dns_label_len(label);

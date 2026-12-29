@@ -140,25 +140,23 @@ impl Policy {
 /// Extract the RFC 8461 §3.1 `id=` value from `_mta-sts.<domain>` TXT records,
 /// requiring an explicit `v=STSv1` version tag (#282 item 6).
 fn discover_policy_id(txt: &[String]) -> Option<String> {
-    let mut id = String::new();
-    for record in txt {
-        let mut has_version = false;
-        let mut record_id: Option<String> = None;
-        for (idx, part) in record.split(';').enumerate() {
-            let part = part.trim();
-            if idx == 0 && part == "v=STSv1" {
-                has_version = true;
-            } else if let Some(value) = part.strip_prefix("id=") {
-                record_id = Some(value.trim().into());
-            }
-        }
-        if has_version {
-            if let Some(val) = record_id {
-                id = val;
-            }
-        }
+    let mut records = txt.iter().filter_map(|record| {
+        let (version, fields) = record.split_once(';')?;
+        (version.trim() == "v=STSv1").then_some(fields)
+    });
+    let mut ids = records
+        .next()?
+        .split(';')
+        .filter_map(|field| field.trim().strip_prefix("id="));
+    let id = ids.next()?;
+    if records.next().is_some()
+        || ids.next().is_some()
+        || !(1..=32).contains(&id.len())
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
     }
-    (!id.is_empty()).then_some(id)
+    Some(id.to_owned())
 }
 pub(super) struct MtaSts {
     db: WorkerPool,
@@ -208,63 +206,47 @@ impl MtaSts {
             *cache = Some(loaded);
         }
     }
+    async fn cached(&self, domain: &str) -> Option<Policy> {
+        self.cache
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|cache| cache.get(domain))
+            .filter(|p| p.valid() && p.is_well_formed())
+            .cloned()
+    }
     pub async fn lookup(&self, domain: &str) -> Option<Policy> {
         self.initialize().await;
         let domain = domain.to_ascii_lowercase();
         let domain = domain.as_str();
-        let cached = {
-            let cache = self.cache.lock().await;
-            cache
-                .as_ref()
-                .and_then(|c| c.get(domain))
-                .filter(|p| p.valid() && p.is_well_formed())
-                .cloned()
-        };
         let Some((dns, fetch)) = self.network.as_ref() else {
-            return cached;
+            return self.cached(domain).await;
         };
-        let discovered_id = dns
+        let Some(id) = dns
             .lookup(DnsType::Txt, &format!("_mta-sts.{domain}"))
             .await
             .ok()
-            .and_then(|txt| discover_policy_id(&txt));
-        // If we have a valid cached policy, check whether DNS advertises a new
-        // policy id (RFC 8461 §3.3 / #282 item 5). If the id matches or DNS
-        // has no newer id, reuse the valid cached policy. If DNS advertises a
-        // new id, keep `fallback` so a refresh failure never downgrades a valid
-        // non-expired cached policy to cleartext (RFC 8461 §5.1).
-        let fallback = if let Some(mut policy) = cached {
-            let version_changed = match (&policy.id, &discovered_id) {
-                (Some(prev), Some(next)) => prev != next,
-                _ => false,
-            };
-            if !version_changed {
-                if policy.id.is_none() && discovered_id.is_some() {
-                    policy.id = discovered_id;
-                    if let Some(cache) = self.cache.lock().await.as_mut() {
-                        cache.insert(domain.into(), policy.clone());
-                    }
-                }
-                return Some(policy);
-            }
-            Some(policy)
-        } else {
-            None
+            .and_then(|txt| discover_policy_id(&txt))
+        else {
+            return self.cached(domain).await;
         };
-        let Some(id) = discovered_id else {
-            return fallback;
-        };
+        // Persisted policies have no TXT id. Only a successful HTTPS refresh
+        // can associate a policy with the currently advertised id.
+        let cached = self.cached(domain).await;
+        if let Some(policy) = cached.filter(|p| p.id.as_ref() == Some(&id)) {
+            return Some(policy);
+        }
         let Ok(body) = fetch
             .get(&format!("https://mta-sts.{domain}/.well-known/mta-sts.txt"))
             .await
         else {
-            return fallback;
+            return self.cached(domain).await;
         };
         let at = jiff::Timestamp::now();
         let fetched_ns = at.as_nanosecond();
         let Some(policy) = Policy::from_body(&body[..body.len().min(65536)], fetched_ns, Some(id))
         else {
-            return fallback;
+            return self.cached(domain).await;
         };
         if policy.mode == "none" {
             if let Some(cache) = self.cache.lock().await.as_mut() {
@@ -354,6 +336,80 @@ mod tests {
         );
         assert_eq!(discover_policy_id(&["v=STSv1".into()]), None);
         assert_eq!(discover_policy_id(&["v=STSv1; id=".into()]), None);
+    }
+
+    #[test]
+    fn txt_discovery_requires_one_unambiguous_policy_id() {
+        let id = "Ab12".repeat(8);
+        let record = format!("v=STSv1; id={id}");
+        assert_eq!(
+            discover_policy_id(&["unrelated".into(), record.clone()]),
+            Some(id)
+        );
+        assert_eq!(discover_policy_id(&[format!("{record}0")]), None);
+        assert_eq!(discover_policy_id(&["v=STSv1; id=a b".into()]), None);
+        assert_eq!(discover_policy_id(&[format!("{record}; id=next")]), None);
+        let other = "v=STSv1; id=next".to_owned();
+        assert_eq!(discover_policy_id(&[record.clone(), other.clone()]), None);
+        assert_eq!(discover_policy_id(&[other, record]), None);
+    }
+
+    #[tokio::test]
+    async fn persisted_policy_retries_unverified_id_and_uses_current_fallback() {
+        use crate::mail_auth::DnsError;
+        use futures_util::{future::BoxFuture, FutureExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Peer(AtomicUsize);
+        impl Dns for Peer {
+            fn lookup<'a>(
+                &'a self,
+                kind: DnsType,
+                name: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<String>, DnsError>> {
+                assert_eq!(kind, DnsType::Txt);
+                assert_eq!(name, "_mta-sts.example.test");
+                Box::pin(async { Ok(vec!["v=STSv1; id=new".into()]) })
+            }
+        }
+        impl PolicyFetch for Peer {
+            fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    tokio::task::yield_now().await;
+                    Err("unavailable".into())
+                })
+            }
+        }
+
+        let peer = Arc::new(Peer(AtomicUsize::new(0)));
+        let pool = WorkerPool::from_dsn("application_name=setjoin-smtp-test", 1).unwrap();
+        let sts = MtaSts::new(pool).with_network(peer.clone(), peer.clone());
+        let domain = "example.test";
+        let now = jiff::Timestamp::now().as_nanosecond();
+        let stored = Policy::from_json(
+            r#"{"Version":"STSv1","Mode":"testing","MX":["mx.example.test"],"MaxAge":3600}"#,
+            now,
+        )
+        .unwrap();
+        *sts.cache.lock().await = Some(HashMap::from([(domain.into(), stored)]));
+        let fallback = sts.lookup(domain).await.unwrap();
+        assert_eq!(fallback.mode, "testing");
+        assert_eq!(fallback.id, None);
+
+        let mut retry = std::pin::pin!(sts.lookup(domain));
+        assert!(retry.as_mut().now_or_never().is_none());
+        assert_eq!(peer.0.load(Ordering::SeqCst), 2);
+        let refreshed = Policy::from_body(
+            b"version: STSv1\nmode: enforce\nmx: mx.example.test\nmax_age: 3600\n",
+            now,
+            Some("new".into()),
+        )
+        .unwrap();
+        *sts.cache.lock().await = Some(HashMap::from([(domain.into(), refreshed)]));
+        assert_eq!(retry.await.unwrap().mode, "enforce");
+        assert_eq!(sts.lookup(domain).await.unwrap().mode, "enforce");
+        assert_eq!(peer.0.load(Ordering::SeqCst), 2);
     }
 
     #[test]

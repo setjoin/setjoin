@@ -1,12 +1,13 @@
 //! A durable claim cannot spend permits or read a signing secret before COMMIT.
 use setjoin_platform::webhook::{
-    BoxFuture, DeliveryLease, DeliveryOutcome, DeliveryTarget, DispatcherRunner, DurableClaim,
-    WebhookStore, WebhookTxHandle,
+    BoxFuture, CloudEvent, DeliveryLease, DeliveryOutcome, DeliveryTarget, DispatcherRunner,
+    DurableClaim, PublicationWorkerRunner, WebhookStore, WebhookTxHandle,
 };
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy)]
 enum Scenario {
+    BlankPublication,
     Malformed,
     PositionalRow,
     InvalidField(&'static str, &'static str),
@@ -76,6 +77,7 @@ impl WebhookStore for ClaimStore {
     ) -> BoxFuture<'a, Result<Option<DurableClaim>, String>> {
         let claim = serde_json::json!({"id":1,"operation":"5e51ec42-9584-4241-a0d9-61c3b7b9e09c","subscription_id":2,"event_id":"event-3","event_type":"system.health_alert","request_body":{},"attempt":1,"url":"https://unused.invalid"});
         let raw = match self.scenario {
+            Scenario::BlankPublication => panic!("blank publication reached delivery"),
             Scenario::Pending => {
                 self.calls.lock().unwrap().push("claim");
                 return Box::pin(std::future::pending());
@@ -138,6 +140,12 @@ impl WebhookStore for ClaimStore {
         _worker_id: &'a str,
         _limit: i32,
     ) -> BoxFuture<'a, Result<String, String>> {
+        if matches!(self.scenario, Scenario::BlankPublication) {
+            self.calls.lock().unwrap().push("publication");
+            return Box::pin(async {
+                Ok(r#"[{"id":1,"event_id":"  ","attempt_count":1}]"#.into())
+            });
+        }
         panic!("uncommitted delivery must not call claim_publications")
     }
 
@@ -159,8 +167,30 @@ impl WebhookStore for ClaimStore {
     }
 
     fn prune_publications(&self) -> BoxFuture<'_, Result<(), String>> {
+        if matches!(self.scenario, Scenario::BlankPublication) {
+            self.calls.lock().unwrap().push("prune");
+            return Box::pin(async { Ok(()) });
+        }
         panic!("uncommitted delivery must not call prune_publications")
     }
+}
+
+#[tokio::test]
+async fn blank_event_identity_never_reaches_durable_enqueue_or_publication_fanout() {
+    setjoin_tls::install_default_provider();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(ClaimStore {
+        scenario: Scenario::BlankPublication,
+        calls: calls.clone(),
+    });
+    let dispatcher = DispatcherRunner::with_client(store, reqwest::Client::new(), true);
+    for (id, kind) in [("  ", "user.updated"), ("event-1", "\t")] {
+        let mut event = CloudEvent::new("test", kind, serde_json::Value::Null);
+        event.id = id.into();
+        assert!(dispatcher.enqueue_durable(&event).await.is_err());
+    }
+    PublicationWorkerRunner::new(dispatcher).tick().await;
+    assert_eq!(*calls.lock().unwrap(), ["publication", "prune"]);
 }
 
 async fn assert_no_dispatch(scenario: Scenario, expected: &str, event_id: Option<&str>) {

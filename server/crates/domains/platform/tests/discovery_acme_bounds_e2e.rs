@@ -67,6 +67,12 @@ async fn serve_dns(socket: UdpSocket) -> Result<(), BoxError> {
                 ("_jmap._tcp.alpha.example.test.", RecordType::SRV) => {
                     Some(RData::SRV(SRV::new(0, 0, 443, peer.clone())))
                 }
+                ("_jmap._tcp.no-jmap.example.test.", RecordType::SRV) => {
+                    Some(RData::SRV(SRV::new(0, 0, 0, Name::from_ascii(".")?)))
+                }
+                ("no-jmap.example.test.", RecordType::MX) => {
+                    return Err("unexpected MX fallback after explicit JMAP refusal".into());
+                }
                 ("beta.example.test.", RecordType::MX) => {
                     Some(RData::MX(MX::new(10, peer.clone())))
                 }
@@ -213,6 +219,7 @@ async fn discovery_validates_documents_and_caches_by_domain() -> Result<(), BoxE
     let cases = async {
         let alpha = "alpha.example.test";
         let beta = "beta.example.test";
+        assert_eq!(peer.discovery.get("no-jmap.example.test").await, None);
         for invalid in [
             r#"{"features":["mail"]}"#,
             r#"{"features":"jmap"}"#,

@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use setjoin_contracts::ids::{ActorId, Generation};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,20 +57,6 @@ pub struct Policy<'a> {
     pub scope: Scope,
     pub enabled: bool,
     pub grants: &'a [Grant],
-}
-
-impl Policy<'_> {
-    fn allows(self, member: Member) -> bool {
-        let permits = |from, to| {
-            self.grants.iter().any(|grant| {
-                grant.scope == self.scope
-                    && grant.from_org == from
-                    && grant.to_org == to
-                    && grant.member_generation == member.generation
-            })
-        };
-        permits(self.scope.hub_org, member.org_id) && permits(member.org_id, self.scope.hub_org)
-    }
 }
 
 /// An organization on the roster. The hub uses the room generation.
@@ -183,7 +169,6 @@ pub struct Room {
 /// One accepted message. Keep its roster and policy locked through the enqueue decisions.
 pub struct Accepted<'a> {
     room: &'a mut Room,
-    policy: Policy<'a>,
     origin: Member,
 }
 
@@ -197,7 +182,7 @@ impl Accepted<'_> {
         {
             return Err(Denial::WrongRecipient);
         }
-        self.room.require_recipient(self.policy, recipient)
+        self.room.require_recipient(recipient)
     }
 }
 
@@ -230,34 +215,50 @@ impl Room {
         Ok(())
     }
 
-    fn observe_member(&mut self, policy: Policy<'_>, org_id: i64) -> Option<(State, &Entry)> {
-        let entry = self.members.get_mut(&org_id)?;
-        let prior = entry.state;
-        if !policy.allows(Member {
-            org_id,
-            generation: entry.generation,
-        }) {
-            entry.state = State::Revoked;
+    fn observe_policy(
+        &mut self,
+        policy: Policy<'_>,
+    ) -> Result<BTreeSet<(i64, Generation)>, Denial> {
+        self.check_scope(policy.scope)?;
+        let hub = self.scope.hub_org;
+        let mut outbound = BTreeSet::new();
+        let mut inbound = BTreeSet::new();
+        for grant in policy.grants.iter().filter(|g| g.scope == self.scope) {
+            if grant.from_org == hub {
+                outbound.insert((grant.to_org, grant.member_generation));
+            }
+            if grant.to_org == hub {
+                inbound.insert((grant.from_org, grant.member_generation));
+            }
         }
-        Some((prior, entry))
+        outbound.retain(|key| inbound.contains(key));
+        // The snapshot covers the entire roster, even if delivery stops before fanout.
+        for (&org, entry) in &mut self.members {
+            if !outbound.contains(&(org, entry.generation)) {
+                entry.state = State::Revoked;
+            }
+        }
+        Ok(outbound)
     }
 
     /// Only a trusted owner action can admit a member or close a coverage gap.
     pub fn invite(&mut self, policy: Policy<'_>, member: Member) -> Result<(), Denial> {
-        self.check_scope(policy.scope)?;
-        let hub = self.scope.hub_org;
-        let existing = self.observe_member(policy, member.org_id);
+        let existing = self
+            .members
+            .get(&member.org_id)
+            .map(|e| (e.state, e.generation));
+        let approved = self.observe_policy(policy)?;
         if !policy.enabled {
             return Err(Denial::Disabled);
         }
-        if member.org_id <= 0 || member.org_id == hub || member.generation.0 == 0 {
+        if member.org_id <= 0 || member.org_id == self.scope.hub_org || member.generation.0 == 0 {
             return Err(Denial::InvalidBinding);
         }
-        if !policy.allows(member) {
+        if !approved.contains(&(member.org_id, member.generation)) {
             return Err(Denial::NotAllowed);
         }
         if let Some((prior, old)) = existing {
-            if member.generation <= old.generation {
+            if member.generation <= old {
                 return Err(Denial::StaleMembership);
             }
             if prior == State::Active {
@@ -315,27 +316,21 @@ impl Room {
         Ok(())
     }
 
-    fn require_member(&mut self, policy: Policy<'_>, member: Member) -> Result<State, Denial> {
+    fn require_member(&self, member: Member) -> Result<State, Denial> {
         if member.org_id == self.scope.hub_org {
             if member.generation != self.scope.generation {
                 return Err(Denial::StaleMembership);
             }
             return Ok(State::Active);
         }
-        let (_, entry) = self
-            .observe_member(policy, member.org_id)
-            .ok_or(Denial::UnknownMember)?;
-        if entry.generation != member.generation {
-            return Err(Denial::StaleMembership);
+        match self.state(self.scope, member)? {
+            State::Revoked => Err(Denial::Revoked),
+            state => Ok(state),
         }
-        if entry.state == State::Revoked {
-            return Err(Denial::Revoked);
-        }
-        Ok(entry.state)
     }
 
-    fn require_recipient(&mut self, policy: Policy<'_>, member: Member) -> Result<(), Denial> {
-        if self.require_member(policy, member)? == State::Parked {
+    fn require_recipient(&self, member: Member) -> Result<(), Denial> {
+        if self.require_member(member)? == State::Parked {
             return Err(Denial::Parked);
         }
         Ok(())
@@ -350,31 +345,12 @@ impl Room {
         current_author: Option<AuthorGrant>,
         envelope: Envelope,
     ) -> Result<Accepted<'a>, Denial> {
-        self.check_scope(policy.scope)?;
+        self.observe_policy(policy)?;
         let scope = self.scope;
         let origin = envelope.origin;
         if peer.tenant_id != scope.tenant_id || peer.local_org != scope.local_org {
             return Err(Denial::WrongPeer);
         }
-        // Use the authenticated endpoints even when the envelope misroutes the relay.
-        let origin_state = self.require_member(
-            policy,
-            Member {
-                org_id: if scope.local_org == scope.hub_org {
-                    peer.peer_org
-                } else {
-                    origin.org_id
-                },
-                ..origin
-            },
-        );
-        let recipient_state = self.require_recipient(
-            policy,
-            Member {
-                org_id: scope.local_org,
-                ..envelope.recipient
-            },
-        );
         self.check_scope(envelope.scope)?;
         if envelope.recipient.org_id != scope.local_org {
             return Err(Denial::WrongRecipient);
@@ -402,14 +378,10 @@ impl Room {
         if current_author != Some(required) || envelope.author.generation.0 == 0 {
             return Err(Denial::UnauthorizedAuthor);
         }
-        origin_state?;
-        recipient_state?;
+        self.require_member(origin)?;
+        self.require_recipient(envelope.recipient)?;
         peer.advance(envelope.peer_seq)?;
-        Ok(Accepted {
-            room: self,
-            policy,
-            origin,
-        })
+        Ok(Accepted { room: self, origin })
     }
 }
 

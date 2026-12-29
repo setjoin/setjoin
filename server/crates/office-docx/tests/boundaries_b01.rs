@@ -171,6 +171,13 @@ fn unsupported_body_content_is_read_only_before_modification() {
             "w:rPrChange",
         ),
         (
+            r#"<w:p><w:r><w:rPr><mc:AlternateContent>
+                <mc:Choice Requires="w14"><w:rPrChange w:id="1" w:author="A"><w:rPr/></w:rPrChange></mc:Choice>
+                <mc:Fallback/></mc:AlternateContent></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            "tracked_changes",
+            "w:rPrChange",
+        ),
+        (
             r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>item</w:t></w:r></w:p>"#,
             "unsupported_property",
             "w:numPr",
@@ -788,6 +795,38 @@ fn package_rejects_identical_and_conflicting_overrides_in_either_order() {
             assert_eq!(bytes, before);
         }
     }
+}
+
+#[test]
+fn settings_restrictions_in_either_compatibility_branch_block_edits() {
+    let package = |choice: &str, fallback: &str| {
+        let settings = settings_xml(&format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+                <mc:Choice Requires="w14">{choice}</mc:Choice>
+                <mc:Fallback>{fallback}</mc:Fallback>
+            </mc:AlternateContent>"#
+        ));
+        package_with_parts(
+            contract_body(),
+            &[("word/settings.xml", settings.as_bytes())],
+        )
+    };
+    let disabled = r#"<w:trackRevisions w:val="0"/>"#;
+    assert_read_only(
+        &package(
+            r#"<w:documentProtection w:edit="readOnly" w:enforcement="1"/>"#,
+            r#"<w:documentProtection w:edit="readOnly" w:enforcement="0"/>"#,
+        ),
+        "editing_restriction",
+        "documentProtection",
+    );
+    assert_read_only(
+        &package(disabled, "<w:trackRevisions/>"),
+        "tracked_changes",
+        "trackRevisions",
+    );
+    assert!(Document::open(&package(disabled, disabled)).is_ok_and(|doc| doc.is_editable()));
 }
 
 #[test]
