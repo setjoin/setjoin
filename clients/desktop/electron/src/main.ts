@@ -314,6 +314,16 @@ function trayStatusLabel({ running, paused, perSpace }: DriveMirrorStatus): stri
 	return strings.idle;
 }
 
+async function openDriveFolder(root: string): Promise<void> {
+	// Electron resolves with an error string on failure. Keep OS paths out of IPC.
+	try {
+		if (await shell.openPath(root) === "") return;
+	} catch {
+		// A rejected call has the same outcome.
+	}
+	throw new Error("Drive folder could not be opened");
+}
+
 function renderTrayMenu(status: DriveMirrorStatus): void {
 	if (!tray) return;
 	const strings = TRAY_STRINGS[trayLocale];
@@ -327,7 +337,7 @@ function renderTrayMenu(status: DriveMirrorStatus): void {
 			...(pickDriveSpace ? [{ label: spacePickerLabel[trayLocale], click: pickDriveSpace }] : []),
 			{ label: strings.open, click: () => {
 				const root = process.platform === "win32" ? mirrorService?.activeRoots()[0] : mirrorBaseDir;
-				if (root) void shell.openPath(root);
+				if (root) void openDriveFolder(root).catch(error => console.error(error.message));
 			} },
 			{
 				label: status.paused ? strings.resume : strings.pause,
@@ -380,6 +390,12 @@ function createWindow(): void {
 		if (currentWindow === win && isMainFrame && !isSameDocument) {
 			retire = bindIpcSender(win.webContents, origin);
 		}
+	});
+	win.webContents.on("did-navigate", () => {
+		if (currentWindow !== win) return;
+		// The outgoing document could still invoke IPC until the main frame committed.
+		retire = bindIpcSender(win.webContents, origin);
+		mirrorService?.setWakeupConnected(false);
 	});
 	win.once("closed", () => {
 		retire();
@@ -508,8 +524,9 @@ function createWindow(): void {
 			serverOrigin: process.platform === "win32" && devServerUrl ? parseTrustedServerOrigin(appOrigins[0]) ?? "" : "",
 			deviceLabel: os.hostname(),
 			locale: app.getLocale(),
-			openPath: (p) => void shell.openPath(p),
+			openPath: openDriveFolder,
 			localOffice: createLocalOfficeLauncher(),
+			officeSenderSignal: ipcSenderSignal,
 			onStateChange: (s) => renderTrayMenu(s),
 		});
 		// Complete the bounded composition-root integration (Astra item 3 + r2

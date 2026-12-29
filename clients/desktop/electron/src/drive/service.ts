@@ -122,6 +122,7 @@ export interface MirrorServiceDeps {
 	onTokenChange?: (serverOrigin: string, token: string | null) => void;
 	openPath: (p: string) => Promise<void> | void;
 	localOffice?: LocalOfficeLauncher;
+	officeSenderSignal?: () => AbortSignal;
 	onStateChange?: (s: DriveMirrorStatus) => void;
 	mirrorReaddirFn?: FolderMirrorDeps['readdirFn'];
 }
@@ -344,7 +345,8 @@ export class MirrorService {
 
 	async openRoot(spaceId: number): Promise<void> {
 		const rt = this.spaces.get(spaceId);
-		if (rt) await this.deps.openPath(rt.root);
+		if (!rt) throw new Error('Drive root unavailable');
+		await this.deps.openPath(rt.root);
 	}
 
 	async localOfficeChoices(): Promise<LocalOfficeApp[]> {
@@ -354,10 +356,12 @@ export class MirrorService {
 	async openLocalOffice(spaceId: number, nodeId: number, appId: LocalOfficeAppId): Promise<void> {
 		const rt = this.spaces.get(spaceId);
 		if (!rt || !this.index) throw new Error('office-local: space is not mirrored');
-		const { token, serverOrigin } = this;
+		const { token, tokenGeneration, serverOrigin } = this;
 		if (!token || this.vaultLocked) throw new Error('office-local: authorization is unavailable');
+		const sender = this.deps.officeSenderSignal?.();
 		const assertActive = () => {
-			if (this.shutdown.signal.aborted || this.vaultLocked || this.token !== token ||
+			if (sender?.aborted || this.shutdown.signal.aborted || this.vaultLocked ||
+				this.token !== token || this.tokenGeneration !== tokenGeneration ||
 				this.serverOrigin !== serverOrigin || this.spaces.get(spaceId) !== rt) {
 				throw new Error('office-local: mirror or session changed during open');
 			}
@@ -379,6 +383,7 @@ export class MirrorService {
 			`${serverOrigin}/api/drive/files/${nodeId}/office/local-open`,
 			{
 				method: 'POST',
+				signal: sender,
 				headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
 				body: JSON.stringify({ appId, deviceId: this.deps.deviceLabel }),
 			},
@@ -417,7 +422,7 @@ export class MirrorService {
 			throw new Error('office-local: mirror changed during open');
 		}
 		if (!this.deps.localOffice) throw new Error('office-local: launcher is unavailable');
-		await this.deps.localOffice.open(appId, absolute);
+		await this.deps.localOffice.open(appId, absolute, assertActive);
 	}
 
 	async status(): Promise<DriveMirrorStatus> {

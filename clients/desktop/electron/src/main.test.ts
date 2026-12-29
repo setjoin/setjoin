@@ -23,7 +23,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const loadedFile = vi.hoisted(() => vi.fn());
 let activeWindow: {
-  webContents: { mainFrame: { url: string; detached: boolean } };
+  webContents: { mainFrame: { url: string; detached: boolean }; on: Mock };
   options: Electron.BrowserWindowConstructorOptions;
   close: () => void;
 };
@@ -39,6 +39,7 @@ const tray = vi.hoisted(() => ({
 let mirrorDeps: MirrorServiceDeps;
 let chunkOwner: DriveTokenOwner;
 const handoff = vi.hoisted(() => vi.fn());
+const setWakeupConnected = vi.hoisted(() => vi.fn());
 const appListeners: Record<string, Array<(...args: unknown[]) => void>> = {};
 const mamOwner = vi.hoisted(() => ({
   start: vi.fn(),
@@ -155,7 +156,7 @@ vi.mock("./drive/service", async (importOriginal) => ({
       return Promise.resolve();
     }
     setPaused(): void {}
-    setWakeupConnected(): void {}
+    setWakeupConnected = setWakeupConnected;
   },
   makeDriveMirrorHandlers: () => ({
     drive_mirror_status: () => {},
@@ -217,6 +218,44 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     appListeners["will-quit"][0]();
     expect(ipcMain.removeHandler).toHaveBeenCalledTimes(registrations);
   });
+});
+
+it("retires IPC started during navigation and restores Drive polling on document commit", async () => {
+  vi.resetModules();
+  await import("./main");
+  await flushMicrotasks();
+  const { ipcSenderSignal } = await import("./ipc");
+  const listeners = activeWindow.webContents.on.mock.calls;
+  const start = listeners.find(([name]) => name === "did-start-navigation")![1];
+  const commit = listeners.find(([name]) => name === "did-navigate")![1];
+  setWakeupConnected.mockClear();
+  const original = ipcSenderSignal();
+  expect(mirrorDeps.officeSenderSignal?.()).toBe(original);
+  start({ isMainFrame: true, isSameDocument: true });
+  start({ isMainFrame: false, isSameDocument: false });
+  expect(original.aborted).toBe(false);
+  start({ isMainFrame: true, isSameDocument: false });
+  expect(original.aborted).toBe(true);
+  const outgoing = ipcSenderSignal();
+  expect(setWakeupConnected).not.toHaveBeenCalled();
+  commit();
+  expect(outgoing.aborted).toBe(true);
+  expect(ipcSenderSignal().aborted).toBe(false);
+  expect(mirrorDeps.officeSenderSignal?.()).toBe(ipcSenderSignal());
+  expect(setWakeupConnected).toHaveBeenCalledExactlyOnceWith(false);
+});
+
+it("reports Drive folder open failures without forwarding OS details", async () => {
+  vi.resetModules();
+  await import("./main");
+  await flushMicrotasks();
+  const { shell } = await import("electron");
+  const open = vi.mocked(shell.openPath);
+  open.mockResolvedValueOnce("OS detail").mockRejectedValueOnce(new Error("OS detail")).mockResolvedValueOnce("");
+  await expect(mirrorDeps.openPath("folder")).rejects.toThrow(/^Drive folder could not be opened$/);
+  await expect(mirrorDeps.openPath("folder")).rejects.toThrow(/^Drive folder could not be opened$/);
+  await expect(mirrorDeps.openPath("folder")).resolves.toBeUndefined();
+  expect(open.mock.calls).toEqual([["folder"], ["folder"], ["folder"]]);
 });
 
 // Astra desktop-drive-bridge-unconfined r2 item 1: production composition of

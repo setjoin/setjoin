@@ -9,6 +9,7 @@ import { SqlMirrorIndex } from '../../../../../webmail/src/lib/drive/sync/schema
 import { ROOT_MARKER_FILE_NAME } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
 import type { NativeBinding } from '../native.js';
 import { MirrorService, TRAY_STRINGS, makeDriveMirrorHandlers, normalizeLocale } from './service.js';
+import { createLocalOfficeLauncher } from '../office/local.js';
 import { WindowsRoots } from './windowsRoot.js';
 import { FolderMirror } from './mirror.js';
 import { FakeDriveServer } from './testing/fakeDriveServer.js';
@@ -753,8 +754,10 @@ describe('MirrorService', () => {
 		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken('tok-1', new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
+		await expect(svc.openRoot(2)).rejects.toThrow('Drive root unavailable');
+		expect(openPath).not.toHaveBeenCalled();
 		await svc.openRoot(1);
-		expect(openPath).toHaveBeenCalledWith(rootOf(svc));
+		expect(openPath).toHaveBeenCalledExactlyOnceWith(rootOf(svc));
 	});
 
 	it('removing a space from configure() stops it but leaves its files on disk', async () => {
@@ -2194,17 +2197,32 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			name: 'refuses to open an Office file when the mirrored base version is stale', file: 'report.docx',
 			localBytes: 'x', baseVersionId: 2, error: 'mirrored version is stale',
 		},
-	])('$name', async ({ file, localBytes, baseVersionId, error }) => {
+		{
+			name: 'retires Office approval when a fresh handoff repeats the bearer bytes', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', refreshDuringOpen: true,
+		},
+		{
+			name: 'cancels Office launch when the document retires during editor lookup', file: 'report.docx',
+			localBytes: 'x', baseVersionId: 1, error: 'session changed during open', retireDuringLookup: true,
+		},
+	])('$name', async (scenario) => {
+		const { file, localBytes, baseVersionId, error } = scenario;
 		const native = sqliteBackedNative();
-		const opened: Array<{ appId: string; filePath: string }> = [];
+		const sender = new AbortController();
+		const launch = vi.fn(async () => undefined);
+		let authorizationSignal: AbortSignal | null | undefined;
 		let authorizations = 0;
 		const baseFetch = fakeFetch([{ id: 1, name: 'Team Space' }]);
 		const fetchFn: FetchLike = async (input, init) => {
 			const url = new URL(input);
 			if (url.pathname.endsWith('/files/23/office/local-open')) {
 				authorizations++;
+				authorizationSignal = init?.signal;
 				expect(init?.headers).toEqual({ Authorization: expect.stringContaining('h.'), 'Content-Type': 'application/json' });
 				expect(JSON.parse(String(init?.body))).toEqual({ appId: 'libreoffice', deviceId: 'd' });
+				if ('refreshDuringOpen' in scenario && scenario.refreshDuringOpen) {
+					await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+				}
 				return jsonResponse({ accepted: true, baseVersionId });
 			}
 			return baseFetch(input, init);
@@ -2217,10 +2235,11 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			deviceLabel: 'd',
 			locale: 'en',
 			openPath: () => {},
-			localOffice: {
-				available: async () => [{ id: 'libreoffice', label: 'LibreOffice' }],
-				open: async (appId, filePath) => { opened.push({ appId, filePath }); },
-			},
+			officeSenderSignal: () => sender.signal,
+			localOffice: createLocalOfficeLauncher('linux', async () => {
+				if ('retireDuringLookup' in scenario && scenario.retireDuringLookup) sender.abort();
+				return true;
+			}, launch),
 			pollMs: 10_000_000,
 		});
 		try {
@@ -2238,13 +2257,16 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			const open = svc.openLocalOffice(1, 23, 'libreoffice');
 			if (error === null) {
 				await open;
-				expect(opened).toEqual([{ appId: 'libreoffice', filePath: expected }]);
+				expect(launch).toHaveBeenCalledExactlyOnceWith('/usr/bin/libreoffice', [expected]);
 			} else {
 				await expect(open).rejects.toThrow(error);
-				expect(opened).toEqual([]);
+				expect(launch).not.toHaveBeenCalled();
 				expect(await readFile(expected, 'utf8')).toBe(localBytes);
 			}
 			expect(authorizations).toBe(file === 'drawing.dwg' ? 0 : 1);
+			if ('retireDuringLookup' in scenario && scenario.retireDuringLookup) {
+				expect(authorizationSignal?.aborted).toBe(true);
+			}
 		} finally {
 			await svc.stop();
 			native.db.close();

@@ -51,6 +51,14 @@ describe('hashFile', () => {
 		expect(m.contentSha256).toBe(createHash('sha256').update(data).digest('hex'));
 	});
 
+	it('readChunk rejects a truncated upload instead of padding the manifest range with zeros', async () => {
+		const p = path.join(dir, 'truncated.bin');
+		await writeFile(p, 'abcd');
+		const { chunks } = await hashFile(p);
+		await writeFile(p, 'ab');
+		await expect(readChunk(p, 0, chunks[0].size)).rejects.toThrow('file ended before the chunk was complete');
+	});
+
 	it('readChunk returns exactly the ordinal-th chunk bytes', async () => {
 		const p = path.join(dir, 'two.bin');
 		const first = Buffer.alloc(CHUNK_SIZE, 1);

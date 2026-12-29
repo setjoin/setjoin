@@ -87,6 +87,16 @@ describe('registerHandler (the single origin-gated wrapper)', () => {
 		await expect(invoke(next)).rejects.toThrow(/rejected sender origin/);
 	});
 
+	it('forwards handler failures only to the initiating document', async () => {
+		const failure = new Error('operation failed');
+		registerHandler('vault_open', async () => { throw failure; });
+		const invoke = handlers.get('vault_open')!;
+		await expect(invoke(current)).rejects.toBe(failure);
+		const pending = invoke(current);
+		bindIpcSender(current.sender, APP_ORIGIN);
+		await expect(pending).rejects.toThrow(/^ipc: sender retired$/);
+	});
+
 	it('rejects malformed IPC before native, picker or mirror calls', async () => {
 		const handler = vi.fn();
 		const cases: [string, ...unknown[]][] = [

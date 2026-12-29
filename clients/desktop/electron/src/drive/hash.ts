@@ -40,7 +40,12 @@ export async function readChunk(absPath: string, ordinal: number, size: number):
 	const fh = await open(absPath, 'r');
 	try {
 		const buf = Buffer.alloc(size);
-		await fh.read(buf, 0, size, ordinal * CHUNK_SIZE);
+		let offset = 0;
+		while (offset < size) {
+			const { bytesRead } = await fh.read(buf, offset, size - offset, ordinal * CHUNK_SIZE + offset);
+			if (bytesRead === 0) throw new Error('Drive file ended before the chunk was complete');
+			offset += bytesRead;
+		}
 		return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 	} finally {
 		await fh.close();
