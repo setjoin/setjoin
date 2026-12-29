@@ -126,7 +126,7 @@
 		rememberSelection();
 		current.phase = 'pending';
 		try {
-			await onPreview?.(matches);
+			await onPreview?.(matches.map(match => ({ ...match })));
 			current.phase = 'done';
 		} catch {
 			current.phase = 'failed';

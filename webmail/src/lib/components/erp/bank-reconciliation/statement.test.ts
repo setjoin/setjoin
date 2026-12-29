@@ -199,6 +199,9 @@ describe('statement parser', () => {
 	});
 
 	it.each([
+		['OFX', xmlOfx.replace('<STMTRS>', '<ACCTID>B</ACCTID><STMTRS>')],
+		['CAMT', camt.replace('<Stmt><Acct><Id><IBAN>A1</IBAN></Id></Acct>', '<Id><IBAN>B</IBAN></Id><Stmt>')],
+		['CAMT', camt.replace('<Stmt>', '<IBAN>B</IBAN><Stmt>')],
 		['OFX', xmlOfx.replace('<STMTRS>', '<BANKACCTFROM><ACCTID>B</ACCTID></BANKACCTFROM><STMTRS>')],
 		['CAMT', camt.replace('<Stmt><Acct>', '<Acct>').replace('</Acct>', '</Acct><Stmt>')],
 		['CAMT', camt.replace('</Stmt>', '</Stmt><Acct><Id><IBAN>B</IBAN></Id></Acct>')]
@@ -300,6 +303,13 @@ describe('statement parser', () => {
 				.toMatchObject({ ok: true, lines: [{ id: 'T1' }, { id: id ? 'T2' : 'B2' }] });
 		}
 	);
+
+	it.each(['</BookgDt>', '<Refs>'])('rejects an invalid CAMT servicer ID after %s even with a valid entry ID', tag => {
+		const first = entry.replace('</BookgDt>', '</BookgDt><AcctSvcrRef>B1</AcctSvcrRef>');
+		const second = entry.replace('T1', 'T2').replace(tag, tag + '<AcctSvcrRef>B&#x200B;1</AcctSvcrRef>');
+		expect(parseStatement('CAMT', camt.replace(entry, first + second)))
+			.toStrictEqual({ ok: false, error: 'structure', row: 2 });
+	});
 
 	it('checks single-transaction CAMT servicer references even when entry IDs take precedence', () => {
 		const first = entry.replace('<NtryDtls>', '<NtryDtls><Btch><NbOfTxs>1</NbOfTxs></Btch>')

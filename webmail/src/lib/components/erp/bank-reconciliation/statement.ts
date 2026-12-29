@@ -165,8 +165,13 @@ function child(parent: Element, name: string): Element | undefined {
 }
 
 function statementAccount(statement: Element, name: 'BANKACCTFROM' | 'Acct') {
-	for (let parent = statement.parentElement; parent; parent = parent.parentElement) {
-		checkContainer(parent);
+	for (let parent: Element | null = statement; parent; parent = parent.parentElement) {
+		if (name === 'BANKACCTFROM') {
+			if (child(parent, 'ACCTID')) throw new InvalidStatement('structure');
+		} else if (child(parent, 'IBAN') || child(parent, 'Othr') || child(parent, 'Id')?.childElementCount) {
+			// Stmt/Id is a scalar statement ID. An account identifier requires its Acct wrapper.
+			throw new InvalidStatement('structure');
+		}
 	}
 	const account = child(statement, name);
 	if (statement.ownerDocument.getElementsByTagNameNS('*', name).length !== (account ? 1 : 0)) {
@@ -225,7 +230,6 @@ function ofx(source: string) {
 	}
 	const statement = statements[0];
 	const currency = value(statement, 'CURDEF');
-	if (child(statement, 'ACCTID')) throw new InvalidStatement('structure');
 	const account = statementAccount(statement, 'BANKACCTFROM');
 	const accountId = value(account, 'ACCTID');
 	if (account && !validId(accountId)) throw new InvalidStatement('structure');
@@ -261,10 +265,6 @@ function camt(source: string) {
 	const report = child(root, 'BkToCstmrStmt');
 	const statement = report && child(report, 'Stmt');
 	if (!statement) throw new InvalidStatement('structure');
-	// Stmt/Id is a scalar statement ID. An account identifier requires its Acct wrapper.
-	if (child(statement, 'IBAN') || child(statement, 'Othr') || child(statement, 'Id')?.childElementCount) {
-		throw new InvalidStatement('structure');
-	}
 	const account = statementAccount(statement, 'Acct');
 	const identifier = account && child(account, 'Id');
 	const iban = optionalValue(identifier, 'IBAN');
@@ -315,6 +315,7 @@ function camt(source: string) {
 		const transactionRefs = refs.map(ref => value(ref, 'AcctSvcrRef'));
 		for (const ref of new SvelteSet([servicerRef, ...transactionRefs])) {
 			if (!ref) continue;
+			if (!validId(ref)) throw new InvalidStatement('structure', index + 1);
 			if (servicerRefs.has(ref)) throw new InvalidStatement('duplicate', index + 1);
 			servicerRefs.add(ref);
 		}

@@ -3,7 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import Panel from './BankReconciliationPanel.svelte';
-import type { LedgerEntry } from './reconciliation';
+import type { LedgerEntry, PreviewMatch } from './reconciliation';
 
 const scope = { tenantId: 'T', companyId: 'C', accountId: 'A', identityId: 'U', capabilityKey: 'grant-1' };
 const entry: LedgerEntry = {
@@ -217,6 +217,18 @@ describe('bank reconciliation preview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('No entries were posted');
 		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S2.*L1.*90%/);
 		expect(button).toBeDisabled();
+	});
+
+	it('keeps the validated selection when the callback edits its match objects', async () => {
+		const onPreview = vi.fn((matches: readonly PreviewMatch[]) => {
+			matches[0].ledgerId = 'L2';
+			matches[0].confidence = 60;
+		});
+		render(Panel, { props: { ...props, onPreview } });
+		await parse();
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview selection' }));
+		expect(onPreview).toHaveBeenCalledTimes(1);
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1.*100%/);
 	});
 
 	it('preserves a partial preview across equivalent refreshes and repeated matching', async () => {
