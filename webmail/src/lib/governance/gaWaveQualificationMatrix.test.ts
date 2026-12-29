@@ -87,6 +87,19 @@ describe('First Core GA delivery (#796)', () => {
 		expect(result.waves.find(w => w.id === 'W6')?.missing).toEqual(['isolated-restore']);
 		expect(gaWaveQualificationMatrix({ core }).core.checklistComplete).toBe(false);
 	});
+
+	it('rejects array-wrapped legacy or repeated indices even when all receipts share the pair', () => {
+		for (const pair of [
+			{ ...media, baselineIndex: [gaScope.v340Index] as unknown as string },
+			{ ...media, patchIndex: [media.baselineIndex] as unknown as string }
+		]) {
+			const rows = core.map(row => ({ ...row, media: pair }));
+			const report = gaWaveQualificationMatrix({ ...complete, core: rows, media: pair });
+			expect(report.core.checklistComplete).toBe(false);
+			expect(report.core.waves.find(w => w.id === 'W6')?.missing).toContain('signed-baseline');
+			expect(report.exchange.checklistComplete).toBe(true);
+		}
+	});
 });
 
 describe('Exchange lab preconditions (#1)', () => {

@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 // J03 Stage 0. Slots identify the frozen population, never the order of submissions.
 export const rollingAuditSize = 68;
 
@@ -42,8 +44,8 @@ function present(value: string): boolean {
 }
 
 function calendarDay(value: string): boolean {
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-	const day = new Date(value + 'T00:00:00Z');
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+	const day = new SvelteDate(value + 'T00:00:00Z');
 	return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
 }
 
@@ -143,6 +145,7 @@ export function adjudicateRollingAudit(candidates: readonly RollingCandidate[], 
 	const slots = Array.from({ length: rollingAuditSize }, (): RollingCandidate[] => []);
 	const outsideScope: RollingCandidate[] = [];
 	for (const candidate of candidates) {
+		if (candidate == null) continue;
 		const { slot } = candidate;
 		const bucket = Number.isInteger(slot) && slot >= 1 && slot <= rollingAuditSize
 			? slots[slot - 1] : outsideScope;
@@ -160,7 +163,7 @@ export function adjudicateRollingAudit(candidates: readonly RollingCandidate[], 
 		} else {
 			issues.push(...checkEvidence(row, window));
 			if (present(row.sourceRef) && submissions.some((other) =>
-				other.source !== row.source && other.sourceRef?.trim() === row.sourceRef.trim()
+				other.source !== row.source && present(other.sourceRef) && other.sourceRef.trim() === row.sourceRef.trim()
 			)) {
 				issues.push('conflicting-source');
 			}

@@ -109,6 +109,33 @@ describe('Stage-0 single runtime and delivery metadata (#772)', () => {
 		}
 	});
 
+	it('rejects non-string release identifiers even when they stringify to the expected text', () => {
+		for (const field of ['version', 'sourceCommit'] as const) {
+			const release = { ...fixture.release, [field]: [fixture.release[field]] as unknown as string };
+			const result = assessSingleRuntimeSync({ ...fixture, release });
+			expect(result).toMatchObject({
+				syntheticMatch: false, gates: { namedRelease: false, deliveryIndex: true, pinnedImages: true }
+			});
+		}
+	});
+
+	it('reports missing sections as failed gates without losing the other results', () => {
+		const baseline = assessSingleRuntimeSync(fixture).gates;
+		for (const [field, gate] of [
+			['runtime', 'singleRuntime'], ['sync', 'coordinator'], ['offlinePolicy', 'offlinePolicy']
+		] as const) {
+			const result = assessSingleRuntimeSync({ ...fixture, [field]: null } as unknown as SingleRuntimeSyncCandidate);
+			expect(result.syntheticMatch).toBe(false);
+			expect(result.gates).toEqual({ ...baseline, [gate]: false });
+		}
+		const missing = assessRelease({ sha256: null as unknown as typeof sha256 });
+		expect(missing.syntheticMatch).toBe(false);
+		expect(missing.gates).toEqual({ ...baseline, deliveryIndex: false, pinnedImages: false });
+		const noRelease = assessSingleRuntimeSync({ ...fixture, release: null } as unknown as SingleRuntimeSyncCandidate);
+		expect(noRelease.syntheticMatch).toBe(false);
+		expect(noRelease.gates).toEqual({ ...missing.gates, namedRelease: false });
+	});
+
 	it('requires exactly five delivery hashes and distinguishes package gaps from OCI mismatches', () => {
 		const { deb, rpm, candidate, runtime } = sha256;
 		const missingArchive = assessRelease({ sha256: { deb, rpm, candidate, runtime } });

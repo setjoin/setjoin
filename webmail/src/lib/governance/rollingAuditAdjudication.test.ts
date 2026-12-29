@@ -127,6 +127,21 @@ describe('J03 rolling audit adjudication', () => {
 		expect(updated.counts).toEqual({ pending: 67, propose: 0, observe: 1, exclude: 0, duplicate: 0 });
 	});
 
+	it('keeps missing submissions and non-text references from interrupting unrelated reviews', () => {
+		const ga = reviewed(candidate(1), 'propose');
+		const notice = candidate(3, { source: 'tenant-admin', sourceRef: [ga.sourceRef] as unknown as string });
+		const rows = Array<RollingCandidate>(3);
+		rows[0] = ga;
+		rows[2] = notice;
+		const report = adjudicateRollingAudit(rows, period);
+		expect(report.rows[0]).toMatchObject({ verdict: 'propose', issues: [] });
+		expect(report.rows[1]).toMatchObject({ verdict: 'pending', issues: ['missing-candidate'] });
+		expect(report.rows[2]).toMatchObject({
+			verdict: 'pending', issues: ['unverified-source'], target: null, allowed: []
+		});
+		expect(report.counts).toEqual({ pending: 67, propose: 1, observe: 0, exclude: 0, duplicate: 0 });
+	});
+
 	it('holds both sides of a source reference labelled as two different channels', () => {
 		const ga = reviewed(candidate(1), 'propose');
 		const notice = reviewed(candidate(2, { source: 'tenant-admin', sourceRef: ga.sourceRef }), 'observe');
@@ -141,6 +156,7 @@ describe('J03 rolling audit adjudication', () => {
 		const invalid: readonly Partial<RollingCandidate>[] = [
 			{ product: '' }, { scope: ' ' }, { applicable: undefined }, { changeId: '' },
 			{ sourceRef: ' ' }, { verified: false }, { publishedOn: '2024-02-30' },
+			{ publishedOn: { toString: null } as unknown as string },
 			{ publishedOn: '2024-06-11' }, { verifiedOn: '2024-06-16' }, { fromVersion: '' },
 			{ toVersion: '1.0' }, { kind: 'preview' }, { duplicateOf: undefined },
 			{ basis: '' }, { expected: '' }, { actual: ' ' }, { difference: '' },

@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { describe, expect, it } from 'vitest';
 import {
 	buildZeroLegacyCutoverChecklist,
@@ -26,8 +27,8 @@ describe('zero-legacy cutover Stage 0', () => {
 	it('starts with every check pending, in local wave order', () => {
 		const report = buildZeroLegacyCutoverChecklist(target);
 		const ids = ZERO_LEGACY_CHECKS.map((check) => check.id);
-		expect(new Set(ids).size).toBe(ids.length);
-		expect([...new Set(report.rows.map((row) => row.wave))]).toEqual([1, 2, 3, 4]);
+		expect(new SvelteSet(ids).size).toBe(ids.length);
+		expect([...new SvelteSet(report.rows.map((row) => row.wave))]).toEqual([1, 2, 3, 4]);
 		expect(report.pendingChecks).toEqual(ids);
 		expect(report.blockers).toEqual(ids);
 		expect(report.stage0Ready).toBe(false);
