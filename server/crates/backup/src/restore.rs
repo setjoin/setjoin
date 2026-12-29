@@ -1,6 +1,6 @@
 //! First-boot restore engine (port of frozen Go's `internal/restore`, #305): manifest
 //! verification, safe-config restore, the single-flight restore job and verified blob copies.
-use crate::{digest, store::Store};
+use crate::{digest, store::Store, Object};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use setjoin_pg::{Type, WorkerPool};
@@ -65,6 +65,7 @@ pub struct Index {
     pub config_size_bytes: i64,
     #[serde(default)]
     pub config_sha256: String,
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub blob_manifest: BlobManifest,
     pub blob_count: i64,
     pub blob_total_size_bytes: i64,
@@ -117,7 +118,7 @@ pub async fn download_manifest(backup: &Store) -> Result<Index, String> {
         .get("backup-manifest.json", MAX_METADATA_BYTES)
         .await
         .map_err(|e| format!("download backup-manifest.json: {e}"))?;
-    let index: Index =
+    let Object(index): Object<Index> =
         serde_json::from_slice(&data).map_err(|e| format!("parse backup-manifest.json: {e}"))?;
     verify_embedded(&index).map_err(|e| format!("verify backup-manifest.json: {e}"))?;
     Ok(index)
@@ -520,6 +521,7 @@ mod tests {
         assert!(config["b"].encrypted);
         assert_eq!(config["b"].value, r#""text""#);
         for invalid in [
+            r#"{"a":["1",false]}"#,
             r#"{"a":{"value":"1"}}"#,
             r#"{"a":{"value":"null","encrypted":true}}"#,
             r#"{"a":{"value":"{}","encrypted":true}}"#,

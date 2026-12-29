@@ -1,5 +1,5 @@
 //! Frozen application recovery-set envelopes and their object verification.
-use crate::{digest, hex, hmac, json, store::Store};
+use crate::{digest, hex, hmac, json, store::Store, Object};
 use serde::{Deserialize, Serialize};
 /// Authenticated recovery envelope generation for the GA schema catalog.
 pub const MANIFEST_VERSION: i32 = 2;
@@ -37,18 +37,25 @@ pub struct Manifest {
     pub schema_version: i32,
     pub created_at: String,
     pub expires_at: String,
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub database: Artifact,
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub database_restore_list: Artifact,
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub blobs: Artifact,
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub configuration: Artifact,
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub protected_key_evidence: ProtectedKey,
     pub feature_toggle_sha256: String,
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub counts: Counts,
     pub representative_ids: Option<Vec<String>>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Envelope {
+    #[serde(deserialize_with = "crate::deserialize_object")]
     pub manifest: Manifest,
     pub manifest_sha256: String,
     pub hmac_sha256: String,
@@ -354,7 +361,7 @@ impl<'de> serde::de::Visitor<'de> for UniqueConfig {
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
         let mut names = std::collections::BTreeSet::new();
-        while let Some((key, entry)) = map.next_entry::<String, ConfigEntry>()? {
+        while let Some((key, Object(entry))) = map.next_entry::<String, Object<ConfigEntry>>()? {
             // Workers export JSONB text and the original encrypted bit.
             let value: serde_json::Value = serde_json::from_str(&entry.value)
                 .map_err(|_| serde::de::Error::custom("invalid configuration JSONB text"))?;
@@ -402,7 +409,7 @@ pub async fn verify_components(store: &Store, m: &Manifest) -> Result<(), String
     let _: UniqueConfig =
         serde_json::from_slice(&config).map_err(|_| "invalid protected configuration")?;
     let verify = async {
-        let i: Inventory =
+        let Object(i): Object<Inventory> =
             serde_json::from_slice(&inventory).map_err(|_| "invalid blob inventory JSON")?;
         let hashes = &i.hashes;
         if i.kind != "incr" || i.timestamp != stamp(m)? {
@@ -490,7 +497,7 @@ async fn authenticated(
         .get(&format!("recovery-sets/{id}/manifest.json"), 1 << 20)
         .await
         .map_err(|e| format!("read recovery set: {e}"))?;
-    let e: Envelope =
+    let Object(e): Object<Envelope> =
         serde_json::from_slice(&raw).map_err(|_| "invalid recovery set envelope JSON")?;
     validate(&e.manifest)?;
     if key.len() < 32 || !digest_shape(&e.manifest_sha256) || !digest_shape(&e.hmac_sha256) {

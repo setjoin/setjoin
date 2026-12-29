@@ -41,6 +41,30 @@ impl Drop for Workspace {
 }
 
 #[test]
+fn dump_rejects_positional_sidecar_with_matching_mac() -> Result<(), String> {
+    let dump = TempFile::new("backup-integrity-", ".dump")?;
+    let key = "archives/database.dump";
+    dump.write(DATA)?;
+    let sidecar = seal_dump(&dump.path, key, MAC_KEY)?;
+    verify_dump(&dump.path, key, MAC_KEY, &sidecar)?;
+    let e: DumpEnvelope = serde_json::from_slice(&sidecar).map_err(|e| e.to_string())?;
+    let array = serde_json::json!([
+        e.schema,
+        e.object_key,
+        e.size_bytes,
+        e.sha256,
+        e.algorithm,
+        e.created_at,
+        e.hmac_sha256
+    ]);
+    assert!(
+        verify_dump(&dump.path, key, MAC_KEY, json(&array).as_bytes())
+            .is_err_and(|e| e.contains("sidecar is not valid"))
+    );
+    Ok(())
+}
+
+#[test]
 fn dump_rejects_substitution_truncation_and_rewritten_checksum() -> Result<(), String> {
     let dump = TempFile::new("backup-integrity-", ".dump")?;
     let key = "archives/database.dump";
@@ -97,6 +121,22 @@ fn sign(index: &mut Index) {
     index.signing_key_id = digest(public);
     index.signature.clear();
     index.signature = STANDARD_NO_PAD.encode(signer.sign(json(index).as_bytes()));
+}
+
+#[tokio::test]
+async fn signed_inventory_requires_named_fields() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let backup = workspace.store("backup")?;
+    let index = signed_index(HASH);
+    let mut raw = serde_json::to_value(&index).map_err(|e| e.to_string())?;
+    raw["blob_manifest"] = serde_json::json!(["", "incr", [HASH], 1, 3, {(HASH): HASH}]);
+    backup
+        .put("backup-manifest.json", json(&raw).into_bytes())
+        .await?;
+    assert!(download_manifest(&backup)
+        .await
+        .is_err_and(|e| e.contains("parse backup-manifest.json")));
+    Ok(())
 }
 
 #[tokio::test]
@@ -489,6 +529,44 @@ async fn expiry_and_inventory_pruning_preserve_the_next_sets_shared_blob() -> Re
     assert!(verify(&store, &old, before).await.is_err());
     store.delete(&old.manifest.configuration.object_key).await?;
     verify(&store, &next, boundary).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_rejects_positional_records_with_matching_digests() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let store = workspace.store("backup")?;
+    store.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let id = "00000000-0000-4000-8000-000000000001";
+    let set = commit_set(&store, id, 1).await?;
+    let marker = format!("recovery-sets/{id}/manifest.json");
+    let now = &set.manifest.created_at;
+    verify(&store, &set, now).await?;
+    let mut raw = serde_json::to_value(&set).map_err(|e| e.to_string())?;
+    raw["manifest"]["counts"] = serde_json::json!([1, 3, 0, 0]);
+    store.put(&marker, json(&raw).into_bytes()).await?;
+    assert_eq!(
+        verify(&store, &set, now).await.err().as_deref(),
+        Some("invalid recovery set envelope JSON")
+    );
+
+    store.put(&marker, json(&set).into_bytes()).await?;
+    let previous = store.body_digest(&marker).await?;
+    let mut manifest = set.manifest;
+    let inventory = json(&serde_json::json!([
+        "incr",
+        [HASH],
+        {},
+        1,
+        3,
+        "20260101T000000Z"
+    ]));
+    manifest.blobs = publish(&store, &manifest.blobs.object_key, inventory.as_bytes()).await?;
+    assert_eq!(
+        recovery::commit(&store, manifest, MAC_KEY).await.err(),
+        Some("verify blob inventory: invalid blob inventory JSON".into())
+    );
+    assert_eq!(store.body_digest(&marker).await?, previous);
     Ok(())
 }
 
