@@ -389,6 +389,52 @@ fn rejects_authors_before_join_at_leave_or_only_in_the_parent_team() {
 }
 
 #[test]
+fn partial_coverage_still_rejects_authors_excluded_by_a_complete_roster() {
+    for (channel, team_complete, sent_at, author) in [
+        (STANDARD, true, 9, ALICE),
+        (PRIVATE, true, 9, ALICE),
+        (PRIVATE, false, 10, BOB),
+    ] {
+        let messages = [Message {
+            sent_at,
+            original_author: Some(author),
+            ..MESSAGE
+        }];
+        let team = Team {
+            complete: team_complete,
+            channels: &[Channel {
+                complete: !team_complete,
+                messages: &messages,
+                ..channel
+            }],
+            ..TEAM
+        };
+        assert_eq!(verify(7, &[team], &[FILE]), Err(Error::OutsideMembership));
+    }
+}
+
+#[test]
+fn incomplete_private_roster_cannot_exclude_a_team_member_or_project_readers() -> Result<(), Error>
+{
+    let team = Team {
+        channels: &[Channel {
+            complete: false,
+            messages: &[Message {
+                original_author: Some(BOB),
+                ..MESSAGE
+            }],
+            ..PRIVATE
+        }],
+        ..TEAM
+    };
+    let reports = verify(7, &[team], &[FILE])?;
+    let message = only(&only(&only(&reports).private).messages);
+    assert_eq!(message.disposition, RetainAtSource);
+    assert!(only(&message.files).eligible_readers.is_empty());
+    Ok(())
+}
+
+#[test]
 fn private_period_must_end_no_later_than_team_membership() -> Result<(), Error> {
     let members = [Period {
         left_at: Some(20),
