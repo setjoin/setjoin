@@ -177,15 +177,17 @@ run_with_evidence() {
   started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   started="$(now_ms)"
   set +e
-  (cd "$ROOT" && "$fn") 2>&1 | while IFS= read -r line; do
+  (set -e; cd "$ROOT"; "$fn") 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do
     printf '%s\n' "$line"
     if [[ ! -e "$diagnostic_stamp" && "$line" == E_* ]]; then
-      now_ms > "$diagnostic_stamp.tmp"
-      mv "$diagnostic_stamp.tmp" "$diagnostic_stamp"
+      now_ms > "$diagnostic_stamp.tmp" || exit 1
+      mv "$diagnostic_stamp.tmp" "$diagnostic_stamp" || exit 1
     fi
   done | tee "$log"
   statuses=("${PIPESTATUS[@]}")
   status_code=${statuses[0]}
+  if [[ "$status_code" -eq 0 ]]; then status_code=${statuses[1]}; fi
+  if [[ "$status_code" -eq 0 ]]; then status_code=${statuses[2]}; fi
   set -e
   ended="$(now_ms)"
   if [[ "$status_code" -eq 0 ]]; then status=pass; else status=failed; fi
@@ -243,7 +245,8 @@ run_lane() {
 run_quick() {
   local failed=()
   for lane in route app hold worker registry native; do
-    if ! run_lane "$lane" verdict; then failed+=("$lane"); fi
+    # A function called under ! loses errexit throughout its nested checks.
+    if ! bash "$ROOT/scripts/ci/verify-architecture-r2.sh" "$lane"; then failed+=("$lane"); fi
   done
   if [[ ${#failed[@]} -gt 0 ]]; then
     echo "verify-architecture-r2: quick failed lanes: ${failed[*]}" >&2

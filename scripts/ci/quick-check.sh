@@ -15,20 +15,22 @@ plan() {
     printf '%s\n' $LANE_QC_PACKAGES > "$OUT/packages.txt" || return 1
     return 0
   fi
-  git diff --name-only "$BASE...HEAD" > "$OUT/changed.txt" || { echo "quick-check plan: git diff failed" >&2; exit 1; }
+  git diff --name-only -z "$BASE...HEAD" > "$OUT/changed.z" || { echo "quick-check plan: git diff failed" >&2; exit 1; }
+  tr '\0' '\n' < "$OUT/changed.z" > "$OUT/changed.txt" || return 1
   cargo metadata --locked --no-deps --format-version 1 --manifest-path server/Cargo.toml |
     python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
 root = os.getcwd()
 dirs = {p["name"]: os.path.relpath(os.path.dirname(p["manifest_path"]), root) for p in meta["packages"]}
-changed = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+changed = open(sys.argv[1], "rb").read().decode(errors="surrogateescape").split("\0")
 if any(f in ("server/Cargo.toml", "server/Cargo.lock") or f.startswith("server/rust-toolchain") for f in changed):
     hit = set(dirs)
 else:
     hit = {n for n, d in dirs.items() if any(f == d or f.startswith(d + "/") for f in changed)}
-print("\n".join(sorted(hit)))
-' "$OUT/changed.txt" > "$OUT/packages.txt" || { echo "quick-check plan: cargo metadata failed" >&2; exit 1; }
+if hit:
+    print("\n".join(sorted(hit)))
+' "$OUT/changed.z" > "$OUT/packages.txt" || { echo "quick-check plan: cargo metadata failed" >&2; exit 1; }
 }
 
 SUMMARY="$OUT/summary.md"
@@ -56,7 +58,7 @@ skip() { echo "- SKIP: $1 ($2)" >> "$SUMMARY"; }
 
 run() {
   plan || return 1
-  mapfile -t pkgs < <(grep -v '^$' "$OUT/packages.txt" 2>/dev/null || true)
+  mapfile -t pkgs < "$OUT/packages.txt" || return 1
   if [ "${#pkgs[@]}" -eq 0 ]; then
     skip "cargo check/test" "no Rust workspace package changed"
   else
@@ -84,7 +86,11 @@ run() {
   step "check-bz-codes" bash scripts/guards/check-bz-codes.sh
   step "check-reducer-upgrade-delivery" env REDUCER_UPGRADE_BASE="$BASE" bash scripts/guards/check-reducer-upgrade-delivery.sh
   step "check-rust-unwrap-ratchet" bash scripts/guards/check-rust-unwrap-ratchet.sh
-  mapfile -t added < <(git -c diff.renameLimit=0 diff -M --name-only --diff-filter=A "$BASE...HEAD" -- '*.rs' 2>/dev/null)
+  git -c diff.renameLimit=0 diff -M --name-only -z --diff-filter=A "$BASE...HEAD" -- '*.rs' > "$OUT/added-rust.z" || {
+    echo "quick-check: git diff for added Rust files failed" >&2
+    return 1
+  }
+  mapfile -d '' -t added < "$OUT/added-rust.z" || return 1
   if [ "${#added[@]}" -eq 0 ]; then
     skip "rustfmt added files" "no Rust file added"
   else
