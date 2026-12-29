@@ -13,12 +13,19 @@ pub(crate) fn bootstrap(path: &Path) -> Result<Option<Zeroizing<String>>, String
         Ok(info) => {
             safe(&info)?;
             if info.len() > 0 {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                    .map_err(|e| e.to_string())?;
+                file.try_lock_shared().map_err(|e| e.to_string())?;
+                let info = file.metadata().map_err(|e| e.to_string())?;
+                safe(&info)?;
+                if info.len() == 0 {
+                    return Err("secret file emptied during bootstrap; refusing".into());
+                }
                 if info.permissions().mode() & 0o077 != 0 {
-                    OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(path)
-                        .and_then(|file| file.set_permissions(Permissions::from_mode(0o600)))
+                    file.set_permissions(Permissions::from_mode(0o600))
                         .map_err(|e| e.to_string())?;
                 }
                 return Ok(None);
@@ -27,7 +34,7 @@ pub(crate) fn bootstrap(path: &Path) -> Result<Option<Zeroizing<String>>, String
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    let mut file = open(path)?;
+    let file = open(path)?;
     let jwt = Zeroizing::new(hex(32)?);
     // Issue #297: preserve the active DB_ENCRYPTION_KEY (or generate one and
     // return it to upgrade::run) so config.env and EK01 envelopes stay aligned
@@ -42,9 +49,20 @@ pub(crate) fn bootstrap(path: &Path) -> Result<Option<Zeroizing<String>>, String
     let access = Zeroizing::new(hex(20)?);
     let secret = Zeroizing::new(hex(40)?);
     let contents = Zeroizing::new(format!("# Auto-generated on first boot.\n# Change these in the Admin Portal under Settings > System.\n\nJWT_SECRET={}\nDB_ENCRYPTION_KEY={}\nINTERNAL_API_KEY={}\nVAPID_PRIVATE_KEY={}\nMINIO_ACCESS_KEY={}\nMINIO_SECRET_KEY={}\n",*jwt,*db,*api,*vapid,*access,*secret));
-    file.write_all(contents.as_bytes())
-        .map_err(|e| e.to_string())?;
+    populate_empty(file, |file| file.write_all(contents.as_bytes()))?;
     Ok(Some(db))
+}
+
+fn populate_empty(
+    mut file: File,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if let Err(error) = write(&mut file) {
+        // Restore the empty file before releasing the exclusive bootstrap lock.
+        file.set_len(0).map_err(|e| e.to_string())?;
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 fn safe(info: &fs::Metadata) -> Result<(), String> {
@@ -137,17 +155,36 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn partial_config_is_never_accepted_during_or_after_a_failed_write() {
+        let path = std::env::temp_dir().join(format!("boot-{}", super::hex(16).unwrap()));
+        let writer = super::open(&path).unwrap();
+        let mut busy = false;
+        let result = super::populate_empty(writer, |file| {
+            file.write_all(b"# partial\n")?;
+            busy = super::bootstrap(&path).is_err();
+            Err(std::io::Error::other("interrupted bootstrap"))
+        });
+        let retry = super::open(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(busy);
+        assert_eq!(result.unwrap_err(), "interrupted bootstrap");
+        assert!(retry.is_ok());
+    }
+
+    #[test]
     fn concurrent_boot_cannot_replace_config_contents() {
         let path = std::env::temp_dir().join(format!("boot-{}", super::hex(16).unwrap()));
         let mut writer = super::open(&path).unwrap();
         let busy = super::open(&path).is_err();
         writer.write_all(b"preserved\n").unwrap();
         drop(writer);
+        let complete = super::bootstrap(&path);
         // A delayed writer that initially observed an empty file arrives now.
         let stale = super::open(&path).is_err();
         let content = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(busy);
+        assert!(matches!(complete, Ok(None)));
         assert!(stale);
         assert_eq!(content, b"preserved\n");
     }

@@ -701,16 +701,25 @@ impl HostConfig {
             *slot = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| INVALID)?, 16)
                 .map_err(|_| INVALID)?;
         }
-        if *root == [0; 32]
-            || self
+        if *root == [0; 32] {
+            return Err(INVALID.into());
+        }
+        for key in [
+            "jwt.secret",
+            "jwt.mail_attachment_secret",
+            "jwt.mail_attachment_previous_secret",
+            "jwt.link_protect_token_previous_secret",
+        ] {
+            if self
                 .values
-                .get("jwt.secret")
+                .get(key)
                 .and_then(Value::as_str)
                 .is_some_and(|jwt| {
                     jwt.eq_ignore_ascii_case(value) || jwt.as_bytes() == root.as_slice()
                 })
-        {
-            return Err(INVALID.into());
+            {
+                return Err(INVALID.into());
+            }
         }
         Ok(Some(root))
     }
@@ -861,6 +870,37 @@ mod tests {
             HostConfig::parse_ordered("approval:\n  link_secret: short", &overrides).unwrap();
         assert!(host.validate_for(http).is_ok());
         assert_eq!(*host.approval_link_root().unwrap().unwrap(), [0xab; 32]);
+    }
+
+    #[test]
+    fn approval_root_rejects_current_and_previous_jwt_material() {
+        for name in [
+            "JWT_SECRET",
+            "JWT_MAIL_ATTACHMENT_SECRET",
+            "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
+            "JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET",
+        ] {
+            for jwt in ["4a".repeat(32), "4A".repeat(32), "J".repeat(32)] {
+                let host = HostConfig::parse_ordered(
+                    "",
+                    &[
+                        ("APPROVAL_LINK_SECRET".into(), "4a".repeat(32)),
+                        (name.into(), jwt),
+                    ],
+                )
+                .unwrap();
+                assert!(host.approval_link_root().is_err(), "{name}");
+            }
+        }
+        let host = HostConfig::parse_ordered(
+            "",
+            &[
+                ("APPROVAL_LINK_SECRET".into(), "4a".repeat(32)),
+                ("JWT_MAIL_ATTACHMENT_SECRET".into(), "K".repeat(32)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(*host.approval_link_root().unwrap().unwrap(), [0x4a; 32]);
     }
 
     #[test]

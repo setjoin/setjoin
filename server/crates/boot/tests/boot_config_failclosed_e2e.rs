@@ -304,13 +304,15 @@ async fn legacy_bare_boot_requires_absent_or_empty_request_dsn() {
     const NAME: &str = "legacy_bare_boot_requires_absent_or_empty_request_dsn";
     const INVALID: &str = "runtime database settings must be valid UTF-8";
     if let Ok(case) = std::env::var(CHILD) {
-        let result = run_for_subsystems(Subsystems::parse("workers").unwrap(), true).await;
-        if case == "bare" {
-            assert!(result.is_ok());
-        } else {
-            let err = result.unwrap_err();
-            assert_eq!(err.exit_code, 1);
-            assert_eq!(err.message, INVALID);
+        for selection in ["workers", "auth"] {
+            let result = run_for_subsystems(Subsystems::parse(selection).unwrap(), true).await;
+            if case == "bare" {
+                assert!(result.is_ok());
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(err.exit_code, 1);
+                assert_eq!(err.message, INVALID);
+            }
         }
         return;
     }
@@ -322,6 +324,9 @@ async fn legacy_bare_boot_requires_absent_or_empty_request_dsn() {
         "DB_OWNER_DSN",
         "DB_ENCRYPTION_KEY",
         "AUDIT_HMAC_KEY",
+        "IDENTITY_CONFIG_SECRET_KEY",
+        "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+        "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
     ] {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.args(["--exact", NAME, "--nocapture"]).env_clear();
@@ -342,8 +347,12 @@ async fn legacy_bare_boot_requires_absent_or_empty_request_dsn() {
         if bare {
             assert!(output.stderr.is_empty());
         } else {
-            let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-            assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
+            let events = serde_json::Deserializer::from_slice(&output.stderr)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let refusal = serde_json::json!({"level":"ERROR","msg":INVALID});
+            assert_eq!(events, [refusal.clone(), refusal]);
         }
     }
 }

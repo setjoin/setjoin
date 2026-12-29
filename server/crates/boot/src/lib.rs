@@ -130,6 +130,16 @@ async fn run_database(
 ) -> Result<BootPosture, Refusal> {
     let encryption = database_setting("DB_ENCRYPTION_KEY")?.unwrap_or_default();
     let audit_hmac = database_setting("AUDIT_HMAC_KEY")?.unwrap_or_default();
+    if subsystems.auth || subsystems.workers {
+        // The upgrade lookup treats missing settings as permission to use defaults.
+        for key in [
+            "IDENTITY_CONFIG_SECRET_KEY",
+            "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+            "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
+        ] {
+            let _ = database_setting(key)?;
+        }
+    }
     let config_path = if subsystems.auth {
         std::env::var_os("CONFIG_PATH")
             .map(OsString::into_string)
