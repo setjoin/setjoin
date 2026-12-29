@@ -64,6 +64,7 @@
 		if (anyControl && anyControl.isConnected) {
 			anyControl.focus();
 		}
+		if (document.activeElement === document.body) barEl?.focus();
 	}
 
 	function applyFocusTarget(target: FilterFocusTarget) {
@@ -103,6 +104,7 @@
 <div
 	class="sj-filterbar {className}"
 	role="region"
+	tabindex="-1"
 	aria-label={ariaLabel ?? t('filter.bar_label')}
 	bind:this={barEl}
 	data-filter-bar="true"

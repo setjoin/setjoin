@@ -142,6 +142,19 @@ describe('FilterBar', () => {
 		expect(document.activeElement?.tagName).not.toBe('BODY');
 	});
 
+	it.each(['Remove tag Risk: High', 'Clear all'])('keeps focus in the region after %s removes the last control', async (name) => {
+		const clear = () => { void view.rerender({ chips: [] }); };
+		const view = render(FilterBar, {
+			chips: CHIPS.slice(0, 1), ariaLabel: 'File filters', onRemoveChip: clear, onClearAll: clear,
+		});
+		const button = screen.getByRole('button', { name });
+		button.focus();
+		await fireEvent.click(button);
+		await tick();
+		expect(button).not.toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'File filters' })).toHaveFocus();
+	});
+
 	it('returns focus to the trigger when the preferred fallback is disabled', async () => {
 		const fallback = document.createElement('input');
 		fallback.disabled = true;

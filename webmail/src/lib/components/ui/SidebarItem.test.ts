@@ -59,6 +59,15 @@ describe('SidebarItem', () => {
 		expect(dot?.getAttribute('style')).toContain('var(--tag-rose-dot)');
 	});
 
+	it('falls back to the neutral tag token when a sidebar hue leaves the palette', async () => {
+		const { rerender } = render(SidebarItem, { label: 'Finance', dotColor: 'rose' });
+		const dot = screen.getByRole('button').querySelector('.sbitem__dot');
+		await rerender({ dotColor: 'magenta' as never });
+		expect(dot?.getAttribute('style')).toContain('var(--tag-gray-dot)');
+		await rerender({ dotColor: 'teal' });
+		expect(dot?.getAttribute('style')).toContain('var(--tag-teal-dot)');
+	});
+
 	it('renders an icon snippet when no dotColor is set', () => {
 		const icon = createRawSnippet(() => ({
 			render: () => '<svg data-testid="custom-icon"></svg>'

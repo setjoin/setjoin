@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { LOCAL_PRESENCE_META, type LocalPresence } from './presence';
+	import { LOCAL_PRESENCE_META, resolveLocalPresence, type LocalPresence } from './presence';
 
 	interface Props {
 		presence: LocalPresence;
@@ -10,13 +10,15 @@
 
 	let { presence, size = 'md' }: Props = $props();
 
-	const meta = $derived(LOCAL_PRESENCE_META[presence]);
+	const state = $derived(resolveLocalPresence({ presence }));
 </script>
 
+{#if state}
+{@const meta = LOCAL_PRESENCE_META[state]}
 <span
 	class="avatar__presence {meta.className} avatar__presence--{size}"
 	aria-hidden="true"
-	data-presence={presence}
+	data-presence={state}
 >
 	<svg viewBox="0 0 12 12" width="100%" height="100%" focusable="false" aria-hidden="true">
 		{#if meta.glyph === 'check'}
@@ -64,6 +66,7 @@
 		{/if}
 	</svg>
 </span>
+{/if}
 
 <style>
 	.avatar__presence {
