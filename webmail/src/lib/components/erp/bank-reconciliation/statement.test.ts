@@ -228,6 +228,35 @@ describe('statement parser', () => {
 		}
 	);
 
+	it('checks single-transaction CAMT servicer references even when entry IDs take precedence', () => {
+		const first = entry.replace('<NtryDtls>', '<NtryDtls><Btch><NbOfTxs>1</NbOfTxs></Btch>')
+			.replace('<Refs>', '<Refs><AcctSvcrRef>B1</AcctSvcrRef>');
+		const second = entry.replace('T1', 'T2');
+		for (const repeated of [
+			second.replace('<Refs>', '<Refs><AcctSvcrRef> B1 </AcctSvcrRef>'),
+			second.replace('</BookgDt>', '</BookgDt><AcctSvcrRef>B1</AcctSvcrRef>')
+		]) {
+			expect(parseStatement('CAMT', camt.replace(entry, first + repeated)))
+				.toStrictEqual({ ok: false, error: 'duplicate', row: 2 });
+		}
+		const mirrored = first.replace('</BookgDt>', '</BookgDt><AcctSvcrRef>B1</AcctSvcrRef>');
+		expect(parseStatement('CAMT', camt.replace(entry, mirrored + second)))
+			.toMatchObject({ ok: true, lines: [{ id: 'T1' }, { id: 'T2' }] });
+	});
+
+	it.each([
+		'<Btch><NbOfTxs>2</NbOfTxs></Btch>',
+		'<Btch><NbOfTxs>1</NbOfTxs></Btch></NtryDtls><NtryDtls>'
+	])('does not attribute a CAMT batch to its only itemized transaction %#', batch => {
+		const input = camt.replace('<NtryDtls>', '<NtryDtls>' + batch)
+			.replace('<Refs>', '<Refs><AcctSvcrRef>B1</AcctSvcrRef>');
+		expect(parseStatement('CAMT', input)).toMatchObject({
+			ok: true, lines: [{ id: 'T1', amountMinor: -1230n, reference: '', description: '' }]
+		});
+		expect(parseStatement('CAMT', input.replace('<NtryRef>T1</NtryRef>', '')))
+			.toStrictEqual({ ok: false, error: 'structure', row: 1 });
+	});
+
 	it('accepts a single alternative CAMT account identifier', () => {
 		const input = camt.replace('<IBAN>A1</IBAN>', '<Othr><Id>A2</Id></Othr>');
 		expect(parseStatement('CAMT', input)).toMatchObject({ ok: true, accountId: 'A2' });
