@@ -94,8 +94,8 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	const entries: [number, unknown][] = [];
 	for (const key of keys) {
 		const index = Number(key);
-		if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== key) continue;
-		if (!hasDataSlot(bindings, index)) return { state: 'unavailable' };
+		if (!Number.isInteger(index) || index < 0 || String(index) !== key) continue;
+		if (index >= length || !hasDataSlot(bindings, index)) return { state: 'unavailable' };
 		entries.push([index, bindings[index]]);
 	}
 	for (const [, binding] of entries) {
