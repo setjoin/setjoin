@@ -82,6 +82,35 @@ describe('ResolveDialog', () => {
 		expect(resolveBranch).toHaveBeenCalledWith(3, 'discard', undefined);
 	});
 
+	it.each(['Close without merging', 'Keep both as separate files'])('locks the pending confirmation for %s until failure', async (action) => {
+		const pending = Promise.withResolvers<void>();
+		resolveBranch.mockReturnValueOnce(pending.promise);
+		const { rerender } = render(ResolveDialog, { open: true, branch: branch(), nodeId: 5, fileName: 'Report.xlsx', onClose: vi.fn() });
+		await fireEvent.click(screen.getByRole('button', { name: action }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		expect(resolveBranch).toHaveBeenCalledOnce();
+		await rerender({ branch: branch() });
+		expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+		if (action === 'Keep both as separate files') expect(screen.getByRole('textbox')).toBeDisabled();
+
+		pending.reject(new Error('offline'));
+		await screen.findByRole('alert');
+		expect(screen.getByRole('button', { name: 'Confirm' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+		if (action === 'Keep both as separate files') expect(screen.getByRole('textbox')).toBeEnabled();
+	});
+
+	it('requires a fresh discard confirmation when the branch head changes', async () => {
+		const { rerender } = render(ResolveDialog, { open: true, branch: branch(), nodeId: 5, fileName: 'Report.xlsx', onClose: vi.fn() });
+		await fireEvent.click(screen.getByRole('button', { name: 'Close without merging' }));
+		expect(screen.getByRole('button', { name: 'Confirm' })).toBeEnabled();
+		await rerender({ branch: branch({ headVersionId: 22 }) });
+		expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Close without merging' })).toBeEnabled();
+		expect(resolveBranch).not.toHaveBeenCalled();
+	});
+
 	it('BZ150 re-fetches branches and re-renders without the ff option', async () => {
 		resolveBranch.mockRejectedValue(new DriveError({ status: 409, code: 'BZ150', detail: 'branch is no longer open' }));
 		listBranches.mockResolvedValue([branch({ ffEligible: false })]);

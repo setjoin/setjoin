@@ -41,10 +41,12 @@
 	let showDiscardConfirm = $state(false);
 	let keepBothName = $state('');
 
+	let prevKey: string | undefined;
 	$effect(() => {
-		open;
-		nodeId;
-		branch.id;
+		const key = JSON.stringify([open, nodeId, branch.id, branch.status, branch.headVersionId, branch.ffEligible]);
+		if (prevKey === key) return;
+		prevKey = key;
+		generation++;
 		refetched = null;
 		stale = false;
 		error = '';
@@ -52,8 +54,8 @@
 		showKeepBoth = false;
 		showDiscardConfirm = false;
 		keepBothName = '';
-		return () => { generation++; };
 	});
+	$effect(() => () => { generation++; });
 
 	function defaultKeepBothName(): string {
 		const dot = fileName.lastIndexOf('.');
@@ -111,12 +113,12 @@
 
 		{#if actionable && showKeepBoth}
 			<div class="rd__keep-both">
-				<Input label={t('drive.resolve.keepBothName')} bind:value={keepBothName} />
+				<Input label={t('drive.resolve.keepBothName')} bind:value={keepBothName} disabled={submitting} />
 				<div class="rd__row">
 					<Button variant="primary" size="sm" disabled={submitting || !keepBothName.trim()} onclick={() => resolve('keep_both', keepBothName.trim())}>
 						{t('common.confirm')}
 					</Button>
-					<Button variant="ghost" size="sm" onclick={() => (showKeepBoth = false)}>{t('common.cancel')}</Button>
+					<Button variant="ghost" size="sm" disabled={submitting} onclick={() => (showKeepBoth = false)}>{t('common.cancel')}</Button>
 				</div>
 			</div>
 		{:else if actionable && showDiscardConfirm}
@@ -124,7 +126,7 @@
 				<p>{t('drive.resolve.discardConfirm')}</p>
 				<div class="rd__row">
 					<Button variant="danger" size="sm" disabled={submitting} onclick={() => resolve('discard')}>{t('common.confirm')}</Button>
-					<Button variant="ghost" size="sm" onclick={() => (showDiscardConfirm = false)}>{t('common.cancel')}</Button>
+					<Button variant="ghost" size="sm" disabled={submitting} onclick={() => (showDiscardConfirm = false)}>{t('common.cancel')}</Button>
 				</div>
 			</div>
 		{:else if actionable}
