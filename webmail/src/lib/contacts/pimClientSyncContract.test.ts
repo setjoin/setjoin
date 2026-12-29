@@ -56,6 +56,15 @@ describe('personal DAV scope and cursors', () => {
 			.toEqual(refusal);
 	});
 
+	it('never discards a queued edit of another kind on remote deletion', () => {
+		for (const fields of [contact, event]) {
+			const [local, current] = pair(fields);
+			const pending = fields.kind === 'contact' ? event : contact;
+			expect(planPimClientSync({ ...local, pending }, { ...current, resource: 'deleted' }))
+				.toEqual({ action: 'refuse', reason: 'scope' });
+		}
+	});
+
 	it('blocks reads, edits, deletes and incoming tombstones without the accepted base token', () => {
 		const [local, current] = pair();
 		const refusal = { action: 'refuse', reason: 'stale-token' };
@@ -199,6 +208,13 @@ describe('personal fields', () => {
 			expect(planPimClientSync({ ...local, pending: { ...event, recurrence } }, current))
 				.toEqual({ action: 'refuse', reason: 'recurrence' });
 		}
+	});
+
+	it('rejects an array that coerces to a supported frequency', () => {
+		const [local, current] = pair(event);
+		const recurrence = { ...event.recurrence, freq: ['WEEKLY'] } as unknown as typeof event.recurrence;
+		expect(planPimClientSync({ ...local, pending: { ...event, recurrence } }, current))
+			.toEqual({ action: 'refuse', reason: 'recurrence' });
 	});
 
 	it('distinguishes cleared and out-of-range reminders', () => {

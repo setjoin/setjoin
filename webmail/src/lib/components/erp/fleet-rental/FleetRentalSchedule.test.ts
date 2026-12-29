@@ -158,6 +158,25 @@ describe('FleetRentalSchedule', () => {
 		}
 	);
 
+	it('clears previews and drafts when a conflicting refresh makes the schedule unavailable', async () => {
+		const onPreview = vi.fn();
+		const view = render(FleetRentalSchedule, { ...props, onPreview });
+		await fill();
+		await submit();
+		expect(screen.getByText('(Preview)')).toBeInTheDocument();
+		await fill('2028-03-01T02:00', '2028-03-01T03:00');
+
+		await view.rerender({
+			snapshot: { ...snapshot, bookings: [maintenance, { ...maintenance, kind: 'rental' }] }
+		});
+		expect(view.container.textContent).toBe('This schedule is unavailable.');
+		expect(screen.queryByRole('region')).not.toBeInTheDocument();
+		await view.rerender({ snapshot });
+		expectReset();
+		expect(screen.getByRole('listitem')).toHaveTextContent('Maintenance');
+		expect(onPreview).toHaveBeenCalledTimes(1);
+	});
+
 	it('clears drafts on capability loss and renders only an opaque revocation message', async () => {
 		const view = render(FleetRentalSchedule, { ...props });
 		await fill();

@@ -130,6 +130,7 @@ impl HlsSegmentAclGuard {
         if current.policy.binding.scope != self.scope
             || playback.tenant_id != self.scope.tenant_id
             || fence.recording != self.scope.recording
+            || current.playlist.recording() != self.scope.recording
             || fence.authority.actor != self.scope.viewer
             || fence.authority.scope != self.authority.scope
             || playback.participant.actor != self.scope.viewer
@@ -392,6 +393,30 @@ mod tests {
         assert!(guard.admit(FIRST, -1, |_| None, no_read).is_err());
         assert!(guard
             .admit(FIRST, 2, |_| Some(snapshot(&list, &[])), no_read)
+            .is_ok());
+    }
+
+    #[test]
+    fn playlist_must_match_the_recording_even_on_a_cache_hit() {
+        let list = playlist();
+        let other = ManifestFence {
+            recording: RecordingId::new(99).unwrap(),
+            ..fence()
+        };
+        let segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
+        let foreign = build_segment_manifest(other.recording, other.authority, &segments, |_| {
+            Some(other)
+        })
+        .unwrap();
+        let mut guard = guard();
+        warm(&mut guard, &list);
+        for name in [FIRST, SECOND] {
+            assert!(guard
+                .admit(name, 2, |_| Some(snapshot(&foreign, &[])), no_read)
+                .is_err());
+        }
+        assert!(guard
+            .admit(FIRST, 3, |_| Some(snapshot(&list, &[])), no_read)
             .is_ok());
     }
 

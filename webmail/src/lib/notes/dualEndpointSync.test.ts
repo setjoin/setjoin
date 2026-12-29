@@ -119,6 +119,36 @@ describe('synthetic Classic and Setjoin notes', () => {
 		)).toMatchObject({ state: 'empty', outcomes: ['invalid-vector', 'invalid-operation', 'invalid-operation'] });
 	});
 
+	it('rejects malformed imports before consuming a revision or acknowledging a replay', () => {
+		const journal: NoteEvent[] = JSON.parse(JSON.stringify([
+			{ ...imported, body: null }, imported, { ...remote, origin: 'other' },
+			{ ...remote, kind: 'replace' }, { ...remote, body: { text: 'Invalid' } },
+			{ ...remote, vector: null }, { ...remote, source: null }, null,
+			{ ...deleted, body: 'Unexpected' }
+		]));
+		expect(review(...journal)).toStrictEqual({
+			state: 'present', versions: [imported], protocol: 'import-only', lastImported: imported.vector,
+			outcomes: [
+				'invalid-operation', 'accepted', 'invalid-operation', 'invalid-operation',
+				'invalid-operation', 'invalid-vector', 'wrong-source', 'invalid-operation', 'invalid-operation'
+			]
+		});
+		const result = review(...journal, deleted, journal[journal.length - 1], deleted);
+		expect(result.outcomes.slice(-3)).toEqual(['accepted', 'invalid-operation', 'duplicate']);
+		expect(result.versions).toStrictEqual([deleted]);
+		expect(result.lastImported).toStrictEqual(deleted.vector);
+	});
+
+	it('rejects malformed grants and unknown surfaces even when the grant repeats the surface', () => {
+		for (const grants of [null, [null], {}]) {
+			expect(reconcileNote(source, grants as unknown as NoteSource[], [imported]))
+				.toStrictEqual({ state: 'revoked' });
+		}
+		const unknown: NoteSource = JSON.parse(JSON.stringify({ ...source, surface: 'other' }));
+		expect(reconcileNote(unknown, [unknown], [{ ...imported, source: unknown }]))
+			.toStrictEqual({ state: 'revoked' });
+	});
+
 	it('reports only the last imported range through outage, reconnect and explicit redelivery', () => {
 		const offline: NoteEvent[] = [imported, { kind: 'unreachable' }, local, deleted];
 		expect(review(...offline)).toMatchObject({

@@ -181,7 +181,9 @@ fn strip_html_and_decode(raw: &str) -> String {
         }
 
         if bytes[i] == b'&' {
-            if let Some(semi_rel) = raw[i + 1..len.min(i + 16)].find(';') {
+            // The lookahead may end inside a UTF-8 character. Only slice text at ASCII delimiters.
+            let lookahead = &bytes[i + 1..len.min(i + 16)];
+            if let Some(semi_rel) = lookahead.iter().position(|&b| b == b';') {
                 let entity = &raw[i + 1..i + 1 + semi_rel];
                 if let Some(ch) = decode_entity(entity) {
                     out.push(ch);
@@ -519,6 +521,16 @@ mod tests {
         let out = sanitize_plain_text(mixed);
         assert!(out.contains("x < 5 and y > 2"));
         assert!(!out.contains("steal()"));
+    }
+
+    #[test]
+    fn entity_lookahead_preserves_multibyte_text_across_the_byte_limit() {
+        for (raw, expected) in [
+            ("&amp;1234567890界", "&1234567890界"),
+            ("&12345678901234🚀", "&12345678901234🚀"),
+        ] {
+            assert_eq!(sanitize_plain_text(raw), expected);
+        }
     }
 
     #[test]

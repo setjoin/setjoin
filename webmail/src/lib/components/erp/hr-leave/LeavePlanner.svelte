@@ -1,17 +1,24 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Input, Select } from '$lib/components/ui';
 	import type { localize } from './copy';
-	import { hasBalance, reportingLine, validateLeave, type Directory, type LeavePreview } from './hrLeave';
+	import {
+		hasBalance, reportingLine, summarizeDirectory, validateLeave,
+		type Directory, type DirectorySnapshot, type LeavePreview,
+	} from './hrLeave';
 
 	interface Props {
 		directory: Directory;
+		snapshot: DirectorySnapshot | null;
 		copy: ReturnType<typeof localize>;
 		onpreview?: (entry: LeavePreview) => void;
 	}
 
-	let { directory, copy, onpreview }: Props = $props();
+	let { directory, snapshot, copy, onpreview }: Props = $props();
+	// The parent keys this planner by scope. A pending click belongs to the original scope.
+	const draftScope = untrack(() => snapshot?.scopeKey);
 	const statusId = $props.id();
 	let employeeId = $state('');
 	let first = $state('');
@@ -53,9 +60,11 @@
 	});
 
 	function preview() {
-		if (!result?.ok || !onpreview) return;
-		const entry = result.preview;
-		onpreview({ ...entry });
+		if (!onpreview || !snapshot || snapshot.scopeKey !== draftScope) return;
+		const selected = summarizeDirectory(snapshot.employees)?.byId.get(employeeId);
+		if (!selected || !result?.ok) return;
+		const current = validateLeave(selected, first, last);
+		if (current.ok) onpreview(current.preview);
 	}
 </script>
 

@@ -1051,57 +1051,15 @@ fn export_layout_with_markup(
 
 /// Strictly validate and ASCII-normalize a hyperlink URI.
 ///
-/// Only `http://`, `https://`, and `mailto:` (ASCII case-insensitive) are
-/// permitted. Control characters and spaces are rejected; non-ASCII UTF-8 bytes
-/// are percent-encoded so the emitted PDF `/URI (...)` string is strictly safe
-/// printable ASCII.
+/// Apply the same target checks as Word hyperlinks before percent-encoding
+/// non-ASCII UTF-8 bytes for the PDF URI string.
 pub fn validate_hyperlink_uri(uri: &str) -> Result<String, PdfExportError> {
-    if uri.is_empty() {
-        return Err(PdfExportError::UnsafeHyperlinkUri {
-            uri: uri.to_string(),
-            detail: "URI must not be empty".to_string(),
-        });
-    }
-    for byte in uri.bytes() {
-        if byte < 0x20 || byte == 0x7F || byte == b' ' {
-            return Err(PdfExportError::UnsafeHyperlinkUri {
-                uri: uri.to_string(),
-                detail: format!("URI contains forbidden byte 0x{byte:02X}"),
-            });
+    crate::hyperlink_scheme_guard::validate_hyperlink_target(uri).map_err(|error| {
+        PdfExportError::UnsafeHyperlinkUri {
+            uri: uri.to_owned(),
+            detail: error.to_string(),
         }
-    }
-    let lower = uri.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() {
-            return Err(PdfExportError::UnsafeHyperlinkUri {
-                uri: uri.to_string(),
-                detail: "HTTP(S) URI must include a non-empty host".to_string(),
-            });
-        }
-    } else if let Some(rest) = lower.strip_prefix("mailto:") {
-        let addr = rest.split('?').next().unwrap_or("");
-        let mut parts = addr.split('@');
-        let local = parts.next().unwrap_or("");
-        let domain = parts.next().unwrap_or("");
-        if local.is_empty() || domain.is_empty() || parts.next().is_some() || domain.contains('/') {
-            return Err(PdfExportError::UnsafeHyperlinkUri {
-                uri: uri.to_string(),
-                detail: "mailto URI must contain a valid address".to_string(),
-            });
-        }
-    } else {
-        let scheme = uri.split(':').next().unwrap_or(uri);
-        return Err(PdfExportError::UnsafeHyperlinkUri {
-            uri: uri.to_string(),
-            detail: format!(
-                "disallowed URI scheme {scheme:?}; only http, https and mailto are allowed"
-            ),
-        });
-    }
+    })?;
     Ok(percent_encode_non_ascii(uri))
 }
 
@@ -1633,6 +1591,7 @@ fn detect_safe_uris(text: &str) -> Vec<(usize, usize, String)> {
                 let mut end = i + plen;
                 let mut trimmed_end = end;
                 let mut open_parens = 0usize;
+                let mut host_literal = bytes.get(end) == Some(&b'[');
                 while end < bytes.len() {
                     let ch = text[end..].chars().next().unwrap_or(' ');
                     if ch.is_whitespace()
@@ -1671,6 +1630,7 @@ fn detect_safe_uris(text: &str) -> Vec<(usize, usize, String)> {
                     match ch {
                         '(' => open_parens += 1,
                         ')' if open_parens > 0 => open_parens -= 1,
+                        ']' if host_literal => host_literal = false,
                         '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' => continue,
                         _ => {}
                     }
@@ -2905,6 +2865,29 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_and_detected_links_reject_invalid_authorities_and_mail_headers() {
+        for target in [
+            "https://:443/path",
+            "https://example.org@other.example.org/",
+            "mailto:a@example.org?subject=Hi%0d%0ABcc:b@example.org",
+            "mailto:a@example.org?bcc=b@example.org",
+        ] {
+            assert!(matches!(
+                validate_hyperlink_uri(target),
+                Err(PdfExportError::UnsafeHyperlinkUri { uri, .. }) if uri == target
+            ));
+            let paragraph = LayoutParagraph::text(target);
+            assert!(collect_paragraph_links(&paragraph, true, &[]).is_empty());
+        }
+        let paragraph =
+            LayoutParagraph::text("[https://[2001:db8::1]] mailto:a@example.org?subject=Day%20two");
+        let links = collect_paragraph_links(&paragraph, true, &[]);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].uri, "https://[2001:db8::1]");
+        assert_eq!(links[1].uri, "mailto:a@example.org?subject=Day%20two");
     }
 
     #[test]

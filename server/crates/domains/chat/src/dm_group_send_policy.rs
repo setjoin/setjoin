@@ -95,6 +95,7 @@ pub enum Denial {
     TooManyMentions,
     InvalidMention,
     TooManyAttachments,
+    InvalidAttachment,
     ClientIdConflict,
     AtCapacity,
 }
@@ -136,6 +137,10 @@ impl Message<'_> {
             digest.update(id.to_be_bytes());
         }
         for attachment in self.attachments {
+            // A missing digest cannot identify a resolved attachment for retries.
+            if *attachment == [0; 32] {
+                return Err(Denial::InvalidAttachment);
+            }
             digest.update(attachment);
         }
         Ok(digest.finalize().into())

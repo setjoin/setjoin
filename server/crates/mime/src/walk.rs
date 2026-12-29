@@ -3,7 +3,8 @@ use super::bytes::find;
 use super::media::parse_media_type;
 use super::multipart_boundary_cap_guard::validate_boundary;
 use super::{
-    checked_fields, content_id, first_field, header_split, is_multipart, strip_eol, MimeLimits,
+    checked_fields, content_id, entity_content_type, header_split, is_multipart, strip_eol,
+    MimeLimits,
 };
 use std::collections::HashSet;
 
@@ -23,9 +24,8 @@ struct Walk {
 impl Walk {
     fn register(&mut self, id: Option<&[u8]>) -> Res<()> {
         if let Some(id) = id {
-            // Match the inline renderer's ASCII folding. Count the brackets too.
-            let max = crate::inline_cid_ref_cap_guard::Policy::MAX.max_id_bytes + 2;
-            if id.is_empty() || id.len() > max || !self.ids.insert(id.to_ascii_lowercase()) {
+            // Match the inline renderer's ASCII folding.
+            if !self.ids.insert(id.to_ascii_lowercase()) {
                 return Err(WalkError);
             }
         }
@@ -232,19 +232,31 @@ pub(super) fn rewrite_with_id(
             return;
         };
         if let Some(replacement) = leaf(headers, bytes) {
+            let start = bytes.as_ptr() as usize - body.as_ptr() as usize;
+            // An empty leaf can share its header separator's newline with
+            // the next delimiter. Inserting content needs a separate newline.
+            let framing = if bytes.is_empty()
+                && !replacement.is_empty()
+                && body[start..].starts_with(b"--")
+            {
+                let prefix = &body[..start];
+                &prefix[strip_eol(prefix).len()..]
+            } else {
+                &[]
+            };
             replacement_bytes = total
                 .checked_add(replacement.len())
+                .and_then(|n| n.checked_add(framing.len()))
                 .filter(|&n| n <= MimeLimits::MAX.max_wire_bytes);
             if replacement_bytes.is_none() {
                 return;
             }
-            let start = bytes.as_ptr() as usize - body.as_ptr() as usize;
-            replacements.push((start, start + bytes.len(), replacement));
+            replacements.push((start, start + bytes.len(), replacement, framing));
         }
     })?;
     let retained = replacements
         .iter()
-        .try_fold(body.len(), |len, (start, end, _)| {
+        .try_fold(body.len(), |len, (start, end, _, _)| {
             len.checked_sub(end - start)
         })
         .ok_or(WalkError)?;
@@ -255,12 +267,13 @@ pub(super) fn rewrite_with_id(
     let mut output = Vec::new();
     output.try_reserve_exact(size).map_err(|_| WalkError)?;
     let mut previous = 0;
-    for (start, end, replacement) in replacements {
+    for (start, end, replacement, framing) in replacements {
         if start < previous || end > body.len() {
             return Err(WalkError);
         }
         output.extend_from_slice(&body[previous..start]);
         output.extend(replacement);
+        output.extend_from_slice(framing);
         previous = end;
     }
     output.extend_from_slice(&body[previous..]);
@@ -282,7 +295,7 @@ fn walk(
         let (headers, part_body) = (&seg[..end], &seg[end + sep..]);
         let fields = checked_fields(headers).map_err(|_| WalkError)?;
         state.register(content_id(&fields).map_err(|_| WalkError)?)?;
-        let content = first_field(&fields, "Content-Type");
+        let content = entity_content_type(&fields).map_err(|_| WalkError)?;
         if is_multipart(content) {
             let inner = boundary_strict(content)?;
             walk(&inner, part_body, leaf, depth + 1, state)?;

@@ -83,6 +83,19 @@ impl Parser {
             .take_while(|c| c.is_ascii_alphabetic())
             .collect()
     }
+    fn delimiter(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '(' | ')' | '"')
+    }
+    fn operator(&self) -> Option<&'static str> {
+        let word = self.word();
+        let next = self.input.get(self.pos + word.len());
+        if next.is_some_and(|&c| !Self::delimiter(c)) {
+            return None;
+        }
+        ["AND", "OR", "NOT"]
+            .into_iter()
+            .find(|op| word.eq_ignore_ascii_case(op))
+    }
     fn consume(&mut self, word: &str) {
         self.space();
         self.pos += word.len();
@@ -104,25 +117,24 @@ impl Parser {
             if self.pos == self.input.len() || self.peek() == ')' {
                 break;
             }
-            let word = self.word();
-            let explicit_op = match word.to_ascii_uppercase().as_str() {
-                "AND" => {
+            let explicit_op = match self.operator() {
+                Some("AND") => {
                     if or {
                         return Err(
                             "cannot mix AND and OR at the same level; use parentheses".into()
                         );
                     }
-                    self.consume(&word);
+                    self.consume("AND");
                     Some("AND")
                 }
-                "OR" => {
+                Some("OR") => {
                     if !or && terms.len() > 1 {
                         return Err(
                             "cannot mix AND and OR at the same level; use parentheses".into()
                         );
                     }
                     or = true;
-                    self.consume(&word);
+                    self.consume("OR");
                     Some("OR")
                 }
                 _ => {
@@ -159,10 +171,9 @@ impl Parser {
             from: None,
             to: None,
         };
-        let word = self.word();
-        if word.eq_ignore_ascii_case("NOT") {
+        if self.operator() == Some("NOT") {
             term.negate = true;
-            self.consume(&word);
+            self.consume("NOT");
             self.space();
             if self.pos == self.input.len() || self.peek() == ')' {
                 return Err("expected term after NOT".into());
@@ -196,12 +207,11 @@ impl Parser {
             term.text = if self.peek() == '"' {
                 self.quoted()?
             } else {
-                let value = self.bare();
-                if value.is_empty() {
-                    return Err(format!("expected value for {}", term.field));
-                }
-                value
+                self.bare()
             };
+            if term.text.trim().is_empty() {
+                return Err(format!("expected value for {}", term.field));
+            }
             if term.field == "date" {
                 (term.from, term.to) = date_range(&term.text);
             }
@@ -234,35 +244,13 @@ impl Parser {
     }
     fn bare(&mut self) -> String {
         self.space();
+        // Only whole tokens are operators. A suffix such as the "or" in
+        // "director" must never change an implicit conjunction to OR.
+        if self.operator().is_some() {
+            return String::new();
+        }
         let start = self.pos;
-        while self.pos < self.input.len() {
-            let c = self.peek();
-            if c.is_whitespace() || matches!(c, '(' | ')' | '"') {
-                break;
-            }
-            let remaining = &self.input[self.pos..];
-            let prefix = remaining
-                .iter()
-                .take(4)
-                .map(char::to_ascii_uppercase)
-                .collect::<String>();
-            let exact = remaining.iter().collect::<String>();
-            if prefix.starts_with("AND ")
-                || exact == "AND"
-                || prefix.starts_with("OR ")
-                || exact == "OR"
-                || prefix.starts_with("NOT ")
-                || exact == "NOT"
-            {
-                let after = self.pos + 3;
-                if after >= self.input.len()
-                    || self.pos + 2 >= self.input.len()
-                    || self.input[after - 1].is_whitespace()
-                    || matches!(self.input[after - 1], '(' | ')')
-                {
-                    break;
-                }
-            }
+        while self.pos < self.input.len() && !Self::delimiter(self.peek()) {
             self.pos += 1;
         }
         self.input[start..self.pos].iter().collect()
@@ -399,6 +387,43 @@ mod tests {
         assert_eq!(
             parse("subject:\"unclosed").unwrap_err(),
             "unterminated quoted string"
+        );
+    }
+
+    #[test]
+    fn operator_fragments_preserve_literal_values_and_conjunctions() {
+        let p = parse("mailbox:director subject:budget").unwrap();
+        assert_eq!(p.values, ["director", "budget"]);
+        assert_eq!(
+            p.sql,
+            "(mb.email ILIKE '%' || ($1::text[])[1] || '%' AND m.subject_tsv @@ plainto_tsquery('simple',($1::text[])[2]))"
+        );
+        for literal in ["OR2", "not-for-sale", "AND9", "vendor", "CANNOT", "BRAND"] {
+            let p = parse(&format!("subject:budget {literal}")).unwrap();
+            let quoted = parse(&format!("subject:budget AND \"{literal}\"")).unwrap();
+            assert_eq!(p.values, ["budget", literal]);
+            assert_eq!(p.sql, quoted.sql);
+        }
+    }
+
+    #[test]
+    fn missing_field_values_cannot_drop_a_filter() {
+        for (query, field) in [
+            (r#"subject:budget AND date:"""#, "date"),
+            (r#"mailbox:"   ""#, "mailbox"),
+            ("from: and subject:budget", "from"),
+            ("(subject:OR)", "subject"),
+        ] {
+            assert_eq!(
+                parse(query).unwrap_err(),
+                format!("expected value for {field}")
+            );
+        }
+        let p = parse(r#"from:"or" oR NOT(mailbox:finance)"#).unwrap();
+        assert_eq!(p.values, ["or", "finance"]);
+        assert_eq!(
+            p.sql,
+            "(m.from_addr ILIKE '%' || ($1::text[])[1] || '%' OR NOT (mb.email ILIKE '%' || ($1::text[])[2] || '%'))"
         );
     }
 

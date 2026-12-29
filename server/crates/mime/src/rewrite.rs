@@ -1,8 +1,8 @@
 //! Preserve the author's headers and all framing, replacing only selected
 //! decoded text leaves. Failure returns no partially rewritten message.
 use crate::{
-    content_id, first_field, header_lines, header_split, header_value, parse_media_type,
-    unfold_headers, walk::rewrite_with_id, MimeLimits, TransferEncoding, TransferError,
+    checked_fields, content_id, entity_content_type, header_split, header_value, parse_media_type,
+    walk::rewrite_with_id, MimeLimits, TransferEncoding, TransferError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,28 +32,6 @@ impl std::fmt::Display for RewriteError {
 }
 impl std::error::Error for RewriteError {}
 
-fn validate(headers: &[u8]) -> Result<(), RewriteError> {
-    if headers.is_empty() {
-        return Err(RewriteError::Headers);
-    }
-    for (number, line) in header_lines(headers).enumerate() {
-        if line.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127) {
-            return Err(RewriteError::Headers);
-        }
-        if number > 0 && matches!(line.first(), Some(b' ' | b'\t')) {
-            continue;
-        }
-        let end = line
-            .iter()
-            .position(|b| *b == b':')
-            .ok_or(RewriteError::Headers)?;
-        if end == 0 || !line[..end].iter().all(u8::is_ascii_graphic) {
-            return Err(RewriteError::Headers);
-        }
-    }
-    Ok(())
-}
-
 fn media(header: &[u8]) -> Result<Vec<u8>, RewriteError> {
     if header.is_empty() {
         return Ok(b"text/plain".to_vec());
@@ -74,11 +52,13 @@ pub fn rewrite_text_parts(
     }
     let (end, sep) = header_split(raw).ok_or(RewriteError::Headers)?;
     let headers = &raw[..end];
-    validate(headers)?;
+    if headers.is_empty() {
+        return Err(RewriteError::Headers);
+    }
     let body = &raw[end + sep..];
-    let fields = unfold_headers(headers);
+    let fields = checked_fields(headers).map_err(|_| RewriteError::Headers)?;
     let id = content_id(&fields).map_err(|_| RewriteError::Headers)?;
-    let content = first_field(&fields, "Content-Type");
+    let content = entity_content_type(&fields).map_err(|_| RewriteError::Headers)?;
     let kind = media(content)?;
     let mut leaf =
         |headers: &[u8], body: &[u8], kind: &[u8]| -> Result<Option<Vec<u8>>, RewriteError> {

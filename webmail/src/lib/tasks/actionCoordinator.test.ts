@@ -98,6 +98,86 @@ describe('TasksActionCoordinator', () => {
 		expect(coordinator.isTaskBusy(personal, 'a')).toBe(false);
 	});
 
+	it('keeps a deferred reorder and refresh on the list captured before lookup', async () => {
+		const adapter = makeAdapter();
+		const coordinator = new TasksActionCoordinator(adapter);
+		const target = { kind: 'list' as const, listId: 'list-a' };
+		const lookup = deferred<Partial<Task>>();
+		const pending = coordinator.update(target, 'a', () => lookup.promise, 'reorder');
+		target.listId = 'list-b';
+		lookup.resolve({ sortOrder: 7 });
+		expect((await pending).target).toEqual(shared);
+		expect(adapter.update).toHaveBeenCalledOnce();
+		expect(adapter.update).toHaveBeenCalledWith(shared, 'a', { sortOrder: 7 });
+		expect(adapter.refresh).toHaveBeenCalledOnce();
+		expect(adapter.refresh).toHaveBeenCalledWith(shared);
+	});
+
+	it('rejects retired callers before lookup, dispatch or joining a live action', async () => {
+		const adapter = makeAdapter();
+		const coordinator = new TasksActionCoordinator(adapter);
+		const retired = () => false;
+		const task = { id: 'a', title: 'Original' } as Task;
+		const recipe = coordinator.restoreRecipe(shared, task);
+		const lookup = vi.fn(() => Promise.resolve({ sortOrder: 7 }));
+		const aborted = { name: 'AbortError' };
+		await expect(coordinator.create(personal, task, retired)).rejects.toMatchObject(aborted);
+		await expect(coordinator.update(shared, 'a', { status: 'completed' }, 'move', retired)).rejects.toMatchObject(aborted);
+		await expect(coordinator.update(personal, 'a', lookup, 'reorder', retired)).rejects.toMatchObject(aborted);
+		await expect(coordinator.remove(shared, task, retired)).rejects.toMatchObject(aborted);
+		await expect(coordinator.restoreCopy(recipe, retired)).rejects.toMatchObject(aborted);
+		expect(lookup).not.toHaveBeenCalled();
+		expect(adapter.create).not.toHaveBeenCalled();
+		expect(adapter.update).not.toHaveBeenCalled();
+		expect(adapter.remove).not.toHaveBeenCalled();
+		expect(adapter.refresh).not.toHaveBeenCalled();
+
+		const live = coordinator.restoreCopy(recipe, () => true);
+		expect(coordinator.restoreCopy(recipe, () => true)).toBe(live);
+		const other = coordinator.restoreRecipe(shared, task);
+		const conflict = coordinator.restoreCopy(other, () => true);
+		await expect(coordinator.restoreCopy(recipe, retired)).rejects.toMatchObject(aborted);
+		await expect(conflict).rejects.toBeInstanceOf(TasksActionConflictError);
+		expect((await live).value).toBe('new-task-id');
+		expect(adapter.create).toHaveBeenCalledOnce();
+	});
+
+	it('never hands a retired deletion receipt to a new session with the same task ID', async () => {
+		const adapter = makeAdapter();
+		const coordinator = new TasksActionCoordinator(adapter);
+		let current = true;
+		const old = coordinator.remove(personal, { id: 'a', title: 'Old' } as Task, () => current);
+		current = false;
+		const task = { id: 'a', title: 'New' } as Task;
+		await expect(coordinator.remove(personal, task, () => true)).rejects.toBeInstanceOf(TasksActionConflictError);
+		await old;
+		expect(adapter.remove).toHaveBeenCalledOnce();
+		expect(adapter.refresh).not.toHaveBeenCalled();
+		expect((await coordinator.remove(personal, task, () => true)).value.fields.title).toBe('New');
+	});
+
+	it('coalesces duplicate completions but rejects a concurrent reopen and releases the failed move', async () => {
+		const adapter = makeAdapter();
+		const coordinator = new TasksActionCoordinator(adapter);
+		const write = deferred<void>();
+		adapter.update.mockReturnValueOnce(write.promise);
+		const complete = () => coordinator.update(shared, 'a', { status: 'completed' }, 'move');
+		const pending = complete();
+		expect(complete()).toBe(pending);
+		const reopen = coordinator.update(shared, 'a', { status: 'needs-action' }, 'move');
+		expect(reopen).not.toBe(pending);
+		await expect(reopen).rejects.toBeInstanceOf(TasksActionConflictError);
+		expect(adapter.update).toHaveBeenCalledOnce();
+		write.reject(new Error('offline'));
+		await expect(pending).rejects.toThrow('offline');
+		expect(coordinator.isActionBusy(shared, 'a', 'move')).toBe(false);
+		expect(coordinator.isTaskBusy(shared, 'a')).toBe(false);
+		expect(adapter.refresh).not.toHaveBeenCalled();
+		await complete();
+		expect(adapter.update).toHaveBeenCalledTimes(2);
+		expect(adapter.refresh).toHaveBeenCalledOnce();
+	});
+
 	it('rejects conflicting mutations of one task while allowing different tasks', async () => {
 		const adapter = makeAdapter();
 		const firstPending = deferred<void>();
@@ -181,6 +261,9 @@ describe('TasksActionCoordinator', () => {
 		const coordinator = new TasksActionCoordinator(adapter);
 		const first = coordinator.create(personal, { title: 'First' });
 		expect(coordinator.create(personal, { title: 'First' })).toBe(first);
+		const different = coordinator.create(personal, { title: 'Second' });
+		expect(different).not.toBe(first);
+		await expect(different).rejects.toBeInstanceOf(TasksActionConflictError);
 		expect(adapter.create).toHaveBeenCalledTimes(1);
 		expect(coordinator.isTaskBusy(personal, 'new')).toBe(true);
 		expect(adapter.refresh).not.toHaveBeenCalled();

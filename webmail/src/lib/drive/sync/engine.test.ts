@@ -231,7 +231,7 @@ async function makeHarness(
 		todayYmd: overrides.todayYmd ?? (() => '2026-07-09'),
 		now: () => clock,
 	});
-	return { engine, http, store, index, advanceClock: (ms: number) => (clock += ms) };
+	return { engine, http, store, index, db, advanceClock: (ms: number) => (clock += ms) };
 }
 
 async function sha256(text: string) {
@@ -868,6 +868,64 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 		expect(await index.getSyncState(1)).toEqual(before);
 	});
 
+	it.each([
+		meta({ spaceId: 2, capabilities: ['download'] }),
+		meta({ nodeId: 0, capabilities: ['download'] }),
+		meta({ capabilities: undefined }),
+	])('rejects an invalid visibility row before purging the previous snapshot %#', async (invalid) => {
+		const { engine, http, index, store } = await seedRevokedFile();
+		const before = await index.getSyncState(1);
+		http.changesBySince.set(ANCHOR, { resync: false, newState: '6', changed: [], hasMore: false });
+		http.visibilityHandler = async (_space, after) => ({
+			epoch: '0', rootCapabilities: [], nodes: after === '0' ? [invalid] : [], nextAfter: '1', hasMore: false,
+		});
+		await expect(engine.reconcileVisibility()).rejects.toThrow('Incomplete visibility snapshot');
+		expect(await index.getSyncState(1)).toEqual(before);
+		expect(await index.nodeIds(1)).toEqual([7]);
+		expect(await index.nodeIds(2)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(1);
+		expect(store.revokeCalls).toEqual([]);
+		expect(store.putLocalCalls).toEqual([]);
+	});
+
+	it('revokes a queued local create before its first feed echo without touching another space', async () => {
+		const { engine, http, index, store, db } = await makeHarness();
+		await index.setCursor(1, '0');
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'fresh.txt' });
+		const nodeId = http.nextCreatedId - 1;
+		expect(await index.getNode(nodeId)).toBeNull();
+		await index.enqueue(2, 'upsert', { nodeId });
+		const other = await index.due(Number.MAX_SAFE_INTEGER, 10, 2);
+		http.accessPage = { cursor: 'new', epoch: '1', invalidations: [], hasMore: false, fullReconcile: true };
+		http.changesBySince.set(ANCHOR, { resync: false, newState: '6', changed: [], hasMore: false });
+		http.changesBySince.set('6', { resync: false, newState: '6', changed: [], hasMore: false });
+
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 1 });
+		expect(store.revokeCalls).toEqual([{ nodeId, forceQuarantine: true }]);
+		expect(store.manifestReads).toEqual([]);
+		expect(await index.getMirror(nodeId)).toBeNull();
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 2)).toEqual(other);
+		expect(await db.query('SELECT space_id, node_id, reason FROM dc_quarantine')).toEqual([
+			{ space_id: 1, node_id: nodeId, reason: 'access-revoked' },
+		]);
+	});
+
+	it('does not dispatch a delete already quarantined with a denied edit in the same batch', async () => {
+		const { engine, http, index, db } = await seedRevokedFile();
+		await index.upsertNode(meta({ nodeId: 7, capabilities: ['delete'] }));
+		await index.enqueue(1, 'delete', { nodeId: 7 });
+		http.accessPage = { cursor: 'acl-old', epoch: '1', invalidations: [], hasMore: false, fullReconcile: false };
+		http.changesBySince.set('5', { resync: false, newState: '5', changed: [], hasMore: false });
+
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 1 });
+		expect(http.trashNodeCalls).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
+		expect(await db.query('SELECT kind FROM dc_quarantine WHERE space_id = 1 ORDER BY id')).toEqual([
+			{ kind: 'upsert' }, { kind: 'delete' },
+		]);
+	});
+
 	it('purges a visible metadata-only file before advancing the ACL cursor', async () => {
 		const { engine, http, index, store } = await seedRevokedFile(() => false);
 		http.accessPage = { cursor: 'new', epoch: '2', invalidations: [], hasMore: false, fullReconcile: true };
@@ -915,7 +973,7 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 	});
 
 	it('does not advance the access cursor when a revoked local file is busy', async () => {
-		const { engine, http, store, index } = await seedRevokedFile();
+		const { engine, http, store, index, db } = await seedRevokedFile();
 		store.revokeOutcome = 'busy';
 		http.accessPage = {
 			cursor: 'acl-new', epoch: '2', hasMore: false, fullReconcile: false,
@@ -930,6 +988,16 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 		});
 		expect(await index.getNode(7)).not.toBeNull();
 		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(1);
+
+		store.revokeOutcome = 'quarantined';
+		expect(await engine.drainPendingRevocations()).toEqual({ resolved: 1, remaining: 0 });
+		expect(await index.listPendingRevocations(1)).toEqual([]);
+		expect(await index.getNode(7)).toBeNull();
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
+		expect(await db.query('SELECT node_id, rel_path, reason FROM dc_quarantine WHERE space_id = 1')).toEqual([
+			{ node_id: 7, rel_path: 'private.txt', reason: 'access-revoked' },
+		]);
+		expect(await engine.drainPendingRevocations()).toEqual({ resolved: 0, remaining: 0 });
 	});
 
 	it('purges the whole local space when both content and visibility return 404 after terminal revocation', async () => {
@@ -1008,6 +1076,38 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 });
 
 describe('SyncEngine — remote update applies via putLocal', () => {
+	it('rejects a mixed-space delta before applying even the first valid head', async () => {
+		const { engine, http, index, store } = await makeHarness();
+		await index.setCursor(1, '10');
+		http.changesBySince.set('10', {
+			resync: false, newState: '12', hasMore: false,
+			changed: [{ nodeId: 1, op: 'update', seq: 11 }, { nodeId: 2, op: 'update', seq: 12 }],
+		});
+		http.nodesMetaMap.set(1, meta());
+		http.nodesMetaMap.set(2, meta({ nodeId: 2, spaceId: 2 }));
+		await expect(engine.syncOnce()).rejects.toThrow('unexpected node metadata');
+		expect(await index.getCursor(1)).toBe('10');
+		expect(await index.nodeIds(1)).toEqual([]);
+		expect(await index.nodeIds(2)).toEqual([]);
+		expect(store.putLocalCalls).toEqual([]);
+	});
+
+	it('keeps a foreign mirror when its id is absent from a delta metadata lookup', async () => {
+		const { engine, http, index, store } = await makeHarness();
+		await index.setCursor(1, '10');
+		await index.upsertMirror({
+			nodeId: 2, spaceId: 2, relPath: 'other.txt', diskSha256: 'base', diskSize: 4,
+			diskMtimeMs: null, baseVersionId: 1, materializedOfVersion: null,
+		});
+		http.changesBySince.set('10', {
+			resync: false, newState: '11', hasMore: false, changed: [{ nodeId: 2, op: 'destroy', seq: 11 }],
+		});
+		await expect(engine.syncOnce()).rejects.toThrow('unexpected mirror space');
+		expect(await index.getCursor(1)).toBe('10');
+		expect(await index.getMirror(2)).toMatchObject({ spaceId: 2 });
+		expect(store.removedNodes).toEqual([]);
+	});
+
 	it('downloads new content and updates the mirror row', async () => {
 		const { engine, http, store, index } = await makeHarness();
 		await index.setCursor(1, '10');
@@ -1330,6 +1430,45 @@ describe('SyncEngine — stale cursor triggers a windowed full resync', () => {
 });
 
 describe('SyncEngine — crash-safe resume', () => {
+	it('preserves a local create without a baseline across 503 backoff and a full reconcile', async () => {
+		const { engine, http, index, store, advanceClock } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'fresh.txt' });
+		const nodeId = http.nextCreatedId - 1;
+		const local = { contentSha256: 'local', size: 5, chunks: [] };
+		store.manifests.set(nodeId, local);
+		const [queued] = await index.due(Number.MAX_SAFE_INTEGER, 10, 1);
+		const put = http.putVersion.bind(http);
+		http.putVersion = async (id, body) => {
+			advanceClock(3_000);
+			return put(id, body);
+		};
+		http.putVersionThrows = new DriveApiError(503, 'about:blank', undefined, '7');
+		await engine.syncOnce();
+		const deferred = { ...queued, attempts: 1, nextAttemptMs: 1_010_000 };
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([deferred]);
+
+		http.putVersion = put;
+		http.putVersionThrows = null;
+		http.treeByParent.set(null, [meta({ nodeId, name: 'fresh.txt', capabilities: ['download', 'modify_content'] })]);
+		http.changesBySince.set(ANCHOR, { resync: false, newState: '2', changed: [], hasMore: false });
+		http.changesBySince.set('2', { resync: false, newState: '2', changed: [], hasMore: false });
+		expect(await engine.reconcileVisibility()).toEqual({ downloaded: 0, issues: 0 });
+		expect(store.putLocalCalls).toEqual([]);
+		expect(store.manifests.get(nodeId)).toEqual(local);
+		expect(await index.getMirror(nodeId)).toMatchObject({ diskSha256: null, baseVersionId: null });
+		advanceClock(6_999);
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0 });
+		expect(http.putVersionCalls).toHaveLength(1);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([deferred]);
+		advanceClock(1);
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 1 });
+		expect(http.putVersionCalls).toHaveLength(2);
+		expect(http.putVersionCalls[1]).toEqual(http.putVersionCalls[0]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
+	});
+
 	it('restores one removed head and keeps its edit through Retry-After', async () => {
 		class MirrorStore extends MemContentStore {
 			override async remove(nodeId: number) {
@@ -1471,6 +1610,66 @@ describe('SyncEngine — crash-safe resume', () => {
 });
 
 describe('SyncEngine — upload rejections', () => {
+	it('stops at an expired session and preserves the batch for renewal', async () => {
+		const { engine, http, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
+		for (const nodeId of [1, 2]) {
+			await index.upsertNode(meta({ nodeId, capabilities: ['delete'] }));
+			await index.enqueue(1, 'delete', { nodeId });
+		}
+		const queued = await index.due(Number.MAX_SAFE_INTEGER, 10, 1);
+		http.trashThrows = new DriveApiError(401, 'about:blank');
+		await expect(engine.syncOnce()).rejects.toBe(http.trashThrows);
+		expect(http.trashNodeCalls).toEqual([1]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual(queued);
+		http.trashThrows = null;
+		await engine.syncOnce();
+		expect(http.trashNodeCalls).toEqual([1, 1, 2]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
+	});
+
+	it('keeps invalid queue targets out of the transport and backs them off without acknowledgement', async () => {
+		const { engine, http, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
+		for (const payload of [null, {}, { nodeId: '7' }, { nodeId: 0 }]) {
+			await index.enqueue(1, 'delete', payload);
+		}
+		const queued = await index.due(1_000_000, 10, 1);
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 4 });
+		expect(http.trashNodeCalls).toEqual([]);
+		expect(await index.due(1_002_000, 10, 1)).toEqual(
+			queued.map((row) => ({ ...row, attempts: 1, nextAttemptMs: 1_002_000 })),
+		);
+	});
+
+	it('isolates pending and rejected operations with the same node id across spaces', async () => {
+		const { engine, http, index, store } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
+		await index.upsertNode(meta({ capabilities: ['modify_content'] }));
+		await index.upsertMirror({
+			nodeId: 1, spaceId: 1, relPath: 'a.txt', diskSha256: 'base', diskSize: 4,
+			diskMtimeMs: null, baseVersionId: 1, materializedOfVersion: null,
+		});
+		await index.enqueue(2, 'upsert', { nodeId: 1 });
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toHaveLength(1);
+		await index.upsertNode(meta({ nodeId: 2, spaceId: 2, capabilities: ['delete'] }));
+		await index.enqueue(1, 'delete', { nodeId: 2 });
+		await index.enqueue(2, 'delete', { nodeId: 2 });
+		const other = await index.due(Number.MAX_SAFE_INTEGER, 10, 2);
+		store.manifests.set(1, { contentSha256: 'edit', size: 4, chunks: [] });
+		http.putVersionThrows = new DriveApiError(403, 'about:blank');
+
+		expect(await engine.syncOnce()).toMatchObject({ uploaded: 0, issues: 2 });
+		expect(http.trashNodeCalls).toEqual([]);
+		expect(store.revokeCalls).toEqual([{ nodeId: 1, forceQuarantine: true }]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 1)).toEqual([]);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10, 2)).toEqual(other);
+	});
+
 	it('keeps the same row across repeated throttles and unconfirmed version responses', async () => {
 		const { engine, http, store, index, advanceClock } = await makeHarness();
 		await index.setCursor(1, '0');
@@ -2042,7 +2241,7 @@ describe('SyncEngine — P4 Task 17: branch-sibling materialization', () => {
 	it('one poisoned sibling cannot wedge whole-space sync: the rest of the batch applies, the cursor advances, and a quarantine marker is recorded', async () => {
 		class JailRejectingStore extends MemContentStore {
 			override async materializeVersion(versionId: number, relPath: string, sha256: string, size: number): Promise<void> {
-				if (sha256 === 'evil-sha') throw new Error('unsafe Drive mirror path (simulated jail rejection)');
+				if (sha256 === 'evil-sha') throw new Error('invalid Drive mirror path (simulated jail rejection)');
 				await super.materializeVersion(versionId, relPath, sha256, size);
 			}
 		}

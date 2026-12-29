@@ -96,6 +96,19 @@ describe('sync/core/validate — fail-closed untrusted frame validation', () => 
 		}
 	});
 
+	it('rejects invalid JSON fields without invoking object coercion in warnings', () => {
+		const invalid = { toString: null };
+		const warn = vi.fn();
+		expect(validateSyncWakeup({ scopeKind: invalid }, warn)).toBeNull();
+		expect(validateSyncWakeup({ scopeKind: 'channel', scopeId: '7', seq: invalid }, warn)).toBeNull();
+		expect(validateScopeRevoked({ scopeKind: invalid }, warn)).toBeNull();
+		expect(validateOfflineWipe({ appKey: invalid }, warn)).toBeNull();
+		expect(warn.mock.calls.map(([reason]) => reason)).toEqual([
+			'sync_wakeup: invalid scopeKind', 'sync_wakeup: invalid seq',
+			'scope_revoked: invalid scopeKind', 'offline.wipe: invalid appKey',
+		]);
+	});
+
 	it('validates ScopeRevoked including optional subtreeAnchorId and rejects malformed frames', () => {
 		const warn = vi.fn();
 		expect(
@@ -115,6 +128,22 @@ describe('sync/core/validate — fail-closed untrusted frame validation', () => 
 		expect(validateScopeRevoked({ scopeKind: 'bogus', scopeId: '5' }, warn)).toBeNull();
 		expect(validateScopeRevoked({ scopeKind: 'space', scopeId: '' }, warn)).toBeNull();
 		expect(warn).toHaveBeenCalledTimes(3);
+	});
+
+	it.each(['mailbox', 'channel'] as const)('cannot keep a revoked %s attached with a Drive anchor', async kind => {
+		const coord = new SyncCoordinator();
+		const scope = { kind, id: '7' };
+		const purge = vi.fn();
+		const delta = vi.fn(async () => ({ kind: 'complete' as const }));
+		coord.register({ scope, consumerId: 'reader', runDeltaStep: delta, purgeScopeCache: purge });
+		const event = { scopeKind: kind, scopeId: scope.id };
+		await coord.handleScopeRevoked({ ...event, subtreeAnchorId: '99' });
+		expect(purge).toHaveBeenCalledExactlyOnceWith(event);
+		expect(coord.getAttachedScopes()).toEqual([]);
+		coord.handleWakeup({ ...event, seq: 1 });
+		await coord.flush();
+		expect(delta).not.toHaveBeenCalled();
+		coord.dispose();
 	});
 
 	it('caps ScopeAttach lists at 512 scopes and rejects oversized/malformed entries fail-closed', () => {

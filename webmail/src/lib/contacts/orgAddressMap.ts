@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 /** The organization supplies both the template and its independent host allowlist. */
 export interface OrgAddressMapConfig {
 	readonly enabled: boolean;
@@ -64,7 +66,7 @@ function approvedProvider(context: MapContext): { template: string; notice: MapN
 
 /** Only whole query values can vary. A template must share exactly one kind of location. */
 function sharedFields(query: string): MapNotice['shares'] | null {
-	const keys = new Set<string>();
+	const keys = new SvelteSet<string>();
 	const slots: string[] = [];
 	for (const pair of query.split('&')) {
 		const match = /^([\w.-]+)=([\w.~-]+|\{address\}|\{lat\}|\{lon\}|\{lat\},\{lon\})$/.exec(pair);

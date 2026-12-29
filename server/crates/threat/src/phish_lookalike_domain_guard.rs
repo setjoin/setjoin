@@ -192,6 +192,11 @@ fn parse_domain(input: &str) -> Result<Domain, Denial> {
             check_label(&decoded)?;
             skeleton.extend(decoded.into_iter().map(fold));
         } else {
+            // RFC 5890 §2.3.1 reserves LDH labels with hyphens in positions
+            // three and four. The A-label branch above handles xn--.
+            if label.get(2..4) == Some("--") {
+                return Err(Denial::InvalidDomain);
+            }
             // Reject compatibility spellings (e.g. fullwidth ASCII) instead
             // of letting them inherit an exact-match exception.
             if !raw.is_ascii() || !label.chars().all(label_char) {
@@ -436,6 +441,30 @@ mod tests {
         };
         let adjacent = PhishLookalikeDomainGuard::new(7, policy).unwrap();
         assert_eq!(adjacent.check(7, "books.test"), Ok(()));
+    }
+
+    #[test]
+    fn reserved_ldh_labels_are_invalid_in_candidates_and_policy() {
+        let guard = guard();
+        for name in ["ab--cd.test", "mail.AB--cd.test", "example.12--xy"] {
+            assert_eq!(guard.check(7, name), Err(Denial::InvalidDomain));
+            let policy = TenantPolicy {
+                protected_domains: &["apple.test", name],
+                ..POLICY
+            };
+            assert_eq!(
+                PhishLookalikeDomainGuard::new(7, policy).err(),
+                Some(Denial::InvalidPolicy)
+            );
+        }
+        for name in [
+            "a--bc.test",
+            "abc--d.test",
+            "é--x.example",
+            "XN--BCHER-KVA.example",
+        ] {
+            assert_eq!(guard.check(7, name), Ok(()));
+        }
     }
 
     #[test]

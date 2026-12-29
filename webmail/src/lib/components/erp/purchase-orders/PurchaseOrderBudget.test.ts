@@ -80,6 +80,24 @@ describe('purchase order budget preview', () => {
 		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
 	});
 
+	it('withdraws the preview and draft if a reviewer can reorder the balance text', async () => {
+		const { rerender } = render(PurchaseOrderBudget, {
+			props: { ...context, policy, initialTotal: '600' }
+		});
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(/Lin.*650\.00/);
+		await rerender({
+			policy: { ...policy, tiers: [{ upToMinor: 125_000n, approverUserId: 9, approverName: 'Lin\u202e' }] }
+		});
+		expect(status).toHaveTextContent('The budget or approval rules are unavailable');
+		expect(status.textContent).not.toMatch(/Lin|650\.00|\u202e/);
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		await rerender({ policy });
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		expect(status).toHaveTextContent('Please enter');
+	});
+
 	it('keeps a cached policy hidden until every live access field is resolved', async () => {
 		const { rerender } = render(PurchaseOrderBudget, { props: { enabled: true, policy } });
 		expectTombstone();

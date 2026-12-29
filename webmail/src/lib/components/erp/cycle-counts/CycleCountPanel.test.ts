@@ -231,7 +231,8 @@ describe('warehouse cycle count', () => {
 		expect(onApprove).toHaveBeenCalledTimes(1);
 		expect(onApprove).toHaveBeenCalledWith(adjustment);
 		expect(status).toHaveTextContent('Waiting for approval');
-		pending.resolve(receipt);
+		const scopedReceipt = { ...receipt, companyId: count.companyId, identityKey: count.identityKey };
+		pending.resolve(scopedReceipt);
 		await pending.promise;
 		await tick();
 		expect(status).toHaveTextContent('Adjustment approved');
@@ -253,6 +254,23 @@ describe('warehouse cycle count', () => {
 		expect(screen.queryByText(receipt.auditId)).toBeNull();
 		expect(screen.queryByText(/Diagnostic details/)).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it.each([
+		{ ...receipt, companyId: 'Company B' },
+		{ ...receipt, identityKey: 'Session B' },
+		Object.defineProperty({ ...receipt }, 'companyId', { value: 'Company B' }),
+		Object.defineProperty({ ...receipt }, 'auditId', { enumerable: false })
+	])('withholds conflicting or incomplete audit evidence %#', async response => {
+		const onApprove = vi.fn<ApproveAdjustment>().mockResolvedValue(response);
+		render(CycleCountPanel, { props: { ...props, onApprove } });
+		await review();
+		await fireEvent.click(button('Approve adjustment'));
+		expect(screen.getByRole('status')).toHaveTextContent('could not be verified');
+		expect(screen.queryByText(receipt.auditId)).toBeNull();
+		expect(screen.queryByText(receipt.approvedBy)).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(onApprove).toHaveBeenCalledExactlyOnceWith(adjustment);
 	});
 
 	it('clears both draft fields when approval capability changes', async () => {
@@ -353,6 +371,53 @@ describe('warehouse cycle count', () => {
 		expect(button('Approve adjustment')).toBeEnabled();
 		expect(onApprove).toHaveBeenCalledTimes(1);
 		expect(screen.queryByText(receipt.approvedBy)).toBeNull();
+	});
+
+	it.each(['success', 'failure'])('blocks duplicate approval across a stock refresh until %s', async outcome => {
+		const pending = Promise.withResolvers<ApprovalReceipt>();
+		const onApprove = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
+		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
+		await review();
+		await fireEvent.click(button('Approve adjustment'));
+		await rerender({ count: { ...count } });
+		expectEmptyDraft();
+		await review();
+		expect(screen.getByRole('status')).toHaveTextContent('previous approval is still pending');
+		expect(button('Approve adjustment')).toBeDisabled();
+		await fireEvent.click(button('Approve adjustment'));
+		expect(onApprove).toHaveBeenCalledExactlyOnceWith(adjustment);
+
+		if (outcome === 'success') pending.resolve(receipt);
+		else pending.reject(new Error('Interrupted'));
+		await pending.promise.catch(() => {});
+		await tick();
+		expect(screen.queryByText(receipt.auditId)).toBeNull();
+		expect(button('Approve adjustment')).toBeEnabled();
+	});
+
+	it.each([
+		{ ...access, activeCompanyId: 'Company B' },
+		{ ...access, identityKey: 'Session B' }
+	] as const)('isolates pending approvals for identical stock in another scope %#', async next => {
+		const pending = Promise.withResolvers<ApprovalReceipt>();
+		const onApprove = vi.fn<ApproveAdjustment>().mockReturnValue(pending.promise);
+		const { rerender } = render(CycleCountPanel, { props: { ...props, onApprove } });
+		await review();
+		await fireEvent.click(button('Approve adjustment'));
+		await rerender({
+			access: next, count: { ...count, companyId: next.activeCompanyId, identityKey: next.identityKey }
+		});
+		await review();
+		expect(button('Approve adjustment')).toBeEnabled();
+		await rerender({ access, count });
+		await review();
+		expect(button('Approve adjustment')).toBeDisabled();
+		pending.resolve(receipt);
+		await pending.promise;
+		await tick();
+		expect(button('Approve adjustment')).toBeEnabled();
+		expect(screen.queryByText(receipt.auditId)).toBeNull();
+		expect(onApprove).toHaveBeenCalledExactlyOnceWith(adjustment);
 	});
 
 	it('isolates late approval even when a replacement snapshot has identical fields', async () => {

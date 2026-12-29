@@ -222,8 +222,7 @@ impl AutoArchiveMoveGuard {
             return Err(Denial::InvalidTime);
         }
         let policy = self.checked_policy(live)?;
-        // The copy planner can report an already-full archive before it sees
-        // any items. Check scope and overflow before grant or duplicate lookups
+        // Check scope and overflow before grant or duplicate lookups
         // so a foreign or oversized batch cannot advance our clock or floor.
         if !(1..=policy.max_batch_items).contains(&live.items.len()) {
             return Err(Denial::Batch(quota::Error::BatchCount));
@@ -875,6 +874,41 @@ mod tests {
         );
         assert_eq!((g.last_now, g.held_floor), (0, 0));
         assert_eq!(g.check(&snapshot(), 20, authorized), Ok(ADMITTED));
+    }
+
+    #[test]
+    fn full_archive_only_advances_state_for_a_valid_batch() {
+        let mut g = guard();
+        let mut live = snapshot();
+        live.archive.capacity_bytes = 120;
+        live.archive.archive_used_bytes = 101;
+        for (second, error) in [
+            (FIRST, quota::Error::DuplicateItem),
+            (
+                Item {
+                    hold: None,
+                    ..SECOND
+                },
+                quota::Error::UnknownHold,
+            ),
+        ] {
+            let items = [FIRST, second];
+            let invalid = Snapshot {
+                items: &items,
+                ..live
+            };
+            assert_eq!(
+                g.check(&invalid, MAX_TIME, authorized),
+                Err(Denial::Batch(error))
+            );
+        }
+        assert_eq!((g.last_now, g.held_floor), (0, 0));
+        assert_eq!(
+            g.check(&live, 21, authorized),
+            Err(Denial::InsufficientHeadroom)
+        );
+        assert_eq!((g.last_now, g.held_floor), (21, 10));
+        assert_eq!(g.check(&snapshot(), 21, authorized), Ok(ADMITTED));
     }
 
     #[test]

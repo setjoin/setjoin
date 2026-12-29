@@ -283,6 +283,26 @@ describe('ExpenseClaimPreview', () => {
 		expect(submit()).toBeEnabled();
 	});
 
+	it('clears a conflicting reviewer grant before retry and keeps it cleared after refresh', async () => {
+		const onSubmit = vi.fn().mockRejectedValueOnce(new Error());
+		const view = render(ExpenseClaimPreview, { props: { ...props, onSubmit } });
+		await fillClaim();
+		await fireEvent.click(submit());
+		expect(status()).toHaveTextContent('Please try again');
+
+		const revoked = { ...reviewer, userId: reviewer.userId.toUpperCase(), canApprove: false };
+		await view.rerender({ context: { ...context, approvers: [reviewer, revoked] } });
+		expect(status()).toHaveTextContent('previous reviewer was unavailable');
+		expect(screen.queryByRole('option', { name: reviewer.name })).toBeNull();
+		expect(submit()).toBeDisabled();
+		await view.rerender({ context });
+		expect(screen.getByLabelText('Approvals reviewer')).toHaveValue('');
+		await fireEvent.submit(submit().closest('form')!);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		await select('Approvals reviewer', reviewer.name);
+		expect(submit()).toBeEnabled();
+	});
+
 	it('blocks duplicate submissions and ignores completion in a different company', async () => {
 		const { onSubmit, finish } = pausedSubmission();
 		const view = render(ExpenseClaimPreview, { props: { ...props, onSubmit } });

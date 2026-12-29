@@ -640,6 +640,14 @@ carol@example.com,Carol,INV-3,2024-06-15,ok\n";
         retry_failed_rows(&missing_manifest, &template, &table, &cfg),
         Err(BatchError::RowBindingMismatch { .. })
     ));
+    let mut orphan_manifest = first.clone();
+    orphan_manifest
+        .artifact_digests
+        .insert(999, first.artifact_digests[&alice_row_idx].clone());
+    assert!(matches!(
+        retry_failed_rows(&orphan_manifest, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { row_index: 999, .. })
+    ));
     // Also verify tampered attachment list with recomputed content_sha256 fails closed.
     let mut bad_att = first.clone();
     {

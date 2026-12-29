@@ -74,12 +74,16 @@ pub struct ActionReport {
 pub enum EvaluationError {
     FutureStart,
     AgeOverflow,
+    InvalidTagId,
     NonPositiveRetentionDays,
     RetentionOverflow,
 }
 
 impl RetentionPolicyTag {
     fn decide(self, age_seconds: i64, holds: Holds) -> Result<Decision, EvaluationError> {
+        if self.id <= 0 {
+            return Err(EvaluationError::InvalidTagId);
+        }
         let Some(days) = self.retention_days else {
             return Ok(Decision::Disabled);
         };
@@ -205,6 +209,24 @@ mod tests {
                 evaluate(tags, CLEAR, 0, i64::MAX).map(|r| r.decision),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn invalid_winning_tag_cannot_authorize_or_inherit_a_purge() {
+        for id in [0, -1, i64::MIN] {
+            for retention_days in [Some(1), None] {
+                let mut tags = policy(PURGE);
+                tags.personal = Some(RetentionPolicyTag {
+                    id,
+                    retention_days,
+                    ..PURGE
+                });
+                assert_eq!(
+                    evaluate(tags, CLEAR, 0, 86_400),
+                    Err(EvaluationError::InvalidTagId)
+                );
+            }
         }
     }
 

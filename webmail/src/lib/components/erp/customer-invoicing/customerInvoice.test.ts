@@ -48,6 +48,14 @@ describe('customer invoice validation', () => {
 		expect(validateCustomerInvoice()).toEqual({ ready: false, blockers: ['invoice'], schedule: null });
 	});
 
+	it.each(['', '   ', '\u200b', '\u3164', 'company-a\u0000'])(
+		'withholds readiness and the schedule for an invalid company (%j)', (companyId) => {
+			expect(validateCustomerInvoice({ ...invoice, companyId })).toStrictEqual({
+				ready: false, blockers: ['invoice'], schedule: null
+			});
+		}
+	);
+
 	it('retains the schedule when both dispatch fields are omitted', () => {
 		const { companyId, issueDate, totalMinor, currency, terms } = invoice;
 		expect(validateCustomerInvoice({ companyId, issueDate, totalMinor, currency, terms })).toEqual({
@@ -58,18 +66,32 @@ describe('customer invoice validation', () => {
 	});
 
 	it.each([null, '', '   ', 'name', 'a..b@example.test', 'a@-example.test',
-		'a@example.test,b@example.test', 'a@example.test\nBcc: b@example.test'
+		'a@example.test,b@example.test', 'a@example.test\nBcc: b@example.test',
+		'a@example.test\u2028', '\u2029a@example.test'
 	])('blocks a missing or malformed mailbox (%s)', (recipient) => {
-		expect(validateCustomerInvoice({ ...invoice, recipient })).toMatchObject({
-			ready: false, blockers: ['recipient']
+		expect(validateCustomerInvoice({ ...invoice, recipient })).toStrictEqual({
+			ready: false, blockers: ['recipient'], schedule: validateCustomerInvoice(invoice).schedule
 		});
 	});
 
-	it.each([null, '', ' \t ', '\u3000', '\u200b', '---'])('blocks an absent tax ID (%s)', (taxId) => {
-		expect(validateCustomerInvoice({ ...invoice, taxId })).toMatchObject({
-			ready: false, blockers: ['taxId']
-		});
+	it('accepts a 254-character mailbox and blocks longer addresses', () => {
+		const label = 'a'.repeat(63);
+		const recipient = `${'b'.repeat(64)}@${label}.${label}.${'c'.repeat(61)}`;
+		expect(validateCustomerInvoice({ ...invoice, recipient }).ready).toBe(true);
+		for (const suffix of ['d', '@'.repeat(1024)]) {
+			expect(validateCustomerInvoice({ ...invoice, recipient: recipient + suffix })).toStrictEqual({
+				ready: false, blockers: ['recipient'], schedule: validateCustomerInvoice(invoice).schedule
+			});
+		}
 	});
+
+	it.each([null, '', ' \t ', '\u3000', '\u200b', '\u3164', '---', 'A\u2028B', 'A\u2029B'])(
+		'blocks an absent or malformed tax ID (%s)', (taxId) => {
+			expect(validateCustomerInvoice({ ...invoice, taxId })).toStrictEqual({
+				ready: false, blockers: ['taxId'], schedule: validateCustomerInvoice(invoice).schedule
+			});
+		}
+	);
 
 	it.each(['', '2027-02-29', '2028-04-31', '2028-1-01', '2028-02-28T12:00:00Z', '0000-01-01'])(
 		'rejects an invalid issue date (%s)', (issueDate) => {

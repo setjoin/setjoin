@@ -88,6 +88,48 @@ fn same_title_distinct_sources_and_interrupted_retry() -> Result<(), Error> {
 }
 
 #[test]
+fn terminal_cr_survives_correction_and_matches_only_a_real_break() -> Result<(), Error> {
+    let access = access();
+    let mut ledger = Ledger::new(access.scope)?;
+    let line = |text: &str| {
+        let mut row = record("A", "1");
+        row["content"]["content"][0]["content"][0]["text"] = json!(text);
+        row
+    };
+    let raw = package(&[line("End\r"), line("End\n"), line("End"), json!({})]);
+    let mut batch = ledger.stage(&access, PrivateOriginal, &raw)?;
+    batch.correct(&access, 4, line("End\r").to_string().as_bytes())?;
+    let plan = batch.plan(&access)?;
+    let [Pending(first), WaitingFor(1), WaitingFor(1), WaitingFor(1)] = plan.as_slice() else {
+        return Err(Error::NotPending);
+    };
+    assert_eq!(
+        first.page.content["content"],
+        json!([
+            {"type":"paragraph","content":[{"type":"text","text":"End"}]},
+            {"type":"paragraph","content":[]}
+        ])
+    );
+    batch.record_committed(&access, 1)?;
+    assert_eq!(
+        batch.plan(&access)?,
+        [
+            Imported,
+            Duplicate,
+            Conflict(Diff {
+                title: false,
+                content: true,
+                categories: false,
+                color: false,
+                modified: Some(Ordering::Equal),
+            }),
+            Duplicate,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn normalized_replay_and_field_diffs_never_overwrite_the_receipt() -> Result<(), Error> {
     let access = access();
     let mut ledger = Ledger::new(access.scope)?;
@@ -260,19 +302,25 @@ fn nested_breaks_keep_blank_lines_and_never_join_across_a_list() -> Result<(), E
     };
     let blank = json!({"type":"paragraph","content":[]});
     let breaks = nested(json!([blank, {"type":"text","text":"\r\n"}]));
+    let terminal_cr = nested(json!([blank, {"type":"text","text":"\r"}]));
     // A list with no items contributes no break to the search projection.
     let ambiguous = nested(json!([
         blank, {"type":"text","text":"Tea\t2"},
         {"type":"bulletList","content":[]}, {"type":"text","text":"Total"}
     ]));
-    let raw = package(&[breaks, ambiguous]);
-    let batch = ledger.stage(&access, PrivateOriginal, &raw)?;
+    let raw = package(&[breaks, ambiguous, terminal_cr]);
+    let mut batch = ledger.stage(&access, PrivateOriginal, &raw)?;
     let planned = batch.plan(&access)?;
-    let [Pending(note), Correct(Failure::InvalidRecord)] = planned.as_slice() else {
+    let [Pending(note), Correct(Failure::InvalidRecord), WaitingFor(1)] = planned.as_slice() else {
         return Err(Error::NotPending);
     };
     let expected = nested(json!([blank, blank, blank]));
     assert_eq!(note.page.content, expected["content"]);
+    batch.record_committed(&access, 1)?;
+    assert_eq!(
+        batch.plan(&access)?,
+        [Imported, Correct(Failure::InvalidRecord), Duplicate]
+    );
     Ok(())
 }
 

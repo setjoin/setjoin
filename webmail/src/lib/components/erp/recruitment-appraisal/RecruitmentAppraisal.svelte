@@ -64,12 +64,13 @@
 			return;
 		}
 
-		const proposal = result.intent;
-		trigger?.focus();
+		// Consume the draft before synchronous callbacks or focus events can re-enter.
+		const button = trigger;
 		trigger = undefined;
 		draft = blankDraft();
 		message = 'checked';
-		onPreview?.(proposal);
+		onPreview?.(result.intent);
+		button?.focus();
 	}
 </script>
 

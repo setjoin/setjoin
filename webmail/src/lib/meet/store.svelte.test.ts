@@ -18,6 +18,7 @@ const media = vi.hoisted(() => {
 		connect = vi.fn(() => connect());
 		disconnect = vi.fn(async () => undefined);
 		localParticipant = {
+			identity: 'u:1',
 			setMicrophoneEnabled: vi.fn(async () => undefined),
 			setCameraEnabled: vi.fn(async () => undefined),
 			publishData: vi.fn(async () => undefined),
@@ -227,6 +228,137 @@ describe('MeetStore admission and capture', () => {
 		expect(media.select).not.toHaveBeenCalled();
 		expect(media.rooms[0].localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
 		expect(media.rooms[0].localParticipant.setCameraEnabled).toHaveBeenCalledWith(false);
+	});
+
+	it('waits for consent when a recording push arrives ahead of an older knock grant', async () => {
+		const store = prejoin();
+		store.view = 'knocking';
+		store.applyEvent({ event: 'recording_state', meetingId: 1, payload: { state: 'active' } });
+		store.handleKnockAdmitted(admission, false, false, 'cc:1');
+		expect(store.pendingAdmittedToken).toEqual(admission);
+		expect(media.rooms).toHaveLength(0);
+		store.confirmPendingAdmission();
+		await vi.waitFor(() => expect(store.view).toBe('in-room'));
+		expect(media.rooms).toHaveLength(1);
+		expect(store.recordingActive).toBe(true);
+	});
+
+	it('follows a self assignment during handshake and an explicit return to main without enabling capture', async () => {
+		const store = prejoin();
+		const pending = Promise.withResolvers<void>();
+		media.connect.mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
+		const child = vi.spyOn(api, 'joinBreakout').mockResolvedValue({ ...admission, recordingActive: false });
+		const main = vi.spyOn(api, 'join').mockResolvedValue({ ...admission, meeting: meeting(1), recordingActive: true });
+		const connect = store.connectRoom('main', '/rtc', {
+			...choice, micOn: false, camOn: false, audioDeviceId: null, videoDeviceId: null,
+		});
+		const assign = (breakoutId: unknown) => store.applyEvent({
+			event: 'breakout_assigned', meetingId: 1, payload: { identity: 'u:1', breakoutId },
+		});
+		assign(7);
+		pending.resolve();
+		await connect;
+		await vi.waitFor(() => expect(store.currentBreakoutId).toBe(7));
+		assign(7);
+		for (const bad of [undefined, '7', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) assign(bad);
+		expect(store.breakoutAssignments['u:1']).toBe(7);
+		expect(child.mock.calls).toEqual([[1, 7]]);
+		expect(main).not.toHaveBeenCalled();
+		assign(null);
+		assign(null);
+		await vi.waitFor(() => expect(store.currentBreakoutId).toBeNull());
+		expect(main.mock.calls).toEqual([[1]]);
+		expect(store.recordingActive).toBe(true);
+		expect(store.breakoutAssignments['u:1']).toBeNull();
+		expect(media.rooms).toHaveLength(3);
+		for (const room of media.rooms) {
+			expect(room.localParticipant.setMicrophoneEnabled.mock.calls).toEqual([[false]]);
+			expect(room.localParticipant.setCameraEnabled.mock.calls).toEqual([[false]]);
+		}
+	});
+
+	it('rejects foreign and superseded reconnect reads, preserving newer recording and captions pushes', async () => {
+		const store = prejoin();
+		const older = Promise.withResolvers<api.Meeting>();
+		const latest = Promise.withResolvers<api.Meeting>();
+		vi.spyOn(api, 'getMeeting')
+			.mockReturnValueOnce(older.promise)
+			.mockReturnValueOnce(latest.promise)
+			.mockResolvedValueOnce({ ...meeting(2), state: 'ended' });
+		const first = store.reconcileCurrentMeeting();
+		const second = store.reconcileCurrentMeeting();
+		store.applyEvent({ event: 'recording_state', meetingId: 1, payload: { state: 'requested' } });
+		store.applyEvent({ event: 'captions_state', meetingId: 1, payload: { on: true } });
+		latest.resolve({ ...meeting(1), title: 'Updated' });
+		await second;
+		older.resolve(meeting(1));
+		await first;
+		await store.reconcileCurrentMeeting();
+		expect(store.meeting?.title).toBe('Updated');
+		expect(store.view).toBe('prejoin');
+		expect(store.controlsRecordingState).toBe('starting');
+		expect(store.captionsOn).toBe(true);
+	});
+
+	it('keeps a roaming cohost in an open child on reconnect, then returns when it closes', async () => {
+		const store = prejoin();
+		const open: api.Meeting = { ...meeting(1), myRole: 'cohost', breakouts: [{ breakoutId: 7, idx: 1, title: null }] };
+		store.view = 'in-room';
+		store.currentBreakoutId = 7;
+		vi.spyOn(api, 'getMeeting').mockResolvedValueOnce(open).mockResolvedValueOnce({ ...open, breakouts: [] });
+		const rejoin = vi.spyOn(store.actions, 'rejoinMain').mockResolvedValue(undefined);
+		await store.reconcileCurrentMeeting();
+		expect(rejoin).not.toHaveBeenCalled();
+		await store.reconcileCurrentMeeting();
+		expect(rejoin).toHaveBeenCalledOnce();
+	});
+
+	it('keeps closed rooms out of the panel and discards a late child grant and open read', async () => {
+		const store = prejoin();
+		const open = { ...meeting(1), breakouts: [{ breakoutId: 7, idx: 1, title: 'First' }] };
+		store.meeting = open;
+		media.select.mockResolvedValue(true);
+		await store.connectRoom('main', '/rtc', choice);
+		const read = Promise.withResolvers<api.Meeting>();
+		const grant = Promise.withResolvers<Awaited<ReturnType<typeof api.joinBreakout>>>();
+		vi.spyOn(api, 'getMeeting').mockReturnValue(read.promise);
+		vi.spyOn(api, 'joinBreakout').mockReturnValueOnce(grant.promise);
+		vi.spyOn(api, 'join').mockResolvedValue({ ...admission, meeting: meeting(1), recordingActive: false });
+		store.applyEvent({ event: 'breakout_opened', meetingId: 1 });
+		const reconnect = store.reconcileCurrentMeeting();
+		store.applyEvent({ event: 'breakout_assigned', meetingId: 1, payload: { identity: 'u:1', breakoutId: 7 } });
+		expect(store.moveInterstitial?.kind).toBe('moving');
+		store.applyEvent({ event: 'breakout_closed', meetingId: 1 });
+		expect(store.moveInterstitial?.kind).toBe('returning');
+		grant.resolve({ ...admission, recordingActive: false });
+		read.resolve(open);
+		await reconnect;
+		await vi.waitFor(() => expect(store.moveInterstitial).toBeNull());
+		expect(store.meeting?.breakouts).toEqual([]);
+		expect(store.breakoutAssignments).toEqual({});
+		expect(store.currentBreakoutId).toBeNull();
+		expect(media.rooms).toHaveLength(2);
+	});
+
+	it('serializes room swaps and applies only the latest assignment while the child connects', async () => {
+		const store = prejoin();
+		media.select.mockResolvedValue(true);
+		await store.connectRoom('main', '/rtc', choice);
+		const pending = Promise.withResolvers<void>();
+		media.connect.mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
+		const child = vi.spyOn(api, 'joinBreakout').mockResolvedValue({ ...admission, recordingActive: false });
+		const first = store.actions.moveToBreakout(7);
+		await vi.waitFor(() => expect(media.connect).toHaveBeenCalledTimes(2));
+		const second = store.actions.moveToBreakout(8);
+		const third = store.actions.moveToBreakout(9);
+		expect(child).toHaveBeenCalledOnce();
+		pending.resolve();
+		await Promise.all([first, second, third]);
+		expect(child.mock.calls).toEqual([[1, 7], [1, 9]]);
+		expect(media.rooms).toHaveLength(3);
+		expect(media.rooms[1].disconnect).toHaveBeenCalledOnce();
+		expect(store.currentBreakoutId).toBe(9);
+		expect(store.moveInterstitial).toBeNull();
 	});
 
 	it('fails closed if the selected device cannot be configured', async () => {

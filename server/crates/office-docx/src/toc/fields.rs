@@ -118,6 +118,9 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>], hidden: &source::HiddenRuns) -> 
         }
         let mut closed = false;
         let mut outside = false;
+        // A nested PAGEREF must open and close in this paragraph. Its
+        // optional result separator is independent of the outer TOC's.
+        let mut page_separated = false;
         pending.page_ref.clear();
         for n in p
             .descendants()
@@ -148,8 +151,12 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>], hidden: &source::HiddenRuns) -> 
                         Some("separate") if pending.depth == 1 && !pending.separated => {
                             pending.separated = true
                         }
-                        Some("separate") if pending.depth == 2 => {}
-                        Some("end") if pending.depth == 2 => pending.depth = 1,
+                        Some("separate") if pending.depth == 2 && !page_separated => {
+                            page_separated = true
+                        }
+                        Some("end") if pending.depth == 2 && !pending.page_ref.is_empty() => {
+                            pending.depth = 1
+                        }
                         Some("end") if pending.depth == 1 && pending.preserve => {
                             // A later TOC must never replace this paragraph, even
                             // if the preserved field has no visible result.
@@ -167,7 +174,7 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>], hidden: &source::HiddenRuns) -> 
                 }
                 "instrText" => match pending.depth {
                     1 if !pending.separated => append(&mut pending.instruction, n)?,
-                    2 => append(&mut pending.page_ref, n)?,
+                    2 if !page_separated => append(&mut pending.page_ref, n)?,
                     _ => return Err(invalid(n, "unexpected field instruction")),
                 },
                 "tab"
@@ -179,6 +186,7 @@ pub(super) fn scan(paragraphs: &[Node<'_, '_>], hidden: &source::HiddenRuns) -> 
                     if pending.depth == 0 {
                         outside = true;
                     } else if !pending.separated
+                        || (pending.depth == 2 && !page_separated)
                         || matches!(
                             n.tag_name().name(),
                             "sectPr" | "bookmarkStart" | "bookmarkEnd"
@@ -325,6 +333,38 @@ mod tests {
         assert_eq!(after.fields.len(), 1);
         assert_eq!(after.fields[0].entries[0].text, "New");
         assert!(after.diagnostics.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_page_instructions_cannot_cross_the_result_separator() -> Result<()> {
+        let engine = Engine::default();
+        let separator = "<w:r><w:fldChar w:fldCharType='separate'/></w:r>";
+        let result = "<w:r><w:t>1</w:t></w:r>";
+        let page = field("PAGEREF Target", result);
+        let wrap = |nested: &str| input(&format!("<w:p>{}</w:p>", field("TOC", nested)));
+        for bad in [
+            field("", result),
+            field("PAGEREF Target", separator),
+            field("PAGEREF", "<w:r><w:instrText> Target</w:instrText></w:r>"),
+            page.replace(separator, &format!("{result}{separator}")),
+        ] {
+            let doc = wrap(&bad);
+            for write in [false, true] {
+                assert!(matches!(
+                    engine.pass(&doc, write),
+                    Err(Error::Invalid { .. })
+                ));
+            }
+        }
+        let uncached = field("PAGEREF Target", "").replace(separator, "");
+        for valid in [page, uncached] {
+            let (report, _) = engine.pass(&wrap(&valid), false)?;
+            assert_eq!(
+                report.fields[0].entries[0].page_ref.as_deref(),
+                Some("Target")
+            );
+        }
         Ok(())
     }
 

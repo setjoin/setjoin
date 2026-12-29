@@ -40,7 +40,7 @@
 	// A same-company quote refresh leaves the authorization result unchanged.
 	let preview = $state<{
 		period: FiscalPeriod;
-		scope: CompanyScope & { readonly actorId: string };
+		actorId: string;
 		history: readonly AuditEntry[];
 	} | null>(null);
 	let lastPreviewKey = '';
@@ -65,29 +65,34 @@
 		]);
 		if (key === lastPreviewKey) return;
 		lastPreviewKey = key;
-		preview = { period: { ...period }, scope: { activeCompanyId, actorId, membership }, history: [] };
+		preview = { period: { ...period }, actorId, history: [] };
 	});
 	let reason = $state('');
+	let advancing = false;
 	$effect.pre(() => {
 		// Reset before rendering a new company, actor, period state or permission.
 		void preview;
 		void canReopen;
 		reason = '';
+		advancing = false;
 	});
 	const change = $derived(preview && {
-		...preview.scope, enabled, period: preview.period, to: nextState[preview.period.state],
+		activeCompanyId, actorId: preview.actorId, membership, enabled,
+		period: preview.period, to: nextState[preview.period.state],
 		canReopen, reason, fx
 	});
 	const blocker = $derived(change && validateTransition(change));
 	const fxIssue = $derived(preview && validateFxRates(fx));
 
-	function advance() {
-		if (!preview || !change) return;
+	function advance(event?: MouseEvent) {
+		// The same button hosts the next action after a successful transition.
+		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change) return;
 		const result = transitionPeriod({ ...change, at: new SvelteDate().toISOString() });
 		if (!result.ok) return;
+		advancing = true;
 		preview = {
 			period: result.period,
-			scope: preview.scope,
+			actorId: preview.actorId,
 			history: [...preview.history, result.audit]
 		};
 	}
@@ -135,7 +140,7 @@
 			</div>
 
 			{#if preview}
-				{#if hasRateLists(fx) && Number.isFinite(utcInstant(fx.asOf))}
+				{#if hasRateLists(fx) && typeof fx.baseCurrency === 'string' && Number.isFinite(utcInstant(fx.asOf))}
 					<div class="details">
 						<h3>{labels.rates} · {fx.baseCurrency}</h3>
 						<p>
@@ -145,7 +150,8 @@
 						{#if fx.rates.length}
 							<ul>
 								{#each fx.rates as quote, index (index)}
-									{#if quote}
+									{#if quote && typeof quote.currency === 'string' &&
+										(typeof quote.rate === 'number' || typeof quote.rate === 'string')}
 										<li class="row">
 											<strong>1 {quote.currency} = {quote.rate} {fx.baseCurrency}</strong>
 											{#if Number.isFinite(utcInstant(quote.quotedAt))}

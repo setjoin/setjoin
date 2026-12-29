@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { isCiphertext, withKnownEncryption } from './protectedMail';
 import type { Email } from '$lib/types/jmap';
 import type { ComposeOpts } from '$lib/stores/compose';
@@ -60,12 +61,14 @@ export function withKnownSensitivity(message: Email, other?: Email): Email {
 }
 
 export function threadContext(message: Email, thread: readonly Email[]): Email {
-	return withKnownSensitivity(message, thread.find((item) => item.id === message.id));
+	// A narrower duplicate must not hide an earlier or later restriction.
+	return thread.reduce(withKnownSensitivity, message);
 }
 
 export function threadWithListSensitivity(thread: Email[], rows: readonly Email[]): Email[] {
 	if (!thread.length || !rows.length) return thread;
-	const byId = new Map(rows.map((row) => [row.id, row]));
+	const byId = new SvelteMap<string, Email>();
+	for (const row of rows) byId.set(row.id, withKnownSensitivity(row, byId.get(row.id)));
 	return thread.map((card) => withKnownSensitivity(card, byId.get(card.id)));
 }
 
@@ -84,10 +87,8 @@ interface InboxMessages {
 // A nudge can refer to a different message than the current selection.
 export function composeSource(id: string, inbox: InboxMessages): Email | undefined {
 	const selected = inbox.selectedEmail?.id === id ? inbox.selectedEmail : undefined;
-	const card = inbox.threadEmails.find((item) => item.id === id);
-	const row = inbox.emails.find((item) => item.id === id);
-	const source = selected ?? card ?? row;
-	return source && withKnownSensitivity(withKnownSensitivity(source, card), row);
+	const source = selected ?? inbox.threadEmails.find((item) => item.id === id) ?? inbox.emails.find((item) => item.id === id);
+	return source && threadContext(threadContext(source, inbox.threadEmails), inbox.emails);
 }
 
 export function withReplySensitivity(opts: ComposeOpts, inbox: InboxMessages): ComposeOpts {
@@ -107,7 +108,7 @@ export function submissionRefusal(
 	grants?: ReadonlyMap<string, RecipientAuthorization>,
 ) {
 	if (policy.kind === 'advisory') return null;
-	const normalized = new Map<string, RecipientAuthorization>();
+	const normalized = new SvelteMap<string, RecipientAuthorization>();
 	for (const [address, grant] of grants ?? []) {
 		const key = address.trim().toLowerCase();
 		const previous = normalized.get(key);

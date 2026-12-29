@@ -38,17 +38,22 @@ impl UploadPlan {
     fn normalize(&mut self) -> Result<u64, Refusal> {
         let mut seen = BTreeMap::new();
         let mut total = 0_u64;
+        let mut manifest_bytes = 0_u64;
         for chunk in &self.missing {
             if chunk.bytes == 0 {
                 return Err(Refusal::InvalidPlan);
             }
             match seen.insert(chunk.sha256, chunk.bytes) {
                 Some(size) if size != chunk.bytes => return Err(Refusal::InvalidPlan),
-                Some(_) => continue,
+                Some(_) => {}
                 None => total = total.checked_add(chunk.bytes).ok_or(Refusal::Overflow)?,
             }
+            // Repeated chunks occupy space at every ordinal but travel only once.
+            manifest_bytes = manifest_bytes
+                .checked_add(chunk.bytes)
+                .ok_or(Refusal::Overflow)?;
         }
-        if total > self.file_bytes || self.file_bytes.checked_mul(8).is_none() {
+        if manifest_bytes > self.file_bytes || self.file_bytes.checked_mul(8).is_none() {
             // SHA-256 encodes the message length in a 64-bit bit count.
             return Err(Refusal::InvalidPlan);
         }
@@ -599,6 +604,35 @@ mod tests {
             storage_growth: 6,
             missing: vec![chunk(b"abcdef")],
         }
+    }
+
+    #[test]
+    fn repeated_chunks_must_fit_before_reserving_quota() -> Result<(), Refusal> {
+        let mut policy = policy();
+        let id = id(1);
+        let repeated = chunk(b"abc");
+        let edit = |count| UploadPlan {
+            file_sha256: Sha256::digest(b"abcabc").into(),
+            missing: vec![repeated; count],
+            ..plan()
+        };
+        assert_eq!(
+            policy.start_or_resume(id, edit(3)),
+            Err(Refusal::InvalidPlan)
+        );
+        assert_eq!(policy.progress(id), Err(Refusal::UnknownTransfer));
+
+        let initial = policy.start_or_resume(id, edit(2))?;
+        assert_eq!(initial.total_missing, 3);
+        assert_eq!(
+            policy.start_or_resume(id, edit(3)),
+            Err(Refusal::InvalidPlan)
+        );
+        assert_eq!(policy.progress(id)?, initial);
+        let grant = policy.dispatch(id, WIFI, 0)?;
+        policy.acknowledge(grant, 3)?;
+        assert_eq!(policy.finish(id, WIFI, [b"abcabc"]), Ok(id.operation));
+        Ok(())
     }
 
     #[test]

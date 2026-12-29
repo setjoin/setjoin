@@ -1,3 +1,4 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import type { Freq } from '../calendar/rrule';
 
 // Normalized metadata for one existing personal resource. Never a DAV request body.
@@ -79,7 +80,7 @@ function utcInstant(value: string): number {
 	const ms = Date.parse(value);
 	// Reject rolled dates and 24:00 instead of changing the user's day.
 	const canonical = value.length === 20 ? value.slice(0, -1) + '.000Z' : value;
-	return Number.isFinite(ms) && new Date(ms).toISOString() === canonical ? ms : NaN;
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString() === canonical ? ms : NaN;
 }
 
 // Synthetic work budget in nominal days. No expansion or DST arithmetic.
@@ -88,7 +89,7 @@ const periodDays = Object.freeze({ DAILY: 1, WEEKLY: 7, MONTHLY: 31, YEARLY: 366
 function boundedRepeat(rule: Repeat): boolean {
 	if (!rule || Object.keys(rule).length !== 3) return false;
 	const { freq, interval, count } = rule;
-	return Object.hasOwn(periodDays, freq) &&
+	return typeof freq === 'string' && Object.hasOwn(periodDays, freq) &&
 		Number.isSafeInteger(interval) && interval >= 1 && interval <= 30 &&
 		Number.isSafeInteger(count) && count >= 1 && count <= 366 &&
 		(count - 1) * interval * periodDays[freq] <= 5 * 366;
@@ -99,7 +100,7 @@ function snapshot(fields: PimFields): PimFields | Refusal {
 		const { groupIds } = fields;
 		if (!Array.isArray(groupIds) || groupIds.length > 128) return 'groups';
 		const ids: string[] = [...groupIds];
-		if (!ids.every(opaque) || new Set(ids).size !== ids.length) return 'groups';
+		if (!ids.every(opaque) || new SvelteSet(ids).size !== ids.length) return 'groups';
 		return Object.freeze({ kind: 'contact', groupIds: Object.freeze(ids) });
 	}
 	const { startUtc, endUtc, timeZone, recurrence, reminderMinutes } = fields;
@@ -140,6 +141,9 @@ export function planPimClientSync(local: PimReplica, current: PimObservation | n
 
 	const { pending, baseEtag } = local;
 	const { resource } = current;
+	// A deletion can discard an edit only if it belongs to this resource kind.
+	if (pending !== 'clean' && pending !== 'delete' && pending !== 'tombstone' &&
+		pending?.kind !== scope.kind) return refuse('scope');
 	if (resource === 'deleted') {
 		return Object.freeze({ action: 'tombstone', discardedEdit: typeof pending === 'object' });
 	}
@@ -156,7 +160,6 @@ export function planPimClientSync(local: PimReplica, current: PimObservation | n
 	if (pending === 'delete') return Object.freeze({ action: 'delete', ifMatch: baseEtag });
 
 	const source = pending === 'clean' ? resource.fields : pending;
-	if (source.kind !== scope.kind) return refuse('scope');
 	const fields = snapshot(source);
 	if (typeof fields === 'string') return refuse(fields);
 	return pending === 'clean'

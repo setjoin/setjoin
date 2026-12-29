@@ -7,7 +7,7 @@ import { waveOne, type Check, type Evidence } from './scorecard';
 
 const ledger = {
 	check: 'ledger',
-	source: 'odoo-20.0-offline',
+	source: 'oracle-20.0-offline',
 	status: 'pass',
 	runId: 42,
 	checkedAt: '2026-12-28T00:05:00Z'
@@ -44,7 +44,7 @@ describe('OracleScorecard preview', () => {
 		expect(status).toHaveAttribute('aria-live', 'polite');
 		expect(status).toHaveTextContent('Pending 15');
 		expect(screen.getAllByRole('listitem')).toHaveLength(15);
-		expect(screen.getByRole('list', { name: 'Odoo 20.0 · Offline comparisons' })).toBeInTheDocument();
+		expect(screen.getByRole('list', { name: 'Reference version 20.0 · Offline comparisons' })).toBeInTheDocument();
 		expect(screen.getByRole('list', { name: 'Setjoin checks' })).toHaveTextContent('CompanyTx');
 
 		await view.rerender({ evidence: [ledger] });
@@ -74,6 +74,19 @@ describe('OracleScorecard preview', () => {
 		expect(screen.getByText('No checks match this filter.')).toBeInTheDocument();
 		await fireEvent.change(filter, { target: { value: 'all' } });
 		expect(status).toHaveTextContent('Shown 15/15');
+	});
+
+	it('clears the previous run when a replacement record carries hidden company data', async () => {
+		const view = render(OracleScorecard, { props: { enabled: true, evidence: [ledger] } });
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('Passed 1');
+		expect(screen.getByText(/Run 42/)).toBeInTheDocument();
+		const scoped = Object.defineProperty({ ...ledger }, 'company_id', { value: 1 });
+		await view.rerender({ evidence: [scoped] });
+		expect(status).toHaveTextContent('The scorecard is unavailable');
+		expect(status).not.toHaveTextContent('Passed');
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(screen.queryByText(/Run 42/)).toBeNull();
 	});
 
 	it('withdraws an earlier pass even if the pending check is hidden by the filter', async () => {

@@ -14,7 +14,7 @@ function expectSources(code: JurisdictionPack['code']) {
 	const notice = screen.getByText(provenance);
 	expect(notice).toBeVisible();
 	expect(notice).toHaveTextContent('Clean-room implementation based on public standards and tax law.');
-	expect(notice).toHaveTextContent(/No \S+ code or assets from \S+ are included\./);
+	expect(notice).toHaveTextContent('No code or assets from other ERP systems are included.');
 }
 
 function expectEnhancedChina() {

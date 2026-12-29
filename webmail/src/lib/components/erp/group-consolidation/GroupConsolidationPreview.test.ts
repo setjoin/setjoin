@@ -59,15 +59,22 @@ describe('GroupConsolidationPreview', () => {
 		}
 	});
 
-	it('withdraws all balances when a replacement contains an out-of-scope counterparty', async () => {
+	it.each([
+		{
+			reason: 'an out-of-scope counterparty',
+			currency: snapshot.currency,
+			balances: [balance, { ...balance, reference: 'IC-102', debtorId: 'East' }]
+		},
+		{ reason: 'a duplicate reference', currency: snapshot.currency, balances: [balance, balance] },
+		{ reason: 'a currency without minor units', currency: 'XDR', balances: [{ ...balance, currency: 'XDR' }] }
+	])('withdraws all balances when a replacement contains $reason', async ({ currency, balances }) => {
 		const { rerender, container } = render(GroupConsolidationPreview, { props });
 		const status = screen.getByRole('status');
 		expect(status).toHaveTextContent(copy.en.matched);
-		const outside = { ...balance, reference: 'IC-102', debtorId: 'East' };
-		await rerender({ snapshot: { ...snapshot, balances: [balance, outside] } });
+		await rerender({ snapshot: { ...snapshot, currency, balances } });
 		expect(status).toHaveTextContent(copy.en.unavailable);
 		expect(screen.queryByRole('table')).toBeNull();
-		expect(container).not.toHaveTextContent(/North|South|East|IC-10|EUR|2028/);
+		expect(container).not.toHaveTextContent(/North|South|East|IC-10|EUR|XDR|2028/);
 	});
 
 	it('announces review, corrections, empty results and withdrawal in the same live region', async () => {
@@ -140,6 +147,8 @@ describe('GroupConsolidationPreview', () => {
 
 	it.each([
 		['JPY', 1234, 'JPY 1,234'],
+		['PKR', 1234, 'PKR 12.34'],
+		['IQD', 1234, 'IQD 1.234'],
 		['KWD', 1234, 'KWD 1.234'],
 		['EUR', Number.MAX_SAFE_INTEGER, 'EUR 90,071,992,547,409.91']
 	] as const)('preserves minor units in %s', (currency, minor, expected) => {
@@ -147,6 +156,8 @@ describe('GroupConsolidationPreview', () => {
 		render(GroupConsolidationPreview, {
 			props: { ...props, snapshot: { ...snapshot, currency, balances: [row] } }
 		});
-		expect(screen.getByRole('status')).toHaveTextContent(expected);
+		expect(within(screen.getByRole('status')).getByText(expected)).toBeVisible();
+		const rowView = within(screen.getByRole('row', { name: /IC-101/ }));
+		expect(rowView.getAllByText(expected)).toHaveLength(3);
 	});
 });

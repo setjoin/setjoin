@@ -77,7 +77,7 @@ vi.mock('./blur', () => ({
 	setBlur: (track: unknown, enabled: boolean) => setBlur(track, enabled),
 }));
 
-const { MeetRoom } = await import('./room.svelte');
+const { MeetRoom, MAX_STAGE_FRAME_BYTES } = await import('./room.svelte');
 
 beforeEach(() => {
 	lastRoom = undefined;
@@ -88,6 +88,31 @@ function encode(payload: Record<string, unknown>): Uint8Array {
 }
 
 describe('MeetRoom', () => {
+	it('rejects non-local media paths before passing the grant to LiveKit', async () => {
+		const mr = new MeetRoom('vp8');
+		for (const path of ['@other.example.test/rtc', '.other.example.test/rtc', '//other.example.test/rtc']) {
+			await expect(mr.connect('grant', path)).rejects.toThrow('Invalid meeting media path');
+		}
+		expect(lastRoom!.connect).not.toHaveBeenCalled();
+		expect(mr.connectionState).toBe('disconnected');
+	});
+
+	it('rejects oversized frames and invalid ink pairs before advancing the sender sequence', () => {
+		const mr = new MeetRoom('vp8');
+		const listener = vi.fn();
+		mr.onStage(listener);
+		const ink = { t: 'stage', v: 1, kind: 'ink', seq: 3, points: [0, 1] };
+		const send = (data: Record<string, unknown>) => lastRoom!.emit('dataReceived', encode(data), { identity: 'u:2' });
+		send({ ...ink, points: [0.5, 0.5, 1] });
+		send({ ...ink, points: [-0.1, 1] });
+		send({ ...ink, points: [0, 1.1] });
+		send({ ...ink, pad: ' '.repeat(MAX_STAGE_FRAME_BYTES) });
+		send({ ...ink, seq: Number.MAX_SAFE_INTEGER + 1 });
+		expect(listener).not.toHaveBeenCalled();
+		send(ink);
+		expect(listener).toHaveBeenCalledWith(ink, 'u:2');
+	});
+
 	it('connects to wss://<host>/rtc with the given token and applies the default-muted local media state', async () => {
 		// scheme follows the page (B1 gate fix): https page -> wss, http -> ws
 		vi.stubGlobal('location', { host: 'mail.example.com', protocol: 'https:' });
@@ -248,6 +273,30 @@ describe('MeetRoom', () => {
 			await mr.connect('tok', '/rtc', { blurEnabled: true });
 			expect(setBlur).toHaveBeenCalledWith(track, true);
 			expect(mr.blurEnabled).toBe(true);
+		});
+
+		it('keeps blur through a camera-off join and move until the first camera enable', async () => {
+			const mr = new MeetRoom('vp9');
+			await mr.connect('main', '/rtc', { blurEnabled: true });
+			expect(mr.blurEnabled).toBe(true);
+			await mr.moveTo('child');
+			expect(mr.blurEnabled).toBe(true);
+			expect(lastRoom!.localParticipant.setCameraEnabled.mock.calls).toEqual([[false]]);
+			expect(setBlur).not.toHaveBeenCalled();
+			const track = { id: 'child-camera' };
+			lastRoom!.localParticipant.getTrackPublication.mockReturnValue({ videoTrack: track });
+			await mr.toggleCamera();
+			expect(setBlur).toHaveBeenCalledWith(track, true);
+		});
+
+		it('does not report a saved blur preference as active after attachment fails', async () => {
+			const mr = new MeetRoom('vp9');
+			await mr.connect('main', '/rtc', { blurEnabled: true });
+			lastRoom!.localParticipant.getTrackPublication.mockReturnValue({ videoTrack: {} });
+			setBlur.mockResolvedValueOnce(false);
+			await mr.toggleCamera();
+			expect(setBlur).toHaveBeenCalledOnce();
+			expect(mr.blurEnabled).toBe(false);
 		});
 
 		it('toggleCamera re-applies blur on the fresh track once the camera turns back on', async () => {
@@ -441,6 +490,24 @@ describe('MeetRoom — live captions (F8 attested-sender rule)', () => {
 
 // ── B3 Task 6: whiteboard data channel (F15 wb_sync chunking) ───────────────
 describe('MeetRoom — whiteboard data channel (F15 wb_sync chunking)', () => {
+	it('drops malformed sync parts before they can break or replace an in-flight board', () => {
+		const mr = new MeetRoom('vp8');
+		const listener = vi.fn();
+		mr.onWhiteboard(listener);
+		const send = (part: number, of: number, seq: number, elements: unknown) =>
+			lastRoom!.emit('dataReceived', encode({ t: 'wb_sync', part, of, seq, elements }), { identity: 'u:5' });
+		send(1, 2, 1, ['first']);
+		send(2, 3, 1, ['inconsistent']);
+		send(1, 1, 2, {});
+		send(0, 1, 2, []);
+		send(2, 1, 2, []);
+		send(1, 1001, 2, []);
+		send(1, 1, 2.5, []);
+		expect(listener).not.toHaveBeenCalled();
+		send(2, 2, 1, ['second']);
+		expect(listener.mock.calls).toEqual([[['first', 'second']]]);
+	});
+
 	it('sendWhiteboard publishes a single unchunked wb envelope', () => {
 		const mr = new MeetRoom('vp8');
 		lastRoom!.emit('connected');
@@ -534,6 +601,49 @@ describe('MeetRoom — whiteboard data channel (F15 wb_sync chunking)', () => {
 
 // ── B3 Task 6: moveTo (breakout forced-move choreography) ───────────────────
 describe('MeetRoom — moveTo (breakout move choreography)', () => {
+	it('drops old data during disconnect and after replacement, including captions and local hand state', async () => {
+		const mr = new MeetRoom('vp8', 'cc:42');
+		const old = lastRoom!;
+		const lateData = old.handlers.get('dataReceived')![0];
+		const caption = () => lateData(encode({ t: 'cc', sid: 'a', p: 'u:1', text: 'main', final: true }), { identity: 'cc:42' });
+		caption();
+		mr.toggleRaiseHand();
+		expect(mr.lastAttestedCcAt).toBeGreaterThan(0);
+		expect(mr.raisedHandSelf).toBe(true);
+		const moving = mr.moveTo('child');
+		caption();
+		expect(mr.finalsLog).toEqual([]);
+		await moving;
+		caption();
+		expect(mr.captionSegments).toEqual([]);
+		expect(mr.finalsLog).toEqual([]);
+		expect(mr.lastAttestedCcAt).toBe(0);
+		expect(mr.raisedHandSelf).toBe(false);
+	});
+
+	it('ignores device completions from the previous room after publishing in the child', async () => {
+		const mr = new MeetRoom('vp9');
+		const old = lastRoom!.localParticipant;
+		const pending = Promise.withResolvers<undefined>();
+		old.setMicrophoneEnabled.mockReturnValueOnce(pending.promise);
+		old.setCameraEnabled.mockReturnValueOnce(pending.promise);
+		old.setScreenShareEnabled.mockReturnValueOnce(pending.promise.catch(() => undefined));
+		old.getTrackPublication.mockReturnValue({ videoTrack: {} });
+		const blur = Promise.withResolvers<boolean>();
+		setBlur.mockReturnValueOnce(blur.promise);
+		const toggles = [mr.toggleMic(), mr.toggleCamera(), mr.toggleScreenShare(), mr.toggleBlur(true)];
+		await mr.moveTo('child');
+		pending.reject(new Error('Previous device closed'));
+		blur.resolve(true);
+		await Promise.all(toggles);
+		expect(lastRoom!.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(true);
+		expect(lastRoom!.localParticipant.setCameraEnabled).toHaveBeenCalledWith(true);
+		expect(mr.localMuted).toBe(false);
+		expect(mr.localCameraOff).toBe(false);
+		expect(mr.screenSharing).toBe(false);
+		expect(mr.blurEnabled).toBe(false);
+	});
+
 	it('retires the old roster before waiting for disconnect and ignores its retained callbacks after a move', async () => {
 		const mr = new MeetRoom('vp8');
 		const old = lastRoom!;

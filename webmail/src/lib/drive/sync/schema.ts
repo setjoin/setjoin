@@ -366,8 +366,10 @@ export class SqlMirrorIndex {
 	}
 
 	async nodeIds(spaceId: number): Promise<number[]> {
+		// A local create has a mirror and queued bytes before its first feed echo.
 		const rows = await this.db.query<{ node_id: number }>(
-			`SELECT node_id FROM dc_nodes WHERE space_id = ? ORDER BY node_id`, [spaceId],
+			`SELECT node_id FROM dc_nodes WHERE space_id = ?
+			 UNION SELECT node_id FROM dc_mirror WHERE space_id = ? ORDER BY node_id`, [spaceId, spaceId],
 		);
 		return rows.map((r) => r.node_id);
 	}
@@ -575,7 +577,7 @@ export class SqlMirrorIndex {
 	 *  engine's delete-vs-edit rule (§4.4 "edit wins" — a remote trash/destroy
 	 *  must not clobber a local edit this device has not uploaded yet). Scans
 	 *  the JSON payload via sqlite's json_extract (json1, bundled by default). */
-	async hasPendingUpsert(nodeId: number, branchId?: number | null): Promise<boolean> {
+	async hasPendingUpsert(nodeId: number, branchId?: number | null, ...scope: OutboundScope): Promise<boolean> {
 		const sql =
 			branchId === undefined
 				? `SELECT count(*) as n FROM dc_outbound WHERE kind = 'upsert' AND json_extract(payload, '$.nodeId') = ?`
@@ -583,7 +585,9 @@ export class SqlMirrorIndex {
 					? `SELECT count(*) as n FROM dc_outbound WHERE kind = 'upsert' AND json_extract(payload, '$.nodeId') = ? AND json_extract(payload, '$.branchId') IS NULL`
 					: `SELECT count(*) as n FROM dc_outbound WHERE kind = 'upsert' AND json_extract(payload, '$.nodeId') = ? AND json_extract(payload, '$.branchId') = ?`;
 		const params = typeof branchId === 'number' ? [nodeId, branchId] : [nodeId];
-		const rows = await this.db.query<{ n: number }>(sql, params);
+		const rows = scope.length === 0
+			? await this.db.query<{ n: number }>(sql, params)
+			: await this.db.query<{ n: number }>(sql + ' AND space_id = ?', [...params, scope[0]]);
 		return rows.length > 0 && Number(rows[0].n) > 0;
 	}
 

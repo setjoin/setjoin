@@ -102,8 +102,11 @@ pub async fn serve_blob(
         );
     }
     let Ok(hash) = String::from_utf8(setjoin_http_wire::query::unescape_percent(raw)) else {
-        return text(req, scheme, 500, "internal error\n");
+        return text(req, scheme, 400, "invalid blob ID\n");
     };
+    if !is_valid_sha256_hex(&hash) {
+        return text(req, scheme, 404, "blob not found\n");
+    }
     match db.blob_owned(&hash).await {
         Ok(true) => {}
         Ok(false) => return text(req, scheme, 404, "blob not found\n"),

@@ -155,14 +155,16 @@ describe('SalesOrderConfirmation', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('All lines cover their cost');
 	});
 
-	it('keeps a single pending and completed request across equivalent snapshot refreshes', async () => {
+	it('keeps a single pending and completed request across equivalent refreshes and line reordering', async () => {
 		const pending = Promise.withResolvers<void>();
 		const onConfirm = vi.fn(() => pending.promise);
 		const { rerender } = render(SalesOrderConfirmation, { ...draft, onConfirm });
 		await fireEvent.click(screen.getByRole('button'));
+		const reversed = order.lines.slice().reverse();
 		for (const snapshot of [
 			{ access: { ...access, canConfirmBelowCost: false } },
 			{ order: { ...order, lines: order.lines.map(line => ({ ...line })) } },
+			{ order: { ...order, lines: reversed } },
 			{ fulfillment: { ...fulfillment } }
 		]) {
 			await rerender(snapshot);
@@ -171,12 +173,15 @@ describe('SalesOrderConfirmation', () => {
 			await fireEvent.click(screen.getByRole('button'));
 			expect(onConfirm).toHaveBeenCalledTimes(1);
 		}
+		expect(reversed.map(line => line.lineId)).toEqual(['L-2', 'L-1']);
 		pending.resolve();
 		await pending.promise;
 		await tick();
 		await rerender({ access: { ...access }, order: { ...order } });
 		expect(screen.getByRole('status')).toHaveTextContent('Confirmation requested.');
 		expect(screen.getByRole('button')).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onConfirm).toHaveBeenCalledTimes(1);
 	});
 
 	it.each([

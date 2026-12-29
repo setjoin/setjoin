@@ -1,3 +1,4 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import { describe, it, expect } from 'vitest';
 import { canConfirmGrant } from './sensitiveGrant';
 import { seedEditorForm } from './roleEditor';
@@ -16,6 +17,21 @@ describe('canConfirmGrant', () => {
 
 	it('returns false when requireType=true and typed is empty', () => {
 		expect(canConfirmGrant(true, '', 'Help Desk')).toBe(false);
+	});
+
+	it('rejects blank confirmation when the required role name is empty', () => {
+		expect(canConfirmGrant(true, '', '')).toBe(false);
+		expect(canConfirmGrant(true, '  ', '')).toBe(false);
+	});
+
+	it('does not waive confirmation when the requirement is missing', () => {
+		// @ts-expect-error Simulate a missing flag at runtime.
+		expect(canConfirmGrant(undefined, '', 'Help Desk')).toBe(false);
+	});
+
+	it('rejects missing input without throwing when confirmation is required', () => {
+		// @ts-expect-error Simulate a missing input at runtime.
+		expect(canConfirmGrant(true, undefined, 'Help Desk')).toBe(false);
 	});
 
 	it('returns true when requireType=true and typed exactly matches roleName', () => {
@@ -55,13 +71,20 @@ describe('seedEditorForm', () => {
 	it('clone mode: name is empty, permissions copied from role', () => {
 		const form = seedEditorForm('clone', sampleRole);
 		expect(form.name).toBe('');
-		expect(form.selected).toEqual(new Set(['users.read', 'tickets.manage']));
+		expect(form.selected).toEqual(new SvelteSet(['users.read', 'tickets.manage']));
 	});
 
 	it('edit mode: name and permissions loaded from role', () => {
 		const form = seedEditorForm('edit', sampleRole);
 		expect(form.name).toBe('Help Desk');
-		expect(form.selected).toEqual(new Set(['users.read', 'tickets.manage']));
+		expect(form.selected).toEqual(new SvelteSet(['users.read', 'tickets.manage']));
+	});
+
+	it('create mode ignores the previous role and all its permissions', () => {
+		const form = seedEditorForm('create', sampleRole);
+		expect(form.name).toBe('');
+		expect(form.description).toBe('');
+		expect(form.selected.size).toBe(0);
 	});
 
 	it('create mode with null role: name empty, permissions empty', () => {
@@ -91,27 +114,27 @@ describe('seedEditorForm', () => {
 // ---------------------------------------------------------------------------
 // 3. isExpiringSoon (RoleMembersPanel)
 // ---------------------------------------------------------------------------
-const NOW = new Date('2026-06-21T12:00:00Z').getTime();
+const NOW = new SvelteDate('2026-06-21T12:00:00Z').getTime();
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 describe('isExpiringSoon', () => {
 	it('returns true for expiry 1 day in the future (within 7-day window)', () => {
-		const soon = new Date(NOW + DAY_MS).toISOString();
+		const soon = new SvelteDate(NOW + DAY_MS).toISOString();
 		expect(isExpiringSoon(soon, NOW)).toBe(true);
 	});
 
 	it('returns true for expiry exactly 6 days 23 hours 59 minutes in the future', () => {
-		const borderline = new Date(NOW + 7 * DAY_MS - 60_000).toISOString();
+		const borderline = new SvelteDate(NOW + 7 * DAY_MS - 60_000).toISOString();
 		expect(isExpiringSoon(borderline, NOW)).toBe(true);
 	});
 
 	it('returns false for expiry already in the past', () => {
-		const past = new Date(NOW - DAY_MS).toISOString();
+		const past = new SvelteDate(NOW - DAY_MS).toISOString();
 		expect(isExpiringSoon(past, NOW)).toBe(false);
 	});
 
 	it('returns false for expiry more than 7 days in the future', () => {
-		const far = new Date(NOW + 8 * DAY_MS).toISOString();
+		const far = new SvelteDate(NOW + 8 * DAY_MS).toISOString();
 		expect(isExpiringSoon(far, NOW)).toBe(false);
 	});
 
@@ -124,7 +147,7 @@ describe('isExpiringSoon', () => {
 	});
 
 	it('returns false for expiry exactly at the boundary (now + 7 days, not within)', () => {
-		const boundary = new Date(NOW + 7 * DAY_MS).toISOString();
+		const boundary = new SvelteDate(NOW + 7 * DAY_MS).toISOString();
 		// delta === 7 * DAY_MS is NOT < 7 * DAY_MS, so should be false
 		expect(isExpiringSoon(boundary, NOW)).toBe(false);
 	});

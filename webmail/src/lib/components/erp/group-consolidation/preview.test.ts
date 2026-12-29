@@ -46,8 +46,7 @@ describe('validateConsolidationPreview', () => {
 		}
 	);
 
-	it('requires a recognized reporting currency even when both sides agree', () => {
-		const currency = 'ZZZ';
+	it.each(['ZZZ', 'XDR', 'XSU'])('rejects %s without a recognized minor unit even when both sides agree', currency => {
 		expect(validateConsolidationPreview(true, scope, {
 			...snapshot, currency, balances: [{ ...balance, currency }]
 		})).toEqual({ status: 'unavailable' });

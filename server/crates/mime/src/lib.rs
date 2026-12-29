@@ -108,29 +108,23 @@ fn header_lines(headers: &[u8]) -> impl Iterator<Item = &[u8]> {
     headers.split_inclusive(|&b| b == b'\n').map(strip_eol)
 }
 
-/// Unfold continuation lines in one bounded buffer, retaining field order.
+/// Unfold continuation lines up to the first empty line, retaining field order.
 pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
     if headers.len() > MAX_HEADER_BYTES {
         return Vec::new();
     }
     let mut unfolded = Vec::with_capacity(headers.len());
-    let mut in_field = false;
     for line in header_lines(headers) {
         if line.is_empty() {
-            in_field = false;
+            break;
         } else if matches!(line.first(), Some(b' ' | b'\t')) {
-            if !in_field && !unfolded.is_empty() {
-                unfolded.push(b'\n');
-            }
             unfolded.push(b' ');
             unfolded.extend_from_slice(line.trim_ascii());
-            in_field = true;
         } else {
             if !unfolded.is_empty() {
                 unfolded.push(b'\n');
             }
             unfolded.extend_from_slice(line);
-            in_field = true;
         }
     }
     unfolded
@@ -150,22 +144,57 @@ fn first_field<'a>(fields: &'a [u8], name: &'a str) -> &'a [u8] {
 
 fn content_id(fields: &[u8]) -> Result<Option<&[u8]>, WordError> {
     let mut ids = field_values(fields, "Content-ID");
-    let first = ids.next();
-    if ids.next().is_some() {
+    let Some(id) = ids.next() else {
+        return Ok(None);
+    };
+    // Compare literal IDs throughout the tree. An encoded word could otherwise
+    // yield a second spelling of the same ID after the walk.
+    let max = inline_cid_ref_cap_guard::Policy::MAX.max_id_bytes + 2;
+    if ids.next().is_some() || id.is_empty() || id.len() > max || id.starts_with(b"=?") {
         return Err(WordError::Invalid);
     }
-    Ok(first)
+    Ok(Some(id))
 }
 
-// Check physical lines before trimming or unfolding can hide a bare CR.
-fn invalid_header_bytes(headers: &[u8]) -> bool {
-    headers.len() > MAX_HEADER_BYTES
-        || header_lines(headers).any(|line| line.iter().any(|&b| b == 0 || b == b'\r'))
-}
-
-fn checked_fields(headers: &[u8]) -> Result<Vec<u8>, WordError> {
-    if invalid_header_bytes(headers) {
+// A second declaration must not change whether we descend into a container.
+fn entity_content_type(fields: &[u8]) -> Result<&[u8], WordError> {
+    let mut types = field_values(fields, "Content-Type");
+    let content = types.next().unwrap_or_default();
+    let mut encodings = field_values(fields, "Content-Transfer-Encoding");
+    let encoding = encodings.next();
+    if types.next().is_some() || encodings.next().is_some() {
         return Err(WordError::Invalid);
+    }
+    if is_multipart(content)
+        && encoding.is_some_and(|value| {
+            value.is_empty() || TransferEncoding::parse(value) != Ok(TransferEncoding::Identity)
+        })
+    {
+        return Err(WordError::Invalid);
+    }
+    Ok(content)
+}
+
+// Validate physical lines before unfolding can hide controls or an invalid
+// field name such as "Content-ID " next to a valid singleton.
+fn checked_fields(headers: &[u8]) -> Result<Vec<u8>, WordError> {
+    if headers.len() > MAX_HEADER_BYTES {
+        return Err(WordError::Invalid);
+    }
+    for (number, line) in header_lines(headers).enumerate() {
+        if line.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127) {
+            return Err(WordError::Invalid);
+        }
+        if number > 0 && matches!(line.first(), Some(b' ' | b'\t')) {
+            continue;
+        }
+        let end = line
+            .iter()
+            .position(|b| *b == b':')
+            .ok_or(WordError::Invalid)?;
+        if end == 0 || !line[..end].iter().all(u8::is_ascii_graphic) {
+            return Err(WordError::Invalid);
+        }
     }
     Ok(unfold_headers(headers))
 }
@@ -200,9 +229,20 @@ fn decode_header_word(raw: &[u8]) -> Result<Vec<u8>, WordError> {
     }
 }
 
-/// Imports retain an unrecognized word verbatim for inspection.
+// RFC 2047 §5 permits words in display names and comments. Decoding the
+// whole field before parsing would let encoded text supply mailbox syntax.
+fn address_field(name: &str) -> bool {
+    ["From", "Sender", "Reply-To", "To", "Cc", "Bcc"]
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+/// Imports retain unrecognized words and leave address fields for the address parser.
 pub fn extract_header(body: &[u8], name: &str) -> Vec<u8> {
     let raw = header_value(body, name);
+    if address_field(name) {
+        return raw;
+    }
     decode_header_word(&raw).unwrap_or(raw)
 }
 
@@ -221,9 +261,9 @@ fn decode_subject_words(raw: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-/// Live SMTP refuses malformed single encoded words. Only Subject also decodes
-/// complete runs of supported words. Mixed text, unsupported charsets and
-/// unrecognized runs keep their unfolded literal bytes.
+/// Live SMTP refuses a malformed single word or one used as an entire
+/// address field. Only Subject joins complete runs of supported words.
+/// Mixed text, unsupported charsets and unrecognized runs stay literal.
 pub fn checked_header(body: &[u8], name: &str) -> Result<Vec<u8>, WordError> {
     let fields = checked_fields(header_block(body))?;
     content_id(&fields)?;
@@ -240,6 +280,7 @@ pub fn checked_header(body: &[u8], name: &str) -> Result<Vec<u8>, WordError> {
         return Ok(raw);
     }
     match decode_header_word(&raw) {
+        Ok(_) if address_field(name) => Err(WordError::Invalid),
         Err(WordError::Charset) => Ok(raw),
         result => result,
     }
@@ -342,7 +383,9 @@ fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
     let Ok(id) = content_id(&fields) else {
         return Vec::new();
     };
-    let content = first_field(&fields, "Content-Type");
+    let Ok(content) = entity_content_type(&fields) else {
+        return Vec::new();
+    };
     if !is_multipart(content) {
         if wanted == b"text/html"
             && !parse_media_type(content).is_ok_and(|(kind, _)| kind == wanted)
@@ -351,7 +394,8 @@ fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
         }
         return body_part(headers, body, content);
     }
-    if invalid_header_bytes(headers) {
+    // Enforce physical-line validation on multipart outer headers before walk.
+    if checked_fields(headers).is_err() {
         return Vec::new();
     }
     let mut found = Vec::new();

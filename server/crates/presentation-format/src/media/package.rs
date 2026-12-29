@@ -547,6 +547,17 @@ mod tests {
         assert_eq!(deck.to_bytes(), Err(MediaError::InvalidTrim));
         assert_eq!(deck.payload(CUE), Some(wav.as_slice()));
         assert_eq!(deck.original_bytes(), bytes);
+
+        legacy.replace(
+            SLIDE,
+            r#"<a:wavAudioFile r:embed="rFile5"/>"#,
+            r#"<a:wavAudioFile r:embed="rFile5"><p14:trim st="1"/></a:wavAudioFile>"#,
+        );
+        let bytes = legacy.bytes();
+        let deck = inspect(&bytes);
+        assert_eq!(deck.payload(CUE), None);
+        assert_eq!(deck.to_bytes(), Err(MediaError::InvalidTrim));
+        assert_eq!(deck.original_bytes(), bytes);
     }
 
     #[test]
@@ -616,11 +627,67 @@ mod tests {
     }
 
     #[test]
+    fn media_binding_requires_one_unambiguous_shape_target() {
+        let target = r#"<p:tgtEl><p:spTgt spid="5"/></p:tgtEl>"#;
+        for replacement in [
+            format!("{target}{target}"),
+            r#"<p:tgtEl><p:spTgt spid="5"/><p:spTgt spid="2"/></p:tgtEl>"#.to_owned(),
+            r#"<p:tgtEl><p:sldTgt/><p:spTgt spid="5"/></p:tgtEl>"#.to_owned(),
+        ] {
+            let mut package = mp3_package();
+            package.replace(SLIDE, target, &replacement);
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert_eq!(
+                deck.diagnostics(),
+                &[MediaDiagnostic {
+                    id: None,
+                    error: MediaError::InvalidTiming
+                }]
+            );
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.to_bytes(), Err(MediaError::InvalidTiming));
+            assert_eq!(deck.original_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn explicit_click_targets_survive_a_trim_edit() {
+        for (target, trigger) in [
+            ("<p:sldTgt/>", None),
+            (r#"<p:spTgt spid="2"/>"#, Some(ObjectId(2))),
+        ] {
+            let mut package = mp3_package();
+            package.replace(
+                SLIDE,
+                r#"<p:cTn repeatCount="indefinite"/>"#,
+                &format!(
+                    r#"<p:cTn><p:stCondLst><p:cond evt="onClick"><p:tgtEl>{target}</p:tgtEl>
+                    </p:cond></p:stCondLst></p:cTn>"#
+                ),
+            );
+            let bytes = package.bytes();
+            let mut deck = inspect(&bytes);
+            deck.set_trim(CUE, 4, 40).unwrap();
+            let copy = deck.to_bytes().unwrap();
+            let saved = inspect(&copy);
+            assert_eq!(saved.diagnostics(), &[]);
+            let clip = &saved.clips()[&CUE];
+            assert_eq!(clip.start, crate::media::Start::OnClick(trigger));
+            assert_eq!((clip.start_ms, clip.end_ms), (4, 40));
+            assert_eq!(saved.to_bytes().unwrap(), copy);
+        }
+    }
+
+    #[test]
     fn ambiguous_media_timing_never_exposes_the_clip() {
         for timing in [
             r#"<p:cTn/><p:cTn repeatCount="indefinite"/>"#,
             r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst><p:cond evt="onClick"/></p:stCondLst></p:cTn>"#,
             r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst/></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:sldTgt/><p:spTgt spid="2"/></p:tgtEl></p:cond></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:sldTgt/></p:tgtEl><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cond></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond delay="indefinite"><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cond></p:stCondLst></p:cTn>"#,
         ] {
             let mut package = mp3_package();
             package.replace(SLIDE, r#"<p:cTn repeatCount="indefinite"/>"#, timing);

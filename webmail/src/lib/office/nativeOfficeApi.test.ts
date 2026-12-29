@@ -163,6 +163,18 @@ describe('input admission', () => {
 		expect(POST).not.toHaveBeenCalled();
 	});
 
+	it.each(['UEsDBRQAAAA=', 'UEsDBhQAAAA=', 'UEsDBxQAAAA='])(
+		'requires all four ZIP signature bytes on save, open and recalculation (%s)', async contentBase64 => {
+			await refused(saveOfficeVersion({ ...save, contentBase64 }, signal), 'invalid-input');
+			expect(POST).not.toHaveBeenCalled();
+			POST.mockResolvedValueOnce(success({ ...version, contentBase64 }))
+				.mockResolvedValueOnce(success({ ...workbook, contentBase64 }));
+			await refused(openOfficeDocument(source, signal), 'invalid-response');
+			await refused(recalculateWorkbook(workbook, signal), 'invalid-response');
+			expect(POST).toHaveBeenCalledTimes(2);
+		},
+	);
+
 	it('requires a real cancellation signal', async () => {
 		await refused(openOfficeDocument(source, { aborted: false } as AbortSignal), 'invalid-input');
 		await refused(saveOfficeVersion(save, null as unknown as AbortSignal), 'invalid-input');

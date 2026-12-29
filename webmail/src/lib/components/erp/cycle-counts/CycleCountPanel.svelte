@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { stockSnapshot, type ApproveAdjustment, type CycleCount, type CycleCountAccess } from './cycleCount';
@@ -44,15 +45,24 @@
 	const snapshot = $derived(read && stockSnapshot(read.count, {
 		revoked: false, activeCompanyId: read.activeCompanyId, identityKey: read.identityKey
 	}));
+
+	// Refreshing a count resets the review, but cannot cancel a submitted adjustment.
+	const pending = new SvelteSet<string>();
 </script>
 
 {#if enabled === true}
 	<section lang={$locale} aria-label={copy.title}>
 		<Card title={copy.title}>
-			{#if snapshot}
+			{#if snapshot && read}
 				<!-- Discard the draft and isolate late responses when the stock snapshot changes. -->
 				{#key snapshot}
-					<AdjustmentReview count={snapshot} {onApprove} />
+					<AdjustmentReview
+						count={snapshot}
+						companyId={read.activeCompanyId}
+						identityKey={read.identityKey}
+						{onApprove}
+						{pending}
+					/>
 				{/key}
 			{:else}
 				<p role="status" aria-live="polite" aria-atomic="true">{copy.unavailable}</p>

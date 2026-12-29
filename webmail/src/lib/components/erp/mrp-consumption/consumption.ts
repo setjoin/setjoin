@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** Display context supplied by the host. Only server-side CompanyTx can authorize access. */
 export interface CompanyScope {
 	readonly tenantId: number;
@@ -67,8 +69,8 @@ function validText(value: string): boolean {
 
 function validDay(day: string): boolean {
 	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-	const date = new Date(day + 'T00:00:00Z');
-	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
+	const date = new SvelteDate(day + 'T00:00:00Z');
+	return date.getUTCFullYear() > 0 && date.toISOString().slice(0, 10) === day;
 }
 
 /** Reject the entire snapshot before exposing even an order or material label. */
@@ -82,16 +84,14 @@ export function canPreview(
 		typeof order.currency !== 'string' || !/^[A-Z]{3}$/.test(order.currency) ||
 		!Array.isArray(order.materials) || !order.materials.length) return false;
 
-	const seen = new Set<string>();
 	const materials: readonly Material[] = order.materials;
 	for (const item of materials) {
 		if (!sameCompany(scope, item) || item.currency !== order.currency ||
-			!validText(item.materialId) || seen.has(item.materialId) || !validText(item.unit) ||
+			!validText(item.materialId) || !validText(item.unit) ||
 			typeof item.available !== 'bigint' || item.available < 0n ||
 			typeof item.unitCostMinor !== 'bigint' || item.unitCostMinor < 0n) return false;
-		seen.add(item.materialId);
 	}
-	return true;
+	return new SvelteSet(materials.map(item => item.materialId)).size === materials.length;
 }
 
 function isWholeUnits(value: string): boolean {

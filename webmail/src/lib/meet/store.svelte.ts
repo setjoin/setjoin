@@ -70,6 +70,10 @@ export class MeetStore implements MeetActionHost {
 	// knocks and room moves, even when reopening the same meeting ID.
 	openGeneration = 0;
 	#openingRoom: MeetRoom | null = null;
+	#selfIdentity = '';
+	#breakoutClose = 0;
+	// A push during a reconnect read wins only for the state it updated.
+	#reconciling: { recording: boolean; captions: boolean; breakouts: boolean } | null = null;
 
 	// B2 Task 10 (D5/D-1/D-7): the in-room recording banner is server state,
 	// seeded from the join envelope's OWN recordingActive (E-F3 — the
@@ -168,6 +172,8 @@ export class MeetStore implements MeetActionHost {
 		this.knockCreds = null;
 		this.#openingRoom?.disconnect();
 		this.#openingRoom = null;
+		this.#selfIdentity = '';
+		this.#reconciling = null;
 		this.room?.disconnect();
 		this.room = null;
 		this.recordingActive = false;
@@ -349,7 +355,7 @@ export class MeetStore implements MeetActionHost {
 		// meeting_lobby.sql to also project captionsConfigured, a
 		// reducer/SQL change outside this webmail-only task's remit.
 		this.captionsOn = captionsOnAtAdmit;
-		if (rec && !this.recordingConsented) {
+		if ((rec || this.recordingActive) && !this.recordingConsented) {
 			this.pendingAdmittedToken = token;
 		} else {
 			void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_PREJOIN_CHOICE);
@@ -373,7 +379,7 @@ export class MeetStore implements MeetActionHost {
 	async connectRoom(token: string, wsPath: string, choice: PreJoinChoice): Promise<void> {
 		if (!this.meeting || this.room || this.#openingRoom) return;
 		const gen = this.openGeneration;
-		const { meetingId } = this.meeting;
+		const { meetingId, myBreakoutId } = this.meeting;
 		let r: PreJoinRoom | undefined;
 		try {
 			r = new PreJoinRoom(choice, `cc:${meetingId}`);
@@ -385,10 +391,18 @@ export class MeetStore implements MeetActionHost {
 			this.presentation.enabled = this.meeting.presentationEnabled ?? false;
 			this.presentation.bind(meetingId, () => this.meeting?.presentation ?? null);
 			this.presentation.attach(r);
-			this.currentBreakoutId = this.meeting.myBreakoutId ?? null;
+			// The grant identifies this connection. A push read during the
+			// handshake may already describe a different assignment.
+			this.currentBreakoutId = myBreakoutId ?? null;
+			this.#selfIdentity = r.room.localParticipant.identity;
 			this.#openingRoom = null;
 			this.room = r;
 			this.view = 'in-room';
+			if (this.#selfIdentity && Object.hasOwn(this.breakoutAssignments, this.#selfIdentity)) {
+				this.#followAssignment(this.breakoutAssignments[this.#selfIdentity]);
+			} else {
+				this.#followAssignment(this.meeting.myBreakoutId ?? null);
+			}
 		} catch (e) {
 			// Lobby admission also calls this method without awaiting it.
 			if (!this.#current(gen, meetingId)) return;
@@ -412,6 +426,12 @@ export class MeetStore implements MeetActionHost {
 		void this.loadMeetings();
 	}
 
+	#followAssignment(breakoutId: number | null): void {
+		if (this.view !== 'in-room' || (!this.moveInterstitial && breakoutId === this.currentBreakoutId)) return;
+		if (breakoutId === null) void this.actions.rejoinMain();
+		else void this.actions.moveToBreakout(breakoutId);
+	}
+
 	/** Reconcile state after a guest EventSource opens or reconnects. Named
 	 * SSE delivery has no replay cursor, so the current meeting projection is
 	 * the authority for any recording/end/captions/breakout event missed in
@@ -420,28 +440,35 @@ export class MeetStore implements MeetActionHost {
 		const gen = this.openGeneration;
 		const targetId = this.meeting?.meetingId;
 		if (targetId == null) return;
+		const pushed = { recording: false, captions: false, breakouts: false };
+		this.#reconciling = pushed;
 		try {
 			const m = await meetApi.getMeeting(targetId);
-			if (!this.#current(gen, targetId)) return;
+			if (!this.#current(gen, targetId) || m.meetingId !== targetId || this.#reconciling !== pushed) return;
 			if (m.state === 'ended') {
 				this.teardownLiveRoom();
 				this.meeting = m;
 				this.view = 'ended';
 				return;
 			}
-			this.meeting = m;
-			this.seedBanned(m);
-			this.recordingActive = m.recordingActive;
-			this.recordingStopping = false;
-			this.recordingRequested = false;
-			this.captionsOn = m.captionsOn;
-			if (this.view === 'in-room' && m.myBreakoutId !== this.currentBreakoutId) {
-				if (m.myBreakoutId == null) void this.actions.rejoinMain();
-				else void this.actions.moveToBreakout(m.myBreakoutId);
+			if (!pushed.recording) {
+				this.recordingActive = m.recordingActive;
+				this.recordingStopping = false;
+				this.recordingRequested = false;
 			}
+			if (!pushed.captions) this.captionsOn = m.captionsOn;
+			this.seedBanned(m);
+			if (pushed.breakouts) return; // replacing the projection would also reseed the panel
+			this.meeting = m;
+			// Roaming hosts have no assignment even while visiting an open child.
+			if ((m.myRole === 'host' || m.myRole === 'cohost') && m.myBreakoutId === null &&
+				m.breakouts.some((b) => b.breakoutId === this.currentBreakoutId)) return;
+			this.#followAssignment(m.myBreakoutId);
 		} catch {
 			// Best-effort reconciliation. The authenticated EventSource remains
 			// open and the next named event or reconnect retries naturally.
+		} finally {
+			if (this.#reconciling === pushed) this.#reconciling = null;
 		}
 	}
 
@@ -512,7 +539,8 @@ export class MeetStore implements MeetActionHost {
 					this.recordingActive = false;
 					this.recordingStopping = false;
 					this.recordingRequested = false;
-				}
+				} else return;
+				if (this.#reconciling) this.#reconciling.recording = true;
 				// F2a: "push wins" — a later join/knock-admission envelope's own
 				// recordingActive no longer overwrites what a push already set.
 				this.recordingSeededByPush = true;
@@ -535,7 +563,9 @@ export class MeetStore implements MeetActionHost {
 			// for a member surface (the join/knock-admit seeds above are
 			// one-shot snapshots).
 			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
-				this.captionsOn = !!evt.payload?.on;
+				if (typeof evt.payload?.on !== 'boolean') return;
+				if (this.#reconciling) this.#reconciling.captions = true;
+				this.captionsOn = evt.payload.on;
 			}
 			return;
 		}
@@ -579,8 +609,9 @@ export class MeetStore implements MeetActionHost {
 			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
 				const gen = this.openGeneration;
 				const targetId = this.meeting.meetingId;
+				const close = this.#breakoutClose;
 				void meetApi.getMeeting(targetId).then((m) => {
-					if (this.#current(gen, targetId) && m.meetingId === targetId) this.meeting = m;
+					if (this.#current(gen, targetId) && m.meetingId === targetId && close === this.#breakoutClose) this.meeting = m;
 				}).catch((error) => {
 					if (this.#current(gen, targetId)) showToast(errText(error));
 				});
@@ -589,6 +620,7 @@ export class MeetStore implements MeetActionHost {
 		}
 		if (evt.event === 'join_request_created') {
 			const gen = this.openGeneration;
+			const close = this.#breakoutClose;
 			const sameRoom = this.view === 'in-room' && this.meeting?.meetingId === evt.meetingId;
 			// UX #9: LobbyPanel is toggleable (sidePanel), not always-docked —
 			// "LobbyPanel inside the room is the surface" only holds while it's
@@ -597,7 +629,7 @@ export class MeetStore implements MeetActionHost {
 			// arrive live, in the panel OR via toast.
 			void meetApi.getMeeting(evt.meetingId).then((m) => {
 				if (gen !== this.openGeneration || m.meetingId !== evt.meetingId) return;
-				if (sameRoom) this.meeting = m;
+				if (sameRoom && close === this.#breakoutClose) this.meeting = m;
 				if (sameRoom && this.sidePanel === 'lobby') return; // panel is the surface while open — never both
 				const req = m.pendingJoinRequests[m.pendingJoinRequests.length - 1];
 				if (!req) return;
@@ -618,15 +650,15 @@ export class MeetStore implements MeetActionHost {
 		if (evt.event === 'breakout_assigned') {
 			if (!this.meeting || evt.meetingId !== this.meeting.meetingId) return;
 			const identity = evt.payload?.identity;
-			if (typeof identity !== 'string') return;
-			const breakoutId = (evt.payload?.breakoutId as number | null | undefined) ?? null;
+			const breakoutId = evt.payload?.breakoutId;
+			if (typeof identity !== 'string' || !identity) return;
+			if (breakoutId !== null && (typeof breakoutId !== 'number' || !Number.isSafeInteger(breakoutId) || breakoutId <= 0)) return;
+			if (this.#reconciling) this.#reconciling.breakouts = true;
 			// The panel map update — for EVERY identity, self included, no
 			// re-fetch; self additionally triggers the move choreography below.
 			this.breakoutAssignments = { ...this.breakoutAssignments, [identity]: breakoutId };
-			const selfIdentity = this.room?.room.localParticipant.identity;
-			if (identity === selfIdentity && this.view === 'in-room' && breakoutId !== null) {
-				void this.actions.moveToBreakout(breakoutId);
-			}
+			const selfIdentity = this.#selfIdentity || this.room?.room.localParticipant.identity;
+			if (identity === selfIdentity) this.#followAssignment(breakoutId);
 			return;
 		}
 		if (evt.event === 'breakout_closed') {
@@ -636,10 +668,11 @@ export class MeetStore implements MeetActionHost {
 			// all.
 			if (!this.meeting || evt.meetingId !== this.meeting.meetingId) return;
 			// Every assignment resets to main server-side — mirror it locally.
+			if (this.#reconciling) this.#reconciling.breakouts = true;
+			this.#breakoutClose++;
+			this.meeting = { ...this.meeting, breakouts: [], myBreakoutId: null };
 			this.breakoutAssignments = {};
-			if (this.currentBreakoutId !== null && this.view === 'in-room') {
-				void this.actions.rejoinMain();
-			}
+			this.#followAssignment(null);
 			return;
 		}
 	}

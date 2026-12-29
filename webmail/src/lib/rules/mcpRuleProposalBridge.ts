@@ -1,9 +1,11 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { AGENT_SCOPES, isAgentScope, type AgentScope } from '../agent/scopes';
 
 // Synthetic, already attributed inputs. All clocks are UTC epoch milliseconds.
 // No tool registration, authority, rule execution, grant update or persistence.
 const DAY = 86_400_000;
 const PENDING_TTL = 15 * 60_000;
+const MAX_CONDITION_BYTES = 16 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function validId(id: string): boolean {
@@ -47,7 +49,7 @@ export type RuleAccess = Readonly<{
 function permitted(access: RuleAccess, tool: keyof typeof RULE_TOOL_SCOPES): boolean {
 	return access.bridgeEnabled === true && access.agentAccess === true
 		&& access.policyGateAllowed === true && validKey(access.key) && validTime(access.now)
-		&& access.scopes.includes(RULE_TOOL_SCOPES[tool]);
+		&& Array.isArray(access.scopes) && access.scopes.includes(RULE_TOOL_SCOPES[tool]);
 }
 
 // A flat AND program with parameterless organizing actions for Stage 0.
@@ -89,15 +91,17 @@ function plainText(value: string): boolean {
 }
 
 function snapshotRule(rule: Rule): Rule | null {
-	if (!plainText(rule.name) || Object.keys(rule).length !== 3
-		|| !rule.conditions.length || rule.conditions.length > 20
-		|| !rule.actions.length || rule.actions.length > 20) return null;
+	if (!rule || !plainText(rule.name) || Object.keys(rule).length !== 3
+		|| !Array.isArray(rule.conditions) || !rule.conditions.length || rule.conditions.length > 20
+		|| !Array.isArray(rule.actions) || !rule.actions.length || rule.actions.length > 20) return null;
 	for (const term of rule.conditions) {
-		if (Object.keys(term).length !== 3 || !fields.includes(term.field)
-			|| (term.op !== 'equals' && term.op !== 'contains') || !plainText(term.value)) return null;
+		if (!term || Object.keys(term).length !== 3 || !fields.includes(term.field)
+			|| (term.op !== 'equals' && term.op !== 'contains')
+			|| term.value?.length > MAX_CONDITION_BYTES || !plainText(term.value)) return null;
 	}
+	if (new TextEncoder().encode(JSON.stringify(rule.conditions)).length > MAX_CONDITION_BYTES) return null;
 	for (const action of rule.actions) {
-		if (Object.keys(action).length !== 1 || !actions.includes(action.type)) return null;
+		if (!action || Object.keys(action).length !== 1 || !actions.includes(action.type)) return null;
 	}
 	return Object.freeze({
 		name: rule.name,
@@ -107,14 +111,17 @@ function snapshotRule(rule: Rule): Rule | null {
 	});
 }
 
-function preview({ rule, matches }: RuleReplay, now: number) {
-	const draft = snapshotRule(rule);
-	if (!draft || matches.length > 1000) return null;
-	const ids = new Set<number>();
+function preview(replay: RuleReplay, now: number) {
+	if (!Array.isArray(replay?.matches) || replay.matches.length > 1000) return null;
+	const draft = snapshotRule(replay.rule);
+	if (!draft) return null;
+	const ids = new SvelteSet<number>();
 	const breakdown = { replied: 0, marked: 0, trusted: 0, rescued: 0 };
 	let matchCount = 0;
 	let hurtCount = 0;
-	for (const { messageId, receivedAt, hurtReasons } of matches) {
+	for (const match of replay.matches) {
+		if (!match || !Array.isArray(match.hurtReasons)) return null;
+		const { messageId, receivedAt, hurtReasons }: RuleReplay['matches'][number] = match;
 		if (!Number.isSafeInteger(messageId) || messageId <= 0 || ids.has(messageId)
 			|| !validTime(receivedAt) || receivedAt > now
 			|| hurtReasons.length > reasons.length || hurtReasons.some(reason => !reasons.includes(reason))) return null;
@@ -122,7 +129,7 @@ function preview({ rule, matches }: RuleReplay, now: number) {
 		if (receivedAt < now - 90 * DAY) continue;
 		matchCount++;
 		if (hurtReasons.length) hurtCount++;
-		for (const reason of new Set(hurtReasons)) breakdown[reason]++;
+		for (const reason of new SvelteSet<HurtReason>(hurtReasons)) breakdown[reason]++;
 	}
 	return Object.freeze({
 		rule: draft, windowDays: 90, matchCount, hurtCount,
@@ -149,7 +156,7 @@ function stage(access: RuleAccess, actionId: string, after: PendingAgentAction['
 	});
 	// Separate human review data from the three agent-facing confirmation views.
 	const url = `/agent/confirm/${actionId}`;
-	const expiry = new Date(expiresAt).toISOString();
+	const expiry = new SvelteDate(expiresAt).toISOString();
 	const summary = 'Review proposed mail rule';
 	const status = 'confirmation_required';
 	const ticket = Object.freeze({ status, action_id: actionId, confirm_url: url, expires_at: expiry, summary });
@@ -172,7 +179,7 @@ const invalid = Object.freeze({ status: 'invalid' } as const);
 export function runRuleTool(access: RuleAccess, request: RuleRequest) {
 	if (!permitted(access, request.tool)) return Object.freeze({ status: 'denied' } as const);
 	if (request.tool === 'rules_list') {
-		const ids = new Set<number>();
+		const ids = new SvelteSet<number>();
 		if (request.rules.length > 25) return invalid;
 		for (const { id, name, enabled } of request.rules) {
 			if (!Number.isSafeInteger(id) || id <= 0 || ids.has(id)
@@ -193,6 +200,22 @@ type ProposalState = PendingAgentAction | Readonly<{
 	actionId: string;
 }>;
 
+function validCreationDiff(diff: PendingAgentAction['diff']): boolean {
+	if (diff?.before !== null || !diff.after || !snapshotRule(diff.after.rule)) return false;
+	const { windowDays, matchCount, hurtCount, hurtBreakdown, hurtWarning } = diff.after;
+	if (windowDays !== 90 || !Number.isSafeInteger(matchCount) || matchCount < 0 || matchCount > 1000
+		|| !Number.isSafeInteger(hurtCount) || hurtCount < 0 || hurtCount > matchCount
+		|| hurtWarning !== (hurtCount > 0) || !hurtBreakdown) return false;
+	// A message can have several reasons, but must have at least one to count as hurt.
+	let total = 0;
+	for (const reason of reasons) {
+		const count = hurtBreakdown[reason];
+		if (!Number.isSafeInteger(count) || count < 0 || count > hurtCount) return false;
+		total += count;
+	}
+	return total >= hurtCount;
+}
+
 /** Supply the latest state on each transition. Atomic consumption belongs to the server. */
 export function decideRuleProposal(current: ProposalState, access: RuleAccess, review: Readonly<{
 	actionId: string;
@@ -205,11 +228,11 @@ export function decideRuleProposal(current: ProposalState, access: RuleAccess, r
 		|| !validTime(current.createdAt) || !validTime(current.expiresAt)
 		|| current.expiresAt <= current.createdAt || current.expiresAt - current.createdAt > PENDING_TTL
 		|| review.interactiveHuman !== true
-		|| review.actionId !== current.actionId || !sameGrant(current.key, access.key)
+		|| review.actionId !== current.actionId || !validKey(access.key) || !sameGrant(current.key, access.key)
 		|| !validTime(access.now) || access.now < current.createdAt || access.now >= current.expiresAt) return null;
 	if (review.decision === 'reject') return Object.freeze({ status: 'rejected', actionId: current.actionId });
 	if (review.decision !== 'approve' || review.withinRuleCaps !== true
-		|| !permitted(access, current.tool)) return null;
+		|| !permitted(access, current.tool) || !validCreationDiff(current.diff)) return null;
 	return Object.freeze({ status: 'approved', actionId: current.actionId });
 }
 
@@ -269,7 +292,7 @@ function reviewable(grant: GrantSnapshot, now: number): boolean {
 		&& Number.isInteger(idleTtlSeconds) && idleTtlSeconds >= 60 && idleTtlSeconds <= 7_776_000
 		&& now - lastUsedAt < idleTtlSeconds * 1000
 		&& storedScopes.length > 0 && storedScopes.length <= AGENT_SCOPES.length
-		&& new Set(storedScopes).size === storedScopes.length && storedScopes.every(isAgentScope);
+		&& new SvelteSet(storedScopes).size === storedScopes.length && storedScopes.every(isAgentScope);
 }
 
 function attributed(event: GrantEvent, grant: GrantSnapshot, now: number): boolean {
@@ -290,10 +313,10 @@ export function adviseAgentGrant(grant: GrantSnapshot, history: GrantHistory, no
 	if (!reviewable(grant, now) || history.complete !== true || !validTime(history.from)
 		|| history.from > start || history.through !== now || history.events.length > 4096) return null;
 
-	const seen = new Map<number | string, GrantEvent>();
-	const used = new Set<AgentScope>();
-	const denials = new Map<AgentScope, number>();
-	const rejections = new Map<AgentScope, number>();
+	const seen = new SvelteMap<number | string, GrantEvent>();
+	const used = new SvelteSet<AgentScope>();
+	const denials = new SvelteMap<AgentScope, number>();
+	const rejections = new SvelteMap<AgentScope, number>();
 	for (const event of history.events) {
 		if (!attributed(event, grant, now)) return null;
 		const { id, at, scope, outcome } = event;

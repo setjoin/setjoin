@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** One immutable, server-filtered CompanyTx projection. Replace it on scope or access changes. */
 export interface DispatchBoard {
 	/** Opaque session/company generation supplied by the host, never an authorization input. */
@@ -35,7 +37,7 @@ export interface DispatchPreview {
 export function utcMillis(value: string): number {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return NaN;
 	const ms = Date.parse(value);
-	if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== value.slice(0, 19)) {
+	if (!Number.isFinite(ms) || new SvelteDate(ms).toISOString().slice(0, 19) !== value.slice(0, 19)) {
 		return NaN;
 	}
 	return ms;
@@ -57,12 +59,12 @@ function hasText(value: unknown): value is string {
 
 function uniqueIds(rows: readonly { id: string }[]): boolean {
 	if (!Array.isArray(rows)) return false;
-	const ids = new Set<string>();
+	const ids: string[] = [];
 	for (const row of rows) {
-		if (!hasText(row?.id) || ids.has(row.id)) return false;
-		ids.add(row.id);
+		if (!hasText(row?.id)) return false;
+		ids.push(row.id);
 	}
-	return true;
+	return new SvelteSet(ids).size === ids.length;
 }
 
 /** Fail closed on ambiguous rows or invalid Calendar bounds. Never reorder the source arrays. */
@@ -89,9 +91,9 @@ type Board = NonNullable<ReturnType<typeof prepareBoard>>;
 
 /** Calendar intervals are half-open. Local previews block competing slots in this view only. */
 export function availability(board: Board, previews: readonly DispatchPreview[]) {
-	const bySlot = new Map(previews.map((p) => [p.slotId, p]));
-	const proposed = new Set(previews.map((p) => p.ticketId));
-	const assigned = new Set(board.slots.map((slot) => slot.ticketId));
+	const bySlot = new SvelteMap(previews.map((p) => [p.slotId, p] as const));
+	const proposed = new SvelteSet(previews.map((p) => p.ticketId));
+	const assigned = new SvelteSet(board.slots.map((slot) => slot.ticketId));
 	const reserved = board.slots.filter((slot) => slot.busy || bySlot.has(slot.id));
 	return {
 		tickets: board.tickets.map((ticket) => ({

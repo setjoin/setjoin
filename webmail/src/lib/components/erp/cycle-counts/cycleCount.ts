@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 /** Live session access, independent of any retained stock. Rotate identityKey on re-grant. */
 export type CycleCountAccess =
 	| { readonly revoked: true }
@@ -34,7 +36,8 @@ export interface ApprovalReceipt extends InventoryAdjustment {
 export type ApproveAdjustment = (adjustment: InventoryAdjustment) => Promise<ApprovalReceipt>;
 
 function hasText(value: string): boolean {
-	return typeof value === 'string' && /[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(value);
+	// The blank Braille cell is a symbol, outside the whitespace and ignorable classes.
+	return typeof value === 'string' && /[^\s\u2800\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }
 
 function isUtcInstant(value: string): boolean {
@@ -42,7 +45,7 @@ function isUtcInstant(value: string): boolean {
 		return false;
 	}
 	const ms = Date.parse(value);
-	return Number.isFinite(ms) && new Date(ms).toISOString() === value.replace(/(:\d\d)Z$/, '$1.000Z');
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString() === value.replace(/(:\d\d)Z$/, '$1.000Z');
 }
 
 function isQuantity(value: number): boolean {

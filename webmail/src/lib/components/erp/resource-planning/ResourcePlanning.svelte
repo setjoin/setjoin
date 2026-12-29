@@ -36,9 +36,24 @@
 		text: copy[$locale],
 		time: new Intl.DateTimeFormat(localeCode(), {
 			timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
+		}),
+		precise: new Intl.DateTimeFormat(localeCode(), {
+			timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric', hourCycle: 'h23',
+			hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3
 		})
 	});
 	const text = $derived(view.text);
+
+	function formatTime(at: number) {
+		return (at % 60_000 === 0 ? view.time : view.precise).format(at);
+	}
+
+	function formatInterval(proposal: Allocation) {
+		const start = Date.parse(proposal.startUtc);
+		const end = Date.parse(proposal.endUtc);
+		if (start % 60_000 === 0 && end % 60_000 === 0) return view.time.formatRange(start, end);
+		return `${formatTime(start)} – ${formatTime(end)}`;
+	}
 
 	const resources = $derived(enabled === true ? visibleResources(schedule.resources, revokedResourceIds) : []);
 
@@ -82,7 +97,7 @@
 			case 'available':
 				return text.available(check.available, check.available - request.units);
 			case 'conflict':
-				return text.conflict(view.time.format(check.peakAt), check.available);
+				return text.conflict(formatTime(check.peakAt), check.available);
 			case 'invalidRange':
 				if (draft.added) return text.added;
 				return draft.start && draft.end ? text.invalidRange : text.hint;
@@ -153,7 +168,7 @@
 								<li>
 									<strong>{resource.name}</strong>
 									<span>{text.units} · {proposal.units}</span>
-									<span>{view.time.formatRange(Date.parse(proposal.startUtc), Date.parse(proposal.endUtc))} UTC</span>
+									<span>{formatInterval(proposal)} UTC</span>
 								</li>
 							{/if}
 						{/each}

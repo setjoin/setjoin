@@ -43,6 +43,16 @@ afterEach(() => {
 });
 
 describe('Helpdesk and field service preview', () => {
+	it('withdraws the board and stops the clock when the gate receives the string "false"', async () => {
+		const { container, rerender } = render(HelpdeskFieldService, { enabled: true, scopeKey, snapshot });
+		await fireEvent.click(select());
+		await rerender({ enabled: 'false' as unknown as boolean });
+		expect(container.textContent).toBe('');
+		expect(vi.getTimerCount()).toBe(0);
+		await rerender({ enabled: true });
+		expect(visit()).toBeDisabled();
+	});
+
 	it('defaults off, stops the clock on disable and forgets the selected ticket', async () => {
 		const { container, rerender } = render(HelpdeskFieldService, { scopeKey, snapshot });
 		expect(container.textContent).toBe('');
@@ -114,6 +124,25 @@ describe('Helpdesk and field service preview', () => {
 		expect(tickets).toHaveTextContent(/29\. Dez.*2026.*00:00:00 UTC/);
 		expect(status()).toHaveTextContent('Bitte wählen Sie einen Termin für Ticket T7');
 		expect(screen.getByRole('button', { name: /Einsatz ansehen/ })).toBeEnabled();
+	});
+
+	it('distinguishes adjacent visits within one second and shows the exact SLA deadline', async () => {
+		const first = {
+			...snapshot.slots[0], startUtc: '2026-12-29T00:30:00.1Z', endUtc: '2026-12-29T00:30:00.25Z'
+		};
+		const second = { ...first, id: 'S3', startUtc: first.endUtc, endUtc: '2026-12-29T00:30:00.375Z' };
+		const tickets = [{ ...snapshot.tickets[0], dueUtc: '2026-12-29T00:00:00.125Z' }];
+		const onPreview = vi.fn();
+		render(HelpdeskFieldService, {
+			enabled: true, scopeKey, snapshot: { scopeKey, tickets, slots: [first, second] }, onPreview
+		});
+		expect(screen.getByText('Deadline')).toHaveTextContent('00:00:00.125 UTC');
+		await fireEvent.click(select());
+		expect(screen.getByRole('button', { name: /Preview visit Lee.*00:30:00\.100.*00:30:00\.250 UTC/ })).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: /Preview visit Lee.*00:30:00\.250.*00:30:00\.375 UTC/ }));
+		expect(onPreview).toHaveBeenCalledExactlyOnceWith({
+			...expected, slotId: second.id, startUtc: second.startUtc, endUtc: second.endUtc
+		});
 	});
 
 	it('rechecks a slot at click time between clock ticks', async () => {

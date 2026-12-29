@@ -53,6 +53,26 @@ describe('ERP shell visibility', () => {
 		expect(validateErpShell({ ...snapshot, bindings: [] })).toEqual({ state: 'denied' });
 	});
 
+	it('denies a role with conflicting activity in either order', () => {
+		const revoked = { ...sales, active: false };
+		for (const bindings of [[sales, revoked], [revoked, sales]]) {
+			expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({ state: 'denied' });
+		}
+	});
+
+	it('ignores revocations for the same role outside the exact session scope', () => {
+		const revoked = { ...sales, active: false };
+		const bindings = [
+			{ ...revoked, tenantId: 'tenant-b' },
+			{ ...revoked, companyId: 'south' },
+			{ ...revoked, subjectId: 'other' },
+			sales
+		];
+		expect(validateErpShell({ ...snapshot, bindings })).toStrictEqual({
+			state: 'ready', companyName: 'North', asOf: snapshot.asOf, modules: ['crm', 'sales']
+		});
+	});
+
 	it('combines roles once in navigation order without returning identity fields', () => {
 		const bindings = Object.freeze([
 			sales, { ...sales, role: 'accountant' }, sales, { ...sales, role: 'cfo' },

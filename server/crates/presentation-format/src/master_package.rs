@@ -741,6 +741,21 @@ impl PackageTheme<'_> {
     }
 }
 
+fn unique_theme_slot<'a, 'i>(
+    scheme: Node<'a, 'i>,
+    part: &str,
+    slot: ThemeColorSlot,
+) -> Result<Node<'a, 'i>, EditError> {
+    let mut matches = scheme.children().filter(|n| is_el(*n, A_NS, slot.as_str()));
+    let node = matches
+        .next()
+        .ok_or_else(|| invalid_edit(format!("{part}: a:clrScheme is missing {slot}")))?;
+    if matches.next().is_some() || node.children().filter(Node::is_element).nth(1).is_some() {
+        return Err(invalid_edit(format!("{part}: ambiguous color slot {slot}")));
+    }
+    Ok(node)
+}
+
 fn parse_theme<'a>(
     entries: &'a Entries,
     part: &str,
@@ -768,9 +783,7 @@ fn parse_theme<'a>(
         .ok_or_else(|| invalid_edit(format!("{part}: missing a:clrScheme")))?;
     let mut slots = [RgbColor::BLACK; 12];
     for (index, slot) in ThemeColorSlot::ALL.iter().enumerate() {
-        let slot_element = child(clr_scheme, A_NS, slot.as_str()).ok_or_else(|| {
-            invalid_edit(format!("{part}: a:clrScheme is missing {}", slot.as_str()))
-        })?;
+        let slot_element = unique_theme_slot(clr_scheme, part, *slot)?;
         let color = parse_color_element(slot_element, &ColorMap::default())?.ok_or_else(|| {
             invalid_edit(format!("{part}: color slot {} is empty", slot.as_str()))
         })?;
@@ -780,7 +793,13 @@ fn parse_theme<'a>(
                 slot.as_str()
             )));
         };
-        if !color.transforms.is_empty() {
+        // The fill parser skips unmodeled transforms. A palette entry must
+        // be literal even when its transform is outside that subset.
+        if slot_element
+            .first_element_child()
+            .and_then(|base| base.first_element_child())
+            .is_some()
+        {
             return Err(invalid_edit(format!(
                 "{part}: theme slot {} carries unsupported transforms",
                 slot.as_str()
@@ -1672,8 +1691,7 @@ pub(crate) fn set_theme_color(
         .ok_or_else(|| invalid_edit(format!("{theme_part}: missing a:themeElements")))?;
     let clr_scheme = child(theme_elements, A_NS, "clrScheme")
         .ok_or_else(|| invalid_edit(format!("{theme_part}: missing a:clrScheme")))?;
-    let slot_element = child(clr_scheme, A_NS, slot.as_str())
-        .ok_or_else(|| invalid_edit(format!("{theme_part}: missing color slot {slot}")))?;
+    let slot_element = unique_theme_slot(clr_scheme, theme_part, slot)?;
     // The slot's own prefix (including the default namespace) is known to
     // resolve to DrawingML here, even when a producer has rebound "a".
     let name = crate::ooxml::qname_of(&xml[slot_element.range()])
@@ -2788,6 +2806,46 @@ mod tests {
         assert_eq!(title.color.to_hex_rgb(), "FF0000");
         assert_eq!(title.fonts.latin, "A & B");
         assert!(title.bold && title.italic);
+    }
+
+    #[test]
+    fn ambiguous_theme_slots_cannot_be_read_or_overwritten() {
+        let slot = r#"<a:accent1><a:srgbClr val="2563EB"/></a:accent1>"#;
+        for replacement in [
+            format!(r#"{slot}<a:accent1><a:srgbClr val="000000"/></a:accent1>"#),
+            slot.replace("</a:accent1>", r#"<a:srgbClr val="000000"/></a:accent1>"#),
+        ] {
+            let mut deck = Fixture::standard();
+            deck.replace(THEME_PART, slot, &replacement);
+            let original = deck.bytes();
+            let mut doc = editable(original.clone());
+            let error = invalid_edit(format!("{THEME_PART}: ambiguous color slot accent1"));
+            assert_eq!(doc.inheritance_engine().unwrap_err(), error);
+            assert_eq!(
+                doc.set_theme_color(THEME_PART, ThemeColorSlot::Accent1, RgbColor::BLACK),
+                Err(error)
+            );
+            assert!(!doc.can_undo());
+            assert_eq!(doc.to_bytes().unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn theme_slots_reject_unmodeled_color_transforms() {
+        for op in [r#"<a:lum val="0"/>"#, "<a:inv/>"] {
+            let mut deck = Fixture::standard();
+            deck.replace(
+                THEME_PART,
+                r#"<a:srgbClr val="2563EB"/>"#,
+                &format!(r#"<a:srgbClr val="2563EB">{op}</a:srgbClr>"#),
+            );
+            assert_eq!(
+                extract_engine(&deck.entries).unwrap_err(),
+                invalid_edit(format!(
+                    "{THEME_PART}: theme slot accent1 carries unsupported transforms"
+                ))
+            );
+        }
     }
 
     #[test]

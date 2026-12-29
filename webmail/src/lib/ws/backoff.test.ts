@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { SvelteSet } from 'svelte/reactivity';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	computeBackoffCeilingMs,
 	computeFullJitterDelayMs,
@@ -34,10 +35,26 @@ describe('backoff helpers (#389)', () => {
 		expect(computeBackoffCeilingMs(-3)).toBe(1000);
 	});
 
+	it('honors a cap below the base before applying jitter on every retry', () => {
+		expect(computeBackoffCeilingMs(0, 1000, 250)).toBe(250);
+		expect(computeBackoffCeilingMs(6, 1000, 0)).toBe(0);
+		const backoff = new ReconnectBackoff({ maxDelayMs: 250, random: () => 0.5 });
+		expect(backoff.markDisconnected()).toBe(125);
+		expect(backoff.markDisconnected()).toBe(125);
+	});
+
+	it('limits reconnect ceilings and additive poll delays to the browser timer range', () => {
+		const maxTimerMs = 2_147_483_647;
+		expect(computeBackoffCeilingMs(31, 1, maxTimerMs)).toBe(maxTimerMs);
+		expect(computeBackoffCeilingMs(1, maxTimerMs, 2 * maxTimerMs)).toBe(maxTimerMs);
+		expect(computeJitteredIntervalMs(maxTimerMs - 1, 4, () => 0.5)).toBe(maxTimerMs);
+		expect(computeJitteredIntervalMs(maxTimerMs + 1, 0)).toBe(maxTimerMs);
+	});
+
 	it('produces deterministic full-jitter delays strictly inside [0, min(cap, base * 2^attempt)]', () => {
 		const rng = mulberry32(0x3890001);
 		for (let attempt = 0; attempt < 25; attempt++) {
-			const ceiling = Math.min(DEFAULT_MAX_DELAY_MS, DEFAULT_BASE_DELAY_MS * 2 ** Math.min(attempt, 30));
+			const ceiling = Math.min(DEFAULT_MAX_DELAY_MS, DEFAULT_BASE_DELAY_MS * 2 ** attempt);
 			const delay = computeFullJitterDelayMs(attempt, DEFAULT_BASE_DELAY_MS, DEFAULT_MAX_DELAY_MS, rng);
 			expect(Number.isInteger(delay)).toBe(true);
 			expect(delay).toBeGreaterThanOrEqual(0);
@@ -68,6 +85,27 @@ describe('backoff helpers (#389)', () => {
 });
 
 describe('ReconnectBackoff stability-gated resets (#389)', () => {
+	it('measures stable uptime independently of wall-clock adjustments', () => {
+		const wallClock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+		try {
+			const backoff = new ReconnectBackoff({ random: () => 1 });
+			expect(backoff.markDisconnected()).toBe(1000);
+			backoff.markConnected();
+			wallClock.mockReturnValue(200_000);
+			clock.mockReturnValue(DEFAULT_STABLE_UPTIME_MS - 1);
+			expect(backoff.markDisconnected()).toBe(2000);
+
+			backoff.markConnected();
+			wallClock.mockReturnValue(100_000);
+			clock.mockReturnValue(2 * DEFAULT_STABLE_UPTIME_MS - 1);
+			expect(backoff.markDisconnected()).toBe(1000);
+		} finally {
+			clock.mockRestore();
+			wallClock.mockRestore();
+		}
+	});
+
 	it('does not reset on flapping connections that drop before stableUptimeMs', () => {
 		let now = 1_000_000;
 		const backoff = new ReconnectBackoff({
@@ -134,7 +172,7 @@ describe('ReconnectBackoff stability-gated resets (#389)', () => {
 		);
 
 		const delays = clients.map((c) => c.markDisconnected());
-		const unique = new Set(delays);
+		const unique = new SvelteSet(delays);
 		const min = Math.min(...delays);
 		const max = Math.max(...delays);
 

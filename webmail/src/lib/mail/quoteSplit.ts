@@ -82,7 +82,8 @@ export function splitQuotedText(text: string): QuoteSplit {
 	const none: QuoteSplit = { main: text, quoted: null };
 	if (!text) return none;
 
-	const lines = text.split('\n');
+	// Keep each original line ending, treating CRLF as one boundary.
+	const lines = text.split(/(?<=\n)|(?<=\r)(?!\n)/);
 	const q = lines.findIndex((l) => l.startsWith('>'));
 	if (q < 0) return none;
 	if (!lines.slice(q).every((l) => l.trim() === '' || l.startsWith('>'))) return none;
@@ -92,8 +93,10 @@ export function splitQuotedText(text: string): QuoteSplit {
 	// Whole-body quote → nothing to collapse.
 	if (lines.slice(0, start).every((l) => l.trim() === '')) return none;
 
+	let end = start;
+	while (end > 0 && /^[\r\n]+$/.test(lines[end - 1])) end--;
 	return {
-		main: lines.slice(0, start).join('\n').replace(/\n+$/, ''),
-		quoted: lines.slice(start).join('\n')
+		main: lines.slice(0, end).join('').replace(/(?:\r\n?|\n)$/, ''),
+		quoted: lines.slice(start).join('')
 	};
 }

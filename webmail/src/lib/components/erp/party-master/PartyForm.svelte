@@ -103,7 +103,7 @@
 		<div class="actions">
 			<Button disabled={!next.ok} onclick={advance}>{text.preview}</Button>
 			<p id={statusId} role="status" aria-live="polite" aria-atomic="true">
-				{#if showPreview && previous && previous.number > sequence.lastNumber && (!error || error === 'exhausted')}
+				{#if showPreview && previous && (!error || error === 'exhausted') && previous.number > sequence.lastNumber}
 					{text.result} <bdi>{previous.documentId}</bdi>
 				{:else if !error}
 					{text.ready}

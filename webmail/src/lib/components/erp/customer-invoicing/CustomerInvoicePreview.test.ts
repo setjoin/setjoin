@@ -73,6 +73,20 @@ describe('customer invoice preview', () => {
 		expectTombstone(container);
 	});
 
+	it.each(['\u200b', '\u3164', 'company-a\u0000'])(
+		'clears the preview even when both company IDs match an invalid value (%j)', async (companyId) => {
+			const { container, rerender } = render(CustomerInvoicePreview, {
+				props: { enabled: true, ...access, invoice }
+			});
+			expect(screen.getByRole('table')).toHaveTextContent('EUR 1,234.56');
+
+			await rerender({ activeCompanyId: companyId, invoice: { ...invoice, companyId } });
+			expectTombstone(container);
+			await rerender({ invoice: null });
+			expectTombstone(container);
+		}
+	);
+
 	it('removes the retained invoice on company switch until a matching snapshot arrives', async () => {
 		const { container, rerender } = render(CustomerInvoicePreview, {
 			props: { enabled: true, ...access, invoice }

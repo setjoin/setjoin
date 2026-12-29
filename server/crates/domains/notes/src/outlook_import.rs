@@ -124,6 +124,7 @@ fn charge_record(item: &Value, remaining: &mut usize) -> Result<(), NotesError> 
 fn format_runs(
     leaves: &[Value],
     mut as_paragraphs: bool,
+    next: Option<&Value>,
     blocks: &mut Vec<Value>,
     budget: &mut usize,
 ) -> Result<(), NotesError> {
@@ -148,8 +149,9 @@ fn format_runs(
             text
         };
         previous_cr = text.ends_with('\r');
-        // plainDocument already split on LF and left the CR on the last run.
-        let text = if i + 1 == leaves.len() {
+        // A following paragraph can already represent the LF of a split
+        // CRLF. At the end of the document a trailing CR is itself a break.
+        let text = if i + 1 == leaves.len() && next.is_some_and(|n| n["type"] == "paragraph") {
             text.strip_suffix('\r').unwrap_or(text)
         } else {
             text
@@ -203,7 +205,7 @@ fn format_blocks(node: &mut Value, depth: usize, budget: &mut usize) -> Result<(
                 children.push(child);
                 continue;
             };
-            format_runs(leaves, true, children, budget)?;
+            format_runs(leaves, true, source.peek(), children, budget)?;
         } else if child["type"] == "text" {
             // Direct list/task text can also split a CRLF across runs.
             // A structural child ends the run, even if its text starts with LF.
@@ -225,7 +227,7 @@ fn format_blocks(node: &mut Value, depth: usize, budget: &mut usize) -> Result<(
                         next["type"] == "paragraph"
                             && next["content"].as_array().is_none_or(Vec::is_empty)
                     });
-                format_runs(&runs, !keep_direct, children, budget)?;
+                format_runs(&runs, !keep_direct, source.peek(), children, budget)?;
             } else {
                 children.extend(runs);
             }
@@ -290,7 +292,7 @@ fn check_correction(record: &Value) -> Result<(), NotesError> {
     Ok(())
 }
 
-fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
+pub(super) fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
     use Action::*;
     if raw.len() > IMPORT_BODY_LIMIT {
         return Err(NotesError::DocumentTooLarge);
@@ -671,6 +673,10 @@ mod tests {
             check_records(&items).unwrap();
             let raw = json!({"targetMode":"quick_notes","items":items}).to_string();
             assert!(raw.len() <= IMPORT_BODY_LIMIT);
+            assert_eq!(
+                NotesWorkspace::preflight_outlook(raw.as_bytes()),
+                Err(NotesError::DocumentTooLarge)
+            );
             assert_eq!(
                 validate(Action::BatchCreate, raw.as_bytes()),
                 Err(NotesError::DocumentTooLarge)

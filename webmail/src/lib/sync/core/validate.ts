@@ -77,13 +77,13 @@ function reject(onReject: ValidationWarnFn | undefined, reason: string, detail?:
 export function validateSyncWakeup(raw: unknown, onReject?: ValidationWarnFn): SyncWakeup | null {
 	if (!isPlainObject(raw)) return reject(onReject, 'sync_wakeup: non-object or forbidden keys');
 	if (!isValidScopeKind(raw.scopeKind)) {
-		return reject(onReject, 'sync_wakeup: invalid scopeKind', { scopeKind: String(raw.scopeKind) });
+		return reject(onReject, 'sync_wakeup: invalid scopeKind');
 	}
 	if (!isValidScopeId(raw.scopeId)) {
 		return reject(onReject, 'sync_wakeup: invalid scopeId');
 	}
 	if (!isValidSeq(raw.seq)) {
-		return reject(onReject, 'sync_wakeup: invalid seq', { seq: String(raw.seq) });
+		return reject(onReject, 'sync_wakeup: invalid seq');
 	}
 
 	let dataTypes: string[] | undefined;
@@ -141,7 +141,7 @@ export function validateSyncWakeup(raw: unknown, onReject?: ValidationWarnFn): S
 export function validateScopeRevoked(raw: unknown, onReject?: ValidationWarnFn): ScopeRevokedEvent | null {
 	if (!isPlainObject(raw)) return reject(onReject, 'scope_revoked: non-object or forbidden keys');
 	if (!isValidRevocationScopeKind(raw.scopeKind)) {
-		return reject(onReject, 'scope_revoked: invalid scopeKind', { scopeKind: String(raw.scopeKind) });
+		return reject(onReject, 'scope_revoked: invalid scopeKind');
 	}
 	if (!isValidScopeId(raw.scopeId)) {
 		return reject(onReject, 'scope_revoked: invalid scopeId');
@@ -162,7 +162,9 @@ export function validateScopeRevoked(raw: unknown, onReject?: ValidationWarnFn):
 		if (!isValidScopeId(raw.subtreeAnchorId)) {
 			return reject(onReject, 'scope_revoked: invalid subtreeAnchorId');
 		}
-		subtreeAnchorId = raw.subtreeAnchorId;
+		// Only Drive supports partial revocation. Keep mailbox and channel
+		// revocations effective even if they carry an unrelated anchor.
+		if (raw.scopeKind === 'space') subtreeAnchorId = raw.subtreeAnchorId;
 	}
 
 	let reason: string | undefined;
@@ -219,7 +221,7 @@ export function validateOfflineWipe(raw: unknown, onReject?: ValidationWarnFn): 
 	let appKey: NativeDbAppKey | undefined;
 	if (raw.appKey !== undefined && raw.appKey !== null) {
 		if (!isValidAppKey(raw.appKey)) {
-			return reject(onReject, 'offline.wipe: invalid appKey', { appKey: String(raw.appKey) });
+			return reject(onReject, 'offline.wipe: invalid appKey');
 		}
 		appKey = raw.appKey;
 	}

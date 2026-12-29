@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** The server binds scopeKey to the viewer, group and current grant revision. */
 interface CompanyTxScope {
 	readonly scopeKey: string;
@@ -53,9 +55,12 @@ function validDay(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) {
 		return false;
 	}
-	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+	const date = new SvelteDate(value);
+	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
+
+// ISO 4217 codes without a defined minor unit cannot scale integer balances.
+const noMinorUnit = ['XAG', 'XAU', 'XBA', 'XBB', 'XBC', 'XBD', 'XDR', 'XPD', 'XPT', 'XSU', 'XTS', 'XUA', 'XXX'];
 
 function validAmount(value: number): boolean {
 	return Number.isSafeInteger(value) && value >= 0;
@@ -77,19 +82,18 @@ export function validateConsolidationPreview(
 		return { status: 'unavailable' };
 	}
 
-	const companies = new Set<string>();
 	for (const id of scope.companyIds) {
-		if (!validId(id) || companies.has(id)) return { status: 'unavailable' };
-		companies.add(id);
+		if (!validId(id)) return { status: 'unavailable' };
 	}
+	const companies = new SvelteSet<string>(scope.companyIds);
+	if (companies.size !== scope.companyIds.length) return { status: 'unavailable' };
 	if (!companies.has(scope.activeCompanyId) || !snapshot || snapshot.scopeKey !== scope.scopeKey ||
 		snapshot.tenantId !== scope.tenantId || snapshot.activeCompanyId !== scope.activeCompanyId ||
 		!validDay(snapshot.asOf) || !Intl.supportedValuesOf?.('currency').includes(snapshot.currency) ||
-		!Array.isArray(snapshot.balances)) {
+		noMinorUnit.includes(snapshot.currency) || !Array.isArray(snapshot.balances)) {
 		return { status: 'unavailable' };
 	}
 
-	const references = new Set<string>();
 	const rows: PreviewRow[] = [];
 	let reviewCount = 0;
 	let totalMinor = BigInt(0);
@@ -98,13 +102,12 @@ export function validateConsolidationPreview(
 			return { status: 'unavailable' };
 		}
 		const { reference, creditorId, debtorId, receivableMinor, payableMinor } = balance;
-		if (!validId(reference) || references.has(reference) || creditorId === debtorId ||
+		if (!validId(reference) || creditorId === debtorId ||
 			!companies.has(creditorId) || !companies.has(debtorId) ||
 			!validAmount(receivableMinor) || !validAmount(payableMinor) ||
 			(receivableMinor === 0 && payableMinor === 0)) {
 			return { status: 'unavailable' };
 		}
-		references.add(reference);
 
 		// Preview exact matches once. Unequal balances remain open for review.
 		const eliminationMinor = receivableMinor === payableMinor ? receivableMinor : null;
@@ -112,6 +115,8 @@ export function validateConsolidationPreview(
 		else totalMinor += BigInt(eliminationMinor);
 		rows.push({ reference, creditorId, debtorId, receivableMinor, payableMinor, eliminationMinor });
 	}
+	const references = new SvelteSet(rows.map(row => row.reference));
+	if (references.size !== rows.length) return { status: 'unavailable' };
 	return {
 		status: rows.length === 0 ? 'empty' : reviewCount > 0 ? 'review' : 'matched',
 		asOf: snapshot.asOf,

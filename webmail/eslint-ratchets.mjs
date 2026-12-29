@@ -652,18 +652,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/lib/meet/room.svelte.ts": {
-		"occurrences": [
-			"new Map<string, ReturnType<typeof setTimeout>>()",
-			"new Map<string, number>()",
-			"new Map()",
-			"new Set()",
-			"new Set(this.raisedHands)",
-			"new Set(this.raisedHands)",
-			"new Set()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/stores/calendarEvents.svelte.ts": {
 		"occurrences": [
 			"new Set(this.events.map((e) => e.id))"
@@ -738,18 +726,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Map()",
 			"new Set()",
 			"new Set()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/lib/tasks/actionCoordinator.svelte.ts": {
-		"occurrences": [
-			"new Map<string, Promise<unknown>>()",
-			"new Map<string, string>()",
-			"new Set<string>()",
-			"new Set(this.#busyKeys)",
-			"new Set(this.#busyKeys)",
-			"new Set(this.#busyKeys)",
-			"new Set(this.#busyKeys)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},

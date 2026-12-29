@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** Read-only projections of one active CompanyTx. The server owns scope and posting checks. */
 export interface BankTransaction {
 	readonly externalId: string;
@@ -59,7 +61,7 @@ function validDay(day: string): boolean {
 		return false;
 	}
 	const time = Date.parse(day);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === day;
 }
 
 function utcTime(value: string): number {
@@ -84,8 +86,13 @@ function checkFeed(feed: BankFeed, asOf: number, lockDate: string | null) {
 
 	// A bank reference is unique within the account, even if the amount or currency
 	// changes. Count first so neither copy of a conflicting pair wins by input order.
-	const seen = new Set<string>();
-	const duplicates = new Set(feed.importedIds);
+	const seen = new SvelteSet<string>();
+	const duplicates = new SvelteSet<string>();
+	// Array.every skips holes. An incomplete history cannot rule out a prior import.
+	for (const id of feed.importedIds) {
+		if (!validId(id)) return null;
+		duplicates.add(id);
+	}
 	for (const row of feed.transactions) {
 		if (!row || typeof row.externalId !== 'string') return null;
 		const { externalId } = row;
@@ -129,14 +136,14 @@ export function validateBankFeeds(
 	if (!Array.isArray(snapshot.feeds) || !Number.isFinite(time) ||
 		(lockDate !== null && !validDay(lockDate))) return null;
 
-	const accounts = new Set<string>();
-	const currencies = new Set(Intl.supportedValuesOf('currency'));
+	const accounts = new SvelteSet<string>();
+	const currencies = new SvelteSet(Intl.supportedValuesOf('currency'));
 	const feeds: NonNullable<ReturnType<typeof checkFeed>>[] = [];
 	for (const feed of snapshot.feeds) {
 		if (!feed || !validId(feed.accountId) || accounts.has(feed.accountId) ||
 			!validId(feed.name) || !currencies.has(feed.currency) ||
 			typeof feed.syncFailed !== 'boolean' || !Array.isArray(feed.importedIds) ||
-			!feed.importedIds.every(validId) || !Array.isArray(feed.transactions)) {
+			!Array.isArray(feed.transactions)) {
 			return null;
 		}
 		accounts.add(feed.accountId);

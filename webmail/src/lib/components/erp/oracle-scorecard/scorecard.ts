@@ -1,15 +1,18 @@
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+
 // ARCH-049, ERP-36. Only behavioral checks use the offline black-box oracle.
 // Isolation, licensing and rollout are Setjoin guarantees, even at full parity.
+export const offlineSource = 'oracle-20.0-offline';
 export const waveOne = Object.freeze({
-	ledger: 'odoo-20.0-offline',
-	sales: 'odoo-20.0-offline',
-	purchasing: 'odoo-20.0-offline',
-	inventory: 'odoo-20.0-offline',
-	production: 'odoo-20.0-offline',
-	workforce: 'odoo-20.0-offline',
-	us: 'odoo-20.0-offline',
-	eu: 'odoo-20.0-offline',
-	banking: 'odoo-20.0-offline',
+	ledger: offlineSource,
+	sales: offlineSource,
+	purchasing: offlineSource,
+	inventory: offlineSource,
+	production: offlineSource,
+	workforce: offlineSource,
+	us: offlineSource,
+	eu: offlineSource,
+	banking: offlineSource,
 	china: 'setjoin',
 	consolidation: 'setjoin',
 	isolation: 'setjoin',
@@ -39,34 +42,51 @@ function isUtcInstant(value: unknown): value is string {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) {
 		return false;
 	}
+	// HTML time elements require a positive year.
+	if (value.startsWith('0000-')) return false;
 	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString() === value.replace(/(:\d{2})Z$/, '$1.000Z');
+	return Number.isFinite(time) && new SvelteDate(time).toISOString() === value.replace(/(:\d{2})Z$/, '$1.000Z');
 }
 
-function isEvidence(value: unknown): value is Evidence {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-	const row = value as Record<string, unknown>;
-	const fields = Object.keys(row);
-	if (!['check', 'source', 'status'].every((key) => fields.includes(key))) return false;
-	const check = checks.find((id) => id === row.check);
-	if (!check || row.source !== waveOne[check]) return false;
+function hasDataField(value: object, key: string): boolean {
+	const field = Object.getOwnPropertyDescriptor(value, key);
+	return field?.enumerable === true && 'value' in field;
+}
 
-	if (row.status === 'pending') return fields.length === 3;
-	return (row.status === 'pass' || row.status === 'fail')
-		&& fields.length === 5 && fields.includes('runId') && fields.includes('checkedAt')
-		&& typeof row.runId === 'number' && Number.isSafeInteger(row.runId) && row.runId > 0
-		&& isUtcInstant(row.checkedAt);
+function readEvidence(value: unknown): Evidence | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const row = value as Record<string, unknown>;
+	const fieldCount = Reflect.ownKeys(row).length;
+	if (!['check', 'source', 'status'].every((key) => hasDataField(row, key))) return null;
+	const { check: id, status } = row;
+	const check = checks.find((key) => key === id);
+	if (!check || row.source !== waveOne[check]) return null;
+	const source = waveOne[check];
+
+	if (status === 'pending') return fieldCount === 3 ? { check, source, status } : null;
+	if (status !== 'pass' && status !== 'fail') return null;
+	if (fieldCount !== 5 || !hasDataField(row, 'runId') || !hasDataField(row, 'checkedAt')) return null;
+	const { runId, checkedAt } = row;
+	if (typeof runId !== 'number' || !Number.isSafeInteger(runId) || runId <= 0) return null;
+	if (!isUtcInstant(checkedAt)) return null;
+	return { check, source, status, runId, checkedAt };
 }
 
 /** Validate one snapshot. Missing checks stay pending and duplicates never overwrite a verdict. */
 export function validateScorecard(input: unknown): Scorecard {
 	if (!Array.isArray(input) || input.length > checks.length) return { status: 'invalid', rows: [] };
 
-	const results = new Map<Check, Evidence>();
-	for (const entry of input) {
-		if (!isEvidence(entry) || results.has(entry.check)) return { status: 'invalid', rows: [] };
-		results.set(entry.check, entry);
+	// Only the array length and its own dense indices belong to the snapshot.
+	if (Reflect.ownKeys(input).length !== input.length + 1) return { status: 'invalid', rows: [] };
+	const entries: [Check, Evidence][] = [];
+	for (let i = 0; i < input.length; i++) {
+		if (!hasDataField(input, String(i))) return { status: 'invalid', rows: [] };
+		const entry = readEvidence(input[i]);
+		if (!entry) return { status: 'invalid', rows: [] };
+		entries.push([entry.check, entry]);
 	}
+	const results = new SvelteMap(entries);
+	if (results.size !== entries.length) return { status: 'invalid', rows: [] };
 
 	const counts = { pending: 0, pass: 0, fail: 0 };
 	const rows = checks.map((check): Evidence => {

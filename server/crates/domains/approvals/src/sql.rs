@@ -266,7 +266,7 @@ pub const AUDIT_REQUESTS: SqlContract = SqlContract {
     sql: "SELECT id,consumer_type,requester_user_id,subject,status,approver_kind,approver_ref,decided_by_user_id,decided_at::text,decision_comment,created_at::text,expires_at::text FROM approval_requests \
           WHERE ($2::bigint=0 OR domain_id=$2) \
             AND public.admin_domain_restriction($1, ARRAY['approvals.view','approvals.manage']) IN (0,domain_id) \
-           ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+           ORDER BY approval_requests.created_at DESC,id DESC LIMIT $3 OFFSET $4",
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
@@ -417,8 +417,24 @@ pub const NOTIFY_REQUEST_LOOKUP: SqlContract = SqlContract {
 pub const NOTIFY_DELIVER: SqlContract = SqlContract {
     id: "approvals.notify_deliver",
     domain: "approvals",
-    sql: "SELECT deliver($1,$2,$3,'SetJoin Approvals',$4,$5::text::jsonb,'[]'::jsonb,'[]'::jsonb,$6,'','',$7,$8,$9,FALSE,clock_timestamp(),'none','none','none',0::real,'{}'::jsonb)",
+    // Check the signed deadline again after any wait for the request lock.
+    sql: concat!(
+        r#"SELECT deliver($6,$7,$8,'SetJoin Approvals',$9,$10::text::jsonb,'[]'::jsonb,'[]'::jsonb,
+                          'Approval required: '||$11,'','',$12,$13,$14,FALSE,clock_timestamp(),
+                          'none','none','none',0::real,'{}'::jsonb)
+             FROM ("#,
+        email_request!(),
+        r#"
+             AND COALESCE(m.email,u.email)=$9 AND r.subject=$11
+             LIMIT 1 FOR SHARE OF r) AS eligible
+            WHERE $5>floor(extract(epoch FROM clock_timestamp()))::bigint"#
+    ),
     params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
         Type::TEXT,
         Type::TEXT,
         Type::TEXT,
@@ -461,3 +477,35 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     NOTIFY_REQUEST_LOOKUP,
     NOTIFY_DELIVER,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{AUDIT_REQUESTS, EMAIL_WORKER_REQUEST, NOTIFY_DELIVER};
+
+    #[test]
+    fn delivery_rechecks_the_bound_reviewer_and_deadline_before_sending() {
+        let sql = NOTIFY_DELIVER.sql;
+        assert_eq!(&NOTIFY_DELIVER.params[..5], EMAIL_WORKER_REQUEST.params);
+        assert_eq!(NOTIFY_DELIVER.params.len(), 14);
+        let (delivery, gate) = sql.split_once("FROM (").unwrap();
+        assert!(delivery.contains("'SetJoin Approvals',$9,"));
+        assert!(delivery.contains("'Approval required: '||$11,"));
+        let checks = gate.strip_prefix(EMAIL_WORKER_REQUEST.sql).unwrap();
+        assert!(gate.contains("r.status='pending'"));
+        assert!(gate.contains("u.id=$2 AND r.revision=$3 AND r.consumer_type=$4"));
+        assert!(gate.contains("$5<=floor(extract(epoch FROM r.expires_at))::bigint"));
+        assert_eq!(
+            checks.split_whitespace().collect::<Vec<_>>().join(" "),
+            "AND COALESCE(m.email,u.email)=$9 AND r.subject=$11 LIMIT 1 FOR SHARE OF r) AS eligible \
+             WHERE $5>floor(extract(epoch FROM clock_timestamp()))::bigint"
+        );
+    }
+
+    #[test]
+    fn audit_pages_sort_by_stored_time_then_unique_request_id() {
+        // An unqualified created_at resolves to the text projection.
+        assert!(AUDIT_REQUESTS
+            .sql
+            .ends_with("ORDER BY approval_requests.created_at DESC,id DESC LIMIT $3 OFFSET $4"));
+    }
+}

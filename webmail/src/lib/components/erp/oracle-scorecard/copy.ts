@@ -1,5 +1,5 @@
 import type { Locale } from '$lib/i18n';
-import type { Check, Outcome, Source } from './scorecard';
+import { offlineSource, type Check, type Outcome, type Source } from './scorecard';
 
 interface Copy {
 	title: string;
@@ -19,7 +19,7 @@ interface Copy {
 export const copy: Record<Locale, Copy> = {
 	en: {
 		title: 'Wave 1 acceptance scorecard',
-		guidance: 'Please review the offline comparisons with Odoo 20.0 and the Setjoin checks. Missing results remain pending. This preview cannot enable ERP.',
+		guidance: 'Please review the offline comparisons and the Setjoin checks. Missing results remain pending. This preview cannot enable ERP.',
 		invalid: 'The scorecard is unavailable. Please check for duplicate checks, incorrect sources or incomplete run records.',
 		filter: 'Show results',
 		all: 'All results',
@@ -28,7 +28,7 @@ export const copy: Record<Locale, Copy> = {
 		empty: 'No checks match this filter.',
 		run: 'Run',
 		outcome: { pending: 'Pending', pass: 'Passed', fail: 'Failed' },
-		source: { 'odoo-20.0-offline': 'Odoo 20.0 · Offline comparisons', setjoin: 'Setjoin checks' },
+		source: { [offlineSource]: 'Reference version 20.0 · Offline comparisons', setjoin: 'Setjoin checks' },
 		check: {
 			ledger: 'Balance journal entries and close the fiscal period',
 			sales: 'Convert a CRM opportunity to a sales order and invoice the customer',
@@ -43,13 +43,13 @@ export const copy: Record<Locale, Copy> = {
 			consolidation: 'Restrict consolidated reports to audited, read-only group access',
 			isolation: 'Enforce tenant and company isolation with CompanyTx and forced RLS in one PostgreSQL 17 database',
 			revocation: 'Revoke access to linked files and approvals across the suite',
-			licensing: 'Exclude Odoo and LGPL code and data',
+			licensing: 'Verify license compliance and exclude code and data copied from the reference system',
 			rollout: 'Keep ERP routes, APIs and reducers off by default'
 		}
 	},
 	zh: {
 		title: '第一阶段验收评分表',
-		guidance: '请您核对与 Odoo 20.0 的离线比对结果及 Setjoin 检查结果。缺少结果的项目仍为待验证。此预览无法启用 ERP。',
+		guidance: '请您核对离线比对结果及 Setjoin 检查结果。缺少结果的项目仍为待验证。此预览无法启用 ERP。',
 		invalid: '无法显示评分表。请您检查项目是否重复、来源是否正确以及验证记录是否完整。',
 		filter: '显示结果',
 		all: '全部结果',
@@ -58,7 +58,7 @@ export const copy: Record<Locale, Copy> = {
 		empty: '没有符合筛选条件的项目。',
 		run: '验证批次',
 		outcome: { pending: '待验证', pass: '已通过', fail: '未通过' },
-		source: { 'odoo-20.0-offline': 'Odoo 20.0 · 离线比对', setjoin: 'Setjoin 检查' },
+		source: { [offlineSource]: '参考版本 20.0 · 离线比对', setjoin: 'Setjoin 检查' },
 		check: {
 			ledger: '核对会计分录的借贷平衡并结账',
 			sales: '将 CRM 商机转为销售订单并向客户开票',
@@ -73,13 +73,13 @@ export const copy: Record<Locale, Copy> = {
 			consolidation: '仅允许获授权的集团角色以只读方式访问合并报表，并记录审计日志',
 			isolation: '在单一 PostgreSQL 17 数据库中通过 CompanyTx 和强制行级安全策略隔离租户及公司',
 			revocation: '同步撤销对关联文件和审批记录的访问权限',
-			licensing: '排除 Odoo 及采用 LGPL 许可的代码和数据',
+			licensing: '排除从参考系统复制的代码和数据，并核实许可合规性',
 			rollout: '默认关闭 ERP 路由、API 和数据库处理函数'
 		}
 	},
 	de: {
 		title: 'Abnahmeübersicht für Welle 1',
-		guidance: 'Bitte prüfen Sie die Offline-Vergleiche mit Odoo 20.0 und die Setjoin-Prüfungen. Fehlende Ergebnisse bleiben ausstehend. Diese Vorschau kann ERP nicht aktivieren.',
+		guidance: 'Bitte prüfen Sie die Offline-Vergleiche und die Setjoin-Prüfungen. Fehlende Ergebnisse bleiben ausstehend. Diese Vorschau kann ERP nicht aktivieren.',
 		invalid: 'Die Übersicht ist nicht verfügbar. Bitte prüfen Sie die Einträge auf Duplikate, falsche Quellen oder unvollständige Prüfprotokolle.',
 		filter: 'Ergebnisse anzeigen',
 		all: 'Alle Ergebnisse',
@@ -88,7 +88,7 @@ export const copy: Record<Locale, Copy> = {
 		empty: 'Keine Prüfung entspricht diesem Filter.',
 		run: 'Prüflauf',
 		outcome: { pending: 'Ausstehend', pass: 'Bestanden', fail: 'Fehlgeschlagen' },
-		source: { 'odoo-20.0-offline': 'Odoo 20.0 · Offline-Vergleiche', setjoin: 'Setjoin-Prüfungen' },
+		source: { [offlineSource]: 'Referenzversion 20.0 · Offline-Vergleiche', setjoin: 'Setjoin-Prüfungen' },
 		check: {
 			ledger: 'Soll und Haben abgleichen und die Buchungsperiode abschließen',
 			sales: 'Eine CRM-Verkaufschance in einen Auftrag umwandeln und die Rechnung stellen',
@@ -103,7 +103,7 @@ export const copy: Record<Locale, Copy> = {
 			consolidation: 'Konzernberichte auf protokollierten Lesezugriff für berechtigte Konzernrollen beschränken',
 			isolation: 'Mandanten und Unternehmen mit CompanyTx und erzwungener RLS in einer einzigen PostgreSQL-17-Datenbank trennen',
 			revocation: 'Zugriff auf verknüpfte Dateien und Genehmigungen anwendungsübergreifend entziehen',
-			licensing: 'Code und Daten aus Odoo oder unter der LGPL ausschließen',
+			licensing: 'Lizenzen prüfen und Kopien von Code und Daten aus dem Referenzsystem ausschließen',
 			rollout: 'ERP-Routen, APIs und Datenbankfunktionen standardmäßig deaktivieren'
 		}
 	}

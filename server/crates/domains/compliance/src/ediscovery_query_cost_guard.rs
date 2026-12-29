@@ -537,9 +537,8 @@ impl<'a> Query<'a> {
     fn bare(&mut self) -> Result<&'a str, Denial> {
         let value = self.word();
         self.consume(value);
-        // kql::Parser reads the leading ASCII letters as a possible operator.
-        // Its bare lexer also splits an OR suffix before a space and exact
-        // uppercase operators at EOF. Require quotes in those ambiguous cases.
+        // Keep the preflight's stricter quoting rule for operator-like
+        // prefixes and endings, even when the KQL parser treats them literally.
         let head = value
             .split(|c: char| !c.is_ascii_alphabetic())
             .next()

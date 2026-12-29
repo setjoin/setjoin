@@ -45,6 +45,12 @@ function positiveInteger(value: unknown): boolean {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
+function validIdentityText(value: unknown): value is string {
+	// A reviewer name shares the live status line with the remaining balance.
+	return typeof value === 'string' && !/[\p{Cc}\p{Bidi_Control}]/u.test(value) &&
+		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value);
+}
+
 function validPolicy(policy: PurchaseOrderPolicy): boolean {
 	if (!positiveInteger(policy.asOfMs) || policy.asOfMs > 8_640_000_000_000_000 ||
 		!['CNY', 'EUR', 'USD'].includes(policy.currency) ||
@@ -56,7 +62,7 @@ function validPolicy(policy: PurchaseOrderPolicy): boolean {
 	for (const tier of policy.tiers) {
 		if (!tier || typeof tier.upToMinor !== 'bigint' || tier.upToMinor <= previous ||
 			!positiveInteger(tier.approverUserId) ||
-			typeof tier.approverName !== 'string' || !tier.approverName.trim()) return false;
+			!validIdentityText(tier.approverName)) return false;
 		previous = tier.upToMinor;
 	}
 	return previous >= policy.budgetCapMinor;
@@ -64,7 +70,8 @@ function validPolicy(policy: PurchaseOrderPolicy): boolean {
 
 // Accept either decimal mark across live locale switches, but never interpret grouping.
 function parseTotal(text: string): bigint | null {
-	const match = /^(\d+)(?:[.,](\d{1,2}))?$/.exec(text);
+	// Bound synchronous BigInt parsing and excess formatting even on a large paste.
+	const match = /^(\d{1,128})(?:[.,](\d{1,2}))?$/.exec(text);
 	if (!match) return null;
 	const minor = BigInt(match[1] + (match[2] ?? '').padEnd(2, '0'));
 	return minor > 0n ? minor : null;
@@ -75,8 +82,8 @@ export function validatePurchaseOrder(input: PurchaseOrderInput): BudgetCheck {
 	if (input.enabled !== true) return { status: 'disabled' };
 	// Return the same opaque tombstone for revoked, unresolved and mismatched access.
 	const { activeCompanyId, authenticatedUserId } = input;
-	if (input.revoked !== false || typeof activeCompanyId !== 'string' ||
-		!activeCompanyId || activeCompanyId.trim() !== activeCompanyId ||
+	if (input.revoked !== false || !validIdentityText(activeCompanyId) ||
+		activeCompanyId.trim() !== activeCompanyId ||
 		!positiveInteger(authenticatedUserId)) return { status: 'revoked' };
 
 	const { policy } = input;

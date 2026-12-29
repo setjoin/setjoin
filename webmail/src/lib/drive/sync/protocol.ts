@@ -5,6 +5,7 @@
 // the renderer fetch. No retries happen inside these methods except via the
 // exported `withBackoff` — callers decide what is worth retrying.
 import { CHUNK_SIZE } from './types.js';
+import { parseRetryAfterMs } from './resume.js';
 import type {
 	AccessInvalidationPage,
 	BranchMeta,
@@ -57,6 +58,7 @@ async function okJson<T>(res: Response): Promise<T> {
 }
 async function okVoid(res: Response): Promise<void> {
 	if (!res.ok) await throwProblem(res);
+	if (res.redirected || res.status === 202 || res.status === 206) throw new Error('Unconfirmed Drive write');
 }
 
 // ── wire row shapes (mirror mailserver/internal/drive/*.go response structs) ─
@@ -256,6 +258,8 @@ export class DriveHttp {
 		const out: NodeMeta[] = [];
 		for (const batch of chunked(ids, 500)) {
 			const res = await this.fetchFn(this.url(`/nodes?ids=${batch.join(',')}`));
+			// The engine interprets absent rows as removals.
+			if (res.status !== 200 || res.redirected) return throwProblem(res);
 			out.push(...(await okJson<NodeMeta[]>(res)));
 		}
 		return out;
@@ -331,7 +335,7 @@ export class DriveHttp {
 			body: JSON.stringify(body),
 		});
 		const receipt = await okJson<PutVersionResult>(res);
-		if (res.redirected || res.status === 202 || !Number.isSafeInteger(receipt?.versionId) ||
+		if (res.redirected || res.status === 202 || res.status === 206 || !Number.isSafeInteger(receipt?.versionId) ||
 			receipt.versionId <= 0 || typeof receipt.conflict !== 'boolean') {
 			throw new Error('Unconfirmed Drive version write');
 		}
@@ -500,8 +504,12 @@ export async function withBackoff<T>(fn: () => Promise<T>, opts: BackoffOptions 
 			if (err instanceof Error && err.name === 'AbortError') throw err;
 			const retryable = !(err instanceof DriveApiError) || err.status >= 500;
 			if (!retryable || attempt >= maxRetries) throw err;
+			const retryAfter = err instanceof DriveApiError && err.status === 503
+				? parseRetryAfterMs(err.retryAfter, Date.now()) ?? 0 : 0;
+			// Leave long waits to the durable queue instead of shortening them.
+			if (retryAfter > capDelayMs) throw err;
 			const delay = Math.min(capDelayMs, baseDelayMs * 2 ** attempt) * (0.5 + Math.random() * 0.5);
-			await sleep(delay);
+			await sleep(Math.max(delay, retryAfter));
 			attempt++;
 		}
 	}

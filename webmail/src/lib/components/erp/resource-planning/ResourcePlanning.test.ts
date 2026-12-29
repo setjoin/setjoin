@@ -103,6 +103,26 @@ describe('ResourcePlanning', () => {
 		expect(add()).toBeDisabled();
 	});
 
+	it('shows the exact UTC conflict and both endpoints within one minute', async () => {
+		const from = '2028-03-01T00:15:01.123';
+		const until = '2028-03-01T00:15:01.456';
+		render(ResourcePlanning, {
+			enabled: true,
+			schedule: {
+				resources: schedule.resources,
+				allocations: [{ resourceId: 'room', startUtc: `${until}Z`, endUtc: `${end}Z`, units: 1 }]
+			}
+		});
+		await interval();
+		expect(screen.getByRole('status')).toHaveTextContent('00:15:01.456 UTC');
+		expect(add()).toBeDisabled();
+
+		await interval(from, until);
+		expect(add()).toBeEnabled();
+		await fireEvent.click(add());
+		expect(screen.getByRole('listitem')).toHaveTextContent(/00:15:01\.123.*00:15:01\.456 UTC/);
+	});
+
 	it.each(['1.0000000000000001', '0.99999999999999999', '1e0', '9007199254740992'])(
 		'rejects %s units before a direct submit can add a proposal', async (value) => {
 			const onallocate = vi.fn();

@@ -55,6 +55,20 @@ describe('CompanyTx preflight', () => {
 		})).toEqual({ tx: null, denial: 'readOnly' });
 	});
 
+	it('rejects repeated roles for local writes and on either side of a group read', () => {
+		const repeated: CompanyMembership = {
+			...group, roles: ['group_consolidation', 'cfo', 'group_consolidation'],
+		};
+		const input = { ...request, memberships: [repeated, b] };
+		const unavailable = { tx: null, denial: 'unavailable' };
+		expect(companyMatrix(input)).toEqual([b]);
+		expect(validateCompanyTx({ ...input, operation: 'write' })).toEqual(unavailable);
+		expect(validateCompanyTx({ ...input, targetCompanyId: 'b' })).toEqual(unavailable);
+		expect(validateCompanyTx({
+			...request, memberships: [group, { ...b, roles: ['sales', 'sales'] }], targetCompanyId: 'b',
+		})).toEqual(unavailable);
+	});
+
 	it.each([null, '', ' ', 'missing', ' a '])('denies missing or invalid company %s on either side', (id) => {
 		const input = { ...request, memberships: [group, b] };
 		expect(validateCompanyTx({ ...input, activeCompanyId: id }).tx).toBeNull();

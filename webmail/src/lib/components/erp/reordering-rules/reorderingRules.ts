@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 export const bounds = ['minimum', 'maximum', 'safetyStock'] as const;
 export const stock = ['onHand', 'reserved', 'demand'] as const;
 const quantities = [...bounds, ...stock];
@@ -23,7 +25,7 @@ export function validateReorderingRule(draft: Readonly<RuleDraft>): Result {
 	const values = {} as Record<Quantity, number>;
 	for (const field of quantities) {
 		const raw = draft[field];
-		if (!/^\d+$/.test(raw)) {
+		if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
 			return { ok: false, field, issue: 'quantity' };
 		}
 		const value = Number(raw);
@@ -37,9 +39,11 @@ export function validateReorderingRule(draft: Readonly<RuleDraft>): Result {
 	if (reserved > onHand) return { ok: false, field: 'reserved', issue: 'overReserved' };
 
 	const day = draft.planningDate;
+	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000-')) {
+		return { ok: false, field: 'planningDate', issue: 'date' };
+	}
 	const dateUtc = Date.parse(day + 'T00:00:00Z');
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000-')
-		|| !Number.isFinite(dateUtc) || new Date(dateUtc).toISOString().slice(0, 10) !== day) {
+	if (!Number.isFinite(dateUtc) || new SvelteDate(dateUtc).toISOString().slice(0, 10) !== day) {
 		return { ok: false, field: 'planningDate', issue: 'date' };
 	}
 

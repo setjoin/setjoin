@@ -78,7 +78,9 @@ export function previewDocument(
 	if (!validSequence(sequence)) return { ok: false, error: 'invalidSequence' };
 
 	const { series, lastNumber } = sequence;
-	if (lastNumber < highestIssued) return { ok: false, error: 'stale' };
+	if (!Number.isSafeInteger(highestIssued) || highestIssued < 0 || lastNumber < highestIssued) {
+		return { ok: false, error: 'stale' };
+	}
 	if (previous && (
 		previous.series !== series ||
 		!Number.isSafeInteger(previous.issuedThrough) ||

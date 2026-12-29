@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { context, first, policy, second, third } from './fixtures';
-import { validatePolicy, type ApprovalTier } from './policy';
+import { validatePolicy, type ActivePolicy, type ApprovalTier } from './policy';
 
 describe('approval policy', () => {
 	it.each<[bigint, number]>([
@@ -44,6 +44,30 @@ describe('approval policy', () => {
 			expect(validatePolicy(context, { ...policy, tiers })).toEqual({ state: 'invalid' });
 		}
 		expect(validatePolicy(context, { ...policy, createdAtMs: NaN })).toEqual({ state: 'invalid' });
+	});
+
+	it('withholds all data when access cannot be established for every linked tier', () => {
+		const sparse = [first, second];
+		sparse.length += 1;
+		for (const tiers of [undefined, null, {}, [first, second, null], sparse]) {
+			const snapshot = { ...policy, tiers } as unknown as ActivePolicy;
+			expect(validatePolicy(context, snapshot, ['a', 'b'])).toStrictEqual({ state: 'unavailable' });
+		}
+	});
+
+	it('holds a ready route on malformed display or approver data even above the current amount', () => {
+		const sparse = [...third.approvers];
+		sparse.length += 1;
+		for (const malformed of [
+			{ subject: null },
+			{ tiers: [first, second, { ...third, label: 42 }] },
+			...[null, {}, [null], [{ id: 'a', name: null }], sparse].map((approvers) => ({
+				tiers: [first, second, { ...third, approvers }],
+			})),
+		]) {
+			const snapshot = { ...policy, ...malformed } as unknown as ActivePolicy;
+			expect(validatePolicy(context, snapshot, ['a', 'b'])).toStrictEqual({ state: 'invalid' });
+		}
 	});
 
 	it.each([

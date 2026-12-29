@@ -106,6 +106,12 @@ impl<'a> MailboxPolicy<'a> {
         }
         let sender = resolve_effective_sender(send, live).map_err(SendError::Delegation)?;
         let personal = submission.sender_mailbox_id;
+        // Distinct mailboxes must remain distinguishable in the send audit.
+        if personal != self.id
+            && live.is_some_and(|row| row.actor_address.eq_ignore_ascii_case(sender.from()))
+        {
+            return Err(SendError::Delegation(DelegateSendError::ScopeMismatch));
+        }
         let copies = self
             .sent_copies
             .evaluate(
@@ -292,6 +298,22 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn distinct_mailboxes_cannot_share_a_delegated_sender_address() {
+        let address = Address::new(TEAM).unwrap();
+        let mailbox = mailbox(&address);
+        for mode in [SendAs, SendOnBehalf] {
+            let (request, mut live) = submission(&mailbox, mode);
+            for actor_address in [TEAM, "TEAM@example.test"] {
+                live.actor_address = actor_address;
+                assert_eq!(
+                    mailbox.evaluate_send(&request, Some(live)).err(),
+                    Some(SendError::Delegation(DelegateSendError::ScopeMismatch))
+                );
+            }
+        }
     }
 
     #[test]

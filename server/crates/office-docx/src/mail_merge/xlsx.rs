@@ -22,6 +22,10 @@ const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationsh
 const OFFICE_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const WORKBOOK_PART: &str = "xl/workbook.xml";
 const WORKBOOK_RELS_PART: &str = "xl/_rels/workbook.xml.rels";
+const WORKSHEET_REL_TYPES: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet",
+];
 const SHARED_STRINGS_REL_TYPES: &[&str] = &[
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings",
     "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings",
@@ -102,7 +106,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
             selected.name, selected.rel_id
         ))
     })?;
-    if !relationship.rel_type.ends_with("/worksheet") {
+    if !WORKSHEET_REL_TYPES.contains(&relationship.rel_type.as_str()) {
         return Err(MailMergeError::InvalidXlsx(format!(
             "worksheet {:?} relationship {:?} has type {:?}",
             selected.name, selected.rel_id, relationship.rel_type
@@ -182,6 +186,9 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
         if header_width == 0 {
             return Err(MailMergeError::EmptySheet(selected.name.clone()));
         }
+        // A sparse header can expand to the last referenced column before
+        // header validation. Budget the dense slots just as for data rows.
+        materialized.charge_capacity(header_width.checked_mul(std::mem::size_of::<String>()))?;
         let mut header_cells = Vec::with_capacity(header_width);
         for column in 0..header_width {
             let cell = header_row.cells.get(&column);
@@ -618,12 +625,17 @@ fn parse_workbook_dom(document: &XmlDocument<'_>) -> Result<WorkbookInfo, MailMe
         stale: false,
         sheets: Vec::new(),
     };
+    let mut seen_workbook_pr = false;
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(SPREADSHEETML_NS) {
             continue;
         }
         match child.tag_name().name() {
             "workbookPr" => {
+                if seen_workbook_pr {
+                    return Err(MailMergeError::InvalidXlsx("duplicate workbookPr".into()));
+                }
+                seen_workbook_pr = true;
                 if let Some(value) = child.attribute("date1904") {
                     info.date1904 = parse_bool_attr(value).ok_or_else(|| {
                         MailMergeError::InvalidXlsx(format!(
@@ -814,6 +826,7 @@ fn resolve_optional_workbook_part(
 fn resolve_workbook_target(kind: &str, target: &str) -> Result<String, MailMergeError> {
     let target = target.trim();
     if target.is_empty()
+        || target.starts_with("//")
         || target.contains('\0')
         || target.contains('\\')
         || target.contains(':')
@@ -963,6 +976,7 @@ fn parse_styles_dom(part: &str, document: &XmlDocument<'_>) -> Result<Styles, Ma
     }
     let mut custom_formats: BTreeMap<u32, NumberFormatKind> = BTreeMap::new();
     let mut xf_num_fmt_ids: Vec<u32> = Vec::new();
+    let mut seen_cell_xfs = false;
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(SPREADSHEETML_NS) {
             continue;
@@ -986,10 +1000,21 @@ fn parse_styles_dom(part: &str, document: &XmlDocument<'_>) -> Result<Styles, Ma
                             "styles.xml numFmt without formatCode".to_string(),
                         )
                     })?;
-                    custom_formats.insert(id, classify_format(id, Some(code)));
+                    if custom_formats
+                        .insert(id, classify_format(id, Some(code)))
+                        .is_some()
+                    {
+                        return Err(MailMergeError::InvalidXlsx(format!(
+                            "duplicate numFmtId {id}"
+                        )));
+                    }
                 }
             }
             "cellXfs" => {
+                if seen_cell_xfs {
+                    return Err(MailMergeError::InvalidXlsx("duplicate cellXfs".into()));
+                }
+                seen_cell_xfs = true;
                 for xf in child.children().filter(Node::is_element) {
                     if xf.tag_name().namespace() != Some(SPREADSHEETML_NS)
                         || xf.tag_name().name() != "xf"
@@ -1244,14 +1269,17 @@ fn parse_worksheet_dom(
     if sheet_stale {
         context.sheet_stale = true;
     }
-    let sheet_data = root
+    let mut data_blocks = root
         .children()
-        .filter(Node::is_element)
-        .find(|child| {
-            child.tag_name().namespace() == Some(SPREADSHEETML_NS)
-                && child.tag_name().name() == "sheetData"
-        })
+        .filter(|child| child.has_tag_name((SPREADSHEETML_NS, "sheetData")));
+    let sheet_data = data_blocks
+        .next()
         .ok_or_else(|| MailMergeError::EmptySheet(sheet_name.to_string()))?;
+    if data_blocks.next().is_some() {
+        return Err(MailMergeError::InvalidXlsx(format!(
+            "worksheet {sheet_name:?} has duplicate sheetData"
+        )));
+    }
     let mut rows: Vec<SheetRow> = Vec::new();
     let mut formula_ranges: Vec<FormulaRange> = Vec::new();
     let mut previous_row = 0usize;
@@ -2763,6 +2791,68 @@ mod tests {
     }
 
     #[test]
+    fn worksheet_requires_one_internal_binding_and_one_recipient_grid() {
+        let workbook = standard_workbook("Data");
+        let opts = XlsxOptions::new("Data");
+        let grid = |who: &str| {
+            format!(
+                "<sheetData><row><c t='inlineStr'><is><t>email</t></is></c></row>\
+                 <row><c t='inlineStr'><is><t>{who}@example.org</t></is></c></row></sheetData>"
+            )
+        };
+        let parse = |kind: &str, target: &str, data: &str| {
+            let rels = standard_rels(kind, target, None);
+            let xml = format!("<worksheet xmlns='{SPREADSHEETML_NS}'>{data}</worksheet>");
+            let bytes = make_pkg(&workbook, &rels, &[("xl/worksheets/data.xml", &xml)]);
+            parse_xlsx(&bytes, &opts)
+        };
+        let kind = format!("{OFFICE_REL_NS}/worksheet");
+        let target = "/xl/worksheets/data.xml";
+        let data = grid("first");
+        assert!(parse(&kind, target, &data).is_ok());
+        let conflicting = format!("{data}{}", grid("second"));
+        for invalid in [
+            parse("urn:other/worksheet", target, &data),
+            parse(&kind, "//xl/worksheets/data.xml", &data),
+            parse(&kind, target, &conflicting),
+        ] {
+            assert!(matches!(invalid, Err(MailMergeError::InvalidXlsx(_))));
+        }
+    }
+
+    #[test]
+    fn conflicting_date_systems_and_number_formats_are_rejected() -> Result<(), roxmltree::Error> {
+        let workbook = format!(
+            "<workbook xmlns='{SPREADSHEETML_NS}'>\
+             <workbookPr date1904='1'/><workbookPr date1904='0'/></workbook>"
+        );
+        assert!(matches!(
+            parse_workbook_dom(&XmlDocument::parse(&workbook)?),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("duplicate workbookPr")
+        ));
+        let styles = format!(
+            "<styleSheet xmlns='{SPREADSHEETML_NS}'><numFmts>\
+             <numFmt numFmtId='164' formatCode='yyyy-mm-dd'/>\
+             <numFmt numFmtId='0164' formatCode='00000'/></numFmts>\
+             <cellXfs><xf numFmtId='164'/></cellXfs></styleSheet>"
+        );
+        assert!(matches!(
+            parse_styles_dom("xl/styles.xml", &XmlDocument::parse(&styles)?),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("duplicate numFmtId 164")
+        ));
+        let tables = format!(
+            "<styleSheet xmlns='{SPREADSHEETML_NS}'>\
+             <cellXfs><xf numFmtId='14'/></cellXfs><cellXfs><xf numFmtId='0'/></cellXfs>\
+             </styleSheet>"
+        );
+        assert!(matches!(
+            parse_styles_dom("xl/styles.xml", &XmlDocument::parse(&tables)?),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("duplicate cellXfs")
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn parse_xlsx_validates_sheet_headers_and_row_limits() {
         let wb = standard_workbook("Data");
         let rels = standard_rels(
@@ -2817,6 +2907,16 @@ mod tests {
         )
         .expect_err("header gap");
         assert_eq!(err, MailMergeError::EmptyHeader { column: 1 });
+
+        let mut bounded = opts.clone();
+        bounded.limits.max_materialized_bytes = std::mem::size_of::<String>() + 4;
+        let sparse = make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &gap_sheet)]);
+        assert!(matches!(
+            parse_xlsx(&sparse, &bounded),
+            Err(MailMergeError::MaterializedTooLarge { bytes, limit })
+                if bytes == 4 + 2 * std::mem::size_of::<String>()
+                    && limit == bounded.limits.max_materialized_bytes
+        ));
 
         // Header row with explicit empty literal cell
         let empty_cell_sheet = format!(

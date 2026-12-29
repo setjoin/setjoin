@@ -8,9 +8,8 @@ use setjoin_pg::{ListenEvent, ListenHub, Row, StatementFailure, Type, WorkerPool
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    parse_enqueue_receipt, parse_stats_row, truncate_utf8_bytes, BackoffPolicy, EnqueueReceipt,
-    FailOutcome, ReclaimCounts, WorkItem, WorkQueueError, WorkQueueStats, WorkRequest,
-    MAX_ERROR_BYTES, WORK_WAKEUP_CHANNEL,
+    error_text, parse_enqueue_receipt, parse_stats_row, BackoffPolicy, EnqueueReceipt, FailOutcome,
+    ReclaimCounts, WorkItem, WorkQueueError, WorkQueueStats, WorkRequest, WORK_WAKEUP_CHANNEL,
 };
 
 /// Claim parameters for [`WorkQueue::claim`].
@@ -135,6 +134,7 @@ impl WorkQueue {
     }
 
     /// Claim up to `spec.batch` due pending work items via `work_queue_claim`.
+    /// Undecodable payloads are dead-lettered in the claim transaction.
     pub async fn claim(&self, spec: &ClaimSpec) -> Result<Vec<WorkItem>, WorkQueueError> {
         if spec.worker_id.trim().is_empty() {
             return Err(WorkQueueError::InvalidArgument(
@@ -161,13 +161,18 @@ impl WorkQueue {
                 ],
             )
             .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if let Some(item) = parse_work_item_row(&mut tx, row, &spec.worker_id).await? {
+                items.push(item);
+            }
+        }
         tx.commit().await?;
-        rows.iter()
-            .map(parse_work_item_row)
-            .collect::<Result<Vec<_>, _>>()
+        Ok(items)
     }
 
     /// Claim due items with heterogeneous per-kind concurrency caps.
+    /// Conflicting caps for the same kind reject the entire request.
     ///
     /// Acquires 64-bit collision-free advisory locks in strict ascending
     /// lexicographical order (`hashtextextended('workqueue:cap:' || $1, 0)`)
@@ -191,7 +196,12 @@ impl WorkQueue {
         }
         let mut sorted: Vec<KindCap> = caps.to_vec();
         sorted.sort_by(|a, b| a.kind.cmp(&b.kind));
-        sorted.dedup_by(|a, b| a.kind == b.kind);
+        sorted.dedup();
+        if sorted.windows(2).any(|pair| pair[0].kind == pair[1].kind) {
+            return Err(WorkQueueError::InvalidArgument(
+                "conflicting concurrency caps for the same kind".into(),
+            ));
+        }
 
         let mut tx = self.pool.begin_read_write().await?;
 
@@ -227,7 +237,9 @@ impl WorkQueue {
                 )
                 .await?;
             for row in &rows {
-                out.push(parse_work_item_row(row)?);
+                if let Some(item) = parse_work_item_row(&mut tx, row, worker_id).await? {
+                    out.push(item);
+                }
                 remaining -= 1;
             }
         }
@@ -396,8 +408,8 @@ impl WorkQueue {
         error: &str,
         retry_after: Duration,
     ) -> Result<FailOutcome, WorkQueueError> {
-        let truncated = truncate_utf8_bytes(error, MAX_ERROR_BYTES);
-        let delay = Some(retry_after.as_secs_f64().max(0.0));
+        let truncated = error_text(error);
+        let delay = Some(crate::sanitize_delay_secs(retry_after.as_secs_f64())?);
         let permanent = false;
         let rows = tx
             .query(
@@ -437,7 +449,7 @@ impl WorkQueue {
         worker_id: &str,
         error: &str,
     ) -> Result<FailOutcome, WorkQueueError> {
-        let truncated = truncate_utf8_bytes(error, MAX_ERROR_BYTES);
+        let truncated = error_text(error);
         let delay: Option<f64> = None;
         let permanent = true;
         let rows = tx
@@ -495,49 +507,65 @@ impl WorkQueue {
         worker_id: &str,
         backoff: &BackoffPolicy,
     ) -> Result<ScheduledActionOutcome, WorkQueueError> {
-        let Some(action_id) = item
+        if !item.kind.starts_with("scheduled_action.") {
+            return Err(WorkQueueError::InvalidArgument(
+                "expected a scheduled action".into(),
+            ));
+        }
+        let action_id = item
             .payload
             .get("scheduled_action_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-        else {
-            let outcome = self
-                .dead_letter(
-                    item.id,
-                    item.claim_generation,
-                    worker_id,
-                    "missing scheduled_action_id in payload",
-                )
-                .await?;
-            return Ok(match outcome {
-                FailOutcome::DeadLettered { dead_letter_id } => {
-                    ScheduledActionOutcome::DeadLettered {
-                        dead_letter_id,
-                        note: "missing scheduled_action_id in payload".into(),
-                    }
-                }
-                _ => ScheduledActionOutcome::LeaseLost,
-            });
-        };
+            .and_then(serde_json::Value::as_str);
 
+        // Bind the handler inputs to the locked claim before execution or DLQ.
         let mut tx = self.pool.begin_read_write().await?;
         let live = tx
             .query(
-                "SELECT 1 FROM public.work_items \
+                "SELECT COALESCE(pg_catalog.pg_input_is_valid($4, 'uuid'), false) \
+                 FROM public.work_items \
                  WHERE id = $1 \
                    AND status = 'leased' \
                    AND locked_by = $2 \
                    AND claim_generation = $3 \
+                   AND (CASE WHEN jsonb_typeof(payload->'scheduled_action_id') = 'string' \
+                             THEN payload->>'scheduled_action_id' END) IS NOT DISTINCT FROM $4 \
+                   AND kind = $5 AND attempts = $6 AND max_attempts = $7 \
                    AND lease_expires_at > clock_timestamp() \
                  FOR UPDATE",
                 &[
                     (&item.id, Type::INT8),
                     (&worker_id, Type::TEXT),
                     (&item.claim_generation, Type::INT4),
+                    (&action_id, Type::TEXT),
+                    (&item.kind, Type::TEXT),
+                    (&item.attempts, Type::INT4),
+                    (&item.max_attempts, Type::INT4),
                 ],
             )
             .await?;
-        if live.is_empty() {
+        let Some(claim) = live.first() else {
+            tx.rollback().await?;
+            return Ok(ScheduledActionOutcome::LeaseLost);
+        };
+        let valid: bool = claim
+            .try_get(0)
+            .map_err(|_| WorkQueueError::Protocol("invalid action validation result"))?;
+        if !valid {
+            let note = if action_id.is_some() {
+                "invalid scheduled_action_id in payload"
+            } else {
+                "missing scheduled_action_id in payload"
+            };
+            let outcome =
+                Self::dead_letter_tx(&mut tx, item.id, item.claim_generation, worker_id, note)
+                    .await?;
+            if let FailOutcome::DeadLettered { dead_letter_id } = outcome {
+                tx.commit().await?;
+                return Ok(ScheduledActionOutcome::DeadLettered {
+                    dead_letter_id,
+                    note: note.into(),
+                });
+            }
             tx.rollback().await?;
             return Ok(ScheduledActionOutcome::LeaseLost);
         }
@@ -656,6 +684,7 @@ pub struct WorkHeartbeatGuard {
 }
 
 impl WorkHeartbeatGuard {
+    /// Renew every third of the lease, including subsecond ticks for short leases.
     pub fn spawn(
         queue: WorkQueue,
         item_id: i64,
@@ -663,7 +692,7 @@ impl WorkHeartbeatGuard {
         worker_id: String,
         lease_secs: i32,
     ) -> Self {
-        let period = Duration::from_secs(lease_secs.max(3) as u64 / 3);
+        let period = Duration::from_secs(lease_secs.max(1) as u64) / 3;
         let lease_lost = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
         let lost = Arc::clone(&lease_lost);
@@ -856,16 +885,42 @@ impl WorkScheduledActionConsumer {
     }
 }
 
-fn parse_work_item_row(row: &Row) -> Result<WorkItem, WorkQueueError> {
-    let payload_str: String = row
+async fn parse_work_item_row(
+    tx: &mut WorkerTx,
+    row: &Row,
+    worker_id: &str,
+) -> Result<Option<WorkItem>, WorkQueueError> {
+    let id = row
+        .try_get(0)
+        .map_err(|_| WorkQueueError::Protocol("invalid id column"))?;
+    let claim_generation = row
+        .try_get(7)
+        .map_err(|_| WorkQueueError::Protocol("invalid claim_generation column"))?;
+    let payload_str: &str = row
         .try_get(2)
         .map_err(|_| WorkQueueError::Protocol("invalid payload column"))?;
-    let payload: serde_json::Value = serde_json::from_str(&payload_str)
-        .map_err(|_| WorkQueueError::Protocol("invalid payload json"))?;
-    Ok(WorkItem {
-        id: row
-            .try_get(0)
-            .map_err(|_| WorkQueueError::Protocol("invalid id column"))?,
+    // JSONB can exceed serde_json's nesting limit. Isolate that row under
+    // its original fence before committing any other leases in this batch.
+    let Ok(payload) = serde_json::from_str(payload_str) else {
+        let outcome = WorkQueue::dead_letter_tx(
+            tx,
+            id,
+            claim_generation,
+            worker_id,
+            "undecodable work payload",
+        )
+        .await?;
+        return match outcome {
+            FailOutcome::DeadLettered { .. } => Ok(None),
+            FailOutcome::LeaseLost => Err(WorkQueueError::LeaseLost {
+                id,
+                claim_generation,
+            }),
+            FailOutcome::Retried => Err(WorkQueueError::Protocol("poison payload retried")),
+        };
+    };
+    Ok(Some(WorkItem {
+        id,
         kind: row
             .try_get(1)
             .map_err(|_| WorkQueueError::Protocol("invalid kind column"))?,
@@ -874,11 +929,11 @@ fn parse_work_item_row(row: &Row) -> Result<WorkItem, WorkQueueError> {
         priority: row.try_get(4).unwrap_or(0),
         attempts: row.try_get(5).unwrap_or(0),
         max_attempts: row.try_get(6).unwrap_or(5),
-        claim_generation: row.try_get(7).unwrap_or(0),
+        claim_generation,
         locked_by: row.try_get(8).unwrap_or(None),
         last_error: row.try_get(9).unwrap_or(None),
         created_at: row.try_get(10).unwrap_or_default(),
-    })
+    }))
 }
 
 fn parse_fail_outcome(rows: &[Row]) -> Result<FailOutcome, WorkQueueError> {

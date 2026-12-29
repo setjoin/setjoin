@@ -472,7 +472,8 @@ fn header_selection_authors_recipients_and_body_boundaries() {
             "from-encoded-name" | "from-encoded-latin" => {
                 expected.sender = ("Jürgen", "j@example.de")
             }
-            "from-whole-encoded" => expected.sender = ("Alice", "alice@example.com"),
+            // RFC 2047 §5 forbids encoded words supplying mailbox syntax.
+            "from-whole-encoded" => expected.sender = ("", ""),
             "from-bare" | "from-angle-only" => expected.sender = ("", "alice@example.com"),
             "from-quoted-local" => expected.sender = ("", "a b@example.com"),
             "from-ip-literal" => expected.sender = ("", "a@[192.168.0.1]"),

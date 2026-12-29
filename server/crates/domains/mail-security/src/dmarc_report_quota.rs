@@ -309,6 +309,15 @@ fn parse_lists(
     Ok(selected)
 }
 
+/// Parse one reporting mailbox and its advertised limit without reserving quota.
+pub(crate) fn parse_destination(value: &str) -> Result<Destination, Denial> {
+    let uri = parse_uri(value, u64::MAX)?;
+    Ok(Destination {
+        mailbox: format!("{}@{}", uri.local, uri.host),
+        max_bytes: uri.max_bytes,
+    })
+}
+
 // Strict ASCII dot-atoms only. Exclude escapes, headers, fragments, literals
 // and multiple recipients. Never trim controls or decode before validation.
 fn parse_uri(value: &str, cap: u64) -> Result<Uri<'_>, Denial> {

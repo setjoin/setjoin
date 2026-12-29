@@ -42,6 +42,7 @@ export type NoteResult =
 	}>;
 
 function sameSource(a: NoteSource, b: NoteSource): boolean {
+	if (!a || !b) return false;
 	return a.mailboxId === b.mailboxId && a.itemId === b.itemId && a.surface === b.surface;
 }
 
@@ -110,8 +111,10 @@ export function reconcileNote(
 	journal: readonly NoteEvent[]
 ): NoteResult {
 	const revoked = Object.freeze({ state: 'revoked' } as const);
-	if (!source.mailboxId.trim() || !source.itemId.trim()
-		|| !authorizedSources.some((grant) => sameSource(grant, source))) return revoked;
+	if (typeof source?.mailboxId !== 'string' || !source.mailboxId.trim()
+		|| typeof source.itemId !== 'string' || !source.itemId.trim()
+		|| !['private', 'shared', 'mail-reference'].includes(source.surface)
+		|| !Array.isArray(authorizedSources) || !authorizedSources.some(grant => sameSource(grant, source))) return revoked;
 
 	const { mailboxId, itemId, surface } = source;
 	const identity = Object.freeze({ mailboxId, itemId, surface });
@@ -120,13 +123,20 @@ export function reconcileNote(
 	let protocol: Protocol = 'unverified';
 	let lastImported: Vector | null = null;
 	for (const event of journal) {
-		switch (event.kind) {
+		switch (event?.kind) {
 			case 'revoked':
 				return revoked;
 			case 'unreachable':
 			case 'reconnected':
 				protocol = event.kind === 'unreachable' ? 'unreachable' : 'unverified';
 				outcomes.push(event.kind);
+				continue;
+			case 'create':
+			case 'edit':
+			case 'delete':
+				break;
+			default:
+				outcomes.push('invalid-operation');
 				continue;
 		}
 		if (!sameSource(identity, event.source)) {
@@ -135,6 +145,16 @@ export function reconcileNote(
 		}
 		if (event.origin === 'classic' && protocol === 'unreachable') {
 			outcomes.push('deferred');
+			continue;
+		}
+		// Validate before snapshotting, which would discard a malformed delete payload.
+		if ((event.origin !== 'classic' && event.origin !== 'setjoin')
+			|| (event.kind === 'delete' ? event.body !== undefined : typeof event.body !== 'string')) {
+			outcomes.push('invalid-operation');
+			continue;
+		}
+		if (!event.vector) {
+			outcomes.push('invalid-vector');
 			continue;
 		}
 		const change = snapshot(identity, event);

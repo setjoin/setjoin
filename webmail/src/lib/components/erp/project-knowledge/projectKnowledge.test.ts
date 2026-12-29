@@ -86,6 +86,7 @@ describe('Project knowledge projection', () => {
 	it('drops protected milestone fields and rejects impossible UTC calendar days', () => {
 		for (const row of [
 			{ ...milestone, access: 'revoked' } as const,
+			{ ...milestone, dueDate: '2028-13-01' },
 			{ ...milestone, dueDate: '2027-02-29' },
 			{ ...milestone, dueDate: '2028-02-29T00:00:00Z' },
 			{ ...milestone, id: ' ' }
@@ -97,6 +98,24 @@ describe('Project knowledge projection', () => {
 		expect(validateProjectKnowledge(tx, {
 			...snapshot, milestones: [milestone, milestone]
 		})).toBeNull();
+	});
+
+	it('keeps year zero opaque and allows the first valid calendar year', () => {
+		const view = validateProjectKnowledge(tx, {
+			...snapshot,
+			milestones: [
+				{ ...milestone, dueDate: '0000-01-01' },
+				{ ...milestone, id: 'first', dueDate: '0001-01-01' }
+			]
+		});
+		expect(view?.milestones).toStrictEqual([
+			{ kind: 'unavailable' },
+			{ kind: 'milestone', id: 'first', title: 'Review', dueDate: '0001-01-01', page: null }
+		]);
+		expect(validateBinding(view, milestone.id, page.id)).toBeNull();
+		expect(validateBinding(view, 'first', page.id)).toStrictEqual({
+			projectId: project.id, milestoneId: 'first', pageId: page.id
+		});
 	});
 
 	it('allows existing links in read-only mode without exposing the page picker', () => {

@@ -17,6 +17,20 @@ describe('validatePack', () => {
 		expect(result).not.toBe(input);
 	});
 
+	it('rejects unreadable fields and revoked snapshots without throwing', () => {
+		const unreadable = {
+			...baselinePacks.US,
+			get revisionDate(): never {
+				throw new Error('Revision unavailable');
+			}
+		};
+		expect(validatePack('US', unreadable)).toBeNull();
+
+		const { proxy, revoke } = Proxy.revocable(baselinePacks.EU, {});
+		revoke();
+		expect(validatePack('EU', proxy)).toBeNull();
+	});
+
 	it.each([
 		'0000-01-01', '2025-02-29', '2026-04-31', '2026-13-01', '2026-01-00',
 		'2026-1-2', '2026-01-02T00:00:00Z', '', null, 20260102

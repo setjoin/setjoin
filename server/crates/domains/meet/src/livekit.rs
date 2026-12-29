@@ -237,8 +237,13 @@ impl LiveKit {
         Ok(format!("{head}.{body}.{sig}"))
     }
 
-    fn registered(&self, subject: &str, valid_for: i64) -> serde_json::Map<String, Value> {
+    fn registered(
+        &self,
+        subject: &str,
+        valid_for: i64,
+    ) -> Result<(serde_json::Map<String, Value>, i64), ()> {
         let now = now();
+        let expires = now.checked_add(valid_for).ok_or(())?;
         let mut m = serde_json::Map::new();
         m.insert("iss".into(), json!(self.key));
         if !subject.is_empty() {
@@ -246,8 +251,8 @@ impl LiveKit {
         }
         m.insert("iat".into(), json!(now));
         m.insert("nbf".into(), json!(now));
-        m.insert("exp".into(), json!(now + valid_for));
-        m
+        m.insert("exp".into(), json!(expires));
+        Ok((m, expires))
     }
 
     /// Go's `MintToken`: the reducer-composed grant spec translated to a
@@ -260,7 +265,8 @@ impl LiveKit {
         if ttl < 1 || spec.room.trim().is_empty() || spec.identity.trim().is_empty() {
             return Err(());
         }
-        let mut claims = self.registered(&spec.identity, ttl);
+        let (mut claims, expires) = self.registered(&spec.identity, ttl)?;
+        let expires = jiff::Timestamp::from_second(expires).map_err(|_| ())?;
         claims.insert("identity".into(), json!(spec.identity));
         if !spec.name.is_empty() {
             claims.insert("name".into(), json!(spec.name));
@@ -284,7 +290,7 @@ impl LiveKit {
             claims.insert("attributes".into(), json!({"setjoin.external":"true"}));
         }
         let token = self.sign(&Value::Object(claims))?;
-        Ok((token, expires_at(ttl)))
+        Ok((token, expires.to_string()))
     }
 
     async fn twirp(
@@ -320,7 +326,9 @@ impl LiveKit {
         grant: Value,
         body: Value,
     ) -> Result<bytes::Bytes, PeripheralError> {
-        let mut claims = self.registered("", 6 * 3600);
+        let (mut claims, _) = self
+            .registered("", 6 * 3600)
+            .map_err(|()| PeripheralError::Failed)?;
         claims.insert("video".into(), grant);
         let token = self
             .sign(&Value::Object(claims))
@@ -661,26 +669,6 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Go's `time.Time` JSON: RFC 3339 with trailing zeros of the fraction trimmed.
-fn expires_at(ttl: i64) -> String {
-    let d = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        + Duration::from_secs(ttl as u64);
-    let base = jiff::Timestamp::from_second(d.as_secs() as i64)
-        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .strftime("%Y-%m-%dT%H:%M:%S")
-        .to_string();
-    let nanos = format!("{:09}", d.subsec_nanos());
-    let fraction = nanos.trim_end_matches('0');
-    if fraction.is_empty() {
-        format!("{base}Z")
-    } else {
-        format!("{base}.{fraction}Z")
-    }
-}
-
 /// The reducer-composed grant spec (Go's `grantSpec`); case-insensitive keys
 /// and last-duplicate-wins are `encoding/json` behaviour the reducer's fixed
 /// camelCase output never exercises.
@@ -996,13 +984,17 @@ mod tests {
         };
         for (requested, expected) in [(900, 60), (12, 12)] {
             spec.ttl_seconds = requested;
-            let (token, _) = livekit.mint(&spec).unwrap();
+            let (token, expires) = livekit.mint(&spec).unwrap();
             let payload = URL_SAFE_NO_PAD
                 .decode(token.split('.').nth(1).unwrap())
                 .unwrap();
             let claims: Value = serde_json::from_slice(&payload).unwrap();
             assert_eq!(claims["sub"], "u:42");
             assert_eq!(claims["identity"], "u:42");
+            assert_eq!(
+                expires.parse::<jiff::Timestamp>().unwrap(),
+                jiff::Timestamp::from_second(claims["exp"].as_i64().unwrap()).unwrap()
+            );
             assert_eq!(claims["video"]["room"], spec.room);
             assert_eq!(claims["video"]["roomJoin"], true);
             assert!(claims["video"].get("roomAdmin").is_none());

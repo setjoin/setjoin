@@ -106,7 +106,12 @@ export class NotesStore {
 					if (hadSelection) this.load();
 					else {
 						this.problem = this.notice;
-						this.retry = () => { this.retry = undefined; this.load(); };
+						const retry = () => {
+							if (this.retry !== retry) return;
+							this.retry = undefined;
+							this.load();
+						};
+						this.retry = retry;
 					}
 					return;
 				}
@@ -135,6 +140,7 @@ export class NotesStore {
 			const { notebooks } = await api.books();
 			const canReopen = !bookId || notebooks.some(book => book.id === bookId);
 			const page = pageId && canReopen ? await api.page(pageId) : undefined;
+			if (pageId && canReopen && page?.id !== pageId) throw new Error('Unexpected note page');
 			const selected = page?.notebookId ?? (canReopen ? bookId : undefined) ?? notebooks[0]?.id;
 			const tree = selected && notebooks.some(book => book.id === selected)
 				? await api.tree(selected) : undefined;

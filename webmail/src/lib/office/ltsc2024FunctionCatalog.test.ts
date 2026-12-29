@@ -102,6 +102,10 @@ describe('C10 LTSC 2024 function catalog', () => {
 		const result = row({ ...input, reviews: [aliasReview] }, alias.name);
 		expect(result).toMatchObject({ aliasOf: 'SUM', kind: 'legacy-alias', status: 'version-locked' });
 		expect(result.checks.map(check => check.reference?.available)).toEqual([false, true, true]);
+		const malformedTarget = { binding, entries: [{ ...sum, name: ' SUM ' }, alias] };
+		const invalid = { ...input, approval: malformedTarget, reviews: [aliasReview] };
+		expect(row(invalid).gaps).toContain('invalid-name');
+		expect(row(invalid, alias.name)).toMatchObject({ status: 'pending', gaps: ['invalid-alias'] });
 		for (const aliasOf of ['OLD.SUM', 'NOT.FOUND', '']) {
 			const approval = { binding, entries: [sum, { ...alias, aliasOf }] };
 			expect(row({ ...input, approval }, alias.name).gaps).toContain('invalid-alias');

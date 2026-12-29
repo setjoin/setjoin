@@ -308,6 +308,34 @@ fn dm_and_group_enforce_inclusive_payload_limits_before_reserving_the_id() {
 }
 
 #[test]
+fn missing_attachment_digest_never_reserves_a_dm_or_group_retry_id() {
+    let outgoing = preferences(ALICE);
+    let incoming = preferences(BOB);
+    let mut policy = SendPolicy::default();
+    for member in [internal_dm(&outgoing, &incoming), GROUP] {
+        let mut send = |msg: Message<'_>| policy.admit(access(ALICE), Some(member), msg);
+        let valid = Message {
+            body: "",
+            attachments: &[[1; 32]],
+            ..message(member.thread)
+        };
+        let missing = Message {
+            attachments: &[[0; 32]],
+            ..valid
+        };
+        let mixed = Message {
+            attachments: &[[1; 32], [0; 32]],
+            ..message(member.thread)
+        };
+        assert_eq!(send(missing), Err(Denial::InvalidAttachment));
+        assert_eq!(send(mixed), Err(Denial::InvalidAttachment));
+        assert_eq!(send(valid), Ok(Decision::Send));
+        assert_eq!(send(missing), Err(Denial::InvalidAttachment));
+        assert_eq!(send(valid), Ok(Decision::Duplicate));
+    }
+}
+
+#[test]
 fn attachment_only_send_preserves_order_and_multiplicity_on_replay() {
     let mut policy = SendPolicy::default();
     let mut send = |msg: Message<'_>| policy.admit(access(ALICE), Some(GROUP), msg);

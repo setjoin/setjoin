@@ -1,6 +1,8 @@
 // ARCH-049 / #1991. Presentation checks only. The host supplies an immutable
 // CompanyTx projection, including revocation of linked Calendar/Approvals records.
 // Only the server can authorize a review or reserve stock in the single database.
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 interface Company {
 	tenantId: string;
 	companyId: string;
@@ -61,13 +63,14 @@ function present(value: string): boolean {
 }
 
 function validDay(value: string): boolean {
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
 	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === value;
 }
 
 function validInstant(value: string): boolean {
-	return /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{3})?Z$/.test(value)
+	return typeof value === 'string'
+		&& /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{3})?Z$/.test(value)
 		&& validDay(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
 }
 
@@ -75,7 +78,7 @@ function validRows<T extends Company & { id: string }>(
 	rows: readonly T[], scope: Company, valid: (row: T) => boolean
 ): boolean {
 	if (!Array.isArray(rows)) return false;
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const row of rows) {
 		if (!row || row.tenantId !== scope.tenantId || row.companyId !== scope.companyId ||
 			!present(row.id) || seen.has(row.id) || !valid(row)) return false;
@@ -85,13 +88,14 @@ function validRows<T extends Company & { id: string }>(
 }
 
 function validShift(row: ShiftException): boolean {
-	return present(row.orgPath) && present(row.employee) && present(row.shift) && present(row.proposedCorrection)
+	return present(row.tenantId) && present(row.companyId)
+		&& present(row.orgPath) && present(row.employee) && present(row.shift) && present(row.proposedCorrection)
 		&& exceptionKinds.includes(row.kind) && validInstant(row.startUtc)
 		&& validInstant(row.endUtc) && Date.parse(row.startUtc) < Date.parse(row.endUtc);
 }
 
 function validOrder(row: Distribution): boolean {
-	return present(row.product) && present(row.destination)
+	return present(row.tenantId) && present(row.companyId) && present(row.product) && present(row.destination)
 		&& validDay(row.dispatchOn) && Number.isSafeInteger(row.minShelfDays) && row.minShelfDays >= 0
 		&& Number.isSafeInteger(row.outstanding) && row.outstanding > 0
 		&& validRows(row.batches, row, (batch) => validDay(batch.expiresOn)
@@ -105,11 +109,13 @@ export function previewData(context?: Context, snapshot?: Snapshot) {
 		context.tenantId !== snapshot.tenantId || context.companyId !== snapshot.companyId ||
 		context.identityId !== snapshot.identityId) return null;
 
-	const exceptions = context.canReviewAttendance === true ? snapshot.exceptions : null;
-	const orders = context.canDistribute === true ? snapshot.orders : null;
-	if ((!exceptions && !orders) ||
-		(exceptions && !validRows(exceptions, context, validShift)) ||
-		(orders && !validRows(orders, context, validOrder))) return null;
+	const review = context.canReviewAttendance === true;
+	const distribute = context.canDistribute === true;
+	const exceptions = review ? snapshot.exceptions : null;
+	const orders = distribute ? snapshot.orders : null;
+	if ((!review && !distribute) ||
+		(review && (!exceptions || !validRows(exceptions, context, validShift))) ||
+		(distribute && (!orders || !validRows(orders, context, validOrder)))) return null;
 	return { exceptions, orders };
 }
 
@@ -153,7 +159,7 @@ function byExpiry(a: Batch, b: Batch): number {
 }
 
 export function batchRows(order: Distribution, result: Validation | null) {
-	const units = new Map<string, number>();
+	const units = new SvelteMap<string, number>();
 	if (result && 'intent' in result && result.intent.kind === 'distribution' && result.intent.orderId === order.id) {
 		for (const item of result.intent.allocations) units.set(item.batchId, item.units);
 	}
@@ -166,8 +172,9 @@ export function batchRows(order: Distribution, result: Validation | null) {
 // Never emit a partial allocation if the requested quantity cannot be filled.
 export function validateDistribution(order: Distribution, quantity: string): Validation {
 	if (!present(order.id) || !validOrder(order)) return { error: 'unavailable' };
+	if (typeof quantity !== 'string' || !/^[1-9]\d{0,15}$/.test(quantity)) return { error: 'invalidUnits' };
 	let remaining = Number(quantity);
-	if (!/^[1-9]\d*$/.test(quantity) || !Number.isSafeInteger(remaining) || remaining > order.outstanding) {
+	if (!Number.isSafeInteger(remaining) || remaining > order.outstanding) {
 		return { error: 'invalidUnits' };
 	}
 	const eligible = order.batches.filter((batch) => batchStatus(order, batch) === 'eligible');

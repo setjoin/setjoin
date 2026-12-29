@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 /** Raw input stays textual all the way to BigInt, including the unused side. */
 export interface VoucherLine {
 	readonly account: string;
@@ -27,12 +29,36 @@ interface LineIssue {
 	fields: (keyof VoucherLine)[];
 }
 
+export function validateVoucherHeader({ companyId, reference, currency, date }: Voucher) {
+	if ([companyId, reference, currency].some(value => typeof value !== 'string' || !value.trim())) {
+		return null;
+	}
+	if (typeof date !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) || date.startsWith('0000')) {
+		return null;
+	}
+	// Date parsing can silently roll an impossible day into the next month.
+	const midnight = date + 'T00:00:00.000Z';
+	const day = new SvelteDate(midnight);
+	return Number.isFinite(day.getTime()) && day.toISOString() === midnight ? day.getTime() : null;
+}
+
+export function hasLineFields(lines: readonly VoucherLine[]) {
+	if (!Array.isArray(lines)) return false;
+	// Unlike map/every, iteration visits missing positions in sparse snapshots.
+	for (const line of lines) {
+		if (typeof line?.account !== 'string' || typeof line.debit !== 'string'
+			|| typeof line.credit !== 'string') return false;
+	}
+	return true;
+}
+
 function minorUnits(text: string): bigint | null {
 	if (text === '') return 0n;
 	return typeof text === 'string' && /^[0-9]+$/.test(text) ? BigInt(text) : null;
 }
 
 export function validateVoucher(lines: readonly VoucherLine[]) {
+	if (!hasLineFields(lines)) return { valid: false, issues: [], totals: null };
 	let debit = 0n;
 	let credit = 0n;
 	let invalidAmount = false;
@@ -66,6 +92,7 @@ export function previewReversal(voucher: Voucher, method: ReversalMethod) {
 	if (voucher.status !== 'posted' || (method !== 'red-storno' && method !== 'credit-note')) {
 		return null;
 	}
+	if (validateVoucherHeader(voucher) === null) return null;
 	const { valid, totals } = validateVoucher(voucher.lines);
 	if (!valid || !totals) return null;
 

@@ -95,12 +95,35 @@ describe('Note save conflict receipts', () => {
 		expect(request).toHaveBeenCalledTimes(1);
 	});
 
+	it('prevents an old access retry from discarding a pending save retry', async () => {
+		const request = vi.mocked(httpRequest).mockClear()
+			.mockResolvedValueOnce(Response.json({ status: 403 }, { status: 403 }))
+			.mockResolvedValueOnce(Response.json({ notebooks: [] }))
+			.mockRejectedValueOnce(new TypeError('Disconnected'));
+		const store = new NotesStore(() => true);
+		store.load();
+		await vi.waitFor(() => expect(store.retry).toBeDefined());
+		const retryAccess = store.retry;
+		retryAccess?.();
+		await vi.waitFor(() => expect(store.blocked).toBe(false));
+		store.dirty = true;
+		store.write(api => api.save(pageId, draft));
+		await vi.waitFor(() => expect(store.retry).toBeDefined());
+		const retrySave = store.retry;
+		retryAccess?.();
+		expect(store.retry).toBe(retrySave);
+		expect(store.dirty).toBe(true);
+		expect(request).toHaveBeenCalledTimes(3);
+	});
+
 	it('retries an uncertain save with one key, then retries only the read of the confirmed copy', async () => {
 		const request = vi.mocked(httpRequest).mockClear()
 			.mockResolvedValueOnce(Response.json({ ...conflict, conflictCopyId: '' }, { status: 409 }))
 			.mockResolvedValueOnce(Response.json(conflict, { status: 409 }))
 			.mockResolvedValueOnce(Response.json({ notebooks: [] }))
 			.mockRejectedValueOnce(new TypeError('Disconnected'))
+			.mockResolvedValueOnce(Response.json({ notebooks: [] }))
+			.mockResolvedValueOnce(Response.json({ id: pageId, mailRefs: [], permissions: { canDownloadAttachments: true } }))
 			.mockResolvedValueOnce(Response.json({ notebooks: [] }))
 			.mockResolvedValueOnce(Response.json({ id: copyId, mailRefs: [], permissions: {} }));
 		const store = new NotesStore(() => true);
@@ -118,11 +141,16 @@ describe('Note save conflict receipts', () => {
 		retrySave?.();
 		expect(store.retry).toBe(retryRead);
 		retryRead?.();
+		await vi.waitFor(() => expect(store.retry).toBeDefined());
+		expect(store.page).toBeUndefined();
+		expect(store.notice).toBe('notes.conflict');
+		store.retry?.();
 		await vi.waitFor(() => expect(store.page?.id).toBe(copyId));
 		retrySave?.();
 		expect(store.busy).toBe(false);
 		expect(request.mock.calls.map(([url, options]) => [options?.method, url])).toEqual([
 			['PATCH', `/api/notes/${pageId}`], ['PATCH', `/api/notes/${pageId}`],
+			['GET', '/api/notes/notebooks'], ['GET', `/api/notes/${copyId}`],
 			['GET', '/api/notes/notebooks'], ['GET', `/api/notes/${copyId}`],
 			['GET', '/api/notes/notebooks'], ['GET', `/api/notes/${copyId}`]
 		]);

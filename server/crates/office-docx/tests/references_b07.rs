@@ -162,6 +162,64 @@ fn paragraph_deletion_keeps_whole_bookmarks_and_rejects_either_endpoint(
 }
 
 #[test]
+fn paragraph_moves_cannot_reverse_bookmark_endpoints() -> Result<(), ReferenceError> {
+    let start = format!(
+        r#"<w:p xmlns:x="{WML}"><w:hyperlink>
+        <x:bookmarkStart x:id="007" x:name="a"/></w:hyperlink></w:p>"#
+    );
+    let end = r#"<w:p><w:bookmarkEnd w:id="7"/></w:p>"#;
+    let pair = r#"<w:p><w:bookmarkStart w:id="8" w:name="b"/><w:bookmarkEnd w:id="8"/></w:p>"#;
+    let input = package_with_body(&format!("{start}{pair}{end}"));
+    let mut doc = Doc::open(&input)?;
+    for (from, to) in [(0, 2), (2, 0)] {
+        assert!(matches!(
+            doc.move_paragraph(from, to),
+            Err(ReferenceError::Unsupported(_))
+        ));
+        assert_eq!(doc.save()?, input);
+    }
+    doc.move_paragraph(0, 1)?;
+    doc.move_paragraph(0, 2)?;
+    let saved = doc.save()?;
+    assert!(part(&saved, "word/document.xml").contains(&format!("{start}{end}{pair}")));
+    assert_eq!(Doc::open(&saved)?.save()?, saved);
+    Ok(())
+}
+
+#[test]
+fn deleting_a_citation_cannot_orphan_a_bookmark() -> Result<(), ReferenceError> {
+    let start = r#"<w:bookmarkStart w:id="007" w:name="ref"/>"#;
+    let end = r#"<w:bookmarkEnd w:id="7"/>"#;
+    for field in [
+        r#"<w:fldSimple w:instr="CITATION a">MARK</w:fldSimple>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>
+           <w:r><w:instrText>CITATION a</w:instrText></w:r>
+           <w:r><w:fldChar w:fldCharType="separate"/></w:r>MARK
+           <w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ] {
+        for body in [
+            format!("{}{end}", field.replace("MARK", start)),
+            format!("{start}{}", field.replace("MARK", end)),
+        ] {
+            let input = package_with_body(&format!("<w:p>{body}</w:p>"));
+            let mut doc = Doc::open(&input)?;
+            assert!(matches!(
+                doc.delete_citation(0),
+                Err(ReferenceError::Unsupported(_))
+            ));
+            assert_eq!(doc.citations()[0].source_id, "a");
+            assert_eq!(doc.save()?, input);
+        }
+        let contained = field.replace("MARK", &format!("{start}{end}"));
+        let mut doc = Doc::open(&package_with_body(&format!("<w:p>{contained}</w:p>")))?;
+        doc.delete_citation(0)?;
+        assert!(doc.citations().is_empty());
+        assert!(!part(&doc.save()?, "word/document.xml").contains("bookmark"));
+    }
+    Ok(())
+}
+
+#[test]
 fn ambiguous_bookmark_endpoints_cannot_be_deleted() -> Result<(), ReferenceError> {
     for markers in [
         r#"<w:bookmarkStart w:name="no_id"/>"#,

@@ -87,9 +87,12 @@ function token(value: unknown): value is string {
 	return typeof value === 'string' && value.length > 0 && !/[\s\p{Cc}]/u.test(value);
 }
 
+// The sixth Base64 character completes PK 03 04 and includes four bits of the next byte.
+const zipPrefix = /^UEsDB[A-P]/;
+
 // Check the wire envelope only. Package admission belongs to the format engine.
-function encoded(value: unknown, prefix: string): value is string {
-	return typeof value === 'string' && value.startsWith(prefix) && value.length % 4 === 0
+function encoded(value: unknown, prefix: RegExp): value is string {
+	return typeof value === 'string' && prefix.test(value) && value.length % 4 === 0
 		&& /^[A-Za-z0-9+/]+={0,2}$/.test(value);
 }
 
@@ -179,7 +182,7 @@ function receipt(data: unknown, target: OfficeFile) {
 function document(data: unknown, target: OpenVersion): OfficeDocument {
 	const result = receipt(data, target);
 	if (result.versionId !== target.versionId || !token(result.versionToken)
-		|| !encoded(result.contentBase64, 'UEsDB')) malformed();
+		|| !encoded(result.contentBase64, zipPrefix)) malformed();
 	return { ...target, versionToken: result.versionToken, contentBase64: result.contentBase64 };
 }
 
@@ -195,7 +198,7 @@ export async function openOfficeDocument(input: OpenVersion, signal: AbortSignal
 export async function saveOfficeVersion(input: OfficeSave, signal: AbortSignal): Promise<OfficeSaveReceipt> {
 	const { nodeId, family } = file(input);
 	const { baseVersionId, versionToken, contentBase64 } = input;
-	if (!positive(baseVersionId) || !token(versionToken) || !encoded(contentBase64, 'UEsDB')) invalid();
+	if (!positive(baseVersionId) || !token(versionToken) || !encoded(contentBase64, zipPrefix)) invalid();
 	// Snapshot the original base before dispatch. Never retry against a newer head.
 	return request(signal, current => edge.POST('/api/drive/files/{id}/office/native/versions', {
 		params: { path: { id: nodeId } }, body: { family, baseVersionId, versionToken, contentBase64 },
@@ -229,7 +232,7 @@ export async function exportOfficePdf(input: OfficeVersion, signal: AbortSignal)
 	}), data => {
 		const result = receipt(data, { nodeId, family });
 		if (result.versionId !== versionId || result.versionToken !== versionToken
-			|| !encoded(result.pdfBase64, 'JVBERi0')) malformed();
+			|| !encoded(result.pdfBase64, /^JVBERi0/)) malformed();
 		return { nodeId, family, versionId, pdfBase64: result.pdfBase64 };
 	});
 }

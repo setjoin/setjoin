@@ -327,6 +327,29 @@ pub(super) fn move_paragraph(xml: &str, body: &Body, from: usize, to: usize) -> 
         return Err(Error::Unsupported("moving a section boundary"));
     }
     let at = if from < to { dest.end } else { dest.start };
+    // Moving both endpoints together is fine. Moving one past its partner
+    // would put the end before the start, even across different wrappers.
+    if from != to {
+        let crossed = if from < to {
+            source.end..at
+        } else {
+            at..source.start
+        };
+        let mut moved = std::collections::BTreeSet::new();
+        for n in doc.descendants().filter(super::bookmark_marker) {
+            if source.contains(&n.range().start) {
+                moved.insert(super::bookmark_id(n).ok_or(Error::Invalid("bookmark id"))?);
+            }
+        }
+        if !moved.is_empty()
+            && doc.descendants().filter(super::bookmark_marker).any(|n| {
+                crossed.contains(&n.range().start)
+                    && super::bookmark_id(n).is_some_and(|id| moved.contains(&id))
+            })
+        {
+            return Err(Error::Unsupported("moving across a bookmark endpoint"));
+        }
+    }
     patch(
         xml,
         vec![
@@ -400,6 +423,7 @@ pub(super) fn edit_citation(
         })
         .ok_or(Error::Index)?;
     let tag = field.tags.get(index - offset).ok_or(Error::Index)?;
+    let doc = parse(xml, W, "document")?;
     let mut changes = Vec::new();
     if let Some(id) = replacement {
         super::sources::check_tag(id)?;
@@ -414,9 +438,9 @@ pub(super) fn edit_citation(
         changes.push((tag.token.clone(), next.id.clone()));
         changes.push((switch.start..next.token.end, String::new()));
     } else {
+        super::check_bookmark_deletion(doc.root_element(), field.range.clone())?;
         return Ok(vec![(field.range.clone(), String::new())]);
     }
-    let doc = parse(xml, W, "document")?;
     let mut nodes = doc
         .descendants()
         .filter(|n| n.is_element() && field.range.contains(&n.range().start));

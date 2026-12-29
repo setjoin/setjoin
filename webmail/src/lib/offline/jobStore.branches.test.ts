@@ -115,7 +115,43 @@ function createSqliteBridge(options: { withSchemaInit?: boolean } = {}): Offline
 	return bridge as OfflineDbBridge & { execDirect(sql: string, params?: unknown[]): void };
 }
 
+describe('job coalescing ownership', () => {
+	for (const kind of ['memory', 'durable'] as const) {
+		it(`${kind} preserves another account's backoff and checkpoint on a key collision`, async () => {
+			const bridge = kind === 'durable' ? createSqliteBridge({ withSchemaInit: true }) : null;
+			const jobs = bridge ? createDurableJobPersistence(bridge) : createMemoryJobPersistence();
+			try {
+				const original = baseJob({ checkpoint: { version: 1, cursor: 'delta:state:7' } });
+				await jobs.enqueueJob(original);
+				await jobs.claimLease(original.jobId, 'owner', 1);
+				await jobs.releaseLease(original.jobId, 'owner', { backoff: true, retryAtUtcMs: 100, attempts: 2 });
+				const before = await jobs.readJob(original.jobId);
+				const other = baseJob({ jobId: 'job-2', accountId: 'acct-2', triggerGeneration: 4 });
+				expect(await jobs.enqueueJob(other)).toEqual({ kind: 'rejected-stale-generation', job: other });
+				expect(await jobs.readJob(original.jobId)).toEqual(before);
+				expect(await jobs.listDue(99)).toEqual([]);
+				expect(await jobs.listDue(100)).toEqual([before]);
+			} finally {
+				await bridge?.wipe('mail');
+			}
+		});
+	}
+});
+
 describe('memory job persistence edge branches', () => {
+	it('clears the superseded result only for the job retained by coalescing', async () => {
+		const jobs = createMemoryJobPersistence();
+		await jobs.enqueueJob(baseJob());
+		await jobs.recordResult('job-1', 3, completeResult());
+		await jobs.enqueueJob(baseJob({ jobId: 'job-2', coalescingKey: 'k2' }));
+		await jobs.recordResult('job-2', 3, completeResult());
+		const result = await jobs.enqueueJob(baseJob({ jobId: 'job-2', triggerGeneration: 4 }));
+		expect(result.kind).toBe('coalesced');
+		expect(result.job.jobId).toBe('job-1');
+		expect(await jobs.readJobResult('job-1')).toBeNull();
+		expect(await jobs.readJobResult('job-2')).toMatchObject({ resultState: 'complete', triggerGeneration: 3 });
+	});
+
 	it('an EQUAL-generation re-enqueue is refused as stale without touching the row', async () => {
 		const jobs = createMemoryJobPersistence();
 		const first = await jobs.enqueueJob(baseJob({ triggerGeneration: 3 }));
@@ -422,6 +458,9 @@ describe('transfer persistence', () => {
 			await transfers.upsertCheckpoint(row);
 			// The stored row round-trips exactly.
 			expect(await transfers.loadCheckpoint('job-t1')).toEqual(row);
+			bridge.execDirect('UPDATE attachment_transfers SET checkpoint_version = ? WHERE job_id = ?', [2, row.jobId]);
+			expect(await transfers.loadCheckpoint(row.jobId)).toBeNull();
+			expect(await transfers.listByAccount(row.accountId)).toEqual([{ jobId: row.jobId, state: row.state }]);
 			// Upserting again REPLACES the row (no duplicate identity).
 			await transfers.upsertCheckpoint({ ...row, committedBytes: 8, state: 'verifying' });
 			expect((await transfers.loadCheckpoint('job-t1'))?.committedBytes).toBe(8);

@@ -17,7 +17,18 @@
 	const group = $props.id();
 	const regions = ['US', 'EU'] as const;
 	let selected = $state<Jurisdiction>('US');
-	let pack = $derived(enabled === true ? validatePack(selected, packs[selected]) : null);
+	let pack = $derived.by(() => {
+		if (enabled !== true) return null;
+		let snapshot: unknown;
+		try {
+			// Track additions to a reactive map without accepting inherited entries.
+			if (!(selected in packs) || !Object.hasOwn(packs, selected)) return null;
+			snapshot = packs[selected];
+		} catch {
+			return null;
+		}
+		return validatePack(selected, snapshot);
+	});
 	let ui = $derived({
 		...copy[$locale],
 		date: new Intl.DateTimeFormat(localeCode(), { timeZone: 'UTC', dateStyle: 'long' })

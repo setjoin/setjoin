@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 // Stage 0 only. All observations, including replay and RFC 8058 eligibility,
 // are synthetic facts for one user. No rule writer or mail transport lives here.
 type Field = 'list_id' | 'from_addr' | 'sender_domain';
@@ -129,14 +131,15 @@ function ruleKey(subject: SuggestionSubject, action: OrganizeAction): string {
 type ReplayIndex = ReadonlyMap<string, number | false>;
 
 function safeReplays(input: TriageNoiseInput): ReplayIndex {
-	const safe = new Map<string, number | false>();
+	const safe = new SvelteMap<string, number | false>();
 	for (const replay of input.replays) {
 		if (replay.subject.mailboxId !== input.mailboxId || replay.asOfMs !== input.nowMs ||
 			replay.windowDays !== 90) continue;
 		const key = ruleKey(replay.subject, replay.action);
 		const previous = safe.get(key);
 		const clear = replay.readOnly === true && replay.complete === true &&
-			Number.isSafeInteger(replay.matchCount) && replay.matchCount > 0 && replay.hurtCount === 0 &&
+			Number.isSafeInteger(replay.matchCount) && replay.matchCount > 0 && replay.matchCount <= 1000 &&
+			replay.hurtCount === 0 &&
 			(previous === undefined || previous === replay.matchCount);
 		safe.set(key, clear ? replay.matchCount : false);
 	}
@@ -151,8 +154,8 @@ interface Candidate {
 }
 
 function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe: ReplayIndex): HygieneSuggestion[] {
-	const groups = new Map<string, Candidate>();
-	const blocked = new Set<string>();
+	const groups = new SvelteMap<string, Candidate>();
+	const blocked = new SvelteSet<string>();
 	// Build all three indexes, but a domain alone cannot trigger a probe.
 	for (const event of input.events) {
 		if (event.mailboxId !== input.mailboxId || event.manual !== true ||
@@ -166,7 +169,9 @@ function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe: 
 			if (!subject) continue;
 			const key = ruleKey(subject, action);
 			if (suppressed.has(subjectKey(subject))) blocked.add(evidence);
-			const group: Candidate = groups.get(key) ?? { subject, action, ids: new Set(), domains: new Set() };
+			const group: Candidate = groups.get(key) ?? {
+				subject, action, ids: new SvelteSet<string>(), domains: new SvelteSet<string | undefined>()
+			};
 			group.ids.add(evidence);
 			group.domains.add(domainKey);
 			groups.set(key, group);
@@ -174,7 +179,7 @@ function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe: 
 	}
 
 	const results: HygieneSuggestion[] = [];
-	const eligibleDomains = new Set<string>();
+	const eligibleDomains = new SvelteSet<string>();
 	for (const field of PROBE_ORDER) {
 		for (const [key, { subject, action, ids, domains }] of groups) {
 			if (subject.field !== field || ids.size < 3) continue;
@@ -198,7 +203,7 @@ function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe: 
 
 function cleanup(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe: ReplayIndex): HygieneSuggestion[] {
 	type Group = { readonly subject: SuggestionSubject; readonly rows: NoiseMessage[] };
-	const groups = new Map<string, Group>();
+	const groups = new SvelteMap<string, Group>();
 	for (const message of input.messages) {
 		if (message.mailboxId !== input.mailboxId || !validId(message.messageId) ||
 			!inWindow(message.receivedAtMs, input.nowMs, 30)) continue;
@@ -223,7 +228,7 @@ function cleanup(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe:
 		// Inspect every observation, even duplicates, before counting unique messages.
 		if (rows.some(row => row.opened !== false || row.read !== false || row.replied !== false ||
 			row.safeSender !== false || row.personalContact !== false || row.vip !== false)) continue;
-		const messageCount = new Set(rows.map(row => row.messageId)).size;
+		const messageCount = new SvelteSet(rows.map(row => row.messageId)).size;
 		if (messageCount < 5) continue;
 		const choices = rows.every(row => row.rfc8058 === true) ? WITH_UNSUBSCRIBE : CLEANUP;
 		results.push(Object.freeze({
@@ -236,7 +241,7 @@ function cleanup(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe:
 export function suggestTriageNoiseCleanup(input: TriageNoiseInput): readonly HygieneSuggestion[] {
 	if (input.enabled !== true || !validId(input.mailboxId) ||
 		!Number.isSafeInteger(input.nowMs) || input.nowMs < 0) return Object.freeze([]);
-	const suppressed = new Set(input.suppressed?.map(subjectKey));
+	const suppressed = new SvelteSet(input.suppressed?.map(subjectKey));
 	const safe = safeReplays(input);
 	const suggestions = [...triage(input, suppressed, safe), ...cleanup(input, suppressed, safe)];
 	return Object.freeze(suggestions.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0));

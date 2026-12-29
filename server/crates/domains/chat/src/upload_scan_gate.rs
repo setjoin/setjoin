@@ -129,6 +129,19 @@ impl UploadScanGate {
     }
 }
 
+pub(super) fn jpeg_framing(body: &[u8]) -> bool {
+    let [0xff, 0xd8, 0xff, 0xc0..=0xcf | 0xdb..=0xfe, segment @ .., 0xff, 0xd9] = body else {
+        return false;
+    };
+    // The first segment length includes its own two bytes. The next marker
+    // must still fit before the end-of-image marker.
+    let Some(length) = segment.first_chunk() else {
+        return false;
+    };
+    let size = usize::from(u16::from_be_bytes(*length));
+    size >= 2 && matches!(segment.get(size..), Some([0xff, 0xc0..=0xfe, ..]))
+}
+
 /// Check file signatures and boundaries, without attempting to decode images
 /// or parse documents. A generic binary declaration can never gain a preview.
 fn checked_type(mime: &str, body: &[u8]) -> Result<&'static str, Denial> {
@@ -143,10 +156,7 @@ fn checked_type(mime: &str, body: &[u8]) -> Result<&'static str, Denial> {
         && body.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
     {
         "image/png"
-    } else if matches!(
-        body,
-        [0xff, 0xd8, 0xff, 0xc0..=0xcf | 0xdb..=0xfe, .., 0xff, 0xd9]
-    ) {
+    } else if jpeg_framing(body) {
         "image/jpeg"
     } else if body.starts_with(b"%PDF-") && body.trim_ascii_end().ends_with(b"%%EOF") {
         "application/pdf"
@@ -474,7 +484,7 @@ mod tests {
             ("ImAgE/PNG", PNG, "image/png", "inline"),
             (
                 "image/jpeg",
-                b"\xff\xd8\xff\xe0JFIF\0\xff\xd9",
+                b"\xff\xd8\xff\xe0\0\x07JFIF\0\xff\xdb\0\x03\0\xff\xd9",
                 "image/jpeg",
                 "inline",
             ),
@@ -529,8 +539,16 @@ mod tests {
             ("image/jpeg", PNG),
             ("image/png", b"\x89PNG\r\n\x1a\n"),
             ("image/jpeg", b"\xff\xd8\xff\xe0truncated"),
+            ("image/jpeg", b"\xff\xd8\xff\xe0\xff\xd9"),
+            ("image/jpeg", b"\xff\xd8\xff\xe0\0\x01\xff\xda\xff\xd9"),
+            ("image/jpeg", b"\xff\xd8\xff\xe0JFIF\0\xff\xd9"),
+            ("image/jpeg", b"\xff\xd8\xff\xe0\0\x02\xff\xd9"),
+            ("image/jpeg", b"\xff\xd8\xff\xe0\0\x02ab\xff\xd9"),
             ("image/jpeg", b"\xff\xd8\xff<script>\xff\xd9"),
-            ("image/jpeg", b"\xff\xd8\xff\xe0JFIF\0\xff\xd9<html>"),
+            (
+                "image/jpeg",
+                b"\xff\xd8\xff\xe0\0\x02\xff\xda\xff\xd9<html>",
+            ),
             ("application/pdf", b"%PDF-1.7"),
             ("text/plain", b"%PDF-1.7%%EOF"),
             ("text/plain", b" <script>"),

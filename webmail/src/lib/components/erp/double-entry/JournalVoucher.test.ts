@@ -64,6 +64,40 @@ describe('journal voucher', () => {
 		expect(view.container.textContent).toBe('');
 	});
 
+	it('drops the preview on an invalid calendar day and restores only the original draft', async () => {
+		const voucher = { ...draft, date: '2024-02-29' };
+		const view = render(JournalVoucher, { props: { ...access, voucher } });
+		expect(view.container.querySelector('time')).toHaveAttribute('datetime', voucher.date);
+		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
+		await fireEvent.click(button('Preview voucher'));
+		expect(entries('Draft preview')[0][0]).toBe('2002');
+		await view.rerender({ voucher: { ...draft, date: '2026-02-29' } });
+		expect(view.container.childElementCount).toBe(0);
+		expect(view.container.textContent).toBe('');
+		await view.rerender({ voucher });
+		expect(field('Account 1')).toHaveValue('1001');
+	});
+
+	it('withholds malformed postings and clears any selected reversal', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: posted } });
+		const sparse = [...posted.lines];
+		sparse.length = 3;
+		for (const invalid of [
+			{ date: '2026-04-31' }, { reference: ' ' }, { currency: '' }, { lines: sparse },
+			{ lines: [{ ...posted.lines[0], credit: null }, posted.lines[1]] },
+			{ lines: null }
+		]) {
+			await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'credit-note' } });
+			expect(screen.getAllByRole('table')).toHaveLength(2);
+			await view.rerender({ voucher: { ...posted, ...invalid } as Voucher });
+			expect(view.container.childElementCount).toBe(0);
+			expect(view.container.textContent).toBe('');
+			await view.rerender({ voucher: posted });
+			expect(screen.getByRole('combobox')).toHaveValue('');
+			expect(screen.getAllByRole('table')).toHaveLength(1);
+		}
+	});
+
 	it('renders nothing by default and drops unsaved changes on capability withdrawal', async () => {
 		const view = render(JournalVoucher, { props: { company, voucher: draft } });
 		expect(view.container.childElementCount).toBe(0);

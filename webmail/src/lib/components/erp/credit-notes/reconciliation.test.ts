@@ -78,6 +78,26 @@ describe('validateRefund', () => {
 		expect(validateRefund(session, invoice, { revoked: true }, '1')).toBeNull();
 	});
 
+	it('rejects malformed revocation flags on any snapshot and accepts explicit false', () => {
+		for (const malformed of [null, 0, '']) {
+			// Simulate untyped flags at the snapshot boundary.
+			const revoked = malformed as unknown as false;
+			expect(validateRefund({ ...session, revoked }, invoice, note, '1')).toBeNull();
+			expect(validateRefund(session, { ...invoice, revoked }, note, '1')).toBeNull();
+			expect(validateRefund(session, invoice, { ...note, revoked }, '1')).toBeNull();
+		}
+		expect(validateRefund(
+			{ ...session, revoked: false }, { ...invoice, revoked: false }, { ...note, revoked: false }, '1'
+		)?.status).toBe('valid');
+	});
+
+	it('requires a known, non-revoked receipt status', () => {
+		for (const value of [undefined, null, 'revoked', 'REVOKED', 'constructor', 'unknown']) {
+			const receiptStatus = value as CreditNote['receiptStatus'];
+			expect(validateRefund(session, invoice, { ...note, receiptStatus }, '1')).toBeNull();
+		}
+	});
+
 	it('requires the original document, tenant, company, currency and a real calendar day', () => {
 		expect(validateRefund(session, null, note, '1')).toBeNull();
 		expect(validateRefund(session, invoice, null, '1')).toBeNull();
@@ -87,7 +107,7 @@ describe('validateRefund', () => {
 		] satisfies Partial<CreditNote>[]) {
 			expect(validateRefund(session, invoice, { ...note, ...change }, '1')).toBeNull();
 		}
-		for (const issuedOn of ['2025-02-29', '2026-04-31', '2026-05-01T00:00:00Z']) {
+		for (const issuedOn of ['0000-01-01', '2025-02-29', '2026-04-31', '2026-05-01T00:00:00Z']) {
 			expect(validateRefund(session, { ...invoice, issuedOn }, note, '1')).toBeNull();
 		}
 	});

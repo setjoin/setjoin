@@ -295,6 +295,10 @@ impl WriteFence {
         if self.authority_epoch.checked_add(1) != Some(checkpoint.authority_epoch) {
             return Err(FenceError::EpochMismatch);
         }
+        // Rolling authority back to the source consumes one more epoch.
+        if checkpoint.authority_epoch == u64::MAX {
+            return Err(FenceError::EpochOverflow);
+        }
         let sha256 = receipt.verify(&checkpoint, owners)?;
         checkpoint.check_rollback_window(now)?;
         let anchor = JournalHead {
@@ -1288,6 +1292,25 @@ mod tests {
         fence.append(create(1, Jmap)).unwrap();
         assert_eq!(transfer(&mut fence, 101), Err(AlreadyCutOver));
         assert_eq!(fence.records().len(), 1);
+    }
+
+    #[test]
+    fn exhausted_rollback_epoch_keeps_the_source_authoritative() {
+        let cp = CutoverCheckpoint {
+            authority_epoch: u64::MAX,
+            ..checkpoint()
+        };
+        let (owners, receipt) = sign(&cp);
+        let mut fence = WriteFence::new(cp.run_id, u64::MAX - 1).unwrap();
+        assert_eq!(
+            fence.cutover(cp, &owners, &receipt, 100),
+            Err(EpochOverflow)
+        );
+        assert_eq!(fence.authority_epoch(), u64::MAX - 1);
+        assert_eq!(
+            fence.check_write(u64::MAX - 1, Smtp, Create),
+            Err(SourceAuthoritative)
+        );
     }
 
     #[test]

@@ -42,7 +42,7 @@ export const packCopy: Record<Locale, Copy> = {
 			US: 'IRS instructions for Forms 1099-MISC and 1099-NEC. US Supreme Court ruling in South Dakota v. Wayfair, Inc.,',
 			EU: 'OpenPeppol BIS Billing 3.0 and Council Directive 2006/112/EC of',
 		},
-		provenance: 'Clean-room implementation based on public standards and tax law. No LGPL code or assets from Odoo are included.',
+		provenance: 'Clean-room implementation based on public standards and tax law. No code or assets from other ERP systems are included.',
 	},
 	zh: {
 		title: '财税本地化包',
@@ -66,7 +66,7 @@ export const packCopy: Record<Locale, Copy> = {
 			US: '美国国税局 1099-MISC 和 1099-NEC 表格说明及美国最高法院对南达科他州诉 Wayfair 公司案的判决，判决日期为',
 			EU: 'OpenPeppol BIS Billing 3.0 及欧盟理事会第 2006/112/EC 号指令，指令通过日期为',
 		},
-		provenance: '本地化包依据公开会计准则和税法独立开发，未使用 Odoo 的 LGPL 代码或资源。',
+		provenance: '本地化包依据公开会计准则和税法独立开发，未使用其他 ERP 系统的代码或资源。',
 	},
 	de: {
 		title: 'Länder- und Regionalpakete',
@@ -93,6 +93,6 @@ export const packCopy: Record<Locale, Copy> = {
 			US: 'IRS-Anleitungen zu den Formularen 1099-MISC und 1099-NEC sowie das Urteil des US Supreme Court in South Dakota v. Wayfair, Inc. vom',
 			EU: 'OpenPeppol BIS Billing 3.0 und Richtlinie 2006/112/EG des Rates vom',
 		},
-		provenance: 'Die Pakete wurden unabhängig nach öffentlichen Standards und Steuergesetzen entwickelt. Sie enthalten weder LGPL-Code noch LGPL-Ressourcen aus Odoo.',
+		provenance: 'Die Pakete wurden unabhängig nach öffentlichen Standards und Steuergesetzen entwickelt. Sie enthalten weder Code noch Ressourcen aus anderen ERP-Systemen.',
 	},
 };

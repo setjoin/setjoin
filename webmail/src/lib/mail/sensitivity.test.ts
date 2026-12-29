@@ -1,9 +1,10 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { describe, expect, it } from 'vitest';
 import { forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
 import type { Email } from '$lib/types/jmap';
 import {
 	actions, advisoryLabels, blocks, messagePolicy, requestedPolicy, submissionRefusal, threadContext, withKnownSensitivity,
-	withReplySensitivity, type RecipientAuthorization, type SensitivityPolicy,
+	threadWithListSensitivity, withReplySensitivity, type RecipientAuthorization, type SensitivityPolicy,
 } from './sensitivity';
 
 describe('mail sensitivity', () => {
@@ -45,10 +46,25 @@ describe('mail sensitivity', () => {
 		expect(messagePolicy(context)).toEqual({ kind: 'enforceable', blocked: ['forward', 'download'] });
 	});
 
+	it('combines all same-ID projections regardless of duplicate order', () => {
+		const card: Email = { id: 'a', mailboxIds: {}, bodyText: 'Original' };
+		const row: Email = { id: 'a', mailboxIds: {} };
+		const first: Email = { ...row, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } };
+		const second: Email = { ...row, sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] } };
+		const other: Email = { ...row, id: 'b', sensitivityPolicy: { kind: 'enforceable', blocked: ['forward'] } };
+		for (const rows of [[first, other, second, row], [row, second, other, first]]) {
+			const [merged] = threadWithListSensitivity([card], rows);
+			for (const result of [merged, threadContext(card, rows)]) {
+				expect(result.bodyText).toBe('Original');
+				expect(messagePolicy(result)).toEqual({ kind: 'enforceable', blocked: ['download', 'print'] });
+			}
+		}
+	});
+
 	it('refuses unknown or unauthorized recipients and never falls back even with every grant', () => {
 		const recipients = ['to', 'cc', 'bcc'].map((name) => ({ email: name + '@example.test' }));
 		const policy = requestedPolicy('restricted');
-		const grants = new Map<string, RecipientAuthorization>();
+		const grants = new SvelteMap<string, RecipientAuthorization>();
 		for (const { email } of recipients) grants.set(email, 'authorized');
 		expect(submissionRefusal(policy, recipients, grants)).toEqual({ reason: 'unavailable', authorization: 'authorized' });
 		for (const { email } of recipients) {
@@ -63,7 +79,7 @@ describe('mail sensitivity', () => {
 	it('normalizes grant lookups and keeps denial across differently cased duplicates', () => {
 		const recipients = [{ email: '  Alice@EXAMPLE.test ' }];
 		const policy = requestedPolicy('restricted');
-		const grants = new Map<string, RecipientAuthorization>([['alice@example.test', 'authorized']]);
+		const grants = new SvelteMap<string, RecipientAuthorization>([['alice@example.test', 'authorized']]);
 		expect(submissionRefusal(policy, recipients, grants)).toEqual({ reason: 'unavailable', authorization: 'authorized' });
 		grants.set('ALICE@example.test ', 'unauthorized');
 		grants.set('Alice@example.test', 'authorized');
@@ -95,6 +111,8 @@ describe('message reuse', () => {
 		expect(withReplySensitivity(reply, selected)).toEqual({ ...reply, omitReplyQuote: true });
 		expect(withReplySensitivity(all, selected)).toEqual({ ...all, omitReplyQuote: true });
 		for (const inbox of [
+			{ selectedEmail: row, threadEmails: [row, source], emails: [row] },
+			{ selectedEmail: unrelated, threadEmails: [row], emails: [row, source] },
 			{ selectedEmail: unrelated, threadEmails: [source], emails: [row] },
 			{ selectedEmail: unrelated, threadEmails: [row], emails: [source] },
 			{ selectedEmail: null, threadEmails: [], emails: [source] },

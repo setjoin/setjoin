@@ -21,24 +21,41 @@ export async function mailDraftLease(input: {
 	reason: string;
 }): Promise<MailDraftSession> {
 	const operationId = crypto.randomUUID();
+	const { accountId, session: { id } } = input;
 	const data = await jmapCall([['MailDraft/lease', {
-		accountId: input.accountId,
+		accountId,
 		operationId,
-		id: input.session.id,
+		id,
 		action: input.action,
 		expectedEpoch: input.session.leaseEpoch,
 		...(input.targetUserId ? { targetUserId: input.targetUserId } : {}),
 		reason: input.reason,
 	}, operationId]]);
-	return resultOf(data);
+	return resultOf(data, 'MailDraft/lease', operationId, accountId, id);
 }
 
-function resultOf(data: Awaited<ReturnType<typeof jmapCall>>): MailDraftSession {
-	const response = data.methodResponses[0][1] as JmapMethodResponse;
-	if (response && typeof response.type === 'string') {
+function resultOf(
+	data: Awaited<ReturnType<typeof jmapCall>>, method: string, operationId: string, accountId: string, sessionId?: string,
+): MailDraftSession {
+	const replies = data.methodResponses;
+	const reply = replies?.[0];
+	if (!Array.isArray(replies) || replies.length !== 1 || !Array.isArray(reply) || reply.length !== 3 ||
+		reply[2] !== operationId || (reply[0] !== method && reply[0] !== 'error')) {
+		throw new Error('Mismatched draft response');
+	}
+	const response = reply[1] as JmapMethodResponse & Partial<MailDraftSession>;
+	if (typeof response?.type === 'string') {
 		throw new Error(response.description || response.type);
 	}
-	return response as unknown as MailDraftSession;
+	if (reply[0] === 'error' || !response || typeof response !== 'object' || Array.isArray(response) ||
+		[response.id, response.messageId, response.receivedAt, response.contentRevision, response.leaseEpoch, response.leaseExpiresAt]
+			.some(value => typeof value !== 'string' || !value.trim()) ||
+		(sessionId !== undefined && response.id !== sessionId) ||
+		('accountId' in response && response.accountId !== accountId) ||
+		('operationId' in response && response.operationId !== operationId)) {
+		throw new Error('Invalid draft response');
+	}
+	return response as MailDraftSession;
 }
 
 export async function mailDraftOpen(input: {
@@ -48,8 +65,9 @@ export async function mailDraftOpen(input: {
 	finalSenderAddress: string;
 }): Promise<MailDraftSession> {
 	const operationId = crypto.randomUUID();
+	const { accountId } = input;
 	const data = await jmapCall([['MailDraft/open', { ...input, operationId }, operationId]]);
-	return resultOf(data);
+	return resultOf(data, 'MailDraft/open', operationId, accountId);
 }
 
 export async function mailDraftReplace(input: {
@@ -58,13 +76,14 @@ export async function mailDraftReplace(input: {
 	draft: Record<string, unknown>;
 }): Promise<MailDraftSession> {
 	const operationId = crypto.randomUUID();
+	const { accountId, session: { id } } = input;
 	const data = await jmapCall([['MailDraft/replace', {
-		accountId: input.accountId,
+		accountId,
 		operationId,
-		id: input.session.id,
+		id,
 		expectedEpoch: input.session.leaseEpoch,
 		baseRevision: input.session.contentRevision,
 		draft: input.draft,
 	}, operationId]]);
-	return resultOf(data);
+	return resultOf(data, 'MailDraft/replace', operationId, accountId, id);
 }
