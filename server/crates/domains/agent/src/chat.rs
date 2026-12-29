@@ -407,17 +407,13 @@ pub async fn chat_read_messages(
             .into_iter()
             .flatten()
             .filter_map(|att| {
-                let filename = att
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .map(sanitize_plain_text)
-                    .unwrap_or_default();
+                let filename = att.get("filename").and_then(Value::as_str);
                 let content_type = att
                     .get("contentType")
                     .and_then(Value::as_str)
                     .unwrap_or("application/octet-stream")
                     .to_owned();
-                if is_executable_attachment(Some(&filename), &content_type) {
+                if is_executable_attachment(filename, &content_type) {
                     return None;
                 }
                 let id = att
@@ -434,7 +430,7 @@ pub async fn chat_read_messages(
                 Some(AgentChatAttachmentMeta {
                     id,
                     file_node_id,
-                    filename,
+                    filename: filename.map(sanitize_plain_text).unwrap_or_default(),
                     content_type,
                     size_bytes,
                 })

@@ -439,8 +439,8 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
         return true;
     }
 
-    if let Some(name) = filename {
-        let trimmed = name.trim().trim_end_matches('.');
+    let has_executable_extension = |name: &str| {
+        let trimmed = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
         if let Some((_, ext)) = trimmed.rsplit_once('.') {
             let ext = ext.to_ascii_lowercase();
             return matches!(
@@ -503,9 +503,11 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
                     | "vhdx"
             );
         }
-    }
-
-    false
+        false
+    };
+    filename.is_some_and(|name| {
+        has_executable_extension(name) || has_executable_extension(&sanitize_plain_text(name))
+    })
 }
 
 /// Tracks remaining serialized response byte budget (`MAX_RESPONSE_BYTES` = 256 KiB).
@@ -675,6 +677,20 @@ mod tests {
                 "{mime}"
             );
         }
+    }
+
+    #[test]
+    fn executable_filter_checks_original_and_displayed_filenames() {
+        for name in [
+            "report.txt<draft.exe",
+            "report.e\u{200b}xe",
+            "report&#46;cmd",
+            "report.BaT . . ",
+        ] {
+            assert!(is_executable_attachment(Some(name), "text/plain"), "{name}");
+            assert!(!is_allowed_text_file(Some(name), "text/plain"), "{name}");
+        }
+        assert!(is_allowed_text_file(Some("report.exe.txt"), "text/plain"));
     }
 
     #[test]

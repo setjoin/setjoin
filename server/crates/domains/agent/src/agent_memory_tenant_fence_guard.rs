@@ -349,6 +349,10 @@ impl<'a> AgentMemoryTenantFenceGuard<'a> {
         if now < 0 || now < bucket.last_now || now.checked_add(policy.max_ttl_seconds).is_none() {
             return Err(Denial::InvalidTime);
         }
+        if write.is_none() {
+            // A stored row can exceed a tighter size limit on the same read that shortens its TTL.
+            bucket.expire(now, policy);
+        }
         let bytes = u64::try_from(record.text.len()).map_err(|_| Denial::EntryTooLarge)?;
         if bytes > policy.max_entry_bytes {
             return Err(Denial::EntryTooLarge);
@@ -383,8 +387,6 @@ impl<'a> AgentMemoryTenantFenceGuard<'a> {
             });
             Ok(expires_at)
         } else {
-            // Commit expiry even on a miss so rollback cannot resurrect data.
-            bucket.expire(now, policy);
             bucket.check_quota(policy, 0)?;
             bucket
                 .entries
@@ -896,6 +898,30 @@ mod tests {
         assert_eq!(get(&mut guard, record, 11), Err(Unavailable));
         assert_eq!(get(&mut guard, record, 10), Err(InvalidTime));
         assert_eq!(put(&mut guard, record, 10, 1), Err(InvalidTime));
+    }
+
+    #[test]
+    fn oversized_read_preserves_shorter_expiry_for_only_its_owner() {
+        let mut guard = guard();
+        let record = row(owner(), 1, "blue");
+        let independent = row(other(), 1, "blue");
+        assert_eq!(put(&mut guard, record, 1, 10), Ok(11));
+        assert_eq!(put(&mut guard, independent, 1, 10), Ok(11));
+        let strict = Live {
+            policy: Policy {
+                max_entry_bytes: 3,
+                max_ttl_seconds: 3,
+                ..POLICY
+            },
+            ..live(owner())
+        };
+        assert_eq!(
+            guard.access(caller(owner()), strict, 4, record, None),
+            Err(EntryTooLarge)
+        );
+        assert_eq!(get(&mut guard, record, 3), Err(InvalidTime));
+        assert_eq!(get(&mut guard, record, 5), Err(Unavailable));
+        assert_eq!(get(&mut guard, independent, 5), Ok(11));
     }
 
     #[test]
