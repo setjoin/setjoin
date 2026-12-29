@@ -344,8 +344,11 @@ macro_rules! email_eligible {
 
 macro_rules! email_request {
     () => {
+        email_request!("SELECT r.subject")
+    };
+    ($projection:literal) => {
         concat!(
-            "SELECT r.subject",
+            $projection,
             email_eligible!(),
             r#"
              AND u.id=$2 AND r.revision=$3 AND r.consumer_type=$4
@@ -414,6 +417,13 @@ pub const NOTIFY_REQUEST_LOOKUP: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+const NOTIFY_LOCK: SqlContract = SqlContract {
+    id: "approvals.notify_lock",
+    sql: concat!(email_request!("SELECT r.id"), " FOR SHARE OF r"),
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    ..EMAIL_WORKER_REQUEST
+};
+
 pub const NOTIFY_DELIVER: SqlContract = SqlContract {
     id: "approvals.notify_deliver",
     domain: "approvals",
@@ -451,6 +461,8 @@ pub const NOTIFY_DELIVER: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub(crate) const NOTIFY_STEPS: &[SqlContract; 2] = &[NOTIFY_LOCK, NOTIFY_DELIVER];
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     MY_APPROVALS_PENDING,
     MY_APPROVALS_MINE,
@@ -475,12 +487,29 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     EMAIL_WORKER_LOCK,
     EMAIL_WORKER_REQUEST,
     NOTIFY_REQUEST_LOOKUP,
+    NOTIFY_LOCK,
     NOTIFY_DELIVER,
 ];
 
 #[cfg(test)]
 mod tests {
-    use super::{AUDIT_REQUESTS, EMAIL_WORKER_REQUEST, NOTIFY_DELIVER};
+    use super::{AUDIT_REQUESTS, EMAIL_WORKER_REQUEST, NOTIFY_DELIVER, NOTIFY_STEPS};
+
+    #[test]
+    fn delivery_rechecks_role_membership_in_a_new_statement_after_locking() {
+        let [lock, send] = NOTIFY_STEPS;
+        assert!(lock.sql.ends_with(" FOR SHARE OF r"));
+        assert!(!lock.sql.contains("deliver("));
+        assert_eq!(lock.params, &send.params[..5]);
+        assert_eq!(send.sql, NOTIFY_DELIVER.sql);
+        for step in [lock, send] {
+            assert!(step.sql.contains("a.expires_at>clock_timestamp()"));
+            assert!(step.sql.contains("a.activated_until>clock_timestamp()"));
+            assert!(step
+                .sql
+                .contains("u.id=$2 AND r.revision=$3 AND r.consumer_type=$4"));
+        }
+    }
 
     #[test]
     fn delivery_rechecks_the_bound_reviewer_and_deadline_before_sending() {

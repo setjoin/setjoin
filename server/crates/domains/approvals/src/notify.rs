@@ -1,7 +1,10 @@
 //! approval-notify system worker. Only its explicit worker DSN can cross tenants.
 use setjoin_contracts::json::{parse_json, Object};
 use std::future::Future;
-use tokio_postgres::{types::Type, NoTls};
+use tokio_postgres::{
+    types::{ToSql, Type},
+    IsolationLevel, NoTls,
+};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 pub struct ApprovalNotify {
     dsn: String,
@@ -23,15 +26,19 @@ impl ApprovalNotify {
         if event.request_id <= 0 || !crate::email::supports(&event.consumer_type) {
             return Ok(());
         }
-        let (client, connection) = tokio_postgres::connect(&self.dsn, NoTls).await?;
+        let (mut client, connection) = tokio_postgres::connect(&self.dsn, NoTls).await?;
         let driver = tokio::spawn(connection);
-        let result = self.deliver(&client, &event).await;
+        let result = self.deliver(&mut client, &event).await;
         drop(client);
         driver.await??;
         result
     }
 
-    async fn deliver(&self, client: &tokio_postgres::Client, event: &Event) -> Result<(), Error> {
+    async fn deliver(
+        &self,
+        client: &mut tokio_postgres::Client,
+        event: &Event,
+    ) -> Result<(), Error> {
         let request = event.request_id;
         let consumer = &event.consumer_type;
         let rows = client
@@ -103,38 +110,43 @@ impl ApprovalNotify {
             let raw = format!("system:approval-notify:{request}:{user}");
             let to = serde_json::json!([{"email":email,"name":""}]).to_string();
             let size = (text.len() + html.len()) as i64;
-            // The reducer owns delivery. Do not retry an unknown commit.
-            let delivery = client
-                .query_typed(
-                    crate::sql::NOTIFY_DELIVER.sql,
-                    &[
-                        (&request, Type::INT8),
-                        (&user, Type::INT8),
-                        (&revision, Type::INT8),
-                        (consumer, Type::TEXT),
-                        (&expiry, Type::INT8),
-                        (&raw, Type::TEXT),
-                        (&message, Type::TEXT),
-                        (&from, Type::TEXT),
-                        (&email, Type::TEXT),
-                        (&to, Type::TEXT),
-                        (&subject, Type::TEXT),
-                        (&text, Type::TEXT),
-                        (&html, Type::TEXT),
-                        (&size, Type::INT8),
-                    ],
-                )
+            let params: &[(&(dyn ToSql + Sync), Type)] = &[
+                (&request, Type::INT8),
+                (&user, Type::INT8),
+                (&revision, Type::INT8),
+                (consumer, Type::TEXT),
+                (&expiry, Type::INT8),
+                (&raw, Type::TEXT),
+                (&message, Type::TEXT),
+                (&from, Type::TEXT),
+                (&email, Type::TEXT),
+                (&to, Type::TEXT),
+                (&subject, Type::TEXT),
+                (&text, Type::TEXT),
+                (&html, Type::TEXT),
+                (&size, Type::INT8),
+            ];
+            // A role can lapse while the request lock waits. Take a fresh snapshot for delivery.
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start()
                 .await?;
-            if delivery.is_empty() {
-                // The prepared notification is no longer current for this reviewer.
-                continue;
+            for step in crate::sql::NOTIFY_STEPS {
+                let rows = tx
+                    .query_typed(step.sql, &params[..step.params.len()])
+                    .await?;
+                if rows.is_empty() {
+                    break;
+                }
+                let [row] = rows.as_slice() else {
+                    return Err("unexpected approval delivery result".into());
+                };
+                if row.try_get::<_, i64>(0)? <= 0 {
+                    return Err("approval delivery failed".into());
+                }
             }
-            let [row] = delivery.as_slice() else {
-                return Err("unexpected approval delivery result".into());
-            };
-            if row.try_get::<_, i64>(0)? <= 0 {
-                return Err("approval delivery failed".into());
-            }
+            tx.commit().await?;
         }
         Ok(())
     }
