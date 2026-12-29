@@ -56,7 +56,7 @@ describe('PPTX media and narration', () => {
 		expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite');
 		expect(button('Save changes')).toBeDisabled();
 		first.focus();
-		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey', 'isComposing']) {
 			expect(await fireEvent.keyDown(first, { key: 'ArrowDown', [modifier]: true })).toBe(true);
 			expect(first).toHaveFocus();
 			expect(first).toHaveAttribute('aria-selected', 'true');
@@ -72,6 +72,25 @@ describe('PPTX media and narration', () => {
 		expect(second).toHaveFocus();
 		await fireEvent.keyDown(second, { key: 'Home' });
 		expect(first).toHaveFocus();
+	});
+
+	it.each([-1, 0.5, 100001, Number.NaN])('blocks invalid volume %s even on an unselected clip', async volume => {
+		const { onSave } = setup({ clips: [audio, { ...video, volume }], permission: 'granted' });
+		expect(button('Record narration')).toBeDisabled();
+		expect(button('Export')).toBeDisabled();
+		await input(trim('start'), '1');
+		expect(button('Save changes')).toBeDisabled();
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).not.toHaveBeenCalled();
+		const tab = screen.getByRole('tab', { name: /Demo/ });
+		expect(tab).toHaveTextContent('Check volume');
+		await fireEvent.click(tab);
+		expect(screen.getByRole('slider')).toHaveAttribute('aria-invalid', 'true');
+		await input(screen.getByRole('slider'), '0');
+		expect(button('Save changes')).toBeEnabled();
+		await input(screen.getByRole('slider'), '100000');
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith(42, [{ ...audio, startMs: 1000 }, { ...video, volume: 100000 }]);
 	});
 
 	it('preserves individual edits while switching clips and saves exact source units', async () => {

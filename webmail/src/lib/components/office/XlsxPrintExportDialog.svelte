@@ -21,6 +21,7 @@
 	}
 
 	const maxRow = 1_048_576;
+	const maxRepeatRows = 256;
 	const formulaCodes = ['#REF!', '#DIV/0!', '#SPILL!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'];
 
 	function cell(value: string) {
@@ -49,7 +50,7 @@
 		if (!match) return null;
 		const first = Number(match[1]);
 		const last = Number(match[2] ?? first);
-		return first <= last && last <= maxRow ? first + ':' + last : null;
+		return first <= last && last <= maxRow && last - first + 1 <= maxRepeatRows ? first + ':' + last : null;
 	}
 </script>
 
@@ -115,6 +116,7 @@
 	});
 
 	function moveTab(event: KeyboardEvent, index: number) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		if (locked) return;
 		let next: number;
 		switch (event.key) {
@@ -220,7 +222,7 @@
 			</div>
 			<Input label="Repeat header rows" mono bind:value={headers} disabled={locked}
 				hint="Use 1:3 to repeat the first three rows on each page, or leave blank."
-				error={invalidRows ? 'Enter a row or an ordered range such as 1:3 within rows 1–1048576.' : undefined} />
+				error={invalidRows ? 'Enter a row or an ordered range of up to 256 rows within rows 1–1048576.' : undefined} />
 			<div class="checks">
 				<Checkbox label="Gridlines" bind:checked={gridlines} disabled={locked} />
 				<Checkbox label="Row and column headings" bind:checked={headings} disabled={locked} />

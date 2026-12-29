@@ -22,7 +22,6 @@
 	class Review {
 		draftOnly = $state(true);
 		reviewed = $state(false);
-		phase = $state<'idle' | 'working' | 'staged' | 'failed'>('idle');
 		readonly key: string;
 
 		constructor(key: string) {
@@ -46,34 +45,39 @@
 	});
 
 	let latest = $state.raw<MergePosition>();
-	const decision = $derived(validateMailMerge(batch, {
-		draftOnly: review.draftOnly, reviewed: review.reviewed, readOnly, latest
+	const observed = $derived(validateMailMerge(batch, {
+		draftOnly: review.draftOnly, reviewed: review.reviewed, latest
 	}));
+	const decision = $derived(readOnly ? { ok: false, reason: 'readOnly' } as const : observed);
 	// Remember trusted progress even when the next refresh brings its own matching checkpoint.
 	$effect.pre(() => {
-		if (!decision.ok && !['review', 'draftOnly', 'complete', 'waiting', 'approvalBlocked', 'deliveryBlocked']
-			.includes(decision.reason)) return;
+		if (!observed.ok && !['review', 'draftOnly', 'complete', 'waiting', 'approvalBlocked', 'deliveryBlocked']
+			.includes(observed.reason)) return;
 		const { sha256, revision, cursor } = batch;
 		if (latest?.sha256 !== sha256 || latest.revision !== revision) latest = { sha256, revision, cursor };
 	});
-	const locked = $derived(review.phase !== 'idle' ||
+	// Changed review details cannot acknowledge a request at the same batch revision.
+	let attempt = $state.raw<{ request: StageRequest; phase: 'working' | 'staged' | 'failed' }>();
+	const phase = $derived(attempt && attempt.request.sha256 === batch.sha256 && attempt.request.revision === batch.revision
+		? attempt.phase : 'idle');
+	const locked = $derived(phase !== 'idle' ||
 		(!decision.ok && decision.reason !== 'review' && decision.reason !== 'draftOnly'));
 	const progress = $derived((batch.delivery === 'running' || batch.delivery === 'paused') &&
 		Number.isSafeInteger(batch.cursor) && batch.cursor >= 0 && batch.cursor <= batch.recipientCount &&
 		Number.isSafeInteger(batch.recipientCount) && batch.recipientCount > 0 && batch.recipientCount <= RECIPIENT_CAP);
-	const status = $derived(readOnly ? labels.issues.readOnly : review.phase !== 'idle' ? labels[review.phase]
+	const status = $derived(readOnly ? labels.issues.readOnly : phase !== 'idle' ? labels[phase]
 		: decision.ok ? labels.ready[decision.request.action] : labels.issues[decision.reason]);
 
 	async function stage() {
 		if (locked || !decision.ok) return;
-		const current = review;
-		current.phase = 'working';
+		const { request } = decision;
+		attempt = { request, phase: 'working' };
 		try {
-			await onStage(decision.request);
-			current.phase = 'staged';
+			await onStage(request);
+			if (attempt?.request === request) attempt = { request, phase: 'staged' };
 		} catch {
 			// An uncertain result must be reconciled before a duplicate can be staged.
-			current.phase = 'failed';
+			if (attempt?.request === request) attempt = { request, phase: 'failed' };
 		}
 	}
 </script>
@@ -130,7 +134,7 @@
 
 	<footer>
 		<p id="{uid}-status" role="status" aria-live="polite" aria-atomic="true"
-			class:problem={review.phase === 'failed' || (!decision.ok && locked && decision.reason !== 'complete'
+			class:problem={phase === 'failed' || (!decision.ok && locked && decision.reason !== 'complete'
 				&& decision.reason !== 'waiting' && decision.reason !== 'readOnly')}>
 			{#if progress}
 				<strong>{labels.position} {numbers.format(batch.cursor)} / {numbers.format(batch.recipientCount)}</strong>

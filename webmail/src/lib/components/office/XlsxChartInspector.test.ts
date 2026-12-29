@@ -219,6 +219,9 @@ describe('XlsxChartInspector', () => {
 			trigger.focus();
 			const { onCancel, onSave, unmount } = setup();
 			expect(screen.getByRole('tablist')).toHaveAccessibleName('Chart settings');
+			expect(await fireEvent.keyDown(tab('Chart'), { key: 'ArrowLeft', altKey: true })).toBe(true);
+			expect(await fireEvent.keyDown(tab('Chart'), { key: 'ArrowRight', isComposing: true })).toBe(true);
+			expect(tab('Chart')).toHaveAttribute('aria-selected', 'true');
 			await fireEvent.keyDown(tab('Chart'), { key: 'ArrowLeft' });
 			expect(tab('Axis')).toHaveFocus();
 			expect(tab('Axis')).toHaveAttribute('aria-selected', 'true');

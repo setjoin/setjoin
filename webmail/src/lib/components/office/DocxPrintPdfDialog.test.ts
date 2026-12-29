@@ -146,6 +146,9 @@ describe('DOCX print and PDF export', () => {
 		const print = tab('Print');
 		const pdf = tab('Export to PDF');
 		print.focus();
+		expect(await fireEvent.keyDown(print, { key: 'ArrowLeft', altKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(print, { key: 'ArrowRight', isComposing: true })).toBe(true);
+		expect(print).toHaveAttribute('aria-selected', 'true');
 		await fireEvent.keyDown(print, { key: 'ArrowRight' });
 		expect(pdf).toHaveFocus();
 		expect(pdf).toHaveAttribute('aria-selected', 'true');

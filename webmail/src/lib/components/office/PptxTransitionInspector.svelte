@@ -149,9 +149,10 @@
 	]);
 
 	function milliseconds(text: string) {
+		if (!/^-?(?:\d+|\d*\.\d{1,3})$/.test(text)) return NaN;
 		const seconds = Number(text);
 		const ms = Math.round(seconds * 1000);
-		if (!text.trim() || ms / 1000 !== seconds) return NaN;
+		if (ms / 1000 !== seconds) return NaN;
 		return ms === 0 ? 0 : ms;
 	}
 
@@ -185,7 +186,7 @@
 	}
 
 	function navigate(event: KeyboardEvent, index: number) {
-		if (disabled || editor.confirming || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		if (disabled || editor.confirming || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const last = categories.length - 1;
 		switch (event.key) {
 			case 'ArrowLeft': index = index === 0 ? last : index - 1; break;

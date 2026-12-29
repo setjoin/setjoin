@@ -100,7 +100,7 @@ describe('DOCX mail merge', () => {
 		setup();
 		const first = tab('Source');
 		first.focus();
-		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey', 'isComposing']) {
 			expect(await fireEvent.keyDown(first, { key: 'ArrowRight', [modifier]: true })).toBe(true);
 			expect(first).toHaveAttribute('aria-selected', 'true');
 			expect(first).toHaveFocus();
@@ -228,6 +228,36 @@ describe('DOCX mail merge', () => {
 		await fireEvent.click(check());
 		await rerender({ sources: [{ ...csv, version: 'changed' }] });
 		expect(button('Dispatch batch')).toBeDisabled();
+		expect(onDispatch).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ cells: ['eve@example.org', 'Ada', '0012'] },
+		{ cells: ['ada@example.org', 'Ada', '0013'] }
+	])('invalidates the prepared batch when preview data changes at the same version %o', async ({ cells }) => {
+		const { rerender, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		await rerender({ sources: [{ ...csv, rows: csv.rows.map(row => ({ ...row })) }] });
+		expect(button('Dispatch batch')).toBeEnabled();
+		await rerender({ sources: [{ ...csv, rows: [{ ...csv.rows[0], cells }, csv.rows[1]] }] });
+		expect(screen.getByRole('alert')).toHaveTextContent('could not be verified');
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+	});
+
+	it('requires new consent when the sender or reviewer changes under the same digest', async () => {
+		const { rerender, onDispatch } = setup();
+		await prepare();
+		const dual = { ...approved, policy: 'dualReview' as const, reviewer: 'Jo' };
+		for (const batch of [dual, { ...dual, reviewer: 'Sam' }, { ...dual, reviewer: 'Sam', sender: 'sam@example.org' }]) {
+			await fireEvent.click(check());
+			expect(button('Dispatch batch')).toBeEnabled();
+			await rerender({ batch });
+			expect(check()).not.toBeChecked();
+			expect(button('Dispatch batch')).toBeDisabled();
+		}
 		expect(onDispatch).not.toHaveBeenCalled();
 	});
 
@@ -395,6 +425,21 @@ describe('DOCX mail merge', () => {
 		await rerender({ revoked: true });
 		expect(screen.queryByRole('progressbar')).toBeNull();
 		expect(screen.queryByText('ben@example.org')).toBeNull();
+	});
+
+	it('keeps conflicting receipts unresolved in either order and accepts identical replays', async () => {
+		const { rerender } = setup();
+		await dispatch();
+		const [unknown, succeeded] = running.receipts;
+		const final = { ...unknown, state: 'succeeded' as const };
+		for (const receipts of [[unknown, final, succeeded], [succeeded, final, unknown]]) {
+			await rerender({ batch: { ...running, receipts } });
+			expect(screen.getByRole('status')).toHaveTextContent('Running · 1 of 2 resolved');
+			expect(screen.getByRole('row', { name: /ben@example.org/ })).toHaveTextContent('Awaiting receipt');
+			expect(button('Pause')).toBeEnabled();
+		}
+		await rerender({ batch: { ...running, receipts: [succeeded, final, { ...final }] } });
+		expect(screen.getByRole('status')).toHaveTextContent('Complete · 2 of 2 resolved');
 	});
 
 	it('counts final failures as resolved and removes controls on completion', async () => {

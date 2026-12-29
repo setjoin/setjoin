@@ -227,7 +227,11 @@ describe('XLSX grid workspace', () => {
 	it('commits to the original sheet, roves tabs and validates a new sheet name', async () => {
 		const { onChange } = setup();
 		await enter(editor(), 'North');
-		await fireEvent.keyDown(screen.getByRole('tab', { name: 'Sales' }), { key: 'ArrowRight' });
+		const sales = screen.getByRole('tab', { name: 'Sales' });
+		expect(await fireEvent.keyDown(sales, { key: 'ArrowLeft', altKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(sales, { key: 'ArrowRight', isComposing: true })).toBe(true);
+		expect(sales).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.keyDown(sales, { key: 'ArrowRight' });
 		expect(screen.getByRole('tab', { name: 'Costs' })).toHaveFocus();
 		expect(cell('A1')).toHaveTextContent('0');
 		expect(onChange).toHaveBeenCalledWith({

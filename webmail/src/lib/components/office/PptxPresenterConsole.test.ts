@@ -62,6 +62,18 @@ describe('PPTX presenter console', () => {
 		expect(onPauseChange).not.toHaveBeenCalled();
 	});
 
+	it.each([0, null, ''])('excludes slides with malformed visibility %j from frames and navigation', async hidden => {
+		const draft = { ...slides[1], hidden: hidden as unknown as boolean };
+		const { onSlideChange } = setup({ slides: [draft, { ...slides[0], hidden: false }, slides[2]] });
+		expect(current()).toHaveTextContent('Opening');
+		expect(screen.queryByText('Do not present')).toBeNull();
+		expect(button('Previous')).toBeDisabled();
+		await fireEvent.click(button('Jump to slide'));
+		expect(screen.queryByRole('button', { name: /Internal draft/ })).toBeNull();
+		await fireEvent.click(button('Slide 3 Results'));
+		expect(onSlideChange).toHaveBeenCalledExactlyOnceWith(2);
+	});
+
 	it('navigates visible slides by deck index, updates notes and stops at both ends', async () => {
 		const { onSlideChange } = setup();
 		expect(button('Previous')).toBeDisabled();

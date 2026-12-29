@@ -54,7 +54,7 @@ describe('PptxTransitionInspector', () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 7, value: fade, onSave });
 		tab('Subtle').focus();
-		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey', 'isComposing']) {
 			expect(await fireEvent.keyDown(tab('Subtle'), { key: 'ArrowLeft', [modifier]: true })).toBe(true);
 			expect(tab('Subtle')).toHaveFocus();
 			expect(tab('Subtle')).toHaveAttribute('aria-selected', 'true');
@@ -151,7 +151,7 @@ describe('PptxTransitionInspector', () => {
 	it('blocks empty or out-of-range duration and accepts both endpoints', async () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 1, value: fade, onSave });
-		for (const value of ['', '0', '0.09', '10.01', '1.2345']) {
+		for (const value of ['', '0', '0.09', '10.01', '1.2345', '1.00000000000000001', '1e0']) {
 			await input(duration(), value);
 			expect(duration()).toHaveAttribute('aria-invalid', 'true');
 			expect(duration()).toHaveAccessibleDescription(/0.1 to 10.0 seconds/);
@@ -176,7 +176,7 @@ describe('PptxTransitionInspector', () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 4, value: { ...fade, advanceAfterMs: 0 }, onSave });
 		expect(delay()).toHaveValue(0);
-		for (const value of ['', '-1', '-0.0001', '86400.001']) {
+		for (const value of ['', '-1', '-0.0001', '86400.001', '86400.000000000001']) {
 			await input(delay(), value);
 			expect(delay()).toHaveAttribute('aria-invalid', 'true');
 			expect(delay()).toHaveAccessibleDescription(/86,400 seconds/);

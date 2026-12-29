@@ -61,6 +61,9 @@ describe('Workbook structure', () => {
 			expect(item.tabIndex).toBe(item === tabs[0] ? 0 : -1);
 		}
 		tabs[0].focus();
+		expect(await fireEvent.keyDown(tabs[0], { key: 'ArrowLeft', altKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(tabs[0], { key: 'ArrowRight', isComposing: true })).toBe(true);
+		expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
 		for (const [key, index] of [['ArrowLeft', 2], ['ArrowRight', 0], ['ArrowRight', 1], ['End', 2], ['Home', 0]] as const) {
 			await fireEvent.keyDown(document.activeElement!, { key });
 			expect(tabs[index]).toHaveFocus();
@@ -132,6 +135,9 @@ describe('Workbook structure', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(screen.queryByText('TaxRate')).toBeNull();
 		expect(button('Add name')).toHaveFocus();
+		await rerender({ entries: [rate] });
+		expect(screen.getByText('Rate')).toBeVisible();
+		expect(status).toBeEmptyDOMElement();
 	});
 
 	it('rejects collisions, out-of-grid and reversed ranges, overlap and missing data rows', async () => {

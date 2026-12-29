@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import type { Locale } from '$lib/i18n';
 	import type { DocxReviewAction, DocxReviewItem } from './DocxReviewPane.svelte';
 
@@ -30,7 +30,7 @@
 		const seconds = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,9})?Z$/.exec(value)?.[1];
 		if (!seconds) return false;
 		// Date normalizes impossible days. Round-trip whole seconds without losing the source fraction.
-		const date = new Date(seconds + 'Z');
+		const date = new SvelteDate(seconds + 'Z');
 		return Number.isFinite(date.getTime()) && date.toISOString().startsWith(seconds);
 	}
 
