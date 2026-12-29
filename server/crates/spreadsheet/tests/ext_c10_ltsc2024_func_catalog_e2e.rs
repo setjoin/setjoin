@@ -29,6 +29,47 @@ fn function(formula: &str) -> &str {
     formula.split_once('(').expect("worksheet call").0
 }
 
+// The anchor is checked separately. These are the row-major followers for
+// the successful LTSC probes, including their registered OOXML spellings.
+fn check_baseline_spill(book: &Workbook, anchor: CellAddr, formula: &str) {
+    let spelling = function(formula);
+    let name = LTSC_2024.lookup(spelling).map_or(spelling, |row| row.name);
+    if !BASELINE.contains(&name) {
+        return;
+    }
+    let spill = book.spill_range(0, anchor);
+    let (rows, cols, followers) = match name {
+        "SORT" | "SORTBY" | "VSTACK" => (2, 1, vec![Number(2.0)]),
+        "UNIQUE" | "BYROW" | "TOCOL" => (2, 1, vec![Number(4.0)]),
+        "SEQUENCE" => (2, 1, vec![Number(8.0)]),
+        "MAP" => (2, 1, vec![Number(5.0)]),
+        "SCAN" => (2, 1, vec![Number(11.0)]),
+        "MAKEARRAY" => (2, 2, vec![Number(12.0), Number(21.0), Number(22.0)]),
+        "HSTACK" => (1, 2, vec![Number(2.0)]),
+        "TOROW" | "WRAPROWS" | "WRAPCOLS" => (1, 2, vec![Number(4.0)]),
+        "EXPAND" => (2, 2, vec![Number(0.0), Number(4.0), Number(0.0)]),
+        "TEXTSPLIT" => (1, 2, vec![Text("b".into())]),
+        _ => {
+            if let Some(range) = spill {
+                assert_eq!((range.rows, range.cols), (1, 1), "{formula}");
+            }
+            return;
+        }
+    };
+    let range = spill.expect(formula);
+    assert_eq!((range.rows, range.cols), (rows, cols), "{formula}");
+    let cells = range.ghost_cells();
+    assert_eq!(cells.len(), followers.len(), "{formula}");
+    for (addr, expected) in cells.into_iter().zip(&followers) {
+        assert_eq!(book.spill_anchor_of(0, addr), Some(anchor), "{formula}");
+        assert_eq!(
+            book.effective_value(0, addr),
+            Some(expected),
+            "{formula} at {addr}"
+        );
+    }
+}
+
 // A1:A2 contains 2 and 4. Leave room below each anchor for array results.
 fn check_anchors(cases: &[(String, CellValue)]) -> Result<()> {
     let mut book = Workbook::new();
@@ -46,7 +87,8 @@ fn check_anchors(cases: &[(String, CellValue)]) -> Result<()> {
         assert!(!report.has_cycles());
         assert_eq!(report.recalculated, cases.len());
         for (i, (formula, expected)) in cases.iter().enumerate() {
-            let cell = book.cell(0, anchor(i)?).expect("formula anchor");
+            let addr = anchor(i)?;
+            let cell = book.cell(0, addr).expect("formula anchor");
             assert_eq!(cell.formula.as_deref(), Some(formula.as_str()));
             // Only the four financial observations have six-decimal precision.
             let actual = match (function(formula), cell.cached.as_ref().expect(formula)) {
@@ -54,6 +96,7 @@ fn check_anchors(cases: &[(String, CellValue)]) -> Result<()> {
                 (_, value) => value.clone(),
             };
             assert_eq!(&actual, expected, "pass {pass}, {formula}");
+            check_baseline_spill(&book, addr, formula);
         }
     }
     Ok(())
