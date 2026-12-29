@@ -38,9 +38,10 @@
 		const prior = prevKey?.session === session ? prevKey : null;
 		if (prior?.series === series) return;
 		// An invalid snapshot cannot establish a series change.
-		if (prior && series && sequence.lastNumber < highestIssued) return;
+		const stale = series !== '' && sequence.lastNumber < highestIssued;
+		if (prior && stale) return;
 		if (!prior || (prior.series && series)) draft = { ...session.partner };
-		prevKey = { session, series: series || prior?.series || '' };
+		prevKey = { session, series: stale ? '' : series || prior?.series || '' };
 		showPreview = false;
 	});
 
