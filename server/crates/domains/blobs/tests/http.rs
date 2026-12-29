@@ -31,7 +31,8 @@ struct MockBlobDb {
 }
 
 impl BlobHttpStore for MockBlobDb {
-    fn blob_owned<'a>(&'a self, _hash: &'a str) -> BoxFuture<'a, Result<bool, ()>> {
+    fn blob_owned<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, Result<bool, ()>> {
+        assert!(setjoin_blobs::gc::is_bare_sha256(hash));
         let owned = self.owned;
         Box::pin(async move { Ok(owned) })
     }
@@ -262,6 +263,29 @@ async fn upload_maps_bz001_quota_error_to_413_and_cancels_worm() {
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(db.canceled.lock().unwrap().as_slice(), &[42]);
     assert!(!store.objects.lock().unwrap().contains_key(&hash));
+}
+
+#[tokio::test]
+async fn malformed_download_digests_are_rejected_before_ownership_lookup() {
+    let db = MockBlobDb::default();
+    let store = Arc::new(S3Store::new("https://objects.example.com", "test", "", "").unwrap());
+    for method in [Method::GET, Method::HEAD] {
+        for (raw, status) in [
+            ("a".repeat(63), StatusCode::NOT_FOUND),
+            ("A".repeat(64), StatusCode::NOT_FOUND),
+            (format!("{}%00", "a".repeat(63)), StatusCode::NOT_FOUND),
+            (format!("{}%2F", "a".repeat(63)), StatusCode::NOT_FOUND),
+            ("%FF".to_owned(), StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(format!("/api/blobs/{raw}"))
+                .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                .unwrap();
+            let response = serve_blob(&req, "https", &db, store.clone()).await;
+            assert_eq!(response.status(), status, "{method} {raw}");
+        }
+    }
 }
 
 #[tokio::test]

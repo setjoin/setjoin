@@ -1376,6 +1376,8 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
     }
 
     let mut reader = Reader::from_str(xml);
+    // Empty version and marker elements must pass the same identity checks.
+    reader.config_mut().expand_empty_elements = true;
     let mut out = ParsedListVersions::default();
     let mut container = Container::Root;
     let mut field = Field::None;
@@ -1428,12 +1430,6 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                         field = Field::LastModified
                     }
                     _ => field = Field::None,
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                if !root_seen {
-                    out.is_list_versions_result = e.local_name().as_ref() == b"ListVersionsResult";
-                    return Ok(out);
                 }
             }
             Ok(Event::Text(e)) => {
@@ -1503,6 +1499,11 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                             | (Container::DeleteMarker, b"DeleteMarker")
                     )
                 {
+                    // A missing key would be filtered out as absent. A missing
+                    // version ID would turn a version delete into a bare DELETE.
+                    if cur_key.is_empty() || cur_vid.trim().is_empty() {
+                        return Err("ListObjectVersions entry missing Key or VersionId".into());
+                    }
                     let last_modified_unix = cur_mod
                         .trim()
                         .parse::<jiff::Timestamp>()
@@ -1729,9 +1730,9 @@ impl S3Store {
                 // DELETE, `DeleteMarkerCreated` re-lists and sees the delete marker.)
                 if exact_key.is_some()
                     && !entries.is_empty()
-                    && entries.iter().all(|e| {
-                        !e.is_delete_marker && (e.version_id.is_empty() || e.version_id == "null")
-                    })
+                    && entries
+                        .iter()
+                        .all(|e| !e.is_delete_marker && e.version_id == "null")
                 {
                     return Ok(VersionListing::Unversioned);
                 }
@@ -1950,17 +1951,25 @@ impl S3Store {
         &self,
         key: &str,
         timeout: std::time::Duration,
-    ) -> Result<Option<Option<String>>, String> {
+    ) -> Result<Option<String>, String> {
         let (status, headers, _body) = self
             .send_signed_or_unsigned(reqwest::Method::HEAD, key, &[], &[], timeout)
             .await?;
         match status {
             200 => {
-                let etag = headers
-                    .get("etag")
+                // A conditional delete must match exactly one observed object.
+                let mut tags = headers.get_all("etag").into_iter();
+                let etag = tags
+                    .next()
                     .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                Ok(Some(etag))
+                    .filter(|tag| {
+                        tag.strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .is_some_and(|s| !s.contains(['"', ' ', '\t']))
+                    })
+                    .filter(|_| tags.next().is_none())
+                    .ok_or("S3 head missing a single strong ETag")?;
+                Ok(Some(etag.to_owned()))
             }
             404 => Ok(None),
             other => Err(format!("S3 head returned HTTP {other}")),
@@ -2041,7 +2050,7 @@ impl S3Store {
             }
         }
         for entry in versions.into_iter().chain(markers) {
-            let vid = (!entry.version_id.is_empty()).then_some(entry.version_id.as_str());
+            let vid = Some(entry.version_id.as_str());
             match self
                 .delete_object_version(&entry.key, vid, None, timeout)
                 .await?
@@ -2089,7 +2098,7 @@ impl S3Store {
             VersionListing::Unversioned => {
                 let etag_owned = if self.probe_unversioned_conditional_delete(timeout).await {
                     match self.head_etag_with_timeout(key, timeout).await? {
-                        Some(etag) => etag,
+                        Some(etag) => Some(etag),
                         None => return Ok(BlobDeleteOutcome::Deleted),
                     }
                 } else {
@@ -3460,6 +3469,27 @@ mod tests {
     }
 
     #[test]
+    fn version_listing_rejects_incomplete_identities_before_sweeping() {
+        for element in ["Version", "DeleteMarker"] {
+            for entry in [
+                format!("<{element}/>"),
+                format!("<{element}><VersionId>v2</VersionId></{element}>"),
+                format!("<{element}><Key>key</Key></{element}>"),
+                format!("<{element}><Key>key</Key><VersionId/></{element}>"),
+            ] {
+                let xml = format!(
+                    "<ListVersionsResult><Version><Key>key</Key><VersionId>v1</VersionId></Version>{entry}</ListVersionsResult>"
+                );
+                assert_eq!(
+                    super::parse_list_versions_xml(&xml),
+                    Err("ListObjectVersions entry missing Key or VersionId".into()),
+                    "{entry}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn streaming_list_versions_parser_handles_interleaved_versions_and_delete_markers() {
         use super::parse_list_versions_xml;
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -3517,6 +3547,60 @@ mod tests {
             truncated.is_err_and(|e| e.contains("truncated")),
             "truncated ListVersionsResult XML must fail closed"
         );
+    }
+
+    #[tokio::test]
+    async fn conditional_delete_requires_one_strong_head_etag() {
+        use std::net::Ipv4Addr;
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let store = S3Store::new(&endpoint, "mailblobs", "", "")
+            .unwrap()
+            .with_region("us-east-1".into());
+        store
+            .conditional_delete_supported
+            .store(1, Ordering::Relaxed);
+        for tags in [
+            &[][..],
+            &[""],
+            &["*"],
+            &["W/\"weak\""],
+            &["\"first\", \"second\""],
+            &["\"first\"", "\"second\""],
+        ] {
+            let peer = async {
+                for method in [hyper::Method::GET, hyper::Method::HEAD] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let service = service_fn(|req| {
+                        assert_eq!(req.method(), &method);
+                        let mut response = Response::builder();
+                        if method == hyper::Method::GET {
+                            response = response.status(501);
+                        } else {
+                            for tag in tags {
+                                response = response.header("etag", *tag);
+                            }
+                        }
+                        let response = response.body(Full::new(Bytes::new())).unwrap();
+                        std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                    });
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .unwrap();
+                }
+                listener.accept().await
+            };
+            let result = tokio::select! {
+                _ = peer => panic!("unexpected DELETE for ETag headers {tags:?}"),
+                result = store.delete_blob_checked_inner("key", super::DEFAULT_S3_HTTP_TIMEOUT) => result,
+            };
+            assert_eq!(result, Err("S3 head missing a single strong ETag".into()));
+        }
     }
 
     #[tokio::test]

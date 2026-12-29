@@ -373,6 +373,33 @@ async fn a_timed_out_purge_stays_retryable_and_the_breaker_defers_other_objects(
 }
 
 #[tokio::test]
+async fn final_purge_at_error_limit_stops_later_sweeps() {
+    let key = "a".repeat(64);
+    let extracted_text = Arc::new(Mutex::new(1));
+    let state = State {
+        resume: vec![key.clone()],
+        orphans: vec!["refused".into()],
+        extracted_text: extracted_text.clone(),
+        ..State::default()
+    };
+    let store = Arc::new(Storage {
+        staged: Mutex::new(BTreeSet::from([key.clone()])),
+        timeout: true,
+    });
+    let runner = BlobGcRunner::new(state, store.clone())
+        .with_worm_config(Config::Off)
+        .with_s3_delete_timeout(Duration::from_millis(20))
+        .with_max_consecutive_errors(1);
+
+    let summary = runner.tick_with_mode(GcMode::Live).await.unwrap();
+    assert!(summary.circuit_breaker_tripped);
+    assert_eq!(summary.s3_errors, 1);
+    assert_eq!(summary.purged, 0);
+    assert!(store.staged.lock().unwrap().contains(&key));
+    assert_eq!(*extracted_text.lock().unwrap(), 1);
+}
+
+#[tokio::test]
 async fn invalid_retention_rejects_live_cleanup_before_any_storage_effect() {
     let key = "a".repeat(64);
     let store = Arc::new(Storage {

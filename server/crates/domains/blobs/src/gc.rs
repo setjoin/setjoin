@@ -628,16 +628,6 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
                 summary.budget_exhausted = true;
                 break;
             }
-            if consecutive_errors >= self.max_consecutive_errors {
-                summary.circuit_breaker_tripped = true;
-                METRICS
-                    .sweep_circuit_breaker_trips_total
-                    .fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "blob-gc: sweep circuit breaker tripped after {consecutive_errors} consecutive S3 errors"
-                );
-                break;
-            }
             match self.purge_one(&sha, worm_days).await {
                 Ok(PurgeOutcome::Purged) => {
                     consecutive_errors = 0;
@@ -655,6 +645,16 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
                     consecutive_errors += 1;
                     summary.s3_errors += 1;
                     eprintln!("blob-gc: transient purge failure, object retained for retry");
+                    if consecutive_errors >= self.max_consecutive_errors {
+                        summary.circuit_breaker_tripped = true;
+                        METRICS
+                            .sweep_circuit_breaker_trips_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "blob-gc: sweep circuit breaker tripped after {consecutive_errors} consecutive S3 errors"
+                        );
+                        break;
+                    }
                 }
             }
         }
