@@ -230,6 +230,21 @@ describe('migration latest receipt', () => {
 		expect(await screen.findByLabelText('IMAP server')).toBeVisible();
 	});
 
+	it.each(['mail app', 'mailbox'])('closes setup without another read on loss of the %s', async loss => {
+		await mountPage();
+		expect(await screen.findByLabelText('IMAP server')).toBeVisible();
+		if (loss === 'mail app') {
+			jmapSession.update(session => session && {
+				...session, effectiveCapabilities: { apps: { mail: false }, features: {} }
+			});
+		} else {
+			user.update(member => member && { ...member, hasMailbox: false });
+		}
+		expect(await screen.findByRole('alert')).toBeVisible();
+		expect(screen.queryByLabelText('IMAP server')).toBeNull();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
 	it('closes a member view when the JMAP session reports a guest', async () => {
 		sessionResolved.set(false);
 		await renderAsUser(Page, {}, { isAdmin: false, userId: 71, accountType: 'member' });

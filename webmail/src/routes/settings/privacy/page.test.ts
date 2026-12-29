@@ -359,6 +359,8 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 		{ label: 'missing list', data: {} },
 		{ label: 'incomplete row', data: { preferences: [{ push_enabled: false }] } },
 		{ label: 'duplicate defaults', data: { preferences: [globalPrefsRow, globalPrefsRow] } },
+		{ label: 'invalid global weekday mask', data: { preferences: [{ ...globalPrefsRow, dnd_days: 128 }] } },
+		{ label: 'invalid global quiet hours', data: { preferences: [{ ...globalPrefsRow, dnd_end: '07:60' }] } },
 		{ label: 'conflicting device preferences', data: { preferences: [
 			{ ...globalPrefsRow, device_fingerprint: 'first', mail_notifications: 'off' },
 			{ ...globalPrefsRow, device_fingerprint: 'second', mail_notifications: 'all' }

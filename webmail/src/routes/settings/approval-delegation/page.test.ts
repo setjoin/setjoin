@@ -625,6 +625,20 @@ describe('/settings/approval-delegation', () => {
 		expect(block).toMatch(/\.sj-ad-result:focus-visible\s*\{[^}]*outline-offset:\s*2px/);
 	});
 
+	it('rejects equal local times when the saved end includes seconds', async () => {
+		const request = vi.fn(async () => jsonResponse({
+			...delegationWithAlice(), ends_at: '2026-07-05T17:00:00'
+		}));
+		vi.stubGlobal('fetch', request);
+		render(ApprovalDelegationPage);
+		await fireEvent.input(await screen.findByLabelText('Start'), { target: { value: '2026-07-05T17:00' } });
+		await fireEvent.click(screen.getByTestId('ad-save'));
+		const end = screen.getByLabelText('End');
+		await waitFor(() => expect(end).toHaveAccessibleDescription('The start time must be before the end time.'));
+		expect(end).toHaveFocus();
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
 	it('associates delegate and date validation errors with fields and focuses the first invalid control', async () => {
 		searchMock.mockResolvedValue([member('77', 'Alice', 'alice@example.test')]);
 		const puts: Array<Record<string, unknown>> = [];
