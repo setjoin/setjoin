@@ -212,6 +212,57 @@ fn every_outlook_journey_requires_observable_success() {
     }
 }
 
+// ARCH-048 §5 journey 4 requires cancellation even if attendees saw the invitation.
+#[test]
+fn calendar_cancellation_failure_is_independent_of_attendee_updates() {
+    let baseline = grade(&matrix()).unwrap();
+    assert_eq!(baseline.gate(), Gate::Ready);
+    assert_eq!(baseline.cells().len(), 24);
+    assert!(baseline.cells().iter().all(|c| c.outcome == Outcome::Pass));
+
+    for (client, gate) in [
+        (Outlook2024Ltsc, Gate::NotReady),
+        (AndroidOutlook, Gate::NotReady),
+        (IosOutlook, Gate::NotReady),
+        (IosMailProbe, Gate::Ready),
+    ] {
+        let mut samples = matrix();
+        let index = samples
+            .iter()
+            .position(|s| s.client == client && s.journey == CalendarScheduleAndCancel)
+            .unwrap();
+        samples[index].steps()["cancelled"] = json!(false);
+        assert_eq!(grade(&samples), Err(Rejection::InvalidGap), "{client:?}");
+
+        samples[index].doc["gap"] = json!({
+            "failing_test_id": "calendar_cancel",
+            "tracking_issue": 1530,
+        });
+        let card = grade(&samples).unwrap();
+        assert_eq!(card.gate(), gate, "{client:?}");
+        assert_eq!(card.run(), baseline.run());
+        assert_eq!(card.cells().len(), baseline.cells().len());
+        assert!(card.cells().contains(&Cell {
+            client,
+            journey: CalendarScheduleAndCancel,
+            outcome: Outcome::Fail(Gap {
+                failing_test_id: "calendar_cancel".into(),
+                tracking_issue: 1530,
+            }),
+        }));
+        for cell in baseline.cells() {
+            if cell.client != client || cell.journey != CalendarScheduleAndCancel {
+                assert!(card.cells().contains(cell), "{client:?} changed {cell:?}");
+            }
+        }
+
+        samples[index].steps()["cancelled"] = json!(true);
+        assert_eq!(grade(&samples), Err(Rejection::InvalidGap), "{client:?}");
+        samples[index].doc.as_object_mut().unwrap().remove("gap");
+        assert_eq!(grade(&samples).unwrap(), baseline, "{client:?}");
+    }
+}
+
 #[test]
 fn a_single_allowed_response_or_stale_session_is_fatal_even_on_a_failed_probe() {
     for (index, protocol) in ExchangeProtocol::ALL.into_iter().enumerate() {
