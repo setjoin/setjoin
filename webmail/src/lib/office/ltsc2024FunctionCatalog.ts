@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 // C10 (#995). Reconcile redacted records only. The caller supplies snapshot digests.
 export const excelFunctionIndexes = Object.freeze({
 	alphabetical: 'https://support.microsoft.com/en-us/excel/excel-functions-alphabetical',
@@ -111,7 +113,7 @@ function approvedBinding(input: FunctionCatalogInput): FunctionCatalogBinding | 
 
 // Preserve dots and compatibility spellings. Never merge an alias with its target.
 function group<T extends Readonly<{ name: string }>>(entries: readonly T[] = []) {
-	const groups = new Map<string, T[]>();
+	const groups = new SvelteMap<string, T[]>();
 	for (const entry of entries) {
 		const key = entry.name.trim().toUpperCase();
 		const rows = groups.get(key);
@@ -174,7 +176,7 @@ export function reconcileLtsc2024FunctionCatalog(input: FunctionCatalogInput) {
 	const byCategory = group(input.byCategory?.entries);
 	const baseline = group(input.approval?.entries);
 	const reviews = group(input.reviews);
-	const names = new Set([...alphabetical.keys(), ...byCategory.keys(), ...baseline.keys(), ...reviews.keys()]);
+	const names = new SvelteSet([...alphabetical.keys(), ...byCategory.keys(), ...baseline.keys(), ...reviews.keys()]);
 	const common: Gap[] = [];
 	if (!binding || !baseline.size) common.push('unapproved-baseline');
 	if (!alphabetical.size || !byCategory.size || !binding ||
@@ -206,7 +208,7 @@ export function reconcileLtsc2024FunctionCatalog(input: FunctionCatalogInput) {
 		if (kind === 'legacy-alias') {
 			const targets = aliasOf ? baseline.get(aliasOf) : undefined;
 			if (!aliasOf || !present(entry?.aliasOf) || aliasOf === name || targets?.length !== 1 ||
-				targets[0].kind !== 'built-in' || restriction(aliasOf)) gaps.push('invalid-alias');
+				!present(targets[0].name) || targets[0].kind !== 'built-in' || restriction(aliasOf)) gaps.push('invalid-alias');
 		} else if (aliasOf !== null) gaps.push('invalid-alias');
 
 		const excludedBy = restriction(name) ?? (kind === 'm365-only' || kind === 'preview' ? kind : null);
