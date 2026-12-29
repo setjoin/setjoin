@@ -73,6 +73,9 @@ pub fn resolve_tracks(
     now_unix_seconds: i64,
 ) -> Result<RetentionTracks, Error> {
     let policy = resolve(tags, None, holds, start_unix_seconds, now_unix_seconds)?;
+    if archive.is_some_and(|tag| tags.conflicts_with(tag)) {
+        return Err(Error::InvalidTagId(Source::Archive));
+    }
     let archive = archive
         .map(|tag| {
             resolve(
@@ -119,7 +122,7 @@ pub fn resolve(
         (Source::Archive, archive),
     ] {
         let Some(tag) = candidate else { continue };
-        if tag.id <= 0 {
+        if tag.id <= 0 || tags.conflicts_with(tag) {
             return Err(Error::InvalidTagId(source));
         }
         if source == Source::Archive && tag.action != MoveToArchive {
@@ -261,6 +264,38 @@ mod tests {
         let report = resolve_tracks(disabled, Some(archive), CLEAR, 0, SECONDS_PER_DAY)?;
         assert_eq!(report.policy.decision, Decision::RetainDisabled);
         assert_eq!(report.archive, Some(movement));
+        Ok(())
+    }
+
+    #[test]
+    fn tag_definitions_must_agree_across_policy_and_archive() -> Result<(), Error> {
+        let mut tags = PolicyTags {
+            personal: Some(DEFAULT),
+            folder: Some(DEFAULT),
+            default: None,
+        };
+        let now = 3 * SECONDS_PER_DAY;
+        assert_eq!(
+            resolve(tags, None, CLEAR, 0, now)?.decision,
+            Decision::RetainExpired
+        );
+        let archive = RetentionPolicyTag {
+            action: MoveToArchive,
+            ..DEFAULT
+        };
+        assert_eq!(
+            resolve_tracks(tags, Some(archive), CLEAR, 0, now),
+            Err(Error::InvalidTagId(Source::Archive))
+        );
+        assert_eq!(
+            resolve(tags, Some(archive), CLEAR, 0, now),
+            Err(Error::InvalidTagId(Source::Archive))
+        );
+        tags.folder = Some(archive);
+        assert_eq!(
+            resolve(tags, None, CLEAR, 0, now),
+            Err(Error::InvalidTagId(Source::Item))
+        );
         Ok(())
     }
 
