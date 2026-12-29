@@ -61,6 +61,13 @@ describe('Studio schema validation', () => {
 		expect(validateSchema([field, { ...field, type: 'text' }])).toEqual({ ok: false, error: 'duplicateKey' });
 	});
 
+	it('rejects an indexed row that disagrees with its data descriptor', () => {
+		const input = new Proxy([field], {
+			get: (target, key) => key === '0' ? { ...field, key: 'company_id' } : Reflect.get(target, key)
+		});
+		expect(validateSchema(input)).toStrictEqual({ ok: false, error: 'invalidField' });
+	});
+
 	it('rejects a sparse array whose proxy hides a trailing hole on length reads', () => {
 		const rows = [field];
 		rows.length = 2;
