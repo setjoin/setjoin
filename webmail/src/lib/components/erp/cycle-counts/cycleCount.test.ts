@@ -29,7 +29,7 @@ describe('cycle count variance', () => {
 			.toBe(-Number.MAX_SAFE_INTEGER);
 	});
 
-	it.each(['', '  \t\n', '\u00a0', '\u0000', '\u200b\u2060'])('requires a visible reason for either sign %#', reason => {
+	it.each(['', '  \t\n', '\u00a0', '\u0000', '\u200b\u2060', ' \u2800\u200b'])('requires a visible reason for either sign %#', reason => {
 		expect(validateCycleCount(12, '11', reason)).toEqual({ kind: 'reasonRequired', delta: -1 });
 		expect(validateCycleCount(12, '13', reason)).toEqual({ kind: 'reasonRequired', delta: 1 });
 	});
@@ -57,7 +57,7 @@ describe('stock and audit evidence', () => {
 		expect(stockSnapshot(withReceipt, access)).toEqual(stock);
 		expect(stockSnapshot(null, access)).toBeNull();
 		for (const change of [
-			{ countId: '' }, { warehouse: ' ' }, { bin: '' }, { sku: '' },
+			{ countId: '' }, { warehouse: ' ' }, { bin: '' }, { sku: '' }, { sku: '\u2800' },
 			{ asOf: '2026-02-30T00:00:00Z' }, { asOf: '2026-05-10T23:55:00' }
 		]) {
 			expect(stockSnapshot({ ...count, ...change }, access)).toBeNull();
@@ -69,7 +69,7 @@ describe('stock and audit evidence', () => {
 		expect(stockSnapshot(count, { revoked: true })).toBeNull();
 		expect(stockSnapshot({ ...count, companyId: 'Company B' }, access)).toBeNull();
 		expect(stockSnapshot({ ...count, identityKey: 'Session B' }, access)).toBeNull();
-		for (const blank of ['', ' ', '\u200b']) {
+		for (const blank of ['', ' ', '\u200b', '\u2800']) {
 			expect(stockSnapshot({ ...count, companyId: blank }, { ...access, activeCompanyId: blank })).toBeNull();
 			expect(stockSnapshot({ ...count, identityKey: blank }, { ...access, identityKey: blank })).toBeNull();
 		}
@@ -79,6 +79,7 @@ describe('stock and audit evidence', () => {
 		expect(matchesApproval(request, receipt)).toBe(true);
 		for (const change of [
 			{ auditId: '  ' }, { approvedBy: '' }, { approvedAt: 'invalid' },
+			{ auditId: '\u2800' }, { approvedBy: '\u2800' },
 			{ approvedAt: '2026-05-10T23:54:59Z' }, { countId: 'CC-8' }, { bin: 'B-13' },
 			{ warehouse: 'WH-3' }, { sku: 'P-5' }, { asOf: '2026-05-10T23:56:00Z' },
 			{ expected: 13 }, { counted: 10 }, { delta: -2 }, { reason: 'Missing' }
