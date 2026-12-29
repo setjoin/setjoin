@@ -93,6 +93,77 @@ describe('omnichannel drawer reconciliation (#1986)', () => {
 		expect(network).not.toHaveBeenCalled();
 	});
 
+	it('discards a balanced draft on close even when the next shift opens with the same cash', async () => {
+		const { rerender, onPreview } = openDrawer();
+		await enter('124.00');
+		expect(preview()).toBeEnabled();
+		await rerender({ session: { ...session, state: 'closed' } });
+		expectBlocked(copy.en.closed);
+
+		const next: SessionSnapshot = {
+			...session, sessionId: 'shift-8', openedAt: '2026-12-28T17:00:00Z',
+			openingMinor: '12400', paidInMinor: '0', paidOutMinor: '0', payments: [],
+			offlineQueue: { ...queue, sessionId: 'shift-8' }
+		};
+		await rerender({ session: next });
+		expect(count()).toHaveValue('');
+		expect(preview()).toBeDisabled();
+		await enter('123.99');
+		expect(status()).toHaveTextContent('Cash difference (-USD 0.01)');
+		expect(preview()).toBeDisabled();
+		await enter('124.01');
+		expect(status()).toHaveTextContent('Cash difference (USD 0.01)');
+		expect(preview()).toBeDisabled();
+		expect(onPreview).not.toHaveBeenCalled();
+
+		await enter('124.00');
+		await fireEvent.click(preview());
+		expect(onPreview).toHaveBeenCalledExactlyOnceWith({
+			sessionId: 'shift-8', revision: 'r1', currency: 'USD', minorDigits: 2,
+			expectedMinor: 12400n, countedMinor: 12400n
+		});
+	});
+
+	it('nets split tenders separately and rejects a reused refund ID even at an exact count', async () => {
+		const { rerender, onPreview } = openDrawer();
+		const split: SessionSnapshot = {
+			...session, revision: 'r2', offlineQueue: { ...queue, revision: 'r2' },
+			payments: [
+				{ id: 'cash', channel: 'pos', tender: 'cash', kind: 'sale', amountMinor: '3001' },
+				{ id: 'card', channel: 'pos', tender: 'nonCash', kind: 'sale', amountMinor: '6999' },
+				{ id: 'cash-return', channel: 'pos', tender: 'cash', kind: 'refund', amountMinor: '301' },
+				{ id: 'card-return', channel: 'pos', tender: 'nonCash', kind: 'refund', amountMinor: '699' }
+			]
+		};
+		await rerender({ session: split });
+		expectRow(copy.en.pos, 'USD 27.00');
+		expectRow(copy.en.nonCash, 'USD 63.00');
+		expectRow(copy.en.expected, 'USD 124.00');
+		await enter('124');
+		expect(preview()).toBeEnabled();
+
+		const duplicate = split.payments.map((payment) =>
+			payment.id === 'card-return' ? { ...payment, id: 'cash-return' } : payment
+		);
+		await rerender({
+			session: { ...split, payments: duplicate, revision: 'r3', offlineQueue: { ...queue, revision: 'r3' } }
+		});
+		expectBlocked(copy.en.invalid);
+		expect(onPreview).not.toHaveBeenCalled();
+	});
+
+	it('withdraws the refund-inclusive preview when reconciliation access is revoked', async () => {
+		const { rerender, onPreview } = openDrawer();
+		await enter('124');
+		expect(preview()).toBeEnabled();
+		await rerender({ context: { ...context, canReconcile: false } });
+		expectBlocked(copy.en.unavailable);
+		await rerender({ context });
+		expect(count()).toHaveValue('');
+		expect(preview()).toBeDisabled();
+		expect(onPreview).not.toHaveBeenCalled();
+	});
+
 	it('requires a fresh count after offline sales and refunds sync to a new revision', async () => {
 		const { rerender, onPreview } = openDrawer();
 		await enter('124');
