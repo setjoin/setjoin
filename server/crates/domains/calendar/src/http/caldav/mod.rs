@@ -26,11 +26,8 @@ fn read_failed(r: &Request<Body>, c: &RequestContext<'_>, id: String) -> Respons
     crate::http::problem_reply(500, "request failed", r.uri().path(), Some("en"), c, &id)
 }
 
-// Legacy rows may lack validators. Never advertise a shared empty tag.
 fn resource_etag(event: &serde_json::Value) -> Option<String> {
-    let tag = event["etag"].as_str()?;
-    (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
-        .then(|| format!("\"{tag}\""))
+    super::dav_wire::quoted_etag(event["etag"].as_str()?)
 }
 
 pub async fn handle(

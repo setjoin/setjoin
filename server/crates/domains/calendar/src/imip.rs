@@ -419,7 +419,7 @@ struct RenderParams<'a> {
 
 /// RFC 5322 sections 3.2 and 3.4. Keep simple phrases readable and quote
 /// names whose punctuation, spacing or encoded words would change on import.
-fn mime_display_name(name: &str) -> String {
+pub(super) fn mime_display_name(name: &str) -> String {
     const SPECIALS: &str = "()<>[]:;@\\,.\"";
     let name = strip_header_ctrl(name);
     if name.is_empty()
@@ -611,24 +611,21 @@ fn annual_onset(dates: &[CivilDateTime], through: i16) -> Option<String> {
     ))
 }
 
-fn push_vtimezone(
+pub(super) fn push_vtimezone(
     out: &mut String,
-    p: &RenderParams<'_>,
+    tzid: &str,
     zone: &TimeZone,
+    start: Timestamp,
+    end: Timestamp,
     recurring: bool,
 ) -> Result<(), jiff::Error> {
     // Include the observance in effect at DTSTART. Scan at most a century
     // ahead regardless of COUNT/UNTIL. Irregular changes use explicit RDATEs.
-    let start = p.start.1;
     let since = start.saturating_sub(SignedDuration::from_hours(366 * 24))?;
     let horizon = start.saturating_add(SignedDuration::from_hours(36_525 * 24))?;
-    let through = if recurring {
-        horizon
-    } else {
-        p.end.1.min(horizon)
-    };
+    let through = if recurring { horizon } else { end.min(horizon) };
     out.push_str("BEGIN:VTIMEZONE\r\n");
-    push_folded(out, "TZID:", p.timezone);
+    push_folded(out, "TZID:", tzid);
     let mut onsets = BTreeMap::<_, Vec<CivilDateTime>>::new();
     let initial = zone.to_offset(since);
     let mut from = initial;
@@ -692,7 +689,14 @@ fn build_itip_calendar(
     );
     let rule = clean_rrule(p.rrule);
     if let Some(zone) = zone.filter(|_| !p.all_day) {
-        push_vtimezone(&mut cal, p, zone, rule.is_some())?;
+        push_vtimezone(
+            &mut cal,
+            p.timezone,
+            zone,
+            p.start.1,
+            p.end.1,
+            rule.is_some(),
+        )?;
     }
     cal.push_str("BEGIN:VEVENT\r\nDTSTAMP:");
     push_ical_utc(&mut cal, now);

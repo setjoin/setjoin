@@ -82,13 +82,11 @@ fn parse_report(bytes: &[u8], parts: &[String]) -> Result<(xml::Input, i64), u16
     if root.ns != namespace {
         return Err(400);
     }
-    let calendar = parts
-        .first()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    if root.name == "sync-collection" && (parts.len() != 1 || calendar <= 0) {
-        return Err(404);
-    }
+    let calendar = match parts {
+        [] if root.name != "sync-collection" => 0,
+        [id] => id.parse::<i64>().ok().filter(|id| *id > 0).ok_or(404u16)?,
+        _ => return Err(404),
+    };
     Ok((root, calendar))
 }
 
@@ -442,6 +440,20 @@ mod tests {
         assert_eq!(root.name, "calendar-multiget");
         assert_eq!(parse_report(b"<sync-collection/>", &[]).err(), Some(400));
         assert_eq!(parse_report(b"<unknown/>", &[]).err(), Some(501));
+    }
+
+    #[test]
+    fn invalid_report_targets_never_expand_to_the_calendar_home() {
+        for report in ["calendar-query", "calendar-multiget"] {
+            let doc = format!(r#"<{report} xmlns="{}"/>"#, xml::CAL);
+            let target = |parts: &[String]| parse_report(doc.as_bytes(), parts).map(|(_, id)| id);
+            assert_eq!(target(&[]), Ok(0));
+            assert_eq!(target(&["42".into()]), Ok(42));
+            for id in ["bad", "0", "-1", "9223372036854775808"] {
+                assert_eq!(target(&[id.into()]), Err(404), "{report} {id}");
+            }
+            assert_eq!(target(&["42".into(), "event.ics".into()]), Err(404));
+        }
     }
 
     #[test]
