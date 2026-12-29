@@ -248,6 +248,18 @@ pub fn parse_list(
     if cursor.expires <= now {
         return Err(refuse(410, "identity list cursor has expired"));
     }
+    if cursor.expires > now.saturating_add(CURSOR_TTL) {
+        return Err(bad_cursor());
+    }
+    // A missing position would select the first page again on time-ordered lists.
+    let missing_position = match spec.resource {
+        "events" => cursor.time.is_empty() || cursor.number <= 0,
+        "conflicts" | "transitions" => cursor.time.is_empty() || cursor.id.is_empty(),
+        _ => false,
+    };
+    if missing_position {
+        return Err(bad_cursor());
+    }
     opts.cursor = cursor;
     Ok(opts)
 }
@@ -262,7 +274,7 @@ pub fn encode_cursor(resource: &str, binding: &str, now: i64, c: &Cursor) -> Str
         "{{\"v\":1,\"resource\":{},\"binding\":{},\"expires\":{}",
         s(resource),
         s(binding),
-        now + CURSOR_TTL
+        now.saturating_add(CURSOR_TTL)
     );
     if !c.text.is_empty() {
         text.push_str(&format!(",\"text\":{}", s(&c.text)));
@@ -819,6 +831,53 @@ pub async fn conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_lifetime_is_bounded_and_expiry_is_exclusive() {
+        let list = |query: &str, now| parse_list(query, &PEOPLE, 7, 11, now).map_err(|e| e.status);
+        let first = list("", 1000).unwrap();
+        let position = Cursor {
+            number: 42,
+            ..Cursor::default()
+        };
+        let query = |now| {
+            let token = encode_cursor(PEOPLE.resource, &first.binding, now, &position);
+            format!("cursor={token}")
+        };
+        let page = query(1000);
+        assert_eq!(list(&page, 999).err(), Some(400));
+        assert_eq!(list(&page, 1000).unwrap().cursor.expires, 1900);
+        assert_eq!(list(&page, 1899).unwrap().cursor.number, 42);
+        assert_eq!(list(&page, 1900).err(), Some(410));
+
+        let last = query(i64::MAX - 1);
+        assert_eq!(list(&last, i64::MAX - 1).unwrap().cursor.expires, i64::MAX);
+        assert_eq!(list(&last, i64::MAX).err(), Some(410));
+    }
+
+    #[test]
+    fn time_ordered_cursors_require_both_position_fields() {
+        for spec in [&EVENTS, &CONFLICTS, &TRANSITIONS] {
+            let list = |query: &str| parse_list(query, spec, 7, 11, 1000).map_err(|e| e.status);
+            let first = list("").unwrap();
+            let resume = |position: &Cursor| {
+                let token = encode_cursor(spec.resource, &first.binding, 1000, position);
+                list(&format!("cursor={token}"))
+            };
+            let mut position = Cursor::default();
+            assert_eq!(resume(&position).err(), Some(400));
+            position.time = "2026-01-01T00:00:00Z".into();
+            assert_eq!(resume(&position).err(), Some(400));
+            if spec.resource == EVENTS.resource {
+                position.number = 42;
+            } else {
+                position.id = "45500000-0000-4000-8000-000000000001".into();
+            }
+            assert!(resume(&position).unwrap().had_cursor);
+            position.time.clear();
+            assert_eq!(resume(&position).err(), Some(400));
+        }
+    }
 
     #[test]
     fn parse_uuid_normalizes_valid_spellings() {

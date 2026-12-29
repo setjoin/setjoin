@@ -247,6 +247,21 @@ DECLARE
     result jsonb;
     effective text[];
     summary record;
+    activation record;
+    has_source boolean;
+    user_manageable boolean;
+    member_manageable boolean;
+    -- Model a JIT super role in the projections only. The reviewer's actual
+    -- permissions do not include the member's audit.read.
+    jit_rows constant text := $sql$
+        WITH admin_role_assignments AS (
+            SELECT user_id, CASE WHEN user_id=$2 THEN 1 ELSE role_group_id END AS role_group_id,
+                   domain_override, granted_by, granted_at, expires_at, scope_type, scope_id,
+                   true AS eligible, $4::timestamptz AS activated_until
+            FROM admin_role_assignments
+            WHERE user_id IN (SELECT id FROM users WHERE domain_id=$3)
+        )
+    $sql$;
     manager_perms constant text[] := ARRAY['roles.manage','security.write'];
     assign_sql constant text := $sql$ {assign} $sql$;
     authority_sql constant text := $sql$ SELECT permissions FROM ({authority}) AS active $sql$;
@@ -276,6 +291,22 @@ BEGIN
     IF effective IS DISTINCT FROM ARRAY['audit.read'] THEN
         RAISE EXCEPTION 'review check: unexpired audit grant missing';
     END IF;
+    FOR activation IN
+        SELECT * FROM (VALUES (NULL::timestamptz,false), (now(),false),
+                              (now()+interval '1 hour',true)) AS cases(until_at,active)
+    LOOP
+        EXECUTE jit_rows || $sql$ SELECT EXISTS (SELECT FROM ({sources}) s) $sql$
+            INTO STRICT has_source USING member_id,reviewer,tenant,activation.until_at;
+        EXECUTE jit_rows || $sql$ SELECT manageable FROM ({flags}) f $sql$
+            INTO STRICT user_manageable USING ARRAY[member_id],reviewer,tenant,activation.until_at;
+        EXECUTE jit_rows || $sql$ SELECT manageable FROM ({members}) m $sql$
+            INTO STRICT member_manageable USING audit_role,reviewer,tenant,activation.until_at;
+        IF has_source IS DISTINCT FROM activation.active
+           OR user_manageable IS DISTINCT FROM activation.active
+           OR member_manageable IS DISTINCT FROM activation.active THEN
+            RAISE EXCEPTION 'review check: JIT projections disagree at %', activation.until_at;
+        END IF;
+    END LOOP;
     EXECUTE assign_sql INTO STRICT result USING reviewer,tenant,manager_perms,security_role,
         member_id,NULL::bigint,NULL::text,false,NULL::text,NULL::bigint,false,0,'','';
     IF result->>'status' IS DISTINCT FROM '409'
@@ -373,6 +404,9 @@ ROLLBACK;
 "#,
         assign = sql::ROLE_ASSIGN.sql,
         authority = sql::EFFECTIVE_AUTHORITY_ROWS.sql,
+        sources = sql::EFFECTIVE_SOURCES.sql,
+        flags = sql::USERS_FLAGS.sql,
+        members = sql::ROLE_MEMBERS.sql,
         start = sql::ACCESS_REVIEW_START.sql,
         list = sql::ACCESS_REVIEWS_LIST.sql,
         decide = sql::ACCESS_REVIEW_DECIDE.sql,

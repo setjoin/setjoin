@@ -99,6 +99,12 @@ pub(crate) fn invalid() -> StatementFailure {
     }
 }
 
+// A rolled-back command can only report an HTTP error.
+fn problem_status(value: &serde_json::Value) -> Option<u16> {
+    let status = u16::try_from(value.as_u64()?).ok()?;
+    (400..=599).contains(&status).then_some(status)
+}
+
 pub(crate) fn deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(30)
 }
@@ -541,6 +547,38 @@ pub async fn alias_domain_allowed(
 #[cfg(test)]
 mod tests {
     use super::escape_like;
+
+    #[test]
+    fn rolled_back_commands_only_report_error_statuses() {
+        use super::{lifecycle, roles, scope_sets};
+        use setjoin_pg::{Rejection, StatementFailure};
+
+        for (status, expected) in [
+            (200, None),
+            (399, None),
+            (400, Some(400)),
+            (409, Some(409)),
+            (599, Some(599)),
+            (600, None),
+            (65_536 + 204, None),
+            (65_536 + 403, None),
+            (u64::MAX, None),
+        ] {
+            let failure = StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: serde_json::json!({"status": status, "detail": "refused"}).to_string(),
+            };
+            for error in [
+                Rejection::Statement(failure.clone()),
+                Rejection::Body(failure),
+            ] {
+                assert_eq!(roles::problem_of(&error).map(|p| p.status), expected);
+                assert_eq!(lifecycle::problem_of(&error).map(|p| p.status), expected);
+                assert_eq!(scope_sets::problem_of(&error).map(|p| p.status), expected);
+            }
+        }
+    }
 
     #[test]
     fn escape_like_escapes_wildcards_and_backslash() {

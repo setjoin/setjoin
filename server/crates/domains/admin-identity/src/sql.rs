@@ -54,7 +54,8 @@ pub const USERS_FLAGS: SqlContract = SqlContract {
           (SELECT m.id FROM mailboxes m WHERE m.user_id=u.id AND m.is_primary ORDER BY m.id LIMIT 1) AS mailbox_id \
           FROM unnest($1::bigint[]) AS u(id) CROSS JOIN LATERAL admin_effective_authority(u.id) AS ea \
           CROSS JOIN (SELECT EXISTS(SELECT 1 FROM admin_role_assignments WHERE user_id=$2 AND role_group_id=1 \
-               AND (expires_at IS NULL OR expires_at > now())) AS is_super, a0.perms, a0.scope \
+               AND (expires_at IS NULL OR expires_at > now()) \
+               AND admin_assignment_active(eligible, activated_until)) AS is_super, a0.perms, a0.scope \
                FROM admin_effective_authority($2) AS a0) a",
     params: &[Type::INT8_ARRAY, Type::INT8],
     columns: &[
@@ -625,7 +626,8 @@ pub const ROLE_MEMBERS: SqlContract = SqlContract {
           CROSS JOIN LATERAL admin_effective_authority(ra.user_id) AS ea \
           CROSS JOIN (SELECT EXISTS(SELECT 1 FROM admin_role_assignments \
                        WHERE user_id=$2::bigint AND role_group_id=1 \
-                       AND (expires_at IS NULL OR expires_at > now())) AS is_super, a0.perms, a0.scope \
+                       AND (expires_at IS NULL OR expires_at > now()) \
+                       AND admin_assignment_active(eligible, activated_until)) AS is_super, a0.perms, a0.scope \
                       FROM admin_effective_authority($2::bigint) AS a0) act \
           LEFT JOIN admin_scope_sets ss ON ra.scope_type='set' AND ss.id = ra.scope_id \
           WHERE ra.role_group_id = $1 \
@@ -702,6 +704,7 @@ pub const EFFECTIVE_SOURCES: SqlContract = SqlContract {
     sql: "SELECT rg.id, rg.name, rg.permissions, COALESCE(ra.domain_override, rg.domain_scope) \
           FROM admin_role_assignments ra JOIN admin_role_groups rg ON rg.id = ra.role_group_id \
           WHERE ra.user_id = $1 AND (ra.expires_at IS NULL OR ra.expires_at > now()) \
+          AND admin_assignment_active(ra.eligible, ra.activated_until) \
           ORDER BY rg.name",
     params: &[Type::INT8],
     columns: &[
