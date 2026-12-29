@@ -330,6 +330,8 @@ async fn assert_selected_read_denied(peer: &mut TcpStream, store: &FetchStore, p
     assert_eq!(denied, "x NO Server error\r\n", "{phase}");
     let search = say(peer, "y UID SEARCH ALL\r\n", "y ").await;
     assert_eq!(search, "y NO Server error\r\n", "{phase}");
+    let headers = say(peer, "h UID SEARCH HEADER Reply-To \"\"\r\n", "h ").await;
+    assert_eq!(headers, "h NO Server error\r\n", "{phase}");
     assert!(store.reads.lock().unwrap().is_empty(), "{phase}");
 }
 
@@ -489,6 +491,17 @@ async fn gateway_fetch_preserves_originals_and_reassembles_jmap_attachments_atom
     assert_eq!(refused, "x BAD Too many FETCH items\r\n");
     assert!(store.reads.lock().unwrap().is_empty());
 
+    let headers = say(
+        &mut peer,
+        "h UID SEARCH UID 3,5 NOT HEADER Reply-To \"\"\r\n",
+        "h ",
+    )
+    .await;
+    assert_eq!(headers, "h NO Server error\r\n");
+    assert_eq!(
+        std::mem::take(&mut *store.reads.lock().unwrap()),
+        [key.clone(), other.clone()]
+    );
     let failed = say(&mut peer, "f UID FETCH 3,5 (BODY[] MODSEQ)\r\n", "f ").await;
     assert_eq!(failed, "f NO Server error\r\n");
     assert_eq!(*store.reads.lock().unwrap(), [key.clone(), other]);
@@ -919,6 +932,25 @@ async fn gateway_projects_sparse_fetch_store_and_qresync_beyond_100000_rows() {
             .unwrap();
         assert_eq!(flagged.len(), 1);
         assert_eq!(flagged[0].get::<_, i64>(0), 9346100001);
+
+        // The final original is beyond FETCH's projected-row ceiling. The
+        // UID filter must preserve its sequence position across all rows.
+        let count = owner
+            .execute(
+                "UPDATE messages SET raw_ref=E'Reply-To: last@example.org\\r\\n\\r\\nlast'
+                  WHERE mailbox_id=9345021 AND id=9346100001 AND imap_uid=200002",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        let sparse = large_command(
+            &mut peer,
+            "SEARCH sparse reply header",
+            "h SEARCH UID 200002 HEADER Reply-To last@example.org\r\n",
+        )
+        .await;
+        assert_eq!(sparse, "* SEARCH 100001\r\nh OK SEARCH completed\r\n");
     })
     .await;
 }

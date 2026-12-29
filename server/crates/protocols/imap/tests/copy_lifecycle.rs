@@ -331,6 +331,260 @@ async fn copy_parses_one_destination_and_preserves_quoted_spaces() {
 }
 
 #[tokio::test]
+async fn search_reply_headers_checks_verified_originals_and_retries_as_one_result() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const INBOUND: &str = concat!(
+        "From: bob@example.org\r\nReply-To: incoming@example.org\r\n",
+        "References: <root@example.org>\r\nIn-Reply-To: <root@example.org>\r\n\r\nhello"
+    );
+    const UPLOAD: &str = "From: carol@example.net\r\nReply-To:\r\n\r\nReferences: body";
+    let first = format!("inbound/{:x}", Sha256::digest(INBOUND.as_bytes()));
+    let second = format!("blobs/{:x}", Sha256::digest(UPLOAD.as_bytes()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let configure = |server: Server| {
+        let first = first.clone();
+        let second = second.clone();
+        let attempts = attempts.clone();
+        let reads = reads.clone();
+        server.with_blob_reader(move |key, limit| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            let result = if key == first {
+                assert!(limit >= INBOUND.len());
+                Ok(INBOUND.as_bytes().to_vec())
+            } else {
+                assert_eq!(key, second);
+                assert!(limit >= UPLOAD.len());
+                match attempts.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err("unavailable".to_owned()),
+                    1 => Ok(UPLOAD.replace("body", "xxxx").into_bytes()),
+                    _ => Ok(UPLOAD.as_bytes().to_vec()),
+                }
+            };
+            Box::pin(async move { result })
+        })
+    };
+    run_with_server(
+        "imap-search-inbound",
+        configure,
+        async |owner, client, db| {
+            // SMTP can store an empty projection even for an absent field.
+            for (id, key, size) in [
+                (9345101_i64, &first, INBOUND.len()),
+                (9345102, &second, UPLOAD.len()),
+            ] {
+                let n = owner
+                    .execute(
+                        "UPDATE messages SET raw_ref=$1, size_bytes=$2, in_reply_to='',
+                            references_hdr='', reply_to=NULL, is_read=false
+                      WHERE mailbox_id=9345021 AND id=$3",
+                        &[key, &(size as i64), &id],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(n, 1);
+            }
+            owner
+                .batch_execute(
+                    "UPDATE messages SET raw_ref=E'Reply-To: inline@example.org\\r\\n\\r\\ntext'
+                   WHERE mailbox_id=9345021 AND id=9345105;
+                 UPDATE messages SET reply_to='' WHERE mailbox_id=9345021 AND id=9345108",
+                )
+                .await
+                .unwrap();
+            inbox(client).await;
+
+            // SQL already decides UID 5 in both commands. No object request for it.
+            for (query, expected) in [
+                ("UID 3,11 HEADER Reply-To example.org", "* SEARCH 3 11"),
+                ("OR UID 5 HEADER Reply-To incoming", "* SEARCH 3 5"),
+            ] {
+                client.send(format!("q UID SEARCH {query}\r\n")).await;
+                client.expect(query, expected).await;
+                client.expect(query, "q OK SEARCH completed").await;
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+            // The first row matches. A missing object or a digest mismatch on
+            // the second row must withhold that match, including under NOT.
+            for predicate in [r#"HEADER Reply-To """#, "NOT HEADER Reply-To absent"] {
+                client.send(format!("b UID SEARCH {predicate}\r\n")).await;
+                client.expect("no partial reply", "b NO Server error").await;
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            for (query, expected) in [
+                (r#"HEADER Reply-To """#, "* SEARCH 3 5 11 20"),
+                (r#"NOT HEADER Reply-To """#, "* SEARCH 12 14"),
+                (r#"HEADER In-Reply-To """#, "* SEARCH 3"),
+                (r#"HEADER References """#, "* SEARCH 3"),
+                ("HEADER References body", "* SEARCH"),
+            ] {
+                client.send(format!("q UID SEARCH {query}\r\n")).await;
+                client.expect(query, expected).await;
+                client.expect(query, "q OK SEARCH completed").await;
+            }
+            client.send("p UID FETCH 3,5 (FLAGS BODY.PEEK[])\r\n").await;
+            for (seq, uid, literal) in [(1, 3, INBOUND), (2, 5, UPLOAD)] {
+                client
+                    .expect(
+                        "intact original",
+                        &format!(
+                            "* {seq} FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n{literal})",
+                            literal.len()
+                        ),
+                    )
+                    .await;
+            }
+            client.expect("peek", "p OK FETCH completed").await;
+
+            let prior = reads.load(Ordering::SeqCst);
+            for bad in ["inbound/not-a-digest", "blobs/not-a-digest"] {
+                owner
+                    .execute(
+                        "UPDATE messages SET raw_ref=$1 WHERE mailbox_id=9345021 AND id=9345105",
+                        &[&bad],
+                    )
+                    .await
+                    .unwrap();
+                client
+                    .send("n UID SEARCH UID 11 HEADER Reply-To \"\"\r\n")
+                    .await;
+                client.expect("bad key", "n NO Server error").await;
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), prior);
+            copy(client, "UID COPY 3 Empty", "6666 3 1").await;
+            client.send("s SELECT Empty\r\n").await;
+            client.expect("switch", peer::CLOSED).await;
+            client
+                .expect_all("copy", peer::selected("s", false, 1, 6666, 2))
+                .await;
+            let before = reads.load(Ordering::SeqCst);
+            let hidden = owner
+                .execute(
+                    "UPDATE tags SET imap_expose=false WHERE mailbox_id=9345021 AND name='Empty'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(hidden, 1);
+            client
+                .send("d UID SEARCH HEADER Reply-To incoming\r\n")
+                .await;
+            client.expect("hidden selection", "d NO Server error").await;
+            assert_eq!(reads.load(Ordering::SeqCst), before);
+            owner
+                .execute(
+                    "UPDATE tags SET imap_expose=true WHERE mailbox_id=9345021 AND name='Empty'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            client
+                .send("y UID SEARCH HEADER Reply-To incoming\r\n")
+                .await;
+            client.expect("restored", "* SEARCH 1").await;
+            client.expect("restored", "y OK SEARCH completed").await;
+            assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+
+            // A fresh listener over the same database must re-read the copy.
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, rx) = watch::channel(false);
+            let new_server = Arc::new(configure(common::server(db, "plain")));
+            let task = tokio::spawn(new_server.serve(listener, rx));
+            let result = AssertUnwindSafe(async {
+                let mut peer = Peer::connect(addr, "plain").await;
+                peer.send("l LOGIN alice@imap3.test imap3-app-token-alice\r\n")
+                    .await;
+                peer.expect("login", &peer::login("l")).await;
+                peer.send("s EXAMINE Empty\r\n").await;
+                peer.expect_all("fresh", peer::selected("s", true, 1, 6666, 2))
+                    .await;
+                peer.send("q SEARCH HEADER References root\r\n").await;
+                peer.expect("copy", "* SEARCH 1").await;
+                peer.expect("copy", "q OK SEARCH completed").await;
+                assert_eq!(reads.load(Ordering::SeqCst), before + 2);
+            })
+            .catch_unwind()
+            .await;
+            stop.send(true).unwrap();
+            task.await.unwrap().unwrap();
+            if let Err(err) = result {
+                std::panic::resume_unwind(err);
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn search_reply_headers_bounds_the_aggregate_before_reading_objects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BLOB: &str = "Reply-To: first@example.org\r\n\r\nhello";
+    let key = format!("inbound/{:x}", Sha256::digest(BLOB.as_bytes()));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let configure = |server: Server| {
+        let expected = key.clone();
+        let reads = reads.clone();
+        server.with_blob_reader(move |requested, limit| {
+            assert_eq!(requested, expected);
+            assert!(limit >= BLOB.len());
+            reads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(BLOB.as_bytes().to_vec()) })
+        })
+    };
+    run_with_server("imap-search-budget", configure, async |owner, client, _| {
+        // One blob precedes enough individually legal 64 KiB inline headers
+        // to exceed the shared 200,000,000-byte allowance. Store compressible
+        // originals in PostgreSQL without sending them through the client.
+        let inserted = owner
+            .execute(
+                "WITH seeded AS (
+                   INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,
+                                        raw_ref,imap_uid,received_at)
+                   SELECT t.mailbox_id,t.id,'<search-'||n||'@imap3.test>','sender@example.org',
+                          'search-'||n,CASE WHEN n=1 THEN $1 ELSE
+                            rpad(E'Reply-To: inline@example.org\\r\\nX: ',65532,'x')||E'\\r\\n\\r\\n'
+                          END,n,TIMESTAMPTZ '2025-03-01 00:00:00+00' + n * INTERVAL '1 second'
+                     FROM generate_series(1,3053) n CROSS JOIN tags t
+                    WHERE t.mailbox_id=9345021 AND t.name='Dup'
+                   RETURNING id,received_at,folder_id,imap_uid
+                 )
+                 INSERT INTO message_tags(message_id,received_at,tag_id,imap_uid,is_primary)
+                   SELECT id,received_at,folder_id,imap_uid,true FROM seeded ORDER BY imap_uid",
+                &[&key],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted, 3053);
+        owner
+            .execute(
+                "UPDATE tags SET imap_uid_next=3054 WHERE mailbox_id=9345021 AND name='Dup'",
+                &[],
+            )
+            .await
+            .unwrap();
+        client.send("s EXAMINE Dup\r\n").await;
+        client
+            .expect_all("large", peer::selected("s", true, 3053, 7777, 3054))
+            .await;
+        client.send("b UID SEARCH HEADER Reply-To example.org\r\n").await;
+        client.expect("budget", "b NO Server error").await;
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        client
+            .send("q UID SEARCH UID 1,3053 HEADER Reply-To example.org\r\n")
+            .await;
+        client.expect("retry", "* SEARCH 1 3053").await;
+        client.expect("retry", "q OK SEARCH completed").await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn copy_and_fetch_preserve_complete_inbound_multipart_mime() {
     const WIRE: &str = concat!(
         "From: bob@example.org\r\nTo: alice@imap3.test\r\n",

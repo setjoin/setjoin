@@ -768,6 +768,8 @@ fn seq_ranges_sql(col: &str, star_col: &str, ranges: &[Range]) -> String {
     format!("({})", parts.join(" OR "))
 }
 
+mod search_headers;
+
 const MAX_SEARCH_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -792,6 +794,7 @@ impl Default for SearchReturnOpts {
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedSearch {
     clause: String,
+    headers: Option<search_headers::Plan>,
     params: Vec<String>,
     has_modseq: bool,
     // An explicit RETURN () requests ESEARCH ALL even on a rev1 connection.
@@ -800,6 +803,7 @@ struct ParsedSearch {
 
 struct SearchParser {
     tokens: Vec<SearchTok>,
+    headers: search_headers::Plan,
     pos: usize,
     next_param: usize,
     params: Vec<String>,
@@ -843,6 +847,7 @@ impl SearchParser {
         if clauses.len() == 1 {
             clauses.pop().ok_or("BAD Empty SEARCH criteria")
         } else {
+            self.headers.and(clauses.len());
             Ok(clauses.join(" AND "))
         }
     }
@@ -852,9 +857,15 @@ impl SearchParser {
             return Err("BAD SEARCH expression too deeply nested");
         }
         self.depth += 1;
+        let before = self.headers.len();
         let result = self.parse_key_inner();
         self.depth -= 1;
-        result
+        let clause = result?;
+        // Groups, operators and reply fields already recorded their inputs.
+        if before == self.headers.len() {
+            self.headers.sql(&clause);
+        }
+        Ok(clause)
     }
 
     fn parse_key_inner(&mut self) -> Result<String, &'static str> {
@@ -890,11 +901,13 @@ impl SearchParser {
                     "RECENT" => Ok("FALSE".into()),
                     "NOT" => {
                         let inner = self.parse_key()?;
+                        self.headers.not();
                         Ok(format!("NOT ({inner})"))
                     }
                     "OR" => {
                         let left = self.parse_key()?;
                         let right = self.parse_key()?;
+                        self.headers.or();
                         Ok(format!("(({left}) OR ({right}))"))
                     }
                     "FROM" => {
@@ -972,22 +985,17 @@ impl SearchParser {
                                     "EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(m.cc_addrs, '[]'::jsonb)) AS a WHERE a ILIKE ${n} ESCAPE '\\')"
                                 ))
                             }
-                            "IN-REPLY-TO" => {
+                            "IN-REPLY-TO" | "REFERENCES" | "REPLY-TO" => {
+                                let column = match field.as_str() {
+                                    "IN-REPLY-TO" => "m.in_reply_to",
+                                    "REFERENCES" => "m.references_hdr",
+                                    _ => "m.reply_to",
+                                };
+                                self.headers.header(field, &val);
                                 let n = self.push_param(format!("%{}%", escape_like(&val)));
                                 Ok(format!(
-                                    "COALESCE(m.in_reply_to ILIKE ${n} ESCAPE '\\', FALSE)"
-                                ))
-                            }
-                            "REFERENCES" => {
-                                let n = self.push_param(format!("%{}%", escape_like(&val)));
-                                Ok(format!(
-                                    "COALESCE(m.references_hdr ILIKE ${n} ESCAPE '\\', FALSE)"
-                                ))
-                            }
-                            "REPLY-TO" => {
-                                let n = self.push_param(format!("%{}%", escape_like(&val)));
-                                Ok(format!(
-                                    "COALESCE(m.reply_to ILIKE ${n} ESCAPE '\\', FALSE)"
+                                    "CASE WHEN m.original IS NULL THEN \
+                                       COALESCE({column} ILIKE ${n} ESCAPE '\\', FALSE) END"
                                 ))
                             }
                             _ => Ok("FALSE".into()),
@@ -1045,6 +1053,7 @@ impl SearchParser {
                         let Some(ranges) = sequence_set(&raw) else {
                             return Err("BAD Invalid UID set in SEARCH");
                         };
+                        self.headers.ranges += ranges.len();
                         let cond = seq_ranges_sql("m.effective_uid", "m.max_uid", &ranges);
                         Ok(format!("(m.effective_uid > 0 AND {cond})"))
                     }
@@ -1069,6 +1078,7 @@ impl SearchParser {
                     }
                     _ => {
                         if let Some(ranges) = sequence_set(&atom) {
+                            self.headers.ranges += ranges.len();
                             Ok(seq_ranges_sql("m.seq_num", "m.max_seq", &ranges))
                         } else {
                             Err("BAD Unsupported or invalid SEARCH key")
@@ -1086,6 +1096,7 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
     let tokens = tokenize_search(args)?;
     let mut parser = SearchParser {
         tokens,
+        headers: search_headers::Plan::default(),
         pos: 0,
         next_param: first,
         params: Vec::new(),
@@ -1150,6 +1161,7 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
     let clause = parser.parse_and_list(false)?;
     Ok(ParsedSearch {
         clause,
+        headers: parser.headers.finish()?,
         params: parser.params,
         has_modseq: parser.has_modseq,
         return_opts,
@@ -1572,7 +1584,7 @@ impl Session {
                 return;
             }
         };
-        let Some((matches, max_modseq)) = self.read_search_matches(&parsed).await else {
+        let Some((matches, max_modseq)) = self.read_search_matches(&parsed, is_uid).await else {
             self.reply(tag, "NO Server error");
             return;
         };
@@ -1608,32 +1620,35 @@ impl Session {
     async fn read_search_matches(
         &self,
         parsed: &ParsedSearch,
+        is_uid: bool,
     ) -> Option<(Vec<(i64, i64)>, Option<i64>)> {
         let tx_factory = self.tx_factory()?;
         let read_cap = self.read_cap()?;
         let mailbox = read_cap.mailbox().get();
         let uid = self.uid_column();
-        let sql = format!(
-            "SELECT m.effective_uid, m.seq_num, COALESCE(m.imap_modseq, 1)::bigint \
-             FROM ( \
-               SELECT m.id, m.mailbox_id, m.received_at, m.sent_at, m.subject, m.from_addr, \
-                      m.to_addrs, m.cc_addrs, m.bcc_addrs, \
-                      COALESCE(m.imap_append_message_id, m.message_id) AS message_id, m.in_reply_to, \
-                      m.references_hdr, m.reply_to, m.body_text, m.body_html, m.size_bytes, \
-                      m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
-                      m.imap_modseq, \
-                      COALESCE({uid}, 0)::bigint AS effective_uid, \
-                      ROW_NUMBER() OVER (ORDER BY {uid} NULLS LAST, m.id)::bigint AS seq_num, \
-                      COUNT(*) OVER ()::bigint AS max_seq, \
-                      COALESCE(MAX({uid}) OVER (), 0)::bigint AS max_uid \
-               FROM messages m \
-               JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-               WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-             ) m \
-             WHERE ({clause}) \
-             ORDER BY m.seq_num",
-            clause = parsed.clause
+        let folder = format!(
+            "SELECT m.id, m.mailbox_id, m.received_at, m.sent_at, m.subject, m.from_addr, m.raw_ref, \
+                    m.to_addrs, m.cc_addrs, m.bcc_addrs, \
+                    COALESCE(m.imap_append_message_id, m.message_id) AS message_id, m.in_reply_to, \
+                    m.references_hdr, m.reply_to, m.body_text, m.body_html, m.size_bytes, \
+                    m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
+                    m.imap_modseq, \
+                    COALESCE({uid}, 0)::bigint AS effective_uid, \
+                    ROW_NUMBER() OVER (ORDER BY {uid} NULLS LAST, m.id)::bigint AS seq_num, \
+                    COUNT(*) OVER ()::bigint AS max_seq, \
+                    COALESCE(MAX({uid}) OVER (), 0)::bigint AS max_uid \
+             FROM messages m \
+             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
+             WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE"
         );
+        let sql = match &parsed.headers {
+            Some(plan) => plan.query(&folder, &parsed.clause, is_uid, MAX_FETCH),
+            None => format!(
+                "SELECT m.effective_uid, m.seq_num, COALESCE(m.imap_modseq, 1)::bigint \
+                 FROM ({folder}) m WHERE ({clause}) ORDER BY m.seq_num",
+                clause = parsed.clause
+            ),
+        };
         let mut params: Vec<Param<'_>> = vec![(&self.tag_id, Type::INT8), (&mailbox, Type::INT8)];
         for value in &parsed.params {
             params.push((value, Type::TEXT));
@@ -1649,16 +1664,32 @@ impl Session {
         .await;
         tx.finish().await.ok()?;
         let rows = snapshot.ok()?;
-        let mut out = Vec::with_capacity(rows.len());
-        let mut max_modseq: Option<i64> = None;
-        for row in &rows {
-            let row_uid = row.try_get::<_, Option<i64>>(0).ok().flatten().unwrap_or(0);
-            let row_seq = row.try_get::<_, i64>(1).ok()?;
-            let ms = row.try_get::<_, i64>(2).unwrap_or(1).max(1);
-            out.push((row_uid, row_seq));
-            max_modseq = Some(max_modseq.map_or(ms, |cur| cur.max(ms)));
-        }
-        Some((out, max_modseq))
+        // As in FETCH, release the snapshot before reading verified objects.
+        // Never publish a prefix of the result on a late read failure.
+        let resolve = async {
+            let mut out = Vec::with_capacity(rows.len());
+            let mut max_modseq: Option<i64> = None;
+            let mut remaining = MAX_FETCH;
+            for row in &rows {
+                let row_uid = row.try_get::<_, i64>(0).ok()?;
+                let row_seq = row.try_get::<_, i64>(1).ok()?;
+                let ms = row.try_get::<_, i64>(2).ok()?.max(1);
+                if let Some(plan) = &parsed.headers {
+                    if !plan
+                        .matches(row, self.server.blob_reader.as_deref(), &mut remaining)
+                        .await?
+                    {
+                        continue;
+                    }
+                }
+                out.push((row_uid, row_seq));
+                max_modseq = Some(max_modseq.map_or(ms, |cur| cur.max(ms)));
+            }
+            Some((out, max_modseq))
+        };
+        tokio::time::timeout(Duration::from_secs(30), resolve)
+            .await
+            .ok()?
     }
 
     pub(crate) async fn store(&mut self, tag: &str, is_uid: bool, args: &str) {

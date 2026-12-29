@@ -497,6 +497,171 @@ async fn search_header_presence_survives_nested_utf8_filters() {
     .await;
 }
 
+// RFC 3501 §6.4.4 treats an empty HEADER needle as presence. All three
+// projections stay NULL on APPEND, including after reselect at full quota.
+#[tokio::test]
+async fn search_reply_headers_uses_the_appended_outer_fields() {
+    exercise("imap-search-append", None, async |owner, client| {
+        let literals = [
+            concat!(
+                "From: sender@example.org\r\nSubject: 计划 (A)\r\n",
+                "Reply-To: reply@example.org\r\nIn-Reply-To: <parent@example.org>\r\n",
+                "References: <root@example.org>\r\n\t<parent@example.org>\r\n\r\nTest"
+            ),
+            concat!(
+                "Subject: 计划 (A)\r\nContent-Type: message/rfc822\r\n\r\n",
+                "From: nested@example.org\r\nReply-To: nested@example.org\r\n",
+                "In-Reply-To: <nested@example.org>\r\nReferences: <nested@example.org>\r\n\r\n",
+                "Reply-To: body@example.org"
+            ),
+            "Reply-To:\r\nIn-Reply-To: \t\r\nReferences:\r\n\r\nempty",
+            concat!(
+                "Reply-To: first@example.org\r\n",
+                "rEpLy-To: =?UTF-8?Q?caf=C3=A9?=\r\n\t=?UTF-8?B?5Lit?= ",
+                "50%_\\组 <last@example.org>\r\n\r\nduplicate"
+            ),
+        ];
+        client.send("s SELECT Dup\r\n").await;
+        client
+            .expect_all("empty", peer::selected("s", false, 0, 7777, 1))
+            .await;
+        for (i, literal) in literals.iter().enumerate() {
+            let seq = i + 1;
+            let uid = 2 * seq;
+            send_literal(client, "Dup", literal).await;
+            client.expect("count", &format!("* {seq} EXISTS")).await;
+            client
+                .expect(
+                    "membership UID",
+                    &format!("a OK [APPENDUID 7777 {uid}] APPEND completed"),
+                )
+                .await;
+            client
+                .send(format!("f UID FETCH {uid} BODY.PEEK[]\r\n"))
+                .await;
+            client
+                .expect(
+                    "exact MIME",
+                    &format!(
+                        "* {seq} FETCH (UID {uid} BODY[] {{{}}}\r\n{literal})",
+                        literal.len()
+                    ),
+                )
+                .await;
+            client.expect("peek", "f OK FETCH completed").await;
+        }
+
+        let size = literals.iter().map(|s| s.len() as i64).sum::<i64>();
+        let changed = owner
+            .execute(
+                "UPDATE mailboxes SET quota_bytes=used_bytes WHERE id=9345021 AND user_id=9345011
+                   AND used_bytes=$1 AND jmap_email_state=4",
+                &[&size],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        client.send("r EXAMINE Dup\r\n").await;
+        client.expect("reselect", peer::CLOSED).await;
+        client
+            .expect_all("reselect", peer::selected("r", true, 4, 7777, 9))
+            .await;
+        for (query, expected) in [
+            (r#"UID SEARCH HEADER Reply-To """#, "* SEARCH 2 6 8"),
+            (r#"UID SEARCH NOT HEADER Reply-To """#, "* SEARCH 4"),
+            (r#"UID SEARCH HEADER In-Reply-To """#, "* SEARCH 2 6"),
+            (r#"UID SEARCH NOT HEADER In-Reply-To """#, "* SEARCH 4 8"),
+            (r#"UID SEARCH HEADER References """#, "* SEARCH 2 6"),
+            (r#"UID SEARCH NOT HEADER References """#, "* SEARCH 4 8"),
+            ("SEARCH HEADER In-Reply-To PARENT", "* SEARCH 1"),
+            (r#"SEARCH HEADER References "org> <parent""#, "* SEARCH 1"),
+            ("SEARCH HEADER Reply-To FIRST", "* SEARCH 4"),
+            ("SEARCH HEADER Reply-To nested", "* SEARCH"),
+            ("SEARCH HEADER Reply-To body", "* SEARCH"),
+            ("SEARCH HEADER Reply-To 50%X", "* SEARCH"),
+            (r#"SEARCH HEADER Reply-To "5_%""#, "* SEARCH"),
+            (
+                r#"UID SEARCH CHARSET UTF-8 HEADER Reply-To "CAFÉ中 50%_\\组""#,
+                "* SEARCH 8",
+            ),
+            (
+                concat!(
+                    "UID SEARCH RETURN (ALL MIN MAX COUNT) CHARSET UTF-8 OR ",
+                    r#"(SUBJECT "计划 (A)" NOT HEADER In-Reply-To "") "#,
+                    r#"(HEADER "Reply-To" "50%_" UNSEEN)"#
+                ),
+                r#"* ESEARCH (TAG "q") UID MIN 4 MAX 8 ALL 4,8 COUNT 2"#,
+            ),
+        ] {
+            client.send(format!("q {query}\r\n")).await;
+            client.expect(query, expected).await;
+            client.expect(query, "q OK SEARCH completed").await;
+        }
+
+        // RFC 7162 §3.1.5. UID 2 matched, later UIDs have higher MODSEQs.
+        client
+            .send("m UID SEARCH MODSEQ 1 HEADER Reply-To reply@example.org\r\n")
+            .await;
+        client
+            .expect("activate", "* OK [HIGHESTMODSEQ 5] Highest")
+            .await;
+        client
+            .expect("matched MODSEQ", "* SEARCH 2 (MODSEQ 2)")
+            .await;
+        client.expect("done", "m OK SEARCH completed").await;
+        let count: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM messages m JOIN mailboxes b ON m.mailbox_id=b.id
+                  WHERE b.id=9345021 AND b.user_id=9345011 AND b.used_bytes=$1
+                    AND b.quota_bytes=b.used_bytes AND b.jmap_email_state=4
+                    AND m.folder_id=get_tag_id('Dup',b.id) AND NOT m.is_read
+                    AND m.in_reply_to IS NULL AND m.reply_to IS NULL AND m.references_hdr IS NULL",
+                &[&size],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn search_reply_headers_rejects_incomplete_large_blocks_without_partial_results() {
+    exercise("imap-search-edge", None, async |_, client| {
+        let prefix = "Reply-To: exact@example.org\r\nX: ";
+        let block = |len: usize| {
+            let padding = "x".repeat(len - prefix.len() - 4);
+            format!("{prefix}{padding}\r\n\r\nbody")
+        };
+        for (uid, literal) in [
+            (2, block(65536)),
+            (4, block(65537)),
+            (6, "Reply-To: bare text".into()),
+        ] {
+            send_literal(client, "Dup", &literal).await;
+            client
+                .expect(
+                    "UID",
+                    &format!("a OK [APPENDUID 7777 {uid}] APPEND completed"),
+                )
+                .await;
+        }
+        client.send("s SELECT Dup\r\n").await;
+        client
+            .expect_all("selected", peer::selected("s", false, 3, 7777, 7))
+            .await;
+        client.send("n UID SEARCH HEADER Reply-To exact\r\n").await;
+        client.expect("too large", "n NO Server error").await;
+        client
+            .send("y UID SEARCH UID 2,6 HEADER Reply-To \"\"\r\n")
+            .await;
+        client.expect("exact only", "* SEARCH 2").await;
+        client.expect("retry", "y OK SEARCH completed").await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn append_indexes_subject_and_preserves_the_original_literal() {
     exercise("imap-append-subject", None, async |_, client| {
