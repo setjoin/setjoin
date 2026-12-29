@@ -149,6 +149,45 @@ describe('PdfSet Phase A', () => {
 		expect(rotate).toHaveFocus();
 	});
 
+	it('respects an explicit blur while arrow navigation is pending', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown');
+		first.blur();
+		await tick();
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(document.body).toHaveFocus();
+	});
+
+	it('does not reclaim focus when a toolbar control takes and releases it during a move', async () => {
+		openShell();
+		const [first] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		rotate.focus();
+		rotate.blur();
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(document.body).toHaveFocus();
+	});
+
+	it('discards the pending keyboard target when focus leaves and returns before Delete', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown');
+		rotate.focus();
+		first.focus();
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+		expect(first).toHaveFocus();
+	});
+
 	it('keeps a single tab stop without claiming a selection when the selected page is absent', async () => {
 		const onSelect = vi.fn();
 		const { rerender } = render(PdfSetPageRail, {
