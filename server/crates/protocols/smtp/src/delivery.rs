@@ -1953,6 +1953,18 @@ mod tests {
         let worker = db.worker.as_deref().expect("DB_WORKER_DSN required");
         let pool = WorkerPool::from_dsn(worker, 1).unwrap();
         let owner = db.connect().await.unwrap();
+        let lifecycle_flag = async || {
+            owner
+                .query_one(
+                    "SELECT enabled FROM public.feature_toggles
+                     WHERE key='feature.mailbox_lifecycle_retention'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        };
+        let original_flag = lifecycle_flag().await;
         owner
             .batch_execute(concat!(
                 include_str!("../oracle/seed.sql"),
@@ -1983,9 +1995,25 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(lifecycle_flag().await, original_flag);
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    // Only the expanded plan reads public.rules for vacation destinations.
+    // PostgreSQL holds that relation lock until the worker transaction ends.
+    async fn holds_rules_read_lock(tx: &mut WorkerTx) -> bool {
+        let rows = tx
+            .query(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks
+                  WHERE pid=pg_catalog.pg_backend_pid() AND locktype='relation'
+                    AND relation='public.rules'::regclass AND mode='AccessShareLock' AND granted)",
+                &[],
+            )
+            .await
+            .unwrap();
+        rows[0].get(0)
     }
 
     async fn check_routing_snapshots(tx: &mut WorkerTx, owner: &tokio_postgres::Client) {
@@ -2052,6 +2080,7 @@ mod tests {
             vacation_targets: BTreeSet::new(),
         };
         assert_eq!(plan(tx, &roots, true).await.unwrap(), ordinary);
+        assert!(!holds_rules_read_lock(tx).await);
         roots[3].user_id = bob.user;
         assert!(matches!(
             plan(tx, &roots, true).await,
@@ -2063,6 +2092,7 @@ mod tests {
             plan(tx, &roots, true).await,
             Err(Failure::Changed)
         ));
+        assert!(holds_rules_read_lock(tx).await);
         roots[3].mailbox_id = A;
 
         // A stale alias now points to C, then to no mailbox. A valid
@@ -2128,6 +2158,54 @@ mod tests {
             plan(tx, &roots[..1], true).await,
             Err(Failure::Changed)
         ));
+
+        // The delivery-mode reducer switches between receive_enabled and
+        // delivery_state. Make them disagree and change only the flag in
+        // the rollback-only worker transaction.
+        owner
+            .batch_execute(
+                "UPDATE mailboxes SET receive_enabled=true WHERE id=9348021 AND user_id=9348011;
+                 UPDATE mailbox_lifecycle SET delivery_state='rejecting' WHERE mailbox_id=9348021;",
+            )
+            .await
+            .unwrap();
+        for enabled in [false, true] {
+            let changed = tx
+                .execute(
+                    "UPDATE public.feature_toggles SET enabled=$1
+                     WHERE key='feature.mailbox_lifecycle_retention'",
+                    &[(&enabled, Type::BOOL)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(changed, 1);
+            let state = tx
+                .query(
+                    "SELECT public.mailbox_lifecycle_enabled(),m.receive_enabled,l.delivery_state
+                     FROM public.mailboxes m JOIN public.mailbox_lifecycle l ON l.mailbox_id=m.id
+                     WHERE m.id=9348021 AND m.user_id=9348011",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.len(), 1);
+            assert_eq!(state[0].get::<_, bool>(0), enabled);
+            assert!(state[0].get::<_, bool>(1));
+            assert_eq!(state[0].get::<_, &str>(2), "rejecting");
+            let result = plan(tx, &roots[..1], true).await;
+            if enabled {
+                assert!(matches!(result, Err(Failure::Changed)));
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    Plan {
+                        targets: BTreeMap::from([(A, alice.clone())]),
+                        leaves: BTreeSet::from([(A, A)]),
+                        vacation_targets: BTreeSet::new(),
+                    }
+                );
+            }
+        }
     }
 
     #[test]
