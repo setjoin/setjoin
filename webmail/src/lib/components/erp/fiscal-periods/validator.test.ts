@@ -25,6 +25,19 @@ const reopen: Transition = {
 };
 
 describe('company access', () => {
+	it('denies transitions before reading inaccessible period details', () => {
+		const restricted = {
+			...period,
+			get state(): FiscalPeriod['state'] { throw new Error('Period details are unavailable'); }
+		};
+		expect(transitionPeriod({ ...change, period: restricted, enabled: false }))
+			.toEqual({ ok: false, issue: { code: 'disabled' } });
+		expect(transitionPeriod({ ...change, period: restricted, membership: { ...membership, revoked: true } }))
+			.toEqual({ ok: false, issue: { code: 'unavailable' } });
+		expect(transitionPeriod({ ...change, period: restricted, fx: { ...fx, companyId: 'company-b' } }))
+			.toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+
 	it('does not treat enablement as membership', () => {
 		expect(canPost(period, euro.quotedAt, true)).toBe(false);
 		expect(transitionPeriod({ enabled: true, period, to: 'closing', actorId, at: asOf }))
@@ -213,6 +226,14 @@ describe('period transitions and audit', () => {
 			...change, period: { ...period, state: 'closing' }, to: 'closed',
 			get fx() { return reads++ === 0 ? stale : foreign; }
 		})).toEqual({ code: 'staleRate', currency: 'EUR' });
+	});
+
+	it('rejects final close if the FX company changes before quote validation', () => {
+		let reads = 0;
+		expect(transitionPeriod({
+			...change, period: { ...period, state: 'closing' }, to: 'closed',
+			fx: { ...fx, get companyId() { return reads++ === 0 ? companyId : 'company-b'; } }
+		})).toEqual({ ok: false, issue: { code: 'unavailable' } });
 	});
 
 	it.each([
