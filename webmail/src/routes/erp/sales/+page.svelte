@@ -12,6 +12,7 @@
 	import CreditNotePanel from '$lib/components/erp/credit-notes/CreditNotePanel.svelte';
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import { locale } from '$lib/i18n';
+	import { ownData as own, routeEnabled } from '../ownData';
 
 	interface SalesSnapshot {
 		pipeline?: Omit<ComponentProps<typeof CrmLeadPipeline>, 'enabled'>;
@@ -27,12 +28,6 @@
 		activeCompanyId?: string | null;
 		revoked?: boolean;
 		liveClient?: Pick<ReturnType<typeof createV032TradeClient>, 'salesOrderConfirm'>;
-	}
-
-	function own<T extends object, K extends keyof T>(source: T | undefined, key: K): T[K] | undefined {
-		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? desc.value : undefined;
 	}
 
 	// Child validators read nested fields directly. Accept only plain data throughout each preview.
@@ -54,7 +49,7 @@
 	}
 
 	let { data = { enabled: false } }: { data?: SalesData } = $props();
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const title = $derived(copy[$locale].modules.sales[0]);
 	const available = $derived(enabled && !own(data, 'revoked'));
 	const client = $derived(available ? own(data, 'liveClient') : undefined);

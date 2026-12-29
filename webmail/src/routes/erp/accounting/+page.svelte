@@ -15,6 +15,7 @@
 	} from '$lib/components/erp/fiscal-periods/validator';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { ownData as own, routeEnabled } from '../ownData';
 
 	interface AccountingSnapshot {
 		tenantId: string;
@@ -35,13 +36,6 @@
 	let { data = { enabled: false } }: { data?: PageData } = $props();
 	const fiscal = $derived(copy[$locale]);
 
-	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		// Track key presence on reactive props without evaluating an accessor.
-		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : undefined;
-	}
-
 	function hasFields<T extends object>(record: T | undefined, ...keys: (keyof T)[]): record is T {
 		return !!record && keys.every(key => own(record, key) !== undefined);
 	}
@@ -56,7 +50,7 @@
 		return true;
 	}
 
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? own(data, 'liveClient') : undefined);
 	const tenantId = $derived(enabled ? own(data, 'tenantId') : undefined);
 	// V031 has no access probe. Keep denials for this mount across client and snapshot refreshes.

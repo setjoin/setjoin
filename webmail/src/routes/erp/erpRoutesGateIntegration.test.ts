@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
-import type { Component } from 'svelte';
+import { tick, type Component } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import JournalVoucher from '$lib/components/erp/double-entry/JournalVoucher.svelte';
 import FiscalPeriods from '$lib/components/erp/fiscal-periods/FiscalPeriods.svelte';
@@ -52,6 +53,7 @@ const forbidden = new RegExp([
 const jurisdictionDisclaimer = 'Clean-room implementation based on public standards and tax law. ' +
 	'No LG' + 'PL code or assets from Od' + 'oo are included.';
 const network = vi.fn<typeof fetch>();
+const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
 
 beforeEach(() => {
 	setLocale('en');
@@ -111,6 +113,41 @@ for (const { path, Page, unscoped } of routes) {
 			}
 		});
 
+		it('tracks an opt-in added, changed and removed on the same Svelte host', async () => {
+			const data = proxy<{ enabled?: boolean }>({});
+			const { container } = render(Page, { props: { data } });
+			expectEmpty(container);
+			data.enabled = true;
+			await tick();
+			expect(container).toHaveTextContent(unscoped[0]);
+			data.enabled = false;
+			await tick();
+			expectEmpty(container);
+			data.enabled = true;
+			await tick();
+			expect(container).toHaveTextContent(unscoped[0]);
+			delete data.enabled;
+			await tick();
+			expectEmpty(container);
+		});
+
+		it('requires the reactive opt-in and own data flag to agree', async () => {
+			const flags = new SvelteMap([['enabled', true]]);
+			class Host { enabled = false; }
+			const host = (enabled: boolean) => new Proxy(Object.assign(new Host(), { enabled }), {
+				get(target, key, receiver) {
+					return key === 'enabled' ? flags.get(key) : Reflect.get(target, key, receiver);
+				}
+			});
+			const { container, rerender } = render(Page, { props: { data: host(false) } });
+			expectEmpty(container);
+			await rerender({ data: host(true) });
+			expect(container).toHaveTextContent(unscoped[0]);
+			flags.set('enabled', false);
+			await tick();
+			expectEmpty(container);
+		});
+
 		it('stays local without session or company scope and clears on disable', async () => {
 			const { container, rerender } = render(Page, { props: { data: { enabled: true } } });
 			for (const message of unscoped) expect(container).toHaveTextContent(message);
@@ -136,6 +173,22 @@ for (const { path, Page, unscoped } of routes) {
 }
 
 describe('ERP company scope', () => {
+	it('withdraws an open shell preview when a binding is revoked in place', async () => {
+		const company = { tenantId: 'tenant', companyId: 'north', subjectId: 'member' };
+		const data = proxy({ enabled: true, snapshot: {
+			enabled: true, asOf: '2026-01-01T00:00:00Z',
+			session: { ...company, guest: false, companyName: 'North' },
+			bindings: [{ ...company, active: true, role: 'accountant' }]
+		} });
+		const { container } = render(Shell, { props: { data } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Accounting' }));
+		expect(container).toHaveTextContent('Journal entries');
+		data.snapshot.bindings[0].active = false;
+		await tick();
+		expect(screen.queryByRole('navigation')).toBeNull();
+		expect(container).not.toHaveTextContent(/North|Journal entries/);
+	});
+
 	it('withdraws Accounting navigation when the session loses its company or subject', async () => {
 		const company = { tenantId: 'tenant', companyId: 'north', subjectId: 'member' };
 		const session = { ...company, guest: false, companyName: 'North' };

@@ -13,6 +13,7 @@
 	import SuiteBindingsPanel from '$lib/components/erp/suite-bindings/SuiteBindingsPanel.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { ownData as ownValue, routeEnabled } from '../ownData';
 
 	type OperationsData = {
 		enabled?: boolean;
@@ -44,13 +45,8 @@
 		}
 	}[$locale]);
 
-	function ownValue<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		const desc = source == null ? undefined : Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? desc.value : undefined;
-	}
-
 	// Admit only explicit host data. Neither the gate nor the previews should run getters.
-	const host = $derived(ownValue(data, 'enabled') === true ? {
+	const host = $derived(routeEnabled(data) ? {
 		liveClient: ownValue(data, 'liveClient'),
 		scope: ownValue(data, 'scope'),
 		subscription: ownValue(data, 'subscription'),
@@ -63,7 +59,7 @@
 	// Only a host-supplied row can identify a live target. Preview events stay local.
 	const subscriptionTransition = $derived(ownValue(host?.liveClient, 'subscriptionTransition'));
 	const request = $derived.by((): SubscriptionTransitionRequest | null => {
-		if (!host || !subscriptionTransition) return null;
+		if (!host || typeof subscriptionTransition !== 'function') return null;
 		const { scope, subscription, record } = host;
 		if (!scope || !subscription || subscription.revoked) return null;
 		const subId = ownValue(subscription, 'subId');

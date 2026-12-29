@@ -92,6 +92,16 @@ describe('ERP operations live subscription', () => {
 		expect(subscriptionTransition).not.toHaveBeenCalled();
 	});
 
+	it('withholds subscription details if the client method is not callable', () => {
+		const client = { ...liveClient };
+		Reflect.set(client, 'subscriptionTransition', { call: subscriptionTransition });
+		const { container } = render(Page, { props: { data: { ...data, liveClient: client } } });
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
 	it('dispatches only the scoped DTO on click and waits for confirmation across refreshes', async () => {
 		const pending = Promise.withResolvers<null>();
 		subscriptionTransition.mockReturnValueOnce(pending.promise);
@@ -187,6 +197,27 @@ describe('ERP operations live subscription', () => {
 		await tick();
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(pause()).toBeEnabled();
+	});
+
+	it('aborts a pending transition when the same host withdraws its scope', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		const host = proxy({ ...data });
+		const pending = Promise.withResolvers<null>();
+		subscriptionTransition.mockReturnValueOnce(pending.promise);
+		const { container } = render(Page, { props: { data: host } });
+		await fireEvent.click(pause());
+		const options = subscriptionTransition.mock.calls[0][1];
+		expect(options?.stillCurrent?.()).toBe(true);
+		Object.assign(host, { scope: { ...scope, revoked: true } });
+		await tick();
+		expect(options?.signal?.aborted).toBe(true);
+		expect(options?.stillCurrent?.()).toBe(false);
+		expect(container).not.toHaveTextContent(subscription.subId);
+		pending.resolve(null);
+		await tick();
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(container).not.toHaveTextContent('Subscription updated.');
+		expect(subscriptionTransition).toHaveBeenCalledTimes(1);
 	});
 
 	it('cancels on disable and ignores the old result after re-enabling the same company', async () => {

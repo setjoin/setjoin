@@ -12,6 +12,7 @@
 	import { defaultPack, type JurisdictionPack } from '$lib/components/erp/jurisdiction-packs/jurisdictionPacks';
 	import { Button, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { ownData, routeEnabled } from '../ownData';
 
 	type LiveClient = Pick<ReturnType<typeof createV033OpsCnClient>, 'jurisdictionPackActivate'>;
 
@@ -51,12 +52,6 @@
 		}
 	}[$locale]);
 
-	function ownData<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		if (source == null) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? desc.value : undefined;
-	}
-
 	// Preview components read nested scope and record fields directly. Only pass plain data.
 	function plainSnapshot<T>(snapshot: T): T | null {
 		const seen = new WeakSet<object>();
@@ -76,7 +71,7 @@
 		return isData(snapshot) ? snapshot : null;
 	}
 
-	const enabled = $derived(ownData(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? ownData(data, 'liveClient') : null);
 	const activatePack = $derived(ownData(client, 'jurisdictionPackActivate'));
 	const context = $derived(enabled ? ownData(data, 'companyContext') : null);

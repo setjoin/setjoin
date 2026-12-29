@@ -144,6 +144,37 @@ describe('HR expenses live client', () => {
 		expect(prepare).not.toHaveBeenCalled();
 	});
 
+	it.each(['periodStart', 'netMinor'])('withholds payroll without reading an accessor for %s', key => {
+		const read = vi.fn(() => { throw new Error('unexpected request read'); });
+		const input = Object.defineProperty({ ...request }, key, { enumerable: true, get: read });
+		render(Page, { props: { data: { ...data, payroll: { ...data.payroll, request: input } } } });
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each([{ scopeKey: 1 }, { capabilityKey: false }, { idempotencyKey: ' ' }])(
+		'withholds payroll for malformed grant or retry keys %j', change => {
+			const payroll = Object.assign({ ...data.payroll }, change);
+			render(Page, { props: { data: { ...data, payroll } } });
+			expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+			expect(panel().queryByRole('button')).toBeNull();
+			expect(prepare).not.toHaveBeenCalled();
+		}
+	);
+
+	it('sends only payroll fields without reading unrelated request properties', async () => {
+		prepare.mockResolvedValueOnce('709');
+		const read = vi.fn(() => { throw new Error('unexpected request read'); });
+		const input = Object.defineProperty({ ...request, extra: 'ignored' }, 'other', { enumerable: true, get: read });
+		render(Page, { props: { data: { ...data, payroll: { ...data.payroll, request: input } } } });
+		await fireEvent.click(button());
+		expect(read).not.toHaveBeenCalled();
+		expect(prepare).toHaveBeenCalledTimes(1);
+		expect(prepare.mock.calls[0][0]).toStrictEqual(request);
+	});
+
 	it('sends only the scoped request on click, prevents duplicates and clears the receipt on revocation', async () => {
 		const response = Promise.withResolvers<string>();
 		prepare.mockReturnValueOnce(response.promise);

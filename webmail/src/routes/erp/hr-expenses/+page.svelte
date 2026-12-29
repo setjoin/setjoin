@@ -11,6 +11,7 @@
 	import type { TimesheetProject, TimesheetScope } from '$lib/components/erp/project-timesheets/timesheet';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { routeEnabled } from '../ownData';
 
 	// The host supplies a separately authorized payroll action with its original session
 	// and grant keys. None of the local preview drafts are payroll inputs.
@@ -65,7 +66,7 @@
 		return value && fields.every(key => own(value, key) !== undefined) ? value : null;
 	}
 
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? withOwnFields(own(data, 'liveClient'), 'payrollRunPrepare') : null);
 	const payroll = $derived(client ? withOwnFields(own(data, 'payroll'),
 		'request', 'identityId', 'scopeKey', 'capabilityKey', 'idempotencyKey') : null);
@@ -106,15 +107,23 @@
 
 	// Matching keys can rotate together, so the action itself must track each key.
 	const action = $derived.by(() => {
-		if (!client || !payroll || !canSubmit(context) || !scope) return null;
-		const { request, identityId, scopeKey, capabilityKey } = payroll;
-		const inScope = own(request, 'tenantId') === context.tenantId && own(request, 'companyId') === context.companyId &&
-			scope.companyId === context.companyId && identityId === context.requesterId &&
-			identityId === scope.identityId && !!scopeKey?.trim() && scopeKey === scope.scopeKey &&
-			!!capabilityKey?.trim() && capabilityKey === scope.capabilityKey;
-		return inScope ? {
-			idempotencyKey: payroll.idempotencyKey, request: { ...request }, client, controller: new AbortController()
-		} : null;
+		if (!client || typeof client.payrollRunPrepare !== 'function' || !payroll || !canSubmit(context) || !scope) return null;
+		const { identityId, scopeKey, capabilityKey, idempotencyKey } = payroll;
+		if (scope.companyId !== context.companyId || identityId !== context.requesterId || identityId !== scope.identityId ||
+			typeof scopeKey !== 'string' || !scopeKey.trim() || scopeKey !== scope.scopeKey ||
+			typeof capabilityKey !== 'string' || !capabilityKey.trim() || capabilityKey !== scope.capabilityKey ||
+			typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) return null;
+
+		// Never spread a host request. Only the checked fields belong to this command.
+		const request = withOwnFields(payroll.request, 'tenantId', 'companyId', 'periodStart', 'periodEnd',
+			'grossMinor', 'socialMinor', 'taxMinor', 'netMinor');
+		if (!request) return null;
+		const { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor } = request;
+		if (tenantId !== context.tenantId || companyId !== context.companyId) return null;
+		return {
+			idempotencyKey, client, controller: new AbortController(),
+			request: { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor }
+		};
 	});
 
 	let status = $state<'idle' | 'pending' | 'failed' | 'prepared' | 'stale'>('idle');
