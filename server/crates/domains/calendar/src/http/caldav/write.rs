@@ -998,6 +998,15 @@ fn dav_xml_error(
     )
 }
 
+fn created_calendar_location(
+    id: Option<i64>,
+) -> Result<hyper::header::HeaderValue, StatementFailure> {
+    let id = id.filter(|id| *id > 0).ok_or_else(crate::invalid)?;
+    format!("/caldav/{id}/")
+        .parse()
+        .map_err(|_| crate::invalid())
+}
+
 pub(super) async fn mkcalendar(
     tx: &TxFactory,
     auth: &setjoin_authz::Authorized,
@@ -1162,21 +1171,17 @@ pub(super) async fn mkcalendar(
                 (&timezone, Type::TEXT),
             ],
             |rows| {
-                Ok(rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, i64>(0).ok())
-                    .unwrap_or(0))
+                if rows.len() != 1 {
+                    return Err(crate::invalid());
+                }
+                created_calendar_location(rows[0].try_get(0).ok())
             },
         )
         .await
     {
-        CommandOutcome::Committed(new_id) => {
+        CommandOutcome::Committed(location) => {
             let mut response = reply(201, String::new(), None, c.scheme, id);
-            if new_id > 0 {
-                if let Ok(loc) = format!("/caldav/{new_id}/").parse() {
-                    response.headers_mut().insert("location", loc);
-                }
-            }
+            response.headers_mut().insert("location", location);
             response
         }
         CommandOutcome::Unknown { .. } => crate::http::unknown_outcome(c.scheme, &id),
@@ -1202,6 +1207,14 @@ mod tests {
     fn appointment(fields: &str) -> Option<Value> {
         let text = format!("BEGIN:VEVENT\nUID:one\n{fields}\nEND:VEVENT");
         Some(object(prepared(&text)?.first()?))
+    }
+
+    #[test]
+    fn mkcalendar_requires_a_positive_id_for_the_created_location() {
+        for id in [None, Some(0), Some(-1)] {
+            assert!(created_calendar_location(id).is_err());
+        }
+        assert_eq!(created_calendar_location(Some(42)).unwrap(), "/caldav/42/");
     }
 
     #[test]

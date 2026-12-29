@@ -296,7 +296,7 @@ fn numbers(list: Option<&str>, min: i16, max: i16) -> Result<Vec<i16>, Expansion
 impl Rule {
     fn parse(raw: &str) -> Result<Option<Self>, ExpansionError> {
         use ExpansionError::{InvalidRule, UnsupportedRule};
-        if raw.len() > MAX_RULE_BYTES || !raw.is_ascii() || raw.contains(['\r', '\n']) {
+        if raw.len() > MAX_RULE_BYTES || !raw.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
             return Err(InvalidRule);
         }
         let raw = raw.trim().to_ascii_uppercase();
@@ -863,6 +863,8 @@ mod tests {
     fn malformed_and_unsupported_rules_fail_closed() {
         for rule in [
             "RRULE:",
+            "\x0b",
+            "FREQ=DAILY;\x0cCOUNT=2",
             "FREQ=HOURLY",
             "FREQ=DAILY;FREQ=DAILY",
             "FREQ=DAILY;INTERVAL=0",
