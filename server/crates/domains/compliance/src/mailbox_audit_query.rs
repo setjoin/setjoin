@@ -171,6 +171,8 @@ impl<'a> Plan<'a> {
         if !query.valid_key(row.key)
             || query.before.is_some_and(|before| row.key >= before)
             || !query.logon_types.contains(&row.logon_type)
+            || row.actor_user_id.is_some_and(|id| id <= 0)
+            || row.message_id.is_some_and(|id| id <= 0)
             || row.action.is_empty()
             || row.action.len() > 128
             || !row
@@ -313,6 +315,37 @@ mod tests {
             Err(Error::ScopeDenied)
         );
         assert_eq!(narrowed.project_row(&foreign), Err(Error::ScopeDenied));
+    }
+
+    #[test]
+    fn invalid_optional_ids_reject_the_entire_page_including_lookahead() {
+        let planned = plan(TENANT, query(MAILBOX)).unwrap();
+        let event = AuditRow {
+            actor_user_id: None,
+            message_id: None,
+            ..row(1, Admin)
+        };
+        let projected = planned.project_row(&event).unwrap();
+        assert_eq!(projected.actor_user_id, None);
+        assert_eq!(projected.message_id, None);
+        for id in [0, -1, i64::MIN] {
+            for invalid in [
+                AuditRow {
+                    actor_user_id: Some(id),
+                    ..event
+                },
+                AuditRow {
+                    message_id: Some(id),
+                    ..event
+                },
+            ] {
+                assert_eq!(planned.project_row(&invalid), Err(Error::InvalidRow));
+                assert_eq!(
+                    planned.project_page(&[row(3, Owner), row(2, Delegate), invalid]),
+                    Err(Error::InvalidRow)
+                );
+            }
+        }
     }
 
     #[test]

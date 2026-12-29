@@ -9,7 +9,8 @@
 
 use crate::{
     auto_expand_archive as archive, dlp_exchange_policy as dlp, ediscovery_hold::HoldManager,
-    journal_rule as journal, mailbox_audit_log as audit, mrm_retention_tags as mrm,
+    hold_scope_resolver::MAX_SEARCH_IDS, journal_rule as journal, mailbox_audit_log as audit,
+    mrm_retention_tags as mrm,
 };
 use std::collections::BTreeSet;
 
@@ -126,18 +127,24 @@ impl Plan<'_> {
 }
 
 impl GovernanceEngine<'_> {
-    fn protected(&self, mailbox_id: i64, protection: Protection<'_>) -> bool {
+    fn protected(&self, access: audit::MailboxAccess, protection: Protection<'_>) -> bool {
         let flags = protection.holds;
+        // Invalid membership cannot rule out a search hold on this mailbox.
+        let searches = protection
+            .matched_search_ids
+            .filter(|ids| ids.len() <= MAX_SEARCH_IDS && ids.iter().all(|id| *id > 0));
         flags.litigation
             || flags.in_place
             || flags.retention_lock
-            || self.holds.active_for_mailbox(mailbox_id).any(|hold| {
-                hold.binding.scope.search_id.is_none_or(|search| {
-                    protection
-                        .matched_search_ids
-                        .is_none_or(|ids| ids.contains(&search))
+            || self
+                .holds
+                .unreleased_for_mailbox_at(access.mailbox_id, access.occurred_at_us / 1_000_000)
+                .any(|hold| {
+                    hold.binding
+                        .scope
+                        .search_id
+                        .is_none_or(|search| searches.is_none_or(|ids| ids.contains(&search)))
                 })
-            })
     }
 
     /// Errors produce no actionable plan. A hold also vetoes non-deleting
@@ -161,7 +168,7 @@ impl GovernanceEngine<'_> {
         let mut provision = None;
         let decision = match request {
             Request::Delete(protection) | Request::Retention { protection, .. }
-                if self.protected(access.mailbox_id, protection) =>
+                if self.protected(access, protection) =>
             {
                 Decision::RetainUnderHold
             }
@@ -563,6 +570,70 @@ mod tests {
             plan.audit.decision,
             Decision::Retention(mrm::Decision::Apply(PermanentlyDelete))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn release_cannot_clear_a_hold_before_its_recorded_time() -> Result<(), Error> {
+        let mut fixture = Fixture::new()?;
+        fixture.place(1, None);
+        let approvals = [11, 12].map(|approver_id| ReleaseApproval {
+            hold_id: 1,
+            request_id: 9,
+            approver_id,
+            approved_at_unix_seconds: 86_400,
+        });
+        fixture.holds.release(1, &approvals, 86_401).unwrap();
+        let engine = fixture.engine();
+        let at_release = audit::MailboxAccess {
+            action: Action::HardDelete,
+            occurred_at_us: 86_401_000_000,
+            ..ACCESS
+        };
+        let before = audit::MailboxAccess {
+            occurred_at_us: at_release.occurred_at_us - 1,
+            ..at_release
+        };
+        for request in [Request::Delete(CLEAR), retention(PermanentlyDelete, CLEAR)] {
+            let plan = engine.evaluate(before, request)?;
+            assert_eq!(plan.audit.decision, Decision::RetainUnderHold);
+            assert!(!plan.allows_action());
+        }
+        let plan = engine.evaluate(at_release, retention(PermanentlyDelete, CLEAR))?;
+        assert!(plan.allows_action());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_membership_cannot_clear_a_search_hold() -> Result<(), Error> {
+        let mut fixture = Fixture::new()?;
+        fixture.place(1, Some(42));
+        let engine = fixture.engine();
+        let access = audit::MailboxAccess {
+            action: Action::HardDelete,
+            ..ACCESS
+        };
+        let ids: Vec<_> = (43_i64..).take(MAX_SEARCH_IDS + 1).collect();
+        for matches in [&[7, 0][..], &[7, -1], ids.as_slice()] {
+            let protection = Protection {
+                matched_search_ids: Some(matches),
+                ..CLEAR
+            };
+            for request in [
+                Request::Delete(protection),
+                retention(PermanentlyDelete, protection),
+            ] {
+                let plan = engine.evaluate(access, request)?;
+                assert_eq!(plan.audit.decision, Decision::RetainUnderHold);
+                assert!(!plan.allows_action());
+            }
+        }
+        let excluded = Protection {
+            matched_search_ids: Some(&ids[..MAX_SEARCH_IDS]),
+            ..CLEAR
+        };
+        let plan = engine.evaluate(access, Request::Delete(excluded))?;
+        assert_eq!(plan.audit.decision, Decision::AllowDelete);
         Ok(())
     }
 
