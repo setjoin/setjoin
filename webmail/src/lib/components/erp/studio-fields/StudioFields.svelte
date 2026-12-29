@@ -31,6 +31,10 @@
 	let creating = $state(blank());
 	let editing = $state<{ key: string; draft: ReturnType<typeof blank> } | null>(null);
 	const draft = $derived(editing?.draft ?? creating);
+	let renderedDraft: ReturnType<typeof blank> | undefined;
+	$effect(() => {
+		renderedDraft = draft;
+	});
 	const result = $derived.by(() => {
 		const { label, key, type, required, trigger, action } = draft;
 		const field = { label, key, type, required, workflow: trigger === 'none' ? null : { trigger, action } };
@@ -93,7 +97,7 @@
 
 	function submit(event: SubmitEvent) {
 		event.preventDefault();
-		if (enabled !== true) return;
+		if (enabled !== true || draft !== renderedDraft) return;
 		const next = result;
 		if (!next.ok) {
 			attempted = true;

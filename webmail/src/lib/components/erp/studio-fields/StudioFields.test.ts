@@ -202,6 +202,34 @@ describe('Studio fields preview', () => {
 		expect(button('Add field')).toBeEnabled();
 	});
 
+	it.each([
+		['Update field', 'Revised', 'Field updated · delivery_date'],
+		['Cancel', 'Delivery date', 'Field added · delivery_date']
+	])('ignores stale submissions after %s until the form refreshes', async (action, label, receipt) => {
+		render(StudioFields, { enabled: true });
+		await enterField();
+		await fireEvent.click(button('Add field'));
+		await enterField('Pending', 'pending');
+		await fireEvent.click(button('Edit delivery_date'));
+		await input('Field label', 'Revised');
+		const update = button('Update field');
+
+		button(action).click();
+		update.click();
+		await tick();
+		expect(screen.getByRole('listitem')).toHaveTextContent(label);
+		expect(status()).toHaveTextContent(receipt);
+		expect(screen.getByLabelText('Field label')).toHaveValue('Pending');
+		expect(screen.getByLabelText('Field key')).toHaveValue('pending');
+
+		const add = button('Add field');
+		add.click();
+		add.click();
+		await tick();
+		expect(screen.getAllByRole('listitem')).toHaveLength(2);
+		expect(status()).toHaveTextContent('Field added · pending');
+	});
+
 	it('keeps both original rows when a conflicting edit is cancelled', async () => {
 		render(StudioFields, { enabled: true });
 		await enterField();
