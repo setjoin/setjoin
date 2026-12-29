@@ -116,7 +116,25 @@ The unmounted [guard](src/mapi_nspi_oab_admission.rs) checks the live transport
 grant and tenant, company and mailbox before store access or ICS download.
 It compares the checkpoint with the saved stream floor. Only NSPI unavailability
 allows independently authorized OAB planning. The host verifies downloads and
-rechecks access before delivery.
+rechecks access before delivery. A submit-only binding can create drafts and
+submit. It grants no store, ICS or directory read. FullAccess alone cannot submit.
+
+For retained EMSMDB Execute, `ProtocolHost::mapi_execute_binding` supplies the
+transport and current grant. [`ReplyCheck`](src/mapi_http_handler.rs) forwards
+the original bounded request and retains its decoded operations, MaxRopOut
+and request ID. [`MapiBinding::dispatch_execute`](src/mapi_dispatch.rs) holds
+the transport lock, runs the typed callback against a staged object table
+and validates the actual encoded reply before publishing the table and handle
+counter. For [core ROPs](../http-wire/DOX.md#mapi-execute), compare the complete
+live and proposed tables in issuance order. Releasing a logon retires its
+children, including those omitted from the request. The byte-only callback
+cannot infer such ownership from incoming handles.
+
+An Execute error never publishes the candidate. `ecBufferTooSmall` (`0x047d`)
+requires zero flags and empty RgbOut. Retry the original input with a larger
+budget. Cancellation and invalid replies preserve prior handles unless the
+transport was revoked. NSPI has an independent reservation. Failed or cancelled
+Bind and Unbind leave its previous binding intact. See [MAPI HTTP cases](tests/mapi_http_e2e.rs).
 
 ## Exchange requests
 
@@ -124,16 +142,28 @@ Both EWS entry points use the [wire operation table](../http-wire/DOX.md#ews-soa
 The [dispatcher](src/ews_dispatch.rs) checks the live actor, mailbox and
 generation and the host's trusted tenant and mailbox binding before and after
 reading the entity. Supply `EwsHost::mailbox_scope` independently of SOAP.
-Both gateways require mutation authority for item batches and saved drafts.
+Both gateways require mutation authority for batch writes and saved drafts.
 `SendItem` and both sending modes of `CreateItem` require owner or explicit
-`send_as` authority under V025. The dispatcher passes the decoded item or
-availability request to `EwsHost::oof`. Both gateways require mailbox ownership
+`send_as` authority under V025. A send-only grant permits no content reads.
+The dispatcher passes the decoded item or availability request to
+`EwsHost::oof`. Both gateways require mailbox ownership
 for all delegate operations, `UpdateFolder`, `SetUserOofSettings`, `Subscribe`,
 `Unsubscribe` and `GetStreamingEvents`. `GetEvents` requires read access and
 the host must verify the subscription belongs to the principal. The folder
 adapter also checks target permissions.
 
-Batch operations validate the complete SOAP request before target lookup.
+`GetItem` requires read access. For multiple IDs, decode the complete
+`IdOnly` request as `GetItemBatch` before any lookup. By default the dispatcher
+calls `EwsHost::read` once per position with a single-ID envelope. A host
+opting into `supports_get_item_batch` receives the original envelope once
+and must answer from one snapshot. Both paths validate one typed result per
+position, including duplicates, under a shared 1 MiB response budget.
+Preserve per-item `ErrorAccessDenied`. A missing, extra or mismatched result
+or an HTTP 401 or 403 withholds the batch.
+A singleton goes directly to the host for projection checks. See the
+[production read and audit contract](../../bins/setjoind/DOX.md#exchange-http).
+
+Batch writes validate the complete SOAP request before target lookup.
 Invalid shared fields return HTTP 400 with `ErrorSchemaValidation`. More than
 100 items returns HTTP 413. Individual refusals retain their request positions.
 `EwsHost::execute_batch` receives only eligible mutations. Return
@@ -143,11 +173,11 @@ Missing, foreign or malformed receipts withhold success. Other batch operations
 use `BatchResults::Status`.
 
 Host reads allow 256 XML elements, 100 IDs, pages of up to 100 entries and
-up to 512 changes per item sync. `ResolveNames` accepts one nonblank
-`UnresolvedEntry` of up to 256 UTF-8 bytes including the full spelling of
-predefined and numeric XML references. Check for nonblank text after resolving
-references. Apply the tenant's live address book
-visibility rules in `EwsHost::read`. Validate read fields and signed cursors
+up to 512 changes per item sync. `ResolveNames` accepts an optional bounded
+`ParentFolderIds` before one nonblank `UnresolvedEntry` of up to 256 UTF-8
+bytes including the full spelling of predefined and numeric XML references.
+Check for nonblank text after resolving references. Apply the tenant's live
+address book visibility rules in `EwsHost::read`. Validate read fields and signed cursors
 against the bound account. Recheck targets and grants in the owning transaction.
 Only the notification adapter can return a live stream. Other HTTP 200 replies
 require a bounded SOAP response for the requested operation with an EWS response code.
@@ -178,9 +208,10 @@ Apply the [identity policy](../domains/identity/DOX.md#exchange-authentication-p
 before method disclosure, service lookup or body reads. Autodiscover, EWS,
 ActiveSync, MAPI/HTTP, NSPI and OAB each require their own mechanism listing.
 Basic also requires tenant opt-in. The router classifies both Negotiate and
-standalone NTLM for hosts that verify them. The setjoind gateway accepts only
-Negotiate for that mechanism. Check the tenant, protocol and TLS floor before
-classifying credentials. Denials at this step return 403 without
+standalone NTLM for hosts that verify them. The [setjoind gateway](../../bins/setjoind/DOX.md#exchange-http)
+restricts standalone NTLM to MAPI and OAB with a matching HTTPS verifier.
+Check the tenant, protocol and TLS floor before classifying credentials.
+Denials at this step return 403 without
 `WWW-Authenticate`, even when Authorization is absent.
 Missing authentication, expiry, revocation and mismatched tenant, actor,
 session, mailbox or generation return 401. The host's eviction callback
@@ -246,7 +277,40 @@ for the unaffected mailbox or session. The separate
 router eviction without a database. Real Windows and mobile client runs,
 AD integration and migration evidence remain separate.
 
+### EWS streaming delivery
+
+[`EwsStreamingNotifyAdapter`](src/ews_streaming_notify_adapter.rs) resolves the
+ordered list of distinct IDs together. Check the exact count, owner and each ID,
+and open all subscriptions exclusively before polling any. A failed open releases
+the others. The shared response multiplexes ready frames. A Closed or Missed
+frame ends the entire response.
+
+After an asynchronous authority check, consume `DeliveryCheck::can_deliver`
+once for that frame and check every lease before release. Nonterminal frames
+require the same live connection and a time strictly before its original
+deadline, even after waiting for the queue lock. Terminal frames have detached
+and still require live authorization. On failure drop the body immediately.
+The next body poll acknowledges the preceding delivery. Until then, a live
+reconnect replays a watermark-advancing page, including Missed, ahead of
+new events. A late poll of the old body cannot acknowledge the replay.
+Revocation clears pending data.
+
 ### Autodiscover and OAB v4 (#1558)
+
+[`AutodiscoverHandler`](src/autodiscover_handler.rs) intersects mounted EWS,
+OAB and MAPI/HTTP routes with the authenticated mailbox's `DiscoveryPolicy`.
+Repeated restrictions can only narrow publication. Without a policy, only
+the primary address is eligible. Only a standalone handler with neither
+restriction defaults to all three protocols. Check v2 availability before
+alias lookup. ActiveSync returns 404 and `Autodiscoverv1` uses the external
+server's POX URL.
+
+Parse the full request before resolving distinct nonprimary addresses under
+the verified grant. Require one exact [mailbox match](../http-wire/DOX.md#autodiscover)
+per accepted alias. Preserve SOAP order and repetitions, reporting `InvalidUser`
+or `InvalidSetting` in place. An incomplete first lookup returns 503. Recheck
+all accepted aliases before delivery. A missing, ambiguous or failed recheck
+withholds the entire response with 403.
 
 [AutodiscoverOabService](src/autodiscover_oab_dispatch.rs) checks mailbox
 read access and a nonzero generation before resolving settings for discovery,
@@ -260,10 +324,21 @@ or reading the XML body of `POST /OAB/manifest/verify`.
 The service accepts the legacy `/OAB/{filename}` and the NSPI path
 `/OAB/{tenant}/{abp}/{filename}`. Scoped GETs require canonical positive
 decimal IDs matching the grant, an exact published basename and no query.
-**Router follow-up** — [`ExchangeProtocolRouter::recognize`](src/exchange_protocol_router.rs)
-currently rejects an empty tail or any further slash after `/OAB/`. Routing
-scoped downloads and manifest verification through that router still requires
-explicit recognition and dispatch for those paths.
+[`ExchangeProtocolRouter::recognize`](src/exchange_protocol_router.rs) reserves
+bare and numeric scoped artifacts plus a nonzero book GUID and basename.
+It passes the complete raw tail. Only the full-request service understands
+the numeric scope. The legacy provider matches a bare published name. A GUID
+prefix grants no alias in either handler. `/OAB/manifest/verify` and the
+mobile profile remain direct service calls outside this router.
+
+[Publication](../domains/mailboxes/src/oab_v4.rs) checks the CRC of every
+stored Full block, including on a Full-only retry. Reject unsafe names,
+`oab.xml` aliases, reserved device stems and case-insensitive filename
+collisions across Full and Diff. Bad names or a failed stored-block CRC hide
+the entire publication. `PublishedBook::with_retained_parent` borrows a verified decoded
+cache to replay a reference-based first Diff. Match tenant, ABP and address
+list ID before fallback. Never serve the parent. Without it the first patch
+must be literal to publish a chain.
 
 [`PublishedBook::with_diff_expiry`](src/autodiscover_oab_dispatch.rs) retires
 all patches at one deadline. The [handler](src/oab_handler.rs) then serves a
@@ -310,16 +385,25 @@ For an enrolled partnership, attach a trusted [`SyncContext`](src/eas_command_ad
 to FolderSync, Sync and folder mutation requests. Bind it to the authenticated
 tenant, mailbox, device and enrollment. Hosts must bump the nonzero
 `SyncContext::grant_generation` on policy rotation, revocation or a change in
-item visibility so old responses cannot replay. Verify live policy on every
-request, including retries. Persist Provisioner denials and wipes even on failure.
+item visibility so old responses cannot replay. The dispatcher rejects zero
+and `u64::MAX`. Verify live policy on every request, including retries.
+Persist Provisioner denials and wipes even on failure.
 
 Serialize access through one `SyncStore` per partnership. Keep the enrollment
 counter across device deletion. The host persists `SyncState` with a shared
 high-water mark, folder membership and key, per-collection keys and the last
-replay receipt for each scope. Replay requires the same previous key, request
-bytes, protocol version, policy key and grant generation. FolderSync owns
-the hierarchy checkpoint. With a context, FolderCreate, FolderUpdate and
-FolderDelete return HTTP 403 before dispatch to the legacy folder callback.
+replay receipt for each scope. Replay requires the same previous SyncKey,
+request bytes, protocol version, final wire PolicyKey and independent grant
+generation. The [dispatcher](src/eas_dispatch.rs) checks the wire key before
+translation and rechecks the live binding after the body read. Never substitute
+a process-local key or reconstruct a saved key from today's offset. Match
+both values and the version on a hierarchy status 9 or collection status 3
+reset before accepting a new zero baseline.
+
+FolderSync owns the hierarchy checkpoint. Enrolled FolderCreate, FolderUpdate
+and FolderDelete require a live owner's `SyncStore::folder_writer` even on
+retry. Without it return 403 and skip the legacy callback. Commit the change,
+descendant effects, checkpoint and replay receipt together.
 
 Load an [`ItemSnapshot`](src/eas_air_filter_adapter.rs) for the authorized
 collection and checkpoint. Include live targets, case-sensitive Add receipts
@@ -329,6 +413,19 @@ Change, Delete or SoftDelete against it receives status 8 (ObjectNotFound)
 and leaves the server tombstone in the outgoing stream. Unknown and foreign
 IDs fail the request with HTTP 403. A server win returns status 7 and sends
 the winning change even outside the time filter.
+
+Validate server fields before filtering. Mail uses received time from the
+inclusive cutoff through snapshot time. A supplied DateReceived must match.
+A nullable mail Subject can be absent, an empty tag or empty inline text.
+A client mail Add requires a nonblank Subject. Calendar uses event end strictly
+after the cutoff. Contacts and tombstones need no date filter.
+
+For pre-rendered Sync bodies and ItemOperations Fetch, apply the selected
+[body preference](../http-wire/DOX.md#activesync-mail-search-and-ping)
+per item. `AllOrNone` forbids a nonempty truncated prefix even without a
+size estimate or explicit cap. Check successful `AllOrNone` Fetch results by
+position and both IDs, including repeated targets. A malformed rendition
+withholds the reply and prevents Sync writes and key advancement.
 
 Keep loads and ID reservations free of side effects. At commit, recheck grants
 and compare the expected high-water mark. Atomically persist the next
@@ -368,6 +465,8 @@ During renewal the header may still carry the previous key. The WBXML
 acknowledgement must carry the temporary key. A [pending wipe](../http-wire/DOX.md#activesync-remote-wipe)
 blocks Ping and Sync with HTTP 403. Provision delivers the directive and
 accepts a successful acknowledgement only after committed delivery.
+The [unmounted PostgreSQL command](../../bins/setjoind/DOX.md#exchange-postgresql-fixtures)
+has separate rules for declined offers and administrative replacement.
 
 ### ActiveSync mail, Ping and Search (#1561)
 
@@ -387,10 +486,14 @@ before the adapter reads the command body.
 - **SendMail, SmartReply and SmartForward** require `SendGrant::authorize`
   with a sealed mailbox principal, nonzero generation, positive tenant and
   matching actor and mailbox. Owner and SendAs qualify. FullAccess, Read or
-  SendOnBehalf alone do not. Both SendMail paths reject tabs, bidi controls,
-  U+FFFE/U+FFFF and `=?` in headers and validate Content-Type with the MIME
-  parser. The smart adapter binds From, keeps Bcc only in the SMTP envelope
-  and skips source lookup for SendMail. Recheck authority and commit the
+  SendOnBehalf alone do not. Both SendMail paths check physical folds before
+  validating logical fields. Allow tabs only in continuation indentation.
+  Only Subject accepts encoded words. Validate placement, charset and decoded
+  text. Reject malformed words, embedded tabs, bidi controls and U+FFFE/U+FFFF.
+  Parse Content-Type with the MIME parser. The command adapter submits the
+  original opaque bytes, including folds and binary bodies. The smart adapter
+  requires UTF-8 MIME, binds From, keeps Bcc only in the SMTP envelope and
+  skips source lookup for SendMail. Recheck authority and commit the
   submission and device/mailbox ClientId receipt together. An identical
   committed retry also returns an empty HTTP 200.
 - **Ping** requires an owner-bound `PingSubscription` with authorized folder

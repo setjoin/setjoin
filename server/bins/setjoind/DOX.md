@@ -68,16 +68,23 @@ the `setjoin_app` pool and group resolver. Under FORCE RLS it matches the
 signed email, actor, tenant, enabled primary mailbox, lifecycle, mail entitlement
 and sole active refresh generation (family and access JTI). Missing, disabled
 and revoked sessions receive the same 401 challenge. Client selectors cannot
-grant access to another mailbox. `X-AnchorMailbox` and MAPI `MailboxId` must
-each be unique and match the bound address. Only the DNS domain ignores ASCII
-case. The header-only introspection provider remains
+grant access to another mailbox. When supplied, `X-AnchorMailbox`, EAS `User`
+and MAPI `MailboxId` must each be unique and match the bound SMTP address.
+Only the DNS domain ignores ASCII case. MAPI `MailboxId` also accepts the
+native mailbox GUID at that domain, case-insensitively. An AD object GUID
+cannot substitute for it. The header-only introspection provider remains
 available to library callers and cannot authorize a mailbox from OAuth status.
 
 The [explicit gateway](src/exchange_gateway.rs) shares its admission and response
 code with the adapter conformance and GA journey tests. Every production mailbox
 401 carries exactly one challenge, `WWW-Authenticate: Bearer realm="mailserver"`.
-Legacy authentication requires a separate provider with a verifier for the
-selected HTTPS route.
+Legacy authentication requires a separate provider. For Autodiscover, only
+an exact HTTPS path with `legacy_auth` set to `BasicOverTls` may pass Basic
+credentials to the provider. Match the original path without the query,
+including case and any v2 mailbox suffix. No other discovery path inherits
+that permission. Standalone NTLM requires the HTTPS Negotiate/NTLM verifier on
+MAPI or OAB. Provider 401s use the same route challenges even after a live
+denial. Preserve full-request MAPI and OAB handshake continuations.
 
 When mounted as an explicit provider, [ServiceExchangeHostProvider](src/exchange_service_host.rs)
 introspects one Bearer credential per request. Its backend must supply
@@ -89,18 +96,36 @@ NSPI requests use separate profiles. Missing evidence fails closed.
 
 Autodiscover uses the mailbox directory row and the configured `HOSTNAME` FQDN
 for HTTPS URLs. Startup checks those URLs with the Autodiscover wire validator.
-Production publishes EWS only when the effective boot selection includes `ews`.
-Qualification does not publish OAB, MAPI or ActiveSync. The host resolves
+The gateway and full-request service constrain [discovery publication](../../crates/http-adapters/DOX.md#autodiscover-and-oab-v4-1558)
+to the intersection of the effective route selection and mailbox policy.
+Production publishes only EWS, and only when `ews` is selected. Selecting
+OAB, MAPI or ActiveSync does not advertise those services. The host resolves
 requested aliases under the authenticated mailbox and tenant after parsing
 the complete request. It checks every accepted alias again and rereads the
 live account and session before delivering the reply. A revoked alias
 withholds the entire reply. Verify both boot selections and a mid-request
 revocation with `exchange_prod_backend_e2e` on disposable PG17.
+
 EWS and MAPI recheck the binding at dispatch. MAPI isolates
 each request to its owner's mailbox and derives its DN from tenant and mailbox
 IDs. It grants no directory membership or persistent handles. Unsupported
 EWS reads return 501 and unsupported MAPI Connect and NSPI operations return
 `MAPI_E_NO_SUPPORT`. A foreign mailbox DN returns 403.
+
+The production EWS host opts into [batched `GetItem`](../../crates/http-adapters/DOX.md#exchange-requests).
+Validate all 1–100 canonical positive decimal item IDs before one audited
+`email_get` read at one mailbox revision. Check the returned account, exact
+row projection, unique hits and ordered misses including multiplicity.
+Reconstruct results in request order, including repeated IDs. Foreign or
+missing IDs receive `ErrorItemNotFound` and stale keys `ErrorInvalidChangeKey`.
+An invalid request suffix prevents the item read and its audit. An invalid
+stored result withholds the reply even when the read was already audited.
+
+Only an owner requesting one item may expand `IdOnly` with one
+`t:AdditionalProperties` child containing `<t:FieldURI FieldURI="item:Subject"/>`.
+The attribute must be unqualified. Escape the Subject, omit a null value and
+reject unsafe text or more than 998 UTF-8 bytes. Batches, FindItem and
+SyncFolderItems retain `IdOnly`. Verify with [`exchange_prod_backend_e2e`](tests/exchange_prod_backend_e2e.rs).
 
 EWS `SyncFolderItems` binds the signed page offset to the mailbox, folder and
 full 64-bit email revision. A revision change or server restart requires a fresh sync.
@@ -111,6 +136,16 @@ for each matching ID in `updated`. A no-op retains the revision unless another
 item changes in the same batch. Stale entries receive `ErrorInvalidChangeKey`.
 An unknown commit or inconsistent reducer result yields no keys. Verify
 `production_ews_update_item_committed_keys_and_retries` in `suite_misc` on PG17.
+
+Production streaming subscriptions cover Inbox `NewMailEvent` only. Bind each
+in-memory lease to the tenant, owner, mailbox generation and token family for
+at most 30 minutes or the remaining token lifetime. Recheck the session and
+all leases while polling. Advance the journal cursor only after staging the
+complete page against its previous cursor. A gap or more than 128 journal
+rows revokes that lease. Before releasing a frame, apply the [delivery and
+replay checks](../../crates/http-adapters/DOX.md#ews-streaming-delivery) after
+the live lookup. Losing one lease ends the shared stream. Losing the session
+revokes all its opened leases.
 
 The runtime passes the original cookie-free request through service dispatch
 and preserves the validated HTTP `X-Request-ID` separately from MAPI
@@ -131,6 +166,41 @@ Match the verified user, email domain and family to exactly one active refresh
 row and verify its [access JTI](../auth/DOX.md#listener-and-token-checks).
 Older unbound access tokens need refresh or sign-in. Unsupported methods
 share the Admin budget and return a 405 problem with `Allow: GET`.
+
+### Exchange PostgreSQL fixtures
+
+The `route-tests` exports below are unmounted. They leave the production
+gates, 501 responses and `MAPI_E_NO_SUPPORT` unchanged. Use disposable PG17
+with the indicated `suite_misc` filters.
+
+- [`ex13_07_mapi_store_pg_e2e::retained`](tests/ex13_07_mapi_store_pg_e2e/retained.rs)
+  drives one [retained transport](src/exchange_backend/mapi_store.rs) per
+  connection under the JWT gate and request role. It supports Connect,
+  Disconnect and one private Logon, Inbox OpenFolder, read-only OpenMessage
+  or Release per Execute. Recheck session and object state before delivery.
+  A FID or MID starts with little-endian REPLID 1 followed by a nonzero
+  six-byte GLOBCNT, most significant byte first. The fixture supplies a
+  replica GUID distinct from the mailbox GUID.
+  Limit each transport to 256 successful handle issuances including Logon.
+  Further opens return 413. Release remains available at the limit and never
+  replenishes the allowance. `0x047d` consumes no issuance. There is no
+  production replica catalog.
+- [`ex13_12_13_eas_sync_push_pg_e2e::owner_provision`](tests/ex13_12_13_eas_sync_push_pg_e2e.rs)
+  drives the [owner Provision command](src/exchange_backend/eas_provision.rs).
+  An independent enrollment source binds the signed fingerprint to the device
+  row, company, exact wire ID and enrollment and revocation generations.
+  Recheck enrollment and stored state before and after commit. A matching
+  negative policy ACK commits `block_policy` once through the
+  [bound reducer](../../../sql/reducers/ex13_09_11_ics_eas.sql), advances the
+  grant and retains the key floor. Return 403 without WBXML. A malformed or
+  stale ACK cannot consume the offer. An unknown commit returns 503 and
+  requires a fresh lookup. To reopen a blocked partnership, `replace_policy`
+  requires live unrestricted `mam.write` authority, the current binding,
+  grant generation and key, and a strictly newer policy version.
+  Replacement preserves prior activation and the key floor. The next offer
+  skips the unused final key of a superseded offer. Wipe ACKs require the
+  generation of a committed delivery. The other Sync and push cases use
+  test-host checkpoints, watches and MIME callbacks.
 
 ## Optional HTTP services
 

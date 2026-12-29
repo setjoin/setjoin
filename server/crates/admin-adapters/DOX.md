@@ -324,6 +324,24 @@ Run the separate [admin_identity_v2 target](../../bins/setjoind/tests/admin_iden
 against a disposable database. Check response fields, committed source and
 job rows, audit events, receipts, notifications and the loopback directory.
 
+### AD lifecycle replay
+
+The [`ad_lifecycle_interop` target](tests/ad_lifecycle_interop.rs) rolls back
+its reducer fixtures. `normalized_ad_export_replay` instead commits through
+the normalized worker on PostgreSQL 17 or later. Supply a disposable lane,
+an explicit matching `DB_WORKER_DSN` and a separate idle, schema-loaded
+`LANE_TEMPLATE_DB`. The test creates and drops its own database clone and
+uses independent `setjoin_worker` connections for writes and observations.
+
+The [synthetic export](tests/ad_lifecycle_interop/ad_export.rs) replaces
+directory fetch with three observations of one objectGUID. Check creation,
+disable and renamed reactivation against stable user, mailbox and link IDs,
+committed USN cursors, batch events and session revocation. Replaying the
+disable must preserve the original receipt. A competing lease skips fetch,
+duplicate subjects leave no batch, and a second source resumes the same
+blocked `BZ231` match without advancing its cursor. This fixture exercises
+neither live AD/LDAP transport nor login, Outlook or protocol revocation.
+
 ## Slice `user-lifecycle` (#282)
 
 `lifecycle.rs` handles data access and validation. The HTTP adapter in

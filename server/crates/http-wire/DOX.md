@@ -17,6 +17,28 @@ messages child. Mailbox dispatch limits input to 1 MiB and 16 levels including
 empty tags, and refuses identity overrides. Only the separate impersonation
 profile can authorize impersonation headers. Field decoding and target
 authorization remain with the selected codec and host.
+
+`GetItemBatch` decodes a complete `IdOnly` request with 1–100 IDs. Preserve
+order and repetitions. Each success returns an `Item` or `Message` with the
+requested ID and any supplied ChangeKey. Only a keyed request can receive
+`ErrorInvalidChangeKey`. Missing and denied items have no payload. See the
+[dispatcher](../http-adapters/DOX.md#exchange-requests) for host selection.
+
+For `GetUserOofSettings`, `SetUserOofSettings` and their `Request` aliases,
+the [OOF decoder](src/ews_oof_settings.rs) and classifier check immediate
+SOAP 1.1 Header children by expanded name.
+Only a valid `t:RequestServerVersion` can be mandatory for this recipient
+(no actor or the SOAP `next` actor). Optional and other-actor extensions
+may be ignored. Reject misqualified controls, malformed actors and
+`mustUnderstand` values outside the literal `0` and `1`.
+
+[GetStreamingEvents](src/ews_streaming_notify.rs) accepts 1–100 distinct
+subscription IDs in 16 KiB and a 1–30 minute timeout capped by lease expiry.
+`enqueue_batch` stages the whole page with strictly increasing watermarks.
+Invalid input preserves the queue. Overflow replaces it with one missed-event
+notification through the latest accepted watermark. Recheck the original
+connection and deadline [after asynchronous authorization](../http-adapters/DOX.md#ews-streaming-delivery).
+
 ## ActiveSync mail, Search and Ping
 
 [`DeviceState::sync_commands`](src/eas_sync.rs) validates live targets and Add
@@ -24,11 +46,11 @@ receipts. The [enrolled Sync adapter](../http-adapters/DOX.md#activesync-folder-
 uses `ApplicationData::validate` for Changes against authorized tombstones
 before returning per-item status 8. Keep tombstones out of the live ID set.
 
-[ComposeMail](src/eas_meeting_response.rs) validates the complete OPAQUE
-message for SendMail, SmartReply and SmartForward. The MIME limit is 16 MiB
-within the WBXML transport limit. Allow 32 KiB of CRLF headers, 998 bytes
-per line, a single address block before Subject and no folding. Validate
-individual values before serialization.
+[ComposeMail](src/eas_meeting_response.rs) checks single-line logical headers
+with at most one Subject after any address fields. The MIME limit is 16 MiB
+within the WBXML transport limit. Allow 32 KiB of CRLF headers including the
+blank line and 998 bytes per line. [SendMail adapters](../http-adapters/DOX.md#activesync-mail-ping-and-search-1561)
+validate physical folds before unfolding. Validate each value before serialization.
 
 The [smart mail adapter](../http-adapters/src/eas_smart_reply_adapter.rs)
 loads the exact authorized tenant, user, mailbox, folder and item snapshot.
@@ -42,19 +64,30 @@ in part headers. Allowed transfer encodings are `7bit` (ASCII body only),
 the outer boundary token anywhere in the assembled text or a stored part,
 ignoring ASCII case. Missing parts, unsupported entities, boundary collisions
 and overflow fail the send. The 1 MiB body budget includes multipart framing
-and up to 100 parts. SmartReply quotes text only. Explicit ReplaceMime
-still requires the owned source and a complete client message with matching
-From. The client profile accepts single-part UTF-8 plain text.
+and up to 100 parts. SmartReply omits the quote for known empty text.
+A partial forward needs text or parts. Unknown text fails both partial
+commands. Explicit ReplaceMime still requires the owned source and a
+complete client message with matching From. The client profile accepts
+single-part UTF-8 plain text.
 
 [Search](src/eas_search.rs) accepts one store. Directory-only callers use
 `decode` with a current GAL grant. The [device guard](../domains/devices/src/eas_search_query_cap_guard.rs)
 passes the authenticated tenant and mailbox to `decode_scoped` and requires
 matching local GAL policy and grant. DocumentLibrary has a separate
 `decode_document` path and requires live LinkId authorization before lookup.
-Bind literal terms and both ownership
-predicates in the lookup. Supply stored row scope for rechecking before
-counting and paging. Requests allow 8192 bytes, 1024 resolved query bytes,
+Bind literal terms and both ownership predicates in the lookup.
+Mailbox CollectionId is an opaque Sync ID, so
+punctuation rejected in FreeText remains literal there. Charge repeated string
+table references each time. Recheck row scope before counting and paging.
+Requests allow 8192 bytes, 1024 resolved query bytes,
 32 whitespace-separated terms, 64 nodes, depth 8 and inclusive Range 0–99.
+
+[Body preferences](src/eas_activesync_air_filter.rs) retain `AllOrNone`
+independently of `TruncationSize`. Check each selected rendition against
+both its cap and the transfer budget. An oversized complete rendition sends
+zero bytes with truncation indicated. If a body fits a fresh page but
+exceeds the remaining space, defer it intact. Cut ordinary text prefixes
+at a UTF-8 boundary.
 
 [EasHandler::ping](../http-adapters/src/eas_handler.rs) calls
 [DeviceState::ping](src/eas_sync.rs) before dispatching a Direct Push wait.
@@ -77,6 +110,15 @@ both `ASUrl` and `EwsUrl`. If neither EWS nor OAB is published, omit the
 EXCH and EXPR blocks. MAPI/HTTP has its own independent block. The complete
 escaped document must fit in 16 KiB.
 
+## MAPI Execute
+
+[`RopChain`](src/mapi_rop_bounds.rs) binds the original RgbIn and MaxRopOut
+to the final RgbOut. Match one ordered response per non-Release ROP and
+the exact handle-table width. Release emits no record. A failed producer
+or ghosted folder supplies no local handle. Only the [retained path](../http-adapters/DOX.md#mapi-store-ics-and-directory-admission-1555-1557-1558)
+can prove an incoming logon's children from the full session tables,
+including objects absent from RgbIn.
+
 ## MAPI ICS checkpoints
 
 [SyncState](src/mapi_ics_sync_state.rs) (#1557) accepts an ICS2 checkpoint
@@ -93,6 +135,7 @@ Each OST batch may contain only one operation per message
 (replica GUID and counter). A repeated ID raises `DuplicateMessageId` and
 leaves the checkpoint unchanged. The [adapter](../http-adapters/DOX.md#mapi-ics-admission)
 returns 409 for this conflict and withholds the successor.
+
 ## ActiveSync remote wipe
 
 The [session engine](src/eas_session_engine.rs) accepts administrative wipes
