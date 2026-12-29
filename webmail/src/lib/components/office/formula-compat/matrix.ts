@@ -27,17 +27,22 @@ function isCount(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isReport(value: unknown): value is FamilyReport {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-	const keys = Object.keys(value);
-	if (keys.length !== 5 || !['id', 'status', 'total', 'passed', 'failed'].every(k => keys.includes(k))) {
-		return false;
-	}
-	for (const key of keys) {
+function readReport(value: unknown): FamilyReport | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const report: Record<string, unknown> = {};
+	for (const key of Object.getOwnPropertyNames(value)) {
+		if (!(key in value)) return null;
 		const field = Object.getOwnPropertyDescriptor(value, key);
-		if (!field || !('value' in field)) return false;
+		if (!field) return null;
+		if (!field.enumerable) continue;
+		if (!['id', 'status', 'total', 'passed', 'failed'].includes(key) || !('value' in field)) return null;
+		report[key] = field.value;
 	}
-	const { id, status, total, passed, failed } = value as Record<string, unknown>;
+	return Object.keys(report).length === 5 && isReport(report) ? report : null;
+}
+
+function isReport(value: Record<string, unknown>): value is FamilyReport {
+	const { id, status, total, passed, failed } = value;
 	if (!familyIds.some(key => key === id) || !isCount(total) || !isCount(passed) ||
 		!isCount(failed) || passed + failed > total) return false;
 
@@ -54,14 +59,21 @@ function isReport(value: unknown): value is FamilyReport {
 
 /** An absent family has unknown counts. A malformed report invalidates the entire snapshot. */
 export function parseMatrix(input: unknown) {
-	if (!Array.isArray(input) || input.length > familyIds.length) return null;
 	const reports = new SvelteMap<FamilyId, FamilyReport>();
-	for (let index = 0; index < input.length; index++) {
-		const slot = Object.getOwnPropertyDescriptor(input, index);
-		if (!slot || !('value' in slot)) return null;
-		const item: unknown = input[index];
-		if (!isReport(item) || reports.has(item.id)) return null;
-		reports.set(item.id, item);
+	try {
+		if (!Array.isArray(input)) return null;
+		const length: unknown = Object.getOwnPropertyDescriptor(input, 'length')?.value;
+		if (!isCount(length) || length > familyIds.length) return null;
+		for (let index = 0; index < length; index++) {
+			if (!(index in input)) return null;
+			const slot = Object.getOwnPropertyDescriptor(input, index);
+			if (!slot || !('value' in slot)) return null;
+			const item = readReport(slot.value);
+			if (!item || reports.has(item.id)) return null;
+			reports.set(item.id, item);
+		}
+	} catch {
+		return null;
 	}
 
 	const byStatus: Record<Status, number> = { verified: 0, partial: 0, unsupported: 0, unverified: 0 };

@@ -46,6 +46,32 @@ describe('OfficeDeckBridge', () => {
 		expect(bridge.audienceFrame).toStrictEqual({ pageIndex: 1, pageCount: 2, lines: ['Closing', 'Questions'] });
 	});
 
+	it('projects the same slide that passed the visibility check', () => {
+		const bridge = start();
+		const deck = [slides[1]];
+		let reads = 0;
+		Object.defineProperty(deck, 0, {
+			get: () => reads++ === 0 ? slides[1] : slides[0]
+		});
+		expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(true);
+		expect(bridge.audienceFrame?.lines).toEqual(['public']);
+		expect(reads).toBe(1);
+	});
+
+	it('cannot restore a frame or presenter controls after revocation during a slide read', () => {
+		const bridge = start();
+		const deck = [{
+			id: 1,
+			get lines() {
+				bridge.revoke();
+				return ['withdrawn'];
+			}
+		}];
+		expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.reconnect()).toBeNull();
+	});
+
 	it('detaches and freezes audience content', () => {
 		const bridge = start();
 		const lines = ['shown'];

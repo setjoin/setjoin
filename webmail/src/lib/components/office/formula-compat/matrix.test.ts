@@ -77,6 +77,39 @@ describe('formula qualification', () => {
 		expect(cube.status).toBe('unsupported');
 	});
 
+	it('reads array slots and report fields from data descriptors without invoking proxy getters', () => {
+		const reads: PropertyKey[] = [];
+		const cube = new Proxy(unsupported, {
+			get(target, key) {
+				reads.push(key);
+				return Reflect.get(target, key);
+			}
+		});
+		const reports = new Proxy([cube], {
+			get(target, key) {
+				reads.push(key);
+				return key === '0' ? verified : Reflect.get(target, key);
+			}
+		});
+		expect(matrix(reports)).toEqual(matrix([unsupported]));
+		expect(matrix([cube])).toEqual(matrix([unsupported]));
+		expect(reads).toEqual([]);
+	});
+
+	it('detaches validated reports before inspecting later slots and rejects unreadable snapshots', () => {
+		const cube = { ...unsupported };
+		const reports = new Proxy([cube, verified], {
+			getOwnPropertyDescriptor(target, key) {
+				if (key === '1') cube.status = 'verified';
+				return Reflect.getOwnPropertyDescriptor(target, key);
+			}
+		});
+		expect(matrix(reports)).toEqual(matrix([unsupported, verified]));
+		const revoked = Proxy.revocable([verified], {});
+		revoked.revoke();
+		expect(parseMatrix(revoked.proxy)).toBeNull();
+	});
+
 	it('rejects inconsistent qualifications and unsupported claims of calculated parity', () => {
 		for (const report of [
 			{ ...verified, total: 0, passed: 0 },

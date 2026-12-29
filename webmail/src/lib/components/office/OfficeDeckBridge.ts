@@ -111,22 +111,25 @@ export class OfficeDeckBridge {
 		if (!positive(presenterParticipantId) ||
 			(this.#presenter !== null && presenterParticipantId !== this.#presenter)) return false;
 		this.#presenter = presenterParticipantId;
-		if (cp.status !== 'ACTIVE' || !positive(cp.myParticipantId) || !Array.isArray(slides) ||
+		const { myParticipantId, amPresenter } = cp;
+		if (cp.status !== 'ACTIVE' || !positive(myParticipantId) || !Array.isArray(slides) ||
 			!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex > MAX_PAGE_INDEX) return false;
 
 		const indices: number[] = [];
+		let lines: readonly string[] | null = null;
 		for (const [index, slide] of slides.entries()) {
 			if (!slide || typeof slide !== 'object') return false;
-			if (slide.hidden === true) continue;
-			if (slide.hidden !== undefined && slide.hidden !== false) return false;
+			const hidden = slide.hidden;
+			if (hidden === true) continue;
+			if (hidden !== undefined && hidden !== false) return false;
+			if (indices.length === pageIndex) lines = publicLines(slide);
 			indices.push(index);
 			if (indices.length > MAX_PAGE_INDEX + 1) return false;
 		}
-		if (pageIndex >= indices.length) return false;
-		const lines = publicLines(slides[indices[pageIndex]]);
-		if (!lines) return false;
+		if (!lines || connection !== this.#connection || checkpointSeq !== this.#sequence ||
+			presenterGeneration !== this.#generation) return false;
 		this.#frame = Object.freeze({ pageIndex, pageCount: indices.length, lines });
-		if (cp.amPresenter === true && cp.myParticipantId === presenterParticipantId) {
+		if (amPresenter === true && myParticipantId === presenterParticipantId) {
 			this.#epoch = Object.freeze({ presentationId: this.presentationId, presenterGeneration });
 			this.#indices = indices;
 		}

@@ -168,6 +168,22 @@ describe('GridPivotPanel', () => {
 		expect(status()).toHaveTextContent('Settings applied.');
 	});
 
+	it.each(['SUM', 'MAX'] as const)('clears a failed %s submission only when the host publishes it', async aggregation => {
+		const { onApply, rerender } = setup();
+		if (aggregation !== config.aggregation) {
+			await fireEvent.change(select('Summarize by'), { target: { value: aggregation } });
+		}
+		onApply.mockRejectedValueOnce(new Error('Apply failed'));
+		await fireEvent.click(action());
+		expect(status()).toHaveTextContent('Please try again.');
+		await rerender({ workbook: { ...workbook } });
+		expect(status()).toHaveTextContent('Please try again.');
+		await rerender({ config: { ...config, aggregation } });
+		expect(status()).toHaveTextContent('Ready to apply');
+		expect(action()).toBeEnabled();
+		expect(onApply).toHaveBeenCalledExactlyOnceWith({ ...config, aggregation });
+	});
+
 	it('keeps one apply in flight while workbook refreshes revalidate the same draft', async () => {
 		const { onApply, rerender } = setup();
 		const pending = Promise.withResolvers<void>();

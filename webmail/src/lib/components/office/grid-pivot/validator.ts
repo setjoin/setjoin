@@ -168,7 +168,7 @@ export function validateGridPivot(workbook: PivotWorkbook, draft: GridPivotConfi
 	const used = new SvelteSet<string>();
 	for (const key of ['row', 'column', 'filter', 'value'] as const) {
 		const field = draft[key];
-		if (!field && (key === 'column' || key === 'filter')) continue;
+		if (field === '' && (key === 'column' || key === 'filter')) continue;
 		if (!fields.includes(field)) return fail(key, 'missingField');
 		if (used.has(field)) return fail(key, 'duplicateField');
 		used.add(field);
@@ -184,6 +184,7 @@ export function validateGridPivot(workbook: PivotWorkbook, draft: GridPivotConfi
 	const points = vectorLength(values);
 	if (!points || points > 32_768) return fail('chartValues', 'vector');
 	const roots: Root[] = [{ field: 'source', range: source }, { field: 'chartValues', range: values }];
+	if (typeof draft.chartCategories !== 'string') return fail('chartCategories', 'broken');
 	if (draft.chartCategories.trim()) {
 		const categories = resolve(draft.chartCategories, workbook.sheets);
 		if (!categories) return fail('chartCategories', 'broken');
