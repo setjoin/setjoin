@@ -4,6 +4,7 @@ import { waitFor, fireEvent, cleanup, render, screen, within } from '@testing-li
 import { Toast, toasts, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { tick } from 'svelte';
+import { SvelteDate } from 'svelte/reactivity';
 import { authenticated, user } from '$lib/stores/auth';
 import { setLocale, switchLocale } from '$lib/i18n';
 
@@ -306,7 +307,7 @@ describe('Member quarantine decisions', () => {
 		for (const [language, tag] of [['en', 'en-US'], ['zh', 'zh-CN'], ['de', 'de-DE']] as const) {
 			await switchLocale(language);
 			await tick();
-			const expected = new Date(ITEM.quarantinedAt).toLocaleString(tag, {
+			const expected = new SvelteDate(ITEM.quarantinedAt).toLocaleString(tag, {
 				dateStyle: 'medium', timeStyle: 'short', hour12: false
 			}).replace(/\s+/g, ' ');
 			for (const target of [item, details]) {
@@ -467,6 +468,49 @@ describe('Member quarantine decisions', () => {
 		expect(action(row(/You won/), 'Release')).toBeEnabled();
 	});
 
+	it('keeps pending releases blocked while retrying a failed list refresh', async () => {
+		const api = server([ITEM, OTHER]);
+		await renderAsUser(QuarantinePage);
+		await screen.findByText('You won');
+		const retry = paused();
+		api.list.mockResolvedValueOnce(new Response(null, { status: 503 })).mockReturnValueOnce(retry.reply);
+		vi.useFakeTimers();
+		await fireEvent.click(action(row(/You won/), 'Release'));
+		await vi.advanceTimersByTimeAsync(1000);
+		await fireEvent.click(action(row(/Invoice notice/), 'Release'));
+		await vi.advanceTimersByTimeAsync(5000);
+		await fireEvent.click(action(screen.getByRole('alert'), /retry/i));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(api.list).toHaveBeenCalledTimes(3);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(api.write.mock.calls).toEqual([['/api/quarantine/7/release']]);
+		retry.finish(Response.json({ items: [OTHER] }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(action(row(/Invoice notice/), 'Release')).toBeEnabled();
+		expect(api.write).toHaveBeenCalledTimes(1);
+	});
+
+	it('blocks an open rejection while a release refresh removes its target', async () => {
+		const api = server([ITEM, OTHER]);
+		await renderAsUser(QuarantinePage);
+		await screen.findByText('You won');
+		const refresh = paused();
+		api.list.mockReturnValueOnce(refresh.reply);
+		vi.useFakeTimers();
+		await fireEvent.click(action(row(/You won/), 'Release'));
+		await fireEvent.click(action(row(/Invoice notice/), 'Reject'));
+		const confirm = action(screen.getByRole('dialog'), 'Reject message');
+		expect(confirm).toBeEnabled();
+		await vi.advanceTimersByTimeAsync(6000);
+		expect(api.list).toHaveBeenCalledTimes(2);
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		refresh.finish(Response.json({ items: [] }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(api.write.mock.calls).toEqual([['/api/quarantine/7/release']]);
+	});
+
 	it.each([
 		{ kind: 'opposite status', response: () => Response.json({ status: 'rejected' }) },
 		{ kind: 'empty 204', response: () => new Response(null, { status: 204 }) },
@@ -487,6 +531,52 @@ describe('Member quarantine decisions', () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(api.list).toHaveBeenCalledTimes(2);
 		expect(api.write).toHaveBeenCalledTimes(1);
+	});
+
+	it('rechecks the original window and keeps an uncertain decision until the message is found', async () => {
+		const firstPage = Array.from({ length: 50 }, (_, i) => ({ ...ITEM, id: 100 - i, subject: 'Notice ' + (i + 1) }));
+		const api = server([...firstPage, OTHER]);
+		api.write.mockResolvedValueOnce(new Response(null, { status: 503 }));
+		await renderAsUser(QuarantinePage);
+		await screen.findByText('Notice 1');
+		await fireEvent.click(action(document.body, 'Next page'));
+		await screen.findByText('Invoice notice');
+		await fireEvent.click(action(row(/Invoice notice/), 'Reject'));
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.click(action(dialog, 'Reject message'));
+		await within(dialog).findByRole('alert');
+		await fireEvent.click(action(dialog, 'Cancel'));
+		await fireEvent.click(action(document.body, 'Previous page'));
+		await screen.findByText('Notice 1');
+
+		api.list.mockResolvedValueOnce(Response.json({ items: [] }));
+		await fireEvent.click(action(receipt(), /check again/i));
+		await screen.findByText(/No more messages/i);
+		expect(api.list).toHaveBeenLastCalledWith(50, 50);
+		expect(receipt()).toHaveTextContent(/Unconfirmed.*Invoice notice/);
+		await fireEvent.click(action(receipt(), /check again/i));
+		const target = await screen.findByRole('row', { name: /Invoice notice/ });
+		expect(action(target, 'Reject')).toBeEnabled();
+		expect(screen.queryByRole('status', { name: 'Quarantine actions' })).toBeNull();
+		expect(api.write.mock.calls).toEqual([['/api/quarantine/9/reject']]);
+	});
+
+	it('does not clear an uncertain rejection for a different message under the same quarantine ID', async () => {
+		const api = server();
+		api.write.mockResolvedValueOnce(new Response(null, { status: 503 }));
+		await renderAsUser(QuarantinePage);
+		await screen.findByText('You won');
+		await fireEvent.click(action(row(/You won/), 'Reject'));
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.click(action(dialog, 'Reject message'));
+		await within(dialog).findByRole('alert');
+		api.list.mockResolvedValueOnce(Response.json({ items: [{ ...ITEM, messageId: OTHER.messageId, subject: OTHER.subject }] }));
+		await fireEvent.click(action(dialog, /check again/i));
+		const replacement = await screen.findByRole('row', { name: /Invoice notice/ });
+		expect(receipt()).toHaveTextContent(/Unconfirmed.*You won/);
+		expect(action(replacement, 'Release')).toBeDisabled();
+		expect(action(replacement, 'Reject')).toBeDisabled();
+		expect(api.write.mock.calls).toEqual([['/api/quarantine/7/reject']]);
 	});
 
 	it.each(['logout', 'unmount'])('retires timers and action handles on %s', async (exit) => {

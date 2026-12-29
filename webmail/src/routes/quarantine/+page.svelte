@@ -33,7 +33,7 @@
 	type Result = 'submitting' | 'released' | 'rejected' | 'releaseRefused' | 'rejectRefused' | 'unconfirmed' | 'canceled';
 
 	const pending = new SvelteMap<number, Pending>();
-	const receipts = new SvelteMap<number, { item: QuarantineItem; result: Result }>();
+	const receipts = new SvelteMap<number, { item: QuarantineItem; result: Result; offset: number }>();
 	const actor = $derived($authenticated && $user?.hasMailbox && $user.accountType !== 'guest'
 		? JSON.stringify([authIdentity($user), $user.email, $impersonating]) : '');
 	const mailbox = $derived($jmapSession && !$jmapSession.isGuest && $jmapSession.username === $user?.email &&
@@ -128,7 +128,11 @@
 		else establish();
 	}
 
-	async function loadItems(start = offset, recheck?: number) {
+	function listed(item: QuarantineItem) {
+		return items.some((row) => row.id === item.id && row.messageId === item.messageId);
+	}
+
+	async function loadItems(start = offset, recheck?: QuarantineItem) {
 		const scope = owner;
 		if (!scope || !current(scope) || start < 0 || start > LAST_QUARANTINE_OFFSET) return;
 		read?.abort();
@@ -136,7 +140,6 @@
 		read = controller;
 		const stillCurrent = () => !controller.signal.aborted && current(scope);
 		loading = true;
-		failure = null;
 		offset = start;
 		try {
 			const data = await typedFetch<unknown>(`/api/quarantine?limit=${QUARANTINE_WINDOW}&offset=${start}`, {
@@ -144,13 +147,16 @@
 			});
 			if (!stillCurrent()) return;
 			items = quarantineItems(data);
-			if (recheck !== undefined) receipts.delete(recheck);
+			failure = null;
+			if (recheck && listed(recheck) && receipts.get(recheck.id)?.result === 'unconfirmed') {
+				receipts.delete(recheck.id);
+			}
 			if (preview && !items.some((row) => preview && sameMessage(row, preview))) closePreview();
 			if (rejecting && !saving && !items.some((row) => rejecting && sameMessage(row, rejecting))) closeReject();
 			for (const job of pending.values()) {
 				if (items.some((row) => sameMessage(row, job.item))) continue;
 				stop(job);
-				receipts.set(job.item.id, { item: job.item, result: 'canceled' });
+				receipts.set(job.item.id, { item: job.item, result: 'canceled', offset });
 			}
 		} catch {
 			if (stillCurrent()) failure = 'list';
@@ -221,7 +227,7 @@
 		stop(job);
 		if (!current(job.owner)) return;
 		if (!eligible(item)) {
-			receipts.set(item.id, { item, result: 'canceled' });
+			receipts.set(item.id, { item, result: 'canceled', offset });
 			return;
 		}
 		void submit(item, 'release');
@@ -236,9 +242,10 @@
 	async function submit(item: QuarantineItem, command: Decision) {
 		const scope = owner;
 		const reject = command === 'reject';
-		if (!scope || !eligible(item) || (reject && rejecting !== item)) return;
+		if (!scope || !eligible(item) || (reject && (loading || rejecting !== item))) return;
 		const stillCurrent = () => current(scope);
-		receipts.set(item.id, { item, result: 'submitting' });
+		const decisionOffset = offset;
+		receipts.set(item.id, { item, result: 'submitting', offset: decisionOffset });
 		if (reject) rejectFailure = null;
 		let result: Result;
 		try {
@@ -248,7 +255,7 @@
 			result = decisionFailure(error) === 'refused' ? (reject ? 'rejectRefused' : 'releaseRefused') : 'unconfirmed';
 		}
 		if (!stillCurrent()) return;
-		receipts.set(item.id, { item, result });
+		receipts.set(item.id, { item, result, offset: decisionOffset });
 		if (reject && (result === 'rejectRefused' || result === 'unconfirmed')) rejectFailure = result;
 		if (result === 'released' || result === 'rejected') {
 			if (reject) closeReject();
@@ -272,7 +279,9 @@
 					<bdi>{entry.item.subject || t('quarantine.noSubject')}</bdi>
 					<span>#{entry.item.id}</span>
 					{#if entry.result === 'unconfirmed'}
-						<Button variant="secondary" disabled={loading} onclick={() => loadItems(offset, entry.item.id)}>
+						{@const targetOffset = !failure && listed(entry.item) ? offset : entry.offset}
+						<Button variant="secondary" disabled={loading || (holding && targetOffset !== offset)}
+							onclick={() => loadItems(targetOffset, entry.item)}>
 							{t('quarantine.check')}
 						</Button>
 					{/if}
@@ -281,7 +290,7 @@
 		</section>
 	{/if}
 
-	{#if failure}
+	{#if failure && !loading}
 		<div class="notice" role="alert">
 			<p>{t(failure === 'verify' ? 'quarantine.verifyFailed' : 'quarantine.loadFailed')}</p>
 			{#if actor}
@@ -375,9 +384,9 @@
 		{#snippet footer()}
 			<Button variant="secondary" disabled={saving} onclick={closeReject}>{t('common.cancel')}</Button>
 			{#if rejectFailure === 'unconfirmed'}
-				<Button onclick={() => { closeReject(); void loadItems(offset, item.id); }}>{t('quarantine.check')}</Button>
+				<Button onclick={() => { closeReject(); void loadItems(offset, item); }}>{t('quarantine.check')}</Button>
 			{:else}
-				<Button variant="danger" disabled={saving || !eligible(item)} onclick={() => submit(item, 'reject')}>
+				<Button variant="danger" disabled={saving || loading || !eligible(item)} onclick={() => submit(item, 'reject')}>
 					{t('quarantine.rejectTitle')}
 				</Button>
 			{/if}
