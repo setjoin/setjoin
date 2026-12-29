@@ -22,13 +22,13 @@
 	const labels = $derived(copy[$locale]);
 	const check = $derived(enabled === true ? validateThreeWayMatch(match, activeCompanyId) : null);
 	const details = $derived(check?.rows.length && match?.revoked === false ? match : null);
-	let requested = $state(false);
+	let requestStatus = $state<'requested' | 'unconfirmed' | null>(null);
 
 	$effect.pre(() => {
 		// Each enabled snapshot, company and release callback owns its own request state.
 		void check;
 		void onRequestRelease;
-		requested = false;
+		requestStatus = null;
 	});
 
 	const columns = $derived(Object.entries(labels.columns).map(([key, label]) => ({ key, label })));
@@ -57,9 +57,17 @@
 
 	function requestRelease(): void {
 		const billId = details?.vendorBill.id;
-		if (!check?.canRelease || !billId || requested || typeof onRequestRelease !== 'function') return;
-		requested = true;
-		onRequestRelease(billId);
+		const assessment = check;
+		const send = onRequestRelease;
+		if (!assessment?.canRelease || !billId || requestStatus || typeof send !== 'function') return;
+		// A throw can happen after the host accepted the intent. Never replay it here.
+		requestStatus = 'unconfirmed';
+		try {
+			send(billId);
+		} catch {
+			return;
+		}
+		if (check === assessment && onRequestRelease === send) requestStatus = 'requested';
 	}
 </script>
 
@@ -112,11 +120,11 @@
 				{/if}
 
 				<footer>
-					<p role="status" aria-live="polite" aria-atomic="true" class:blocked={!check.canRelease}>
-						{requested ? labels.requested : labels.status[check.result]}
+					<p role="status" aria-live="polite" aria-atomic="true" class:blocked={!check.canRelease || requestStatus === 'unconfirmed'}>
+						{requestStatus ? labels[requestStatus] : labels.status[check.result]}
 					</p>
 					{#if check.result !== 'unavailable' && typeof onRequestRelease === 'function'}
-						<Button disabled={!check.canRelease || requested} onclick={requestRelease}>
+						<Button disabled={!check.canRelease || requestStatus !== null} onclick={requestRelease}>
 							{labels.request}
 						</Button>
 					{/if}

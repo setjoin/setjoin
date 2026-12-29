@@ -125,6 +125,37 @@ describe('ThreeWayMatch', () => {
 		expect(onRequestRelease).toHaveBeenCalledTimes(2);
 	});
 
+	it('keeps a throwing release callback unconfirmed and prevents replay until reassessment', async () => {
+		const onRequestRelease = vi.fn();
+		const { rerender } = render(ThreeWayMatch, {
+			props: { ...active, match: documents(), onRequestRelease }
+		});
+		const request = screen.getByRole('button');
+		const status = screen.getByRole('status');
+		onRequestRelease.mockImplementationOnce(() => {
+			request.click();
+			throw new Error('Host handoff failed');
+		});
+		await fireEvent.click(request);
+		expect(status).toHaveTextContent(/^Payment release request unconfirmed\. Check the bill status before trying again\.$/);
+		expect(request).toBeDisabled();
+		setLocale('de');
+		await tick();
+		expect(status).toHaveTextContent('Antrag auf Zahlungsfreigabe unbestätigt');
+		expect(request).toBeDisabled();
+		await fireEvent.click(request);
+		expect(onRequestRelease.mock.calls).toEqual([['B-37']]);
+
+		setLocale('en');
+		await rerender({ match: { revoked: true } });
+		expectTombstone();
+		await rerender({ match: documents() });
+		expect(screen.getByRole('button')).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('Payment release requested');
+		expect(onRequestRelease.mock.calls).toEqual([['B-37'], ['B-37']]);
+	});
+
 	it('resets the request on bill replacement and feature reactivation', async () => {
 		const onRequestRelease = vi.fn();
 		const { rerender } = render(ThreeWayMatch, {
@@ -209,6 +240,32 @@ describe('ThreeWayMatch', () => {
 		expect(screen.queryByRole('table')).not.toBeInTheDocument();
 		expect(screen.queryByText('PO-104')).not.toBeInTheDocument();
 		expect(request).toBeDisabled();
+	});
+
+	it.each([
+		['JPY', '9,007,199,254,740,991'],
+		['KWD', '9,007,199,254,740.991']
+	])('shows exact %s prices and withdraws eligibility if the currency becomes unspecified', async (currency, price) => {
+		const match = documents();
+		for (const document of [match.purchaseOrder, match.vendorBill]) {
+			document.currency = currency;
+			document.lines[0].unitPriceMinor = Number.MAX_SAFE_INTEGER;
+		}
+		const onRequestRelease = vi.fn();
+		const { rerender } = render(ThreeWayMatch, { props: { ...active, match, onRequestRelease } });
+		expect(screen.getAllByText(`${currency} ${price}`)).toHaveLength(2);
+		const request = screen.getByRole('button');
+		expect(request).toBeEnabled();
+
+		const unspecified = documents();
+		unspecified.purchaseOrder.currency = 'XXX';
+		unspecified.vendorBill.currency = 'XXX';
+		await rerender({ match: unspecified });
+		expect(screen.getByRole('status')).toHaveTextContent('Payment blocked');
+		expect(screen.queryByRole('table')).not.toBeInTheDocument();
+		expect(request).toBeDisabled();
+		await fireEvent.click(request);
+		expect(onRequestRelease).not.toHaveBeenCalled();
 	});
 
 	it('switches language, date, price and tolerance in place without resetting the request', async () => {

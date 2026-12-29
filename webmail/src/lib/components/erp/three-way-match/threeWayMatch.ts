@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+
 /** One consolidated quantity per PO line, in the same base unit on all documents. */
 type Line = Readonly<{ lineId: string; quantity: number }>;
 type PricedLine = Line & Readonly<{ unitPriceMinor: number }>;
@@ -53,7 +55,7 @@ function identifier(value: string): boolean {
 
 function calendarDate(value: string): boolean {
 	if (typeof value !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false;
-	const date = new Date(value + 'T00:00:00Z');
+	const date = new SvelteDate(value + 'T00:00:00Z');
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
@@ -61,9 +63,9 @@ function positive(value: number): boolean {
 	return Number.isSafeInteger(value) && value > 0;
 }
 
-function indexLines<T extends Line>(lines: readonly T[]): Map<string, T> | null {
+function indexLines<T extends Line>(lines: readonly T[]): SvelteMap<string, T> | null {
 	if (!Array.isArray(lines) || !lines.length) return null;
-	const index = new Map<string, T>();
+	const index = new SvelteMap<string, T>();
 	for (const line of lines) {
 		if (!line || !identifier(line.lineId) || index.has(line.lineId) || !positive(line.quantity)) {
 			return null;
@@ -90,6 +92,8 @@ export function validateThreeWayMatch(
 	if (!order || !receipt || !bill ||
 		![order.id, receipt.id, bill.id, order.vendorId].every(identifier) ||
 		typeof order.currency !== 'string' || !/^[A-Z]{3}$/.test(order.currency) ||
+		// ISO 4217 reserves these for no currency and testing, respectively.
+		order.currency === 'XXX' || order.currency === 'XTS' ||
 		!calendarDate(bill.issuedOn)) return blocked('invalid');
 
 	if (receipt.orderId !== order.id || bill.orderId !== order.id ||
