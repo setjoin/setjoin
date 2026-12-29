@@ -315,6 +315,12 @@ impl State {
                     && c.expires_utc > 0
                     && c.batch == self.batch(Some(c.batch.through))? =>
             {
+                let claimed_utc = c.expires_utc - i64::from(p.lease_secs);
+                if !(1..=self.updated_utc).contains(&claimed_utc)
+                    || (c.generation == self.revision && claimed_utc != self.updated_utc)
+                {
+                    return Err(Error::InvalidCheckpoint);
+                }
                 if c.batch.through < progress.head {
                     deadline(self.updated_utc, p.lease_secs)?;
                 }

@@ -213,6 +213,44 @@ fn crash_expiry_reclaims_original_short_page_and_fences_old_worker() {
 }
 
 #[test]
+fn resume_rejects_impossible_cutover_lease_deadlines() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = start(&mut db, 1);
+    let claim = f.claim(&mut db, 100)?;
+    let reject = |f: &Fence, expires_utc| {
+        let mut state = f.state;
+        state.pending = Pending::Leased(Claim {
+            expires_utc,
+            ..claim
+        });
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let version = Version {
+            sha256: hash(&bytes),
+            ..f.version()
+        };
+        let mut invalid = Journal {
+            row: Some((version, bytes)),
+            ..Journal::default()
+        };
+        assert!(matches!(
+            Fence::resume(&mut invalid, SCOPE),
+            Err(Error::InvalidCheckpoint)
+        ));
+    };
+    reject(&f, 109);
+    reject(&f, 111);
+
+    f.write(&mut db, 7, Side::Source, entry(2), 105)?;
+    reject(&f, 10);
+    reject(&f, 116);
+    reject(&f, i64::MAX);
+    let mut resumed = Fence::resume(&mut db, SCOPE)?;
+    assert_eq!(resumed.schedule(109)?, Schedule::WaitUntil(110));
+    assert_eq!(resumed.claim(&mut db, 110)?.batch, claim.batch);
+    Ok(())
+}
+
+#[test]
 fn clock_rollback_cannot_revive_an_expired_cutover_claim() -> Result<(), Error> {
     let mut db = Journal::default();
     let mut f = start(&mut db, 1);
