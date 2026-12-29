@@ -33,14 +33,15 @@
 	const busy = $derived(status === 'busy');
 	let pending = $state.raw<AddressMapReview | null>(null);
 
-	function makeReceipt(status: Status) {
-		return { vCardText, mimeType, address, status };
+	function makeReceipt(status: Status, postalAddress?: string) {
+		return { vCardText, mimeType, address: postalAddress, status };
 	}
 
 	// A map policy refresh can rebuild the review without changing the export selection.
 	$effect.pre(() => {
 		if (!receipt) return;
-		if (receipt.vCardText !== vCardText || receipt.mimeType !== mimeType || receipt.address !== address) {
+		if (receipt.vCardText !== vCardText || receipt.mimeType !== mimeType ||
+			(receipt.address !== undefined && receipt.address !== address)) {
 			receipt = null;
 		}
 	});
@@ -49,7 +50,7 @@
 		if (busy || card.kind !== 'ready') return;
 		const value = action === 'copyAddress' ? address : card.wire;
 		if (!value) return;
-		const request = makeReceipt('busy');
+		const request = makeReceipt('busy', action === 'copyAddress' ? value : undefined);
 		receipt = request;
 		try {
 			if (action === 'copyAddress') await navigator.clipboard.writeText(value);
@@ -69,9 +70,9 @@
 		try {
 			const link = navigator.onLine && review.decide('open', mapContext);
 			if (link) window.open(link.href, '_blank', 'noopener,noreferrer');
-			receipt = link ? null : makeReceipt('failed');
+			receipt = link ? null : makeReceipt('failed', review.copyText);
 		} catch {
-			receipt = makeReceipt('failed');
+			receipt = makeReceipt('failed', review.copyText);
 		}
 	}
 </script>

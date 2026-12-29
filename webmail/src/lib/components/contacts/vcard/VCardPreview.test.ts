@@ -98,6 +98,10 @@ describe('VCardPreview', () => {
 		expect(button('Copy vCard')).toBeDisabled();
 		await rerender({ mapContext });
 		expect(button('View map')).toBeDisabled();
+		await rerender({ location: { address: 'Another street' } });
+		expect(button('Copy vCard')).toBeDisabled();
+		await fireEvent.click(button('Copy vCard'));
+		expect(onCopy).toHaveBeenCalledTimes(1);
 		expect(button('Download vCard')).toBeDisabled();
 		await fireEvent.click(button('Download vCard'));
 		expect(onDownload).not.toHaveBeenCalled();
@@ -112,6 +116,23 @@ describe('VCardPreview', () => {
 		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Please try again.'));
 		expect(screen.queryByText(/sensitive details/)).toBeNull();
 		expect(button('Download vCard')).toBeEnabled();
+	});
+
+	it('ignores a pending address copy after the postal selection changes', async () => {
+		let finish!: () => void;
+		const request = new Promise<void>((resolve) => { finish = resolve; });
+		const writeText = vi.fn<(text: string) => Promise<void>>().mockReturnValueOnce(request);
+		vi.stubGlobal('navigator', { clipboard: { writeText }, onLine: true });
+		const { rerender } = show();
+		await fireEvent.click(button('Copy address'));
+		expect(writeText).toHaveBeenCalledExactlyOnceWith(location.address);
+		expect(button('Copy address')).toBeDisabled();
+		await rerender({ location: { address: 'Another street' } });
+		expect(button('Copy address')).toBeEnabled();
+		finish();
+		await request;
+		await tick();
+		expect(screen.getByRole('status').textContent).toBe('');
 	});
 
 	it('offers local copy only by default and uses formal localized guidance', async () => {
