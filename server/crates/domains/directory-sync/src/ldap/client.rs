@@ -525,7 +525,7 @@ pub(crate) fn validate_scalar(entry: &SearchEntry, name: &str) -> Result<(), Cli
     let mut counts = text
         .chain(binary)
         .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    if counts.next().is_some_and(|(_, count)| count > 1) || counts.next().is_some() {
+    if counts.next().is_some_and(|(_, count)| count != 1) || counts.next().is_some() {
         return Err(ClientError::Search(format!(
             "ambiguous LDAP attribute {name}"
         )));
@@ -637,6 +637,9 @@ mod tests {
                 vec!["20260101000000Z", "20260102000000Z"],
             ),
             ("nsAccountLock", vec!["FALSE", "TRUE"]),
+            ("nsAccountLock", vec![]),
+            ("pwdAccountLockedTime", vec![]),
+            ("userAccountControl", vec![]),
             ("ENTRYuuid", vec!["b"]),
         ] {
             let values = values.into_iter().map(String::from).collect();

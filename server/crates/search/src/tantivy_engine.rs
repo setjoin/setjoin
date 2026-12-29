@@ -422,6 +422,12 @@ impl TantivySearchEngine {
             .map_err(|e| SearchError::CorruptIndex(format!("read CURRENT: {e}")))?;
         let manifest: EpochManifest = serde_json::from_slice(&raw)
             .map_err(|e| SearchError::CorruptIndex(format!("parse CURRENT JSON: {e}")))?;
+        self.check_manifest_progress(&manifest)?;
+        if !manifest.clean_shutdown {
+            return Err(SearchError::Unavailable(
+                "read-only search requires a committed manifest".to_owned(),
+            ));
+        }
         if manifest.schema_hash != schema_hash() {
             return Err(SearchError::CorruptIndex(format!(
                 "schema_hash mismatch: manifest={} expected={}",
@@ -442,68 +448,38 @@ impl TantivySearchEngine {
         Ok(manifest)
     }
 
-    /// Reload `CURRENT` from disk if another process (such as online `mailctl search rebuild`)
-    /// atomically published a strictly newer epoch (`disk_epoch > loaded_epoch`).
-    ///
-    /// Returns `Ok(true)` if a newer epoch was loaded into `ArcSwap`, or `Ok(false)` if
-    /// the in-memory epoch is already up-to-date. Old readers keep using their `Arc<LoadedEpoch>`
-    /// safely until dropped.
+    fn check_manifest_progress(&self, disk: &EpochManifest) -> Result<(), SearchError> {
+        if self.current_manifest().is_some_and(|loaded| {
+            (disk.epoch, disk.purge_count) < (loaded.epoch, loaded.purge_count)
+        }) {
+            return Err(SearchError::CorruptIndex(
+                "search epoch or purge count regressed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reload a newer epoch or a purge published within the current epoch.
     pub fn reload_if_disk_epoch_advanced(&self) -> Result<bool, SearchError> {
-        let Some(disk) = self.state.read_disk_manifest() else {
+        let snapshot = self.state.loaded.load_full();
+        let loaded = snapshot.as_ref().as_ref();
+        let Some(disk) = self.state.read_disk_manifest_checked()? else {
+            if loaded.is_some() {
+                return Err(SearchError::Unavailable(
+                    "search manifest CURRENT missing".to_owned(),
+                ));
+            }
             return Ok(false);
         };
-        let loaded_epoch = self
-            .state
-            .loaded
-            .load()
-            .as_ref()
-            .as_ref()
-            .map_or(0, |e| e.manifest.epoch);
-        if disk.epoch <= loaded_epoch {
+        if loaded.is_some_and(|old| old.manifest.rebuild_fence() == disk.rebuild_fence()) {
             return Ok(false);
         }
-        let _guard = self
-            .state
-            .write_mutex
-            .lock()
-            .map_err(|_| SearchError::Internal("write mutex poisoned".to_owned()))?;
-        let current_loaded_epoch = self
-            .state
-            .loaded
-            .load()
-            .as_ref()
-            .as_ref()
-            .map_or(0, |e| e.manifest.epoch);
-        let Some(fresh_disk) = self.state.read_disk_manifest() else {
-            return Ok(false);
-        };
-        if fresh_disk.epoch <= current_loaded_epoch {
-            return Ok(false);
-        }
-        if fresh_disk.schema_hash != schema_hash() {
-            return Err(SearchError::CorruptIndex(format!(
-                "schema_hash mismatch on reload: manifest={} expected={}",
-                fresh_disk.schema_hash,
-                schema_hash()
-            )));
-        }
-        let epoch_dir = self.state.epoch_dir_path(fresh_disk.epoch);
-        let reloaded = open_loaded_epoch_with_mode(
-            &epoch_dir,
-            fresh_disk,
-            self.state.config.zh_dict_path.clone(),
-            Arc::clone(&self.state.active_epochs),
-            self.state.read_only,
-        )?;
-        let next_dir = reloaded.epoch_dir.clone();
-        let old_slot = self.state.loaded.swap(Arc::new(Some(reloaded)));
-        if let Some(old) = old_slot.as_ref().as_ref() {
-            if !self.state.read_only && old.epoch_dir != next_dir {
+        let current = self.try_load_current()?;
+        if let Some(old) = loaded {
+            if !self.state.read_only && old.manifest.epoch < current.epoch {
                 old.mark_for_cleanup();
             }
         }
-        drop(old_slot);
-        self.state.clear_degraded();
         Ok(true)
     }
 
@@ -557,6 +533,7 @@ impl TantivySearchEngine {
         let mut manifest = manifest.ok_or_else(|| {
             SearchError::Unavailable("search manifest CURRENT missing".to_owned())
         })?;
+        self.check_manifest_progress(&manifest)?;
         if manifest.schema_hash != schema_hash() {
             return Err(SearchError::CorruptIndex(format!(
                 "schema_hash mismatch: manifest={} expected={}",
@@ -696,7 +673,9 @@ impl TantivySearchEngine {
     /// Load the current atomic `(reader, generation)` snapshot for paired freshness + search,
     /// seamlessly picking up any strictly newer epoch published on disk by online rebuild.
     pub(crate) fn load_snapshot(&self) -> Arc<Option<LoadedEpoch>> {
-        let _ = self.reload_if_disk_epoch_advanced();
+        if self.reload_if_disk_epoch_advanced().is_err() {
+            return Arc::new(None);
+        }
         self.state.loaded.load_full()
     }
 
@@ -1254,6 +1233,11 @@ impl SharedState {
                 on_disk: disk.epoch,
             });
         }
+        if disk.schema_hash != loaded.schema_hash || disk.purge_count < loaded.purge_count {
+            return Err(SearchError::CorruptIndex(
+                "search manifest regressed or changed schema".to_owned(),
+            ));
+        }
         let next_gen = next_counter(loaded.generation.max(disk.generation))?;
         Ok((disk, next_gen))
     }
@@ -1270,6 +1254,7 @@ impl SharedState {
     fn upsert_batch_sync(
         &self,
         docs: &[IndexDocument],
+        fence: (u64, &str, u64),
         lease_lost: Option<&AtomicBool>,
     ) -> Result<usize, SearchError> {
         validate_batch_bounds(docs)?;
@@ -1283,6 +1268,11 @@ impl SharedState {
 
         if self.loaded.load().as_ref().is_none() {
             self.require_missing_manifest()?;
+            if fence != (1, schema_hash().as_str(), 0) {
+                return Err(SearchError::Unavailable(
+                    "upsert fence does not match an empty index".to_owned(),
+                ));
+            }
             self.rebuild_epoch_locked(&[], 0, None)?;
         }
         let snapshot = self.loaded.load_full();
@@ -1290,6 +1280,11 @@ impl SharedState {
             return Err(SearchError::Unavailable("no active epoch".to_owned()));
         };
         let (mut dirty_manifest, next_gen) = self.prepare_generation(&epoch.manifest)?;
+        if fence != dirty_manifest.rebuild_fence() {
+            return Err(SearchError::Unavailable(
+                "search epoch or purge changed before upsert".to_owned(),
+            ));
+        }
         let mut writer =
             create_bounded_writer(&epoch.index, self.config.effective_writer_heap_bytes())?;
         for doc in docs {
@@ -2126,6 +2121,28 @@ impl SearchIndexer for TantivySearchEngine {
         docs: &'a [IndexDocument],
         lease_lost: Option<Arc<AtomicBool>>,
     ) -> BoxFuture<'a, Result<usize, SearchError>> {
+        self.upsert_batch_fenced(docs, lease_lost, self.upsert_fence())
+    }
+
+    fn upsert_fence(&self) -> Option<(u64, String, u64)> {
+        Some(match self.current_manifest() {
+            Some(m) => (m.epoch, m.schema_hash, m.purge_count),
+            // The first upsert initializes an absent index at epoch 1 under rebuild.lock.
+            None => (1, schema_hash(), 0),
+        })
+    }
+
+    fn upsert_batch_fenced<'a>(
+        &'a self,
+        docs: &'a [IndexDocument],
+        lease_lost: Option<Arc<AtomicBool>>,
+        fence: Option<(u64, String, u64)>,
+    ) -> BoxFuture<'a, Result<usize, SearchError>> {
+        let Some((epoch, hash, purges)) = fence else {
+            return Box::pin(async {
+                Err(SearchError::Unavailable("missing upsert fence".to_owned()))
+            });
+        };
         if let Err(err) = validate_batch_bounds(docs) {
             return Box::pin(async move { Err(err) });
         }
@@ -2133,7 +2150,7 @@ impl SearchIndexer for TantivySearchEngine {
         let owned_docs = docs.to_vec();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                state.upsert_batch_sync(&owned_docs, lease_lost.as_deref())
+                state.upsert_batch_sync(&owned_docs, (epoch, &hash, purges), lease_lost.as_deref())
             })
             .await
             .map_err(|e| SearchError::Internal(format!("indexer upsert join error: {e}")))?

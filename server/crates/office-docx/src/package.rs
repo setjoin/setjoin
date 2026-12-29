@@ -138,6 +138,7 @@ pub(crate) fn validate_entry_name(name: &str) -> Result<(), OpenError> {
         || name.contains('\0')
         || name.contains('\\')
         || name.starts_with('/')
+        || matches!(name.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..])
         || name
             .split('/')
             .any(|component| component == ".." || component == ".")

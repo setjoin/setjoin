@@ -451,21 +451,6 @@ fn parse_u32_attr(value: &str, context: &str) -> Result<u32, MailMergeError> {
     })
 }
 
-fn validate_entry_name(name: &str) -> Result<(), MailMergeError> {
-    if name.is_empty()
-        || name.len() > 512
-        || name.contains('\0')
-        || name.contains('\\')
-        || name.starts_with('/')
-        || name
-            .split('/')
-            .any(|component| component == ".." || component == ".")
-    {
-        return Err(MailMergeError::UnsafeEntryName(name.to_string()));
-    }
-    Ok(())
-}
-
 fn inspect_zip<'a>(
     bytes: &'a [u8],
     limits: &TableLimits,
@@ -511,7 +496,8 @@ fn inspect_zip<'a>(
                 )));
             }
         };
-        validate_entry_name(&name)?;
+        crate::package::validate_entry_name(&name)
+            .map_err(|_| MailMergeError::UnsafeEntryName(name.clone()))?;
         if file.encrypted() {
             return Err(MailMergeError::EncryptedEntry(name));
         }

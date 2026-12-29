@@ -175,6 +175,34 @@ fn crc_mismatch_is_rejected_before_any_edit() {
 }
 
 #[test]
+fn imported_table_collections_require_consistent_counts() -> setjoin_spreadsheet::Result<()> {
+    let mut book = Workbook::new();
+    book.add_table(0, "Sales", a1("A1"), a1("B3"), 1, 0, true)?;
+    let base = book.to_bytes()?;
+    let table = "xl/tables/table1.xml";
+    for (part, tag, count) in [
+        (table, "tableColumns", 2),
+        ("xl/worksheets/sheet1.xml", "tableParts", 1),
+    ] {
+        let open = format!(r#"<{tag} count="{count}">"#);
+        for invalid in ["0", "3", "bad"] {
+            let changed = replace_part_text(&base, part, |xml| {
+                xml.replace(&open, &format!(r#"<{tag} count="{invalid}">"#))
+            });
+            assert_invalid(&changed, tag);
+        }
+        let bare = format!("<{tag}>");
+        let omitted = replace_part_text(&base, part, |xml| xml.replace(&open, &bare));
+        assert_eq!(Workbook::from_bytes(&omitted)?.tables(), book.tables());
+    }
+    let duplicate = replace_part_text(&base, table, |xml| {
+        xml.replace("<tableColumns ", "<tableColumns/><tableColumns ")
+    });
+    assert_invalid(&duplicate, "empty first tableColumns");
+    Ok(())
+}
+
+#[test]
 fn imported_table_formulas_must_be_unique_and_valid() -> setjoin_spreadsheet::Result<()> {
     use setjoin_spreadsheet::TotalsRowFunction;
 
@@ -191,6 +219,19 @@ fn imported_table_formulas_must_be_unique_and_valid() -> setjoin_spreadsheet::Re
             xml.replace(&open, &format!("{open}42</{tag}>{open}"))
         });
         assert_invalid(&duplicate, tag);
+        let with_array = |flag: &str| {
+            replace_part_text(&base, part, |xml| {
+                xml.replace(&open, &format!(r#"<{tag} array="{flag}">"#))
+            })
+        };
+        for flag in ["0", "false"] {
+            let reopened = Workbook::from_bytes(&with_array(flag))?;
+            assert_eq!(reopened.tables(), book.tables());
+        }
+        for flag in ["1", "true"] {
+            assert_unsupported(&with_array(flag), tag);
+        }
+        assert_invalid(&with_array("2"), tag);
         for replacement in [
             format!("{open}Missing!A1+"),
             format!("{open}'[Book.xlsx]Data'!A1+"),

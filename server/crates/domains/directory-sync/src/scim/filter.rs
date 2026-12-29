@@ -19,11 +19,13 @@ pub fn parse(filter: &str) -> Result<Node, ()> {
     // SplitN(filter, " ", 3)
     let mut parts = filter.splitn(3, ' ');
     let attr = parts.next().unwrap_or("");
-    let Some(op) = parts.next() else {
-        return Err(());
-    };
+    let attr = COLUMNS
+        .iter()
+        .find(|(name, _, _)| name.eq_ignore_ascii_case(attr))
+        .map_or(attr, |&(name, _, _)| name);
+    let op = parts.next().ok_or(())?.to_ascii_lowercase();
     let rest = parts.next();
-    match op {
+    match op.as_str() {
         "eq" | "co" | "sw" => {
             let value = trim_space(rest.ok_or(())?);
             let value = if value.starts_with('"') {
@@ -38,13 +40,13 @@ pub fn parse(filter: &str) -> Result<Node, ()> {
             }
             Ok(Node {
                 attribute: attr.into(),
-                operator: op.into(),
+                operator: op,
                 value,
             })
         }
         "pr" if rest.is_none() => Ok(Node {
             attribute: attr.into(),
-            operator: op.into(),
+            operator: op,
             value: String::new(),
         }),
         _ => Err(()),
@@ -58,21 +60,26 @@ pub enum Kind {
     Int,
 }
 
+const COLUMNS: &[(&str, &str, Kind)] = &[
+    ("userName", "u.username", Kind::Text),
+    ("externalId", "l.external_subject", Kind::Text),
+    ("displayName", "u.display_name", Kind::Text),
+    ("name.givenName", "u.first_name", Kind::Text),
+    ("name.familyName", "u.last_name", Kind::Text),
+    ("emails", "u.email", Kind::Text),
+    ("emails.value", "u.email", Kind::Text),
+    ("title", "u.job_title", Kind::Text),
+    ("phoneNumbers.value", "u.phone", Kind::Text),
+    ("active", "u.enabled", Kind::Bool),
+    ("id", "u.id", Kind::Int),
+];
+
 /// Strict allowlist; unknown attributes are rejected (RFC 7644 invalidFilter).
 pub fn column(attr: &str) -> Option<(&'static str, Kind)> {
-    Some(match attr {
-        "userName" => ("u.username", Kind::Text),
-        "externalId" => ("l.external_subject", Kind::Text),
-        "displayName" => ("u.display_name", Kind::Text),
-        "name.givenName" => ("u.first_name", Kind::Text),
-        "name.familyName" => ("u.last_name", Kind::Text),
-        "emails" | "emails.value" => ("u.email", Kind::Text),
-        "title" => ("u.job_title", Kind::Text),
-        "phoneNumbers.value" => ("u.phone", Kind::Text),
-        "active" => ("u.enabled", Kind::Bool),
-        "id" => ("u.id", Kind::Int),
-        _ => return None,
-    })
+    COLUMNS
+        .iter()
+        .find(|(name, _, _)| *name == attr)
+        .map(|&(_, column, kind)| (column, kind))
 }
 
 pub enum Where {
@@ -119,4 +126,29 @@ pub fn to_sql(node: &Node) -> Result<Where, ()> {
         "pr" => Where::Clause(format!("{col} IS NOT NULL"), None),
         _ => return Err(()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scim::resolve_filter;
+
+    #[test]
+    fn filter_names_and_operators_ignore_ascii_case_but_values_do_not() {
+        for (input, attribute, operator, value) in [
+            (r#"EXTERNALid Eq "AbC""#, "externalId", "eq", "AbC"),
+            (r#"NAME.GIVENNAME Sw "Ada""#, "name.givenName", "sw", "Ada%"),
+            ("UsErNaMe CO Bob", "userName", "co", "%Bob%"),
+            ("ACTIVE PR", "active", "pr", ""),
+        ] {
+            let node = parse(input).unwrap();
+            let params = resolve_filter(&node).unwrap();
+            assert_eq!(params.attribute, attribute);
+            assert_eq!(params.operator, operator);
+            assert_eq!(params.value, value);
+            assert!(matches!(to_sql(&node), Ok(Where::Clause(_, _))));
+        }
+        assert!(resolve_filter(&parse("ACTIVE Co t").unwrap()).is_err());
+        assert!(resolve_filter(&parse("userName.extra PR").unwrap()).is_err());
+    }
 }

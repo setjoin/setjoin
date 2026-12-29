@@ -206,6 +206,34 @@ async fn create_requires_one_complete_mailbox_and_decodes_escapes() {
 }
 
 #[tokio::test]
+async fn hierarchy_requires_quotes_around_mailbox_names_with_spaces() {
+    exercise("imap-mailbox-atom", None, async |_, client| {
+        client.send("c CREATE \"Inbox extra\"\r\n").await;
+        client.expect("create", "c OK CREATE completed").await;
+        client.send("q STATUS \"Inbox extra\" (MESSAGES)\r\n").await;
+        client
+            .expect("quoted name", "* STATUS \"Inbox extra\" (MESSAGES 0)")
+            .await;
+        client.expect("status", "q OK STATUS completed").await;
+        for name in ["Inbox extra", "Inbox\t", "A*", "A%", "A{1}", "A()"] {
+            client.send(format!("t STATUS {name} (MESSAGES)\r\n")).await;
+            client.expect(name, "t BAD Invalid mailbox name").await;
+        }
+        for verb in ["SELECT", "EXAMINE"] {
+            select_inbox(client).await;
+            client.send(format!("x {verb} Inbox extra\r\n")).await;
+            client.expect("deselect", peer::CLOSED).await;
+            client.expect(verb, "x NO No such mailbox").await;
+            client.send("f FETCH 1 FLAGS\r\n").await;
+            client
+                .expect("unselected", "f NO No mailbox selected")
+                .await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn delete_clears_the_selected_alias_only_after_a_valid_mutation() {
     exercise("imap-delete-alias", None, async |_, client| {
         client.send("s SELECT Work\r\n").await;
@@ -976,19 +1004,33 @@ async fn hierarchy_list_delimiter_reloads_settings_and_rejects_invalid_values() 
             .await
             .unwrap();
         let update = "UPDATE user_imap_settings SET folder_separator=$1 WHERE user_id=9345011";
-        for (separator, root) in [
+        for (separator, responses) in [
             ("::", None),
             ("\r", None),
-            ("\"", Some(r#"* LIST (\Noselect) "\"" """#)),
-            ("", Some(DEFAULT_ROOT)),
+            (
+                "\"",
+                Some((
+                    r#"* LIST (\Noselect) "\"" """#,
+                    r#"* NAMESPACE (("" "\"")) NIL NIL"#,
+                )),
+            ),
+            (
+                "",
+                Some((DEFAULT_ROOT, r#"* NAMESPACE (("" "/")) NIL NIL"#)),
+            ),
         ] {
             assert_eq!(owner.execute(update, &[&separator]).await.unwrap(), 1);
-            client.send("r LIST \"\"   \"\"\r\n").await;
-            if let Some(root) = root {
+            client.send("r LIST \"\"   \"\"\r\nn NAMESPACE\r\n").await;
+            if let Some((root, namespace)) = responses {
                 client.expect("updated delimiter", root).await;
                 client.expect("only the root", "r OK LIST completed").await;
+                client.expect("same delimiter", namespace).await;
+                client.expect("namespace", "n OK NAMESPACE completed").await;
             } else {
                 client.expect("no partial LIST", "r NO Server error").await;
+                client.expect("no namespace", "n NO Server error").await;
+                client.send("l LIST \"\" \"*\"\r\n").await;
+                client.expect("no folders", "l NO Server error").await;
             }
         }
     })

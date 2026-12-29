@@ -897,6 +897,16 @@ fn auto_filter_children(
     Ok((!inner.is_empty()).then_some(inner))
 }
 
+pub(crate) fn validate_table_count(node: Node<'_, '_>, actual: usize, part: &str) -> Result<()> {
+    if attr_value(node, "count").is_some_and(|count| count.trim().parse::<usize>() != Ok(actual)) {
+        return Err(Error::Invalid(format!(
+            "{part}: <{}> count does not match {actual} entries",
+            node.tag_name().name()
+        )));
+    }
+    Ok(())
+}
+
 /// Parse one `xl/tables/tableN.xml` part strictly.
 pub(crate) fn parse_table_xml(
     xml: &str,
@@ -1017,6 +1027,19 @@ pub(crate) fn parse_table_xml(
                                 inner.tag_name().name()
                             )));
                         }
+                        match attr_value(inner, "array").map(str::trim) {
+                            None | Some("0" | "false") => {}
+                            Some("1" | "true") => {
+                                return Err(Error::Unsupported(format!(
+                                    "{part}: array table formulas are not supported"
+                                )));
+                            }
+                            Some(_) => {
+                                return Err(Error::Invalid(format!(
+                                    "{part}: invalid table formula array flag"
+                                )));
+                            }
+                        }
                         *slot = Some(leaf_text(inner, part)?);
                     }
                     columns.push(TableColumn {
@@ -1028,6 +1051,10 @@ pub(crate) fn parse_table_xml(
                         calculated_column_formula,
                     });
                 }
+                if columns.is_empty() {
+                    return Err(Error::Invalid(format!("{part}: empty <tableColumns>")));
+                }
+                validate_table_count(child, columns.len(), part)?;
             }
             "tableStyleInfo" => {
                 if table_style_info_xml.is_some() {

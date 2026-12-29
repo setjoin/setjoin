@@ -390,8 +390,11 @@ pub(crate) fn mailbox_name(raw: &str) -> Option<String> {
         let (name, tail) = quoted_name(raw)?;
         return tail.is_empty().then_some(name);
     }
-    (!raw.contains(['"', '\\']) && !raw.chars().any(char::is_control))
-        .then(|| canonical_mailbox(raw))
+    let reserved = [' ', '(', ')', '{', '%', '*', '"', '\\'];
+    if raw.contains(reserved) || raw.chars().any(char::is_control) {
+        return None;
+    }
+    Some(canonical_mailbox(raw))
 }
 
 pub(crate) fn escape(s: &str) -> String {

@@ -464,10 +464,7 @@ impl Session {
                 }
                 "SELECT" | "EXAMINE" => self.select(tag, &cmd, args).await,
                 "LSUB" => self.reply(tag, "OK LSUB completed"),
-                "NAMESPACE" => {
-                    self.reply("*", "NAMESPACE ((\"\" \"/\")) NIL NIL");
-                    self.reply(tag, "OK NAMESPACE completed");
-                }
+                "NAMESPACE" => self.namespace(tag).await,
                 "SUBSCRIBE" | "UNSUBSCRIBE" => self.reply(tag, &format!("OK {cmd} completed")),
                 "ID" => self.reply(tag, "OK ID completed"),
                 "ENABLE" => self.enable(tag, args),
