@@ -414,9 +414,11 @@ describe('Inbox reply sources and folder commands', () => {
 		expect(sessions()).toHaveLength(0);
 		deferred.resolve([full]);
 		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
-			to: 'desk@test.com, next@test.com', replyTo: row.id, subject: 'Re: Test Email', sensitivity: 'private',
+			to: 'desk@test.com, next@test.com', replyTo: row.id, replyAccountId: '1', subject: 'Re: Test Email', sensitivity: 'private',
 		}));
 		expect(sessions()[0].opts).not.toHaveProperty('cc');
+		expect(sessions()[0].opts).not.toHaveProperty('accountId');
+		expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ replyTo: row.id, replyAccountId: '1', accountId: null });
 		expect(document.querySelector('.sj-reading-body__sender')).toHaveTextContent('Sender');
 		expect(harness.emailSetRequests).toHaveLength(0);
 	});
@@ -568,6 +570,7 @@ describe('Inbox reply sources and folder commands', () => {
 		const [session] = sessions();
 		expect(session.opts).toMatchObject({ to, cc, replyTo: row.id });
 		expect(session.opts.accountId).toBe(shared ? 'shared' : undefined);
+		expect(session.opts.replyAccountId).toBe(shared ? undefined : '1');
 		expect(session.opts).not.toHaveProperty('bcc');
 
 		// Reopening from the same projection must not consume the promoted recipient.
@@ -609,7 +612,7 @@ describe('Inbox reply sources and folder commands', () => {
 		await screen.findByText(row.subject);
 		await fireEvent.click(await screen.findByRole('button', { name: kind === 'no_reply_sent' ? 'Follow up' : 'Reply' }));
 		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
-			replyTo: 'nudged', subject: 'Re: Confirmed subject', omitReplyQuote: true,
+			replyTo: 'nudged', replyAccountId: '1', subject: 'Re: Confirmed subject', omitReplyQuote: true,
 			to: kind === 'no_reply_sent' ? counterpart : 'desk@test.com, next@test.com',
 		}));
 		expect(read.mock.calls[0][0]).toEqual(['nudged']);

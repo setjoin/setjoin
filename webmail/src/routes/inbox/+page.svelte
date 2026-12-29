@@ -914,6 +914,8 @@
 			...(all && { cc: cc.join(', ') }),
 			subject: 'Re: ' + (email.subject || ''),
 			replyTo: email.id,
+			// Only the projection that supplied the local Email ID knows its mailbox.
+			...(!inSharedContext && { replyAccountId: reply.accountId }),
 			...(body !== undefined && { body, expanded: true }),
 			...(voteResponse !== undefined && { voteResponse }),
 		}, email);

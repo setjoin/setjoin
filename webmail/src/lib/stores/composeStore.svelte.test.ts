@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { Mailbox } from '$lib/types/jmap';
 import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerError, type EditorHandle } from './composeStore.svelte';
 import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet, mailboxGet } from '$lib/jmap/client';
-import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
+import { emailSet, emailSubmissionSet, mailWriteOnline } from '$lib/jmap/offline-client';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import { mailDraftLease, mailDraftOpen, mailDraftReplace } from '$lib/mail/mailDraft';
 import { contactGroups, expandGroup } from '$lib/stores/contactGroups';
@@ -42,6 +42,7 @@ vi.mock('$lib/mail/mailDraft', () => ({
 }));
 
 vi.mock('$lib/jmap/offline-client', () => ({
+	mailWriteOnline: vi.fn(() => true),
 	emailSet: vi.fn(),
 	emailSubmissionSet: vi.fn(),
 }));
@@ -1282,6 +1283,7 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 
 describe('ComposeStore.createAndSubmit orchestration', () => {
 	beforeEach(() => {
+		vi.mocked(mailWriteOnline).mockReset().mockReturnValue(true);
 		vi.mocked(loadSession).mockReset().mockResolvedValue({} as never);
 		vi.mocked(emailSet).mockReset();
 		vi.mocked(emailGet).mockReset();
@@ -1316,10 +1318,70 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		};
 	}
 
-	it.each(['changed', 'missing'] as const)('refuses a %s primary at Save and Send and retries only in the original mailbox', async reason => {
+	it('never stages or cleans up after a live discovery 503 even with the right cached primary', async () => {
+		const actual = await vi.importActual<typeof import('$lib/jmap/client')>('$lib/jmap/client');
+		const discovery = personalDiscovery('71');
+		const transport = vi.fn()
+			.mockResolvedValueOnce({ ok: true, status: 200, json: async () => discovery })
+			.mockResolvedValue({ ok: false, status: 503 });
 		const c = restoredReply();
-		vi.mocked(loadSession).mockResolvedValue(reason === 'changed' ? personalDiscovery('72') :
-			{ ...personalDiscovery('71'), primaryAccounts: {} });
+		vi.stubGlobal('fetch', transport);
+		actual.resetJmapAuthContext();
+		try {
+			expect(await actual.loadSession()).toEqual(discovery);
+			// A normal refresh on this same transport can still return the cache.
+			expect(await actual.loadSession()).toEqual(discovery);
+			vi.mocked(loadSession).mockImplementation(actual.loadSession);
+			await expect(c.saveDraft(null)).resolves.toBe('failed');
+			await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toThrow('Session load failed');
+			expect(transport).toHaveBeenCalledTimes(4);
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+			expect(c.editingDraftId).toBe('81');
+			expect(c.inReplyTo).toBe('52');
+			expect(c.bodyText).toBe('Keep this text');
+			expect(c.pendingDelivery).toBeNull();
+		} finally {
+			c.teardown();
+			actual.resetJmapAuthContext();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('allows only the pinned personal queue while offline and invalidates the write on reconnect', async () => {
+		const c = restoredReply();
+		vi.mocked(mailWriteOnline).mockReturnValue(false);
+		vi.mocked(emailSet).mockImplementationOnce(async (_create, _update, _destroy, account, options) => {
+			expect(account).toBeNull();
+			expect(options?.personalAccountId).toBe('71');
+			expect(options?.current?.()).toBe(true);
+			return { kind: 'queued', operation: 'create', offline: true };
+		});
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'draft' });
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		c.teardown();
+
+		const reconnected = restoredReply();
+		vi.mocked(emailSet).mockImplementationOnce(async (_create, _update, _destroy, _account, options) => {
+			vi.mocked(mailWriteOnline).mockReturnValue(true);
+			expect(options?.current?.()).toBe(false);
+			throw new MailWriteIssue('stale');
+		});
+		await expect(reconnected.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(reconnected.editingDraftId).toBe('81');
+		reconnected.teardown();
+	});
+
+	it.each(['changed', 'missing', 'nonpersonal'] as const)('refuses a %s primary at Save and Send and retries only in the original mailbox', async reason => {
+		const c = restoredReply();
+		const discovery = personalDiscovery(reason === 'changed' ? '72' : '71');
+		if (reason === 'missing') discovery.primaryAccounts = {};
+		if (reason === 'nonpersonal') discovery.accounts['71'].isPersonal = false;
+		vi.mocked(loadSession).mockResolvedValue(discovery);
 		await expect(c.saveDraft(null)).resolves.toBe('failed');
 		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
 		expect(emailSet).not.toHaveBeenCalled();

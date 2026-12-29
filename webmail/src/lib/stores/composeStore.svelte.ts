@@ -49,7 +49,7 @@ import { sanitizeOutboundHTML } from '$lib/sanitize';
 import { captureMailLogin, mailLoginSignal, personalPrimary } from '$lib/offline/personalSession';
 import { checkAccount, confirmedEdit, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
 import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
-import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
+import { emailSet, emailSubmissionSet, mailWriteOnline } from '$lib/jmap/offline-client';
 import { mailDraftLease, mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
 import { SentCopy, SentCopyUnavailable } from '$lib/mail/sentCopy.svelte';
 import { isUserTag } from './tagHelpers';
@@ -706,10 +706,10 @@ export class ComposeStore {
 				throw error;
 			}
 		};
-		const verifySession = (discovery: Awaited<ReturnType<typeof loadSession>>) => {
+		const verifySession = (discovery: Awaited<ReturnType<typeof loadSession>> | null, queueOnly = false) => {
 			requireCurrent(current);
 			if (replyAccountId !== null && (account !== null || !this.inReplyTo ||
-				primary !== replyAccountId || personalPrimary(discovery) !== replyAccountId)) {
+				primary !== replyAccountId || (!queueOnly && (!discovery || personalPrimary(discovery) !== replyAccountId)))) {
 				throw new MailWriteIssue('stale');
 			}
 		};
@@ -751,8 +751,11 @@ export class ComposeStore {
 			copy.invalid || (filing && scheduleMode !== 'now'))) {
 			throw new SentCopyUnavailable();
 		}
+		// Only the offline writer can confirm a personal lease. A reconnect
+		// retires this attempt before it can become an unchecked online send.
+		const queueOnly = this.replyAccountId !== null && !mailWriteOnline();
 		const { ticket, current, account: sender, draft, shared, replace, replyAccountId, verifySession } = this.#captureWrite(
-			() => !this.expandingGroup && allowed()
+			() => !this.expandingGroup && allowed() && (!queueOnly || !mailWriteOnline())
 		);
 		const account = copy?.accountId ?? sender;
 		const inline = delegation?.submitOnly;
@@ -763,7 +766,8 @@ export class ComposeStore {
 		};
 		let staged: string | null = null;
 		try {
-			verifySession(await loadSession());
+			if (queueOnly && options.onlineOnly) throw new MailWriteIssue('unavailable');
+			verifySession(queueOnly ? null : await loadSession(replyAccountId ? { fresh: true, stillCurrent: current } : undefined), queueOnly);
 			if (delegation && (!sender || sender !== account || !this.fromEmail)) throw new MailWriteIssue('stale');
 			if (!inline && !this.getDraftsId()) throw new Error('Drafts folder not found');
 			const msg = this.buildMsg(editor, userEmail);
@@ -1733,7 +1737,7 @@ export class ComposeStore {
 		this.draftSaved = false;
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		try {
-			verifySession(await loadSession());
+			verifySession(await loadSession(replyAccountId ? { fresh: true, stillCurrent: current } : undefined));
 			if (!this.getDraftsId()) throw new MailWriteIssue('unavailable');
 			const msg = this.buildMsg(editor, userEmail);
 			if (account && shared) {

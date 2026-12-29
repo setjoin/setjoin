@@ -5,7 +5,7 @@
 	import type { Editor } from '@tiptap/core';
 	import RichTextEditor from './RichTextEditor.svelte';
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
-	import { composeStore } from '$lib/stores/compose';
+	import { composeStore, recoveryDraftFor } from '$lib/stores/compose';
 	import { replyRecipients } from '$lib/stores/inboxModel';
 	import { captureMailLogin, mailLoginSignal, personalPrimary } from '$lib/offline/personalSession';
 	import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
@@ -100,6 +100,7 @@
 	const draftKey = (account: string | null, id: string) => JSON.stringify(['compose-draft', account, id]);
 	let editorKey = $derived(JSON.stringify(['compose-editor', session?.id]));
 	let initialDraftKey = $state<string | null>(null);
+	let recoveryDraft: ComposeLiveSnapshot['recoveryDraft'];
 	let draftKeys = $derived.by(() => {
 		const keys = initialDraftKey ? [initialDraftKey] : [];
 		for (const id of [compose.editingDraftId, compose.sharedDraftSession?.messageId, compose.pendingStageId]) {
@@ -126,7 +127,8 @@
 	let originalReceivedAt = $state('');
 	const directFiling = $derived(compose.sentCopy.custom || compose.sendTags.length > 0);
 	// Repeated 401s can occur before discovery. Keep the original scope until confirmed.
-	let pendingReply = $state.raw<{ id: string; account: string } | null>(null);
+	let pendingReply = $state.raw<{ id: string; account: string; quoteAt?: number } | null>(null);
+	let checkingReply = $state(false);
 	const writeBlocked = $derived(!!compose.provisionalDraftId || !!pendingReply || acquiringLease || handingOff ||
 		sending || compose.draftSaving || !!writeState || !!filing || pendingInline);
 	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
@@ -533,6 +535,8 @@
 				(!sharedId || sharedId === opts.replyAccountId)) {
 				pendingReply = { id: opts.replyTo, account: opts.replyAccountId };
 			}
+		} else if (!sharedId && !opts.draftId && opts.replyTo && isPositiveBigIntId(opts.replyAccountId)) {
+			pendingReply = { id: opts.replyTo, account: opts.replyAccountId };
 		} else {
 			compose.inReplyTo = opts.replyTo ?? '';
 			if (opts.restored && opts.replyTo && !sharedId) compose.replyAccountId = opts.replyAccountId ?? null;
@@ -568,7 +572,8 @@
 		// Recovery snapshots lack attachments and a lease revision. Save
 		// separately, keeping the original key for pending-write checks only.
 		compose.provisionalDraftId = opts.isRecoveredSnapshot ? null : opts.draftId ?? null;
-		initialDraftKey = opts.draftId ? draftKey(sharedId, opts.draftId) : null;
+		recoveryDraft = recoveryDraftFor(opts);
+		initialDraftKey = opts.draftId ? draftKey(recoveryDraft ? recoveryDraft.accountId : sharedId, opts.draftId) : null;
 		showMore = compose.encryptionMode !== 'standard';
 		compose.sendTags = [];
 		assistBusy = false;
@@ -599,6 +604,10 @@
 			});
 		}
 
+		// Record the revision before the first discovery wait, including an inline prefill.
+		if (pendingReply && !opts.isRecoveredSnapshot && !opts.omitReplyQuote) {
+			pendingReply = { ...pendingReply, quoteAt: revision };
+		}
 		loadUndoWindowPref();
 		personalSendersReady = loadPersonalSenders();
 		const discovery = loadMailboxes();
@@ -620,7 +629,7 @@
 		if (opts.isRecoveredSnapshot) {
 			showToast(t('compose.draftRestored'));
 		} else {
-			if (opts.replyTo && !opts.omitReplyQuote && !opts.draftId) {
+			if (!pendingReply && opts.replyTo && !opts.omitReplyQuote && !opts.draftId) {
 				void loadReplyContext(opts.replyTo);
 			}
 			if (opts.draftId) {
@@ -644,7 +653,7 @@
 			};
 		}
 		const parent = pendingReply?.id ?? compose.inReplyTo;
-		const replyAccountId = pendingReply?.account ?? compose.replyAccountId ?? compose.sharedAccountId ?? (compose.primaryId || undefined);
+		const replyAccountId = pendingReply?.account ?? compose.replyAccountId ?? compose.sharedAccountId ?? undefined;
 		return {
 			to: compose.to,
 			cc: compose.cc,
@@ -665,7 +674,8 @@
 			useVoting: compose.useVoting,
 			voteOptions: [...compose.voteOptions],
 			voteResponse: compose.voteResponse,
-			editingDraftId: compose.editingDraftId
+			editingDraftId: compose.editingDraftId,
+			recoveryDraft
 		};
 	}
 
@@ -1021,21 +1031,23 @@
 	async function loadMailboxes(foldersOnly = false) {
 		const account = compose.sharedAccountId;
 		const signal = compose.mailboxSignal;
-		const current = () => !closed && mountedLogin() && !signal.aborted && compose.sharedAccountId === account;
-		mailboxError = '';
+		const owner = session?.id;
+		const reply = pendingReply;
+		const current = () => !closed && mountedLogin() && !signal.aborted && session?.id === owner &&
+			compose.sharedAccountId === account;
+		if (!current() || (reply && (checkingReply || foldersOnly))) return;
+		if (reply) checkingReply = true;
+		else mailboxError = '';
 		try {
 			if (!foldersOnly) {
-				const discovery = await loadSession({ signal, fresh: !!pendingReply || senderSelection !== 'default' });
-				if (!current()) return;
-				compose.primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
-				if (pendingReply) {
-					const confirmed = account === null ? personalPrimary(discovery) === pendingReply.account :
-						account === pendingReply.account && discovery.accounts?.[account]?.isPersonal === false;
+				const discovery = await loadSession({ signal, fresh: !!reply || senderSelection !== 'default' });
+				if (!current() || reply !== pendingReply) return;
+				if (reply) {
+					const confirmed = account === null ? personalPrimary(discovery) === reply.account :
+						account === reply.account && discovery.accounts?.[account]?.isPersonal === false;
 					if (!confirmed) throw new MailWriteIssue('unavailable');
-					compose.inReplyTo = pendingReply.id;
-					if (account === null) compose.replyAccountId = pendingReply.account;
-					pendingReply = null;
 				}
+				compose.primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 				// Use the same discovery as the primary ID. A folder error
 				// must not suppress the session's authorized From choices.
 				const senders = loadSenders(discovery, current);
@@ -1044,17 +1056,28 @@
 					if (!current()) return;
 				}
 			}
-			const folders = await mailboxGet(undefined, account ?? (compose.primaryId || null), signal);
-			if (!current()) return;
+			const folders = await mailboxGet(undefined, reply ?
+				{ accountId: reply.account, errorPolicy: 'throw', stillCurrent: current } : account ?? (compose.primaryId || null), signal);
+			if (!current() || reply !== pendingReply) return;
 			compose.mailboxes = folders;
+			if (reply) {
+				if (account === null && !compose.getDraftsId()) throw new MailWriteIssue('unavailable');
+				compose.inReplyTo = reply.id;
+				if (account === null) compose.replyAccountId = reply.account;
+				pendingReply = null;
+				mailboxError = '';
+				if (reply.quoteAt === revision) void loadReplyContext(reply.id);
+			}
 			if (foldersOnly) return;
 			if (!compose.signature) {
 				compose.signature = '--\n' + (userEmail || '') + '\n';
 			}
 		} catch (e) {
-			if (!current()) return;
+			if (!current() || reply !== pendingReply) return;
 			console.error('Failed to load mailboxes', e);
 			mailboxError = t('compose.mailboxLoadError');
+		} finally {
+			if (reply) checkingReply = false;
 		}
 	}
 
@@ -1193,13 +1216,16 @@
 		const signal = compose.mailboxSignal;
 		const owner = session?.id;
 		const account = compose.sharedAccountId;
+		const primary = compose.replyAccountId;
 		const edit = revision;
 		const current = () => !signal.aborted && !closed && mountedLogin() && session?.id === owner &&
-			session?.opts.replyTo === replyToId && compose.sharedAccountId === account && revision === edit;
+			session?.opts.replyTo === replyToId && compose.sharedAccountId === account && revision === edit &&
+			compose.replyAccountId === primary && (!primary || compose.primaryId === primary);
 		try {
-			await loadSession({ signal });
+			if (!primary) await loadSession({ signal });
 			if (!current()) return;
-			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, signal, account);
+			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, signal,
+				primary ? { accountId: primary, errorPolicy: 'throw', stillCurrent: current } : account);
 			if (current() && email?.id === replyToId) {
 				if (isCiphertext(email)) {
 					compose.sensitivity = 'restricted';
@@ -1288,7 +1314,8 @@
 			if (compose.sharedAccountId || primary) {
 				await discovery;
 				if (signal.aborted || !mountedLogin()) return;
-				if (compose.attachments !== initialAttachments || compose.provisionalDraftId !== draftId) return;
+				if (compose.attachments !== initialAttachments || compose.provisionalDraftId !== draftId ||
+					!compose.canApplyHydration(hydration)) return;
 				if (primary && primary !== compose.primaryId) throw new MailWriteIssue('stale');
 				if (compose.sharedAccountId &&
 					(!email.receivedAt || !sharedAccount?.grants.includes('full_access') || sharedAccount.isReadOnly !== false)) {
@@ -1430,6 +1457,10 @@
 			}
 			const exact = current() && revision === edit && draftFingerprint() === snapshot;
 			if (outcome === 'saved') {
+				if (recoveryDraft && owner() && compose.editingDraftId) {
+					recoveryDraft = undefined;
+					initialDraftKey = null;
+				}
 				if (exact) {
 					confirmedRevision = edit;
 					recoveredUnacknowledged = false;
@@ -1718,6 +1749,7 @@
 		localSaveError = false;
 		const wasShared = compose.sharedAccountId !== null;
 		compose.resetOwnedState();
+		recoveryDraft = undefined;
 		pendingReply = null;
 		if (wasShared) {
 			// The accepted Sent copy still needs the original mailbox signal for retries.
@@ -2035,7 +2067,16 @@
 						</div>
 					{/if}
 				{/if}
-				{#if mailboxError}<div class="compose-banner compose-banner--error">{mailboxError}</div>{/if}
+				{#if mailboxError}
+					<div class="compose-banner compose-banner--error" role="alert">
+						<span>{mailboxError}</span>
+						{#if pendingReply}
+							<Button size="sm" variant="ghost" disabled={checkingReply} onclick={() => void loadMailboxes()}>
+								{t('common.retry')}
+							</Button>
+						{/if}
+					</div>
+				{/if}
 
 				<div class="cp-field">
 					<label class="cp-label" for={`${uid}-from`}>{t('compose.from_label')}</label>

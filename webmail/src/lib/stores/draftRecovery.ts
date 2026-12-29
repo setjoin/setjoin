@@ -29,6 +29,7 @@ export interface RecoveredDraft {
 	voteOptions?: string[];
 	voteResponse?: string;
 	draftId?: string;
+	recoveryDraftAccountId?: string | null;
 }
 
 export interface DraftRecoverySnapshot {
@@ -48,7 +49,6 @@ export interface DraftRecoveryAuthContext {
 	ownerIdentity: string | null;
 	impersonating: boolean;
 	isGuestSession: boolean;
-	primaryAccountId?: string | null;
 }
 
 let authContextProvider: (() => DraftRecoveryAuthContext) | null = null;
@@ -109,7 +109,7 @@ function keepReply(draft: RecoveredDraft, parent: unknown, account: unknown) {
 	draft.replyAccountId = account;
 }
 
-function toRecoveredDraft(live: ComposeLiveSnapshot, primary?: string | null): RecoveredDraft | null {
+function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
 	const cleanedBody = stripBlobUrlsFromHtml(live.body ?? '');
 	const hasRecipients = Boolean(live.to.trim() || live.cc.trim() || live.bcc.trim());
 	const hasSubject = Boolean(live.subject.trim());
@@ -142,7 +142,12 @@ function toRecoveredDraft(live: ComposeLiveSnapshot, primary?: string | null): R
 		if (live.voteResponse) draft.voteResponse = live.voteResponse;
 	}
 	if (live.editingDraftId) draft.draftId = live.editingDraftId;
-	keepReply(draft, live.replyTo, live.replyAccountId ?? live.accountId ?? primary);
+	else if (live.recoveryDraft) {
+		draft.draftId = live.recoveryDraft.id;
+		if (live.recoveryDraft.accountId !== live.accountId) draft.recoveryDraftAccountId = live.recoveryDraft.accountId;
+	}
+	// New discovery may name a different personal mailbox by the time the 401 arrives.
+	keepReply(draft, live.replyTo, live.replyAccountId ?? live.accountId);
 	return draft;
 }
 
@@ -193,7 +198,13 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 		if (opts.length > 0) draft.voteOptions = opts;
 	}
 	if (typeof item.voteResponse === 'string' && item.voteResponse) draft.voteResponse = item.voteResponse;
-	if (typeof item.draftId === 'string' && item.draftId) draft.draftId = item.draftId;
+	if (typeof item.draftId === 'string' && item.draftId) {
+		if (item.recoveryDraftAccountId === undefined) draft.draftId = item.draftId;
+		else if (item.recoveryDraftAccountId === null || isPositiveBigIntId(item.recoveryDraftAccountId)) {
+			draft.draftId = item.draftId;
+			draft.recoveryDraftAccountId = item.recoveryDraftAccountId;
+		}
+	}
 	if (item.accountId === draft.accountId) keepReply(draft, item.replyTo, item.replyAccountId);
 	return draft;
 }
@@ -263,7 +274,7 @@ export function captureDraftSnapshotBeforeRedirect(now = Date.now()): boolean {
 		const maxSessions = typeof MAX_COMPOSE_SESSIONS === 'number' && MAX_COMPOSE_SESSIONS > 0 ? MAX_COMPOSE_SESSIONS : 3;
 		const live = composeStore.collectLiveSnapshots();
 		const drafts = live
-			.map((entry) => toRecoveredDraft(entry, ctx.primaryAccountId))
+			.map(toRecoveredDraft)
 			.filter((d): d is RecoveredDraft => d !== null)
 			.slice(0, maxSessions);
 

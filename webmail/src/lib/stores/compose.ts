@@ -26,7 +26,7 @@ export interface ComposeOpts {
 	subject?: string;
 	body?: string;
 	replyTo?: string;
-	/** Original mailbox for a restored reply. A personal ID does not select a delegate. */
+	/** Verified source mailbox for this reply. A personal ID does not select a delegate. */
 	replyAccountId?: string;
 	/** Preserve the source restriction even if a fresh reply fetch lacks metadata. */
 	omitReplyQuote?: boolean;
@@ -42,6 +42,8 @@ export interface ComposeOpts {
 	voteOptions?: string[];
 	voteResponse?: string;
 	draftId?: string;
+	/** The original pending operation can belong to a different mailbox after a From change. */
+	recoveryDraftAccountId?: string | null;
 	/** True when the draft is being silently restored (undo-send / reopen),
 	 * not opened for intentional editing — drives the "restored" toast. */
 	restored?: boolean;
@@ -72,6 +74,16 @@ export interface ComposeLiveSnapshot {
 	voteOptions: string[];
 	voteResponse: string;
 	editingDraftId: string | null;
+	/** Only for checking pending writes. Never use this reference for replacement or deletion. */
+	recoveryDraft?: { id: string; accountId: string | null };
+}
+
+export function recoveryDraftFor(opts: ComposeOpts): ComposeLiveSnapshot['recoveryDraft'] {
+	if (!opts.isRecoveredSnapshot || !opts.draftId) return undefined;
+	return {
+		id: opts.draftId,
+		accountId: opts.recoveryDraftAccountId === undefined ? opts.accountId ?? null : opts.recoveryDraftAccountId,
+	};
 }
 
 // A mounted editor can suppress recovery while an accepted send awaits Undo.
@@ -130,7 +142,8 @@ function createComposeStore() {
 			useVoting: (opts.voteOptions?.length ?? 0) > 0,
 			voteOptions: opts.voteOptions ? [...opts.voteOptions] : [''],
 			voteResponse: opts.voteResponse ?? '',
-			editingDraftId: opts.draftId ?? null
+			editingDraftId: opts.isRecoveredSnapshot ? null : opts.draftId ?? null,
+			recoveryDraft: recoveryDraftFor(opts)
 		};
 	}
 

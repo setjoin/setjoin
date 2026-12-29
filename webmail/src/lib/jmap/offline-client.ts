@@ -54,6 +54,9 @@ function canSend(): boolean {
 	return isOnline() && !offline.workOffline;
 }
 
+// Pinned compose preflight and the actual writer must agree on the transport.
+export { canSend as mailWriteOnline };
+
 function loginGuard(options: WriteOptions, online: boolean) {
 	const login = captureMailLogin();
 	return () => login() && (!online || canSend()) && (options.current?.() ?? true);

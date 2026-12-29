@@ -40,8 +40,8 @@ describe('draftRecovery store', () => {
 	// #697 and #767. Both initial options and the live editor can be the
 	// source when a 401 arrives. Only the local ID names the parent.
 	it('round-trips separately scoped parents through capture, read and a second pre-mount 401', () => {
-		setAuthCtx({ primaryAccountId: '71' });
-		composeStore.open({ subject: 'Personal', replyTo: '9223372036854775807', replyToAddr: 'reply@example.test' });
+		composeStore.open({ subject: 'Personal', replyTo: '9223372036854775807',
+			replyAccountId: '71', replyToAddr: 'reply@example.test' });
 		composeStore.open({ subject: 'Team', accountId: '22', replyTo: '51' });
 		const now = 1_700_000_000_000;
 		expect(captureDraftSnapshotBeforeRedirect(now)).toBe(true);
@@ -52,12 +52,34 @@ describe('draftRecovery store', () => {
 		const stored = readValidDraftSnapshotForOwner('user:10', now)!;
 		expect(stored.drafts).toEqual(expected);
 		composeStore.reset();
-		setAuthCtx({ primaryAccountId: '82' });
 		for (const draft of stored.drafts) composeStore.open({ ...draft, isRecoveredSnapshot: true, restored: true });
 		expect(captureDraftSnapshotBeforeRedirect(now + 1)).toBe(true);
 		expect(readValidDraftSnapshotForOwner('user:10', now + 1)?.drafts).toEqual(expected);
 		expect(readValidDraftSnapshotForOwner('user:20', now + 1)).toBeNull();
 		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+	});
+
+	it('retains the recovery-only operation across pre-mount 401s and a From change', () => {
+		composeStore.open({ subject: 'Personal now', isRecoveredSnapshot: true,
+			draftId: '81', recoveryDraftAccountId: '22' });
+		composeStore.open({ subject: 'Team now', accountId: '22', isRecoveredSnapshot: true,
+			draftId: '82', recoveryDraftAccountId: null });
+		const live = composeStore.collectLiveSnapshots();
+		expect(live[0]).toMatchObject({ editingDraftId: null, recoveryDraft: { id: '81', accountId: '22' } });
+		expect(live[1]).toMatchObject({ editingDraftId: null, recoveryDraft: { id: '82', accountId: null } });
+		expect(captureDraftSnapshotBeforeRedirect(1000)).toBe(true);
+		expect(readValidDraftSnapshotForOwner('user:10', 1000)?.drafts).toEqual([
+			{ subject: 'Personal now', draftId: '81', recoveryDraftAccountId: '22' },
+			{ subject: 'Team now', accountId: '22', draftId: '82', recoveryDraftAccountId: null },
+		]);
+	});
+
+	it('keeps text when the stored original operation has an invalid mailbox', () => {
+		sessionStorage.setItem(DRAFT_RECOVERY_STORAGE_KEY, JSON.stringify({
+			version: 1, ownerIdentity: 'user:10', expiresAt: 2000,
+			drafts: [{ subject: 'Keep', draftId: '81', recoveryDraftAccountId: ' 22' }],
+		}));
+		expect(readValidDraftSnapshotForOwner('user:10', 1000)?.drafts).toEqual([{ subject: 'Keep' }]);
 	});
 
 	it('keeps the draft text when the personal mailbox is not known at capture', () => {
