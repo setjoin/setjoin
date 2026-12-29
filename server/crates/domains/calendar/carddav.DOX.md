@@ -19,6 +19,14 @@ returns an empty 500 response with the request ID. A missing or foreign
 contact still returns 404 on GET and is absent from multiget. PROPFIND
 and REPORT never return partial resources or tokens on read failure.
 
+PUT requires one complete UTF-8 vCard per address object (RFC 6352 §5.1).
+After unfolding, the first and last nonempty lines must be `BEGIN:VCARD`
+and `END:VCARD`. Either or both markers may carry independent v3 groups
+such as `a.BEGIN:VCARD` and `b.END:VCARD` (RFC 2426 §4).
+A marker folded into a NOTE stays text. Missing, nested or extra cards,
+stray fields outside the card and a missing UID return 400. A valid card
+whose UID differs from the path returns 409. Both failures precede the write.
+
 PUT and DELETE use one canonical `jmap_contact_set_*` call.
 The publication statement resolves the current owned book and
 mailbox. The reducer scopes the contact inside the write. A disappearing
@@ -93,6 +101,11 @@ token requires resync. CardDAV has no background worker.
 An uncertain COMMIT returns 503 with the request ID and no operation ID.
 Check the contact, owned book or GAL journal directly in commit-cut tests.
 Each per-item result still needs its own acknowledgment.
+
+The [gateway test](../../../bins/setjoind/tests/carddav.rs) compares GET and
+multiget by href for contacts with the same display name. Repeated PUTs of
+both cards together must leave each card and ETag unchanged, including
+when only the interior markers have groups.
 
 The [live CardDAV tests](../../../tests/conformance/carddav/README.md)
 exercise actual HTTP, both accounts, database fault controls, transport cuts,

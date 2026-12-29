@@ -510,8 +510,10 @@ caches that downstream `IFERROR` formulas could mask.
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
 the non-calendar 1900-02-29 and 61 = 1900-03-01; `ExcelDate::to_ymd` returns
 `None` for serial 60 and out-of-range values. `from_ymd` accepts 1900..=9999
-real dates; `from_ymd_hms` adds a time fraction. Time-only formats (for example
-`hh:mm`) stay numeric rather than being reported as dates. Format classification
+real dates. `from_ymd_hms` adds a time fraction. In either epoch,
+`to_ymd_hms` rounds to the nearest second and carries midnight into the next
+day. It returns `None` if either day lacks a valid Gregorian date.
+Time-only formats such as `hh:mm` stay numeric. Format classification
 ignores quoted/escaped literals and colour/condition/locale brackets; see
 `format.rs`. The reader preserves `workbookPr@date1904` and raw serials.
 Use `Workbook::serial_day` for a workbook-aware date. `set_date_1904` changes
@@ -556,8 +558,14 @@ or consuming volatile draws.
   Manual saves retain [compatible display caches](#formula-caches-and-recalculation-handoff)
   and request recalculation on edits, including changes to sheet order,
   sheet count or referenced formats.
-  Stale spill extents collapse to the anchor so an authored blocker survives
-  follower cleanup. On reopen every imported formula cache is unverified.
+  Row and column insertions move intact spill displays with their anchors.
+  Discard displays split by the insertion or pushed past the grid edge.
+  Followers can remain visible and stale after an anchor is replaced.
+  Validation and conditional formatting use fresh results even after the
+  last formula is removed. When saving stale extents, only explicit arrays
+  keep `t="array"` with an anchor-only `ref`. A formula entered over a
+  follower can keep its display through reopen and block the spill on
+  recalculation. On reopen every imported formula cache is unverified.
 - New workbooks and packages without explicit `calcMode` keep C02 batch
   editing. `calc_mode()` reports the OOXML default `Automatic`, while
   `calculates_on_edit()` is false until an automatic mode is selected.
@@ -881,8 +889,10 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   `move_sheet`, `delete_sheet` (which refuses deletion when referenced by
   remaining formulas/names so `to_bytes()` stays valid), grid edits,
   `copy_cells`, and XLSX save/reopen preserve and update `localSheetId`
-  accurately; out-of-range or non-integer `localSheetId` values fail closed as
+  accurately. Out-of-range or non-integer `localSheetId` values give
   `Error::Invalid`.
+  `DefinedNameRegistry::rename_sheet` preserves authored qualifiers when
+  the name is unchanged. A case-only rename rewrites them in both scopes.
 - **Data validation (`src/validation.rs`):** `Whole`, `Decimal`, `List`
   (inline comma-separated or cell/range/name/table source), `Date`,
   `TextLength`, `CustomFormula`, and `None` rules with `Stop`, `Warning`, and
@@ -893,8 +903,10 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   per ECMA-376 §18.3.1.32, invalid booleans fail closed, `showErrorMessage`
   round-trips), shift relative refs per candidate cell, and translate both
   `sqref` and rule formulas on grid edits. Only a complete quoted literal
-  stays fixed as an inline list. Dialog text must be XML-safe even when
-  alerts are hidden. Uncalculated `<v>` caches never drive rule evaluation.
+  stays fixed as an inline list. Split its choices on commas and decode
+  doubled quotes. A formula yielding one string with commas supplies one
+  choice. Dialog text must be XML-safe even when alerts are hidden.
+  Uncalculated `<v>` caches never drive rule evaluation.
 - **Conditional formatting (`src/conditional_format.rs`, `src/styles.rs`):**
   `CellIs`, `Expression`, `ContainsText`, `NotContainsText`, `BeginsWith`, and
   `EndsWith` rules evaluated in ascending `(priority, id)` order with
@@ -1028,7 +1040,10 @@ Rendering and native Excel LTSC 2024 comparison remain pending.
   C05 preserves filter criteria. C07 reads the materialized hidden flags,
   which do not distinguish filter results from manual hiding.
 - `ChartSource::Pivot(name)` reads C06 after filters and slicers. Each leaf
-  column path and measure produces a series. Leaf row paths supply categories.
+  column path and measure produces a series. Prefix the displayed measure
+  caption with the column path when present. The default caption combines
+  the aggregate with the field caption or source name. Leaf row paths supply
+  categories.
   Reference unions skip subtotal rows. An unplaced axis contributes its
   aggregate. An empty selection can yield zero series while keeping the pivot
   link. Published sources and series formulas use the report worksheet's
@@ -1094,10 +1109,11 @@ deterministic C08 capabilities:
   fails closed: an existing target (including a dangling symlink) is a
   `Conflict`, and if the filesystem cannot hard-link the same-directory temp
   file the call returns `Io` instead of falling back to an overwriting rename.
-  Fit-to-pages scaling searches for the largest scale at which the exact
-  layout paginator's floored whole-item capacity (including repeated bands and
-  manual row/column breaks) satisfies the requested page bound, and returns a
-  `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit. The feasibility
+  Print-area admission and fit-to-pages checks count whole rows and columns
+  after margins, then subtract repeated titles once per page. Allow for
+  roundoff at exact fits. Fit-to-pages chooses the largest scale satisfying
+  the page bound and manual breaks, returning `Layout` if even
+  `MIN_EFFECTIVE_SCALE` cannot fit. The feasibility
   search counts pages without allocating chunk vectors and requires repeated
   bands to fit the page extent even for all-repeated areas, and at least one
   body item to fit when body content exists; `max_pages` and
@@ -1273,6 +1289,8 @@ Windows Excel LTSC 2024 comparison remains unverified.
   them. Both skip filtered rows and nested totals, including totals inside
   invoked lambda expressions and their arguments. Only codes 1–11 need
   filter-column values to distinguish the two kinds of hidden rows.
+  Use the decoded row visibility for both dependency tracking and totals,
+  including `hidden="on"` and `hidden="&#49;"`.
   Saved table value lists and custom comparisons treat blanks as distinct
   from zero. A hidden row passing the filter counts as manually hidden.
   The engine does not reapply filters to visible rows or implement
@@ -1501,8 +1519,11 @@ Searches skip ordinary errors in key vectors, including computed arrays.
 Errors in the requested key or the selected result still propagate.
 Classic approximate lookups select the last matching duplicate. XLOOKUP and
 XMATCH support exact, next smaller, next larger and wildcard modes (`*`,
-`?`, `~` escape). Binary searches require sorted keys in the requested
-direction, allow trailing blanks and can return any equal probe. Scans,
+`?`, `~` escape). In either direction `?` consumes one original Unicode
+scalar even when lowercasing expands it, as with `İ`. Lowercase the whole
+string to preserve contextual forms such as Greek final sigma.
+Binary searches require sorted keys in the requested direction, allow
+trailing blanks and can return any equal probe. Scans,
 wildcard retries and cell reads consume the C02 budget.
 
 `recalc.rs` tracks computed addresses and pivot reads through the parsed
@@ -1529,9 +1550,11 @@ explicit references so C04 can order those anchors.
 
 Refresh the pivot and then recalculate its consumers. GETPIVOTDATA locates
 the report by its worksheet rectangle and reads only `current().grid`.
-Measure names and C06 aggregate captions are accepted. Field/item pairs
-select row and column prefixes in any order. Page filters already constrain
-the grid. Unsupported selectors and missing intersections give `#REF!`.
+Match the source field name, the aggregate caption built from that name
+or the displayed measure caption without regard to ASCII case. Multiple
+matching measures give `#REF!`. Field/item pairs select row and column
+prefixes in any order. Page filters already constrain the grid.
+Unsupported selectors and missing intersections give `#REF!`.
 Imported previews and previous revisions are never lookup inputs.
 
 ### Dynamic filter, sort and unique (X07, #1136)
@@ -2399,6 +2422,8 @@ domains and nonfinite results give `#NUM!` unless specified below.
   across argument boundaries. A rate of −1 gives `#DIV/0!`. `IRR` and
   `MIRR` start at period zero. These three skip text, logical and blank
   entries in references and arrays, retaining numeric zero periods.
+  `NPV` skips the discount calculation for a zero amount so an overflowing
+  factor cannot invalidate that period. Input errors still propagate.
   Sums use Neumaier compensation. For `MIRR`, discount negative flows
   to time zero at the finance rate and compound positives to the final
   period at the reinvestment rate. Take the growth rate of the ratio

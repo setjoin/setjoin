@@ -274,10 +274,10 @@ first/even page intentionally renders blank (`None`) rather than falling back
 to `Odd`; the odd binding is the fallback only when the corresponding distinct
 flag is off. `HeaderFooterLayout` records the selected variant, rendered text and
 box `Rect`; `PageLayout` records physical dimensions, orientation, margins,
-body rect and header/footer boxes. Continuous numbering starts at the previous
-section's last displayed number plus one; restarted numbering starts at the
-configured value; section-relative page numbers are always one-based within
-the section.
+body rect and header/footer boxes. Only `Continue` requires a successor to
+the previous section's last displayed number. After `u32::MAX`, continuing
+fails with `LayoutError::InvalidSection` and an explicit restart remains
+valid. Section-relative page numbers always start at one.
 
 **Missing fonts and no manual page breaks.** Font selection uses the
 `eastAsia` slot (or `default_east_asian_font`) for wide CJK characters and
@@ -337,6 +337,9 @@ excludes margin, header and footer reservations. Table columns use cumulative
 grid proportions across that width. Each row breaks on whole line bands.
 Minimum height padding can split at any twip. A fitting `cantSplit` row
 moves intact and an oversized one uses the same bounded fragmentation.
+For a row starting a new page, omit each cell's leading gap when checking
+fit, including gaps carried by vertical merges. This applies below repeated
+headers. The original header group retains the gap before the first body row.
 Only a contiguous leading header group repeats, only on overflow and only
 when the copies leave room for the next line or kept row. Repeated rows
 and continuations reference source indices and never enter saved XML.
@@ -510,7 +513,10 @@ or any runtime.
   thread anchor and resolved state), thread-wide resolve/reopen, and subtree
   deletion. Comment range markers survive accept/reject; sibling comments are
   never dropped, and a range whose text is removed collapses to an empty
-  anchor.
+  anchor. The comment guards allow only `w:ins` and `w:del` between a
+  paragraph and its range markers or reference runs. `w:delText` carries
+  deleted body text, including insertions nested in a deletion. Keep comment
+  bodies in `w:t` and preserve pending revisions when renumbering notes.
 - [`CommentThreads`](src/comment_threads.rs) binds a thread to the final
   paragraph ID and reserves IDs from earlier comment paragraphs too.
   A reply cannot reuse any of them.
@@ -684,7 +690,8 @@ second rounding carries across midnight into the next day. Time-only and
 elapsed-duration cells preserve their serial and format as `HH:MM:SS` without
 fabricating calendar dates: time-only formats wrap modulo 86,400 seconds
 (`0.999999` -> `00:00:00`, `45458.5` -> `12:00:00`) while elapsed-duration
-formats stay unwrapped (`1.5` -> `36:00:00`). Formula
+formats stay unwrapped (`1.5` -> `36:00:00`). Built-in formats 32–35 and
+55–56 are clocks. Formats 31, 36, 54 and 57 remain calendar formats. Formula
 cells classify cached scalar values as `ConfirmedValue` only when fresh and
 non-error; missing/empty caches, `t="str"` cached strings and workbooks with
 `calcPr/@fullCalcOnLoad="1"` or `forceFullCalc="1"` are
@@ -770,8 +777,10 @@ replaces only `word/document.xml`.
   across bookmarks, hyperlink anchors and field references, including
   split instructions and uncached targets. Reservations and duplicate checks
   trim names and fold ASCII case. Bookmark lookup still uses exact names.
-  The bookmark and page number follow the first visible title text after
-  leading page or column breaks. Splitting a run there keeps its formatting.
+  The page number follows the first visible title text. Reuse a `_Toc`
+  start only in that segment, bounded by page or column breaks. Place new
+  targets outside hyperlinks and preserved fields in the same segment.
+  Fail refresh if no such position exists. Splitting a run there keeps its formatting.
   Generated XML reuses in-scope WordprocessingML bindings. Each pass counts
   preserved bytes, bookmarks and generated fields together against 8 MiB.
   Hidden runs consume the source text budget but contribute no headings,
@@ -1015,7 +1024,9 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   (`revision_ids`) and comments (`CommentFilter::{All, UnresolvedOnly,
   Selected, None}`) anchored to their exact accepted character offset's
   `PlacedLine` across multi-page paragraphs, as margin change bars, compact
-  callouts and printable `/Subtype /Text` annotations (`/F 4`). Collapsed
+  callouts and printable `/Subtype /Text` annotations (`/F 4`). On reopen,
+  check the note author and multiline `/Contents` separately from `/Info`
+  title metadata, including supplementary Unicode characters. Collapsed
   anchors distinguish empty lines after hard breaks, even when earlier
   multibyte text wrapped. When callout lines exceed the originating page's
   margin or strip space, printable continuation
@@ -1039,7 +1050,9 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   restricted to emitted glyphs so text stays selectable and extractable without
   adding font crates or bundled font binaries. Body lines honor resolved
   paragraph run font sizes and `LayoutConfig::default_tab_stop_twips` tab
-  stops. The writer reads bold and italic from the layout runs for each
+  stops. Split text spans when the resolved font metrics change, even
+  within one PDF face, so each span retains its measured advance.
+  The writer reads bold and italic from the layout runs for each
   line, using Helvetica faces for WinAnsi and simulated styles for Type0. No
   TrueType/OpenType outline embedding or font subsetting is performed; visual
   glyph substitution relies on host PDF viewer CJK fonts.
@@ -1052,7 +1065,8 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   (`\`, `(`, `)`) are escaped to prevent PDF injection.
   Detect links across runs and soft wraps up to a hard break. Each visible line fragment on a selected
   page links to the full target. Explicit labels suppress overlapping
-  automatic links and exclude surrounding text from the annotation rectangle.
+  automatic links. Bound rectangles to the measured label without minimum
+  width padding. Omit fragments with no horizontal extent after clipping.
 
 `src/export_pdf.rs` unit tests and `tests/export_pdf_b08.rs` cover `CleanCopy`
 zero-byte leakage (including after FlateDecode decompression if present) across

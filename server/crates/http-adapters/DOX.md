@@ -603,8 +603,11 @@ stay read-only even when the byte scan finds no signature marker.
 
 - `op=render` requires a one-based `page` within the document and at most
   10,000, `dpi` from 36 through 600 and `width` and `height` from 1 through
-  4,096. Return exactly that many RGBA8 pixels as `application/octet-stream`
-  with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
+  4,096. Check both returned dimensions and the RGBA8 byte count. Swapped
+  unequal dimensions give `SidecarFailed` (502) even at the same byte count.
+  Return `application/octet-stream` with `Cache-Control: private, no-store`
+  and `X-Content-Type-Options: nosniff`. On retry after a blank page or a
+  failed render, verify the requested page’s exact pixels.
 - `op=save_redacted_copy` requires a copy grant, editable inputs and the
   lowercase hex `copy_sha256` of the server-staged candidate. Require a
   successful `audit` of those exact bytes with a matching digest, true burn,

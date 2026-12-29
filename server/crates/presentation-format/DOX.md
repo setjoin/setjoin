@@ -185,8 +185,9 @@ partial write.
 - **Hidden text shapes.** `ShapeSnapshot::hidden` includes the root group's
   `p:cNvPr/@hidden`. A child cannot override a hidden group. A malformed
   boolean makes the package read-only. The editor retains IDs, placeholder
-  bindings and editable runs across save and reopen. Snapshot playback and
-  Morph matching exclude those shapes. See [visibility tests](src/slide.rs).
+  bindings and editable runs across save and reopen. Showing a duplicated
+  slide preserves hidden placeholders and their local transforms. Snapshot
+  playback and Morph matching exclude those shapes. See [visibility tests](src/slide.rs).
 - **Text.** `set_paragraph_text(slide, object, paragraph, text)` accepts a
   paragraph with exactly one plain `a:r` (one text-only `a:t`, optional
   `a:rPr`) plus optional `pPr`/`endParaRPr`, or an empty paragraph (no runs,
@@ -279,6 +280,13 @@ comparative verification; those downstream items remain open on `#1033`.
 `SpeakerNotes`). `SlideshowDeck::from_snapshot` projects a
 `PresentationSnapshot`; notes default to empty because notes parts remain
 read-only in the PPTX slice and are supplied by the caller.
+
+`DeckPlayback::from_pptx` reads each slide's notes body placeholders for
+`presenter_notes`, including on hidden slides. At each `mc:AlternateContent`
+from shape tree through text, use the first choice requiring only core
+PresentationML or DrawingML. Otherwise read `mc:Fallback` if present.
+Selected text and separators share a 64 KiB limit. The entire notes XML
+part is limited to 1 MiB.
 
 - **Session and navigation.** `enter_fullscreen` starts at the first visible
   slide, resets the presenter timer and captures a `FocusTarget`; `exit_fullscreen`,
@@ -683,7 +691,9 @@ An unchanged or rejected edit adds no history. An empty timeline clears the
 authored timing tree, retaining the container when needed to preserve other
 content. The snapshot and slideshow deck carry the typed timeline. Each
 target and optional trigger must identify an actual shape on that slide.
-The standalone D03 model can check both with `validate_objects`.
+The standalone D03 model can check both with `validate_objects`. After
+ungrouping a copied group, verify its trigger and target against the copied
+object IDs and check that each trigger starts only its own effects.
 
 - **Playback.** An initial with/after group runs on slide entry. Each
   `advance_click` consumes one main click group. `fire_trigger(ObjectId)`
@@ -722,12 +732,15 @@ The standalone D03 model can check both with `validate_objects`.
   whole cycles, counting both halves of a reversing pulse. The parser caps
   `repeatDur` at 3,600,000 ms. A complete `TimelinePlan` also has a separate
   3,600,000 ms limit. Reject conflicting or partial repeats. After-previous
-  followers start after the full repeated span. `TimingXml::parse` and
-  `with_timeline` support standalone round trips. Edits replace only
-  recognized sequences and preserve surrounding bytes, including build
-  lists and unknown extension siblings. Timing lists admit only parallel
-  and sequential containers, with recognized behaviors inside preset
-  effects. The root time list requires a container. Extension lists and
+  followers start after the full repeated span. Resolve `onBegin` and
+  `onEnd` against the referenced preceding sibling. Parallel groups end
+  at the latest branch finish, including delays and repeats. An empty group
+  keeps its timing but leaves the main or shape click for the first
+  effect. `TimingXml::parse` and `with_timeline` support standalone round
+  trips. Edits replace only recognized sequences and preserve surrounding
+  bytes, including build lists and unknown extension siblings. Timing lists
+  admit only parallel and sequential containers, with recognized behaviors
+  inside preset effects. The root time list requires a container. Extension lists and
   foreign markup remain inert. Unsupported PresentationML children and
   additional click groups within one interactive sequence make the package
   read-only. Relative followers keep their shape trigger. Noncanonical imported sequences
@@ -756,7 +769,9 @@ decompressed part for an admitted clip. No save, fetch or transcoding occurs.
   content-type overrides/defaults. A `p14:media` or `a:wavAudioFile` embed
   must resolve to a local file directly under `ppt/media/`. An accompanying
   compatibility link must resolve to the same internal part. Linked-only
-  media and external MP4 data references are refused.
+  media and external MP4 data references are refused. Clips sharing a
+  poster keep independent triggers and playback positions. If a movie is
+  missing, retain the poster and allow valid audio to play independently.
 - The [metadata check](src/media/codec.rs) admits mono/stereo PCM WAV,
   MPEG Layer III and a narrow nonfragmented MP4 subset with H.264 (`avc1`)
   and optional AAC-LC, or AAC-LC audio alone. MP4 sample counts and decode
@@ -977,8 +992,9 @@ instead of silent fallbacks.
   unbound (slide elements) or skipped (layouts/masters). `reapply_layout(slide, layout_part)`
   rewrites the slide's `slideLayout` relationship, materializes missing
   target-layout content placeholders as structured empty `p:sp` placeholder
-  shapes, and preserves every existing slide shape byte-for-byte (user text,
-  local formatting and local geometry overrides). A slide binding only counts
+  shapes, and preserves compatible bindings byte-for-byte. Unbinding writes
+  inherited defaults beneath the existing runs and retains user text, local
+  formatting and geometry overrides. A slide binding only counts
   as present when its effective `idx` matches and either its
   omitted type inherits the layout role or its explicit type stays in the
   layout placeholder's family, so a slide `dt idx=2` never suppresses
@@ -993,12 +1009,14 @@ instead of silent fallbacks.
   the previous layout (falling back to slide bounds). A content placeholder
   whose effective `idx` is absent from the target layout is unbound to an
   ordinary text shape with explicit geometry from the previous layout (falling
-  back to slide bounds), preserving its text, runs and local formatting. Before
-  commit, the candidate parts are validated with the same inheritance
-  extraction used on reopen, so a failed reapply is atomic and leaves every
-  part unchanged. It never creates a `p:pic` or whole-page image; non-text
-  layout placeholders are skipped, and non-placeholder shapes or unbound former
-  placeholders absent from the new layout are preserved rather than deleted.
+  back to slide bounds), preserving its text, runs and local formatting.
+  Extraction and unbinding select the East Asian theme font from the first
+  run's `lang`, falling back to the paragraph default if absent. Later runs
+  keep their own formatting. Validate candidate parts before commit with
+  the same inheritance extraction used on reopen. A failed reapply leaves
+  every part unchanged. Reapply skips non-text layout placeholders,
+  retains unbound and ordinary shapes and never creates `p:pic` elements
+  or whole-page images.
 
 The engine and layout diagnostics are pure and deterministic. The package
 bridge is narrow and honest: it edits/reads the listed DrawingML/PresentationML

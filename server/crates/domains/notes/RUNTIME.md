@@ -154,9 +154,13 @@ Native Outlook Classic parity remains unverified.
 Staging and item corrections turn a CRLF into one paragraph break even when
 the CR and LF have different text marks. Pair adjacent runs within the same
 paragraph or direct list text only. Preserve marks on the remaining text,
-repeated blank lines and existing paragraph boundaries. The package digest
-still covers the original bytes. The planner compares the formatted records
-when it deduplicates a corrected item.
+repeated blank lines and existing paragraph boundaries. Expand tabs to four
+spaces. Keep the paragraph wrapper around tabbed list or task text for
+duplicate detection and search. If wrapping would exceed depth 16, only
+runs without line breaks may stay unwrapped. They must end the item or
+immediately precede an empty paragraph. The package digest covers the
+original bytes. The planner compares formatted records when deduplicating
+a corrected item.
 
 - POST `/imports` stages up to 2 MiB, depth 16, with at most five open batches
   per user. The server hashes the exact request bytes. Individual records may

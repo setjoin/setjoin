@@ -125,9 +125,10 @@ target and [pgTAP](../../../../sql/tests/calendar_subscription_refresh.pg).
 
 ## Contacts slice (`contacts`, #297)
 
-- `src/http/contacts.rs` dispatches `csv-preview`, `csv-import`, `vcf-import`,
-  `csv-export` and `vcf-export` under `/api/contacts/import/*` and
-  `/api/contacts/export/*`. CSV mapping and projection live in
+- [Contacts](src/http/contacts.rs) handles CSV preview at
+  `/api/contacts/import/csv/preview`. Under `/api/contacts/`, POST to
+  `import/csv` or `import/vcf` and GET `export/csv` or `export/vcf`.
+  CSV mapping and projection live in
   `src/http/contacts_csv.rs`. The vCard parser and serializer live in
   `src/http/contacts_vcard.rs`. Statements live in `src/contacts.rs`.
   Exports use [CSV record and formula escaping](../../contracts/DOX.md#csv-records)
@@ -144,9 +145,16 @@ target and [pgTAP](../../../../sql/tests/calendar_subscription_refresh.pg).
 - Validate multipart fields and uploaded CSV or vCard text as UTF-8 before
   mutation. Require unique field names and a single file. Mapping uses exact
   property names and integer indexes. Each import row runs independently.
-  A row failure produces a generic import error. Accepted rows have contact
-  journal entries. `notify_contact_state` runs once after a nonempty import
-  and bumps the address book state.
+  Accepted rows have contact journal entries. If any row succeeds, the
+  handler calls `notify_contact_state` once to advance address book state.
+- Bulk vCard import splits a file into `BEGIN:VCARD` / `END:VCARD` blocks.
+  Use a bare `BDAY:YYYYMMDD`. With `overwrite`, one unsupported `BDAY`
+  rejects the card before replacement, even if another `BDAY` is valid.
+  This includes empty, yearless, grouped and parameterized birthdays.
+  The HTTP 200 receipt lists the UID in `errors` without incrementing
+  `imported` or `skipped`. Other cards can still succeed. Omitting `BDAY`
+  allows replacement without a birthday. Other strategies ignore unsupported
+  birthdays.
 
 ## Personal address book and calendar sync
 
@@ -229,7 +237,9 @@ remain unverified.
 ## Verification
 
 Run `cargo test --locked -p setjoind --test suite_calendar_mail -- calendar::`
-and use the `contacts::` filter for import and export. Use the assigned
+and use the `contacts::` filter for import and export. The
+[overwrite case](../../../bins/setjoind/tests/contacts.rs) checks failed replacements,
+mixed results and a leap-day export by the surviving contact ID. Use the assigned
 disposable database and isolated test pools. Tests send real requests,
 including initial and repeated operations. They check responses, both
 accounts' full rows, state, journal, audit, notifications, object-store
@@ -245,7 +255,11 @@ feed. `booking_expiry_startup::` and `subscription_sync_startup::` run in
 
 The [CalDAV contract](caldav.DOX.md#caldav-http-slice-426) covers request validation,
 collection changes, locked recurrence updates, detached occurrence limits,
-transaction outcomes and mounted GET-to-PUT tests.
+transaction outcomes and mounted GET-to-PUT tests. The
+[round trips](../../../bins/setjoind/tests/caldav_oracle/roundtrip.rs) check
+moved occurrences in London across seasons and in New York during the
+repeated hour. They compare GET and REPORT with expected wire data, check
+stored UTC instants and replay the unchanged GET with its ETag.
 
 ## CardDAV HTTP slice (#427)
 
