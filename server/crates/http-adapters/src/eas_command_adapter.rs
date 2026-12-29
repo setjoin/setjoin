@@ -423,22 +423,31 @@ async fn process<'a>(
     execute: impl FnOnce(Command<'_>) -> Option<Reply<'a>>,
 ) -> Result<Vec<u8>> {
     let cmd = command(&request)?;
-    // Zero can never be issued. It lets verify check for telemetry-triggered
-    // wipes even without a usable key. Provision negotiates via its body.
+    // Check wipe telemetry even when the header is missing or malformed.
     let provisioning = cmd == "Provision";
-    let key = if provisioning {
-        PolicyKey(0)
-    } else {
-        header(&request, "x-ms-policykey")
-            .and_then(|s| provision::parse_policy_key(s).ok())
-            .map_or(PolicyKey(0), |key| key)
-    };
     let device = session.provisioner;
+    let supplied = crate::eas_handler::policy_header(&request);
+    let key = match supplied {
+        Ok(Some(key)) if !provisioning || device.state() == provision::State::Active => key,
+        _ => PolicyKey(0),
+    };
     let evidence = &session.evidence;
-    let pending = match device.verify(key, evidence) {
+    let admission = device.verify(key, evidence);
+    if provisioning {
+        let _ = supplied?;
+    }
+    let pending = match admission {
         Ok(()) => false,
         Err(provision::Error::WipePending) => true,
-        Err(provision::Error::InvalidPolicyKey) if provisioning => false,
+        Err(provision::Error::InvalidPolicyKey) if provisioning => {
+            if key != PolicyKey(0) {
+                return crate::eas_handler::policy_status(
+                    (14, 5),
+                    crate::eas_handler::PolicyStatus::InvalidKey,
+                );
+            }
+            false
+        }
         Err(_) => return Err(DENIED),
     };
     if pending || provisioning {
@@ -1074,6 +1083,62 @@ mod tests {
                 Ok(expected)
             );
         }
+        assert_eq!(device.state(), provision::State::Active);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provision_checks_headers_before_reading_but_accepts_renewal_ack() -> TestResult {
+        use provision::{PolicyStatus::Applied, Request::AckPolicy, Response::PolicyOffer};
+        let mut device = active()?;
+        let offer = provision::Request::RequestPolicy
+            .encode()
+            .map_err(diagnostic)?;
+        let request = post("Provision", offer)?;
+        let reply = ON
+            .handle(request, Some(session(&mut device)), unexpected)
+            .await;
+        assert_eq!(
+            provision::Response::decode(&body(reply, 200).await?),
+            Ok(PolicyOffer(PolicyKey(3), POLICY.provision))
+        );
+        let ack = AckPolicy(PolicyKey(3), Applied)
+            .encode()
+            .map_err(diagnostic)?;
+        for (keys, status) in [(&["02"][..], 400), (&["2", "3"], 403)] {
+            let mut request = post("Provision", ack.clone())?;
+            request.headers_mut().remove("x-ms-policykey");
+            for &key in keys {
+                request
+                    .headers_mut()
+                    .append("x-ms-policykey", HeaderValue::from_static(key));
+            }
+            let request = request.map(|b| b.inspect_frame(|_| UNEXPECTED.with(|f| f.set(true))));
+            let reply = ON
+                .handle(request, Some(session(&mut device)), unexpected)
+                .await;
+            assert!(body(reply, status).await?.is_empty());
+            assert_eq!(device.state(), provision::State::TempPolicyKey);
+        }
+        let request = post("Provision", ack)?;
+        let reply = ON
+            .handle(request, Some(session(&mut device)), unexpected)
+            .await;
+        assert_eq!(
+            provision::Response::decode(&body(reply, 200).await?),
+            Ok(provision::Response::Provisioned(PolicyKey(4)))
+        );
+        let stale = post("Provision", "unread")?
+            .map(|b| b.inspect_frame(|_| UNEXPECTED.with(|f| f.set(true))));
+        let reply = ON.handle(stale, Some(session(&mut device)), unexpected).await;
+        let bytes = body(reply, 200).await?;
+        let doc = wbxml::decode(&bytes).map_err(diagnostic)?;
+        assert_eq!((doc.root.page, doc.root.tag), (14, 5));
+        let [Node::Element(status)] = doc.root.children.as_slice() else {
+            return Err("expected a single Provision status".into());
+        };
+        assert_eq!((status.page, status.tag), (14, 0x0b));
+        assert_eq!(status.children, [Node::Text("144")]);
         assert_eq!(device.state(), provision::State::Active);
         Ok(())
     }

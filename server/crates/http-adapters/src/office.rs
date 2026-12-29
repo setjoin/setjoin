@@ -224,39 +224,28 @@ impl Intercept for OfficeRoute {
                     return reply;
                 }
                 let body = futures_util::stream::unfold(
-                    (store, chunks, 0usize, false),
-                    |(store, chunks, index, failed)| async move {
-                        if failed {
-                            return Some((
-                                Err::<hyper::body::Frame<bytes::Bytes>, crate::BoxError>(
-                                    "Office chunk verification failed".into(),
-                                ),
-                                (store, chunks, chunks_len_sentinel(), false),
-                            ));
-                        }
+                    (store, chunks, 0usize),
+                    |(store, chunks, index)| async move {
                         if index >= chunks.len() {
                             return None;
                         }
                         let chunk = &chunks[index];
                         let key = chunk["storageRef"].as_str().unwrap_or("");
                         let size = chunk["size"].as_u64().unwrap_or(0) as usize;
-                        let bytes = match store.read_prefix(key, size).await {
-                            Ok(b) => b,
-                            Err(e) => {
-                                return Some((
-                                    Err(e.into()),
-                                    (store, chunks, chunks_len_sentinel(), false),
-                                ))
-                            }
+                        let frame = match store.read_prefix(key, size).await {
+                            Ok(bytes) => verified_chunk_frame(
+                                &bytes,
+                                size,
+                                chunk["sha256"].as_str().unwrap_or(""),
+                            ),
+                            Err(e) => Err(e.into()),
                         };
-                        let valid = bytes.len() >= size
-                            && setjoin_office::token_hash_bytes(&bytes[..bytes.len().min(size)])
-                                == chunk["sha256"].as_str().unwrap_or("");
-                        let data = bytes::Bytes::copy_from_slice(&bytes[..bytes.len().min(size)]);
-                        Some((
-                            Ok(hyper::body::Frame::data(data)),
-                            (store, chunks, index + 1, !valid),
-                        ))
+                        let next = if frame.is_ok() {
+                            index + 1
+                        } else {
+                            chunks_len_sentinel()
+                        };
+                        Some((frame, (store, chunks, next)))
                     },
                 );
                 let mut response = crate::jmap::reply::response(
@@ -300,6 +289,19 @@ fn problem(status: u16, detail: &str, c: &RequestContext, request_id: String) ->
         c.identity.proto,
         &request_id,
     )
+}
+
+fn verified_chunk_frame(
+    bytes: &[u8],
+    size: usize,
+    sha256: &str,
+) -> Result<hyper::body::Frame<bytes::Bytes>, crate::BoxError> {
+    if bytes.len() != size || setjoin_office::token_hash_bytes(bytes) != sha256 {
+        return Err("Office chunk verification failed".into());
+    }
+    Ok(hyper::body::Frame::data(bytes::Bytes::copy_from_slice(
+        bytes,
+    )))
 }
 
 fn chunks_len_sentinel() -> usize {
@@ -1035,10 +1037,24 @@ fn provider_id(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::put_file_response;
+    use super::{put_file_response, verified_chunk_frame};
     use http_body_util::BodyExt;
     use hyper::StatusCode;
     use serde_json::{json, Value};
+
+    #[test]
+    fn streamed_get_file_rejects_a_corrupt_final_chunk_before_emitting_data() {
+        let bytes = vec![7; 2049];
+        let sha = setjoin_office::token_hash_bytes(&bytes);
+        let frame = verified_chunk_frame(&bytes, bytes.len(), &sha).expect("verified chunk");
+        assert_eq!(frame.into_data().expect("data").as_ref(), bytes.as_slice());
+        for size in [bytes.len() - 1, bytes.len() + 1] {
+            assert!(verified_chunk_frame(&bytes, size, &sha).is_err());
+        }
+        let mut corrupt = bytes;
+        corrupt[2048] ^= 1;
+        assert!(verified_chunk_frame(&corrupt, corrupt.len(), &sha).is_err());
+    }
 
     #[tokio::test]
     async fn branched_save_and_replay_keep_the_receipt_without_advertising_a_version() {
