@@ -70,7 +70,8 @@
 			const url = new SvelteURL(value);
 			if (url.protocol !== 'https:' || url.username || url.password) return null;
 			const host = url.hostname.replace(/\.$/, '');
-			if (host.length > 253 || host.split('.').some((label) => !label || label.length > 63)) return null;
+			const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+			if (host.length > 253 || (!host.startsWith('[') && !host.split('.').every((label) => dnsLabel.test(label)))) return null;
 			// Setting q would silently rewrite malformed escapes or invalid UTF-8 in other parameters.
 			decodeURIComponent(url.search);
 			return url;
