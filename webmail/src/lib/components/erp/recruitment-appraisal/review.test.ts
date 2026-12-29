@@ -47,13 +47,51 @@ describe('viewer-specific review projection', () => {
 	});
 
 	it('rejects invalid calendar dates, invalid revisions and ambiguous targets', () => {
-		for (const dueDate of ['2027-02-29', '2028-13-01', '2028-01-01T00:00:00Z']) {
+		for (const dueDate of ['0000-01-01', '2027-02-29', '2028-13-01', '2028-01-01T00:00:00Z']) {
 			expect(projectReviews(preview({ ...candidate, dueDate })).rows).toEqual([]);
 		}
 		expect(projectReviews(preview({ ...candidate, revision: -1 })).rows).toEqual([]);
 		expect(projectReviews({
 			enabled: true, scope, records: [candidate, { ...candidate, revision: 5 }]
 		}).rows).toEqual([]);
+	});
+
+	it('rejects conflicting assignments before filtering by role, only within the current binding', () => {
+		const input: PreviewInput = {
+			...preview(candidate), scope: { ...scope, capabilities: ['recruiter', 'changeStage'] }
+		};
+		const pending = draft(input, { nextStage: 'interview', text: '' });
+		const reassigned = { ...candidate, revision: 5, role: 'interviewer' } satisfies ReviewRecord;
+		for (const records of [[candidate, reassigned], [reassigned, candidate]]) {
+			const conflict = { ...input, records };
+			expect(projectReviews(conflict)).toStrictEqual({ rows: [], revoked: true });
+			expect(validateReview(conflict, pending)).toStrictEqual({ ok: false, error: 'unavailable' });
+		}
+		for (const field of ['tenantId', 'companyId', 'viewerId'] as const) {
+			const records = [candidate, { ...reassigned, [field]: 'other' }];
+			expect(projectReviews({ ...input, records })).toStrictEqual(projectReviews(input));
+		}
+	});
+
+	it('rejects malformed grants, stages and dates before string coercion', () => {
+		const malformed = { ...scope, capabilities: ['recruiter', null] };
+		expect(projectReviews({ ...preview(candidate), scope: malformed } as unknown as PreviewInput))
+			.toStrictEqual({ rows: [], revoked: true });
+		for (const fields of [{ stage: [candidate.stage] }, { dueDate: { toString: null } }]) {
+			const record = { ...candidate, ...fields } as unknown as ReviewRecord;
+			expect(projectReviews(preview(record)).rows).toStrictEqual([]);
+		}
+	});
+
+	it('handles missing record and feedback entries as opaque revocations', () => {
+		const records = [null, { ...candidate, feedback: [null] }] as unknown as ReviewRecord[];
+		const view = projectReviews({ enabled: true, scope, records });
+		expect(view.revoked).toBe(true);
+		expect(view.rows).toHaveLength(1);
+		expect(view.rows[0].feedbackRevoked).toBe(true);
+		expect(view.rows[0].feedback).toStrictEqual([]);
+		expect(projectReviews({ enabled: true, scope, records: null } as unknown as PreviewInput))
+			.toStrictEqual({ rows: [], revoked: true });
 	});
 
 	it('restricts interviewer notes even if the viewer has additional company roles', () => {
@@ -81,6 +119,29 @@ describe('viewer-specific review projection', () => {
 });
 
 describe('review proposal validation', () => {
+	it('keeps projected choices separate from the rules used to recheck proposals', () => {
+		const input = preview(candidate);
+		const [row] = projectReviews(input).rows;
+		const pending = draft(input);
+		try {
+			Object.assign(row.nextStages, { 0: 'hired' });
+			Object.assign(row.audiences, { 0: 'managers' });
+			expect(validateReview(input, { ...pending, nextStage: 'hired', text: '' }))
+				.toStrictEqual({ ok: false, error: 'invalidStage' });
+			expect(validateReview(input, { ...pending, audience: 'managers' }))
+				.toStrictEqual({ ok: false, error: 'invalidAudience' });
+		} finally {
+			Object.assign(row.nextStages, { 0: 'interview' });
+			Object.assign(row.audiences, { 0: 'private' });
+		}
+	});
+
+	it('rejects a manager draft when the employee changes under the same ID and revision', () => {
+		const pending = draft(preview(appraisal), { nextStage: 'completed', audience: 'shared' });
+		const reassigned = preview({ ...appraisal, employeeId: 'employee-c' });
+		expect(validateReview(reassigned, pending)).toStrictEqual({ ok: false, error: 'unavailable' });
+	});
+
 	it('returns only a versioned target and requested changes', () => {
 		const input = preview(candidate);
 		const proposal = draft(input, { nextStage: 'interview', text: '  Follow up.  ' });
