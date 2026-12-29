@@ -33,7 +33,7 @@ MISSING = {
     "webhook rotate-secret": "webhook ID required",
     "webhook deliveries": "webhook ID required",
     "spam reset": "usage: mailctl spam reset <userId>",
-    "storage migrate": "--target is required or set STORAGE_PROVIDER",
+    "storage migrate": "storage migrate requires STORAGE_PROVIDER and accepts no arguments",
 }
 SECRET_ERRORS = {
     "password-argv-refused": "--password must not be passed on the command line (process listings and shell history expose it); pass --password-file (0600) or --password-stdin instead",

@@ -641,7 +641,7 @@ fn source(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             return Err("--file is required".into());
         }
         let raw = source_file(f.get("file"))?;
-        crate::identity_source_doc::validate(&raw)?;
+        let source_key = crate::identity_source_doc::validate(&raw)?;
         let (v, ordered) = raw_wire(
             api,
             "identitySourcePlanResult",
@@ -651,6 +651,7 @@ fn source(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             compact_json(&raw)?.into_bytes(),
             &[],
         )?;
+        check_source_key(&v, &source_key)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else if boolean(&v, "changed") {
@@ -707,6 +708,7 @@ fn source(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             raw_map(&body, &[("document", &raw)])?.into_bytes(),
             &headers,
         )?;
+        check_source_mutation(&v, &source_key, sub)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -764,15 +766,36 @@ fn path_escape(raw: &str) -> String {
     }
     out
 }
+fn check_source_key(v: &Value, key: &str) -> Result<(), Failure> {
+    if text(v, "sourceKey") != key {
+        return Err("identity response sourceKey does not match the request".into());
+    }
+    Ok(())
+}
+
+fn check_source_mutation(v: &Value, key: &str, action: &str) -> Result<(), Failure> {
+    check_source_key(v, key)?;
+    if action == "dry-run" {
+        if !v["valid"].is_boolean() || v["personWrites"].as_i64() != Some(0) {
+            return Err("invalid identity source dry-run result".into());
+        }
+    } else if v["valid"] == false {
+        return Err("unexpected identity source dry-run blocker".into());
+    }
+    Ok(())
+}
+
 fn source_detail(api: &Api, key: &str) -> Result<(Value, String), Failure> {
-    identity_request(
+    let result = identity_request(
         api,
         "identitySourceDetail",
         "GET",
         &format!("{PREFIX}/sources/{}", path_escape(key)),
         None,
         &[],
-    )
+    )?;
+    check_source_key(&result.0, key)?;
+    Ok(result)
 }
 
 fn source_file(path: &str) -> Result<String, Failure> {
@@ -876,6 +899,7 @@ fn source_lifecycle(api: &Api, o: &Options, action: &str, args: &[String]) -> Re
         Some(body),
         &headers,
     )?;
+    check_source_mutation(&v, key, action)?;
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else if action == "dry-run" {
@@ -977,6 +1001,10 @@ fn source_secret(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         secret,
         &headers,
     )?;
+    check_source_mutation(&v, key, action)?;
+    if text(&v, "secretName") != f.get("name") {
+        return Err("identity response secretName does not match the request".into());
+    }
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else {
@@ -1009,6 +1037,9 @@ fn people(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         None,
         &[],
     )?;
+    if text(&v, "userId") != id.as_str() {
+        return Err("identity response userId does not match the request".into());
+    }
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else {
@@ -1035,6 +1066,7 @@ fn conflict(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             None,
             &[],
         )?;
+        check_response_id(&v, "id", id)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -1092,6 +1124,7 @@ fn conflict(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             Some(body),
             &headers,
         )?;
+        check_response_id(&v, "id", id)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -1166,6 +1199,9 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         if text(&c, "previewDigest") != f.get("preview-digest") {
             return Err("identity challenge does not match the requested preview".into());
         }
+        if boolean(&c, "invalidated") {
+            return Err("identity challenge has been invalidated".into());
+        }
         if !o.quiet {
             eprintln!("Step-up challenge {} code {} expires {}; completing with the current authenticated session.",text(&c,"challengeId"),text(&c,"displayCode"),text(&c,"expiresAt"));
         }
@@ -1181,6 +1217,9 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         )?;
         check_response_id(&v, "transitionId", id)?;
         check_response_id(&v, "challengeId", text(&c, "challengeId"))?;
+        if boolean(&v, "consumed") || boolean(&v, "invalidated") {
+            return Err("identity elevation has been consumed or invalidated".into());
+        }
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -1277,7 +1316,7 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         if !f.positional.is_empty() || f.get("output").trim().is_empty() {
             return Err("usage: mailctl identity transition export <UUID> --output <file>".into());
         }
-        let (_, ordered) = identity_request(
+        let (report, ordered) = identity_request(
             api,
             "identityTransitionReport",
             "GET",
@@ -1285,6 +1324,7 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             None,
             &[],
         )?;
+        check_response_id(&report["transition"], "id", id)?;
         let raw = format!("{ordered}\n");
         let checksum = sha256(raw.as_bytes());
         export_write(&o, f.get("output"), raw.as_bytes())?;

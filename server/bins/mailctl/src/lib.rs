@@ -185,11 +185,14 @@ fn execute(
         return Ok(());
     }
     if cmd == "domain" && action == "delete" {
-        let name = args.first().ok_or("usage: mailctl domain delete <name>")?;
+        let name = match args {
+            [name] if !name.trim().is_empty() => name,
+            _ => return Err("usage: mailctl domain delete <name>".into()),
+        };
         options.confirm(&format!("Delete domain {name}"))?;
         api.call(
             "DELETE",
-            &format!("/admin/domains?name={name}"),
+            &format!("/admin/domains?name={}", part_b::escape(name)),
             None,
             false,
         )?;
@@ -249,12 +252,14 @@ fn execute(
     }
     if cmd == "storage" && action == "migrate" {
         let target = std::env::var("STORAGE_PROVIDER").unwrap_or_default();
-        if target.is_empty() {
-            return Err("--target is required or set STORAGE_PROVIDER".into());
+        if !args.is_empty() || target.trim().is_empty() {
+            return Err(
+                "storage migrate requires STORAGE_PROVIDER and accepts no arguments".into(),
+            );
         }
         options.output(&api.call(
             "POST",
-            &format!("/admin/storage/migrate?target={target}"),
+            &format!("/admin/storage/migrate?target={}", part_b::escape(&target)),
             None,
             true,
         )?);
@@ -803,12 +808,8 @@ impl Options {
         eprint!("{action} — are you sure? (type 'yes' to confirm): ");
         std::io::stderr().flush().ok();
         let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer).ok();
-        if answer
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .eq_ignore_ascii_case("yes")
+        if std::io::stdin().read_line(&mut answer).is_ok()
+            && answer.trim().eq_ignore_ascii_case("yes")
         {
             Ok(())
         } else {

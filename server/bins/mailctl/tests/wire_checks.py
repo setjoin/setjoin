@@ -6,6 +6,42 @@ import json
 from cli_contract import admin, api, check, flag, pretty, prompt
 
 
+def check_query_targets(binary, observe):
+    for args, error in (
+        (
+            ["domain", "delete", "--yes", "one.test", "two.test"],
+            "usage: mailctl domain delete <name>",
+        ),
+        (
+            ["storage", "migrate", "--target", "other"],
+            "storage migrate requires STORAGE_PROVIDER and accepts no arguments",
+        ),
+    ):
+        check(
+            observe(binary, {"args": args, "env": {"STORAGE_PROVIDER": "s3"}}),
+            code=1,
+            err=f"Error: {error}\n",
+        )
+    for args, call in (
+        (
+            ["domain", "delete", "--yes", "one.test&name=two.test#x"],
+            admin("DELETE", "domains?name=one.test%26name%3Dtwo.test%23x"),
+        ),
+        (["storage", "migrate"], admin("POST", "storage/migrate?target=s3%23other")),
+    ):
+        case = {
+            "args": args,
+            "env": {"STORAGE_PROVIDER": "s3#other"},
+            "responses": [{"status": 400, "body": '{"detail":"invalid target"}'}],
+        }
+        check(
+            observe(binary, case),
+            calls=[call],
+            code=1,
+            err="Error: HTTP 400: invalid target\n",
+        )
+
+
 def check_migration_jobs(binary, observe):
     def run(*args, replies=()):
         return observe(binary, {"args": ["migration", *args], "responses": replies})
@@ -40,6 +76,79 @@ def check_migration_jobs(binary, observe):
             calls=[admin("POST", "migration/jobs/7/cancel")],
             code=1,
             err="Error: HTTP 307 MOVED: wrong endpoint\n",
+        )
+
+
+def check_identity_responses(binary, observe, cases):
+    import identity
+    from group_contract import Contract
+
+    fixtures = {case["name"]: case for case in cases}
+
+    def reject(name, error, *, first=False, **changes):
+        case = fixtures[f"b-identity-{name}"]
+        expected = Contract(case)
+        identity.verify(expected)
+        replies = case["responses"][:1] if first else case["responses"].copy()
+        body = json.loads(replies[-1]["body"])
+        replies[-1] = {"body": json.dumps(body | changes)}
+        prefix = "" if first else expected.err
+        check(
+            observe(binary, {**case, "responses": replies}),
+            calls=expected.calls[: len(replies)],
+            code=1,
+            err=f"{prefix}Error: {error}\n",
+            files=dict.fromkeys(case.get("capture_files", [])) or None,
+        )
+
+    mismatch = "identity response sourceKey does not match the request"
+    plan = fixtures["b-identity-source-plan"]
+    result = json.loads(plan["responses"][0]["body"])
+    result["sourceKey"] = "other"
+    check(
+        observe(binary, {**plan, "responses": [{"body": json.dumps(result)}]}),
+        calls=[admin("POST", "identity/v2/sources/plan", json.loads(plan["files"]["source.json"]))],
+        code=1,
+        err=f"Error: {mismatch}\n",
+    )
+    reject("source-pause", mismatch, first=True, sourceKey="other")
+    reject("source-pause", mismatch, sourceKey="other", replayed=True)
+    reject("source-apply", mismatch, sourceKey="other")
+    reject(
+        "source-set-secret",
+        "identity response secretName does not match the request",
+        secretName="other",
+    )
+    blocked = fixtures["b-identity-dry-run-blocked-empty"]["responses"][-1]
+    reject(
+        "source-pause",
+        "unexpected identity source dry-run blocker",
+        **json.loads(blocked["body"]),
+    )
+    for field in ("valid", "personWrites"):
+        reject("source-dry-run", "invalid identity source dry-run result", **{field: None})
+
+    other = "00000000-0000-4000-8000-000000000099"
+    reject("person-show", "identity response userId does not match the request", userId="8")
+    for op in ("conflict-show", "conflict-decide"):
+        reject(op, "identity response id does not match the request", id=other)
+    reject(
+        "transition-export",
+        "identity response id does not match the request",
+        transition={"state": "completed", "id": other},
+    )
+    reject(
+        "transition-authorize",
+        "identity challenge has been invalidated",
+        first=True,
+        invalidated=True,
+    )
+    for field in ("consumed", "invalidated"):
+        reject(
+            "transition-authorize",
+            "identity elevation has been consumed or invalidated",
+            replayed=True,
+            **{field: True},
         )
 
 
@@ -156,6 +265,24 @@ def check_identity_transitions(binary, observe, cases):
 
 
 def check_confirmation(binary, observe):
+    check(
+        observe(binary, {"args": ["system", "stop"], "stdin": "yes cancel\n"}),
+        code=1,
+        err=prompt("Stop system") + "Error: cancelled\n",
+    )
+    check(
+        observe(
+            binary,
+            {
+                "args": ["system", "stop", "--json"],
+                "stdin": "  YeS  \n",
+                "responses": [{"body": '{"status":"queued"}'}],
+            },
+        ),
+        calls=[admin("POST", "system/stop", {"drain_timeout_sec": 30})],
+        out=pretty({"status": "queued"}),
+        err=prompt("Stop system"),
+    )
     for flags in (["---yes"], ["--yes", "--dry-run"]):
         check(
             observe(binary, {"args": ["system", "stop", *flags]}),
@@ -446,9 +573,23 @@ def check_user_lookup(binary, observe):
 
 
 def check_wire(binary, observe, cases):
+    check_query_targets(binary, observe)
     check_migration_jobs(binary, observe)
+    check_identity_responses(binary, observe, cases)
     check_identity_transitions(binary, observe, cases)
     check_confirmation(binary, observe)
+    for action, name in (
+        ("purge-schedule", "preview-digest"),
+        ("reconnect", "source-key-digest"),
+    ):
+        case = next(c for c in cases if c["name"] == f"b-mailbox-{action}")
+        args = case["args"].copy()
+        args[args.index(f"--{name}") + 1] = "a" * 63 + "g"
+        check(
+            observe(binary, {"args": args}),
+            code=1,
+            err=f"Error: --{name} must be a 64-character SHA-256 digest\n",
+        )
     for body in ("{}", '{"chain":null}', '{"chain":{}}'):
         check(
             observe(
