@@ -3,6 +3,9 @@
 BEGIN;
 SELECT plan(15);
 \ir _a03_shared.sql
+SELECT mail_delegation_policy_set(:reviewer,:s,
+  '{"policy":"both","messageCopyForSentAsEnabled":true,"messageCopyForSendOnBehalfEnabled":true}',
+  'exercise both Sent destinations for SMTP recipient matching');
 SELECT grant_instance AS grant_id FROM mailbox_delegates
   WHERE user_id=:actor AND mailbox_id=:s AND permission='send_as' \gset
 SELECT jsonb_build_array('A@X.test','a@x.TEST','A@x.test','Blind@X.TEST',

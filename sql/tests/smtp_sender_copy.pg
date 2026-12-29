@@ -1,0 +1,234 @@
+-- V025 delegated selectors and the V036 SMTP reservation contract. The
+-- approval must cover the exact alias copy before any delivery can commit.
+-- These synthetic recipients stop at local rows or the transactional queue.
+BEGIN;
+SELECT plan(41);
+SELECT mk_account('copy-archive') AS archive,mk_account('copy-other') AS other_mb \gset
+SELECT email AS archive_addr FROM mailboxes WHERE id=:archive \gset
+SELECT email AS other_addr FROM mailboxes WHERE id=:other_mb \gset
+CREATE FUNCTION pg_temp.submit_copy(p_actor bigint,p_box bigint,p_selector text,p_mode text,
+  p_ref text,p_envelope jsonb,p_att boolean DEFAULT false)
+RETURNS bigint LANGUAGE sql VOLATILE AS $$
+  SELECT message_id FROM public.smtp_submit_resolved(
+    p_actor,p_box,p_ref,'<'||p_ref||'@mk.test>',p_selector,
+    jsonb_build_array(jsonb_build_object('email',p_envelope->>0)),'[]',
+    p_ref,NULL,NULL,'body',NULL,4,p_att,p_envelope,p_mode,
+    CASE WHEN p_mode='send_as' THEN p_selector ELSE (SELECT email FROM mailboxes WHERE id=p_box) END,
+    (SELECT email FROM users WHERE id=p_actor),
+    (SELECT grant_instance::text FROM mailbox_delegates
+      WHERE mailbox_id=p_box AND user_id=p_actor AND permission='send_as'))
+$$;
+\ir _a03_shared.sql
+SELECT mail_delegation_policy_set(:reviewer,:s,
+  '{"policy":"both","messageCopyForSentAsEnabled":true,"messageCopyForSendOnBehalfEnabled":true}',
+  'exercise both Sent destinations for SMTP alias copies');
+INSERT INTO aliases(mailbox_id,domain_id,email,bcc_send)
+VALUES (:s,:domain,'as@mk.test',:'archive_addr'),(:d,:domain,'behalf@mk.test','Archive@Z.TEST'),
+       (:other_mb,:domain,'foreign@mk.test','other@z.test');
+SELECT jsonb_build_array(:'recipient') AS env \gset
+
+SAVEPOINT immediate;
+SELECT smtp_submission_plan(:actor,:s,'AS@MK.TEST','send_as',:'env') AS planned \gset
+SELECT ok(:'planned'::jsonb#>>'{sender_alias,mailbox_id}'=:'s'
+  AND :'planned'::jsonb#>>'{sender_alias,route,mailbox_id}'=:'archive'
+  AND :'planned'::jsonb->'targets' @> jsonb_build_array(jsonb_build_object('mailbox_id',:archive)),
+  'send-as includes the archive mailbox in the ordered reservation');
+SELECT pg_temp.submit_copy(:actor,:s,'as@mk.test','send_as','copy-as',:'env') AS sent \gset
+SELECT ok((SELECT count(*)=2 AND bool_and(bcc_addrs=jsonb_build_array(jsonb_build_object('email',:'archive_addr')))
+    FROM messages WHERE mailbox_id IN (:s,:d) AND raw_ref='copy-as')
+  AND (SELECT count(*)=2 AND bool_and(to_addrs=jsonb_build_array(jsonb_build_object('email',:'recipient'))
+    AND cc_addrs='[]' AND bcc_addrs='[]') FROM messages WHERE mailbox_id IN (:r,:archive) AND raw_ref='copy-as')
+  AND jsonb_array_length(current_setting('app.smtp_submission_creates')::jsonb)=4,
+  'send-as retains the archive only on Sent copies and captures all four writes');
+SELECT ok((SELECT sending_sent_today=1 FROM mailboxes WHERE id=:s)
+  AND (SELECT bool_and(used_bytes=4) FROM mailboxes WHERE id IN (:s,:d,:r,:archive))
+  AND (SELECT count(*)=1 FROM mailbox_audit_log WHERE mailbox_id=:s AND actor_user_id=:actor
+     AND action='delegated_send' AND message_id=:sent),
+  'one handoff charges each destination once and records one delegated audit');
+SELECT smtp_submission_plan(:actor,:s,'behalf@mk.test','send_on_behalf',:'env') AS behalf \gset
+SELECT ok(:'behalf'::jsonb#>>'{sender_alias,mailbox_id}'=:'d'
+  AND :'behalf'::jsonb#>>'{sender_alias,target}'='Archive@z.test'
+  AND :'behalf'::jsonb->'routes' @> '[{"addr":"Archive@z.test"}]'
+  AND NOT (:'behalf'::jsonb->'targets' @> jsonb_build_array(jsonb_build_object('mailbox_id',:archive))),
+  'the personal selector controls the on-behalf copy independently of the shared alias');
+SELECT pg_temp.submit_copy(:actor,:s,'behalf@mk.test','send_on_behalf','copy-personal',
+  '["archive@z.test","archive@Z.TEST"]') AS personal_sent \gset
+SELECT ok((SELECT rcpt_addrs=ARRAY['archive@z.test','Archive@z.test'] AND from_addr='behalf@mk.test'
+    FROM outbound_queue_hot WHERE mailbox_id=:s AND message_pk=:personal_sent)
+  AND (SELECT to_addrs='[{"email":"archive@z.test"}]' AND bcc_addrs='[{"email":"Archive@z.test"}]'
+    AND from_addr=:'shared' AND sender_addr=:'personal' FROM messages WHERE mailbox_id=:s AND id=:personal_sent),
+  'external local-part case distinguishes a visible recipient and the configured blind copy');
+SELECT pg_temp.submit_copy(:actor,:s,'behalf@mk.test','send_on_behalf','copy-duplicate',
+  '["Archive@Z.test","Archive@z.test"]') AS duplicate_sent \gset
+SELECT ok((SELECT rcpt_addrs=ARRAY['Archive@z.test'] FROM outbound_queue_hot
+    WHERE mailbox_id=:s AND message_pk=:duplicate_sent)
+  AND (SELECT bcc_addrs='[]' FROM messages WHERE mailbox_id=:s AND id=:duplicate_sent),
+  'the same explicit external destination keeps its visibility without a second blind delivery');
+UPDATE aliases SET bcc_send=upper(:'shared') WHERE mailbox_id=:s AND email='as@mk.test';
+SELECT pg_temp.submit_copy(:actor,:s,'as@mk.test','send_as','copy-self',jsonb_build_array(:'shared'));
+SELECT ok((SELECT count(*)=2 AND bool_and(bcc_addrs='[]') FROM messages
+    WHERE mailbox_id=:s AND raw_ref='copy-self')
+  AND jsonb_array_length(current_setting('app.smtp_submission_creates')::jsonb)=3,
+  'explicit delivery to the sender itself has only one Inbox copy despite a mixed-case auto-BCC');
+ROLLBACK TO immediate;
+
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'foreign@mk.test','send_on_behalf','wrong',%L)$q$,
+  :actor,:s,:'env'),'BZ003',NULL,'a foreign personal alias cannot authorize a delegated copy');
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'behalf@mk.test','send_as','wrong',%L)$q$,
+  :actor,:s,:'env'),'BZ003',NULL,'a personal alias cannot substitute for a send-as selector');
+SAVEPOINT stale;
+SELECT smtp_submission_reserve(:actor,:s,'behalf@mk.test','send_on_behalf',:'env','stale') AS reserved \gset
+UPDATE aliases SET bcc_send='archive@z.test' WHERE mailbox_id=:d AND email='behalf@mk.test';
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'behalf@mk.test','send_on_behalf','stale',%L)$q$,
+  :actor,:s,:'env'),'40001',NULL,'case-only personal archive change invalidates the reservation');
+ROLLBACK TO stale;
+SAVEPOINT denied;
+UPDATE aliases SET bcc_send='bad..copy@z.test' WHERE mailbox_id=:s AND email='as@mk.test';
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'as@mk.test','send_as','invalid',%L)$q$,
+  :actor,:s,:'env'),'BZ005',NULL,'invalid configured destination fails before any handoff');
+ROLLBACK TO denied;
+UPDATE mailboxes SET receive_enabled=false WHERE id=:archive;
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'as@mk.test','send_as','disabled',%L)$q$,
+  :actor,:s,:'env'),'BZ007',NULL,'disabled archive cannot silently drop the blind copy');
+UPDATE domains SET catch_all_mailbox_id=:other_mb WHERE id=:domain;
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'as@mk.test','send_as','fallback',%L)$q$,
+  :actor,:s,:'env'),'BZ007',NULL,'a catch-all cannot receive mail meant for a disabled archive');
+ROLLBACK TO denied;
+UPDATE mailboxes SET quota_bytes=1 WHERE id=:archive;
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'as@mk.test','send_as','quota',%L)$q$,
+  :actor,:s,:'env'),'BZ001',NULL,'a late archive quota failure rejects all copies');
+SELECT ok(NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:s,:d,:r,:archive,:other_mb))
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id IN (:s,:d))
+  AND NOT EXISTS (SELECT FROM mailbox_audit_log WHERE mailbox_id=:s AND action='delegated_send')
+  AND (SELECT bool_and(used_bytes=0 AND sending_sent_today=0) FROM mailboxes WHERE id IN (:s,:d,:r,:archive)),
+  'authority, validation and late failures leave quotas, audit, Sent and recipient rows untouched');
+ROLLBACK TO denied;
+
+UPDATE feature_toggles SET enabled=true WHERE key IN ('approval.mail_external','feature.dlp');
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES ('mail.external_send','SMTP archive review',1,'{"external":true,"recipient_domain":"z.test"}',
+        true,jsonb_build_object('kind','named','user_id',:reviewer)) RETURNING id AS policy \gset
+SAVEPOINT routing;
+UPDATE aliases SET bcc_send=NULL WHERE mailbox_id=:d AND email='behalf@mk.test';
+SELECT is(pg_temp.submit_copy(:actor,:s,'behalf@mk.test','send_on_behalf','no-archive','["client@z.test"]'),
+  NULL::bigint,'a hold records the absence of a copy policy as well');
+SELECT id AS no_copy_req FROM approval_requests WHERE requester_user_id=:actor AND policy_id=:policy
+  AND status='pending' AND payload->>'p_raw_ref'='no-archive' \gset
+UPDATE aliases SET bcc_send='New@z.test' WHERE mailbox_id=:d AND email='behalf@mk.test';
+SELECT is(mail_external_approval_decide(:no_copy_req,:reviewer,'approve','new target'),'apply_failed',
+  'a newly configured copy cannot inherit approval of an explicit recipient');
+ROLLBACK TO routing;
+INSERT INTO aliases(mailbox_id,domain_id,email) VALUES(:archive,:domain,'vault@mk.test');
+UPDATE aliases SET bcc_send='vault@mk.test' WHERE mailbox_id=:s AND email='as@mk.test';
+SELECT is(pg_temp.submit_copy(:actor,:s,'as@mk.test','send_as','local-hold','["client@z.test"]'),
+  NULL::bigint,'a send-as hold binds the local archive destination');
+SELECT id AS local_req FROM approval_requests WHERE requester_user_id=:actor AND policy_id=:policy
+  AND status='pending' AND payload->>'p_raw_ref'='local-hold' \gset
+SAVEPOINT archive_change;
+DELETE FROM aliases WHERE mailbox_id=:archive AND email='vault@mk.test';
+INSERT INTO aliases(mailbox_id,domain_id,email) VALUES(:other_mb,:domain,'vault@mk.test');
+SELECT is(mail_external_approval_decide(:local_req,:reviewer,'approve','moved'),'apply_failed',
+  'reassignment of the archive address cannot redirect an approved blind copy');
+ROLLBACK TO archive_change;
+UPDATE mailboxes SET quota_bytes=1 WHERE id=:archive;
+SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'approve','quota')$q$,:local_req,:reviewer),
+  'BZ001',NULL,'a late local archive refusal also aborts a deferred handoff');
+SELECT ok((SELECT status='pending' FROM approval_requests WHERE id=:local_req AND requester_user_id=:actor)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:s,:d,:archive,:other_mb))
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:s),
+  'the request stays pending without a Sent copy, queue row or redirected delivery');
+ROLLBACK TO routing;
+SELECT set_config('app.smtp_dlp_attachments','[{"filename":"proof.pdf","size_bytes":2}]',true);
+SELECT is(pg_temp.submit_copy(:actor,:s,'behalf@mk.test','send_on_behalf','held',:'env',true),NULL::bigint,
+  'an external alias archive alone triggers approval for an otherwise local submission');
+SELECT id AS req FROM approval_requests WHERE requester_user_id=:actor AND policy_id=:policy
+  AND status='pending' AND payload->>'p_raw_ref'='held' \gset
+SELECT ok((SELECT payload->'p_webhook_envelope_rcpts'=:'env'::jsonb AND payload->'p_bcc_addrs'='[]'
+    AND payload#>>'{evidence,sender_alias,mailbox_id}'=:'d'
+    AND payload#>>'{evidence,sender_alias,target}'='Archive@z.test'
+    AND payload#>'{evidence,effective,bcc_addrs}'='[{"email":"Archive@z.test"}]'
+    FROM approval_requests WHERE id=:req AND requester_user_id=:actor)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:s,:d,:r))
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:s)
+  AND (SELECT sending_sent_today=0 FROM mailboxes WHERE id=:s),
+  'the immutable hold separates explicit recipients from the effective reviewed blind destination');
+SELECT throws_ok(format($q$UPDATE approval_requests SET payload=payload #- '{evidence,sender_alias}'
+  WHERE id=%s AND requester_user_id=%s$q$,:req,:actor),'42501',NULL,'a recorded binding cannot be stripped');
+SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'approve','self')$q$,:req,:actor),
+  'BZ106',NULL,'the requesting delegate cannot approve this archive copy');
+
+-- Keep the actual hold intact. These separate requests represent incomplete
+-- historical data and cannot acquire current policy by re-reading an alias.
+SELECT approval_request_create(consumer_type,requester_user_id,subject,payload #- '{evidence,sender_alias}',
+    policy_id,approver_kind,approver_ref,60) AS legacy,
+  approval_request_create(consumer_type,requester_user_id,subject,
+    jsonb_set(payload,'{evidence,effective,bcc_addrs}','[]'),policy_id,approver_kind,approver_ref,60) AS absent
+FROM approval_requests WHERE id=:req AND requester_user_id=:actor \gset
+SELECT is(mail_external_approval_decide(:legacy,:reviewer,'approve','old'),'apply_failed',
+  'legacy delegated approval without an alias binding fails closed');
+SELECT is(mail_external_approval_decide(:absent,:reviewer,'approve','incomplete'),'apply_failed',
+  'a binding without the approved blind destination is insufficient');
+SAVEPOINT change;
+UPDATE aliases SET bcc_send='New@z.test' WHERE mailbox_id=:d AND email='behalf@mk.test';
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','changed'),'apply_failed',
+  'changed personal archive cannot inherit approval of the previous target');
+SELECT ok(NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:s,:d,:r))
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:s)
+  AND (SELECT sending_sent_today=0 FROM mailboxes WHERE id=:s),
+  'neither the old nor the new destination receives a partial release');
+ROLLBACK TO change;
+DELETE FROM aliases WHERE mailbox_id=:d AND email='behalf@mk.test';
+INSERT INTO aliases(mailbox_id,domain_id,email,bcc_send) VALUES(:d,:domain,'behalf@mk.test','Archive@z.test');
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','replaced'),'apply_failed',
+  'recreating an alias with the same address and destination changes its identity');
+ROLLBACK TO change;
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor AND permission='send_on_behalf';
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','revoked'),'apply_failed',
+  'an active send-as grant cannot replace the original on-behalf authority');
+ROLLBACK TO change;
+INSERT INTO dlp_policies(domain_id,name,enabled,priority,action,blocked_file_types,applies_to_all)
+  VALUES(:domain,'copy attachment',true,-10,'block',ARRAY['pdf'],true);
+SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'approve','blocked')$q$,:req,:reviewer),
+  'BZ005',NULL,'release rechecks tightened DLP against the stored SMTP attachment metadata');
+SELECT ok((SELECT status='pending' AND decided_by_user_id IS NULL FROM approval_requests
+    WHERE id=:req AND requester_user_id=:actor)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:s,:r))
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:s),
+  'a DLP block rolls the decision and every handoff back');
+ROLLBACK TO change;
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','reviewed'),'applied',
+  'unchanged on-behalf archive is released once');
+SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'approve','repeat')$q$,:req,:reviewer),
+  'BZ108',NULL,'a second release is rejected');
+SELECT ok((SELECT rcpt_addrs=ARRAY['Archive@z.test'] AND from_addr='behalf@mk.test'
+    FROM outbound_queue_hot WHERE mailbox_id=:s AND raw_ref='held')
+  AND (SELECT bcc_addrs='[]' AND sender_addr=:'personal' FROM messages WHERE mailbox_id=:r AND raw_ref='held')
+  AND (SELECT sending_sent_today=1 FROM mailboxes WHERE id=:s),
+  'the single approved archive is queued and the local recipient sees no Bcc');
+
+-- The client envelope limit is checked before deduplication. One configured
+-- address can extend the effective set without admitting a 1001st RCPT.
+UPDATE aliases SET bcc_send='Save@Z.TEST' WHERE mailbox_id=:s AND email='as@mk.test';
+SELECT jsonb_agg('client'||n||'@a.test' ORDER BY n) AS full_env FROM generate_series(1,1000) n \gset
+SELECT throws_ok(format($q$SELECT pg_temp.submit_copy(%s,%s,'as@mk.test','send_as','excess',
+  %L::jsonb||'["client1@a.test"]')$q$,:actor,:s,:'full_env'),'BZ301',NULL,
+  'the extra archive allowance never raises the client RCPT limit');
+SELECT is(pg_temp.submit_copy(:actor,:s,'as@mk.test','send_as','full',:'full_env'),NULL::bigint,
+  'the archive policy still applies when a different external domain sorts first');
+SELECT id AS full_req FROM approval_requests WHERE requester_user_id=:actor AND policy_id=:policy
+  AND status='pending' AND payload->>'p_raw_ref'='full' \gset
+SELECT ok((SELECT jsonb_array_length(payload->'p_webhook_envelope_rcpts')=1000
+    AND jsonb_array_length(payload->'p_bcc_addrs')=999
+    AND jsonb_array_length(payload#>'{evidence,effective,bcc_addrs}')=1000
+    AND payload#>>'{evidence,sender_alias,mailbox_id}'=:'s'
+    FROM approval_requests WHERE id=:full_req AND requester_user_id=:actor),
+  'send-as records 1000 original RCPTs and 1001 effective recipients independently');
+SELECT is(mail_external_approval_decide(:full_req,:reviewer,'approve','maximum'),'applied',
+  'the maximum client envelope can release with its approved alias copy');
+SELECT ok((SELECT cardinality(rcpt_addrs)=1001 AND rcpt_addrs[1001]='Save@z.test'
+    AND to_jsonb(rcpt_addrs[1:1000])=:'full_env'::jsonb FROM outbound_queue_hot
+    WHERE mailbox_id=:s AND raw_ref='full')
+  AND (SELECT sending_sent_today=2 FROM mailboxes WHERE id=:s),
+  'one queue entry covers every original address and exactly one extra blind destination');
+SELECT * FROM finish();
+ROLLBACK;

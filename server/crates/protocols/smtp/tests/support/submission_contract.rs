@@ -966,5 +966,6 @@ fence_cases! {
     smtp_fence_alias_catchall_vacation_redirect_discard_and_group => Fanout;
     smtp_fence_delegated_sent_destinations => Delegation;
     smtp_submission_exact_remote_local_parts => RecipientCase;
+    smtp_submission_delegated_alias_copy_and_release => SenderCopy;
     smtp_queue_survives_restart => Durability;
 }

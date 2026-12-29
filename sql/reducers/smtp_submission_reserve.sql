@@ -9,6 +9,10 @@ DECLARE
   v_identity jsonb;
   v_policy text;
   v_recipients jsonb;
+  v_sender_mailbox bigint;
+  v_alias jsonb;
+  v_auto_bcc text;
+  v_auto_route jsonb;
   v_routes jsonb;
   v_targets jsonb;
   v_bad boolean;
@@ -44,6 +48,29 @@ BEGIN
      GROUP BY 1,2
   )
   SELECT jsonb_agg(to_jsonb(r) ORDER BY ord) INTO v_recipients FROM recipients r;
+
+  -- The shared From on behalf of a delegate is not the selected identity.
+  -- Resolve the selector only on the mailbox authorized for this mode.
+  -- A missing alias and an alias without a copy policy are distinct facts.
+  v_sender_mailbox := CASE WHEN v_identity->>'mode'='send_on_behalf'
+    THEN (v_identity->>'personal_mailbox_id')::bigint ELSE p_mailbox_id END;
+  IF v_identity->>'mode'<>'owner' THEN
+    SELECT jsonb_build_object('mailbox_id',v_sender_mailbox,'selector',v_identity->>'authorized_from',
+             'id',a.id,'email',a.email,'domain_id',a.domain_id),NULLIF(a.bcc_send,'')
+      INTO v_alias,v_auto_bcc
+      FROM (VALUES (v_sender_mailbox)) s(id)
+      LEFT JOIN public.aliases a ON a.mailbox_id=s.id AND lower(a.email)=v_identity->>'authorized_from';
+    IF v_auto_bcc IS NOT NULL THEN
+      IF public.rule_forwarding_address_valid(to_jsonb(v_auto_bcc)) IS NOT TRUE THEN
+        RAISE EXCEPTION 'Invalid sender copy recipient' USING ERRCODE='BZ005';
+      END IF;
+      IF EXISTS (SELECT FROM public.domains d WHERE d.is_local AND lower(d.name)=lower(split_part(v_auto_bcc,'@',-1))) THEN
+        v_auto_bcc := lower(v_auto_bcc);
+      ELSE
+        v_auto_bcc := left(v_auto_bcc,-length(split_part(v_auto_bcc,'@',-1)))||lower(split_part(v_auto_bcc,'@',-1));
+      END IF;
+    END IF;
+  END IF;
 
   -- Validate configured destinations using the same predicate as the
   -- transport evaluator. A forward_to creates a queue entry only.
@@ -96,12 +123,14 @@ BEGIN
                NULL::bigint,0,w.depth>=0,NULL::bigint
           FROM LATERAL (
             SELECT value->>'email' AS addr FROM jsonb_array_elements(v_recipients) WHERE w.depth=-1
+            UNION SELECT v_auto_bcc WHERE w.depth=-1 AND v_auto_bcc IS NOT NULL
             -- A delegated From can name a shared mailbox. The reply goes
             -- to the authorized envelope, including a personal alias.
             UNION SELECT lower(v_identity->>'envelope_from') WHERE w.depth>=0
             UNION SELECT CASE WHEN public.rule_forwarding_address_valid(to_jsonb(al.bcc_send))
                               THEN lower(al.bcc_send) END
               FROM public.aliases al WHERE al.mailbox_id=m.id
+              AND (w.depth>=0 OR v_identity->>'mode'='owner')
               AND lower(al.email)=lower(CASE WHEN w.depth=-1 THEN p_selector ELSE m.email END)
               AND NULLIF(al.bcc_send,'') IS NOT NULL
             UNION SELECT t.addr FROM transport t
@@ -111,7 +140,7 @@ BEGIN
              AND v.enabled AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
              AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)))
       ) e
-      LEFT JOIN public.domains d ON lower(d.name)=lower(split_part(e.addr,'@',2))
+      LEFT JOIN public.domains d ON lower(d.name)=lower(split_part(e.addr,'@',-1))
       LEFT JOIN public.aliases a ON lower(a.email)=lower(e.addr)
         AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)<>'rejecting'
       LEFT JOIN public.mailboxes b ON lower(b.email)=lower(e.addr)
@@ -132,6 +161,26 @@ BEGIN
     RAISE serialization_failure USING MESSAGE='Unsupported SMTP routing expansion';
   END IF;
 
+  IF v_alias IS NOT NULL THEN
+    -- A local archive alias may itself be reassigned between hold and
+    -- release. Bind its resolved destination as well as its spelling.
+    IF v_auto_bcc IS NOT NULL THEN
+      SELECT r INTO v_auto_route FROM jsonb_array_elements(v_routes) r
+        WHERE r->>'addr'=v_auto_bcc AND r->>'member' IS NULL AND r->>'vacation'='false';
+      -- A disabled archive must not silently turn into delivery to the
+      -- domain's catch-all. Ordinary RCPT routing remains unchanged.
+      IF v_auto_route IS NULL OR (v_auto_route->>'is_local'='true' AND (
+          v_auto_route->>'mailbox_id' IS NULL
+          OR EXISTS (SELECT FROM public.mailboxes m WHERE lower(m.email)=v_auto_bcc
+             AND public.mailbox_lifecycle_delivery_mode(m.id)='rejecting')
+          OR EXISTS (SELECT FROM public.aliases a WHERE lower(a.email)=v_auto_bcc
+             AND public.mailbox_lifecycle_delivery_mode(a.mailbox_id)='rejecting'))) THEN
+        RAISE EXCEPTION 'Sender copy recipient unavailable' USING ERRCODE='BZ007';
+      END IF;
+    END IF;
+    v_alias := v_alias || jsonb_build_object('target',v_auto_bcc,'route',v_auto_route);
+  END IF;
+
   WITH ids AS (
     SELECT p_mailbox_id AS id
     UNION SELECT id FROM public.mailboxes WHERE user_id=p_user_id AND is_primary
@@ -142,7 +191,7 @@ BEGIN
            'user_id',m.user_id,'email',m.email,'group_id',g.id,
            'auto_bcc',(SELECT COALESCE(jsonb_agg(jsonb_build_array(a.id,a.bcc_send) ORDER BY a.id),'[]'::jsonb)
              FROM public.aliases a WHERE a.mailbox_id=m.id AND NULLIF(a.bcc_send,'') IS NOT NULL
-               AND (lower(a.email)=lower(m.email) OR (m.id=p_mailbox_id AND lower(a.email)=lower(p_selector)))),
+               AND (lower(a.email)=lower(m.email) OR (m.id=v_sender_mailbox AND lower(a.email)=lower(p_selector)))),
            'delivery',public.mailbox_lifecycle_delivery_mode(m.id)) ORDER BY m.id),
          bool_or(m.id<=0 OR m.domain_id<=0 OR m.user_id<=0)
     INTO v_targets,v_bad
@@ -153,7 +202,7 @@ BEGIN
   END IF;
   RETURN jsonb_build_object('authority',v_identity,'sent_policy',v_policy,
     'policy',public.mail_policy_fingerprint(p_mailbox_id),'envelope',p_envelope,
-    'recipients',v_recipients,'targets',v_targets,'routes',v_routes);
+    'recipients',v_recipients,'sender_alias',v_alias,'targets',v_targets,'routes',v_routes);
 END;
 $$;
 

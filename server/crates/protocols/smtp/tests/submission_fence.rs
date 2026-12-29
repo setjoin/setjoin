@@ -41,6 +41,7 @@ pub(crate) enum Check {
     Fanout,
     Delegation,
     RecipientCase,
+    SenderCopy,
     Durability,
 }
 
@@ -99,6 +100,17 @@ impl Session<'_> {
     }
 
     async fn submit(&mut self, name: &str, from: &str, to: &[&str], expected: (u16, &str)) {
+        self.submit_from(name, from, from, to, expected).await;
+    }
+
+    async fn submit_from(
+        &mut self,
+        name: &str,
+        from: &str,
+        header_from: &str,
+        to: &[&str],
+        expected: (u16, &str),
+    ) {
         let puts = self.storage.puts.load(Ordering::SeqCst);
         let heads = self.storage.heads.load(Ordering::SeqCst);
         let receipts = crate::smtp_receipts(self.db, "submission").await;
@@ -123,7 +135,7 @@ impl Session<'_> {
             .await;
         // Only the first recipient is visible. The forged header confers no authority.
         let data = format!(
-            "From: <{from}>\r\nTo: <{}>\r\nBcc: forged@outside.example\r\n\
+            "From: <{header_from}>\r\nTo: <{}>\r\nBcc: forged@outside.example\r\n\
              Subject: {name}\r\nMessage-Id: <{name}@smtp5.test>\r\n\r\nbody\r\n.\r\n",
             to[0]
         );
@@ -566,16 +578,20 @@ async fn retry(session: &mut Session<'_>) {
     assert_eq!(counts.get::<_, i64>(2), 4);
 }
 
-async fn approval(session: &mut Session<'_>, pool: &WorkerPool) {
-    session.protect(A, Proof::Valid, 4).await;
-    session.protect(B, Proof::Valid, 4).await;
-    session.db.batch_execute(
+async fn enable_review(db: &Client) {
+    db.batch_execute(
         r#"CREATE TEMP TABLE smtp36_flags AS SELECT key,enabled FROM feature_toggles WHERE key='approval.mail_external';
            UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
            INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
              VALUES ('mail.external_send','smtp36-hold',1,'{"external":true}',true,
                      '{"kind":"named","user_id":9501012}');"#,
     ).await.unwrap();
+}
+
+async fn approval(session: &mut Session<'_>, pool: &WorkerPool) {
+    session.protect(A, Proof::Valid, 4).await;
+    session.protect(B, Proof::Valid, 4).await;
+    enable_review(session.db).await;
     // A new row from our own transaction still needs the exact time and
     // the authorized mailbox. Both failures must undo the pending request.
     session.db.batch_execute(
@@ -839,37 +855,48 @@ async fn inbound_vacation(session: &Session<'_>, pool: &WorkerPool) {
     }
 }
 
-async fn delegation(session: &mut Session<'_>, pool: &WorkerPool) {
-    session.protect(A, Proof::Valid, 4).await;
-    session.protect(B, Proof::Valid, 4).await;
-    session
-        .db
-        .batch_execute(
-            "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+async fn grant_send_as(db: &Client) {
+    db.batch_execute(
+        "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
            VALUES (9501022,9501011,'send_as',9501012);
          WITH g AS (INSERT INTO admin_role_groups(name,permissions,domain_scope)
              VALUES ('smtp36-sharing',ARRAY['sharing.manage'],9501001) RETURNING id)
          INSERT INTO admin_role_assignments(user_id,role_group_id) SELECT 9501012,id FROM g;",
-        )
+    )
+    .await
+    .unwrap();
+}
+
+async fn sent_copy_policy(pool: &WorkerPool, name: &str) {
+    let patch = json!({
+        "policy":name,
+        "messageCopyForSentAsEnabled":true,
+        "messageCopyForSendOnBehalfEnabled":true
+    })
+    .to_string();
+    let mut tx = pool
+        .begin_read_committed_write_bounded(std::time::Duration::from_secs(10))
         .await
         .unwrap();
+    tx.query(
+        "SELECT public.mail_delegation_policy_set(9501012,9501022,$1,'smtp36 fixture')",
+        &[(&patch, setjoin_pg::Type::TEXT)],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn delegation(session: &mut Session<'_>, pool: &WorkerPool) {
+    session.protect(A, Proof::Valid, 4).await;
+    session.protect(B, Proof::Valid, 4).await;
+    grant_send_as(session.db).await;
     for (name, expected) in [
         ("both", &[A, B, C][..]),
         ("shared_only", &[B, C]),
         ("delegate_only", &[A, C]),
     ] {
-        let patch = json!({"policy":name,"messageCopyForSentAsEnabled":true}).to_string();
-        let mut tx = pool
-            .begin_read_committed_write_bounded(std::time::Duration::from_secs(10))
-            .await
-            .unwrap();
-        tx.query(
-            "SELECT public.mail_delegation_policy_set(9501012,9501022,$1,'smtp36 fixture')",
-            &[(&patch, setjoin_pg::Type::TEXT)],
-        )
-        .await
-        .unwrap();
-        tx.commit().await.unwrap();
+        sent_copy_policy(pool, name).await;
         session.submit(name, BOB, &[GUEST, REMOTE], OK).await;
         copies(session.db, name, expected).await;
         let canonical = if name == "delegate_only" { A } else { B };
@@ -892,15 +919,9 @@ async fn delegation(session: &mut Session<'_>, pool: &WorkerPool) {
 
 // RFC 5321 section 2.4. The server can fold a local mailbox name but cannot
 // assume that a remote domain delivers Alice and alice to the same mailbox.
-async fn recipient_case(session: &mut Session<'_>) {
-    session
-        .db
-        .batch_execute(
-            "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
-             VALUES (9501022,9501011,'send_as',9501012)",
-        )
-        .await
-        .unwrap();
+async fn recipient_case(session: &mut Session<'_>, pool: &WorkerPool) {
+    grant_send_as(session.db).await;
+    sent_copy_policy(pool, "both").await;
     for (name, from, mailbox, expected) in [
         ("case-owner", ALICE, A, &[A, C][..]),
         ("case-delegated", BOB, B, &[A, B, C]),
@@ -936,6 +957,106 @@ async fn recipient_case(session: &mut Session<'_>) {
             .unwrap();
         assert_eq!(row.get::<_, Vec<String>>(0), ["A@x.test", "a@x.test"]);
         assert!(row.get::<_, bool>(1), "wrong header visibility for {name}");
+    }
+}
+
+async fn sender_copy(session: &mut Session<'_>, pool: &WorkerPool) {
+    grant_send_as(session.db).await;
+    sent_copy_policy(pool, "both").await;
+    session
+        .db
+        .batch_execute(
+            "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+           VALUES (9501022,9501011,'send_on_behalf',9501012);
+         INSERT INTO aliases(mailbox_id,domain_id,email,bcc_send)
+           VALUES(9501022,9501001,'staff@smtp5.test','guest@smtp5.test');
+         UPDATE aliases SET bcc_send='Archive@X.TEST'
+           WHERE mailbox_id=9501021 AND email='alias@smtp5.test';",
+        )
+        .await
+        .unwrap();
+    session
+        .submit("archive-as", "staff@smtp5.test", &[REMOTE], OK)
+        .await;
+    copies(session.db, "archive-as", &[A, B, C]).await;
+
+    // The only external address is now the personal alias's archive.
+    // The receipt belongs to DATA, even when a later transaction releases it.
+    enable_review(session.db).await;
+    session
+        .submit_from("archive-behalf", "alias@smtp5.test", BOB, &[GUEST], OK)
+        .await;
+    copies(session.db, "archive-behalf", &[]).await;
+    let held = session.db.query_one(
+        "SELECT id,payload#>>'{evidence,sender_alias,target}'='Archive@x.test'
+           AND payload->'p_webhook_envelope_rcpts'=jsonb_build_array('guest@smtp5.test')
+           AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id IN (9501021,9501022)
+                           AND message_id='<archive-behalf@smtp5.test>')
+           AND (SELECT count(*) FROM rust_operation_receipts r WHERE r.family='smtp'
+                AND r.command='submission' AND r.xmin=a.xmin)=1
+         FROM approval_requests a WHERE requester_user_id=9501011 AND consumer_type='mail.external_send'
+           AND status='pending' AND payload->>'p_message_id'='<archive-behalf@smtp5.test>'",
+        &[],
+    ).await.unwrap();
+    assert!(held.get::<_, bool>(1));
+    let request: i64 = held.get(0);
+    let receipts = crate::smtp_receipts(session.db, "submission").await;
+    let mut tx = pool
+        .begin_read_committed_write_bounded(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let rows = tx
+        .query(
+            "SELECT public.mail_external_approval_decide($1,9501012,'approve','fixture')='applied'",
+            &[(&request, setjoin_pg::Type::INT8)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get::<_, bool>(0));
+    tx.commit().await.unwrap();
+    assert_eq!(
+        crate::smtp_receipts(session.db, "submission").await,
+        receipts
+    );
+    copies(session.db, "archive-behalf", &[A, B, C]).await;
+    for (name, selector, visible, blind, queued) in [
+        ("archive-as", "staff@smtp5.test", REMOTE, GUEST, REMOTE),
+        (
+            "archive-behalf",
+            "alias@smtp5.test",
+            GUEST,
+            "Archive@x.test",
+            "Archive@x.test",
+        ),
+    ] {
+        let row = session.db.query_one(
+            "SELECT q.raw_ref,q.rcpt_addrs,
+                m.to_addrs=jsonb_build_array(jsonb_build_object('email',$3::text))
+                AND m.cc_addrs='[]' AND m.bcc_addrs=jsonb_build_array(jsonb_build_object('email',$4::text))
+                AND EXISTS (SELECT FROM messages r WHERE r.mailbox_id=9501023 AND r.raw_ref=q.raw_ref
+                  AND r.to_addrs=m.to_addrs AND r.cc_addrs='[]' AND r.bcc_addrs='[]')
+                AND (SELECT count(*)=1 AND bool_and(w.payload->>'to'=$3) FROM webhook_publications w
+                  WHERE w.subject_mailbox_id=9501022 AND w.event_id LIKE 'mail-sent-'||m.id||'-%')
+             FROM outbound_queue_hot q JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id
+             WHERE q.mailbox_id=9501022 AND m.subject=$1 AND q.from_addr=$2 AND q.raw_ref=m.raw_ref",
+            &[&name,&selector,&visible,&blind],
+        ).await.unwrap();
+        assert_eq!(row.get::<_, Vec<String>>(1), [queued]);
+        assert!(row.get::<_, bool>(2), "blind address visibility for {name}");
+        let key: &str = row.get(0);
+        let raw = STANDARD
+            .decode(&session.storage.blobs.0.lock().unwrap()[key])
+            .unwrap();
+        let wire = String::from_utf8(raw).unwrap();
+        assert!(wire.contains(&format!("To: <{visible}>\r\n")));
+        assert!(!wire.to_ascii_lowercase().contains("bcc:"));
+        assert!(!wire
+            .to_ascii_lowercase()
+            .contains(&blind.to_ascii_lowercase()));
+        if name == "archive-behalf" {
+            assert!(wire.starts_with(&format!("From: <{BOB}>\r\nSender: <{ALICE}>\r\n")));
+        }
     }
 }
 
@@ -1024,7 +1145,7 @@ async fn cleanup(db: &Client) {
          DO $$
          BEGIN
            IF to_regclass('pg_temp.smtp36_flags') IS NOT NULL THEN
-             DELETE FROM notify_intents WHERE channel='approval_created'
+             DELETE FROM notify_intents WHERE channel IN ('approval_created','approval_decided')
                AND (payload::jsonb->>'request_id')::bigint IN (SELECT id FROM approval_requests
                  WHERE requester_user_id=9501011 AND consumer_type='mail.external_send');
              DELETE FROM approval_requests WHERE requester_user_id=9501011 AND consumer_type='mail.external_send';
@@ -1111,7 +1232,8 @@ pub(crate) async fn run(db: &Db, factory: TxFactory, check: Check) {
             Check::Approval => approval(&mut session, &pool).await,
             Check::Fanout => fanout(&mut session, &pool).await,
             Check::Delegation => delegation(&mut session, &pool).await,
-            Check::RecipientCase => recipient_case(&mut session).await,
+            Check::RecipientCase => recipient_case(&mut session, &pool).await,
+            Check::SenderCopy => sender_copy(&mut session, &pool).await,
             Check::Durability => {
                 session
                     .submit("durable", ALICE, &["first@outside.example", REMOTE], OK)

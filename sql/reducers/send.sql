@@ -779,6 +779,11 @@ DECLARE
   v_stage jsonb;
   v_unprocessed jsonb;
   v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_smtp_plan jsonb;
+  v_smtp_envelope jsonb;
+  v_sender_alias jsonb;
+  v_auto_bcc text;
+  v_approved_payload jsonb;
   v_prev_timeout text := current_setting('statement_timeout',true);
 BEGIN
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,p_mode,true);
@@ -813,6 +818,49 @@ BEGIN
      ) THEN
     RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
+  IF v_smtp AND v_delegated THEN
+    v_smtp_plan := NULLIF(current_setting('app.smtp_submission_reservation',true),'')::jsonb;
+    v_smtp_envelope := NULLIF(current_setting('app.webhook_envelope_rcpts',true),'')::jsonb;
+    v_sender_alias := v_smtp_plan->'sender_alias';
+    -- Custom settings cannot supply a copy destination. Recheck the
+    -- selected alias and its route under the complete reservation.
+    IF jsonb_typeof(v_sender_alias) IS DISTINCT FROM 'object'
+       OR v_smtp_plan IS DISTINCT FROM public.smtp_submission_plan(
+            p_user_id,p_mailbox_id,p_from_addr,p_mode,v_smtp_plan->'envelope')
+       OR (NOT v_approved AND v_smtp_envelope IS DISTINCT FROM v_smtp_plan->'envelope') THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+    END IF;
+    IF v_approved THEN
+      -- This is the same immutable row locked by the deciding worker.
+      -- No pre-upgrade hold can establish which sender alias was selected
+      -- or whether it had a blind destination when the request was made.
+      SELECT a.payload INTO v_approved_payload FROM public.approval_requests a
+       WHERE a.id=NULLIF(current_setting('app.mail_approval_request_id',true),'')::bigint
+         AND a.consumer_type='mail.external_send' AND a.status='approved'
+         AND a.requester_user_id=p_user_id AND a.payload->>'p_mailbox_id'=p_mailbox_id::text
+         AND a.payload->>'p_webhook_origin'='smtp_submission'
+         AND a.payload->'p_webhook_envelope_rcpts'=v_smtp_envelope
+         AND a.payload->'authority'=v_identity AND a.payload->'evidence'=p_context;
+      IF NOT FOUND OR p_context->'sender_alias' IS DISTINCT FROM v_sender_alias
+         OR p_context->'to_addrs' IS DISTINCT FROM p_to_addrs
+         OR p_context->'cc_addrs' IS DISTINCT FROM p_cc_addrs
+         OR p_context->'bcc_addrs' IS DISTINCT FROM p_bcc_addrs THEN
+        RAISE EXCEPTION 'Sender copy authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      v_dlp_attachments := NULLIF(v_approved_payload->'dlp_attachments','null'::jsonb);
+    END IF;
+    -- Preserve visibility when an explicit RCPT already covers the copy.
+    -- Configured copies use the routing expansion budget, never a client
+    -- RCPT slot or an extra externally visible publication ordinal.
+    v_auto_bcc := v_sender_alias->>'target';
+    IF EXISTS (SELECT FROM jsonb_array_elements(v_smtp_plan->'recipients') r WHERE r->>'email'=v_auto_bcc) THEN
+      v_auto_bcc := NULL;
+    END IF;
+    IF v_approved AND v_auto_bcc IS NOT NULL AND
+       (p_context#>'{effective,bcc_addrs}' @> jsonb_build_array(jsonb_build_object('email',v_auto_bcc))) IS NOT TRUE THEN
+      RAISE EXCEPTION 'Sender copy was not approved' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+  END IF;
   PERFORM set_config('app.smtp_dlp_attachments','',true);
   v_policy := public.mail_policy_fingerprint(p_mailbox_id);
   v_evidence := jsonb_build_object('version',17,'authority',v_identity,
@@ -823,6 +871,9 @@ BEGIN
     'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
     'approved',v_approved,'staged_charge',0,
     'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  IF v_sender_alias IS NOT NULL THEN
+    v_evidence := v_evidence || jsonb_build_object('sender_alias',v_sender_alias);
+  END IF;
   -- An owner can detach a reply without changing the wire. Compare all
   -- other fields against the scheduled source, but never use the saved
   -- header as authority for rescue.
@@ -885,6 +936,12 @@ BEGIN
     END IF;
   END IF;
   v_unprocessed := v_snapshot;
+  -- Keep the explicit, bounded lists for approval reservation. The selected
+  -- copy participates in transport, policy and the immutable effective list.
+  IF v_auto_bcc IS NOT NULL THEN
+    v_snapshot := jsonb_set(v_snapshot,'{bcc_addrs}',
+      (v_snapshot->'bcc_addrs') || jsonb_build_array(jsonb_build_object('email',v_auto_bcc)));
+  END IF;
   v_dlp_enabled := current_setting('app.skip_dlp',true) IS DISTINCT FROM 'true'
     AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.dlp'),true);
   IF v_fire AND (p_context ? 'version') AND (
@@ -977,33 +1034,28 @@ BEGIN
       v_askip      BOOLEAN;
       v_ttl        INT;
     BEGIN
-      -- First external recipient domain across to/cc/bcc (NULL = all local).
-      -- ponytail: one domain drives the policy match (recipient_domain condition); a
-      -- per-domain fan-out is YAGNI until a policy actually keys on a specific domain.
-      SELECT split_part(addr, '@', 2) INTO v_ext_domain
-      FROM (
-        SELECT (jsonb_array_elements(COALESCE(p_to_addrs,  '[]'::JSONB))->>'email') AS addr
-        UNION ALL
-        SELECT (jsonb_array_elements(COALESCE(p_cc_addrs,  '[]'::JSONB))->>'email')
-        UNION ALL
-        SELECT (jsonb_array_elements(COALESCE(p_bcc_addrs, '[]'::JSONB))->>'email')
-        UNION ALL
-        SELECT value FROM jsonb_array_elements_text(v_snapshot->'forward')
-      ) r
-      WHERE r.addr IS NOT NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM domains d
-          WHERE lower(d.name) = lower(split_part(r.addr, '@', 2)) AND d.is_local
-        )
-      ORDER BY 1
-      LIMIT 1;
-
-      IF v_ext_domain IS NOT NULL THEN
-
-        SELECT * INTO v_match FROM approval_match_policies(
-          'mail.external_send',
-          jsonb_build_object('external', true, 'recipient_domain', v_ext_domain)
-        );
+      -- A configured copy must neither bypass review of its own domain
+      -- nor displace the review of a client recipient. Choose one winning
+      -- policy by priority across those destinations. Other submissions
+      -- retain their existing first-domain selection.
+      WITH external_domains AS (
+        SELECT DISTINCT split_part(addr,'@',-1) AS name
+          FROM (
+            SELECT jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs)->>'email' AS addr
+            UNION ALL SELECT jsonb_array_elements_text(v_snapshot->'forward')
+          ) r
+         WHERE r.addr IS NOT NULL AND NOT EXISTS (
+           SELECT FROM public.domains d WHERE d.is_local AND lower(d.name)=lower(split_part(r.addr,'@',-1)))
+         ORDER BY 1 LIMIT CASE WHEN v_sender_alias->>'target' IS NULL THEN 1 END
+      )
+      SELECT d.name,m.* INTO v_match
+        FROM external_domains d
+        CROSS JOIN LATERAL public.approval_match_policies('mail.external_send',
+          jsonb_build_object('external',true,'recipient_domain',d.name)) m
+        LEFT JOIN public.approval_policies ap ON ap.id=m.winner_policy_id AND ap.consumer_type='mail.external_send'
+       ORDER BY m.required DESC,ap.priority,d.name LIMIT 1;
+      IF FOUND THEN
+        v_ext_domain := v_match.name;
 
         IF v_match.required THEN
           SELECT kind, ref, skip INTO v_akind, v_aref, v_askip
@@ -1165,7 +1217,7 @@ BEGIN
   END IF;
   FOREACH v_rcpt IN ARRAY v_rcpts LOOP
     v_ordinal := v_ordinal+1;
-    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',2) AND is_local) THEN
+    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',-1) AND is_local) THEN
       PERFORM public.mail_deliver_attributed_v3(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
         v_identity->>'wire_from',v_identity->>'wire_from_name',v_rcpt,p_to_addrs,p_cc_addrs,'[]',
         p_subject,p_in_reply_to,p_references_hdr,v_snapshot->>'body_text',p_body_html,
@@ -1177,7 +1229,7 @@ BEGIN
     ELSE
       v_external := array_append(v_external,v_rcpt);
     END IF;
-    IF v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
+    IF NOT (v_smtp AND v_delegated) AND v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
       IF v_delegated THEN
         PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
           (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',v_rcpt,v_ordinal);
@@ -1186,6 +1238,13 @@ BEGIN
       END IF;
     END IF;
   END LOOP;
+  IF v_smtp AND v_delegated THEN
+    -- Publish the authenticated envelope, including its original ordinals,
+    -- as the owner wrapper does. Do not disclose an alias archive address.
+    PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
+      (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',r.addr,r.n::integer)
+    FROM jsonb_array_elements_text(v_smtp_envelope) WITH ORDINALITY r(addr,n);
+  END IF;
   IF cardinality(v_external)>0 THEN
     INSERT INTO public.outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at,
       mailbox_id,message_pk,dedup_key)
