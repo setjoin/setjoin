@@ -46,6 +46,7 @@ import { requestedPolicy, submissionRefusal, type SensitivityChoice } from '$lib
 import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
+import { getSharedCriticalActivity } from '$lib/offline/criticalScope';
 import { captureMailLogin, mailLoginSignal, personalPrimary } from '$lib/offline/personalSession';
 import { checkAccount, confirmedEdit, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
 import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
@@ -765,6 +766,8 @@ export class ComposeStore {
 			...(replyAccountId && account === null ? { personalAccountId: replyAccountId } : {}),
 		};
 		let staged: string | null = null;
+		// Preempt optional sync before discovery and keep it paused through draft cleanup.
+		const activity = getSharedCriticalActivity().begin('interactive-send');
 		try {
 			if (queueOnly && options.onlineOnly) throw new MailWriteIssue('unavailable');
 			verifySession(queueOnly ? null : await loadSession(replyAccountId ? { fresh: true, stillCurrent: current } : undefined), queueOnly);
@@ -887,6 +890,7 @@ export class ComposeStore {
 			throw error;
 		} finally {
 			if (this.#activeWrite === ticket) this.#activeWrite = null;
+			activity.end();
 		}
 	}
 
