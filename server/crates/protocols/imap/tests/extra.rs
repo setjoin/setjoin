@@ -1017,6 +1017,24 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             say(&mut s, "m2 UID SEARCH 1,8 MODSEQ 1\r\n", "m2 ").await,
             before
         );
+        // A missing UID would leave VANISHED incomplete. Roll back both
+        // removals, including the previously marked message with UID 12.
+        assert_eq!(
+            say(&mut s, "p1 ENABLE QRESYNC\r\n", "p1 ").await,
+            "* ENABLED QRESYNC CONDSTORE\r\np1 OK ENABLE completed\r\n"
+        );
+        assert_eq!(
+            say(&mut s, "p2 STORE 8 +FLAGS.SILENT (\\Deleted)\r\n", "p2 ").await,
+            "p2 OK STORE completed\r\n"
+        );
+        assert_eq!(
+            say(&mut s, "p3 EXPUNGE\r\n", "p3 ").await,
+            "p3 NO Server error\r\n"
+        );
+        assert_eq!(
+            say(&mut s, "p4 SEARCH DELETED\r\n", "p4 ").await,
+            "* SEARCH 5 8\r\np4 OK SEARCH completed\r\n"
+        );
         let _ = say(&mut s, "z9 LOGOUT\r\n", "z9 ").await;
     });
     let outcome = client.await;

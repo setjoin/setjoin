@@ -36,27 +36,14 @@ pub(crate) async fn login(s: &mut Session, tag: &str, args: &str) {
     if s.reject_plaintext_auth(tag) {
         return;
     }
-    let parts = split_args(args);
-    if parts.len() < 2 {
-        s.reply(tag, "BAD Missing arguments");
-        return;
-    }
-    // Exactly two atoms or quoted strings. This listener does not advertise
-    // non-synchronizing literals, and does not consume literal LOGIN bodies.
-    let argument = |part: &str| {
-        if part.starts_with('"') {
-            part.len() >= 2 && part.ends_with('"')
-        } else {
-            !part.contains(['{', '"'])
+    let (email, password) = match split_args(args) {
+        Ok(parts) => parts,
+        Err(reason) => {
+            s.reply(tag, reason);
+            return;
         }
     };
-    if parts.len() != 2 || !parts.iter().all(|part| argument(part)) {
-        s.reply(tag, "BAD Invalid arguments");
-        return;
-    }
-    let email = parts[0].trim_matches('"');
-    let password = parts[1].trim_matches('"');
-    let reply = match credentials(s, email, Credential::Password(password)).await {
+    let reply = match credentials(s, &email, Credential::Password(&password)).await {
         Ok(()) => format!("OK [CAPABILITY {}] LOGIN completed", s.capabilities()),
         Err(reason) => reason,
     };
