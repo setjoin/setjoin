@@ -236,6 +236,47 @@ describe('E12 native notes synthetic round trip', () => {
 		expect(report.originalLookup?.sha256).toBe(original.sha256);
 	});
 
+	it.each([
+		{ field: 'unknownObjectsPreserved', value: false, blocker: 'unknown-objects' },
+		{ field: 'unknownObjectsPreserved', value: 'missing', blocker: 'unknown-objects' },
+		{ field: 'permissionsPreserved', value: false, blocker: 'permissions' },
+		{ field: 'permissionsPreserved', value: 'missing', blocker: 'permissions' }
+	] as const)(
+		'blocks each preservation loss independently and keeps the private original ($field = $value)',
+		({ field, value, blocker }) => {
+			const baseline = fixture('privateOriginal');
+			const baselineBefore = structuredClone(baseline);
+			const { source, sampleId, sha256 } = baselineBefore.original;
+			const lookup = { source, sampleId, sha256 };
+			const { [field]: preserved, ...rest } = baseline.run.evidence;
+			expect(preserved).toBe(true);
+			const partial = value === 'missing' ? rest : { ...rest, [field]: value };
+			const loss = { ...baseline, run: { ...baseline.run, evidence: partial } };
+			const lossBefore = structuredClone(loss);
+
+			const report = assess(loss);
+			expect(report.blockers).toStrictEqual([blocker]);
+			expect(report.fidelity).toHaveLength(6);
+			expect(report.fidelity.every((row) => row.result === 'match')).toBe(true);
+			expect(report.steps).toStrictEqual({
+				importEditSave: 'recorded', reopen: 'recorded', reedit: 'recorded', nativeSync: 'recorded'
+			});
+			expect(report.status).toBe('unverified');
+			expect(report.overwriteAllowed).toBe(false);
+			expect(report.originalLookup).toStrictEqual(lookup);
+			expect(loss).toStrictEqual(lossBefore);
+			expect(baseline).toStrictEqual(baselineBefore);
+
+			const retry = assess(baseline);
+			expect(retry.blockers).toStrictEqual([]);
+			expect(retry.originalLookup).toStrictEqual(lookup);
+			expect(retry.overwriteAllowed).toBe(false);
+			expect(report.blockers).toStrictEqual([blocker]);
+			expect(baseline).toStrictEqual(baselineBefore);
+			expect(loss).toStrictEqual(lossBefore);
+		}
+	);
+
 	it('requires explicit preservation evidence even with matching object digests', () => {
 		const { unknownObjectsPreserved, permissionsPreserved, ...partial } = evidence;
 		expect([unknownObjectsPreserved, permissionsPreserved]).toEqual([true, true]);
