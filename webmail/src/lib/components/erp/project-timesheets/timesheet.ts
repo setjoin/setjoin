@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+
 /** Host-supplied draft boundaries. These keys never enter the preview payload. */
 export interface TimesheetScope {
 	readonly companyId: string;
@@ -46,11 +48,15 @@ type Validation =
 
 export function taskChoices(project: TimesheetProject) {
 	// Ambiguous IDs cannot safely identify a task or key a Select option.
-	const tasks = new Map<string, AvailableTask | null>();
+	const tasks = new SvelteMap<string, AvailableTask | null>();
 	let hasRevoked = false;
 	for (const task of project.tasks) {
 		if (task.available !== true) {
+			const projectId = 'projectId' in task ? task.projectId : undefined;
+			if (typeof projectId === 'string' && projectId.trim() && projectId !== project.id) continue;
 			hasRevoked = true;
+			// An identified tombstone overrides stale available rows in either order.
+			if ('id' in task && typeof task.id === 'string') tasks.set(task.id, null);
 			continue;
 		}
 		if (task.projectId !== project.id || !task.id.trim()) continue;
@@ -66,7 +72,7 @@ function validUtcDay(day: string): boolean {
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000')) return false;
 	const midnight = Date.parse(`${day}T00:00:00Z`);
 	// Date.parse normalizes some impossible days into the following month.
-	return Number.isFinite(midnight) && new Date(midnight).toISOString().slice(0, 10) === day;
+	return Number.isFinite(midnight) && new SvelteDate(midnight).toISOString().slice(0, 10) === day;
 }
 
 // Accept decimal keyboards in all three locales, without parsing grouping or exponents.
@@ -74,7 +80,11 @@ function parseHundredths(input: string): bigint | null {
 	const value = input.trim();
 	if (!/^(?:\d+|\d*[.,]\d{1,2})$/.test(value)) return null;
 	const [whole, fraction = ''] = value.split(/[.,]/);
-	return BigInt(whole + fraction.padEnd(2, '0'));
+	// Even the largest non-exponential Number cap has only 21 whole digits.
+	// Bound pasted values before BigInt conversion without counting leading zeros.
+	const digits = whole.replace(/^0+/, '');
+	if (digits.length > 21) return null;
+	return BigInt(digits + fraction.padEnd(2, '0'));
 }
 
 // An omitted limit is uncapped. Never round an invalid limit up for display or billing.

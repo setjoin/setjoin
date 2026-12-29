@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { validateTimesheet, type TimesheetDraft, type TimesheetProject } from './timesheet';
+import {
+	capHundredths,
+	validateTimesheet,
+	type TimesheetDraft,
+	type TimesheetProject
+} from './timesheet';
 
 const project: TimesheetProject = {
 	id: 'alpha',
@@ -46,6 +51,17 @@ describe('validateTimesheet', () => {
 			.toEqual({ ok: false, error: 'task' });
 	});
 
+	it.each([project.id, null, ' '])(
+		'rejects a revoked link in either row order with tombstone project %j',
+		(projectId) => {
+			const revoked = { available: false, id: draft.taskId, projectId } as const;
+			for (const tasks of [[revoked, ...project.tasks], [...project.tasks, revoked]]) {
+				expect(validateTimesheet(draft, { ...project, tasks }))
+					.toEqual({ ok: false, error: 'task' });
+			}
+		}
+	);
+
 	it.each([
 		'', '0000-01-01', '2027-02-29', '2100-02-29', '2028-04-31', '2028-13-01',
 		'2028-01-00', '2028-2-9', '2028-02-29T00:00:00Z', '2028-02-29+08:00'
@@ -65,6 +81,17 @@ describe('validateTimesheet', () => {
 
 	it.each(['0', '0.00', '24.01', '25'])('rejects %s hours for one day', (hours) => {
 		expect(validateTimesheet({ ...draft, hours }, project)).toEqual({ ok: false, error: 'hours' });
+	});
+
+	it('rejects oversized decimal input while preserving leading zeros and fixed-point caps', () => {
+		const oversized = '9'.repeat(4096);
+		expect(validateTimesheet({ ...draft, hours: oversized }, project))
+			.toEqual({ ok: false, error: 'hours' });
+		expect(validateTimesheet({ ...draft, billableHours: oversized }, project))
+			.toEqual({ ok: false, error: 'billable' });
+		expect(validateTimesheet({ ...draft, hours: '0'.repeat(4096) + draft.hours }, project))
+			.toEqual(validateTimesheet(draft, project));
+		expect(capHundredths(1e20)).toBe(10n ** 22n);
 	});
 
 	it.each([

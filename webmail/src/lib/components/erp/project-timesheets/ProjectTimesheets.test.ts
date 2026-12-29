@@ -206,6 +206,30 @@ describe('ProjectTimesheets', () => {
 		expect(status).toHaveTextContent('Please enter a valid work date.');
 	});
 
+	it('clears a stale selection only when the matching revocation applies to this project', async () => {
+		const onPreview = vi.fn<(entry: TimesheetEntry) => void>();
+		const { container, rerender } = render(ProjectTimesheets, {
+			props: { enabled: true, scope, project, onPreview }
+		});
+		await enterHours();
+		await fireEvent.click(screen.getByRole('button'));
+		const revoked = { available: false, id: 'review', title: 'Hidden title' } as const;
+		const foreign = { ...revoked, projectId: 'beta' };
+		await rerender({ project: { ...project, tasks: [...project.tasks, foreign] } });
+		expect(screen.queryByText('A NoteSet task is no longer available.')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Entry preview · Review plan');
+
+		await rerender({ project: { ...project, tasks: [...project.tasks, revoked] } });
+		expect(screen.getByRole('status')).toHaveTextContent('A NoteSet task is no longer available.');
+		expect(container.innerHTML).not.toMatch(/Review plan|Hidden title|value="review"/);
+		expect(screen.getByRole('option', { name: 'Draft outline' })).toBeInTheDocument();
+		expectEmptyDraft();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onPreview).toHaveBeenCalledTimes(1);
+		await rerender({ project });
+		expectEmptyDraft();
+	});
+
 	it('shows an opaque tombstone for mixed and fully revoked snapshots', async () => {
 		const revoked = { available: false, id: 'hidden-id', title: 'Hidden title' } as const;
 		const { container, rerender } = render(ProjectTimesheets, {
