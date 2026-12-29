@@ -427,13 +427,19 @@ pub const LOGIN_HISTORY: SqlContract = SqlContract {
     id: "user_settings.login_history",
     domain: "user-settings",
     sql: concat!(
-        "SELECT id, to_char(occurred_at AT TIME ZONE 'UTC', ",
+        "WITH matching AS NOT MATERIALIZED ( \
+             SELECT id, occurred_at, source_ip, location, device_name, platform, client, protocol, auth_method, success, fail_reason, session_id \
+             FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success')) \
+         ), counts AS (SELECT COUNT(*) AS total FROM matching) \
+         SELECT id, to_char(occurred_at AT TIME ZONE 'UTC', ",
         rfc3339_fmt!(),
         "), COALESCE(host(source_ip), ''), COALESCE(location, ''), \
          COALESCE(device_name, ''), COALESCE(platform, ''), COALESCE(client, ''), COALESCE(protocol, ''), COALESCE(auth_method, ''), \
-         success, COALESCE(fail_reason, ''), (session_id IS NOT NULL AND session_id = $4), COUNT(*) OVER () \
-         FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success')) \
-         ORDER BY occurred_at DESC LIMIT $2 OFFSET $3"
+         success, COALESCE(fail_reason, ''), (session_id IS NOT NULL AND session_id = $4), counts.total \
+         FROM counts LEFT JOIN ( \
+             SELECT * FROM matching ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3 \
+         ) AS page ON TRUE \
+         WHERE counts.total > 0 ORDER BY occurred_at DESC, id DESC"
     ),
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[

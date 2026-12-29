@@ -52,6 +52,20 @@ pub async fn devices_list(
     Ok(done(format!("{{\"devices\":[{items}]}}")))
 }
 
+fn history_event_id(
+    id: Option<i64>,
+    total: i64,
+    offset: i64,
+    row_count: usize,
+) -> Result<Option<i64>, StatementFailure> {
+    match id {
+        Some(_) if total > offset => Ok(id),
+        // Only a page past the last visible event can carry a count without an event.
+        None if row_count == 1 && total > 0 && offset >= total => Ok(None),
+        _ => Err(invalid()),
+    }
+}
+
 pub async fn login_history(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -71,34 +85,33 @@ pub async fn login_history(
     let mut total = 0_i64;
     let mut items = vec![];
     for r in &rows {
-        let one = || -> Option<(String, i64)> {
+        total = r.try_get(12).map_err(|_| invalid())?;
+        let id = r.try_get(0).map_err(|_| invalid())?;
+        let Some(id) = history_event_id(id, total, offset, rows.len())? else {
+            continue;
+        };
+        let one = || -> Option<String> {
             let reason = r.try_get::<_, String>(10).ok()?;
-            Some((
-                format!(
-                    "{{\"id\":{},\"occurred_at\":{},\"source_ip\":{},\"location\":{},\"device_name\":{},\"platform\":{},\"client\":{},\"protocol\":{},\"auth_method\":{},\"success\":{}{},\"current\":{}}}",
-                    r.try_get::<_, i64>(0).ok()?,
-                    s(&r.try_get::<_, String>(1).ok()?),
-                    s(&r.try_get::<_, String>(2).ok()?),
-                    s(&r.try_get::<_, String>(3).ok()?),
-                    s(&r.try_get::<_, String>(4).ok()?),
-                    s(&r.try_get::<_, String>(5).ok()?),
-                    s(&r.try_get::<_, String>(6).ok()?),
-                    s(&r.try_get::<_, String>(7).ok()?),
-                    s(&r.try_get::<_, String>(8).ok()?),
-                    r.try_get::<_, bool>(9).ok()?,
-                    if reason.is_empty() {
-                        String::new()
-                    } else {
-                        format!(",\"fail_reason\":{}", s(&reason))
-                    },
-                    r.try_get::<_, bool>(11).ok()?
-                ),
-                r.try_get::<_, i64>(12).ok()?,
+            Some(format!(
+                "{{\"id\":{id},\"occurred_at\":{},\"source_ip\":{},\"location\":{},\"device_name\":{},\"platform\":{},\"client\":{},\"protocol\":{},\"auth_method\":{},\"success\":{}{},\"current\":{}}}",
+                s(&r.try_get::<_, String>(1).ok()?),
+                s(&r.try_get::<_, String>(2).ok()?),
+                s(&r.try_get::<_, String>(3).ok()?),
+                s(&r.try_get::<_, String>(4).ok()?),
+                s(&r.try_get::<_, String>(5).ok()?),
+                s(&r.try_get::<_, String>(6).ok()?),
+                s(&r.try_get::<_, String>(7).ok()?),
+                s(&r.try_get::<_, String>(8).ok()?),
+                r.try_get::<_, bool>(9).ok()?,
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"fail_reason\":{}", s(&reason))
+                },
+                r.try_get::<_, bool>(11).ok()?
             ))
         };
-        let (text, count) = one().ok_or_else(invalid)?;
-        total = count;
-        items.push(text);
+        items.push(one().ok_or_else(invalid)?);
     }
     let row = factory
         .run_user_read_contract(user, &crate::sql::LOGIN_HISTORY_SUMMARY, &[&uid])
@@ -263,4 +276,36 @@ pub async fn secure_account(
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_event_id;
+    use crate::sql::LOGIN_HISTORY;
+    use setjoin_sql_catalog::RlsCheck;
+
+    #[test]
+    fn login_history_suppresses_zero_matches_after_the_page_join() {
+        assert!(matches!(
+            LOGIN_HISTORY.rls_check,
+            RlsCheck::PrepareExplainAndRlsDenyProbe
+        ));
+        let sql = LOGIN_HISTORY.sql;
+        assert!(sql.contains("FROM login_events WHERE user_id = $1"));
+        assert!(sql.contains("COUNT(*) AS total FROM matching"));
+        assert!(sql.contains("FROM counts LEFT JOIN"));
+        assert!(sql.contains("FROM matching ORDER BY occurred_at DESC, id DESC"));
+        assert!(sql.contains("ON TRUE WHERE counts.total > 0"));
+    }
+
+    #[test]
+    fn login_history_accepts_a_missing_event_only_beyond_a_nonempty_result() {
+        assert!(matches!(history_event_id(Some(7), 3, 2, 1), Ok(Some(7))));
+        for offset in [3, 4] {
+            assert!(matches!(history_event_id(None, 3, offset, 1), Ok(None)));
+        }
+        assert!(history_event_id(None, 0, 0, 1).is_err());
+        assert!(history_event_id(None, 3, 2, 1).is_err());
+        assert!(history_event_id(None, 3, 3, 2).is_err());
+    }
 }
