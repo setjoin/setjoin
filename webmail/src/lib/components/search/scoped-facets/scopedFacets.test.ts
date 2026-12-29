@@ -148,6 +148,54 @@ describe('projectScopedFacets', () => {
 		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
 	});
 
+	it('rejects in-place grant changes during version matching before reading the title', () => {
+		for (const change of [{ canReadTitle: false }, { id: 'other' }, { version: 'v3' }]) {
+			const decision = { ...grant(file) };
+			const hit = {
+				...file,
+				get version() { Object.assign(decision, change); return file.version; },
+				get title(): never { throw new Error('Read stale title'); },
+			};
+			expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+				...acl, grants: [decision],
+			})).toStrictEqual(empty);
+		}
+	});
+
+	it('does not read a preview after its title revokes preview access in place', () => {
+		const decision = { ...grant(file) };
+		const hit = {
+			...file,
+			get title() { decision.canReadSnippet = false; return file.title; },
+			get snippet(): never { throw new Error('Read revoked preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [decision],
+		})).toStrictEqual(empty);
+	});
+
+	it('does not read a preview if the title changes the hit identity in place', () => {
+		for (const change of [{ id: 'other' }, { kind: 'folder' }, { version: 'v3' }]) {
+			const hit = {
+				...file,
+				get title() { Object.assign(this, change); return file.title; },
+				get snippet(): never { throw new Error('Read mismatched preview'); },
+			};
+			expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+		}
+	});
+
+	it('discards rows and facets if the last preview revokes an earlier grant in place', () => {
+		const earlier = { ...grant(transcript) };
+		const hit = {
+			...file,
+			get snippet() { earlier.canReadTitle = false; return 'Last preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [transcript, hit] }, {
+			...acl, grants: [earlier, grant(file)],
+		})).toStrictEqual(empty);
+	});
+
 	it('stops before the preview and discards earlier rows if the title revokes search', () => {
 		const snapshot = { ...acl };
 		const hit = {

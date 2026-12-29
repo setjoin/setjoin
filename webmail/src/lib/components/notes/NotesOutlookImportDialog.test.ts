@@ -175,7 +175,8 @@ describe('Outlook invalid note correction', () => {
 	});
 
 	it.each([
-		{ itemId: missing.itemId }, { ordinal: missing.ordinal }, { itemId: ' ' }, { ordinal: 3 }
+		{ itemId: missing.itemId }, { ordinal: missing.ordinal }, { itemId: ' ' }, { ordinal: 3 },
+		{ ordinal: { toString: null } as unknown as number }
 	])('withholds corrections for ambiguous or invalid item coordinates %o', patch => {
 		setup({ batch: paused, items: [missing, { ...invalid, ...patch }] });
 		expect(screen.getByRole('dialog')).toHaveTextContent('incomplete or out of date');
@@ -440,6 +441,7 @@ describe('Outlook conflict review', () => {
 	});
 
 	it.each([
+		{ batch: { ...batch, batchId: ' ' } },
 		{ batch: { ...batch, revision: 0 } },
 		{ batch: { ...batch, status: 'unexpected' } },
 		{ items: [conflict, null] as unknown as Props['items'] },

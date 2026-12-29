@@ -315,6 +315,14 @@ describe('DOCX mail merge', () => {
 		expect(button('Preview recipients')).toBeDisabled();
 	});
 
+	it('blocks a missing source row before previewing recipients', () => {
+		const rows = [...csv.rows];
+		Reflect.deleteProperty(rows, 1);
+		setup(approved, [{ ...csv, rows }]);
+		expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate row numbers');
+		expect(button('Preview recipients')).toBeDisabled();
+	});
+
 	it('invalidates approval when an excluded row shares a prepared row number', async () => {
 		const { rerender, onPrepare, onDispatch } = setup();
 		await prepare();

@@ -102,10 +102,11 @@ describe('PPTX presenter console', () => {
 		expect(onSlideChange.mock.calls).toEqual([[2], [3], [4], [3], [2]]);
 	});
 
-	it('keeps host-controlled values until the host accepts a change', async () => {
+	it.each([false, 'false'])('requires host confirmation to pause or blank the screen from %j', async flag => {
 		const { rerender, onSlideChange, onBlackScreenChange, onPauseChange } = setup({
-			currentIndex: 0, blackScreen: false, paused: false,
+			currentIndex: 0, blackScreen: flag as boolean, paused: flag as boolean,
 		});
+		expect(screen.getByRole('status')).not.toHaveTextContent(/Timer paused|Audience screen is black/);
 		await key('ArrowRight');
 		await key('b');
 		await fireEvent.click(button('Pause timer'));

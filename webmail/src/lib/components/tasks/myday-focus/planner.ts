@@ -29,8 +29,11 @@ function focusRow(task: FocusTask, done: boolean, carried: boolean) {
 
 /** Preserve explicit plan order, then surface other deadlines by UTC day and ID. */
 export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], atMs: number) {
+	if (!planner || !Array.isArray(tasks)) return null;
 	const { accountId, day, timeZone, sourceTasks, taskIds } = planner;
-	if (timeZone !== 'UTC' || !accountId.trim() || myDayDue(day, 'UTC')?.day !== day) return null;
+	if (timeZone !== 'UTC' || typeof accountId !== 'string' || !accountId.trim()
+		|| typeof day !== 'string' || myDayDue(day, 'UTC')?.day !== day) return null;
+	if (!Array.isArray(sourceTasks) || !Array.isArray(taskIds)) return null;
 
 	let today: MyDayPlanner;
 	try {

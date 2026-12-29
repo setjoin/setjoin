@@ -34,7 +34,6 @@
 	// the chat tab (Composer only mounts there) and delegates into
 	// Composer's OWN openPollDialog (Composer.svelte:307), never duplicated.
 	import { onMount, tick, untrack } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
 	import { chatStore, chatErrorMessage, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatWireEvent, RosterMember } from '$lib/chat/api';
@@ -78,22 +77,25 @@
 	});
 
 	let channelGeneration = 0;
+	let prevKey: number | undefined;
 	let expandedQuestionId = $state<number | null>(null);
-	const threadLoading = new SvelteSet<number>();
+	let threadLoading = $state<symbol | null>(null);
 	let repliesByQuestion = $state<Record<number, StoreMessage[]>>({});
 	let questionDraft = $state('');
 	let askBusy = $state(false);
 
 	$effect.pre(() => {
 		const cid = channelId;
+		if (prevKey === cid) return;
+		prevKey = cid;
 		const generation = ++channelGeneration;
 		roster = [];
 		expandedQuestionId = null;
+		threadLoading = null;
 		repliesByQuestion = {};
 		questionDraft = '';
 		askBusy = false;
 		untrack(() => {
-			threadLoading.clear();
 			void chatStore.openChannel(cid);
 			void chatApi.listMembers(cid).then((rows) => {
 				if (generation === channelGeneration) roster = rows;
@@ -161,26 +163,28 @@
 	async function toggleExpand(messageId: number): Promise<void> {
 		if (expandedQuestionId === messageId) {
 			expandedQuestionId = null;
+			threadLoading = null;
 			return;
 		}
 		expandedQuestionId = messageId;
-		if (threadLoading.has(messageId)) return;
 		delete repliesByQuestion[messageId];
 		const generation = channelGeneration;
-		threadLoading.add(messageId);
+		const request = Symbol();
+		threadLoading = request;
+		const current = () => generation === channelGeneration && threadLoading === request;
 		try {
 			const rows = await chatApi.threadMessages(messageId);
-			if (generation !== channelGeneration) return;
+			if (!current()) return;
 			const replies = rows.filter((r) => r.channelId === channelId && r.parentMessageId === messageId
 				&& r.messageId !== messageId && r.deletedAt == null).map((r) => ({ ...r, status: 'sent' as const }));
 			repliesByQuestion = { ...repliesByQuestion, [messageId]: replies };
 		} catch (err) {
-			if (generation === channelGeneration && expandedQuestionId === messageId) {
+			if (current()) {
 				expandedQuestionId = null;
 				showToast(chatErrorMessage(err), { variant: 'danger' });
 			}
 		} finally {
-			if (generation === channelGeneration) threadLoading.delete(messageId);
+			if (current()) threadLoading = null;
 		}
 	}
 
@@ -271,7 +275,7 @@
 							</div>
 							{#if expanded}
 								<div class="qa-item__thread">
-									{#if threadLoading.has(q.messageId)}
+									{#if threadLoading !== null}
 										<span class="qa-item__loading">{t('common.loading')}</span>
 									{:else}
 										{#each repliesByQuestion[q.messageId] ?? [] as r (r.messageId)}

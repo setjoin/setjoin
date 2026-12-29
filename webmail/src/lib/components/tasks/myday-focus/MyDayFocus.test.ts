@@ -165,6 +165,20 @@ describe('My Day focus', () => {
 		expect(onComplete.mock.calls).toEqual([[receipt], [{ ...receipt, accountId: 'other' }]]);
 	});
 
+	it.each(['planner', 'tasks'])('withholds completion until a missing %s prop recovers', async field => {
+		const onComplete = vi.fn(async (request: Completion) => request);
+		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete });
+		const partial = snapshot();
+		Reflect.set(partial, field, null);
+		await rerender(partial);
+		expect(screen.getByRole('alert')).toHaveTextContent('Your plan is unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		await rerender(snapshot());
+		expect(submit()).toBeEnabled();
+		expect(onComplete).not.toHaveBeenCalled();
+	});
+
 	it('renders safe destinations only, and keeps read-only, unavailable and empty states distinct', async () => {
 		const { rerender } = render(MyDayFocus, snapshot());
 		expect(screen.queryByRole('button')).toBeNull();

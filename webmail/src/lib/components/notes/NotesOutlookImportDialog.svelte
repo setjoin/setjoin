@@ -55,7 +55,7 @@
 	const active = $derived(validBatch && ['staged', 'running', 'paused'].includes(batch.status));
 	const canRun = $derived(active && batch.pendingCount > 0 && validRevision(batch.revision));
 	const readableItems = $derived(active && Array.isArray(items) && items.length <= batch.totalItems
-		&& items.every(item => typeof item?.state === 'string'));
+		&& items.every(item => typeof item?.state === 'string' && typeof item.ordinal === 'number'));
 	const conflicts = $derived(readableItems && batch.conflictCount > 0
 		? items.filter(item => item.state === 'conflict_diff') : []);
 	const invalid = $derived(readableItems && batch.invalidCount > 0
@@ -108,7 +108,7 @@
 
 	let prevKey = '';
 	$effect.pre(() => {
-		if (locked && request?.batchId === batch.batchId && !validBatch) return;
+		if (locked && !validBatch) return;
 		const batchChanged = prevKey !== batchKey;
 		if (batchChanged) {
 			prevKey = batchKey;

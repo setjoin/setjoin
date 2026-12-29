@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, Checkbox, Dialog, Select } from '$lib/components/ui';
 	import {
 		decideSharedPageCopy, previewSharedPageCopy,
@@ -30,9 +31,21 @@
 	let submitted = $state(false);
 	let failed = $state(false);
 	const locked = $derived(pending || submitted);
-	const books = $derived(destinations.filter(book => book.isShared));
+	function uniqueChoices<T>(rows: readonly T[], idOf: (row: T) => string) {
+		const seen = new SvelteSet<string>();
+		const duplicates = new SvelteSet<string>();
+		for (const row of rows) {
+			const id = idOf(row);
+			if (seen.has(id)) duplicates.add(id);
+			seen.add(id);
+		}
+		return rows.filter(row => !duplicates.has(idOf(row)));
+	}
+
+	const books = $derived(uniqueChoices(destinations, item => item.notebookId).filter(book => book.isShared));
 	const book = $derived(books.find(item => item.notebookId === notebookId));
-	const section = $derived(book?.sections.find(item => item.id === sectionId));
+	const sections = $derived(uniqueChoices(book?.sections ?? [], item => item.id));
+	const section = $derived(sections.find(item => item.id === sectionId));
 
 	function request(): SharedPageCopyInput {
 		return {
@@ -113,9 +126,9 @@
 					options={[{ value: '', label: 'Choose a notebook' },
 						...books.map(item => ({ value: item.notebookId, label: item.title }))]}
 					onchange={() => { sectionId = ''; }}/>
-				<Select label="Section" bind:value={sectionId} disabled={locked || !book?.canEdit || !book.sections.length}
+				<Select label="Section" bind:value={sectionId} disabled={locked || !book?.canEdit || !sections.length}
 					options={[{ value: '', label: 'Choose a section' },
-						...(book?.sections ?? []).map(item => ({ value: item.id, label: item.title }))]}/>
+						...sections.map(item => ({ value: item.id, label: item.title }))]}/>
 				{#if !books.length}
 					<p>No shared notebooks are available.</p>
 				{:else if book && !book.canEdit}

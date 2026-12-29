@@ -23,7 +23,7 @@
 		// A version lock can record a rejected spelling. Reopening a file is a separate check.
 		return row.status === 'version-locked' && !row.excludedBy &&
 			['input', 'wizard'].every(operation =>
-				row.checks.some(check => check.operation === operation && check.actual?.available)
+				row.checks.some(check => check.operation === operation && check.actual?.available === true)
 			);
 	}
 

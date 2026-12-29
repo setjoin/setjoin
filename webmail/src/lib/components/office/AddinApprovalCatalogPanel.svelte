@@ -42,6 +42,9 @@
 		for (const host of entry.hosts) {
 			if (!supportedHost(host)) return null;
 		}
+		for (const scope of entry.scopes) {
+			if (typeof scope !== 'string' || !scope.trim()) return null;
+		}
 		return 'approve';
 	}
 </script>
@@ -162,7 +165,7 @@
 		</div>
 		<div class="line">
 			<span>Requested permissions</span>
-			{#each entry.scopes as scope (scope)}
+			{#each entry.scopes as scope, index (index)}
 				<code>{scope}</code>
 			{:else}
 				<span>None</span>
@@ -187,7 +190,7 @@
 		<span role="status" aria-atomic="true">{visible.length} of {addins.length} {addins.length === 1 ? 'add-in' : 'add-ins'}</span>
 	</div>
 	{#if !canManage}
-		<p>{isAdmin ? 'Approval controls are unavailable.' : 'Only administrators can approve or revoke add-ins.'}</p>
+		<p>{isAdmin === true ? 'Approval controls are unavailable.' : 'Only administrators can approve or revoke add-ins.'}</p>
 	{/if}
 	<div class="filters">
 		<label class="sj-filter-field search" for="{uid}-query">

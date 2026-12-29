@@ -107,6 +107,33 @@ describe('Meet recap viewer', () => {
 		expect(screen.getByRole('status')).toHaveTextContent(/retention period/);
 	});
 
+	it('keeps an initially expired recap redacted after a clock rollback', async () => {
+		vi.setSystemTime(5000);
+		const { container, rerender } = setup();
+		expectRedacted(container);
+		vi.setSystemTime(1000);
+		document.dispatchEvent(new Event('visibilitychange'));
+		await tick();
+		expectRedacted(container);
+		expect(screen.getByRole('status')).toHaveTextContent(/retention period/);
+
+		await rerender({ snapshot: { ...snapshot, retainUntilMs: 3000 } });
+		expectRedacted(container);
+		await rerender({ snapshot: { ...snapshot, retainUntilMs: 6000 } });
+		expect(screen.getByText('Transcript marker')).toBeVisible();
+	});
+
+	it('rechecks expiry after a timer fires during a clock rollback', async () => {
+		const { container } = setup();
+		document.dispatchEvent(new Event('visibilitychange'));
+		await tick();
+		vi.setSystemTime(0);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(screen.getByText('Transcript marker')).toBeVisible();
+		await vi.advanceTimersByTimeAsync(1000);
+		expectRedacted(container);
+	});
+
 	it('redacts the recap on a negative clock at mount and before a request', async () => {
 		vi.setSystemTime(-1);
 		const { container, onRequest } = setup();

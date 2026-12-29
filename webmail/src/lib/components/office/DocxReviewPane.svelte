@@ -50,7 +50,7 @@
 	let filterControl: HTMLSelectElement | undefined;
 	let list: HTMLOListElement | undefined;
 
-	let writable = $derived(canReview && !!onReview);
+	let writable = $derived(canReview === true && typeof onReview === 'function');
 	let disabled = $derived(!writable || pending !== null);
 	const replyTargets = $derived(commentReplyTargets(items.filter(item => item.kind === 'comment')));
 	const revisions = $derived(uniqueRevisionIds(items.filter(item => item.kind !== 'comment').map(item => item.id)));
@@ -60,7 +60,7 @@
 			case 'resolved': return item.kind === 'comment' && item.resolved;
 			case 'insertions': return item.kind === 'insertion';
 			case 'deletions': return item.kind === 'deletion';
-			case 'all': return true;
+			case 'all': return item.kind === 'comment' || item.kind === 'insertion' || item.kind === 'deletion';
 		}
 	}));
 

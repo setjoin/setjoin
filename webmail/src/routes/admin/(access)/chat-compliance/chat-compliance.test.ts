@@ -778,6 +778,60 @@ describe('eDiscovery tab — search → reader → export (A4b Task 10)', () => 
 		]));
 	});
 
+	it('rejects the whole search before an unrequested channel can enter the export', async () => {
+		const { fn } = makeFetchMock({
+			searchResult: {
+				searchId: 1, resultCount: 2,
+				hits: [{
+					messageId: 100, channelId: 20, authorId: 2, createdAt: '2026-01-01T00:00:00Z',
+					deleted: false, matchedIn: ['body'], excerpt: 'requested forecast',
+				}],
+				scheduledHits: [{
+					scheduledActionId: 'sa-1', channelId: 10, authorId: 2, status: 'failed',
+					fireAt: '2026-01-03T00:00:00Z', excerpt: 'unrequested forecast',
+				}],
+			},
+		});
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true, true);
+		await fireEvent.click(view.getByText('eDiscovery'));
+		await view.findByText('Case Alpha');
+		await fireEvent.input(view.getByLabelText('Terms'), { target: { value: 'forecast' } });
+		await fireEvent.input(view.getByLabelText(en['admin.chatCompliance.ediscovery.channelIds_label']), { target: { value: '20' } });
+		await fireEvent.click(view.getByText('Search', { selector: 'button' }));
+		expect(await view.findByRole('alert')).toBeTruthy();
+		expect(view.queryByText(/requested forecast/)).toBeNull();
+		expect(view.queryByText('Export', { selector: 'button' })).toBeNull();
+	});
+
+	it.each([[10, 20], [20, 10]])('rejects reader channel %i and message channel %i for a channel 20 hit', async (channelId, messageChannel) => {
+		const { fn } = makeFetchMock({
+			searchResult: {
+				searchId: 1, resultCount: 1, scheduledHits: [],
+				hits: [{
+					messageId: 100, channelId: 20, authorId: 2, createdAt: '2026-01-01T00:00:00Z',
+					deleted: false, matchedIn: ['body'], excerpt: 'selected forecast',
+				}],
+			},
+			readerResult: {
+				channelId, lastPurgedSeq: 0, purgeActs: [], scheduledRows: [],
+				messages: [{
+					messageId: 100, channelId: messageChannel, authorId: 2, seq: 5, createdAt: '2026-01-01T00:00:00Z',
+					msgType: 'text', body: 'other channel body', revisions: [], reactions: [], attachments: [], poll: null,
+				}],
+			},
+		});
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true, true);
+		await fireEvent.click(view.getByText('eDiscovery'));
+		await view.findByText('Case Alpha');
+		await fireEvent.input(view.getByLabelText('Terms'), { target: { value: 'forecast' } });
+		await fireEvent.click(view.getByText('Search', { selector: 'button' }));
+		await fireEvent.click(await view.findByText('selected forecast'));
+		expect(await view.findByRole('alert')).toBeTruthy();
+		expect(view.queryByText('other channel body')).toBeNull();
+	});
+
 	it('search posts the named fields {caseId, terms, ...}', async () => {
 		const { fn, state } = makeFetchMock();
 		vi.stubGlobal('fetch', fn);
@@ -1299,7 +1353,7 @@ describe('the verdict card renders all three outcomes end to end', () => {
 		anchors: [],
 	};
 
-	it('does not show a late verification from a previously opened channel', async () => {
+	it.each(['Alice ↔ Bob', 'general'])('ignores a closed sheet’s late verification after opening %s', async (nextChannel) => {
 		const { fn } = makeFetchMock({ channels: [HELD_CHANNEL, DM_CHANNEL] });
 		vi.stubGlobal('fetch', fn);
 		const view = await renderPage(true);
@@ -1317,8 +1371,11 @@ describe('the verdict card renders all three outcomes end to end', () => {
 		)).toHaveLength(1));
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
-		await fireEvent.click(view.getByText('Alice ↔ Bob'));
+		await fireEvent.click(view.getByText(nextChannel));
 		await view.findByText('Verify chain');
+		await waitFor(() => expect(fn.mock.calls.filter(([input]) =>
+			/\/chat-channels\/\d+\/audit(?:\?|$)/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(2));
 		finish();
 		await new Promise(resolve => setTimeout(resolve, 0));
 		expect(view.queryByText(/PASS/)).toBeNull();

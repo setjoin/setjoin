@@ -121,7 +121,8 @@ describe('OfficeDeckBridge', () => {
 	});
 
 	it('blanks invalid or unavailable projections instead of retaining the previous frame', () => {
-		for (const deck of [[], [slides[0]], [{ id: 1, lines: [{ notes: 'secret' } as unknown as string] }],
+		for (const deck of [null as unknown as typeof slides, {} as unknown as typeof slides,
+			[], [slides[0]], [{ id: 1, lines: [{ notes: 'secret' } as unknown as string] }],
 			[{ id: 1, lines: ['private'], hidden: 0 as unknown as boolean }], Array(501).fill(slides[1])]) {
 			const bridge = start();
 			expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(false);

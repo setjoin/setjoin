@@ -22,24 +22,24 @@
 	let panel: HTMLElement;
 	let heading: HTMLHeadingElement;
 
-	let checkedAt = $state(0);
-	let invalidClock = $state(false);
-	const view = $derived(recapView(scope, snapshot, invalidClock ? NaN : readClock(checkedAt)));
-
-	function readClock(floor: number) {
+	const clock = { floor: 0 };
+	let revision = $state(0);
+	const observation = $derived.by(() => {
+		void revision;
 		const now = Date.now();
-		return Number.isSafeInteger(now) && now >= 0 ? Math.max(floor, now) : NaN;
-	}
+		const checkedAt = Number.isSafeInteger(now) && now >= 0 ? Math.max(clock.floor, now) : NaN;
+		return { checkedAt, view: recapView(scope, snapshot, checkedAt) };
+	});
+	const view = $derived(observation.view);
 
 	function refresh() {
-		const now = readClock(checkedAt);
-		invalidClock = Number.isNaN(now);
-		if (!invalidClock) checkedAt = now;
+		revision++;
 	}
 
 	// Recheck even without a parent refresh. Long retention periods exceed
 	// the browser's maximum timeout and need more than one wake-up.
 	$effect(() => {
+		if (Number.isSafeInteger(observation.checkedAt)) clock.floor = observation.checkedAt;
 		if (view.state !== 'active' || !snapshot) return;
 		const remaining = snapshot.retainUntilMs - Date.now();
 		const timer = setTimeout(refresh, Math.min(remaining, 2_147_483_647));

@@ -76,7 +76,8 @@
 		return placements;
 	});
 	const sourceError = $derived.by(() => {
-		if (!source?.name.trim() || source.valid === false) return 'Select a valid worksheet range or table.';
+		if (typeof source?.name !== 'string' || !source.name.trim() ||
+			(source.valid !== undefined && source.valid !== true)) return 'Select a valid worksheet range or table.';
 		const { rowCount } = source;
 		if (!fields.length || (rowCount !== undefined && (!Number.isSafeInteger(rowCount) || rowCount < 1))) {
 			return 'Select a source with headers and data rows.';
