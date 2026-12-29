@@ -110,7 +110,7 @@ function readSnapshot(snapshot: unknown): ErpShellView {
 	const companyId = ownField(session, 'companyId', sessionUnchanged);
 	const subjectId = ownField(session, 'subjectId', sessionUnchanged);
 	const companyName = ownField(session, 'companyName', sessionUnchanged);
-	const asOf = ownField(snapshot, 'asOf');
+	const asOf = ownField(snapshot, 'asOf', checks[0]);
 	const bindings = ownField(snapshot, 'bindings');
 	if (
 		!identifier(tenantId) || !identifier(companyId) || !identifier(subjectId) ||
