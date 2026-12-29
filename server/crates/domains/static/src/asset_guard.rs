@@ -312,6 +312,10 @@ mod tests {
 
     impl Build {
         fn new() -> Self {
+            Self::with_version(r#"{"version":"v1"}"#)
+        }
+
+        fn with_version(version: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let root =
@@ -321,7 +325,7 @@ mod tests {
             fs::create_dir_all(build.0.join("_app/immutable")).unwrap();
             let mut assets = Vec::new();
             for (path, body) in [
-                ("/_app/version.json", r#"{"version":"v1"}"#),
+                ("/_app/version.json", version),
                 (JS, "const value = 1;"),
                 ("/unknown.php", "text"),
             ] {
@@ -348,6 +352,44 @@ mod tests {
     impl Drop for Build {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_build_version_and_sidecar_keys_refuse_startup() {
+        let build = Build::with_version(r#"{"version":"old","versi\u006fn":"v1"}"#);
+        assert!(Website::load(&build.0).is_err());
+
+        let build = Build::new();
+        let path = build.0.join(website::MANIFEST);
+        let manifest = fs::read_to_string(&path).unwrap();
+        let duplicate = manifest.replace(
+            r#""br":"#,
+            r#""br":{"path":"/wrong.br","bytes":2,"sha256":""},"b\u0072":"#,
+        );
+        fs::write(path, duplicate).unwrap();
+        assert!(Website::load(&build.0).is_err());
+    }
+
+    #[test]
+    fn positional_manifest_asset_and_sidecar_refuse_startup() {
+        let build = Build::new();
+        let path = build.0.join(website::MANIFEST);
+        let bytes = fs::read(&path).unwrap();
+        for (pointer, fields) in [
+            ("", &["schemaVersion", "buildId", "assets"][..]),
+            (
+                "/assets/1",
+                &["path", "identityBytes", "identitySha256", "representations"],
+            ),
+            ("/assets/1/representations/br", &["path", "bytes", "sha256"]),
+        ] {
+            let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let row = manifest.pointer_mut(pointer).unwrap();
+            let values = fields.iter().map(|&field| row[field].clone()).collect();
+            *row = serde_json::Value::Array(values);
+            fs::write(&path, manifest.to_string()).unwrap();
+            assert!(Website::load(&build.0).is_err(), "{pointer}");
         }
     }
 

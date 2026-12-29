@@ -99,9 +99,9 @@ impl ShellManifest<'_> {
     pub fn content_security_policy(&self) -> Result<String, Rejection> {
         let script = self.dom_script;
         script.check("text/javascript; charset=utf-8", MAX_SCRIPT_BYTES)?;
-        if !std::str::from_utf8(script.bytes)
-            .is_ok_and(|text| !text.trim().is_empty() && !text.contains('\0'))
-        {
+        if !std::str::from_utf8(script.bytes).is_ok_and(|text| {
+            !text.contains('\0') && text.chars().any(|c| c != '\u{feff}' && !c.is_whitespace())
+        }) {
             return Err(Rejection::InvalidScript);
         }
         let (compilation, workers) = match self.wasm_viewport {
@@ -393,7 +393,7 @@ mod tests {
             SCRIPT.check("text/javascript; charset=utf-8", SCRIPT.bytes.len() - 1),
             Err(Rejection::AssetSize)
         );
-        for bytes in [b"".as_slice(), b" \t", b"\xff", b"a\0"] {
+        for bytes in [b"".as_slice(), b" \t", b"\xef\xbb\xbf \t", b"\xff", b"a\0"] {
             let integrity = sha256_sri(bytes);
             let shell = ShellManifest {
                 dom_script: Asset {
@@ -410,6 +410,16 @@ mod tests {
             };
             assert_eq!(shell.content_security_policy(), Err(error));
         }
+        let bytes = b"\xef\xbb\xbfstart();";
+        let shell = ShellManifest {
+            dom_script: Asset {
+                bytes,
+                integrity: &sha256_sri(bytes),
+                ..SCRIPT
+            },
+            ..DOM
+        };
+        assert!(shell.content_security_policy().is_ok());
         for bytes in [b"\0asm".as_slice(), b"\0asm\x02\0\0\0"] {
             let integrity = sha256_sri(bytes);
             let wasm = Asset {
