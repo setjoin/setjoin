@@ -2,6 +2,7 @@ import { describe, it, expect, vi, type Mock } from "vitest";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { buildBridge } from "./bridge";
+import type { DriveMirrorSpaceStatus } from "../../../../webmail/src/lib/native/types.js";
 import type { MirrorServiceDeps } from "./drive/service";
 import type { DriveTokenOwner } from "./handlers/drive";
 import { fileURLToPath } from "node:url";
@@ -20,6 +21,10 @@ import { fileURLToPath } from "node:url";
 // process; ipc.ts is deliberately left real since it is what the bug lives in.
 
 const loadedFile = vi.hoisted(() => vi.fn());
+const tray = vi.hoisted(() => ({
+  setToolTip: vi.fn(),
+  setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
+}));
 let mirrorDeps: MirrorServiceDeps;
 let chunkOwner: DriveTokenOwner;
 const handoff = vi.hoisted(() => vi.fn());
@@ -62,13 +67,13 @@ vi.mock("electron", () => {
       quit: vi.fn(),
     },
     BrowserWindow: BrowserWindowMock,
-    Menu: { buildFromTemplate: () => ({}) },
+    Menu: { buildFromTemplate: (items: Electron.MenuItemConstructorOptions[]) => items },
     Notification: class {
       show(): void {}
     },
     Tray: class {
-      setToolTip(): void {}
-      setContextMenu(): void {}
+      setToolTip = tray.setToolTip;
+      setContextMenu = tray.setContextMenu;
     },
     dialog: {
       showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
@@ -117,7 +122,10 @@ vi.mock("./mamLifecycleOwner", () => ({
 vi.mock("./security/session-lockdown", () => ({
   applySessionLockdown: () => {},
 }));
-vi.mock("./drive/service", () => ({
+// Keep the real tray strings and locale selection without loading a native watcher.
+vi.mock("@parcel/watcher", () => ({}));
+vi.mock("./drive/service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./drive/service")>()),
   MirrorService: class {
     constructor(deps: MirrorServiceDeps) { mirrorDeps = deps; }
     activeRoots() { return []; }
@@ -129,24 +137,11 @@ vi.mock("./drive/service", () => ({
     }
     setPaused(): void {}
   },
-  TRAY_STRINGS: {
-    en: {
-      paused: "",
-      error: "",
-      syncing: "",
-      idle: "",
-      open: "",
-      resume: "",
-      pause: "",
-      quit: "",
-    },
-  },
   makeDriveMirrorHandlers: () => ({
     "drive-mirror:status": () => {},
     drive_mirror_configure: async () => {},
     drive_mirror_refresh_token: handoff,
   }),
-  normalizeLocale: () => "en",
 }));
 
 /** Flush the microtask queue so `app.whenReady().then(...)` has run. */
@@ -383,5 +378,99 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
     else Reflect.deleteProperty(process, "resourcesPath");
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  }
+});
+
+it.each([
+  {
+    locale: "fr-CA", language: "en", off: "Drive: not syncing", initial: "Drive: not synced yet",
+    locked: "Drive: unlock to sync", expired: "Drive: waiting for sign-in",
+    blocked: "Drive: sync blocked", pending: "Drive: changes pending",
+  },
+  {
+    locale: "de-AT", language: "de", off: "Drive: keine Synchronisierung", initial: "Drive: noch nicht synchronisiert",
+    locked: "Drive: zum Synchronisieren entsperren", expired: "Drive: Anmeldung ausstehend",
+    blocked: "Drive: Synchronisierung blockiert", pending: "Drive: ausstehende Änderungen",
+  },
+  {
+    locale: "zh-Hans", language: "zh", off: "Drive：同步未启动", initial: "Drive：尚未同步",
+    locked: "Drive：解锁以同步", expired: "Drive：等待登录",
+    blocked: "Drive：同步受阻", pending: "Drive：有更改待同步",
+  },
+] as const)("updates both Drive tray labels as spaces change ($locale)", async (copy) => {
+  vi.resetModules();
+  const { app } = await import("electron");
+  const { TRAY_STRINGS } = await import("./drive/service");
+  const strings = TRAY_STRINGS[copy.language];
+  const check = (label: string) => {
+    expect(tray.setToolTip).toHaveBeenLastCalledWith(label);
+    expect(tray.setContextMenu.mock.lastCall?.[0][0]).toEqual({ label, enabled: false });
+  };
+  const idle: DriveMirrorSpaceStatus = {
+    spaceId: 1, name: "Team", state: "idle", lastSyncMs: 1000, pendingUploads: 0, issues: 0,
+  };
+  const syncing: DriveMirrorSpaceStatus = { ...idle, spaceId: 2, state: "syncing" };
+  tray.setToolTip.mockClear();
+  tray.setContextMenu.mockClear();
+  const locale = vi.spyOn(app, "getLocale").mockReturnValue(copy.locale);
+  try {
+    await import("./main");
+    await flushMicrotasks();
+    check(copy.off);
+    const update = (perSpace: DriveMirrorSpaceStatus[], paused = false) => {
+      mirrorDeps.onStateChange?.({ running: !paused, paused, perSpace, issues: [] });
+    };
+    update([{ ...idle, lastSyncMs: null }]);
+    check(copy.initial);
+    // A failed wakeup followed by withdrawing approval leaves no active mirror
+    // to refresh the label, even though the space is still selected.
+    update([{ ...idle, state: "error", lastSyncMs: null }]);
+    check(strings.error);
+    update([{ ...idle, state: "policy-blocked", lastSyncMs: null, unmanagedAclRiskAccepted: false }]);
+    check(copy.blocked);
+    update([]);
+    check(copy.off);
+    mirrorDeps.onStateChange?.({
+      running: false, paused: false, perSpace: [{ ...idle, state: "vault-locked" }], issues: [],
+    });
+    check(copy.locked);
+    // Polling can confirm loss of one space while the member remains signed in.
+    const detached: DriveMirrorSpaceStatus = {
+      spaceId: 1, name: "space-1", state: "policy-blocked", lastSyncMs: null,
+      pendingUploads: 0, issues: 0, aclMode: "acl", unmanagedAclRiskAccepted: false,
+    };
+    update([idle]);
+    check(strings.idle);
+    update([detached]);
+    check(copy.blocked);
+    update([syncing, detached]);
+    check(copy.blocked);
+    update([syncing, { ...idle, state: "auth-expired" }]);
+    check(copy.expired);
+    update([{ ...idle, state: "policy-blocked" }, syncing]);
+    check(copy.blocked);
+    update([syncing, { ...idle, state: "error" }]);
+    check(strings.error);
+    update([idle, syncing], true);
+    check(strings.paused);
+    expect(tray.setContextMenu.mock.lastCall?.[0]).toContainEqual(expect.objectContaining({ label: strings.resume }));
+    update([{ ...idle, pendingUploads: 1 }]);
+    check(copy.pending);
+    // A delete-only retry in the second space uses the same counter as an upload.
+    const second = { ...idle, spaceId: 2, name: "Two" };
+    update([idle, { ...second, pendingUploads: 1 }]);
+    check(copy.pending);
+    update([idle, second]);
+    check(strings.idle);
+    update([idle, syncing]);
+    check(strings.syncing);
+    update([idle]);
+    check(strings.idle);
+    update([]);
+    check(copy.off);
+  } finally {
+    locale.mockRestore();
+    for (const key of Object.keys(appListeners)) delete appListeners[key];
+    vi.clearAllMocks();
   }
 });

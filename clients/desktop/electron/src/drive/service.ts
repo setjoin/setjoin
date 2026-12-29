@@ -196,6 +196,8 @@ export class MirrorService {
 	private rootQueue = Promise.resolve();
 	private spaces = new Map<number, SpaceRuntime>();
 	private blockedSpaces = new Map<number, BlockedSpace>();
+	// Status only. A confirmed detachment is distinct from waiting for a first token.
+	private readonly detachedSelections = new Set<number>();
 	private paused = false;
 	/** Explicit running state independent of whether pollTimer is temporarily
 	 *  slowed/suspended while renderer wakeup bridge is connected (#555). */
@@ -239,9 +241,14 @@ export class MirrorService {
 		// The SPA hands off a freshly minted Drive bearer immediately after
 		// configure. Never open a new Windows root using a previous login.
 		if (this.deps.windowsRoots) this.replaceToken(null, null);
-		if (!(await this.ensureReady(true))) return; // vault-locked -- nothing else to do until unlocked
-		await this.reconcileSpaces();
-		this.startPollLoop();
+		// Deselecting a space ends its display state even if the store is locked.
+		if (this.detachedSelections.size && Array.isArray(this.pendingSpaces)) {
+			const selected = new Set(this.pendingSpaces.map((space) => space?.spaceId));
+			for (const id of this.detachedSelections) {
+				if (!selected.has(id)) this.detachedSelections.delete(id);
+			}
+		}
+		await this.refreshConfiguredSpaces();
 	}
 
 	async addWindowsRoot(serverOrigin: string, token: string, expiresAt: string, spaceId: number): Promise<void> {
@@ -301,10 +308,17 @@ export class MirrorService {
 		if (!token || !(expiry > Date.now())) throw new Error('Invalid Drive bearer');
 		this.checkAccount(token);
 		this.replaceToken(token, expiry);
+		await this.refreshConfiguredSpaces();
+	}
+
+	private async refreshConfiguredSpaces(): Promise<void> {
 		if (await this.ensureReady(true)) {
 			await this.reconcileSpaces();
 			this.startPollLoop();
 		}
+		// A locked store, a paused restart or deselecting the last space can
+		// leave the tray without a subsequent sync pass to publish the change.
+		if (!this.shutdown.signal.aborted) this.notify();
 	}
 
 	async setPaused(paused: boolean): Promise<void> {
@@ -425,8 +439,10 @@ export class MirrorService {
 		const perSpace: DriveMirrorSpaceStatus[] = [];
 		const issues: DriveMirrorStatus['issues'] = [];
 		for (const rt of this.spaces.values()) {
-			const due = this.index ? await this.index.due(Number.MAX_SAFE_INTEGER, 10_000) : [];
-			const pendingUploads = due.filter((r) => r.spaceId === rt.spaceId).length;
+			// Include retries in backoff. A sibling's backlog must not consume this space's limit.
+			const pendingUploads = this.index
+				? (await this.index.due(Number.MAX_SAFE_INTEGER, 10_000, rt.spaceId)).length
+				: 0;
 			const spaceIssues = this.index ? await this.index.issues(rt.spaceId) : [];
 			perSpace.push({
 				spaceId: rt.spaceId,
@@ -452,17 +468,19 @@ export class MirrorService {
 				unmanagedAclRiskAccepted: false,
 			});
 		}
-		// A space requested but not yet resolved (waiting on a first token) is
-		// reported honestly instead of silently missing from the list.
+		// Only an unresolved selection needs sign-in. Losing access to a single
+		// space must not trigger another login for a valid session.
 		for (const cfg of this.pendingSpaces) {
 			if (this.spaces.has(cfg.spaceId) || this.blockedSpaces.has(cfg.spaceId)) continue;
+			const detached = this.detachedSelections.has(cfg.spaceId);
 			perSpace.push({
 				spaceId: cfg.spaceId,
 				name: `space-${cfg.spaceId}`,
-				state: 'auth-expired',
+				state: detached ? 'policy-blocked' : 'auth-expired',
 				lastSyncMs: null,
 				pendingUploads: 0,
 				issues: 0,
+				...(detached ? { aclMode: 'acl' as const, unmanagedAclRiskAccepted: false } : {}),
 			});
 		}
 		return { running: this.running && !this.paused, paused: this.paused, perSpace, issues };
@@ -1019,6 +1037,7 @@ export class MirrorService {
 				unmanagedAclRiskAccepted: cfg.acceptUnmanagedAclRisk === true,
 			};
 			this.spaces.set(cfg.spaceId, runtime);
+			this.detachedSelections.delete(cfg.spaceId);
 			this.registerSpaceAdapter(runtime);
 			if (selection && this.running && !this.paused) {
 				this.syncCoordinator.trigger({ kind: 'space', id: String(cfg.spaceId) }, { immediate: true });
@@ -1155,6 +1174,9 @@ export class MirrorService {
 				// space from active sync map so pollOnce() never syncs a revoked space,
 				// purge local files, and keep a bounded retry timer alive while any file is 'busy'.
 				this.spaces.delete(rt.spaceId);
+				if (Array.isArray(this.pendingSpaces) && this.pendingSpaces.some((space) => space?.spaceId === rt.spaceId)) {
+					this.detachedSelections.add(rt.spaceId);
+				}
 				this.wakeupConnectedSpaces.delete(rt.spaceId);
 				this.adapterUnsubs.get(rt.spaceId)?.();
 				this.adapterUnsubs.delete(rt.spaceId);

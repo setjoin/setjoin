@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '../../../../../webmail/src/lib/drive/sync/types.js';
+import { SqlMirrorIndex } from '../../../../../webmail/src/lib/drive/sync/schema.js';
 import { ROOT_MARKER_FILE_NAME } from '../../../../../webmail/src/lib/drive/sync/rootSelection.js';
 import type { NativeBinding } from '../native.js';
 import { MirrorService, TRAY_STRINGS, makeDriveMirrorHandlers, normalizeLocale } from './service.js';
@@ -122,6 +123,13 @@ function sqliteBackedNative(filename = ':memory:'): NativeBinding & { db: Databa
 		dbQuery: (_appKey, sql, paramsJson) =>
 			JSON.stringify(db.prepare(sql).all(...(JSON.parse(paramsJson) as never[]))),
 	};
+}
+
+function testMirrorIndex(native: NativeBinding): SqlMirrorIndex {
+	return new SqlMirrorIndex({
+		exec: async (sql, params = []) => native.dbExec('drive', sql, JSON.stringify(params)),
+		query: async (sql, params = []) => JSON.parse(native.dbQuery('drive', sql, JSON.stringify(params))),
+	});
 }
 
 interface LockRowFixture {
@@ -451,7 +459,9 @@ describe('MirrorService', () => {
 	});
 
 	it('vault-locked: native.dbOpen throwing degrades every space to vault-locked, never throws itself', async () => {
+		const onStateChange = vi.fn();
 		const svc = new MirrorService({
+			onStateChange,
 			native: fakeNative(true),
 			userDataDir,
 			fetchFn: fakeFetch([{ id: 1, name: 'X' }]),
@@ -465,6 +475,160 @@ describe('MirrorService', () => {
 		expect(s.perSpace).toEqual([
 			{ spaceId: 1, name: 'space-1', state: 'vault-locked', lastSyncMs: null, pendingUploads: 0, issues: 0 },
 		]);
+		expect(onStateChange).toHaveBeenLastCalledWith(s);
+	});
+
+	it.each(['deselect', 'withdraw approval'])('clears a wakeup error from the tray on %s', async (action) => {
+		const serverOrigin = 'https://drive.example.test';
+		const onStateChange = vi.fn();
+		const respond = fakeFetch([{ id: 1, name: 'Team' }]);
+		const svc = new MirrorService({
+			native: fakeNative(), userDataDir, mirrorBase, onStateChange,
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+			fetchFn: async (input, init) => {
+				if (new URL(input).pathname.endsWith('/access-invalidations')) throw new Error('offline');
+				return respond(input, init);
+			},
+		});
+		try {
+			await svc.configure({ serverOrigin, spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			svc.setWakeupConnected(true, 1);
+			expect(svc.notifyWakeup({ scopeKind: 'space', scopeId: '1', seq: 42 })).toBe(true);
+			await svc.flushSyncCoordinator();
+			await flush(1);
+			const failed = await svc.status();
+			expect(failed.perSpace).toMatchObject([{ spaceId: 1, state: 'error' }]);
+			expect(onStateChange).toHaveBeenLastCalledWith(failed);
+
+			if (action === 'withdraw approval') {
+				await svc.configure({ serverOrigin, spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: false }] });
+				const blocked = await svc.status();
+				expect(svc.activeRoots()).toEqual([]);
+				expect(blocked.perSpace).toMatchObject([
+					{ spaceId: 1, state: 'policy-blocked', lastSyncMs: null, unmanagedAclRiskAccepted: false },
+				]);
+				expect(onStateChange).toHaveBeenLastCalledWith(blocked);
+			}
+
+			await svc.configure({ serverOrigin, spaces: [] });
+			const empty = await svc.status();
+			expect(empty.perSpace).toEqual([]);
+			expect(onStateChange).toHaveBeenLastCalledWith(empty);
+		} finally {
+			await svc.stop();
+		}
+	});
+
+	it('keeps genuine login expiry visible alongside a detached selection', async () => {
+		const native = sqliteBackedNative();
+		const respond = fakeFetch([{ id: 1, name: 'One' }, { id: 2, name: 'Two' }]);
+		const onStateChange = vi.fn();
+		const svc = new MirrorService({
+			native, userDataDir, mirrorBase, onStateChange,
+			deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+			fetchFn: async (input, init) => {
+				const url = new URL(input);
+				if (url.pathname.endsWith('/access-invalidations')) {
+					return jsonResponse({}, url.searchParams.get('space') === '1' ? 403 : 401);
+				}
+				return respond(input, init);
+			},
+		});
+		try {
+			await svc.configure({
+				serverOrigin: 'https://drive.example.test',
+				spaces: [1, 2].map((spaceId) => ({ spaceId, excludes: [], acceptUnmanagedAclRisk: true })),
+			});
+			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			expect(await svc.notifyScopeRevoked({ scopeKind: 'space', scopeId: '1' })).toBe(true);
+			await svc.flushSyncCoordinator();
+			expect(svc.activeRoot(1)).toBeUndefined();
+			expect((await svc.status()).perSpace.some((s) => s.state === 'auth-expired')).toBe(false);
+			await svc.resync(2);
+			await flush(1);
+			const status = await svc.status();
+			expect(status.perSpace).toMatchObject([
+				{ spaceId: 2, state: 'auth-expired' },
+				{ spaceId: 1, state: 'policy-blocked' },
+			]);
+			expect(onStateChange).toHaveBeenLastCalledWith(status);
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
+	});
+
+	it('publishes a paused retry after restart even behind a full sibling queue', async ({ onTestFinished }) => {
+		// The first dc_outbound bump defers delivery by 2^1 seconds (schema.test.ts).
+		// Freeze wall time only so watcher shutdown and notification flushing use real timers.
+		const now = Date.UTC(2026, 11, 1);
+		const retryAt = now + 2_000;
+		vi.useFakeTimers({ toFake: ['Date'] });
+		onTestFinished(() => { vi.useRealTimers(); });
+		vi.setSystemTime(now);
+		const expectDeferred = async (index: SqlMirrorIndex) => {
+			expect(Date.now()).toBe(now);
+			expect(await index.due(Date.now(), 1, 2)).toEqual([]);
+			expect(await index.due(retryAt - 1, 1, 2)).toEqual([]);
+			expect(await index.due(retryAt, 1, 2)).toMatchObject([
+				{ spaceId: 2, payload: { nodeId: 10_001 }, attempts: 1, nextAttemptMs: retryAt },
+			]);
+		};
+		const filename = path.join(userDataDir, 'tray.sqlite');
+		const expectedCounts = [
+			{ spaceId: 1, pendingUploads: 10_000 },
+			{ spaceId: 2, pendingUploads: 1 },
+		];
+		const cfg = {
+			serverOrigin: 'https://drive.example.test',
+			spaces: [1, 2].map((spaceId) => ({ spaceId, excludes: [], acceptUnmanagedAclRisk: true })),
+		};
+		const deps = {
+			userDataDir, mirrorBase, deviceLabel: 'test-device', locale: 'en', openPath: () => {},
+			fetchFn: fakeFetch([{ id: 1, name: 'One' }, { id: 2, name: 'Two' }]),
+		};
+		const expires = new Date(Date.now() + 3_600_000).toISOString();
+		const initial = sqliteBackedNative(filename);
+		const first = new MirrorService({ ...deps, native: initial });
+		try {
+			await first.setPaused(true);
+			await first.configure(cfg);
+			await first.refreshToken(fakeJwt(1), expires);
+			expect(first.activeRoots()).toHaveLength(2);
+			const index = testMirrorIndex(initial);
+			await index.transaction(async () => {
+				for (let nodeId = 1; nodeId <= 10_000; nodeId++) {
+					await index.enqueue(1, 'upsert', { nodeId });
+				}
+				await index.enqueue(2, 'upsert', { nodeId: 10_001 });
+				const [retry] = await index.due(0, 1, 2);
+				await index.bump(retry.id, now, 2);
+			});
+			expect((await first.status()).perSpace).toMatchObject(expectedCounts);
+			await expectDeferred(index);
+		} finally {
+			await first.stop();
+			initial.db.close();
+		}
+
+		const native = sqliteBackedNative(filename);
+		const onStateChange = vi.fn();
+		const resumed = new MirrorService({ ...deps, native, onStateChange });
+		try {
+			await resumed.setPaused(true);
+			await resumed.configure(cfg);
+			await resumed.refreshToken(fakeJwt(1), expires);
+			await flush(1);
+			const status = await resumed.status();
+			expect(status.paused).toBe(true);
+			expect(status.perSpace).toMatchObject(expectedCounts);
+			expect(onStateChange).toHaveBeenLastCalledWith(status);
+			await expectDeferred(testMirrorIndex(native));
+		} finally {
+			await resumed.stop();
+			native.db.close();
+		}
 	});
 
 	it('setPaused(true) reports running:false without tearing down spaces', async () => {
@@ -883,6 +1047,70 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		};
 	}
 
+	it('reports one pending change for a delete-only retry across restart', async ({ onTestFinished }) => {
+		const now = Date.UTC(2026, 11, 1);
+		vi.useFakeTimers({ toFake: ['Date'] });
+		onTestFinished(() => { vi.useRealTimers(); });
+		const filename = path.join(userDataDir, 'pending-delete.sqlite');
+		const server = new FakeDriveServer();
+		server.addSpace(1, 'Team');
+		const created = await server.fetch('/nodes', {
+			method: 'POST', body: JSON.stringify({ spaceId: 1, parentId: null, kind: 'file', name: 'old.txt' }),
+		});
+		const { id: nodeId } = await created.json() as { id: number };
+		const forward = wrapFakeDriveForService(server);
+		const attempts: number[] = [];
+		const fetchFn: FetchLike = async (input, init) => {
+			if (init?.method === 'POST' && new URL(input).pathname === `/api/drive/nodes/${nodeId}/trash`) {
+				attempts.push(Date.now());
+				if (attempts.length === 1) return jsonResponse({}, 503);
+			}
+			return forward(input, init);
+		};
+		for (const elapsed of [0, 1_999]) {
+			vi.setSystemTime(now + elapsed);
+			const native = sqliteBackedNative(filename);
+			const index = testMirrorIndex(native);
+			const onStateChange = vi.fn();
+			const svc = new MirrorService({
+				native, userDataDir, mirrorBase, fetchFn, onStateChange,
+				deviceLabel: 'test-device', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+			});
+			try {
+				await svc.configure({
+					serverOrigin: 'https://drive.example.test',
+					spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }],
+				});
+				await svc.refreshToken(fakeJwt(1), new Date(now + 3_600_000).toISOString());
+				if (elapsed === 0) await index.enqueue(1, 'delete', { nodeId });
+				await svc.resync(1);
+				await flush(1);
+				expect(attempts).toEqual([now]);
+				expect(await index.due(Date.now(), 2, 1)).toEqual([]);
+				expect(await index.due(Number.MAX_SAFE_INTEGER, 2, 1)).toMatchObject([
+					{ kind: 'delete', payload: { nodeId }, attempts: 1, nextAttemptMs: now + 2_000 },
+				]);
+				const status = await svc.status();
+				expect(status.perSpace).toMatchObject([
+					{ spaceId: 1, state: 'idle', lastSyncMs: now + elapsed, pendingUploads: 1, issues: 0 },
+				]);
+				expect(onStateChange).toHaveBeenLastCalledWith(status);
+				if (elapsed > 0) {
+					vi.setSystemTime(now + 2_000);
+					await svc.resync(1);
+					await flush(1);
+					expect(attempts).toEqual([now, now + 2_000]);
+					const settled = await svc.status();
+					expect(settled.perSpace).toMatchObject([{ state: 'idle', pendingUploads: 0, issues: 0 }]);
+					expect(onStateChange).toHaveBeenLastCalledWith(settled);
+				}
+			} finally {
+				await svc.stop();
+				native.db.close();
+			}
+		}
+	});
+
 	// F07 (#1150): a stopped watcher cannot attest which file was renamed.
 	// Use a real stopped service and reopen SQLite as well as the folder.
 	describe('Windows offline rename review', () => {
@@ -1137,7 +1365,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 	});
 
 	it.each([
-		'membership loss', 'poll loss', 'snapshot loss', 'restart loss', 'unverified root',
+		'membership loss', 'poll loss', 'poll recovery', 'snapshot loss', 'restart loss', 'unverified root',
 		'invalid list', 'invalid role', 'invalid classification', 'folder re-inclusion', 'reselection',
 	])('reconciles Windows roots on %s without a content change', async (scenario) => {
 		const native = sqliteBackedNative();
@@ -1174,8 +1402,10 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		const verified = vi.spyOn(windowsRoots, 'revokedRoots').mockImplementation(async (_, __, missing) =>
 			missing(1) && scenario !== 'unverified root' ? [{ spaceId: 1, root: mirrorBase }] : []);
 		const forward = wrapFakeDriveForService(server);
+		const pollLoss = scenario === 'poll loss' || scenario === 'poll recovery';
+		const onStateChange = vi.fn();
 		const start = () => new MirrorService({
-			native, userDataDir, mirrorBase, windowsRoots,
+			native, userDataDir, mirrorBase, windowsRoots, onStateChange,
 			serverOrigin: 'https://drive.example.test',
 			fetchFn: async (input, init) => {
 				const endpoint = new URL(input).pathname;
@@ -1188,7 +1418,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 					}
 					return jsonResponse([]);
 				}
-				if (!admitted && endpoint.endsWith(scenario === 'poll loss' ? '/access-invalidations' : '/visibility-snapshot')) {
+				if (!admitted && endpoint.endsWith(pollLoss ? '/access-invalidations' : '/visibility-snapshot')) {
 					return jsonResponse({}, 404);
 				}
 				return forward(input, init);
@@ -1219,11 +1449,14 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 					await svc.stop();
 					svc = start();
 					await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3600000).toISOString());
-				} else if (scenario === 'poll loss' || scenario === 'snapshot loss' || scenario.startsWith('invalid')) {
+				} else if (pollLoss || scenario === 'snapshot loss' || scenario.startsWith('invalid')) {
 					await svc['pollOnce']();
 					if (scenario.startsWith('invalid')) {
 						await configure([]);
 						expect(svc.activeRoots()).toEqual([mirrorBase]);
+						const active = await svc.status();
+						expect(active.perSpace[0].state).not.toBe('policy-blocked');
+						expect(onStateChange).toHaveBeenLastCalledWith(active);
 						expect(await readFile(target, 'utf8')).toBe('memo');
 						expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeDefined();
 						return;
@@ -1241,6 +1474,41 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 				}
 				await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
 				expect(native.db.prepare('SELECT 1 FROM dc_mirror WHERE node_id = ?').get(file)).toBeUndefined();
+				if (pollLoss || scenario === 'snapshot loss') {
+					const detached = await svc.status();
+					expect(detached).toEqual({
+						running: true, paused: false, issues: [],
+						perSpace: [{
+							spaceId: 1, name: 'space-1', state: 'policy-blocked', lastSyncMs: null,
+							pendingUploads: 0, issues: 0, aclMode: 'acl', unmanagedAclRiskAccepted: false,
+						}],
+					});
+					expect(onStateChange).toHaveBeenLastCalledWith(detached);
+					if (scenario === 'poll recovery') {
+						admitted = true;
+						await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3600000).toISOString());
+						await svc.flushSyncCoordinator();
+						await flush(1);
+						expect(svc.activeRoots()).toEqual([mirrorBase]);
+						const restored = await svc.status();
+						expect(restored.perSpace).toMatchObject([{ spaceId: 1, state: 'idle' }]);
+						expect(onStateChange).toHaveBeenLastCalledWith(restored);
+					} else {
+						if (scenario === 'poll loss') {
+							vi.mocked(native.dbOpen).mockImplementationOnce(() => { throw new Error('vault locked'); });
+							await deselect();
+							expect((await svc.status()).perSpace).toEqual([]);
+						} else {
+							await svc.stop();
+							svc = start();
+						}
+						await svc.configure({ serverOrigin: 'https://drive.example.test',
+							spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+						const pending = await svc.status();
+						expect(pending.perSpace).toMatchObject([{ spaceId: 1, state: 'auth-expired' }]);
+						expect(onStateChange).toHaveBeenLastCalledWith(pending);
+					}
+				}
 			}
 		} finally {
 			await svc.stop();

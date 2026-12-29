@@ -255,10 +255,34 @@ let ipcHandlersRegistered = false;
 let currentWindow: BrowserWindow | undefined;
 let mamLifecycleOwner: MamLifecycleOwner | undefined;
 
-const openWebmailLabel: Record<TrayLocale, string> = {
-	en: "Open Webmail",
-	de: "Webmail öffnen",
-	zh: "打开网页版邮箱",
+const trayLabels = {
+	en: {
+		openWebmail: "Open Webmail",
+		off: "Drive: not syncing",
+		vaultLocked: "Drive: unlock to sync",
+		authExpired: "Drive: waiting for sign-in",
+		policyBlocked: "Drive: sync blocked",
+		pending: "Drive: changes pending",
+		initial: "Drive: not synced yet",
+	},
+	de: {
+		openWebmail: "Webmail öffnen",
+		off: "Drive: keine Synchronisierung",
+		vaultLocked: "Drive: zum Synchronisieren entsperren",
+		authExpired: "Drive: Anmeldung ausstehend",
+		policyBlocked: "Drive: Synchronisierung blockiert",
+		pending: "Drive: ausstehende Änderungen",
+		initial: "Drive: noch nicht synchronisiert",
+	},
+	zh: {
+		openWebmail: "打开网页版邮箱",
+		off: "Drive：同步未启动",
+		vaultLocked: "Drive：解锁以同步",
+		authExpired: "Drive：等待登录",
+		policyBlocked: "Drive：同步受阻",
+		pending: "Drive：有更改待同步",
+		initial: "Drive：尚未同步",
+	},
 };
 
 function openWebmail(): void {
@@ -273,22 +297,32 @@ function openWebmail(): void {
 	win.focus();
 }
 
+function trayStatusLabel({ running, paused, perSpace }: DriveMirrorStatus): string {
+	const strings = TRAY_STRINGS[trayLocale];
+	const labels = trayLabels[trayLocale];
+	if (paused) return strings.paused;
+	if (perSpace.some((s) => s.state === "error")) return strings.error;
+	if (perSpace.some((s) => s.state === "vault-locked")) return labels.vaultLocked;
+	if (perSpace.some((s) => s.state === "auth-expired")) return labels.authExpired;
+	if (perSpace.some((s) => s.state === "policy-blocked")) return labels.policyBlocked;
+	if (!running || perSpace.length === 0) return labels.off;
+	if (perSpace.some((s) => s.state === "syncing")) return strings.syncing;
+	// The legacy pendingUploads count includes queued deletes, moves and renames.
+	if (perSpace.some((s) => s.pendingUploads > 0)) return labels.pending;
+	if (perSpace.some((s) => s.lastSyncMs === null)) return labels.initial;
+	return strings.idle;
+}
+
 function renderTrayMenu(status: DriveMirrorStatus): void {
 	if (!tray) return;
 	const strings = TRAY_STRINGS[trayLocale];
-	const label = status.paused
-		? strings.paused
-		: status.perSpace.some((s) => s.state === "error")
-			? strings.error
-			: status.perSpace.some((s) => s.state === "syncing")
-				? strings.syncing
-				: strings.idle;
+	const label = trayStatusLabel(status);
 	tray.setToolTip(label);
 	tray.setContextMenu(
 		Menu.buildFromTemplate([
 			{ label, enabled: false },
 			{ type: "separator" },
-			{ label: openWebmailLabel[trayLocale], click: openWebmail },
+			{ label: trayLabels[trayLocale].openWebmail, click: openWebmail },
 			...(pickDriveSpace ? [{ label: spacePickerLabel[trayLocale], click: pickDriveSpace }] : []),
 			{ label: strings.open, click: () => {
 				const root = process.platform === "win32" ? mirrorService?.activeRoots()[0] : mirrorBaseDir;
