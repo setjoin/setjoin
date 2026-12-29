@@ -152,8 +152,10 @@
 		onSelectionChange?.(next, scope);
 	}
 
+	// Only selection updates commit a toggle. Restore the native check while the caller decides.
 	function handleToggleAllPage(e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
+		e.currentTarget.checked = selectAllState === 'all';
 		if (allMatchingSelected) {
 			updateSelection(new SvelteSet<string>(), 'page');
 			return;
@@ -165,6 +167,7 @@
 	function handleToggleRow(key: string, e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
 		const base = allMatchingSelected ? new SvelteSet(pageKeys) : activeSelectedKeys;
+		e.currentTarget.checked = base.has(key);
 		const next = toggleRowSelection(base, key);
 		updateSelection(next, 'page');
 	}
@@ -287,7 +290,7 @@
 						<div class="sj-table__select-wrap" bind:this={headerSelectWrap}>
 							<Checkbox
 								disabled={ambiguousKeys || pageKeys.length === 0}
-								checked={selectAllState === 'all'}
+								bind:checked={() => selectAllState === 'all', () => undefined}
 								indeterminate={selectAllState === 'some'}
 								ariaLabel={t('table.selectAllPage')}
 								onchange={handleToggleAllPage}
@@ -332,7 +335,7 @@
 						<td class="sj-table__select-col">
 							<Checkbox
 								disabled={ambiguousKeys}
-								checked={selected}
+								bind:checked={() => selected, () => undefined}
 								ariaLabel={t('table.selectRow', { label: getRowLabel(row, i) })}
 								onchange={(e) => handleToggleRow(key, e)}
 							/>
