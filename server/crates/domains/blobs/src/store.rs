@@ -1444,6 +1444,9 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                     }
                     continue;
                 }
+                if name == b"Error" || (out.is_list_versions_result && name == b"Contents") {
+                    return Err("unexpected entry in ListObjectVersions response".into());
+                }
                 if !out.is_list_versions_result {
                     if matches!(name, b"Version" | b"DeleteMarker" | b"ListVersionsResult") {
                         return Err("version data in unversioned S3 listing".into());
@@ -3765,6 +3768,24 @@ mod tests {
             let ((), result) = tokio::join!(peer, listing);
             assert!(result.is_err(), "{status} {body:?}: {result:?}");
         }
+    }
+
+    #[test]
+    fn version_listing_rejects_mixed_results_and_embedded_errors() {
+        use super::parse_list_versions_xml;
+
+        let object = "<Contents><Key>key</Key></Contents>";
+        let error = "<Error><Code>InternalError</Code></Error>";
+        for xml in [
+            format!("<ListVersionsResult>{object}</ListVersionsResult>"),
+            format!("<ListVersionsResult>{error}</ListVersionsResult>"),
+            format!("<ListBucketResult>{error}</ListBucketResult>"),
+        ] {
+            assert!(parse_list_versions_xml(&xml).is_err(), "{xml}");
+        }
+        let bucket = format!("<ListBucketResult>{object}</ListBucketResult>");
+        let parsed = parse_list_versions_xml(&bucket).unwrap();
+        assert!(!parsed.is_list_versions_result);
     }
 
     #[test]

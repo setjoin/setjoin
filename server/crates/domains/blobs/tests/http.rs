@@ -107,6 +107,7 @@ struct MockObjects {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     removed: Mutex<Vec<String>>,
     retained: Mutex<Vec<(String, String)>>,
+    fail_after_put: bool,
     fail_promote: bool,
 }
 
@@ -126,6 +127,9 @@ impl ObjectStore for MockObjects {
     ) -> BoxFuture<'a, Result<(), String>> {
         let bytes = std::fs::read(path).unwrap();
         self.objects.lock().unwrap().insert(key.to_owned(), bytes);
+        if self.fail_after_put {
+            return Box::pin(async { Err("upload acknowledgement lost".into()) });
+        }
         Box::pin(async { Ok(()) })
     }
     fn remove<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), String>> {
@@ -163,6 +167,39 @@ impl ObjectStore for MockObjects {
 
 fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
+}
+
+#[tokio::test]
+async fn failed_staging_acknowledgement_cleans_only_the_temporary_key_before_accounting() {
+    let bytes = b"shared blob";
+    let hash = sha256_hex(bytes);
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/api/blobs/{hash}"))
+        .body(
+            Full::new(Bytes::from_static(bytes))
+                .map_err(|n| match n {})
+                .boxed(),
+        )
+        .unwrap();
+    let db = MockBlobDb {
+        account_outcome: Mutex::new(Some(CommandOutcome::Committed("{}".into()))),
+        ..Default::default()
+    };
+    let store = MockObjects {
+        objects: Mutex::new(HashMap::from([(hash.clone(), bytes.to_vec())])),
+        fail_after_put: true,
+        ..Default::default()
+    };
+    let response = upload_blob_with_config(req, "https", &db, &store, WormConfig::Off).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(db.account_outcome.lock().unwrap().is_some());
+    let removed = store.removed.lock().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert!(removed[0].starts_with("tmp/blob-upload/"));
+    let objects = store.objects.lock().unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[&hash].as_slice(), bytes);
 }
 
 #[tokio::test]
