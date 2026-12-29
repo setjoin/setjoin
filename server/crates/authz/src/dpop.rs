@@ -148,6 +148,10 @@ fn checked(
         return None;
     }
     let jwk = &header["jwk"];
+    // RFC 9449 §4.3 requires a public key. The thumbprint omits the EC private parameter.
+    if jwk.get("d").is_some() {
+        return None;
+    }
     let x = coordinate(jwk["x"].as_str()?)?;
     let y = coordinate(jwk["y"].as_str()?)?;
     let key = crate::es256::VerifyingKey::from_affine(&x, &y)?;
@@ -176,8 +180,8 @@ fn checked(
             return None;
         }
     }
-    let iat = claims["iat"].as_f64().unwrap_or(0.0) as i64;
-    if (now - iat as f64).abs() > 60.0 {
+    let iat = claims["iat"].as_f64()? as i64;
+    if !now.is_finite() || (now - iat as f64).abs() > 60.0 {
         return None;
     }
     let jti = claims["jti"].as_str().filter(|s| !s.is_empty())?;
@@ -185,4 +189,39 @@ fn checked(
         return None;
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token::tests::{public_key, sign, signing_key};
+
+    #[test]
+    fn proof_requires_public_jwk_and_numeric_iat_before_replay_claim() {
+        let key = signing_key(9);
+        let public = public_key(&key);
+        let jwk = json!({
+            "kty": "EC", "crv": "P-256",
+            "x": URL.encode(public.x()), "y": URL.encode(public.y())
+        });
+        let jkt = thumbprint(&jwk).unwrap();
+        let header = json!({"alg": "ES256", "typ": "dpop+jwt", "jwk": jwk});
+        let uri = "https://mail.example/auth/session/token";
+        let mut claims = json!({"htm": "GET", "htu": uri, "jti": "proof-1"});
+        let cache = ReplayCache::default();
+        let accepts = |h: &Value, c: &Value, now| {
+            verify_without_ath(&sign(&key, h, c), "GET", uri, &jkt, now, &cache)
+        };
+        // A missing or malformed iat must stay invalid even within 60 seconds of epoch.
+        assert!(!accepts(&header, &claims, 30.0));
+        claims["iat"] = json!("30");
+        assert!(!accepts(&header, &claims, 30.0));
+        claims["iat"] = json!(30);
+        assert!(!accepts(&header, &claims, f64::NAN));
+        let mut invalid = header.clone();
+        invalid["jwk"]["d"] = json!("invalid");
+        assert!(!accepts(&invalid, &claims, 30.0));
+        assert!(accepts(&header, &claims, 30.0));
+        assert!(!accepts(&header, &claims, 30.0));
+    }
 }

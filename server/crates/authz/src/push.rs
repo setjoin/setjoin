@@ -134,6 +134,11 @@ async fn verified_claims(
     if issuer.is_empty()
         || text("iss") != issuer
         || text("typ") != "access"
+        || claims
+            .get("uid")
+            .and_then(Value::as_i64)
+            .is_none_or(|id| id <= 0)
+        || token::actor_id_from(&claims).is_err()
         || (!text("scp").is_empty() && !(drive_scope && text("scp") == "drive"))
         || (!drive_scope && claims.get("iat").and_then(Value::as_i64).is_none())
         || claims

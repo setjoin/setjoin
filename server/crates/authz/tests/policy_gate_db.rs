@@ -159,7 +159,13 @@ fn sign_hs256(kid: &str, claims: &Value) -> String {
     format!("{signing_input}.{sig}")
 }
 
+const ATT_HEADER: &str = r#"{"alg":"HS256","typ":"JWT","kid":"mailserver-mail-attachment-1"}"#;
+
 fn sign_attachment_token(secret: &[u8], claims: &Value) -> String {
+    sign_attachment_raw(secret, ATT_HEADER, &claims.to_string())
+}
+
+fn sign_attachment_raw(secret: &[u8], header: &str, claims: &str) -> String {
     // Exact match with token::attachment: RFC 5869 salt="mailserver-mail-attachment-token-v1", no info
     let mut extract =
         Hmac::<Sha256>::new_from_slice(b"mailserver-mail-attachment-token-v1").unwrap();
@@ -168,14 +174,34 @@ fn sign_attachment_token(secret: &[u8], claims: &Value) -> String {
     let mut expand = Hmac::<Sha256>::new_from_slice(&prk).unwrap();
     expand.update(&[1]);
     let key = expand.finalize().into_bytes();
-    let header = URL_SAFE_NO_PAD
-        .encode(r#"{"alg":"HS256","typ":"JWT","kid":"mailserver-mail-attachment-1"}"#);
-    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let header = URL_SAFE_NO_PAD.encode(header);
+    let payload = URL_SAFE_NO_PAD.encode(claims);
     let signing_input = format!("{header}.{payload}");
     let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
     mac.update(signing_input.as_bytes());
     let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{signing_input}.{sig}")
+}
+
+#[test]
+fn attachment_rejects_duplicate_header_and_claim_names() {
+    let claims = json!({
+        "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access",
+        "scp": "mail-attachment", "uid": 42, "iat": 100, "exp": 400,
+        "attachment": {"mailbox_id": 7}
+    })
+    .to_string();
+    let accepts = |header: &str, payload: &str| {
+        let token = sign_attachment_raw(ATT_SECRET, header, payload);
+        setjoin_authz::runtime::Proof::attachment(&token, ISSUER, 200.0, &[ATT_SECRET]).is_some()
+    };
+    assert!(accepts(ATT_HEADER, &claims));
+    let header = ATT_HEADER.replacen('{', r#"{"kid":"other","#, 1);
+    assert!(!accepts(&header, &claims));
+    let duplicate = claims.replacen('{', r#"{"e\u0078p":150,"#, 1);
+    assert!(!accepts(ATT_HEADER, &duplicate));
+    let nested = claims.replace(r#""mailbox_id":7"#, r#""mailbox_id":8,"mailbox_id":7"#);
+    assert!(!accepts(ATT_HEADER, &nested));
 }
 
 fn now_unix() -> i64 {
@@ -1651,14 +1677,13 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
 
     // 2. Stage 1 & 2: AttachmentTransfer admits narrow token; WebSocket requires cookie;
     //    Negotiate two-phase ThreatGate burns rate limit ONCE!
-    assert!(gate
-        .admit(&base_req(
-            ProtocolSurface::AttachmentTransfer,
-            GateCredential::AttachmentToken(&att_jwt),
-            None,
-        ))
-        .await
-        .is_ok());
+    let mut attachment = base_req(
+        ProtocolSurface::AttachmentTransfer,
+        GateCredential::AttachmentToken(&att_jwt),
+        None,
+    );
+    attachment.path = "/api/mail-attachment/blob-1";
+    assert!(gate.admit(&attachment).await.is_ok());
     assert_eq!(
         gate.admit(&base_req(
             ProtocolSurface::WebSocket,
@@ -3069,7 +3094,7 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
         .as_secs() as i64;
     let resource = "https://mail.ag720.test/mcp";
 
-    let valid_jwt = keys.sign_es256(&json!({
+    let valid_claims = json!({
         "iss": ISSUER,
         "sub": alice.user.to_string(),
         "uid": alice.user,
@@ -3085,7 +3110,8 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
         "iat": now_ts,
         "nbf": now_ts,
         "exp": now_ts + 900,
-    }));
+    });
+    let valid_jwt = keys.sign_es256(&valid_claims);
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -3178,6 +3204,29 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
     assert_eq!(agent.user().get(), alice.user);
     assert!(agent.has_scope("mail:read"));
     assert!(agent.has_scope("drive:read"));
+
+    for (field, value) in [
+        ("iat", json!(i64::MIN)),
+        ("iat", json!(now_ts + 900)),
+        ("aud", json!([resource, null])),
+        ("scope", json!("mail:read\tdrive:read")),
+        ("scope", json!("mail:read  drive:read")),
+        ("scope", json!("mail:read drive:read ")),
+        ("scope", json!("mail:read bad\"scope")),
+        ("scope", json!("mail:read bad\\scope")),
+        ("scope", json!("mail:read\u{a0}drive:read")),
+    ] {
+        let mut claims = valid_claims.clone();
+        claims[field] = value;
+        let jwt = keys.sign_es256(&claims);
+        let req = make_req(ProtocolSurface::Agent, &jwt, resource, &headers, now_ts);
+        assert_eq!(
+            gate.admit(&req).await.unwrap_err(),
+            GateDenial::InvalidCredential,
+            "invalid {field} = {}",
+            claims[field]
+        );
+    }
 
     // 3. Rejected on all 11 other surfaces.
     for surface in ProtocolSurface::ALL {
@@ -4057,9 +4106,14 @@ async fn policy_gate_attachment_transfer_jwt_first_fallback_previous_secret_and_
         req.path = path;
         let adm = gate.admit(&req).await.expect("attachment fallback admits");
         assert_eq!(adm.auth_kind(), AuthKind::AttachmentToken);
+        req.credential = GateCredential::AttachmentToken(tok);
+        assert_eq!(
+            gate.admit(&req).await.unwrap().auth_kind(),
+            AuthKind::AttachmentToken
+        );
     }
 
-    // 3. Attachment token passed as Jwt on POST /api/mail-attachment/* or GET /api/jmap MUST be refused
+    // 3. Both credential forms require an attachment download method and path.
     for (method, path) in [
         ("POST", "/api/mail-attachment/blob-1"),
         ("GET", "/api/jmap"),
@@ -4074,6 +4128,11 @@ async fn policy_gate_attachment_transfer_jwt_first_fallback_previous_secret_and_
         );
         req.method = method;
         req.path = path;
+        assert_eq!(
+            gate.admit(&req).await.unwrap_err(),
+            GateDenial::InvalidCredential
+        );
+        req.credential = GateCredential::AttachmentToken(&att_cur);
         assert_eq!(
             gate.admit(&req).await.unwrap_err(),
             GateDenial::InvalidCredential
@@ -4202,6 +4261,7 @@ async fn policy_gate_attachment_transfer_jwt_first_fallback_previous_secret_and_
         GateCredential::AttachmentToken(&att_sif),
         None,
     );
+    sif_req.path = "/mail-attachment/blob-sif";
     sif_req.now_secs = Some(now as f64);
     assert_eq!(
         gate.admit(&sif_req).await.unwrap_err(),

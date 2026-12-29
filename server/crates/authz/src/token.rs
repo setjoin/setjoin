@@ -554,12 +554,13 @@ pub(crate) fn attachment(
     secrets: &[&[u8]],
 ) -> Option<(Session, Value)> {
     use hmac::{Hmac, Mac};
+    use setjoin_contracts::json::parse_json;
     use sha2::Sha256;
     let parts: Vec<_> = token.split('.').collect();
     let [h, p, s] = parts.as_slice() else {
         return None;
     };
-    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).ok()?).ok()?;
+    let header: Value = parse_json(&URL_SAFE_NO_PAD.decode(h).ok()?).ok()?;
     if header["alg"] != "HS256" || header["kid"] != "mailserver-mail-attachment-1" {
         return None;
     }
@@ -581,7 +582,7 @@ pub(crate) fn attachment(
     if !valid {
         return None;
     }
-    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()?;
+    let claims: Value = parse_json(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()?;
     let object = claims.as_object()?;
     claims_shape_ok(object)?;
     if claims["iss"].as_str() != Some(issuer)
