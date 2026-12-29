@@ -588,7 +588,7 @@ function createWindow(): void {
 app.whenReady().then(() => {
 	createWindow();
 	app.on("activate", () => {
-		if (BrowserWindow.getAllWindows().length === 0) createWindow();
+		if (!mirrorShutdown && BrowserWindow.getAllWindows().length === 0) createWindow();
 	});
 });
 

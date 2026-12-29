@@ -203,9 +203,14 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     expect(mamOwner.pause).toHaveBeenCalledTimes(1);
     expect(mamOwner.resume).toHaveBeenCalledTimes(1);
 
+    const { ipcSenderSignal } = await import("./ipc");
+    expect(ipcSenderSignal().aborted).toBe(false);
+    activeWindow.close();
     const beforeQuit = appListeners["before-quit"][0];
     const pending = { preventDefault: vi.fn() };
     beforeQuit(pending);
+    activateCb();
+    expect(() => ipcSenderSignal()).toThrow("ipc: sender retired");
     beforeQuit(pending);
     expect(pending.preventDefault).toHaveBeenCalledTimes(2);
     expect(app.quit).not.toHaveBeenCalled();
