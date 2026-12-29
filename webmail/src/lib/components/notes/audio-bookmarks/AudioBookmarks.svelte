@@ -43,7 +43,8 @@
 		: index?.access === 'unlocked' ? index.relockAtMs : undefined);
 
 	$effect(() => {
-		if (deadline === undefined) return;
+		// A fresh index can observe a clock advance with the same absolute deadline.
+		if (!index || deadline === undefined) return;
 		const timer = setTimeout(refreshTime, Math.max(0, deadline - currentTime()));
 		return () => clearTimeout(timer);
 	});
@@ -85,9 +86,10 @@
 
 	function activate(action: BookmarkRequest['action'], blockId?: string) {
 		// Background tabs may deliver the expiry timer after a click.
-		if (deadline !== undefined && currentTime() >= deadline) {
+		const limit = deadline;
+		if (limit !== undefined) {
 			refreshTime();
-			return;
+			if (now >= limit) return;
 		}
 		if (!index || pending) return;
 		const { sectionId } = index;

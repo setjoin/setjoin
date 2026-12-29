@@ -56,6 +56,7 @@
 						total: String(presentation.pageCount),
 					})}
 					aria-current={page.index === presentation.pageIndex}
+					disabled={presentation.pageState === 'stale' || presentation.resyncing}
 					onclick={() => void presentation.changePage(page.index)}
 				>
 					<img src={page.thumbnail.path} alt="" loading="lazy" />

@@ -87,7 +87,8 @@ function failureRows(batch: Batch, failures: Failures | null): readonly FailureR
 }
 
 export function validBatchMetadata(batch: Omit<Batch, 'packageSha256'>) {
-	return validId(batch.batchId) && positive(batch.revision)
+	return statuses.some(status => status === batch.status)
+		&& validId(batch.batchId) && positive(batch.revision)
 		&& positive(batch.totalItems) && batch.totalItems <= 500
 		&& counters.every(key => Number.isSafeInteger(batch[key]) && batch[key] >= 0)
 		&& counters.reduce((sum, key) => sum + batch[key], 0) === batch.totalItems;

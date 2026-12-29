@@ -238,7 +238,10 @@ describe('Outlook invalid note correction', () => {
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 	});
 
-	it('suspends correction retry until the complete item list returns', async () => {
+	it.each([
+		{ items: [missing] },
+		{ items: [{ ...missing, revision: 0 }, invalid] }
+	])('suspends correction retry until the complete, revisioned item list returns %#', async ({ items }) => {
 		const { onSubmit, rerender } = setup({ batch: paused, items: [missing, invalid] });
 		onSubmit.mockRejectedValueOnce(new Error());
 		await fireEvent.input(field('Source account key'), { target: { value: 'account' } });
@@ -246,7 +249,7 @@ describe('Outlook invalid note correction', () => {
 		await fireEvent.click(button('Save correction'));
 		await screen.findByRole('button', { name: 'Retry' });
 
-		await rerender({ items: [missing] });
+		await rerender({ items });
 		expect(button('Cancel import')).toBeDisabled();
 		expect(button('Retry')).toBeDisabled();
 		await fireEvent.click(button('Retry'));
@@ -424,6 +427,32 @@ describe('Outlook conflict review', () => {
 
 		await rerender({ items: [conflict, second] });
 		expect(button('Apply update')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		{ batch: { ...batch, revision: 0 } },
+		{ batch: { ...batch, status: 'unexpected' } },
+		{ items: [conflict, null] as unknown as Props['items'] },
+		{ items: [{ ...conflict, revision: 0 }, second] },
+		{ items: [{ ...conflict, pageRevision: null }, second] }
+	])('preserves an in-flight update through an invalid refresh %#', async refresh => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender(refresh);
+		expect(screen.getByRole('status')).toHaveTextContent('Sending request');
+		pending.reject(new Error());
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(retry).toBeDisabled();
+		await fireEvent.click(retry);
+		expect(onSubmit).toHaveBeenCalledOnce();
+
+		await rerender({ batch, items: [conflict, second] });
+		expect(button('Keep existing')).toBeDisabled();
 		await fireEvent.click(button('Retry'));
 		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();

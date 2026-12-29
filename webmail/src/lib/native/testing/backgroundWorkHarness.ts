@@ -689,7 +689,11 @@ export function auditE5TransferTerminals(audit: E5TransferTerminalsAudit): CaseV
 	if (!audit.expiredOffersAuthorizedRestart) return violated(caseId, 'expired-restart-missing', observations);
 	if (!audit.unavailableOffersNoRetry) return violated(caseId, 'unavailable-offered-retry', observations);
 	if (!audit.verificationFailedOffersNoOpenSave) return violated(caseId, 'verification-offered-open-save', observations);
-	if (!audit.pauseReasonKeyDistinct || audit.pauseReasonKeyCount === 0) {
+	const terminalKeys = [audit.expiredKey, audit.unavailableKey, audit.verificationFailedKey];
+	if (terminalKeys.some((key, index) => typeof key !== 'string' || !key.trim() || terminalKeys.indexOf(key) !== index)) {
+		return violated(caseId, 'terminal-keys-invalid', observations);
+	}
+	if (!audit.pauseReasonKeyDistinct || !Number.isSafeInteger(audit.pauseReasonKeyCount) || audit.pauseReasonKeyCount < 1) {
 		return violated(caseId, 'pause-reasons-collapsed', observations);
 	}
 	return ok(caseId, observations);

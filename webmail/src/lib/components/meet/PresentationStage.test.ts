@@ -198,6 +198,35 @@ describe('PresentationStage — presenter surface', () => {
 		expect(store.inkTool).toBe(false);
 	});
 
+	it('only commits an uninterrupted ink stroke from one pointer on the same page', async () => {
+		const { store } = await mountedStage({});
+		const commit = vi.spyOn(store, 'commitInk');
+		await fireEvent.click(screen.getByTestId('stage-ink'));
+		const canvas = screen.getByRole('application');
+		vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 100, 100));
+		async function draw() {
+			await fireEvent.pointerDown(canvas, { pointerId: 1, clientX: 10, clientY: 20 });
+			await fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 30, clientY: 40 });
+			expect(canvas.querySelector('polyline')).toBeTruthy();
+		}
+
+		await draw();
+		await fireEvent.pointerCancel(canvas, { pointerId: 1 });
+		expect(canvas.querySelector('polyline')).toBeNull();
+		await draw();
+		await fireEvent.pointerMove(canvas, { pointerId: 2, clientX: 50, clientY: 60 });
+		await fireEvent.pointerUp(canvas, { pointerId: 2 });
+		expect(commit).not.toHaveBeenCalled();
+		await fireEvent.pointerUp(canvas, { pointerId: 1 });
+		expect(commit).toHaveBeenCalledExactlyOnceWith([0.1, 0.2, 0.3, 0.4]);
+
+		await draw();
+		await fireEvent.keyDown(screen.getByTestId('presentation-stage'), { key: 'ArrowRight' });
+		await vi.waitFor(() => expect(store.pageIndex).toBe(1));
+		await fireEvent.pointerUp(canvas, { pointerId: 1 });
+		expect(commit).toHaveBeenCalledTimes(1);
+	});
+
 	it('the rail toggle opens the presenter rail', async () => {
 		await mountedStage({});
 		expect(screen.queryByTestId('presentation-rail')).toBeNull();
@@ -250,6 +279,20 @@ describe('PresentationStage — handoff dialog', () => {
 });
 
 describe('PresentationStage — partial / degraded truth', () => {
+	it.each(['stale', 'resyncing'])('locks keyboard and thumbnail navigation while %s', async (state) => {
+		const presentation = {
+			amPresenter: true, checkpoint: checkpoint(), pageIndex: 0, pageCount: 3, currentPage: page(0),
+			pageState: state === 'stale' ? 'stale' : 'current', resyncing: state === 'resyncing',
+			railOpen: true, railMode: 'thumbnails', manifest: manifest(), inkStrokes: [], remotePointers: [],
+			navigate: vi.fn(), changePage: vi.fn(),
+		} as unknown as PresentationStore;
+		render(PresentationStage, { presentation, onFallback: vi.fn() });
+		expect(screen.getByTestId('stage-next')).toBeDisabled();
+		await fireEvent.keyDown(screen.getByTestId('presentation-stage'), { key: 'ArrowRight' });
+		expect(presentation.navigate).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'Page 2 of 3' })).toBeDisabled();
+	});
+
 	it('a stale session keeps the page, names the state, and offers resync', async () => {
 		// the checkpoint read succeeds on sync, then every refresh fails —
 		// the last validated page stays visible and marked stale, never

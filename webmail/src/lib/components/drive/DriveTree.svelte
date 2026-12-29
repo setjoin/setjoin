@@ -99,7 +99,8 @@
 			<span>{t('drive.tree.root')}</span>
 		</button>
 	</div>
-	{#snippet treenode(node: DriveNode, depth: number)}
+	{#snippet treenode(node: DriveNode, path: number[])}
+		{@const depth = path.length}
 		{@const isExpanded = expanded.has(node.id)}
 		{@const kids = childrenCache.get(node.id) ?? []}
 		<div
@@ -129,13 +130,15 @@
 		{#if isExpanded}
 			<div role="group">
 				{#each kids as child (child.id)}
-					{@render treenode(child, depth + 1)}
+					{#if !path.includes(child.id)}
+						{@render treenode(child, [...path, child.id])}
+					{/if}
 				{/each}
 			</div>
 		{/if}
 	{/snippet}
 	{#each rootFolders as node (node.id)}
-		{@render treenode(node, 1)}
+		{@render treenode(node, [node.id])}
 	{/each}
 </div>
 

@@ -33,7 +33,8 @@
 	}
 
 	function csvField(value: string): string {
-		return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+		const text = /^\s*[=+@-]/.test(value) ? "'" + value : value;
+		return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 	}
 
 	function exportCsv(): void {
