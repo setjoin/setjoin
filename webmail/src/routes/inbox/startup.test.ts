@@ -93,7 +93,10 @@ vi.mock('$lib/stores/inboxStore.svelte', async () => {
 	return {
 		InboxStore: class {
 			view = 'inbox';
-			online = true;
+			network = fromStore(writable(true));
+			get online() { return this.network.current; }
+			set online(value: boolean) { this.network.current = value; }
+			withdrawInbox = vi.fn();
 			query = fromStore(writable(''));
 			get rawSearch() { return this.query.current; }
 			set rawSearch(value: string) { this.query.current = value; }
@@ -347,6 +350,52 @@ it.each(['search', 'view mode', 'folder', 'tag'])('does not reopen a thread on p
 	await tick();
 	store.onAfterPushReload();
 	expect(store.selectedEmail).toBeNull();
+});
+
+async function mountLinkedThread() {
+	route.url += '?t=thread';
+	inbox = mount(Inbox, { target });
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(1));
+	const { store } = route.adapter.mock.calls[0][0];
+	const email = { id: 'first', threadId: 'thread', mailboxIds: {} };
+	store.emails = [email];
+	store.threadList = [{ id: 'thread', emails: [email] }];
+	store.onAfterPushReload();
+	await tick();
+	expect(store.selectedEmail?.id).toBe('first');
+	return store;
+}
+
+it('ignores a push for the closed thread while Back navigation is pending', async () => {
+	const store = await mountLinkedThread();
+	route.readingPane.mock.lastCall?.[0].onBack();
+	expect(route.goto.mock.lastCall?.[0]).toBe('/inbox');
+	expect(store.selectedEmail).toBeNull();
+	store.onAfterPushReload();
+	expect(store.selectedEmail).toBeNull();
+});
+
+it.each([true, false])('keeps a dismissed thread closed across reconnect with folders cached: %s', async cached => {
+	const store = await mountLinkedThread();
+	store.primaryFolders = cached ? [] : null;
+	route.tabs.mock.calls[0][0].onChange('flat');
+	await tick();
+	expect(route.replaceState.mock.lastCall?.[0].search).toBe('');
+	expect(store.selectedEmail).toBeNull();
+	store.online = false;
+	await tick();
+	expect(store.withdrawInbox).toHaveBeenCalledTimes(1);
+	store.online = true;
+	await vi.waitFor(() => expect(route.list).toHaveBeenCalledTimes(2));
+	expect(route.folders).toHaveBeenCalledTimes(cached ? 1 : 2);
+	expect(store.selectedEmail).toBeNull();
+	store.onAfterPushReload();
+	expect(store.selectedEmail).toBeNull();
+
+	route.navigate(route.url);
+	await tick();
+	store.onAfterPushReload();
+	expect(store.selectedEmail?.id).toBe('first');
 });
 
 it('keeps the opened thread member on push until it leaves the refreshed thread', async () => {

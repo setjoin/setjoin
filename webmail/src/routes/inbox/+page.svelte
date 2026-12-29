@@ -651,25 +651,29 @@
 		if (current()) store.loadThread(email, accountIdVal);
 	}
 
-	function closeReadingPane() {
+	// The old URL survives shallow replacement and remains current while Back is pending.
+	let dismissedLink: { url: URL; thread: string } | undefined;
+
+	function dismissReadingPane() {
 		paneEpoch++;
 		store.selectedEmail = null;
 		store.threadEmails = [];
+		const thread = $page?.url?.searchParams?.get('t');
+		dismissedLink = thread ? { url: $page.url, thread } : undefined;
+		return dismissedLink;
+	}
+
+	function closeReadingPane() {
+		dismissReadingPane();
 		try {
 			goto(inboxUrl(), { replaceState: false, keepFocus: true, noScroll: true });
 		} catch { /* navigation may not be available in test */ }
 	}
 
-	let dismissedLink: { epoch: number; thread: string } | undefined;
-
 	function resetListSelection() {
-		paneEpoch++;
-		store.selectedEmail = null;
-		store.threadEmails = [];
-		const thread = $page?.url?.searchParams?.get('t');
-		if (!thread) return;
-		dismissedLink = { epoch: paneEpoch, thread };
-		const url = new URL($page.url);
+		const link = dismissReadingPane();
+		if (!link) return;
+		const url = new URL(link.url);
 		url.searchParams.delete('t');
 		replaceState(url, $page.state);
 	}
@@ -690,7 +694,7 @@
 	function restoreDeepLink() {
 		try {
 			const t = $page?.url?.searchParams?.get('t');
-			if (!t || (dismissedLink?.epoch === paneEpoch && dismissedLink.thread === t)) return;
+			if (!t || (dismissedLink?.url === $page.url && dismissedLink.thread === t)) return;
 			const selectedId = store.selectedEmail?.id;
 			const member = store.threadList.find((th) => th.id === t)?.emails.find((email) => email.id === selectedId);
 			const match = member ?? selectionFromUrl(
