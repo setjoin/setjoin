@@ -127,6 +127,7 @@ struct PendingPage {
     page: SyncPage,
     candidate: DeltaCheckpoint,
     applied: u64,
+    commit_unconfirmed: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -365,6 +366,17 @@ impl Folder {
             return Ok(SyncStatus::Pending);
         };
 
+        // The protected cursor can expire between polls. Only a lost commit
+        // acknowledgement can legitimately leave it at the staged successor.
+        if let Some(saved) = self.checkpoint.as_mut() {
+            let cursor = io.cursor(scope.folder);
+            let retry_published = pending.commit_unconfirmed
+                && matches!(cursor, Cursor::Available(value) if value == pending.page.sync_state);
+            if !retry_published {
+                resume_cursor(saved, scope, cursor)?;
+            }
+        }
+
         let items: Vec<_> = pending
             .page
             .items
@@ -433,6 +445,7 @@ impl Folder {
             &pending.page.sync_state,
             &plan.quarantined,
         ) {
+            pending.commit_unconfirmed = true;
             return Err(EngineError::CommitUnconfirmed);
         }
         let committed = self.pending.take().ok_or(EngineError::InvalidResponse)?;
@@ -455,6 +468,22 @@ fn is_sync(phase: Phase) -> bool {
     )
 }
 
+fn resume_cursor<'a>(
+    saved: &mut DeltaCheckpoint,
+    scope: Scope<'_>,
+    cursor: Cursor<'a>,
+) -> Result<&'a str, EngineError> {
+    match (
+        saved
+            .validate_resume(scope, cursor)
+            .map_err(EngineError::Checkpoint)?,
+        cursor,
+    ) {
+        (ResumeDecision::Resume, Cursor::Available(value)) => Ok(value),
+        _ => Err(EngineError::Checkpoint(CheckpointError::FullResyncRequired)),
+    }
+}
+
 fn load_page(
     scope: Scope<'_>,
     mut checkpoint: Option<&mut DeltaCheckpoint>,
@@ -462,16 +491,7 @@ fn load_page(
     io: &mut impl ExchangeIo,
 ) -> Result<PendingPage, EngineError> {
     let previous = if let Some(saved) = checkpoint.as_deref_mut() {
-        let cursor = io.cursor(scope.folder);
-        match (
-            saved
-                .validate_resume(scope, cursor)
-                .map_err(EngineError::Checkpoint)?,
-            cursor,
-        ) {
-            (ResumeDecision::Resume, Cursor::Available(value)) => Some(value.to_owned()),
-            _ => return Err(EngineError::Checkpoint(CheckpointError::FullResyncRequired)),
-        }
+        Some(resume_cursor(saved, scope, io.cursor(scope.folder))?.to_owned())
     } else {
         None
     };
@@ -502,6 +522,7 @@ fn load_page(
                 page,
                 candidate,
                 applied: 0,
+                commit_unconfirmed: false,
             })
         },
     )

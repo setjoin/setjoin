@@ -160,7 +160,11 @@ impl Peer {
                             } else if path.contains("/users?") {if scenario=="empty-users" {json!({"value":[]}).to_string()} else {json!({"value":[{"id":"source-user"}]}).to_string()}}
                             else {json!({"id":"source-user","mail":"source@example.test","userPrincipalName":"source@example.test"}).to_string()};
                             let response = if !operation.is_empty() && status == 200 {
-                                soap_response(operation, &response)
+                                let expired = operation == "SyncFolderItems"
+                                    && matches!(scenario.as_str(), "ErrorInvalidSyncStateData" | "ErrorInvalidWatermark")
+                                    && body.contains(r#"<t:FolderId Id="inbox"/>"#)
+                                    && body.contains("<m:SyncState>restored</m:SyncState>");
+                                soap_response(operation, &response, expired.then_some(scenario.as_str()))
                             } else {
                                 response
                             };
@@ -181,13 +185,17 @@ impl Peer {
     }
 }
 
-fn soap_response(op: &str, content: &str) -> String {
+fn soap_response(op: &str, content: &str, error: Option<&str>) -> String {
+    let (class, code, content) = match error {
+        Some(code) => ("Error", code, ""),
+        None => ("Success", "NoError", content),
+    };
     format!(
         r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
         xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
         xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
         <s:Body><m:{op}Response><m:ResponseMessages>
-        <m:{op}ResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+        <m:{op}ResponseMessage ResponseClass="{class}"><m:ResponseCode>{code}</m:ResponseCode>
         {content}</m:{op}ResponseMessage></m:ResponseMessages></m:{op}Response>
         </s:Body></s:Envelope>"#
     )

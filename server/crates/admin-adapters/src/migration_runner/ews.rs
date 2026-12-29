@@ -16,6 +16,7 @@ use std::{
 
 const SOAP_LIMIT: usize = 16 << 20;
 const SOAP_TOO_LARGE: &str = "EWS response exceeds 16 MiB limit";
+const RESYNC_REQUIRED: &str = "EWS SyncState is invalid or expired; full resync required";
 
 enum SoapBody {
     Xml(String),
@@ -64,6 +65,7 @@ pub struct EwsConnector {
     states: BTreeMap<String, String>,
     legacy: BTreeMap<String, String>,
     seen_states: BTreeSet<[u8; 32]>,
+    resync_required: bool,
 }
 impl EwsConnector {
     fn validate(cfg: &EwsConfig) -> Result<(), String> {
@@ -105,6 +107,7 @@ impl EwsConnector {
             states: BTreeMap::new(),
             legacy: BTreeMap::new(),
             seen_states: BTreeSet::new(),
+            resync_required: false,
         })
     }
     pub fn identity(&self) -> Result<(String, String), String> {
@@ -384,6 +387,9 @@ impl EwsConnector {
     }
 
     pub async fn next_batch(&mut self) -> Result<Option<Batch>, String> {
+        if self.resync_required {
+            return Err(RESYNC_REQUIRED.into());
+        }
         if self.folders.is_none() {
             let folders = self.discover().await?;
             self.restore_folders(&folders).await?;
@@ -425,7 +431,9 @@ impl EwsConnector {
                     "ErrorInvalidSyncStateData" | "ErrorInvalidWatermark"
                 )
             {
-                return Err("EWS SyncState is invalid or expired; full resync required".into());
+                // Keep the last good checkpoint. Only a new session may resync.
+                self.resync_required = true;
+                return Err(RESYNC_REQUIRED.into());
             }
             message.success()?;
             let state = message.value("m:SyncState")?.to_owned();
