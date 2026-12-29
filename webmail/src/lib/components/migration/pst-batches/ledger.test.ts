@@ -121,6 +121,23 @@ describe('PST batch accounting', () => {
 		})).toMatchObject({ status: 'limitExceeded', command: null });
 	});
 
+	it('rejects dry runs in the saved chain and applied deltas in a preview even when counts reconcile', () => {
+		const committed = { ...first, dryRun: false };
+		const report = inspect({ batches: [committed, second] });
+		if (!('totals' in report)) throw new Error(report.status);
+		for (const dryRun of [true, 'false', null]) {
+			const row = { ...first, dryRun };
+			expect(inspect({ batches: [row, second] })).toEqual({ status: 'invalidCheckpoint' });
+		}
+
+		const preview = { imported: 2, skippedDuplicate: 1, quarantinedCorrupt: 0, dryRun: true };
+		expect(reviewPreview(report, preview)?.exceedsLimit).toBe(false);
+		for (const dryRun of [false, 'true', null]) {
+			const response = { ...preview, dryRun };
+			expect(reviewPreview(report, response)).toBeNull();
+		}
+	});
+
 	it('does not settle a preview or let it exceed the pending window', () => {
 		const report = inspect({});
 		if (!('totals' in report)) throw new Error(report.status);

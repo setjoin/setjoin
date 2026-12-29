@@ -85,6 +85,11 @@ function batchSize(row: PstCounts): number | null {
 	return size !== null && size > 0 && size <= maxBatchSize ? size : null;
 }
 
+function matchesRunMode(value: unknown, dryRun: boolean) {
+	return typeof value === 'object' && value !== null
+		&& (!('dryRun' in value) || value.dryRun === dryRun);
+}
+
 /** Check the fresh measurement and reconcile the saved chain against the trusted head. */
 export function inspectLedger(ledger: PstLedger, measuredManifestSha256: string | null): Inspection {
 	const { tenantId, mailboxId, jobId, sourceTotal, pending, settled, badItemLimit, batches } = ledger;
@@ -104,7 +109,7 @@ export function inspectLedger(ledger: PstLedger, measuredManifestSha256: string 
 	const rows: PstReport['rows'] = [];
 	for (const row of ledger.batches) {
 		const next = digest(row?.checkpointSha256);
-		if (!next || seen.has(next) || digest(row.previousSha256) !== previous
+		if (!next || !matchesRunMode(row, false) || seen.has(next) || digest(row.previousSha256) !== previous
 			|| totals.quarantinedCorrupt > badItemLimit) return { status: 'invalidCheckpoint' };
 
 		const imported = checkedSum(totals.imported, row.imported);
@@ -140,7 +145,7 @@ export function inspectLedger(ledger: PstLedger, measuredManifestSha256: string 
 
 /** Deferred duplicate peers can make a preview smaller than the requested batch. */
 export function reviewPreview(report: PstReport, preview: PstCounts | void) {
-	if (!report.command || !preview) return null;
+	if (!report.command || !preview || !matchesRunMode(preview, true)) return null;
 	const size = batchSize(preview);
 	const corrupt = checkedSum(report.totals.quarantinedCorrupt, preview.quarantinedCorrupt);
 	if (!size || size > report.command.batchSize || corrupt === null) return null;
