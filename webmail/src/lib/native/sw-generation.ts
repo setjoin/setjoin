@@ -115,6 +115,10 @@ function hasMemberList(members: unknown): members is string[] {
 	return Array.isArray(members) && members.length > 0 && members.every(path => typeof path === 'string' && path.startsWith('/'));
 }
 
+function hasPublicMembers(generation: RetainedShellGeneration): boolean {
+	return generation.members.every(path => normalizePublicPath(path) === path && !isSensitivePath(path));
+}
+
 export function reduceShellGenerationState(
 	input: ShellGenerationState,
 	event: ShellGenerationEvent,
@@ -153,9 +157,14 @@ export function reduceShellGenerationState(
 		event.type === 'mounted' &&
 		state.candidateBuildId === event.buildId &&
 		state.generations[event.buildId]?.buildId === event.buildId &&
+		hasPublicMembers(state.generations[event.buildId]) &&
 		Number.isFinite(state.candidateActivatedAtMs)
 	) {
-		if (state.currentBuildId && state.currentBuildId !== event.buildId) state.previousBuildId = state.currentBuildId;
+		state.previousBuildId = [state.currentBuildId, state.previousBuildId].find((id) => {
+			if (!id || id === event.buildId) return false;
+			const generation = state.generations[id];
+			return generation?.buildId === id && generation.acknowledged === true && hasPublicMembers(generation);
+		}) ?? null;
 		state.currentBuildId = event.buildId;
 		state.candidateBuildId = null;
 		state.candidateActivatedAtMs = null;

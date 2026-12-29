@@ -152,7 +152,8 @@ export function checkTable(input: {
 		headers.some((header) => /[[\]#'@]/.test(header))) return { status: 'badHeaders' } as const;
 
 	if (input.kind === 'list') {
-		if (!entries(input.choices)) return { status: 'badList' } as const;
+		const choices = entries(input.choices);
+		if (!choices || choices.join(',').length > 255) return { status: 'badList' } as const;
 	} else if (input.kind === 'whole' || input.kind === 'decimal') {
 		const parse = input.kind === 'whole' ? integer : decimal;
 		if (!(parse(input.min) <= parse(input.max))) return { status: 'badBounds' } as const;

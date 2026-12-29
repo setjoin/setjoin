@@ -63,6 +63,24 @@ describe('Pagination', () => {
 		expect(onPageSizeChange).toHaveBeenCalledWith(100);
 	});
 
+	it('offers unique valid sizes and rejects changes outside the current options', async () => {
+		const onPageSizeChange = vi.fn();
+		const { rerender } = render(Pagination, {
+			page: 1, pageSize: 50, total: 1283, onPageSizeChange,
+			pageSizeOptions: [50, 0, -1, NaN, Infinity, 2.5, 50, Number.MAX_SAFE_INTEGER + 1, 25]
+		});
+		const select = screen.getByRole('combobox');
+		expect(screen.getAllByRole('option').map((opt) => opt.textContent)).toEqual(['50', '25']);
+		await fireEvent.change(select, { target: { value: '100' } });
+		expect(onPageSizeChange).not.toHaveBeenCalled();
+		await fireEvent.change(select, { target: { value: '25' } });
+		expect(onPageSizeChange).toHaveBeenCalledWith(25);
+		await rerender({ pageSizeOptions: [0] });
+		expect(select).toBeDisabled();
+		await fireEvent.change(select);
+		expect(onPageSizeChange).toHaveBeenCalledTimes(1);
+	});
+
 	it('localizes the range, page-size label and arrow names in German and on live switch', async () => {
 		setLocale('de');
 		render(Pagination, { page: 1, pageSize: 50, total: 1283 });

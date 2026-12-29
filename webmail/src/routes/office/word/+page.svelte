@@ -22,7 +22,7 @@
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { isDriveRevocation, validPart } from '../compatibility';
+	import { isDriveRevocation, validPart, validPartHeader } from '../compatibility';
 	import {
 		inspectedParts, supportsWordPackage, versionProtection, word, wordLabels, type WordParts
 	} from './wordCompatibility';
@@ -60,7 +60,8 @@
 		const u16 = (at: number) => view.getUint16(at, true);
 		const u32 = (at: number) => view.getUint32(at, true);
 		const end = bytes.length - 22;
-		if (bytes.length > maxPackage || end < 0 || u32(end) !== 0x06054b50 || u16(end + 10) > 512) unavailable();
+		if (bytes.length > maxPackage || end < 0 || u32(end) !== 0x06054b50 || u16(end + 10) > 512
+			|| u32(end + 4) !== 0 || u16(end + 8) !== u16(end + 10) || u16(end + 20) !== 0) unavailable();
 		const decoder = new TextDecoder('utf-8', { fatal: true });
 		const parts: WordParts = {};
 		const names: string[] = [];
@@ -84,9 +85,8 @@
 			expanded += length;
 			const start = local + 30 + u16(local + 26) + u16(local + 28);
 			const stop = start + u32(entry + 20);
-			if (expanded > maxPackage || u32(local) !== 0x04034b50 || (u16(entry + 8) & 1)
-				|| stop > directory || length > 8 * 1024 * 1024 || (method !== 0 && method !== 8)
-				|| u16(local + 8) !== method || u16(local + 6) !== u16(entry + 8)
+			if (expanded > maxPackage || !validPartHeader(view, entry, local, stop, directory)
+				|| length > 8 * 1024 * 1024 || (method !== 0 && method !== 8)
 				|| decoder.decode(bytes.subarray(local + 30, local + 30 + u16(local + 26))) !== name) unavailable();
 			let data = bytes.subarray(start, stop);
 			if (method === 8) {

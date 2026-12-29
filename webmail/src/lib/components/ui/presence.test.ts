@@ -27,6 +27,12 @@ describe('presence.ts — local presence & federation omission guard', () => {
 		expect(resolveLocalPresence({ presence: 'available', federated: true, external: true })).toBeUndefined();
 	});
 
+	it.each(['true', 1, null])('omits local presence for a malformed identity flag %j', (flag) => {
+		const value = flag as unknown as boolean;
+		expect(resolveLocalPresence({ presence: 'busy', federated: value })).toBeUndefined();
+		expect(resolveLocalPresence({ presence: 'busy', external: value })).toBeUndefined();
+	});
+
 	it('returns undefined for missing, null, empty, or invalid runtime values', () => {
 		expect(resolveLocalPresence({})).toBeUndefined();
 		expect(resolveLocalPresence({ presence: undefined })).toBeUndefined();

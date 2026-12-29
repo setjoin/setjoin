@@ -52,18 +52,40 @@
 	let request = $state.raw<Request | null>(null);
 	type Write = { phase: 'applying' } | { phase: 'requested' | 'uncertain'; sequence: number };
 	const writes = new SvelteMap<string, Write>();
-	const observed = new WeakMap<PstLedger, number>();
+	// Svelte can wrap a cached ledger again. Verify the runtime's target symbol
+	// on a local probe, since $state.snapshot would create a fresh copy.
+	function stateTargetKey() {
+		const keys: symbol[] = [];
+		const target = new Proxy({}, {
+			has(object, key) {
+				if (typeof key === 'symbol') keys.push(key);
+				return Reflect.has(object, key);
+			}
+		});
+		const probe = $state({ target });
+		const wrapped = probe.target;
+		return keys.find(key => key in wrapped && Object.is(Reflect.get(wrapped, key), target));
+	}
+	const targetKey = stateTargetKey();
+	function snapshotIdentity(snapshot: PstLedger | null) {
+		if (!targetKey || !snapshot || typeof snapshot !== 'object') return null;
+		const target: unknown = targetKey in snapshot ? Reflect.get(snapshot, targetKey) : snapshot;
+		return target !== null && typeof target === 'object' ? target : null;
+	}
+	const observed = new WeakMap<object, number>();
 	let completed = 0;
 	// Only a snapshot first seen after the latest write settled can confirm its outcome.
 	function observe(snapshot: PstLedger | null) {
-		if (snapshot && typeof snapshot === 'object' && !observed.has(snapshot)) observed.set(snapshot, completed);
+		const identity = snapshotIdentity(snapshot);
+		if (identity && !observed.has(identity)) observed.set(identity, completed);
 	}
 	$effect.pre(() => observe(ledger));
 	const current = $derived.by((): Request | null => {
 		if (!session) return null;
 		const write = writes.get(session.key);
-		const firstSeen = observed.get(session.ledger);
-		if (write && (write.phase === 'applying' || (firstSeen !== undefined && firstSeen < write.sequence))) {
+		const identity = snapshotIdentity(session.ledger);
+		const firstSeen = identity ? observed.get(identity) ?? completed : 0;
+		if (write && (write.phase === 'applying' || firstSeen < write.sequence)) {
 			return { owner: session, phase: write.phase };
 		}
 		return request?.owner === session ? request : null;

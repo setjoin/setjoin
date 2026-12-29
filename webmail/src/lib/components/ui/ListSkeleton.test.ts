@@ -22,6 +22,11 @@ describe('ListSkeleton', () => {
 		expect(container.querySelectorAll('.sj-skeleton__row')).toHaveLength(5);
 	});
 
+	it.each([1001, 2 ** 32])('falls back to five placeholders before allocating %s rows', (rows) => {
+		const { container } = render(ListSkeleton, { rows });
+		expect(container.querySelectorAll('.sj-skeleton__row')).toHaveLength(5);
+	});
+
 	it('respects custom rows, label, variant, and compact props', () => {
 		const { container } = render(ListSkeleton, {
 			rows: 3,

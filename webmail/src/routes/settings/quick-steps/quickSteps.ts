@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { QuickStep, QuickStepAction } from '$lib/types/jmap';
 
 export type ActionType = QuickStepAction['type'];
@@ -73,13 +74,16 @@ export function validateDraft(draft: QuickStep, steps: readonly QuickStep[]): Dr
 // Reject an invalid response before it can replace the last good list or
 // produce duplicate Svelte keys. Never truncate an existing macro on edit.
 export function validList(steps: readonly QuickStep[]): boolean {
-	if (steps.length > limits.steps) return false;
-	const ids = new Set<string>();
+	if (!Array.isArray(steps) || steps.length > limits.steps) return false;
+	const ids = new SvelteSet<string>();
 	for (const step of steps) {
-		if (!step.id.trim() || ids.has(step.id) || step.actions.length > limits.actions) return false;
+		if (!step || typeof step.id !== 'string' || !step.id.trim() || ids.has(step.id)
+			|| typeof step.name !== 'string' || !Array.isArray(step.actions) || step.actions.length > limits.actions) return false;
 		ids.add(step.id);
-		if (!step.actions.every(action => actionTypes.includes(action.type)
-			&& typeof actionValue(action) === 'string' && typeof actionRole(action) === 'string')) return false;
+		for (const action of step.actions) {
+			if (!action || !actionTypes.includes(action.type)
+				|| typeof actionValue(action) !== 'string' || typeof actionRole(action) !== 'string') return false;
+		}
 	}
 	return true;
 }

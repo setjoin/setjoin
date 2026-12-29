@@ -47,6 +47,26 @@ const crcTable = Uint32Array.from({ length: 256 }, (_, byte) => {
 	return value;
 });
 
+export function validPartHeader(view: DataView, entry: number, local: number, stop: number, directory: number) {
+	const flags = view.getUint16(entry + 8, true);
+	if (stop > directory || (flags & 1) || view.getUint16(entry + 34, true) !== 0 ||
+		view.getUint32(local, true) !== 0x04034b50 || view.getUint16(local + 6, true) !== flags ||
+		view.getUint16(local + 8, true) !== view.getUint16(entry + 10, true)) return false;
+	const descriptor = (flags & 8) !== 0;
+	function matches(at: number, allowZero = false) {
+		for (let i = 0; i < 12; i += 4) {
+			const value = view.getUint32(at + i, true);
+			if (allowZero && value === 0) continue;
+			if (value !== view.getUint32(entry + 16 + i, true)) return false;
+		}
+		return true;
+	}
+	// Only a data descriptor permits placeholder CRC and sizes in the local header.
+	if (!matches(local + 14, descriptor)) return false;
+	return !descriptor || (stop + 12 <= directory && matches(stop)) ||
+		(stop + 16 <= directory && view.getUint32(stop, true) === 0x08074b50 && matches(stop + 4));
+}
+
 export function validPart(data: Uint8Array, checksum: number) {
 	let crc = 0xffffffff;
 	for (const byte of data) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 0xff];

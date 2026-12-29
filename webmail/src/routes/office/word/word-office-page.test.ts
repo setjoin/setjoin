@@ -49,7 +49,7 @@ const reviewParts = {
 };
 
 // Build a fixed ZIP fixture, including a deflated main part and stored metadata.
-function fixture(first = 'First paragraph', body = '', extra: Record<string, string> = {}) {
+function fixture(first = 'First paragraph', body = '', extra: Record<string, string> = {}, descriptor?: 'signed' | 'unsigned') {
 	const parts = {
 		'[Content_Types].xml': `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 			<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -89,6 +89,16 @@ function fixture(first = 'First paragraph', body = '', extra: Record<string, str
 		entries.push(local, name, data);
 		directory.push(record, name);
 		offset += local.length + name.length + data.length;
+		if (descriptor && path === 'word/document.xml') {
+			local.writeUInt16LE(8, 6);
+			record.writeUInt16LE(8, 8);
+			const trailer = Buffer.alloc(descriptor === 'signed' ? 16 : 12);
+			if (descriptor === 'signed') trailer.writeUInt32LE(0x08074b50);
+			local.copy(trailer, trailer.length - 12, 14, 26);
+			local.fill(0, 14, 26);
+			entries.push(trailer);
+			offset += trailer.length;
+		}
 	}
 	const end = Buffer.alloc(22);
 	end.writeUInt32LE(0x06054b50);
@@ -624,6 +634,37 @@ describe('/office/word', () => {
 		expect(saveOfficeVersion).toHaveBeenCalledOnce();
 		const actions = within(screen.getByRole('toolbar', { name: 'Document actions' }));
 		expect(actions.getByRole('button', { name: 'Save new version' })).toBeDisabled();
+	});
+
+	it.each(['signed', 'unsigned'] as const)('accepts a matching %s ZIP data descriptor', async descriptor => {
+		await openFixture(fixture(undefined, '', {}, descriptor));
+		expect(screen.getByLabelText('Save a new version from a file')).toBeEnabled();
+	});
+
+	it.each(['local size', 'descriptor checksum'])('refuses a contradictory %s on a streamed part', async field => {
+		const data = fixture(undefined, '', {}, 'signed');
+		const trailer = data.indexOf(Buffer.from([0x50, 0x4b, 0x07, 0x08]));
+		expect(trailer).toBeGreaterThan(0);
+		const local = trailer - data.readUInt32LE(trailer + 8) - 'word/document.xml'.length - 30;
+		expect(data.readUInt32LE(local)).toBe(0x04034b50);
+		data[field === 'local size' ? local + 18 : trailer + 4] ^= 1;
+		vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: data.toString('base64') });
+		render(WordPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this file');
+		expect(screen.queryByLabelText('Save a new version from a file')).toBeNull();
+	});
+
+	it.each([
+		['local checksum', 14], ['disk number', bytes.length - 18],
+		['entries on disk', bytes.length - 14], ['comment length', bytes.length - 2],
+		['entry start disk', bytes.readUInt32LE(bytes.length - 6) + 34]
+	] as const)('withholds replacement for an inconsistent ZIP %s', async (_, offset) => {
+		const data = Buffer.from(bytes);
+		data[offset] ^= 1;
+		vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: data.toString('base64') });
+		render(WordPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this file');
+		expect(screen.queryByLabelText('Save a new version from a file')).toBeNull();
 	});
 
 	it('rejects a checksum mismatch even when the damaged settings still parse as unprotected', async () => {

@@ -264,6 +264,12 @@
 			const stored = await listRules(signal);
 			if (signal.aborted) return;
 			if (!Array.isArray(stored)) throw new Error('Invalid rules list');
+			const ids = new SvelteSet<number>();
+			for (const rule of stored) {
+				if (!rule || !Number.isSafeInteger(rule.id) || rule.id <= 0 || ids.has(rule.id)
+					|| typeof rule.name !== 'string') throw new Error('Invalid rule record');
+				ids.add(rule.id);
+			}
 			rules = stored;
 		} catch {
 			if (!signal.aborted) {
@@ -628,6 +634,10 @@
 		await persist(() => updateRule(r.id, { conditions }), () => showToast(t('rules.updated')));
 	}
 
+	function isSweepCount(value: unknown) {
+		return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+	}
+
 	async function runApply(r: UserRule) {
 		if (applyRuleId !== r.id || applyBusy || saving || uncertain || applyDraft || !previewReady || applyMsg) return;
 		applyRequest = new AbortController();
@@ -639,14 +649,17 @@
 			while (!signal.aborted) {
 				const st = await getApplyStatus(actionId, signal);
 				if (signal.aborted) return;
+				if (!st || typeof st.status !== 'string' || !st.status.trim() || st.status === 'failed'
+					|| ((st.status === 'done' || st.processed !== undefined) && !isSweepCount(st.processed))
+					|| (st.totalEstimate !== undefined && !isSweepCount(st.totalEstimate))
+					|| (st.truncated !== undefined && typeof st.truncated !== 'boolean')) {
+					applyMsg = t('rules.applyFailed');
+					return;
+				}
 				const count = String(st.processed ?? 0);
 				if (st.status === 'done') {
 					applyMsg = t('rules.applyDone', { count }) + (st.truncated ? t('rules.applyTruncated') : '');
 					showToast(applyMsg);
-					return;
-				}
-				if (st.status === 'failed') {
-					applyMsg = t('rules.applyFailed');
 					return;
 				}
 				applyMsg = st.totalEstimate === undefined

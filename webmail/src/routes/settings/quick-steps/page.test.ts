@@ -397,6 +397,24 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(listQuickSteps).toHaveBeenCalledTimes(3);
 	});
 
+	it.each([
+		{ name: null }, { id: 1 }, { actions: {} }, { actions: [null] }
+	])('keeps the last good list read-only after a malformed refresh %#', async fields => {
+		listQuickSteps.mockResolvedValueOnce([STEPS[0]])
+			.mockResolvedValueOnce([{ ...STEPS[0], ...fields }]);
+		render(QuickStepsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: t('quickSteps.edit') }));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'File invoice' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(messages.en.invalidList);
+		expect(screen.getByText('File receipt')).toBeVisible();
+		expect(screen.getByTestId('qs-delete-1')).toBeDisabled();
+		await fireEvent.click(within(alert).getByRole('button', { name: t('quickSteps.retry') }));
+		expect(await screen.findByTestId('qs-delete-2')).toBeEnabled();
+		expect(saveQuickStep).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a stale row read-only until retry returns the confirmed edit', async () => {
 		const retry = Promise.withResolvers<QuickStep[]>();
 		listQuickSteps.mockResolvedValueOnce([{ ...STEPS[0] }])

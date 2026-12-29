@@ -169,9 +169,11 @@ describe('PST import batch ledger', () => {
 		expect(onBatch).toHaveBeenCalledTimes(3);
 	});
 
-	it.each(['requested', 'uncertain'] as const)('keeps a %s snapshot locked after previewing another job', async phase => {
-		// Keep the same snapshot identity across prop updates without deep proxying.
-		const original = Object.assign(Object.create(null) as object, ledger);
+	it.each([
+		['requested', 'raw'], ['uncertain', 'raw'],
+		['requested', 'proxied'], ['uncertain', 'proxied']
+	] as const)('keeps a %s write locked when a cached %s snapshot returns after a job switch', async (phase, kind) => {
+		const original = kind === 'proxied' ? { ...ledger } : Object.assign(Object.create(null) as object, ledger);
 		const pending = Promise.withResolvers<void>();
 		const onBatch = vi.fn().mockResolvedValueOnce(preview).mockReturnValueOnce(pending.promise)
 			.mockResolvedValueOnce(preview);
@@ -189,6 +191,7 @@ describe('PST import batch ledger', () => {
 		await rerender({ ledger: original });
 		expect(screen.getByText(en[phase])).toBeVisible();
 		expect(button(en.preview)).toBeDisabled();
+		await fireEvent.click(button(en.preview));
 		expect(screen.queryByRole('button', { name: en.resume })).toBeNull();
 		await rerender({ ledger: { ...ledger } });
 		expect(button(en.preview)).toBeEnabled();

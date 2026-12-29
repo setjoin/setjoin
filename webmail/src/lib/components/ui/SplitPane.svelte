@@ -52,9 +52,16 @@
 
 	let containerEl = $state<HTMLDivElement | null>(null);
 	let width = $state(0); // 0 = not yet measured
-	let ratio = $state(loadRatio());
+	let ratio = $state(0.5);
+	let prevKey: string | undefined;
 	let dragStartA = 0;
 	let wasCollapsed = false;
+
+	$effect.pre(() => {
+		if (storageKey === prevKey) return;
+		prevKey = storageKey;
+		ratio = loadRatio();
+	});
 
 	const split = $derived(resolveSplit({ total: width, ratio, minA, minB, maxA, maxB }));
 	const limits = $derived(paneLimits({ total: width, minA, minB, maxA, maxB }));
@@ -118,17 +125,19 @@
 		{@render a()}
 	</div>
 	{#if measured && !collapsed}
-		<Resizer
-			{label}
-			valueNow={split.a}
-			valueMin={limits.min}
-			valueMax={Math.max(limits.min, limits.max)}
-			onDragStart={handleDragStart}
-			onDrag={handleDrag}
-			onDragEnd={persist}
-			onStep={handleStep}
-			onReset={handleReset}
-		/>
+		{#key storageKey}
+			<Resizer
+				{label}
+				valueNow={split.a}
+				valueMin={limits.min}
+				valueMax={Math.max(limits.min, limits.max)}
+				onDragStart={handleDragStart}
+				onDrag={handleDrag}
+				onDragEnd={persist}
+				onStep={handleStep}
+				onReset={handleReset}
+			/>
+		{/key}
 	{/if}
 	<!-- keep-alive: stays mounted while collapsed so scroll/selection/form state survive -->
 	<div class="split__pane split__pane--b" hidden={collapsed}>

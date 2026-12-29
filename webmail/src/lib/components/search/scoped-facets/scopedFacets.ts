@@ -83,10 +83,15 @@ export function projectScopedFacets(
 	if (!Array.isArray(hits)) return { rows: [], facets: [] };
 
 	// A conflicting decision must never be resolved by grant order.
-	const grants = new SvelteMap<string, Pick<SearchGrant, 'version' | 'canReadSnippet'> | null>();
-	for (let i = 0; i < decisions.length; i++) {
+	const decisionCount = decisions.length;
+	const snapshot: SearchGrant[] = [];
+	for (let i = 0; i < decisionCount; i++) {
 		if (!Object.hasOwn(decisions, i)) return { rows: [], facets: [] };
-		const grant = decisions[i];
+		snapshot.push(decisions[i]);
+	}
+
+	const grants = new SvelteMap<string, Pick<SearchGrant, 'version' | 'canReadSnippet'> | null>();
+	for (const grant of snapshot) {
 		const key = itemKey(grant)?.key;
 		if (!key) continue;
 		const version = !grants.has(key) && hasOwnRef(grant) && own(grant, 'canReadTitle') === true
@@ -94,6 +99,10 @@ export function projectScopedFacets(
 		grants.set(key, validKey(version)
 			? { version, canReadSnippet: own(grant, 'canReadSnippet') === true }
 			: null);
+	}
+	if (decisions.length !== decisionCount
+		|| snapshot.some((grant, i) => !Object.hasOwn(decisions, i) || decisions[i] !== grant)) {
+		return { rows: [], facets: [] };
 	}
 
 	const rows: VisibleHit[] = [];

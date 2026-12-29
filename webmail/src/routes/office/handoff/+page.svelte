@@ -108,7 +108,7 @@
 			const fresh = await read(pin.fileId, signal);
 			if (signal.aborted) return;
 			const request = typeof fresh === 'string' ? null : confirmedRestore(fresh, pin, input);
-			if (!request) {
+			if (typeof fresh === 'string' || !request) {
 				view = fresh;
 				message = fresh === 'failed' ? null : 'changed';
 				return;
@@ -123,7 +123,7 @@
 			if (signal.aborted) return;
 			view = refreshed;
 			message = receipt?.response.ok && receipt.data && typeof refreshed !== 'string'
-				? restoreOutcome(refreshed, pin, receipt.data) : 'uncertain';
+				? restoreOutcome(fresh, refreshed, pin, receipt.data) : 'uncertain';
 		} finally {
 			if (!signal.aborted) {
 				busy = false;

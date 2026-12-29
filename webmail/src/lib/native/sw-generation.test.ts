@@ -94,6 +94,28 @@ describe('shell generation state', () => {
 		expect(retainedMemberBuilds(state, '/index.html')).toEqual(['b2', 'b1']);
 	});
 
+	it.each(['missing', 'mismatched', 'unacknowledged', 'empty', 'noncanonical'])('keeps the last acknowledged rollback when the current generation is %s', (defect) => {
+		let state = emptyShellGenerationState();
+		for (const buildId of ['b1', 'b2']) {
+			state = reduceShellGenerationState(state, { type: 'installed', buildId, members: ['/index.html'] });
+			state = reduceShellGenerationState(state, { type: 'activated', buildId, activatedAtMs: 10 });
+			state = reduceShellGenerationState(state, { type: 'mounted', buildId });
+		}
+		state = reduceShellGenerationState(state, { type: 'installed', buildId: 'b3', members: ['/index.html'] });
+		state = reduceShellGenerationState(state, { type: 'activated', buildId: 'b3', activatedAtMs: 20 });
+		if (defect === 'missing') delete state.generations.b2;
+		if (defect === 'mismatched') state.generations.b2.buildId = 'other';
+		if (defect === 'unacknowledged') state.generations.b2.acknowledged = false;
+		if (defect === 'empty') state.generations.b2.members = [];
+		if (defect === 'noncanonical') state.generations.b2.members = ['/old/../index.html'];
+
+		const next = reduceShellGenerationState(state, { type: 'mounted', buildId: 'b3' });
+		expect(next.currentBuildId).toBe('b3');
+		expect(next.previousBuildId).toBe('b1');
+		expect(retainedMemberBuilds(next, '/index.html')).toEqual(['b3', 'b1']);
+		expect([...retainedCacheNames(next)].sort()).toEqual(['setjoin-shell-v1-b1', 'setjoin-shell-v1-b3']);
+	});
+
 	it('marks an unmounted candidate failed without replacing the acknowledged current build', () => {
 		let state = reduceShellGenerationState(emptyShellGenerationState(), { type: 'installed', buildId: 'b1', members: ['/index.html'] });
 		state = reduceShellGenerationState(state, { type: 'activated', buildId: 'b1', activatedAtMs: 10 });
@@ -137,6 +159,15 @@ describe('shell generation state', () => {
 		});
 		expect(retry.candidateBuildId).toBe('b1');
 		expect(retry.generations.b1).toEqual(state.generations.b1);
+	});
+
+	it.each(['/api/me', '/old/../index.html', '/index.html?'])('refuses to promote an unservable persisted member %s', (path) => {
+		const installed = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId: 'b1', members: ['/index.html'],
+		});
+		const active = reduceShellGenerationState(installed, { type: 'activated', buildId: 'b1', activatedAtMs: 10 });
+		active.generations.b1.members = [path];
+		expect(reduceShellGenerationState(active, { type: 'mounted', buildId: 'b1' })).toEqual(active);
 	});
 
 	it('refuses to promote a missing or mismatched generation after activation', () => {

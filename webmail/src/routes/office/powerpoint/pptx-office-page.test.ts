@@ -208,6 +208,16 @@ describe('/office/powerpoint', () => {
 		}
 	);
 
+	it.each(['local flags', 'directory size'])('withholds slide text for inconsistent ZIP %s', async field => {
+		const bytes = Buffer.from(opened.contentBase64, 'base64');
+		bytes[field === 'local flags' ? 6 : bytes.length - 10] ^= 1;
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...pin, contentBase64: bytes.toString('base64') });
+		const { container } = render(PowerPoint);
+		expect(await screen.findByText(/damaged or unsupported/)).toBeVisible();
+		expect(screen.queryByRole('tablist', { name: 'Slides' })).toBeNull();
+		expect(container).not.toHaveTextContent('Overview');
+	});
+
 	it('withholds the deck when a non-slide relationship reuses a slide ID', async () => {
 		const link = '<Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>';
 		const contentBase64 = deckZip(slideXml(''), slideXml(''), slideXml(''), { extraLink: link });
