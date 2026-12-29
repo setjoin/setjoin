@@ -145,6 +145,18 @@ describe('purchase order budget checks', () => {
 		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
 	});
 
+	it('rejects combining marks without a base character in company and reviewer identities', () => {
+		for (const identity of ['\u0301', '\u200b\u0338']) {
+			expect(validatePurchaseOrder({
+				...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+			})).toEqual({ status: 'revoked' });
+			expect(check('1', { tiers: [{ ...last, approverName: identity }] }))
+				.toEqual({ status: 'invalidPolicy' });
+		}
+		const reviewer = { ...last, approverName: 'Jose\u0301' };
+		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
+	});
+
 	it('rejects unpaired surrogates in company and reviewer identities but accepts valid pairs', () => {
 		for (const identity of ['A\ud800', '\udc00B']) {
 			expect(validatePurchaseOrder({
