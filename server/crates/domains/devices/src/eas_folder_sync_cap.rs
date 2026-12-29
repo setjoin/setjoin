@@ -4,6 +4,7 @@
 //! SyncBudget, response encoding and durable storage.
 #![forbid(unsafe_code)]
 
+use crate::eas_folder_sync_cap_guard::{valid_id, valid_name, MAX_DISPLAY_NAME_BYTES};
 use crate::exchange_mobile_policy::State;
 use crate::remote_wipe_ledger::Binding;
 use setjoin_http_wire::eas_folder_sync::{Folder, SyncKey, MAX_DEPTH, MAX_FOLDERS};
@@ -11,8 +12,6 @@ use setjoin_http_wire::eas_sync::RemoteWipe;
 use std::collections::HashMap;
 
 const ROOT: &str = "0";
-const MAX_ID_BYTES: usize = 256;
-const MAX_NAME_CHARS: usize = 256;
 
 /// Effective tenant limits may tighten the wire ceilings. The synthetic
 /// root contributes zero to both count and depth.
@@ -124,18 +123,6 @@ impl Guard {
     }
 }
 
-fn valid_field(text: &str, max_bytes: usize) -> bool {
-    text.len() <= max_bytes
-        && !text.trim().is_empty()
-        && !text.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
-                )
-        })
-}
-
 enum Node<'a> {
     Parent(&'a str),
     Visiting,
@@ -152,10 +139,9 @@ fn check_hierarchy(policy: Policy, folders: &[Folder<'_>]) -> Result<(), Denial>
         .map_err(|_| Denial::Capacity)?;
     for folder in folders {
         if folder.server_id == ROOT
-            || !valid_field(folder.server_id, MAX_ID_BYTES)
-            || !valid_field(folder.parent_id, MAX_ID_BYTES)
-            || !valid_field(folder.display_name, MAX_NAME_CHARS * 4)
-            || folder.display_name.chars().count() > MAX_NAME_CHARS
+            || !valid_id(folder.server_id)
+            || !valid_id(folder.parent_id)
+            || !valid_name(folder.display_name, MAX_DISPLAY_NAME_BYTES)
             || !(1..=19).contains(&folder.folder_type)
         {
             return Err(Denial::InvalidFolder);
@@ -478,6 +464,23 @@ mod tests {
     }
 
     #[test]
+    fn spaces_are_allowed_in_display_names_but_not_folder_ids() {
+        let (mut guard, live) = fixture(ZERO);
+        assert_eq!(
+            guard.admit(live, POLICY, ZERO, ZERO, &[folder("Team Mail", ROOT)]),
+            Err(Denial::InvalidFolder)
+        );
+        let valid = Folder {
+            display_name: "Team Mail",
+            ..folder("Team", ROOT)
+        };
+        assert_eq!(
+            guard.admit(live, POLICY, ZERO, ZERO, &[valid]),
+            Ok(SyncKey(1))
+        );
+    }
+
+    #[test]
     fn fields_are_bounded_single_lines_and_root_is_reserved() {
         let (mut guard, live) = fixture(ZERO);
         let root = folder("a", ROOT);
@@ -485,6 +488,10 @@ mod tests {
         for text in [
             "",
             " ",
+            " Inbox",
+            "Inbox ",
+            "In\u{200b}box",
+            "In\u{fe0f}box",
             "x\n",
             "x\r",
             "x\t",
