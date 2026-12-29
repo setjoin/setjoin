@@ -558,7 +558,7 @@ export function auditTransferLifecycle(audit: TransferLifecycleAudit): CaseVerdi
 		persistedRowCount: audit.persistedTexts.length,
 	};
 	const prohibited = audit.persistedTexts.filter((text) =>
-		/bearer|authorization:/i.test(text) || /https?:\/\//.test(text));
+		/bearer|authorization:/i.test(text) || /https?:\/\//i.test(text));
 	if (prohibited.length > 0) {
 		return violated(caseId, 'prohibited-bearer-or-url-retained', observations);
 	}

@@ -1,6 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { MAIL_SCHEMA_VERSION } from '$lib/offline/migrations';
-import { createContractBridge } from './backgroundWorkHarness';
+import { auditTransferLifecycle, createContractBridge } from './backgroundWorkHarness';
+
+it.each(['HTTP', 'HtTpS'])('rejects a persisted transfer URL with scheme %s without copying it into the receipt', (scheme) => {
+	const url = scheme + '://mail.example.net/transfer';
+	const verdict = auditTransferLifecycle({
+		outcomes: [],
+		persistedTexts: [JSON.stringify({ url })],
+		redirectRejectedWithoutFollow: true,
+		restartRemintedUnderCurrentAuthorization: true,
+		accountChangePurgedWithoutReuse: true,
+		revocationCleanupPausedAdmission: true,
+		confirmedPurgedHiddenPreservedStaleIgnored: true,
+		criticalScopesBalanced: true,
+	});
+	expect(verdict.ok).toBe(false);
+	expect(verdict.cause).toContain('prohibited-bearer-or-url-retained');
+	expect(JSON.stringify(verdict)).not.toContain(url);
+});
 
 const sql = 'INSERT INTO meta_mail (key, value) VALUES (?, ?)';
 const page = { sql, params: ['page', 'é'] };
