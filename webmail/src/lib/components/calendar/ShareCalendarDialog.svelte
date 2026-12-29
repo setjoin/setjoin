@@ -104,7 +104,7 @@
 		try {
 			const ov = await getSharingOverview();
 			if (session !== current) return;
-			defaultsEnabled = ov.defaultsEnabled;
+			defaultsEnabled = ov.defaultsEnabled === true;
 			inherited = ov.inheritedDefaults;
 			myDefault = ov.myDefaults[0] ?? null;
 			restoreDefault();

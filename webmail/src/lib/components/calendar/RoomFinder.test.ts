@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { listResources } from '$lib/stores/calendar';
 import RoomFinder from './RoomFinder.svelte';
 
@@ -29,6 +30,30 @@ describe('RoomFinder', () => {
 		expect(listResources).toHaveBeenCalledTimes(2);
 	});
 
+	it('keeps the typed minimum and pending lookup when the same inputs are republished', async () => {
+		const state = fromStore(writable({ open: true, minimum: 4 }));
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof listResources>>>();
+		vi.mocked(listResources).mockReturnValueOnce(pending.promise);
+		render(RoomFinder, { props: {
+			get open() { return state.current.open; },
+			get requiredCapacity() { return state.current.minimum; },
+			onPick: vi.fn(), onClose: vi.fn()
+		} });
+		const input = await screen.findByRole('spinbutton');
+		await fireEvent.input(input, { target: { value: '8' } });
+		state.current = { open: true, minimum: 4 };
+		await tick();
+		expect(input).toHaveValue(8);
+		expect(listResources).toHaveBeenCalledOnce();
+		pending.resolve([{ id: 'oak', name: 'Oak', email: 'oak@example.test', resourceType: 'room', capacity: 8, bookingPolicy: 'manual' }]);
+		expect(await screen.findByText('Oak')).toBeVisible();
+		state.current = { open: true, minimum: 10 };
+		await tick();
+		expect(input).toHaveValue(10);
+		expect(screen.queryByText('Oak')).toBeNull();
+		expect(listResources).toHaveBeenCalledOnce();
+	});
+
 	it('reports a failed reload without exposing previous room choices', async () => {
 		const { rerender } = render(RoomFinder, { open: true, onPick: vi.fn(), onClose: vi.fn() });
 		await screen.findByText('Large Room');
@@ -38,6 +63,23 @@ describe('RoomFinder', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load rooms.');
 		expect(screen.queryByText('Large Room')).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Select' })).toBeNull();
+	});
+
+	it('never counts equipment units as room seats, even without a minimum', async () => {
+		vi.mocked(listResources).mockResolvedValueOnce([
+			{ id: 'e1', name: 'Projectors', email: 'av@example.test', resourceType: 'equipment', capacity: 20, bookingPolicy: 'auto-accept' },
+			{ id: 'r1', name: 'Oak', email: 'oak@example.test', resourceType: 'room', capacity: 8, bookingPolicy: 'auto-accept' }
+		]);
+		const onPick = vi.fn();
+		render(RoomFinder, { open: true, onPick, onClose: vi.fn() });
+		await screen.findByText('Oak');
+		expect(screen.queryByText('Projectors')).toBeNull();
+		const capacity = screen.getByRole('spinbutton');
+		await fireEvent.input(capacity, { target: { value: '9' } });
+		expect(screen.queryByRole('button', { name: 'Select' })).toBeNull();
+		await fireEvent.input(capacity, { target: { value: '8' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Select' }));
+		expect(onPick).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'Oak', role: 'resource' }));
 	});
 
 	it('uses the full numeric minimum and withholds choices for fractional seats', async () => {

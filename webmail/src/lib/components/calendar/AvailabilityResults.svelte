@@ -4,6 +4,7 @@
 	import { SvelteDate } from 'svelte/reactivity';
 	import { t, locale, localeCode } from '$lib/i18n';
 	import type { AvailabilityInterval, AvailabilityResult, AvailabilitySlot, AvailabilityWindow } from '$lib/types/jmap';
+	import { MINUTE, span as availabilitySpan } from './freebusy-grid/grid';
 
 	let {
 		result,
@@ -27,14 +28,21 @@
 		void $locale;
 		return localeCode();
 	});
-	const windows = $derived(result.windows.map((window) => ({ ...window, people: orderedPeople(window) })));
+	const windows = $derived(result.windows.every(window => availabilitySpan(window))
+		? result.windows.map((window) => ({ ...window, people: orderedPeople(window) })) : []);
 	const hasUnknown = $derived(!windows.length || windows.some((window) =>
 		!window.people.length || window.people.length !== windows[0].people.length ||
 		window.people.some((person) => person.state === 'unknown')
 	) || result.slots.some((slot) => {
+		const time = availabilitySpan(slot);
+		if (!time || !Number.isInteger(slot.windowIndex) || slot.conflictCount !== 0 ||
+			!Number.isSafeInteger(result.durationMinutes) ||
+			time.end - time.start !== BigInt(result.durationMinutes) * MINUTE) return true;
 		const window = windows[slot.windowIndex];
-		return !window || !(compareInstants(window.start, slot.start) <= 0 &&
-			compareInstants(slot.start, slot.end) < 0 && compareInstants(slot.end, window.end) <= 0);
+		return !window || compareInstants(window.start, slot.start) > 0 || compareInstants(slot.end, window.end) > 0 ||
+			window.people.some(person => person.state === 'known' && person.busy.some(span =>
+				compareInstants(span.start, slot.end) < 0 && compareInstants(slot.start, span.end) < 0
+			));
 	}));
 	const knownWithoutSlots = $derived(result.slots.length === 0 && !hasUnknown);
 
@@ -155,7 +163,7 @@
 			if (person.state !== 'known') return person;
 			const busy: AvailabilityInterval[] = [];
 			for (const span of person.busy) {
-				if (!(compareInstants(span.start, span.end) < 0)) return { index: person.index, state: 'unknown' as const };
+				if (!availabilitySpan(span)) return { index: person.index, state: 'unknown' as const };
 				if (compareInstants(span.end, window.start) <= 0 || compareInstants(span.start, window.end) >= 0) continue;
 				busy.push({
 					start: compareInstants(span.start, window.start) < 0 ? window.start : span.start,
