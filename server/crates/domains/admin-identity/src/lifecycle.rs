@@ -59,12 +59,15 @@ pub fn parse_mut_verdict(rows: &[Row]) -> Result<bool, StatementFailure> {
 
 /// Public projection for worker-bypass `USER_IMPORT_ROW` (`provision_account`).
 pub fn parse_import_row(rows: &[Row]) -> Result<bool, StatementFailure> {
-    let text: String = rows
-        .first()
-        .and_then(|r| r.try_get(0).ok())
-        .ok_or_else(invalid)?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-    Ok(v["created"].as_bool().unwrap_or(false))
+    let [row] = rows else {
+        return Err(invalid());
+    };
+    import_created(row.try_get(0).map_err(|_| invalid())?)
+}
+
+fn import_created(text: &str) -> Result<bool, StatementFailure> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    v["created"].as_bool().ok_or_else(invalid)
 }
 
 // ---- Go's pure validation ----------------------------------------------------------
@@ -299,7 +302,7 @@ pub async fn reset_email(
     domain_scope: i64,
     target: i64,
 ) -> Result<Option<String>, StatementFailure> {
-    let rows = if domain_scope > 0 {
+    let rows = if domain_scope != 0 {
         factory
             .run_admin_read_contract(admin, &sql::RESET_EMAIL_SCOPED, &[&target, &domain_scope])
             .await?
@@ -561,6 +564,15 @@ mod tests {
 
     fn policy() -> PasswordPolicy {
         PasswordPolicy::default()
+    }
+
+    #[test]
+    fn import_requires_an_explicit_boolean_creation_result() {
+        assert_eq!(import_created(r#"{"created":true}"#).ok(), Some(true));
+        assert_eq!(import_created(r#"{"created":false}"#).ok(), Some(false));
+        for malformed in [r#"{}"#, r#"{"created":null}"#, r#"{"created":"false"}"#] {
+            assert!(import_created(malformed).is_err());
+        }
     }
 
     #[test]

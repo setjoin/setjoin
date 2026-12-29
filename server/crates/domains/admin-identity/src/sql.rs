@@ -356,7 +356,7 @@ pub const IS_GUEST_ACCOUNT: SqlContract = SqlContract {
 pub const USER_IN_SCOPE: SqlContract = SqlContract {
     id: "admin_identity.user_in_scope",
     domain: "admin-identity",
-    sql: "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND ($2::bigint <= 0 OR domain_id = $2))",
+    sql: "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND ($2::bigint = 0 OR domain_id = $2))",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::AdminRead,
@@ -563,7 +563,7 @@ pub const ROLES_LIST: SqlContract = SqlContract {
         "rg.id, rg.name, rg.description, rg.permissions, rg.domain_scope, rg.is_builtin, \
          COALESCE((SELECT COUNT(*) FROM admin_role_assignments WHERE role_group_id = rg.id), 0)::bigint, \
          rg.created_at::TEXT, rg.updated_at::TEXT",
-        " FROM admin_role_groups rg WHERE ($1::bigint <= 0 OR rg.domain_scope = $1::bigint) \
+        " FROM admin_role_groups rg WHERE ($1::bigint = 0 OR rg.domain_scope = $1::bigint) \
          ORDER BY rg.is_builtin DESC, rg.name ASC"
     ),
     params: &[Type::INT8],
@@ -591,7 +591,7 @@ pub const ROLE_GET: SqlContract = SqlContract {
         "rg.id, rg.name, rg.description, rg.permissions, rg.domain_scope, rg.is_builtin, \
          COALESCE((SELECT COUNT(*) FROM admin_role_assignments WHERE role_group_id = rg.id), 0)::bigint, \
          rg.created_at::TEXT, rg.updated_at::TEXT",
-        " FROM admin_role_groups rg WHERE rg.id = $1 AND ($2::bigint <= 0 OR rg.domain_scope = $2::bigint)"
+        " FROM admin_role_groups rg WHERE rg.id = $1 AND ($2::bigint = 0 OR rg.domain_scope = $2::bigint)"
     ),
     params: &[Type::INT8, Type::INT8],
     columns: &[
@@ -631,7 +631,7 @@ pub const ROLE_MEMBERS: SqlContract = SqlContract {
                       FROM admin_effective_authority($2::bigint) AS a0) act \
           LEFT JOIN admin_scope_sets ss ON ra.scope_type='set' AND ss.id = ra.scope_id \
           WHERE ra.role_group_id = $1 \
-          AND ($3::bigint <= 0 OR EXISTS (SELECT 1 FROM admin_role_groups rg \
+          AND ($3::bigint = 0 OR EXISTS (SELECT 1 FROM admin_role_groups rg \
                               WHERE rg.id = ra.role_group_id AND rg.domain_scope = $3::bigint)) \
           ORDER BY u.email",
     params: &[Type::INT8, Type::INT8, Type::INT8],
@@ -901,7 +901,7 @@ pub const ACCESS_REVIEWS_LIST: SqlContract = SqlContract {
           JOIN users u ON u.id = c.created_by \
           LEFT JOIN users cu ON cu.id = c.closed_by \
           LEFT JOIN access_review_items i ON i.campaign_id = c.id \
-          WHERE $1 <= 0 OR c.domain_scope = $1 \
+          WHERE $1 = 0 OR c.domain_scope = $1 \
           GROUP BY c.id, u.email, cu.email \
           ORDER BY (c.status='open') DESC, c.created_at DESC",
     params: &[Type::INT8],
@@ -928,7 +928,7 @@ pub const ACCESS_REVIEW_GET: SqlContract = SqlContract {
           FROM access_review_campaigns c \
           JOIN users u ON u.id = c.created_by \
           LEFT JOIN users cu ON cu.id = c.closed_by \
-          WHERE c.id = $1 AND ($2 <= 0 OR c.domain_scope = $2)",
+          WHERE c.id = $1 AND ($2 = 0 OR c.domain_scope = $2)",
     params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
