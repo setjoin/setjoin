@@ -1937,7 +1937,7 @@ pub const IDV2_GROUP_MAPPINGS_SAML: SqlContract = SqlContract {
 pub const IDV2_GROUP_MAPPINGS_OIDC: SqlContract = SqlContract {
     id: "admin_identity.idv2_group_mappings_oidc",
     domain: "admin-identity",
-    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'oidc_provider_%_config'",
+    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'oidc!_provider!_%!_config' ESCAPE '!'",
     params: &[],
     columns: &[
         ColumnSpec::named("key", Type::TEXT),
@@ -2053,11 +2053,11 @@ pub const IDV2_INVENTORY_PROTECTED: SqlContract = SqlContract {
 pub const IDV2_INVENTORY_SECRETS: SqlContract = SqlContract {
     id: "admin_identity.idv2_inventory_secrets",
     domain: "admin-identity",
-    sql: "SELECT * FROM (WITH secret_rows AS (SELECT CASE WHEN key LIKE 'ad_sync_%' THEN 'ad' WHEN key LIKE 'ldap_sync_%' THEN 'ldap' END AS connector, \
+    sql: "SELECT * FROM (WITH secret_rows AS (SELECT CASE WHEN starts_with(key, 'ad_sync_') THEN 'ad' WHEN starts_with(key, 'ldap_sync_') THEN 'ldap' END AS connector, \
           CASE WHEN value IS NULL OR value = 'null'::jsonb OR value = '\"\"'::jsonb THEN 'unset' \
           WHEN jsonb_typeof(value) = 'object' AND value->>'format' = 'setjoin-config-secret' AND value->>'version' = '1' AND value ? 'ciphertext' THEN 'encrypted' \
           ELSE 'attention_required' END AS state FROM public.system_config \
-          WHERE right(key, 4) = '_enc' AND (key LIKE 'ad_sync_%' OR key LIKE 'ldap_sync_%')), \
+          WHERE right(key, 4) = '_enc' AND (starts_with(key, 'ad_sync_') OR starts_with(key, 'ldap_sync_'))), \
           connector_states AS (SELECT connector, CASE WHEN bool_or(state = 'attention_required') THEN 'attention_required' \
           WHEN bool_or(state = 'encrypted') THEN 'encrypted' ELSE 'unset' END AS state FROM secret_rows GROUP BY connector) \
           SELECT COALESCE(max(state) FILTER (WHERE connector = 'ad'), 'unset'), COALESCE(max(state) FILTER (WHERE connector = 'ldap'), 'unset') FROM connector_states) q",
