@@ -134,6 +134,10 @@ fn domain_vault_refuses_unsupported_platform_provider_without_device_fallback() 
     let (db, vault) = provision(&dir, &store);
     vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
     vault.set_unlock_tier(&store, KeyTier::DomainSso).unwrap();
+    assert!(matches!(
+        vault.set_unlock_tier(&store, KeyTier::Biometric),
+        Err(GuardError::Crypto(message)) if message == "no device recovery wrap"
+    ));
     drop(vault);
 
     let rows = metadata(&db);
@@ -176,6 +180,8 @@ fn malformed_tier_and_wrap_are_refused_before_provider_access() {
     for (slot, value, expected) in [
         ("kek_tier", "unknown", "bad kek_tier"),
         ("kek_tier", "domain", "domain tier without domain wrap"),
+        ("vault_id", "", "bad vault alias"),
+        ("kek_wrapped", "", "empty key wrap"),
         ("kek_wrapped", truncated, decode_error.as_str()),
     ] {
         let update = "UPDATE meta SET value = ?1 WHERE key = ?2";
@@ -193,6 +199,87 @@ fn malformed_tier_and_wrap_are_refused_before_provider_access() {
     }
     drop(conn);
     let reopened = GuardCore::new_with_keystore(db, &store, "reopen").unwrap();
+    assert_probe(&reopened);
+}
+
+#[test]
+fn malformed_wipe_latch_stays_closed_until_explicit_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.mark_wiped().unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("UPDATE meta SET value=X'31' WHERE key='wiped'", [])
+        .unwrap();
+    assert!(matches!(
+        GuardCore::new_with_key(db.clone(), rand::random()),
+        Err(GuardError::Wiped)
+    ));
+    assert!(matches!(
+        GuardCore::new_with_keystore(db, &store, "open"),
+        Err(GuardError::Wiped)
+    ));
+    assert!(store.take_attempts().is_empty());
+    vault.clear_wiped().unwrap();
+    assert!(!vault.is_wiped());
+}
+
+#[test]
+fn missing_metadata_cannot_turn_a_reopen_into_first_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    drop(vault);
+    let original = metadata(&db);
+    let conn = Connection::open(&db).unwrap();
+    for slot in ["kek_tier", "vault_id", "kek_wrapped"] {
+        let removed = conn
+            .execute("DELETE FROM meta WHERE key=?1", [slot])
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(matches!(
+            refused_open(&db, &store),
+            GuardError::Crypto(message) if message == "incomplete vault metadata"
+        ));
+        assert!(store.take_attempts().is_empty());
+        conn.execute(
+            "INSERT INTO meta (key,value) VALUES (?1,?2)",
+            [slot, original[slot].as_str()],
+        )
+        .unwrap();
+    }
+    let reopened = GuardCore::new_with_keystore(db, &store, "retry").unwrap();
+    assert_probe(&reopened);
+}
+
+#[test]
+fn tier_cleanup_failure_rolls_back_the_entire_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    let original = metadata(&db);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER keep_bio BEFORE DELETE ON meta WHEN OLD.key='kek_bio_wrapped'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .unwrap();
+    for tier in [KeyTier::DeviceUnlock, KeyTier::DomainSso] {
+        assert!(matches!(
+            vault.set_unlock_tier(&store, tier),
+            Err(GuardError::Database(_))
+        ));
+        assert!(metadata(&db) == original);
+    }
+    drop(vault);
+    store.fail_next(SecureStoreError::Invalidated);
+    assert!(matches!(refused_open(&db, &store), GuardError::Database(_)));
+    assert_eq!(
+        store.take_attempts(),
+        [KeyTier::Biometric, KeyTier::DeviceUnlock]
+    );
+    let reopened = GuardCore::new_with_keystore(db, &store, "retry").unwrap();
     assert_probe(&reopened);
 }
 

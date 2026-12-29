@@ -10,6 +10,7 @@ pub struct ParsedTotp {
 
 pub fn parse_otpauth_uri(uri: &str) -> Result<ParsedTotp, GuardError> {
     let totp = TOTP::from_url(uri).map_err(|e| GuardError::InvalidUri(e.to_string()))?;
+    super::engine::validate(&totp)?;
 
     // totp-rs splits the label path into issuer + account_name.
     // Reconstruct the full label as "Issuer:AccountName".

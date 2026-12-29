@@ -102,6 +102,87 @@ fn wrong_root_cannot_read_accounts_or_replace_the_persisted_push_key() {
 }
 
 #[test]
+fn malformed_storage_types_are_neither_absent_nor_replaceable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db").to_string_lossy().into_owned();
+    let vault = GuardCore::new_with_key(path.clone(), rand::random()).unwrap();
+    let id = vault.add_totp_account(authenticator().get_url()).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO meta (key,value) VALUES ('ecdh_sk_enc','bad'), ('ss:probe',X'FF');
+         UPDATE totp_accounts SET uri_enc='bad';",
+    )
+    .unwrap();
+    assert!(matches!(
+        vault.get_or_create_ecdh_public_key(),
+        Err(GuardError::Database(_))
+    ));
+    let stored: String = conn
+        .query_row("SELECT value FROM meta WHERE key='ecdh_sk_enc'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored, "bad");
+    assert!(matches!(
+        vault.meta_get("probe".into()),
+        Err(GuardError::Database(_))
+    ));
+    assert!(matches!(
+        vault.generate_totp(id),
+        Err(GuardError::Database(_))
+    ));
+}
+
+#[test]
+fn wipe_failure_preserves_factors_and_retry_closes_open_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db").to_string_lossy().into_owned();
+    let root = rand::random();
+    let vault = GuardCore::new_with_key(path.clone(), root).unwrap();
+    let other = GuardCore::new_with_key(path.clone(), root).unwrap();
+    let uri = authenticator().get_url();
+    let id = vault.add_totp_account(uri.clone()).unwrap();
+    let registration = vault.push_registration_public_key_hex().unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_latch BEFORE INSERT ON meta WHEN NEW.key='wiped'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .unwrap();
+    assert!(matches!(vault.mark_wiped(), Err(GuardError::Database(_))));
+    assert!(!vault.is_wiped());
+    vault.generate_totp(id).unwrap();
+    assert_eq!(
+        vault.push_registration_public_key_hex().unwrap(),
+        registration
+    );
+    conn.execute_batch("DROP TRIGGER reject_latch").unwrap();
+    vault.mark_wiped().unwrap();
+    for handle in [&vault, &other] {
+        assert!(handle.is_wiped());
+        assert!(matches!(
+            handle.provision_store_key("mail"),
+            Err(GuardError::Wiped)
+        ));
+        assert!(matches!(
+            handle.add_totp_account(uri.clone()),
+            Err(GuardError::Wiped)
+        ));
+        assert!(matches!(
+            handle.meta_set("probe".into(), "value".into()),
+            Err(GuardError::Wiped)
+        ));
+        assert!(matches!(
+            handle.get_or_create_ecdh_public_key(),
+            Err(GuardError::Wiped)
+        ));
+    }
+    vault.mark_wiped().unwrap();
+    assert!(vault.list_accounts().unwrap().is_empty());
+    assert!(vault.meta_get("probe".into()).unwrap().is_none());
+}
+
+#[test]
 fn push_rejects_a_different_recipient_truncation_and_a_modified_tag() {
     let vault = GuardCore::new_with_key(":memory:".into(), rand::random()).unwrap();
     let other = GuardCore::new_with_key(":memory:".into(), rand::random()).unwrap();
