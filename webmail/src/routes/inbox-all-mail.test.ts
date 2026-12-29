@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { page } from '$app/stores';
+import { clearToasts, toasts } from '$lib/components/ui';
 import { authenticated, authInitializing, user } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
 import { InboxStore } from '$lib/stores/inboxStore.svelte';
@@ -94,6 +95,7 @@ interface Args {
 	position?: number;
 	limit?: number;
 	ids?: string[];
+	emailId?: string;
 	emailIds?: string[];
 }
 
@@ -102,7 +104,7 @@ function gateway(scheduledId?: string) {
 	let emailSignal: AbortSignal | null | undefined;
 	const calls: { method: string; args: Args }[] = [];
 	const requests = (method: string) => calls.filter(call => call.method === method).map(call => call.args);
-	const faults = { nextQuery: '', vanished: '' };
+	const faults = { nextQuery: '', vanished: '', refuseCancellation: false };
 	let pause: { method: string; until: Promise<void> } | undefined;
 	function hold(method: string) {
 		let resume!: () => void;
@@ -154,6 +156,11 @@ function gateway(scheduledId?: string) {
 				return [method, { accountId, ids: scheduledId ? ['sub'] : [], total: scheduledId ? 1 : 0, position }, call];
 			case 'EmailSubmission/get':
 				return [method, { accountId, list: ids.map(id => ({ id, emailId: scheduledId, sendAt: '2030-01-01T12:00:00Z' })) }, call];
+			case 'EmailSubmission/cancel': {
+				const cancelled = !faults.refuseCancellation && scheduledId !== undefined && scheduledId === args.emailId;
+				if (cancelled) scheduledId = undefined;
+				return [method, { accountId, messageId: args.emailId, cancelled }, call];
+			}
 			case 'Email/get': {
 				const list = rows.filter(row => ids.includes(row.id) && row.id !== faults.vanished).reverse();
 				const notFound = ids.filter(id => !list.some(row => row.id === id));
@@ -347,6 +354,45 @@ describe('personal Inbox without an admitted cache', () => {
 });
 
 describe('Scheduled in the inbox', () => {
+	beforeEach(clearToasts);
+	afterEach(clearToasts);
+
+	it('confirms cancellation only after the receipt, without offering Undo or submitting again', async () => {
+		const api = gateway('102');
+		navigate('?folder=scheduled');
+		render(InboxPage);
+		const cancel = await screen.findByRole('button', { name: 'Cancel send', hidden: true });
+		const resume = api.hold('EmailSubmission/cancel');
+		try {
+			await fireEvent.click(cancel);
+			await waitFor(() => expect(api.requests('EmailSubmission/cancel')).toEqual([{ accountId: '200', emailId: '102' }]));
+			expect(toasts).toHaveLength(0);
+		} finally {
+			resume();
+		}
+		expect(await screen.findByText('Nothing here')).toBeVisible();
+		await waitFor(() => expect(toasts).toHaveLength(1));
+		expect(toasts[0].message).toBe('Scheduled send cancelled');
+		expect(toasts[0].actionLabel).toBeUndefined();
+		expect(toasts[0].onAction).toBeUndefined();
+		expect(api.requests('EmailSubmission/query')).toHaveLength(2);
+		expect(api.requests('EmailSubmission/set')).toHaveLength(0);
+	});
+
+	it('refreshes the scheduled row without a success toast when cancellation is refused', async () => {
+		const api = gateway('102');
+		api.faults.refuseCancellation = true;
+		navigate('?folder=scheduled');
+		render(InboxPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel send', hidden: true }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not save the change.');
+		expect(screen.getByRole('button', { name: 'Cancel send', hidden: true })).toBeEnabled();
+		expect(toasts).toHaveLength(0);
+		expect(api.requests('EmailSubmission/cancel')).toHaveLength(1);
+		expect(api.requests('EmailSubmission/query')).toHaveLength(2);
+		expect(api.requests('EmailSubmission/set')).toHaveLength(0);
+	});
+
 	it('keeps submission actions but withdraws search, filters and sort until a label is selected', async () => {
 		const api = gateway('102');
 		const { container } = render(InboxPage);

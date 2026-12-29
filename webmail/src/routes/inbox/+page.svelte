@@ -719,7 +719,7 @@
 		return t('mail.trash_review.invalid_target');
 	}
 
-	async function mutate(action: EmailAction, accepted?: (result: DispatchResult, current: Current) => void) {
+	async function mutate(action: EmailAction, accepted?: (result: DispatchResult) => void) {
 		if (!guardMutate()) return;
 		const current = workspace();
 		if (!current()) return;
@@ -730,7 +730,7 @@
 				showToast(t('mail.write_queued'));
 				return;
 			}
-			accepted?.(result, current);
+			accepted?.(result);
 		} catch (error) {
 			if (!current() || silentWrite(error)) return;
 			if (error instanceof TrashReviewError) {
@@ -828,12 +828,8 @@
 	// ── Scheduled-send cancel (B2) ──
 	async function cancelScheduledEmail(emailId: string) {
 		if (!store.isScheduled || store.mutating.has(emailId)) return;
-		await mutate({ type: 'cancelScheduled', emailId }, (_, current) => {
-			showToast('Scheduled send cancelled', {
-				actionLabel: 'Undo',
-				onAction: async () => { if (current()) await loadEmails(); },
-			});
-		});
+		await mutate({ type: 'cancelScheduled', emailId },
+			() => showToast('Scheduled send cancelled'));
 	}
 
 	// ── Compose actions ──
