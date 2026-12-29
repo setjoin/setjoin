@@ -9,6 +9,8 @@ import Page, { MEET_RECORDINGS, type MeetRecordingsHost, type RecordingView } fr
 const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		user: writable<AuthUser | null>(null),
 		authGeneration: writable(1),
 		discoveryRevision: writable(1),
@@ -63,6 +65,8 @@ function expectClosed() {
 }
 
 beforeEach(() => {
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
 	stores.user.set(member);
 	stores.authGeneration.set(1);
 	stores.discoveryRevision.set(1);
@@ -80,7 +84,8 @@ afterEach(() => {
 describe('Meet recordings route', () => {
 	it.each([
 		['unresolved session', () => stores.sessionResolved.set(false)],
-		['signed out', () => stores.user.set(null)],
+		['signed out with cached user', () => stores.authenticated.set(false)],
+		['missing user', () => stores.user.set(null)],
 		['guest account', () => stores.user.set({ ...member, accountType: 'guest' })],
 		['guest session', () => stores.isGuestSession.set(true)],
 		['Meet disabled', () => stores.effectiveCaps.set({ enabledApps: ['mail'] })]
@@ -94,6 +99,27 @@ describe('Meet recordings route', () => {
 			expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
 		}
 		expect(host).not.toHaveBeenCalled();
+	});
+
+	it('retires the recording while authentication is rechecked with discovery still cached', async () => {
+		const { host } = mountHost();
+		const [, signal, publish] = host.mock.calls[0];
+		publish(recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		stores.authInitializing.set(true);
+		await tick();
+		expect(signal.aborted).toBe(true);
+		expectClosed();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Checking access…');
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+		stores.authInitializing.set(false);
+		await tick();
+		expect(host).toHaveBeenCalledTimes(2);
+		publish(recording());
+		await tick();
+		expectClosed();
 	});
 
 	it('does not connect a host for an already ended login', () => {
@@ -225,6 +251,7 @@ describe('Meet recordings route', () => {
 	});
 
 	it.each([
+		['sign-out with cached user', () => stores.authenticated.set(false)],
 		['member', () => stores.user.set({ ...member, email: 'other@example.test' })],
 		['login', () => stores.authGeneration.set(2)],
 		['discovery', () => stores.discoveryRevision.set(2)],

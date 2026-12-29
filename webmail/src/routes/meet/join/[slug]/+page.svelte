@@ -53,6 +53,7 @@
 	let displayName = $state('');
 	let submitting = $state(false);
 	let formError = $state('');
+	let redirectFailed = $state(false);
 
 	let requestId = $state<number | null>(null);
 	let secret = $state('');
@@ -97,12 +98,33 @@
 	$effect(() => {
 		if (!$authInitializing && $authenticated && slug) {
 			untrack(leave);
-			void goto(`/meet?slug=${encodeURIComponent(slug)}`, { replaceState: true });
+			void redirectToMeeting();
 		}
 	});
 
+	async function redirectToMeeting() {
+		const current = currentAttempt();
+		redirectFailed = false;
+		try {
+			await goto(`/meet?slug=${encodeURIComponent(slug)}`, { replaceState: true });
+		} catch {
+			if (current()) redirectFailed = true;
+		}
+	}
+
 	function errText(e: unknown): string {
 		return e instanceof MeetError ? e.detail : t('common.error');
+	}
+
+	async function requestEntry(name: string) {
+		const previousId = requestId;
+		const res = await meetApi.guestJoinRequest(slug, name);
+		// Polling needs both credentials. An expired lobby also needs a new key to restart.
+		if (!Number.isSafeInteger(res?.requestId) || res.requestId <= 0 || res.requestId === previousId
+			|| typeof res.secret !== 'string' || !res.secret.trim()) {
+			throw new Error('Invalid guest join response');
+		}
+		return res;
 	}
 
 	async function submitJoinRequest(e: Event): Promise<void> {
@@ -115,7 +137,7 @@
 		submitting = true;
 		formError = '';
 		try {
-			const res = await meetApi.guestJoinRequest(slug, name);
+			const res = await requestEntry(name);
 			if (!current()) return;
 			requestId = res.requestId;
 			secret = res.secret;
@@ -201,7 +223,7 @@
 		askAgainPending = true;
 		askAgainError = '';
 		try {
-			const res = await meetApi.guestJoinRequest(slug, name);
+			const res = await requestEntry(name);
 			if (!current()) return;
 			requestId = res.requestId;
 			secret = res.secret;
@@ -296,23 +318,30 @@
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-inner">
 			<Card title={t('meet.guestJoin.heading')} headingLevel={1}>
-				<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>
-				{#if leftWaiting}<p role="status">{t('meet.waiting.leftHere')}</p>{/if}
-				<form class="sj-guestjoin-form" onsubmit={submitJoinRequest}>
-					<Input
-						id={nameId}
-						disabled={submitting}
-						label={t('meet.guestJoin.nameLabel')}
-						placeholder={t('meet.guestJoin.namePlaceholder')}
-						bind:value={displayName}
-						autocomplete="name"
-						required
-					/>
-					{#if formError}<p class="sj-guestjoin-error" role="alert">{formError}</p>{/if}
-					<Button type="submit" variant="primary" disabled={submitting || !displayName.trim()}>
-						{submitting ? t('common.loading') : t('meet.guestJoin.submit')}
-					</Button>
-				</form>
+				{#if $authenticated && redirectFailed && !$authInitializing}
+					<p class="sj-guestjoin-error" role="alert">{t('common.error')}</p>
+					<Button variant="primary" onclick={redirectToMeeting}>{t('common.retry')}</Button>
+				{:else if $authenticated}
+					<p role="status">{t('common.loading')}</p>
+				{:else}
+					<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>
+					{#if leftWaiting}<p role="status">{t('meet.waiting.leftHere')}</p>{/if}
+					<form class="sj-guestjoin-form" onsubmit={submitJoinRequest}>
+						<Input
+							id={nameId}
+							disabled={submitting}
+							label={t('meet.guestJoin.nameLabel')}
+							placeholder={t('meet.guestJoin.namePlaceholder')}
+							bind:value={displayName}
+							autocomplete="name"
+							required
+						/>
+						{#if formError}<p class="sj-guestjoin-error" role="alert">{formError}</p>{/if}
+						<Button type="submit" variant="primary" disabled={submitting || !displayName.trim()}>
+							{submitting ? t('common.loading') : t('meet.guestJoin.submit')}
+						</Button>
+					</form>
+				{/if}
 			</Card>
 		</div>
 	</div>
