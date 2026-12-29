@@ -172,6 +172,15 @@ describe('perpetual journal check', () => {
 		});
 	});
 
+	it('rejects a negative inventory value even when a later same-day receipt covers it', () => {
+		const { entries, balance } = calculate('fifo', [
+			receipt('1', '4'), issue('1'), receipt('1', '5'), issue('1')
+		]);
+		const [firstReceipt, firstIssue, secondReceipt, secondIssue] = entries;
+		expect(checkPostingBalance([firstReceipt, secondIssue, secondReceipt, firstIssue]))
+			.toEqual({ ...balance, balanced: false });
+	});
+
 	it('rejects offsetting price variances that inflate both totals on one receipt', () => {
 		const malformed = entry(100n, 100n);
 		malformed.lines = [

@@ -108,6 +108,12 @@ describe('reconciliation preview', () => {
 		}
 	});
 
+	it('rejects an invalid ledger date without coercing an object to a string', () => {
+		const invalid = { ...ledger, id: 'L2', date: { toString: null } } as unknown as LedgerEntry;
+		expect(reconcile(scope, statement(), [ledger, invalid])).toStrictEqual({ ok: false, error: 'ledger' });
+		expect(rank([ledger, { ...invalid, companyId: 'other' }])).toEqual(rank([ledger]));
+	});
+
 	it.each([-1250, 0.1, '-1250'])('refuses non-bigint ledger amounts at runtime %#', amountMinor => {
 		const invalid = { ...ledger, amountMinor } as unknown as LedgerEntry;
 		expect(reconcile(scope, statement(), [invalid])).toEqual({ ok: false, error: 'ledger' });

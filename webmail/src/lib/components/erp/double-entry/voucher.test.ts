@@ -53,7 +53,7 @@ describe('double-entry validation', () => {
 	});
 
 	it.each([
-		' \u200b\u0085 ', '\ud800', '\udfff', ' \u2800\u200b '
+		' \u200b\u0085 ', '\ud800', '\udfff', ' \u2800\u200b ', '\ufff9\ufffa\ufffb'
 	])('rejects a blank account %j even when balanced', account => {
 		const lines = [{ ...debit, account }, credit];
 		expect(validateVoucher(lines)).toMatchObject({
@@ -89,7 +89,7 @@ describe('posted voucher reversals', () => {
 		{ date: '2026-02-29' }, { date: '2026-04-31' }, { date: '2026-13-01' },
 		{ date: '2026-01' }, { date: '0000-01-01' }, { companyId: ' ' },
 		{ reference: '' }, { currency: ' ' }, { reference: '\u200b' }, { currency: '\u0085' },
-		{ reference: '\ud800' }, { currency: '\u2800' }
+		{ reference: '\ud800' }, { currency: '\u2800' }, { reference: '\ufff9' }
 	])('rejects an invalid posting header %j', header => {
 		expect(previewReversal({ ...posted, ...header }, 'credit-note')).toBeNull();
 	});

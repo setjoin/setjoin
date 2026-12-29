@@ -229,6 +229,41 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
 	});
 
+	it('blocks a grant replayed at the same time as a revocation received while disabled', async () => {
+		const input = { ...props, checkedAtMs: 200, children: draft };
+		const revoked: CompanyMembership = { ...a, status: 'revoked' };
+		const view = render(CompanyTxSwitcher, {
+			props: { ...input, enabled: false, memberships: [revoked, b] },
+		});
+		await view.rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+	});
+
+	it('preserves equivalent grants but requires a newer check after conflicting roles', async () => {
+		const input = { ...props, checkedAtMs: 200, memberships: [group, b], children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Unsaved' } });
+		await view.rerender({
+			...input, memberships: [b, { ...group, roles: ['group_consolidation', 'cfo'] }],
+		});
+		expect(screen.getByRole('textbox')).toHaveValue('Unsaved');
+
+		await view.rerender({ ...input, memberships: [a, b] });
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await view.rerender(input);
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+
+		await view.rerender({ ...input, checkedAtMs: 201 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(company('Company A'));
+		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
 	it('remembers a newer revocation received while disabled when an older grant returns', async () => {
 		const input = { ...props, checkedAtMs: 100, children: draft };
 		const view = render(CompanyTxSwitcher, { props: input });

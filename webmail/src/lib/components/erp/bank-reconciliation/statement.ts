@@ -29,7 +29,7 @@ export function fractionDigits(currency: string): number {
 }
 
 export function validDate(date: string): boolean {
-	if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
+	if (typeof date !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date)) return false;
 	const day = Date.parse(date);
 	return Number.isFinite(day) && new SvelteDate(day).toISOString().slice(0, 10) === date;
 }
@@ -138,10 +138,17 @@ function xml(source: string, root: string): Element {
 	if (doc.documentElement.localName !== root || doc.getElementsByTagNameNS('*', 'parsererror').length) {
 		throw new InvalidStatement('structure');
 	}
+	// XML character references can also introduce a replacement character.
+	if (doc.documentElement.textContent?.includes('\uFFFD')) throw new InvalidStatement('structure');
 	return doc.documentElement;
 }
 
 function children(parent: Element, name: string): Element[] {
+	// Text outside a field must not silently truncate an amount or identifier.
+	for (const node of parent.childNodes) {
+		if ((node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE)
+			&& node.textContent?.trim()) throw new InvalidStatement('structure');
+	}
 	const found = Array.from(parent.children).filter(el => el.localName === name);
 	if (found.some(el => el.namespaceURI !== parent.namespaceURI)) throw new InvalidStatement('structure');
 	return found;
@@ -196,11 +203,7 @@ function ofxBody(source: string): string {
 const ofxZone = /^[+-]?(?:(?:0?\d|1[0-3])(?:\.\d+)?|14(?:\.0+)?)(?::[\w.+-]+)?$/;
 
 function ofx(source: string) {
-	// Pasted text is already decoded. Reject damaged input before using bank identifiers.
-	if (source.includes('\0') || /[\p{Cs}\uFFFD]/u.test(source)) throw new InvalidStatement('structure');
 	const root = xml(ofxBody(source), 'OFX');
-	// XML character references can also introduce a replacement character.
-	if (root.textContent?.includes('\uFFFD')) throw new InvalidStatement('structure');
 	const statements = root.getElementsByTagNameNS('*', 'STMTRS');
 	if (statements.length !== 1 || statements[0].namespaceURI !== root.namespaceURI) {
 		throw new InvalidStatement('structure');
@@ -268,8 +271,8 @@ function camt(source: string) {
 			throw new InvalidStatement('date', index + 1);
 		}
 		const status = child(entry, 'Sts');
-		const code = status?.childElementCount ? value(status, 'Cd') : value(entry, 'Sts');
-		if (code !== 'BOOK' || !status || status.childElementCount > 1 || status.textContent?.trim() !== code) {
+		if (!status || status.childElementCount > 1 || status.textContent?.trim() !== 'BOOK'
+			|| (status.childElementCount === 1 && value(status, 'Cd') !== 'BOOK')) {
 			throw new InvalidStatement('structure', index + 1);
 		}
 		const text = value(entry, 'Amt');
@@ -312,6 +315,8 @@ export function parseStatement(format: StatementFormat, input: string): Statemen
 	const source = input.trim();
 	if (!source) return { ok: false, error: 'empty' };
 	try {
+		// Pasted text is already decoded. Reject damaged input before using bank identifiers.
+		if (source.includes('\0') || /[\p{Cs}\uFFFD]/u.test(source)) throw new InvalidStatement('structure');
 		const { rows, accountId } = { CSV: csv, CAMT: camt, OFX: ofx }[format](source);
 		if (!rows.length) throw new InvalidStatement('empty');
 		const ids = new SvelteSet<string>();

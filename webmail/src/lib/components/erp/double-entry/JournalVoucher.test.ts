@@ -64,15 +64,17 @@ describe('journal voucher', () => {
 		expect(view.container.textContent).toBe('');
 	});
 
-	it('withholds the snapshot for blank Unicode scope and discards prior edits', async () => {
+	it.each([
+		[' \u0085\ud800 ', '\u200b\u2800'],
+		['\ufff9\ufffa\ufffb', '\ufffb']
+	])('withholds the snapshot for blank Unicode scope %j / %j and discards prior edits', async (identityId, companyId) => {
 		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
 		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
-		await view.rerender({ company: { ...company, identityId: ' \u0085\ud800 ' } });
+		await view.rerender({ company: { ...company, identityId } });
 		expect(view.container.childElementCount).toBe(0);
 		await view.rerender({ company });
 		expect(field('Account 1')).toHaveValue('1001');
 
-		const companyId = '\u200b\u2800';
 		await view.rerender({ company: { ...company, companyId }, voucher: { ...draft, companyId } });
 		expect(view.container.childElementCount).toBe(0);
 	});
