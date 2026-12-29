@@ -19,18 +19,20 @@
 	const uid = $props.id();
 	const confirmationId = `${uid}-confirmation`;
 	const copy = $derived(messages[$locale]);
-	const source = $derived({ devices, request: onRequestWipe });
-	let model = $state.raw(untrack(() => reconcile(source.devices)));
+	let model = $state.raw(untrack(() => reconcile(devices)));
+	let canRequest = $state(untrack(() => typeof onRequestWipe === 'function'));
 	let prevKey: RequestWipe | undefined;
 	let controller: AbortController | undefined;
 	let heading: HTMLHeadingElement;
 	const reviewing = $derived(model.flow.phase === 'confirming' ? model.flow : null);
-	const canRequest = $derived(typeof source.request === 'function');
 
 	function syncDevices() {
+		const current = devices;
+		const request = onRequestWipe;
 		const previous = untrack(() => model);
-		const next = reconcile(source.devices, previous, prevKey === source.request);
-		prevKey = source.request;
+		const next = reconcile(current, previous, prevKey === request);
+		prevKey = request;
+		canRequest = typeof request === 'function';
 		model = next;
 		if (next.flow === previous.flow) return;
 		controller?.abort();
@@ -58,7 +60,7 @@
 	async function submit() {
 		// The host can replace the grant or handler before the pending pre-effect runs.
 		syncDevices();
-		const send = source.request;
+		const send = prevKey;
 		if (typeof send !== 'function' || !canSubmit(model)) return;
 		// A reset can change the field without dispatching an input event.
 		const field = document.getElementById(confirmationId);

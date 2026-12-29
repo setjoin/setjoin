@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { mount, tick, unmount } from 'svelte';
-import { fromStore, writable } from 'svelte/store';
+import { fromStore, get, writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import EasDevicesPanel from './EasDevicesPanel.svelte';
@@ -193,16 +193,20 @@ describe('ActiveSync device settings', () => {
 		expect(replacement).not.toHaveBeenCalled();
 	});
 
-	it.each(['handler', 'grant'])('rechecks the %s when submit precedes the next render', async change => {
+	it.each([
+		['handler', 'reactive'], ['grant', 'reactive'],
+		['handler', 'plain'], ['grant', 'plain']
+	])('rechecks the %s from a %s getter when submit precedes the next render', async (change, kind) => {
 		const original = vi.fn<RequestWipe>();
 		const replacement = vi.fn<RequestWipe>();
 		const host = writable({ devices: [phone], onRequestWipe: original });
 		const scope = fromStore(host);
+		const current = () => kind === 'plain' ? get(host) : scope.current;
 		const panel = mount(EasDevicesPanel, {
 			target: document.body,
 			props: {
-				get devices() { return scope.current.devices; },
-				get onRequestWipe() { return scope.current.onRequestWipe; }
+				get devices() { return current().devices; },
+				get onRequestWipe() { return current().onRequestWipe; }
 			}
 		});
 		try {
@@ -226,13 +230,13 @@ describe('ActiveSync device settings', () => {
 		}
 	});
 
-	it('keeps a wipe closed when the handler changes before a queued refusal is applied', async () => {
+	it.each(['reactive', 'plain'])('keeps a wipe closed when a %s handler getter changes before a queued refusal is applied', async kind => {
 		const { onRequestWipe, resolve } = pendingRequest();
 		const handler = writable(onRequestWipe);
 		const scope = fromStore(handler);
 		const panel = mount(EasDevicesPanel, {
 			target: document.body,
-			props: { devices: [phone], get onRequestWipe() { return scope.current; } }
+			props: { devices: [phone], get onRequestWipe() { return kind === 'plain' ? get(handler) : scope.current; } }
 		});
 		try {
 			await tick();
