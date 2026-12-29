@@ -43,6 +43,53 @@ describe('CompanyTx seal ledger projection', () => {
 		expect(validatePreview(ledger, entry.id, 'Review')).toBeNull();
 	});
 
+	it('blocks a stale copy of a contract with a revoked link in either order', () => {
+		for (const link of ['seal', 'approval', 'pdfSet', 'driveVersion', 'usage'] as const) {
+			const hidden = { ...entry, [link]: tombstone };
+			for (const entries of [[entry, hidden], [hidden, entry]]) {
+				const ledger = projectLedger(true, context, { ...snapshot, entries });
+				expect(ledger).toBeNull();
+				expect(validatePreview(ledger, entry.id, 'Review')).toBeNull();
+			}
+		}
+	});
+
+	it('rejects contradictory approval, receipt and archive bindings across contracts', () => {
+		const recorded = { ...entry, usage };
+		const second = {
+			...entry, id: 'contract-b', number: 'CN-0043',
+			approval: { ...approval, id: 'approval-b', contractId: 'contract-b' },
+			pdfSet: { ...pdfSet, id: 'receipt-b', approvalId: 'approval-b' },
+			driveVersion: { ...driveVersion, id: 'version-b' }
+		};
+		const pair = (other: SealContract) =>
+			projectLedger(true, context, { ...snapshot, entries: [recorded, other] });
+		expect(validatePreview(pair(second), second.id, 'Review')?.contractId).toBe(second.id);
+		expect(pair({ ...second, driveVersion })?.rows[1]).toMatchObject({ stage: 'ready' });
+
+		const digest = 'c'.repeat(64);
+		const bytes = pdfSet.signedBytes + 1;
+		for (const conflict of [
+			{
+				...second, approval: { ...second.approval, id: approval.id },
+				pdfSet: { ...second.pdfSet, approvalId: approval.id }
+			},
+			{ ...second, pdfSet: { ...second.pdfSet, id: pdfSet.id } },
+			{
+				...second, pdfSet: { ...second.pdfSet, signedSha256: digest },
+				driveVersion: { ...driveVersion, sha256: digest }
+			},
+			{
+				...second, pdfSet: { ...second.pdfSet, signedBytes: bytes },
+				driveVersion: { ...driveVersion, byteLength: bytes }
+			}
+		]) {
+			expect(projectLedger(true, context, { ...snapshot, entries: [conflict] })?.rows[0])
+				.toMatchObject({ stage: 'ready' });
+			expect(pair(conflict)).toBeNull();
+		}
+	});
+
 	it('keeps approval, signing and recorded use distinct and non-actionable', () => {
 		const unsigned = { pdfSet: null, driveVersion: null };
 		for (const decision of ['pending', 'rejected'] as const) {
