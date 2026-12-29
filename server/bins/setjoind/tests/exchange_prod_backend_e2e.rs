@@ -742,12 +742,13 @@ async fn unsent_draft(owner: &Pg, own: &Account, recipient: &str) -> Result<i64,
 }
 
 // #1548 and V025 distinguish draft mutation from submission. This HTTPS
-// host has only the request pool. A decoded SendItem must fail closed until
-// a submission transaction can bind the draft version and replay receipt.
+// host has only the request pool. Direct CreateItem sends must fail closed,
+// as must SendItem until submission binds the draft version and replay receipt.
 async fn check_save_only_and_send_item(
     client: &Client,
     base: &str,
     token: &str,
+    db: &Db,
     owner: &Pg,
     own: &Account,
     foreign: &Account,
@@ -758,13 +759,18 @@ async fn check_save_only_and_send_item(
     let recipient = email(owner, foreign).await?;
     let recipient_before = fixture::snapshot(owner, foreign.mailbox).await?;
     let before = fixture::snapshot(owner, own.mailbox).await?;
-    let create = ews_xml(&format!(
-        "<m:CreateItem MessageDisposition='SaveOnly'><m:Items><t:Message>\
-         <t:Subject>EWS draft</t:Subject><t:Body BodyType='Text'>private-body</t:Body>\
-         <t:ToRecipients><t:Mailbox><t:Name>Local recipient</t:Name>\
-         <t:EmailAddress>{recipient}</t:EmailAddress></t:Mailbox></t:ToRecipients>\
-         </t:Message></m:Items></m:CreateItem>"
-    ));
+    let recipients = format!(
+        "<t:ToRecipients><t:Mailbox><t:Name>Local recipient</t:Name>\
+         <t:EmailAddress>{recipient}</t:EmailAddress></t:Mailbox></t:ToRecipients>"
+    );
+    let create_item = |disposition: &str, to: &str| {
+        ews_xml(&format!(
+            "<m:CreateItem MessageDisposition='{disposition}'><m:Items><t:Message>\
+             <t:Subject>EWS draft</t:Subject><t:Body BodyType='Text'>private-body</t:Body>\
+             {to}</t:Message></m:Items></m:CreateItem>"
+        ))
+    };
+    let create = create_item("SaveOnly", &recipients);
     let foreign_from = create.replace(
         "<t:ToRecipients>",
         &format!(
@@ -804,6 +810,53 @@ async fn check_save_only_and_send_item(
     assert!(old.contains("<m:ResponseCode>ErrorInvalidChangeKey</m:ResponseCode>"));
     assert!(!old.contains("<m:Items>"));
 
+    let check_unsent = async || -> Result<(), BoxError> {
+        assert_eq!(unsent_draft(owner, own, &recipient).await?, id);
+        assert_eq!(fixture::snapshot(owner, own.mailbox).await?, committed);
+        assert_eq!(
+            fixture::snapshot(owner, foreign.mailbox).await?,
+            recipient_before
+        );
+        Ok(())
+    };
+    // Start after the draft notification and the two audited reads.
+    let mut sender_events = db.listen(&format!("tag:{}", own.mailbox)).await?;
+    let mut recipient_events = db.listen(&format!("tag:{}", foreign.mailbox)).await?;
+    let audit_and_push_counts = async || -> Result<(i64, i64), BoxError> {
+        let row = owner
+            .query_one(
+                "SELECT (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id IN ($1, $2)),
+                        (SELECT count(*) FROM push_intents WHERE mailbox_id IN ($1, $2))",
+                &[&own.mailbox, &foreign.mailbox],
+            )
+            .await?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    };
+    let counts = audit_and_push_counts().await?;
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "ErrorInternalServerError");
+    let schema_error = (StatusCode::BAD_REQUEST, "ErrorSchemaValidation");
+    for disposition in ["SendOnly", "SendAndSaveCopy"] {
+        let direct = create_item(disposition, &recipients);
+        let missing = create_item(disposition, "");
+        for (xml, (status, code)) in [
+            (&direct, unavailable),
+            (&direct, unavailable), // Replay the identical request.
+            (&missing, schema_error),
+        ] {
+            let fault = operation_reply(post(xml), status, CreateItem).await?;
+            assert_eq!(fault.matches("<s:Fault").count(), 1, "{disposition}");
+            assert_eq!(fault.matches("</s:Fault>").count(), 1);
+            assert_eq!(fault.matches("<e:ResponseCode").count(), 1);
+            assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+            assert!(!fault.contains("CreateItemResponseMessage"));
+            assert!(!fault.contains("ItemId") && !fault.contains("ChangeKey"));
+            check_unsent().await?;
+            assert_eq!(audit_and_push_counts().await?, counts);
+            assert!(sender_events.drain(owner).await?.is_empty());
+            assert!(recipient_events.drain(owner).await?.is_empty());
+        }
+    }
+
     let send = |ids: &str| {
         ews_xml(&format!(
             "<m:SendItem SaveItemToFolder='true'><m:ItemIds>{ids}</m:ItemIds></m:SendItem>"
@@ -821,12 +874,8 @@ async fn check_save_only_and_send_item(
     let stale = send(&old_item);
     let unkeyed = send(&format!("<t:ItemId Id='{id}'/>"));
     let no_copy = valid.replace("SaveItemToFolder='true'", "SaveItemToFolder='false'");
-    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "ErrorInternalServerError");
     for (xml, (status, code)) in [
-        (
-            &malformed,
-            (StatusCode::BAD_REQUEST, "ErrorSchemaValidation"),
-        ),
+        (&malformed, schema_error),
         (&valid, unavailable),
         (&valid, unavailable),
         (&stale, unavailable),
@@ -836,12 +885,7 @@ async fn check_save_only_and_send_item(
         let fault = operation_reply(post(xml), status, SendItem).await?;
         assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
         assert!(!fault.contains("SendItemResponseMessage") && !fault.contains("ChangeKey="));
-        assert_eq!(unsent_draft(owner, own, &recipient).await?, id);
-        assert_eq!(fixture::snapshot(owner, own.mailbox).await?, committed);
-        assert_eq!(
-            fixture::snapshot(owner, foreign.mailbox).await?,
-            recipient_before
-        );
+        check_unsent().await?;
     }
     Ok((valid, id))
 }
@@ -974,7 +1018,7 @@ async fn exercise(
     base: &str,
     listeners: (SocketAddr, SocketAddr),
     cert: &rustls::pki_types::CertificateDer<'static>,
-    owner: &Pg,
+    (db, owner): (&Db, &Pg),
     own: &Account,
     foreign: &Account,
 ) -> Result<(), BoxError> {
@@ -1018,7 +1062,7 @@ async fn exercise(
     let text_request = check_text_body(client, base, &token, owner, own, foreign).await?;
     check_oof_headers(client, base, &token, owner, own, &address).await?;
     let (send_item, draft_id) =
-        check_save_only_and_send_item(client, base, &token, owner, own, foreign).await?;
+        check_save_only_and_send_item(client, base, &token, db, owner, own, foreign).await?;
     let submit = || ews_post(client, base, &token, &send_item);
     let read_subject = || ews_post(client, base, &token, &projected);
     let read_text = || ews_post(client, base, &token, &text_request);
@@ -1552,7 +1596,7 @@ async fn production_https_mailbox_binding_pg17() -> Result<(), BoxError> {
         &base,
         (addr, discovery_only),
         pair.cert.der(),
-        &owner,
+        (&db, &owner),
         &own,
         &foreign,
     ))
