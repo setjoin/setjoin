@@ -173,25 +173,27 @@ impl ListenHub {
         mut stop: watch::Receiver<bool>,
     ) -> Result<Self, ListenHubError> {
         let shutdown = CancellationToken::new();
-        let trigger = shutdown.clone();
+        if *stop.borrow() || stop.has_changed().is_err() {
+            shutdown.cancel();
+            return Self::spawn(direct_dsn, shutdown);
+        }
+        let hub = Self::spawn(direct_dsn, shutdown.clone())?;
+        let mut done = hub.inner.done_rx.clone();
         tokio::spawn(async move {
-            if *stop.borrow() {
-                trigger.cancel();
-                return;
-            }
             loop {
                 tokio::select! {
-                    _ = trigger.cancelled() => break,
+                    _ = shutdown.cancelled() => break,
+                    _ = done.changed() => break,
                     changed = stop.changed() => {
                         if changed.is_err() || *stop.borrow() {
-                            trigger.cancel();
+                            shutdown.cancel();
                             break;
                         }
                     }
                 }
             }
         });
-        Self::spawn(direct_dsn, shutdown)
+        Ok(hub)
     }
 
     /// Spawn the hub and wait until its initial PostgreSQL `DB_DIRECT_DSN`
@@ -267,15 +269,19 @@ impl ListenHub {
                 reply: reply_tx,
             })
             .map_err(|_| ListenHubError::Closed)?;
-        let reply = reply_rx.await.map_err(|_| ListenHubError::Closed)?;
-        Ok(ListenSubscription {
+        // Cancellation while waiting for LISTEN must also release this registration.
+        let registration = Registration {
             id,
             channel,
+            cmd_tx: self.inner.cmd_tx.clone(),
+        };
+        let reply = reply_rx.await.map_err(|_| ListenHubError::Closed)?;
+        Ok(ListenSubscription {
+            registration,
             rx: reply.rx,
             dirty_state: reply.dirty_rx,
             last_seen_epoch: reply.initial_epoch,
             pending: None,
-            cmd_tx: self.inner.cmd_tx.clone(),
         })
     }
 
@@ -292,24 +298,28 @@ impl ListenHub {
     }
 }
 
+struct Registration {
+    id: u64,
+    channel: String,
+    cmd_tx: mpsc::UnboundedSender<Command>,
+}
+
 /// Active subscription handle on a single channel managed by [`ListenHub`].
 ///
 /// Dropping this handle automatically decrements the channel's reference count
 /// and issues `UNLISTEN` on the `1 -> 0` transition.
 pub struct ListenSubscription {
-    id: u64,
-    channel: String,
+    registration: Registration,
     rx: mpsc::Receiver<QueuedNotification>,
     dirty_state: watch::Receiver<(u64, u64)>,
     last_seen_epoch: u64,
     pending: Option<QueuedNotification>,
-    cmd_tx: mpsc::UnboundedSender<Command>,
 }
 
 impl ListenSubscription {
     /// Channel name this subscription listens on.
     pub fn channel(&self) -> &str {
-        &self.channel
+        &self.registration.channel
     }
 
     /// Receive the next notification or coalesced [`ListenEvent::ResyncRequired`].
@@ -372,7 +382,7 @@ impl ListenSubscription {
     }
 }
 
-impl Drop for ListenSubscription {
+impl Drop for Registration {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(Command::Unsubscribe {
             id: self.id,
@@ -817,6 +827,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_watch_is_released_on_startup_failure_and_actor_exit() {
+        let (stop, rx) = watch::channel(false);
+        assert!(matches!(
+            ListenHub::spawn_with_watch("not a valid dsn ::::", rx),
+            Err(ListenHubError::InvalidDsn(_))
+        ));
+        assert_eq!(stop.receiver_count(), 0);
+
+        let hub = ListenHub::spawn_with_watch("host=localhost", stop.subscribe()).unwrap();
+        drop(hub);
+        tokio::time::timeout(Duration::from_secs(2), stop.closed())
+            .await
+            .expect("shutdown watch outlived the actor");
+    }
+
+    #[tokio::test]
+    async fn cancelled_subscribe_releases_registration_before_reply() {
+        use futures_util::FutureExt;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let hub = ListenHub {
+            inner: Arc::new(ListenHubInner {
+                cmd_tx,
+                next_sub_id: AtomicU64::new(1),
+                epoch: Arc::new(AtomicU64::new(0)),
+                shutdown: CancellationToken::new(),
+                connected_rx: watch::channel(None).1,
+                done_rx: watch::channel(false).1,
+            }),
+        };
+
+        // Poll once and drop the pending future while the actor has yet to reply.
+        assert!(hub.subscribe("pending").now_or_never().is_none());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::Subscribe { id: 1, channel, .. }) if channel == "pending"
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::Unsubscribe { id: 1, channel }) if channel == "pending"
+        ));
+    }
+
+    #[tokio::test]
     async fn shutdown_interrupts_a_stalled_listen() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -866,13 +920,15 @@ mod tests {
         let (dirty_tx, dirty_rx) = watch::channel((1u64, 0u64));
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let mut sub = ListenSubscription {
-            id: 1,
-            channel: "session_revoke".into(),
+            registration: Registration {
+                id: 1,
+                channel: "session_revoke".into(),
+                cmd_tx,
+            },
             rx,
             dirty_state: dirty_rx,
             last_seen_epoch: 1,
             pending: None,
-            cmd_tx,
         };
 
         // Pre-resync item (seq 3) and post-epoch-2 item (seq 5) arrive before caller polls.
