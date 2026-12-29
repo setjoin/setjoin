@@ -1081,6 +1081,28 @@ describe('CalendarEventsStore — patches', () => {
 		expect(store.events.map((e) => e.id)).toEqual(['reloaded']);
 	});
 
+	it.each(['forbidden', 'accountNotFound'])('withdraws a loaded window on personal %s and allows a fresh reload', async type => {
+		const store = new CalendarEventsStore();
+		await store.load(RANGE.start, RANGE.end);
+		expect(store.events).toEqual([ev('e1')]);
+		jmapCall.mockResolvedValueOnce({ methodResponses: [['error', { type }, '0']] });
+		await expect(store.reload()).rejects.toMatchObject({ jmapType: type });
+		expect(store.events).toEqual([]);
+		expect(store.loading).toBe(false);
+		await store.reload();
+		expect(store.events).toEqual([ev('e1')]);
+	});
+
+	it('retains the verified personal window when only a shared owner denies access', async () => {
+		const store = new CalendarEventsStore();
+		store.sharedOwners.set(['shared@example.test']);
+		jmapCall.mockResolvedValueOnce(reply('query', { ids: ['e1'], position: 0, total: 1 }))
+			.mockResolvedValueOnce(reply('get', { list: [ev('e1')] }))
+			.mockResolvedValueOnce({ methodResponses: [['error', { type: 'forbidden' }, '0']] });
+		await expect(store.load(RANGE.start, RANGE.end)).rejects.toMatchObject({ jmapType: 'forbidden' });
+		expect(store.events).toEqual([ev('e1')]);
+	});
+
 	it('clears previous-range events when switching ranges and a query fails, while keeping same-range events on failed reload', async () => {
 		const juneRange = { start: new SvelteDate('2026-06-01'), end: new SvelteDate('2026-07-01') };
 		const store = new CalendarEventsStore();

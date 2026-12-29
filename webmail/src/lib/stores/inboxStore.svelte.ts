@@ -524,12 +524,24 @@ export class InboxStore {
 				);
 				if (!current()) return;
 				const subIds = subResult.ids;
+				if (!Array.isArray(subIds) || subIds.some(id => typeof id !== 'string' || !id.trim())) {
+					throw new Error('Invalid scheduled submission IDs');
+				}
 				if (subIds.length > 0) {
+					const requested = new SvelteSet(subIds);
+					if (requested.size !== subIds.length) throw new Error('Duplicate scheduled submission');
 					const submissions = await emailSubmissionGet(subIds, signal);
 					if (!current()) return;
+					if (submissions.some(sub => !('id' in sub) || typeof sub.id !== 'string' || !requested.delete(sub.id) ||
+						typeof sub.emailId !== 'string' || !sub.emailId.trim())) throw new Error('Unexpected scheduled submission');
 					const emailIds = submissions.map((s) => s.emailId);
-					const fetched = await emailGet(emailIds, undefined, signal);
+					const remaining = new SvelteSet(emailIds);
+					if (remaining.size !== emailIds.length || this.emails.some(row => remaining.has(row.id))) {
+						throw new Error('Duplicate scheduled message');
+					}
+					const fetched = emailIds.length ? await emailGet(emailIds, undefined, signal) : [];
 					if (!current()) return;
+					if (fetched.some(row => !remaining.delete(row.id))) throw new Error('Unexpected scheduled message');
 					syncExec?.fence?.assertCommitAllowed();
 					fetched.forEach(flags.apply);
 					this.emails = reset ? fetched : [...this.emails, ...fetched];
@@ -543,7 +555,7 @@ export class InboxStore {
 				}
 				this.currentPosition = (subResult.position ?? this.currentPosition) + subIds.length;
 				this.totalEmails = subResult.total ?? 0;
-				this.hasMore = this.currentPosition < this.totalEmails;
+				this.hasMore = subIds.length > 0 && this.currentPosition < this.totalEmails;
 			} else if ((!this.online || offline.effectiveOffline) && !this.tagFilter && this.view === 'inbox' && !this.accountOverride) {
 				// Only the unfiltered personal Inbox has local membership data.
 				this.#emailState = null;
@@ -719,9 +731,13 @@ export class InboxStore {
 			(this.selectedEmail.threadId || this.selectedEmail.id) === threadId;
 		const flags = this.beginFlagRead();
 		try {
-			const [thread] = await threadGet([threadId], account, signal);
+			const threads = await threadGet([threadId], account, signal);
 			if (!stillCurrent()) return;
-			if (thread?.id !== threadId || !thread.emailIds?.includes(email.id)) {
+			const thread = threads[0];
+			const remaining = new SvelteSet(thread?.emailIds);
+			if (threads.length !== 1 || thread?.id !== threadId || !Array.isArray(thread.emailIds) ||
+				thread.emailIds.some(id => typeof id !== 'string' || !id.trim()) ||
+				remaining.size !== thread.emailIds.length || !remaining.has(email.id)) {
 				this.threadEmails = [this.selectedEmail ?? email];
 				return;
 			}
@@ -730,7 +746,6 @@ export class InboxStore {
 				accountId ? { accountId, errorPolicy: 'throw', stillCurrent } : account);
 			if (!stillCurrent()) return;
 			// Consume each requested ID once so duplicate cards cannot share a key.
-			const remaining = new SvelteSet(thread.emailIds);
 			if (!msgs.some(msg => msg.id === email.id) ||
 				msgs.some(msg => !remaining.delete(msg.id) || (msg.threadId || msg.id) !== threadId)) {
 				const fallback = this.selectedEmail ?? email;

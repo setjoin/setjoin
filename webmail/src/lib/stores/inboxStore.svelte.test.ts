@@ -340,6 +340,49 @@ describe('InboxStore.loadEmails — Scheduled view (B2 EmailSubmission path)', (
 		expect(emailSubmissionQuery).toHaveBeenCalledOnce();
 	});
 
+	it.each(['submission', 'message', 'duplicate'])('rejects a mismatched scheduled %s before offering cancellation', async kind => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: ['sub1'], total: 1, position: 0 });
+		emailSubmissionGet.mockResolvedValueOnce([{
+			id: kind === 'submission' ? 'other' : 'sub1', emailId: 'e1', sendAt: '2026-07-01T10:00:00Z',
+		}]);
+		emailGet.mockResolvedValueOnce(kind === 'duplicate' ? [em('e1'), em('e1')] : [em('other')]);
+		await expect(s.loadEmails()).rejects.toThrow();
+		if (kind === 'submission') expect(emailGet).not.toHaveBeenCalled();
+		expect(s.emails).toEqual([]);
+		expect(s.scheduledMap).toEqual({});
+		expect(s.listConfirmed).toBe(false);
+	});
+
+	it('rejects a repeated scheduled message on a later page before fetching it again', async () => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: ['s1'], total: 2, position: 0 })
+			.mockResolvedValueOnce({ ids: ['s2'], total: 2, position: 1 });
+		emailSubmissionGet.mockResolvedValueOnce([{ id: 's1', emailId: 'e1' }])
+			.mockResolvedValueOnce([{ id: 's2', emailId: 'e1' }]);
+		emailGet.mockResolvedValueOnce([em('e1')]);
+		await s.loadEmails();
+		await expect(s.loadEmails(false)).rejects.toThrow('Duplicate scheduled message');
+		expect(emailGet).toHaveBeenCalledOnce();
+		expect(s.emails.map(row => row.id)).toEqual(['e1']);
+		expect(s.currentPosition).toBe(1);
+	});
+
+	it('does not fetch vanished submissions or page past an empty scheduled result', async () => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: ['sub1'], total: 2, position: 0 })
+			.mockResolvedValueOnce({ ids: [], total: 2, position: 1 });
+		await s.loadEmails();
+		expect(emailGet).not.toHaveBeenCalled();
+		expect(s.hasMore).toBe(true);
+		await s.loadEmails(false);
+		expect(s.hasMore).toBe(false);
+		expect(s.currentPosition).toBe(1);
+	});
+
 	it('handles empty reset and appends a later scheduled page without sendAt', async () => {
 		const s = new InboxStore();
 		s.view = 'scheduled';
@@ -1477,6 +1520,9 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 
 	it.each([
 		{ id: 'wrong', emailIds: ['opened', 'b'] },
+		{ id: 't1', emailIds: 'opened' },
+		{ id: 't1', emailIds: ['opened', 'opened'] },
+		{ id: 't1', emailIds: ['opened', ' '] },
 		{ id: 't1', emailIds: ['b'] },
 		{ id: 't1', emailIds: [] },
 	])('rejects mismatched Thread/get metadata %j before fetching cards', async (thread) => {

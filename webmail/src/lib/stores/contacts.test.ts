@@ -361,6 +361,41 @@ describe('contacts store — find & merge duplicates', () => {
 		expect(client.contactFindDuplicates).not.toHaveBeenCalled();
 	});
 
+	it.each(['create', 'update', 'delete'])('keeps a new book loading when a previous book completes a %s', async operation => {
+		selectedAddressBookId.set('a');
+		contacts.set([{ id: '1', addressbookId: 'a' }]);
+		const receipt = Promise.withResolvers<Awaited<ReturnType<typeof client.contactSet>>>();
+		vi.mocked(client.contactSet).mockReturnValueOnce(receipt.promise);
+		const writing = operation === 'create' ? createContact({ addressbookId: 'a' })
+			: operation === 'update' ? updateContact('1', { displayName: 'Updated' }) : deleteContact('1');
+
+		selectedAddressBookId.set('b');
+		const query = Promise.withResolvers<Awaited<ReturnType<typeof client.contactQuery>>>();
+		const next = { id: '3', addressbookId: 'b' };
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		vi.mocked(client.contactGet).mockResolvedValueOnce([next]);
+		const loading = loadContacts('b');
+		receipt.resolve(operation === 'create' ? { created: { k1: { id: '2' } } }
+			: operation === 'update' ? { updated: { '1': null } } : { destroyed: ['1'] });
+		await writing;
+		query.resolve({ ids: ['3'], accountId: '71', state: 'q1', position: 0, total: 1 });
+		await loading;
+		expect(get(contacts)).toEqual([next]);
+	});
+
+	it('retires a pending read of the destination book when a move is confirmed', async () => {
+		contacts.set([{ id: '1', addressbookId: 'a' }]);
+		selectedAddressBookId.set('b');
+		const query = Promise.withResolvers<Awaited<ReturnType<typeof client.contactQuery>>>();
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		const loading = loadContacts('b');
+		vi.mocked(client.contactSet).mockResolvedValueOnce({ updated: { '1': null } });
+		await updateContact('1', { addressbookId: 'b' });
+		query.resolve({ ids: ['2'], accountId: '71', state: 'q1', position: 0, total: 1 });
+		await loading;
+		expect(client.contactGet).not.toHaveBeenCalled();
+	});
+
 	it('keeps a different address book loading when a merge in the previous book completes', async () => {
 		const pair = [{ id: '1', addressbookId: 'a' }, { id: '2', addressbookId: 'a' }];
 		contacts.set(pair);

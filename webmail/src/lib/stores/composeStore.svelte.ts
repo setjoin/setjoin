@@ -481,7 +481,7 @@ export class ComposeStore {
 	buildMsg(editor: EditorHandle | null, userEmail = ''): StagedMessage {
 		this.#checkProtection();
 		const bodyTextVal = this.getBodyText(editor);
-		let bodyHTMLVal = this.getBodyHTML(editor);
+		let bodyHTMLVal = this.plainTextOnly ? '' : this.getBodyHTML(editor);
 		const draftsId = this.getDraftsId();
 
 		// WAVE-5 #2: rewrite inline-image `blob:` object URLs to `cid:` references.
@@ -518,7 +518,7 @@ export class ComposeStore {
 		if (this.bcc) msg.bcc = this.parseAddrList(this.bcc);
 		if (this.replyTo) msg.replyTo = [{ email: this.replyTo }];
 		if (this.inReplyTo) msg.inReplyTo = this.inReplyTo;
-		if (bodyHTMLVal && !this.plainTextOnly) {
+		if (bodyHTMLVal) {
 			// Defense-in-depth: sanitize the outbound HTML independently of the
 			// editor's runtime schema before it is persisted/sent to recipients.
 			// Plain-text-only drops the HTML part entirely (recipients get text only).
@@ -635,6 +635,7 @@ export class ComposeStore {
 		const session = this.sharedDraftSession;
 		const accountId = this.sharedAccountId;
 		if (!session || !accountId || this.sharedDraftReadOnly) return;
+		if (!('accountId' in session) || session.accountId !== accountId) return;
 		const epoch = session.leaseEpoch;
 		const signal = this.mailboxSignal;
 		const login = captureMailLogin();
@@ -716,6 +717,10 @@ export class ComposeStore {
 		};
 		const verifySession = (discovery: Awaited<ReturnType<typeof loadSession>> | null, queueOnly = false) => {
 			requireCurrent(current);
+			if (shared && (!account || !('accountId' in shared) || shared.accountId !== account)) {
+				this.sharedDraftReadOnly = this.sharedDraftConflict = true;
+				throw new MailWriteIssue('stale');
+			}
 			if ((replyAccountId !== null && (!this.inReplyTo || personalAccountId !== replyAccountId)) ||
 				(queueOnly && account === null && !personalAccountId) ||
 				(personalAccountId && !queueOnly && (!discovery || personalPrimary(discovery) !== personalAccountId))) {

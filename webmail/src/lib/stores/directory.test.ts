@@ -39,6 +39,26 @@ describe('directory account resolution', () => {
 		], undefined, expect.any(AbortSignal));
 	});
 
+	it.each([
+		{ method: 'directoryTree', id: 't', read: directoryTree },
+		{ method: 'directoryMembers', id: 'm', read: () => directoryMembers(1) },
+		{ method: 'directorySearch', id: 's', read: () => directorySearch('alice') },
+	])('rejects mismatched or ambiguous $method replies', async ({ method, id, read }) => {
+		setDirectoryAccountId('73');
+		const name = `ContactCard/${method}`;
+		const body = { accountId: '73', list: [] };
+		for (const methodResponses of [
+			[[name, { ...body, accountId: '42' }, id]],
+			[[name, body, 'other']],
+			[[name, body, id], [name, body, id]],
+			[[name, { ...body, list: null }, id]],
+			[[name, { ...body, type: 'forbidden' }, id]],
+		]) {
+			jmapCall.mockResolvedValueOnce({ methodResponses });
+			await expect(read()).rejects.toThrow();
+		}
+	});
+
 	it('retires the selected account and its delayed member response across logins', async () => {
 		setDirectoryAccountId('73');
 		const late = Promise.withResolvers<unknown>();

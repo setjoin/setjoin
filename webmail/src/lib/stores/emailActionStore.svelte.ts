@@ -96,6 +96,7 @@ export interface Snapshot {
 	readonly [undoKey]?: Current;
 	emailId: string;
 	prevMailboxIds?: Record<string, boolean>;
+	removedTagId?: string;
 	archived?: { location: string; ids: string[] };
 	threadPatch?: Record<string, Record<string, boolean>>;
 }
@@ -286,6 +287,23 @@ export class EmailActionStore {
 			if (key) this.#undoScopes.delete(key);
 			else Object.defineProperty(snap, undoKey, { value: scope.current });
 			requireCurrent(scope.current);
+			if (snap.removedTagId !== undefined) {
+				const { emailId, removedTagId } = snap;
+				const tag = removedTagId.replaceAll('~', '~0').replaceAll('/', '~1');
+				const pending = await this.queueTagWrite(emailId, async () => {
+					const result = await edit(scope, { [emailId]: { [`mailboxIds/${tag}`]: true } });
+					requireCurrent(scope.current);
+					const apply = (copy: Email) => {
+						copy.mailboxIds = { ...copy.mailboxIds, [removedTagId]: true };
+					};
+					if (!result) this.host.recordFlagChange(emailId, apply);
+					this.emailCopies(emailId).forEach(apply);
+					return result;
+				});
+				requireCurrent(scope.current);
+				if (pending) return pending;
+				return await this.host.loadEmails();
+			}
 			const update: Record<string, unknown> = Object.create(null);
 			if (snap.archived) {
 				const { location, ids } = snap.archived;
@@ -555,10 +573,11 @@ export class EmailActionStore {
 		return null;
 	}
 
-	private emailCopies(email: Email): Email[] {
-		const copies = [email];
+	private emailCopies(email: Email | string): Email[] {
+		const id = typeof email === 'string' ? email : email.id;
+		const copies = typeof email === 'string' ? [] : [email];
 		const include = (candidate: Email | null) => {
-			if (candidate?.id === email.id && !copies.includes(candidate)) copies.push(candidate);
+			if (candidate?.id === id && !copies.includes(candidate)) copies.push(candidate);
 		};
 		include(this.host.selectedEmail);
 		this.host.threadEmails.forEach(include);
@@ -606,6 +625,10 @@ export class EmailActionStore {
 	}
 
 	private toggleTag(scope: Scope, email: Email, tagId: string): Promise<Snapshot | null | PendingEdit> {
+		return this.queueTagWrite(email.id, () => this.doToggleTag(scope, email, tagId));
+	}
+
+	private queueTagWrite<T>(id: string, write: () => Promise<T>): Promise<T> {
 		// Serialize tag writes PER EMAIL: Email/set replaces the WHOLE mailboxIds
 		// map (jmap_email_set_update deletes all tags then re-inserts the map), so
 		// two overlapping read-modify-write toggles are last-writer-wins — the
@@ -613,12 +636,9 @@ export class EmailActionStore {
 		// toggle behind the previous one so `prev` is read post-commit.
 		// ponytail: single-client serialization; cross-tab/device rapid tagging
 		// still races — upgrade path is RFC 8620 patch paths (mailboxIds/<id>).
-		const tail = this.#tagChains.get(email.id) ?? Promise.resolve();
-		const run = tail.then(
-			() => this.doToggleTag(scope, email, tagId),
-			() => this.doToggleTag(scope, email, tagId),
-		);
-		this.#tagChains.set(email.id, run.catch(() => undefined));
+		const tail = this.#tagChains.get(id) ?? Promise.resolve();
+		const run = tail.then(write, write);
+		this.#tagChains.set(id, run.catch(() => undefined));
 		return run;
 	}
 
@@ -653,7 +673,7 @@ export class EmailActionStore {
 			}
 			this.confirmFlag(email, apply);
 			// Only removal offers an Undo (adding a tag is trivially reversible by the user).
-			return wasRemoved ? { emailId: email.id, prevMailboxIds: prev } : null;
+			return wasRemoved ? { emailId: email.id, prevMailboxIds: prev, removedTagId: tagId } : null;
 		} catch (e) {
 			if (scope.current() && email.mailboxIds === optimistic) email.mailboxIds = prev;
 			throw e;

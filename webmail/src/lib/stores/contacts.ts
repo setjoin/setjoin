@@ -167,13 +167,21 @@ function checkRejection(
 	throw new Error('The contact change was rejected. Check the details and try again.');
 }
 
+function invalidateContactRead(...books: (string | null | undefined)[]) {
+	const reading = contactsLoadBook;
+	if (!reading || reading !== get(selectedAddressBookId) || books.some(book => !book || book === reading)) {
+		contactsLoadSeq++;
+	}
+}
+
 export async function createContact(contactData: Partial<ContactCard>): Promise<string> {
 	const owner = ownerRevision;
+	const book = contactData.addressbookId;
 	const result = await contactSet({ k1: contactData }, null, null);
 	checkRejection(result.notCreated, 'k1');
 	const id = contactId(result.created?.k1?.id);
 	if (!id) throw new Error('Creation was not confirmed. Check your contacts before retrying.');
-	if (owner === ownerRevision) contactsLoadSeq++;
+	if (owner === ownerRevision) invalidateContactRead(book);
 	return id;
 }
 
@@ -201,6 +209,8 @@ function contactDisplayLabel(card: Partial<ContactCard> | undefined): string {
 export async function updateContact(id: string, contactData: Partial<ContactCard>): Promise<void> {
 	const owner = ownerRevision;
 	const previous = get(contacts).find((card) => card.id === id);
+	const source = previous?.addressbookId;
+	const destination = contactData.addressbookId ?? source;
 	const oldEmails = contactEmails(previous);
 	const oldName = contactDisplayLabel(previous);
 	const result = await contactSet(null, { [id]: contactData }, null);
@@ -214,7 +224,7 @@ export async function updateContact(id: string, contactData: Partial<ContactCard
 		throw new Error('The server did not confirm the edit. Please try again.');
 	}
 	if (owner !== ownerRevision) return;
-	contactsLoadSeq++;
+	invalidateContactRead(source, destination);
 	clearDuplicates();
 	contacts.update((list) =>
 		list.map((card) => (card.id === id ? { ...card, ...contactData } : card))
@@ -243,7 +253,9 @@ export async function updateContact(id: string, contactData: Partial<ContactCard
 
 export async function deleteContact(id: string): Promise<void> {
 	const owner = ownerRevision;
-	const deletedEmails = contactEmails(get(contacts).find((card) => card.id === id));
+	const previous = get(contacts).find((card) => card.id === id);
+	const book = previous?.addressbookId;
+	const deletedEmails = contactEmails(previous);
 	const result = await contactSet(null, null, [id]);
 	checkRejection(result.notDestroyed, id);
 	if (!includesId(result.destroyed, id)) {
@@ -251,7 +263,7 @@ export async function deleteContact(id: string): Promise<void> {
 	}
 	if (owner !== ownerRevision) return;
 	for (const email of deletedEmails) removeRecipient(email);
-	contactsLoadSeq++;
+	invalidateContactRead(book);
 	contacts.update((list) => list.filter((card) => card.id !== id));
 	clearDuplicates();
 }

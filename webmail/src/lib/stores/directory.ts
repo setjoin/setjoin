@@ -30,13 +30,22 @@ async function resolvedDirectoryAccountId(): Promise<string> {
 	return primaryAccountId;
 }
 
+function directoryReply(res: Awaited<ReturnType<typeof jmapCall>>, callId: string, accountId: string) {
+	const [reply] = res.methodResponses;
+	if (res.methodResponses.length !== 1 || reply[2] !== callId) throw new Error('Unexpected directory reply');
+	const body = reply[1];
+	if (reply[0] !== 'error' && ('type' in body || !('list' in body) || !Array.isArray(body.list) ||
+		('accountId' in body && body.accountId !== accountId))) throw new Error('Invalid directory response');
+	return reply;
+}
+
 export async function directoryTree() {
 	const { signal } = directoryScope;
 	const accountId = await resolvedDirectoryAccountId();
 	signal.throwIfAborted();
 	const res = await jmapCall([['ContactCard/directoryTree', { accountId }, 't']], undefined, signal);
 	signal.throwIfAborted();
-	const r = res.methodResponses[0];
+	const r = directoryReply(res, 't', accountId);
 	if (r[0] !== 'ContactCard/directoryTree') throw new Error((r[1] as any)?.description || 'Failed to load directory');
 	return (r[1] as any).list as DirectoryNode[];
 }
@@ -48,7 +57,7 @@ export async function directoryMembers(departmentId: number, offset = 0, limit =
 	const res = await jmapCall([['ContactCard/directoryMembers',
 		{ accountId, departmentId, offset, limit }, 'm']], undefined, signal);
 	signal.throwIfAborted();
-	const r = res.methodResponses[0];
+	const r = directoryReply(res, 'm', accountId);
 	if (r[0] !== 'ContactCard/directoryMembers') throw new Error((r[1] as any)?.description || 'Failed to load members');
 	return r[1] as DirectoryMembersResponse;
 }
@@ -60,7 +69,7 @@ export async function directorySearch(query: string, limit = 50) {
 	const res = await jmapCall([['ContactCard/directorySearch',
 		{ accountId, query, limit }, 's']], undefined, signal);
 	signal.throwIfAborted();
-	const r = res.methodResponses[0];
+	const r = directoryReply(res, 's', accountId);
 	if (r[0] !== 'ContactCard/directorySearch') throw new Error((r[1] as any)?.description || 'Search failed');
 	return (r[1] as any).list as DirectoryMember[];
 }

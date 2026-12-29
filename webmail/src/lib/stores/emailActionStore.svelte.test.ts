@@ -713,6 +713,30 @@ describe('EmailActionStore.dispatch — toggleTag', () => {
 		expect(removeSnap!.prevMailboxIds?.['mb-finance']).toBe(true);
 	});
 
+	it.each(['online', 'queued'])('keeps a %s tag Undo and intervening changes through the next pane edit', async kind => {
+		const target = em('e1', { mailboxIds: { 'mb-finance': true, old: true } });
+		const row = em('e1', { mailboxIds: { ...target.mailboxIds } });
+		const host = makeHost({ selectedEmail: target, emails: [row], accountOverride: '42' });
+		const store = new EmailActionStore(host);
+		const snap = asSnap(await store.dispatch({ type: 'toggleTag', email: target, tagId: 'mb-finance' }));
+		await store.dispatch({ type: 'toggleTag', email: target, tagId: 'old' });
+		await store.dispatch({ type: 'toggleTag', email: target, tagId: 'new' });
+
+		const receipt = Promise.withResolvers<unknown>();
+		emailSet.mockReturnValueOnce(receipt.promise);
+		const undo = store.undo(snap!);
+		const next = store.dispatch({ type: 'toggleTag', email: target, tagId: 'next' });
+		receipt.resolve(kind === 'queued' ? { kind, operation: 'edit' } : { kind, response: { updated: { e1: null } } });
+		await Promise.all([undo, next]);
+		expect(emailSet).toHaveBeenNthCalledWith(4, null, { e1: { 'mailboxIds/mb-finance': true } },
+			null, '42', expect.objectContaining({ current: expect.any(Function) }));
+		const expected = { 'mb-finance': true, new: true, next: true };
+		expect(emailSet.mock.calls[4][1]).toEqual({ e1: { mailboxIds: expected } });
+		expect(target.mailboxIds).toEqual(expected);
+		expect(row.mailboxIds).toEqual(expected);
+		expect(host.recordFlagChange).toHaveBeenCalledTimes(kind === 'queued' ? 4 : 5);
+	});
+
 	it('serializes overlapping toggles on one email so the second write carries the first tag', async () => {
 		// Email/set replaces the WHOLE mailboxIds map server-side, so if toggle B
 		// computed its map before toggle A committed, B's write would drop A

@@ -457,6 +457,7 @@ export class CalendarEventsStore {
 		}
 		this.loading = true;
 		let accountChanged = false;
+		let readingShared = false;
 		try {
 			if (!isCurrent()) return;
 			if (session && !primary) throw new Error('Missing personal calendar account');
@@ -485,6 +486,7 @@ export class CalendarEventsStore {
 			// the previous overlay even when the new window is empty or revoked.
 			const owners = get(this.sharedOwners);
 			if (owners.length) {
+				readingShared = true;
 				const windows = await Promise.allSettled(owners.map(async (ownerEmail) => {
 					const body = await readWindow(scope, 'CalendarEvent/getShared', { ownerEmail, ...filter });
 					// Shared occurrences are already expanded by the server.
@@ -506,6 +508,10 @@ export class CalendarEventsStore {
 			}
 		} catch (err) {
 			if (!isCurrent()) return;
+			if (!readingShared && err instanceof JmapMethodError &&
+				(err.jmapType === 'forbidden' || err.jmapType === 'accountNotFound')) {
+				this.#clearWindow();
+			}
 			throw err;
 		} finally {
 			if (seq === this.#loadSeq) {

@@ -1428,6 +1428,24 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		c.teardown();
 	});
 
+	it.each(['save', 'send'])('does not %s a shared draft under the personal mailbox after a sender switch', async operation => {
+		const c = restoredReply();
+		c.switchSenderMailbox('42');
+		c.sharedDraftSession = sharedSession('81');
+		c.switchSenderMailbox(null);
+		c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: '71' }));
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+
+		if (operation === 'save') await expect(c.saveDraft(null)).resolves.toBe('failed');
+		else await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(c.sharedDraftReadOnly).toBe(true);
+		expect(c.editingDraftId).toBe('81');
+		expect(mailDraftReplace).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		c.teardown();
+	});
+
 	it('refuses to replace or send an ordinary draft after the primary changes', async () => {
 		const c = restoredReply();
 		c.inReplyTo = '';
@@ -2244,6 +2262,16 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		c.teardown();
 	});
 
+	it('does not renew a shared draft lease in another shared mailbox', async () => {
+		const c = new ComposeStore();
+		c.sharedAccountId = '42';
+		c.sharedDraftSession = sharedSession();
+		c.switchSenderMailbox('43');
+		await c.renewSharedDraft(() => true);
+		expect(mailDraftLease).not.toHaveBeenCalled();
+		c.teardown();
+	});
+
 	it.each(['failure', 'shorter expiry'])('ignores a late %s after a newer renewal of the same lease', async outcome => {
 		const c = new ComposeStore();
 		c.sharedAccountId = '42';
@@ -2307,9 +2335,10 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		c.sharedAccountId = '42';
 		c.sharedDraftsEnabled = true;
 		c.subject = 'Keep me';
-		c.sharedDraftSession = { id: 'session', messageId: '100', receivedAt: '2030-01-01T00:00:00Z', contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z' };
+		c.sharedDraftSession = sharedSession();
 		vi.mocked(mailDraftReplace).mockRejectedValueOnce(new Error('shared draft revision or lease is stale'));
 		await c.saveDraft(null, 'me@example.test');
+		expect(mailDraftReplace).toHaveBeenCalledOnce();
 		expect(c.subject).toBe('Keep me');
 		expect(c.sharedDraftReadOnly).toBe(true);
 		expect(c.sharedDraftConflict).toBe(true);
@@ -2547,6 +2576,23 @@ describe('ComposeStore.pruneOrphanedInlineImages', () => {
 });
 
 describe('ComposeStore.buildMsg — inline image blob:→cid: rewrite', () => {
+	it('omits inline images with the HTML part in plain text mode and keeps regular files', () => {
+		const c = new ComposeStore();
+		const file = { name: 'note.txt', size: 5, blobId: 'note', type: 'text/plain' };
+		c.bodyHtml = '<p>Hello<img src="blob:one"></p>';
+		c.bodyText = 'Hello';
+		c.attachments = [
+			file,
+			{ name: 'one.png', size: 5, blobId: 'sha-1', type: 'image/png', inline: true, previewUrl: 'blob:one', cid: 'up-1@setjoin.inline' },
+		];
+		c.plainTextOnly = true;
+		const msg = c.buildMsg(null);
+		expect(msg.bodyValues).toEqual({ text: { value: 'Hello', partId: 'text' } });
+		expect(msg.attachments).toEqual([file]);
+		c.plainTextOnly = false;
+		expect(c.buildMsg(null).attachments).toEqual([file, expect.objectContaining({ disposition: 'inline' })]);
+	});
+
 	it('rewrites multiple inline images to cid: refs, in stable order, and adds their attachment entries', () => {
 		const c = new ComposeStore();
 		c.mailboxes = MAILBOXES;
