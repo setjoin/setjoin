@@ -21,6 +21,12 @@ pub struct Message {
     pub content: Content,
 }
 
+struct CachedMessage {
+    message: Message,
+    // A bare tombstone may arrive before we know whether this ID is a root.
+    is_root: Option<bool>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EnqueueResult {
     Enqueued,
@@ -40,7 +46,7 @@ pub struct PendingSend {
 pub struct OfflineSync {
     watermark: i64,
     read_through: i64,
-    messages: HashMap<i64, Message>,
+    messages: HashMap<i64, CachedMessage>,
     draft: Option<String>,
     pending_limit: usize,
     pending: VecDeque<PendingSend>,
@@ -86,13 +92,14 @@ impl OfflineSync {
     pub fn unread_count(&self) -> usize {
         self.messages
             .values()
+            .map(|cached| &cached.message)
             .filter(|m| m.seq > self.read_through && matches!(m.content, Content::Root(_)))
             .take(100)
             .count()
     }
 
     pub fn message(&self, id: i64) -> Option<&Message> {
-        self.messages.get(&id)
+        self.messages.get(&id).map(|cached| &cached.message)
     }
 
     /// Retain at most `max_messages` cached rows (including tombstones) by
@@ -109,7 +116,7 @@ impl OfflineSync {
             let mut versions: Vec<_> = self
                 .messages
                 .iter()
-                .map(|(&id, message)| (message.seq, id))
+                .map(|(&id, cached)| (cached.message.seq, id))
                 .collect();
             // One key per row, so the first eviction index is in bounds.
             // Partition in linear time without sorting the retained history.
@@ -128,25 +135,45 @@ impl OfflineSync {
     /// against older and equal sequences in either arrival order. A strictly
     /// newer live version can restore the message.
     pub fn reconcile(&mut self, id: i64, seq: i64, content: Content) -> bool {
+        let is_root = match content {
+            Content::Root(_) => Some(true),
+            Content::Reply(_) => Some(false),
+            Content::Tombstone => None,
+        };
+        self.apply(id, seq, content, is_root)
+    }
+
+    pub(crate) fn reconcile_deleted(&mut self, id: i64, seq: i64, is_root: bool) -> bool {
+        self.apply(id, seq, Content::Tombstone, Some(is_root))
+    }
+
+    fn apply(&mut self, id: i64, seq: i64, content: Content, mut is_root: Option<bool>) -> bool {
         if id <= 0 || seq <= 0 {
             return false;
         }
-        if let Some(old) = self.messages.get(&id) {
+        if let Some(cached) = self.messages.get_mut(&id) {
+            if cached.is_root.zip(is_root).is_some_and(|(a, b)| a != b) {
+                return false;
+            }
+            // A late live row can identify a tombstone without reviving it.
+            is_root = cached.is_root.or(is_root);
+            cached.is_root = is_root;
+            let old = &cached.message;
             let delete_wins_tie = seq == old.seq
                 && content == Content::Tombstone
                 && old.content != Content::Tombstone;
             if seq <= old.seq && !delete_wins_tie {
                 return false;
             }
-            if matches!(
-                (&old.content, &content),
-                (Content::Root(_), Content::Reply(_)) | (Content::Reply(_), Content::Root(_))
-            ) {
-                return false;
-            }
         }
         self.observe_seq(seq);
-        self.messages.insert(id, Message { seq, content });
+        self.messages.insert(
+            id,
+            CachedMessage {
+                message: Message { seq, content },
+                is_root,
+            },
+        );
         true
     }
 
@@ -287,6 +314,42 @@ mod tests {
         assert!(sync.reconcile(1, 9, Content::Reply("edited".into())));
         assert!(sync.reconcile(2, 10, Content::Tombstone));
         assert_eq!(sync.unread_count(), 0);
+    }
+
+    #[test]
+    fn tombstones_preserve_root_and_reply_identity_in_either_order() {
+        for is_root in [false, true] {
+            let live = |root| {
+                if root {
+                    Content::Root("root".into())
+                } else {
+                    Content::Reply("reply".into())
+                }
+            };
+            for delete_first in [false, true] {
+                let mut sync = OfflineSync::new(0);
+                if delete_first {
+                    assert!(sync.reconcile(1, 8, Content::Tombstone));
+                    assert!(!sync.reconcile(1, 7, live(is_root)));
+                } else {
+                    assert!(sync.reconcile(1, 7, live(is_root)));
+                    assert!(sync.reconcile(1, 8, Content::Tombstone));
+                }
+                assert!(sync.reconcile(1, 9, Content::Tombstone));
+                assert!(!sync.reconcile(1, 11, live(!is_root)));
+                assert_eq!(sync.watermark(), 9);
+                assert_eq!(sync.unread_count(), 0);
+                assert_eq!(
+                    sync.message(1),
+                    Some(&Message {
+                        seq: 9,
+                        content: Content::Tombstone,
+                    })
+                );
+                assert!(sync.reconcile(1, 10, live(is_root)));
+                assert_eq!(sync.unread_count(), usize::from(is_root));
+            }
+        }
     }
 
     #[test]
