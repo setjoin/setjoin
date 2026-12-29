@@ -123,6 +123,18 @@ describe('purchase order budget checks', () => {
 		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
 	});
 
+	it('rejects unpaired surrogates in company and reviewer identities but accepts valid pairs', () => {
+		for (const identity of ['A\ud800', '\udc00B']) {
+			expect(validatePurchaseOrder({
+				...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+			})).toEqual({ status: 'revoked' });
+			expect(check('1', { tiers: [first, { ...last, approverName: identity }] }))
+				.toEqual({ status: 'invalidPolicy' });
+		}
+		const reviewer = { ...last, approverName: '\u{20000}' };
+		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
+	});
+
 	it('keeps adjacent cents distinct beyond the safe integer boundary', () => {
 		const limit = 9_007_199_254_740_993n;
 		const limits = { budgetCapMinor: limit, tiers: [{ ...first, upToMinor: limit }] };

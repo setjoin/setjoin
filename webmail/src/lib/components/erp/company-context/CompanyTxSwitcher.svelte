@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Card, Radio, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import {
@@ -28,7 +28,8 @@
 	const snapshotMs = $derived(
 		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15 ? checkedAtMs : null
 	);
-	let latestCheck = $state<number | null>(null);
+	const latestCheckByUser = new SvelteMap<string, number>();
+	const latestCheck = $derived(latestCheckByUser.get(userId) ?? null);
 	const stale = $derived(
 		snapshotMs === null
 			? checkedAtMs !== undefined || latestCheck !== null
@@ -60,10 +61,9 @@
 	let previousUserId: string | undefined;
 	$effect.pre(() => {
 		if (enabled !== true || userId !== previousUserId) selection = null;
-		if (userId !== previousUserId) latestCheck = null;
 		previousUserId = userId;
 		if (snapshotMs !== null && (latestCheck === null || snapshotMs > latestCheck)) {
-			latestCheck = snapshotMs;
+			latestCheckByUser.set(userId, snapshotMs);
 		}
 		if (selection && selection !== 'denied' && !tx) {
 			// Drop revoked IDs so a refreshed grant still requires an explicit choice.

@@ -185,7 +185,10 @@ function ofxBody(source: string): string {
 	source = source.replace(/<(\/?[\w.]+)>/g, tag => tag.toUpperCase());
 	return source.replace(/<([\w.]+)>([^<]+)/g,
 		(whole: string, tag: string, text: string, offset: number) => {
-			if (!text.trim() || source.startsWith('</' + tag + '>', offset + whole.length)) return whole;
+			const end = offset + whole.length;
+			if (!text.trim() || source.startsWith('</' + tag + '>', end)) return whole;
+			// A comment, CDATA section or processing instruction can split a single value.
+			if (source.startsWith('<!', end) || source.startsWith('<?', end)) throw new InvalidStatement('structure');
 			return whole + '</' + tag + '>';
 		});
 }

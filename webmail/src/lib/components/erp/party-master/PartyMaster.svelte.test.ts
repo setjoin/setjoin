@@ -156,6 +156,24 @@ describe('PartyMaster', () => {
 		expect(vendor).not.toBeChecked();
 	});
 
+	it('does not bind a new draft to a rolled-back initial series', async () => {
+		const { rerender } = render(PartyMaster, { ...props, party: undefined });
+		await rerender({ ...props, sequence: { ...sequence, lastNumber: 40 } });
+		expect(screen.getByRole('status')).toHaveTextContent('The sequence has changed.');
+		expect(screen.getByRole('button')).toBeDisabled();
+		const name = screen.getByLabelText('Partner name');
+		await fireEvent.input(name, { target: { value: 'Edited' } });
+
+		await rerender({ ...props, sequence: { ...sequence, series: 'PO', lastNumber: 5 } });
+		expect(name).toHaveValue('Edited');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('status')).toHaveTextContent('PO-6');
+
+		await rerender(props);
+		expect(name).toHaveValue(party.name);
+		expect(screen.getByRole('status')).toHaveTextContent('Ready to preview.');
+	});
+
 	it('keeps the current draft when a different series rolls back', async () => {
 		const { rerender } = render(PartyMaster, props);
 		const orders = { ...props, sequence: { ...sequence, series: 'PO', lastNumber: 5 } };
