@@ -488,6 +488,23 @@ mod tests {
     }
 
     #[test]
+    fn pin_extraction_requires_whole_octets_for_public_keys() {
+        let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
+        for algorithm in ["1.3.101.112", "1.3.101.110"] {
+            let alg = seq(&[&id(algorithm)]);
+            let key = [0x42; 32];
+            let valid = fixture(1, &seq(&[&alg, &bits(&key)]), &signature);
+            assert!(CertificatePins::from_der(&valid).is_ok());
+            let partial = BitStringRef::new(1, &key).unwrap().to_der().unwrap();
+            let der = fixture(1, &seq(&[&alg, &partial]), &signature);
+            assert_eq!(
+                CertificatePins::from_der(&der),
+                Err(TrustError::InvalidCertificate)
+            );
+        }
+    }
+
+    #[test]
     fn pin_extraction_rejects_trailing_fields_in_public_keys() {
         let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
         let rsa = id("1.2.840.113549.1.1.1");

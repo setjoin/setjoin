@@ -613,6 +613,38 @@ mod tests {
     }
 
     #[test]
+    fn validity_requires_exactly_two_whole_second_utc_times() {
+        let mut chain = path(2);
+        let after = tagged(Tag::GeneralizedTime, b"20500101000000Z");
+        chain[0].dates = seq(&[BEFORE, &after]);
+        assert_eq!(check(&chain, START), Ok(()));
+        for dates in [
+            seq(&[BEFORE, AFTER, &after]),
+            seq(&[&tagged(Tag::UtcTime, b"2301010000Z"), AFTER]),
+            seq(&[BEFORE, &tagged(Tag::GeneralizedTime, b"20500101000000.5Z")]),
+        ] {
+            chain[0].dates = dates;
+            assert_eq!(check(&chain, START), Err(Denial::InvalidCertificate));
+        }
+    }
+
+    #[test]
+    fn san_requires_one_extension_value_and_one_general_names_sequence() {
+        let mut chain = path(2);
+        let san = seq(&[b"\x82\x0cmail.example"]);
+        chain[0].extensions = extension("2.5.29.17", &san);
+        assert_eq!(check(&chain, START), Ok(()));
+        let value = tagged(Tag::OctetString, &san);
+        for malformed in [
+            extension("2.5.29.17", &san.repeat(2)),
+            seq(&[&id("2.5.29.17"), &value, &value]),
+        ] {
+            chain[0].extensions = malformed;
+            assert_eq!(check(&chain, START), Err(Denial::InvalidCertificate));
+        }
+    }
+
+    #[test]
     fn validity_is_inclusive_and_ordered_for_every_certificate() {
         let chain = path(3);
         for (now, result) in [
