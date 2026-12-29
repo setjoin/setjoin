@@ -16,8 +16,8 @@ use setjoin_conformance::harness::Db;
 use setjoin_pg::{ListenEvent, ListenHub, Type, WorkerPool};
 use setjoin_workqueue::{
     BackoffPolicy, ClaimSpec, FailOutcome, KindCap, ScheduledActionOutcome, WorkConsumerConfig,
-    WorkQueue, WorkRequest, WorkScheduledActionConsumer, MAX_ERROR_BYTES, SYNC_WAKEUP_CHANNEL,
-    WORK_WAKEUP_CHANNEL,
+    WorkQueue, WorkQueueError, WorkRequest, WorkScheduledActionConsumer, MAX_ERROR_BYTES,
+    SYNC_WAKEUP_CHANNEL, WORK_WAKEUP_CHANNEL,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -122,6 +122,19 @@ async fn per_kind_max_concurrency_and_lowered_cap_zero_2201w() {
             .expect("enqueue");
     }
 
+    // A duplicate kind cannot silently replace a cap with an unlimited claim.
+    for limits in [[None, Some(1)], [Some(1), None], [Some(3), Some(1)]] {
+        let caps = limits.map(|max_concurrency| KindCap {
+            kind: "capped.kind".into(),
+            max_concurrency,
+        });
+        assert!(matches!(
+            queue.claim_with_caps("conflict", &caps, 10, 60).await,
+            Err(WorkQueueError::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(queue.stats().await.expect("stats").leased, 0);
+
     // Claim with max_concurrency = 3 (requesting batch=10 -> must cap at 3).
     let first = queue
         .claim(
@@ -202,6 +215,63 @@ async fn per_kind_max_concurrency_and_lowered_cap_zero_2201w() {
 }
 
 #[tokio::test]
+async fn undecodable_payload_is_dead_lettered_without_losing_healthy_claims() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("workqueue-payload-isolation") else {
+        return;
+    };
+    let owner = db.connect().await.expect("owner connect");
+    let queue = WorkQueue::new(WorkerPool::from_dsn(db.worker_dsn(), 2).expect("worker pool"));
+    let kind = "job.payload_isolation";
+    let worker = "payload-worker";
+    clean_tables(&owner).await;
+    for capped in [false, true] {
+        // PostgreSQL accepts this JSONB object beyond serde_json's depth limit.
+        let nested = (0..130).fold(json!(0), |v, _| serde_json::Value::Array(vec![v]));
+        let poison = queue
+            .enqueue(&WorkRequest::new(kind, json!({"nested": nested})))
+            .await
+            .expect("enqueue poison");
+        let good = queue
+            .enqueue(&WorkRequest::new(kind, json!({"ok": true})))
+            .await
+            .expect("enqueue healthy item");
+        let items = if capped {
+            let cap = KindCap {
+                kind: kind.into(),
+                max_concurrency: Some(2),
+            };
+            queue.claim_with_caps(worker, &[cap], 2, 60).await
+        } else {
+            queue
+                .claim(&ClaimSpec::new(worker, vec![kind.into()]).with_batch(2))
+                .await
+        }
+        .expect("claim mixed batch");
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!((item.id, item.attempts), (good.id, 1));
+        assert_eq!(item.payload, json!({"ok": true}));
+        assert!(queue
+            .complete(item.id, item.claim_generation, worker)
+            .await
+            .expect("healthy claim remains live"));
+        owner
+            .query_one(
+                "SELECT 1 FROM public.work_dead_letters \
+                 WHERE work_item_id = $1 AND kind = $2 AND attempts = 1 \
+                   AND failed_by = $3 AND last_error = 'undecodable work payload'",
+                &[&poison.id, &kind, &worker],
+            )
+            .await
+            .expect("only the undecodable item was isolated on its first attempt");
+        let stats = queue.stats().await.expect("queue stats");
+        assert_eq!((stats.pending, stats.leased, stats.dead_letters), (0, 0, 1));
+        clean_tables(&owner).await;
+    }
+}
+
+#[tokio::test]
 async fn fencing_backoff_utf8_truncation_and_poison_pill_dlq() {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("workqueue-fencing-dlq") else {
@@ -234,7 +304,7 @@ async fn fencing_backoff_utf8_truncation_and_poison_pill_dlq() {
         .expect("live heartbeat"));
 
     // Simulate multibyte UTF-8 error > 4096 bytes.
-    let big_utf8_err = "🔥错误".repeat(1000);
+    let big_utf8_err = format!("bad\0{}", "🔥错误".repeat(1000));
     assert!(big_utf8_err.len() > MAX_ERROR_BYTES);
     let policy = BackoffPolicy::new(Duration::from_millis(10), Duration::from_millis(20));
     let delay = policy.jittered_delay(item1.attempts);
@@ -261,7 +331,8 @@ async fn fencing_backoff_utf8_truncation_and_poison_pill_dlq() {
     let item2 = &claimed2[0];
     assert_eq!(item2.claim_generation, 2);
     assert_eq!(item2.attempts, 2);
-    assert!(item2.last_error.as_deref().unwrap_or("").len() <= MAX_ERROR_BYTES);
+    let stored = item2.last_error.as_deref().expect("retry diagnostic");
+    assert_eq!(stored, format!("bad?{}", "🔥错误".repeat(409)));
 
     // Stale w1 (claim_generation=1) is fenced out of complete, fail, and heartbeat.
     assert!(!queue
@@ -299,6 +370,42 @@ async fn fencing_backoff_utf8_truncation_and_poison_pill_dlq() {
     assert_eq!(stats.leased, 0);
     assert_eq!(stats.dead_letters, 1);
 
+    clean_tables(&owner).await;
+}
+
+#[tokio::test]
+async fn malformed_scheduled_action_is_dead_lettered_once_without_a_cast_error() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("workqueue-malformed-action") else {
+        return;
+    };
+    let owner = db.connect().await.expect("owner connect");
+    let queue = WorkQueue::new(WorkerPool::from_dsn(db.worker_dsn(), 2).expect("worker pool"));
+    let kind = "scheduled_action.snooze";
+    let spec = ClaimSpec::new("action-worker", vec![kind.into()]);
+    clean_tables(&owner).await;
+    for payload in [json!({}), json!({"scheduled_action_id": "invalid"})] {
+        let receipt = queue
+            .enqueue(&WorkRequest::new(kind, payload))
+            .await
+            .expect("enqueue malformed action");
+        let items = queue.claim(&spec).await.expect("claim");
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.id, receipt.id);
+        let backoff = BackoffPolicy::default();
+        let settle = || queue.execute_scheduled_action_and_settle(item, &spec.worker_id, &backoff);
+        assert!(matches!(
+            settle().await.expect("settle malformed action"),
+            ScheduledActionOutcome::DeadLettered { .. }
+        ));
+        assert_eq!(
+            settle().await.expect("repeat settlement"),
+            ScheduledActionOutcome::LeaseLost
+        );
+    }
+    let stats = queue.stats().await.expect("queue stats");
+    assert_eq!((stats.pending, stats.leased, stats.dead_letters), (0, 0, 2));
     clean_tables(&owner).await;
 }
 
@@ -345,6 +452,25 @@ async fn execute_scheduled_action_and_complete_tx_same_tx_atomicity() {
         .iter()
         .find(|i| i.payload["scheduled_action_id"].as_str() == Some(sa_id.as_str()))
         .expect("claimed promoted item");
+
+    // A valid lease tuple cannot authorize a different action or retry budget.
+    for changed in 0..5 {
+        let mut other = item.clone();
+        match changed {
+            0 => other.payload = json!({}),
+            1 => {
+                other.payload["scheduled_action_id"] = json!("00000000-0000-0000-0000-000000000001")
+            }
+            2 => other.attempts += 1,
+            3 => other.max_attempts += 1,
+            _ => other.kind = "scheduled_action.send".into(),
+        }
+        let outcome = queue
+            .execute_scheduled_action_and_settle(&other, "w-atomic", &BackoffPolicy::default())
+            .await
+            .expect("mismatched claim");
+        assert_eq!(outcome, ScheduledActionOutcome::LeaseLost);
+    }
 
     // 1. Rollback proof: running execute_scheduled_action_work + complete_tx inside
     //    one WorkerTx and rolling back leaves BOTH scheduled_actions and work_items intact.
@@ -766,6 +892,20 @@ mod heartbeat {
                 .await
                 .expect("complete current claim"));
         }
+    }
+
+    #[tokio::test]
+    async fn one_second_lease_renews_before_expiry() {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("workqueue-heartbeat-short") else {
+            return;
+        };
+        let fixture = Fixture::claim(&db, "short", 1).await;
+        let initial = fixture.deadline().await;
+        let guard = fixture.guard();
+        fixture.await_renewal(initial).await;
+        assert!(!guard.is_lease_lost());
+        fixture.complete(&fixture.item, WORKER).await;
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 
 use setjoin_pg::{Row, StatementFailure, Type, WorkerPool, WorkerTx};
 
-use crate::{truncate_utf8_bytes, WorkQueueError, MAX_ERROR_BYTES};
+use crate::{error_text, WorkQueueError};
 
 /// Credential tier required to run a scheduled task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,7 +266,7 @@ impl ScheduleStore {
         next_due_at_rfc3339: &str,
     ) -> Result<bool, StatementFailure> {
         let outcome_str = outcome.as_str();
-        let err_truncated = error.map(|e| truncate_utf8_bytes(e, MAX_ERROR_BYTES).to_owned());
+        let err_truncated = error.map(error_text);
         let rows = tx
             .query(
                 COMPLETE_SQL,
