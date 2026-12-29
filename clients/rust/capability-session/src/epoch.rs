@@ -94,9 +94,11 @@ impl CapabilitySession {
             return Err(SessionError::Locked);
         }
 
-        let guard = unlock()?;
-        // A platform prompt can outlive the token. Publish nothing until it returns.
-        if self.observe_time(clock()).ok_or(SessionError::Locked)? >= expires_at_ms {
+        let result = unlock();
+        // Even a failed prompt can outlive the token and must advance the clock floor.
+        let after_unlock = self.observe_time(clock());
+        let guard = result?;
+        if after_unlock.ok_or(SessionError::Locked)? >= expires_at_ms {
             return Err(SessionError::Locked);
         }
         self.guard = Some(guard);
