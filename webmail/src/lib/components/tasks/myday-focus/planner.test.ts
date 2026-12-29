@@ -61,6 +61,17 @@ describe('UTC focus plan', () => {
 		expect(planFocus(planner, [...tasks, task('a')], midnight)).toBeNull();
 	});
 
+	it.each([midnight - 1, midnight])('rejects missing plan fields and string membership at %i', atMs => {
+		const splitIds = { ...planner };
+		Reflect.set(splitIds, 'taskIds', 'zb');
+		expect(planFocus(splitIds, tasks, atMs)).toBeNull();
+		for (const field of ['accountId', 'timeZone', 'day', 'sourceTasks', 'taskIds']) {
+			const partial = { ...planner };
+			Reflect.deleteProperty(partial, field);
+			expect(planFocus(partial, tasks, atMs)).toBeNull();
+		}
+	});
+
 	it('rejects incomplete rows and sparse membership before and after rollover', () => {
 		const details = tasks.slice();
 		const sourceTasks = planner.sourceTasks.slice();

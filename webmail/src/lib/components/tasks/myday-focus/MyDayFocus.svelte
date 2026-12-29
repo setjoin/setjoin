@@ -23,7 +23,7 @@
 	let { planner, tasks, atMs, readOnly = false, revoked = false, onComplete }: Props = $props();
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
-	const accountId = $derived(revoked ? null : planner.accountId);
+	const accountId = $derived(revoked ? null : planner?.accountId);
 	// Keep locks across clock ticks and snapshot refreshes. A retired account's
 	// requests can settle only into the map they captured before submission.
 	const actions = $derived(accountId ? new SvelteMap<string, Action>() : null);

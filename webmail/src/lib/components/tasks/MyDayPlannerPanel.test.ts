@@ -289,6 +289,29 @@ describe('My Day planner', () => {
 		}
 	});
 
+	it.each([atMs, atMs - 1])('rejects malformed plan fields before rendering or rolling over a plan from %i', async time => {
+		const planner = plan(time, 'a');
+		const onChange = vi.fn();
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs, onChange });
+		const splitIds = { planner: { ...planner }, tasks };
+		Reflect.set(splitIds.planner, 'taskIds', 'a');
+		const incomplete = ['planner', 'tasks', 'accountId', 'timeZone', 'day', 'sourceTasks', 'taskIds'].map(field => {
+			const props = { planner: { ...planner }, tasks };
+			if (field === 'planner' || field === 'tasks') Reflect.set(props, field, null);
+			else Reflect.deleteProperty(props.planner, field);
+			return props;
+		});
+		for (const props of [splitIds, ...incomplete]) {
+			await rerender(props);
+			expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+			expect(screen.queryByRole('button')).toBeNull();
+			expect(screen.queryByText('Review brief')).toBeNull();
+		}
+		await rerender({ planner, tasks });
+		expect(checkbox('Complete — Review brief')).toBeVisible();
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
 	it('withholds actions on incomplete task rows and recovers with a complete snapshot', async () => {
 		const planner = plan(atMs, 'a');
 		const onChange = vi.fn();

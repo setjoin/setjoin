@@ -24,11 +24,12 @@
 
 	// Local edits last until the caller supplies a replacement snapshot or withdraws access.
 	let editState = $state.raw<{ base: MyDayPlanner; next: MyDayPlanner }>();
-	let current = $derived(revoked ? null : editState?.base === planner ? editState.next : planner);
-	let accountId = $derived(planner.accountId);
+	let current = $derived(revoked ? null : editState && editState.base === planner ? editState.next : planner);
+	let accountId = $derived(planner?.accountId);
 	let clock = $derived({ accountId, atMs });
 	let day = $derived.by(() => {
-		if (revoked || !accountId.trim()) return null;
+		if (revoked || typeof accountId !== 'string' || !accountId.trim()
+			|| typeof planner.timeZone !== 'string' || !planner.timeZone.trim()) return null;
 		try {
 			return myDayKey(atMs, planner.timeZone);
 		} catch {
@@ -38,7 +39,7 @@
 
 	// Reclassify due dates only when the account calendar or task metadata changes.
 	let details = $derived.by(() => {
-		if (!day) return null;
+		if (!day || !Array.isArray(tasks)) return null;
 		const items = new SvelteMap<string, { title: string; reasons: string[] }>();
 		for (const task of tasks) {
 			if (!task) return null;
@@ -56,7 +57,8 @@
 	});
 
 	let view = $derived.by(() => {
-		if (!day || !details || !current || day < current.day) return null;
+		if (!day || !details || !current || typeof current.day !== 'string' || day < current.day) return null;
+		if (!Array.isArray(current.sourceTasks) || !Array.isArray(current.taskIds)) return null;
 		if (myDayDue(current.day, planner.timeZone)?.day !== current.day) return null;
 		// Start fresh removes the displayed members. Never roll over a partially joined plan.
 		const unmatched = new SvelteSet<string>();
