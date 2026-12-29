@@ -164,30 +164,37 @@ pub struct Representation {
     pub path: String,
     pub hash: String,
 }
+
+fn encoding_weight(parameter: &str) -> f64 {
+    let Some((key, value)) = parameter.split_once('=') else {
+        return 0.;
+    };
+    let value = value.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if key.trim() != "q" || fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return 0.;
+    }
+    match whole {
+        "1" if fraction.bytes().all(|b| b == b'0') => 1.,
+        "0" | "" => value.parse().unwrap_or(0.), // Also accept leading-dot weights such as .4.
+        _ => 0.,
+    }
+}
+
 pub fn choose(asset: &Asset, header: &str, range: bool) -> Option<Representation> {
     // An unknown type must never reach the gateway's content sniffing fallback.
     response_type(&asset.path)?;
     let mut values: HashMap<String, f64> = HashMap::new();
     for item in header.to_lowercase().split(',') {
-        let mut parts = item.trim().split(';');
-        let name = match parts.next().unwrap_or("").trim() {
+        let (name, q) = match item.split_once(';') {
+            Some((name, parameter)) => (name, encoding_weight(parameter)),
+            None => (item, 1.),
+        };
+        let name = match name.trim() {
             "" => continue,
             "x-gzip" => "gzip", // RFC 9110 §8.4.1.3
             name => name,
         };
-        let mut q = 1.;
-        for p in parts {
-            if let Some((key, value)) = p.trim().split_once('=') {
-                if key.trim() == "q" {
-                    q = value
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|q| (0.0..=1.0).contains(q))
-                        .unwrap_or(0.);
-                }
-            }
-        }
         match values.get_mut(name) {
             Some(old) => {
                 if q > *old {

@@ -155,6 +155,36 @@ fn gzip_alias_respects_explicit_weights_before_wildcards_and_ranges() {
     assert_eq!(coding("x-gzip;q=0, *;q=1", false), Some("identity"));
     assert_eq!(coding("X-GZip, identity;q=0", false), Some("gzip"));
     assert_eq!(coding("X-GZip, identity;q=0", true), None);
+    let weighted = "gzip;q=.4, identity;q=.3";
+    assert_eq!(coding(weighted, false), Some("gzip"));
+    assert_eq!(coding(weighted, true), Some("identity"));
+    assert_eq!(coding("gzip;q=.3, identity;q=.4", false), Some("identity"));
+    assert_eq!(coding("x-gzip;q=0;q=1, *;q=1", false), Some("identity"));
+}
+
+#[test]
+fn malformed_weights_cannot_enable_identity_even_for_ranges() {
+    use setjoin_static::website::{choose, Asset};
+
+    let asset = Asset {
+        path: "/app.js".into(),
+        ..Default::default()
+    };
+    for range in [false, true] {
+        for header in [
+            "identity;q=0;q=1",
+            "identity;q",
+            "identity;q=1e-1",
+            "identity;q=+1",
+            "identity;q=0.0001",
+            "*;q=0;q=1",
+        ] {
+            assert!(choose(&asset, header, range).is_none(), "{header}, {range}");
+        }
+        for header in ["identity;q=0.001", "identity;Q=1.000"] {
+            assert!(choose(&asset, header, range).is_some(), "{header}, {range}");
+        }
+    }
 }
 
 #[test]
