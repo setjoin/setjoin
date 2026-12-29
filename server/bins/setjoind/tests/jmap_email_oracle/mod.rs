@@ -410,6 +410,10 @@ async fn execute(
     if let Some(store) = &storage {
         store.put(cases::OWN_BLOB, b"JMAP2 attachment body\n");
         store.put(cases::FOREIGN_BLOB, b"JMAP2 foreign attachment\n");
+        if spec.case == "submission-attachment-canonical" {
+            // Only the attachment is missing. The draft must be readable first.
+            store.put(storage::DRAFT_KEY, storage::DRAFT);
+        }
         if matches!(spec.seed, Seed::RawDownloadLarge | Seed::ZipLarge) {
             store.put(cases::LARGE_BLOB, &cases::large_bytes());
         }
