@@ -43,6 +43,11 @@ BEGIN
     END IF;
     RAISE EXCEPTION 'Mail release requires worker authority' USING ERRCODE='42501';
   END IF;
+  -- A decision (including a denial) must never borrow a pending dispatch
+  -- or clear its declaration and let it continue as a legacy submission.
+  IF NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
+    RAISE serialization_failure USING MESSAGE='Unexpected SMTP transfer during approval';
+  END IF;
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
@@ -64,8 +69,11 @@ BEGIN
     IF v_origin='smtp_submission' THEN
       -- Legacy SMTP holds have no declaration. A corrupt present verdict
       -- must never silently downgrade an accepted binary object to DATA.
-      IF v_p ? 'requires_binarymime'
-         AND jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean' THEN
+      IF v_p ? 'requires_binarymime' AND (
+           jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean'
+           OR (v_p->'requires_binarymime'='true'::jsonb AND (
+             jsonb_typeof(v_p->'p_message_id') IS DISTINCT FROM 'string'
+             OR v_p->>'p_message_id'=''))) THEN
         RAISE EXCEPTION 'Invalid SMTP transfer mode' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
       END IF;
       -- A held submission cannot be reparsed here. Older requests without

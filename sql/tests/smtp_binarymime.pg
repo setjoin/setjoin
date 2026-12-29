@@ -2,7 +2,7 @@
 -- be submitted twice with a different MAIL declaration. Exercise only the
 -- disposable worker transactions and synthetic destinations.
 BEGIN;
-SELECT plan(33);
+SELECT plan(39);
 CREATE FUNCTION pg_temp.stage_transfer(p_actor bigint,p_box bigint,p_selector text,p_mode text,
     p_ref text,p_rcpts jsonb,p_binary boolean DEFAULT true)
 RETURNS void LANGUAGE plpgsql AS $$
@@ -41,6 +41,8 @@ SELECT pg_temp.stage_transfer(:actor,:d,:'personal','owner','shared',:'remote');
 SELECT current_setting('app.smtp_submission_transfer') AS staged,
   format('SELECT pg_temp.owner_submit(%s,%s,%L,''shared'',%L)',:actor,:d,:'personal',:'remote') AS dispatch \gset
 SAVEPOINT malformed;
+SELECT set_config('app.smtp_submission_transfer',(:'staged'::jsonb || '{"requires_binarymime":null}')::text,true);
+SELECT throws_ok(:'dispatch','40001','SMTP transfer metadata changed','JSON null is not an unstaged legacy call');
 SELECT set_config('app.smtp_submission_transfer',(:'staged'::jsonb || '{"requires_binarymime":"true"}')::text,true);
 SELECT throws_ok(:'dispatch','40001','SMTP transfer metadata changed','a string cannot declare binary');
 SELECT set_config('app.smtp_submission_transfer',(:'staged'::jsonb || '{"xid":"0"}')::text,true);
@@ -95,14 +97,34 @@ SELECT is((SELECT array_agg(requires_binarymime ORDER BY id) FROM outbound_queue
   'two clean drains transfer each declaration exactly once');
 
 SAVEPOINT owner_forward;
+-- Re-enter the rule path for an earlier, unmarked Sent copy during the
+-- marked forward. Both copies have the same XID, timestamp and MIME.
+SELECT pg_temp.owner_submit(:actor,:d,:'personal','owner-forward',:'remote') AS older \gset
+RESET ROLE;
+CREATE FUNCTION pg_temp.forward_previous() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM public.rule_apply_action(m.id,m.received_at,m.mailbox_id,
+    '{"type":"forward_to","params":{"address":"earlier@dest.test"}}',NULL,false)
+    FROM public.messages m WHERE m.mailbox_id=TG_ARGV[1]::bigint AND m.id=TG_ARGV[0]::bigint
+      AND m.received_at=transaction_timestamp() AND m.raw_ref=NEW.raw_ref AND m.message_id=NEW.message_id;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER forward_previous BEFORE INSERT ON public.outbound_queue
+  FOR EACH ROW WHEN (NEW.rcpt_addrs=ARRAY['copy@dest.test'])
+  EXECUTE FUNCTION pg_temp.forward_previous(:'older',:'d');
+SET LOCAL ROLE setjoin_worker;
 INSERT INTO rules(name,is_transport_rule,enabled,run_on,actions) VALUES
   ('owner forward',true,true,'server','[{"type":"forward_to","params":{"address":"copy@dest.test"}}]');
 SELECT pg_temp.stage_transfer(:actor,:d,:'personal','owner','owner-forward',:'remote');
-SELECT pg_temp.owner_submit(:actor,:d,:'personal','owner-forward',:'remote');
+SELECT pg_temp.owner_submit(:actor,:d,:'personal','owner-forward',:'remote') AS newer \gset
 SELECT ok((SELECT requires_binarymime AND forward_unwrap_links FROM outbound_queue
     WHERE raw_ref='owner-forward' AND message_id='<owner-forward@mk.test>' AND rcpt_addrs=ARRAY['copy@dest.test'])
-  AND (SELECT requires_binarymime FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='owner-forward'),
+  AND (SELECT requires_binarymime FROM outbound_queue_hot WHERE mailbox_id=:d AND message_pk=:newer AND raw_ref='owner-forward'),
   'owner transport forward and primary handoff inherit the declaration');
+SELECT ok((SELECT NOT requires_binarymime AND forward_unwrap_links FROM outbound_queue
+    WHERE raw_ref='owner-forward' AND rcpt_addrs=ARRAY['earlier@dest.test'])
+  AND (SELECT NOT requires_binarymime FROM outbound_queue_hot WHERE mailbox_id=:d AND message_pk=:older),
+  'the active declaration cannot mark another same-transaction copy of identical MIME');
 ROLLBACK TO owner_forward;
 
 SAVEPOINT vacation;
@@ -160,17 +182,34 @@ SELECT approval_request_create(consumer_type,requester_user_id,subject,payload-'
   approval_request_create(consumer_type,requester_user_id,subject,payload||'{"requires_binarymime":null}',
     policy_id,approver_kind,approver_ref,60) AS null_mode,
   approval_request_create(consumer_type,requester_user_id,subject,payload||'{"requires_binarymime":"false"}',
-    policy_id,approver_kind,approver_ref,60) AS text_mode
+    policy_id,approver_kind,approver_ref,60) AS text_mode,
+  approval_request_create(consumer_type,requester_user_id,subject,payload-'p_message_id',
+    policy_id,approver_kind,approver_ref,60) AS missing_id
   FROM approval_requests WHERE id=:req AND requester_user_id=:actor \gset
 SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'approve','null')$q$,:null_mode,:reviewer),
   'BZ301','Invalid SMTP transfer mode','present JSON null is invalid');
 SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'approve','text')$q$,:text_mode,:reviewer),
   'BZ301','Invalid SMTP transfer mode','text cannot replace a boolean');
-SELECT ok((SELECT count(*)=2 AND bool_and(status='pending') FROM approval_requests
-   WHERE id IN (:null_mode,:text_mode) AND requester_user_id=:actor)
+SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'approve','missing')$q$,:missing_id,:reviewer),
+  'BZ301','Invalid SMTP transfer mode','a marked release must still identify the approved wire object');
+SELECT ok((SELECT count(*)=3 AND bool_and(status='pending') FROM approval_requests
+   WHERE id IN (:null_mode,:text_mode,:missing_id) AND requester_user_id=:actor)
    AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:r) AND raw_ref='held')
    AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='held'),
    'invalid approvals undo the decision and all delivery effects');
+SAVEPOINT overlap;
+SELECT pg_temp.stage_transfer(:actor,:d,:'personal','owner','held',:'both_rcpts');
+SELECT throws_ok(format($q$SELECT mail_external_approval_decide(%s,%s,'deny','overlap')$q$,:req,:reviewer),
+  '40001','Unexpected SMTP transfer during approval','a decision cannot run inside a pending dispatch');
+ROLLBACK TO overlap;
+SAVEPOINT denied;
+SELECT is(mail_external_approval_decide(:req,:reviewer,'deny','denied'),'denied',
+   'denying a marked hold does not release the original');
+SELECT ok(NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NULL
+   AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='held')
+   AND NOT EXISTS (SELECT FROM outbound_queue WHERE raw_ref='held'),
+   'denial leaves no marked handoff or active declaration');
+ROLLBACK TO denied;
 SAVEPOINT legacy;
 SELECT is(mail_external_approval_decide(:legacy,:reviewer,'approve','legacy'),'applied',
    'absence of the legacy field preserves existing replay');

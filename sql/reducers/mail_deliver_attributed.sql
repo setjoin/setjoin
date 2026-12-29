@@ -69,6 +69,7 @@ DECLARE
   v_leaves          jsonb[] := '{}';
   v_discard_rule_id bigint;
   v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_transfer jsonb;
 BEGIN
   IF current_user <> 'setjoin_worker' AND NOT public.rls_caller_is_privileged() THEN
     RAISE insufficient_privilege USING MESSAGE='Delivery worker required';
@@ -405,8 +406,19 @@ BEGIN
 
   -- 8. Rules (test-isolation GUC only; feature.rules_engine retired in V311)
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+    -- Each local leaf gets its own locator before a rule can discard it.
+    IF v_smtp AND NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL THEN
+      v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+    END IF;
+    IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+      PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+        'rule_target',jsonb_build_array(v_mailbox.id,v_message_id,v_received_at)))::text,true);
+    END IF;
     v_discard_rule_id := public.apply_rules_result(
       v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL);
+    IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+      PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+    END IF;
   END IF;
 
   -- 10. Skip retention tagging for discarded mail. Journal the envelope

@@ -9678,6 +9678,7 @@ DECLARE
   v_leaves          jsonb[] := '{}';
   v_discard_rule_id bigint;
   v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_transfer jsonb;
 BEGIN
   IF current_user <> 'setjoin_worker' AND NOT public.rls_caller_is_privileged() THEN
     RAISE insufficient_privilege USING MESSAGE='Delivery worker required';
@@ -10014,8 +10015,19 @@ BEGIN
 
   -- 8. Rules (test-isolation GUC only; feature.rules_engine retired in V311)
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+    -- Each local leaf gets its own locator before a rule can discard it.
+    IF v_smtp AND NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL THEN
+      v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+    END IF;
+    IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+      PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+        'rule_target',jsonb_build_array(v_mailbox.id,v_message_id,v_received_at)))::text,true);
+    END IF;
     v_discard_rule_id := public.apply_rules_result(
       v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL);
+    IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+      PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+    END IF;
   END IF;
 
   -- 10. Skip retention tagging for discarded mail. Journal the envelope
@@ -10187,6 +10199,11 @@ BEGIN
     END IF;
     RAISE EXCEPTION 'Mail release requires worker authority' USING ERRCODE='42501';
   END IF;
+  -- A decision (including a denial) must never borrow a pending dispatch
+  -- or clear its declaration and let it continue as a legacy submission.
+  IF NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
+    RAISE serialization_failure USING MESSAGE='Unexpected SMTP transfer during approval';
+  END IF;
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
@@ -10208,8 +10225,11 @@ BEGIN
     IF v_origin='smtp_submission' THEN
       -- Legacy SMTP holds have no declaration. A corrupt present verdict
       -- must never silently downgrade an accepted binary object to DATA.
-      IF v_p ? 'requires_binarymime'
-         AND jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean' THEN
+      IF v_p ? 'requires_binarymime' AND (
+           jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean'
+           OR (v_p->'requires_binarymime'='true'::jsonb AND (
+             jsonb_typeof(v_p->'p_message_id') IS DISTINCT FROM 'string'
+             OR v_p->>'p_message_id'=''))) THEN
         RAISE EXCEPTION 'Invalid SMTP transfer mode' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
       END IF;
       -- A held submission cannot be reparsed here. Older requests without
@@ -13162,7 +13182,8 @@ BEGIN
              CASE WHEN v_smtp_transfer IS NULL THEN false ELSE
                v_smtp_transfer = jsonb_build_object(
                  'xid',pg_current_xact_id_if_assigned()::text,'raw_ref',raw_ref,
-                 'message_id',message_id,'requires_binarymime',true) END
+                 'message_id',message_id,'requires_binarymime',true,
+                 'rule_target',jsonb_build_array(p_mailbox_id,p_message_id,p_received_at)) END
       FROM messages
       WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
         AND raw_ref ~ '[^[:space:]]';
@@ -13467,12 +13488,12 @@ DECLARE
   v_sent_bytes    BIGINT;
   v_sent_exists   BOOLEAN := TRUE;
   v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
-  v_requires_binarymime boolean := CASE
+  v_transfer jsonb := CASE
     WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
-      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb IS NOT DISTINCT FROM
-        jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
-                           'message_id',p_message_id,'requires_binarymime',true)
-    ELSE false END;
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb END;
+  v_requires_binarymime boolean := v_transfer IS NOT NULL AND v_transfer =
+    jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                       'message_id',p_message_id,'requires_binarymime',true);
   -- Only worker-generated vacation sends enter the scoped evidence collector.
   -- From remains the verified mailbox address for the message itself.
   v_vacation      boolean := p_user_id IS NULL AND
@@ -13858,8 +13879,17 @@ BEGIN
   -- EXCEPTION rolls back the entire submission (Sent insert + quota bump +
   -- queue insert) — the user never sees a sent copy that never actually went out.
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+    -- Identical submissions in one transaction also share received_at.
+    -- Bind only this new Sent row while its rules run, even on discard.
+    IF v_requires_binarymime THEN
+      PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+        'rule_target',jsonb_build_array(p_mailbox_id,v_message_id,v_sent_at)))::text,true);
+    END IF;
     v_discard_rule_id := public.apply_rules_result(
       v_message_id, v_sent_at, p_mailbox_id, 'outbound', FALSE, NULL, NULL, NULL);
+    IF v_requires_binarymime THEN
+      PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+    END IF;
     PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
 
     -- 5.2 Re-read rule-mutated recipient/body columns. apply_action has no
@@ -16609,12 +16639,14 @@ BEGIN
          '52a8cbb2f8af4623e53423b94e4545e658aebdbd1d70f31772e2fa1bed81d630', 1),
         ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
          'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407', 3),
+        ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
+         '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8', 0),
         ('public.mail_external_approval_decide(bigint,bigint,text,text)',
-         'c5370fa038683a1685ffb5978d43acc5a953cb793d5b0f1d77a0bca04e9d84e7', 0),
+         'acdb2c4777f0a1fffaa73968b5f1606f53c58b321bb6bf0bb79e88dbbd113af2', 0),
         ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
-         '50eae3f2dfe0fd495cdb61ab421d007cb3bf9c1efafa22b65b59eb2364b1b0ba', 0),
+         'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81', 0),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
-         '2e4117573c619ece28172898941c49c82b291e113f5b5bc8c16d4bb8d46057f2', 5),
+         '1fe5b3b7181f2f8c876a5b0e3bb36261769f13bb7fe76f61b920bf15bfc27e53', 5),
         ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
          '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e', 0),
         ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)',
@@ -16670,7 +16702,7 @@ BEGIN
       WHERE p.oid IS NULL OR p.prokind<>'f' OR p.pronargdefaults<>wanted.defaults
          OR (p.proname IN ('drive_file_lock','import_message','migration_apply_mail_object_v2','migration_apply_mail_object',
                            'drain_outbound_hot','jmap_email_get','jmap_email_submission_set',
-                           'jmap_email_submission_get','jmap_email_submission_query','mail_external_approval_decide',
+                           'jmap_email_submission_get','jmap_email_submission_query','mail_deliver_attributed_v3','mail_external_approval_decide',
                            'rule_apply_action','send','smtp_submission_reserve','smtp_submission_send','smtp_submit_resolved')
              AND (p.proisstrict OR p.provolatile<>'v'
                   OR p.proretset IS DISTINCT FROM (p.proname IN ('smtp_submission_send','smtp_submit_resolved'))

@@ -836,6 +836,12 @@ mod tests {
     async fn declared_binary_survives_preparation_and_requires_both_current_extensions() {
         let raw = b"X-Prepared: yes\r\nContent-Type: application/octet-stream\r\n\r\nleft\nright";
         let extensions = "250-mx\r\n250-CHUNKING\r\n250 BINARYMIME\r\n";
+        let (mut session, peer) = scripted(extensions.as_bytes()).await;
+        session.ehlo("mail.test").await.unwrap();
+        let result = session.envelope("", "用户@mx.test", raw, true).await;
+        assert!(matches!(result, Err(e) if e.code == 0 && e.error.contains("SMTPUTF8")));
+        assert_eq!(sent(session, peer).await, b"EHLO mail.test\r\n");
+
         for capability in ["CHUNKING", "BINARYMIME", "8BITMIME"] {
             let replies = format!("{extensions}250-mx\r\n250 {capability}\r\n");
             let (mut session, peer) = scripted(replies.as_bytes()).await;

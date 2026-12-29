@@ -45,12 +45,12 @@ DECLARE
   v_sent_bytes    BIGINT;
   v_sent_exists   BOOLEAN := TRUE;
   v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
-  v_requires_binarymime boolean := CASE
+  v_transfer jsonb := CASE
     WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
-      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb IS NOT DISTINCT FROM
-        jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
-                           'message_id',p_message_id,'requires_binarymime',true)
-    ELSE false END;
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb END;
+  v_requires_binarymime boolean := v_transfer IS NOT NULL AND v_transfer =
+    jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                       'message_id',p_message_id,'requires_binarymime',true);
   -- Only worker-generated vacation sends enter the scoped evidence collector.
   -- From remains the verified mailbox address for the message itself.
   v_vacation      boolean := p_user_id IS NULL AND
@@ -436,8 +436,17 @@ BEGIN
   -- EXCEPTION rolls back the entire submission (Sent insert + quota bump +
   -- queue insert) — the user never sees a sent copy that never actually went out.
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+    -- Identical submissions in one transaction also share received_at.
+    -- Bind only this new Sent row while its rules run, even on discard.
+    IF v_requires_binarymime THEN
+      PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+        'rule_target',jsonb_build_array(p_mailbox_id,v_message_id,v_sent_at)))::text,true);
+    END IF;
     v_discard_rule_id := public.apply_rules_result(
       v_message_id, v_sent_at, p_mailbox_id, 'outbound', FALSE, NULL, NULL, NULL);
+    IF v_requires_binarymime THEN
+      PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+    END IF;
     PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
 
     -- 5.2 Re-read rule-mutated recipient/body columns. apply_action has no
