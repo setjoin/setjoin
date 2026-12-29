@@ -254,6 +254,32 @@ fn malformed_tier_and_wrap_are_refused_before_provider_access() {
 }
 
 #[test]
+fn conflicting_wraps_block_reopen_before_provider_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TestStore::default();
+    let (db, vault) = provision(&dir, &store);
+    vault.set_unlock_tier(&store, KeyTier::Biometric).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let domain = hex::encode(format!("{}:domain", vault.vault_alias().unwrap()));
+    conn.execute("UPDATE meta SET value='device' WHERE key='kek_tier'", [])
+        .unwrap();
+    assert!(matches!(refused_open(&db, &store), GuardError::Crypto(_)));
+    assert!(store.take_attempts().is_empty());
+
+    conn.execute(
+        "INSERT INTO meta VALUES ('kek_domain_wrapped',?1)",
+        [domain],
+    )
+    .unwrap();
+    for tag in ["biometric", "domain"] {
+        conn.execute("UPDATE meta SET value=?1 WHERE key='kek_tier'", [tag])
+            .unwrap();
+        assert!(matches!(refused_open(&db, &store), GuardError::Crypto(_)));
+        assert!(store.take_attempts().is_empty());
+    }
+}
+
+#[test]
 fn biometric_enrollment_and_reopen_require_a_decodable_device_wrap() {
     let dir = tempfile::tempdir().unwrap();
     let store = TestStore::default();

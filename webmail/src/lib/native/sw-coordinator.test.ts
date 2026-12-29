@@ -184,6 +184,39 @@ describe('service worker generation coordinator', () => {
 		coordinator.dispose();
 	});
 
+	it.each(['', 'plaintext-only'])('waits for focus to leave editable work before reloading (contenteditable=%j)', async (mode) => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+			page.paintFrame();
+			page.paintFrame();
+			const editor = document.createElement('div');
+			editor.setAttribute('contenteditable', mode);
+			const focus = vi.spyOn(document, 'activeElement', 'get').mockReturnValue(editor);
+			page.claim(waiting);
+			expect(reload).not.toHaveBeenCalled();
+
+			focus.mockReturnValue(document.body);
+			document.dispatchEvent(new Event('focusout'));
+			focus.mockReturnValue(document.createElement('textarea'));
+			page.paintFrame();
+			expect(reload).not.toHaveBeenCalled();
+
+			focus.mockReturnValue(document.body);
+			document.dispatchEvent(new Event('focusout'));
+			page.paintFrame();
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+		}
+	});
+
 	it.each([
 		{ protocolVersion: 2, buildId: 'foreign-build' },
 		{ protocolVersion: 1, buildId: 123 },

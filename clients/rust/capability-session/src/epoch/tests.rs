@@ -277,6 +277,23 @@ fn failed_switch_retires_before_unlock_and_consumes_the_attempted_generation() {
 }
 
 #[test]
+fn failed_unlock_at_expiry_prevents_reopening_after_clock_rollback() {
+    let mut session = CapabilitySession::default();
+    let mut clock = [Some(90), Some(100)].into_iter();
+    let result = session.install(
+        FIRST,
+        100,
+        || clock.next().unwrap(),
+        || Err(guard_core::GuardError::Database("open failed".into()).into()),
+    );
+    assert!(matches!(result, Err(SessionError::Guard(_))));
+
+    let retry = session.install(NEXT, 100, || Some(99), unlock);
+    assert!(matches!(retry, Err(SessionError::Locked)));
+    assert!(session.guard.is_none() && session.fence.active.is_none());
+}
+
+#[test]
 fn deadline_clock_failure_and_rollback_retire_even_before_a_matching_request() {
     for observed in [Some(100), Some(101), Some(98), None] {
         let mut session = CapabilitySession::default();

@@ -45,6 +45,7 @@
 
 	const uid = $props.id();
 	const titleId = `${uid}-title`;
+	const labelOverride = $derived(ariaLabel?.trim() || undefined);
 	const OVERLAY_MEDIA_QUERY = '(max-width: 1279px)';
 
 	function readNarrowViewport(): boolean {
@@ -100,7 +101,7 @@
 		{/if}
 	</header>
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div class="sj-drawer__body" role="region" aria-label={ariaLabel ?? title} tabindex="0">
+	<div class="sj-drawer__body" role="region" aria-label={labelOverride ?? title} tabindex="0">
 		{@render children()}
 	</div>
 	{#if footer}
@@ -117,8 +118,8 @@
 			data-drawer-mode="overlay"
 			role="dialog"
 			aria-modal="true"
-			aria-label={ariaLabel}
-			aria-labelledby={ariaLabel ? undefined : titleId}
+			aria-label={labelOverride}
+			aria-labelledby={labelOverride ? undefined : titleId}
 			tabindex="-1"
 			use:focusTrap={{ onEscape: () => onClose?.() }}
 		>
@@ -129,7 +130,7 @@
 			class="sj-drawer sj-drawer--{size} sj-drawer--inline {className}"
 			data-drawer-size={size}
 			data-drawer-mode="inline"
-			aria-label={ariaLabel ?? title}
+			aria-label={labelOverride ?? title}
 		>
 			{@render drawerContent()}
 		</aside>

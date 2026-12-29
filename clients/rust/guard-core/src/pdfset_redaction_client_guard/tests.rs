@@ -84,6 +84,10 @@ fn malformed_pdf_framing_blocks_even_matching_evidence() {
         b"%PDF-1.8\n%%EOF",
         b"%PDF-2.00\n%%EOF",
         b"%%EOF\n%PDF-1.7\n",
+        b"%PDF-1.7\n(%%EOF) Tj\n",
+        b"%PDF-1.7\nprefix%%EOF\n",
+        b"%PDF-1.7\n%%EOFX\n",
+        b"%PDF-1.7\n%%EOF\n2 0 obj\n",
     ];
     for &bytes in bad {
         assert_eq!(
@@ -104,6 +108,15 @@ fn malformed_pdf_framing_blocks_even_matching_evidence() {
             Err(Denial::InvalidPdf)
         );
     }
+}
+
+#[test]
+fn final_marker_may_start_exactly_at_the_trailer_window_edge() {
+    let mut bytes = b"%PDF-1.7\rstartxref\r42\r%%EOF".to_vec();
+    bytes.resize(bytes.len() + FRAME_WINDOW - 5, 0);
+    assert_eq!(check_pdf(&bytes), Ok(()));
+    bytes.push(b'\n');
+    assert_eq!(check_pdf(&bytes), Err(Denial::InvalidPdf));
 }
 
 #[test]

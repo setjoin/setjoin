@@ -149,6 +149,18 @@ describe('Drawer', () => {
 		expect(screen.getByText('report.pdf')).toBeTruthy();
 	});
 
+	it('falls back to the visible title for blank drawer and scroll region labels', async () => {
+		const { rerender } = render(Drawer, {
+			open: true, title: 'Details', mode: 'overlay', ariaLabel: '   ', children: body,
+		});
+		const dialog = screen.getByRole('dialog', { name: 'Details' });
+		expect(within(dialog).getByRole('region', { name: 'Details' })).toHaveAttribute('tabindex', '0');
+
+		await rerender({ mode: 'inline', ariaLabel: '' });
+		const aside = screen.getByRole('complementary', { name: 'Details' });
+		expect(within(aside).getByRole('region', { name: 'Details' })).toHaveAttribute('tabindex', '0');
+	});
+
 	it('keeps a static scroll body reachable in the overlay focus cycle and inline', async () => {
 		const { rerender } = render(Drawer, {
 			open: true,

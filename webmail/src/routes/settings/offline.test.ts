@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, fireEvent } from '@testing-library/svelte/svelte5';
+import { render, fireEvent, within } from '@testing-library/svelte/svelte5';
 import SettingsPage from './+page.svelte';
 import type { OfflineCaps } from '$lib/offline/caps';
 import { user } from '$lib/stores/auth';
@@ -86,6 +86,25 @@ describe('settings offline storage card', () => {
 		expect(control).toHaveValue('90d');
 	});
 
+	it('keeps the pending window and its retry across equivalent policy refreshes', async () => {
+		jmapSession.set(null);
+		const offline = await import('$lib/api/offline');
+		const pending = Promise.withResolvers<never>();
+		vi.mocked(offline.saveOfflineWindow).mockReturnValueOnce(pending.promise);
+		const policy = caps({ allowed: true, approvalState: 'approved', maxOfflineDays: 90 });
+		const page = render(SettingsPage, { __offlineCaps: policy, __bridgePresent: true } as never);
+		const control = await page.findByLabelText('Preferred offline window');
+		await fireEvent.change(control, { target: { value: '90d' } });
+		await page.rerender({ __offlineCaps: { ...policy }, __bridgePresent: true });
+		expect(page.getByLabelText('Preferred offline window')).toHaveValue('90d');
+		pending.reject(new Error('offline'));
+		expect(await page.findByRole('alert')).toHaveTextContent('Saved window: 1mo');
+		await page.rerender({ __offlineCaps: { ...policy }, __bridgePresent: true });
+		await fireEvent.click(page.getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(page.queryByRole('alert')).toBeNull());
+		expect(page.getByLabelText('Preferred offline window')).toHaveValue('90d');
+	});
+
 	it('shows the cache controls when the policy allows access without approval', async () => {
 		const { getByRole } = render(SettingsPage, {
 			__offlineCaps: caps({ allowed: true, approvalState: 'pending', requireApproval: false }),
@@ -112,6 +131,55 @@ describe('settings offline storage card', () => {
 		await vi.waitFor(() => expect(getByRole('button', { name: /request approval/i })).toBeEnabled());
 		await fireEvent.click(getByRole('button', { name: /request approval/i }));
 		expect(queryByRole('alert')).toBeNull(); // pending is hopeful, not an error
+	});
+
+	it('shows a failed approval request inline until retry', async () => {
+		const request = vi.spyOn(client, 'offlineOptIn')
+			.mockRejectedValueOnce(new Error('conflict'))
+			.mockResolvedValueOnce({ effectiveCapabilities: { apps: {}, features: {}, offline: deviceCaps(false, true) } });
+		const page = render(SettingsPage, {
+			__offlineCaps: caps({ approvalState: 'pending' }),
+			__bridgePresent: true,
+		} as never);
+		const button = page.getByRole('button', { name: /request approval/i });
+		await vi.waitFor(() => expect(button).toBeEnabled());
+		await fireEvent.click(button);
+		expect(await page.findByRole('alert')).toBeVisible();
+		await fireEvent.click(button);
+		await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(button).toBeEnabled());
+		expect(page.queryByRole('alert')).toBeNull();
+	});
+
+	it('keeps opt-in and sync preference writes mutually exclusive and retains a failed draft', async () => {
+		const optIn = Promise.withResolvers<never>();
+		const sync = Promise.withResolvers<Response>();
+		const request = vi.spyOn(client, 'offlineOptIn').mockReturnValueOnce(optIn.promise);
+		const write = vi.fn(() => sync.promise);
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url === '/api/user/offline/sync-preferences') return write();
+			return Response.json({ credentials: [] });
+		}));
+		const page = render(SettingsPage, { __bridgePresent: true } as never);
+		const prefs = await page.findByTestId('e5-network-prefs');
+		const toggle = page.getByRole('switch', { name: /cache mail on this device/i });
+		const save = page.getByTestId('e5-save-prefs');
+		await fireEvent.click(within(prefs).getByRole('switch'));
+		expect(save).toBeEnabled();
+		await fireEvent.click(toggle);
+		await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+		expect(save).toBeDisabled();
+		expect(write).not.toHaveBeenCalled();
+		optIn.reject(new Error('conflict'));
+		await vi.waitFor(() => expect(save).toBeEnabled());
+		expect(toggle).toBeChecked();
+		await fireEvent.click(save);
+		await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+		expect(toggle).toBeDisabled();
+		sync.resolve(new Response(null, { status: 409 }));
+		expect(await page.findByTestId('e5-save-remedy')).toBeVisible();
+		expect(toggle).toBeEnabled();
+		expect(save).toBeEnabled();
 	});
 
 	it('keeps a passkey read failure visible independently of pending offline approval', async () => {

@@ -347,7 +347,9 @@ export function createContractBridge(options: {
 				throw new Error(`native batch refused: ${refusal}`);
 			}
 			if (budget) {
-				const serialized = JSON.stringify(statement.params ?? []);
+				const { params: supplied = [] } = statement;
+				if (!Array.isArray(supplied)) refuse('transactionBatch', appKey, 'invalid-params');
+				const serialized = JSON.stringify(supplied);
 				bytes += Buffer.byteLength(sql) + Buffer.byteLength(serialized);
 				if (bytes > budget.maxParamBytes) refuse('transactionBatch', appKey, 'too-many-bytes');
 				const params: unknown = JSON.parse(serialized);
@@ -431,6 +433,7 @@ export function createContractBridge(options: {
 		},
 		async migrateStore(appKey, targetVersion) {
 			if (!authorized.has(appKey)) refuse('migrateStore', appKey, 'foreign-app-handle');
+			if (appKey !== 'mail') refuse('migrateStore', appKey, 'unmanaged-store');
 			if (!Number.isSafeInteger(targetVersion)) refuse('migrateStore', appKey, 'unknown-version');
 			if (targetVersion > MAIL_SCHEMA_VERSION) refuse('migrateStore', appKey, 'ahead-version');
 			const current = storeVersions.get(appKey) ?? 0;
@@ -477,6 +480,7 @@ export function createContractBridge(options: {
 			if (!authorized.has(appKey)) refuse('exec', appKey, 'foreign-app-handle');
 			stores.delete(appKey);
 			storeVersions.delete(appKey);
+			schemaInitConsumed.delete(appKey);
 		},
 	};
 }

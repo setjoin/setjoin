@@ -436,6 +436,11 @@ impl GuardCore {
                 if !Self::valid_alias(&alias) {
                     return Err(GuardError::Crypto("bad vault alias".into()));
                 }
+                if (domain_hex.is_some() && (device_hex.is_some() || bio_hex.is_some()))
+                    || (tier == KeyTier::DeviceUnlock && bio_hex.is_some())
+                {
+                    return Err(GuardError::Crypto("conflicting key wraps".into()));
+                }
                 let mut fell_back = false;
                 let key = match tier {
                     KeyTier::Biometric => {
@@ -625,7 +630,7 @@ impl GuardCore {
     fn purge(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
         tx.execute("DELETE FROM totp_accounts", [])?;
         tx.execute("DELETE FROM vault_items", [])?;
-        tx.execute("DELETE FROM meta WHERE key <> 'kdf_params'", [])?;
+        tx.execute("DELETE FROM meta WHERE key IS NOT 'kdf_params'", [])?;
         Ok(())
     }
 

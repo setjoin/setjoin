@@ -120,13 +120,19 @@ export function reduceShellGenerationState(
 		generations: Object.fromEntries(Object.entries(input.generations).map(([id, generation]) => [id, { ...generation, members: [...generation.members] }])),
 	};
 	if (event.type === 'installed') {
+		const retained = state.generations[event.buildId];
+		const members = [...event.members].sort().filter((path, index, sorted) => index === 0 || path !== sorted[index - 1]);
+		if (retained?.acknowledged === true && (
+			retained.buildId !== event.buildId || retained.members.length !== members.length ||
+			retained.members.some((path, index) => path !== members[index])
+		)) return state;
 		state.candidateBuildId = event.buildId;
 		state.candidateActivatedAtMs = null;
 		state.failedBuildId = state.failedBuildId === event.buildId ? null : state.failedBuildId;
 		state.generations[event.buildId] = {
 			buildId: event.buildId,
-			members: [...new Set(event.members)].sort(),
-			acknowledged: state.generations[event.buildId]?.acknowledged === true,
+			members,
+			acknowledged: retained?.acknowledged === true,
 		};
 	} else if (
 		event.type === 'activated' &&
@@ -169,7 +175,7 @@ export function candidateExpired(state: ShellGenerationState, nowMs: number, tim
 
 export function retainedMemberBuilds(state: ShellGenerationState, path: string): string[] {
 	const normalized = normalizePublicPath(path);
-	if (!normalized || isSensitivePath(normalized)) return [];
+	if (!normalized || normalized !== path || isSensitivePath(normalized)) return [];
 	return [state.candidateBuildId, state.currentBuildId, state.previousBuildId]
 		.filter((id): id is string => Boolean(id))
 		.filter((id, index, ids) => ids.indexOf(id) === index)

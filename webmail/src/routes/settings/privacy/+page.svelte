@@ -11,6 +11,7 @@
 	import { loadSessionStore } from '$lib/stores/session';
 	import { createSettingsResource } from '$lib/composables/settings-resource.svelte';
 	import { authedBootstrap } from '$lib/composables/authed-bootstrap.svelte';
+	import { isNotificationPrefsResponse as validNotificationPreferences } from '../notifications/preferences';
 
 	interface NotificationPrefs {
 		device_fingerprint?: string;
@@ -66,11 +67,9 @@
 	): data is NotificationPrefsResponse & { preferences: NotificationPrefs[] } {
 		if (typeof data !== 'object' || data === null) return false;
 		const response = data as { preferences?: unknown };
-		return (
-			Array.isArray(response.preferences) &&
-			response.preferences.every(isNotificationPrefs) &&
-			response.preferences.filter((row: NotificationPrefs) => !row.device_fingerprint).length <= 1
-		);
+		if (!Array.isArray(response.preferences) || !response.preferences.every(isNotificationPrefs)) return false;
+		const globals = response.preferences.filter((row) => !row.device_fingerprint);
+		return globals.length === 1 || (globals.length === 0 && validNotificationPreferences(data));
 	}
 
 	// Both settings resources run through the shared settings-resource
@@ -214,7 +213,7 @@
 		const global = prefsData.preferences.find(
 			(p: NotificationPrefs) => !p.device_fingerprint
 		);
-		globalPrefs = global ?? null;
+		globalPrefs = global ?? prefsData.preferences[0] ?? null;
 		policy = global?.read_receipt_policy ?? 'ask';
 		prefsVerified = true;
 	}

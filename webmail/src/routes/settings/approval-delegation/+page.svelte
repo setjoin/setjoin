@@ -8,6 +8,7 @@
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { logger } from '$lib/logger';
 	import { loadSession } from '$lib/jmap/client';
+	import { isIsoCalendarDate } from '$lib/mail/oofSchedule';
 	import { directorySearch, setDirectoryAccountId } from '$lib/stores/directory';
 	import type { DirectoryMember } from '$lib/stores/directory';
 	import { Card, Switch, Input, Button, showToast, Spinner } from '$lib/components/ui';
@@ -25,6 +26,11 @@
 		ends_at: string | null;
 	}
 
+	function isDelegationTime(value: unknown): boolean {
+		return value === null || (typeof value === 'string' && isIsoCalendarDate(value.slice(0, 10)) &&
+			/^T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?$/.test(value.slice(10)));
+	}
+
 	function isDelegationWire(data: unknown): data is DelegationWire {
 		if (typeof data !== 'object' || data === null || Array.isArray(data)) return false;
 		const d = data as Record<string, unknown>;
@@ -35,8 +41,7 @@
 			d.delegate_user_id >= 0 &&
 			typeof d.delegate_name === 'string' &&
 			typeof d.delegate_email === 'string' &&
-			(d.starts_at === null || typeof d.starts_at === 'string') &&
-			(d.ends_at === null || typeof d.ends_at === 'string')
+			isDelegationTime(d.starts_at) && isDelegationTime(d.ends_at)
 		);
 	}
 

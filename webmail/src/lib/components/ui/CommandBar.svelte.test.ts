@@ -196,6 +196,34 @@ describe('CommandBar', () => {
 		expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus();
 	});
 
+	it.each(['menu', 'split'] as const)('roves from the directly focused %s item', async (kind) => {
+		render(CommandBar, { label: 'Actions', items: [dropdownCommand(kind)] });
+		await fireEvent.click(screen.getByRole('button', { name: 'Options' }));
+		await tick();
+		const [first, second] = screen.getAllByRole('menuitem');
+		expect(first).toHaveFocus();
+		second.focus();
+		await tick();
+		expect(second.tabIndex).toBe(0);
+		expect(first.tabIndex).toBe(-1);
+		await fireEvent.keyDown(second, { key: 'ArrowDown' });
+		expect(first).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('leaves modified %s navigation to system shortcuts', async (kind) => {
+		render(CommandBar, { label: 'Actions', items: [dropdownCommand(kind)] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		trigger.focus();
+		expect(await fireEvent.keyDown(trigger, { key: 'ArrowDown', metaKey: true })).toBe(true);
+		expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		await tick();
+		const first = screen.getByRole('menuitem', { name: 'One' });
+		expect(await fireEvent.keyDown(first, { key: 'End', ctrlKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(first, { key: 'Home', altKey: true })).toBe(true);
+		expect(first).toHaveFocus();
+	});
+
 	it.each(['menu', 'split'] as const)('respects composition and Escape ownership for %s items', async (kind) => {
 		render(CommandBar, { label: 'Actions', items: [dropdownCommand(kind)] });
 		const trigger = screen.getByRole('button', { name: 'Options' });

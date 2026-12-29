@@ -264,7 +264,8 @@
 		return ATTACHMENT_PREFETCH_VALUES.map((value) => ({ value, label: t(`offline.e5.settings.att.${value}`) }));
 	}
 	async function e5SavePrefs(): Promise<void> {
-		if (!e5SaveConfigured) return;
+		if (!e5SaveConfigured || optInBusy || e5SettingsView?.pending) return;
+		offlineLive = '';
 		const ok = await e5ui.submitSettings();
 		if (ok) {
 			// Single-announcer contract: this page's ONE polite live region
@@ -558,7 +559,7 @@
 	}
 
 	async function changeOptIn(checked: boolean, requestApproval = false) {
-		if (optInBusy) return;
+		if (optInBusy || e5SettingsView?.pending) return;
 		const session = $jmapSession;
 		const epoch = $authGeneration;
 		const account = accountIdentity;
@@ -569,6 +570,7 @@
 		if (!session?.effectiveCapabilities || !account || !device) return;
 		optInBusy = true;
 		optInError = '';
+		offlineLive = '';
 		try {
 			if (await readOwnDeviceId() !== device || !current()) throw new Error('Device changed');
 			const reply = await offlineOptIn(checked);
@@ -590,17 +592,20 @@
 		}
 	}
 
+	let prevKey: string | null = null;
+	onDestroy(() => { windowPref = undefined; });
 	$effect(() => {
-		void $authGeneration;
-		if (!bridgePresent || !offlineCaps?.allowed || !offlineOptedIn) {
+		const key = bridgePresent && offlineCaps?.allowed && offlineOptedIn
+			? JSON.stringify([accountIdentity, $authGeneration, policyDays]) : null;
+		if (key === prevKey) return;
+		prevKey = key;
+		if (key === null) {
 			windowPref = undefined;
 			return;
 		}
-		let active = true;
-		const pref = new WindowPreference(() => active && !e5Active && !!offlineCaps?.allowed);
+		const pref: WindowPreference = new WindowPreference(() => windowPref === pref && !e5Active && !!offlineCaps?.allowed);
 		windowPref = pref;
 		void pref.load().catch(() => { /* loadFailed provides inline retry */ });
-		return () => { active = false; };
 	});
 
 	const enrolledDate = $derived($user?.totp_enabled_at);
@@ -889,7 +894,7 @@
 							<Switch
 								label={t('settings.offline.opt_in_label')}
 								bind:checked={offlineOptedIn}
-								disabled={optInBusy || !boundDevice || !syncProjection}
+								disabled={optInBusy || e5SettingsView?.pending || !boundDevice || !syncProjection}
 								onchange={(e) => changeOptIn(e.currentTarget.checked)}
 							/>
 							{#if !boundDevice || !syncProjection}
@@ -968,7 +973,7 @@
 									variant="secondary"
 									size="sm"
 									data-testid="e5-save-prefs"
-									disabled={e5SettingsView.pending || !e5SaveConfigured || !e5SettingsView.dirty}
+									disabled={optInBusy || e5SettingsView.pending || !e5SaveConfigured || !e5SettingsView.dirty}
 									onclick={e5SavePrefs}
 								>
 									{e5SettingsView.pending ? t('offline.e5.settings.pending') : t('offline.e5.settings.save')}
@@ -1005,9 +1010,12 @@
 							variant="primary"
 							size="sm"
 							aria-label={t('settings.offline.request_approval')}
-							disabled={optInBusy || !boundDevice || !syncProjection}
+							disabled={optInBusy || e5SettingsView?.pending || !boundDevice || !syncProjection}
 							onclick={() => changeOptIn(true, true)}
 						>{t('settings.offline.request_approval')}</Button>
+						{#if optInError}
+							<p role="alert" class="sj-offline-card__opt-in-error">{optInError}</p>
+						{/if}
 					</div>
 				{:else if offlineCaps.approvalState === 'denied'}
 					<!-- DENIED: matter-of-fact, neutral — NOT alarming -->
