@@ -253,6 +253,24 @@ async fn losing_the_lease_or_cancelling_during_staging_stops_remaining_cleanup()
 }
 
 #[tokio::test]
+async fn a_stale_listing_entry_cannot_override_a_fresh_or_unknown_staging_age() {
+    let protected = BTreeSet::from([
+        "tmp/blob-upload/fresh".to_owned(),
+        "tmp/blob-upload/missing-date".to_owned(),
+    ]);
+    let mut staged = protected.clone();
+    staged.insert("tmp/blob-upload/unused".to_owned());
+    let store = Arc::new(Storage {
+        staged: Mutex::new(staged),
+        timeout: false,
+    });
+    let runner = BlobGcRunner::new(State::default(), store.clone()).with_worm_config(Config::Off);
+    let summary = runner.tick_with_mode(GcMode::Live).await.unwrap();
+    assert_eq!(summary.staging_swept, 1);
+    assert_eq!(*store.staged.lock().unwrap(), protected);
+}
+
+#[tokio::test]
 async fn staging_must_outlive_an_uncertain_intent_check_and_a_stale_worker() {
     let queue = BTreeSet::from([
         "tmp/blob-upload/stale".to_owned(),

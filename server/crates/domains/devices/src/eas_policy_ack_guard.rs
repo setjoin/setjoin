@@ -87,6 +87,7 @@ impl Guard {
         device: Device,
         offer: Option<Issued>,
         wipe_response: bool,
+        withdraw: bool,
         now: i64,
     ) -> Result<i64, Denial> {
         // Only evidence for this exact enrollment may disclose or set a stop.
@@ -108,24 +109,27 @@ impl Guard {
         };
         // As in ProvisionNonceLedger, reject clocks beyond the last usable
         // issue time on every path. Report a stop first even on clock failure.
-        let deadline = now.checked_add(i64::from(self.ttl_secs));
+        let deadline = now
+            .checked_add(i64::from(self.ttl_secs))
+            .filter(|_| now >= 0);
         if let Some(reason) = stop {
-            if now >= 0 && deadline.is_some() {
+            if deadline.is_some() {
                 self.phase = Phase::Closed(reason);
             }
             return Err(reason);
         }
         // A stale correlation cannot suppress a trusted stop for this device
         // or advance the clock for another enrollment.
-        let deadline = deadline.filter(|_| now >= self.last_seen);
         let allowed = device.state == Some(State::Allowed);
-        if !allowed && deadline.is_some() {
+        if (withdraw || !allowed) && deadline.is_some() {
             self.phase = Phase::Idle;
         }
         if offer.is_some_and(|issued| issued.binding != self.binding) {
             return Err(Denial::BindingMismatch);
         }
-        let expires_at = deadline.ok_or(Denial::InvalidClock)?;
+        let expires_at = deadline
+            .filter(|_| now >= self.last_seen)
+            .ok_or(Denial::InvalidClock)?;
         if !allowed {
             self.last_seen = now;
             return Err(Denial::DeviceNotAllowed);
@@ -142,7 +146,7 @@ impl Guard {
         now: i64,
     ) -> Result<Issued, Denial> {
         let wipe = matches!(response, Response::RemoteWipe | Response::WipeAcked);
-        let expires_at = self.check(device, None, wipe, now)?;
+        let expires_at = self.check(device, None, wipe, false, now)?;
         let Response::PolicyOffer(key, policy) = response else {
             return Err(Denial::InvalidOffer);
         };
@@ -169,9 +173,8 @@ impl Guard {
     /// Withdraw the offer on policy replacement or deliver a terminal event
     /// between requests. Keep the issuance floor even after invalidation.
     pub fn invalidate(&mut self, device: Device, now: i64) -> Result<(), Denial> {
-        self.check(device, None, false, now)?;
+        self.check(device, None, false, true, now)?;
         self.last_seen = now;
-        self.phase = Phase::Idle;
         Ok(())
     }
 
@@ -184,7 +187,7 @@ impl Guard {
         request: Request,
         now: i64,
     ) -> Result<(), Denial> {
-        self.check(device, Some(offer), false, now)?;
+        self.check(device, Some(offer), false, false, now)?;
         // Even a failed echo must fence rollback across the deadline.
         self.last_seen = now;
         match self.phase {
@@ -511,6 +514,39 @@ mod tests {
             );
             let next = guard.issue(live(), offer(8), 12).unwrap();
             assert_eq!(guard.acknowledge(live(), next, ack(8), 12), Ok(()));
+        }
+    }
+
+    #[test]
+    fn clock_rollback_cannot_preserve_an_offer_across_withdrawal_or_access_loss() {
+        for state in [
+            Some(State::Allowed),
+            Some(State::Blocked),
+            Some(State::Quarantined),
+            None,
+        ] {
+            let (mut guard, issued) = pending();
+            let device = Device { state, ..live() };
+            let result = if state == Some(State::Allowed) {
+                guard.invalidate(device, 9)
+            } else {
+                guard.acknowledge(device, issued, ack(7), 9)
+            };
+            assert_eq!(result, Err(Denial::InvalidClock));
+            assert_eq!(
+                guard.issue(live(), offer(8), 9).err(),
+                Some(Denial::InvalidClock)
+            );
+            assert_eq!(
+                guard.acknowledge(live(), issued, ack(7), 10),
+                Err(Denial::NoChallenge)
+            );
+            assert_eq!(
+                guard.issue(live(), offer(7), 10).err(),
+                Some(Denial::InvalidOffer)
+            );
+            let fresh = guard.issue(live(), offer(8), 10).unwrap();
+            assert_eq!(guard.acknowledge(live(), fresh, ack(8), 10), Ok(()));
         }
     }
 

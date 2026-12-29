@@ -128,6 +128,20 @@ impl SrvResolver for Discovery {
 }
 
 #[tokio::test]
+async fn blank_ad_hosts_are_rejected_before_connecting() {
+    for target in ["", " ", "."] {
+        let discovery = Discovery(Ok(vec!["dc.example.org.".into(), target.into()]));
+        assert!(AdClient::new("example.org", "", "", "", &discovery)
+            .await
+            .is_err());
+    }
+    let empty = Discovery(Ok(vec![]));
+    assert!(AdClient::new("example.org", "", "", " \t", &empty)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn outage_refuses_new_login_and_unverified_grant_use() {
     let failed = Discovery(Err("unavailable".into()));
     let error = AdClient::new("example.org", "", "", "", &failed)

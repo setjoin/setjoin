@@ -78,7 +78,7 @@ pub async fn departments(
 /// Render a flat list of departments into a deterministic JSON tree.
 /// Sorts siblings by `(sort_order, name, id)` and guards against cycles so
 /// children are never lost or randomized regardless of input order (#184).
-fn render_department_tree(all: &[Department]) -> String {
+fn render_department_tree(all: &[Department]) -> Option<String> {
     let mut ordered: Vec<&Department> = all.iter().collect();
     ordered.sort_by(|a, b| {
         a.sort
@@ -89,29 +89,30 @@ fn render_department_tree(all: &[Department]) -> String {
     fn render(
         ordered: &[&Department],
         node: &Department,
-        ancestors: &mut std::collections::HashSet<i64>,
+        remaining: &mut std::collections::HashSet<i64>,
     ) -> String {
-        ancestors.insert(node.id);
+        remaining.remove(&node.id);
         let mut kids = Vec::new();
         for d in ordered {
-            if d.parent == Some(node.id) && !ancestors.contains(&d.id) {
-                kids.push(render(ordered, d, ancestors));
+            if d.parent == Some(node.id) && remaining.contains(&d.id) {
+                kids.push(render(ordered, d, remaining));
             }
         }
-        ancestors.remove(&node.id);
         node.json(Some(if kids.is_empty() {
             "null".to_owned()
         } else {
             format!("[{}]", kids.join(","))
         }))
     }
-    let mut ancestors = std::collections::HashSet::new();
+    let mut remaining = all.iter().map(|d| d.id).collect();
     let roots: Vec<String> = ordered
         .iter()
         .filter(|d| d.parent.is_none())
-        .map(|d| render(&ordered, d, &mut ancestors))
+        .map(|d| render(&ordered, d, &mut remaining))
         .collect();
-    done(format!("[{}]", roots.join(",")))
+    remaining
+        .is_empty()
+        .then(|| done(format!("[{}]", roots.join(","))))
 }
 
 /// `GET /admin/departments/tree`.
@@ -123,7 +124,7 @@ pub async fn department_tree(
         .run_admin_read_contract(admin, &sql::DEPARTMENTS_TREE, &[])
         .await?;
     let all: Vec<Department> = decode_rows(&rows, department)?;
-    Ok(render_department_tree(&all))
+    render_department_tree(&all).ok_or_else(invalid)
 }
 
 fn verdict_json(rows: &[Row]) -> Result<serde_json::Value, StatementFailure> {
@@ -316,6 +317,10 @@ fn digest(input: &PolicyInput<'_>) -> String {
     )
 }
 
+fn policy_filter<T>(values: &Option<Vec<T>>) -> Option<&[T]> {
+    values.as_deref().filter(|values| !values.is_empty())
+}
+
 /// `POST /admin/email-address-policies`: the created row's JSON.
 pub async fn policy_create(
     factory: &TxFactory,
@@ -342,10 +347,10 @@ pub async fn policy_create(
                 &name,
                 &enabled,
                 &overwrite,
-                &input.departments,
-                &input.domains,
-                &input.mailbox_types,
-                &input.ad_ous,
+                &policy_filter(&input.departments),
+                &policy_filter(&input.domains),
+                &policy_filter(&input.mailbox_types),
+                &policy_filter(&input.ad_ous),
                 &primary,
                 &input.additional,
                 &duplicate,
@@ -567,7 +572,12 @@ pub async fn match_count(
         .run_admin_read_contract(
             admin,
             &sql::EAP_MATCH_COUNT,
-            &[departments, domains, mailbox_types, ad_ous],
+            &[
+                &policy_filter(departments),
+                &policy_filter(domains),
+                &policy_filter(mailbox_types),
+                &policy_filter(ad_ous),
+            ],
         )
         .await?;
     let n: i32 = rows
@@ -618,6 +628,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn create_and_match_count_bind_empty_filters_as_null() {
+        assert_eq!(policy_filter::<String>(&None), None);
+        assert_eq!(policy_filter::<String>(&Some(vec![])), None);
+        assert_eq!(policy_filter::<i64>(&Some(vec![])), None);
+        let departments = Some(vec![String::from("Sales")]);
+        let domains = Some(vec![7_i64, 11]);
+        assert_eq!(policy_filter(&departments), departments.as_deref());
+        assert_eq!(policy_filter(&domains), domains.as_deref());
+    }
+
+    #[test]
     fn templates_follow_go_validation_order() {
         assert_eq!(
             template_problem("a.b"),
@@ -644,6 +665,24 @@ mod tests {
             compact("{\"a\": \"x y\", \"b\": [1, 2]}"),
             "{\"a\":\"x y\",\"b\":[1,2]}"
         );
+    }
+
+    #[test]
+    fn department_tree_rejects_unreachable_departments() {
+        let dept = |id, parent| Department {
+            id,
+            parent,
+            name: id.to_string(),
+            path: String::new(),
+            ou: String::new(),
+            sort: 0,
+            users: 0,
+        };
+        assert_eq!(render_department_tree(&[]).unwrap(), "[]\n");
+        let cycle = [dept(1, None), dept(2, Some(3)), dept(3, Some(2))];
+        assert!(render_department_tree(&cycle).is_none());
+        let orphan = [dept(1, None), dept(2, Some(3))];
+        assert!(render_department_tree(&orphan).is_none());
     }
 
     #[test]
@@ -674,8 +713,8 @@ mod tests {
             dept(4, "leaf-a", Some(3), 1),
             dept(5, "leaf-b", Some(3), 1),
         ];
-        let tree_a = render_department_tree(&input);
-        let tree_b = render_department_tree(&reversed);
+        let tree_a = render_department_tree(&input).unwrap();
+        let tree_b = render_department_tree(&reversed).unwrap();
         assert_eq!(tree_a, tree_b, "tree output must be order-independent");
         let parsed: serde_json::Value = serde_json::from_str(&tree_a).unwrap();
         let root_kids = parsed[0]["children"].as_array().unwrap();
@@ -697,14 +736,14 @@ mod tests {
         assert_eq!(grand_ids, vec![4, 5], "depth-3 grandchildren preserved");
 
         // Cycle safety: a root pointing into a cycle (and a self-looping root) must
-        // execute the `ancestors` guard in `render()` and terminate cleanly.
+        // execute the `remaining` guard in `render()` and terminate cleanly.
         reversed.push(dept(10, "self-root", None, 1));
         reversed.push(dept(10, "self-loop", Some(10), 2));
         reversed.push(dept(20, "cyc-root", None, 2));
         reversed.push(dept(21, "cyc-mid", Some(20), 1));
         reversed.push(dept(20, "cyc-back", Some(21), 1));
         let cyclic: serde_json::Value =
-            serde_json::from_str(&render_department_tree(&reversed)).unwrap();
+            serde_json::from_str(&render_department_tree(&reversed).unwrap()).unwrap();
         let roots = cyclic.as_array().unwrap();
         let cyc_root = roots.iter().find(|n| n["id"] == 20).unwrap();
         let cyc_kids = cyc_root["children"].as_array().unwrap();
