@@ -192,6 +192,51 @@ describe('Office.js document selections', () => {
 });
 
 describe('Office.js conditional write receipts and teardown', () => {
+	it('binds approval and opening to the declared target and snapshot data', () => {
+		const { controller, approval } = approved(word);
+		const target = new Proxy(word, {
+			get: (item, key) => key === 'rangeId' ? 'other' : Reflect.get(item, key)
+		});
+		const adapter = createOfficeJsDocSheet(controller, { ...approval, target }, accept);
+		const foreign = { ...initial, target: { ...word, rangeId: 'other' } };
+		expect(() => adapter.open('commands', 'edit', foreign)).toThrow('permission-denied');
+		const get = vi.fn(() => { throw new Error('unexpected property read'); });
+		const pane = adapter.open('commands', 'edit', new Proxy(initial, { get }));
+		pane.select(word);
+		expect(pane.read()).toEqual(initial);
+		expect(get).not.toHaveBeenCalled();
+	});
+
+	it('never publishes a receipt whose own request ID differs from its property reads', async () => {
+		const ok = saved(change);
+		const receipt = new Proxy({ ...ok, requestId: 'other' }, {
+			get: (_, key) => Reflect.get(ok, key)
+		});
+		const { pane, adapter } = running(async () => receipt);
+		const listener = vi.fn();
+		pane.subscribe(listener);
+		await expect(pane.write(change)).rejects.toMatchObject({ code: 'uncertain' });
+		expect(listener).not.toHaveBeenCalled();
+		expect(() => pane.read()).toThrow('revoked');
+		const reopened = adapter.open('commands', 'edit', initial);
+		reopened.select(word);
+		expect(reopened.read()).toEqual(initial);
+	});
+
+	it('does not advance the shared revision if the entry closes during receipt inspection', async () => {
+		const receipt = new Proxy(saved(change), {
+			ownKeys(item) {
+				pane.close();
+				return Reflect.ownKeys(item);
+			}
+		});
+		const { pane, adapter } = running(async () => receipt);
+		const sibling = adapter.open('commands', 'edit', initial);
+		sibling.select(word);
+		await expect(pane.write(change)).rejects.toMatchObject({ code: 'revoked' });
+		expect(sibling.read()).toEqual(initial);
+	});
+
 	it('validates and dispatches the same own data values without consulting proxy reads', async () => {
 		const save = vi.fn(accept);
 		const { pane } = running(save);
@@ -260,7 +305,8 @@ describe('Office.js conditional write receipts and teardown', () => {
 		const ok = saved(change);
 		for (const receipt of [
 			null, { ...ok, target: slide }, { ...ok, requestId: 'other' }, { ...ok, baseRevision: 3 },
-			{ ...ok, revision: 4 }, { ...ok, status: 'partial' }, { ...ok, fallback: true }
+			{ ...ok, revision: 4 }, { ...ok, status: 'partial' }, { ...ok, fallback: true },
+			{ ...ok, status: 'failed' }, { target: word, requestId: 'op-1', baseRevision: 4, status: 'saved' }
 		]) {
 			const save = vi.fn<OfficeJsSave>(() => receipt
 				? Promise.resolve(receipt as OfficeJsReceipt) : Promise.reject(new Error('transport')));

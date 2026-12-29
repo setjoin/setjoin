@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export interface ExtensionIdentity {
 	readonly orgId: string;
 	readonly accountId: string;
@@ -52,8 +54,11 @@ function identifier(value: string): string {
 
 function subset(request: readonly ExtensionPermission[], allowed: readonly ExtensionPermission[]) {
 	if (!Array.isArray(request)) return null;
-	const copy: ExtensionPermission[] = Array.from(request);
-	if (!copy.length || new Set(copy).size !== copy.length || !copy.every(p => allowed.includes(p))) return null;
+	const count = request.length;
+	if (!Number.isSafeInteger(count) || count < 1 || count > allowed.length) return null;
+	const copy: ExtensionPermission[] = Array.from({ length: count },
+		(_, index) => Object.getOwnPropertyDescriptor(request, index)?.value);
+	if (new SvelteSet(copy).size !== count || !copy.every(p => allowed.includes(p))) return null;
 	return Object.freeze(copy);
 }
 
@@ -81,7 +86,7 @@ function inspect(owner: ExtensionIdentity, manifest: ExtensionManifest): Extensi
 export function createExtensionApproval(identity: ExtensionIdentity, manifest: ExtensionManifest) {
 	const owner = { orgId: identifier(identity.orgId), accountId: identifier(identity.accountId) };
 	let review: ExtensionReview | null = inspect(owner, manifest);
-	let active = new Map<ExtensionPermission, AbortController>();
+	let active = new SvelteMap<ExtensionPermission, AbortController>();
 	let tearingDown = false;
 
 	function abort(controllers: Iterable<AbortController>) {
@@ -98,7 +103,7 @@ export function createExtensionApproval(identity: ExtensionIdentity, manifest: E
 		// Detach every scope and retire the old session before the first synchronous listener.
 		const retired = [...active.values()];
 		active.clear();
-		active = new Map<ExtensionPermission, AbortController>();
+		active = new SvelteMap<ExtensionPermission, AbortController>();
 		review = next;
 		abort(retired);
 	}

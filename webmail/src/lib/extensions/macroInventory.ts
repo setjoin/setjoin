@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 const kinds = [
 	'macro', 'vba', 'vba-module', 'xlm', 'office-script', 'com', 'vsto', 'office-js', 'connector', 'workflow'
 ] as const;
@@ -92,7 +94,7 @@ function nullableText(value: unknown): string | null {
 }
 
 function uniqueBy<T>(items: readonly T[], key: (item: T) => string): Map<string, T> {
-	const index = new Map<string, T>();
+	const index = new SvelteMap<string, T>();
 	for (const item of items) {
 		const id = key(item);
 		if (index.has(id)) throw new TypeError('Duplicate inventory identifier');
@@ -159,7 +161,7 @@ function compare(sample: MacroSample, review: MacroReview | null): MacroInventor
 
 	// A mapping only describes the exact reviewed snapshot, including ordered workflow steps.
 	const mappings = differences.length ? [] : review?.mappings ?? [];
-	const known = new Set(mappings.map(mapping => mapping.capability));
+	const known = new SvelteSet(mappings.map(mapping => mapping.capability));
 	const unknownCapabilities = sample.capabilities.filter(name => !known.has(name));
 	if (unknownCapabilities.length) gaps.push('unknown-capabilities');
 	const riskFields = risks.filter(key => sample[key].length > 0);

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	createOfficeJsHost, inspectOfficeJsManifest, officeJsReasonLabel, parseOfficeJsManifest,
 	type OfficeJsCapabilities, type OfficeJsManifest, type OfficeJsTarget
@@ -90,7 +91,7 @@ describe('original Office.js manifest inspection', () => {
 		expect(host.approve(owner, review, input.permissions)).toBeNull();
 		for (const { code } of review.missing) {
 			const translations = (['en', 'zh', 'de'] as const).map(locale => officeJsReasonLabel(code, locale));
-			expect(new Set(translations).size).toBe(3);
+			expect(new SvelteSet(translations).size).toBe(3);
 			expect(translations[1]).toMatch(/\p{Script=Han}/u);
 		}
 		expect(officeJsReasonLabel('commands', 'en')).toBe('Unsupported command');
@@ -102,6 +103,7 @@ describe('original Office.js manifest inspection', () => {
 		for (const patch of [
 			{ kind: 'rewritten-plugin' }, { fallbackPlugin: 'local-rewrite' }, { host: 'Access' },
 			{ source: 'javascript:void(0)' }, { source: 'https://user:pass@example.org/' },
+			{ source: 'https://example.org/pane\u0000' }, { source: 'https://example.org/\u202e' },
 			{ version: '1.2beta' }, { minHostVersion: '16..1' }, { id: '' },
 			{ requirements: { Mailbox: 1.1 } }, { requirements: ['Mailbox'] }, { commands: ['a', 'a'] },
 			{ taskPanes: [null] }, { permissions: 'ReadItem' }, { lifecycleHooks: undefined }
@@ -110,6 +112,15 @@ describe('original Office.js manifest inspection', () => {
 		}
 		expect(() => parseOfficeJsManifest(null)).toThrow(TypeError);
 		expect(() => parseOfficeJsManifest({ kind: 'office-js' })).toThrow(TypeError);
+	});
+
+	it('checks the declared commands even when an iterator omits an unsupported entry', () => {
+		const iterator = vi.fn(() => manifest.commands.values());
+		const commands = Object.defineProperty([...manifest.commands, 'Other'], Symbol.iterator, { value: iterator });
+		const result = inspectOfficeJsManifest({ ...manifest, commands }, target);
+		expect(result.status).toBe('partial');
+		expect(result.missing).toEqual([{ code: 'commands', name: 'Other' }]);
+		expect(iterator).not.toHaveBeenCalled();
 	});
 
 	it('does not count inherited object members as supported API sets', () => {
@@ -155,6 +166,49 @@ describe('Office.js approval and teardown', () => {
 		expect(session.open(owner, 'commands', 'MessageComposeCommandSurface')).toBeNull();
 		expect(session.open(owner, 'taskPanes', 'MessageReadCommandSurface')).toBeNull();
 		expect(session.dispatch(owner, 'RecipientsChanged', vi.fn())).toBe(false);
+	});
+
+	it('requires real grant entries and a review that stays current throughout approval', () => {
+		const host = createOfficeJsHost(manifest, target, owner);
+		const review = host.review!;
+		const wrong = Object.assign(['ReadWriteMailbox'], { includes: () => true });
+		expect(host.approve(owner, review, wrong)).toBeNull();
+		const grants = new Proxy(manifest.permissions, {
+			get(list, key) {
+				if (key === 'length') host.revokePermission('ReadItem');
+				return Reflect.get(list, key);
+			}
+		});
+		expect(host.approve(owner, review, grants)).toBeNull();
+		expect(host.review).not.toBe(review);
+		expect(host.approve(owner, host.review!, manifest.permissions)).not.toBeNull();
+	});
+
+	it('cannot open an entry if reading the identity revokes the session', () => {
+		const { host, session, expectStopped } = running();
+		const who = {
+			...owner,
+			get accountId() {
+				host.revokePermission('ReadItem');
+				return owner.accountId;
+			}
+		};
+		expect(session.open(who, 'taskPanes', 'ShowTaskpane')).toBeNull();
+		expectStopped();
+	});
+
+	it('keeps sign-out terminal during replacement inspection', () => {
+		const { host, expectStopped } = running();
+		const next = {
+			...manifest,
+			get version() {
+				host.changeIdentity(null);
+				return '2';
+			}
+		};
+		expect(() => host.replaceManifest(next)).toThrow('uninstalled');
+		expect(host.review).toBeNull();
+		expectStopped();
 	});
 
 	it('allows an entry to close independently', () => {

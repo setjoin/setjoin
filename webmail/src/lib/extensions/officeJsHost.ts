@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 const hosts = ['Word', 'Excel', 'PowerPoint', 'Outlook'] as const;
 type OfficeHost = (typeof hosts)[number];
 const lists = ['commands', 'taskPanes', 'permissions', 'lifecycleHooks'] as const;
@@ -44,8 +46,11 @@ function identifier(value: unknown): string {
 
 function identifiers(value: unknown): readonly string[] {
 	if (!Array.isArray(value)) throw new TypeError('Expected an Office.js list');
-	const ids = Array.from(value, identifier);
-	if (new Set(ids).size !== ids.length) throw new TypeError('Duplicate Office.js identifier');
+	const count = value.length;
+	if (!Number.isSafeInteger(count) || count < 0) throw new TypeError('Invalid Office.js list length');
+	const ids: string[] = [];
+	for (let i = 0; i < count; i++) ids.push(identifier(Object.getOwnPropertyDescriptor(value, i)?.value));
+	if (new SvelteSet(ids).size !== ids.length) throw new TypeError('Duplicate Office.js identifier');
 	return Object.freeze(ids);
 }
 
@@ -87,7 +92,7 @@ export function parseOfficeJsManifest(input: unknown): OfficeJsManifest {
 	const host = hosts.find(name => name === data.host);
 	if (!host) throw new TypeError('Invalid Office.js host');
 	const source = data.source;
-	if (typeof source !== 'string' || !/^https:\/\/[^/]/i.test(source) || /[\s\\]/.test(source)) {
+	if (typeof source !== 'string' || !/^https:\/\/[^/]/i.test(source) || /[\s\\\p{Cc}\p{Cf}]/u.test(source)) {
 		throw new TypeError('Expected an HTTPS add-in source');
 	}
 	const url = new URL(source);
@@ -188,7 +193,7 @@ export function createOfficeJsHost(input: unknown, target: OfficeJsTarget, owner
 	const id = review.manifest.id;
 	let installed = true;
 	let active: AbortController | null = null;
-	const entries = new Set<AbortController>();
+	const entries = new SvelteSet<AbortController>();
 
 	function shutdown() {
 		const lifetime = active;
@@ -217,12 +222,15 @@ export function createOfficeJsHost(input: unknown, target: OfficeJsTarget, owner
 		if (!changeIdentity(identity) || active || !review || review !== inspected ||
 			review.status !== 'supported') return null;
 		const { manifest } = review;
-		if (grants.length !== manifest.permissions.length ||
-			!manifest.permissions.every(permission => grants.includes(permission))) return null;
+		if (!Array.isArray(grants) || grants.length !== manifest.permissions.length) return null;
+		const granted: unknown[] = manifest.permissions.map((_, i) => Object.getOwnPropertyDescriptor(grants, i)?.value);
+		if (!manifest.permissions.every(permission => granted.includes(permission)) ||
+			review !== inspected || active) return null;
 
 		const lifetime = new AbortController();
 		active = lifetime;
-		const authorized = (who: OfficeJsIdentity) => active === lifetime && changeIdentity(who);
+		const authorized = (who: OfficeJsIdentity) =>
+			active === lifetime && changeIdentity(who) && !lifetime.signal.aborted;
 		return {
 			open(who, kind, name) {
 				if (!authorized(who) || (kind !== 'commands' && kind !== 'taskPanes') ||
@@ -260,6 +268,7 @@ export function createOfficeJsHost(input: unknown, target: OfficeJsTarget, owner
 			shutdown();
 			if (!installed) throw new Error('Office.js add-in uninstalled');
 			const replacement = inspectOfficeJsManifest(next, target);
+			if (!installed) throw new Error('Office.js add-in uninstalled');
 			if (replacement.manifest.id !== id) throw new TypeError('Office.js add-in ID changed');
 			review = replacement;
 			return review;

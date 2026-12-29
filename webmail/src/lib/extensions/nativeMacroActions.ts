@@ -92,9 +92,11 @@ function parseRequest(input: unknown): Request | null {
 	if (Reflect.ownKeys(input).length !== (notify ? 5 : 4) ||
 		!identifier(idempotencyKey) || !identifier(reportId) ||
 		(notify && !identifier(recipientId)) ||
-		!Array.isArray(amounts) || !amounts.length || amounts.length > 1000) return null;
+		!Array.isArray(amounts)) return null;
+	const count: unknown = Object.getOwnPropertyDescriptor(amounts, 'length')?.value;
+	if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > 1000) return null;
 	const amountsCents: number[] = [];
-	for (let index = 0; index < amounts.length; index++) {
+	for (let index = 0; index < count; index++) {
 		const amount: unknown = Object.getOwnPropertyDescriptor(amounts, index)?.value;
 		if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 0) return null;
 		amountsCents.push(amount);
@@ -144,7 +146,13 @@ export function previewNativeMacro(
 	state: NativeMacroState, input: unknown, access: NativeMacroAccess
 ): NativeMacroState {
 	if (!sameOwner(state, access)) return record(state, 'wrong-identity', null);
-	const request = parseRequest(input);
+	let request: Request | null;
+	try {
+		request = parseRequest(input);
+	} catch {
+		// A revoked proxy can throw during inspection. Still retire any previous preview.
+		return record(state, 'invalid-input', null);
+	}
 	if (!request) return record(state, 'invalid-input', null);
 	const { macro, reportId, recipientId, idempotencyKey, amountsCents } = request;
 	const scopes: Scope[] = [{ action: 'write-total', reportId }];

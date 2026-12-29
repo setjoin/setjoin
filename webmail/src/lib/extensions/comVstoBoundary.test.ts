@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	comVstoReasonLabel, inspectComVsto, recordComVstoExit,
 	type ComVstoReview, type ComVstoSample, type ComVstoTarget
@@ -123,7 +124,7 @@ describe('COM/VSTO inventory and refusal policy', () => {
 		for (const input of [
 			null, {}, getter, { ...com, hooks }, { ...com, kind: 'office-js' }, { ...com, kind: 'unknown' },
 			{ ...com, approval: 'approved-synthetic' }, { ...com, sha256: 'a' }, { ...com, version: '1.x' },
-			{ ...com, progId: 'unsafe\nname' }, { ...com, id: 'x\u0085y' }, { ...com, processBits: '32' },
+			{ ...com, progId: 'invalid\nname' }, { ...com, id: 'x\u0085y' }, { ...com, processBits: '32' },
 			{ ...com, hooks: [] }, { ...com, hooks: ['task-pane', 'task-pane'] }, { ...com, permissions: Array(1) }
 		]) {
 			expect(inspectComVsto(input, lab, review())).toMatchObject({
@@ -161,7 +162,7 @@ describe('COM/VSTO inventory and refusal policy', () => {
 		expect(diagnostics).toEqual(['webHost', 'nativeOnly', 'unverified']);
 		for (const code of diagnostics) {
 			const messages = (['en', 'zh', 'de'] as const).map(locale => comVstoReasonLabel(code, locale));
-			expect(new Set(messages).size).toBe(3);
+			expect(new SvelteSet(messages).size).toBe(3);
 			expect(messages[1]).toMatch(/\p{Script=Han}/u);
 		}
 		expect(comVstoReasonLabel('webHost', 'en')).toContain('cannot load or run');

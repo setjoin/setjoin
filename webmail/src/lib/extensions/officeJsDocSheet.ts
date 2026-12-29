@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { createOfficeJsHost, OfficeJsIdentity, OfficeJsInspection } from './officeJsHost';
 
 export type OfficeJsSelection = Readonly<{ documentId: string } & (
@@ -74,8 +75,10 @@ function ownData(value: unknown, keys: readonly string[]): Record<string, unknow
 	return fields;
 }
 
-function exact(value: unknown, keys: readonly string[]): boolean {
-	return ownData(value, keys) !== null;
+function exact<T extends object>(value: T, keys: readonly string[]): T {
+	const fields = ownData(value, keys);
+	if (!fields) refuse('unsupported');
+	return fields as T;
 }
 
 function identifier(value: unknown): value is string {
@@ -86,19 +89,22 @@ function index(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function selection(target: OfficeJsSelection): OfficeJsSelection {
-	if (!target || !identifier(target.documentId)) refuse('unsupported');
+function selection(input: OfficeJsSelection): OfficeJsSelection {
+	if (!input) refuse('unsupported');
+	const host = Object.getOwnPropertyDescriptor(input, 'host')?.value;
+	const keys = host === 'Word' ? ['rangeId'] : host === 'PowerPoint' ? ['slideId', 'shapeId']
+		: ['worksheetId', 'rowIndex', 'columnIndex', 'rowCount', 'columnCount'];
+	const target = exact(input, ['host', 'documentId', ...keys]);
+	if (target.host !== host || !identifier(target.documentId)) refuse('unsupported');
 	switch (target.host) {
 		case 'Word':
-			if (!exact(target, ['host', 'documentId', 'rangeId']) || !identifier(target.rangeId)) refuse('unsupported');
+			if (!identifier(target.rangeId)) refuse('unsupported');
 			break;
 		case 'PowerPoint':
-			if (!exact(target, ['host', 'documentId', 'slideId', 'shapeId']) ||
-				!identifier(target.slideId) || !identifier(target.shapeId)) refuse('unsupported');
+			if (!identifier(target.slideId) || !identifier(target.shapeId)) refuse('unsupported');
 			break;
 		case 'Excel':
-			if (!exact(target, ['host', 'documentId', 'worksheetId', 'rowIndex', 'columnIndex', 'rowCount', 'columnCount']) ||
-				!identifier(target.worksheetId) || !index(target.rowIndex) || !index(target.columnIndex) ||
+			if (!identifier(target.worksheetId) || !index(target.rowIndex) || !index(target.columnIndex) ||
 				!index(target.rowCount) || !index(target.columnCount) || !target.rowCount || !target.columnCount ||
 				target.rowIndex + target.rowCount > 1048576 || target.columnIndex + target.columnCount > 16384) {
 				refuse('unsupported');
@@ -107,7 +113,7 @@ function selection(target: OfficeJsSelection): OfficeJsSelection {
 		default:
 			refuse('unsupported');
 	}
-	return Object.freeze({ ...target });
+	return Object.freeze(target);
 }
 
 function matches(target: OfficeJsSelection, input: unknown): boolean {
@@ -147,18 +153,20 @@ function content(target: OfficeJsSelection, value: unknown): Content {
 	));
 }
 
-function receiptRevision(result: OfficeJsReceipt, write: OfficeJsWrite): number {
+function receiptRevision(receipt: OfficeJsReceipt, write: OfficeJsWrite): number {
 	const keys = ['target', 'requestId', 'baseRevision', 'status'];
-	if (!result || !exact(result, result.status === 'saved' ? [...keys, 'revision'] : keys) ||
-		!matches(write.target, result.target) || result.requestId !== write.requestId ||
+	const result = ownData(receipt, [...keys, 'revision']) ?? ownData(receipt, keys);
+	if (!result || !matches(write.target, result.target) || result.requestId !== write.requestId ||
 		result.baseRevision !== write.baseRevision) refuse('uncertain');
 	switch (result.status) {
 		case 'saved':
-			if (!index(result.revision) || result.revision <= write.baseRevision) refuse('uncertain');
+			if (!Object.hasOwn(result, 'revision') || !index(result.revision) ||
+				result.revision <= write.baseRevision) refuse('uncertain');
 			return result.revision;
 		case 'failed':
 		case 'conflict':
 		case 'unsupported':
+			if (Object.hasOwn(result, 'revision')) refuse('uncertain');
 			return refuse(result.status);
 		default:
 			return refuse('uncertain');
@@ -175,23 +183,24 @@ interface WriteState {
 export function createOfficeJsDocSheet(
 	host: ReturnType<typeof createOfficeJsHost>, approval: OfficeJsDocumentApproval, save: OfficeJsSave
 ) {
-	if (!exact(approval, ['identity', 'review', 'permission', 'target'])) refuse('unsupported');
-	const { review, permission } = approval;
-	const identity = Object.freeze({ ...approval.identity });
-	const target = selection(approval.target);
+	const { review, permission, identity: owner, target: selected } =
+		exact(approval, ['identity', 'review', 'permission', 'target']);
+	const identity = Object.freeze({ ...owner });
+	const target = selection(selected);
 	if (!review || host.review !== review || review.manifest.host !== target.host ||
 		(permission !== 'ReadDocument' && permission !== 'WriteDocument' && permission !== 'ReadWriteDocument')) {
 		refuse('permission-denied');
 	}
 	const session = host.approve(identity, review, [permission]) ?? refuse('permission-denied');
-	const writes: WriteState = { attempted: new Set(), pending: null, revision: 0 };
+	const writes: WriteState = { attempted: new SvelteSet<string>(), pending: null, revision: 0 };
 
 	function open(kind: 'commands' | 'taskPanes', name: string, initial: OfficeJsSnapshot) {
 		if (host.review !== review) refuse('revoked');
-		if (!exact(initial, ['target', 'revision', 'value']) || !index(initial.revision)) refuse('unsupported');
-		if (!matches(target, initial.target)) refuse('permission-denied');
-		if (initial.revision < writes.revision) refuse('conflict');
-		const snapshot = Object.freeze({ target, revision: initial.revision, value: content(target, initial.value) });
+		const fields = exact(initial, ['target', 'revision', 'value']);
+		if (!index(fields.revision)) refuse('unsupported');
+		if (!matches(target, fields.target)) refuse('permission-denied');
+		const snapshot = Object.freeze({ target, revision: fields.revision, value: content(target, fields.value) });
+		if (snapshot.revision < writes.revision) refuse('conflict');
 		const entry = session.open(identity, kind, name);
 		if (!entry) refuse('permission-denied');
 		writes.revision = snapshot.revision;
@@ -206,7 +215,7 @@ function documentEntry(
 ) {
 	const { signal } = entry;
 	const { target } = initial;
-	const listeners = new Set<(event: OfficeJsDocumentEvent) => void>();
+	const listeners = new SvelteSet<(event: OfficeJsDocumentEvent) => void>();
 	let snapshot: OfficeJsSnapshot | null = initial;
 	let selected = false;
 	let notifying = false;
@@ -302,6 +311,7 @@ function documentEntry(
 			cancel = undefined;
 			active();
 			const revision = receiptRevision(result, request);
+			active();
 			if (revision <= writes.revision) refuse('conflict');
 			writes.revision = revision;
 			snapshot = Object.freeze({ target, revision, value });

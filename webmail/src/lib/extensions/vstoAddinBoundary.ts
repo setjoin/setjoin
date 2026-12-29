@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { ExtensionIdentity } from './extensionApproval';
 
 const hosts = ['Word', 'Excel', 'PowerPoint', 'Outlook'] as const;
@@ -83,7 +84,7 @@ export function parseVstoManifest(input: unknown): VstoManifest {
 	const events = identifiers(field(input, 'events'));
 	const capabilities = identifiers(field(input, 'capabilities'));
 	if (!events.length || [...opening, ...closing].some(name => events.includes(name)) ||
-		new Set(capabilities).size !== capabilities.length) throw new TypeError('Invalid VSTO scenario');
+		new SvelteSet(capabilities).size !== capabilities.length) throw new TypeError('Invalid VSTO scenario');
 
 	return Object.freeze({
 		kind: 'vsto', id: identifier(field(input, 'id')), version: version(field(input, 'version')),
@@ -97,9 +98,9 @@ export function inspectVstoAddin(input: unknown, target: VstoTarget) {
 	const manifest = parseVstoManifest(input);
 	const { platform, host, officeBuild, clrVersion, vstoRuntimeVersion, approvedPackage } = target;
 	const sequence = Object.freeze([...opening, ...manifest.events, ...closing]);
-	const supported = new Set(identifiers(target.supportedEvents ?? []));
-	const allowed = new Set(identifiers(target.allowedCapabilities ?? []));
-	const missingEvents = Object.freeze([...new Set(sequence)].filter(name => !supported.has(name)));
+	const supported = new SvelteSet(identifiers(target.supportedEvents ?? []));
+	const allowed = new SvelteSet(identifiers(target.allowedCapabilities ?? []));
+	const missingEvents = Object.freeze([...new SvelteSet(sequence)].filter(name => !supported.has(name)));
 	const restrictedCapabilities = Object.freeze(manifest.capabilities.filter(name => !allowed.has(name)));
 	const checks = {
 		windows: platform === 'windows',
