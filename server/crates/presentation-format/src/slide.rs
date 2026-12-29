@@ -1167,14 +1167,13 @@ pub(crate) fn new_slide_xml(slide_width: i64, slide_height: i64) -> String {
     )
 }
 
-/// Text content placeholders of a slide layout, in `p:spTree` order, when
+/// Text placeholders of a slide layout, in `p:spTree` order, when
 /// every placeholder in the layout can be represented as a text `p:sp` on a
 /// new slide. Returns `None` when the layout has a non-text placeholder
 /// (picture, chart, table, ...), a malformed placeholder binding, a nested
 /// placeholder, unknown extra `p:nvPr` content, or is not a layout; the
-/// caller then falls back to a plain text box. Date, footer, slide-number and
-/// header placeholders are validated but not returned because they are layout
-/// chrome, not per-slide content.
+/// caller then falls back to a plain text box. Keep layout chrome until the
+/// caller has checked the uniqueness of placeholder indices.
 pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutPlaceholderSeed>> {
     let doc = parse_xml("slideLayout", xml).ok()?;
     let root = doc.root_element();
@@ -1215,10 +1214,7 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
         if has_extra {
             return None;
         }
-        let parsed = parse_placeholder("slideLayout", ph_node).ok()?;
-        if parsed.effective_kind().is_content() {
-            seeds.push(parsed);
-        }
+        seeds.push(parse_placeholder("slideLayout", ph_node).ok()?);
     }
     Some(seeds)
 }

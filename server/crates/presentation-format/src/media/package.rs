@@ -293,6 +293,20 @@ fn source<'a, 'i>(properties: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
     if in_alternate_content(media) {
         return Err(MediaError::InvalidRelationship);
     }
+    let parent = media
+        .parent_element()
+        .ok_or(MediaError::InvalidRelationship)?;
+    if parent != properties {
+        let list = parent
+            .parent_element()
+            .ok_or(MediaError::InvalidRelationship)?;
+        if !is_el(parent, PM_NS, "ext")
+            || !is_el(list, PM_NS, "extLst")
+            || list.parent_element() != Some(properties)
+        {
+            return Err(MediaError::InvalidRelationship);
+        }
+    }
     Ok(media)
 }
 
@@ -368,7 +382,7 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
         } else {
             Relations::new()
         };
-        let mut objects = BTreeSet::new();
+        let mut objects = BTreeMap::new();
         for node in root.descendants().filter(|n| is_el(*n, PM_NS, "cNvPr")) {
             if node.ancestors().find(|n| {
                 is_el(*n, PM_NS, "spTree")
@@ -382,7 +396,7 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
                 .attribute("id")
                 .and_then(|v| v.parse::<u32>().ok())
                 .ok_or(MediaError::InvalidPresentation)?;
-            if id == 0 || !objects.insert(ObjectId(id)) {
+            if id == 0 || objects.insert(ObjectId(id), node).is_some() {
                 return Err(MediaError::InvalidPresentation);
             }
         }
@@ -400,7 +414,11 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
             match clip {
                 Ok(clip) => {
                     if let super::Start::OnClick(Some(target)) = clip.start {
-                        if !objects.contains(&target) {
+                        if objects
+                            .get(&target)
+                            .copied()
+                            .is_none_or(in_alternate_content)
+                        {
                             deck.diagnostics.push(MediaDiagnostic {
                                 id: Some(id),
                                 error: MediaError::InvalidTiming,
@@ -768,8 +786,18 @@ mod tests {
         for (tag, error) in [
             ("pic", MediaError::InvalidRelationship),
             ("audio", MediaError::InvalidTiming),
+            ("sp", MediaError::InvalidTiming),
         ] {
             let mut package = mp3_package();
+            if tag == "sp" {
+                package.replace(
+                    SLIDE,
+                    r#"<p:cTn repeatCount="indefinite"/>"#,
+                    r#"<p:cTn><p:stCondLst><p:cond evt="onClick">
+                    <p:tgtEl><p:spTgt spid="2"/></p:tgtEl>
+                    </p:cond></p:stCondLst></p:cTn>"#,
+                );
+            }
             package.replace(
                 SLIDE,
                 &format!("<p:{tag}>"),
@@ -950,6 +978,11 @@ mod tests {
     #[test]
     fn ambiguous_media_timing_never_exposes_the_clip() {
         for timing in [
+            r#"<p:cTn><p:stCondLst><p:cond p:evt="onClick"/></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond p:delay="500"/></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond event="onClick"/></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst><p:cond>onClick</p:cond></p:stCondLst></p:cTn>"#,
+            r#"<p:cTn><p:stCondLst>onClick<p:cond/></p:stCondLst></p:cTn>"#,
             r#"<p:cTn/><p:cTn repeatCount="indefinite"/>"#,
             r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst><p:cond evt="onClick"/></p:stCondLst></p:cTn>"#,
             r#"<p:cTn><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:stCondLst/></p:cTn>"#,
@@ -1097,6 +1130,33 @@ mod tests {
             assert_eq!(deck.to_bytes(), Err(MediaError::InvalidRelationship));
             assert_eq!(deck.original_bytes(), bytes);
         }
+    }
+
+    #[test]
+    fn nested_extension_data_cannot_supply_a_media_embed() {
+        let mut package = mp3_package();
+        package.replace(
+            SLIDE,
+            "<p14:media ",
+            r#"<p:extLst><p:ext uri="other"><a:extLst><p14:media "#,
+        );
+        package.replace(
+            SLIDE,
+            "</p14:media>",
+            "</p14:media></a:extLst></p:ext></p:extLst>",
+        );
+        let bytes = package.bytes();
+        let deck = inspect(&bytes);
+        assert_eq!(
+            deck.diagnostics(),
+            &[MediaDiagnostic {
+                id: Some(CUE),
+                error: MediaError::InvalidRelationship,
+            }]
+        );
+        assert_eq!(deck.payload(CUE), None);
+        assert_eq!(deck.to_bytes(), Err(MediaError::InvalidRelationship));
+        assert_eq!(deck.original_bytes(), bytes);
     }
 
     #[test]
