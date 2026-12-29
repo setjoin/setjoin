@@ -78,6 +78,54 @@ async fn stream_sends_config_then_pcm_and_delivers_partial_then_the_final_after_
 }
 
 #[tokio::test]
+async fn immediate_close_flushes_all_queued_pcm_before_the_stop_frame() {
+    let fake = FakeFunasr::start("p", "f").await;
+    let mut stream = Client::new(&fake.url()).stream(CancellationToken::new(), 16000, "short");
+    // Queue an entire short utterance before the dial task runs.
+    for n in 1..=32 {
+        stream.sender.send(vec![0; 2 * n]).await;
+    }
+    stream.closer.close();
+    stream.sender.send(vec![0; 66]).await;
+    let partial = recv(&mut stream.results).await.expect("partial");
+    assert_eq!(partial.text, "p");
+    assert!(!partial.is_final);
+    let last = recv(&mut stream.results).await.expect("final");
+    assert_eq!(last.text, "f");
+    assert!(last.is_final);
+    assert!(recv(&mut stream.results).await.is_none());
+
+    let seen = fake.observed.lock().unwrap();
+    assert_eq!(seen.frames.len(), 34);
+    for n in 1..=32 {
+        assert_eq!(seen.frames[n], (1, Frame::Binary(2 * n)));
+    }
+    assert_eq!(
+        seen.frames[33],
+        (1, Frame::Text(r#"{"is_speaking":false}"#.into()))
+    );
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_a_stalled_websocket_handshake() {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let client = Client::new(&format!("ws://{}", listener.local_addr().unwrap()));
+    let cancel = CancellationToken::new();
+    let mut stream = client.stream(cancel.clone(), 16000, "stalled");
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("dial started")
+        .unwrap();
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), stream.results.recv())
+        .await
+        .expect("cancellation must not wait for a handshake");
+    assert!(result.is_none());
+}
+
+#[tokio::test]
 async fn a_dropped_connection_emits_degraded_and_reconnects_with_a_new_config_frame() {
     let fake = FakeFunasr::start_with("p", "f", Some(2)).await;
     let client = Client::new(&fake.url());
