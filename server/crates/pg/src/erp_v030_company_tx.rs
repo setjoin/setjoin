@@ -269,6 +269,7 @@ pub async fn erp_company_grant_membership(
         role_key,
     )
     .await
+    .inspect_err(|error| tx.record_statement_failure(error))
 }
 
 pub async fn erp_company_revoke_membership(
@@ -287,6 +288,7 @@ pub async fn erp_company_revoke_membership(
         role_key,
     )
     .await
+    .inspect_err(|error| tx.record_statement_failure(error))
 }
 
 /// The company selects the local read scope. Only the tenant is passed to
