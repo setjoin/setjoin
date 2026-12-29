@@ -807,8 +807,9 @@ pub async fn admin_spaces(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
 ) -> Result<Value, StatementFailure> {
+    let domain = proof.enforced_domain_scope();
     let rows = factory
-        .run_admin_read_contract(proof, &sql::ADMIN_SPACES, &[])
+        .run_admin_read_contract(proof, &sql::ADMIN_SPACES, &[&domain])
         .await?;
     let mut out: Vec<Value> = rows
         .iter()

@@ -310,12 +310,22 @@ impl StorageRuntime {
                 }
             }
         }
-        if let CommandOutcome::Unknown { operation } =
-            crate::storage::reconcile_count(factory, user, admin, operation, id, reimported).await
-        {
-            return Err(StorageFailure::Unknown(operation));
+        let outcome =
+            crate::storage::reconcile_count(factory, user, admin, operation, id, reimported).await;
+        Self::reconcile_result(reimported, outcome)
+    }
+
+    fn reconcile_result(
+        reimported: i64,
+        outcome: CommandOutcome<(), setjoin_pg::StatementFailure>,
+    ) -> Result<String, StorageFailure> {
+        match outcome {
+            CommandOutcome::Committed(()) => Ok(format!("{{\"reimported\":{reimported}}}\n")),
+            CommandOutcome::RolledBack(_) => {
+                Err(StorageFailure::Problem(500, "database error".into()))
+            }
+            CommandOutcome::Unknown { operation } => Err(StorageFailure::Unknown(operation)),
         }
-        Ok(format!("{{\"reimported\":{reimported}}}\n"))
     }
 
     fn admit(&self) -> Result<Admission<'_>, StorageFailure> {
@@ -868,5 +878,31 @@ impl MigrationVisitor for Backfill<'_> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconciliation_requires_a_committed_count() {
+        let rollback =
+            CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(crate::invalid()));
+        assert!(matches!(
+            StorageRuntime::reconcile_result(2, rollback),
+            Err(StorageFailure::Problem(500, _))
+        ));
+        let operation = OperationId([1; 16]);
+        assert!(matches!(
+            StorageRuntime::reconcile_result(2, CommandOutcome::Unknown { operation }),
+            Err(StorageFailure::Unknown(id)) if id.0 == [1; 16]
+        ));
+        assert_eq!(
+            StorageRuntime::reconcile_result(2, CommandOutcome::Committed(()))
+                .as_deref()
+                .ok(),
+            Some("{\"reimported\":2}\n")
+        );
     }
 }

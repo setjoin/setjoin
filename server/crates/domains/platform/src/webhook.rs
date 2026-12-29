@@ -364,7 +364,9 @@ impl Claim {
     }
 
     fn is_valid(&self) -> bool {
-        let Ok(Value::Object(body)) = serde_json::from_str(self.request_body.get()) else {
+        let Ok(Value::Object(body)) =
+            setjoin_contracts::json::parse_json(self.request_body.get().as_bytes())
+        else {
             return false;
         };
         self.id > 0
@@ -1051,6 +1053,16 @@ fn response_preview(bytes: Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn durable_claim_rejects_ambiguous_event_identity() {
+        let raw = r#"[{"id":1,"operation":"5e51ec42-9584-4241-a0d9-61c3b7b9e09c",
+            "subscription_id":2,"event_id":"event-3","event_type":"changed",
+            "request_body":{"id":"other","id":"event-3"},
+            "attempt":1,"url":"https://example.test"}]"#;
+        assert!(Claim::decode_batch(raw, 1).is_err());
+        assert!(Claim::decode_batch(&raw.replace(r#""id":"other","#, ""), 1).is_ok());
+    }
+
     #[test]
     fn response_preview_preserves_text_and_never_invents_replacement_characters() {
         assert_eq!(

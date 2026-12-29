@@ -124,8 +124,9 @@ pub const ADMIN_SHARING_AUDIT: SqlContract = SqlContract {
       || CASE WHEN al.after_state IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('afterState',al.after_state) END AS item
       FROM admin_audit_log al LEFT JOIN users u ON u.id=al.user_id
       WHERE al.action=ANY(ARRAY['mailbox_delegate_granted','mailbox_delegate_revoked','sharing_default_set','sharing_default_cleared']) AND ($1::bigint IS NULL OR al.user_id=$1)
+        AND ($4::bigint IS NULL OR u.domain_id=$4)
       ORDER BY al.occurred_at DESC LIMIT $2 OFFSET $3) t ORDER BY occurred_at DESC"#,
-    params: &[Type::INT8, Type::INT8, Type::INT8],
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -735,7 +736,15 @@ pub const PREVIEW_QUERY: SqlContract = SqlContract {
 pub const PREVIEW_MANIFEST: SqlContract = SqlContract {
     id: "drive.preview_manifest",
     domain: "drive",
-    sql: "SELECT coalesce(jsonb_agg(jsonb_build_object('storageRef',c.storage_ref,'size',c.size_bytes) ORDER BY vc.ordinal),'[]'::jsonb)::text FROM drive_version_chunks vc JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256 JOIN drive_file_versions v ON v.id=vc.version_id WHERE vc.version_id=$1 AND vc.stream='preview' AND (drive_runtime_has_node_capability($2,v.file_node_id,'preview') OR drive_runtime_has_node_capability($2,v.file_node_id,'download'))",
+    sql: r#"SELECT coalesce(jsonb_agg(jsonb_build_object('storageRef',c.storage_ref,'size',c.size_bytes) ORDER BY vc.ordinal),'[]'::jsonb)::text
+ FROM drive_version_chunks vc JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+ JOIN drive_file_versions v ON v.id=vc.version_id JOIN drive_spaces s ON s.id=v.space_id
+ WHERE vc.version_id=$1 AND vc.stream='preview' AND drive_runtime_has_node_capability($2,v.file_node_id,'preview')
+ AND (s.chat_channel_id IS NULL OR EXISTS (
+   SELECT 1 FROM chat_message_attachments cma JOIN chat_messages msg ON msg.id=cma.message_id
+   JOIN chat_channel_members hcm ON hcm.channel_id=msg.channel_id AND hcm.user_id=$2
+   WHERE cma.version_id=v.id AND msg.deleted_at IS NULL AND msg.seq>coalesce(hcm.history_floor_seq,0)
+     AND (hcm.history_floor_seq IS NULL OR msg.created_at>=hcm.joined_at)))"#,
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -812,8 +821,10 @@ pub const ADMIN_READ_PERMISSION: SqlContract = SqlContract {
 pub const ADMIN_SPACES: SqlContract = SqlContract {
     id: "drive.admin_spaces",
     domain: "drive",
-    sql: "SELECT (jsonb_build_object('id',s.id,'name',s.name,'isPersonal',s.is_personal,'classification',s.classification,'role','admin','usedBytes',s.used_bytes,'changeSeq',s.change_seq,'aclMode',s.acl_mode,'aclEpoch',g.epoch,'rootCapabilities','[]'::jsonb,'accessGovernanceEnabled',false) || CASE WHEN s.quota_bytes IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('quotaBytes',s.quota_bytes) END)::text FROM drive_spaces s JOIN drive_acl_generations g ON g.space_id=s.id WHERE s.chat_channel_id IS NULL AND s.meeting_id IS NULL ORDER BY s.is_personal DESC,s.name",
-    params: &[],
+    sql: "SELECT (jsonb_build_object('id',s.id,'name',s.name,'isPersonal',s.is_personal,'classification',s.classification,'role','admin','usedBytes',s.used_bytes,'changeSeq',s.change_seq,'aclMode',s.acl_mode,'aclEpoch',g.epoch,'rootCapabilities','[]'::jsonb,'accessGovernanceEnabled',false) || CASE WHEN s.quota_bytes IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('quotaBytes',s.quota_bytes) END)::text FROM drive_spaces s JOIN drive_acl_generations g ON g.space_id=s.id WHERE s.chat_channel_id IS NULL AND s.meeting_id IS NULL \
+          AND ($1::bigint IS NULL OR EXISTS (SELECT 1 FROM users u WHERE u.id=s.owner_user_id AND u.domain_id=$1)) \
+          ORDER BY s.is_personal DESC,s.name",
+    params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1687,8 +1698,14 @@ pub const WATCH_MATCHING_USERS: SqlContract = SqlContract {
 pub const WATCH_PG_NOTIFY: SqlContract = SqlContract {
     id: "drive.watch_pg_notify",
     domain: "drive",
-    sql: "SELECT pg_notify($1, $2)",
-    params: &[Type::TEXT, Type::TEXT],
+    sql: r#"SELECT pg_notify('drive-watch:' || $1::bigint::text, $2) WHERE EXISTS (
+        SELECT 1 FROM drive_nodes n
+        JOIN drive_node_closure c ON c.space_id = n.space_id AND c.descendant_id = n.id
+        JOIN drive_watches wa ON wa.node_id = c.ancestor_id
+        WHERE wa.user_id = $1 AND n.id = $3 AND n.space_id = $4
+          AND (wa.ops IS NULL OR $5 = ANY(wa.ops))
+          AND public.drive_runtime_has_node_capability(wa.user_id, n.id, 'read_metadata'))"#,
+    params: &[Type::INT8, Type::TEXT, Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,

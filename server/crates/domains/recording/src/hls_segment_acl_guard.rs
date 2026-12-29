@@ -131,6 +131,7 @@ impl HlsSegmentAclGuard {
             || playback.tenant_id != self.scope.tenant_id
             || fence.recording != self.scope.recording
             || current.playlist.recording() != self.scope.recording
+            || current.playlist.meeting_scope() != self.authority.scope
             || fence.authority.actor != self.scope.viewer
             || fence.authority.scope != self.authority.scope
             || playback.participant.actor != self.scope.viewer
@@ -398,11 +399,21 @@ mod tests {
 
     #[test]
     fn playlist_must_match_the_recording_even_on_a_cache_hit() {
-        let list = playlist();
-        let other = ManifestFence {
+        assert_foreign_playlist_denied(ManifestFence {
             recording: RecordingId::new(99).unwrap(),
             ..fence()
-        };
+        });
+    }
+
+    #[test]
+    fn playlist_must_match_the_meeting_even_on_a_cache_hit() {
+        let mut other = fence();
+        other.authority.scope = ResourceScope::Meeting(MeetingId::new(99).unwrap());
+        assert_foreign_playlist_denied(other);
+    }
+
+    fn assert_foreign_playlist_denied(other: ManifestFence) {
+        let list = playlist();
         let segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
         let foreign =
             build_segment_manifest(other.recording, other.authority, &segments, |_| Some(other))

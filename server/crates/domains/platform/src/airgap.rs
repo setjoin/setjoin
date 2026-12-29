@@ -83,16 +83,27 @@ pub struct Store {
 /// floor now lives in a sibling file of the store directory (`<dir>.floor`, never inside it:
 /// the directory's contents are the served index) and only ever rises.
 fn floor_path(dir: &Path) -> PathBuf {
-    let mut name = dir.as_os_str().to_owned();
+    let mut name = dir.components().collect::<PathBuf>().into_os_string();
     name.push(".floor");
     PathBuf::from(name)
 }
 fn read_floor(dir: &Path) -> Result<BTreeMap<String, u64>, String> {
-    match std::fs::read(floor_path(dir)) {
-        Ok(raw) => setjoin_contracts::json::parse_json(&raw).map_err(|e| e.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(error.to_string()),
+    let mut floor = BTreeMap::<String, u64>::new();
+    // Earlier paths ending in "/" or "/." put the floor inside the store.
+    for path in [floor_path(dir), dir.join(".floor"), dir.join("..floor")] {
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let saved: BTreeMap<String, u64> =
+            setjoin_contracts::json::parse_json(&raw).map_err(|e| e.to_string())?;
+        for (slug, version) in saved {
+            let current = floor.entry(slug).or_default();
+            *current = (*current).max(version);
+        }
     }
+    Ok(floor)
 }
 fn write_floor(dir: &Path, floor: &BTreeMap<String, u64>) -> std::io::Result<()> {
     use std::io::Write;
@@ -535,6 +546,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_floor_survives_store_path_variants() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("updates");
+        std::fs::create_dir(&dir).unwrap();
+        let saved = BTreeMap::from([("desktop".to_owned(), 7), ("mobile".to_owned(), 4)]);
+        write_floor(&dir.join(""), &saved).unwrap();
+        assert!(parent.path().join("updates.floor").is_file());
+        assert_eq!(read_floor(&dir).unwrap(), saved);
+        std::fs::write(dir.join(".floor"), br#"{"desktop":5,"mobile":9}"#).unwrap();
+        assert_eq!(read_floor(&dir.join(".")).unwrap()["desktop"], 7);
+        std::fs::write(dir.join("..floor"), br#"{"desktop":8}"#).unwrap();
+        let merged = read_floor(&dir.join(".")).unwrap();
+        assert_eq!(merged["desktop"], 8);
+        assert_eq!(merged["mobile"], 9);
+        std::fs::write(dir.join(".floor"), b"{").unwrap();
+        assert!(read_floor(&dir).is_err());
+    }
 
     #[test]
     fn valid_part_rejects_backslashes_and_traversal() {

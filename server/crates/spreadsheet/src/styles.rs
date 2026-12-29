@@ -618,9 +618,8 @@ impl StyleTable {
             }
             None => (self.default_xf_xml(), XfDesc::default()),
         };
-        let opening_end = base_xml
-            .find('>')
-            .map(|index| index + 1)
+        let opening_end = start_tag_slice(&base_xml, 0)
+            .map(str::len)
             .ok_or_else(|| Error::Invalid("invalid xf fragment in style table".to_owned()))?;
         let mut start_tag = base_xml[..opening_end].to_owned();
         start_tag = set_attr(&start_tag, "numFmtId", &num_fmt_id.to_string());
@@ -1473,6 +1472,22 @@ mod tests {
         assert!(rendered
             .contains("<ns:alignment horizontal=\"right\" vertical=\"bottom\" wrapText=\"1\"/>"));
         assert!(parse_xml(&rendered, "rendered styles").is_ok());
+    }
+
+    #[test]
+    fn derived_xf_preserves_quoted_greater_than_before_number_format() -> Result<()> {
+        let body = base_style_body().replace(
+            "<cellXfs count=\"1\"><xf ",
+            r#"<cellXfs count="1"><xf xmlns:ext="urn:example" ext:label="a>b" "#,
+        );
+        let mut table = StyleTable::parse(Some(&style_sheet(&body)))?;
+        let derived = table.derive_number_format(Some(0), "0.00")?;
+        let rendered = table.render()?;
+        let reopened = StyleTable::parse(Some(&rendered))?;
+        assert_eq!(reopened.number_format(0), Some("General"));
+        assert_eq!(reopened.number_format(derived), Some("0.00"));
+        assert!(reopened.xf_xml(derived)?.contains(r#"ext:label="a>b""#));
+        Ok(())
     }
 
     #[test]

@@ -526,6 +526,53 @@ async fn file_fixture(a: &Client, owner: i64) -> File {
     }
 }
 
+async fn admin_reads_respect_domain_scope(a: &Client, b: &Client, domain: i64, owner: i64) {
+    use setjoin_drive::sql;
+    let other = id(
+        a,
+        "WITH d AS (INSERT INTO domains(name,is_local) VALUES('dpv-other.test',true) RETURNING id)
+         INSERT INTO users(username,domain_id,email,display_name)
+         SELECT 'dpv-other',id,'dpv-other@dpv-other.test','other' FROM d RETURNING id",
+        &[],
+    )
+    .await;
+    const CREATE: &str = "SELECT drive_space_create($1,gen_random_uuid()::text,'regular')";
+    let local = id(a, CREATE, &[owner]).await;
+    let foreign = id(a, CREATE, &[other]).await;
+    for actor in [owner, other] {
+        run(
+            a,
+            (
+                "SELECT audit_write($1,'mailbox_delegate_granted','mailbox',NULL,NULL,NULL,
+                                    NULL,'sharing.manage','core')",
+                &[actor],
+            ),
+        )
+        .await;
+    }
+    let contains = |rows: &[Row], key: &str, expected: i64| {
+        rows.iter().any(|row| {
+            let item: serde_json::Value = serde_json::from_str(row.get(0)).unwrap();
+            item[key].as_i64() == Some(expected)
+        })
+    };
+    for scope in [Some(domain), None] {
+        let spaces = checked(b.query(sql::ADMIN_SPACES.sql, &[&scope]).await);
+        assert!(contains(&spaces, "id", local));
+        assert_eq!(contains(&spaces, "id", foreign), scope.is_none());
+
+        let audit = sql::ADMIN_SHARING_AUDIT.sql;
+        let rows = checked(
+            b.query(audit, &[&None::<i64>, &10_i64, &0_i64, &scope])
+                .await,
+        );
+        assert!(contains(&rows, "userId", owner));
+        assert_eq!(contains(&rows, "userId", other), scope.is_none());
+        let selected = checked(b.query(audit, &[&other, &1_i64, &0_i64, &scope]).await);
+        assert_eq!(selected.is_empty(), scope.is_some());
+    }
+}
+
 async fn lock_watch_requires_the_nodes_space(a: &Client, b: &Client, owner: i64) {
     let f = file_fixture(a, owner).await;
     let other = id(
@@ -561,6 +608,13 @@ async fn watch_list_after_revocation(a: &Client, b: &Client, owner: i64, member:
     checked(a.query(sql::WATCH_PUT.sql, &[&member, &f.node, &ops]).await);
     let watched = checked(b.query_one(sql::WATCHES_LIST.sql, &[&member]).await);
     assert_eq!(watched.get::<_, i64>(0), f.node);
+    let recipient = checked(
+        b.query_one(sql::WATCH_MATCHING_USERS.sql, &[&f.node, &"lock", &f.space])
+            .await,
+    );
+    assert_eq!(recipient.get::<_, i64>(0), member);
+    let delivery: &[&(dyn ToSql + Sync)] = &[&member, &"{}", &f.node, &f.space, &"lock"];
+    checked(b.query_one(sql::WATCH_PG_NOTIFY.sql, delivery).await);
     run(
         a,
         (
@@ -570,6 +624,7 @@ async fn watch_list_after_revocation(a: &Client, b: &Client, owner: i64, member:
     )
     .await;
     assert!(checked(b.query(sql::WATCHES_LIST.sql, &[&member]).await).is_empty());
+    assert!(checked(b.query(sql::WATCH_PG_NOTIFY.sql, delivery).await).is_empty());
 }
 
 async fn age_sibling(a: &Client, owner: i64, space: i64) -> i64 {
@@ -808,6 +863,58 @@ async fn branch_and_audit_races(a: &Client, b: &Client, owner: i64) {
         .await,
         1
     );
+}
+
+async fn preview_rechecks_chat_history(a: &Client, b: &Client, owner: i64) {
+    use setjoin_drive::sql;
+    let f = file_fixture(a, owner).await;
+    let bound = channel(a, owner).await;
+    let source = channel(a, owner).await;
+    run(
+        a,
+        (
+            "SELECT drive_preview_attach($1,repeat('c',64),
+             jsonb_build_array(jsonb_build_object('sha256',repeat('c',64),'size',8)))",
+            &[f.version],
+        ),
+    )
+    .await;
+    run(
+        a,
+        (
+            "UPDATE drive_spaces SET chat_channel_id=$1 WHERE id=$2 AND owner_user_id=$3",
+            &[bound, f.space, owner],
+        ),
+    )
+    .await;
+    run(
+        a,
+        (
+            "WITH msg AS (INSERT INTO chat_messages(channel_id,seq,author_id,body)
+             VALUES($1,1,$2,'preview') RETURNING id)
+             INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+             SELECT $1,id,$3,$4,'source.bin',13 FROM msg",
+            &[source, owner, f.node, f.version],
+        ),
+    )
+    .await;
+    let metadata: Call<'_> = (sql::PREVIEW_QUERY.sql, &[owner, f.version]);
+    let manifest: Call<'_> = (sql::PREVIEW_MANIFEST.sql, &[f.version, owner]);
+    assert_eq!(run(b, metadata).await.len(), 1);
+    let raw: String = run(b, manifest).await[0].get(0);
+    let chunks: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(chunks[0]["size"], 8);
+
+    run(
+        a,
+        (
+            "UPDATE chat_channel_members SET history_floor_seq=1 WHERE channel_id=$1 AND user_id=$2",
+            &[source, owner],
+        ),
+    )
+    .await;
+    assert!(run(b, metadata).await.is_empty());
+    assert_eq!(run(b, manifest).await[0].get::<_, String>(0), "[]");
 }
 
 async fn preview_races(a: &Client, b: &Client, owner: i64) {
@@ -1603,6 +1710,8 @@ async fn exercise(config: Config) {
     mixed_chat_worm_races(&a, &b, owner).await;
     lock_watch_requires_the_nodes_space(&a, &b, owner).await;
     watch_list_after_revocation(&a, &b, owner, member).await;
+    admin_reads_respect_domain_scope(&a, &b, domain, owner).await;
+    preview_rechecks_chat_history(&a, &b, owner).await;
 }
 
 #[tokio::test]

@@ -302,16 +302,22 @@ pub(super) fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> 
     check_json(&body, 1)?;
     let keys: &[&str] = match action {
         BatchCreate => {
-            let items = body
+            let mut items = body
                 .get_mut("items")
                 .and_then(Value::as_array_mut)
+                .map(std::mem::take)
                 .ok_or(NotesError::InvalidRequest)?;
-            check_records(items)?;
-            let mut remaining = IMPORT_BODY_LIMIT;
-            for item in items {
+            check_records(&items)?;
+            // Charge the empty array's envelope and separators before formatting can expand records.
+            let mut remaining = IMPORT_BODY_LIMIT
+                .checked_sub(body.to_string().len())
+                .and_then(|n| n.checked_sub(items.len() - 1))
+                .ok_or(NotesError::DocumentTooLarge)?;
+            for item in &mut items {
                 prepare_record(item, true)?;
                 charge_record(item, &mut remaining)?;
             }
+            body["items"] = Value::Array(items);
             let standard = match body.get("targetMode").and_then(Value::as_str) {
                 Some("quick_notes") => false,
                 Some("section") => true,
@@ -682,6 +688,28 @@ mod tests {
                 Err(NotesError::DocumentTooLarge)
             );
         }
+    }
+
+    #[test]
+    fn staged_package_limit_includes_envelope_and_record_separators() -> Result<(), NotesError> {
+        let mut items = vec![json!("x".repeat(MAX_RECORD_BYTES - 2)); 7];
+        items.push(note("    "));
+        items.push(json!(""));
+        let mut body = json!({"targetMode":"quick_notes","items":items});
+        let padding = IMPORT_BODY_LIMIT - body.to_string().len();
+        body["items"][7] = note("\t");
+        body["items"][8] = json!("x".repeat(padding));
+        let staged = validate(Action::BatchCreate, body.to_string().as_bytes())?;
+        assert_eq!(staged.to_string().len(), IMPORT_BODY_LIMIT);
+
+        body["items"][8] = json!("x".repeat(padding + 1));
+        let raw = body.to_string();
+        assert!(raw.len() < IMPORT_BODY_LIMIT);
+        assert_eq!(
+            validate(Action::BatchCreate, raw.as_bytes()),
+            Err(NotesError::DocumentTooLarge)
+        );
+        Ok(())
     }
 
     #[test]
