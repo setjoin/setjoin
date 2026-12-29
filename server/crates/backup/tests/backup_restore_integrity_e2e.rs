@@ -72,8 +72,6 @@ fn dump_rejects_substitution_truncation_and_rewritten_checksum() -> Result<(), S
 }
 
 fn signed_index(primary_key: &str) -> Index {
-    let signer = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
-    let public = signer.public_key().as_ref();
     let mut index = Index {
         schema_version: 1,
         blob_count: 1,
@@ -86,12 +84,105 @@ fn signed_index(primary_key: &str) -> Index {
             primary_keys: [(HASH.into(), primary_key.into())].into(),
             ..Default::default()
         },
-        signing_public_key: STANDARD_NO_PAD.encode(public),
-        signing_key_id: digest(public),
         ..Default::default()
     };
-    index.signature = STANDARD_NO_PAD.encode(signer.sign(json(&index).as_bytes()));
+    sign(&mut index);
     index
+}
+
+fn sign(index: &mut Index) {
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+    let public = signer.public_key().as_ref();
+    index.signing_public_key = STANDARD_NO_PAD.encode(public);
+    index.signing_key_id = digest(public);
+    index.signature.clear();
+    index.signature = STANDARD_NO_PAD.encode(signer.sign(json(index).as_bytes()));
+}
+
+#[tokio::test]
+async fn restore_rechecks_signature_and_inventory_before_writing() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let backup = workspace.store("backup")?;
+    let primary = workspace.store("primary")?;
+    backup.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let mut changed = signed_index(HASH);
+    changed.blob_manifest.primary_keys.clear();
+    let mut incomplete = signed_index(HASH);
+    incomplete.schema_version = 0;
+    incomplete.signature.clear();
+    let mut duplicate = signed_index(HASH);
+    duplicate.blob_manifest.hashes.push(HASH.into());
+    duplicate.blob_manifest.count = 2;
+    duplicate.blob_count = 2;
+    duplicate.blob_manifest.total_size = 6;
+    duplicate.blob_total_size_bytes = 6;
+    sign(&mut duplicate);
+    let mut orphan = signed_index(HASH);
+    orphan
+        .blob_manifest
+        .primary_keys
+        .insert(digest(b"other"), HASH.into());
+    sign(&mut orphan);
+    for (index, reason) in [
+        (changed, "signature verification failed"),
+        (incomplete, "signature metadata is incomplete"),
+        (duplicate, "duplicate manifest entry"),
+        (orphan, "outside the hash inventory"),
+        (signed_index(""), "invalid primary key layout"),
+        (
+            signed_index(&format!(" {HASH}")),
+            "invalid primary key layout",
+        ),
+    ] {
+        let (count, errors) = restore_from_manifest(&primary, &backup, &index).await;
+        assert_eq!(count, 0);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains(reason), "{errors:?}");
+        assert!(!workspace.0.join("primary").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_counts_verified_existing_and_missing_bytes_together() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let backup = workspace.store("backup")?;
+    let primary = workspace.store("primary")?;
+    backup.put(&format!("blobs/{HASH}"), DATA.to_vec()).await?;
+    let other = digest(b"x");
+    let key = format!("blobs/{other}");
+    let mut index = signed_index(HASH);
+    index.blob_manifest.hashes.push(other);
+    index.blob_manifest.count = 2;
+    index.blob_count = 2;
+    index.blob_manifest.total_size = 4;
+    index.blob_total_size_bytes = 4;
+    sign(&mut index);
+    backup.put(&key, b"y".to_vec()).await?;
+    let (count, errors) = restore_from_manifest(&primary, &backup, &index).await;
+    assert_eq!(count, 0);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("backup verification: sha-256 mismatch"));
+    assert!(!workspace.0.join("primary").exists());
+
+    primary.put(&key, b"x".to_vec()).await?;
+    for (inner, outer) in [(-1, -1), (4, 3), (0, 0), (3, 3), (5, 5)] {
+        let mut bad = index.clone();
+        bad.blob_manifest.total_size = inner;
+        bad.blob_total_size_bytes = outer;
+        sign(&mut bad);
+        let (count, errors) = restore_from_manifest(&primary, &backup, &bad).await;
+        assert_eq!(count, 0);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("backup manifest blob"));
+        assert!(primary.head(HASH).await.is_err());
+    }
+    assert_eq!(
+        restore_from_manifest(&primary, &backup, &index).await,
+        (1, vec![])
+    );
+    assert_eq!(primary.get(HASH, 3).await?, DATA);
+    Ok(())
 }
 
 #[tokio::test]
@@ -156,6 +247,8 @@ async fn signed_traversal_and_posix_aliases_cannot_redirect_io() -> Result<(), S
     primary.put(&blob, DATA.to_vec()).await?;
     for key in [
         traversal.as_str(),
+        "..archive",
+        "..archive/item",
         "blobs/./item",
         r"blobs\..\item",
         "blobs//item",
@@ -188,6 +281,54 @@ async fn signed_traversal_and_posix_aliases_cannot_redirect_io() -> Result<(), S
         .contains("symbolic links"));
     assert_eq!(fs::read(outside).unwrap(), b"keep");
     assert_eq!(primary.get(&blob, 3).await?, DATA);
+    Ok(())
+}
+
+#[tokio::test]
+async fn posix_copy_checks_staged_bytes_before_replacement() -> Result<(), String> {
+    let workspace = Workspace::new();
+    let source = workspace.store("source")?;
+    let target = workspace.store("target")?;
+    let blob = format!("blobs/{HASH}");
+    for key in [HASH, blob.as_str()] {
+        target.put(key, b"old".to_vec()).await?;
+        for (bytes, reason) in [
+            (b"ab".as_slice(), "copy source size mismatch"),
+            (b"abcd".as_slice(), "copy source size mismatch"),
+            (b"abd".as_slice(), "copy source sha-256 mismatch"),
+        ] {
+            source.put(&blob, bytes.to_vec()).await?;
+            assert_eq!(
+                target.copy_from_key(&source, &blob, key, 3).await,
+                Err(reason.into())
+            );
+            assert_eq!(target.get(key, 3).await?, b"old");
+        }
+        source.put(&blob, DATA.to_vec()).await?;
+        target.copy_from_key(&source, &blob, key, 3).await?;
+        assert_eq!(target.get(key, 3).await?, DATA);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn posix_transfers_keep_private_file_modes() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = Workspace::new();
+    let store = workspace.store("store")?;
+    let input = workspace.0.join("input");
+    fs::write(&input, DATA).unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
+    store.put_file("dump", &input).await?;
+    let stored = workspace.0.join("store/du/dump");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&stored), 0o600);
+
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
+    let output = TempFile::new("backup-mode-", ".dump")?;
+    store.get_file("dump", &output.path).await?;
+    assert_eq!(mode(&output.path), 0o600);
+    assert_eq!(fs::read(&output.path).unwrap(), DATA);
     Ok(())
 }
 

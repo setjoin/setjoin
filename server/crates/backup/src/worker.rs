@@ -577,7 +577,12 @@ impl Engine {
                 "write latest index",
             ),
         ];
+        // A later run may replace the latest pointers before the replica reads them.
+        let mut replica_objects = Vec::new();
         for (key, data, context) in writes {
+            if self.replica.is_some() {
+                replica_objects.push((key.clone(), data.len(), digest(&data)));
+            }
             if let Err(e) = self.backup.put(&key, data).await {
                 return self
                     .fail(
@@ -630,7 +635,7 @@ impl Engine {
             let backup = self.backup.clone();
             let replica = replica.clone();
             replicas.spawn(async move {
-                replicate(backup, replica, blobs, stamp).await;
+                replicate(backup, replica, blobs, replica_objects).await;
             });
         }
         if let Err(e) = self.retention().await {
@@ -830,7 +835,12 @@ async fn verify(store: &Store, blob: &Blob) -> Result<(), String> {
     Ok(())
 }
 
-async fn replicate(backup: Store, replica: Store, blobs: Vec<Blob>, stamp: String) {
+async fn replicate(
+    backup: Store,
+    replica: Store,
+    blobs: Vec<Blob>,
+    objects: Vec<(String, usize, String)>,
+) {
     for blob in blobs {
         let key = format!("blobs/{}", blob.hash);
         if replica
@@ -852,22 +862,21 @@ async fn replicate(backup: Store, replica: Store, blobs: Vec<Blob>, stamp: Strin
         .await;
         if let Err(e) = result {
             eprintln!("replica blob {}: {e}", blob.hash);
+            return;
         }
     }
-    for key in [
-        format!("manifests/incr-{stamp}.json"),
-        format!("config-{stamp}.json"),
-        "config.json".into(),
-        format!("backup-manifest-{stamp}.json"),
-        "backup-manifest.json".into(),
-    ] {
+    for (key, size, hash) in objects {
         let result = async {
-            let bytes = backup.get(&key, usize::MAX).await?;
+            let bytes = backup.get(&key, size).await?;
+            if bytes.len() != size || digest(&bytes) != hash {
+                return Err("source changed after publication".to_string());
+            }
             replica.put(&key, bytes).await
         }
         .await;
         if let Err(e) = result {
             eprintln!("replica manifest {key}: {e}");
+            return;
         }
     }
 }
@@ -876,6 +885,57 @@ async fn replicate(backup: Store, replica: Store, blobs: Vec<Blob>, stamp: Strin
 mod tests {
     use super::{resolve_incremental_bare_key, resolve_primary_source_key};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[tokio::test]
+    async fn replica_publishes_only_after_matching_blobs_and_metadata() -> Result<(), String> {
+        use super::{digest, replicate, Blob};
+        use crate::recovery::tests::verified_fixture;
+
+        let (_source, source, _) = verified_fixture().await;
+        let (_target, target, _) = verified_fixture().await;
+        let latest = "backup-manifest.json";
+        let config = "config.json";
+        let blob = Blob {
+            hash: digest(b"new"),
+            minio_ref: String::new(),
+            size: 3,
+        };
+        let key = format!("blobs/{}", blob.hash);
+        let run = || {
+            replicate(
+                source.clone(),
+                target.clone(),
+                vec![blob.clone()],
+                vec![
+                    (config.into(), 3, digest(b"cfg")),
+                    (latest.into(), 3, digest(b"new")),
+                ],
+            )
+        };
+        target.put(latest, b"old".to_vec()).await?;
+        source.put(latest, b"new".to_vec()).await?;
+        source.put(config, b"cfg".to_vec()).await?;
+        run().await;
+        assert_eq!(target.get(latest, 3).await?, b"old");
+        assert!(target.head(config).await.is_err());
+
+        source.put(&key, b"new".to_vec()).await?;
+        source.delete(config).await?;
+        run().await;
+        assert_eq!(target.get(&key, 3).await?, b"new");
+        assert_eq!(target.get(latest, 3).await?, b"old");
+        for bytes in [b"cf".as_slice(), b"bad", b"cfg2"] {
+            source.put(config, bytes.to_vec()).await?;
+            run().await;
+            assert!(target.head(config).await.is_err());
+            assert_eq!(target.get(latest, 3).await?, b"old");
+        }
+        source.put(config, b"cfg".to_vec()).await?;
+        run().await;
+        assert_eq!(target.get(config, 3).await?, b"cfg");
+        assert_eq!(target.get(latest, 3).await?, b"new");
+        Ok(())
+    }
 
     #[test]
     fn resolve_primary_source_key_handles_bare_bucket_and_prefixed_layouts() {
