@@ -116,6 +116,7 @@ pub struct Room {
 
 struct Inner {
     signal: SignalSink,
+    local_sid: String,
     publisher: Arc<dyn PeerConnection>,
     subscriber: Arc<dyn PeerConnection>,
     subscriber_primary: bool,
@@ -276,6 +277,7 @@ impl Room {
     /// connection up) must finish within `CONNECT_TIMEOUT`.
     pub async fn connect(
         room_url: &str,
+        room_name: &str,
         token: &str,
         events: Arc<dyn RoomEvents>,
         options: Options,
@@ -286,7 +288,7 @@ impl Room {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let outcome = tokio::time::timeout_at(
             deadline,
-            Self::join(room_url, token, events, options, started.clone()),
+            Self::join(room_url, room_name, token, events, options, started.clone()),
         )
         .await;
         let failure = match outcome {
@@ -310,6 +312,7 @@ impl Room {
 
     async fn join(
         room_url: &str,
+        room_name: &str,
         token: &str,
         events: Arc<dyn RoomEvents>,
         options: Options,
@@ -347,6 +350,19 @@ impl Room {
         let Some(Resp::Join(join)) = join.message else {
             return Err(LkError("unexpected first signal message".into()));
         };
+        if room_name.is_empty() || join.room.as_ref().is_none_or(|room| room.name != room_name) {
+            return Err(LkError("LiveKit room does not match admission".into()));
+        }
+        let Some(local) = join.participant else {
+            return Err(LkError("missing LiveKit local participant".into()));
+        };
+        if local.sid.is_empty()
+            || lk::participant_info::State::try_from(local.state).is_err()
+            || local.state == lk::participant_info::State::Disconnected as i32
+            || join.other_participants.iter().any(|p| p.sid == local.sid)
+        {
+            return Err(LkError("invalid LiveKit local participant".into()));
+        }
 
         let (pc_tx, pc_rx) = PeerEvents::channel();
         let publisher = build_pc(
@@ -379,6 +395,7 @@ impl Room {
         let closed = CancellationToken::new();
         let inner = Arc::new(Inner {
             signal,
+            local_sid: local.sid,
             publisher,
             subscriber,
             subscriber_primary: join.subscriber_primary,
@@ -778,6 +795,12 @@ async fn handle_signal(
         },
         Some(Resp::Update(update)) => {
             for p in &update.participants {
+                if p.sid == inner.local_sid {
+                    if p.state == lk::participant_info::State::Disconnected as i32 {
+                        return true;
+                    }
+                    continue;
+                }
                 participants.update(p);
             }
         }

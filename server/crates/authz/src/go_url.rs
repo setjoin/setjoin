@@ -155,7 +155,7 @@ pub fn go_url_parse(raw: &str) -> Result<GoUrl, ()> {
             Some(i) => {
                 let info = &authority[..i];
                 let valid = info.chars().all(|c| {
-                    c.is_alphanumeric()
+                    c.is_ascii_alphanumeric()
                         || matches!(
                             c,
                             '-' | '.'
@@ -268,6 +268,9 @@ pub fn request_path(raw: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        if b[i].is_ascii_control() {
+            return None;
+        }
         if b[i] == b'%' {
             out.push(u8::from_str_radix(&raw[i + 1..i + 3], 16).ok()?);
             i += 3;
@@ -471,6 +474,26 @@ mod handler_path_tests {
     }
     fn s(p: &str) -> Option<Vec<u8>> {
         Some(p.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn request_paths_reject_raw_controls_but_decode_escaped_bytes() {
+        for byte in (0u8..=31).chain([127]) {
+            let control = char::from(byte);
+            assert_eq!(h(&format!("/api/a{control}b")), None, "{byte}");
+            assert_eq!(
+                h(&format!("/api/a%{byte:02X}b")),
+                s(&format!("/a{control}b"))
+            );
+        }
+    }
+
+    #[test]
+    fn userinfo_requires_percent_encoding_for_non_ascii_characters() {
+        use super::go_url_parse;
+
+        assert!(go_url_parse("https://caf\u{e9}@example.test/").is_err());
+        assert!(go_url_parse("https://caf%C3%A9@example.test/").is_ok());
     }
 
     #[test]

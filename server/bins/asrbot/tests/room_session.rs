@@ -59,8 +59,43 @@ async fn stalled_join_cannot_extend_room_shutdown_with_a_second_validation_timeo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatched_room_ends_before_negotiation_or_recognition() {
+    let funasr = FakeFunasr::start("p", "f").await;
+    let sfu = FakeSfu::start(SfuOptions::default()).await;
+    let sessions = Sessions::with_parts(
+        &sfu.url(),
+        1,
+        Arc::new(Client::new(&funasr.url())),
+        loopback_options(),
+    );
+    // The SFU's JoinResponse names meeting-1, but only meeting-2 was admitted.
+    tokio::time::timeout(
+        CONNECT_TIMEOUT * 2,
+        sessions.run(
+            CancellationToken::new(),
+            "meeting-2".into(),
+            "room-token".into(),
+        ),
+    )
+    .await
+    .expect("a mismatched join must end without a control stop");
+    let seen = sfu.observed.lock().unwrap();
+    assert!(seen.upgrade.is_some());
+    assert!(seen.signals.is_empty());
+    assert_eq!(funasr.observed.lock().unwrap().connections, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
     assert_media_stopped(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_participant_disconnect_without_leave_stops_media() {
+    let message = tokio_tungstenite::tungstenite::Message::text(
+        r#"{"update":{"participants":[{"sid":"PA_bot","state":"DISCONNECTED"}]}}"#,
+    );
+    assert_media_stopped(Some(message)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
