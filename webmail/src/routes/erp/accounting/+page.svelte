@@ -15,7 +15,7 @@
 	} from '$lib/components/erp/fiscal-periods/validator';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
-	import { ownData as own, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData as own, routeEnabled } from '../ownData';
 
 	interface AccountingSnapshot {
 		tenantId: string;
@@ -175,11 +175,11 @@
 		};
 		status = 'pending';
 		try {
-			await send.call(sender, request, { enabled: true, signal, stillCurrent });
-			if (stillCurrent()) status = 'success';
+			const result = await send.call(sender, request, { enabled: true, signal, stillCurrent });
+			if (stillCurrent()) status = result === null ? 'success' : 'error';
 		} catch (error) {
 			if (!stillCurrent()) return;
-			if (error instanceof AccountingError && [401, 403].includes(error.problem.status)) {
+			if (isAccessDenied(error instanceof AccountingError ? error.problem : error)) {
 				deniedScopes.add(scopeKey);
 				return;
 			}

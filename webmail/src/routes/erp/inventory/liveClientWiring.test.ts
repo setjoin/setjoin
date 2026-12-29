@@ -198,6 +198,16 @@ describe('inventory live stock moves', () => {
 		expect(screen.queryByRole('button', action)).toBeNull();
 	});
 
+	it('keeps the move unconfirmed when posting returns a blank ID', async () => {
+		const data = inventory();
+		data.liveClient.stockMovePost.mockResolvedValueOnce(' ');
+		const { container } = render(Page, { props: { data } });
+		await fireEvent.click(screen.getByRole('button', action));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm the stock move');
+		expect(container).not.toHaveTextContent('Move posted');
+		expect(screen.getByRole('button', action)).toBeEnabled();
+	});
+
 	it.each(equivalentRefreshes)('keeps a denied move unavailable on refresh with $label', async ({ amounts }) => {
 		const data = inventory();
 		const post = data.liveClient.stockMovePost.mockRejectedValueOnce(new TradeError({ status: 403 }));

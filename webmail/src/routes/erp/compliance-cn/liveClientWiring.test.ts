@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { createV033OpsCnClient, JurisdictionPackActivateRequest } from '$lib/api/erp/v033OpsCn';
+import { V033ProblemError, type createV033OpsCnClient, type JurisdictionPackActivateRequest } from '$lib/api/erp/v033OpsCn';
 import { fixture } from '$lib/components/erp/cn-seal-contracts/sealLedger.fixtures';
+import { ProblemError } from '$lib/http';
 import { setLocale } from '$lib/i18n';
 import Page from './+page.svelte';
 
@@ -157,6 +158,33 @@ describe('CN compliance live activation', () => {
 		expect(version()).toHaveValue('');
 		expect(activate()).toHaveAccessibleName('Activate pack (CN)');
 	});
+
+	it('requires a null acknowledgment before reporting activation', async () => {
+		const data = liveData();
+		data.liveClient.jurisdictionPackActivate.mockResolvedValueOnce(undefined as unknown as null);
+		render(Page, { props: { data } });
+		await submit();
+		expect(screen.getByRole('alert')).toHaveTextContent('Activation unconfirmed');
+		expect(screen.queryByText('Pack activated.')).toBeNull();
+	});
+
+	it.each([new V033ProblemError(new ProblemError({ status: 401, code: 'denied', detail: 'denied' })), { status: 403 }])(
+		'keeps activation unavailable in the denied company across pack changes (%s)', async error => {
+			const data = liveData();
+			const send = data.liveClient.jurisdictionPackActivate.mockRejectedValueOnce(error);
+			const { rerender } = render(Page, { props: { data } });
+			await submit();
+			expect(await screen.findByText(/Pack activation unavailable/)).toBeVisible();
+			expect(send.mock.calls[0][1]?.stillCurrent?.()).toBe(false);
+			await fireEvent.click(screen.getByRole('radio', { name: 'European Union (EU)' }));
+			await rerender({ data: { ...data, companyContext: { ...companyContext }, liveClient: { ...data.liveClient } } });
+			expect(screen.queryByRole('button', { name: /Activate pack/ })).toBeNull();
+			expect(send).toHaveBeenCalledOnce();
+			await rerender({ data: { ...data, companyContext: { ...companyContext, companyId: '22' } } });
+			expect(version()).toHaveValue('');
+			expect(activate()).toBeDisabled();
+		}
+	);
 
 	it.each(['companyId', 'identityId', 'tenantId'])('clears state and ignores late success on %s change', async (field) => {
 		const data = liveData();

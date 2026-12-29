@@ -79,6 +79,16 @@ describe('ERP operations', () => {
 		expect(screen.getByRole('region', { name: 'Subscription preview' })).toHaveTextContent('Draft');
 	});
 
+	it('withdraws retained suite references on revocation even when company IDs still match', async () => {
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(container).toHaveTextContent(data.references[0].label);
+		await rerender({ data: { ...data, scope: { ...data.scope, revoked: true } } });
+		expect(container).not.toHaveTextContent(/Order review in/);
+		expect(screen.queryByRole('region', { name: 'Suite references' })).toBeNull();
+		await rerender({ data });
+		expect(container).toHaveTextContent(data.references[0].label);
+	});
+
 	it('does not restore mismatched references when the host drops company scope', async () => {
 		const standalone = { enabled: true, record, references: data.references };
 		const { container, rerender } = render(Page, { props: { data: standalone } });

@@ -2,8 +2,9 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { validateCompanyId, validateTenantId } from '$lib/api/erp/shared-types';
-	import type { createV033OpsCnClient, JurisdictionPackActivateRequest } from '$lib/api/erp/v033OpsCn';
+	import { V033ProblemError, type createV033OpsCnClient, type JurisdictionPackActivateRequest } from '$lib/api/erp/v033OpsCn';
 	import CnEinvoiceBank from '$lib/components/erp/cn-einvoice-bank/CnEinvoiceBank.svelte';
 	import type { Snapshot as InvoiceSnapshot } from '$lib/components/erp/cn-einvoice-bank/validator';
 	import CnSealContracts from '$lib/components/erp/cn-seal-contracts/CnSealContracts.svelte';
@@ -12,7 +13,7 @@
 	import { defaultPack, type JurisdictionPack } from '$lib/components/erp/jurisdiction-packs/jurisdictionPacks';
 	import { Button, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
-	import { ownData, routeEnabled } from '../ownData';
+	import { isAccessDenied, ownData, routeEnabled } from '../ownData';
 
 	type LiveClient = Pick<ReturnType<typeof createV033OpsCnClient>, 'jurisdictionPackActivate'>;
 
@@ -82,6 +83,7 @@
 	const capability = $derived(ownData(context, 'capability'));
 	const scope = $derived(tenantId && companyId && identityId ? { tenantId, companyId, identityId } : null);
 	const sealContext = $derived(scope && capability ? { ...scope, capability } : null);
+	const denied = new SvelteSet<string>();
 	const live = $derived.by(() => {
 		if (!client || typeof activatePack !== 'function' || capability !== 'preview' || !scope ||
 			typeof scope.identityId !== 'string' || scope.identityId !== scope.identityId.trim()) return null;
@@ -91,13 +93,15 @@
 		} catch {
 			return null;
 		}
-		return { client, activatePack, ...scope };
+		const scopeKey = JSON.stringify([scope.tenantId, scope.companyId, scope.identityId]);
+		return denied.has(scopeKey) ? null : { client, activatePack, scopeKey, ...scope };
 	});
 
 	let packCode = $state<JurisdictionPack['code']>(defaultPack.code);
 	let version = $state('');
 	let status = $state<'idle' | 'pending' | 'success' | 'error' | 'stale'>('idle');
 	let pending: AbortController | undefined;
+	let prevKey: typeof live | undefined;
 	const canActivate = $derived(!!version.trim() && status !== 'pending' && status !== 'success');
 
 	function resetActivation(code: JurisdictionPack['code'], nextStatus: 'idle' | 'stale') {
@@ -113,7 +117,8 @@
 	}
 
 	$effect.pre(() => {
-		void live;
+		if (prevKey === live) return;
+		prevKey = live;
 		resetActivation(defaultPack.code, 'idle');
 	});
 	onDestroy(() => pending?.abort());
@@ -129,12 +134,14 @@
 		pending = controller;
 		status = 'pending';
 		try {
-			await origin.activatePack.call(origin.client, request, {
+			const result = await origin.activatePack.call(origin.client, request, {
 				enabled: true, signal: controller.signal, stillCurrent
 			});
-			if (stillCurrent()) status = 'success';
-		} catch {
-			if (stillCurrent()) status = 'error';
+			if (stillCurrent()) status = result === null ? 'success' : 'error';
+		} catch (error) {
+			if (!stillCurrent()) return;
+			if (isAccessDenied(error instanceof V033ProblemError ? error.problem : error)) denied.add(origin.scopeKey);
+			else status = 'error';
 		} finally {
 			if (pending === controller) pending = undefined;
 		}

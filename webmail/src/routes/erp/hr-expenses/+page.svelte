@@ -179,6 +179,10 @@
 				enabled: true, idempotencyKey: current.idempotencyKey, signal, stillCurrent
 			});
 			if (!stillCurrent()) return;
+			if (typeof id !== 'string' || !id.trim()) {
+				status = 'failed';
+				return;
+			}
 			runId = id;
 			status = 'prepared';
 		} catch (error) {

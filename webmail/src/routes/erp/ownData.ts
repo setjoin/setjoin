@@ -20,3 +20,9 @@ export function routeEnabled(data?: { enabled?: unknown }): boolean {
 	const flag = dataProperty(data, 'enabled');
 	return !!flag && data.enabled === true && flag.value === true;
 }
+
+export function isAccessDenied(failure: unknown): boolean {
+	const status = failure && typeof failure === 'object' && 'status' in failure
+		? ownData(failure, 'status') : undefined;
+	return status === 401 || status === 403;
+}
