@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 interface CompanyScope {
 	readonly tenantId: string;
 	readonly companyId: string;
@@ -46,7 +48,8 @@ export interface SalesOrderInput {
 export type ConfirmationRequest = Pick<FulfillmentLink, 'orderId' | 'deliveryId' | 'invoiceId'>;
 
 function validId(value: string): boolean {
-	return typeof value === 'string' && value.length > 0 && value.trim() === value;
+	return typeof value === 'string' && value.length > 0 && value.trim() === value &&
+		!/[\p{Cc}\p{Bidi_Control}]/u.test(value);
 }
 
 function inScope(access: SalesAccess, record: CompanyScope): boolean {
@@ -54,8 +57,8 @@ function inScope(access: SalesAccess, record: CompanyScope): boolean {
 }
 
 function validDate(day: string): boolean {
-	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-	const date = new Date(day + 'T00:00:00Z');
+	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000')) return false;
+	const date = new SvelteDate(day + 'T00:00:00Z');
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
 }
 
@@ -85,7 +88,7 @@ export function validateSalesOrder({ enabled, access, order, fulfillment }: Sale
 		!Array.isArray(order.lines) || order.lines.length === 0
 	) return blocked('invalid');
 
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	const belowCostLines: string[] = [];
 	let revenueMinor = 0n;
 	let costMinor = 0n;

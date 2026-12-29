@@ -72,6 +72,7 @@ describe('sales order confirmation', () => {
 		{ order: { ...order, revoked: true } },
 		{ fulfillment: { ...fulfillment, revoked: true } },
 		{ access: { ...access, companyId: '' } },
+		{ access: { ...access, identityKey: 'user:\u0000a' } },
 		{ access: { ...access, tenantId: 'other' } },
 		{ order: { ...order, companyId: 'other' } },
 		{ order: { ...order, orderId: ' ' } },
@@ -94,7 +95,10 @@ describe('sales order confirmation', () => {
 		{ ...fulfillment, companyId: 'other' },
 		{ ...fulfillment, orderId: 'SO-43' },
 		{ ...fulfillment, deliveryId: ' ' },
+		{ ...fulfillment, deliveryId: 'DL-\r\n12' },
 		{ ...fulfillment, invoiceId: '' },
+		{ ...fulfillment, invoiceId: 'INV-\u202e51' },
+		{ ...fulfillment, deliveryDate: '0000-01-01' },
 		{ ...fulfillment, deliveryDate: '2027-02-29' },
 		{ ...fulfillment, deliveryDate: '2028-02-29T00:00:00' }
 	])('rejects absent, mismatched or malformed fulfillment (%#)', link => {
@@ -109,13 +113,14 @@ describe('sales order confirmation', () => {
 		{ lines: [order.lines[0], order.lines[0]] },
 		...[
 			{ quantity: 0 }, { quantity: -1 }, { quantity: 1.5 },
-			{ lineId: '' }, { unitPriceMinor: -1 }, { unitCostMinor: -1 },
+			{ lineId: '' }, { lineId: 'L-\u202e21' },
+			{ unitPriceMinor: -1 }, { unitCostMinor: -1 },
 			{ unitPriceMinor: 0.5 }, { unitCostMinor: NaN }, { unitPriceMinor: Infinity },
 			{ unitCostMinor: Number.MAX_SAFE_INTEGER + 1 },
 			{ unitPriceMinor: Number.MAX_SAFE_INTEGER + 1 },
 			{ quantity: Number.MAX_SAFE_INTEGER + 1 }
 		].map(change => ({ lines: [{ ...order.lines[0], ...change }] }))
-	])('never overrides malformed lines, currency or unsafe inputs (%#)', change => {
+	])('never overrides malformed lines, currency or out-of-range inputs (%#)', change => {
 		expect(validateSalesOrder({
 			...draft,
 			access: { ...access, canConfirmBelowCost: true },

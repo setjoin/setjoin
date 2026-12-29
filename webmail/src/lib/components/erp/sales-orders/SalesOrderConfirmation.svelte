@@ -18,11 +18,15 @@
 	const confirmationKey = $derived.by(() => {
 		if (!view.request || !view.review || !access || !order) return null;
 		const { orderId, deliveryId, deliveryDate, invoiceId, currency } = view.review;
+		// Line IDs are unique. A different presentation order is still the same request.
+		const lines = order.lines.slice().sort((a, b) =>
+			a.lineId < b.lineId ? -1 : a.lineId > b.lineId ? 1 : 0
+		);
 		return JSON.stringify([
 			access.tenantId, access.companyId, access.identityKey, access.sessionGeneration,
 			access.canConfirmBelowCost === true, !!onConfirm,
 			orderId, deliveryId, deliveryDate, invoiceId, currency,
-			order.lines.map(line => [line.lineId, line.quantity, line.unitPriceMinor, line.unitCostMinor])
+			lines.map(line => [line.lineId, line.quantity, line.unitPriceMinor, line.unitCostMinor])
 		]);
 	});
 	const labels = $derived(copy[$locale]);
