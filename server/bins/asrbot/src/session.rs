@@ -146,13 +146,15 @@ impl RoomRunner for Sessions {
         let lk_room = match connected {
             Ok(room) => Arc::new(room),
             Err(err) => {
-                // The error can embed the dial URL, token included: redact, never log it raw.
+                // Validation can echo the bearer even when it isn't shaped like a JWT.
+                let detail = if err.0.contains(&token) {
+                    "[redacted]".to_owned()
+                } else {
+                    redact_token(&err.0)
+                };
                 log::error(
                     "livekit connect failed",
-                    &[
-                        ("room", s(&room)),
-                        ("err", s(redact_token(&err.to_string()))),
-                    ],
+                    &[("room", s(&room)), ("err", s(detail))],
                 );
                 let _ = slot.send(Conn::Failed);
                 return;

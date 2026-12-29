@@ -324,6 +324,27 @@ async fn funasr_drop_reconnects_with_a_fresh_config_frame() {
 }
 
 #[tokio::test]
+async fn validation_errors_omit_echoed_room_tokens_and_oversized_bodies() {
+    let oversized = std::str::from_utf8(&[b'x'; 8193]).unwrap();
+    for (body, expected) in [
+        (ROOM_TOKEN, "[redacted]"),
+        (oversized, "invalid LiveKit validation body"),
+    ] {
+        let livekit =
+            support::refusing_livekit::RefusingLiveKit::start("401 Unauthorized", body).await;
+        let funasr = FakeFunasr::start("p", "f").await;
+        let run = Run::start(livekit.url(), funasr.url()).await;
+        let events = run.finish().await;
+        let failure = events
+            .iter()
+            .find(|e| e["msg"] == "livekit connect failed")
+            .expect("validation error");
+        assert_eq!(failure["err"], expected);
+        assert_eq!(livekit.seen.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn refused_livekit_join_is_diagnosed_with_a_validate_request() {
     let livekit =
         support::refusing_livekit::RefusingLiveKit::start("401 Unauthorized", "invalid token")

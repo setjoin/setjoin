@@ -3,7 +3,7 @@
 use crate::support;
 
 use setjoin_asrbot::funasr::{Client, Recognizer, StreamHandle};
-use setjoin_asrbot::livekit::Options;
+use setjoin_asrbot::livekit::{Options, CONNECT_TIMEOUT};
 use setjoin_asrbot::registry::{RoomRegistry, RoomRunner};
 use setjoin_asrbot::session::Sessions;
 use std::sync::Arc;
@@ -27,8 +27,53 @@ fn loopback_options() -> Options {
     }
 }
 
+#[tokio::test]
+async fn stalled_join_cannot_extend_room_shutdown_with_a_second_validation_timeout() {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let sessions = Sessions::with_parts(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        1,
+        Arc::new(Client::new("invalid")),
+        loopback_options(),
+    );
+    let rooms = RoomRegistry::new(1, Arc::new(sessions));
+    assert!(rooms.start("meeting-1", "room-token"));
+    let (_stalled, _) = tokio::time::timeout(CONNECT_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Keep both the upgrade and any subsequent validation request unanswered.
+    tokio::time::pause();
+    rooms.stop("meeting-1");
+    assert!(!rooms.start("meeting-2", "room-token"));
+    tokio::time::timeout(
+        CONNECT_TIMEOUT + Duration::from_millis(100),
+        rooms.shutdown(),
+    )
+    .await
+    .expect("a failed join must release its slot within the original deadline");
+    assert!(rooms.rooms().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
+    assert_media_stopped(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_participant_batch_cannot_hide_a_disconnect() {
+    let update = serde_json::json!({"update": {"participants": [
+        {"sid": support::fake_sfu::SPEAKER_PARTICIPANT_SID, "state": "DISCONNECTED"},
+        {"sid": false}
+    ]}});
+    let message = tokio_tungstenite::tungstenite::Message::text(update.to_string());
+    assert_media_stopped(Some(message)).await;
+}
+
+async fn assert_media_stopped(leave_override: Option<tokio_tungstenite::tungstenite::Message>) {
     struct Probe {
         client: Client,
         opened: tokio::sync::mpsc::Sender<CancellationToken>,
@@ -45,6 +90,7 @@ async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
     let sfu = FakeSfu::start(SfuOptions {
         silence_frames: 0,
         leave_after_audio: true,
+        leave_override,
         ..SfuOptions::default()
     })
     .await;
@@ -61,7 +107,7 @@ async fn server_leave_cancels_media_and_releases_the_room_pipeline() {
         sessions.run(parent.clone(), "meeting-1".into(), "room-token".into()),
     )
     .await
-    .expect("server leave ends the session");
+    .expect("terminal signal ends the session");
     assert!(!parent.is_cancelled());
     assert!(streams.try_recv().expect("active stream").is_cancelled());
     drop(sessions);
