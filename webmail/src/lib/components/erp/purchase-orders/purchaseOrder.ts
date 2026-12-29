@@ -104,11 +104,12 @@ export function validatePurchaseOrder(input: PurchaseOrderInput): BudgetCheck {
 
 	const tier = policy.tiers.find((row) => minor <= row.upToMinor);
 	if (!tier) return { status: 'invalidPolicy' };
-	if (tier.approverUserId === policy.requesterUserId) return { status: 'selfApproval' };
+	const { upToMinor, approverUserId, approverName } = tier;
+	if (approverUserId === authenticatedUserId) return { status: 'selfApproval' };
 	return {
 		status: 'approvals',
-		tier,
+		tier: { upToMinor, approverUserId, approverName },
 		remainingMinor: policy.budgetCapMinor - minor,
-		target: { approverKind: 'user', approverRef: tier.approverUserId }
+		target: { approverKind: 'user', approverRef: approverUserId }
 	};
 }

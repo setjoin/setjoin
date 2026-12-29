@@ -19,7 +19,7 @@
 	}
 
 	let {
-		enabled = false, activeCompanyId, actorId = '', membership, period: suppliedPeriod, canReopen = false, fx
+		enabled = false, activeCompanyId, actorId = '', membership, period: suppliedPeriod, canReopen = false, fx: suppliedFx
 	}: Props = $props();
 
 	const labels = $derived(copy[$locale]);
@@ -34,7 +34,25 @@
 	});
 
 	const scope = $derived({ activeCompanyId, actorId, membership });
-	const period = $derived(enabled === true ? scopedPeriod(scope, suppliedPeriod, fx) : undefined);
+	const { period, fx } = $derived.by(() => {
+		if (enabled !== true) return { period: undefined, fx: undefined };
+		const source = suppliedFx;
+		const period = scopedPeriod(scope, suppliedPeriod, source);
+		if (!validPeriod(period) || !source) return { period, fx: undefined };
+		const companyId = source.companyId;
+		if (companyId !== period.companyId) return { period: undefined, fx: undefined };
+		const { rates, requiredCurrencies, baseCurrency, asOf, maxAgeMs } = source;
+		if (!hasRateLists({ rates, requiredCurrencies })) return { period, fx: undefined };
+		return {
+			period,
+			fx: {
+				companyId, baseCurrency, asOf, maxAgeMs, requiredCurrencies: [...requiredCurrencies],
+				rates: Array.from(rates, (quote) => ({
+					currency: quote?.currency, rate: quote?.rate, quotedAt: quote?.quotedAt
+				}))
+			}
+		};
+	});
 	const authorized = $derived(period !== undefined);
 
 	// Only a change in access or period should discard local transitions.
@@ -94,8 +112,8 @@
 
 	function advance(event?: MouseEvent) {
 		// The same button hosts the next action after a successful transition.
-		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change) return;
-		const result = transitionPeriod({ ...change, at: new SvelteDate().toISOString() });
+		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change || blocker) return;
+		const result = transitionPeriod({ ...change, fx: suppliedFx, at: new SvelteDate().toISOString() });
 		if (!result.ok) return;
 		advancing = true;
 		preview = {

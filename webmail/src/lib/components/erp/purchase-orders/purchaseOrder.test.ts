@@ -68,6 +68,20 @@ describe('purchase order budget checks', () => {
 		});
 	});
 
+	it('keeps the selected reviewer and target together across an in-place policy refresh', () => {
+		const tier = { ...last };
+		const limits = { tiers: [tier] };
+		const result = check('1', limits);
+
+		tier.approverUserId = policy.requesterUserId;
+		tier.approverName = 'Pat';
+		expect(result).toEqual({
+			status: 'approvals', tier: last, remainingMinor: 79_900n,
+			target: { approverKind: 'user', approverRef: last.approverUserId }
+		});
+		expect(check('1', limits)).toEqual({ status: 'selfApproval' });
+	});
+
 	it('enforces the cap even when a higher approval tier covers the total', () => {
 		expect(check('800.01')).toEqual({ status: 'overBudget', excessMinor: 1n });
 		expect(check('0.01', { budgetCapMinor: 0n })).toEqual({ status: 'overBudget', excessMinor: 1n });

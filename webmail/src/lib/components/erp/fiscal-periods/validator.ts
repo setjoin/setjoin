@@ -147,8 +147,11 @@ export function hasRateLists<T extends Pick<FxSnapshot, 'rates' | 'requiredCurre
 }
 
 /** Check every supplied quote, then check coverage. Base currency needs no quote. */
-export function validateFxRates(snapshot?: FxSnapshot): Issue | null {
-	if (!snapshot || !validId(snapshot.companyId)) return { code: 'invalidSnapshot' };
+export function validateFxRates(snapshot?: FxSnapshot, expectedCompanyId?: string): Issue | null {
+	if (!snapshot) return { code: 'invalidSnapshot' };
+	const companyId = snapshot.companyId;
+	if (expectedCompanyId !== undefined && companyId !== expectedCompanyId) return { code: 'unavailable' };
+	if (!validId(companyId)) return { code: 'invalidSnapshot' };
 	const { rates, requiredCurrencies, maxAgeMs, baseCurrency } = snapshot;
 	if (!hasRateLists({ rates, requiredCurrencies }) ||
 		!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 0) {
@@ -199,34 +202,43 @@ type Result =
 
 export const nextState = Object.freeze({ open: 'closing', closing: 'closed', closed: 'open' } as const);
 
-export function validateTransition(change: Omit<Transition, 'at'>): Issue | null {
+function checkTransition(change: Omit<Transition, 'at'>): Issue | {
+	period: FiscalPeriod; to: PeriodState; actorId: string; reason: string | null;
+} {
 	if (change.enabled !== true) return { code: 'disabled' };
-	const { to, fx } = change;
-	const period = scopedPeriod(change, change.period, fx);
+	const { activeCompanyId, actorId, membership, fx } = change;
+	const period = scopedPeriod({ activeCompanyId, actorId, membership }, change.period, fx);
 	if (!period) return { code: 'unavailable' };
 	if (!validPeriod(period)) return { code: 'invalidPeriod' };
+	const { to } = change;
 	if (nextState[period.state] !== to) return { code: 'invalidTransition' };
+	let reason: string | null = null;
 	if (to === 'open') {
 		if (change.canReopen !== true) return { code: 'reopenDenied' };
-		if (!hasText(change.reason)) {
-			return { code: 'reasonRequired' };
-		}
+		const draft = change.reason;
+		if (!hasText(draft)) return { code: 'reasonRequired' };
+		reason = draft.trim();
 	}
-	return to === 'closed' ? validateFxRates(fx) : null;
+	if (to === 'closed') {
+		const issue = validateFxRates(fx, period.companyId);
+		if (issue) return issue;
+	}
+	return { period, to, actorId, reason };
+}
+
+export function validateTransition(change: Omit<Transition, 'at'>): Issue | null {
+	const result = checkTransition(change);
+	return 'code' in result ? result : null;
 }
 
 /** A successful preview always returns the new period and its audit event together. */
 export function transitionPeriod(change: Transition): Result {
-	const { period: source, to, actorId, at, enabled, activeCompanyId, membership, fx, canReopen } = change;
-	const period = source && snapshotPeriod(source);
-	const draft = to === 'open' ? change.reason : undefined;
-	const issue = validateTransition({
-		enabled, activeCompanyId, actorId, membership, period, to, fx, canReopen, reason: draft
-	});
-	if (issue) return { ok: false, issue };
+	const result = checkTransition(change);
+	if ('code' in result) return { ok: false, issue: result };
+	const { at } = change;
 	if (!Number.isFinite(utcInstant(at))) return { ok: false, issue: { code: 'invalidAuditTime' } };
 
-	const reason = draft?.trim() ?? null;
+	const { period, to, actorId, reason } = result;
 	return {
 		ok: true,
 		period: { ...period, state: to },

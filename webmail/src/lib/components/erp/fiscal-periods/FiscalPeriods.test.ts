@@ -315,6 +315,55 @@ describe('FiscalPeriods', () => {
 		expect(status).toHaveTextContent('Closed');
 	});
 
+	it('hides quotes if the FX company changes before reading the rates', async () => {
+		let reads = 0;
+		const source = { ...fx, get companyId() { return reads++ === 0 ? companyId : 'company-b'; } };
+		const component = mount(FiscalPeriods, { target: document.body, props: { ...props, fx: source } });
+		try {
+			await tick();
+			expectUnavailable();
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('uses the same quote for close eligibility, feedback and the displayed rate', async () => {
+		let reads = 0;
+		const euro = { ...fx.rates[0], get rate() { return reads++ === 0 ? '0' : '1.0800'; } };
+		const component = mount(FiscalPeriods, {
+			target: document.body,
+			props: { ...props, period: { ...period, state: 'closing' }, fx: { ...fx, rates: [euro, fx.rates[1]] } }
+		});
+		try {
+			await tick();
+			expect(screen.getByRole('button', { name: 'Close period' })).toBeDisabled();
+			expect(screen.getByRole('status')).toHaveTextContent('EUR · Please provide a positive decimal exchange rate.');
+			expect(screen.getByRole('status')).not.toHaveTextContent('Exchange rate checks passed.');
+			expect(screen.getByText('1 EUR = 0 USD')).toBeInTheDocument();
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('rechecks the live quote before recording a close', async () => {
+		const euro = { ...fx.rates[0] };
+		const component = mount(FiscalPeriods, {
+			target: document.body,
+			props: { ...props, period: { ...period, state: 'closing' }, fx: { ...fx, rates: [euro, fx.rates[1]] } }
+		});
+		try {
+			await tick();
+			const close = screen.getByRole('button', { name: 'Close period' });
+			expect(close).toBeEnabled();
+			euro.rate = 0;
+			await fireEvent.click(close);
+			expect(screen.getByRole('status')).toHaveTextContent('Closing');
+			expect(screen.queryByRole('list', { name: 'Audit history' })).toBeNull();
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('rejects non-scalar FX fields without coercing them into quote text', async () => {
 		const view = render(FiscalPeriods, { ...props, period: { ...period, state: 'closing' } });
 		const close = screen.getByRole('button', { name: 'Close period' });

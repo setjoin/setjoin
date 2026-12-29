@@ -43,6 +43,13 @@ describe('reconciliation preview', () => {
 			.toMatchObject({ ok: true, rows: [{ kind: 'suggested' }] });
 	});
 
+	it.each(['X\uFFFD', 'X\uD800', 'X\uDC00'])('rejects damaged company and ledger IDs before matching %#', id => {
+		const damaged = { ...scope, companyId: id };
+		expect(reconcile(damaged, statement(), [{ ...ledger, ...damaged }]))
+			.toStrictEqual({ ok: false, error: 'scope' });
+		expect(reconcile(scope, statement(), [{ ...ledger, id }])).toStrictEqual({ ok: false, error: 'ledger' });
+	});
+
 	it.each([null, undefined, false, 0])('refuses malformed account IDs at runtime %#', accountId => {
 		const malformed = { ...statement(), accountId } as unknown as ReturnType<typeof statement>;
 		expect(reconcile(scope, malformed, [ledger])).toStrictEqual({ ok: false, error: 'scope' });

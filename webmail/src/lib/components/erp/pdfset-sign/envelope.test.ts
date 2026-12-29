@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { validateEnvelope, type SignEnvelope } from './envelope';
 import { company, envelope, first, proof, second, third } from './fixtures';
+import { signerState } from './signers.fixture.svelte.js';
 
 const { pdf } = envelope;
 const unsigned = { ...pdf, signed: false, admission: 'SafeEditable', outerEnvelope: null } as const;
@@ -55,6 +56,18 @@ describe('PdfSet signing order', () => {
 			}
 		});
 		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+	});
+
+	it.each(['pop', 'splice', 'length'] as const)('accepts a Svelte signer array shrunk by %s', method => {
+		const signers = signerState();
+		if (method === 'pop') signers.pop();
+		else if (method === 'splice') signers.splice(2);
+		else signers.length = 2;
+
+		expect(validateEnvelope(company, { ...envelope, signers })).toMatchObject({
+			state: 'pending', signedCount: 1, preserved: true,
+			steps: [{ name: first.name }, { name: second.name }]
+		});
 	});
 
 	it('rejects a pending position beyond the length even when its descriptor agrees', () => {

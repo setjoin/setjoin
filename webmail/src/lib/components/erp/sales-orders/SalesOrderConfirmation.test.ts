@@ -157,6 +157,56 @@ describe('SalesOrderConfirmation', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('All lines cover their cost');
 	});
 
+	it.each(['before submission', 'while pending'])('rechecks a grant revoked in place %s', async timing => {
+		const grant = { ...access };
+		const pending = Promise.withResolvers<void>();
+		const onConfirm = vi.fn(() => pending.promise);
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body, props: { ...draft, access: grant, onConfirm }
+		});
+		try {
+			await tick();
+			const button = screen.getByRole('button');
+			if (timing === 'while pending') {
+				await fireEvent.click(button);
+				expect(screen.getByRole('status')).toHaveTextContent('Requesting confirmation');
+			}
+			grant.revoked = true;
+			if (timing === 'before submission') await fireEvent.click(button);
+			pending.resolve();
+			await pending.promise;
+			await tick();
+			expect(onConfirm).toHaveBeenCalledTimes(timing === 'while pending' ? 1 : 0);
+			expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+			expect(screen.queryByText(order.orderId)).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('requires another click after an in-place price edit changes the review', async () => {
+		const line = { ...order.lines[0] };
+		const onConfirm = vi.fn();
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body, props: { ...draft, order: { ...order, lines: [line] }, onConfirm }
+		});
+		try {
+			await tick();
+			expect(screen.getByText('USD 36.00')).toBeInTheDocument();
+			line.unitPriceMinor = 1300;
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onConfirm).not.toHaveBeenCalled();
+			expect(screen.getByText('USD 39.00')).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
+				orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5'
+			});
+		} finally {
+			await unmount(component);
+		}
+	});
+
 	it('ignores clicks before the new action or delivery is rendered', async () => {
 		const changes = new SvelteSet<string>();
 		const onConfirm = vi.fn();
