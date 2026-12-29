@@ -12,7 +12,7 @@
 	import { loadSessionStore } from '$lib/stores/session';
 	import { adminGetSodMode, adminSetSodMode } from '$lib/admin/roles';
 	import { featureOperatorWarnings, groupLabel, sortFeatureToggles } from '$lib/admin/featureHelpers';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
 		Badge,
@@ -219,6 +219,26 @@
 		const translationKey = `admin.features.desc.${row.key}`;
 		const translated = t(translationKey);
 		return translated === translationKey ? (row.description ?? '') : translated;
+	}
+
+	// First-release targets from docs/design/release-maturity-and-first-ga-boundary.md.
+	function workloadMaturity(row: SwitchRow): string {
+		if (row.category !== 'workload') return '';
+		if (row.key === 'feature.office_editing') {
+			return {
+				en: 'Optional · Targeting Beta',
+				de: 'Optional · Ziel ist die Betaphase',
+				zh: '可选 · 目标为 Beta 版'
+			}[$locale];
+		}
+		if (row.key === 'feature.meet') {
+			return {
+				en: 'Optional · Targeting Beta or Experimental',
+				de: 'Optional · Ziel ist die Beta- oder Experimentalphase',
+				zh: '可选 · 目标为 Beta 版或实验版'
+			}[$locale];
+		}
+		return '';
 	}
 
 	function stateRelation(row: SwitchRow): StateRelation {
@@ -835,6 +855,7 @@
 						{#each group.rows as tg (tg.key)}
 							{@const description = featureDescription(tg)}
 							{@const switchId = `feature-switch-${tg.key}`}
+							{@const maturity = workloadMaturity(tg)}
 							<div class="sj-feature-row" class:sj-feature-row--unknown={tg.category === 'unknown'}>
 								<div class="sj-feature-info">
 									<div class="sj-feature-heading">
@@ -850,6 +871,9 @@
 												class:sj-feature-label--disabled={!canEdit}
 												for={switchId}
 											>{featureDisplayName(tg.key)}</label>
+											{#if maturity}
+												<span class="sj-feature-state" id={`${switchId}-maturity`}>{maturity}</span>
+											{/if}
 										{/if}
 									</div>
 									{#if description}<span class="sj-feature-desc">{description}</span>{/if}
@@ -931,6 +955,7 @@
 										{#key `${tg.key}:${switchRevision}`}
 											<Switch
 												id={switchId}
+												aria-describedby={maturity ? `${switchId}-maturity` : undefined}
 												checked={tg.storedEnabled ?? tg.defaultEnabled}
 												onchange={() => openToggle(tg)}
 												disabled={!canEdit}

@@ -145,9 +145,10 @@ function allowConfig(authorized = true) {
 }
 
 async function renderConfigured() {
-	await renderAsUser(Page, {}, { isAdmin: true });
+	const result = await renderAsUser(Page, {}, { isAdmin: true });
 	allowConfig();
 	await screen.findByText(IMAP_DESC_EN);
+	return result;
 }
 
 async function fillAuditReason(value = 'approved test change') {
@@ -228,6 +229,62 @@ describe('admin feature registry UI', () => {
 		expect(workloads.getByText('Meeting rooms are available in Webmail.')).toBeVisible();
 		expect(workloads.getByText('LiveKit · Unavailable')).toBeVisible();
 		expect(workloads.getByText('Valkey · Unknown')).toBeVisible();
+	});
+
+	it('shows optional workload maturity independently of switch state', async () => {
+		function checkWorkloads(officeEnabled: boolean) {
+			const workloads = within(screen.getByRole('region', { name: 'Workloads' }));
+			const office = workloads.getByRole('switch', { name: 'Office Editing', checked: officeEnabled });
+			const meet = workloads.getByRole('switch', { name: 'Meet', checked: false });
+			const drive = workloads.getByRole('switch', { name: 'Drive', checked: true });
+			const officeRow = office.closest<HTMLElement>('.sj-feature-row')!;
+			const meetRow = meet.closest<HTMLElement>('.sj-feature-row')!;
+			const driveRow = drive.closest<HTMLElement>('.sj-feature-row')!;
+			const officeTarget = 'Optional · Targeting Beta';
+			const meetTarget = 'Optional · Targeting Beta or Experimental';
+			expect(within(officeRow).getByText(officeTarget)).toBeVisible();
+			expect(within(meetRow).getByText(meetTarget)).toBeVisible();
+			expect(office).toHaveAccessibleDescription(officeTarget);
+			expect(meet).toHaveAccessibleDescription(meetTarget);
+			expect(driveRow).not.toHaveTextContent(/optional|beta|experimental/i);
+			expect(within(officeRow).getByText('Collabora · Ready')).toBeVisible();
+			expect(within(meetRow).getByText('LiveKit · Unavailable')).toBeVisible();
+			return { office, officeRow, meetRow, driveRow };
+		}
+
+		for (const officeEnabled of [false, true]) {
+			rows = [
+				...baseRows,
+				toggle({
+					key: 'feature.office_editing', category: 'workload',
+					enabled: officeEnabled, storedEnabled: officeEnabled, gatewayEffective: officeEnabled,
+					sidecars: [{ name: 'Collabora', status: 'ready' }]
+				}),
+				toggle({
+					key: 'feature.meet', category: 'workload',
+					sidecars: [{ name: 'LiveKit', status: 'unavailable' }]
+				}),
+				toggle({
+					key: 'feature.drive', category: 'workload',
+					enabled: true, storedEnabled: true, gatewayEffective: true, defaultEnabled: true
+				})
+			];
+			const { unmount } = await renderConfigured();
+			const { office, officeRow, meetRow, driveRow } = checkWorkloads(officeEnabled);
+			for (const row of [officeRow, meetRow, driveRow]) {
+				await fireEvent.click(within(row).getByText('Technical details'));
+				expect(within(row).getByText(row === driveRow ? 'Default intent: on' : 'Default intent: off')).toBeVisible();
+			}
+
+			office.focus();
+			await fireEvent.click(office);
+			const dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+			await waitFor(() => expect(screen.getByRole('switch', { name: 'Office Editing' })).toHaveFocus());
+			checkWorkloads(officeEnabled);
+			expect(api.set).not.toHaveBeenCalled();
+			await unmount();
+		}
 	});
 
 	it('uses a reasoned dialog for listener shutdown and verifies reloaded state', async () => {
