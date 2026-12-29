@@ -313,6 +313,17 @@ fn slide_rels(part: &str) -> Result<String> {
     Ok(format!("ppt/slides/_rels/{file}.rels"))
 }
 
+fn shape_tree<'a, 'i>(mut node: Node<'a, 'i>) -> Result<Node<'a, 'i>> {
+    for name in ["cSld", "spTree"] {
+        let mut children = node.children().filter(|n| is_el(*n, PM_NS, name));
+        node = children.next().ok_or(MediaError::InvalidPresentation)?;
+        if children.next().is_some() {
+            return Err(MediaError::InvalidPresentation);
+        }
+    }
+    Ok(node)
+}
+
 pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
     let mut entries = read_archive(deck.original)?;
     let types = content_types(&entries)?;
@@ -328,6 +339,7 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
         deck.slides.push(slide);
         let doc = xml(&entries, &part, PM_NS, "sld")?;
         let root = doc.root_element();
+        let tree = shape_tree(root)?;
         let mut timings = timing::collect(root)?;
         let path = slide_rels(&part)?;
         let rels = if entries.contains_key(&path) {
@@ -337,6 +349,9 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
         };
         let mut objects = BTreeSet::new();
         for node in root.descendants().filter(|n| is_el(*n, PM_NS, "cNvPr")) {
+            if node.ancestors().find(|n| is_el(*n, PM_NS, "spTree")) != Some(tree) {
+                return Err(MediaError::InvalidPresentation);
+            }
             let id = node
                 .attribute("id")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -352,7 +367,7 @@ pub(super) fn read(deck: &mut MediaDeck<'_>) -> Result<()> {
             }
             let (object, properties) = binding?;
             let id = MediaId { slide, object };
-            if !bound.insert(object) || !properties.ancestors().any(|n| is_el(n, PM_NS, "spTree")) {
+            if !bound.insert(object) {
                 return Err(MediaError::InvalidPresentation);
             }
             let clip = reader.clip(id, properties, timings.remove(&object), &rels);
@@ -703,6 +718,27 @@ mod tests {
         assert!(deck.clips().is_empty());
         assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
         assert_eq!(deck.original_bytes(), bytes);
+    }
+
+    #[test]
+    fn media_requires_one_direct_slide_shape_tree() {
+        for (from, to) in [
+            ("<p:cSld>", "<p:cSld/><p:cSld>"),
+            ("<p:spTree>", "<p:spTree/><p:spTree>"),
+            ("<p:pic>", "</p:spTree><p:extLst><p:spTree><p:pic>"),
+        ] {
+            let mut package = mp3_package();
+            package.replace(SLIDE, from, to);
+            if from == "<p:pic>" {
+                package.replace(SLIDE, "</p:cSld>", "</p:extLst></p:cSld>");
+            }
+            let bytes = package.bytes();
+            let deck = inspect(&bytes);
+            assert!(deck.slides().is_empty());
+            assert_eq!(deck.payload(CUE), None);
+            assert_eq!(deck.to_bytes(), Err(MediaError::InvalidPresentation));
+            assert_eq!(deck.original_bytes(), bytes);
+        }
     }
 
     #[test]

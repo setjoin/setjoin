@@ -81,6 +81,22 @@ fn slide_root_and_c_sld_structure_gates() {
 }
 
 #[test]
+fn slide_content_background_and_transition_must_follow_schema_order() {
+    slide1_ro(
+        |xml| xml.replace("<p:cSld>", "<p:transition/><p:cSld>"),
+        "p:cSld must come first",
+    );
+    slide1_ro(
+        |xml| xml.replace("</p:cSld>", "</p:cSld><p:transition/>"),
+        "p:clrMapOvr follows transition",
+    );
+    slide1_ro(
+        |xml| xml.replace("</p:spTree>", "</p:spTree><p:bg/>"),
+        "p:bg follows p:spTree",
+    );
+}
+
+#[test]
 fn slide_sp_tree_group_gates() {
     slide1_ro(
         |xml| xml.replace("<p:spTree>", "<p:spTree><p:placeholder/>"),

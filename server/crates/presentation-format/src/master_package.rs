@@ -541,23 +541,25 @@ fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, Ed
     let Some(xfrm) = child(sp_pr, A_NS, "xfrm") else {
         return Ok(None);
     };
-    let Some(off) = child(xfrm, A_NS, "off") else {
-        return Ok(None);
-    };
-    let Some(ext) = child(xfrm, A_NS, "ext") else {
-        return Ok(None);
-    };
+    let off = child(xfrm, A_NS, "off");
+    let ext = child(xfrm, A_NS, "ext");
     let parse = |node: Node<'_, '_>, name: &str| -> Result<i64, EditError> {
         node.attribute(name)
             .and_then(|raw| raw.parse::<i64>().ok())
             .ok_or_else(|| invalid_edit(format!("geometry attribute {name} is missing or invalid")))
     };
-    Ok(Some(Geometry::new(
-        parse(off, "x")?,
-        parse(off, "y")?,
-        parse(ext, "cx")?,
-        parse(ext, "cy")?,
-    )))
+    let (x, y) = match off {
+        Some(node) => (parse(node, "x")?, parse(node, "y")?),
+        None => (0, 0),
+    };
+    let (cx, cy) = match ext {
+        Some(node) => (parse(node, "cx")?, parse(node, "cy")?),
+        None => (0, 0),
+    };
+    if !valid_drawing_transform(x, y, cx, cy) {
+        return Err(invalid_edit("shape exceeds DrawingML limits"));
+    }
+    Ok((off.is_some() && ext.is_some()).then_some(Geometry::new(x, y, cx, cy)))
 }
 
 fn parse_background(
@@ -2715,6 +2717,34 @@ mod tests {
         assert_eq!(doc.to_bytes().unwrap(), before);
         doc.set_placeholder_geometry(LAYOUT_PART, selector, Geometry::new(min, max, 0, max))
             .unwrap();
+    }
+
+    #[test]
+    fn reapply_refuses_out_of_range_layout_geometry_without_losing_redo() {
+        for transform in [
+            r#"<a:off x="-27273042329601" y="0"/><a:ext cx="1" cy="1"/>"#,
+            r#"<a:off x="0" y="0"/><a:ext cx="27273042316901" cy="1"/>"#,
+            r#"<a:off x="0" y="27273042316901"/>"#,
+            r#"<a:ext cx="1" cy="-1"/>"#,
+        ] {
+            let mut deck = Fixture::standard();
+            let shape = slide_shape(2, BODY).replace(
+                "<p:spPr/>",
+                &format!("<p:spPr><a:xfrm>{transform}</a:xfrm></p:spPr>"),
+            );
+            add_shape(&mut deck, LAYOUT_PART, &shape);
+            let mut doc = editable(deck.bytes());
+            let before = doc.to_bytes().unwrap();
+            doc.set_slide_hidden(FIRST, true).unwrap();
+            assert!(doc.undo());
+            assert!(matches!(
+                doc.reapply_layout(FIRST, LAYOUT_PART),
+                Err(EditError::InvalidEdit(detail)) if detail.contains("DrawingML limits")
+            ));
+            assert_eq!(doc.to_bytes().unwrap(), before);
+            assert!(doc.redo());
+            assert!(doc.snapshot().slides[0].hidden);
+        }
     }
 
     #[test]
