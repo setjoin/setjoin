@@ -107,6 +107,7 @@ fn strip_html_and_decode(raw: &str) -> String {
     let len = bytes.len();
     let mut out = String::with_capacity(len.min(64 * 1024));
     let mut i = 0;
+    let mut template_depth = 0usize;
 
     while i < len {
         if bytes[i] == b'<' {
@@ -142,24 +143,28 @@ fn strip_html_and_decode(raw: &str) -> String {
                     // Malformed unclosed tag: skip to EOF so hidden content cannot leak.
                     break;
                 }
-                let inner = raw[tag_start..j].trim();
-                let name_end = inner
-                    .find(|c: char| c.is_ascii_whitespace() || c == '/')
-                    .unwrap_or(inner.len());
-                let raw_name = inner[..name_end]
-                    .trim_start_matches('/')
-                    .to_ascii_lowercase();
+                let inner = &raw[tag_start..j];
                 let is_closing = inner.starts_with('/');
+                let tag = inner.strip_prefix('/').unwrap_or_else(|| inner.trim());
+                let name_end = tag
+                    .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .unwrap_or(tag.len());
+                let raw_name = tag[..name_end].to_ascii_lowercase();
 
                 i = j + 1;
 
-                // For <script>, <style>, <noscript>, <template>, skip until matching </tag>.
-                if !is_closing
-                    && matches!(
-                        raw_name.as_str(),
-                        "script" | "style" | "noscript" | "template"
-                    )
-                {
+                if raw_name == "template" {
+                    if is_closing {
+                        template_depth = template_depth.saturating_sub(1);
+                    } else {
+                        template_depth += 1;
+                    }
+                    continue;
+                }
+                if is_closing {
+                    continue;
+                }
+                if matches!(raw_name.as_str(), "script" | "style" | "noscript") {
                     let needle = format!("</{raw_name}");
                     let closing = bytes[i..].windows(needle.len() + 1).position(|window| {
                         window[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
@@ -181,6 +186,9 @@ fn strip_html_and_decode(raw: &str) -> String {
                     continue;
                 }
 
+                if template_depth != 0 {
+                    continue;
+                }
                 if matches!(
                     raw_name.as_str(),
                     "br" | "p"
@@ -211,6 +219,13 @@ fn strip_html_and_decode(raw: &str) -> String {
             }
         }
 
+        if template_depth != 0 {
+            let Some(next) = bytes[i + 1..].iter().position(|&b| b == b'<') else {
+                break;
+            };
+            i += next + 1;
+            continue;
+        }
         if bytes[i] == b'&' {
             // The lookahead may end inside a UTF-8 character. Only slice text at ASCII delimiters.
             let lookahead = &bytes[i + 1..len.min(i + 16)];
@@ -428,7 +443,18 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
             | "text/x-php"
             | "text/ecmascript"
             | "application/ecmascript"
+            | "text/x-ecmascript"
+            | "application/x-ecmascript"
             | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-javascript"
             | "application/javascript"
             | "application/x-javascript"
             | "application/java-archive"
@@ -465,6 +491,8 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
                     | "vbs"
                     | "vbe"
                     | "js"
+                    | "mjs"
+                    | "cjs"
                     | "jse"
                     | "wsf"
                     | "wsh"
@@ -579,6 +607,17 @@ mod tests {
     }
 
     #[test]
+    fn nested_templates_hide_content_until_the_outer_close() {
+        let raw = "first<template><TEMPLATE id='x'>inner</TEMPLATE>hidden</template\u{a0}>\
+                   <!-- </template> --><script>'</template>'</script><p>still hidden";
+        assert_eq!(sanitize_plain_text(raw), "first");
+        assert_eq!(
+            sanitize_plain_text(&format!("{raw}</template>last")),
+            "firstlast"
+        );
+    }
+
+    #[test]
     fn strips_unclosed_malformed_script_and_preserves_math_inequalities() {
         let mixed = "x < 5 and y > 2 <script>steal()";
         let out = sanitize_plain_text(mixed);
@@ -665,6 +704,13 @@ mod tests {
             "text/x-php",
             "text/ecmascript",
             "application/ecmascript",
+            "text/x-ecmascript",
+            "application/x-ecmascript",
+            "text/javascript1.0",
+            "text/javascript1.5",
+            "text/jscript",
+            "text/livescript",
+            "text/x-javascript",
         ] {
             let declared = format!("{}; charset=utf-8", mime.to_ascii_uppercase());
             assert!(is_executable_attachment(None, &declared), "{mime}");
@@ -686,6 +732,8 @@ mod tests {
             "report.e\u{200b}xe",
             "report&#46;cmd",
             "report.BaT . . ",
+            "module.MJS",
+            "module.cjs",
         ] {
             assert!(is_executable_attachment(Some(name), "text/plain"), "{name}");
             assert!(!is_allowed_text_file(Some(name), "text/plain"), "{name}");
