@@ -398,7 +398,7 @@ impl Session {
                 }
                 continue;
             };
-            let line = line.trim_matches(' ');
+            let line = line.trim_start_matches(' ');
             if line.is_empty() {
                 continue;
             }
@@ -410,7 +410,7 @@ impl Session {
                 }
                 continue;
             }
-            let Some((tag, raw_cmd, args)) = split_command_line(line) else {
+            let Some((tag, raw_cmd, raw_args)) = split_command_line(line) else {
                 let tag = line.split_whitespace().next().unwrap_or("*");
                 self.reply(tag, "BAD Command not understood");
                 if !self.flush().await {
@@ -419,8 +419,12 @@ impl Session {
                 continue;
             };
             let cmd = raw_cmd.to_ascii_uppercase();
+            let args = raw_args.trim_end_matches(' ');
             let mut quit = false;
             match cmd.as_str() {
+                "LOGOUT" | "STARTTLS" | "UNSELECT" if !args.is_empty() => {
+                    self.reply(tag, "BAD Invalid arguments");
+                }
                 "CAPABILITY" => {
                     let caps = format!("CAPABILITY {}", self.capabilities());
                     self.reply("*", &caps);
@@ -476,7 +480,8 @@ impl Session {
                 "MOVE" => self.transfer(tag, args, false, true).await,
                 "COPY" => self.transfer(tag, args, false, false).await,
                 "APPEND" => {
-                    if !self.append(tag, args).await {
+                    // The literal marker must end immediately before CRLF.
+                    if !self.append(tag, raw_args).await {
                         return;
                     }
                 }

@@ -1,8 +1,8 @@
 //! Folder hierarchy and status, mutable folder operations and the
 //! selected mailbox's purge and close behavior (#345).
-use crate::hierarchy::{escape, mailbox_name, Tree};
+use crate::hierarchy::{escape, mailbox_name, quoted_name, Tree};
 use crate::messages::{failure, valid_uid};
-use crate::session::{split_args, Session};
+use crate::session::Session;
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, Rejection, StatementFailure, Type};
 use std::{
     collections::{HashMap, HashSet},
@@ -33,6 +33,17 @@ pub(crate) fn equal_fold(a: &str, b: &str) -> bool {
 
 fn is_system_name(lower: &str) -> bool {
     matches!(lower, "inbox" | "sent" | "drafts" | "trash" | "spam")
+}
+
+fn folder_argument(raw: &str) -> Option<(String, &str)> {
+    if raw.starts_with('"') {
+        return quoted_name(raw);
+    }
+    let (name, rest) = raw.split_at(raw.find(' ').unwrap_or(raw.len()));
+    if name.contains(['(', ')', '{', '%', '*']) {
+        return None;
+    }
+    Some((mailbox_name(name)?, rest))
 }
 
 fn special_use(name: &str) -> &'static str {
@@ -194,7 +205,10 @@ impl Session {
             self.reply(tag, "NO Authentication required");
             return;
         }
-        let name = crate::session::canonical_mailbox(args.trim_matches('"'));
+        let Some((name, "")) = folder_argument(args) else {
+            self.reply(tag, "BAD Invalid mailbox name");
+            return;
+        };
         if name.is_empty() {
             self.reply(tag, "BAD Missing mailbox name");
             return;
@@ -210,33 +224,37 @@ impl Session {
                 &mutate_cap,
                 &envelope,
                 Instant::now() + PURGE_DEADLINE,
-                async |tx: &mut MailboxTx<ReadWrite>| -> Result<(), DeleteAbort> {
+                async |tx: &mut MailboxTx<ReadWrite>| -> Result<i64, DeleteAbort> {
                     let rows = tx
                         .query(
-                            "SELECT tag_type FROM tags WHERE mailbox_id = $1 AND name = $2",
+                            "SELECT id, tag_type FROM tags WHERE mailbox_id = $1 AND name = $2",
                             &[(&mailbox, Type::INT8), (&name, Type::TEXT)],
                         )
                         .await?;
-                    let Some(kind) = rows
-                        .first()
-                        .and_then(|r| r.try_get::<_, String>(0).ok())
-                    else {
+                    let [row] = rows.as_slice() else {
                         return Err(DeleteAbort::NotFound);
                     };
+                    let id: i64 = row.try_get(0).map_err(|_| DeleteAbort::Failed)?;
+                    let kind: String = row.try_get(1).map_err(|_| DeleteAbort::Failed)?;
                     if kind == "system" {
                         return Err(DeleteAbort::System);
                     }
-                    tx.execute(
-                        "DELETE FROM tags WHERE mailbox_id = $1 AND name = $2 AND tag_type = 'user'",
-                        &[(&mailbox, Type::INT8), (&name, Type::TEXT)],
-                    )
-                    .await?;
-                    Ok(())
+                    let deleted = tx
+                        .query(
+                            "DELETE FROM tags WHERE mailbox_id = $1 AND name = $2 \
+                             AND id = $3 AND tag_type = 'user' RETURNING id",
+                            &[(&mailbox, Type::INT8), (&name, Type::TEXT), (&id, Type::INT8)],
+                        )
+                        .await?;
+                    let [deleted] = deleted.as_slice() else {
+                        return Err(DeleteAbort::Failed);
+                    };
+                    deleted.try_get(0).map_err(|_| DeleteAbort::Failed)
                 },
             )
             .await;
-        match outcome {
-            CommandOutcome::Committed(()) => {}
+        let deleted = match outcome {
+            CommandOutcome::Committed(id) => id,
             CommandOutcome::RolledBack(Rejection::Body(DeleteAbort::NotFound)) => {
                 self.reply(tag, "NO No such mailbox");
                 return;
@@ -249,8 +267,8 @@ impl Session {
                 self.reply(tag, "NO DELETE failed");
                 return;
             }
-        }
-        if equal_fold(&name, &self.selected) {
+        };
+        if self.mailbox_id == mailbox && self.tag_id == deleted {
             self.reply("*", "OK [CLOSED] Previous mailbox closed");
             self.reset_selected();
         }
@@ -262,13 +280,18 @@ impl Session {
             self.reply(tag, "NO Authentication required");
             return;
         }
-        let parts = split_args(args);
-        if parts.len() < 2 {
+        let Some((old, rest)) = folder_argument(args) else {
+            self.reply(tag, "BAD Invalid mailbox names");
+            return;
+        };
+        let Some(rest) = rest.strip_prefix(' ') else {
             self.reply(tag, "BAD Missing arguments");
             return;
-        }
-        let old = parts[0].trim_matches('"').to_string();
-        let new = parts[1].trim_matches('"').to_string();
+        };
+        let Some((new, "")) = folder_argument(rest.trim_start_matches(' ')) else {
+            self.reply(tag, "BAD Invalid mailbox names");
+            return;
+        };
         if old.is_empty() || new.is_empty() {
             self.reply(tag, "BAD Invalid mailbox names");
             return;

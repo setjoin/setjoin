@@ -190,6 +190,32 @@ async fn assert_deleted_uids(client: &mut peer::Peer, uids: &str) {
 }
 
 #[tokio::test]
+async fn delete_clears_the_selected_alias_only_after_a_valid_mutation() {
+    exercise("imap-delete-alias", None, async |_, client| {
+        client.send("s SELECT Work\r\n").await;
+        client
+            .expect_all("alias", peer::selected("s", false, 0, 8888, 1))
+            .await;
+        client.send("r RENAME Reports Other Folder\r\n").await;
+        client
+            .expect("extra name", "r BAD Invalid mailbox names")
+            .await;
+        client.send("d DELETE \"Reports\r\n").await;
+        client
+            .expect("open quote", "d BAD Invalid mailbox name")
+            .await;
+        client.send("d DELETE Reports\r\n").await;
+        client.expect("selected tag", peer::CLOSED).await;
+        client.expect("delete", "d OK DELETE completed").await;
+        client.send("f UID FETCH 1 FLAGS\r\n").await;
+        client
+            .expect("unselected", "f NO No mailbox selected")
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn close_and_expunge_reject_arguments_without_losing_marks() {
     exercise("imap-purge-args", None, async |owner, client| {
         mark_read_sibling(client).await;
@@ -763,6 +789,8 @@ async fn append_quoted_destination_is_distinct_from_prefix_and_flags() {
         }
         client.send(format!("l APPEND {WIRE} {{50000001}}\r\n")).await;
         client.expect("bounded literal", "l BAD Invalid literal size").await;
+        client.send("m APPEND Project {4} \r\n").await;
+        client.expect("no continuation", "m BAD Expected literal size").await;
         client.send("n NOOP\r\n").await;
         client.expect("still synchronized", "n OK NOOP completed").await;
         let rejected = owner.query_one(
