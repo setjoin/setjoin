@@ -558,6 +558,7 @@
 			? t('risk.bulk_reset_all_title', { count: String(bulkPlan.targets.length) })
 			: t('risk.bulk_reset_page_title', { count: String(bulkPlan.targets.length) })
 		: ''}
+	focusableBody
 	onClose={closeBulkConfirm}
 >
 	{#snippet children()}

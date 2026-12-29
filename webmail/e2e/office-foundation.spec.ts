@@ -304,7 +304,7 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		await page.getByRole('tab', { name: 'Timeline' }).click();
 		await expect(page.getByRole('list', { name: 'File timeline' })).toBeVisible();
 		await page.getByRole('tab', { name: 'Details' }).click();
-		await expect(page.getByText('office', { exact: true }).first()).toBeVisible();
+		await expect(page.getByText('Office', { exact: true }).first()).toBeVisible();
 		await page.getByRole('button', { name: `Edit in ${fakeProvider}` }).click();
 		await expect.poll(() => page.evaluate(() =>
 			(window as unknown as { __officeSubmissions: unknown[] }).__officeSubmissions.length)).toBe(1);

@@ -966,11 +966,12 @@ fn recurrence_parser(name: &str) -> Option<impl Fn(&str) -> Option<i64>> {
     if date_only && timezone.is_some() {
         return None;
     }
+    let has_tz = timezone.is_some();
     let to_utc = wall_to_utc(timezone.unwrap_or(""));
     Some(move |value: &str| {
         if date_only {
             parse_date(value)
-        } else if timezone.is_some() {
+        } else if has_tz {
             layout_bare(value).and_then(&to_utc)
         } else {
             parse_date_time(value)

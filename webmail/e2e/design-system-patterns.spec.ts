@@ -478,10 +478,10 @@ async function installInboxCommandBarMocks(
 						{ id: 'mb2', name: 'Trash', role: 'trash', totalEmails: options.trashFixture === 'message' ? 1 : 0, unreadEmails: 0 },
 					]),
 					{ id: 'mb3', name: 'Archive', role: 'archive', totalEmails: 0, unreadEmails: 0 },
+					{ id: 'mb4', name: 'Drafts', role: 'drafts', totalEmails: 0, unreadEmails: 0 },
 					...(options.otherMailbox ? [{ id: 'mb6', name: 'Other', role: null, totalEmails: 0, unreadEmails: 0 }] : []),
 					...(options.extendedInbox
 						? [
-								{ id: 'mb4', name: 'Drafts', role: 'drafts', totalEmails: 0, unreadEmails: 0 },
 								{ id: 'mb5', name: 'Finance', role: null, totalEmails: 0, unreadEmails: 0 },
 							]
 						: []),
