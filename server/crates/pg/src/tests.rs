@@ -10,13 +10,14 @@ use setjoin_contracts::command::CommitObservation;
 use std::time::Duration;
 use tokio_postgres::types::{private::BytesMut, IsNull, ToSql, Type};
 
-pub(crate) async fn assert_erp_result_rollback(
+pub(crate) async fn assert_erp_result_rollback<T: std::fmt::Debug + PartialEq>(
     version: u8,
+    valid: (&'static str, T),
     call: impl AsyncFn(
         &mut crate::UserTx<crate::ReadWrite>,
         setjoin_contracts::erp_contracts::CompanyTxScope,
         &'static str,
-    ) -> Result<i64, crate::StatementFailure>,
+    ) -> Result<T, crate::StatementFailure>,
 ) {
     use setjoin_contracts::{
         command::CommandEnvelope,
@@ -45,6 +46,7 @@ pub(crate) async fn assert_erp_result_rollback(
         (2, "SELECT $1 UNION ALL SELECT $2"),
         (3, "SELECT $1 = $2"),
         (4, "SELECT NULLIF($1, $1) WHERE $2 > 0"),
+        (5, "SELECT $1, $2"),
     ] {
         let mut id = [version; 16];
         id[0] = case;
@@ -59,7 +61,7 @@ pub(crate) async fn assert_erp_result_rollback(
         let mut caught = None;
         let outcome = app
             .run_user_write(&envelope, &user, deadline, async |tx| {
-                assert_eq!(call(tx, scope, "SELECT $1 + $2").await.unwrap(), 3);
+                assert_eq!(call(tx, scope, valid.0).await.unwrap(), valid.1);
                 let error = call(tx, scope, sql).await.unwrap_err();
                 assert!(error.sqlstate.is_none());
                 assert_eq!(tx.query("SELECT 1", &[]).await.unwrap_err(), error);

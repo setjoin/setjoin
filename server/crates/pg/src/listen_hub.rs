@@ -139,7 +139,6 @@ impl ListenHub {
         let (done_tx, done_rx) = watch::channel(false);
 
         let actor = Actor {
-            config,
             cmd_rx,
             channels: HashMap::new(),
             epoch: epoch.clone(),
@@ -149,7 +148,7 @@ impl ListenHub {
         };
 
         tokio::spawn(async move {
-            actor.run().await;
+            actor.run(config).await;
             let _ = done_tx.send(true);
         });
 
@@ -459,7 +458,6 @@ impl LiveConnection {
 }
 
 struct Actor {
-    config: Config,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
     channels: HashMap<String, Vec<SubscriberEntry>>,
     epoch: Arc<AtomicU64>,
@@ -482,7 +480,7 @@ impl Actor {
         self.seq
     }
 
-    async fn run(mut self) {
+    async fn run(mut self, config: Config) {
         let mut has_connected_before = false;
         let mut backoff = INITIAL_BACKOFF;
 
@@ -491,19 +489,20 @@ impl Actor {
                 break;
             }
 
-            let conn = tokio::select! {
-                biased;
-                _ = self.shutdown.cancelled() => break,
-                cmd = self.cmd_rx.recv() => {
-                    match cmd {
-                        Some(cmd) => {
-                            self.handle_command_disconnected(cmd);
-                            continue;
+            let connecting = LiveConnection::connect(&config);
+            tokio::pin!(connecting);
+            let conn = loop {
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.cancelled() => return,
+                    res = &mut connecting => break res,
+                    cmd = self.cmd_rx.recv() => {
+                        match cmd {
+                            Some(cmd) => self.handle_command_disconnected(cmd),
+                            None => return,
                         }
-                        None => break,
                     }
                 }
-                res = LiveConnection::connect(&self.config) => res,
             };
 
             let mut conn = match conn {
@@ -870,9 +869,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn shutdown_interrupts_a_stalled_listen() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn pending_startup() -> (ListenHub, tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
 
         let peer = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -884,17 +882,61 @@ mod tests {
             addr.port()
         );
         let hub = ListenHub::spawn(dsn, CancellationToken::new()).unwrap();
-        // Complete startup and hold the first simple query open without replying.
-        let mut socket = tokio::time::timeout(Duration::from_secs(5), async {
+        let socket = tokio::time::timeout(Duration::from_secs(5), async {
             let (mut socket, _) = peer.accept().await.unwrap();
             let size = socket.read_u32().await.unwrap() as usize;
             socket.read_exact(&mut vec![0; size - 4]).await.unwrap();
+            socket
+        })
+        .await
+        .unwrap();
+        (hub, socket)
+    }
+
+    #[tokio::test]
+    async fn subscribe_during_startup_preserves_the_pending_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (hub, mut socket) = pending_startup().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut sub = hub.subscribe("during_startup").await.unwrap();
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+            let size = socket.read_u32().await.unwrap() as usize;
+            let mut query = vec![0; size - 4];
+            socket.read_exact(&mut query).await.unwrap();
+            assert_eq!(query.as_slice(), b"LISTEN \"during_startup\"\0");
+            assert_eq!(*hub.connection_epochs().borrow(), None);
+            socket
+                .write_all(b"C\0\0\0\x0bLISTEN\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            assert_eq!(
+                sub.recv().await,
+                Some(ListenEvent::ResyncRequired { epoch: 1 })
+            );
+            assert_eq!(*hub.connection_epochs().borrow(), Some(1));
+        })
+        .await
+        .unwrap();
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_stalled_listen() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (hub, mut socket) = pending_startup().await;
+        // Complete startup and hold the first simple query open without replying.
+        tokio::time::timeout(Duration::from_secs(5), async {
             socket
                 .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
                 .await
                 .unwrap();
             hub.wait_connected().await.unwrap();
-            socket
         })
         .await
         .unwrap();
