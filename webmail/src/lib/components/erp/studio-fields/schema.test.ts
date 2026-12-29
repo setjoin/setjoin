@@ -57,6 +57,14 @@ describe('Studio schema validation', () => {
 		}
 	);
 
+	it('requires label content beyond invisible Hangul fillers and separators', () => {
+		for (const label of ['\u3164', '\u115f\u1160', '\u3164 \uffa0', '\u3164-\u3164']) {
+			expect(validateSchema([{ ...field, label }])).toStrictEqual({ ok: false, error: 'invalidLabel' });
+		}
+		const row = { ...field, label: '\u115f\u1161' };
+		expect(validateSchema([row])).toStrictEqual({ ok: true, fields: [row] });
+	});
+
 	it('rejects duplicate keys regardless of type', () => {
 		expect(validateSchema([field, { ...field, type: 'text' }])).toEqual({ ok: false, error: 'duplicateKey' });
 	});
