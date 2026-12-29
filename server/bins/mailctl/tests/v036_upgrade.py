@@ -47,10 +47,18 @@ EAS_EVIDENCE_FAILURE = "V036 requires intact EAS evidence, grants and isolation"
 EAS_SHAPE_FAILURE = "V036 requires exact EAS enrollment and activation constraints"
 DRIVE_FAILURE = "V036 requires isolated Drive data and exact retention triggers"
 ACL_FAILURE = "V036 unexpected owner, settings or privileges"
-QUEUE_FAILURE = "V036 requires persistent queues, matching defaults and an available outbound ID"
+QUEUE_FAILURE = (
+    "V036 requires persistent queues, matching defaults and an available outbound ID"
+)
 SEQUENCE = "public.outbound_queue_id_seq"
-GRANTS = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8").split(LOCAL_PASS)[1]
-INSPECT = (ROOT / "server/crates/pg/src/operator/schema/ownership.sql").read_text(encoding="utf-8")
+GRANTS = (
+    (ROOT / "scripts/provision-roles.sql")
+    .read_text(encoding="utf-8")
+    .split(LOCAL_PASS)[1]
+)
+INSPECT = (ROOT / "server/crates/pg/src/operator/schema/ownership.sql").read_text(
+    encoding="utf-8"
+)
 
 PARAMETER_ACL = """
     SELECT p.parname, g.grantor, g.grantee, g.privilege_type, g.is_grantable
@@ -68,10 +76,16 @@ def require(condition, message):
 def check_parameter_bootstrap(dsn, owner):
     # The normal cluster bootstrap runs before this fixture. Replay only
     # its parameter grants inside a rollback, never its role/password DDL.
-    cluster = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8").split(LOCAL_PASS)[0]
+    cluster = (
+        (ROOT / "scripts/provision-roles.sql")
+        .read_text(encoding="utf-8")
+        .split(LOCAL_PASS)[0]
+    )
     start = cluster.index("-- Begin function parameter grants.")
-    grants = cluster[start:cluster.index("-- End function parameter grants.", start)]
-    sql(dsn, f"""
+    grants = cluster[start : cluster.index("-- End function parameter grants.", start)]
+    sql(
+        dsn,
+        f"""
         BEGIN;
         CREATE TEMP TABLE prior_parameter_grants ON COMMIT DROP AS {PARAMETER_ACL};
         {grants}
@@ -85,8 +99,12 @@ def check_parameter_bootstrap(dsn, owner):
             ) THEN RAISE EXCEPTION 'cluster parameter grants changed on replay'; END IF;
         END $verify$;
         ROLLBACK;
-    """)
-    require(sql(owner, f"""
+    """,
+    )
+    require(
+        sql(
+            owner,
+            f"""
         SELECT current_user=session_user AND current_user='setjoin_owner'
           AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)
           AND (SELECT count(DISTINCT parname)=4 FROM ({PARAMETER_ACL}) a
@@ -94,7 +112,11 @@ def check_parameter_bootstrap(dsn, owner):
           AND NOT EXISTS (SELECT FROM ({PARAMETER_ACL}) a
                 WHERE grantee IN ('setjoin_app'::regrole::oid,'setjoin_worker'::regrole::oid,0::oid)
                    OR (grantee=current_user::regrole AND (privilege_type<>'SET' OR is_grantable)))
-    """) == "t", "requires the dedicated owner-only function parameter grants")
+    """,
+        )
+        == "t",
+        "requires the dedicated owner-only function parameter grants",
+    )
 
 
 # Distinct MIME keys ensure no queue, message or attachment can mask a missing
@@ -263,13 +285,18 @@ FROM binding b WHERE j.id=b.run_id AND j.user_id=73602 AND j.target_mailbox_id=7
 def deliver_legacy_wipes(worker):
     # The V035 guard checks device identity and rejects acknowledgement
     # in the same transaction as delivery. Preserve the actual commit cut.
-    for action, devices in (("deliver", [73806, 73807, 73808]), ("ack", [73807, 73808])):
+    for action, devices in (
+        ("deliver", [73806, 73807, 73808]),
+        ("ack", [73807, 73808]),
+    ):
         updates = (
             "wipe_delivered_at=now()-interval '10 hours',wipe_delivery_generation=4,grant_generation=4"
             if action == "deliver"
             else "wipe_state='acknowledged',wipe_acked_at=now()-interval '5 hours',grant_generation=5"
         )
-        sql(worker, f"""
+        sql(
+            worker,
+            f"""
             BEGIN;
             SET LOCAL app.current_tenant_id='73600';
             SET LOCAL app.current_user_id='73601';
@@ -287,18 +314,24 @@ def deliver_legacy_wipes(worker):
             END;
             $fixture$;
             COMMIT;
-        """)
-    sql(worker, """
+        """,
+        )
+    sql(
+        worker,
+        """
         UPDATE public.eas_device_partnerships SET wipe_state='executed',grant_generation=6,
                wipe_executed_at=now()-interval '1 hour'
          WHERE tenant_id=73600 AND mailbox_id=73611 AND user_id=73601 AND device_id=73808
            AND wipe_state='acknowledged'
-    """)
+    """,
+    )
 
 
 def snapshot(dsn):
     """Compare entire rows, including queue IDs, deduplication and partition keys."""
-    return sql(dsn, """
+    return sql(
+        dsn,
+        """
         SELECT jsonb_build_array(
             (SELECT jsonb_agg(q ORDER BY id) FROM public.outbound_queue_hot q),
             (SELECT jsonb_agg(q ORDER BY id) FROM public.outbound_queue q),
@@ -326,7 +359,8 @@ def snapshot(dsn):
               WHERE (b.mailbox_id,b.id) IN ((73611,73631),(73612,73632))),
             (SELECT jsonb_agg(e ORDER BY e.device_id) FROM public.eas_device_partnerships e
               WHERE e.tenant_id=73600 AND e.mailbox_id=73611 AND e.user_id=73601))
-    """)
+    """,
+    )
 
 
 def check_preserved(before, after):
@@ -343,43 +377,67 @@ def check_preserved(before, after):
     # value, including unknown delivery diagnostics and zero-attempt rows.
     calendar, event, subscription = expected[8][0]
     new_calendar, new_event, new_subscription = actual[8][0]
-    require(calendar["id"] == 73621 and len(actual[8]) == 3, "expected one repaired and two control calendars")
     require(
-        new_event["etag"] and new_subscription["updated_at"] > subscription["updated_at"],
+        calendar["id"] == 73621 and len(actual[8]) == 3,
+        "expected one repaired and two control calendars",
+    )
+    require(
+        new_event["etag"]
+        and new_subscription["updated_at"] > subscription["updated_at"],
         "verified subscription did not receive a new validator and fetch stamp",
     )
-    calendar.update(jmap_state=calendar["jmap_state"] + 1, updated_at=new_calendar["updated_at"])
+    calendar.update(
+        jmap_state=calendar["jmap_state"] + 1, updated_at=new_calendar["updated_at"]
+    )
     event.update(
         jmap_state=event["jmap_state"] + 1,
         updated_at=new_event["updated_at"],
         etag=new_event["etag"],
     )
-    subscription.update(etag=None, last_modified=None, updated_at=new_subscription["updated_at"])
+    subscription.update(
+        etag=None, last_modified=None, updated_at=new_subscription["updated_at"]
+    )
     legacy = expected[10]
     require(
-        [(e["policy_status"], e["policy_key"], e["wipe_state"]) for e in legacy] == [
-            ("offered", 1, "none"), ("active", 2, "none"), ("offered", 3, "none"),
-            ("revoked", 1, "none"), ("revoked", 2, "pending"), ("revoked", 2, "pending"),
-            ("revoked", 2, "acknowledged"), ("revoked", 2, "executed"),
+        [(e["policy_status"], e["policy_key"], e["wipe_state"]) for e in legacy]
+        == [
+            ("offered", 1, "none"),
+            ("active", 2, "none"),
+            ("offered", 3, "none"),
+            ("revoked", 1, "none"),
+            ("revoked", 2, "pending"),
+            ("revoked", 2, "pending"),
+            ("revoked", 2, "acknowledged"),
+            ("revoked", 2, "executed"),
         ],
         "incomplete legacy EAS policy or wipe fixture",
     )
     require(
-        legacy[4]["wipe_delivery_generation"] is None and legacy[5]["wipe_delivery_generation"] == 4,
+        legacy[4]["wipe_delivery_generation"] is None
+        and legacy[5]["wipe_delivery_generation"] == 4,
         "pending wipe fixtures must distinguish committed delivery from an undelivered request",
     )
     for row in legacy:
         row.update(
-            company_id=None, wire_device_id=None, enrollment_generation=None,
-            revocation_generation=None, policy_version=None, has_been_active=row["policy_key"] >= 2,
+            company_id=None,
+            wire_device_id=None,
+            enrollment_generation=None,
+            revocation_generation=None,
+            policy_version=None,
+            has_been_active=row["policy_key"] >= 2,
         )
-    require(actual[10] == legacy, "EAS backfill changed a binding, key, generation or wipe record")
+    require(
+        actual[10] == legacy,
+        "EAS backfill changed a binding, key, generation or wipe record",
+    )
     require(actual == expected, "unexpected data change across V036")
 
 
 def check_state(dsn, worker, *, upgraded):
     check_catalog(dsn, CATALOG if upgraded else CATALOG[:35])
-    storage = sql(dsn, """
+    storage = sql(
+        dsn,
+        """
         SELECT string_agg(c.relpersistence::text,',' ORDER BY c.relname COLLATE "C")
         FROM pg_class c
         WHERE (c.oid='public.outbound_queue_id_seq'::regclass AND c.relkind='S')
@@ -390,21 +448,30 @@ def check_state(dsn, worker, *, upgraded):
                    WHERE d.adrelid=c.oid AND a.attname='id'
                      AND pg_get_expr(d.adbin,d.adrelid) =
                          format('nextval(%L::regclass)','public.outbound_queue_id_seq'::regclass)))
-    """)
+    """,
+    )
     require(storage == ("p,p,p" if upgraded else "p,u,p"), storage)
-    roots = json.loads(sql(worker, """
+    roots = json.loads(
+        sql(
+            worker,
+            """
         SELECT json_agg(json_build_array(
             public.blob_has_live_reference(sha),
             public.blob_gc_live_sources(sha),
             EXISTS (SELECT FROM public.blob_live_catalog() c WHERE c.sha256=sha)
         ) ORDER BY sha)
         FROM (VALUES (repeat('c',64)),(repeat('d',64)),(repeat('e',64))) AS refs(sha)
-    """))
+    """,
+        )
+    )
     absent = [False, [], False]
     live = [True, ["approval_requests.payload"], True] if upgraded else absent
     require(roots == [live, live, absent], roots)
     if not upgraded:
-        require(sql(dsn, f"""
+        require(
+            sql(
+                dsn,
+                f"""
             SELECT to_regprocedure('{COPY}') IS NULL AND to_regprocedure('{RESERVE}') IS NULL
                AND to_regclass('public.smtp_outbound_claims') IS NULL
                AND to_regprocedure('{EAS_BOUND}') IS NULL AND to_regprocedure('{EAS_TRANSITION}') IS NULL
@@ -415,12 +482,21 @@ def check_state(dsn, worker, *, upgraded):
                AND NOT EXISTS (SELECT FROM pg_constraint
                     WHERE conrelid='public.outbound_queue_hot'::regclass
                       AND conname='outbound_queue_hot_staging_check')
-        """) == "t", "V036 objects survived a refused migration")
+        """,
+            )
+            == "t",
+            "V036 objects survived a refused migration",
+        )
         return
     require(sql(dsn, ROUTINES) == "t", "unexpected V036 function settings or grants")
-    require(sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers")
+    require(
+        sql(dsn, OUTBOUND) == "t", "unexpected SMTP checkpoint authority or triggers"
+    )
     require(sql(dsn, DEFINERS) == "t", "worker definers require exact direct grants")
-    require(sql(dsn, f"""
+    require(
+        sql(
+            dsn,
+            f"""
         SELECT NOT p.prosecdef AND p.proowner='setjoin_owner'::regrole
            AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
            AND strpos(p.prosrc,'c.display_name ASC, c.id ASC') > 0
@@ -428,7 +504,11 @@ def check_state(dsn, worker, *, upgraded):
            AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
            AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
         FROM pg_proc p WHERE p.oid='{CONTACT}'::regprocedure
-    """) == "t", "missing V036 stable contact paging or invoker authority")
+    """,
+        )
+        == "t",
+        "missing V036 stable contact paging or invoker authority",
+    )
 
 
 DEFINERS = """
@@ -533,7 +613,10 @@ OUTBOUND = """
 
 
 def drive_state(dsn):
-    return json.loads(sql(dsn, """
+    return json.loads(
+        sql(
+            dsn,
+            """
         SELECT jsonb_object_agg(c.scope_key||':'||left(c.sha256,1), to_jsonb(c))
           FROM public.drive_chunks c WHERE EXISTS (
             SELECT FROM public.drive_version_chunks vc
@@ -541,7 +624,9 @@ def drive_state(dsn):
              WHERE v.author_user_id=73601 AND v.space_id IN (73641,73642,73643)
                AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256
           )
-    """))
+    """,
+        )
+    )
 
 
 def check_drive_backfill(before, after):
@@ -550,7 +635,10 @@ def check_drive_backfill(before, after):
         "incomplete physical Drive key fixture",
     )
     expected = {key: dict(row) for key, row in before.items()}
-    require(expected["g:1"]["ref_count"] == 2, "expected two references to the shared Drive key")
+    require(
+        expected["g:1"]["ref_count"] == 2,
+        "expected two references to the shared Drive key",
+    )
     require(
         all(expected[key]["ref_count"] == 2 for key in ("g:0", "g:8")),
         "mixed retention fixture needs both content revisions",
@@ -565,17 +653,29 @@ def check_drive_backfill(before, after):
         expected[key]["retain_until"] = before[key]["worm_applied_until"]
     for key in ("g:1", "g:8", "s73642:1", "g:9"):
         expected[key].update(worm_applied_until=None, worm_pending=True)
-    expected["g:2"].update(retain_until=before["g:3"]["retain_until"], worm_pending=True)
+    expected["g:2"].update(
+        retain_until=before["g:3"]["retain_until"], worm_pending=True
+    )
     # Check every field of the settled, unretained, expired, preview and
     # Chat-only controls, including original storage keys and refcounts.
-    require(after["g:0"] == before["g:0"], "an unattached revision lost its governance receipt")
-    require(after["g:8"]["worm_pending"], "an attached compliance revision kept weaker evidence")
-    require(after == expected, "Drive backfill changed unrelated content or lost a deadline")
+    require(
+        after["g:0"] == before["g:0"],
+        "an unattached revision lost its governance receipt",
+    )
+    require(
+        after["g:8"]["worm_pending"],
+        "an attached compliance revision kept weaker evidence",
+    )
+    require(
+        after == expected, "Drive backfill changed unrelated content or lost a deadline"
+    )
 
 
 def refusal_state(dsn, upgraded):
     """Include all catalog grants, definitions, queue defaults and ledger stamps."""
-    catalog = sql(dsn, """
+    catalog = sql(
+        dsn,
+        """
         SELECT jsonb_build_array(
             (SELECT jsonb_agg(m ORDER BY version) FROM public.schema_migrations m),
             (SELECT jsonb_agg(e ORDER BY schema_version) FROM public.schema_migration_evidence e),
@@ -604,20 +704,42 @@ def refusal_state(dsn, upgraded):
             (SELECT jsonb_agg(a ORDER BY a.oid) FROM pg_default_acl a),
             (SELECT jsonb_build_array(last_value,is_called,log_cnt) FROM public.outbound_queue_id_seq),
             (SELECT to_jsonb(m) FROM pg_sequence m WHERE m.seqrelid='public.outbound_queue_id_seq'::regclass))
-    """)
-    claims = sql(dsn, "SELECT jsonb_agg(c ORDER BY queue_id) FROM public.smtp_outbound_claims c") if upgraded else None
+    """,
+    )
+    claims = (
+        sql(
+            dsn,
+            "SELECT jsonb_agg(c ORDER BY queue_id) FROM public.smtp_outbound_claims c",
+        )
+        if upgraded
+        else None
+    )
     return snapshot(dsn), catalog, claims, drive_state(dsn)
 
 
 def inspect_target(owner, valid):
     # Exercise the read-only target query independently of the repair path.
-    flags = sql(owner, f"PREPARE inspect_target(boolean) AS {INSPECT}; EXECUTE inspect_target(true)")
-    require(flags.splitlines()[-1].split("|") == ["t"] * 5 + ["t" if valid else "f"], flags)
+    flags = sql(
+        owner,
+        f"PREPARE inspect_target(boolean) AS {INSPECT}; EXECUTE inspect_target(true)",
+    )
+    require(
+        flags.splitlines()[-1].split("|") == ["t"] * 5 + ["t" if valid else "f"], flags
+    )
 
 
 def standalone(owner, failure=None):
     result = subprocess.run(
-        ["psql", clean_dsn(owner), "-Xwq", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"],
+        [
+            "psql",
+            clean_dsn(owner),
+            "-Xwq",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "--single-transaction",
+            "-f",
+            "-",
+        ],
         input=GRANTS,
         env=pg_env(owner),
         capture_output=True,
@@ -626,7 +748,10 @@ def standalone(owner, failure=None):
         check=False,
     )
     if failure is None:
-        require(result.returncode == 0, f"standalone grants failed ({result.returncode}) {result.stderr}")
+        require(
+            result.returncode == 0,
+            f"standalone grants failed ({result.returncode}) {result.stderr}",
+        )
     else:
         require(
             result.returncode == 3 and failure in result.stderr,
@@ -659,10 +784,16 @@ def reject_drift(dsn, owner, run, damage, repair, failure, *, upgraded, local=Tr
 
 def apply_while_acknowledging(dsn, worker, run):
     """A previous worker extends its receipt while V036 waits on the exact key."""
-    with ThreadPoolExecutor(max_workers=1) as pool, subprocess.Popen(
-        ["psql", clean_dsn(worker), "-XwqAt", "-v", "ON_ERROR_STOP=1"],
-        env=pg_env(worker), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    ) as writer:
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        subprocess.Popen(
+            ["psql", clean_dsn(worker), "-XwqAt", "-v", "ON_ERROR_STOP=1"],
+            env=pg_env(worker),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as writer,
+    ):
         try:
             writer.stdin.write("""
                 BEGIN;
@@ -672,7 +803,9 @@ def apply_while_acknowledging(dsn, worker, run):
             writer.stdin.flush()
             pid = int(writer.stdout.readline())
             result = pool.submit(run)
-            sql(dsn, f"""
+            sql(
+                dsn,
+                f"""
                 DO $wait$
                 BEGIN
                     FOR attempt IN 1..1000 LOOP
@@ -685,7 +818,8 @@ def apply_while_acknowledging(dsn, worker, run):
                     RAISE EXCEPTION 'V036 did not wait for the Drive storage worker';
                 END;
                 $wait$;
-            """)
+            """,
+            )
             writer.stdin.write("""
                 UPDATE public.drive_chunks c
                    SET worm_applied_until=c.worm_applied_until+interval '1 day'
@@ -697,7 +831,9 @@ def apply_while_acknowledging(dsn, worker, run):
             receipt = json.loads(writer.stdout.readline())
         finally:
             writer.stdin.close()
-            require(writer.wait(timeout=10) == 0, "concurrent storage worker did not commit")
+            require(
+                writer.wait(timeout=10) == 0, "concurrent storage worker did not commit"
+            )
         return result.result(), receipt
 
 
@@ -705,79 +841,141 @@ def exercise_drive_drift(dsn, owner, run, *, upgraded):
     table = "public.drive_version_chunks"
     name = "trg_drive_vc_refcount_inc"
     reject_drift(
-        dsn, owner, run, f"ALTER TABLE {table} DISABLE TRIGGER {name}",
-        f"ALTER TABLE {table} ENABLE TRIGGER {name}", DRIVE_FAILURE,
-        upgraded=upgraded, local=upgraded,
+        dsn,
+        owner,
+        run,
+        f"ALTER TABLE {table} DISABLE TRIGGER {name}",
+        f"ALTER TABLE {table} ENABLE TRIGGER {name}",
+        DRIVE_FAILURE,
+        upgraded=upgraded,
+        local=upgraded,
     )
     if not upgraded:
         return
     prefix = "CREATE OR REPLACE TRIGGER trg_drive_worm_policy"
-    source = (ROOT / "sql/reducers/trg_drive_worm_policy_fn.sql").read_text(encoding="utf-8")
-    trigger = source[source.index(prefix):]
+    source = (ROOT / "sql/reducers/trg_drive_worm_policy_fn.sql").read_text(
+        encoding="utf-8"
+    )
+    trigger = source[source.index(prefix) :]
     for broken in (
-        trigger.replace("classification,retention_days,worm_mode ON", "classification ON"),
+        trigger.replace(
+            "classification,retention_days,worm_mode ON", "classification ON"
+        ),
         trigger.replace("NEW.classification='gxp'", "NEW.classification='regular'"),
         trigger.replace(POLICY, REFCOUNT),
     ):
-        require(broken != trigger, "trigger mutation fixture did not change the trigger")
+        require(
+            broken != trigger, "trigger mutation fixture did not change the trigger"
+        )
         reject_drift(dsn, owner, run, broken, trigger, DRIVE_FAILURE, upgraded=True)
     reject_drift(
-        dsn, owner, run,
+        dsn,
+        owner,
+        run,
         f"CREATE TRIGGER duplicate_refcount AFTER INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {REFCOUNT}",
-        f"DROP TRIGGER duplicate_refcount ON {table}", DRIVE_FAILURE, upgraded=True,
+        f"DROP TRIGGER duplicate_refcount ON {table}",
+        DRIVE_FAILURE,
+        upgraded=True,
     )
 
 
 def exercise_eas_drift(dsn, owner, run, *, upgraded):
     table = "public.eas_device_partnerships"
     for damage, repair in (
-        (f"ALTER TABLE {table} DISABLE TRIGGER trg_eas_wipe_transition_guard",
-         f"ALTER TABLE {table} ENABLE TRIGGER trg_eas_wipe_transition_guard"),
-        (f"GRANT UPDATE (policy_key) ON {table} TO setjoin_app",
-         f"REVOKE UPDATE (policy_key) ON {table} FROM setjoin_app"),
-        (f"CREATE POLICY v036_eas_extra ON {table} FOR SELECT TO setjoin_app USING (true)",
-         f"DROP POLICY v036_eas_extra ON {table}"),
+        (
+            f"ALTER TABLE {table} DISABLE TRIGGER trg_eas_wipe_transition_guard",
+            f"ALTER TABLE {table} ENABLE TRIGGER trg_eas_wipe_transition_guard",
+        ),
+        (
+            f"GRANT UPDATE (policy_key) ON {table} TO setjoin_app",
+            f"REVOKE UPDATE (policy_key) ON {table} FROM setjoin_app",
+        ),
+        (
+            f"CREATE POLICY v036_eas_extra ON {table} FOR SELECT TO setjoin_app USING (true)",
+            f"DROP POLICY v036_eas_extra ON {table}",
+        ),
     ):
-        reject_drift(dsn, owner, run, damage, repair, EAS_EVIDENCE_FAILURE, upgraded=upgraded)
+        reject_drift(
+            dsn, owner, run, damage, repair, EAS_EVIDENCE_FAILURE, upgraded=upgraded
+        )
     for constraint in (
-        "eas_policy_phase", "eas_wipe_evidence", "eas_delivery_evidence",
+        "eas_policy_phase",
+        "eas_wipe_evidence",
+        "eas_delivery_evidence",
         "eas_device_partnerships_policy_status_check",
-        *(("eas_enrollment_binding", "eas_enrollment_limits", "eas_activation_history") if upgraded else ()),
+        *(
+            (
+                "eas_enrollment_binding",
+                "eas_enrollment_limits",
+                "eas_activation_history",
+            )
+            if upgraded
+            else ()
+        ),
     ):
-        before = sql(owner, f"""
+        before = sql(
+            owner,
+            f"""
             SELECT pg_get_constraintdef(oid) FROM pg_constraint
              WHERE conrelid='{table}'::regclass AND conname='{constraint}' AND convalidated
-        """)
+        """,
+        )
         require(before.startswith("CHECK ("), f"missing {constraint}")
         change = f"ALTER TABLE {table} DROP CONSTRAINT {constraint}, ADD CONSTRAINT {constraint} "
-        if constraint in ("eas_policy_phase", "eas_wipe_evidence", "eas_delivery_evidence"):
+        if constraint in (
+            "eas_policy_phase",
+            "eas_wipe_evidence",
+            "eas_delivery_evidence",
+        ):
             expected = EAS_EVIDENCE_FAILURE
         else:
             expected = EAS_SHAPE_FAILURE if upgraded else EAS_SOURCE_FAILURE
         reject_drift(
-            dsn, owner, run, change + "CHECK (true)", change + before, expected,
-            upgraded=upgraded, local=upgraded or expected == EAS_EVIDENCE_FAILURE,
+            dsn,
+            owner,
+            run,
+            change + "CHECK (true)",
+            change + before,
+            expected,
+            upgraded=upgraded,
+            local=upgraded or expected == EAS_EVIDENCE_FAILURE,
         )
-    saved = sql(owner, "SELECT pg_get_functiondef('public.eas_wipe_transition_guard()'::regprocedure)")
+    saved = sql(
+        owner,
+        "SELECT pg_get_functiondef('public.eas_wipe_transition_guard()'::regprocedure)",
+    )
     stale = saved.replace("BEGIN", "BEGIN\n  -- stale wipe implementation", 1)
     require(stale != saved, "missing EAS wipe guard fixture")
     reject_drift(
-        dsn, owner, run, stale, saved,
-        "V036 enrollment or retention definition drift" if upgraded else EAS_SOURCE_FAILURE,
-        upgraded=upgraded, local=upgraded,
+        dsn,
+        owner,
+        run,
+        stale,
+        saved,
+        "V036 enrollment or retention definition drift"
+        if upgraded
+        else EAS_SOURCE_FAILURE,
+        upgraded=upgraded,
+        local=upgraded,
     )
     if upgraded:
         reject_drift(
-            dsn, owner, run, f"ALTER TABLE {table} ALTER COLUMN has_been_active SET DEFAULT true",
+            dsn,
+            owner,
+            run,
+            f"ALTER TABLE {table} ALTER COLUMN has_been_active SET DEFAULT true",
             f"ALTER TABLE {table} ALTER COLUMN has_been_active SET DEFAULT false",
-            EAS_SHAPE_FAILURE, upgraded=True,
+            EAS_SHAPE_FAILURE,
+            upgraded=True,
         )
 
 
 def exercise_eas_contract(app, worker):
     # Exercise actual constraints independently of the bound wrapper's
     # input validation. Every invalid insert must fail on its stated CHECK.
-    sql(worker, """
+    sql(
+        worker,
+        """
         BEGIN;
         DO $invalid$
         DECLARE r record; failed text;
@@ -814,8 +1012,11 @@ def exercise_eas_contract(app, worker):
         END;
         $invalid$;
         ROLLBACK;
-    """)
-    sql(app, """
+    """,
+    )
+    sql(
+        app,
+        """
         BEGIN;
         SET LOCAL app.current_tenant_id='73600';
         SET LOCAL app.current_user_id='73601';
@@ -867,7 +1068,8 @@ def exercise_eas_contract(app, worker):
         END;
         $eas$;
         ROLLBACK;
-    """)
+    """,
+    )
 
 
 def exercise_grant_drift(dsn, owner, run, *, upgraded):
@@ -885,41 +1087,60 @@ def exercise_grant_drift(dsn, owner, run, *, upgraded):
         (EAS_APPLY, "pg_monitor", False),
     ]
     if upgraded:
-        cases.extend([
-            (LIVE, "PUBLIC", False),
-            (POLICY, "PUBLIC", False),
-            (POLICY, "pg_monitor", False),
-            (EAS_BOUND, "setjoin_app", True),
-            (EAS_TRANSITION, "setjoin_owner", False),
-            (CHAT, "pg_monitor", False),
-            (SEEN, "setjoin_app", True),
-            (COPY, "pg_monitor", False),
-            (COPY, "setjoin_app", True),
-            (RESERVE, "setjoin_owner", False),
-            ("public.smtp_outbound_claim(bigint,bigint,integer,text)", "pg_monitor", False),
-        ])
+        cases.extend(
+            [
+                (LIVE, "PUBLIC", False),
+                (POLICY, "PUBLIC", False),
+                (POLICY, "pg_monitor", False),
+                (EAS_BOUND, "setjoin_app", True),
+                (EAS_TRANSITION, "setjoin_owner", False),
+                (CHAT, "pg_monitor", False),
+                (SEEN, "setjoin_app", True),
+                (COPY, "pg_monitor", False),
+                (COPY, "setjoin_app", True),
+                (RESERVE, "setjoin_owner", False),
+                (
+                    "public.smtp_outbound_claim(bigint,bigint,integer,text)",
+                    "pg_monitor",
+                    False,
+                ),
+            ]
+        )
     for fn, role, delegate in cases:
         grant = f"GRANT EXECUTE ON FUNCTION {fn} TO {role}"
         revoke = f"EXECUTE ON FUNCTION {fn} FROM {role}"
         if delegate:
             grant += " WITH GRANT OPTION"
             revoke = "GRANT OPTION FOR " + revoke
-        reject_drift(dsn, owner, run, grant, "REVOKE " + revoke, ACL_FAILURE, upgraded=upgraded)
+        reject_drift(
+            dsn, owner, run, grant, "REVOKE " + revoke, ACL_FAILURE, upgraded=upgraded
+        )
 
 
 def exercise_queue_drift(dsn, owner, run, *, upgraded):
     previous = sql(owner, f"SELECT last_value,is_called FROM {SEQUENCE}").split("|")
-    maximum = int(sql(owner, """
+    maximum = int(
+        sql(
+            owner,
+            """
         SELECT greatest((SELECT max(id) FROM public.outbound_queue),
                         (SELECT max(id) FROM public.outbound_queue_hot))
-    """))
+    """,
+        )
+    )
     require(maximum > 1, "queue boundary fixture requires at least two IDs")
     restore = f"SELECT setval('{SEQUENCE}',{int(previous[0])},{str(previous[1] == 't').lower()})"
 
     def refuse(damage, repair):
         reject_drift(
-            dsn, owner, run, damage, repair, QUEUE_FAILURE if upgraded else "(SQLSTATE P0001)",
-            upgraded=upgraded, local=upgraded,
+            dsn,
+            owner,
+            run,
+            damage,
+            repair,
+            QUEUE_FAILURE if upgraded else "(SQLSTATE P0001)",
+            upgraded=upgraded,
+            local=upgraded,
         )
 
     # A shared dependency alone does not prove that nextval supplies both IDs.
@@ -936,7 +1157,9 @@ def exercise_queue_drift(dsn, owner, run, *, upgraded):
         ("CYCLE", "NO CYCLE"),
         ("INCREMENT BY 2", "INCREMENT BY 1"),
     ):
-        refuse(f"ALTER SEQUENCE {SEQUENCE} {invalid}", f"ALTER SEQUENCE {SEQUENCE} {valid}")
+        refuse(
+            f"ALTER SEQUENCE {SEQUENCE} {invalid}", f"ALTER SEQUENCE {SEQUENCE} {valid}"
+        )
     # Use an existing cold ID and a new ID ahead of the sequence. Neither
     # rejection may consume the ID, move the staged row or modify the cold row.
     for offset in (0, 5):
@@ -958,7 +1181,8 @@ def exercise_queue_drift(dsn, owner, run, *, upgraded):
                 standalone(owner)
                 run("provision-roles")
                 require(
-                    sql(owner, f"SELECT last_value,is_called FROM {SEQUENCE}") == expected,
+                    sql(owner, f"SELECT last_value,is_called FROM {SEQUENCE}")
+                    == expected,
                     "queue inspection consumed an ID or changed is_called",
                 )
         finally:
@@ -998,23 +1222,34 @@ def exercise_authority_drift(dsn, owner, run):
             "ALTER TABLE public.outbound_queue ENABLE TRIGGER outbound_queue_delete_guard",
         ),
         (f"{update} OF status {target} EXECUTE FUNCTION {guard}", correct),
-        (f"{update} {target} WHEN (OLD.status <> NEW.status) EXECUTE FUNCTION {guard}", correct),
-        (f"{update} {target} EXECUTE FUNCTION public.trg_outbound_queue_dsn()", correct),
+        (
+            f"{update} {target} WHEN (OLD.status <> NEW.status) EXECUTE FUNCTION {guard}",
+            correct,
+        ),
+        (
+            f"{update} {target} EXECUTE FUNCTION public.trg_outbound_queue_dsn()",
+            correct,
+        ),
     ):
         reject_drift(dsn, owner, run, damage, restore, failure, upgraded=True)
     # Fail late, after blanket grants and the V036 matrix have executed.
     # The unrelated missing grant must also remain missing after each failure.
     reject_drift(
-        dsn, owner, run,
+        dsn,
+        owner,
+        run,
         f"ALTER FUNCTION {CONTACT} SET statement_timeout='10s'; REVOKE EXECUTE ON FUNCTION {COPY} FROM setjoin_app",
         f"ALTER FUNCTION {CONTACT} RESET statement_timeout; GRANT EXECUTE ON FUNCTION {COPY} TO setjoin_app",
-        ACL_FAILURE, upgraded=True,
+        ACL_FAILURE,
+        upgraded=True,
     )
 
 
 def exercise_checkpoint(dsn, app, worker):
     """Leave one real in-flight attempt for the double provisioning check."""
-    sql(worker, """
+    sql(
+        worker,
+        """
         BEGIN;
         SET LOCAL synchronous_commit=off;
         DO $claim$
@@ -1038,9 +1273,12 @@ def exercise_checkpoint(dsn, app, worker):
             END IF;
         END $claim$;
         COMMIT;
-    """)
+    """,
+    )
     for role in (app, worker):
-        sql(role, """
+        sql(
+            role,
+            """
             DO $guard$
             DECLARE key text;
             BEGIN
@@ -1064,8 +1302,11 @@ def exercise_checkpoint(dsn, app, worker):
                 EXCEPTION WHEN SQLSTATE 'BZ012' THEN NULL;
                 END;
             END $guard$;
-        """)
-    sql(dsn, """
+        """,
+        )
+    sql(
+        dsn,
+        """
         DO $probe$
         BEGIN
             BEGIN
@@ -1080,21 +1321,27 @@ def exercise_checkpoint(dsn, app, worker):
             EXCEPTION WHEN check_violation THEN NULL;
             END;
         END $probe$;
-    """)
+    """,
+    )
 
 
 def live_claim(dsn):
-    return sql(dsn, """
+    return sql(
+        dsn,
+        """
         SELECT to_jsonb(c) FROM public.smtp_outbound_claims c
         JOIN public.outbound_queue q ON q.id=c.queue_id AND q.mailbox_id=c.mailbox_id
         WHERE q.mailbox_id=73611 AND q.dedup_key='v036-cold' AND q.status='sending'
           AND c.attempt=q.attempt_count AND c.in_flight=1 AND c.accepted=ARRAY[false]
-    """)
+    """,
+    )
 
 
 def exercise_reducers(app, worker):
     # Separate transactions preserve the submission-before-mailbox lock order.
-    sql(worker, """
+    sql(
+        worker,
+        """
         BEGIN;
         DO $probe$
         DECLARE plan jsonb;
@@ -1107,8 +1354,11 @@ def exercise_reducers(app, worker):
             END IF;
         END $probe$;
         ROLLBACK;
-    """)
-    sql(app, """
+    """,
+    )
+    sql(
+        app,
+        """
         BEGIN;
         SET LOCAL app.current_user_id='73601';
         SET LOCAL app.current_mailbox_id='73611';
@@ -1149,7 +1399,8 @@ def exercise_reducers(app, worker):
             ) THEN RAISE EXCEPTION 'invalid independent COPY mapping'; END IF;
         END $probe$;
         ROLLBACK;
-    """)
+    """,
+    )
 
 
 def runtime_dsn(dsn, variable, role):
@@ -1157,9 +1408,11 @@ def runtime_dsn(dsn, variable, role):
     target = urlsplit(clean_dsn(dsn))
     runtime = urlsplit(clean_dsn(candidate))
     require(runtime.username == role, "unexpected runtime username")
-    require((runtime.hostname, runtime.port, runtime.path, runtime.query) == (
-        target.hostname, target.port, target.path, target.query
-    ), f"{variable} must use the assigned disposable database")
+    require(
+        (runtime.hostname, runtime.port, runtime.path, runtime.query)
+        == (target.hostname, target.port, target.path, target.query),
+        f"{variable} must use the assigned disposable database",
+    )
     require(
         sql(candidate, "SELECT current_user WHERE current_user=session_user") == role,
         "runtime role must use a direct login",
@@ -1168,13 +1421,21 @@ def runtime_dsn(dsn, variable, role):
 
 
 def rehearse(binary, dsn, owner, app, worker):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "MAILCTL_", "TEST_"))}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("DB_", "MAILCTL_", "TEST_"))
+    }
     env["DB_OWNER_DSN"] = owner
 
     def run(action="apply", *, failure=None, current=False):
         proc = subprocess.run(
-            [binary, "schema", action, "--yes"], env=env, text=True,
-            capture_output=True, timeout=120, check=False,
+            [binary, "schema", action, "--yes"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=120,
+            check=False,
         )
         if failure is not None:
             require(
@@ -1183,11 +1444,15 @@ def rehearse(binary, dsn, owner, app, worker):
             )
             if action == "apply" and not current:
                 require(
-                    f"{CATALOG[35][1]} failed (rolled back, schema unchanged)" in proc.stderr,
+                    f"{CATALOG[35][1]} failed (rolled back, schema unchanged)"
+                    in proc.stderr,
                     "missing rollback diagnostic for V036 apply",
                 )
         else:
-            require(proc.returncode == 0, f"{action} failed ({proc.returncode}) {proc.stderr}")
+            require(
+                proc.returncode == 0,
+                f"{action} failed ({proc.returncode}) {proc.stderr}",
+            )
         return proc.stdout
 
     check_parameter_bootstrap(dsn, owner)
@@ -1255,7 +1520,9 @@ def rehearse(binary, dsn, owner, app, worker):
         require(snapshot(dsn) == before, "failed to restore the queue fault fixture")
 
     # Fail only after the migration itself has installed its DDL and grants.
-    sql(owner, f"""
+    sql(
+        owner,
+        f"""
         CREATE FUNCTION public.v036_abort() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF ({ROUTINES}) IS NOT TRUE OR ({OUTBOUND}) IS NOT TRUE
@@ -1267,7 +1534,8 @@ def rehearse(binary, dsn, owner, app, worker):
         END $$;
         CREATE TRIGGER v036_abort BEFORE INSERT ON public.schema_migrations
         FOR EACH ROW WHEN (NEW.version=36) EXECUTE FUNCTION public.v036_abort();
-    """)
+    """,
+    )
     before_abort = refusal_state(dsn, False)
     run(failure="V036 fixture ledger fault (SQLSTATE P0001)")
     require(
@@ -1276,14 +1544,20 @@ def rehearse(binary, dsn, owner, app, worker):
     )
     require(snapshot(dsn) == before, "ledger rejection left data changes behind")
     check_state(dsn, worker, upgraded=False)
-    sql(owner, """
+    sql(
+        owner,
+        """
         DROP TRIGGER v036_abort ON public.schema_migrations;
         DROP FUNCTION public.v036_abort();
-    """)
+    """,
+    )
 
     require(drive_state(dsn) == before_drive, "failed upgrade changed a Drive receipt")
     output, late = apply_while_acknowledging(dsn, worker, run)
-    require(f"  applied {CATALOG[35][1]}\n" in output, "mailctl did not report the expected V036 apply")
+    require(
+        f"  applied {CATALOG[35][1]}\n" in output,
+        "mailctl did not report the expected V036 apply",
+    )
     require(
         late["worm_applied_until"] > before_drive["g:1"]["worm_applied_until"],
         "late receipt did not extend the original deadline",
@@ -1292,12 +1566,18 @@ def rehearse(binary, dsn, owner, app, worker):
     check_drive_backfill(before_drive, drive_state(dsn))
     # Provisioning must never repeat the one-time invalidation after the
     # upgraded storage worker obtains a fresh compliance acknowledgement.
-    sql(worker, """
+    sql(
+        worker,
+        """
         UPDATE public.drive_chunks SET worm_applied_until=retain_until
          WHERE scope_key='g' AND sha256=repeat('1',64) AND worm_pending
-    """)
+    """,
+    )
     acknowledged = drive_state(dsn)
-    require(not acknowledged["g:1"]["worm_pending"], "storage acknowledgement did not settle the live key")
+    require(
+        not acknowledged["g:1"]["worm_pending"],
+        "storage acknowledgement did not settle the live key",
+    )
     installed_snapshot = snapshot(dsn)
     check_preserved(before, installed_snapshot)
     check_state(dsn, worker, upgraded=True)
@@ -1308,25 +1588,39 @@ def rehearse(binary, dsn, owner, app, worker):
     exercise_eas_drift(dsn, owner, run, upgraded=True)
     exercise_drive_drift(dsn, owner, run, upgraded=True)
     exercise_authority_drift(dsn, owner, run)
-    require(snapshot(dsn) == installed_snapshot, "post-upgrade drift tests changed protected rows")
+    require(
+        snapshot(dsn) == installed_snapshot,
+        "post-upgrade drift tests changed protected rows",
+    )
     exercise_checkpoint(dsn, app, worker)
     checkpoint = live_claim(worker)
     require(checkpoint, "missing in-flight delivery checkpoint")
     with_claim = snapshot(dsn)
     exercise_grant_drift(dsn, owner, run, upgraded=True)
-    require(live_claim(worker) == checkpoint, "grant refusal changed a delivery checkpoint")
+    require(
+        live_claim(worker) == checkpoint, "grant refusal changed a delivery checkpoint"
+    )
     # Effective owner access through membership must not hide missing direct grants.
     for function in (LIVE, COPY, POLICY, REFCOUNT, CHAT, EAS_APPLY, EAS_BOUND):
         sql(owner, f"REVOKE EXECUTE ON FUNCTION {function} FROM setjoin_owner")
         require(
-            sql(owner, f"SELECT has_function_privilege(current_user,'{function}','EXECUTE')") == "t",
+            sql(
+                owner,
+                f"SELECT has_function_privilege(current_user,'{function}','EXECUTE')",
+            )
+            == "t",
             "missing inherited worker execution in the owner grant control",
         )
         inspect_target(owner, False)
         run("provision-roles")
         inspect_target(owner, True)
-        require(sql(owner, DEFINERS) == "t", "repair did not restore all direct definer grants")
-    sql(owner, f"""
+        require(
+            sql(owner, DEFINERS) == "t",
+            "repair did not restore all direct definer grants",
+        )
+    sql(
+        owner,
+        f"""
         REVOKE EXECUTE ON FUNCTION {CONTACT} FROM setjoin_app, setjoin_worker;
         GRANT EXECUTE ON FUNCTION {LIVE}, {POLICY}, {CHAT}, {EAS_TRANSITION} TO setjoin_app;
         REVOKE EXECUTE ON FUNCTION {EAS_BOUND} FROM setjoin_app;
@@ -1338,7 +1632,8 @@ def rehearse(binary, dsn, owner, app, worker):
         ALTER FUNCTION public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)
             SET synchronous_commit='off';
         ALTER FUNCTION public.mail_vacation_reply(bigint,text,text) RESET app.smtp_vacation_creates;
-    """)
+    """,
+    )
     inspect_target(owner, False)
     stamps = "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
     installed = sql(dsn, stamps)
@@ -1346,12 +1641,29 @@ def rehearse(binary, dsn, owner, app, worker):
         run("provision-roles")
         check_state(dsn, worker, upgraded=True)
         inspect_target(owner, True)
-        require(live_claim(worker) == checkpoint, "provisioning changed the live delivery checkpoint")
-    require(run() == "database schema is up to date (version 36)\n", "current schema apply was not a no-op")
-    require(sql(dsn, stamps) == installed, "repeated provisioning changed migration timestamps")
-    require(snapshot(dsn) == with_claim, "repeated provisioning mutated a protected row")
-    require(drive_state(dsn) == acknowledged, "role repair invalidated a post-upgrade Drive receipt")
-    require(live_claim(worker) == checkpoint, "current apply changed the in-flight delivery checkpoint")
+        require(
+            live_claim(worker) == checkpoint,
+            "provisioning changed the live delivery checkpoint",
+        )
+    require(
+        run() == "database schema is up to date (version 36)\n",
+        "current schema apply was not a no-op",
+    )
+    require(
+        sql(dsn, stamps) == installed,
+        "repeated provisioning changed migration timestamps",
+    )
+    require(
+        snapshot(dsn) == with_claim, "repeated provisioning mutated a protected row"
+    )
+    require(
+        drive_state(dsn) == acknowledged,
+        "role repair invalidated a post-upgrade Drive receipt",
+    )
+    require(
+        live_claim(worker) == checkpoint,
+        "current apply changed the in-flight delivery checkpoint",
+    )
     check_state(dsn, worker, upgraded=True)
     check_parameter_bootstrap(dsn, owner)
 
@@ -1362,9 +1674,11 @@ def main(binary):
     with exclusive_database() as dsn:
         require([v for v, _ in CATALOG] == list(range(1, 37)), "V036 catalog required")
         root = Path(os.environ["REDUCERS_ROOT"]).resolve(strict=True)
-        require(sorted(p.name for p in (root / "sql/dbschema").glob("V*.sql")) == [
-            name for _, name in CATALOG[:35]
-        ], "REDUCERS_ROOT must point to the pinned V035 tree")
+        require(
+            sorted(p.name for p in (root / "sql/dbschema").glob("V*.sql"))
+            == [name for _, name in CATALOG[:35]],
+            "REDUCERS_ROOT must point to the pinned V035 tree",
+        )
         # Share direct_db.py's fixture lock before acquiring the owner login.
         key = hashlib.sha256(dsn.encode()).hexdigest()[:16]
         lockfile = Path(tempfile.gettempdir()) / f"gofree-mctl3-{key}.lock"

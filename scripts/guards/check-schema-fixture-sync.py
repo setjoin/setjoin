@@ -81,9 +81,13 @@ def _scan_escape_string(text: str, start: int) -> int:
     n = len(text)
     i = start + 2
     while i < n:
-        if text[i] == "\\" and i + 1 < n:
-            i += 2
-        elif text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+        if (
+            text[i] == "\\"
+            and i + 1 < n
+            or text[i] == "'"
+            and i + 1 < n
+            and text[i + 1] == "'"
+        ):
             i += 2
         elif text[i] == "'":
             return i + 1
@@ -334,8 +338,10 @@ def _check_digest_comments(raw_text: str, rel: Path, digest: str) -> list[str]:
     stale = sorted({d for d in found if d != digest})
     if stale:
         return [
-            f"[check-1] {rel} has stale registry-digest comment value(s) "
-            f"{stale}; expected {digest}"
+            (
+                f"[check-1] {rel} has stale registry-digest comment value(s) "
+                f"{stale}; expected {digest}"
+            )
         ]
     return []
 
@@ -448,15 +454,15 @@ def check_entitlement_routine_digests(root: Path) -> list[str]:
     except Exception as exc:  # noqa: BLE001
         detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         return [
-            f"[check-2] mailbox_entitlement.check_sources(v012={has_v012}) "
-            f"failed: {detail}"
+            (
+                f"[check-2] mailbox_entitlement.check_sources(v012={has_v012}) "
+                f"failed: {detail}"
+            )
         ]
     finally:
         sys.dont_write_bytecode = prev_dont_write
         if had_backup_support:
-            sys.modules["backup_support"] = (
-                prev_backup_support  # type: ignore[assignment]
-            )
+            sys.modules["backup_support"] = prev_backup_support  # type: ignore[assignment]
         else:
             sys.modules.pop("backup_support", None)
         if had_mod:
@@ -537,13 +543,15 @@ def _iter_regproc_refs(preflight_body: str) -> Iterator[tuple[str, str, bool]]:
             required = (
                 fn_label == "to_regprocedure"
                 and re.search(
-                    r"\b(?:IF|OR)\s+(?:pg_catalog\s*\.\s*)?$", code[: m.start()], re.I
+                    r"\b(?:IF|OR)\s+(?:pg_catalog\s*\.\s*)?$",
+                    code[: m.start()],
+                    re.IGNORECASE,
                 )
                 is not None
                 and re.match(
                     r"\s*IS\s+NULL\s+(?:OR\b[^;]*?)?THEN\s+RAISE\s+EXCEPTION\b",
                     code[m.end() :],
-                    re.I,
+                    re.IGNORECASE,
                 )
                 is not None
             )
@@ -584,10 +592,10 @@ def _earlier_migration_defines(
     if not args:
         return False
     types = [t.strip() for t in args[1].split(",")] if args[1].strip() else []
-    if not all(re.fullmatch(r"[a-z_]\w*(?:\[\])*", t, re.I) for t in types):
+    if not all(re.fullmatch(r"[a-z_]\w*(?:\[\])*", t, re.IGNORECASE) for t in types):
         return False
     params = r"\s*,\s*".join(rf"(?:IN\s+)?(?:p_\w+\s+)?{re.escape(t)}" for t in types)
-    signature = re.compile(rf"\s*{params}\s*\)\s*RETURNS\b", re.I)
+    signature = re.compile(rf"\s*{params}\s*\)\s*RETURNS\b", re.IGNORECASE)
 
     # Search backwards so a removal after a matching definition invalidates
     # the proof. A drop or rename of an uncertain overload fails closed.
@@ -600,9 +608,13 @@ def _earlier_migration_defines(
         for statement in reversed(list(_migration_statements(text))):
             if fn_name.lower() not in statement.lower():
                 continue
-            if re.search(r"\bDROP\s+(?:FUNCTION|ROUTINE)\b", statement, re.I) or (
-                re.search(r"\bALTER\s+(?:FUNCTION|ROUTINE)\b", statement, re.I)
-                and re.search(r"\b(?:RENAME\s+TO|SET\s+SCHEMA)\b", statement, re.I)
+            if re.search(
+                r"\bDROP\s+(?:FUNCTION|ROUTINE)\b", statement, re.IGNORECASE
+            ) or (
+                re.search(r"\bALTER\s+(?:FUNCTION|ROUTINE)\b", statement, re.IGNORECASE)
+                and re.search(
+                    r"\b(?:RENAME\s+TO|SET\s+SCHEMA)\b", statement, re.IGNORECASE
+                )
             ):
                 return False
             ddl = CREATE_FN_RE.match(statement)
