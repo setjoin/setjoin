@@ -47,6 +47,15 @@ describe('PdfSet signing order', () => {
 		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
 	});
 
+	it('rejects a reported length that hides a pending signer behind a signed prefix', () => {
+		const signers = new Proxy([first, second], {
+			get(target, key) {
+				return key === 'length' ? 1 : Reflect.get(target, key);
+			}
+		});
+		expect(validateEnvelope(company, { ...envelope, signers })).toStrictEqual({ state: 'invalidOrder' });
+	});
+
 	it('rejects an inherited signature in a missing position', () => {
 		const signers = [first];
 		signers.length = 2;
