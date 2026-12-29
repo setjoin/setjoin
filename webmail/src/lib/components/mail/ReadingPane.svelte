@@ -795,7 +795,7 @@
 					onForward={onForward}
 					contextForwardBlocked={encrypted || blocks(policy, 'forward')}
 					onResend={m.id === email.id && !composeDisabled && policy.kind === 'advisory' ? onResend : undefined}
-					onVoteResponse={m.id === email.id ? onVoteResponse : undefined}
+					onVoteResponse={m.id === email.id && !composeDisabled ? onVoteResponse : undefined}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
 				/>
@@ -804,7 +804,7 @@
 
 		<!-- Quick Steps (A2) -->
 		<!-- A macro can forward mail and its server-side definition can change. -->
-		{#if !encrypted && quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
+		{#if !composeDisabled && quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
 			<div class="sj-reading-body__quicksteps">
 				<QuickStepsBar
 					quickSteps={quickSteps}

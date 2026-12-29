@@ -424,6 +424,27 @@ describe('ReadingPane', () => {
 		expect(onVoteResponse).toHaveBeenCalledWith('Approve');
 	});
 
+	it('withdraws vote replies and forwarding macros when compose access is revoked', async () => {
+		const onVoteResponse = vi.fn();
+		const view = render(ReadingPane, {
+			email: makeEmail({ voteOptions: ['Approve'] }), mailboxes: [], currentRole: null,
+			actions: acts({ onVoteResponse, onApplyQuickStep: vi.fn() }),
+			quickSteps: [{ id: '1', name: 'Send copy', icon: 'Zap', position: 0, actions: [{ type: 'forward_to' }] }],
+		});
+		const vote = () => view.getByRole('button', { name: 'Approve' });
+		expect(vote()).toBeEnabled();
+		expect(view.getByText('Send copy')).toBeVisible();
+		await view.rerender({ composeDisabled: true, composeDisabledReason: 'Read only' });
+		expect(vote()).toBeDisabled();
+		await fireEvent.click(vote());
+		expect(onVoteResponse).not.toHaveBeenCalled();
+		expect(view.queryByText('Send copy')).toBeNull();
+		await view.rerender({ composeDisabled: false });
+		await fireEvent.click(vote());
+		expect(onVoteResponse).toHaveBeenCalledExactlyOnceWith('Approve');
+		expect(view.getByText('Send copy')).toBeVisible();
+	});
+
 	it('only accepts a vote from the selected message in a thread', async () => {
 		const onVoteResponse = vi.fn();
 		const selected = makeEmail({ id: 'selected' });

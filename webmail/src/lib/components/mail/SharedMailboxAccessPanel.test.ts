@@ -101,6 +101,26 @@ describe('SharedMailboxAccessPanel', () => {
 		expect(grant()).toBeEnabled();
 	});
 
+	it('refuses a duplicate permission added in place before submission', async () => {
+		const grants = mailbox.grants.slice();
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'lee@example.test' } });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'SendAs' } });
+		expect(grant()).toBeEnabled();
+		grants.push({ userId: 9, email: 'Lee@example.test', permission: 'SendAs' });
+		await fireEvent.click(grant());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not save');
+	});
+
+	it('withholds ambiguous revoke targets for the same address and permission', () => {
+		const grants = [...mailbox.grants, { ...mailbox.grants[1], userId: 9 }];
+		mountPanel({ ...mailbox, grants });
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
 	it('names the affected grant, restores focus on Escape and revokes only on confirmation', async () => {
 		const { onChange } = mountPanel();
 		const trigger = removeSendAs();

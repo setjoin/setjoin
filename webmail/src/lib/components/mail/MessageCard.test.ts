@@ -411,6 +411,33 @@ describe('MessageCard SplitButton Reply/Reply All (#739)', () => {
 });
 
 describe('MessageCard vCard attachment import', () => {
+	it('disables every vCard on the same message until the pending import settles', async () => {
+		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
+		const receipt = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			if (String(input).startsWith('/jmap/download/')) return new Response('BEGIN:VCARD\nEND:VCARD');
+			if (String(input) === '/api/contacts/import/vcf') return receipt.promise;
+			return Response.json([]);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(MessageCard, {
+			email: {
+				...makeEmail('<p>Contacts</p>'),
+				attachments: ['alice', 'bob'].map(blobId => ({ blobId, name: blobId + '.vcf', type: 'text/vcard', size: 64 })),
+			},
+			accountId: 'acc-1', expanded: true, onToggle: noop, onReply: noop, onForward: noop,
+		});
+		const buttons = screen.getAllByRole('button', { name: /add to contacts/i });
+		expect(buttons).toHaveLength(2);
+		await fireEvent.click(buttons[0]);
+		await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url) === '/api/contacts/import/vcf')).toBe(true));
+		for (const button of buttons) expect(button).toBeDisabled();
+		receipt.resolve(Response.json({ imported: 1 }));
+		await waitFor(() => {
+			for (const button of buttons) expect(button).toBeEnabled();
+		});
+	});
+
 	it.each(['logout', 'unmount', 'download revocation and restoration'] as const)('does not post a late vCard after %s', async (retire) => {
 		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
 		const body = Promise.withResolvers<Blob>();

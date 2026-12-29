@@ -99,6 +99,8 @@ describe('MailWorkRail', () => {
 	it.each([
 		{ accountId: '98', list: [] },
 		{ accountId: '99', list: [{ threadId: 'thread-2', status: 'owned', generation: '3' }] },
+		{ accountId: '99', list: [{ threadId: 'thread-1', status: 'owned' }] },
+		{ accountId: '99', list: [{ threadId: 'thread-1', status: 'owned', generation: ' ' }] },
 		{ accountId: '99', list: [{ threadId: 'thread-1' }, { threadId: 'thread-1' }] },
 		{ accountId: '99', list: [null] },
 	])('rejects a mismatched or ambiguous work response %o before reading comments', async projection => {
@@ -375,6 +377,24 @@ describe('MailWorkRail', () => {
 		expect(view.queryByLabelText('IANA time zone')).toBeNull();
 		expect(mocks.policyGet).toHaveBeenCalledTimes(mismatch === 'metrics' ? 0 : 1);
 		expect(view.queryByText('2026-08-10')).toBeNull();
+	});
+
+	it('requires explicit approval before showing metrics or policy management controls', async () => {
+		mocks.metricsGet.mockResolvedValueOnce({
+			accountId: '99', available: 'false', list: [{ metric_day: '2026-08-10' }],
+		});
+		mocks.policyGet.mockResolvedValueOnce({ accountId: '99', canManage: 'false', policy: {
+			version: 1, timezone: 'UTC', weekdayMask: 62, workdayStart: '09:00:00', workdayEnd: '17:00:00',
+			holidays: [], slaMinutes: 480, generation: '1', source: 'mailbox',
+		} });
+		const view = render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
+			commentsEnabled: false, analyticsEnabled: true, onClose: vi.fn(),
+		});
+		expect(await view.findByText(/at least 5 eligible people and 20 external conversations/)).toBeVisible();
+		expect(view.queryByText('2026-08-10')).toBeNull();
+		expect(view.queryByLabelText('IANA time zone')).toBeNull();
+		expect(view.queryByRole('button', { name: 'Save' })).toBeNull();
 	});
 
 	it('withdraws the previous manager controls when the policy refresh fails after a claim', async () => {
